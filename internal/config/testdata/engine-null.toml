@@ -1,0 +1,13 @@
+name           = "null"
+output_module  = "null"
+pool_size      = 1
+
+[params.bounds]
+rate   = { min = 0, max = 100 }
+pitch  = { min = 0, max = 100 }
+volume = { min = 0, max = 100 }
+
+[[voices]]
+name     = "null"
+language = "und"
+preload  = false

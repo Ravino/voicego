@@ -1,0 +1,33 @@
+[Unit]
+Description=VoiceGo speech-dispatcher-compatible TTS server
+Documentation=https://github.com/evgeniynekrasov/voicego
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/voicegod -f -audio auto -log %h/.local/state/voicego/voicegod.log
+Restart=on-failure
+RestartSec=2s
+# Keep VoiceGo alive across deliberate STOP/CANCEL — the daemon itself
+# never exits because of inactivity; only when systemd or signals tell it to.
+SuccessExitStatus=0
+
+# Resource boundaries (loose; tune via pprof).
+MemoryHigh=256M
+MemoryMax=512M
+
+# Sandboxing: voicego only needs filesystem access for socket + log + config,
+# and exec rights for the synth binaries (espeak-ng, piper, aplay, etc).
+PrivateTmp=false
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/voicego %t/voicego
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictRealtime=false
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,105 @@
+package main
+
+import (
+	"sort"
+
+	enginev1 "voicego/pkg/api/engine/v1"
+)
+
+// catalog is the engine's cached, WIRE-code-keyed view of the RHVoice voice
+// catalogue. It is built ONCE in rhvoiceEngine.init (RHVoice can only enumerate
+// its voices after RHVoice_new_tts_engine) and is read-only thereafter, so
+// Languages / Voices / hasLanguage / hasVoice are lock-free cached reads.
+//
+// Wire-code mapping: RHVoice reports the WIRE language code per voice directly
+// ("ru", "en") via RHVoice_voice_info.language, plus a country code ("RU",
+// "US"). We use that language tag as the wire code clients speak and carry the
+// country into Language.name (human label). Voice.name stays the RHVoice
+// voice-profile name (e.g. "Aleksandr") so the serializer hands it straight to
+// RHVoice_synth_params.voice_profile; Voice.language carries the wire code.
+//
+// defaultSampleRate is the catalogue-advertised per-voice rate (the EngineInfo
+// default-format rate). It is the rate the AudioChunk uses BEFORE RHVoice's
+// set_sample_rate callback has reported the real per-synth rate; the wire is
+// authoritative per chunk (§2.1), so the value RHVoice reports at synth time —
+// surfaced via synthHandle.sampleRate — overrides this on every PCM chunk.
+type catalog struct {
+	languages         []*enginev1.Language
+	voicesByLang      map[string][]*enginev1.Voice
+	allVoices         []*enginev1.Voice
+	defaultSampleRate uint32
+}
+
+// newCatalog builds a catalog from the backend's voiceInfo list at the engine's
+// advertised default sample rate. Built once; never mutated after return.
+func newCatalog(infos []voiceInfo, defaultSampleRate uint32) *catalog {
+	c := &catalog{
+		voicesByLang:      make(map[string][]*enginev1.Voice, len(infos)),
+		allVoices:         make([]*enginev1.Voice, 0, len(infos)),
+		defaultSampleRate: defaultSampleRate,
+	}
+	seenLang := make(map[string]struct{}, len(infos))
+	for _, in := range infos {
+		v := &enginev1.Voice{
+			Name:       in.Name,
+			Language:   in.Language, // WIRE code reported directly by RHVoice
+			Variant:    in.Country,  // RHVoice region code as the sub-voice tag
+			Gender:     in.Gender,
+			SampleRate: defaultSampleRate,
+		}
+		c.allVoices = append(c.allVoices, v)
+		if in.Language == "" {
+			continue
+		}
+		c.voicesByLang[in.Language] = append(c.voicesByLang[in.Language], v)
+		if _, dup := seenLang[in.Language]; !dup {
+			seenLang[in.Language] = struct{}{}
+			c.languages = append(c.languages, &enginev1.Language{Code: in.Language, Name: in.Country})
+		}
+	}
+	sort.Slice(c.languages, func(i, j int) bool {
+		return c.languages[i].GetCode() < c.languages[j].GetCode()
+	})
+	return c
+}
+
+func (c *catalog) listLanguages() []*enginev1.Language {
+	if c == nil {
+		return nil
+	}
+	return c.languages
+}
+
+// listVoices returns the voices for the given wire code; "" = all voices.
+func (c *catalog) listVoices(language string) []*enginev1.Voice {
+	if c == nil {
+		return nil
+	}
+	if language == "" {
+		return c.allVoices
+	}
+	return c.voicesByLang[language]
+}
+
+func (c *catalog) hasLanguage(language string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.voicesByLang[language]
+	return ok
+}
+
+// hasVoice reports whether the engine has the named RHVoice profile. The voice
+// name is searched across ALL languages — RHVoice profile names are globally
+// unique ids, and a request may carry a voice without its language.
+func (c *catalog) hasVoice(voice string) bool {
+	if c == nil {
+		return false
+	}
+	for _, v := range c.allVoices {
+		if v.GetName() == voice {
+			return true
+		}
+	}
+	return false
+}

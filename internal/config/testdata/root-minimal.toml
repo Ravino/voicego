@@ -1,0 +1,21 @@
+[server]
+socket     = "$XDG_RUNTIME_DIR/voicego.sock"
+log_level  = "info"
+queue_size = 64
+
+[defaults]
+engine        = "null"
+language      = "und"
+voice         = "null"
+output_module = "null"
+
+[defaults.params]
+rate   = 0
+pitch  = 0
+volume = 0
+
+[[include.speech]]
+path = "ENGINE_NULL_PATH"
+
+[[include.output]]
+path = "OUTPUT_NULL_PATH"

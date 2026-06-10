@@ -1,0 +1,12 @@
+[Unit]
+Description=VoiceGo TTS server socket (SSIP)
+PartOf=voicegod.service
+
+[Socket]
+ListenStream=%t/voicego/voicego.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,359 @@
+package config
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Loaded is the bundled result of a successful Load.
+//
+// The raw bytes of every per-engine and per-output-module config file are
+// stashed alongside the typed shape so plugin factories can re-unmarshal the
+// file into their own engine-specific or sink-specific typed struct. The
+// root TOML loader has no idea what fields belong inside a given engine's
+// or sink's Extra map; that's the factory's job (DESIGN_PHASE1 §5.2/§5.3).
+type Loaded struct {
+	// Root is the parsed root config, post-env-expansion.
+	Root Root
+	// Engines is the parsed engine configs, one per Root.Include.Speech entry,
+	// in input order.
+	Engines []Engine
+	// EngineBytes is the raw TOML bytes for each engine config, indexed
+	// identically to Engines. Engine factories use these bytes to rebuild
+	// their own Extra map via extraFromRoot.
+	EngineBytes [][]byte
+	// Outputs is the parsed output configs, one per Root.Include.Output
+	// entry, in input order.
+	Outputs []Output
+	// OutputBytes is the raw TOML bytes for each output config, indexed
+	// identically to Outputs.
+	OutputBytes [][]byte
+	// ServerSocketIgnored is true when the loaded config supplied BOTH an
+	// explicit [transports.*] section AND a legacy [server].socket. In that
+	// case the transports config is authoritative and [server].socket is
+	// ignored; the caller (main) should emit a WARNING. False whenever the
+	// compat-alias synthesised transports.unix from [server].socket.
+	ServerSocketIgnored bool
+}
+
+// Load parses rootPath, then walks every [[include.speech]] and
+// [[include.output]] entry and parses those too. Env-var expansion
+// (os.ExpandEnv) is applied to Server.Socket, every include path, and any
+// Extra-map field whose key starts with "path_" or ends with "_path".
+//
+// Load is a pure parse + expand + return: it does not log, validate against
+// registries, or check whether the resulting paths or names make sense at
+// the registry level. Use Validate for the latter.
+//
+// ctx is honoured between file reads so callers can cancel a slow walk.
+func Load(ctx context.Context, rootPath string) (*Loaded, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	rootData, err := os.ReadFile(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("config: read root %s: %w", rootPath, err)
+	}
+
+	var root Root
+	md, err := toml.Decode(string(rootData), &root)
+	if err != nil {
+		return nil, fmt.Errorf("config: parse root %s: %w", rootPath, err)
+	}
+
+	// Env expansion on root fields. Done once, post-decode, pre-validation.
+	root.Server.Socket = os.ExpandEnv(root.Server.Socket)
+	root.Transports.Unix.Path = os.ExpandEnv(root.Transports.Unix.Path)
+	root.MTLS.ServerCert = os.ExpandEnv(root.MTLS.ServerCert)
+	root.MTLS.ServerKey = os.ExpandEnv(root.MTLS.ServerKey)
+	root.MTLS.CAPath = os.ExpandEnv(root.MTLS.CAPath)
+	root.MTLS.RevokedSerialsPath = os.ExpandEnv(root.MTLS.RevokedSerialsPath)
+	for i := range root.Include.Speech {
+		root.Include.Speech[i].Path = os.ExpandEnv(root.Include.Speech[i].Path)
+	}
+	for i := range root.Include.Output {
+		root.Include.Output[i].Path = os.ExpandEnv(root.Include.Output[i].Path)
+	}
+	// v2 engine-plugin paths (SPEC_V2 §5.1). Engine.Enabled defaults to true; an
+	// explicit false is honoured. EnabledSet records TOML presence per
+	// array-of-tables entry (BurntSushi's IsDefined cannot index into array
+	// tables, so we walk md.Keys: each [[engines.engine]] entry contributes a
+	// contiguous block of keys headed by "engines.engine" — we count blocks and
+	// check whether the i-th block contains an "engines.engine.enabled" key).
+	root.Engines.PluginDir = os.ExpandEnv(root.Engines.PluginDir)
+	enabledSet := engineEnabledPresence(md, len(root.Engines.Engine))
+	for i := range root.Engines.Engine {
+		root.Engines.Engine[i].Config = os.ExpandEnv(root.Engines.Engine[i].Config)
+		root.Engines.Engine[i].EnabledSet = enabledSet[i]
+		if !root.Engines.Engine[i].EnabledSet {
+			root.Engines.Engine[i].Enabled = true
+		}
+	}
+
+	// Parse the per-transport idle_timeout duration strings. Presence is
+	// detected via TOML metadata so an explicit "0s" (infinite) is
+	// distinguishable from "unset" (apply the per-transport-type default at
+	// build time). An unparseable duration is a hard, structural config
+	// error — like a malformed TOML int — so it fails Load rather than
+	// deferring to Validate's field aggregation.
+	root.Transports.Unix.IdleTimeoutSet = md.IsDefined("transports", "unix", "idle_timeout")
+	if root.Transports.Unix.IdleTimeout != "" {
+		d, perr := time.ParseDuration(root.Transports.Unix.IdleTimeout)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse transports.unix.idle_timeout %q: %w", root.Transports.Unix.IdleTimeout, perr)
+		}
+		root.Transports.Unix.IdleTimeoutDur = d
+	}
+	root.Transports.TCP.IdleTimeoutSet = md.IsDefined("transports", "tcp", "idle_timeout")
+	if root.Transports.TCP.IdleTimeout != "" {
+		d, perr := time.ParseDuration(root.Transports.TCP.IdleTimeout)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse transports.tcp.idle_timeout %q: %w", root.Transports.TCP.IdleTimeout, perr)
+		}
+		root.Transports.TCP.IdleTimeoutDur = d
+	}
+
+	// Default the plain-TCP admission policy when unset. "loopback_only" is
+	// the safe default (accept only local peers). Validate enforces the
+	// enum membership and the subnets-non-empty rule.
+	if root.Transports.TCP.PlainAllowed == "" {
+		root.Transports.TCP.PlainAllowed = PlainAllowedLoopbackOnly
+	}
+
+	// Parse the [mtls] revoked_check_interval duration string. An unparseable
+	// duration is a hard, structural config error (like a malformed TOML int)
+	// so it fails Load rather than deferring to Validate.
+	if root.MTLS.RevokedCheckInterval != "" {
+		d, perr := time.ParseDuration(root.MTLS.RevokedCheckInterval)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse mtls.revoked_check_interval %q: %w", root.MTLS.RevokedCheckInterval, perr)
+		}
+		root.MTLS.RevokedCheckIntervalDur = d
+	} else {
+		root.MTLS.RevokedCheckIntervalDur = DefaultRevokedCheckInterval
+	}
+	// Default min_tls_version to "1.3" (TLS 1.3 only). Validate rejects any
+	// value below 1.3.
+	if root.MTLS.MinTLSVersion == "" {
+		root.MTLS.MinTLSVersion = DefaultMinTLSVersion
+	}
+	// auto_reload_on_change defaults to true; an explicit false is honoured.
+	// Detect presence via TOML metadata so the default only applies when unset.
+	root.MTLS.AutoReloadOnChangeSet = md.IsDefined("mtls", "auto_reload_on_change")
+	if !root.MTLS.AutoReloadOnChangeSet {
+		root.MTLS.AutoReloadOnChange = true
+	}
+
+	// Default the per-transport connection limits. Validate enforces > 0.
+	if root.SSIP.Limits.MaxConnections == 0 {
+		root.SSIP.Limits.MaxConnections = DefaultMaxConnections
+	}
+	if root.SSIP.Limits.MaxConnectionsPerClient == 0 {
+		root.SSIP.Limits.MaxConnectionsPerClient = DefaultMaxConnectionsPerClient
+	}
+	// Default the binary-SSIP max-frame-size cap (Phase 3.4). Validate enforces
+	// 0 < max_frame_size <= MaxFrameSizeCeiling; an unset value gets the 1 MiB
+	// default here.
+	if root.SSIP.Limits.MaxFrameSize == 0 {
+		root.SSIP.Limits.MaxFrameSize = DefaultMaxFrameSize
+	}
+
+	// v2.0.2 BREAKING: legacy "espeakng" engine identifier is no longer
+	// recognised. Detect it BEFORE any include traversal so a legacy-named
+	// voicegod.toml fails fast at startup with the copy-pasteable migration
+	// hint (printed verbatim to stderr by main.go) — a blind owner debugging
+	// silent speech stalls through journald MUST get an unambiguous "your
+	// config is wrong, here's exactly what to change" message. No alias map,
+	// no deprecation warning that continues: hard stop.
+	if err := detectLegacyEspeakngName(root); err != nil {
+		return nil, err
+	}
+
+	// Compat-alias (owner-decided). If NO [transports.*] section is present
+	// in the loaded TOML, synthesise an enabled transports.unix from the
+	// legacy [server].socket so existing voicego.toml files (which only set
+	// [server].socket) keep listening on that UNIX socket exactly as before.
+	//
+	// If ANY [transports.*] section IS present, the transports config is
+	// authoritative; [server].socket, if also set, is ignored and the
+	// resolution is recorded so the caller can emit a WARNING. We detect
+	// presence via toml metadata rather than zero-value heuristics so an
+	// explicitly disabled (enabled=false) transport still counts as
+	// "transports configured".
+	transportsPresent := md.IsDefined("transports")
+	serverSocketIgnored := false
+	if !transportsPresent {
+		root.Transports.Unix.Enabled = true
+		root.Transports.Unix.Path = root.Server.Socket
+	} else if root.Server.Socket != "" {
+		// [transports.*] present AND legacy [server].socket also set: the
+		// transports config wins; record that the socket was ignored so the
+		// caller can WARN (Load itself does not log).
+		serverSocketIgnored = true
+	}
+
+	loaded := &Loaded{
+		Root:                root,
+		Engines:             make([]Engine, 0, len(root.Include.Speech)),
+		EngineBytes:         make([][]byte, 0, len(root.Include.Speech)),
+		Outputs:             make([]Output, 0, len(root.Include.Output)),
+		OutputBytes:         make([][]byte, 0, len(root.Include.Output)),
+		ServerSocketIgnored: serverSocketIgnored,
+	}
+
+	for i, entry := range root.Include.Speech {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(entry.Path)
+		if err != nil {
+			return nil, fmt.Errorf("config: read engine include[%d] %s: %w", i, entry.Path, err)
+		}
+		var eng Engine
+		if _, err := toml.Decode(string(data), &eng); err != nil {
+			return nil, fmt.Errorf("config: parse engine include[%d] %s: %w", i, entry.Path, err)
+		}
+		extra, err := extraFromRoot(data)
+		if err != nil {
+			return nil, fmt.Errorf("config: extract engine extra include[%d] %s: %w", i, entry.Path, err)
+		}
+		stripKnownEngineKeys(extra)
+		expandExtraPaths(extra)
+		eng.Extra = extra
+		loaded.Engines = append(loaded.Engines, eng)
+		loaded.EngineBytes = append(loaded.EngineBytes, data)
+	}
+
+	for i, entry := range root.Include.Output {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(entry.Path)
+		if err != nil {
+			return nil, fmt.Errorf("config: read output include[%d] %s: %w", i, entry.Path, err)
+		}
+		var out Output
+		if _, err := toml.Decode(string(data), &out); err != nil {
+			return nil, fmt.Errorf("config: parse output include[%d] %s: %w", i, entry.Path, err)
+		}
+		extra, err := extraFromRoot(data)
+		if err != nil {
+			return nil, fmt.Errorf("config: extract output extra include[%d] %s: %w", i, entry.Path, err)
+		}
+		stripKnownOutputKeys(extra)
+		expandExtraPaths(extra)
+		out.Extra = extra
+		loaded.Outputs = append(loaded.Outputs, out)
+		loaded.OutputBytes = append(loaded.OutputBytes, data)
+	}
+
+	return loaded, nil
+}
+
+// extraFromRoot re-decodes raw TOML bytes into a free-form map[string]any.
+// The root engine/sink loader uses the typed-struct decode to materialise
+// Engine / Output, but plugin-specific options live outside the known
+// schema. This helper provides the raw map so callers (the engine/sink
+// factory, in Phase 2+) can pluck what they need without redecoding the
+// whole file via their own typed struct.
+func extraFromRoot(raw []byte) (map[string]any, error) {
+	m := make(map[string]any)
+	if _, err := toml.Decode(string(raw), &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// stripKnownEngineKeys removes Engine's schema keys from the free-form
+// extras map, leaving only engine-specific opaque options.
+func stripKnownEngineKeys(m map[string]any) {
+	for _, k := range [...]string{"name", "output_module", "pool_size", "params", "voices"} {
+		delete(m, k)
+	}
+}
+
+// stripKnownOutputKeys removes Output's schema keys from the free-form
+// extras map, leaving only sink-specific opaque options.
+func stripKnownOutputKeys(m map[string]any) {
+	delete(m, "name")
+}
+
+// expandExtraPaths walks an Extra map and applies os.ExpandEnv to every
+// string value whose key starts with "path_" or ends with "_path". This is
+// the narrow scope DESIGN_PHASE1 §5.4 requires: arbitrary string fields are
+// NOT touched, so unrelated keys whose values happen to look like
+// $-prefixed templates stay verbatim.
+//
+// Walks nested map[string]any and []any so a [foo.bar] subtable with a
+// path_foo key is still expanded.
+func expandExtraPaths(m map[string]any) {
+	for k, v := range m {
+		switch vv := v.(type) {
+		case string:
+			if isPathKey(k) {
+				m[k] = os.ExpandEnv(vv)
+			}
+		case map[string]any:
+			expandExtraPaths(vv)
+		case []any:
+			expandExtraPathsSlice(vv)
+		}
+	}
+}
+
+func expandExtraPathsSlice(s []any) {
+	for i, v := range s {
+		switch vv := v.(type) {
+		case map[string]any:
+			expandExtraPaths(vv)
+		case []any:
+			expandExtraPathsSlice(vv)
+		case string:
+			_ = i
+			// Bare-string slice entries have no key to test against;
+			// leave them alone per the design rule.
+		}
+	}
+}
+
+func isPathKey(k string) bool {
+	return strings.HasPrefix(k, "path_") || strings.HasSuffix(k, "_path")
+}
+
+// engineEnabledPresence walks md.Keys to determine, per [[engines.engine]]
+// array entry, whether the operator explicitly set `enabled` in that entry.
+// BurntSushi's MetaData lists keys in source order with each array-of-tables
+// entry emitting the table-header key followed by its leaf keys (see the
+// test-rig in load_test.go::TestLoad_EngineEnabledPresence); we count entries
+// by occurrences of the array-header key "engines.engine" and record per-index
+// the presence of an "engines.engine.enabled" leaf inside that entry's block.
+//
+// The result is indexed identically to root.Engines.Engine; result[i] is true
+// iff the i-th entry had an explicit `enabled` key in TOML.
+func engineEnabledPresence(md toml.MetaData, n int) []bool {
+	out := make([]bool, n)
+	if n == 0 {
+		return out
+	}
+	const headerKey = "engines.engine"
+	const enabledLeaf = "engines.engine.enabled"
+	idx := -1
+	for _, k := range md.Keys() {
+		s := k.String()
+		switch s {
+		case headerKey:
+			idx++
+		case enabledLeaf:
+			if idx >= 0 && idx < n {
+				out[idx] = true
+			}
+		}
+	}
+	return out
+}

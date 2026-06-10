@@ -1,0 +1,20 @@
+{
+  "audio": "auto",
+  "default_module": "espeak-ng",
+  "modules": {
+    "piper-ru": {
+      "type": "generic",
+      "command": "printf '%s\\n' $DATA | $HOME/.local/bin/piper --model $HOME/.local/share/voicego/piper/voices/ru_RU-irina-medium.onnx --output_raw 2>/dev/null",
+      "format": { "rate": 22050, "channels": 1, "bits": 16, "le": true }
+    },
+    "piper-en": {
+      "type": "generic",
+      "command": "printf '%s\\n' $DATA | $HOME/.local/bin/piper --model $HOME/.local/share/voicego/piper/voices/en_US-amy-medium.onnx --output_raw 2>/dev/null",
+      "format": { "rate": 22050, "channels": 1, "bits": 16, "le": true }
+    },
+    "festival": {
+      "type": "generic",
+      "command": "echo $DATA | text2wave -o /dev/stdout 2>/dev/null"
+    }
+  }
+}

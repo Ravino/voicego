@@ -1,0 +1,62 @@
+# voicego-engine-espeak plugin config (SPEC_V2 §4.6, §5.2) — CLASSIC espeak.
+#
+# Positioning: legacy-compatibility opt-in. Off by default in the shipped
+# four-engine fleet (voicego.toml.example sets enabled=false). Enable only when
+# an operator needs the classic libespeak.so.1 voice catalogue or behaviours
+# that DIFFER from espeak-ng (different voice names, different punctuation
+# semantics — see the per-key notes). Empirical first-chunk: ~30 ms intrinsic
+# steady-state (slower than espeak-ng because the classic library lacks the ng
+# fast-path); measured 4.9 on the owner's Debian 13 / i7-1355U.
+#
+# This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
+# its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
+# plugin reads + parses it before completing the go-plugin handshake. Point your
+# voicegod.toml [[engines.engine]].config at a copy of this file (the matching
+# engine name is "espeak" — see voicego.toml.example).
+#
+# Every key is optional with a documented default; an empty/absent file yields a
+# working engine on classic espeak's built-in data location.
+#
+# This is CLASSIC libespeak (libespeak.so.1), NOT espeak-ng. The voice NAMES and
+# the data path DIFFER from the espeak-ng plugin.
+
+# classic espeak data directory, passed to espeak_Initialize's path argument.
+# IMPORTANT (classic-vs-ng subtlety, verified on Debian 13): espeak_Initialize
+# APPENDS "espeak-data" to this path, so this must be the PARENT directory that
+# CONTAINS espeak-data — NOT the espeak-data dir itself. On this host the data
+# lives at /usr/lib/x86_64-linux-gnu/espeak-data, so the value here is the parent
+# /usr/lib/x86_64-linux-gnu. (espeak-ng's InitializePath, by contrast, takes the
+# espeak-ng-data dir directly.) Leave empty/unset to use libespeak's compiled-in
+# default location (which also works on this host).
+voice_data_path = "/usr/lib/x86_64-linux-gnu"
+
+# classic espeak voice name loaded when a SPEAK request carries no voice.
+# VERIFIED on Debian 13 (libespeak 1.48.15): the classic catalogue names the
+# English voice "default" and the Russian voice "russian" (NOT "en"/"Russian" as
+# espeak-ng does). espeak_SetVoiceByName accepts those internal names. Query the
+# plugin's ListVoices (or `espeak --voices`) for the exact names; the plugin's
+# Voice.name is the value to use here. Empty keeps espeak's built-in default.
+default_voice = "default"
+
+# Fallback wire language (BCP-47) when a request omits both voice and language.
+default_language = "en"
+
+# classic espeak internal synth chunk size (ms) for espeak_Initialize.
+# 0 = espeak's own default. Smaller values can lower first-chunk latency at the
+# cost of more callback invocations.
+buflen_ms = 0
+
+# Inter-word gap in units of 10ms (espeakWORDGAP). 0 = default (no extra gap).
+word_gap = 0
+
+# Punctuation announcement: "none" (default) | "some" | "all".
+# NOTE: classic espeak accepts espeakPUNCTUATION via espeak_SetParameter (returns
+# EE_OK) — UNLIKE espeak-ng 1.52, which rejected it (the ng plugin's Finding-1).
+# So on classic this config knob actually takes effect.
+punctuation = "none"
+
+# Capital-letter announcement (espeakCAPITALS):
+#   0 = none (default), 1 = sound a click, 2 = spell ("CAPITAL a"),
+#   >2 = raise pitch by that amount on capitals.
+# classic espeak accepts this via espeak_SetParameter (EE_OK).
+capitals = 0

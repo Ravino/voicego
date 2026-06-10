@@ -1,0 +1,229 @@
+# voicego-engine-piper plugin config (SPEC_V2 §4.6, §5.2).
+#
+# Positioning: quality-tier, opt-in. Piper-VITS produces dramatically nicer
+# voices than espeak-ng / RHVoice at the cost of higher first-chunk latency
+# and a noticeable cold-load on first SPEAK after spawn. The voicego.toml.example
+# ships piper with load = "lazy" so the cold-load is paid only when an operator
+# actually selects a Piper voice (and overlapped, on the SET OUTPUT_MODULE
+# 216-instant path per SPEC_V2 §3.1). Empirical numbers (4.10, owner's Debian
+# 13 / i7-1355U, num_threads = 4):
+#   - first-chunk:   ~68 ms steady-state (warm tts handle, single sentence)
+#   - cold-load:    ~1.1 s on first SPEAK (onnxruntime model open + warmup)
+# §13 quality-tier carve-out: piper is exempt from the SPEC §1 ≤30 ms p99
+# latency budget — the budget is the espeak-ng / RHVoice contract.
+#
+# This file is the PLUGIN's own config — voicegod NEVER parses it. The host
+# hands its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn;
+# the plugin reads + parses it before completing the go-plugin handshake. Point
+# your voicegod.toml [[engines.engine]].config at a copy of this file (the
+# matching engine name is "piper" — see voicego.toml.example).
+#
+# Every key is optional with a documented default; an empty/absent file yields
+# a working engine PROVIDED one of the candidate models_path locations exists
+# (the plugin probes /tmp/sherpapiper → /usr/share/voicego/piper-models →
+# /usr/local/share/voicego/piper-models).
+#
+# Sink-side interaction (4.14.2): piper is a PER-SENTENCE streaming engine —
+# OfflineTts.GenerateWithCallback fires the segment callback ONCE per sentence,
+# so a sentence's worth of 16 kHz PCM (typically 21000–27000 samples; ~1.3–1.7 s
+# of audio) is handed to the SDK in a single WritePCM call. The SDK chunker
+# (pkg/sdk/engine/chunker.go) re-frames that handoff into the §2.2 target chunk
+# size — ~20 ms = 441 frames per AudioChunk at 22050 Hz — before any chunk hits
+# the gRPC stream, so the on-the-wire chunk size every sink sees is bounded
+# regardless of how large the engine's internal callback buffer is. Both the
+# ALSA and JACK sinks reserve a worst-case per-Write scratch buffer at Open
+# via `max_chunk_frames`; the shipped default (65536 frames in both sinks) is
+# DEFENSE-IN-DEPTH — a backstop for a hypothetical non-conforming engine that
+# bypasses the SDK chunker. With the conforming SDK in this tree the sink
+# ceiling is never approached. Operator-level guidance: do NOT lower
+# `max_chunk_frames` to chase memory; the scratch buffer is allocated once at
+# Open and costs ~0.5 MiB resident, not per chunk, so the larger ceiling is
+# free in steady state.
+
+# Directory the plugin scans for Piper / VITS voice bundles at init. Each
+# subdirectory is one bundle:
+#
+#   <models_path>/<bundle>/<voice>.onnx
+#                          <voice>.onnx.json   (metadata sidecar; optional)
+#                          tokens.txt
+#                          espeak-ng-data/
+#
+# The voice name advertised by ListVoices is the .onnx STEM (e.g.
+# "en_US-amy-low" — NOT the bundle directory name). Re-fetch a voice from the
+# sherpa-onnx releases page (tts-models tag, vits-piper-* assets).
+models_path = "/tmp/sherpapiper"
+
+# Voice loaded when a SPEAK request carries no voice. Must be one of the
+# .onnx stems found under models_path. Empty leaves the plugin to pick the
+# alphabetically-first catalogue entry. PREFER the lowest tier installed for
+# the speed/fidelity sweet spot (en_US-amy-low if you have it; per-language
+# voice selection is driven by SSIP SET LANGUAGE on the wire — the catalogue
+# just needs to hold a low-tier model for every language you care about).
+default_voice = "en_US-amy-low"
+
+# Install lower-tier models for faster inference. Models live at sherpa-onnx
+# tts-models releases (github.com/k2-fsa/sherpa-onnx/releases, tag tts-models).
+# Bundle layout the plugin expects (tarball auto-extracts to this shape):
+#
+#   <models_path>/vits-piper-<lang>_<COUNTRY>-<voice>-<tier>/
+#     <voice>.onnx
+#     <voice>.onnx.json
+#     tokens.txt
+#     espeak-ng-data/
+#
+# Tier availability per language is upstream-driven, NOT a free knob:
+#   - English (en_US): amy ships in low (16 kHz) + medium (22.05 kHz). low is
+#     the speed sweet spot — install:
+#         wget -P ~/.local/share/voicego/models/ \
+#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
+#         tar -C ~/.local/share/voicego/models -xjf \
+#           ~/.local/share/voicego/models/vits-piper-en_US-amy-low.tar.bz2
+#   - Russian (ru_RU): denis / dmitri / irina / ruslan are MEDIUM-ONLY upstream.
+#     No "low" or "x_low" tier is published — denis-medium (22.05 kHz, ~64 MB)
+#     is the smallest Russian Piper bundle that exists. Install:
+#         wget -P ~/.local/share/voicego/models/ \
+#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-denis-medium.tar.bz2
+#         tar -C ~/.local/share/voicego/models -xjf \
+#           ~/.local/share/voicego/models/vits-piper-ru_RU-denis-medium.tar.bz2
+#
+# The "low" / "x_low" / "medium" / "high" tier suffix is part of the bundle
+# directory name AND the .onnx stem. Plugin auto-detects bundles on next start;
+# add an entry to preload_voices below to warm at init.
+
+# Fallback wire language (BCP-47-ish) when a request omits both voice and
+# language. en_US converts to "en-US" on the wire (the catalogue normalisation
+# matches).
+default_language = "en-US"
+
+# onnxruntime intra-op thread count for VITS inference. 8 is the documented
+# default for hybrid CPUs (the owner's i7-1355U is 4P+8E — empirical first-
+# chunk ~56 ms at NT=8 vs ~74 ms at NT=4). Override DOWNWARD if you need to
+# leave more headroom for other CGo plugins on the same host (RHVoice, JACK
+# SRC) — the sink's RT-thread budget is bounded; oversubscription rarely
+# clicks but the variance is real. NT=4 is the conservative fallback;
+# NT=1-2 is the most predictable latency on shared boxes.
+num_threads = 8
+
+# OfflineTtsConfig.MaxNumSentences — the per-callback sentence batch size. 1
+# (the default) makes each emit() callback deliver exactly one sentence's PCM,
+# which is the per-sentence streaming surface; values >1 batch sentences and
+# delay first-chunk for multi-sentence text.
+max_num_sentences = 1
+
+# Maximum number of loaded OfflineTts handles to keep resident. 4 (the default,
+# bumped from 1 in C2 of the latency work) covers a screen-reader rotation that
+# alternates two language voices plus an occasional variant without paying the
+# ~1 s onnxruntime model load on every language flip. Each resident handle
+# costs ~50 MiB on the owner's i7-1355U, so cap=4 ≈ 200 MiB worst-case.
+# Lower this to 1 if you genuinely use only one voice and want minimal RSS;
+# raise it past 4 only if you have many active voices AND can afford the RSS.
+voice_lru_cap = 4
+
+# onnxruntime execution provider. "cpu" is the documented default and matches
+# this host. "cuda" / "coreml" require the corresponding runtime libs. NOTE
+# (C3 latency tuning): int8 / quantised inference is NOT a knob exposed by
+# sherpa-onnx OfflineTtsVitsModelConfig in v1.13.2 — the Provider string
+# selects the runtime, not the model precision. The owner's i7-1355U has
+# avx_vnni but no avx512_vnni; even if a quantised VITS were available, the
+# anticipated speedup is ≤2×, which would not change the cold-load story
+# (model_load dominates first SPEAK). Stick with "cpu" + fp32.
+provider = "cpu"
+
+# Voice bundles to warm at init() (BEFORE handshake completes). Each preload
+# pays the ~1.6 s onnxruntime cold-load ONCE at process start; the first SPEAK
+# against every preloaded voice is then WARM — no cold-load latency, no client
+# timeout, no silent first SPEAK on language switch (the 2026-06-07 bug fix).
+#
+# THREE FORMS:
+#   1. Key OMITTED (the shipped default — comment this line out) — the plugin
+#      warms the FIRST TWO catalogue voices in name-sorted order. Good for the
+#      common bilingual screen-reader rotation when models_path holds 2-3
+#      voices. Set num_threads above the default if you can afford the cores
+#      and want warm-load to finish faster.
+#   2. `preload_voices = []` — strictly lazy. Saves init() time and RSS at the
+#      cost of the cold-load on first SPEAK against every voice. Pick this on
+#      memory-tight hosts or when a Piper voice is rarely used.
+#   3. Explicit list `preload_voices = ["en_US-amy-low", "ru_RU-denis-medium"]`
+#      — names are .onnx STEMS (NOT bundle dir names). Unknown names log WARN
+#      and are skipped (do NOT fail init). Keep len(list) ≤ voice_lru_cap; if
+#      you list more voices than the cap, later preloads will evict earlier
+#      ones immediately and the warm-up was wasted.
+#
+# The owner's stack runs (1): the catalogue's en_US-amy-low + ru_RU-denis-
+# medium get warmed automatically.
+# preload_voices = ["en_US-amy-low", "ru_RU-denis-medium"]
+
+# IF YOU SEE WARN LINES AT PROCESS START — read this section:
+#
+#   "piper: voice_lru_cap=<N> defeats latency optimisation — recommend >=4 …"
+#     Your TOML pins voice_lru_cap below the round-2 default (4). With cap=1 a
+#     screen-reader language flip evicts the previous voice and pays the ~1 s
+#     onnxruntime model load on every switch — measured 22 % BEGIN-rate under
+#     a 70 %-cancel lang-switch storm against the >=80 % budget. FIX: set
+#     `voice_lru_cap = 4` (or just delete the line — the default is 4).
+#
+#   "piper: num_threads=<N> underutilises CPU (have <C> cores) …"
+#     Your TOML pins num_threads below num_cpu/2. The round-2 default (8) is
+#     tuned for hybrid 4P+8E CPUs (i7-1355U class); NT=8 measured first-chunk
+#     ~56 ms vs ~74 ms at NT=4. FIX: set `num_threads = 8` (or delete the
+#     line — the default is 8). Override DOWNWARD only if you have contention
+#     with other CGo plugins on the same host.
+#
+# Both WARNs are NON-FATAL — the engine still starts. They surface a stale
+# TOML left over from before round-2; the most common cause is a manual TOML
+# pinned to the old defaults (lru=1, NT=4) that never got updated.
+
+# HOST TUNING NOTES — read once when deploying:
+#
+#   1. CPU governor. For low-latency screen-reader use, set governor to
+#      performance:
+#          sudo cpupower frequency-set -g performance
+#      Verify:
+#          cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+#      Effect: piper first-chunk latency drops ~30% on powersave vs
+#      performance — the model-load thread otherwise starts on a 400 MHz core
+#      and waits for HWP to lift the frequency.
+#      The plugin does NOT change /sys; this is an operator decision because
+#      changing it affects every process on the box. The owner's i7-1355U is
+#      a hybrid P+E core part — "performance" pins ALL cores high, so weigh
+#      the battery / thermals cost on laptops.
+#
+#   2. num_threads. The default 8 is the round-2 latency choice for hybrid
+#      CPUs (i7-1355U class — 4P + 8E cores: NT=8 measured first-chunk ~56 ms
+#      vs ~74 ms at NT=4). NT=4 is the conservative fallback that leaves
+#      more headroom for other CGo plugins on the host; NT=1-2 is the most
+#      predictable latency on shared boxes. Bench with
+#      VOICEGO_TRACE_FIRSTCHUNK=1 to see the generate_start → first_pcm_callback
+#      delta under your workload.
+#
+#   3. Voice tier choice. Piper voices ship in tiers (x_low / low / medium /
+#      high). LOWER tier = faster + smaller + lower fidelity. Approximate
+#      first-chunk latency on the i7-1355U:
+#          x_low  (16 kHz, ~28 MB onnx):  warm ~55 ms, cold ~0.9 s
+#          low    (16 kHz, ~63 MB onnx):  warm ~81 ms, cold ~1.6 s
+#          medium (22.05 kHz, ~63 MB):    warm ~110 ms, cold ~1.6 s
+#          high   (22.05 kHz, ~115 MB):   warm ~180 ms, cold ~2.5 s
+#      For screen-reader use the "low" tier is the speed/quality sweet spot;
+#      "x_low" is worth trying on slow CPUs (RPi-class boards). Models live
+#      at github.com/k2-fsa/sherpa-onnx/releases under tts-models tag, asset
+#      pattern: vits-piper-<lang>_<COUNTRY>-<voice>-<tier>.tar.bz2.
+#      Install into models_path with:
+#          tar -C ~/.local/share/voicego/models -xjf vits-piper-*.tar.bz2
+#      The plugin auto-detects bundles on next start.
+#
+#   4. Preload. With preload_voices warming the catalogue (the shipped
+#      default), the first SPEAK after process start IS warm — no cold-load
+#      latency, no client timeout, no silent SPEAK on lang switch. Init takes
+#      ~3.2 s on the i7-1355U for two voices; that cost is paid once at
+#      process spawn, not per SPEAK.
+#
+#   5. Tracing. Set VOICEGO_TRACE_FIRSTCHUNK=1 in the plugin's env to log a
+#      stage decomposition of every SPEAK to the journal. Each line is
+#      "trace.firstchunk" with id, stage, dt_us, voice, text. Stages emitted:
+#      synth_enter → cmd_enqueued → serializer_dequeue → sanitize_done →
+#      (lru_hit | lru_miss_model_load_done) → generate_start →
+#      first_pcm_callback → first_write_pcm.
+#      Set VOICEGO_TRACE_PIPER_TEXT=1 to additionally log the EXACT request
+#      bytes the plugin received from voicegod (useful for diagnosing markup
+#      leak bugs — confirms whether Orca sent SSML the sanitizer should have
+#      stripped). OFF by default — leaks request prose to the journal.

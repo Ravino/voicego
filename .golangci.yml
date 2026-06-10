@@ -1,0 +1,5 @@
+# golangci-lint v1 config. Keeps the default linters and adds gofmt so
+# formatting drift is caught (run `golangci-lint run ./...`).
+linters:
+  enable:
+    - gofmt

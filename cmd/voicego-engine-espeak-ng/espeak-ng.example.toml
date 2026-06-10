@@ -1,0 +1,58 @@
+# voicego-engine-espeak-ng plugin config (SPEC_V2 §4.6, §5.2).
+#
+# Positioning: espeak-ng is the latency-tier default engine — fastest first
+# chunk in the four-engine fleet, the engine Orca's screen-reader UI defaults to.
+# Empirical first-chunk: ~1.6 ms steady-state on the owner's Debian 13 / i7-1355U
+# (measured 4.7; no model-load cold start — the espeak-ng data path is read-only
+# memory-mapped at process init).
+#
+# This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
+# its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
+# plugin reads + parses it before completing the go-plugin handshake. Point your
+# voicegod.toml [[engines.engine]].config at a copy of this file (the matching
+# engine name is "espeak-ng" — see voicego.toml.example).
+#
+# Every key is optional with a documented default; an empty/absent file yields a
+# working engine on espeak-ng's built-in data location.
+
+# espeak-ng voice data directory, passed to espeak_ng_InitializePath.
+# On Debian 13 (this host) espeak-ng-data lives under /usr/lib, NOT /usr/share.
+# Leave empty/unset to use libespeak-ng's compiled-in default location.
+voice_data_path = "/usr/lib/x86_64-linux-gnu/espeak-ng-data"
+
+# espeak-ng voice name loaded when a SPEAK request carries no voice.
+# REAL-HW NOTE (espeak-ng 1.52, verified): espeak_ng_SetVoiceByName accepts BOTH
+# the catalog DISPLAY name (e.g. "Russian", "English (America)") AND the BCP-47
+# / identifier form (e.g. "ru", "en", "en-us", "gmw/en"). It does NOT accept
+# made-up names like "default" or "english-us" (→ ENS_VOICE_NOT_FOUND). Query
+# the plugin's ListVoices (or `espeak-ng --voices`) for the exact names; the
+# plugin's Voice.name is the value to use here. Empty keeps espeak-ng's built-in
+# default voice.
+default_voice = "en"
+
+# Fallback wire language (BCP-47) when a request omits both voice and language.
+default_language = "en"
+
+# espeak-ng internal synth chunk size (ms) for espeak_ng_InitializeOutput.
+# 0 = espeak-ng's own default. Smaller values can lower first-chunk latency at
+# the cost of more callback invocations.
+buflen_ms = 0
+
+# Inter-word gap in units of 10ms (espeakWORDGAP). 0 = default (no extra gap).
+word_gap = 0
+
+# Punctuation announcement: "none" (default) | "some" | "all".
+punctuation = "none"
+
+# Capital-letter announcement (espeakCAPITALS):
+#   0 = none (default), 1 = sound a click, 2 = spell ("CAPITAL a"),
+#   >2 = raise pitch by that amount on capitals.
+capitals = 0
+
+# Variant overlay set surfaced through X-VOICES (drives Orca's Voice-Family
+# dropdown). Default is "full" — every !v/ overlay on disk (~104 per
+# language → 1 base + ~104 variants = ~105 entries per language). Set
+# voice_set = "curated" to limit to ~20 named variants per language (the
+# m1..m7, f1..f5, klatt family, whisper/whisperf, Storm allowlist) if you
+# want Orca's Voice-Family dropdown trimmed.
+voice_set = "full"

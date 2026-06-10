@@ -1,0 +1,1326 @@
+# voicego v2 — Specification (engine plugin wire + lifecycle)
+
+**Status:** detailed wire/lifecycle specification for the v2 engine-plugin pivot.
+DOC ONLY — no code, no committed `.proto`, no Go in this document. The proto
+blocks below are **illustrative** (they pin field numbers, types, and semantics
+the implementation must honour) but are NOT a committed schema; the canonical
+`engine.proto` is produced in implementation sub-phase 4.2.
+
+**Basis (do not contradict):** `docs/ARCHITECTURE_V2.md` is the APPROVED
+architecture; this document elaborates it, it does not re-decide it. The SSIP
+wire (`SPEC.md`, `SSIP_VERBS.md`, `TRANSPORTS.md`, `BINARY_SSIP.md`,
+`MTLS_SETUP.md`) is FROZEN for Orca compatibility — the plugin layer specified
+here sits strictly BELOW SSIP and changes no client-visible byte. The Phase 2
+sink behaviour is FROZEN — this document specifies the ENGINE-plugin + supervisor
++ config layer and references the per-chunk-rate → sink-resample contract, but
+does not respec sink internals. Branch `voicego-v2`.
+
+---
+
+## 0. Two-layer socket model (read this first)
+
+v2 has **two entirely separate socket planes**. They never mix; nothing on Layer
+2 is reachable by an SSIP client, and nothing on Layer 1 is reachable by a plugin.
+
+```
+                         Layer 1: SSIP (FROZEN — Orca / spd-say see no change)
+   ┌────────┐  unix / tcp / tcp+tls / unix+tls   ┌──────────────────────────────┐
+   │  Orca  │───────────────────────────────────▶│            voicegod           │
+   │ spd-say│   newline / binary-framed SSIP      │  transports → dispatcher →    │
+   └────────┘   (TRANSPORTS.md, BINARY_SSIP.md)   │  supervisor → sink            │
+                                                  └──────┬────────────────────────┘
+                                                         │ Layer 2: gRPC over go-plugin
+                                                         │  (private, per-plugin local socket;
+                                                         │   address chosen by go-plugin handshake;
+                                                         │   NOT an SSIP endpoint, NOT operator-facing)
+                          ┌──────────────────┬───────────┼───────────┬──────────────────┐
+                          ▼                  ▼           ▼           ▼                  ▼
+                  voicego-engine-     voicego-engine-  -piper     -espeak       voicego-engine-stub
+                  espeak-ng            rhvoice                                   (test harness)
+```
+
+| | **Layer 1** | **Layer 2** |
+|---|---|---|
+| Peers | SSIP clients ↔ `voicegod` | `voicegod` ↔ engine plugins |
+| Protocol | SSIP (text + optional binary framing) | gRPC over HTTP/2 (`EngineService`) |
+| Transport | UNIX / TCP, optional mTLS (Phase 3) | local socket negotiated by go-plugin handshake |
+| Authority | the operator's clients | `voicegod` is the gRPC **client**; the plugin is the gRPC **server** |
+| Frozen? | YES (Phase 3 wire) | NEW in v2 (this document defines it) |
+| Address | `voicegod.toml [transports.*]` / `[server].socket` | not operator-configurable; chosen per-spawn by go-plugin |
+
+A gRPC failure on Layer 2 (dead plugin, RPC error) is translated into a Layer-1
+SSIP reply by the dispatcher — it never leaks as a gRPC artifact and never hangs
+the client (§1.6, §6).
+
+---
+
+## 1. The engine gRPC contract (`EngineService`)
+
+### 1.1 Scope and direction
+
+`voicegod` is the gRPC **client**; each engine plugin is the gRPC **server**.
+go-plugin owns the listener/dialer, the local socket, and the handshake (§4);
+this section defines only the **service surface and message semantics**.
+
+The contract is the gRPC realisation of the FROZEN in-process `engine.Engine`
+interface (`internal/engine/engine.go`). Each in-process method maps to one RPC;
+the semantics (streaming `Synthesize`, INDEX MARK, `Validate`, catalogs,
+`Capabilities`) are preserved across the process boundary. Parameter mapping
+(SSIP wire scale → engine-native units) moves **into the plugin** (§1.7) — it is
+not a host concern and not an RPC.
+
+| In-process method (`engine.Engine`) | gRPC RPC |
+|---|---|
+| `Name()` / `Capabilities()` | `GetInfo` (static, cached) |
+| `Languages(ctx)` | `ListLanguages` |
+| `Voices(ctx, lang)` | `ListVoices` |
+| `Normalize(req)` | **plugin-internal** — see §1.7 (NOT an RPC; not host-side) |
+| `Synthesize(ctx, req) → <-chan AudioChunk` | `Synthesize` server-stream |
+| (new) explicit validate | `Validate` |
+| (new) explicit per-utterance cancel | `Cancel` |
+| `Close()` | `Shutdown` |
+
+### 1.2 Service definition (illustrative)
+
+```proto
+syntax = "proto3";
+package voicego.engine.v1;        // package version tracks the MAJOR proto version
+option go_package = "voicego/pkg/api/engine/v1;enginev1";
+
+service EngineService {
+  // --- control plane (unary) ---
+  rpc GetInfo       (Empty)          returns (EngineInfo);
+  rpc ListLanguages (Empty)          returns (LanguageList);
+  rpc ListVoices    (ListVoicesRequest) returns (VoiceList);
+  rpc Validate      (ValidateRequest) returns (ValidationResult);
+
+  // --- data plane (server-streaming PCM + events) ---
+  rpc Synthesize    (SynthRequest)   returns (stream AudioChunk);
+
+  // --- lifecycle ---
+  rpc Cancel        (CancelRequest)  returns (CancelResult);
+  rpc Shutdown      (Empty)          returns (Empty);
+}
+
+message Empty {}
+```
+
+`GetInfo`, `ListLanguages`, `ListVoices`, `Validate` are static post-handshake
+(the catalog never changes for a running plugin process — §7.6) and are called
+ONCE at boot, then cached. `Synthesize` is the only hot-path RPC. `Cancel` and
+`Shutdown` are lifecycle control.
+
+### 1.3 `EngineInfo` — handshake + capability + identity
+
+```proto
+message EngineInfo {
+  // identity
+  string name             = 1;   // unique engine id, e.g. "espeak-ng"; MUST equal the
+                                  // <name> in the binary "voicego-engine-<name>" (§4.1)
+  string plugin_version    = 2;  // semver of the plugin BINARY (build/release version)
+  string library_version   = 3;  // version of the wrapped TTS lib, e.g. "espeak-ng 1.52"
+
+  // protocol negotiation (see §4.4)
+  uint32 protocol_version  = 4;  // MAJOR of the engine.proto contract this plugin speaks
+  uint32 protocol_minor    = 5;  // MINOR (additive features) the plugin supports
+  string sdk_version       = 6;  // pkg/sdk/engine version the plugin was built against (§4.5)
+
+  Capabilities caps        = 7;
+
+  // default PCM the engine emits when a voice does not override it (§2.1, §7.x).
+  // Per-voice rates (piper) override via Voice.sample_rate; per-chunk rate is
+  // still authoritative on the wire (§2).
+  PCMFormat default_format = 8;
+}
+
+message Capabilities {
+  bool supports_cancel        = 1; // honours Cancel(utterance_id) mid-stream
+  bool supports_index_marks   = 2; // emits IndexMark events (espeak-ng: true)
+  bool supports_ssml          = 3; // accepts SynthRequest.ssml = true
+  bool supports_progress      = 4; // emits Progress events
+  bool reentrant_synthesis    = 5; // safe to run >1 Synthesize stream concurrently
+  SharingMode sharing_mode    = 6; // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+}
+
+enum SharingMode {
+  SHARING_SHARED     = 0;  // one model, per-request inference context (SPEC §6.3 A)
+  SHARING_PER_CLIENT = 1;  // engine cannot share; clone per concurrent client
+}
+```
+
+There is **no** `ParamBounds`/param-scale message in `EngineInfo`: parameter
+clamping and the wire→native mapping are entirely plugin-internal (§1.7), so the
+host never needs per-engine bounds. `EngineInfo` carries identity, protocol
+versions, capabilities, and the default PCM format only.
+
+`reentrant_synthesis = false` (e.g. vanilla espeak's process-global state) means
+the **host** must serialise `Synthesize` calls to that plugin (§3, §5). The
+plugin SDK MAY also self-serialise defensively, but the host contract is: with
+`reentrant_synthesis = false` the host issues at most one in-flight `Synthesize`
+stream per plugin process.
+
+### 1.4 PCM format enum
+
+```proto
+enum PCMFormat {
+  PCM_S16LE = 0;   // signed 16-bit LE — espeak, espeak-ng, rhvoice
+  PCM_F32LE = 1;   // IEEE-754 32-bit LE — piper native (onnx float output)
+}
+```
+
+Mirrors `engine.SampleFormat` (S16LE, F32LE) exactly — the two formats the
+existing engines need. Adding a format is a MINOR proto bump (additive enum
+value) per §4.4; the host MUST reject (treat as a synth failure, §1.6) a chunk
+whose `format` it does not understand rather than misinterpret bytes.
+
+### 1.5 `SynthRequest` and `AudioChunk`
+
+```proto
+message SynthRequest {
+  string text          = 1;  // already de-SSML'd / escape-normalised IF ssml=false;
+                             // raw SSML IF ssml=true (engine parses)
+  string voice         = 2;  // engine-local voice id (post host-side resolution)
+  string language      = 3;  // BCP-47; may be "" if voice fully implies it
+  int32  rate          = 4;  // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  int32  pitch         = 5;  // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  int32  volume        = 6;  // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  bool   ssml          = 7;  // text is SSML (SET SSML_MODE on)
+  string utterance_id  = 8;  // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
+  string punctuation   = 9;  // "none"|"some"|"most"|"all" (SSIP PUNCTUATION); engine may ignore
+  bool   spelling      = 10; // SSIP SPELLING mode
+}
+
+message AudioChunk {
+  // PCM frame (present on a data chunk; empty on a pure-event chunk)
+  bytes     pcm          = 1;  // raw little-endian PCM in `format` at `sample_rate`
+  uint32    sample_rate  = 2;  // Hz — AUTHORITATIVE per chunk (§2.1); sink resamples
+  uint32    channels     = 3;  // 1 = mono (all current engines)
+  PCMFormat format       = 4;
+  uint64    timestamp_us  = 5; // engine PCM-time of this chunk's first sample, microseconds
+                              // from synthesis start (for latency instrumentation, §10)
+
+  // interleaved events — a chunk MAY carry PCM, OR an event, OR both
+  // (an event chunk with empty pcm signals an event at the current stream position).
+  oneof event {
+    IndexMark mark     = 10;  // SSML <mark name=.../> reached
+    Progress  progress = 11;  // optional coarse progress
+  }
+}
+
+message IndexMark {
+  string name      = 1;  // user-supplied mark id → SSIP 700 INDEX_MARK <name>
+  uint32 pcm_offset = 2; // byte offset into THIS chunk's pcm where the mark fires;
+                        // 0 with empty pcm = "fires at current stream position"
+}
+message Progress {
+  uint32 percent   = 1;  // 0..100 coarse
+}
+```
+
+**Field-level notes:**
+
+- `rate/pitch/volume` are the **SSIP wire scale (−100..100)**, passed through
+  verbatim. `voicegod` does NOT clamp, scale, or convert them — it knows nothing
+  about a given engine's native ranges. The plugin maps them to its native library
+  units internally (§1.7). They are `int32` because the SSIP wire values are
+  integers; no rounding hop is introduced on the gRPC boundary.
+- `sample_rate`/`channels`/`format` ride **every** chunk. This is the core v2
+  change vs the in-process `engine.AudioChunk` (which carried no format — format
+  was pinned at `sink.Open`). Per-chunk rate is what makes Variant C natural:
+  rhvoice 24000, espeak-ng 22050, piper 16000/22050-per-voice all stream their
+  native rate and the in-process sink resamples (§2.1). A well-behaved engine
+  emits a constant rate for one utterance; the host treats a mid-utterance rate
+  change as a synth failure (§1.6) rather than reconfiguring the sink mid-stream.
+- `Mark.pcm_offset` mirrors the in-process `engine.Mark.Offset` (byte offset into
+  the chunk PCM). The host converts the byte offset + chunk `timestamp_us` into
+  the SSIP `700 INDEX_MARK` emission ordering (§2.4).
+- `pcm` ownership: unlike the in-process contract (where the engine could reuse
+  the backing buffer after `Write` returned), gRPC owns serialization — each
+  chunk's `pcm` is a fresh byte slice on the host side. Pooling is a host-side hot
+  path concern (§ Allocation, in this doc's companion implementation brief), not a
+  wire concern.
+
+### 1.6 Error model — gRPC status → SSIP reply
+
+Every gRPC failure maps to a defined SSIP reply. The invariant: **a dead,
+unavailable, or erroring plugin produces a clean SSIP error, never a hang and
+never a leaked gRPC artifact.** All host-side gRPC calls carry a context with a
+deadline (§2.5) so an unresponsive plugin fails fast.
+
+| Condition (Layer 2) | gRPC status | Host action | SSIP reply (Layer 1, FROZEN codes) |
+|---|---|---|---|
+| Synthesis internal failure (engine lib returned error) | `INTERNAL` | abort utterance, log | `502 ERR INTERNAL` (`CodeErrInternal`) on the SPEAK; END not sent |
+| Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | abort utterance, log | `502 ERR INTERNAL` (input was host-validated; reaching here is a host bug) |
+| Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | mark crashed, trigger restart (§6) | `502 ERR INTERNAL` on the in-flight SPEAK; the utterance is lost + reported |
+| Plugin marked DEAD (restart budget exhausted, §6) — SPEAK routed to it | n/a (no call made) | refuse before calling | `503 ERR ENGINE_DEAD` immediately (no hang) — additive v2 code, see below |
+| RPC deadline exceeded (engine wedged, not crashed) | `DEADLINE_EXCEEDED` | cancel stream, treat as failed synth; health-check may demote plugin (§3) | `502 ERR INTERNAL` |
+| Host-initiated `Cancel`/stream-context cancel | `CANCELLED` | normal stop; emit cancel event | `703 EVENT CANCELLED` (no error) |
+| `Validate` fails at boot | `FAILED_PRECONDITION` / `OK` with `valid=false` | exclude engine per cascade policy (§7) | n/a at request time — affects catalog (§7) |
+
+Rationale for `502 ERR INTERNAL` as the catch-all: the FROZEN `SSIP_VERBS.md`
+SPEAK path already uses `502` (`CodeErrInternal`) for enqueue/internal failures,
+and Orca/spd-say already handle it. The richer gRPC status is captured in
+`voicegod` logs (slog) and metrics, not on the SSIP wire.
+
+**Additive v2 code — `503 ERR ENGINE_DEAD`.** A SPEAK routed to an engine that
+the supervisor has marked DEAD (restart budget exhausted, §6) gets a dedicated
+reply code rather than the generic `502`. This is the **one** new SSIP wire code
+v2 adds, mirroring how Phase 3 additively introduced the X- codes `280`/`281`
+(and the `282`/`283`/`284` X-ENGINES/X-LANGUAGES/X-VOICES codes targeted in §7).
+Code choice and rationale:
+
+- **`503`** sits in the 5xx server-error band immediately after the existing
+  `502 ERR INTERNAL`, where it reads naturally as "this module is permanently
+  unavailable for this session" — distinct from the transient/internal `502`.
+- It does **not** collide with anything: the 5xx band currently holds only `500`
+  (NotImplemented) and `502` (Internal), so `503` is free; it is **not** in the
+  7xx async-event band (`700`–`705`), **not** in the `240`–`250` LIST/OK band,
+  and **not** in the `280`–`284` X- band.
+- An additive error code in the 5xx server band is invisible to a stock
+  libspeechd client's happy path and is treated by Orca/spd-say like any other
+  `5xx` failure (they branch on the leading digit), so it does not break the
+  FROZEN-wire contract — it refines a failure that Phase 3 already surfaced as
+  `502`. A client that does not special-case `503` degrades to "module error",
+  exactly as before.
+
+`CodeErrEngineDead = 503` is added to `internal/ssip/codes.go` during
+implementation (sub-phase 4.8). All OTHER plugin-layer failures (synth error,
+crash mid-stream, deadline, unknown voice) keep mapping to `502` per the table
+above — only the "SPEAK to an already-DEAD engine, refused before any gRPC call"
+case earns `503`.
+
+**`503` vs `502` boundary + client guidance (clarification #1).** `503
+ENGINE_DEAD` is **permanent** for the session — the engine stays dead until
+`voicegod` restarts or an operator intervenes (§6); a retry will not help. `502
+ERR INTERNAL` is **transient** — a one-off synth/internal failure (or an
+in-flight loss during a not-yet-exhausted restart); a retry may succeed.
+Client guidance: on `503`, switch to a different engine; on `502`, retry the
+same engine or fall back to another.
+
+`SET OUTPUT_MODULE <engine>` for an engine that is **dead** or **was never
+loaded** is handled exactly as Phase 3 does today (`216 OK OUTPUT MODULE SET` is
+accepted at SET time per the FROZEN SET sub-table — the value is stored on the
+session; the failure surfaces at SPEAK time). This preserves the FROZEN SET
+semantics; v2 does NOT add a new SET-time rejection that a client could not see in
+Phase 3. The SPEAK-time code distinguishes the cause: a SPEAK to a **DEAD** engine
+returns the dedicated `503 ERR ENGINE_DEAD` (the additive v2 code, below); a SPEAK
+to an engine that simply failed to synthesize returns `502 ERR INTERNAL`.
+
+### 1.7 Parameter mapping runs plugin-side (RESOLVED — D-V2-1)
+
+In-process, `engine.Normalize(SynthRequest) SynthRequest` clamped OOB params and
+converted wire ints → engine-native units inside the engine package. v2 keeps the
+mapping **fully inside the plugin** — `voicegod` does not clamp, scale, convert,
+or even know any engine's native ranges. This is the clean separation the v2
+pivot exists to deliver:
+
+- **`voicegod` = transport + routing + sink.** It is deliberately dumb about
+  engine internals. It forwards the SSIP wire parameters verbatim and resamples
+  whatever PCM rate the engine streams back (§2.1). It owns no per-engine
+  parameter tables.
+- **The plugin = full engine knowledge.** It owns params, voices, models, data
+  paths, and the native library. Mapping the SSIP wire scale to its library's
+  units (espeak's words-per-minute curve, piper's length-scale, rhvoice's pitch
+  range) is just one more piece of engine knowledge that lives where the engine
+  knowledge lives.
+
+Therefore: `SynthRequest.rate/pitch/volume` carry the **SSIP wire scale
+(−100..100)** exactly as received on Layer 1 (volume's SSIP range is also carried
+verbatim). The plugin clamps and maps them to its native units internally,
+inside its `Synthesize` implementation, with no host involvement. There is no
+`ParamBounds`, no `ParamScale`, and no `host_maps` escape hatch on the wire — the
+host has nothing to apply.
+
+Consequences that ripple through this spec:
+
+1. **No per-utterance `Normalize` RPC** and no host-side conversion table — the
+   hot path is a verbatim forward, which also keeps the host's chunk-forwarding
+   loop free of any per-engine math (latency budget, §10).
+2. **`EngineInfo` does not advertise param bounds or scales** (§1.3). Engine
+   metadata reported by `GetInfo`/`Capabilities` (identity, versions, capability
+   bits, default PCM format) does NOT include param-domains-for-host-mapping,
+   because the host never maps.
+3. This restores the original SPEC §4.1 rule **"the module owns parameter
+   conversion"** unchanged across the process boundary — the module simply lives
+   in another process now.
+
+---
+
+## 2. Streaming + backpressure (`Synthesize`)
+
+### 2.1 The stream
+
+`Synthesize` is a gRPC **server-stream**: one `SynthRequest` in, a stream of
+`AudioChunk` out, terminated by the engine closing the stream (normal EOF) or a
+non-OK status (failure, §1.6). The host consumes the stream and feeds each
+chunk's PCM to the in-process sink (`sink.Write`), which resamples from the
+chunk's `sample_rate` to the device rate (FROZEN Phase 2 behaviour, Variant C).
+
+```
+voicegod (gRPC client)                         engine plugin (gRPC server)
+   Synthesize(SynthRequest) ───────────────────▶  synth loop
+        ◀──────────────── AudioChunk{pcm, rate}  (chunk 1, first-chunk latency clock stops)
+        ◀──────────────── AudioChunk{mark}        (INDEX MARK event, interleaved)
+        ◀──────────────── AudioChunk{pcm, rate}  (chunk 2)
+        ◀──────────────── ... EOF                 (stream close = synthesis complete)
+   host: sink.Drain → SSIP 702 END
+```
+
+### 2.2 Chunk sizing
+
+- **Target chunk: 20–40 ms of audio** per `AudioChunk` (e.g. ~960 frames at
+  22050 Hz S16LE ≈ 1.9 KB; ~1764 bytes at 22050 ≈ 40 ms). Small enough that the
+  first chunk satisfies the ≤30 ms first-chunk budget (§10) and large enough that
+  per-chunk gRPC framing overhead (~tens of bytes + a syscall) is amortised.
+- The engine SDK (§4.5) provides the default chunker so plugin authors get the
+  right sizing for free; an engine whose native callback delivers different sizes
+  (espeak's `espeak_SetSynthCallback` hands back variable buffers) is re-chunked
+  by the SDK before send.
+- **First chunk is emitted as early as possible** — the engine MUST NOT buffer
+  the whole utterance before the first send. This is the single most important
+  rule for the latency budget. The SDK's default chunker flushes the first
+  partial buffer on a short timer (e.g. 10 ms) if the engine has produced any
+  samples, so first-chunk latency is bounded by synth-start, not by chunk fill.
+- A pure-event chunk (INDEX MARK / Progress with empty `pcm`) is sent immediately
+  at the stream position it occurs, not deferred to the next PCM chunk.
+
+### 2.3 Mid-stream Cancel — two mechanisms, both supported
+
+There are two ways to stop an in-flight synth; the host uses both and they are
+not redundant:
+
+1. **Stream-context cancellation (always available).** The host holds the
+   `Synthesize` call's `context.Context`; cancelling it (gRPC `CANCELLED`) tears
+   the stream down. This works for **every** plugin regardless of
+   `Capabilities.supports_cancel`, because it is a gRPC/HTTP-2 transport
+   primitive, not an engine feature. It is the host's guaranteed stop.
+2. **`Cancel(utterance_id)` RPC (cooperative, capability-gated).** For engines
+   with `supports_cancel = true`, the host ALSO sends a `Cancel` unary RPC naming
+   the `utterance_id`, letting the engine call its native cancel
+   (`espeak_Cancel`, etc.) promptly and flush native buffers — faster and cleaner
+   than waiting for the stream teardown to propagate. The engine then closes the
+   `Synthesize` stream with `CANCELLED`.
+
+```proto
+message CancelRequest { string utterance_id = 1; }
+message CancelResult  { bool accepted = 1; } // false if utterance_id unknown/already done
+```
+
+**Order of operations on SSIP STOP/CANCEL (Layer 1) → engine (Layer 2):**
+
+```
+SSIP STOP self  ─▶ dispatcher cancels the triple's in-flight ctx
+                ─▶ if engine.caps.supports_cancel: send Cancel(utterance_id) (best-effort, deadline-bounded)
+                ─▶ cancel the Synthesize stream context (the guaranteed stop)
+                ─▶ drain/flush sink for that stream; emit SSIP 703 EVENT CANCELLED
+```
+
+`Cancel` is best-effort and deadline-bounded (a hung plugin must not delay the
+guaranteed stream-context cancel). If `Cancel` errors or times out, the
+stream-context cancel still fires — the stop is never blocked on the engine.
+
+### 2.4 INDEX MARK / Progress interleaving and ordering
+
+INDEX MARK and Progress events ride the **same** `Synthesize` stream as PCM (the
+`oneof event` on `AudioChunk`), preserving **causal order**: a mark that the
+engine reaches after producing N samples arrives in the stream after the chunk(s)
+carrying those N samples. The host emits SSIP events in stream order:
+
+- first PCM of an utterance → `701 EVENT BEGIN` (host-synthesised on first chunk);
+- each `IndexMark` chunk → `700 INDEX_MARK <name>` emitted to the client, ordered
+  by stream position (and, for a mark co-located in a PCM chunk, after that
+  chunk's PCM is handed to the sink);
+- each `Progress` → host metric / optional event (no FROZEN SSIP progress code is
+  newly introduced);
+- stream EOF after `sink.Drain` → `702 EVENT END`.
+
+This matches the in-process `engine.AudioChunk.Mark` semantics (mark byte-offset
+within a chunk) but now over the stream. The host does NOT reorder; it trusts
+engine stream order, which is the engine's synthesis order.
+
+### 2.5 Backpressure + flow control
+
+- **gRPC/HTTP-2 flow control is the backpressure mechanism.** The host reads the
+  `Synthesize` stream and writes each chunk to the in-process sink, which blocks
+  on a full backend buffer (FROZEN Phase 2 `sink.Write` blocks on
+  libasound/libjack). When the host stops reading the gRPC stream (because the
+  sink is back-pressuring), HTTP/2 flow control stops the engine from sending,
+  which back-pressures the engine's synth loop. This chains sink → host → plugin
+  with no unbounded buffer in between. No application-level credit scheme is
+  added; HTTP/2 windows do the job.
+- **Window sizing:** the default gRPC initial window (64 KiB) holds ~tens of 20–40
+  ms chunks — ample headroom so the engine is never starved while the host is
+  momentarily busy, without letting the engine race far ahead of playback. Tuned
+  during 4.13 if latency measurement (§10) shows starvation or runaway.
+- **Per-call deadline:** every `Synthesize` call carries a context deadline sized
+  to "max plausible utterance + slack" (configurable; default generous, e.g.
+  300 s). The deadline guards against a wedged engine (`DEADLINE_EXCEEDED`,
+  §1.6); it is NOT the cancellation path for normal STOP (that is §2.3).
+- **First-chunk latency expectation:** synth-start → first `AudioChunk` received
+  by the host. Budget: the gRPC hop adds ≈ hundreds of µs (local socket, no TLS
+  on Layer 2) on top of the engine's own synth-start; the SPEC §13 ≤30 ms p99
+  first-chunk target has ample margin. Verified per §10.
+
+---
+
+## 3. Subprocess lifecycle state machine
+
+Each plugin process is supervised by a per-plugin state machine in the
+`voicegod` supervisor. go-plugin owns spawn/handshake/connection-loss detection;
+the supervisor owns the policy on top.
+
+**Eager vs lazy load (D-V2-NEW / R4).** Each engine's `load` key (§5.1) decides
+WHEN it first enters the spawn path:
+
+- **`load = "eager"` (default):** the engine is spawned at `voicegod` boot;
+  handshake + cascade validation + catalog scan all happen at startup. Memory is
+  taken upfront; the first SPEAK is instant. Recommended for the primary engines
+  (espeak-ng, rhvoice).
+- **`load = "lazy"`:** the engine is only **registered** at boot (discovered +
+  enabled, but NOT spawned). It sits in a `REGISTERED` state until the first
+  `SET OUTPUT_MODULE <engine>` or SPEAK that targets it; that first use triggers
+  the normal `DISCOVERED → HANDSHAKING → READY` path, paying a cold-start latency
+  (1–3 s for piper's onnx session) on that first use. Memory is saved if the
+  engine is never used. Recommended for heavy (piper) or rarely-used (classic
+  `espeak`) engines.
+
+A `REGISTERED` engine has run NO handshake and NO cascade `Validate` at boot —
+its catalog is unknown until first spawn. How it appears in X-/LIST and how its
+validation is timed are specified in §3.1 and §7.7.
+
+```
+            boot: enabled + discovered (§4)
+                         │
+            load=lazy    │    load=eager
+         ┌───────────────┴────────────────┐
+         ▼                                 ▼
+   ┌────────────┐  first SET/SPEAK   ┌────────────┐  launch   ┌──────────────┐  handshake ok   ┌────────┐
+   │ REGISTERED │───────────────────▶│ DISCOVERED │──────────▶│ HANDSHAKING  │────────────────▶│ READY  │
+   └────────────┘  (lazy spawn)      └────────────┘           └──────┬───────┘                 └───┬────┘
+        ▲ (restart of a                  ▲ (restart)                 │ handshake fail /             │ Synthesize
+        │  lazy engine returns            │                          │ version mismatch (§4.4)      │ in flight
+        │  here only if never-spawned;   │                           ▼                              ▼
+        │  once spawned it restarts via  │                     ┌──────────┐                     ┌────────┐
+        │  RESTARTING like any other)    │                     │ EXCLUDED │ (boot/first-spawn)  │  BUSY  │
+   ┌────┴───────┐                        │                     └──────────┘                     └───┬────┘
+   │ RESTARTING │                        │                       (not restarted; absent             │ stream done /
+   └─────┬──────┘                        │                        from live routing set)            │ idle
+         │ backoff elapsed,              │                                                           ▼
+         │ attempts < 5  spawn ──────────┴────────────────────────────────────────────────▶ (back to READY)
+         │
+   ┌─────┴──────┐  connection lost / panic / exit (any spawned state)   ┌──────────┐
+   │  CRASHED   │◀───────────────────────────────────────────────────── │  any     │
+   └─────┬──────┘                                                        └──────────┘
+         │ attempts < 5 → schedule restart (backoff) ──▶ RESTARTING
+         │ attempts == 5 → mark dead
+         ▼
+   ┌──────────┐
+   │   DEAD   │  (critical log; SPEAK → clean 503 ENGINE_DEAD; other engines keep serving)
+   └──────────┘
+```
+
+| State | Meaning | Entry trigger | Exit transitions |
+|---|---|---|---|
+| REGISTERED | lazy engine: binary discovered + enabled, NOT spawned, catalog unknown | boot scan with `load="lazy"` (§5.1) | → DISCOVERED (first SET/SPEAK targeting it) |
+| DISCOVERED | binary found, about to launch | boot scan with `load="eager"`; OR lazy first-use | → HANDSHAKING (launch) |
+| HANDSHAKING | go-plugin magic-cookie + protocol exchange in progress | launch | → READY (ok); → EXCLUDED (handshake fail); → CRASHED (process died) |
+| READY | handshake done, catalog cached, idle | handshake ok | → BUSY (Synthesize); → CRASHED (lost); → (Shutdown) DEAD-clean on graceful exit |
+| BUSY | ≥1 in-flight `Synthesize` (or, for `reentrant=false`, exactly 1) | Synthesize start | → READY (done); → CRASHED (lost mid-stream) |
+| CRASHED | connection lost / process exit / panic | go-plugin reports exit | → RESTARTING (attempts<5); → DEAD (attempts==5) |
+| RESTARTING | waiting out backoff, then relaunch | crash with budget left | → HANDSHAKING (relaunch) |
+| DEAD | restart budget exhausted | 5th failed restart | terminal until operator restart / SIGHUP-equivalent (none in v2; restart voicegod) |
+| EXCLUDED | validation/handshake rejected it | boot (eager) OR first-spawn (lazy), §4.4/§7 | terminal for this process life |
+
+Note: EXCLUDED is no longer boot-only — a **lazy** engine can be excluded at its
+**first-spawn** validation (it never validated at boot). A lazy engine that fails
+its first-use handshake/cascade is EXCLUDED then; the SET/SPEAK that triggered it
+fails per §1.6 (and §7.7 specifies the catalog effect).
+
+**Init handshake sequence (DISCOVERED → READY):**
+
+1. Supervisor launches `voicego-engine-<name>` via go-plugin with the voicego
+   **magic cookie** + **`VOICEGO_PLUGIN_CONFIG`** (§4.2, §4.6) in env. A
+   non-plugin or wrong-cookie binary fails here → CRASHED/EXCLUDED, never a
+   partial connection. The plugin reads + parses its own config and initialises
+   its TTS lib BEFORE completing the handshake (§4.6); an init failure surfaces as
+   a failed handshake here.
+2. go-plugin negotiates the protocol version + chooses the local socket; the
+   plugin prints its handshake line; the host dials gRPC.
+3. Host calls `GetInfo` → receives `EngineInfo` (incl. `protocol_version`,
+   `protocol_minor`, `name`, capabilities, default format — NOT param bounds,
+   §1.3/§1.7). Host runs version negotiation (§4.4). Name mismatch (binary
+   `<name>` ≠ `EngineInfo.name`) → EXCLUDED + warn.
+4. Host calls `ListLanguages`, `ListVoices`, and `Validate` (cascade, §7) and
+   caches the catalog. Cascade failure → EXCLUDED or fatal per policy (§7).
+5. → READY.
+
+### 3.1 Lazy first-use spawn (REGISTERED → READY on demand)
+
+A `load="lazy"` engine is registered at boot but not spawned. Its spawn is driven
+by the first Layer-1 event that targets it:
+
+- **First `SET OUTPUT_MODULE <engine>`** (FROZEN, returns `216 OK` at SET time)
+  triggers a **background** spawn so the cold start overlaps with the gap before
+  the client's first SPEAK. The SET still returns `216` immediately per FROZEN
+  semantics (it never blocks on the spawn); the spawn proceeds asynchronously.
+- **First SPEAK** to a lazy, not-yet-spawned engine triggers the spawn
+  synchronously on the dispatch path: the dispatcher waits (bounded by the
+  `Synthesize` deadline, §2.5) for the engine to reach READY, then issues
+  `Synthesize`. The cold-start latency (1–3 s for piper) lands on this first
+  utterance only; subsequent SPEAKs are warm. (This deliberately busts the
+  ≤30 ms first-chunk budget for the *first* lazy utterance — that is the
+  documented cost of `load="lazy"`, §10.)
+
+The spawn itself is the **identical** `DISCOVERED → HANDSHAKING → READY` sequence
+above (same handshake, same env-var config delivery §4.6, same cascade
+`Validate`). The only difference is timing: a lazy engine validates at first
+spawn, not at boot.
+
+**Failure on first lazy spawn:** if a lazy engine fails handshake/Validate at
+first use, it goes to EXCLUDED (not boot-fatal — the server is already up serving
+other engines, so the warn-and-exclude policy §7.1 applies regardless of the
+`strict`/`warn` setting that governed boot). The triggering SPEAK fails per §1.6
+(`502`); a triggering `SET` already returned `216`, so the failure surfaces on the
+subsequent SPEAK. The zero-engines-fatal rule (§5.3, D-V2-3) is a **boot** rule;
+it does not retroactively kill a running server if a lazy engine later fails.
+
+**Concurrent first SPEAKs** to the same not-yet-spawned lazy engine coalesce onto
+a single spawn (the supervisor spawns once; all waiters attach to the resulting
+READY plugin) — no thundering herd of duplicate processes.
+
+**Graceful-shutdown ordering (READY/BUSY → exit):** on `voicegod` shutdown the
+supervisor, per plugin, in order (a `REGISTERED`, never-spawned lazy engine has
+no process and is skipped — nothing to drain or kill):
+
+1. **Stop routing** new SPEAK to the plugin (dispatcher stops dispatching).
+2. **Drain in-flight synth** — let current `Synthesize` streams finish, bounded
+   by a drain deadline (configurable, default ~5 s). On deadline, cancel the
+   streams (§2.3).
+3. **`Shutdown` RPC** — call `EngineService.Shutdown` so the plugin releases its
+   TTS lib (`espeak_Terminate`, free onnx session) and returns.
+4. **Process exit** — go-plugin's `Kill()` closes the connection and waits for
+   the process to exit.
+5. **Timeout-kill** — if the process has not exited within a hard deadline
+   (configurable, default ~3 s after step 4), SIGKILL. A wedged engine never
+   blocks `voicegod` shutdown.
+
+Order across plugins is parallel (each plugin drains/shuts independently); the
+host shutdown completes when all reach exit-or-killed. The in-process sink is
+closed AFTER all engine streams have stopped (the sink is downstream of the
+engines).
+
+---
+
+## 4. Plugin discovery + handshake + version negotiation
+
+### 4.1 Discovery
+
+- **Naming:** `voicego-engine-<name>` (FROZEN by ARCHITECTURE_V2.md). The four
+  v2 engines: `voicego-engine-espeak-ng`, `voicego-engine-rhvoice`,
+  `voicego-engine-piper`, `voicego-engine-espeak`. Plus the test plugin
+  `voicego-engine-stub` (§9, §11).
+- **Search path (in order; D-V2-2 RESOLVED — override PREPENDS):**
+  1. `voicegod.toml [engines].plugin_dir` if set (searched FIRST).
+  2. `/usr/libexec/voicego/` (FHS, packaged installs).
+  3. `/usr/local/libexec/voicego/` (locally-built fallback).
+  When `plugin_dir` is set it is **prepended** to the default FHS order, not a
+  replacement: a binary in `plugin_dir` shadows a same-named binary in the FHS
+  dirs (first match by `<name>` wins), so an operator can override one engine from
+  a build tree while the packaged engines still resolve from FHS.
+- The supervisor scans the resolved dirs for executable files matching
+  `voicego-engine-*`, extracts `<name>` from the suffix, and applies the
+  per-engine `enabled` filter (§5.1 — `[engines.<name>].enabled`). A binary present
+  but not enabled (or with no `[engines.<name>]` section) is skipped (logged at
+  debug).
+- Discovery is **boot-time only** (no runtime hot-add; SPEC §11 OPEN-5 deferred
+  hot-reload to "v2" meaning a later increment — config change ⇒ restart
+  `voicegod`). A binary appearing in the dir after boot is not picked up until
+  restart.
+
+### 4.2 Handshake (go-plugin magic cookie)
+
+go-plugin's standard handshake guards against exec'ing an incompatible or
+unrelated binary:
+
+- A fixed **magic cookie** key+value (a `voicego`-specific constant, e.g. key
+  `VOICEGO_ENGINE_PLUGIN`, an opaque value) is set by the host in the plugin's
+  env and checked by the plugin's `go-plugin` handshake config. A binary that is
+  not a voicego engine (wrong/absent cookie) refuses to serve → the host sees a
+  failed handshake, not a half-open connection.
+- The go-plugin **`ProtocolVersion`** field is set to the engine contract MAJOR
+  version (§4.4). go-plugin refuses to connect host↔plugin across mismatched
+  `ProtocolVersion`, giving a first-line breaking-change guard before any RPC.
+- gRPC mode is selected (not net/rpc) so the streaming `Synthesize` is available.
+- Alongside the magic cookie, the host sets **`VOICEGO_PLUGIN_CONFIG`** in the
+  spawned plugin's env (the `config` path from `[engines.<name>]`, §5.1). The
+  plugin reads + parses its own config from this path BEFORE completing the
+  handshake (§4.6).
+
+### 4.3 Two-layer addressing (no confusion with SSIP)
+
+go-plugin chooses the Layer-2 socket (a private local socket / loopback port it
+brokers via the handshake line on the plugin's stdout). This address is **not**
+configurable and **not** an SSIP endpoint — it is never advertised on Layer 1,
+never appears in `voicegod.toml [transports]`, and is torn down with the plugin
+process. The operator configures only Layer-1 transports (`TRANSPORTS.md`,
+unchanged).
+
+### 4.4 Protocol versioning (semver)
+
+Two version axes, both negotiated at handshake:
+
+1. **Transport-level `ProtocolVersion`** (a single integer go-plugin understands)
+   = the engine contract **MAJOR**. go-plugin refuses a mismatched major before
+   any RPC. Bump this on a **breaking** change to `EngineService` (removed/renamed
+   RPC, changed field meaning, removed field).
+2. **Application-level `protocol_version` / `protocol_minor`** in `EngineInfo`:
+   - `protocol_version` (MAJOR) — MUST equal the host's expected major (redundant
+     with #1 but explicit and loggable; a mismatch that slipped past go-plugin →
+     EXCLUDED + critical log).
+   - `protocol_minor` (MINOR) — additive features (new optional field, new enum
+     value, new capability bit). Host and plugin each advertise their minor; the
+     **effective minor = min(host, plugin)**. The host uses only features at or
+     below the effective minor. A newer plugin talking to an older host is fine
+     (host ignores fields it does not know — proto3 default); an older plugin
+     talking to a newer host is fine (host detects absent capabilities via
+     `Capabilities`/`protocol_minor` and degrades).
+
+**Mismatch behaviour (the policy):**
+
+| Mismatch | Behaviour |
+|---|---|
+| MAJOR differs | **fail-loud per plugin**: EXCLUDED at boot, critical log naming expected vs got. Other engines load. Never silently exec. |
+| MINOR: plugin newer than host | **graceful**: host uses min(minor); ignores unknown fields. Plugin SHOULD gate newer-minor features behind effective-minor. |
+| MINOR: plugin older than host | **graceful-degraded**: host disables features above plugin's minor; logs at info which features are unavailable for that engine. |
+| Capability bit absent (e.g. `supports_cancel=false`) | host adapts (uses stream-context cancel only, §2.3); no failure. |
+
+A MAJOR mismatch is per-plugin fail-loud, NOT process-fatal — a screen reader
+must not be bricked because one engine binary is stale. This matches the crash
+policy's graceful-degradation principle (§6).
+
+### 4.5 SDK versioning for third-party authors
+
+`pkg/sdk/engine/` (the engine SDK, ships in v2) carries its own semver tracking
+the contract it targets. `EngineInfo.sdk_version` records which SDK a plugin was
+built with (diagnostics only — negotiation uses `protocol_version`/`_minor`, not
+the SDK string). The SDK provides: the gRPC server scaffolding, the go-plugin
+handshake config (magic cookie + ProtocolVersion baked in), the default chunker
+(§2.2), the index-mark plumbing, and the `Synthesize` streaming helper, so a
+third-party author implements only the synth callback. v2 ships Go-only plugins,
+but the contract is language-agnostic (any gRPC implementation can speak it);
+that is an explicit non-goal to *exercise* in v2 but the contract does not
+preclude it.
+
+### 4.6 Init config delivery — env var, NOT a gRPC Init RPC (D-V2-4 RESOLVED)
+
+The plugin's own config reaches it **out of band, before any RPC**, via the env
+var `VOICEGO_PLUGIN_CONFIG`:
+
+1. At spawn (§4.2) the supervisor sets `VOICEGO_PLUGIN_CONFIG=<config path>` in
+   the plugin process env — the path is the `config` key from `[engines.<name>]`
+   (§5.1). voicegod has not opened that file and does not know its contents.
+2. The plugin reads + parses its own TOML with a standard parser, validates it,
+   and **initialises its TTS library** (load data files, init onnx session, etc.).
+3. Only then does the plugin complete the go-plugin gRPC handshake — reporting
+   ready, or failing with an error if init failed.
+4. **Init failures surface via the handshake error** (the process exits / never
+   serves → the supervisor sees a failed handshake → EXCLUDED/CRASHED per
+   `[engines].validate`) **or via a failing `GetInfo`/`Validate`** (§7) once the
+   handshake completes but the engine knows it cannot synthesize.
+
+There is **no gRPC unary `Init` RPC** in the `EngineService` contract (§1.2).
+Rationale: env-var delivery is simpler, keeps voicegod entirely out of the
+plugin's config schema (§5.2), removes a startup round-trip, and — crucially —
+makes a plugin **independently runnable** for debugging without voicegod
+brokering an Init call:
+
+```bash
+VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+```
+
+> **Future note (not v2):** a runtime-override `Init` RPC (to push a changed
+> config to a live plugin without respawn) MAY be added in a later contract MINOR
+> if a use case appears. v2 deliberately does not ship it — config change ⇒
+> respawn the plugin (consistent with the no-hot-reload stance, §4.1).
+
+---
+
+## 5. Configuration model (`voicegod.toml` v2) — split responsibility
+
+v2 splits configuration into **two files with two owners** (D-V2-NEW):
+
+- **`voicegod.toml`** — owned and parsed by `voicegod`. It says which engines are
+  enabled, whether each loads eager or lazy (§3), and **the path to each engine's
+  own config file**. It does NOT contain engine-specific keys.
+- **`/etc/voicego/engines/<name>.toml`** — each plugin's own config, with a schema
+  **fully owned by the plugin author**. `voicegod` never opens, parses, or
+  validates this file; it only knows the path. The plugin reads it itself at spawn
+  via the env var `VOICEGO_PLUGIN_CONFIG` (§4.6, R3).
+
+This is the configuration face of the v2 separation (§1.7): `voicegod` is dumb
+about engine internals, the plugin owns full engine knowledge — including its own
+config schema.
+
+`[defaults].engine` / `[defaults].output_module` keep their FROZEN-shape
+semantics:
+
+- `[defaults].engine` selects the default **engine plugin** (the synthesizer).
+- `[defaults].output_module` selects the default **sink** (ALSA/JACK, in-process).
+- `SET OUTPUT_MODULE` on the wire selects the **engine plugin** for a session
+  (D1: `OUTPUT_MODULE` == sd module == synthesizer == our engine plugin) — this
+  is FROZEN and unchanged. The sink is chosen separately (per D1, the sink is a
+  single global sink; engines may carry an `output_module` override field as
+  Phase 1/2 allowed, but D6 single-global-sink governs at runtime).
+
+The Phase 1/2 `[[include.speech]]` mechanism (which pointed at in-process engine
+config files) is **replaced** by `[engines]` + per-engine `[engines.<name>]`
+sections, because engines are no longer compiled-in packages with bundled config
+files — they are discovered binaries with their own external config.
+`[[include.output]]` for sinks is **retained** (sinks stay in-process). This is
+the one operator-visible config break, covered by migration (§8).
+
+### 5.1 Schema (`voicegod.toml`)
+
+```toml
+[server]
+socket    = "/run/voicegod.sock"
+log_level = "info"
+
+[sink]
+default = "alsa"
+device  = "default"
+
+[engines]
+plugin_dir = "/usr/libexec/voicego"   # override; PREPENDS the default FHS search order (§4.1, D-V2-2)
+
+[engines.espeak-ng]
+enabled = true
+load    = "eager"                      # default
+config  = "/etc/voicego/engines/espeak-ng.toml"
+
+[engines.rhvoice]
+enabled = true
+load    = "eager"
+config  = "/etc/voicego/engines/rhvoice.toml"
+
+[engines.piper]
+enabled = false
+load    = "lazy"
+config  = "/etc/voicego/engines/piper.toml"
+```
+
+Per-engine keys in `voicegod.toml` (this is the **complete** set voicegod
+understands per engine):
+
+| Key | Meaning |
+|---|---|
+| `enabled` | bool — include this engine at all. A disabled engine is not spawned and not catalogued. |
+| `load` | `"eager"` (default) — spawn + validate at boot; `"lazy"` — register at boot, spawn on first use (§3, R4). |
+| `config` | path to the plugin's OWN config file. voicegod passes this path to the plugin via `VOICEGO_PLUGIN_CONFIG` (§4.6) and **never parses it**. |
+
+`[engines].validate` (the cascade policy) defaults to **warn-and-exclude**
+(D-V2-3, §12): a plugin that fails `Validate`/handshake is excluded + logged, the
+rest serve — consistent with the v2 crash-isolation philosophy — **but boot is
+FATAL if ZERO engines end up available** (voicegod cannot start with no engine).
+
+> The `[server]`, `[sink]`, `[defaults]`, `[[include.output]]` (sinks), and
+> `[transports.*]`/`[ssip.*]`/`[mtls.*]` tables keep their Phase 1/2 / Phase 3
+> shape and semantics (`TRANSPORTS.md`, `MTLS_SETUP.md`). `[sink].default` /
+> `[sink].device` are the in-process sink selection; only the engine layer is new.
+
+### 5.2 Responsibility split (who parses what)
+
+This is the load-bearing rule of the v2 config model:
+
+- **`voicegod` parses `voicegod.toml` only.** From it, it learns, per engine: is
+  it enabled, eager or lazy, and where its config file lives. That is the entire
+  extent of voicegod's knowledge of any engine's configuration.
+- **`voicegod` NEVER parses, validates, or knows the structure of an engine's own
+  config.** The `config` path is an opaque string voicegod forwards to the plugin
+  (§4.6). voicegod does not even require the file to exist — that check belongs to
+  the plugin (its absence is a plugin-side init failure surfaced via handshake or
+  `Validate`, §7).
+- **The plugin owns its config schema entirely.** `/etc/voicego/engines/<name>.toml`
+  can contain whatever the plugin author needs (espeak-ng `data_path`, rhvoice
+  data dir, piper `voices_dir`/`provider`/voice models, default voice, …). The
+  plugin reads it via `VOICEGO_PLUGIN_CONFIG` with a standard TOML parser,
+  validates it itself, and surfaces failures through the handshake error or a
+  failing `Validate` (§7) so the cascade can exclude/fatal it per
+  `[engines].validate`.
+
+Because the plugin reads its own config from an env var, it is also independently
+runnable for debugging (§4.6, §9.2):
+
+```bash
+VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+```
+
+### 5.3 Startup validation (config layer)
+
+Preserves SPEC §7.4 intent over the plugin boundary:
+
+- `[defaults].engine` must resolve to an enabled, discovered engine. If that
+  engine is **eager**, it must also be handshake-OK + Validate-OK at boot → else
+  it is excluded per `[engines].validate` (warn-and-exclude default, D-V2-3).
+  Because the default engine being missing is severe, if the configured
+  `[defaults].engine` ends up excluded, voicegod falls back to any other
+  available engine and logs a warning; only if **no** engine is available is boot
+  FATAL (D-V2-3). If `[defaults].engine` is **lazy**, it is validated on first
+  use (§3), so boot cannot pre-confirm it — voicegod logs that the default engine
+  is lazy and will be validated on first SPEAK.
+- `[defaults].output_module` must resolve to a loaded in-process sink → else
+  fatal (unchanged).
+- `[defaults].voice`/`language`: validated against the default engine's cascaded
+  catalog **only when that engine is eager** (its catalog exists at boot). For a
+  **lazy** default engine the catalog is not yet known, so this check defers to
+  first spawn; a mismatch then surfaces as a `Validate`/synth failure, not a boot
+  fatal. (voicegod owning no engine knowledge — §1.7 — it cannot pre-validate a
+  voice against an unspawned plugin.)
+- Duplicate engine `<name>` **within the SAME search directory** (two binaries
+  with identical `<name>` in the same dir — `plugin_dir`, `/usr/libexec/voicego`,
+  or `/usr/local/libexec/voicego`) → fatal (mirrors the in-process
+  duplicate-Register panic, now a boot error not a panic). **Cross-directory
+  duplicates are NOT fatal**: per D-V2-2 (§4.1) the resolved search order is
+  prepend-and-first-match-wins, so a same-named binary in a later dir is silently
+  shadowed (logged at debug). The fatal case is only the same-tier duplicate
+  (`internal/plugin/discovery.go` `ErrDuplicateInDir`).
+- **Zero engines available** after discovery + enable-filter + (eager) cascade →
+  FATAL (D-V2-3): voicegod refuses to start a server that can never speak.
+
+---
+
+## 6. Crash + restart policy
+
+(Elaborates ARCHITECTURE_V2.md "Crash isolation + restart policy".)
+
+- **Detection:** go-plugin reports a lost connection / process exit / panic. The
+  supervisor moves the plugin to CRASHED (§3) regardless of which state it was in.
+- **Backoff:** exponential — restart attempts at **1 s, 2 s, 4 s, 8 s, 16 s**,
+  **max 5 attempts**. The backoff timer is per-plugin; a successful handshake +
+  catalog re-cache resets the attempt counter to 0.
+- **Mark dead:** after the 5th failed restart, the plugin → DEAD: a **critical**
+  slog line (`engine=<name> state=dead attempts=5 last_err=...`), and the engine
+  is removed from the live routing set (but kept in the catalog, §7.6).
+  **Other engines keep serving** — the screen reader does not go silent because
+  one engine crash-loops.
+- **In-flight loss:** a crash mid-`Synthesize` loses that utterance. The host
+  reports it as a clean `502 ERR INTERNAL` on the SPEAK (§1.6) and emits no `702
+  END`. **Restart preserves nothing in-flight** — there is no replay; the failed
+  utterance is lost and reported, never silently retried (a retried utterance
+  could double-speak, which on a screen reader is worse than a lost one).
+- **SPEAK to a dead engine:** refused before any gRPC call → immediate
+  `503 ERR ENGINE_DEAD` (§1.6, the additive v2 code, D-V2-5), never a hang. This
+  is the one case that earns the dedicated code rather than `502`; a `SET
+  OUTPUT_MODULE <dead-engine>` still returns `216 OK` at SET time (FROZEN) and the
+  failure surfaces as `503` on the subsequent SPEAK. The dead engine stays in the
+  catalog marked dead (§7.6, D-V2-5).
+- **Recovery paths (clarification #3):** DEAD is terminal for the running
+  `voicegod` — there is **no automatic** un-dead in v2 (after the 5 attempts we
+  do not retry indefinitely; rationale: protect against crash loops and give the
+  operator visibility into a persistently-broken engine rather than thrashing).
+  Three remediation paths:
+  - **Manual:** a future `X-COMMAND ENGINE_RESTART <name>` admin verb — **deferred
+    post-v2** (not in this scope).
+  - **`voicegod` restart:** all engines re-load on boot (eager) / re-register
+    (lazy); the cleanest reset.
+  - **Automatic:** none — by design.
+
+---
+
+## 7. Multi-engine coordination (boot + runtime catalog aggregation)
+
+`voicegod` aggregates the per-plugin catalogs into the FROZEN SSIP X-/LIST
+replies. No FROZEN wire code or format changes; only the data source moves behind
+gRPC.
+
+### 7.1 Cascade validation at boot
+
+For each **eager**, enabled, discovered, handshake-OK plugin, in parallel
+(**lazy** engines validate at first spawn instead — §7.7):
+
+1. `GetInfo` → cache `EngineInfo` (name, caps, default format — NOT param
+   bounds/scale; the host holds no per-engine param data, §1.3/§1.7).
+2. `ListLanguages` → cache language list.
+3. `ListVoices` → cache voice list (scan-authoritative voices, D-decision: the
+   plugin's scan is the source of truth, not a static config list).
+4. `Validate` → the cascade check (the plugin confirms it can actually
+   synthesize: data files present, lib initialised, default voice loadable).
+
+```proto
+message ValidateRequest  { string voice = 1; string language = 2; } // empty = "validate engine overall"
+message ValidationResult {
+  bool   valid    = 1;
+  string detail   = 2;   // human-readable reason when !valid (logged, not on SSIP wire)
+  repeated string missing = 3; // e.g. ["data_path /usr/share/RHVoice not found"]
+}
+```
+
+A plugin failing `Validate` (or any of GetInfo/ListVoices) is handled per
+`[engines].validate`:
+
+- `warn` (**DEFAULT**, D-V2-3) → **exclude + WARN**, keep booting other engines
+  (graceful — partial speech beats no speech on an a11y appliance, and it is
+  consistent with the v2 crash-isolation philosophy: one bad engine never bricks
+  the server).
+- `strict` → **fatal at boot** (a misconfigured engine is treated as an operator
+  error to fix; fail fast). Opt-in.
+
+**Regardless of `warn`/`strict`, boot is FATAL if ZERO engines end up available**
+(D-V2-3, §5.3): `voicegod` will not start a server that can never speak. So
+`warn` excludes the failures and proceeds *unless* it excluded everything, in
+which case boot fails loud.
+
+### 7.2 X-ENGINES (FROZEN code 282)
+
+Aggregates the set of enabled engine plugins + the default engine marker. Format
+unchanged from Phase 3. Membership:
+
+- **Eager, live** engines: listed (their cached catalog backs X-VOICES/X-LANGUAGES).
+- **Lazy, not-yet-spawned** engines: listed (the engine IS configured + enabled
+  and a client may select it) — see §7.7 for how its voice/language sub-catalogs
+  appear before first spawn.
+- **DEAD** engines: kept in the list, marked dead in logs/metrics (§7.6, D-V2-5).
+- **EXCLUDED** engines (boot or lazy-first-spawn validation failure): absent.
+
+### 7.3 X-LANGUAGES / X-VOICES (FROZEN codes 283 / 284)
+
+Per-engine catalog projection: `X-LANGUAGES` returns the union (or per-engine
+view, per the FROZEN format) from the cached `ListLanguages`; `X-VOICES` from
+cached `ListVoices`. The data is the cascaded catalog; the wire format is
+verbatim Phase 3.
+
+### 7.4 LIST OUTPUT_MODULES (FROZEN code 250)
+
+Aggregates the **engine plugins** (per D1, `OUTPUT_MODULE` == synthesizer ==
+engine plugin) — i.e. the same set as X-ENGINES, rendered in the FROZEN
+`250`/`LIST OUTPUT_MODULES` format. (Sinks are NOT listed here under D1, matching
+Phase 3 behaviour where the module-name space is the engine space.)
+
+### 7.5 LIST SYNTHESIS_VOICES / LIST VOICES (FROZEN codes 249 / 247)
+
+The voice catalog for the current/selected engine, rendered in the FROZEN
+`249`/`247` formats, sourced from the cached `ListVoices`.
+
+> Note: on branch `voicego-v2` the LIST verbs currently return `500 ERR NOT
+> IMPLEMENTED` (`internal/server/session.go:925` `cmdList`) and `codes.go` defines
+> X- codes only through `281`. The 282/283/284 and 249/247/250 codes+formats are
+> treated as FROZEN per the SPEC_V2 brief (Phase 3 Orca-compat wire). The gap
+> between that brief and the code on this branch is flagged in §12 (D-V2-6) —
+> SPEC_V2 specifies aggregation against those codes; whoever implements must
+> confirm the codes are landed (Phase 3.8) before wiring the aggregation.
+
+### 7.6 Catalog caching strategy
+
+Catalogs are **static post-handshake** (a running plugin process's voice/language
+set does not change — §1.2). Therefore:
+
+- Each catalog (info/languages/voices/validation) is fetched ONCE at boot
+  (cascade, §7.1) and cached in the supervisor as an immutable snapshot per
+  plugin.
+- X-/LIST replies read the cached snapshots — **no gRPC call on the SSIP hot
+  path** for catalog verbs (important: a catalog verb must not block on a slow
+  plugin).
+- On **restart** (CRASHED → RESTARTING → READY), the catalog is **re-fetched and
+  the snapshot replaced** — a restarted plugin could be a newer binary (operator
+  swapped it) with a changed catalog. The replacement is atomic from the SSIP
+  reader's view.
+- On **DEAD** (D-V2-5 RESOLVED): the dead engine's last-known catalog **stays
+  visible** in X-ENGINES/X-VOICES/X-LANGUAGES, marked dead in logs/metrics only
+  (the FROZEN X-/LIST wire format has no "dead" field to carry on Layer 1, so the
+  marking is host-side observability, not a wire change). Rationale: dropping it
+  mid-session would change the X-/LIST output a client already observed, whereas
+  keeping it preserves the FROZEN behaviour where `SET OUTPUT_MODULE <dead>`
+  returns `216 OK` and the failure surfaces at SPEAK time. The SPEAK to a dead
+  engine returns the dedicated **`503 ERR ENGINE_DEAD`** (§1.6, §6) rather than
+  the generic `502` — that is the additive v2 wire signal that distinguishes
+  "permanently dead module" from a transient internal error.
+
+### 7.7 Lazy engine in the catalog (before first spawn)
+
+A `load="lazy"` engine has run no handshake and no `ListVoices`/`ListLanguages`
+at boot (§3.1), so the host holds **no cached voice/language catalog** for it
+until first spawn. Representation:
+
+- **X-ENGINES / LIST OUTPUT_MODULES (282 / 250):** the lazy engine **is listed**
+  (it is enabled and selectable). Its name appears exactly like an eager engine's;
+  a client can `SET OUTPUT_MODULE` to it (returns `216 OK`, FROZEN), which triggers
+  the background spawn (§3.1).
+- **X-VOICES / X-LANGUAGES / LIST SYNTHESIS_VOICES (284 / 283 / 249 / 247):**
+  before first spawn the host has no voice/language data for the lazy engine, so
+  its sub-catalog is **empty** in these replies (the FROZEN formats already permit
+  an engine with no listed voices; an SSIP client treats this as "no voices
+  enumerated for that module yet"). **After** first spawn the catalog is fetched
+  and cached (identical to eager §7.6), and subsequent X-VOICES/LIST replies
+  include it — atomic snapshot replacement from the SSIP reader's view.
+- **Validation timing:** a lazy engine validates (cascade §7.1) at **first
+  spawn**, not at boot. A boot cascade therefore never fails because of a lazy
+  engine. A lazy engine that fails its first-spawn cascade goes EXCLUDED (§3.1)
+  and is then dropped from X-ENGINES (it never had a real catalog to keep, unlike
+  a DEAD engine which did). The triggering SPEAK fails per §1.6.
+
+So the catalog answer to "does a lazy, not-yet-spawned engine validate at boot or
+on first spawn?" is: **on first spawn.** It appears by name in X-ENGINES/LIST
+OUTPUT_MODULES from boot, but with an empty voice/language sub-catalog until that
+first spawn populates it.
+
+---
+
+## 8. Migration v1 → v2
+
+There are no real v1 operators yet, so this is light — a checklist, not a tool.
+
+**Config changes:**
+
+- Remove `[[include.speech]]` entries (in-process engine configs). Add
+  `[engines]` + per-engine `[engines.<name>]` sections (§5.1) with `enabled`,
+  `load` (eager/lazy), and `config` (path to the plugin's own config file).
+- Create each plugin's own config file at the `config` path (e.g.
+  `/etc/voicego/engines/espeak-ng.toml`). Its schema is owned by the plugin author
+  (§5.2); voicegod never parses it. The engine-specific keys that lived in the old
+  in-process config move HERE, out of `voicegod.toml`.
+- `[defaults].engine` / `[defaults].output_module` keep their shape and FROZEN
+  semantics; verify the named engine is now a discovered plugin `<name>`.
+- `[[include.output]]` (sinks) unchanged.
+- `[transports.*]`, `[ssip.*]`, `[mtls.*]` unchanged.
+
+**Deployment changes:**
+
+- Install **N additional binaries** — `voicego-engine-espeak-ng`,
+  `voicego-engine-rhvoice`, `voicego-engine-piper`, `voicego-engine-espeak` — into
+  `/usr/libexec/voicego/` (packaged) or `/usr/local/libexec/voicego/` (local
+  build), or point `[engines].plugin_dir` at a build tree.
+- `voicegod` itself **no longer links any TTS library** (the espeak/espeak-ng
+  build-tag mutex is GONE; sink build tags `alsa_real`/`jack_real` REMAIN —
+  sinks are still in-process CGO).
+- **systemd:** `voicegod.service` is unchanged in shape (still one long-running
+  unit); it now spawns plugin subprocesses as children. The plugin dir must be
+  readable/executable, and each engine's `config` path readable, by the service
+  user (voicegod injects that path as `VOICEGO_PLUGIN_CONFIG` into the child env,
+  §4.6 — operators need not set it manually). No separate units per engine
+  (go-plugin manages the children's lifecycle, not systemd). Document the plugin
+  dir, the per-engine config files, and the `+N binaries` in `DEPLOYMENT.md`
+  (4.14).
+
+**Behavioural changes visible to operators:** none on the SSIP wire (Orca/spd-say
+unaffected). A per-engine crash now degrades to "that engine unavailable" instead
+of taking down the server (improvement, §6).
+
+---
+
+## 9. Plugin debugging tooling
+
+### 9.1 gRPC reflection in debug builds
+
+The engine SDK (§4.5) registers the gRPC **server reflection** service ONLY in a
+**debug build** (build tag `debug_grpc`, off by default). Reflection lets
+`grpcurl` introspect a running plugin's `EngineService` without the `.proto`.
+Release builds omit reflection (no introspection surface in production).
+
+### 9.2 Running an engine plugin standalone (dev)
+
+A plugin binary is a normal go-plugin gRPC server; for development it can be run
+**without `voicegod`** in a "standalone serve" mode (the SDK provides a
+`--standalone` / env flag that skips the magic-cookie gate and binds a known
+local socket/port), so a developer can drive it directly with `grpcurl` and
+inspect PCM/events. The plugin reads its own config from `VOICEGO_PLUGIN_CONFIG`
+(§4.6) exactly as it does under `voicegod`, so a standalone run is a faithful
+reproduction of the spawned behaviour:
+
+```bash
+VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper --standalone
+```
+
+Standalone mode is dev-only (never in the packaged service path) and logs a loud
+warning.
+
+### 9.3 `grpcurl` usage examples (illustrative)
+
+```bash
+# discover the service on a standalone-running plugin (debug build, reflection on)
+grpcurl -plaintext localhost:7700 list voicego.engine.v1.EngineService
+
+# fetch engine info / capabilities
+grpcurl -plaintext localhost:7700 voicego.engine.v1.EngineService/GetInfo
+
+# list voices
+grpcurl -plaintext -d '{}' localhost:7700 voicego.engine.v1.EngineService/ListVoices
+
+# stream a short synth and watch chunks/marks scroll by
+grpcurl -plaintext -d '{"text":"testing one two three","voice":"en","utterance_id":"dev-1"}' \
+  localhost:7700 voicego.engine.v1.EngineService/Synthesize
+
+# cancel it from another shell
+grpcurl -plaintext -d '{"utterance_id":"dev-1"}' \
+  localhost:7700 voicego.engine.v1.EngineService/Cancel
+```
+
+These go into `DEPLOYMENT.md` / a `DEBUGGING.md` (4.14), referenced here.
+
+### 9.4 The stub engine plugin (cross-ref §11)
+
+`voicego-engine-stub` is the integration-test workhorse — a real go-plugin gRPC
+plugin that links no TTS library and emits **silence PCM**, configurable to
+simulate failure modes. It is the harness for 4.12 (§11).
+
+---
+
+## 10. Latency-budget verification
+
+The target (SPEC §13): **first-chunk p99 ≤ 30 ms** (and the stricter SPEC_V2
+acceptance: first-chunk ≤ 30 ms p99 *including* the gRPC hop). The gRPC hop is
+expected to add ≈ hundreds of µs (local socket, no TLS on Layer 2).
+
+**What to instrument:**
+
+- `t0` = host accepts SPEAK / dispatcher dispatches the utterance to the engine.
+- `t1` = host sends `Synthesize` (wire params forwarded verbatim; no host-side
+  mapping — §1.7).
+- `t2` = host receives the **first** `AudioChunk` (use `AudioChunk.timestamp_us`
+  for engine-side PCM-time correlation).
+- `t3` = first PCM handed to `sink.Write`.
+- Report: `t2 − t1` (pure gRPC + engine synth-start), `t1 − t0` (host overhead),
+  `t3 − t2` (host→sink handoff). The gRPC-hop component is isolated by also
+  measuring against the **stub engine** (§11) configured for instant silence —
+  that isolates transport cost from engine synth cost.
+
+**How to measure:**
+
+- A `go test -bench` harness over the **stub engine** (deterministic, no real
+  synth) measures the gRPC round-trip + first-chunk-stream latency in isolation,
+  with `-benchmem` to confirm the host-side per-utterance hot path stays
+  low/zero-alloc (SPEC §13 zero-alloc-on-hot-path goal applies to the host's
+  chunk-forwarding loop; PCM bytes from gRPC are necessarily allocated by the
+  gRPC codec — pooling is a host concern documented for the host, not a wire
+  concern).
+- A real-engine acceptance run (owner's box, JACK path) records p99 first-chunk
+  per SPEC §13 with the real plugins — the JACK path is the only one that hits
+  ≤30 ms (SPEC §9.2 / CLAUDE.md); ALSA is the compat tier.
+- Acceptance statement: a gRPC hop adding ~hundreds of µs is **accepted** against
+  a 30 ms budget; verification is empirical (measured, not asserted), per the
+  ARCHITECTURE_V2.md "verified by owner real-hw listening, not asserted blind"
+  principle.
+
+---
+
+## 11. The stub engine — exact configurable behaviours
+
+`voicego-engine-stub` (binary name `voicego-engine-stub`) implements
+`EngineService` fully, links no TTS lib, and is driven by **its own config file**
+(read via `VOICEGO_PLUGIN_CONFIG`, §4.6 — the path is set by `[engines.stub].config`
+in a test's `voicegod.toml`, or directly in a standalone run) so a test can dial
+in a scenario. Behaviours (keys in the stub's config file):
+
+| Option (stub config file) | Effect |
+|---|---|
+| `mode = "silence"` (default) | `Synthesize` streams silence PCM of a duration derived from `len(text)` (deterministic), chunked at the §2.2 size. |
+| `mode = "crash_on_synth"` | process `os.Exit`/panic on first `Synthesize` chunk → exercises CRASHED → restart/backoff (§3, §6). |
+| `mode = "crash_on_init"` | panic during config-read/handshake/`GetInfo` → exercises HANDSHAKING → EXCLUDED/CRASHED. |
+| `mode = "slow_synth"`, `first_chunk_delay = "500ms"` | delays first chunk → exercises deadline/latency paths and backpressure. |
+| `mode = "error_synth"`, `error_code = "INTERNAL"` | returns the named gRPC status → exercises §1.6 error mapping to SSIP `502`. |
+| `mode = "validate_fail"` | `Validate` returns `valid=false` → exercises cascade exclude/fatal (§7.1) under both `warn` and `strict`. |
+| `load = "lazy"` (set in `[engines.stub]`, not the stub's own file) | exercises the REGISTERED → first-spawn path (§3.1) and lazy catalog representation (§7.7); first SPEAK pays the spawn. |
+| `crash_marker = "<path>"` (+ optional `crash_after = "<dur>"`) | filesystem-marker realisation of the §11 "force the stub to keep crashing → DEAD" scenario, deterministic and config-only (no out-of-band process killing). First spawn: marker absent → process creates the marker, reaches READY, exits after `crash_after` (default `50ms`). Every respawn: marker present → process exits immediately (failed handshake). After the supervisor's 5 failed restarts the engine → DEAD, exercising `503 ERR ENGINE_DEAD` on a subsequent SPEAK (§1.6, §6, §7.6). Source: `cmd/voicego-engine-stub/config.go` `CrashMarker` / `CrashAfter`. |
+| `sample_rate = 24000` (or `16000`, `22050`) | emits at a configurable rate → exercises the per-chunk-rate → sink-resample contract (§2.1) across the rates the real engines use (rhvoice 24000, piper 16000/22050, espeak-ng 22050). |
+| `format = "f32le"` | emits F32LE → exercises §1.4 format handling end-to-end (piper's native float path). |
+| `emit_marks = true`, `marks = ["m1@100ms","m2@300ms"]` | injects `IndexMark` events at PCM positions → exercises §2.4 INDEX MARK ordering → SSIP `700`. |
+| `ignore_cancel = true` | ignores `Cancel(utterance_id)` so only the stream-context cancel stops it → exercises §2.3 dual-mechanism cancel. |
+| `protocol_minor = N` / `protocol_major = N` | advertises a chosen version → exercises §4.4 negotiation/mismatch. |
+| `reentrant = false` | advertises non-reentrant → exercises host serialisation (§1.3, §3). |
+
+The stub is the single most reused test fixture: it lets 4.12 cover lifecycle,
+backpressure, cancel, error-mapping, rate-resample, marks, and version
+negotiation **without** any real TTS library, deterministically and in CI (no
+real-hw, no CGO).
+
+---
+
+## 12. Decisions (owner-resolved)
+
+All of the following are now **RESOLVED** by owner decision and applied throughout
+this document. They are retained here as a decision log.
+
+- **D-V2-1 — Parameter mapping = PLUGIN-side. RESOLVED.** `voicegod` passes the
+  SSIP wire values verbatim (`rate`/`pitch`/`volume` on the −100..100 wire scale,
+  §1.5) and the plugin maps them to its native library ranges internally (§1.7).
+  `voicegod` knows nothing about per-engine param specifics; there is no host-side
+  Normalize, no per-utterance `Normalize` RPC, and no `ParamBounds`/`ParamScale`/
+  `host_maps` on the wire (removed from §1.3, §1.7). Clean separation: voicegod =
+  transport + routing + sink; plugin = full engine knowledge. (Reverses the prior
+  host-side proposal.)
+
+- **D-V2-2 — `plugin_dir` override = PREPEND. RESOLVED.** A set `[engines].plugin_dir`
+  is prepended to the default FHS search order (`/usr/libexec/voicego` then
+  `/usr/local/libexec/voicego`); first match by `<name>` wins, so an operator can
+  shadow one packaged engine from a build tree while the rest still resolve from
+  FHS (§4.1).
+
+- **D-V2-3 — `[engines].validate` default = WARN-AND-EXCLUDE, but FATAL if zero
+  engines. RESOLVED.** A plugin failing `Validate`/handshake is excluded + logged
+  and the rest serve (consistent with v2 crash-isolation); `strict` (boot-fatal on
+  any failure) is opt-in. Boot is FATAL only if ZERO engines end up available —
+  voicegod cannot start with no engine (§5.1, §5.3, §7.1).
+
+- **D-V2-4 — InitConfig delivery = ENV VAR. RESOLVED.** The plugin's config path
+  is passed at spawn via `VOICEGO_PLUGIN_CONFIG=<path>`; the plugin reads + parses
+  its own TOML, initialises, then completes the go-plugin handshake. There is NO
+  gRPC unary `Init` RPC in the contract (§1.2, §4.6, §5.2). A runtime-override
+  `Init` RPC MAY be added in a later contract version if needed (§4.6). Init
+  failures surface via the handshake error or a failing `GetInfo`/`Validate`.
+  Enables standalone debug:
+  `VOICEGO_PLUGIN_CONFIG=… ./voicego-engine-piper` (§9.2). (Reverses the prior
+  gRPC-RPC proposal.)
+
+- **D-V2-5 — DEAD engine = KEEP in catalogs (marked dead) + dedicated
+  `503 ERR ENGINE_DEAD`. RESOLVED.** A dead engine stays listed in
+  X-ENGINES/X-VOICES/X-LANGUAGES (marked dead in logs/metrics only — the FROZEN
+  wire has no dead field), preserving the FROZEN observed output where `SET
+  OUTPUT_MODULE <dead>` returns `216 OK`. A SPEAK routed to a dead engine returns
+  the **additive v2 wire code `503 ERR ENGINE_DEAD`** (`CodeErrEngineDead = 503`),
+  chosen because it sits in the 5xx server-error band right after `502 ERR
+  INTERNAL`, collides with nothing (5xx holds only 500/502 today; not in the 7xx
+  async band, not in 240–250, not in 280–284), and degrades gracefully on a client
+  that branches on the leading `5` — mirroring how 282/283/284 were added
+  additively (§1.6, §6, §7.6).
+
+- **D-V2-6 — FROZEN X-/LIST codes RE-IMPLEMENTED on `voicego-v2` from the
+  `pre-pivot-snapshot` reference. RESOLVED.** The X-ENGINES/X-LANGUAGES/X-VOICES
+  (282/283/284) + LIST OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (250/249/247)
+  codes and wire formats from the Phase-4-monolithic work on branch
+  `pre-pivot-snapshot` are the **authoritative reference**. They are NOT already
+  present on `voicego-v2` (`codes.go` here stops at 281; `cmdList` is a 500-stub),
+  so 4.11 RE-IMPLEMENTS them on this branch against that reference. §7 targets
+  those codes/formats as the implementation goal for 4.4/4.11 (§7.4, §7.5).
+
+- **D-V2-NEW — Configuration model (split responsibility). RESOLVED.** Two files,
+  two owners: `voicegod.toml` (owned + parsed by voicegod — `[server]`/`[sink]`/
+  `[engines]` with per-engine `enabled`/`load`/`config`) and each plugin's own
+  `/etc/voicego/engines/<name>.toml` (schema fully owned by the plugin author;
+  voicegod never parses it; the plugin reads it via `VOICEGO_PLUGIN_CONFIG`).
+  Eager vs lazy `load` lifecycle specified in §3/§3.1; catalog representation in
+  §7.7. Full schema + split in §5.
+
+> No new ambiguity surfaced while applying R1–R4 and the D-V2 resolutions; the
+> revisions were internally consistent with the rest of the spec. (If a future
+> edit needs an owner call, add it here as a fresh flagged item.)
+
+---
+
+## 13. Implementation order maps to (roadmap sub-phases 4.2–4.15)
+
+| Sub-phase | Builds | Spec sections |
+|---|---|---|
+| 4.2 | `pkg/api/engine/` — the canonical `engine.proto` + generated stubs; `pkg/api/types` shared types | §1 (whole), §1.2–1.5, §1.7 |
+| 4.3 | engine SDK `pkg/sdk/engine/` — handshake, chunker, streaming helper, index-mark plumbing | §2.2, §4.2, §4.5 |
+| 4.4 | go-plugin supervisor skeleton — spawn/handshake/connection-loss; state machine | §3, §4.1–4.3 |
+| 4.5 | version negotiation + capability exchange | §4.4, §1.3 |
+| 4.6 | crash + restart policy (backoff, mark-dead, graceful-degrade) | §6, §3 |
+| 4.7 | graceful-shutdown ordering (drain → Shutdown → exit → kill) | §3 (shutdown) |
+| 4.8 | dispatcher routing over the supervisor; error model → SSIP mapping (incl. `CodeErrEngineDead = 503`) | §1.6, §2.3 (cancel wiring) |
+| 4.9 | streaming + backpressure end-to-end (sink ← host ← plugin); per-chunk rate → sink resample | §2.1, §2.2, §2.5 |
+| 4.10 | INDEX MARK / Progress interleaving → SSIP 700/701/702/703 | §2.4 |
+| 4.11 | multi-engine coordination — cascade validate + X-/LIST aggregation + catalog cache | §7 (whole) |
+| 4.12 | integration harness on the **stub engine** (race + bench in CI) | §9.4, §11, §10 (stub bench) |
+| 4.13 | the four real engine plugins (espeak-ng, rhvoice, piper, espeak) — each owns its `/etc/voicego/engines/<name>.toml` schema + plugin-side param mapping | §1.5/§1.7 semantics, §5.2 per-plugin config, §2.1 rates |
+| 4.14 | config model (split) + discovery + eager/lazy + migration + DEBUGGING/DEPLOYMENT docs | §3.1, §4.1, §4.6, §5, §8, §9 |
+| 4.15 | latency-budget verification (stub bench + real-hw JACK acceptance) | §10 |
+```

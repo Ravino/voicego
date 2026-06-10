@@ -1,0 +1,422 @@
+package config
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"os"
+	"strconv"
+
+	"voicego/internal/engine"
+	"voicego/internal/sink"
+)
+
+// Validate enforces every startup check from DESIGN_PHASE1.md §6.1.
+//
+// engines and sinks are the compile-time-registered factories the operator
+// must have referenced in the root config's include lists; Validate uses
+// them to confirm that names in Defaults and includes actually resolve to
+// real plugins, and to query the default engine for language/voice facts.
+//
+// Logger is optional; when nil, Validate runs silently. Pass a discard
+// logger in tests if you want to assert no log lines escape.
+//
+// All checks run to completion; the returned *ConfigError aggregates every
+// failure. Callers test for failure via errors.Is(err, ErrConfigInvalid)
+// and inspect the per-field detail via errors.As(err, &cfgErr).
+//
+// ALSA-always-loaded enforcement (SPEC §9.1) lives here, not in Load: Load
+// has no knowledge of which sink plugins are compiled into this binary, so
+// only Validate can decide whether the operator forgot to wire alsa in.
+func Validate(
+	ctx context.Context,
+	loaded *Loaded,
+	engines map[string]engine.Engine,
+	sinks map[string]sink.Plugin,
+	logger *slog.Logger,
+) error {
+	if loaded == nil {
+		return errors.New("config: Validate called with nil Loaded")
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	errs := &ConfigError{}
+
+	// Transports: at least one enabled, with the fields each enabled
+	// transport requires. After Load's compat-alias, a legacy
+	// [server].socket-only config has already been turned into an enabled
+	// transports.unix, so this check covers both the legacy and the
+	// explicit-transports configs uniformly.
+	validateTransports(loaded.Root.Transports, errs)
+
+	// [ssip.limits]: both connection limits must be positive (Load defaults
+	// a missing value to a positive default, so a non-positive value here
+	// can only come from an explicit operator override).
+	validateSSIPLimits(loaded.Root.SSIP.Limits, errs)
+
+	// [mtls]: when any transport opts into mTLS, the cert/key/CA paths are
+	// mandatory and min_tls_version must be 1.3. The files themselves are
+	// loaded (and a load failure made fatal) by the TLS manager at startup in
+	// main; Validate enforces the schema-level presence + version here.
+	validateMTLS(loaded.Root, errs)
+
+	// [engines] section (SPEC_V2 §5.1). Validated unconditionally — voicegod's
+	// main rejects an empty section at boot, and operator-friendly errors here
+	// catch the common mistakes (missing config file, duplicate name, unknown
+	// load / validate token) BEFORE the supervisor tries to spawn anything.
+	enginesV2Configured := len(loaded.Root.Engines.Engine) > 0
+	enabledEnginesV2 := validateEnginesV2(loaded.Root.Engines, errs)
+
+	// Defaults.Engine must resolve. v2 path (when [engines] is configured):
+	// against the ENABLED [[engines.engine]] list — a default that resolves to a
+	// disabled or absent entry is fatal. Legacy path (no [engines]; pre-v2 tests
+	// + the Phase-1/2 in-process-engine harness): against the engine registry
+	// argument. The v2 dispatcher does not consult the registry; the legacy path
+	// only exists to keep the existing in-process tests / harness validating.
+	defaultEngineName := loaded.Root.Defaults.Engine
+	var defaultEngine engine.Engine
+	if defaultEngineName == "" {
+		errs.add("defaults.engine", "must be set")
+	} else if enginesV2Configured {
+		if _, ok := enabledEnginesV2[defaultEngineName]; !ok {
+			errs.add("defaults.engine",
+				"engine "+strconv.Quote(defaultEngineName)+" is not an enabled [[engines.engine]] entry")
+		}
+		// In v2 mode the in-process engine registry is irrelevant (the engine is
+		// a subprocess plugin), so we cannot query its voices/languages here.
+		// SPEC_V2 §5.3 defers that check to first spawn for lazy engines and to
+		// the cascade for eager ones; both surface failures via the supervisor.
+		// defaultEngine stays nil so validateDefaultVoiceAndLanguage is skipped.
+	} else {
+		e, ok := engines[defaultEngineName]
+		if !ok {
+			errs.add("defaults.engine", "engine "+strconv.Quote(defaultEngineName)+" not in registry")
+		} else {
+			defaultEngine = e
+		}
+	}
+
+	// Defaults.OutputModule must resolve in the sink registry.
+	defaultSinkName := loaded.Root.Defaults.OutputModule
+	if defaultSinkName == "" {
+		errs.add("defaults.output_module", "must be set")
+	} else if _, ok := sinks[defaultSinkName]; !ok {
+		errs.add("defaults.output_module", "sink "+strconv.Quote(defaultSinkName)+" not in registry")
+	}
+
+	// Defaults.Voice / Defaults.Language must exist in the default engine.
+	// Only feasible when defaultEngine resolved.
+	if defaultEngine != nil {
+		validateDefaultVoiceAndLanguage(ctx, defaultEngine, loaded.Root.Defaults, errs, logger)
+	}
+
+	// Every include path was already parsed by Load; the structural check
+	// here is uniqueness across the loaded set.
+	seenEngine := make(map[string]int, len(loaded.Engines))
+	for i, eng := range loaded.Engines {
+		if eng.Name == "" {
+			errs.add("include.speech["+itoa(i)+"].name", "must be set")
+			continue
+		}
+		if prev, dup := seenEngine[eng.Name]; dup {
+			errs.add(
+				"include.speech["+itoa(i)+"].name",
+				"duplicate engine name "+strconv.Quote(eng.Name)+" (first at include.speech["+itoa(prev)+"])",
+			)
+			continue
+		}
+		seenEngine[eng.Name] = i
+	}
+
+	seenOutput := make(map[string]int, len(loaded.Outputs))
+	for i, out := range loaded.Outputs {
+		if out.Name == "" {
+			errs.add("include.output["+itoa(i)+"].name", "must be set")
+			continue
+		}
+		if prev, dup := seenOutput[out.Name]; dup {
+			errs.add(
+				"include.output["+itoa(i)+"].name",
+				"duplicate sink name "+strconv.Quote(out.Name)+" (first at include.output["+itoa(prev)+"])",
+			)
+			continue
+		}
+		seenOutput[out.Name] = i
+	}
+
+	// ALSA always-loaded (SPEC §9.1). Fatal: if neither the loaded outputs
+	// nor the sink registry contain "alsa", refuse to start. We need both
+	// to be missing because either source — operator config or compiled-in
+	// default — is sufficient to satisfy the contract.
+	if _, inOutputs := seenOutput["alsa"]; !inOutputs {
+		if _, inRegistry := sinks["alsa"]; !inRegistry {
+			errs.add("include.output", "alsa sink required (SPEC §9.1)")
+		}
+	}
+
+	return errs.asError()
+}
+
+// validateDefaultVoiceAndLanguage queries the default engine to confirm that
+// Defaults.Voice and Defaults.Language are something the engine actually
+// knows about. Each missing field is reported as its own FieldError. Engine
+// query errors are surfaced as field errors too — the operator needs to
+// know whether the engine itself refused to enumerate its voices.
+func validateDefaultVoiceAndLanguage(
+	ctx context.Context,
+	eng engine.Engine,
+	defaults DefaultsSection,
+	errs *ConfigError,
+	logger *slog.Logger,
+) {
+	lang := defaults.Language
+	if lang != "" {
+		langs, err := eng.Languages(ctx)
+		switch {
+		case err != nil:
+			errs.add("defaults.language", "engine Languages query failed: "+err.Error())
+			logger.Warn("config: engine Languages failed",
+				slog.String("engine", eng.Name()),
+				slog.String("err", err.Error()))
+			return
+		case !contains(langs, lang):
+			errs.add("defaults.language",
+				"engine "+strconv.Quote(eng.Name())+" does not list language "+strconv.Quote(lang))
+		}
+	}
+
+	if defaults.Voice == "" {
+		return
+	}
+	voices, err := eng.Voices(ctx, lang)
+	if err != nil {
+		errs.add("defaults.voice", "engine Voices query failed: "+err.Error())
+		logger.Warn("config: engine Voices failed",
+			slog.String("engine", eng.Name()),
+			slog.String("lang", lang),
+			slog.String("err", err.Error()))
+		return
+	}
+	if !containsVoice(voices, defaults.Voice) {
+		errs.add("defaults.voice",
+			"engine "+strconv.Quote(eng.Name())+" does not list voice "+strconv.Quote(defaults.Voice)+
+				" for language "+strconv.Quote(lang))
+	}
+}
+
+// validateTransports enforces the transport-section rules: at least one
+// transport must be enabled, an enabled UNIX transport needs a non-empty
+// path, and an enabled TCP transport needs a host and a valid port.
+func validateTransports(tr TransportsSection, errs *ConfigError) {
+	if !tr.Unix.Enabled && !tr.TCP.Enabled {
+		errs.add("transports", "at least one transport must be enabled (transports.unix or transports.tcp)")
+	}
+	if tr.Unix.Enabled && tr.Unix.Path == "" {
+		errs.add("transports.unix.path", "must be non-empty when transports.unix is enabled")
+	}
+	if tr.TCP.Enabled {
+		if tr.TCP.Host == "" {
+			errs.add("transports.tcp.host", "must be set when transports.tcp is enabled")
+		}
+		if tr.TCP.Port <= 0 || tr.TCP.Port > 65535 {
+			errs.add("transports.tcp.port", "must be in 1..65535 when transports.tcp is enabled")
+		}
+		validatePlainPolicy(tr.TCP, errs)
+	}
+}
+
+// validatePlainPolicy enforces the plain-TCP admission policy rules:
+// plain_allowed must be one of the four enum values, and when it is
+// "subnets" the plain_allowed_subnets list must be non-empty and every
+// entry must parse as a CIDR. The idle_timeout strings were already parsed
+// (and rejected if malformed) by Load.
+func validatePlainPolicy(tcp TCPTransportSection, errs *ConfigError) {
+	switch tcp.PlainAllowed {
+	case PlainAllowedNever, PlainAllowedLoopbackOnly, PlainAllowedSubnets, PlainAllowedAlways:
+		// ok
+	default:
+		errs.add("transports.tcp.plain_allowed",
+			"must be one of never|loopback_only|subnets|always, got "+strconv.Quote(tcp.PlainAllowed))
+	}
+	if tcp.PlainAllowed == PlainAllowedSubnets {
+		if len(tcp.PlainAllowedSubnets) == 0 {
+			errs.add("transports.tcp.plain_allowed_subnets",
+				"must be a non-empty CIDR list when plain_allowed = \"subnets\"")
+		}
+		for i, c := range tcp.PlainAllowedSubnets {
+			if _, _, err := net.ParseCIDR(c); err != nil {
+				errs.add("transports.tcp.plain_allowed_subnets["+itoa(i)+"]",
+					"invalid CIDR "+strconv.Quote(c)+": "+err.Error())
+			}
+		}
+	}
+}
+
+// validateMTLS enforces the mTLS schema rules (owner point 5):
+//
+//   - If ANY enabled transport has mtls_enabled = true, the [mtls] block must
+//     supply server_cert, server_key and ca_path (all non-empty). The actual
+//     file load (and its fatal-on-failure) happens in main when the TLS
+//     manager is constructed; here we catch the missing-path case.
+//   - min_tls_version must be exactly "1.3" — anything below 1.3 is rejected
+//     (TLS 1.3 only, owner point 1). Load defaults an unset value to "1.3".
+//
+// When no transport enables mTLS the section is ignored entirely (backward
+// compatibility: a config with no [mtls] stays plaintext).
+func validateMTLS(root Root, errs *ConfigError) {
+	mtlsOn := (root.Transports.Unix.Enabled && root.Transports.Unix.MTLSEnabled) ||
+		(root.Transports.TCP.Enabled && root.Transports.TCP.MTLSEnabled)
+	if !mtlsOn {
+		return
+	}
+	m := root.MTLS
+	if m.ServerCert == "" {
+		errs.add("mtls.server_cert", "must be set when a transport has mtls_enabled = true")
+	}
+	if m.ServerKey == "" {
+		errs.add("mtls.server_key", "must be set when a transport has mtls_enabled = true")
+	}
+	if m.CAPath == "" {
+		errs.add("mtls.ca_path", "must be set when a transport has mtls_enabled = true")
+	}
+	// Only TLS 1.3 is permitted. Load defaults "" to "1.3", so a non-"1.3"
+	// value here is an explicit operator override below the floor.
+	switch m.MinTLSVersion {
+	case "1.3", "":
+		// ok ("" cannot reach here after Load defaults, but accept defensively)
+	default:
+		errs.add("mtls.min_tls_version",
+			"must be \"1.3\" (TLS 1.3 only), got "+strconv.Quote(m.MinTLSVersion))
+	}
+}
+
+// validateEnginesV2 enforces the [engines] schema (SPEC_V2 §5.1, 4.11 final
+// shape):
+//
+//   - plugin_dir must be set when at least one [[engines.engine]] is declared
+//     (voicegod's main rejects an empty value at boot; we surface the same
+//     error here as a friendly field error).
+//   - Each entry: name non-empty + unique across the list; load token in
+//     {"" | "eager" | "lazy"}; validate token in {"" | "warn" | "strict"};
+//     config file present + readable (skipped for an enabled=false entry — a
+//     disabled entry is an inert reminder of what could be enabled later, and
+//     forcing its config to exist would be needless friction).
+//
+// Returns the set of enabled engine names so callers (defaults.engine
+// resolution) can reuse it without re-walking the list.
+//
+// We deliberately DO NOT check binary existence here — the supervisor's
+// Discover does that at boot with the FHS-fallback search order (SPEC §4.1),
+// and duplicating the search would risk diverging from the supervisor's
+// resolution. A missing binary surfaces as a clean enginehost.New error.
+func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
+	enabled := make(map[string]int, len(s.Engine))
+	if len(s.Engine) == 0 {
+		return enabled
+	}
+	if s.PluginDir == "" {
+		errs.add("engines.plugin_dir",
+			"must be set when [[engines.engine]] entries are declared")
+	}
+
+	seen := make(map[string]int, len(s.Engine))
+	for i, e := range s.Engine {
+		prefix := "engines.engine[" + itoa(i) + "]"
+		if e.Name == "" {
+			errs.add(prefix+".name", "must be set")
+			continue
+		}
+		if prev, dup := seen[e.Name]; dup {
+			errs.add(prefix+".name",
+				"duplicate engine name "+strconv.Quote(e.Name)+
+					" (first at "+"engines.engine["+itoa(prev)+"]"+")")
+			continue
+		}
+		seen[e.Name] = i
+
+		switch e.Load {
+		case "", LoadEagerToken, LoadLazyToken:
+			// ok
+		default:
+			errs.add(prefix+".load",
+				"must be \""+LoadEagerToken+"\" or \""+LoadLazyToken+"\", got "+strconv.Quote(e.Load))
+		}
+		switch e.Validate {
+		case "", EngineValidateWarn, EngineValidateStrict:
+			// ok
+		default:
+			errs.add(prefix+".validate",
+				"must be \""+EngineValidateWarn+"\" or \""+EngineValidateStrict+"\", got "+strconv.Quote(e.Validate))
+		}
+
+		if !e.Enabled {
+			// A disabled engine is inert: do not require its config file to
+			// exist (the operator may have removed the file alongside flipping
+			// enabled=false). It also does not contribute to the enabled set.
+			continue
+		}
+		enabled[e.Name] = i
+
+		// Config path: required + must exist and be readable. Empty path is a
+		// clear operator error (the plugin has no way to find its data).
+		if e.Config == "" {
+			errs.add(prefix+".config", "must be set for an enabled engine")
+		} else if err := configFileReadable(e.Config); err != nil {
+			errs.add(prefix+".config",
+				"plugin config "+strconv.Quote(e.Config)+" unreadable: "+err.Error())
+		}
+	}
+	return enabled
+}
+
+// configFileReadable confirms path is a regular file the current process can
+// open for reading. It opens-and-closes once; the plugin will re-open at spawn
+// (the plugin owns the parse).
+func configFileReadable(path string) error {
+	f, err := os.Open(path) //nolint:gosec // operator-supplied plugin config path
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// validateSSIPLimits enforces that both per-transport connection limits are
+// positive.
+func validateSSIPLimits(lim SSIPLimitsSection, errs *ConfigError) {
+	if lim.MaxConnections <= 0 {
+		errs.add("ssip.limits.max_connections", "must be > 0")
+	}
+	if lim.MaxConnectionsPerClient <= 0 {
+		errs.add("ssip.limits.max_connections_per_client", "must be > 0")
+	}
+	// Binary-SSIP max-frame-size cap (Phase 3.4). Must be > 0 (Load defaults a
+	// missing value to 1 MiB, so a non-positive value here is an explicit
+	// operator override) and must not exceed the 16 MiB hard ceiling.
+	if lim.MaxFrameSize <= 0 {
+		errs.add("ssip.limits.max_frame_size", "must be > 0")
+	} else if lim.MaxFrameSize > MaxFrameSizeCeiling {
+		errs.add("ssip.limits.max_frame_size",
+			"must be <= "+strconv.Itoa(MaxFrameSizeCeiling)+" (16 MiB ceiling), got "+strconv.Itoa(lim.MaxFrameSize))
+	}
+}
+
+func contains(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func containsVoice(haystack []engine.Voice, needle string) bool {
+	for _, v := range haystack {
+		if v.Name == needle {
+			return true
+		}
+	}
+	return false
+}

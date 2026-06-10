@@ -1,0 +1,167 @@
+# voicego.toml — operator-ready voicegod configuration sample (Phase 4.11).
+#
+# This file is the ROOT config voicegod parses (default search path
+# /etc/voicego/voicego.toml; XDG_CONFIG_HOME/voicego/voicego.toml is also probed
+# for non-root operators). It orchestrates the four-engine fleet:
+#
+#   - espeak-ng → latency-tier default (≤30 ms p99 budget per SPEC §1).
+#   - rhvoice   → Russian-native + extended voice variety.
+#   - piper     → quality-tier (opt-in, lazy load — first SPEAK pays ~1.1 s).
+#   - espeak    → legacy compatibility (classic libespeak; disabled by default).
+#
+# Two-file model (SPEC_V2 §5):
+#   voicego.toml   — voicegod orchestrates which engines to spawn.
+#   <engine>.toml  — each plugin's OWN config schema. voicegod NEVER opens it;
+#                    the path here is handed to the plugin via VOICEGO_PLUGIN_CONFIG
+#                    at spawn (SPEC §4.6) and the plugin parses it itself.
+#
+# See docs/CONFIG.md for the full schema reference + migration notes from the
+# Phase-1/2/3 compile-time engine registry to the v2 plugin layout.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [server] — process-level settings (Phase 1, FROZEN).
+# ─────────────────────────────────────────────────────────────────────────────
+[server]
+# log_level: debug | info | warn | error. Default info.
+log_level  = "info"
+# queue_size: bounded per-triple dispatch queue depth. Default 64.
+queue_size = 64
+# pprof_addr: empty disables the pprof HTTP server.
+pprof_addr = ""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [transports.*] — listener configuration (Phase 3, FROZEN).
+# At least one transport must be enabled. The UNIX socket is the Orca-standard
+# local path; TCP is opt-in for cross-host SSIP clients. See docs/TRANSPORTS.md.
+# ─────────────────────────────────────────────────────────────────────────────
+[transports.unix]
+enabled = true
+# Env-expanded at load time; $XDG_RUNTIME_DIR is per-uid (e.g. /run/user/1000).
+path = "$XDG_RUNTIME_DIR/voicego.sock"
+# idle_timeout: unset → infinite for UNIX (Orca/spd-say hold long-lived idle
+# connections over the fs-perm-gated socket). An explicit value is honoured.
+# idle_timeout = "0s"
+# mtls_enabled: opt-in cryptographic peer identity even on UNIX. Default false.
+mtls_enabled = false
+
+[transports.tcp]
+# TCP is OFF by default; enable only for cross-host SSIP clients.
+enabled       = false
+host          = "127.0.0.1"
+port          = 6560
+# idle_timeout: unset → 1h default for TCP (DoS protection: an idle TCP
+# connection must not pin a session goroutine forever).
+# idle_timeout = "1h"
+# plain_allowed: never | loopback_only (default) | subnets | always. When
+# mtls_enabled=true the plain-policy is bypassed (TLS is the authentication).
+plain_allowed = "loopback_only"
+mtls_enabled  = false
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [ssip.limits] — per-transport connection + frame caps (Phase 3, FROZEN).
+# Defaults are sane; set explicit values only when an operator load-tests this.
+# ─────────────────────────────────────────────────────────────────────────────
+[ssip.limits]
+max_connections             = 1000   # per-transport session ceiling
+max_connections_per_client  = 10     # per-peer-identity session ceiling
+max_frame_size              = 1048576  # 1 MiB binary-SSIP frame cap
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [mtls] — process-wide mutual-TLS config (Phase 3, FROZEN).
+# Only consulted when at least one transport sets mtls_enabled = true.
+# See docs/MTLS_SETUP.md for the full cert/CA/revoked-set workflow.
+# ─────────────────────────────────────────────────────────────────────────────
+[mtls]
+# server_cert           = "/etc/voicego/tls/server.crt"
+# server_key            = "/etc/voicego/tls/server.key"
+# ca_path               = "/etc/voicego/tls/ca-bundle.pem"
+# revoked_serials_path  = "/etc/voicego/tls/revoked-serials.txt"
+# revoked_check_interval = "5m"
+# min_tls_version       = "1.3"
+# auto_reload_on_change = true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [defaults] — SSIP request defaults (FROZEN).
+# Applied to incoming SPEAK requests that omit these fields.
+# ─────────────────────────────────────────────────────────────────────────────
+[defaults]
+# engine: the default engine plugin (must resolve to an enabled [[engines.engine]]).
+# espeak-ng is the latency-tier default — fastest first-chunk, the engine Orca's
+# screen-reader UI defaults to.
+engine        = "espeak-ng"
+# language: BCP-47 fallback applied when a request omits voice + language.
+language      = "en"
+# voice: engine-local voice id within the default engine (espeak-ng accepts
+# "en" / "en-us" / etc — see cmd/voicego-engine-espeak-ng/espeak-ng.example.toml).
+voice         = "en"
+# output_module: in-process sink. Must match an [[include.output]] below. The
+# "alsa" sink is the SPEC §9.1 always-loaded compatibility tier.
+output_module = "alsa"
+
+[defaults.params]
+# Wire-shape (SSIP 0..100) defaults before engine.Normalize converts them.
+rate   = 0
+pitch  = 0
+volume = 0
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [engines] — engine-plugin orchestration (SPEC_V2 §5.1, Phase 4.11 final shape).
+#
+# plugin_dir is PREPENDED to the FHS search order (/usr/libexec/voicego,
+# /usr/local/libexec/voicego). The supervisor (internal/plugin) discovers each
+# entry by finding "voicego-engine-<name>" on the resolved search path.
+# ─────────────────────────────────────────────────────────────────────────────
+[engines]
+plugin_dir = "/usr/libexec/voicego"
+
+# espeak-ng — latency-tier default. ~1.6 ms first-chunk, no cold-load.
+[[engines.engine]]
+name     = "espeak-ng"
+enabled  = true
+load     = "eager"   # spawn at boot + validate cascade
+config   = "/etc/voicego/engines/espeak-ng.toml"
+validate = "warn"    # warn-and-exclude on cascade failure (D-V2-3 default)
+
+# rhvoice — ru-native + extra voice variety. ~5 ms steady, ~192 ms cold on
+# first SPEAK after spawn. Eager so the catalogue + a representative voice
+# load is paid at boot, not at first user-visible keypress.
+[[engines.engine]]
+name     = "rhvoice"
+enabled  = true
+load     = "eager"
+config   = "/etc/voicego/engines/rhvoice.toml"
+
+# piper — quality tier, opt-in. Lazy load: the supervisor REGISTERS piper at
+# boot but does NOT spawn until first SPEAK (or a SET OUTPUT_MODULE on the
+# 216-instant path, SPEC §3.1). First SPEAK pays the ~1.1 s onnxruntime cold
+# load; subsequent SPEAKs are ~68 ms first-chunk at num_threads=4. SPEC §13
+# carve-out: piper is exempt from the ≤30 ms p99 latency budget.
+[[engines.engine]]
+name    = "piper"
+enabled = true
+load    = "lazy"
+config  = "/etc/voicego/engines/piper.toml"
+
+# classic espeak — legacy compatibility. OFF by default. Enable when an
+# operator needs libespeak.so.1's voice catalogue / behaviours (different
+# voice names + different punctuation semantics than espeak-ng — see the
+# per-engine config notes). ~30 ms intrinsic first-chunk (slower than
+# espeak-ng; the classic library lacks the ng fast-path).
+[[engines.engine]]
+name    = "espeak"
+enabled = false
+load    = "eager"
+config  = "/etc/voicego/engines/espeak.toml"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [[include.output]] — in-process sink plugins (FROZEN). Sinks stay in-process
+# (RT timing; no subprocess jitter) and are loaded from the operator-supplied
+# config files. ALSA is REQUIRED (SPEC §9.1 always-loaded compat fallback);
+# JACK is the latency-tier sink on the owner's stack (jackd owns hw:1).
+# ─────────────────────────────────────────────────────────────────────────────
+[[include.output]]
+path = "/etc/voicego/outputs/alsa.toml"
+
+# Optional: JACK sink config. Drop in when running on a JACK-managed stack.
+# [[include.output]]
+# path = "/etc/voicego/outputs/jack2.toml"

@@ -1,0 +1,14 @@
+name           = "null"
+output_module  = "null"
+pool_size      = 1
+
+# Engine-specific Extra: path_voices is env-expanded by Load.
+# leftover_string is not touched.
+path_voices     = "$HOME/voices"
+leftover_string = "$HOME/never_expanded"
+data_path       = "$HOME/data"
+
+[params.bounds]
+rate   = { min = 0, max = 100 }
+pitch  = { min = 0, max = 100 }
+volume = { min = 0, max = 100 }

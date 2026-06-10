@@ -1,0 +1,401 @@
+package enginehost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	enginev1 "voicego/pkg/api/engine/v1"
+)
+
+// EngineSpec is one engine the supervisor should manage, derived from
+// voicegod.toml [engines.<name>] (SPEC_V2 §5.1). The supervisor matches Name
+// against discovery; ConfigPath is forwarded to the plugin via
+// VOICEGO_PLUGIN_CONFIG (§4.6) and never opened by the host.
+type EngineSpec struct {
+	Name       string
+	Load       Load
+	ConfigPath string
+}
+
+// Supervisor manages the set of engine plugins: discovery, the per-plugin
+// lifecycle (SPEC_V2 §3), crash/restart (§6), and graceful shutdown (§3). It is
+// the host-side façade the dispatcher (4.4) drives. At 4.3 it is exercised
+// standalone against the stub engine.
+//
+// Lifecycle: New → Boot(ctx) (spawns eager engines, registers lazy ones) →
+// {KickSpawn, EnsureReady, Catalog reads} during operation → Shutdown(ctx)
+// (graceful drain → Shutdown RPC → exit → kill, §3).
+type Supervisor struct {
+	cfg Config
+	log *slog.Logger
+
+	// ctx/cancel scope every plugin manager goroutine. Cancelled by Shutdown.
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // joins all manager goroutines at Shutdown
+
+	mu      sync.RWMutex
+	plugins map[string]*enginePlugin // by <name>
+	closed  bool
+}
+
+// New builds a Supervisor for the given specs, discovering each spec's binary on
+// the search path (SPEC_V2 §4.1). A spec with no discovered binary is an error
+// (the operator enabled an engine that is not installed). Duplicate-in-dir
+// discovery errors (§5.3) surface here. New does NOT spawn anything; call Boot.
+func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) {
+	cfg = cfg.withDefaults()
+	discovered, err := Discover(pluginDir, cfg.Logger)
+	if err != nil {
+		return nil, fmt.Errorf("engine discovery: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Supervisor{
+		cfg:     cfg,
+		log:     cfg.Logger,
+		ctx:     ctx,
+		cancel:  cancel,
+		plugins: make(map[string]*enginePlugin, len(specs)),
+	}
+
+	for _, spec := range specs {
+		d, ok := discovered[spec.Name]
+		if !ok {
+			cancel()
+			return nil, fmt.Errorf("engine %q enabled but no binary %s%s found on search path",
+				spec.Name, binaryPrefix, spec.Name)
+		}
+		p := newEnginePlugin(d, spec.Load, spec.ConfigPath, cfg, &s.wg)
+		s.plugins[spec.Name] = p
+	}
+	return s, nil
+}
+
+// Boot starts every plugin's manager goroutine, eagerly spawning load="eager"
+// engines (blocking until each reaches READY or EXCLUDED) and merely registering
+// load="lazy" engines (SPEC_V2 §3, §3.1). Boot enforces the zero-engines-fatal
+// rule (D-V2-3, §5.3): if, after eager spawn, NO engine is available (every
+// eager engine EXCLUDED and there are no lazy engines that could later serve),
+// Boot returns an error so voicegod refuses to start a server that can never
+// speak.
+//
+// Eager spawns run in PARALLEL (SPEC_V2 §7.1 "in parallel"); Boot waits for all.
+func (s *Supervisor) Boot(ctx context.Context) error {
+	s.mu.RLock()
+	plugins := make([]*enginePlugin, 0, len(s.plugins))
+	for _, p := range s.plugins {
+		plugins = append(plugins, p)
+	}
+	s.mu.RUnlock()
+
+	// Start all manager goroutines first so spawn requests have a receiver.
+	for _, p := range plugins {
+		s.wg.Add(1)
+		go p.manage(s.ctx)
+	}
+
+	// Eager spawn in parallel; collect outcomes.
+	var bootWG sync.WaitGroup
+	for _, p := range plugins {
+		if p.load != LoadEager {
+			p.log.Info("engine registered (lazy); will spawn on first use")
+			continue
+		}
+		bootWG.Add(1)
+		go func(p *enginePlugin) {
+			defer bootWG.Done()
+			client, err := s.ensureReadyOn(ctx, p)
+			if err != nil {
+				// Eager failure is warn-and-exclude (D-V2-3); the manager has
+				// already set EXCLUDED. Logged there; nothing fatal yet.
+				p.log.Warn("eager engine failed boot; excluded", "err", err)
+				return
+			}
+			// Eager engines pay the cold-load NOW (boot) rather than on the first
+			// user keypress: rhvoice voice-data lazy-load ~192ms, piper
+			// onnxruntime handle open ~1.1s, espeak-ng/espeak ~few ms. The fix
+			// drives the existing Synthesize RPC with an empty voice — each
+			// plugin's engine.go falls back to its TOML default_voice (verified
+			// in cmd/voicego-engine-{piper,rhvoice,espeak,espeak-ng}/engine.go),
+			// which loads the handle. Lazy engines are NOT warmed (cold by
+			// design — spawn at first SPEAK).
+			//
+			// Warmup is an OPTIMISATION, not a correctness invariant: a failure
+			// here WARN-logs and the engine stays READY (it will pay the cold-
+			// load at first user SPEAK, matching the pre-warmup behaviour).
+			s.warmup(ctx, p, client)
+		}(p)
+	}
+	bootWG.Wait()
+
+	if !s.anyAvailable() {
+		// No engine can ever serve → boot FATAL (D-V2-3, §5.3). Tear down.
+		s.cancel()
+		s.wg.Wait()
+		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
+	}
+	return nil
+}
+
+// warmupTimeout bounds an individual engine warmup. Piper's onnxruntime cold-
+// load is ~1.1s; 30s leaves wide headroom for slower hosts. If the warmup
+// exceeds this, we abandon it (WARN-log) and the engine stays READY — it will
+// pay the cold-load at first user SPEAK, matching the pre-warmup behaviour.
+const warmupTimeout = 30 * time.Second
+
+// warmup triggers the engine's cold-load by driving the existing Synthesize
+// RPC with an empty voice (the plugin falls back to its TOML default_voice)
+// and a short text, then DISCARDS every PCM chunk. The first call pays the
+// engine's real cold-load (voice-data load / model handle open); subsequent
+// SPEAKs from real clients reuse the now-warm handle.
+//
+// Concurrency: called from Boot's per-engine bootWG goroutine, sequentially
+// AFTER ensureReadyOn returns the *Client. The plugin is READY; this synth
+// goes through normal gRPC like any other Synthesize call.
+//
+// Error handling: every failure path WARN-logs and returns. We do NOT
+// transition the engine state, kill it, or signal Boot — a warmup failure is
+// recoverable at first user SPEAK (the user pays the cold-load instead of
+// boot doing it).
+func (s *Supervisor) warmup(ctx context.Context, p *enginePlugin, client *Client) {
+	wctx, cancel := context.WithTimeout(ctx, warmupTimeout)
+	defer cancel()
+
+	start := time.Now()
+	req := &enginev1.SynthRequest{
+		Text:        "warmup",
+		Voice:       "", // plugin resolves to its TOML default_voice (verified in each engine.go)
+		UtteranceId: "warmup-" + p.disc.Name,
+	}
+	stream, err := client.Synthesize(wctx, req)
+	if err != nil {
+		p.log.Warn("engine warmup synth start failed; engine stays READY (will pay cold-load at first SPEAK)",
+			"err", err, "duration", time.Since(start))
+		return
+	}
+
+	// Drain the stream to EOF, discarding every chunk. The PCM bytes are owned
+	// by the gRPC codec; letting Recv return drops them on the floor (no
+	// per-chunk allocation in this function — the discard is "do nothing with
+	// the returned chunk").
+	for {
+		_, rerr := stream.Recv()
+		if rerr == nil {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			// p.log already carries engine=<name> via cfg.Logger.With (plugin.go).
+			p.log.Info("engine warmed", "duration", time.Since(start))
+			return
+		}
+		// Non-EOF: WARN-log; engine stays READY.
+		p.log.Warn("engine warmup synth failed mid-stream; engine stays READY (will pay cold-load at first SPEAK)",
+			"err", rerr, "duration", time.Since(start))
+		return
+	}
+}
+
+// anyAvailable reports whether at least one engine can serve now or later: a
+// READY/BUSY engine, or a lazy engine still REGISTERED (it may yet spawn). A
+// DEAD/EXCLUDED engine does not count (SPEC_V2 §5.3, D-V2-3).
+func (s *Supervisor) anyAvailable() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.plugins {
+		switch p.getState() {
+		case StateReady, StateBusy:
+			return true
+		case StateRegistered:
+			if p.load == LoadLazy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// KickSpawn triggers a NON-BLOCKING background spawn of a lazy engine (SPEC_V2
+// §3.1) — the primitive the FROZEN 216-instant SET OUTPUT_MODULE path uses (the
+// #2 ruling): SET returns 216 immediately and kicks this so the cold start
+// overlaps the gap before the first SPEAK. It returns immediately; the spawn
+// proceeds on the plugin's manager goroutine. A no-op if the engine is already
+// spawned/spawning/terminal. Returns ErrUnknownEngine for an unknown name.
+func (s *Supervisor) KickSpawn(name string) error {
+	p, err := s.lookup(name)
+	if err != nil {
+		return err
+	}
+	select {
+	case p.spawnReq <- spawnRequest{block: false}:
+	case <-s.ctx.Done():
+		return ErrSupervisorClosed
+	}
+	return nil
+}
+
+// RestartOnWedge signals the manager goroutine of `name` to treat the
+// engine as crashed and restart its subprocess. Used by the dispatcher's
+// BUG 2 bounded-Recv fix (2026-06-05) when stream.Recv exceeds the
+// per-chunk deadline — the CGo wrapper has wedged and a kill+respawn is
+// the only known recovery (verified 2026-06-05: kill espeak-ng pid →
+// supervisor respawn → next SPEAK plays).
+//
+// Non-blocking: send is a select with default so a wedge-storm cannot
+// back up here (the underlying crashCh is cap=1). A successful send is
+// "manager will handle on its next iteration"; a dropped send means a
+// crash is already pending and the next iteration will respawn anyway.
+//
+// Returns ErrUnknownEngine for an unknown name, ErrSupervisorClosed if
+// the supervisor is shutting down. Cached SynthClient in the Router
+// adapter is implicitly invalidated: handleCrash sets p.client=nil and
+// the manager's respawn rebuilds it from scratch; the next EnsureReady
+// returns the FRESH *Client.
+func (s *Supervisor) RestartOnWedge(name string) error {
+	p, err := s.lookup(name)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-s.ctx.Done():
+		return ErrSupervisorClosed
+	case p.crashCh <- fmt.Errorf("dispatcher wedge: stream.Recv exceeded deadline"):
+		s.log.Warn("supervisor: restart-on-wedge requested",
+			slog.String("engine", name))
+		return nil
+	default:
+		// crashCh full → a crash is already queued; respawn is imminent.
+		s.log.Debug("supervisor: restart-on-wedge dropped (crash already queued)",
+			slog.String("engine", name))
+		return nil
+	}
+}
+
+// EnsureReady BLOCKS until the named engine is READY (returning its *Client) or
+// is terminal (returning ErrEngineDead / ErrEngineExcluded), or ctx is done
+// (SPEC_V2 §3.1) — the primitive the SPEAK path uses (the #2 ruling). For a
+// not-yet-spawned lazy engine it triggers the spawn and waits; concurrent
+// EnsureReady calls coalesce onto the single spawn (§3.1, no thundering herd).
+// For a DEAD engine it returns ErrEngineDead immediately (the dispatcher maps it
+// to 503, §1.6, §6).
+func (s *Supervisor) EnsureReady(ctx context.Context, name string) (*Client, error) {
+	p, err := s.lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	return s.ensureReadyOn(ctx, p)
+}
+
+func (s *Supervisor) ensureReadyOn(ctx context.Context, p *enginePlugin) (*Client, error) {
+	resp := make(chan waitRes, 1)
+	select {
+	case p.spawnReq <- spawnRequest{block: true, resp: resp}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.ctx.Done():
+		return nil, ErrSupervisorClosed
+	}
+	select {
+	case res := <-resp:
+		return res.client, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.ctx.Done():
+		return nil, ErrSupervisorClosed
+	}
+}
+
+// State returns the current lifecycle state of the named engine (SPEC_V2 §3),
+// for tests/diagnostics. Returns false for an unknown name.
+func (s *Supervisor) State(name string) (State, bool) {
+	p, err := s.lookup(name)
+	if err != nil {
+		return 0, false
+	}
+	return p.getState(), true
+}
+
+// Catalog returns the cached catalog snapshot for the named engine (SPEC_V2
+// §7.6) — what the SSIP X-/LIST verbs read in 4.11. nil for a never-spawned
+// lazy engine (§7.7); the last-known catalog for a DEAD engine (D-V2-5).
+func (s *Supervisor) Catalog(name string) (*Catalog, bool) {
+	p, err := s.lookup(name)
+	if err != nil {
+		return nil, false
+	}
+	return p.getCatalog(), true
+}
+
+// Engines returns the managed engine names, sorted, for X-ENGINES/LIST
+// OUTPUT_MODULES aggregation (SPEC_V2 §7.2, §7.7 — a lazy engine is listed from
+// boot).
+func (s *Supervisor) Engines() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	names := make([]string, 0, len(s.plugins))
+	for name := range s.plugins {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (s *Supervisor) lookup(name string) (*enginePlugin, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	p, ok := s.plugins[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownEngine, name)
+	}
+	return p, nil
+}
+
+// Shutdown gracefully stops all plugins (SPEC_V2 §3 graceful shutdown). It
+// cancels the supervisor ctx, which makes every manager goroutine run its
+// teardownOnExit (Shutdown RPC → Kill, bounded by the configured timeouts), and
+// waits for them all to exit. Shutdown across plugins is parallel (each manager
+// drains independently); Shutdown returns when all reach exit-or-killed or
+// shutCtx is done. Idempotent.
+//
+// NOTE (4.3 scope): steps 1-2 of §3 (stop routing + drain in-flight SPEAK) are
+// the dispatcher's responsibility (4.4). At 4.3 there is no dispatcher issuing
+// SPEAK, so Shutdown goes straight to per-plugin Shutdown-RPC + Kill. The drain
+// deadline (DrainTimeout) is honoured as the upper bound on the whole teardown.
+func (s *Supervisor) Shutdown(shutCtx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	s.cancel() // every manager observes ctx.Done() → teardownOnExit
+
+	done := make(chan struct{})
+	// Goroutine: one-shot WaitGroup joiner so Shutdown can honour shutCtx.
+	//   owner: Shutdown. stop: s.wg drops to zero (all managers returned).
+	//   observed via done + the select below.
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.log.Info("supervisor shutdown complete")
+		return nil
+	case <-shutCtx.Done():
+		s.log.Warn("supervisor shutdown deadline exceeded; managers still finishing", "err", shutCtx.Err())
+		return shutCtx.Err()
+	}
+}

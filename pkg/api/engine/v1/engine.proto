@@ -1,0 +1,213 @@
+// voicego v2 engine plugin contract.
+//
+// This is the CANONICAL engine.proto for the Layer-2 gRPC contract spoken
+// between voicegod (the gRPC CLIENT) and each voicego-engine-<name> plugin
+// (the gRPC SERVER), over hashicorp/go-plugin. It is the wire realisation of
+// the FROZEN in-process engine.Engine interface.
+//
+// Authoritative spec: docs/SPEC_V2.md §1 (whole), §1.2–§1.5, §1.7.
+//
+// Versioning policy (SPEC_V2 §4.4):
+//   - proto `package` version (v1) tracks the MAJOR contract version.
+//   - EngineInfo.protocol_version is the MAJOR the plugin speaks (== go-plugin
+//     ProtocolVersion); a mismatch is fail-loud-per-plugin (EXCLUDED).
+//   - EngineInfo.protocol_minor is the additive MINOR; effective minor =
+//     min(host, plugin). Adding an optional field / enum value / capability bit
+//     is a MINOR bump. Removing/renaming/repurposing is a MAJOR bump.
+//
+// Generated code is committed alongside this file (engine.pb.go,
+// engine_grpc.pb.go) per the go-plugin project convention. Regenerate with
+// `go generate ./pkg/api/engine/...` (see gen.go).
+
+syntax = "proto3";
+
+package voicego.engine.v1; // package version tracks the MAJOR proto version
+
+option go_package = "voicego/pkg/api/engine/v1;enginev1";
+
+// EngineService is the engine plugin's gRPC surface. voicegod is the client;
+// the plugin is the server (SPEC_V2 §1.1).
+service EngineService {
+  // --- control plane (unary; static post-handshake, cached at boot §1.2) ---
+  rpc GetInfo(Empty) returns (EngineInfo);
+  rpc ListLanguages(Empty) returns (LanguageList);
+  rpc ListVoices(ListVoicesRequest) returns (VoiceList);
+  rpc Validate(ValidateRequest) returns (ValidationResult);
+
+  // --- data plane (server-streaming PCM + interleaved events §2) ---
+  rpc Synthesize(SynthRequest) returns (stream AudioChunk);
+
+  // --- lifecycle ---
+  rpc Cancel(CancelRequest) returns (CancelResult);
+  rpc Shutdown(Empty) returns (Empty);
+}
+
+// Empty is the canonical no-payload message (used by GetInfo/ListLanguages/
+// Shutdown request and Shutdown reply). SPEC_V2 §1.2.
+message Empty {}
+
+// PCMFormat enumerates the raw little-endian PCM encodings engines emit.
+// Mirrors engine.SampleFormat (S16LE, F32LE) exactly (SPEC_V2 §1.4). Adding a
+// format is a MINOR proto bump (additive enum value); the host MUST reject a
+// chunk whose format it does not understand (treat as synth failure §1.6).
+enum PCMFormat {
+  PCM_S16LE = 0; // signed 16-bit LE — espeak, espeak-ng, rhvoice
+  PCM_F32LE = 1; // IEEE-754 32-bit LE — piper native (onnx float output)
+}
+
+// SharingMode mirrors engine.SharingMode (SPEC_V2 §1.3).
+enum SharingMode {
+  SHARING_SHARED = 0;     // one model, per-request inference context (SPEC §6.3 A)
+  SHARING_PER_CLIENT = 1; // engine cannot share; clone per concurrent client
+}
+
+// EngineInfo is the handshake/capability/identity payload returned by GetInfo
+// (SPEC_V2 §1.3). It carries NO param bounds/scale — wire→native param mapping
+// is entirely plugin-internal (§1.7).
+message EngineInfo {
+  // identity
+  string name = 1;            // unique engine id, e.g. "espeak-ng"; MUST equal the
+                              // <name> in the binary "voicego-engine-<name>" (§4.1)
+  string plugin_version = 2;  // semver of the plugin BINARY (build/release version)
+  string library_version = 3; // version of the wrapped TTS lib, e.g. "espeak-ng 1.52"
+
+  // protocol negotiation (§4.4)
+  uint32 protocol_version = 4; // MAJOR of the engine.proto contract this plugin speaks
+  uint32 protocol_minor = 5;   // MINOR (additive features) the plugin supports
+  string sdk_version = 6;      // pkg/sdk/engine version the plugin was built against (§4.5)
+
+  Capabilities caps = 7;
+
+  // default PCM the engine emits when a voice does not override it (§2.1).
+  // Per-voice rates (piper) override via Voice.sample_rate; per-chunk rate is
+  // still authoritative on the wire (§2).
+  PCMFormat default_format = 8;
+
+  // v2.0.3 (Bug #6): plugin's per-config defaults. Read by the plugin from its
+  // VOICEGO_PLUGIN_CONFIG TOML and reported back so voicegod can do
+  // catalog-aware fallback resolution at SPEAK time (SPEC_V2 §1.7 amendment —
+  // voicegod can substitute a valid voice/language before dispatch when the
+  // client's request would otherwise produce a 502 from an opaque C library
+  // NULL — e.g. RHVoice_new_message returning NULL for an unknown voice).
+  // Empty strings mean "no override; voicegod falls back to the global
+  // [defaults] section".
+  // ADDITIVE MINOR (§4.4): ProtocolMinor bumps to 1.
+  string default_voice = 9;
+  string default_language = 10;
+}
+
+// Capabilities mirrors engine.EngineCaps' behavioural bits (SPEC_V2 §1.3).
+message Capabilities {
+  bool supports_cancel = 1;      // honours Cancel(utterance_id) mid-stream
+  bool supports_index_marks = 2; // emits IndexMark events (espeak-ng: true)
+  bool supports_ssml = 3;        // accepts SynthRequest.ssml = true
+  bool supports_progress = 4;    // emits Progress events
+  bool reentrant_synthesis = 5;  // safe to run >1 Synthesize stream concurrently
+  SharingMode sharing_mode = 6;  // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+}
+
+// Language describes one BCP-47 language the engine supports. Returned in
+// LanguageList by ListLanguages (SPEC_V2 §1.2, §7.1).
+message Language {
+  string code = 1; // BCP-47 tag, e.g. "en-US"
+  string name = 2; // human-readable name, optional
+}
+
+message LanguageList {
+  repeated Language languages = 1;
+}
+
+// ListVoicesRequest narrows ListVoices to one language ("" = all voices),
+// mirroring engine.Engine.Voices(ctx, lang) (SPEC_V2 §1.1).
+message ListVoicesRequest {
+  string language = 1; // BCP-47 filter; "" = all voices
+}
+
+// Voice mirrors engine.Voice plus a per-voice native sample_rate (piper's
+// per-voice rate, SPEC_V2 §1.3 note). sample_rate = 0 means "use the engine
+// default_format rate"; the per-chunk AudioChunk.sample_rate is still
+// authoritative on the wire (§2.1).
+message Voice {
+  string name = 1;        // engine-local voice identifier
+  string language = 2;    // BCP-47 language tag
+  string variant = 3;     // optional sub-voice tag; "" if none
+  string gender = 4;      // "male" | "female" | "" if engine doesn't expose it
+  uint32 sample_rate = 5; // per-voice native rate (Hz); 0 = engine default
+}
+
+message VoiceList {
+  repeated Voice voices = 1;
+}
+
+// ValidateRequest drives the cascade validation (SPEC_V2 §7.1). Empty
+// voice+language = "validate the engine overall".
+message ValidateRequest {
+  string voice = 1;
+  string language = 2;
+}
+
+// ValidationResult is the cascade check reply (SPEC_V2 §7.1).
+message ValidationResult {
+  bool valid = 1;
+  string detail = 2;          // human-readable reason when !valid (logged, not on SSIP wire)
+  repeated string missing = 3; // e.g. ["data_path /usr/share/RHVoice not found"]
+}
+
+// SynthRequest is the input to the Synthesize server-stream (SPEC_V2 §1.5).
+// rate/pitch/volume are the SSIP WIRE scale (-100..100), forwarded VERBATIM;
+// the plugin maps them to native units internally (§1.7) — voicegod never
+// clamps/scales/converts them.
+message SynthRequest {
+  string text = 1;        // de-SSML'd / escape-normalised IF ssml=false; raw SSML IF ssml=true
+  string voice = 2;       // engine-local voice id (post host-side resolution)
+  string language = 3;    // BCP-47; may be "" if voice fully implies it
+  int32 rate = 4;         // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  int32 pitch = 5;        // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  int32 volume = 6;       // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
+  bool ssml = 7;          // text is SSML (SET SSML_MODE on)
+  string utterance_id = 8; // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
+  string punctuation = 9; // "none"|"some"|"most"|"all" (SSIP PUNCTUATION); engine may ignore
+  bool spelling = 10;     // SSIP SPELLING mode
+}
+
+// AudioChunk is one frame of the Synthesize stream (SPEC_V2 §1.5). A chunk MAY
+// carry PCM, OR an event, OR both. sample_rate/channels/format ride EVERY
+// chunk (the core v2 change: format is no longer pinned at sink.Open).
+message AudioChunk {
+  bytes pcm = 1;          // raw little-endian PCM in `format` at `sample_rate`
+  uint32 sample_rate = 2; // Hz — AUTHORITATIVE per chunk (§2.1); sink resamples
+  uint32 channels = 3;    // 1 = mono (all current engines)
+  PCMFormat format = 4;
+  uint64 timestamp_us = 5; // engine PCM-time of this chunk's first sample, microseconds
+                           // from synthesis start (for latency instrumentation, §10)
+
+  // interleaved events — a chunk MAY carry PCM, OR an event, OR both.
+  // An event chunk with empty pcm signals an event at the current stream position.
+  oneof event {
+    IndexMark mark = 10;   // SSML <mark name=.../> reached
+    Progress progress = 11; // optional coarse progress
+  }
+}
+
+// IndexMark mirrors engine.Mark (SPEC_V2 §1.5, §2.4).
+message IndexMark {
+  string name = 1;       // user-supplied mark id → SSIP 700 INDEX_MARK <name>
+  uint32 pcm_offset = 2; // byte offset into THIS chunk's pcm where the mark fires;
+                         // 0 with empty pcm = "fires at current stream position"
+}
+
+// Progress is an optional coarse progress event (SPEC_V2 §1.5, §2.4).
+message Progress {
+  uint32 percent = 1; // 0..100 coarse
+}
+
+// CancelRequest names the in-flight utterance to cooperatively cancel
+// (SPEC_V2 §2.3). Capability-gated by Capabilities.supports_cancel.
+message CancelRequest {
+  string utterance_id = 1;
+}
+
+// CancelResult reports whether the engine accepted the cancel (SPEC_V2 §2.3).
+message CancelResult {
+  bool accepted = 1; // false if utterance_id unknown/already done
+}

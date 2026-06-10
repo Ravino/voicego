@@ -1,0 +1,52 @@
+# voicego ALSA sink config (Phase 2, FROZEN; included from voicego.toml's
+# [[include.output]] list). This is an in-process sink (RT timing; no subprocess
+# jitter — sinks stay in-process per the Phase-2 architectural decision).
+#
+# The ALSA sink is the SPEC §9.1 always-loaded compatibility tier: voicegod
+# REFUSES to start without it (config.Validate enforces this). On the owner's
+# stack the ALSA-default device is dmix → snd-aloop → alsa_in → jackd, giving
+# real ~50-150 ms — sufficient for compat, not the latency tier (use JACK for
+# that — see plugins/output/jack2 + a parallel jack2.toml include).
+#
+# Schema: see plugins/output/alsa/config.go.
+
+name = "alsa"
+
+# device: the ALSA PCM device name passed to snd_pcm_open AS-GIVEN.
+# "default" is the user-facing logical device (system asound.conf wires it
+# through plug/dmix → the host's audio routing). Raw "hw:N,M" is NOT recommended
+# unless the operator owns the device exclusively (jackd-owned hw:1 on the
+# owner's box is exclusive — DO NOT target it here).
+device = "default"
+
+# period_us: target hardware period in microseconds. Default 10000 (10 ms).
+# The backend may snap to a nearby value the device supports.
+period_us = 10000
+
+# buffer_us: target ring buffer in microseconds. Default 30000 (30 ms).
+buffer_us = 30000
+
+# max_chunk_frames: caps the largest per-Write input chunk the Variant C
+# resample front-stage will see (sizes the resampler's input + output buffers
+# ONCE at Open so process() stays zero-alloc on the hot path). Default 65536.
+#
+# The SDK chunker (pkg/sdk/engine/chunker.go) guarantees that every AudioChunk
+# the sink sees is ≤ ~441 frames at 22050 Hz (the §2.2 ~20 ms target slice
+# size), regardless of how large the engine's internal callback buffer is —
+# piper-VITS hands a whole sentence (21000–27000 samples at 16 kHz) to the SDK
+# in one WritePCM, but the chunker re-frames it before any chunk hits the
+# gRPC stream. So this ceiling is DEFENSE-IN-DEPTH — a backstop for a
+# hypothetical non-conforming engine that bypasses the SDK chunker — NOT the
+# load-bearing size guarantee. With the conforming SDK in this tree it is
+# never approached. The cap sizes a working buffer ONCE at Open, NOT per call,
+# so the larger ceiling costs ~512 KiB resident scratch and zero per-chunk CPU.
+# Operators usually do NOT need to override this default.
+max_chunk_frames = 65536
+
+# headroom_db: anti-clip attenuation applied to the S16LE PCM in the writer's
+# write path before snd_pcm_writei. ALSA-only (JACK's float SRC gets the
+# headroom for free). espeak at amplitude 200 (wire volume 100) is a ~0 dBFS
+# rail-level signal with no headroom; the integer plug-SRC overshoots and
+# clicks without this attenuation. Default 3.0 dB. See ALSA_ARTIFACTS.md
+# Artifact 1 for the empirical reasoning. 0 disables scaling entirely.
+headroom_db = 3.0

@@ -1,0 +1,142 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Config is the espeak-ng plugin's OWN config schema (SPEC_V2 §4.6, §5.2 — the
+// plugin owns its config entirely; voicegod never parses this). It is read from
+// the path in VOICEGO_PLUGIN_CONFIG as TOML. Every field is optional with a
+// documented default so an empty/absent file yields a working engine on the
+// default espeak-ng data location.
+type Config struct {
+	// VoiceDataPath is the espeak-ng data directory passed to
+	// espeak_ng_InitializePath. On THIS host espeak-ng-data lives at
+	// /usr/lib/x86_64-linux-gnu/espeak-ng-data (NOT /usr/share). Empty selects
+	// libespeak-ng's compiled-in default location.
+	VoiceDataPath string `toml:"voice_data_path"`
+
+	// DefaultVoice is the espeak-ng internal voice name loaded when a
+	// SynthRequest carries no voice (e.g. "default", "english-us"). Empty keeps
+	// espeak-ng's built-in default.
+	DefaultVoice string `toml:"default_voice"`
+
+	// DefaultLanguage is advertised + used as the fallback wire language when a
+	// request omits both voice and language. Empty leaves it unset.
+	DefaultLanguage string `toml:"default_language"`
+
+	// BuflenMS is espeak-ng's internal synth chunk size passed to
+	// espeak_ng_InitializeOutput. Default 0 → espeak-ng's own default.
+	BuflenMS int `toml:"buflen_ms"`
+
+	// WordGap is the inter-word gap in 10ms units (espeakWORDGAP). 0 = default.
+	WordGap int `toml:"word_gap"`
+
+	// Punctuation maps to espeakPUNCTUATION: "none"|"all"|"some". Empty = none
+	// (espeak default). "some" uses the engine's punctuation list.
+	Punctuation string `toml:"punctuation"`
+
+	// Capitals maps to espeakCAPITALS: 0=none, 1=sound, 2=spelling, >2 = pitch
+	// raise by that amount. Default 0.
+	Capitals int `toml:"capitals"`
+
+	// VoiceSet selects the variant overlay set espeak-ng exposes through
+	// X-VOICES (and therefore Orca's Voice-Family dropdown). Two values:
+	//
+	//   "full" (default) — every !v/ variant on disk (~104 names per
+	//     language), giving 1 base + ~104 variants = ~105 entries per
+	//     language. The owner's directive (2026-06-08, "не полный, ставь
+	//     back"): the curated default was wrong — the long-tail variants
+	//     (Alex, Annie, Henrique, kaukovalta, etc.) are useful and must
+	//     be visible by default. Total catalog ≈ 14k entries; the O(1)
+	//     hasVoice/listVoices path in catalog.go keeps Validate fast even
+	//     at that scale.
+	//   "curated" — a ~20-name allowlist of high-value variants (m1..m7,
+	//     f1..f5, klatt family, whisper/whisperf, Storm). Opt-in for users
+	//     who explicitly want Orca's Voice-Family dropdown trimmed.
+	//
+	// Empty or unrecognised → "full".
+	VoiceSet string `toml:"voice_set"`
+}
+
+// parsedConfig is the validated, type-converted config the engine consumes.
+type parsedConfig struct {
+	voiceDataPath   string
+	defaultVoice    string
+	defaultLanguage string
+	buflenMS        int
+	wordGap         int
+	punctuation     int // espeakPUNCTUATION native value
+	capitals        int
+	voiceSet        string // "full" (default) | "curated"
+}
+
+// voice_set tokens. Keep the strings stable — voicegod operators may grep
+// configs for them.
+const (
+	voiceSetCurated = "curated"
+	voiceSetFull    = "full"
+)
+
+// espeak-ng native PUNCTUATION values (speak_lib.h espeak_PUNCT_TYPE).
+const (
+	punctNone = 0
+	punctAll  = 1
+	punctSome = 2
+)
+
+// loadConfig reads + parses the plugin config from path (the
+// VOICEGO_PLUGIN_CONFIG value). An empty path yields all defaults so the plugin
+// is runnable with no config. A present-but-broken file is an init error that
+// must prevent the handshake (main exits before Serve).
+func loadConfig(path string) (*parsedConfig, error) {
+	c := Config{}
+	if path != "" {
+		if _, err := toml.DecodeFile(path, &c); err != nil {
+			return nil, fmt.Errorf("%w: parsing %q: %w", ErrConfig, path, err)
+		}
+	}
+	return c.normalize()
+}
+
+func (c Config) normalize() (*parsedConfig, error) {
+	if c.BuflenMS < 0 {
+		return nil, fmt.Errorf("%w: buflen_ms must be >= 0, got %d", ErrConfig, c.BuflenMS)
+	}
+	if c.WordGap < 0 {
+		return nil, fmt.Errorf("%w: word_gap must be >= 0, got %d", ErrConfig, c.WordGap)
+	}
+	if c.Capitals < 0 {
+		return nil, fmt.Errorf("%w: capitals must be >= 0, got %d", ErrConfig, c.Capitals)
+	}
+	p := &parsedConfig{
+		voiceDataPath:   c.VoiceDataPath,
+		defaultVoice:    c.DefaultVoice,
+		defaultLanguage: c.DefaultLanguage,
+		buflenMS:        c.BuflenMS,
+		wordGap:         c.WordGap,
+		capitals:        c.Capitals,
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
+	case "", "none":
+		p.punctuation = punctNone
+	case "all":
+		p.punctuation = punctAll
+	case "some":
+		p.punctuation = punctSome
+	default:
+		return nil, fmt.Errorf("%w: punctuation %q (want none|some|all)", ErrConfig, c.Punctuation)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.VoiceSet)) {
+	case "", voiceSetFull:
+		p.voiceSet = voiceSetFull
+	case voiceSetCurated:
+		p.voiceSet = voiceSetCurated
+	default:
+		return nil, fmt.Errorf("%w: voice_set %q (want full|curated)", ErrConfig, c.VoiceSet)
+	}
+	return p, nil
+}

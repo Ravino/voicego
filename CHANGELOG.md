@@ -1,0 +1,352 @@
+# voicego — Changelog
+
+## v2.0.4 (in flight) — W6 SSIP read/write robustness
+
+Two release-blockers surfaced by daily real-Orca use (gorca select-all
+on a long buffer) and a code re-audit of the session writer path:
+
+- **FINDING #1 (fixed)**: the per-session `bufio.NewReader(conn)` used
+  the default 4 KiB buffer, so a single-line `SPEAK` payload >4 KiB
+  triggered `bufio.ErrBufferFull` inside `ssip.Reader.ReadData`'s
+  `ReadSlice('\n')` and tore the connection down with no SSIP reply.
+  The buffer is now sized to `srv.maxFrameSize` (1 MiB by default,
+  config-controlled), floor `minReaderBufferSize = 64 KiB`. Test:
+  `TestSessionReader_AcceptsLargeSPEAKLine` (`internal/server`,
+  100 KiB body, asserts 225 OK MESSAGE QUEUED).
+
+- **FINDING #2 (fixed)**: `session.enqueueWrite` blocked when
+  `writeCh` (cap 32) was full and `writeClose` was still open, in
+  violation of the `dispatch.EventSink` MUST-NOT-BLOCK contract (the
+  callbacks `OnBegin/OnEnd/OnCancel/OnIndexMark/OnError` fire from
+  triple-worker goroutines). A stalled SSIP reader on the client side
+  would back-pressure the writer goroutine, fill `writeCh`, and wedge
+  every dispatcher callback for the affected session — eventually the
+  whole dispatcher. `enqueueWrite` now uses `select { default: }` and
+  records the drop on an atomic counter (`session.WritesDropped()`)
+  with a rate-limited warn log (≤1 per `dropLogRateLimit`). Tests:
+  `TestSession_EnqueueWriteNeverBlocks`,
+  `TestSession_EnqueueWrite_DropLogRateLimited`.
+
+- **FINDING #3 (documented, not fixed)**: on the ALSA fallback sink
+  through `snd-aloop` with a rate-paced consumer, `snd_pcm_drain` /
+  `snd_pcm_wait` never reports drained, so `OnEnd` fires later than
+  the synth-lifecycle contract (SPEC_V2 §2.4) intends. JACK is the
+  production sink and Drain returns promptly via JACK's port-disconnect
+  signal, so the owner-facing impact is on the compat-tier ALSA path
+  only. The architectural fix is to emit `OnEnd` BEFORE `sink.Drain`
+  (BEGIN/END are synth-lifecycle, not playback-lifecycle, per
+  SPEC_V2 §2.4) — tracked for the next release, **not** a v2.0.4
+  blocker.
+
+Production binary (`pid 978887`) was NOT redeployed in this round;
+the fixes ship at owner discretion.
+
+## v2.0.3 — Fix #2 — catalog-aware fallback resolution at SPEAK time
+
+Real-Orca testing 2026-05-31 (after voicego-orca dev7 fixes shipped)
+turned up a silent-stall class of bug at the Orca → voicego boundary
+that no synthetic test had caught: Orca's cross-engine voice routing
+sent ESpeak-NG's catalogue voice name `Russian` to the rhvoice plugin
+(whose voices are person names like `Aleksandr`, `Anna`, `Elena`,
+`Irina` — `Russian` is not a voice profile there).
+`RHVoice_new_message` returned NULL, voicegod replied 502, and the
+blind owner heard nothing.
+
+### What changed
+
+voicegod now validates the resolved (engine, language, voice) triple
+against the engine plugin's catalogue before building
+`dispatch.Request` in `enqueueSpeak`. When the engine's catalogue
+does not contain the resolved language or voice AND the plugin has
+reported a non-empty `DefaultLanguage` / `DefaultVoice` in
+`EngineInfo`, voicegod substitutes the plugin's documented default
+before dispatch. Engine selection is left alone — only the
+voice/language axes the engine plugin already documents as its
+fallbacks are touched.
+
+This is a deliberate **amendment to SPEC_V2 §1.7**. The §1.7 rule —
+"the plugin owns all clamping/native mapping; voicegod does NOT clamp
+or scale here" — still stands for wire params (rate/pitch/volume).
+But voicegod now DOES substitute voice/language at SPEAK time when
+the plugin's own catalogue says the client's pick would 502 (or NULL
+from a C library wrapper). The substitution uses the SAME defaults
+the plugin already documents in its own TOML
+(`~/.config/voicego/engines/<engine>.toml` →
+`default_voice` / `default_language`); voicegod is not inventing
+fallback policy, just enforcing what the plugin already declared.
+
+### Wire-visible behaviour changes
+
+- A `SPEAK` whose resolved voice is unknown to the chosen engine no
+  longer 502s when the plugin has reported a `default_voice`. It
+  reaches synthesis with the plugin's default voice and the SSIP
+  reply chain is `230 OK RECEIVED` → `225 OK MESSAGE QUEUED` →
+  audio. The substitution is logged at Debug
+  (`voicegod: voice not in engine catalog; falling back to plugin
+  default`).
+- A `SPEAK` whose resolved language is unknown to the chosen engine
+  follows the same path against `default_language`.
+- A `SET VOICE` / `SET LANGUAGE` to an unknown value still succeeds
+  (the SSIP wire does not validate catalogue at SET; SPEC_V2 §1.7
+  keeps engine-internal mapping plugin-side). The substitution
+  happens at SPEAK time, not SET time.
+- The fallback does NOT fire for a voice/language that IS in the
+  catalogue — legitimate selections are passed through unchanged.
+
+### Protocol
+
+- `engine.proto`: `EngineInfo` gains optional
+  `default_voice = 9` and `default_language = 10`. ADDITIVE MINOR
+  (§4.4): `ProtocolMinor` 0 → 1. A v1.0 plugin reports empty
+  strings here and voicegod falls back to its global
+  `[defaults]` section — fully backward compatible.
+- All five engine plugins (espeak, espeak-ng, rhvoice, piper, stub)
+  populate the new fields from their own
+  `VOICEGO_PLUGIN_CONFIG` TOML.
+- `cmd/voicego-engine-rhvoice/backend_real.go`: the residual
+  "RHVoice_new_message returned NULL" error now reads
+  "unknown voice or unsynthesisable input" — the unknown-voice
+  case is caught upstream of dispatch now, so when this fires
+  in v2.0.3+ it is the genuine-synth-failure case.
+
+### Why this matters (blind owner critical)
+
+The pre-v2.0.3 behaviour — "plugin owns the catalogue; voicegod
+forwards verbatim" — was philosophically correct (SPEC_V2 §1.7) but
+operationally catastrophic for a blind owner whose only feedback
+channel is the speech that just did not happen. Cross-engine voice
+routing in Orca + voicego-orca is a real-world configuration the
+host cannot make go away by spec. Catching the unknown-voice case
+in voicegod (using the plugin's OWN declared defaults) closes the
+silent-stall surface without giving voicegod any new authority it
+should not have.
+
+---
+
+## v2.0.2 — 2026-05-29 — BREAKING
+
+Single sharp cut: rename the espeak-ng engine identifier from `espeakng`
+(the v2.0.1-and-earlier wire) to `espeak-ng` (the speech-dispatcher
+canonical). No alias map, no backward-compatibility layer, no deprecation
+warning that continues. A legacy `voicegod.toml` FATALs at startup with a
+copy-pasteable migration message; a runtime SSIP client that sends the
+legacy name receives `422 ERR COULDN'T SET OUTPUT MODULE` at SET time.
+
+### Why this matters (blind owner critical)
+
+voicego is consumed by Orca through the `voicego-orca` Python plugin.
+Orca's voice-routing tables follow the speech-dispatcher canonical naming
+convention, which for the espeak-ng module is `espeak-ng` (with hyphen).
+Before v2.0.2 voicego advertised `espeakng` in `X-ENGINES` and
+`LIST OUTPUT_MODULES`, so Orca's Russian voice routing — owner's primary
+language — landed on a module name voicego did not recognise, causing
+silent SPEAK stalls the blind owner could not diagnose without sighted
+help. v2.0.2 takes the rename in one cut to close the architectural debt
+permanently and prevent a multi-year alias-map maintenance burden.
+
+### Wire-visible behaviour changes
+
+- `X-ENGINES` emits `espeak-ng`. The string `espeakng` is no longer
+  advertised on any path.
+- `LIST OUTPUT_MODULES` emits `espeak-ng`. Same.
+- `SET OUTPUT_MODULE espeak-ng` succeeds with `216 OK OUTPUT MODULE SET`.
+- `SET OUTPUT_MODULE espeakng` (or any other unknown engine name) is
+  refused AT SET TIME with `422 ERR COULDN'T SET OUTPUT MODULE: unknown
+  module "..."; known modules: ...`. Prior to v2.0.2 voicegod replied
+  `216 OK` to ANY engine name and surfaced the failure as a `502` at
+  SPEAK time; that was owner-friendly for "lazy engine warming up" but
+  catastrophic for "obsolete name typo" because the misconfiguration
+  hid until the moment speech was actually needed.
+
+  This is a deliberate narrowing of the FROZEN-wire contract documented at
+  `internal/server/session.go:cmdSet:OUTPUT_MODULE`. Speech-dispatcher
+  upstream itself accepts any name at SET and surfaces failure at SPEAK;
+  v2.0.2 diverges from upstream on this point to give a blind operator the
+  loudest possible feedback on a stale config.
+
+  Wire response details:
+
+  - Code 422 is a pre-existing voicego divergence from upstream
+    speech-dispatcher (which uses 312 for ERR_COULDNT_SET_OUTPUT_MODULE
+    — see refs/speech-dispatcher/src/server/msg.h:120). The 422 constant
+    predates this commit and is consistent across voicego's COULDNT_SET_*
+    code family (4xx series, while upstream uses 3xx). Wire phrase
+    "ERR COULDN'T SET OUTPUT MODULE" matches upstream verbatim.
+  - This v2.0.2 release does NOT change the numeric code — it changes
+    WHEN that code is emitted (fail-fast on SET vs deferred to SPEAK).
+    Full 4xx-vs-3xx canonicalization is tracked as a candidate for
+    v2.1.0 (see docs/WIRE_DIVERGENCES.md).
+
+  Empty value preserved as deferred lookup: SET OUTPUT_MODULE with an
+  empty value still replies 216 OK and clears any prior selection so a
+  subsequent SPEAK falls through to [defaults].engine. This matches
+  upstream speech-dispatcher semantics and is the path
+  voicego-orca's "reset to default engine" intent relies on.
+
+### Startup behaviour change
+
+- A `voicegod.toml` containing `engine = "espeakng"` under `[defaults]`
+  OR `name = "espeakng"` under any `[[engines.engine]]` block now causes
+  voicegod to EXIT non-zero AT STARTUP with this exact stderr message:
+
+  ```
+  FATAL: engine name 'espeakng' renamed to 'espeak-ng' in voicego v2.0.2.
+  Update your voicegod.toml:
+    [defaults] engine = "espeak-ng"
+    [[engines.engine]] name = "espeak-ng"
+  See CHANGELOG.md for migration details.
+  Offending field(s):
+    <one path per hit, e.g. defaults.engine, engines.engine[0].name>
+  ```
+
+  No auto-rewrite. No deprecation warning that continues. The blind
+  owner debugging a silent speech stall through journald MUST get an
+  unambiguous "your config is wrong, here's exactly what to change"
+  message that survives even when speech itself is broken. The fatal
+  block is FROZEN-format: a recital of the message (e.g. via spd-say
+  through the owner's fallback speech path) must remain stable across
+  releases.
+
+### Migration
+
+1. Edit `voicegod.toml`:
+
+   ```
+   [defaults]
+   engine = "espeak-ng"
+
+   [[engines.engine]]
+   name = "espeak-ng"
+   config = "/etc/voicego/engines/espeak-ng.toml"
+   ```
+
+2. Rebuild + install the plugin binary under its new name:
+
+   ```
+   make engine-espeak-ng-real
+   make install-engine-espeak-ng
+   ```
+
+3. (Optional, owner-only step) The old binary
+   `/usr/libexec/voicego/voicego-engine-espeakng` (or
+   `~/.local/libexec/voicego/voicego-engine-espeakng`) is now orphaned.
+   Remove it manually — voicegod will not find it via its discovery
+   path (which keys on the canonical name) but leaving it on disk
+   wastes space.
+
+4. (Optional) Rename the per-plugin TOML
+   `/etc/voicego/engines/espeakng.toml` to
+   `/etc/voicego/engines/espeak-ng.toml` and update the
+   `config = "..."` line accordingly. The plugin reads whatever path
+   the host hands it via `VOICEGO_PLUGIN_CONFIG`, so the filename is
+   cosmetic — but consistency with the new identifier is recommended.
+
+5. Restart voicegod. Verify the rename took:
+
+   ```
+   echo -e 'HELLO\r\nLIST OUTPUT_MODULES\r\nQUIT\r\n' | \
+     spd-say --module espeak-ng --pipe-mode /dev/stdin
+   ```
+
+   The reply must include `espeak-ng` and MUST NOT include `espeakng`.
+
+### No backward compatibility
+
+There is no alias from `espeakng` → `espeak-ng` anywhere in the stack.
+The identifier is a unique plugin discovery key; an alias map would
+break that invariant and force every later layer (X- introspection,
+catalog snapshot, supervisor lifecycle) to handle two names for the
+same thing forever. Single sharp cut.
+
+## v2.0.1 — 2026-05-29
+
+Patch release. Fixes the speech-dispatcher Python lib handshake — voicego
+is now drop-in compatible with any speechd-based client (Orca plugin,
+speechd-up, custom `speechd.SSIPClient` users).
+
+### Fixed
+
+- **`HISTORY GET CLIENT_ID` handler.** Added the one HISTORY sub-form
+  the `speechd` Python library issues during `SSIPClient` construction.
+  Before v2.0.1 voicego replied to `HISTORY <anything>` with a single-
+  line `299 OK BUT NOT IMPLEMENTED`; speechd's `_initialize_connection`
+  then evaluated `int(data[0])` on an empty tuple and raised
+  `IndexError: tuple index out of range`, breaking *every* speechd
+  Python client (Orca's voicego-orca plugin, speechd-up, and any other
+  `SSIPClient` user) at the very first init step.
+
+  v2.0.1 replies with the upstream-byte-stable two-line frame:
+
+  ```
+  C: HISTORY GET CLIENT_ID
+  S: 245-<client_id>
+  S: 245 OK CLIENT ID SENT
+  ```
+
+  `client_id` is the session's existing stable `s.id` (the uint64 minted
+  by `srv.ids.NextClientID()` at session construction) — same value
+  across repeated GETs on the same connection, strictly different
+  between sessions. Reply code `245` matches speech-dispatcher's
+  `C_OK_CLIENT_ID` exactly (`refs/speech-dispatcher/src/server/msg.h`).
+  Discovered during voicego-orca plugin (Phase 5) development.
+
+  Every other HISTORY sub-form (`GET CLIENT_LIST`, `GET LAST`, `SORT`,
+  cursor ops, `SET ...`) keeps the pre-v2.0.1 `299` catch-all so
+  libspeechd enumeration paths still survive.
+
+### Tests
+
+- Unit: `TestSession_HistoryGetClientIDWireFormat` (asserts the exact
+  two-line `245-<id>` / `245 OK CLIENT ID SENT` wire), `…Idempotent`
+  (same connection → same id), `…UniquePerSession` (two sessions →
+  different ids). `TestSession_HistoryStub` extended to cover all
+  other HISTORY sub-forms still returning `299`.
+- Integration: `TestSpeechdPython_HistoryGetClientID` shells to
+  `/usr/bin/python3` with `import speechd; speechd.SSIPClient(...)`
+  pointed at a real booted voicegod (the stub-engine harness). Asserts
+  the SSIPClient INITIALISES successfully (the IndexError regression),
+  then drives an `X-ENGINES` enumeration over the same connection to
+  prove voicego-orca's `get_speech_servers` path is unblocked. This
+  test is the load-bearing regression guard for the v2.0.1 bug — any
+  future change to the HISTORY dispatch path that breaks the speechd
+  init handshake will fail it.
+
+### speechd init scan
+
+`speechd.SSIPClient._initialize_connection` (Debian 13
+`/usr/lib/python3/dist-packages/speechd/client.py:605-619`) sends the
+following commands during construction. Each was inventoried against
+voicego's session dispatch:
+
+| Command | voicego status |
+|---|---|
+| `SET self CLIENT_NAME <user>:<name>:<component>` | supported (208) |
+| `HISTORY GET CLIENT_ID` | **fixed in v2.0.1** (245) |
+| `SET self NOTIFICATION index_mark on` | supported (220) |
+| `SET self NOTIFICATION begin on` | supported (220) |
+| `SET self NOTIFICATION end on` | supported (220) |
+| `SET self NOTIFICATION cancel on` | supported (220) |
+| `SET self NOTIFICATION pause on` | supported (220) |
+| `SET self NOTIFICATION resume on` | supported (220) |
+
+No other speechd init commands exist on this version of the Python
+library; the handshake is complete with the v2.0.1 fix.
+
+### Compatibility
+
+- FROZEN-wire contract preserved: no existing reply code changes; the
+  one new wire path (`245-<id>` / `245 OK CLIENT ID SENT`) reproduces
+  speech-dispatcher byte-for-byte. A stock libspeechd / spd-say client
+  that never issues `HISTORY GET CLIENT_ID` is byte-identical to v2.0.
+- `voicegod` ZERO-TTS-libs linkage invariant preserved (verified via
+  `make verify-ldd`).
+- All v2.0 (4.0–4.15) tests still pass.
+
+---
+
+## v2 — 2026-05-25
+
+See git tag `voicego-phase4-pivot-complete`. Subprocess-per-engine
+plugin architecture, four real engines (espeak-ng, RHVoice, piper,
+classic espeak), binary-level crash isolation. Detailed notes in
+`AUDIT.md` and the `voicego v2 — phase 4 pivot complete` commit body.

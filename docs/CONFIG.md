@@ -1,0 +1,259 @@
+# voicego Configuration Reference (Phase 4.11)
+
+This document is the schema reference for `voicego.toml`, the root configuration
+file `voicegod` parses. It is the operator-facing complement to `SPEC_V2.md` §5
+("Configuration model"), with the empirical numbers and per-engine positioning
+from the Phase-4 plugin rollout (4.7–4.10).
+
+For a working starting point see `configs/voicego.toml.example`; the per-engine
+plugin configs are in `configs/engines/`. The default deployed paths used by the
+sample (`/etc/voicego/voicego.toml`, `/etc/voicego/engines/<name>.toml`,
+`/etc/voicego/outputs/<sink>.toml`) match a normal Debian-style install.
+
+---
+
+## 1. Two-file model (what owns what)
+
+voicego v2 splits configuration into **two files with two owners**:
+
+| File | Owner | Parsed by |
+|---|---|---|
+| `voicego.toml` | voicegod | voicegod (`internal/config`) |
+| `<engine>.toml` (per engine) | the plugin author | the plugin binary |
+
+`voicegod` parses `voicego.toml` and from it learns, for each engine: is it
+enabled, eager or lazy, and **the path to its own config file**. That is the
+entire extent of voicegod's knowledge of any engine's configuration.
+
+`voicegod` **never opens, parses, or validates** an engine's own config. It
+hands the path to the plugin via the `VOICEGO_PLUGIN_CONFIG` environment
+variable at spawn (SPEC_V2 §4.6); the plugin reads it itself with a standard
+TOML parser before completing the go-plugin handshake.
+
+This is the configuration face of the v2 separation: voicegod is dumb about
+engine internals, the plugin owns full engine knowledge — including its own
+config schema. The plugin can therefore add, remove, or restructure its own
+keys without ever touching voicegod.
+
+For independent debugging:
+
+```bash
+VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+```
+
+---
+
+## 2. `voicego.toml` schema
+
+### `[server]` — process settings (FROZEN since Phase 1)
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` |
+| `queue_size` | int | `64` | Bounded per-triple dispatch queue depth |
+| `pprof_addr` | string | `""` | Empty disables the pprof HTTP server |
+| `socket` | string | `""` | **Legacy** — see "compat-alias" below |
+
+### `[transports.unix]` / `[transports.tcp]` — listeners (Phase 3, FROZEN)
+
+At least one transport must be enabled. See `docs/TRANSPORTS.md` for the full
+hardening policy (idle timeouts, plain-TCP admission policy, per-IP limits).
+
+### `[ssip.limits]` — connection + frame caps (Phase 3, FROZEN)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_connections` | 1000 | Per-transport session ceiling |
+| `max_connections_per_client` | 10 | Per-peer-identity session ceiling |
+| `max_frame_size` | `1048576` (1 MiB) | Binary-SSIP frame cap (ceiling 16 MiB) |
+
+### `[mtls]` — process-wide mutual-TLS (Phase 3, FROZEN)
+
+See `docs/MTLS_SETUP.md`. Only consulted when at least one transport sets
+`mtls_enabled = true`.
+
+### `[defaults]` — SSIP request defaults (FROZEN)
+
+| Key | Meaning |
+|---|---|
+| `engine` | Must resolve to an enabled `[[engines.engine]]` entry. |
+| `language` | BCP-47 fallback applied when a request omits voice + language. |
+| `voice` | Engine-local voice id within the default engine. |
+| `output_module` | Must match an `[[include.output]]` entry (or a registered sink). |
+
+### `[engines]` — engine-plugin orchestration (SPEC_V2 §5.1, Phase 4.11 final shape)
+
+```toml
+[engines]
+plugin_dir = "/usr/libexec/voicego"     # PREPENDED to the FHS search order
+
+[[engines.engine]]
+name     = "espeak-ng"                   # binary suffix: voicego-engine-espeak-ng
+enabled  = true                         # optional; default true
+load     = "eager"                      # "eager" (default) | "lazy"
+config   = "/etc/voicego/engines/espeak-ng.toml"
+validate = "warn"                       # "warn" (default) | "strict"
+```
+
+#### `[engines].plugin_dir`
+
+The directory `voicegod`'s supervisor scans for `voicego-engine-<name>`
+binaries (SPEC_V2 §4.1). It is **PREPENDED** to the FHS default search order
+(`/usr/libexec/voicego`, then `/usr/local/libexec/voicego`); a binary in
+`plugin_dir` shadows a same-named binary in the FHS dirs (D-V2-2). Required
+non-empty when at least one `[[engines.engine]]` is declared.
+
+#### `[[engines.engine]]` per-entry keys
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | (required) | The `<name>` suffix in `voicego-engine-<name>`. Must be unique across entries. |
+| `enabled` | bool | `true` | A `false` entry is NOT forwarded to the supervisor; its binary + config file existence are NOT enforced. Use to drop an engine without removing its block. |
+| `load` | string | `"eager"` | `"eager"` spawn + cascade-validate at boot. `"lazy"` REGISTER at boot, spawn on first SPEAK / `SET OUTPUT_MODULE` (SPEC_V2 §3.1). |
+| `config` | string | (required when enabled) | Path to the plugin's OWN config file. voicegod passes this via `VOICEGO_PLUGIN_CONFIG` and **never opens it**. The file must exist + be readable for an enabled entry; the plugin's own parse failure surfaces via the handshake (an unparseable file → handshake fail → EXCLUDED, D-V2-3). |
+| `validate` | string | `"warn"` | Cascade policy on Validate/handshake failure: `"warn"` exclude-and-warn (current default; the only behaviour wired at 4.11); `"strict"` fatal at boot. **Boot is fatal if ZERO engines end up available regardless.** |
+
+#### Engine-name to binary-suffix mapping
+
+The four engines that exist today and their `name` values:
+
+| `name` | Binary | Positioning |
+|---|---|---|
+| `espeak-ng` | `voicego-engine-espeak-ng` | Latency-tier default — ~1.6 ms first-chunk, no cold-load. |
+| `rhvoice` | `voicego-engine-rhvoice` | Russian-native + extended voice variety — ~5 ms steady, ~192 ms cold. |
+| `piper` | `voicego-engine-piper` | Quality tier (opt-in, lazy load) — ~68 ms first-chunk at `num_threads=4`, ~1.1 s cold. SPEC §13 carve-out from the ≤30 ms p99 budget. |
+| `espeak` | `voicego-engine-espeak` | Classic libespeak (legacy compat, off by default) — ~30 ms intrinsic. |
+
+### `[[include.output]]` — in-process sinks (FROZEN)
+
+Sinks stay in-process (RT timing; no subprocess jitter) and are loaded from
+operator-supplied config files. **ALSA is REQUIRED** (SPEC §9.1 always-loaded
+compatibility fallback); voicegod refuses to start without it.
+
+---
+
+## 3. Validation cascade
+
+`internal/config.Validate` is called once at boot. It aggregates every
+failure into a single `*ConfigError` (operators see all issues at once) and
+returns it via `errors.Is(err, ErrConfigInvalid)`.
+
+The checks `Validate` runs that are specific to `[engines]`:
+
+| Check | Field path | Failure message form |
+|---|---|---|
+| `plugin_dir` non-empty when entries exist | `engines.plugin_dir` | "must be set when [[engines.engine]] entries are declared" |
+| Entry `name` non-empty | `engines.engine[<i>].name` | "must be set" |
+| `name` unique | `engines.engine[<i>].name` | `duplicate engine name "<name>" (first at engines.engine[<j>])` |
+| `load` token in `{"", "eager", "lazy"}` | `engines.engine[<i>].load` | `must be "eager" or "lazy", got "<bad>"` |
+| `validate` token in `{"", "warn", "strict"}` | `engines.engine[<i>].validate` | `must be "warn" or "strict", got "<bad>"` |
+| Enabled entry `config` non-empty | `engines.engine[<i>].config` | "must be set for an enabled engine" |
+| Enabled entry `config` file readable | `engines.engine[<i>].config` | `plugin config "<path>" unreadable: <os err>` |
+| `defaults.engine` resolves to an **enabled** entry | `defaults.engine` | `engine "<name>" is not an enabled [[engines.engine]] entry` |
+
+A disabled (`enabled = false`) entry is **inert**: its `config` may point at a
+non-existent file, and its `name` need not match any installed binary.
+Disabling is the operator's "remember this for later" reminder.
+
+**Binary existence is NOT checked at `Validate` time.** The supervisor's
+`Discover` does that at boot with the FHS-fallback search order (SPEC §4.1);
+a missing binary surfaces as a clean `enginehost.New` error from main.
+
+**Voice + language are NOT validated against the default engine at `Validate`
+time in v2 mode.** The default engine is a subprocess plugin whose catalogue
+is not yet known when the root config is parsed. SPEC §5.3 defers this check
+to first spawn for lazy engines and to the boot cascade for eager engines —
+both surface failures via the supervisor.
+
+---
+
+## 4. The four engines — install + config
+
+The shipped per-engine TOML files in `configs/engines/` are the operator
+templates. Each one is a verbatim copy of the matching plugin's
+`<engine>.example.toml` (the source of truth — the plugin's own `config.go`).
+
+### `configs/engines/espeak-ng.toml` — espeak-ng (latency-tier default)
+
+Install: `apt install libespeak-ng-dev libespeak-ng-data` (Debian 13). The
+data path on the owner's host is `/usr/lib/x86_64-linux-gnu/espeak-ng-data`
+(NOT `/usr/share`). Recommended defaults: `default_voice = "en"`.
+
+### `configs/engines/rhvoice.toml` — RHVoice (ru + extra variety)
+
+Install: the non-free `rhvoice-*` voice packages (Debian non-free). Data path
+`/usr/share/RHVoice`. The owner's preferred default is the Russian voice
+`Irina`. **Cold-load watchlist:** ~192 ms on first SPEAK after spawn (catalogue
++ glue load); 4.14 may add a warmup synth to hide this behind the eager
+handshake but it is NOT wired today.
+
+### `configs/engines/piper.toml` — Piper-VITS (quality tier, lazy)
+
+Install: drop voice bundles into the `models_path` directory. Each bundle is
+a subdir with `<voice>.onnx`, `tokens.txt`, `espeak-ng-data/`. The shipped
+default `models_path = /tmp/sherpapiper` is the owner's research location;
+production should point at `/usr/share/voicego/piper-models` or similar.
+
+**Cold-load watchlist:** ~1.1 s on first SPEAK after spawn (onnxruntime model
+open + warmup). `load = "lazy"` overlaps this with the SET OUTPUT_MODULE
+216-instant path (SPEC §3.1), so the cold-load lands during the gap before
+the first SPEAK rather than blocking it.
+
+`num_threads = 4` is owner-frozen — deliberately not 8 — to leave headroom
+for the sink's RT-thread (audio-out is sacred; click in output is
+unacceptable) and the engine's supervisor goroutine.
+
+### `configs/engines/espeak.toml` — classic espeak (legacy, off)
+
+Install: `apt install libespeak-dev libespeak1`. Data path differs from
+espeak-ng: classic's `espeak_Initialize` APPENDS `"espeak-data"` to the path
+argument, so set the value to the PARENT directory
+(`/usr/lib/x86_64-linux-gnu` on the owner's host). Different voice names
+than espeak-ng (`"default"` for en, `"russian"` for ru — NOT `"en"` / `"Russian"`).
+
+Off by default in `configs/voicego.toml.example`. Enable only when the
+operator needs the classic-vs-ng behaviour differences (different voice
+catalogue, different punctuation semantics).
+
+---
+
+## 5. Migration — Phase-1/2/3 → Phase-4 (v2)
+
+The Phase-1/2 in-process engine model (compile-time registry via
+`engine.Register` in each plugin's `init()`; engine config under
+`[[include.speech]]`) is **superseded** by `[engines]` + spawned plugin
+binaries. The one operator-visible config break:
+
+| Phase-1/2 (legacy) | Phase-4 (v2) |
+|---|---|
+| `[[include.speech]] path = "/etc/voicego/engines/espeak-ng.toml"` | `[[engines.engine]] name = "espeak-ng" / config = "..."` |
+
+`[[include.output]]` for sinks is **retained** unchanged — sinks stay
+in-process and the operator's existing sink config files keep working.
+
+`[server].socket` keeps its legacy compat-alias for plain pre-Phase-3 configs:
+when NO `[transports.*]` section is present in the loaded TOML, Load
+synthesises an enabled `transports.unix` from `[server].socket`. When ANY
+`[transports.*]` section IS present, the transports config is authoritative
+and `[server].socket` (if also set) is IGNORED with a startup WARN. See
+`internal/config/load.go` for the exact heuristic.
+
+The legacy in-process engine validation path (`[[include.speech]]` →
+`engines map[string]engine.Engine` registry → `Validate` cascade) is still
+exercised by the Phase-1/2 in-process test harness. Operators on a v2 install
+should not need either: they configure `[engines]` and `Validate` switches
+to the v2 cascade automatically when it sees `[engines]` non-empty.
+
+---
+
+## 6. Cross-references
+
+| Topic | File |
+|---|---|
+| Architecture overview | `docs/ARCHITECTURE_V2.md` |
+| Engine gRPC contract + lifecycle | `docs/SPEC_V2.md` §1–§7 |
+| Plugin discovery + handshake | `docs/SPEC_V2.md` §4 |
+| Transports (UNIX / TCP, idle, limits) | `docs/TRANSPORTS.md` |
+| mTLS (cert/key/CA/revoked, reload) | `docs/MTLS_SETUP.md` |
+| Crash + restart policy | `docs/SPEC_V2.md` §6 |
+| Per-engine empirical perf numbers | the engine plugin's `<engine>.example.toml` header + this doc §4 |

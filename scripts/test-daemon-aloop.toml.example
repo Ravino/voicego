@@ -1,0 +1,115 @@
+# test-daemon-aloop.toml.example — durable template for a TEST voicegod
+# daemon that routes audio into snd-aloop so a PCM listener (arecord) can
+# capture and analyse it.
+#
+# DURABLE: lives in scripts/ (survives reboot). Copy to /tmp before a run.
+#
+# ============================================================================
+# WHY THIS FILE EXISTS — the "sink fell to STUB / no sink loaded" gremlin
+# ============================================================================
+# The shipped ALSA backend has NO runtime config-driven or probe-driven stub
+# fallback. Real vs stub is selected ONCE at COMPILE time by the `alsa_real`
+# build tag:
+#   - plugins/output/alsa/backend_alsa.go  (//go:build  alsa_real)  -> libasound
+#   - plugins/output/alsa/backend_stub.go  (//go:build !alsa_real)  -> pure-Go fake
+# Whichever defaultOpenBackend compiles is the ONLY one in the binary. A binary
+# built WITHOUT `alsa_real` ALWAYS emits silent (stub) ALSA output no matter
+# what `device =` says — the stub's writeFrames just runs a fake playback clock
+# and discards PCM. That is one silent-capture trap.
+#
+# The OTHER trap (the one v19 actually hit) is CONFIG, not build tags:
+# [[include.output]] supports ONLY a `path` key (internal/config/types.go
+# IncludeEntry{ Path }). An empty/typo'd/missing sidecar -> the output list is
+# empty OR the sole sink fails parseExtra (ErrDeviceMissing) -> voicegod either
+# refuses to start or starts with no usable sink. If a SPEAK is still accepted
+# and "completes" with no audio, arecord captures pure silence.
+#
+# So THREE things must all hold for a real capture:
+#   (1) test binary built WITH `alsa_real` (and jack_real if jack2 is used) —
+#       verify via scripts/composition_verify.sh and `nm`/strings snd_pcm_open;
+#   (2) the ALSA sink is the default output_module AND its sidecar has a valid
+#       `device` pointing at a snd-aloop PLAYBACK subdev;
+#   (3) arecord reads the MATCHING snd-aloop CAPTURE subdev.
+# scripts/assert_real_sink.sh proves (1)+(2)+(3) at runtime: it SPEAKs a phrase,
+# captures the loopback, and asserts RMS > threshold. RUN IT BEFORE ANY STORM.
+#
+# ============================================================================
+# SINK WIRING
+# ============================================================================
+# snd-aloop pairs DEV=0 (playback) <=> DEV=1 (capture) on a matching SUBDEV:
+#   daemon writes  -> plughw:CARD=Loopback,DEV=0,SUBDEV=5   (sidecar `device`)
+#   arecord reads  <- plughw:CARD=Loopback,DEV=1,SUBDEV=5   (PCM listener)
+# Production owns some subdevs; pick a FREE pair. 0/5 <=> 1/5 was free in v19.
+# Use plughw:... (not raw hw:...) so alsa-lib plug-converts 22050/1/S16LE; the
+# real backend still opens a real /dev/snd fd (so the stub vs real distinction
+# is still observable in /proc/<pid>/fd), and you dodge geometry-snap failures.
+#
+# ============================================================================
+# SIDECAR — write this next to the daemon config, then point `path` at it.
+# assert_real_sink.sh --emit-sidecar writes exactly this content for you.
+# ----------------------------------------------------------------------------
+# # /tmp/user/1000/voicego-test/alsa-aloop-sub5.toml
+# name             = "alsa"
+# device           = "plughw:CARD=Loopback,DEV=0,SUBDEV=5"
+# period_us        = 10000
+# buffer_us        = 30000
+# max_chunk_frames = 65536
+# headroom_db      = 3.0
+# ============================================================================
+
+[server]
+log_level  = "debug"
+queue_size = 64
+# pprof on a NON-production port (prod uses 6060). Localhost only.
+pprof_addr = "localhost:6061"
+
+[transports.unix]
+enabled = true
+# TEST socket — never the production /run/user/1000/voicego/voicego.sock.
+path = "/tmp/user/1000/voicego-test/voicego.sock"
+
+[defaults]
+engine        = "espeak-ng"
+language      = "en"
+voice         = "default"
+# ALSA is the default sink here (prod defaults jack2) so SPEAKs route into
+# snd-aloop where arecord can hear them.
+output_module = "alsa"
+
+[defaults.params]
+rate   = 0
+pitch  = 0
+volume = 0
+
+[engines]
+plugin_dir = "/home/evgeniynekrasov/.local/libexec/voicego"
+
+[[engines.engine]]
+name    = "espeak-ng"
+enabled = true
+load    = "eager"
+config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak-ng.toml"
+
+[[engines.engine]]
+name    = "rhvoice"
+enabled = true
+load    = "eager"
+config  = "/home/evgeniynekrasov/.config/voicego/engines/rhvoice.toml"
+
+[[engines.engine]]
+name    = "piper"
+enabled = true
+load    = "eager"
+config  = "/home/evgeniynekrasov/.config/voicego/engines/piper.toml"
+
+[[engines.engine]]
+name    = "espeak"
+enabled = true
+load    = "eager"
+config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak.toml"
+
+# ALSA sink sidecar — the ONLY supported form is `path`. Write the sidecar
+# documented above to this path BEFORE starting the daemon. jack2 is
+# deliberately NOT included: this is a snd-aloop capture run, ALSA-only.
+[[include.output]]
+path = "/tmp/user/1000/voicego-test/alsa-aloop-sub5.toml"

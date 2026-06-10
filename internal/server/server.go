@@ -1,0 +1,439 @@
+// Package server is the SSIP front-end for voicego. It drives one or more
+// transports (a UNIX socket, a TCP port, later TLS variants — see
+// internal/transport), accepts client connections from every transport, and
+// spawns one session goroutine per connection. Sessions translate SSIP
+// verbs into dispatch.Request values and route them through the dispatcher;
+// the session writer goroutine serialises SSIP replies and dispatcher event
+// callbacks back onto the connection. Sessions are transport-agnostic — a
+// client connected over TCP behaves identically to one over the UNIX socket.
+//
+// Goroutine inventory (see DESIGN_PHASE1.md §11):
+//
+//   - Server.acceptLoop (1 per transport): accept loop for one transport.
+//     Owner: Server.Serve. Stop: Transport.Close from Shutdown, OR ctx
+//     cancellation (the close-watcher closes every transport). Observation
+//     point: acceptLoop's for/Accept loop.
+//
+//   - session.run   (N: 1 per connection): SSIP read + verb dispatch.
+//     Owner: server (tracked in sessions map). Stop: (a) read returns
+//     ErrConnClosed; (b) ctx cancelled by Shutdown closing the listener
+//     and then sessions; (c) client sends QUIT. Observation point:
+//     session.run's for/ReadCommand loop.
+//
+//   - session.writer (N: 1 per connection): serialises SSIP replies and
+//     dispatcher EventSink callbacks onto net.Conn. Owner: session.run.
+//     Stop: session.run closes the write channel after draining its final
+//     reply. Observation point: writer's for/range over the write channel.
+//
+// Phase 1D scope: the LIST extension verbs (LIST MODULES / LIST LANGUAGES
+// / LIST VOICES / LIST OUTPUT_MODULES) return CodeErrNotImplemented; the
+// Phase 4 SSIP work wires the actual catalogues.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+
+	"voicego/internal/config"
+	"voicego/internal/dispatch"
+	"voicego/internal/types"
+	apitransport "voicego/pkg/api/transport"
+)
+
+// Version is the voicego server version string advertised over SSIP by the
+// X-CAPABILITIES extension verb (Phase 3.7). It is the single source of truth
+// for the product version; bump it on a release. Kept deliberately minimal — a
+// richer build-info struct (commit, build date) is out of scope.
+const Version = "0.3.7"
+
+// Server is the SSIP front-end. One instance per process drives every
+// configured transport. Construct via New and then Serve(ctx) on a
+// goroutine of the caller's choosing.
+type Server struct {
+	transports []*boundTransport
+	dispatcher *dispatch.Dispatcher
+	ids        types.IDSource
+	logger     *slog.Logger
+	defaults   config.DefaultsSection
+
+	// maxFrameSize is the binary-SSIP max-frame-size cap (bytes) handed to each
+	// session for the optional binary wire format (Phase 3.4). > 0 (validated
+	// by config; a zero value from a caller that opts out is normalised to the
+	// 1 MiB default in New). Text-mode sessions never consult it.
+	maxFrameSize int
+
+	// caps is the immutable capability snapshot (Phase 3.7) computed once in
+	// New from the bound transports + frame cap and handed to each session by
+	// value. The X-CAPABILITIES extension verb serialises it. It never changes
+	// after New, so sessions read it without synchronisation.
+	caps Capabilities
+
+	// engines is the engine-plugin directory the catalog verbs and SET
+	// OUTPUT_MODULE read (Phase 4.4). Set once via SetEngineDirectory before
+	// Serve (happens-before every session goroutine), so sessions read it
+	// without synchronisation. Defaults to a no-op directory so a server built
+	// without a supervisor (catalog-less tests) still answers the verbs
+	// (returning empty lists / unknown-engine 4xx).
+	engines EngineDirectory
+	// defaultEngine is [defaults].engine — the X-ENGINES "default" marker
+	// (FROZEN wire). Immutable after New.
+	defaultEngine string
+
+	// shutdownOnce guards a single shutdown sequence: closing every
+	// transport, cancelling per-session contexts, then waiting on sessions.
+	shutdownOnce sync.Once
+	shutdownErr  error
+
+	// shutdownCh is closed by Shutdown so the accept loops can distinguish
+	// "Transport.Close because we're shutting down" from a backend failure.
+	shutdownCh chan struct{}
+
+	// sessions tracks live sessions so Shutdown can cancel them. Each
+	// entry is removed from the map by the session goroutine on exit.
+	// shuttingDown is set true (under mu) by Shutdown before it snapshots
+	// sessions; spawnSession checks it (under mu) so a connection accepted
+	// in the race window between transport-Close and the accept loop
+	// observing ErrClosed is dropped instead of spawned. This serialises
+	// every wg.Add(1) before Shutdown's wg.Wait, closing the WaitGroup
+	// Add-vs-Wait race.
+	mu           sync.Mutex
+	shuttingDown bool
+	sessions     map[*session]struct{}
+
+	// wg tracks every session goroutine spawned from spawnSession so
+	// Shutdown can wait for them to drain.
+	wg sync.WaitGroup
+
+	// acceptWG tracks the per-transport accept-loop goroutines so Serve
+	// only returns once every accept loop has exited.
+	acceptWG sync.WaitGroup
+}
+
+// New constructs a Server and binds every supplied listener (calling
+// Transport.Listen on each). At least one listener is required. On the first
+// Listen failure, New closes every transport it has already bound and
+// returns the error, so the caller is left with nothing half-open.
+//
+// listeners is the set of SSIP listeners the server accepts on — each pairs
+// a transport (typically a *transport.UnixTransport and/or
+// *transport.TCPTransport built from the loaded config) with its per-
+// transport Policy (idle timeout + connection limits). dispatcher is the
+// shared dispatcher new session goroutines enqueue Requests onto. ids issues
+// client and message identifiers. logger is the per-server slog handler —
+// pass slog.Default() if you have no preference. defaults supplies the
+// [defaults] block from the root TOML so sessions can resolve omitted SSIP
+// fields without reaching back into the config package. maxFrameSize is the
+// binary-SSIP max-frame-size cap (bytes) for the OPTIONAL binary wire format
+// (Phase 3.4); a non-positive value is normalised to the 1 MiB default so the
+// binary decoder always has a positive cap. main passes the config-validated
+// [ssip.limits].max_frame_size; tests that do not exercise binary framing may
+// pass 0.
+//
+// New binds the transports but starts no accept goroutines; the caller must
+// invoke Serve to begin accepting connections. After New returns
+// successfully, each transport's Addr reports its bound address (e.g. an
+// ephemeral TCP port), which the caller can log.
+func New(
+	ctx context.Context,
+	listeners []Listener,
+	dispatcher *dispatch.Dispatcher,
+	ids types.IDSource,
+	logger *slog.Logger,
+	defaults config.DefaultsSection,
+	maxFrameSize int,
+) (*Server, error) {
+	if len(listeners) == 0 {
+		return nil, errors.New("server: New: no transports")
+	}
+	for i, l := range listeners {
+		if l.Plugin == nil {
+			return nil, fmt.Errorf("server: New: nil transport plugin at index %d", i)
+		}
+	}
+	if dispatcher == nil {
+		return nil, errors.New("server: New: nil dispatcher")
+	}
+	if ids == nil {
+		return nil, errors.New("server: New: nil IDSource")
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	// Normalise an opt-out (zero) max-frame-size to the 1 MiB default so a
+	// caller that does not thread the config value still gets a safe positive
+	// cap (the binary-framing decoder requires cap > 0). main passes the
+	// config-validated value.
+	if maxFrameSize <= 0 {
+		maxFrameSize = config.DefaultMaxFrameSize
+	}
+
+	// Bind each transport via its Plugin.Listen. On failure, unwind the ones
+	// already bound.
+	bound := make([]*boundTransport, 0, len(listeners))
+	for _, l := range listeners {
+		name := l.Plugin.Info().Name
+		ln, err := l.Plugin.Listen(ctx, l.Addr, l.Options)
+		if err != nil {
+			for _, b := range bound {
+				_ = b.ln.Close()
+			}
+			return nil, fmt.Errorf("server: New: listen %s: %w", name, err)
+		}
+		bound = append(bound, newBoundTransport(ln, name, l.Policy))
+	}
+
+	srv := &Server{
+		transports:    bound,
+		dispatcher:    dispatcher,
+		ids:           ids,
+		logger:        logger,
+		defaults:      defaults,
+		maxFrameSize:  maxFrameSize,
+		shutdownCh:    make(chan struct{}),
+		sessions:      make(map[*session]struct{}),
+		engines:       noopEngineDirectory{},
+		defaultEngine: defaults.Engine,
+	}
+	// Compute the X-CAPABILITIES snapshot once, now that the transports are
+	// bound (so each transport's Name() reflects any TLS wrapper). Immutable
+	// thereafter; sessions read it by value.
+	srv.caps = srv.snapshotCapabilities()
+	return srv, nil
+}
+
+// SetEngineDirectory injects the engine-plugin directory the catalog verbs and
+// SET OUTPUT_MODULE read (Phase 4.4). Call it after New and BEFORE Serve: the
+// assignment happens-before every session goroutine spawn (the `go` in
+// spawnSession is the happens-before edge), so sessions observe the directory
+// without synchronisation. A nil directory resets to the no-op directory.
+func (s *Server) SetEngineDirectory(d EngineDirectory) {
+	if d == nil {
+		d = noopEngineDirectory{}
+	}
+	s.engines = d
+}
+
+// TransportInfo is one bound transport's name + address, for startup logging.
+type TransportInfo struct {
+	Name string
+	Addr string
+}
+
+// Transports returns the bound transports' name + address so the caller can
+// log them at startup. The returned slice must not be mutated.
+func (s *Server) Transports() []TransportInfo {
+	out := make([]TransportInfo, len(s.transports))
+	for i, b := range s.transports {
+		out[i] = TransportInfo{Name: b.name, Addr: b.ln.Addr()}
+	}
+	return out
+}
+
+// Serve runs one accept loop per transport, each on its own goroutine, all
+// feeding the same spawnSession path. Serve blocks until every accept loop
+// has exited — which happens when ctx is cancelled (the close-watcher
+// closes every transport) or Shutdown is called.
+//
+// On ctx cancellation Serve's close-watcher initiates a shutdown by calling
+// Shutdown(ctx) with the same ctx so the accept loops return promptly with
+// no error. A transport failure (Accept returns an error other than
+// net.ErrClosed and we are not shutting down) is logged and the loop keeps
+// accepting; only Close (shutdown) ends an accept loop.
+//
+// Serve is intended to run on a dedicated goroutine in the caller. Only one
+// Serve call may be active per Server.
+func (s *Server) Serve(ctx context.Context) error {
+	// Cancel observer: if ctx is cancelled while accept loops are blocked
+	// in Accept, close every transport so each Accept returns net.ErrClosed
+	// promptly. Owner: Serve. Stop: closeWatcher channel close from Serve
+	// return. Observation point: anonymous goroutine's select.
+	closeWatcher := make(chan struct{})
+	defer close(closeWatcher)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = s.Shutdown(ctx)
+		case <-closeWatcher:
+		}
+	}()
+
+	// One accept loop per transport. Owner: Serve. Stop: the transport's
+	// Close (from Shutdown or the close-watcher) makes Accept return
+	// net.ErrClosed. Observation point: acceptLoop's for/Accept loop;
+	// acceptWG.Wait below joins them all.
+	for _, t := range s.transports {
+		s.acceptWG.Add(1)
+		go func(bt *boundTransport) {
+			defer s.acceptWG.Done()
+			s.acceptLoop(ctx, bt)
+		}(t)
+	}
+	s.acceptWG.Wait()
+	return nil
+}
+
+// acceptLoop accepts connections from one transport until it is closed.
+// Transient Accept errors (EMFILE etc.) are logged and retried; a
+// net.ErrClosed error, or any error observed after Shutdown began, ends the
+// loop. Before a session is spawned the loop applies the transport's
+// connection-count limits (per-transport and per-client); a rejected
+// connection is closed and logged and NO session is spawned.
+func (s *Server) acceptLoop(ctx context.Context, bt *boundTransport) {
+	for {
+		conn, err := bt.ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// A transport can return a temporary error; log and keep
+			// accepting unless we are already shutting down.
+			select {
+			case <-s.shutdownCh:
+				return
+			default:
+			}
+			s.logger.Warn("server: accept", "transport", bt.name, "err", err)
+			continue
+		}
+		s.admitAndSpawn(ctx, bt, conn)
+	}
+}
+
+// admitAndSpawn applies the per-transport connection limits and, if the
+// connection is admitted, spawns its session. A rejected connection is
+// gracefully closed and logged; the admit-reserved slot is released exactly
+// once when the session goroutine exits (deferred inside spawnSession).
+func (s *Server) admitAndSpawn(ctx context.Context, bt *boundTransport, conn apitransport.Connection) {
+	id := identity(conn)
+	if ok, reason := bt.admit(id); !ok {
+		s.logger.Warn("server: connection rejected",
+			slog.String("transport", bt.name),
+			slog.String("reason", reason),
+			slog.String("peer", conn.PeerInfo().NetworkAddr))
+		_ = conn.Close()
+		return
+	}
+	s.spawnSession(ctx, bt, conn, id)
+}
+
+// spawnSession constructs a session for conn and starts its run + writer
+// goroutines. The session is registered in s.sessions until it exits. The
+// caller has already reserved a connection slot via boundTransport.admit;
+// spawnSession releases it exactly once when the session goroutine returns
+// (or here, synchronously, if shutdown has begun and no goroutine is spawned).
+//
+// If Shutdown has already begun (shuttingDown set under mu) the connection is
+// dropped: its slot is released, its conn is closed, and no session goroutine
+// is started. Doing the wg.Add(1) under the same mu that Shutdown flips the
+// flag (and snapshots sessions) under guarantees every Add happens-before
+// Shutdown's wg.Wait, so there is no WaitGroup Add-vs-Wait race.
+func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, conn apitransport.Connection, id string) {
+	sessCtx, cancel := context.WithCancel(parentCtx)
+	sess := newSession(sessCtx, cancel, conn, s, bt.idleTimeout())
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		cancel()
+		bt.release(id)
+		_ = conn.Close()
+		return
+	}
+	s.sessions[sess] = struct{}{}
+	count := len(s.sessions)
+	s.wg.Add(1)
+	s.mu.Unlock()
+	s.logger.Info("server: client connected",
+		slog.Uint64("client_id", uint64(sess.id)),
+		slog.Int("active", count))
+
+	// session.run is the session's read loop. Owner: server.
+	// Stop: (a) read returns ErrConnClosed; (b) sessCtx cancelled by
+	// Shutdown; (c) idle-read-deadline expiry (clean idle close).
+	// Observation point: session.run's for/ReadCommand loop. The deferred
+	// release returns the connection slot to the transport's counters.
+	go func() {
+		defer s.wg.Done()
+		defer bt.release(id)
+		sess.run()
+		s.mu.Lock()
+		delete(s.sessions, sess)
+		remaining := len(s.sessions)
+		s.mu.Unlock()
+		s.logger.Info("server: client disconnected",
+			slog.Uint64("client_id", uint64(sess.id)),
+			slog.Int("active", remaining))
+	}()
+}
+
+// Shutdown closes every transport, cancels every live session's context,
+// then waits for the accept loops and every session goroutine to exit (or
+// ctx to fire). Idempotent; second call returns nil.
+//
+// Shutdown does NOT close the dispatcher — main owns the dispatcher
+// lifecycle so it can sequence dispatcher shutdown after server shutdown.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.shutdownOnce.Do(func() {
+		close(s.shutdownCh)
+		// Close every transport. The first non-ErrClosed close error is
+		// retained; the rest are closed regardless so no listener leaks.
+		for _, t := range s.transports {
+			if err := t.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				if s.shutdownErr == nil {
+					s.shutdownErr = fmt.Errorf("server: close transport %s: %w", t.name, err)
+				}
+			}
+		}
+		// Flip shuttingDown and snapshot the live sessions in one critical
+		// section. After this point spawnSession refuses to start new
+		// sessions (and does no wg.Add), so wg.Wait below cannot race a
+		// late Add. Sessions cancel their own conn via the per-session ctx;
+		// doing it here would race with the session goroutine's own cleanup.
+		s.mu.Lock()
+		s.shuttingDown = true
+		live := make([]*session, 0, len(s.sessions))
+		for sess := range s.sessions {
+			live = append(live, sess)
+		}
+		s.mu.Unlock()
+		for _, sess := range live {
+			sess.cancel()
+			_ = sess.conn.Close()
+		}
+
+		done := make(chan struct{})
+		// Owner: Shutdown. Stop: wg.Wait returns once every session
+		// goroutine spawned by spawnSession has returned. Observation
+		// point: anonymous goroutine returns after Wait.
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			if s.shutdownErr == nil {
+				s.shutdownErr = ctx.Err()
+			}
+		}
+	})
+	return s.shutdownErr
+}
+
+// ActiveSessions reports the count of live sessions. Exposed for tests
+// and operator-facing introspection.
+func (s *Server) ActiveSessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions)
+}
+
+// activeOnTransport reports the live (admit-reserved) session count on the
+// transport at index i. Used by the connection-limit tests to assert the
+// per-transport counter decrements on session exit.
+func (s *Server) activeOnTransport(i int) int {
+	return s.transports[i].activeCount()
+}

@@ -1,0 +1,358 @@
+# voicego v2 — Architecture (engine plugins via hashicorp/go-plugin + gRPC)
+
+**Status:** architecture decision record for the v2 pivot. DOC ONLY — no code
+in this document; the detailed wire/lifecycle spec is `SPEC_V2.md` (next step,
+not started until this is reviewed). Branch `voicego-v2`, forked from
+`voicego-phase3-complete`. The monolithic Phase 4 work (incl. the D1 fix and the
+in-process Variant-C sample-rate resampling) is preserved for reference at tag
+`pre-pivot-phase4-snapshot` / branch `pre-pivot-snapshot`.
+
+## TL;DR
+
+voicego v2 runs each speech **engine** as an out-of-process **plugin** using
+**`hashicorp/go-plugin` in gRPC mode**, spawned and supervised by `voicegod`.
+`voicegod` itself becomes pure Go and links **no TTS library**. The audio
+**sinks** (ALSA/JACK) and the **transports** (UNIX/TCP/mTLS) stay **in-process**
+for real-time timing, but are refactored behind clean, **symmetric** Go
+interfaces so they are *plugin-ready* — a future v3 can wrap them as plugins with
+a mechanical, not architectural, change.
+
+This dissolves the four problems the monolithic design hit in Phase 4, on top of
+a battle-tested framework (`go-plugin` is the plugin layer of Terraform, Vault,
+and Nomad — millions of installs) instead of a hand-rolled RPC/lifecycle protocol.
+
+The SSIP wire protocol, transports, X-/LIST verbs (Phase 3), the D1–D6 decisions,
+and the Phase 2 sink behaviours are preserved — only the engine boundary moves
+out of process, and the sink/transport boundaries gain a clean interface.
+
+## Why pivot — lessons from the monolithic build
+
+Phase 4 built the full in-process multi-engine stack and exercised it through a
+real booted server with multiple engines. Integration testing surfaced four
+issues — none visible in per-engine unit tests — each a structural consequence of
+running every engine's C library inside one process:
+
+1. **Symbol collisions.** espeak (classic) and espeak-ng both export the same
+   `espeak_*` C symbols (espeak-ng ships the legacy compat shim incl. the
+   mandatory `espeak_SetSynthCallback`). Linking both into one binary binds the
+   symbols to whichever library is first on the link line — one engine silently
+   drives the other's library. Phase 4.2 patched it with a build-tag mutex
+   (classic **or** espeak-ng, never both), which caps the lineup and does not
+   generalise to other colliding C libraries.
+
+2. **Configuration conflation (D1).** `SET OUTPUT_MODULE` drove both the engine
+   selector and the sink name from one value; selecting an engine whose name was
+   not also a registered sink produced a swallowed `502` and a hung client.
+   Symptomatic of one process owning too many concerns.
+
+3. **Sample-rate heterogeneity.** The in-process sink cache pins one PCM format
+   per output module ("backends expect one open handle per process"). Engines
+   have different native rates (espeak-ng 22050, rhvoice 24000, piper
+   16000/22050) → a shared sink prewarmed at one engine's rate rejects the
+   others. The monolithic Variant-C fix made JACK/null resample per-stream but
+   stopped at ALSA, because per-utterance PCM reconfigure perturbs the frozen
+   Phase 2 tuning — a contained but real limitation.
+
+4. **No crash isolation.** Any engine — a CGO call into libespeak-ng, librhvoice,
+   or onnxruntime — that segfaults or aborts takes down `voicegod`. On an
+   accessibility stack that means the screen-reader user goes **silent**. For
+   a11y this is a *safety* problem, not a convenience one.
+
+Issues 1, 3, 4 are inherent to co-resident engines; issue 2 is over-stuffing. One
+boundary change — engines out of process — removes all four. The monolithic line
+is preserved on `pre-pivot-snapshot` as the lessons-learned reference; v2 is a
+**rewrite, not a refactor** of the engine layer.
+
+## The framework: hashicorp/go-plugin (gRPC mode)
+
+Rather than hand-roll a subprocess protocol (the earlier draft of this document),
+v2 uses **`hashicorp/go-plugin`**:
+
+- **Production-proven.** The plugin mechanism behind Terraform providers, Vault,
+  Nomad, Boundary, Packer — exercised at huge scale for over a decade.
+- **Subprocesses, ordinary Go interfaces.** Plugins are separate processes; the
+  host calls them through a normal Go interface. go-plugin handles the
+  spawn/handshake/RPC plumbing.
+- **gRPC mode (not net/rpc).** Required for **streaming PCM**: synthesis returns a
+  gRPC server-stream of audio chunks, with backpressure and cancellation on
+  standard gRPC/HTTP-2 semantics.
+- **Crash isolation built in.** A plugin panic/segfault does not touch the host;
+  go-plugin detects the lost connection and reports the plugin as gone; the
+  supervisor restarts it.
+- **Handshake + magic cookie.** Version negotiation and "is this actually a
+  voicego plugin" are part of the protocol, preventing accidental/incompatible
+  exec.
+- **Discovery.** Plugins discovered by scanning a directory for
+  `voicego-engine-*` binaries (the Terraform-provider model), overridable via
+  config.
+
+We do **not** write our own RPC, handshake, or lifecycle. The gRPC contract
+(below) is the only thing we define.
+
+## Architecture
+
+```
+                          ┌──────────────────────────────────────────────────┐
+   SSIP clients           │                   voicegod (main)                 │
+   (Orca, spd-say) ──tcp/ │  ┌──────────────┐  ┌────────────┐  ┌───────────┐  │
+                    unix/ │  │ transports   │─▶│ dispatcher │─▶│  sink     │──┼─▶ ALSA / JACK
+                    mTLS  │  │ (in-process, │  │ (plugin-   │  │(in-process,│ │   (device)
+                          │  │ plugin-ready)│  │  routing)  │  │ plugin-   │  │
+                          │  └──────────────┘  └─────┬──────┘  │ ready)    │  │
+                          │   pure Go; the ONLY CGO  │         └─────▲─────┘  │
+                          │   in main = the sink ────┼───────────────┘ PCM   │
+                          │                   ┌──────▼───────┐ (chunk carries │
+                          │                   │ go-plugin    │  rate/fmt →    │
+                          │                   │ supervisor   │  sink resamples)│
+                          │                   └─┬────┬────┬──┘                │
+                          └─────────────────────┼────┼────┼───────────────────┘
+                                  gRPC (go-plugin) ▼  ▼   ▼  (stream: AudioChunk + events back)
+                          ┌────────────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
+                          │ voicego-engine-│ │ -rhvoice │ │ -piper   │ │ -espeak  │  each a
+                          │ espeak-ng       │ │(librhvoice)│(sherpa-  │ │(libespeak│  go-plugin
+                          │ (libespeak-ng  │ │          │ │ onnx-go) │ │ classic) │  binary,
+                          │  in ITS proc)  │ │          │ │          │ │          │  own proc,
+                          └────────────────┘ └──────────┘ └──────────┘ └──────────┘  own CGO
+                            (espeak + espeak-ng now coexist — different processes)
+```
+
+- **`voicegod` (main)** — pure Go, links **no TTS library**. Owns: transports
+  (Phase 3), the dispatcher (engine-plugin routing + per-(client,engine,voice)
+  sequencing), the go-plugin **supervisor** (spawn/health/restart/shutdown), and
+  the audio sink. The sink is the **only** CGO in main (libasound/libjack).
+- **Each engine = a standalone `voicego-engine-<name>` binary**, a go-plugin gRPC
+  plugin linking exactly one TTS library in its own process. Independently
+  buildable and runnable. **espeak (classic) and espeak-ng now coexist** — they
+  are different processes, so the `espeak_*` symbol collision is impossible. The
+  build-tag mutex is **removed**.
+- **gRPC over go-plugin** carries the control plane (info/catalog/validate/cancel/
+  shutdown) and the data plane (a server-stream of `AudioChunk`s with PCM + INDEX
+  MARK + progress events). go-plugin negotiates the transport (a local socket) and
+  the handshake.
+
+### Out-of-process vs in-process — and why
+
+| Layer | Placement | Rationale |
+|-------|-----------|-----------|
+| **Engines** | **out of process** (go-plugin gRPC) | symbol isolation, crash isolation, heterogeneous rates, polyglot-ready. Synthesis tolerates a gRPC hop (≈ hundreds of µs vs the ≤30 ms first-chunk budget). |
+| **Sinks** (ALSA/JACK) | **in-process**, plugin-ready interface | real-time audio timing is unforgiving — the JACK process callback and ALSA xrun avoidance cannot absorb subprocess scheduling jitter. Kept in main, behind a clean `sink.Plugin` interface so a future extraction is mechanical. |
+| **Transports** (UNIX/TCP/mTLS) | **in-process**, plugin-ready interface | Phase 3 works and is frozen; no reason to move it. Behind a clean `transport.Plugin` interface for future bin-SSIP / gRPC-transport / custom protocols. |
+
+The architectural principle: **all three boundaries get the same symmetric
+interface shape** (Info / Open / Write·Stream / capabilities / format negotiation
+/ Close). Engines are the only one realised as a real out-of-process plugin in
+v2; sinks and transports are interface-only with in-process implementations.
+"Plugin-ready" means the in-process implementations carry **no in-process-specific
+magic in the core dispatcher** — wrapping them in gRPC later is drop-in.
+
+## Shared contracts — `/pkg/api/`
+
+```
+pkg/api/engine/      EngineService gRPC interface (engine.proto + generated)  — REAL plugin
+pkg/api/sink/        sink.Plugin   Go interface (in-process impl in v2)        — plugin-ready
+pkg/api/transport/   transport.Plugin Go interface (in-process impl in v2)     — plugin-ready
+pkg/api/types/       shared types: PCMFormat, Language, Voice, Capabilities…
+```
+
+The three interfaces are deliberately **symmetric**. That symmetry is the
+"plugin-ready" guarantee: the day we make a sink a real plugin, it is a
+gRPC-proto + wrapper exercise, not a redesign.
+
+### Engine gRPC contract (sketch — finalised in SPEC_V2)
+
+```proto
+service EngineService {
+  rpc GetInfo(Empty)            returns (EngineInfo);
+  rpc ListLanguages(Empty)      returns (LanguageList);
+  rpc ListVoices(Empty)         returns (VoiceList);
+  rpc Validate(VoiceConfig)     returns (ValidationResult);
+  rpc Synthesize(SynthRequest)  returns (stream AudioChunk);   // streaming PCM
+  rpc Cancel(CancelRequest)     returns (Empty);
+  rpc Shutdown(Empty)           returns (Empty);
+}
+message SynthRequest { string text=1; string voice=2; string language=3;
+                       int32 rate=4; int32 pitch=5; int32 volume=6;
+                       bool ssml=7; string utterance_id=8; }
+message AudioChunk   { bytes pcm=1; int32 sample_rate=2; int32 channels=3;
+                       PCMFormat format=4; uint64 timestamp_us=5;
+                       oneof event { IndexMark mark=10; Progress progress=11; } }
+message EngineInfo   { string name=1; string version=2; string library_version=3;
+                       Capabilities caps=4; }
+message Capabilities { bool supports_cancel=1; bool supports_index_marks=2;
+                       bool supports_ssml=3; bool supports_progress=4;
+                       bool reentrant_synthesis=5; }
+```
+
+D1–D6 map onto this: `OUTPUT_MODULE` selects which engine plugin a request routes
+to; cascade validation calls `Validate`/`ListVoices` across the plugin boundary
+at startup; INDEX MARK rides the chunk stream; `utterance_id` backs `Cancel`. The
+full proto, error model, and streaming/backpressure rules are SPEC_V2.
+
+### Sink interface (in-process, plugin-ready)
+
+```go
+package sink
+type Plugin interface {
+    Info() Info
+    Open(cfg Config) error
+    SupportsStreamConfigurable() bool   // per-chunk input rate?
+    Write(chunk AudioChunk) error
+    Drain() error
+    Close() error
+}
+```
+`AudioChunk` carries `sample_rate`/`channels`/`format`; a `StreamConfigurable`
+sink resamples each utterance from the engine's native rate to the device rate —
+this is Variant C, now *natural*: the engine plugin is upstream and tags each
+chunk. The interface must preserve **all** Phase 2 behaviour (JACK libsamplerate +
+src_reset + ringbuffer drain barrier; ALSA snd_pcm_wait + drain + 3×buffer
+silence-pad + −3 dB headroom + prepare-on-reuse). ALSA's heterogeneous-rate
+handling becomes an *implementation detail behind the interface* and is solved
+properly in v2 (Audio path, below), not patched.
+
+### Transport interface (in-process, plugin-ready)
+
+```go
+package transport
+type Plugin interface { Info() Info; Listen(addr string, o Options) (Listener, error) }
+type Listener interface { Accept() (Connection, error); Close() error }
+type Connection interface { io.ReadWriteCloser; PeerInfo() PeerInfo }  // PeerInfo carries mTLS cert id
+```
+UNIX/TCP/mTLS implementations live in `internal/transport/<name>/`. No behaviour
+change from Phase 3; the interface mirrors the sink shape for future plugin-hood.
+
+## Preserved vs changed
+
+**Preserved (frozen):**
+- **Phase 3 wire** — SSIP commands/replies, UNIX/TCP/mTLS, binary framing,
+  X-PING/X-CAPABILITIES, X-ENGINES/X-LANGUAGES/X-VOICES (**282/283/284**), LIST
+  OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (**250/249/247**). **Orca and spd-say
+  see no difference.**
+- **D1–D6** — engine selection via `SET OUTPUT_MODULE` (sd module == synthesizer
+  == our engine plugin), strict cascade validation, scan-authoritative voices,
+  single global sink. They move into the gRPC contract + supervisor.
+- **Phase 2 audio** — JACK process-callback timing, libsamplerate, src_reset,
+  ringbuffer drain barrier; ALSA xrun avoidance, drain, silence-pad, −3 dB
+  headroom, prepare-on-reuse. Preserved inside the `sink.Plugin` implementations.
+  The **sink build tags stay** (`alsa_real`, `jack_real`).
+- **Engine semantics** — streaming synthesis, INDEX MARK, Validate, cascade —
+  preserved as gRPC RPCs.
+
+**Changed (Phase 1 engine surface):**
+- Engine plugin interface: in-process Go interface → **gRPC EngineService**.
+- Dispatcher: in-memory routing → **plugin-based routing** via the supervisor.
+- Engine plugins: Go packages → **standalone `voicego-engine-*` binaries**.
+- Build matrix: the espeak/espeak-ng build-tag **mutex is removed**; `voicegod`
+  links **no TTS library**. (Sink build tags remain.)
+- Sinks/transports: direct packages → behind `sink.Plugin` / `transport.Plugin`
+  (in-process implementations; no behaviour change).
+
+## Crash isolation + restart policy
+
+A plugin process dying is detected automatically by go-plugin (gRPC connection
+lost). The supervisor restarts with **exponential backoff (1s, 2s, 4s, 8s, 16s),
+max 5 attempts**, then marks the engine **dead**, logs at critical, and keeps
+serving the other engines (graceful degradation — the screen reader does not go
+silent because one engine misbehaves). A SPEAK routed to a dead engine returns a
+clean SSIP error, not a hang.
+
+## Audio path under v2
+
+- **Sample-rate:** each engine plugin tags every `AudioChunk` with its native
+  rate; the sink resamples per-stream to the device rate (Variant C, natural).
+- **ALSA heterogeneous rate** — solved properly now that it is an implementation
+  detail behind `sink.Plugin`: the ALSA implementation reconfigures per-utterance
+  (or resamples) while preserving the Phase 2 sequencing; verified by owner
+  real-hw listening, not asserted blind.
+- **JACK timing preserved** — the process callback stays in the main process; no
+  subprocess jitter touches the RT path. libsamplerate + 0-allocation hot path
+  preserved.
+
+## Trade-offs
+
+| Axis | Monolith | v2 (engine plugins) |
+|------|----------|----------------------|
+| Crash blast radius | whole server (silence) | one engine; supervisor restarts; others serve |
+| C-symbol isolation | shared; collisions | total — separate processes; espeak + espeak-ng coexist |
+| Heterogeneous rates | one pinned format | per-chunk rate; sink resamples |
+| Third-party engines | must be Go, linked in | any language speaking the gRPC contract (v2 ships Go-only) |
+| Standalone debug | no | yes — run an engine binary directly |
+| Per-synthesis latency | in-proc call | + a gRPC hop (≈ hundreds of µs; ≤30 ms budget safe) |
+| Memory | one process | N+1 processes (each loads its own lib/models) |
+| Build/deploy | one tagged binary | `voicegod` + N engine binaries (systemd, plugin dir) |
+| Framework risk | n/a | go-plugin proven at Terraform/Vault scale |
+
+The real costs: a gRPC hop per request + PCM streamed over it (sized against SPEC
+§13 in SPEC_V2; go-plugin streams large payloads routinely), and a +1 binary per
+engine (deployment doc covers the plugin dir + systemd). Both accepted.
+
+## Precedent
+
+- **speech-dispatcher** (what voicego replaces): spawns one **module process per
+  synthesizer** (`sd_espeak`, `sd_rhvoice`, …), separate executables, server↔
+  module over pipes. v2 is the same topology with a modern framework (gRPC) and a
+  proven plugin layer (go-plugin). voicego already keeps `refs/speech-dispatcher`
+  as the behavioural reference — we are converging on the incumbent's design.
+- **Terraform / Vault / Nomad**: proof that `hashicorp/go-plugin` + gRPC is a
+  sound, scalable basis for directory-discovered out-of-process plugins.
+- **Festival** (monolithic in-process Scheme — a faulting voice can down the
+  server; no isolation) and **pico-tts** (a pure library; no multi-engine, no
+  isolation) mark the cautionary end: a multi-engine *dispatcher* wants process
+  isolation.
+
+## Scope (v2)
+
+In: the **four existing engines** (espeak, espeak-ng, rhvoice, piper) migrated to
+plugins; the go-plugin supervisor; the engine SDK; the sink/transport interface
+refactor (in-process); plugin discovery + config.
+Out (deferred): new engines (kokoro/matcha); sinks/transports as *real* plugins
+(interfaces only in v2); polyglot engines (the contract is language-agnostic, but
+v2 ships Go-only); GPU execution providers; PipeWire.
+
+## Decisions recorded (owner)
+
+- Framework = `hashicorp/go-plugin`, **gRPC mode** (streaming PCM). Not a
+  hand-rolled RPC.
+- Engines **fully out of process**; sinks + transports **in-process but
+  plugin-ready** behind symmetric interfaces.
+- `voicegod` main links **no engine CGO** — sinks (ALSA/JACK) are the only CGO.
+- Plugin discovery = directory scan + config override; handshake = go-plugin
+  magic cookie. **Default plugin dir = `/usr/libexec/voicego/`** (FHS for helper
+  executables), fallback `/usr/local/libexec/voicego/` for locally-built builds,
+  override via `voicegod.toml` `[engines].plugin_dir`.
+- **Plugin binary naming = `voicego-engine-<name>`** (`voicego-engine-espeak-ng`,
+  `voicego-engine-rhvoice`, `voicego-engine-piper`, `voicego-engine-espeak`).
+- Crash policy = exponential backoff (1/2/4/8/16 s), max 5, then mark dead.
+- Sample-rate = per-chunk metadata; sink resamples; ALSA solved properly.
+- Branch `voicego-v2`; `master` and `pre-pivot-snapshot` untouched; commits in the
+  owner's name, multi-commit per sub-phase; merge → master + tag at completion.
+
+## Open questions → SPEC_V2
+
+- The full `engine.proto`: messages, error model, and the **streaming +
+  backpressure** rules for `Synthesize` (chunk sizing, flow control, mid-stream
+  `Cancel` via `utterance_id`, INDEX MARK / progress interleaving).
+- Supervisor lifecycle states (discovered → handshaking → ready → busy → crashed →
+  restarting → dead) and transitions; graceful-shutdown ordering.
+- Plugin discovery (the `voicego-engine-*` dir, config override) and the
+  handshake/version/capability negotiation specifics.
+- Configuration model (`voicegod.toml` `[engines]`, per-engine sections, paths,
+  permissions, enabled/exclude).
+- How cascade validation + the X-/LIST catalogs aggregate across the plugin
+  boundary at boot.
+- The engine SDK surface (`pkg/sdk/engine/`) and a stub/silence engine for tests.
+- Latency-budget verification for the gRPC + PCM-streaming path vs SPEC §13.
+- v1 → v2 migration for any existing operator configs.
+- **Two-layer socket model** to make explicit: Layer 1 = clients (Orca/spd-say) ↔
+  `voicegod` over SSIP (Phase 3 transports); Layer 2 = `voicegod` ↔ engine
+  plugins over gRPC (go-plugin). Separate concerns, separate addresses — no
+  confusion between the SSIP socket and the plugin sockets.
+- **Plugin protocol versioning**: a semver policy (major = breaking, minor =
+  additive); a `protocol_version` field in the handshake / `EngineInfo`;
+  behaviour on mismatch (fail-loud vs graceful-skip vs degraded mode); and SDK
+  versioning for third-party plugin authors.
+- **Plugin debugging tooling**: gRPC reflection enabled in debug builds; a stub
+  engine plugin for the integration harness (emits silence PCM, configurable to
+  simulate crash / slow / error); `grpcurl` examples (→ DEPLOYMENT.md); and how
+  to run an engine plugin standalone (without `voicegod`) for development.
+```

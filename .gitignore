@@ -1,0 +1,16 @@
+# build artifacts / local logs / pidfiles
+*.log
+*.pid
+*.pprof
+*.swp
+*~
+/voicegod
+/voicego-engine-*
+*.test
+build/
+
+# --- v25: Claude-Code process artifacts (NOT for publication) ---
+/RELEASE_*.md
+/CLAUDE.md
+/goroutine.dump
+*.dump

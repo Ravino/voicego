@@ -1,0 +1,136 @@
+package main
+
+import (
+	"context"
+	"errors"
+
+	"voicego/internal/dispatch"
+	enginehost "voicego/internal/plugin"
+	"voicego/internal/server"
+	enginev1 "voicego/pkg/api/engine/v1"
+)
+
+// The engine-plugin supervisor (internal/plugin) feeds two Phase-4.4 consumer
+// interfaces: dispatch.Router (the SPEAK synth path) and server.EngineDirectory
+// (the SSIP catalog verbs + SET OUTPUT_MODULE spawn). Both project the same
+// supervisor, but each has a Catalog method with a DIFFERENT return type, so
+// they live on two adapter types (Go forbids two same-named methods with
+// different signatures on one type). Keeping both adapters in cmd/voicegod is
+// what lets internal/dispatch and internal/server stay free of the plugin
+// import (they accept interfaces, return structs).
+
+// routerAdapter bridges the supervisor to dispatch.Router (the SPEAK path).
+type routerAdapter struct{ sup *enginehost.Supervisor }
+
+// EnsureReady implements dispatch.Router. It blocks until the engine is READY
+// (SPEC_V2 §3.1) and translates the supervisor's terminal sentinel
+// enginehost.ErrEngineDead into dispatch.ErrEngineDead so the worker maps it to
+// 503 (§1.6); every other error (excluded, spawn failure, supervisor closed,
+// ctx) passes through and the worker maps it to 502.
+func (a routerAdapter) EnsureReady(ctx context.Context, engine string) (dispatch.SynthClient, error) {
+	c, err := a.sup.EnsureReady(ctx, engine)
+	if err != nil {
+		if errors.Is(err, enginehost.ErrEngineDead) {
+			return nil, dispatch.ErrEngineDead
+		}
+		return nil, err
+	}
+	return clientAdapter{c: c}, nil
+}
+
+// Catalog implements dispatch.Router: the engine's cached EngineInfo (the worker
+// opens the sink from the first chunk, so this is informational only).
+func (a routerAdapter) Catalog(engine string) (dispatch.RouterCatalog, bool) {
+	cat, ok := a.sup.Catalog(engine)
+	if !ok || cat == nil {
+		return dispatch.RouterCatalog{}, ok
+	}
+	return dispatch.RouterCatalog{Info: cat.Info}, true
+}
+
+// RestartOnWedge implements dispatch.Router. Forwards the wedge signal to
+// the supervisor which kills+respawns the engine subprocess and drops the
+// cached *enginehost.Client; the next EnsureReady from the next SPEAK
+// returns a FRESH client built off the respawned subprocess. Non-blocking
+// (the dispatcher must not stall on this self-heal path). Errors from the
+// supervisor (unknown engine, supervisor closed) are advisory — the
+// dispatch contract is fire-and-forget.
+func (a routerAdapter) RestartOnWedge(engine string) {
+	_ = a.sup.RestartOnWedge(engine)
+}
+
+// clientAdapter wraps *enginehost.Client so its Synthesize returns a
+// dispatch.SynthStream.
+type clientAdapter struct{ c *enginehost.Client }
+
+func (ca clientAdapter) Synthesize(ctx context.Context, req *enginev1.SynthRequest) (dispatch.SynthStream, error) {
+	// *enginehost.SynthStream already satisfies dispatch.SynthStream (Recv).
+	return ca.c.Synthesize(ctx, req)
+}
+
+// Cancel forwards the dispatcher's Cancel RPC to the live plugin client.
+// The plugin's adapter.Cancel routes to backend.cancel() which sets the
+// ringbuffer cancelled flag — that is the ONLY path that unblocks a CGo
+// write_blocking callback parked on a stalled host consumer (the
+// silent-fail wedge fixed 2026-06-07). The plugin's accepted bool is
+// advisory (logged at the worker); a transport-level error is wrapped
+// and returned for the worker to log.
+func (ca clientAdapter) Cancel(ctx context.Context, utteranceID string) error {
+	if _, err := ca.c.Cancel(ctx, utteranceID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// engineDirAdapter bridges the supervisor to server.EngineDirectory (the SSIP
+// catalog verbs + SET OUTPUT_MODULE background spawn).
+type engineDirAdapter struct{ sup *enginehost.Supervisor }
+
+// Engines implements server.EngineDirectory.
+func (a engineDirAdapter) Engines() []string { return a.sup.Engines() }
+
+// Catalog implements server.EngineDirectory: projects the supervisor's cached
+// enginehost.Catalog to the server snapshot (proto languages/voices). A
+// never-spawned-lazy engine has a nil supervisor catalog (§7.7) → an empty
+// snapshot (still ok=true so the engine renders with an empty sub-catalog).
+func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, bool) {
+	cat, ok := a.sup.Catalog(engine)
+	if !ok {
+		return server.EngineCatalogSnapshot{}, false
+	}
+	if cat == nil {
+		return server.EngineCatalogSnapshot{}, true // lazy, not yet spawned
+	}
+	// v2.0.3 (Bug #6): forward the plugin-reported per-config defaults so the
+	// server's enqueueSpeak catalog-aware fallback can substitute them when a
+	// client requests a voice/language outside this engine's catalog. A v1.0
+	// plugin reports empty strings here, in which case the server falls back
+	// to its global [defaults] section — fully backward compatible.
+	return server.EngineCatalogSnapshot{
+		Languages:          cat.Languages,
+		Voices:             cat.Voices,
+		DefaultVoice:       cat.Info.GetDefaultVoice(),
+		DefaultLanguage:    cat.Info.GetDefaultLanguage(),
+		DefaultVoiceByLang: cat.DefaultVoiceByLang,
+		// Forward the host-derived O(1) lookup indexes built at handshake.
+		// Sharing the maps by reference is safe: the supervisor publishes
+		// catalog snapshots atomically and never mutates an in-flight one
+		// (§7.6 D-V2-5). Without these the snapshot's hasVoice / hasLanguage
+		// / voiceLanguage fall back to linear scans over Voices, which under
+		// voice_set="full" on espeak-ng is ~14 700 entries per call — the
+		// 2026-06-07 pprof on gorca's lang_switch hot path.
+		VoiceNameSet:     cat.VoiceNameSet,
+		VoiceLangsByName: cat.VoiceLangsByName,
+		VoiceNameToLang:  cat.VoiceNameToLang,
+		LanguageSet:      cat.LanguageSet,
+	}, true
+}
+
+// IsExcluded implements server.EngineDirectory.
+func (a engineDirAdapter) IsExcluded(engine string) bool {
+	st, ok := a.sup.State(engine)
+	return ok && st == enginehost.StateExcluded
+}
+
+// KickSpawn implements server.EngineDirectory.
+func (a engineDirAdapter) KickSpawn(engine string) error { return a.sup.KickSpawn(engine) }

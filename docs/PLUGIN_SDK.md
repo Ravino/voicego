@@ -1,0 +1,386 @@
+# Plugin SDK (`pkg/sdk/engine`)
+
+The Go SDK for writing a voicego engine plugin. Operator view in
+`docs/ENGINES.md`; wire contract in `docs/ENGINE_CONTRACT.md` and
+`pkg/api/engine/v1/engine.proto`. This doc covers the SDK surface and the
+worked example.
+
+The SDK is the boilerplate-killer: a plugin `main()` collapses to roughly
+
+```go
+func main() { enginesdk.Serve(enginesdk.Adapt(myImpl)) }
+```
+
+and the SDK handles the go-plugin handshake, the magic-cookie gate, the
+gRPC server registration, the default chunker, IndexMark plumbing, the
+debug-build gRPC reflection, and the dev-only standalone serve mode.
+
+---
+
+## 1. Two ways to author a plugin
+
+Both routes go through `enginesdk.Serve`.
+
+### Route A — implement `enginev1.EngineServiceServer` directly
+
+Full control over the gRPC surface, including the `Synthesize` streaming
+loop. You manage chunk sizing yourself. Use this when you need to deviate
+from the §2.2 default chunker (you almost certainly don't).
+
+```go
+import (
+    enginev1 "voicego/pkg/api/engine/v1"
+    enginesdk "voicego/pkg/sdk/engine"
+)
+
+type myImpl struct {
+    enginev1.UnimplementedEngineServiceServer
+}
+
+func (s *myImpl) GetInfo(ctx context.Context, _ *enginev1.Empty) (*enginev1.EngineInfo, error) { ... }
+func (s *myImpl) Synthesize(req *enginev1.SynthRequest, stream enginev1.EngineService_SynthesizeServer) error { ... }
+// ... etc.
+
+func main() { enginesdk.Serve(&myImpl{}) }
+```
+
+### Route B — implement the thin `enginesdk.Engine` interface (RECOMMENDED)
+
+The thinner interface from `pkg/sdk/engine/engine.go`. `Adapt` wraps it
+into the gRPC server, applies the default chunker, and plumbs IndexMark /
+Progress in causal order. You write only the synth callback.
+
+```go
+import (
+    enginev1 "voicego/pkg/api/engine/v1"
+    enginesdk "voicego/pkg/sdk/engine"
+)
+
+type myImpl struct{ /* your state */ }
+
+var _ enginesdk.Engine = (*myImpl)(nil)
+
+func (e *myImpl) Info(ctx context.Context) (*enginev1.EngineInfo, error) { ... }
+func (e *myImpl) Languages(ctx context.Context) ([]*enginev1.Language, error) { ... }
+func (e *myImpl) Voices(ctx context.Context, language string) ([]*enginev1.Voice, error) { ... }
+func (e *myImpl) Validate(ctx context.Context, req *enginev1.ValidateRequest) (*enginev1.ValidationResult, error) { ... }
+func (e *myImpl) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error { ... }
+func (e *myImpl) Cancel(ctx context.Context, utteranceID string) (bool, error) { ... }
+func (e *myImpl) Shutdown(ctx context.Context) error { ... }
+
+func main() {
+    impl := &myImpl{}
+    // ... init: read VOICEGO_PLUGIN_CONFIG, init the synth lib, build the catalog ...
+    enginesdk.Serve(enginesdk.Adapt(impl))
+}
+```
+
+All four shipped plugins use Route B. Look at
+`cmd/voicego-engine-espeak-ng/main.go` for the canonical shape.
+
+---
+
+## 2. The `Engine` interface (`pkg/sdk/engine/engine.go`)
+
+| Method | Called by SDK | Returns |
+|---|---|---|
+| `Info(ctx) (*EngineInfo, error)` | On `GetInfo` (once, cached) | Identity + caps + default format. SDK auto-stamps `protocol_version`, `protocol_minor`, `sdk_version` if you leave them zero. |
+| `Languages(ctx) ([]*Language, error)` | On `ListLanguages` (once, cached) | BCP-47 list |
+| `Voices(ctx, lang) ([]*Voice, error)` | On `ListVoices` (`lang=""` means all) | Voice list — scan-authoritative |
+| `Validate(ctx, req) (*ValidationResult, error)` | On boot cascade / first lazy spawn | `valid=bool`, optional `detail`, optional `missing[]` for human ops |
+| `Synthesize(ctx, req, sink) error` | On every SPEAK | Push PCM and events to `sink`; return when done, or when `ctx.Err() != nil` |
+| `Cancel(ctx, utteranceID) (bool, error)` | On STOP for `supports_cancel=true` plugins | `accepted=true` if the named utterance was in flight |
+| `Shutdown(ctx) error` | Once at voicegod shutdown | Release the native lib (`espeak_Terminate`, free onnx) |
+
+**Concurrency contract (verbatim from `pkg/sdk/engine/engine.go`):** the SDK
+may invoke any of `Info / Languages / Voices / Validate / Synthesize` from
+different goroutines. An engine that advertises
+`Capabilities.ReentrantSynthesis=false` MUST still be safe for concurrent
+control-plane calls. The HOST is responsible for serialising `Synthesize`
+across triples for a non-reentrant engine — **the SDK does NOT serialise on
+the engine's behalf**. If your engine has process-global state (libespeak,
+libespeak-ng), use the single-serializer-goroutine pattern from the
+shipped plugins.
+
+---
+
+## 3. The `Sink` provided to `Synthesize`
+
+```go
+type Sink interface {
+    WritePCM(pcm []byte, sampleRate, channels uint32, format enginev1.PCMFormat) error
+    Mark(name string) error
+    Progress(percent uint32) error
+}
+```
+
+### `WritePCM(pcm, sampleRate, channels, format) error`
+
+- `pcm` may be ANY size — the SDK chunker re-frames it to the §2.2 target
+  (≈20 ms of audio per chunk, computed from `sampleRate*0.020 *
+  channels * bytesPerSample`).
+- **Per-call rate stamping (the Variant-C hinge):** `sampleRate`,
+  `channels`, `format` ride EVERY emitted chunk on the wire. They are
+  authoritative per call — if your engine switches voices (and rates)
+  mid-synth, the next `WritePCM` call carries the new rate; the chunker
+  flushes the pending buffer first so each emitted chunk is single-format.
+  But: a well-behaved engine emits a CONSTANT rate per utterance. Switch
+  rates between utterances, not within one.
+- **Backpressure:** returns an error if the downstream gRPC stream has
+  failed (peer cancelled). When the host's sink back-pressures, `WritePCM`
+  may BLOCK inside the gRPC `Send` waiting for HTTP/2 flow control credit.
+  This is the throttle that paces a faster-than-realtime engine to the
+  consumer's drain rate (SPEC_V2 §2.5). Don't wrap this in your own
+  buffering.
+
+### `Mark(name string) error`
+
+Emits an `IndexMark` event at the current stream position. The chunker
+FLUSHES any buffered PCM first so the mark arrives AFTER the audio that
+precedes it (causal order, SPEC_V2 §2.4). The host maps each mark to SSIP
+`700 INDEX_MARK <name>`.
+
+Capability-gated: only emit marks if your `Info()` advertises
+`SupportsIndexMarks=true`. Otherwise the cascade may exclude you for
+inconsistency.
+
+### `Progress(percent uint32) error`
+
+Optional coarse progress 0..100. The host logs it; there is no FROZEN SSIP
+progress code, so this is host-side observability only (not on the wire).
+
+---
+
+## 4. Reading `VOICEGO_PLUGIN_CONFIG`
+
+`voicegod` passes the path to your config file via the env var
+`VOICEGO_PLUGIN_CONFIG` (SPEC_V2 §4.6, D-V2-4). voicegod NEVER opens this
+file. You own the schema.
+
+```go
+import enginesdk "voicego/pkg/sdk/engine"
+
+func main() {
+    path, err := enginesdk.ConfigPath()
+    if errors.Is(err, enginesdk.ErrNoConfig) {
+        // The env var is unset. Decide: defaults? or fail handshake?
+    }
+    // OR: read the bytes directly.
+    raw, err := enginesdk.ConfigBytes()
+    // ... parse with your TOML/JSON/etc. parser ...
+}
+```
+
+Two helpers:
+
+- `ConfigPath() (string, error)` — returns the env var value, or
+  `ErrNoConfig` if unset. The SDK does NOT treat "unset" as fatal; some
+  engines have sane defaults.
+- `ConfigBytes() ([]byte, error)` — convenience that reads the file.
+  Returns `ErrNoConfig` or a wrapped `os` error.
+
+**Critical ordering (SPEC_V2 §4.6 step 4):** read + parse + validate your
+config, then INITIALISE your synth library (load data files, init onnx
+session, build the catalog), then call `enginesdk.Serve`. An init failure
+that exits the process BEFORE `Serve` returns a failed handshake to voicegod,
+which is what you want — the host's cascade then either excludes you
+(`validate = "warn"`, the default) or fails boot (`strict`). All four
+shipped plugins follow this ordering in their `main.go`.
+
+---
+
+## 5. The chunker boilerplate — what `Adapt` does for you
+
+(Source: `pkg/sdk/engine/chunker.go`.)
+
+The chunker:
+
+1. **Target chunk: ≈20 ms of audio per `AudioChunk`.** Computed as
+   `sampleRate*0.020 * channels * bytesPerSample`. Small enough that the
+   first chunk satisfies the SPEC_V2 §10 ≤30 ms first-chunk budget; large
+   enough that per-chunk gRPC framing overhead amortises.
+2. **First chunk flushes early.** The chunker emits whatever it has on the
+   first `WritePCM` even if it's smaller than the target — first-chunk
+   latency is dominated by your synth-start, NOT by chunk fill.
+3. **Format change → flush.** A `WritePCM` with a different
+   `sampleRate/channels/format` flushes the pending buffer first (each
+   emitted chunk is single-format on the wire).
+4. **Mark / Progress → flush.** Any event flushes pending PCM so causal
+   order is preserved (the event arrives AFTER the audio that precedes
+   it).
+5. **Single-goroutine drive.** The chunker is NOT safe for concurrent use.
+   The SDK drives it from the single `Synthesize` goroutine; you do the
+   same — don't call `sink.WritePCM` from multiple goroutines.
+
+You do not call the chunker directly; the `Adapt`-wrapped `Sink` does it
+for you.
+
+---
+
+## 6. The go-plugin handshake — what `Serve` does for you
+
+(Source: `pkg/sdk/engine/sdk.go`, `pkg/api/engine/v1/goplugin.go`,
+`pkg/api/engine/v1/version.go`.)
+
+`Serve` calls `plugin.Serve` with:
+
+- **`HandshakeConfig` = `enginev1.Handshake()`** — single-sourced from the
+  contract package so it cannot drift between host and plugin:
+  - `MagicCookieKey = "VOICEGO_ENGINE_PLUGIN"`
+  - `MagicCookieValue = "voicego-engine-v1-9f3c7a21"` (NOT a security
+    boundary — only a guard against exec'ing an unrelated binary)
+  - `ProtocolVersion = enginev1.ProtocolVersion` (currently `1` — the
+    contract MAJOR). go-plugin refuses to connect across a mismatched
+    `ProtocolVersion` BEFORE any RPC.
+- **`PluginSet` = `{"engine": &enginev1.GRPCPlugin{Impl: yourServer}}`** —
+  the dispense key is fixed (`enginev1.PluginName = "engine"`); one plugin
+  kind per binary.
+- **gRPC mode** (not net/rpc) so the streaming `Synthesize` is available.
+- **Debug-build gRPC reflection** under build tag `debug_grpc` (off by
+  default). Release builds have no reflection surface.
+
+After the handshake, go-plugin prints the handshake line on stdout (the
+plugin's local-socket address) so voicegod can dial gRPC. The SDK forwards
+your stderr to voicegod (which logs it via slog).
+
+**Standalone dev mode (SPEC_V2 §9.2).** Setting
+`VOICEGO_ENGINE_STANDALONE=1` (or passing `enginesdk.WithStandalone(addr)`)
+makes Serve bind a plain gRPC server on a known local address (default
+`127.0.0.1:7700`) WITHOUT the magic-cookie gate, so you can drive your
+plugin with `grpcurl` directly. Dev-only — logs a loud warning, never used
+in a packaged service path.
+
+---
+
+## 7. Worked example — "Hello PCM" engine (skeleton)
+
+A minimal engine that streams ≈100 ms of silence at 22050 Hz S16LE. Not a
+real synth; the point is to show the SDK surface end-to-end.
+
+```go
+// cmd/voicego-engine-hello/main.go
+package main
+
+import (
+    "context"
+    "log"
+
+    enginev1 "voicego/pkg/api/engine/v1"
+    enginesdk "voicego/pkg/sdk/engine"
+)
+
+type hello struct{}
+
+var _ enginesdk.Engine = (*hello)(nil)
+
+func (h *hello) Info(ctx context.Context) (*enginev1.EngineInfo, error) {
+    return &enginev1.EngineInfo{
+        Name:           "hello",
+        PluginVersion:  "0.1.0",
+        LibraryVersion: "none (silence)",
+        Caps: &enginev1.Capabilities{
+            SupportsCancel:     false,
+            SupportsIndexMarks: false,
+            SupportsSsml:       false,
+            ReentrantSynthesis: true, // pure-Go, no global state
+            SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+        },
+        DefaultFormat: enginev1.PCMFormat_PCM_S16LE,
+    }, nil
+}
+
+func (h *hello) Languages(ctx context.Context) ([]*enginev1.Language, error) {
+    return []*enginev1.Language{{Code: "en-US", Name: "English (US)"}}, nil
+}
+
+func (h *hello) Voices(ctx context.Context, language string) ([]*enginev1.Voice, error) {
+    return []*enginev1.Voice{{Name: "hello", Language: "en-US", SampleRate: 22050}}, nil
+}
+
+func (h *hello) Validate(ctx context.Context, req *enginev1.ValidateRequest) (*enginev1.ValidationResult, error) {
+    return &enginev1.ValidationResult{Valid: true}, nil
+}
+
+func (h *hello) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error {
+    // 100 ms of silence at 22050 Hz S16LE = 22050*0.1*2 bytes = 4410.
+    silence := make([]byte, 4410)
+    if err := sink.WritePCM(silence, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+        return err // host cancelled; honour it
+    }
+    return nil
+}
+
+func (h *hello) Cancel(ctx context.Context, utteranceID string) (bool, error) {
+    return false, nil // we have no native cancel; rely on stream-context cancel
+}
+
+func (h *hello) Shutdown(ctx context.Context) error { return nil }
+
+func main() {
+    // (Real plugins: read VOICEGO_PLUGIN_CONFIG, init the synth lib here.)
+    if _, err := enginesdk.ConfigPath(); err != nil {
+        log.Println("hello: no config (using defaults)")
+    }
+    enginesdk.Serve(enginesdk.Adapt(&hello{}))
+}
+```
+
+Build + install:
+
+```bash
+go build -o voicego-engine-hello ./cmd/voicego-engine-hello
+install -m0755 voicego-engine-hello /usr/libexec/voicego/
+```
+
+Enable in `voicego.toml`:
+
+```toml
+[[engines.engine]]
+name    = "hello"
+enabled = true
+load    = "eager"
+config  = "/etc/voicego/engines/hello.toml"
+```
+
+(Even a no-config plugin needs a `config` path because the field is
+required for an enabled entry — `CONFIG.md` §2; the file can be empty.)
+
+Standalone smoke test (no voicegod required):
+
+```bash
+VOICEGO_ENGINE_STANDALONE=1 ./voicego-engine-hello &
+grpcurl -plaintext -d '{}' 127.0.0.1:7700 voicego.engine.v1.EngineService/GetInfo
+grpcurl -plaintext -d '{"text":"hi","utterance_id":"u-1"}' \
+  127.0.0.1:7700 voicego.engine.v1.EngineService/Synthesize
+```
+
+---
+
+## 8. The four shipped plugins as templates
+
+Read the closest match BEFORE you start:
+
+| Your library shape | Closest reference |
+|---|---|
+| Small fast C lib, process-global state, callback-driven | `cmd/voicego-engine-espeak-ng/` |
+| C lib with per-message synth params (no global setter) | `cmd/voicego-engine-rhvoice/` |
+| Heavy lib, per-voice handles, lazy load, LRU residency | `cmd/voicego-engine-piper/` |
+| Like espeak-ng but the C SetParameter call is expensive | `cmd/voicego-engine-espeak/` (SSML prosody workaround) |
+
+Each plugin's `doc.go` documents the pattern with named limits and named
+carve-outs. The honest tone in those doc-comments is the model — match it
+when you write your own.
+
+---
+
+## 9. Cross-references
+
+| Topic | File |
+|---|---|
+| Wire contract proto | `pkg/api/engine/v1/engine.proto` |
+| Wire+lifecycle spec | `docs/SPEC_V2.md` |
+| Engine contract (implementer view) | `docs/ENGINE_CONTRACT.md` |
+| Operator engines reference | `docs/ENGINES.md` |
+| gRPC + go-plugin + error mapping | `docs/IPC_PROTOCOL.md` |
+| SDK source | `pkg/sdk/engine/{engine,sdk,adapt,chunker}.go` |
+| Reference plugins | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/` |

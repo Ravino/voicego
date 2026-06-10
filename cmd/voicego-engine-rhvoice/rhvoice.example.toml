@@ -1,0 +1,46 @@
+# voicego-engine-rhvoice plugin config (SPEC_V2 §4.6, §5.2).
+#
+# Positioning: RHVoice is the Russian-native + extended voice-variety engine
+# (Aleksandr, Anna, Elena, Irina for ru; Alan, BDL, CLB, SLT for en). Empirical
+# first-chunk: ~5 ms steady-state, ~192 ms cold (first SPEAK after spawn — the
+# voice catalogue + the per-voice glue load on first use); measured 4.8 on the
+# owner's Debian 13 / i7-1355U with the non-free rhvoice-* voice packages
+# installed. Watchlist 4.14: a small warmup synth at boot would hide the cold-
+# load 192 ms behind the supervisor's eager handshake, but is NOT wired today.
+#
+# This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
+# its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
+# plugin reads + parses it before completing the go-plugin handshake. Point your
+# voicegod.toml [[engines.engine]].config at a copy of this file (the matching
+# engine name is "rhvoice" — see voicego.toml.example).
+#
+# Every key is optional with a documented default; an empty/absent file yields a
+# working engine on RHVoice's built-in data location.
+
+# RHVoice data directory, passed to RHVoice_new_tts_engine. It is the dir holding
+# voices/ and languages/. On Debian 13 (this host) the non-free rhvoice-* voice
+# packages install data under /usr/share/RHVoice. Leave empty/unset to use
+# librhvoice's compiled-in default location.
+data_path = "/usr/share/RHVoice"
+
+# RHVoice voice-profile name loaded when a SPEAK request carries no voice.
+# This must be one of the voice-profile names RHVoice enumerates (query the
+# plugin's ListVoices, or `ls /usr/share/RHVoice/voices`). On this host the
+# Russian voices include Aleksandr, Anna, Elena, Irina; the English voices
+# include Alan, BDL, CLB, SLT. The owner's preferred default is the Russian
+# voice Irina. Empty leaves RHVoice to pick its own default voice.
+default_voice = "Irina"
+
+# Fallback wire language (BCP-47) when a request omits both voice and language.
+default_language = "ru"
+
+# Punctuation announcement mode (RHVoice_punctuation_mode):
+#   "default" (let RHVoice decide) | "none" | "some" | "all".
+# Unlike espeak-ng (which rejects SetParameter(PUNCTUATION) with EINVAL on this
+# build), RHVoice honours this per message.
+punctuation = "default"
+
+# Capital-letter announcement mode (RHVoice_capitals_mode), applies to
+# reading-by-characters:
+#   "default" (let RHVoice decide) | "off" | "word" | "pitch" | "sound".
+capitals = "default"

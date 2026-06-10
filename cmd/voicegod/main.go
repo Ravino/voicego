@@ -1,0 +1,839 @@
+// Command voicegod is the Phase 1 spine of the voicego TTS server.
+//
+// The binary owns the entire process tree:
+//
+//   - Parses CLI flags + the root TOML config.
+//   - Constructs the slog logger, the engine and sink plugin maps from
+//     the compile-time registries, the dispatcher, the SSIP listener, and
+//     the optional pprof HTTP server.
+//   - Wires SIGINT/SIGTERM into a cancellable root context, then runs
+//     Server.Serve in a goroutine.
+//   - On shutdown: stops the listener, drains live sessions, shuts the
+//     dispatcher (which drains triple workers and closes cached sinks),
+//     calls Close on every engine, then exits.
+//
+// Phase 1D plugin set: plugins/speech/null + plugins/output/null. Real
+// engines (espeak via CGO) and sinks (ALSA, JACK) land in Phase 2 by
+// adding their import here.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/pprof"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	runtimepprof "runtime/pprof"
+	"strconv"
+	"syscall"
+	"time"
+
+	"voicego/internal/config"
+	"voicego/internal/dispatch"
+	enginehost "voicego/internal/plugin"
+	"voicego/internal/server"
+	sinkfactory "voicego/internal/sink/factory"
+	"voicego/internal/transport"
+	"voicego/internal/types"
+	apisink "voicego/pkg/api/sink"
+	apitransport "voicego/pkg/api/transport"
+)
+
+// shutdownGrace is the default deadline used for the post-Serve drain
+// (server.Shutdown + dispatcher.Shutdown). The operator can extend it via
+// the -shutdown-grace flag.
+const shutdownGrace = 5 * time.Second
+
+func main() {
+	cfgPath := flag.String("config", defaultConfigPath(), "path to root TOML config file")
+	graceFlag := flag.Duration("shutdown-grace", shutdownGrace, "maximum time for graceful shutdown before forcing exit")
+	lintMode := flag.Bool("lint", false, "validate config + plugin catalogs and exit (0=valid, 1=errors). Boots the same supervisor as a normal start but does not bind any transport.")
+	flag.Parse()
+
+	if *lintMode {
+		if err := lintConfig(*cfgPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("voicegod: config and plugin catalogs valid")
+		return
+	}
+
+	if err := run(*cfgPath, *graceFlag); err != nil {
+		// run prints structured errors via slog; this last-resort
+		// stderr write covers the pre-logger failure window.
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// run is the actual main body. Split out so we can return errors instead of
+// calling os.Exit and lose the deferred cleanup chain.
+func run(cfgPath string, grace time.Duration) error {
+	// Root ctx wired to SIGINT/SIGTERM. signal.NotifyContext returns a
+	// stop func that uninstalls the signal handlers; we call it from a
+	// defer so signal delivery is restored if run returns early.
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	// Provisional pre-config logger: text handler at info. Replaced
+	// immediately after config parses so the operator's configured level
+	// takes effect.
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	loaded, err := config.Load(rootCtx, cfgPath)
+	if err != nil {
+		// v2.0.2 BREAKING: legacy "espeakng" engine identifier triggers a
+		// FATAL with a copy-pasteable migration message. The block is
+		// FROZEN-format (CHANGELOG.md v2.0.2): a blind owner reading this
+		// through journald needs the lines to be predictable. Print the
+		// migration hint verbatim — WITHOUT the "voicegod: load config <path>:"
+		// wrapper that would push the "FATAL:" off the first line and break
+		// the copy-paste discipline.
+		if errors.Is(err, config.ErrLegacyEspeakngName) {
+			return err
+		}
+		return fmt.Errorf("voicegod: load config %s: %w", cfgPath, err)
+	}
+
+	// Replace the provisional logger with one keyed to the operator's
+	// chosen level. Format stays text in foreground; daemonised mode is
+	// a Phase 2 concern (internal/daemon currently has no exposed
+	// "are we daemonised" sentinel suitable for log-format switching).
+	// TODO Phase 2: switch to slog.NewJSONHandler when daemon.IsChild.
+	logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: parseLogLevel(loaded.Root.Server.LogLevel),
+	}))
+
+	// v2 (Phase 4.4): construct the engine-plugin supervisor from [engines] and
+	// route SPEAK to gRPC engine plugins. The in-process engine.Engine path
+	// (internal/engine, plugins/speech/*) is SUPERSEDED — main no longer builds
+	// in-process engines or wires them into the dispatcher. The supervisor owns
+	// discovery, the per-plugin lifecycle, crash/restart, and the cascade
+	// validation at boot (D-V2-3). main requires [engines] to be configured.
+	if loaded.Root.Engines.PluginDir == "" || len(loaded.Root.Engines.Engine) == 0 {
+		return errors.New("voicegod: no [engines] configured: set [engines].plugin_dir and at least one [[engines.engine]] (v2 routes SPEAK to engine plugins)")
+	}
+	// Filter disabled entries: a [[engines.engine]] with enabled=false is an
+	// inert reminder of what could be enabled later and is NOT forwarded to the
+	// supervisor (Phase 4.11, config-only). config.Validate already enforces
+	// name uniqueness, the load/validate enum tokens, and the config-file
+	// existence for enabled entries.
+	specs := make([]enginehost.EngineSpec, 0, len(loaded.Root.Engines.Engine))
+	for _, ec := range loaded.Root.Engines.Engine {
+		if ec.Name == "" {
+			return errors.New("voicegod: [[engines.engine]] entry with empty name")
+		}
+		if !ec.Enabled {
+			logger.Info("voicegod: engine disabled by config; skipping",
+				slog.String("engine", ec.Name))
+			continue
+		}
+		specs = append(specs, enginehost.EngineSpec{
+			Name:       ec.Name,
+			Load:       enginehost.ParseLoad(ec.Load),
+			ConfigPath: ec.Config,
+		})
+	}
+	if len(specs) == 0 {
+		return errors.New("voicegod: [engines] configured but every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
+	}
+	supervisor, err := enginehost.New(enginehost.Config{Logger: logger}, loaded.Root.Engines.PluginDir, specs)
+	if err != nil {
+		return fmt.Errorf("voicegod: build engine supervisor: %w", err)
+	}
+	// Boot runs the cascade validation (handshake + GetInfo/ListVoices/Validate)
+	// for each EAGER engine in parallel; a failing engine is warn-and-excluded
+	// (D-V2-3) and Boot is FATAL only if ZERO engines end up available. Lazy
+	// engines validate at first spawn (§7.7).
+	if err := supervisor.Boot(rootCtx); err != nil {
+		return fmt.Errorf("voicegod: boot engine supervisor: %w", err)
+	}
+	// Supervisor shutdown is sequenced in the drain phase below (after the
+	// server stops accepting + the dispatcher drains in-flight SPEAK).
+	router := routerAdapter{sup: supervisor}
+
+	// Build the sinks map. v2 (Phase 4.5): sinks stay IN-PROCESS (RT timing;
+	// no subprocess jitter) but now sit behind pkg/api/sink.Plugin, obtained
+	// from the in-process sink factory by name. Build-tag gating (alsa_real /
+	// jack_real → real CGO backend vs pure-Go stub) is preserved INSIDE each
+	// plugin package; the factory is tag-agnostic. Outputs hold the per-module
+	// sink.Config the dispatcher's cache passes into Plugin.Open on first use.
+	sinks := make(map[string]apisink.Plugin, len(loaded.Outputs))
+	outputs := make(map[string]apisink.Config, len(loaded.Outputs))
+	for _, oc := range loaded.Outputs {
+		plugin, err := sinkfactory.New(oc.Name, logger)
+		if err != nil {
+			return fmt.Errorf("voicegod: build sink %q: %w (available: %v)",
+				oc.Name, err, sinkfactory.Names())
+		}
+		sinks[oc.Name] = plugin
+		// Carry the operator's per-module Extra (ALSA device string, JACK
+		// client name, …). The device-open FORMAT is left zero here: the
+		// dispatcher opens the sink at the first chunk's rate (the prewarm
+		// decision below documents the rate handling) and a StreamConfigurable
+		// sink resamples later utterances to that device rate (Variant C).
+		outputs[oc.Name] = apisink.Config{Name: oc.Name, Extra: oc.Extra}
+	}
+
+	// Defaults from the root config feed both the dispatcher (for engine/output
+	// fallback) and the server (for fresh session seeds). v2: the dispatcher
+	// forwards the SSIP wire params verbatim to the plugin, so Defaults carries
+	// no Params.
+	dispatchDefaults := dispatch.Defaults{
+		Engine:       loaded.Root.Defaults.Engine,
+		Language:     loaded.Root.Defaults.Language,
+		Voice:        loaded.Root.Defaults.Voice,
+		OutputModule: loaded.Root.Defaults.OutputModule,
+	}
+
+	disp, err := dispatch.New(router, sinks, outputs, dispatchDefaults, dispatch.Config{
+		QueueSize: loaded.Root.Server.QueueSize, // 0 → dispatch picks 64
+	}, logger)
+	if err != nil {
+		shutdownSupervisor(rootCtx, supervisor, logger)
+		return fmt.Errorf("voicegod: build dispatcher: %w", err)
+	}
+
+	// Build the transports from config. The UNIX transport owns its own
+	// socket-file housekeeping (mkdir / stale-socket removal / chmod /
+	// unlink-on-close) inside internal/transport; server.New binds them.
+	if loaded.ServerSocketIgnored {
+		logger.Warn("voicegod: [server].socket ignored because [transports.*] is configured",
+			slog.String("socket", loaded.Root.Server.Socket))
+	}
+
+	// mTLS: when any transport opts in, construct the process-wide TLSManager.
+	// NewTLSManager loads + validates the cert/key/CA at startup (fatal on
+	// failure, owner point 5); a missing/unreadable revoked file is a WARN. We
+	// build it BEFORE the listeners so buildListeners can wrap the opted-in
+	// transports, then Start the watchers AFTER the server binds.
+	var tlsMgr *transport.TLSManager
+	if mtlsAnyEnabled(loaded.Root) {
+		tlsMgr, err = transport.NewTLSManager(transport.TLSManagerConfig{
+			CertPath:      loaded.Root.MTLS.ServerCert,
+			KeyPath:       loaded.Root.MTLS.ServerKey,
+			CAPath:        loaded.Root.MTLS.CAPath,
+			RevokedPath:   loaded.Root.MTLS.RevokedSerialsPath,
+			AutoReload:    loaded.Root.MTLS.AutoReloadOnChange,
+			CheckInterval: loaded.Root.MTLS.RevokedCheckIntervalDur,
+			// MEDIUM-1: plumb the validated min_tls_version into the manager so
+			// the knob is no longer cosmetic. Validation pins it to "1.3".
+			MinVersion: tlsVersionFromConfig(loaded.Root.MTLS.MinTLSVersion),
+		}, logger)
+		if err != nil {
+			shutdownSupervisor(rootCtx, supervisor, logger)
+			return fmt.Errorf("voicegod: build TLS manager: %w", err)
+		}
+	}
+
+	listeners, err := buildListeners(loaded.Root, tlsMgr, logger)
+	if err != nil {
+		shutdownSupervisor(rootCtx, supervisor, logger)
+		return fmt.Errorf("voicegod: build transports: %w", err)
+	}
+
+	ids := types.NewAtomicIDSource()
+	srv, err := server.New(rootCtx, listeners, disp, ids, logger, loaded.Root.Defaults, loaded.Root.SSIP.Limits.MaxFrameSize)
+	if err != nil {
+		shutdownSupervisor(rootCtx, supervisor, logger)
+		return fmt.Errorf("voicegod: build server: %w", err)
+	}
+	// Wire the engine directory so the SSIP catalog verbs (X-/LIST) and SET
+	// OUTPUT_MODULE read the supervisor's cached snapshots (§7.6). Set BEFORE
+	// Serve so every session goroutine observes it (happens-before edge).
+	srv.SetEngineDirectory(engineDirAdapter{sup: supervisor})
+
+	// mTLS watchers + SIGHUP. Start the cert/revoked watchers now that the
+	// server is bound, and wire SIGHUP to the SAME reload path the watchers
+	// use (owner point 4: SIGHUP reloads cert + revoked). Both are stopped in
+	// the drain phase below.
+	if tlsMgr != nil {
+		if err := tlsMgr.Start(rootCtx); err != nil {
+			_ = srv.Shutdown(rootCtx)
+			shutdownSupervisor(rootCtx, supervisor, logger)
+			return fmt.Errorf("voicegod: start TLS watchers: %w", err)
+		}
+		defer tlsMgr.Stop()
+
+		// SIGHUP handler. Owner: main. Stop: stopHUP cancels the relay context
+		// (deferred) so the goroutine returns. Observation point: the select
+		// over the signal channel / ctx.Done.
+		hupCtx, stopHUP := context.WithCancel(context.Background())
+		defer stopHUP()
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		go func() {
+			defer signal.Stop(hupCh)
+			for {
+				select {
+				case <-hupCtx.Done():
+					return
+				case <-hupCh:
+					logger.Info("voicegod: SIGHUP, reloading mTLS cert + revoked set")
+					tlsMgr.Reload()
+				}
+			}
+		}()
+	}
+
+	// SIGUSR2 → on-disk pprof bundle. Owner-instructed file-based pprof for
+	// the production daemon, where the HTTP pprof endpoint may be off or
+	// unreachable. Each SIGUSR2 captures cpu+heap+mutex+block profiles plus a
+	// metrics snapshot to /tmp/voicegod-<pid>-<ts>-*.{pprof,txt}. The CPU
+	// profile duration defaults to 30s; VOICEGO_PPROF_SECONDS overrides it.
+	// Owner: main. Stop: usr2Stop cancels the relay context (deferred) so the
+	// goroutine returns. Observation point: the select over the signal channel.
+	usr2Ctx, usr2Stop := context.WithCancel(context.Background())
+	defer usr2Stop()
+	installPprofOnSIGUSR2(usr2Ctx, logger, disp, supervisor)
+
+	// pprof server (optional). Owner: main. Stop: pprofShutdown is
+	// called from the shutdown sequence below. Observation point: the
+	// anonymous goroutine returns when http.Server.Serve exits.
+	var pprofShutdown func(context.Context) error
+	if addr := loaded.Root.Server.PprofAddr; addr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		// BUG 2 wedge diagnostic endpoint (2026-06-05): one-shot snapshot
+		// of dispatcher counters the probe needs to localise the wedge
+		// MECHANISM (vs SLOT-leak vs stream-Recv-stuck vs handoff).
+		mux.HandleFunc("/debug/wedge", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fmt.Fprintf(w, "streams_in_flight=%d\n", disp.StreamsInFlight())
+			fmt.Fprintf(w, "active_triples=%d\n", disp.ActiveTriplesPublic())
+		})
+		httpSrv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			logger.Info("voicegod: pprof listening", "addr", addr)
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Warn("voicegod: pprof server", "err", err)
+			}
+		}()
+		pprofShutdown = httpSrv.Shutdown
+	}
+
+	// Sink prewarm decision (Phase 4.5).
+	//
+	// Variant C makes prewarm MECHANICALLY possible: Dispatcher.PrewarmSink
+	// opens the sink at a device-open rate, and a StreamConfigurable sink
+	// (alsa/jack2/null) then resamples each per-utterance input rate (carried
+	// on the chunk) to that device rate — so a prewarm rate no longer risks a
+	// first-chunk format mismatch the way the Phase-1 fixed-format pin did.
+	//
+	// We nonetheless KEEP lazy open here (no prewarm at boot) for 4.5:
+	//   1. The FROZEN Phase-2 audio path is the most bug-prone part of the
+	//      tree; the cold-start underrun prewarm was meant to fix is only
+	//      OBSERVABLE on real hardware (CI has no audio device), so its benefit
+	//      — and the right device-open rate (the JACK 48000 device rate vs the
+	//      first-chunk rate) — needs the owner's 4.14 listening box to confirm.
+	//   2. Lazy open preserves the exact 4.4 behaviour the integration tests
+	//      pin (the null sink opens on the first chunk), so this change carries
+	//      zero behavioural risk into 4.5.
+	// PrewarmSink remains available for the owner to wire (with a chosen device
+	// rate) once 4.14 measures the cold-start cost on the real stack.
+
+	// Log every listening transport (name + bound address).
+	for _, t := range srv.Transports() {
+		logger.Info("voicegod: transport listening",
+			slog.String("transport", t.Name),
+			slog.String("addr", t.Addr))
+	}
+	logger.Info("voicegod: ready",
+		slog.Int("pid", os.Getpid()),
+		slog.Int("engines", len(supervisor.Engines())),
+		slog.Int("sinks", len(sinks)))
+
+	// Server.Serve owns the accept loop. Owner: main. Stop:
+	// server.Shutdown (called from the shutdown sequence below).
+	// Observation point: serveErr chan receives the return value.
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.Serve(rootCtx)
+	}()
+
+	// Wait for either Serve to return (listener died, ctx cancelled and
+	// Serve unwound) or rootCtx to cancel (SIGINT/SIGTERM observed).
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			logger.Warn("voicegod: serve exited with error", "err", err)
+		}
+	case <-rootCtx.Done():
+		logger.Info("voicegod: shutdown signal observed")
+	}
+
+	// Drain phase. Each step gets its own bounded deadline so a
+	// misbehaving sink can't hold the whole process open past grace.
+	graceCtx, graceCancel := context.WithTimeout(context.Background(), grace)
+	defer graceCancel()
+
+	logger.Info("voicegod: stopping server")
+	if err := srv.Shutdown(graceCtx); err != nil {
+		logger.Warn("voicegod: server shutdown", "err", err)
+	}
+
+	logger.Info("voicegod: stopping dispatcher")
+	if err := disp.Shutdown(graceCtx); err != nil {
+		logger.Warn("voicegod: dispatcher shutdown", "err", err)
+	}
+
+	// Supervisor shutdown comes AFTER the server stops accepting and the
+	// dispatcher drains in-flight SPEAK (SPEC_V2 §3 steps 1–2), so no triple
+	// worker is still streaming from a plugin when the supervisor runs each
+	// plugin's graceful drain → Shutdown RPC → Kill (§3 steps 3–5).
+	logger.Info("voicegod: stopping engine supervisor")
+	shutdownSupervisor(graceCtx, supervisor, logger)
+
+	if pprofShutdown != nil {
+		logger.Info("voicegod: stopping pprof")
+		if err := pprofShutdown(graceCtx); err != nil {
+			logger.Warn("voicegod: pprof shutdown", "err", err)
+		}
+	}
+
+	// Wait for the Serve goroutine to finish if it hasn't already.
+	select {
+	case <-serveErr:
+	case <-graceCtx.Done():
+		logger.Warn("voicegod: serve goroutine did not exit within grace")
+	}
+
+	logger.Info("voicegod: stopped")
+	return nil
+}
+
+// buildListeners turns the loaded config into the concrete server.Listener
+// values server.New binds: a transport paired with its per-transport Policy
+// (idle timeout + connection limits). Only enabled transports are
+// constructed. config.Validate has already guaranteed at least one transport
+// is enabled, that each enabled transport has the fields it needs, that the
+// plain_allowed enum/subnets are valid, and that the limits are positive, so
+// this is a straight translation plus the per-transport-type idle-default
+// resolution.
+//
+// idle_timeout defaults (per the owner-confirmed backward-compat nuance):
+//   - TCP, idle_timeout unset → 1h (DoS protection: an idle TCP connection
+//     must not pin a session goroutine forever).
+//   - UNIX, idle_timeout unset → infinite (preserve the long-lived idle
+//     connections Orca/spd-say hold over the fs-perm-gated local socket).
+//   - An explicit idle_timeout (incl. "0s" = infinite) is always honoured.
+func buildListeners(root config.Root, tlsMgr *transport.TLSManager, logger *slog.Logger) ([]server.Listener, error) {
+	limits := root.SSIP.Limits
+	fc := transport.FactoryConfig{Logger: logger, TLSManager: tlsMgr}
+	var out []server.Listener
+
+	if root.Transports.Unix.Enabled {
+		// UNIX: explicit value honoured; unset → infinite (0).
+		idle := root.Transports.Unix.IdleTimeoutDur
+		// Select the transport.Plugin kind: mTLS-wrapped UNIX or plain UNIX. The
+		// base UNIX transport has no plaintext gate to bypass; the mTLS plugin
+		// adds the cryptographic peer identity.
+		var p apitransport.Plugin
+		if root.Transports.Unix.MTLSEnabled {
+			p = transport.NewUnixMTLSPlugin(fc)
+		} else {
+			p = transport.NewUnixPlugin(fc)
+		}
+		policy := server.Policy{
+			IdleTimeout:             idle,
+			MaxConnections:          limits.MaxConnections,
+			MaxConnectionsPerClient: limits.MaxConnectionsPerClient,
+		}
+		out = append(out, server.NewPluginListener(p, root.Transports.Unix.Path, unixOptions(root, limits), policy))
+	}
+
+	if root.Transports.TCP.Enabled {
+		// TCP: explicit value honoured; unset → 1h default.
+		idle := root.Transports.TCP.IdleTimeoutDur
+		if !root.Transports.TCP.IdleTimeoutSet {
+			idle = config.DefaultTCPIdleTimeout
+		}
+
+		var p apitransport.Plugin
+		if root.Transports.TCP.MTLSEnabled {
+			// TLS path: the mTLS plugin builds the base TCP listener WITHOUT a
+			// plain-TCP gate (TLS is the authentication; the plaintext IP gate
+			// must not also apply, per the 3.5 seam) and wraps it in mTLS.
+			p = transport.NewTCPMTLSPlugin(fc)
+		} else {
+			// Plain path: the gated plain TCP plugin. config.Validate has
+			// already accepted the plain_allowed enum/subnets; the plugin
+			// re-parses them per-Listen from Options.
+			p = transport.NewTCPPlugin(fc)
+			// plain_allowed=always: a single, loud startup WARN so an operator
+			// who opened the server to the world sees it once at boot.
+			if root.Transports.TCP.PlainAllowed == config.PlainAllowedAlways {
+				logger.Warn("tcp: plain_allowed=always — plaintext SSIP accepted from any source")
+			}
+		}
+
+		policy := server.Policy{
+			IdleTimeout:             idle,
+			MaxConnections:          limits.MaxConnections,
+			MaxConnectionsPerClient: limits.MaxConnectionsPerClient,
+		}
+		addr := net.JoinHostPort(root.Transports.TCP.Host, strconv.Itoa(root.Transports.TCP.Port))
+		out = append(out, server.NewPluginListener(p, addr, tcpOptions(root, limits), policy))
+	}
+
+	return out, nil
+}
+
+// unixOptions builds the transport.Options for the UNIX plugin's Listen. The
+// UNIX transport ignores keepalive/plain-policy; the only Options it/the mTLS
+// wrapper consult are the mTLS signal (set when MTLSEnabled) and the frame cap.
+func unixOptions(root config.Root, limits config.SSIPLimitsSection) apitransport.Options {
+	o := apitransport.Options{MaxFrameSize: limits.MaxFrameSize}
+	if root.Transports.Unix.MTLSEnabled {
+		o.TLS = mtlsOptions(root)
+	}
+	return o
+}
+
+// tcpOptions builds the transport.Options for the TCP plugin's Listen: the
+// plain-TCP admission policy + subnets (consulted only on the plain path; the
+// mTLS path uses NewTCPNoPolicy and ignores them), keepalive, and the frame cap.
+func tcpOptions(root config.Root, limits config.SSIPLimitsSection) apitransport.Options {
+	o := apitransport.Options{
+		PlainPolicy:         root.Transports.TCP.PlainAllowed,
+		PlainAllowedSubnets: root.Transports.TCP.PlainAllowedSubnets,
+		KeepAlive:           true,
+		MaxFrameSize:        limits.MaxFrameSize,
+	}
+	if root.Transports.TCP.MTLSEnabled {
+		o.TLS = mtlsOptions(root)
+	}
+	return o
+}
+
+// mtlsOptions mirrors the [mtls] config section into the transport.Options.TLS
+// signal. The actual cert/key/CA/revoked material is loaded into the
+// process-wide TLSManager (built in main); Options.TLS only signals "this is the
+// mTLS path" and carries the paths for diagnostics/symmetry with the interface.
+func mtlsOptions(root config.Root) *apitransport.TLSConfig {
+	return &apitransport.TLSConfig{
+		ServerCertPath:     root.MTLS.ServerCert,
+		ServerKeyPath:      root.MTLS.ServerKey,
+		CAPath:             root.MTLS.CAPath,
+		RevokedSerialsPath: root.MTLS.RevokedSerialsPath,
+	}
+}
+
+// tlsVersionFromConfig maps the [mtls].min_tls_version token to the crypto/tls
+// version constant the TLSManager pins as MinVersion (MEDIUM-1). config.Validate
+// already guarantees the only accepted token is "1.3"; an empty or unrecognised
+// value falls back to TLS 1.3 so the floor can never regress below the owner's
+// mandated minimum.
+func tlsVersionFromConfig(s string) uint16 {
+	switch s {
+	case "1.3", "":
+		return tls.VersionTLS13
+	default:
+		return tls.VersionTLS13
+	}
+}
+
+// mtlsAnyEnabled reports whether any enabled transport opted into mTLS, so
+// main knows whether to construct the process-wide TLSManager.
+func mtlsAnyEnabled(root config.Root) bool {
+	return (root.Transports.Unix.Enabled && root.Transports.Unix.MTLSEnabled) ||
+		(root.Transports.TCP.Enabled && root.Transports.TCP.MTLSEnabled)
+}
+
+// shutdownSupervisor gracefully stops the engine-plugin supervisor (SPEC_V2 §3:
+// per-plugin drain → Shutdown RPC → exit → kill), logging (not propagating)
+// failures. Used on startup error paths after Boot and in the happy-path drain.
+// A nil supervisor is a no-op (an error before construction).
+func shutdownSupervisor(ctx context.Context, sup *enginehost.Supervisor, logger *slog.Logger) {
+	if sup == nil {
+		return
+	}
+	if err := sup.Shutdown(ctx); err != nil {
+		logger.Warn("voicegod: supervisor shutdown", "err", err)
+	}
+}
+
+// defaultConfigPath picks /etc/voicego/voicego.toml as the primary
+// candidate. If the binary is run by a non-root user with
+// XDG_CONFIG_HOME set, the secondary candidate inside the user's config
+// home is also probed; the first existing file wins. With neither
+// present the operator must pass -config explicitly.
+func defaultConfigPath() string {
+	const sysPath = "/etc/voicego/voicego.toml"
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			xdg = filepath.Join(home, ".config")
+		}
+	}
+	if xdg != "" {
+		userPath := filepath.Join(xdg, "voicego", "voicego.toml")
+		if _, err := os.Stat(userPath); err == nil {
+			return userPath
+		}
+	}
+	return sysPath
+}
+
+// installPprofOnSIGUSR2 wires SIGUSR2 to an on-disk pprof bundle capture.
+//
+// Each delivery writes five files under /tmp:
+//
+//	/tmp/voicegod-<pid>-<ts>-cpu.pprof
+//	/tmp/voicegod-<pid>-<ts>-heap.pprof
+//	/tmp/voicegod-<pid>-<ts>-mutex.pprof
+//	/tmp/voicegod-<pid>-<ts>-block.pprof
+//	/tmp/voicegod-<pid>-<ts>-metrics.txt
+//
+// where <ts> is unix epoch seconds. Multiple SIGUSR2 deliveries produce
+// distinct timestamped bundles (idempotent in the sense the previous bundle
+// is not overwritten). The CPU profile runs for VOICEGO_PPROF_SECONDS (default
+// 30s); the other profiles are one-shot. Mutex / block profile rates are
+// promoted to 1 for the capture window if they were disabled, then restored.
+//
+// Owner: the signal handler goroutine spawned here.
+// Stop: ctx cancellation (deferred in run); signal.Stop releases the channel
+// and the for-loop returns when the channel closes.
+// Observation point: the select over c / ctx.Done.
+//
+// A single in-flight capture is enforced via inProgress: a SIGUSR2 received
+// while a capture is running is logged-and-dropped (a 30s CPU profile can
+// otherwise stack up if the operator spams the signal).
+func installPprofOnSIGUSR2(ctx context.Context, logger *slog.Logger, disp *dispatch.Dispatcher, sup *enginehost.Supervisor) {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGUSR2)
+
+	// Use a 1-capacity channel as a non-blocking mutex so we can drop
+	// concurrent SIGUSR2 deliveries without blocking the relay (a 30s CPU
+	// profile capture must not stack up if the operator spams the signal).
+	gate := make(chan struct{}, 1)
+
+	go func() {
+		defer signal.Stop(c)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c:
+				select {
+				case gate <- struct{}{}:
+				default:
+					logger.Info("voicegod: SIGUSR2 received while previous capture in progress; dropping")
+					continue
+				}
+				go func() {
+					defer func() { <-gate }()
+					capturePprofBundle(ctx, logger, disp, sup)
+				}()
+			}
+		}
+	}()
+}
+
+// capturePprofBundle writes the five-file bundle described on
+// installPprofOnSIGUSR2. Each file is opened O_EXCL+0600 so a symlink
+// planted at the predictable /tmp path cannot redirect the write. Errors
+// on any single file are logged but do not abort the rest of the bundle.
+func capturePprofBundle(ctx context.Context, logger *slog.Logger, disp *dispatch.Dispatcher, sup *enginehost.Supervisor) {
+	pid := os.Getpid()
+	ts := time.Now().Unix()
+	prefix := fmt.Sprintf("/tmp/voicegod-%d-%d", pid, ts)
+
+	cpuPath := prefix + "-cpu.pprof"
+	heapPath := prefix + "-heap.pprof"
+	mutexPath := prefix + "-mutex.pprof"
+	blockPath := prefix + "-block.pprof"
+	metricsPath := prefix + "-metrics.txt"
+
+	secs := pprofSeconds()
+	logger.Info("voicegod: SIGUSR2 pprof capture started",
+		slog.Int("pid", pid),
+		slog.Int64("ts", ts),
+		slog.Duration("cpu_duration", secs))
+
+	// CPU profile: must run for the configured window. We do this first so
+	// the heap/mutex/block snapshots reflect roughly the same workload.
+	if f, err := openPprofFile(cpuPath); err != nil {
+		logger.Warn("voicegod: pprof cpu open failed", "path", cpuPath, "err", err)
+	} else {
+		if err := runtimepprof.StartCPUProfile(f); err != nil {
+			logger.Warn("voicegod: pprof cpu start failed", "err", err)
+			_ = f.Close()
+			_ = os.Remove(cpuPath)
+		} else {
+			t := time.NewTimer(secs)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+			}
+			runtimepprof.StopCPUProfile()
+			_ = f.Close()
+			logger.Info("voicegod: pprof snapshot written", slog.String("path", cpuPath))
+		}
+	}
+
+	// Heap profile.
+	if err := writeNamedProfile(heapPath, "heap"); err != nil {
+		// "heap" is special: runtime/pprof.WriteHeapProfile is the canonical
+		// API. Lookup("heap").WriteTo(...) works too but the dedicated API
+		// flushes the mcache. Use it directly for parity with stdlib docs.
+		logger.Warn("voicegod: pprof heap lookup write failed", "err", err)
+	} else {
+		logger.Info("voicegod: pprof snapshot written", slog.String("path", heapPath))
+	}
+
+	// Mutex profile. Enable for capture if currently disabled; restore on exit.
+	prevMutex := runtime.SetMutexProfileFraction(-1) // -1 reads without changing
+	if prevMutex <= 0 {
+		runtime.SetMutexProfileFraction(1)
+	}
+	if err := writeNamedProfile(mutexPath, "mutex"); err != nil {
+		logger.Warn("voicegod: pprof mutex write failed", "err", err)
+	} else {
+		logger.Info("voicegod: pprof snapshot written", slog.String("path", mutexPath))
+	}
+	if prevMutex <= 0 {
+		runtime.SetMutexProfileFraction(prevMutex) // restore (0 = off)
+	}
+
+	// Block profile. SetBlockProfileRate has no read-without-change form, so
+	// we can only know the prior rate is "whatever was set"; we conservatively
+	// enable for the capture and restore to 0 afterwards if we changed it.
+	// Risk: if the operator had block profiling already on at a different rate,
+	// we clobber it back to 0. Acceptable for the diagnostic use case (the
+	// operator who has block profiling enabled also has HTTP pprof up and
+	// would not use SIGUSR2). Probe by reading the existing profile count:
+	// if there is already data, leave alone; else enable.
+	bp := runtimepprof.Lookup("block")
+	prevBlockHadData := bp != nil && bp.Count() > 0
+	if !prevBlockHadData {
+		runtime.SetBlockProfileRate(1)
+	}
+	if err := writeNamedProfile(blockPath, "block"); err != nil {
+		logger.Warn("voicegod: pprof block write failed", "err", err)
+	} else {
+		logger.Info("voicegod: pprof snapshot written", slog.String("path", blockPath))
+	}
+	if !prevBlockHadData {
+		runtime.SetBlockProfileRate(0)
+	}
+
+	// Metrics dump (text). Owner-requested companion to the pprof bundle:
+	// the minimum counters needed to correlate a profile against load.
+	if f, err := openPprofFile(metricsPath); err != nil {
+		logger.Warn("voicegod: pprof metrics open failed", "path", metricsPath, "err", err)
+	} else {
+		writeMetricsDump(f, disp, sup, pid, ts, secs)
+		_ = f.Close()
+		logger.Info("voicegod: pprof snapshot written", slog.String("path", metricsPath))
+	}
+}
+
+// pprofSeconds returns the CPU-profile duration, honouring VOICEGO_PPROF_SECONDS
+// (positive integer seconds). Defaults to 30s on unset / unparseable / non-positive.
+func pprofSeconds() time.Duration {
+	const def = 30 * time.Second
+	raw := os.Getenv("VOICEGO_PPROF_SECONDS")
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return time.Duration(n) * time.Second
+}
+
+// openPprofFile creates the target file with O_EXCL+0600 so a symlink planted
+// at the predictable /tmp path cannot redirect the write. The path includes a
+// unix-epoch-second timestamp, so collisions inside one second are rejected
+// here (caller may retry with a fresh timestamp; the SIGUSR2 gate prevents
+// concurrent captures within the same second anyway).
+func openPprofFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+}
+
+// writeNamedProfile looks up a runtime/pprof named profile and writes it to
+// path. Debug=0 → binary pprof format (what `go tool pprof` expects). For the
+// "heap" profile we use WriteHeapProfile so the mcache is flushed first.
+func writeNamedProfile(path, name string) error {
+	f, err := openPprofFile(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if name == "heap" {
+		return runtimepprof.WriteHeapProfile(f)
+	}
+	p := runtimepprof.Lookup(name)
+	if p == nil {
+		return fmt.Errorf("pprof: profile %q not registered", name)
+	}
+	return p.WriteTo(f, 0)
+}
+
+// writeMetricsDump emits a tiny Prometheus-text-style snapshot of the
+// dispatcher counters + the per-engine state cached by the supervisor.
+// Best-effort: nil dispatcher or supervisor degrade to "<unknown>" so this
+// stays useful in degraded boot paths.
+func writeMetricsDump(w io.Writer, disp *dispatch.Dispatcher, sup *enginehost.Supervisor, pid int, ts int64, secs time.Duration) {
+	fmt.Fprintf(w, "# voicegod metrics snapshot pid=%d ts=%d cpu_profile_seconds=%d\n", pid, ts, int(secs/time.Second))
+	if disp != nil {
+		fmt.Fprintf(w, "voicegod_streams_in_flight %d\n", disp.StreamsInFlight())
+		fmt.Fprintf(w, "voicegod_active_triples %d\n", disp.ActiveTriplesPublic())
+	} else {
+		fmt.Fprintln(w, "voicegod_streams_in_flight <unknown>")
+		fmt.Fprintln(w, "voicegod_active_triples <unknown>")
+	}
+	if sup != nil {
+		names := sup.Engines()
+		fmt.Fprintf(w, "voicegod_engines_count %d\n", len(names))
+		for _, name := range names {
+			st, ok := sup.State(name)
+			if !ok {
+				fmt.Fprintf(w, "voicegod_engine_state{name=%q} <unknown>\n", name)
+				continue
+			}
+			fmt.Fprintf(w, "voicegod_engine_state{name=%q} %q\n", name, st.String())
+		}
+	} else {
+		fmt.Fprintln(w, "voicegod_engines_count <unknown>")
+	}
+	fmt.Fprintf(w, "voicegod_goroutines %d\n", runtime.NumGoroutine())
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Fprintf(w, "voicegod_mem_alloc_bytes %d\n", ms.Alloc)
+	fmt.Fprintf(w, "voicegod_mem_heap_inuse_bytes %d\n", ms.HeapInuse)
+	fmt.Fprintf(w, "voicegod_mem_heap_objects %d\n", ms.HeapObjects)
+	fmt.Fprintf(w, "voicegod_gc_num %d\n", ms.NumGC)
+}
+
+// parseLogLevel maps the [server].log_level string to a slog.Level.
+// Unknown values default to Info — operators who typo a level still get
+// a working server with reasonable verbosity.
+func parseLogLevel(s string) slog.Level {
+	switch s {
+	case "debug", "DEBUG":
+		return slog.LevelDebug
+	case "warn", "WARN", "warning", "WARNING":
+		return slog.LevelWarn
+	case "error", "ERROR":
+		return slog.LevelError
+	}
+	return slog.LevelInfo
+}

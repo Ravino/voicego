@@ -1,0 +1,86 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestConfigDefaults(t *testing.T) {
+	p, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig(\"\"): %v", err)
+	}
+	if p.voiceDataPath != "" || p.defaultVoice != "" || p.defaultLanguage != "" {
+		t.Errorf("expected empty defaults, got %+v", p)
+	}
+	if p.buflenMS != 0 || p.wordGap != 0 || p.capitals != 0 {
+		t.Errorf("expected zero numeric defaults, got %+v", p)
+	}
+	if p.punctuation != punctNone {
+		t.Errorf("default punctuation = %d, want none", p.punctuation)
+	}
+}
+
+func TestConfigParseAll(t *testing.T) {
+	body := `voice_data_path = "/usr/lib/x86_64-linux-gnu/espeak-data"
+default_voice = "russian"
+default_language = "ru"
+buflen_ms = 100
+word_gap = 3
+punctuation = "some"
+capitals = 2`
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if p.voiceDataPath != "/usr/lib/x86_64-linux-gnu/espeak-data" {
+		t.Errorf("voiceDataPath = %q", p.voiceDataPath)
+	}
+	if p.defaultVoice != "russian" || p.defaultLanguage != "ru" {
+		t.Errorf("voice/lang = %q/%q", p.defaultVoice, p.defaultLanguage)
+	}
+	if p.buflenMS != 100 || p.wordGap != 3 || p.capitals != 2 {
+		t.Errorf("numerics = %+v", p)
+	}
+	if p.punctuation != punctSome {
+		t.Errorf("punctuation = %d, want some(%d)", p.punctuation, punctSome)
+	}
+}
+
+func TestConfigBadPunctuation(t *testing.T) {
+	body := `punctuation = "loud"`
+	path := filepath.Join(t.TempDir(), "c.toml")
+	_ = os.WriteFile(path, []byte(body), 0o600)
+	_, err := loadConfig(path)
+	if err == nil || !errors.Is(err, ErrConfig) {
+		t.Errorf("bad punctuation: err = %v, want ErrConfig", err)
+	}
+}
+
+func TestConfigNegativeRejected(t *testing.T) {
+	body := `word_gap = -1`
+	path := filepath.Join(t.TempDir(), "c.toml")
+	_ = os.WriteFile(path, []byte(body), 0o600)
+	if _, err := loadConfig(path); !errors.Is(err, ErrConfig) {
+		t.Errorf("negative word_gap: err = %v, want ErrConfig", err)
+	}
+}
+
+func TestConfigMissingFile(t *testing.T) {
+	if _, err := loadConfig("/nonexistent/path/to/config.toml"); !errors.Is(err, ErrConfig) {
+		t.Errorf("missing file: err = %v, want ErrConfig", err)
+	}
+}
+
+// TestExampleConfigParses guards that the shipped example config is valid.
+func TestExampleConfigParses(t *testing.T) {
+	if _, err := loadConfig("espeak.example.toml"); err != nil {
+		t.Fatalf("example config does not parse: %v", err)
+	}
+}

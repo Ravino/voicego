@@ -1,0 +1,455 @@
+// Package config loads and validates voicego's TOML configuration tree.
+//
+// Layout per DESIGN_PHASE1.md §5:
+//
+//   - Root config (e.g. /etc/voicego/voicego.toml) defines [server], [defaults]
+//     and lists per-engine + per-output-module configs to pull in via
+//     [[include.speech]] / [[include.output]].
+//   - Each per-engine config is its own TOML file decoded into Engine.
+//   - Each per-output-module config is its own TOML file decoded into Output.
+//
+// Env-var expansion (os.ExpandEnv) is applied once in Load, after unmarshal
+// but before returning, to a fixed set of known-path-like fields. See
+// expandEnv for the exhaustive list of fields touched.
+//
+// Validate enforces every startup check from DESIGN_PHASE1.md §6.1 against
+// caller-supplied engine and sink registries and aggregates all failures into
+// a single *ConfigError before returning.
+package config
+
+import "time"
+
+// Plain-TCP admission policy values for TCPTransportSection.PlainAllowed.
+// See validate.go (validateTransports) for enforcement and transport/tcp.go
+// for the runtime gate.
+const (
+	// PlainAllowedNever rejects every plain-TCP connection.
+	PlainAllowedNever = "never"
+	// PlainAllowedLoopbackOnly accepts only loopback peers (127.0.0.0/8, ::1).
+	PlainAllowedLoopbackOnly = "loopback_only"
+	// PlainAllowedSubnets accepts only peers inside PlainAllowedSubnets.
+	PlainAllowedSubnets = "subnets"
+	// PlainAllowedAlways accepts every peer (operator opt-in; logged loudly).
+	PlainAllowedAlways = "always"
+)
+
+// Default connection limits applied per transport when [ssip.limits] omits them.
+const (
+	// DefaultMaxConnections is the per-transport session ceiling default.
+	DefaultMaxConnections = 1000
+	// DefaultMaxConnectionsPerClient is the per-client (per-IP) session
+	// ceiling default.
+	DefaultMaxConnectionsPerClient = 10
+)
+
+// DefaultTCPIdleTimeout is the idle read timeout applied to a TCP transport
+// whose [transports.tcp].idle_timeout is unset (DoS protection).
+const DefaultTCPIdleTimeout = time.Hour
+
+// DefaultRevokedCheckInterval is the periodic revoked-set reload interval when
+// [mtls].revoked_check_interval is unset.
+const DefaultRevokedCheckInterval = 5 * time.Minute
+
+// Binary-SSIP framing bounds (Phase 3.4). The optional binary wire format
+// length-prefixes each frame with a big-endian uint32; max_frame_size caps the
+// payload a single frame may declare. The cap guards against a malicious peer
+// declaring a huge length to force a giant allocation (the buffer is allocated
+// only AFTER the length is checked against the cap). These bounds are
+// process-wide (the binary format is a voicego extension shared by every
+// transport); text-mode connections never consult them.
+const (
+	// DefaultMaxFrameSize is the max-frame-size cap applied when
+	// [ssip.limits].max_frame_size is unset. 1 MiB.
+	DefaultMaxFrameSize = 1 << 20
+	// MaxFrameSizeCeiling is the hard upper bound on max_frame_size. A config
+	// value above it is rejected by Validate. 16 MiB.
+	MaxFrameSizeCeiling = 16 << 20
+)
+
+// DefaultMinTLSVersion is the minimum TLS version token applied when
+// [mtls].min_tls_version is unset. Only "1.3" is accepted (TLS 1.3 only).
+const DefaultMinTLSVersion = "1.3"
+
+// Root is the typed shape of the root TOML config file.
+type Root struct {
+	// Server holds process-level settings (socket path, log level, pprof, queue size).
+	Server ServerSection `toml:"server"`
+	// SSIP holds protocol-front-end settings shared across transports
+	// (currently the connection-limit policy in [ssip.limits]).
+	SSIP SSIPSection `toml:"ssip"`
+	// MTLS holds the mutual-TLS settings shared by every TLS-wrapped
+	// transport. Only consulted when at least one transport sets
+	// mtls_enabled = true; Validate makes the cert/key/CA mandatory in that
+	// case. See MTLSSection.
+	MTLS MTLSSection `toml:"mtls"`
+	// Transports holds the listener configuration (UNIX and/or TCP). When
+	// no [transports.*] section is present in the loaded TOML, Load
+	// synthesises an enabled transports.unix from the legacy
+	// [server].socket so existing configs keep working unchanged (see
+	// Load's compat-alias logic). When any [transports.*] section IS
+	// present, Transports is authoritative and [server].socket is ignored.
+	Transports TransportsSection `toml:"transports"`
+	// Defaults holds the default engine/voice/language/output_module/params
+	// applied to incoming SSIP requests that omit them.
+	Defaults DefaultsSection `toml:"defaults"`
+	// Include enumerates per-engine and per-output-module config files to load.
+	Include IncludeSection `toml:"include"`
+	// Engines holds the v2 engine-PLUGIN configuration (SPEC_V2 §5.1, Phase 4):
+	// the plugin search directory and the per-engine plugin specs the supervisor
+	// manages. This replaces the in-process [[include.speech]] model. When
+	// [engines] is present the daemon routes SPEAK to gRPC engine plugins via the
+	// supervisor; the legacy [[include.speech]] path is superseded.
+	Engines EnginesSection `toml:"engines"`
+}
+
+// EnginesSection is the v2 engine-plugin block (SPEC_V2 §5.1). The supervisor
+// (internal/plugin) is the consumer; this TOML shape is what voicegod's main
+// translates into enginehost.EngineSpec values:
+//
+//	[engines]
+//	plugin_dir = "/usr/libexec/voicego"     # PREPENDED to the FHS search order
+//	# (SPEC_V2 §4.1, D-V2-2): /usr/libexec/voicego, /usr/local/libexec/voicego.
+//
+//	[[engines.engine]]
+//	name     = "espeak-ng"                   # binary suffix: voicego-engine-espeak-ng
+//	enabled  = true                         # optional; default true (omit the
+//	                                        #   whole entry to drop an engine)
+//	load     = "eager"                      # "eager" (default) | "lazy"
+//	config   = "/etc/voicego/engines/espeak-ng.toml"
+//	validate = "warn"                       # "warn" (default) | "strict"
+//
+// PluginDir is the directory the supervisor scans for "voicego-engine-<name>"
+// binaries. It is an OVERRIDE that is PREPENDED to the FHS dirs (SPEC §4.1,
+// D-V2-2): an empty PluginDir means "FHS only" at the supervisor level, but
+// voicegod's main currently requires it non-empty for clarity (a deployed-from-
+// source binary always knows where the engines landed). The `[[engines.engine]]`
+// array form lets the engine list grow at the operator's pace.
+type EnginesSection struct {
+	// PluginDir is the directory the supervisor scans for "voicego-engine-<name>"
+	// binaries (SPEC_V2 §4.1). PREPENDED to the FHS dirs (D-V2-2). voicegod's main
+	// currently rejects an empty value at boot.
+	PluginDir string `toml:"plugin_dir"`
+	// Engine is the per-engine plugin spec list.
+	Engine []EngineV2Spec `toml:"engine"`
+}
+
+// EngineV2Spec is one [[engines.engine]] entry.
+//
+// The supervisor consumes Name, Load, Config (as enginehost.EngineSpec). The
+// other fields are consumed by voicegod's main and Validate:
+//
+//   - Enabled gates whether main forwards this spec to the supervisor at all.
+//   - Validate is the cascade policy (SPEC §7.1) — not yet wired to the
+//     supervisor at 4.11, but parsed + validated so the operator's intent is
+//     captured; behaviour today is always warn-and-exclude (D-V2-3).
+type EngineV2Spec struct {
+	// Name is the engine id; the supervisor matches it against the discovered
+	// "voicego-engine-<name>" binary (SPEC_V2 §4.1). The four engines that exist
+	// today: "espeak-ng", "rhvoice", "piper", "espeak" (classic).
+	Name string `toml:"name"`
+	// Enabled gates this engine. Default true (an omitted key is enabled).
+	// EnabledSet records the TOML presence so Load can default an unset value to
+	// true while preserving an explicit false. Disabling is an entry-level kill
+	// switch: a disabled engine is NOT forwarded to the supervisor and its
+	// binary/config existence is NOT enforced by Validate.
+	Enabled bool `toml:"enabled"`
+	// EnabledSet records whether enabled was present in the TOML so Load can
+	// apply the true default only when it was unset.
+	EnabledSet bool `toml:"-"`
+	// Load is "eager" (default — spawn + validate at boot) or "lazy" (register;
+	// spawn on first use) (SPEC_V2 §3, §3.1).
+	Load string `toml:"load"`
+	// Config is the per-engine config path forwarded to the plugin via
+	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6); voicegod never opens it. Validate
+	// enforces that the file exists + is readable so misconfiguration surfaces at
+	// boot rather than at first SPEAK.
+	Config string `toml:"config"`
+	// Validate is "warn" (DEFAULT — exclude-and-warn on cascade failure) or
+	// "strict" (fatal at boot) (SPEC_V2 §7.1). Boot is fatal if ZERO engines end
+	// up available regardless (D-V2-3). Not yet wired to the supervisor at 4.11.
+	Validate string `toml:"validate"`
+}
+
+// LoadEager / LoadLazy are the [[engines.engine]].load enum values.
+const (
+	LoadEagerToken = "eager"
+	LoadLazyToken  = "lazy"
+)
+
+// EngineValidateWarn / EngineValidateStrict are the [[engines.engine]].validate
+// enum values.
+const (
+	EngineValidateWarn   = "warn"
+	EngineValidateStrict = "strict"
+)
+
+// TransportsSection mirrors the [transports] table of the root config. Each
+// sub-table is default-disabled; the operator opts in by setting enabled =
+// true. Validate requires at least one enabled transport.
+type TransportsSection struct {
+	// Unix configures the UNIX domain socket transport.
+	Unix UnixTransportSection `toml:"unix"`
+	// TCP configures the plain TCP transport. Default-disabled; the TCP
+	// hardening policy (idle timeout, keepalive, connection limits) lands
+	// in Phase 3.5/3.6, and mTLS in Phase 3.3.
+	TCP TCPTransportSection `toml:"tcp"`
+}
+
+// UnixTransportSection mirrors [transports.unix].
+type UnixTransportSection struct {
+	// Enabled turns the UNIX transport on. Default false.
+	Enabled bool `toml:"enabled"`
+	// Path is the absolute UNIX socket path, env-expanded during Load.
+	Path string `toml:"path"`
+	// IdleTimeout is the per-connection idle read timeout as a Go duration
+	// string ("30s", "1h"). Empty/unset means INFINITE (no timeout) for a
+	// UNIX transport, preserving the long-lived idle connections that Orca
+	// and spd-say hold over a filesystem-perm-gated local socket. An
+	// explicit value is always honoured. Parsed into IdleTimeoutDur by Load.
+	IdleTimeout string `toml:"idle_timeout"`
+	// IdleTimeoutDur is the parsed IdleTimeout. Load fills it; a value of 0
+	// means "unset" (the resolution to the per-transport default — infinite
+	// for UNIX — happens at transport-build time in main).
+	IdleTimeoutDur time.Duration `toml:"-"`
+	// IdleTimeoutSet records whether IdleTimeout was present in the TOML, so
+	// the transport builder can distinguish "explicitly 0 / infinite" from
+	// "unset, apply the per-transport-type default".
+	IdleTimeoutSet bool `toml:"-"`
+	// MTLSEnabled wraps this UNIX transport in mutual TLS using the [mtls]
+	// settings. Default false (plaintext). When true, [mtls] must supply a
+	// valid cert/key/CA (Validate enforces). A UNIX socket is already
+	// filesystem-perm gated; mTLS on it adds cryptographic peer identity on
+	// top (and feeds the per-client limit a cert-serial instead of the shared
+	// "@unix" key).
+	MTLSEnabled bool `toml:"mtls_enabled"`
+}
+
+// TCPTransportSection mirrors [transports.tcp].
+type TCPTransportSection struct {
+	// Enabled turns the TCP transport on. Default false.
+	Enabled bool `toml:"enabled"`
+	// Host is the bind host (e.g. "127.0.0.1").
+	Host string `toml:"host"`
+	// Port is the TCP port (1..65535).
+	Port int `toml:"port"`
+	// IdleTimeout is the per-connection idle read timeout as a Go duration
+	// string ("30s", "1h"). Empty/unset defaults to 1h for a TCP transport
+	// (DoS protection: an idle TCP connection must not pin a session
+	// goroutine forever). An explicit value (including "0s" for infinite) is
+	// always honoured. Parsed into IdleTimeoutDur by Load.
+	IdleTimeout string `toml:"idle_timeout"`
+	// IdleTimeoutDur is the parsed IdleTimeout. Load fills it; the
+	// per-transport-type default (1h for TCP when IdleTimeoutSet is false) is
+	// applied at transport-build time in main.
+	IdleTimeoutDur time.Duration `toml:"-"`
+	// IdleTimeoutSet records whether IdleTimeout was present in the TOML.
+	IdleTimeoutSet bool `toml:"-"`
+	// PlainAllowed is the plain-TCP admission policy: one of "never",
+	// "loopback_only", "subnets", "always". Default "loopback_only".
+	PlainAllowed string `toml:"plain_allowed"`
+	// PlainAllowedSubnets is the CIDR allow-list consulted when
+	// PlainAllowed == "subnets". Each entry must parse via net.ParseCIDR.
+	PlainAllowedSubnets []string `toml:"plain_allowed_subnets"`
+	// MTLSEnabled wraps this TCP transport in mutual TLS using the [mtls]
+	// settings. Default false (plaintext). When true, [mtls] must supply a
+	// valid cert/key/CA (Validate enforces). A TLS-wrapped TCP transport does
+	// NOT apply the plain-TCP admission policy (PlainAllowed / subnets): TLS
+	// is the authentication, so the plaintext IP gate is absent on the TLS
+	// path (the base listener under TLS is built without a PlainPolicy).
+	MTLSEnabled bool `toml:"mtls_enabled"`
+}
+
+// SSIPSection mirrors the [ssip] table of the root config.
+type SSIPSection struct {
+	// Limits holds the connection-count limits applied per transport.
+	Limits SSIPLimitsSection `toml:"limits"`
+}
+
+// SSIPLimitsSection mirrors [ssip.limits]. Both limits are applied
+// per-transport (each enabled transport gets its own counters).
+type SSIPLimitsSection struct {
+	// MaxConnections is the maximum number of concurrent sessions a single
+	// transport will hold. Default 1000. Must be > 0.
+	MaxConnections int `toml:"max_connections"`
+	// MaxConnectionsPerClient is the maximum number of concurrent sessions a
+	// single client identity (currently the peer IP; cert-serial after
+	// mTLS) may hold on one transport. Default 10. Must be > 0.
+	MaxConnectionsPerClient int `toml:"max_connections_per_client"`
+	// MaxFrameSize is the per-frame payload cap (bytes) for the OPTIONAL
+	// binary-SSIP wire format (Phase 3.4). Default 1 MiB
+	// (DefaultMaxFrameSize); hard ceiling 16 MiB (MaxFrameSizeCeiling). Must
+	// be > 0 and <= the ceiling (Validate rejects an over-ceiling value).
+	// Only consulted on a binary connection; text SSIP ignores it.
+	MaxFrameSize int `toml:"max_frame_size"`
+}
+
+// MTLSSection mirrors the [mtls] table of the root config. It is the
+// process-wide mutual-TLS configuration shared by every TLS-wrapped transport
+// (a transport opts in via its own mtls_enabled bool). When NO transport sets
+// mtls_enabled = true the whole section is ignored and the server runs exactly
+// as before (plaintext); a config with no [mtls] stays backward-compatible.
+//
+// When ANY transport has mtls_enabled = true, Validate requires ServerCert,
+// ServerKey and CAPath to be present and to load at startup (fatal otherwise,
+// owner point 5). RevokedSerialsPath is optional (missing → empty revoked set,
+// WARN at startup).
+type MTLSSection struct {
+	// ServerCert is the path to the PEM server certificate (leaf, EKU
+	// ServerAuth). Env-expanded during Load. Required when mTLS is enabled.
+	ServerCert string `toml:"server_cert"`
+	// ServerKey is the path to the PEM server private key matching ServerCert.
+	// Env-expanded during Load. Required when mTLS is enabled. The cert and
+	// key are loaded and swapped as ONE unit on reload (never a half-swap).
+	ServerKey string `toml:"server_key"`
+	// CAPath is the path to the PEM bundle of client-CA certificates used as
+	// the trust anchor for RequireAndVerifyClientCert. Env-expanded during
+	// Load. Required when mTLS is enabled. The CA pool is loaded once at
+	// startup and NOT hot-reloaded (a CA rotation is a restart-level event).
+	CAPath string `toml:"ca_path"`
+	// RevokedSerialsPath is the optional path to the revoked-serials file
+	// (hex serial per line; "#" comments; blank lines ignored). Env-expanded
+	// during Load. Missing/unreadable at startup → empty set + WARN (not
+	// fatal). Reloaded periodically and on SIGHUP.
+	RevokedSerialsPath string `toml:"revoked_serials_path"`
+	// RevokedCheckInterval is the periodic revoked-set reload interval as a Go
+	// duration string ("5m", "1h"). Empty/unset → 5m default. Parsed into
+	// RevokedCheckIntervalDur by Load.
+	RevokedCheckInterval string `toml:"revoked_check_interval"`
+	// RevokedCheckIntervalDur is the parsed RevokedCheckInterval. Load fills
+	// it; 0 means "unset" (the 5m default is applied at TLS-manager-build time
+	// in main).
+	RevokedCheckIntervalDur time.Duration `toml:"-"`
+	// MinTLSVersion is the minimum negotiated TLS version. Only "1.3" is
+	// accepted (TLS 1.3 only, owner point 1). Empty/unset → "1.3". Anything
+	// below 1.3 is rejected by Validate; there is no cipher_suites knob (Go
+	// fixes the TLS 1.3 suites at runtime).
+	MinTLSVersion string `toml:"min_tls_version"`
+	// AutoReloadOnChange toggles the fsnotify directory watch of the cert/key
+	// (and revoked) directory. Default true. SIGHUP always triggers a reload
+	// regardless of this flag.
+	AutoReloadOnChange bool `toml:"auto_reload_on_change"`
+	// AutoReloadOnChangeSet records whether auto_reload_on_change was present
+	// in the TOML, so Load can apply the true default only when it was unset
+	// (an explicit false must be honoured).
+	AutoReloadOnChangeSet bool `toml:"-"`
+}
+
+// ServerSection mirrors the [server] table of the root config.
+type ServerSection struct {
+	// Socket is the absolute path to the UNIX domain socket. Env-expanded
+	// during Load (e.g. "$XDG_RUNTIME_DIR/voicego.sock").
+	Socket string `toml:"socket"`
+	// LogLevel is one of "debug" | "info" | "warn" | "error".
+	LogLevel string `toml:"log_level"`
+	// PprofAddr enables the pprof HTTP server when non-empty.
+	PprofAddr string `toml:"pprof_addr"`
+	// QueueSize is the bounded per-triple queue depth (DESIGN_PHASE1 §5.1,
+	// OPEN-AUDIT-H default 64).
+	QueueSize int `toml:"queue_size"`
+}
+
+// DefaultsSection mirrors the [defaults] table of the root config.
+type DefaultsSection struct {
+	// Engine names the default speech engine. Must match a loaded engine.
+	Engine string `toml:"engine"`
+	// Language is the default BCP-47 language tag.
+	Language string `toml:"language"`
+	// Voice is the default voice name within the default engine.
+	Voice string `toml:"voice"`
+	// OutputModule is the default sink name. Must match a loaded sink.
+	OutputModule string `toml:"output_module"`
+	// Params are the default wire-shape (0..100 SSIP scale) params.
+	Params DefaultsParams `toml:"params"`
+}
+
+// DefaultsParams mirrors [defaults.params] — wire-shape (SSIP 0..100) values
+// before engine.Normalize converts them to engine-native units.
+type DefaultsParams struct {
+	// Rate is the SSIP-scale default rate.
+	Rate int `toml:"rate"`
+	// Pitch is the SSIP-scale default pitch.
+	Pitch int `toml:"pitch"`
+	// Volume is the SSIP-scale default volume.
+	Volume int `toml:"volume"`
+}
+
+// IncludeSection mirrors the [include] table of the root config.
+type IncludeSection struct {
+	// Speech enumerates per-engine config file paths to load.
+	Speech []IncludeEntry `toml:"speech"`
+	// Output enumerates per-output-module config file paths to load.
+	Output []IncludeEntry `toml:"output"`
+}
+
+// IncludeEntry is one [[include.speech]] or [[include.output]] table entry.
+type IncludeEntry struct {
+	// Path is the absolute path to the included TOML file. Env-expanded
+	// during Load.
+	Path string `toml:"path"`
+}
+
+// Engine is the typed shape of a per-engine config.toml file (DESIGN_PHASE1
+// §5.2). The Extra map is populated by a second TOML pass; see Loaded for the
+// raw bytes the engine factory uses to rebuild its own typed shape.
+type Engine struct {
+	// Name is the unique engine identifier matching engine.Register's key.
+	Name string `toml:"name"`
+	// OutputModule optionally overrides Defaults.OutputModule for this engine.
+	OutputModule string `toml:"output_module"`
+	// PoolSize is the LRU voice cache size; default 1.
+	PoolSize int `toml:"pool_size"`
+	// Params carries the engine's per-parameter clamp ranges.
+	Params EngineParams `toml:"params"`
+	// Voices enumerates the engine's configured voices.
+	Voices []EngineVoice `toml:"voices"`
+	// Extra holds engine-specific opaque options. The root loader does not
+	// populate this; the engine factory rebuilds it from the engine config's
+	// raw bytes (Loaded.EngineBytes).
+	Extra map[string]any `toml:"-"`
+}
+
+// EngineParams mirrors [params] inside an engine config.
+type EngineParams struct {
+	// Bounds carries the per-parameter clamp ranges.
+	Bounds ParamBounds `toml:"bounds"`
+}
+
+// ParamBounds mirrors [params.bounds] inside an engine config.
+type ParamBounds struct {
+	// Rate is the allowed range for SynthRequest.Rate.
+	Rate Range `toml:"rate"`
+	// Pitch is the allowed range for SynthRequest.Pitch.
+	Pitch Range `toml:"pitch"`
+	// Volume is the allowed range for SynthRequest.Volume.
+	Volume Range `toml:"volume"`
+}
+
+// Range is the inclusive [min, max] interval as it appears in TOML.
+type Range struct {
+	// Min is the inclusive lower bound.
+	Min int `toml:"min"`
+	// Max is the inclusive upper bound.
+	Max int `toml:"max"`
+}
+
+// EngineVoice is one [[voices]] entry inside an engine config.
+type EngineVoice struct {
+	// Name is the engine-local voice identifier.
+	Name string `toml:"name"`
+	// Language is the BCP-47 language tag.
+	Language string `toml:"language"`
+	// Preload requests this voice be loaded at startup via PreloadingEngine.
+	Preload bool `toml:"preload"`
+}
+
+// Output is the typed shape of a per-output-module config.toml file
+// (DESIGN_PHASE1 §5.3). Extra is engine-/sink-specific.
+type Output struct {
+	// Name is the unique sink identifier matching sink.Register's key.
+	Name string `toml:"name"`
+	// Extra holds sink-specific opaque options (alsa device name, jack
+	// server name, ...). The root loader does not populate this; the sink
+	// factory rebuilds it from the output config's raw bytes
+	// (Loaded.OutputBytes).
+	Extra map[string]any `toml:"-"`
+}

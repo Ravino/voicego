@@ -1,0 +1,166 @@
+package alsa
+
+// apisink.go wraps the FROZEN Phase 2 ALSA sink (the internal sink.Sink
+// returned by Plugin.Open) behind the v2 pkg/api/sink.Plugin contract
+// (SPEC_V2 §2.1). It is a thin in-process adapter: it reimplements NO audio
+// logic. The tuned writer goroutine (snd_pcm_wait / snd_pcm_drain / 3×buffer
+// silence-pad / −3 dB headroom / prepare-on-reuse / xrun recovery) in writer.go
+// and backend_*.go is untouched; the Variant C resample is a separate
+// front-stage (src*.go) that feeds device-rate PCM into that path.
+//
+// Variant C (per-chunk rate): SupportsStreamConfigurable reports true. The
+// device is opened ONCE at the device rate (cfg.Format); the adapter reads each
+// utterance's input rate off its first chunk's Format and, when it differs from
+// the rate the front-stage is currently armed for, retunes libsamplerate via
+// the writer's per-utterance setInputRate hook before the first Write. One ALSA
+// handle thus serves any input rate with NO per-utterance PCM reconfigure.
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"voicego/internal/engine"
+	intsink "voicego/internal/sink"
+	apisink "voicego/pkg/api/sink"
+	"voicego/pkg/api/types"
+)
+
+// APIPlugin adapts the ALSA backend to pkg/api/sink.Plugin. The build-tag
+// selection of the real-libasound vs stub backend is unchanged: it happens
+// inside the wrapped internal Plugin's Open (backend_alsa.go vs
+// backend_stub.go), as does the resampler selection (src_real.go vs src_stub.go).
+type APIPlugin struct {
+	inner  *Plugin
+	logger *slog.Logger
+
+	sink     *alsaSink
+	achieved apisink.AchievedParams
+
+	armedRate  int
+	streamOpen bool
+}
+
+// NewAPIPlugin constructs the pkg/api/sink adapter around an ALSA Plugin.
+func NewAPIPlugin(logger *slog.Logger) *APIPlugin {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &APIPlugin{inner: NewPlugin(logger), logger: logger}
+}
+
+// Info implements pkg/api/sink.Plugin.
+func (p *APIPlugin) Info() apisink.Info {
+	return apisink.Info{
+		Name:     sinkName,
+		Caps:     apisink.Caps{StreamConfigurable: true},
+		Achieved: p.achieved,
+	}
+}
+
+// SupportsStreamConfigurable implements pkg/api/sink.Plugin. The ALSA sink
+// resamples per stream via the libsamplerate front-stage, so it accepts a
+// per-chunk input rate (Variant C) on one open device handle.
+func (p *APIPlugin) SupportsStreamConfigurable() bool { return true }
+
+// Open implements pkg/api/sink.Plugin. It opens the wrapped internal ALSA sink
+// at the device rate carried in cfg.Format and records the achieved geometry.
+func (p *APIPlugin) Open(ctx context.Context, cfg apisink.Config) error {
+	if p.sink != nil {
+		return fmt.Errorf("alsa: Open called twice")
+	}
+	pcm := intsink.PCMFormat{
+		SampleRate:   cfg.Format.SampleRate,
+		Channels:     cfg.Format.Channels,
+		SampleFormat: toEngineFormat(cfg.Format.SampleFormat),
+	}
+	// Carry the device string + ALSA tuning keys through to the internal Open.
+	extra := cfg.Extra
+	if extra == nil {
+		extra = map[string]any{}
+	}
+	s, achieved, err := p.inner.Open(ctx, intsink.OutputConfig{Name: cfg.Name, Extra: extra}, pcm)
+	if err != nil {
+		return err
+	}
+	as, ok := s.(*alsaSink)
+	if !ok {
+		_ = s.Close()
+		return fmt.Errorf("alsa: internal sink type %T is not *alsaSink", s)
+	}
+	p.sink = as
+	p.armedRate = cfg.Format.SampleRate
+	p.achieved = apisink.AchievedParams{
+		PeriodFrames:    achieved.PeriodFrames,
+		BufferFrames:    achieved.BufferFrames,
+		SampleRate:      achieved.SampleRate,
+		Channels:        achieved.Channels,
+		BackendResample: achieved.BackendResample,
+	}
+	return nil
+}
+
+// Write implements pkg/api/sink.Plugin. On the first chunk of a new utterance
+// it applies the chunk's per-stream input rate (Variant C) before handing the
+// PCM to the tuned writer path. The chunk PCM is not retained past this call.
+func (p *APIPlugin) Write(ctx context.Context, chunk apisink.AudioChunk) error {
+	if p.sink == nil {
+		return fmt.Errorf("alsa: Write before Open")
+	}
+	if !p.streamOpen {
+		if r := chunk.Format.SampleRate; r > 0 && r != p.armedRate {
+			if err := p.sink.setNextInputRate(ctx, r); err != nil {
+				return err
+			}
+			p.armedRate = r
+		}
+		p.streamOpen = true
+	}
+	return p.sink.Write(ctx, engine.AudioChunk{PCM: chunk.PCM})
+}
+
+// Drain implements pkg/api/sink.Plugin. It ends the current utterance so the
+// next Write re-applies the per-stream rate, then delegates to the tuned ALSA
+// drain (resampler tail flush → silence-pad → snd_pcm_drain).
+func (p *APIPlugin) Drain(ctx context.Context) error {
+	if p.sink == nil {
+		return fmt.Errorf("alsa: Drain before Open")
+	}
+	p.streamOpen = false
+	return p.sink.Drain(ctx)
+}
+
+// Cancel implements pkg/api/sink.Plugin. Cancel-side counterpart to Drain
+// — discards in-flight audio via snd_pcm_drop instead of waiting for it to
+// play out, resets the resampler, and arms needsPrepare so the next Write
+// re-prepares the PCM cleanly (BUG 1 fix, 2026-06-04). Clears streamOpen
+// mirroring the Drain order so the next Write re-applies the per-stream
+// input rate.
+func (p *APIPlugin) Cancel(ctx context.Context) error {
+	if p.sink == nil {
+		return fmt.Errorf("alsa: Cancel before Open")
+	}
+	p.streamOpen = false
+	return p.sink.Cancel(ctx)
+}
+
+// Close implements pkg/api/sink.Plugin. Idempotent.
+func (p *APIPlugin) Close() error {
+	if p.sink == nil {
+		return nil
+	}
+	return p.sink.Close()
+}
+
+// toEngineFormat maps the host-side types.SampleFormat to the FROZEN
+// engine.SampleFormat the internal sink contract uses (1:1; explicit switch).
+func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
+	switch f {
+	case types.FormatF32LE:
+		return engine.FormatF32LE
+	default:
+		return engine.FormatS16LE
+	}
+}
+
+var _ apisink.Plugin = (*APIPlugin)(nil)

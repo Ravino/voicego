@@ -1,0 +1,314 @@
+package server
+
+import (
+	"sort"
+
+	enginev1 "voicego/pkg/api/engine/v1"
+)
+
+// EngineDirectory is the server's read-only view of the engine-plugin supervisor
+// (Phase 4.4) for the SSIP catalog verbs (X-ENGINES / X-LANGUAGES / X-VOICES /
+// LIST OUTPUT_MODULES / LIST SYNTHESIS_VOICES / LIST LANGUAGES) and the SET
+// OUTPUT_MODULE background spawn. The server accepts this interface (not the
+// concrete supervisor) so it does not import the plugin package; cmd/voicegod
+// adapts the live supervisor to it.
+//
+// All reads are CACHED snapshots (SPEC_V2 §7.6) — no gRPC call on the SSIP
+// catalog hot path. The directory is consulted at verb time (not frozen at boot)
+// so a lazy engine's catalog appears after its first spawn and a DEAD engine
+// stays listed with its last-known catalog (§7.6, §7.7, D-V2-5).
+type EngineDirectory interface {
+	// Engines returns the managed engine names, sorted (SPEC_V2 §7.2).
+	Engines() []string
+	// Catalog returns the cached catalog for the named engine, or ok=false for
+	// an unknown engine. A never-spawned lazy engine returns a non-nil entry
+	// whose Languages/Voices are empty (§7.7); a DEAD engine returns its
+	// last-known catalog (§7.6).
+	Catalog(name string) (cat EngineCatalogSnapshot, ok bool)
+	// IsExcluded reports whether the engine is EXCLUDED (boot/first-spawn
+	// validation failure) — excluded engines are absent from X-ENGINES / LIST
+	// OUTPUT_MODULES (§7.2, §7.7). An unknown name is treated as not excluded
+	// (it simply won't appear in Engines()).
+	IsExcluded(name string) bool
+	// KickSpawn triggers a NON-BLOCKING background spawn of a lazy engine
+	// (SPEC_V2 §3.1) — the SET OUTPUT_MODULE 216-instant path uses this so the
+	// cold start overlaps the gap before the first SPEAK. A no-op for an
+	// already-spawned/terminal/unknown engine.
+	KickSpawn(name string) error
+}
+
+// EngineCatalogSnapshot is the server's projection of one plugin's cached
+// catalog (the enginehost.Catalog, projected to the proto types the SSIP verbs
+// render). It carries no reference to the live plugin.
+type EngineCatalogSnapshot struct {
+	// Languages is the engine's cached language list (nil for a never-spawned
+	// lazy engine, §7.7).
+	Languages []*enginev1.Language
+	// Voices is the engine's cached voice list (nil for a never-spawned lazy
+	// engine). Each voice carries its own Language for X-VOICES filtering.
+	Voices []*enginev1.Voice
+	// DefaultVoice / DefaultLanguage are the plugin's per-config defaults,
+	// reported in EngineInfo (v2.0.3, Bug #6). Used by enqueueSpeak's
+	// catalog-aware fallback to map invalid client requests onto something the
+	// plugin can actually synth, instead of forwarding garbage and getting a
+	// 502 (or a NULL from a C library wrapper — the RHVoice "Russian" case
+	// from real-Orca testing 2026-05-31). Empty = "no plugin override; the
+	// global [defaults] section is the final source of truth".
+	DefaultVoice    string
+	DefaultLanguage string
+	// DefaultVoiceByLang is the host-derived per-language default voice map
+	// (Fix #2 hotfix, 2026-06-03). Key is a wire lang code OR its 2-letter
+	// primary tag; value is the catalog Voice.name. Built host-side from the
+	// Voices slice (proto stays stable). Consulted by defaultVoiceForLanguage
+	// to answer "client SETs LANGUAGE=en but the catalog only has en-us /
+	// en-gb" without falling through to the global DefaultVoice (the previous
+	// Fix #2 substituted espeak-ng's DefaultVoice="Russian" + req_lang="ru"
+	// for an English-speaking client — 5/40 SPEAKs in the params-matrix).
+	DefaultVoiceByLang map[string]string
+
+	// VoiceNameSet / VoiceLangsByName / VoiceNameToLang / LanguageSet are the
+	// host-derived O(1) lookup indexes hasVoice / hasLanguage / voiceLanguage
+	// consult. Built ONCE in internal/plugin at handshake (enginehost.Catalog
+	// fields) and forwarded through engineDirAdapter.Catalog without copying.
+	//
+	// All four MAY be nil — production callers go through engineDirAdapter
+	// which always forwards non-nil maps, but tests construct
+	// EngineCatalogSnapshot literals directly, in which case the lookup
+	// methods transparently fall back to scanning Voices / Languages. That
+	// fallback is the ONLY reason these are exported as plain map fields
+	// rather than wired through a constructor — keeping existing test
+	// fixtures source-compatible.
+	//
+	// Hot-path motivation: voice_set="full" on espeak-ng = ~14 700 voices
+	// (140 languages × 105 variants). gorca's lang_switch path SETs
+	// SYNTHESIS_VOICE per keystroke, hitting hasVoice every time; pprof on
+	// 2026-06-07 attributed 12 % cum CPU to the server-side linear scan
+	// even after the plugin-side catalog.nameSet fix landed.
+	//
+	// Shapes:
+	//   VoiceNameSet[name]    : every voice name in the catalog.
+	//   VoiceLangsByName[name]: set of languages each voice name appears under.
+	//   VoiceNameToLang[name] : first language seen for the name (catalogue
+	//                           order — matches the legacy voiceLanguage
+	//                           "first hit wins" tiebreaker).
+	//   LanguageSet[code]     : every Language.Code plus every Voice.Language.
+	VoiceNameSet     map[string]struct{}
+	VoiceLangsByName map[string]map[string]struct{}
+	VoiceNameToLang  map[string]string
+	LanguageSet      map[string]struct{}
+}
+
+// voicesForLanguage returns the snapshot's voices whose Language matches code
+// (catalogue order preserved). Used by X-VOICES.
+func (c EngineCatalogSnapshot) voicesForLanguage(code string) []*enginev1.Voice {
+	out := make([]*enginev1.Voice, 0, len(c.Voices))
+	for _, v := range c.Voices {
+		if v.GetLanguage() == code {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// hasVoice reports whether voice name exists in this catalog, optionally
+// constrained to a specific language. lang="" matches any language. Used by
+// enqueueSpeak's catalog-aware fallback (v2.0.3, Bug #5/#6) to decide whether
+// to substitute the plugin's default before dispatch.
+//
+// O(1) when the snapshot carries the host-derived indexes (production path);
+// falls back to a linear scan over Voices when constructed by a test fixture
+// without indexes (the empty-snapshot literal pattern in fakes_test).
+func (c EngineCatalogSnapshot) hasVoice(name, lang string) bool {
+	if name == "" {
+		return false
+	}
+	if lang == "" {
+		if c.VoiceNameSet != nil {
+			_, ok := c.VoiceNameSet[name]
+			return ok
+		}
+	} else if c.VoiceLangsByName != nil {
+		langs, ok := c.VoiceLangsByName[name]
+		if !ok {
+			return false
+		}
+		_, ok = langs[lang]
+		return ok
+	}
+	for _, v := range c.Voices {
+		if v.GetName() != name {
+			continue
+		}
+		if lang == "" || v.GetLanguage() == lang {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLanguage reports whether the snapshot lists the wire language code (either
+// in the language list or via a voice carrying it).
+//
+// O(1) when the host-derived LanguageSet is present (production path); falls
+// back to a two-slice linear scan otherwise.
+func (c EngineCatalogSnapshot) hasLanguage(code string) bool {
+	if code == "" {
+		return false
+	}
+	if c.LanguageSet != nil {
+		_, ok := c.LanguageSet[code]
+		return ok
+	}
+	for _, l := range c.Languages {
+		if l.GetCode() == code {
+			return true
+		}
+	}
+	for _, v := range c.Voices {
+		if v.GetLanguage() == code {
+			return true
+		}
+	}
+	return false
+}
+
+// voiceLanguage returns the catalog language of the named voice, or "" if no
+// voice with that name exists in the snapshot. Added 2026-06-03 (Fix #2) for
+// the per-voice-language realignment branch in enqueueSpeak: when the client
+// names a voice the catalog has but voicegod's prior lang substitution would
+// have lost its language, this method lets the resolver adopt the voice's own
+// catalog language so the (voice, lang) pair shipped to the plugin is
+// internally consistent.
+//
+// Catalogue order is preserved: if the same name appears under multiple
+// languages (uncommon but legal — piper voices are unique by .onnx stem, but
+// espeak-ng has a few aliases), the FIRST entry wins, matching the same
+// "first-scan-wins" policy as defaultVoiceForLanguage.
+func (c EngineCatalogSnapshot) voiceLanguage(name string) string {
+	if name == "" {
+		return ""
+	}
+	if c.VoiceNameToLang != nil {
+		if lang, ok := c.VoiceNameToLang[name]; ok {
+			return lang
+		}
+		// Index is authoritative when present — a name absent from
+		// VoiceNameToLang is absent from Voices (both are populated from the
+		// same handshake-time scan). Returning "" matches the legacy loop's
+		// fall-through.
+		return ""
+	}
+	for _, v := range c.Voices {
+		if v.GetName() == name {
+			return v.GetLanguage()
+		}
+	}
+	return ""
+}
+
+// defaultVoiceForLanguage returns the catalog's per-language default voice for
+// the wire language code, or "" if the catalog has no voice that can answer
+// the request (neither under the exact code nor under its 2-letter primary tag
+// prefix). Added 2026-06-03 (Fix #2 piper); extended 2026-06-03 (Fix #2 hotfix
+// for espeak-ng regression) to consult the host-derived DefaultVoiceByLang map
+// so a "client SETs LANGUAGE=en but catalog only has en-us / en-gb" request no
+// longer falls through to the global DefaultVoice ("Russian" on espeak-ng).
+//
+// Selection policy (in order):
+//  1. DefaultVoiceByLang exact-code hit (e.g. "en-US" → en_US-amy-low).
+//  2. DefaultVoiceByLang prefix hit (e.g. "en" → first voice whose primary
+//     tag is "en" — the host pre-indexes both codes at handshake).
+//  3. Legacy Voices scan: first voice whose Language matches exactly.
+//
+// The map-based path is preferred (O(1) lookup, deterministic across boots —
+// the host builds it in catalogue order); the legacy slice scan is the same
+// behaviour the v2.0.3 cut shipped, kept as a safety net for snapshots built
+// by callers that did not populate DefaultVoiceByLang (older tests, the
+// noopEngineDirectory's zero-value snapshot).
+//
+// This is a best-effort "give the user SOMETHING in their language" — the
+// plugin's global DefaultVoice still wins when no per-lang match exists at
+// all (e.g. client SETs LANGUAGE=xx-XX that the catalog has no voice for).
+func (c EngineCatalogSnapshot) defaultVoiceForLanguage(code string) string {
+	if code == "" {
+		return ""
+	}
+	if v, ok := c.DefaultVoiceByLang[code]; ok && v != "" {
+		return v
+	}
+	// Prefix lookup: index by the 2-letter primary tag so "en" hits the
+	// "en-US" voice the host pre-indexed. The host already populates the
+	// primary-tag key, so this is mostly a backstop for snapshots where the
+	// caller passes a region-tagged code we did not pre-index under that
+	// region key (defensive — no real plugin currently exercises it).
+	if primary := primaryTagOf(code); primary != "" && primary != code {
+		if v, ok := c.DefaultVoiceByLang[primary]; ok && v != "" {
+			return v
+		}
+	}
+	for _, v := range c.Voices {
+		if v.GetLanguage() == code {
+			return v.GetName()
+		}
+	}
+	return ""
+}
+
+// primaryTagOf is the server-side mirror of enginehost.primaryLangTag (the two
+// live in different packages — duplicating six lines is cheaper than exporting
+// the internal helper just for this consumer).
+func primaryTagOf(code string) string {
+	if code == "" {
+		return ""
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] == '-' {
+			return toLowerASCII(code[:i])
+		}
+	}
+	return toLowerASCII(code)
+}
+
+// toLowerASCII lower-cases an ASCII string (wire lang tags are ASCII per
+// BCP-47). Avoids pulling strings.ToLower into the hot path.
+func toLowerASCII(s string) string {
+	out := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return string(out)
+}
+
+// languageCodes returns the snapshot's wire language codes in catalogue order,
+// for the X-VOICES unsupported-language hint.
+func (c EngineCatalogSnapshot) languageCodes() []string {
+	codes := make([]string, 0, len(c.Languages))
+	for _, l := range c.Languages {
+		codes = append(codes, l.GetCode())
+	}
+	return codes
+}
+
+// noopEngineDirectory is the zero-value directory used when no supervisor is
+// wired (tests that exercise only the non-catalog verbs). Every method is empty.
+type noopEngineDirectory struct{}
+
+func (noopEngineDirectory) Engines() []string { return nil }
+func (noopEngineDirectory) Catalog(string) (EngineCatalogSnapshot, bool) {
+	return EngineCatalogSnapshot{}, false
+}
+func (noopEngineDirectory) IsExcluded(string) bool { return false }
+func (noopEngineDirectory) KickSpawn(string) error { return nil }
+
+// sortedEngines returns the directory's engine names sorted (defensive copy).
+func sortedEngines(d EngineDirectory) []string {
+	names := d.Engines()
+	out := make([]string, len(names))
+	copy(out, names)
+	sort.Strings(out)
+	return out
+}

@@ -1,0 +1,73 @@
+package main
+
+// Param mapping (D-V2-1): the plugin OWNS the SSIP-wire → native mapping;
+// voicegod forwards the wire values VERBATIM. The wire scale is SSIP's
+// -100..100 with 0 = the engine's default (SPEC_V2 §1.7), which differs from the
+// Phase-4 monolith's 0..100 scale — so this is a fresh derivation, NOT a port.
+//
+// espeak-ng native domains (identical to classic espeak):
+//   - rate:   espeakRATE   80..450 wpm, default 175.
+//   - pitch:  espeakPITCH  0..100,      default 50.
+//   - volume: espeakVOLUME 0..200,      default 100.
+//   - range:  espeakRANGE  0..100,      default 50 (inflection; not on the SSIP
+//     wire — we leave it at the espeak default).
+//
+// Each axis maps the signed wire value to [min, def] for negatives and [def,
+// max] for positives, so wire 0 lands exactly on the native default, wire -100
+// on the native minimum, wire +100 on the native maximum. Values outside
+// -100..100 saturate (clamp), never error.
+const (
+	espeakRateMin = 80
+	espeakRateDef = 175
+	espeakRateMax = 450
+
+	espeakPitchMin = 0
+	espeakPitchDef = 50
+	espeakPitchMax = 100
+
+	espeakVolumeMin = 0
+	espeakVolumeDef = 100
+	espeakVolumeMax = 200
+
+	espeakRangeDef = 50
+)
+
+// mapParams projects the SSIP-wire (-100..100, 0=default) rate/pitch/volume onto
+// espeak-ng's native units. Range is left at the espeak default (no SSIP wire
+// axis for inflection). The result is fully clamped into espeak-ng's domain.
+func mapParams(wireRate, wirePitch, wireVolume int32) nativeParams {
+	return nativeParams{
+		Rate:   mapSigned(wireRate, espeakRateMin, espeakRateDef, espeakRateMax),
+		Pitch:  mapSigned(wirePitch, espeakPitchMin, espeakPitchDef, espeakPitchMax),
+		Volume: mapSigned(wireVolume, espeakVolumeMin, espeakVolumeDef, espeakVolumeMax),
+		Range:  espeakRangeDef,
+	}
+}
+
+// mapSigned maps a signed wire scalar (-100..100, 0=default) onto [min, max] with
+// 0 landing on def. Negative wire interpolates [min, def]; positive interpolates
+// [def, max]; out-of-range wire saturates. Rounding is to-nearest so symmetric
+// endpoints hit exactly.
+func mapSigned(wire int32, minV, def, maxV int) int {
+	switch {
+	case wire <= -100:
+		return minV
+	case wire >= 100:
+		return maxV
+	case wire == 0:
+		return def
+	case wire < 0:
+		// span over (-100, 0): min..def. fraction = (100+wire)/100 of (def-min)
+		// above min, i.e. def - (-wire)/100*(def-min).
+		span := def - minV
+		return def - roundDiv(int(-wire)*span, 100)
+	default: // wire > 0
+		span := maxV - def
+		return def + roundDiv(int(wire)*span, 100)
+	}
+}
+
+// roundDiv divides a/b rounding to nearest (b > 0, a >= 0).
+func roundDiv(a, b int) int {
+	return (a + b/2) / b
+}
