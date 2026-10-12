@@ -17,12 +17,17 @@ import (
 // unavailable (open fails) or lost (live handles fail on Write), the way a
 // PipeWire restart or a missing/busy device behaves.
 type device struct {
-	mu       sync.Mutex
-	openErr  error         // returned by Open while set
-	failOpen int           // fail this many more Opens, then succeed
-	hold     chan struct{} // when non-nil, Open blocks until it is closed
-	lostGen  int           // handles opened before this generation fail Write
-	gen      int           // generation of the most recent successful open
+	mu         sync.Mutex
+	openErr    error         // returned by Open while set
+	failOpen   int           // fail this many more Opens, then succeed
+	hold       chan struct{} // when non-nil, Open blocks until it is closed
+	ignoreCtx  bool          // Open keeps blocking on hold even when its ctx is done (like ALSA)
+	closeDelay time.Duration // Close takes this long
+
+	closing atomic.Int32 // handles currently inside Close
+	overlap atomic.Int32 // Opens that started while a Close was running
+	lostGen int          // handles opened before this generation fail Write
+	gen     int          // generation of the most recent successful open
 
 	opens, openFails, closes atomic.Int32
 	writes                   atomic.Int32
@@ -40,7 +45,7 @@ func (d *device) newSink() *deviceSink { return &deviceSink{dev: d} }
 type deviceSink struct {
 	dev    *device
 	gen    int
-	opened bool
+	opened atomic.Bool
 }
 
 func (s *deviceSink) Info() apisink.Info               { return apisink.Info{Name: testSinkName} }
@@ -51,12 +56,19 @@ func (s *deviceSink) Open(ctx context.Context, _ apisink.Config) error {
 	d.mu.Lock()
 	hold := d.hold
 	d.mu.Unlock()
+	if d.closing.Load() > 0 {
+		d.overlap.Add(1)
+	}
 	if hold != nil {
-		select {
-		case <-hold:
-		case <-ctx.Done():
-			d.openFails.Add(1)
-			return ctx.Err()
+		if d.ignoreCtx {
+			<-hold
+		} else {
+			select {
+			case <-hold:
+			case <-ctx.Done():
+				d.openFails.Add(1)
+				return ctx.Err()
+			}
 		}
 	}
 	d.mu.Lock()
@@ -72,7 +84,7 @@ func (s *deviceSink) Open(ctx context.Context, _ apisink.Config) error {
 	}
 	d.gen++
 	s.gen = d.gen
-	s.opened = true
+	s.opened.Store(true)
 	d.opens.Add(1)
 	return nil
 }
@@ -93,7 +105,10 @@ func (s *deviceSink) Write(ctx context.Context, _ apisink.AudioChunk) error {
 func (s *deviceSink) Drain(ctx context.Context) error { return s.Write(ctx, apisink.AudioChunk{}) }
 func (s *deviceSink) Cancel(context.Context) error    { return nil }
 func (s *deviceSink) Close() error {
-	if s.opened {
+	s.dev.closing.Add(1)
+	defer s.dev.closing.Add(-1)
+	time.Sleep(s.dev.closeDelay)
+	if s.opened.Load() {
 		s.dev.closes.Add(1)
 	}
 	return nil
@@ -240,4 +255,56 @@ func TestSinkReopensAfterDeviceLoss(t *testing.T) {
 		t.Fatalf("openFails=%d want 2 (device down during backoff)", dev.openFails.Load())
 	}
 	waitFor(t, 2*time.Second, func() bool { return dev.closes.Load() == 1 })
+}
+
+// The attempt timeout is enforced by the cache even when the backend ignores
+// the context passed to Open (the ALSA backend does): a hung Open must not
+// leave SPEAKs waiting forever.
+func TestSinkHungOpenTimesOut(t *testing.T) {
+	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
+	f := newDeviceFixture(t, dev)
+	f.d.sinkCache.openTimeout = 100 * time.Millisecond
+	defer f.shutdown(t)
+	defer func() {
+		select {
+		case <-dev.hold:
+		default:
+			close(dev.hold) // let the abandoned Open goroutine finish
+		}
+	}()
+
+	start := time.Now()
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, 1)[1]; got != "error" {
+		t.Fatalf("terminal=%q want error", got)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("hung Open took %s to fail, want about the 100ms attempt timeout", el)
+	}
+}
+
+// After a device error the old handle must finish closing before the new open
+// starts, so an exclusive device is not still busy.
+func TestSinkReopenWaitsForOldHandleClose(t *testing.T) {
+	dev := &device{closeDelay: 100 * time.Millisecond}
+	f := newDeviceFixture(t, dev)
+	defer f.shutdown(t)
+
+	id, _ := speakUntilEnd(t, f, 1, 5*time.Second)
+	dev.lose()
+	if err := f.d.Enqueue(t.Context(), makeReq(1, id+1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, id+1)[id+1]; got != "error" {
+		t.Fatalf("terminal=%q want error", got)
+	}
+	speakUntilEnd(t, f, id+2, 5*time.Second)
+	if dev.overlap.Load() != 0 {
+		t.Fatalf("reopen started %d time(s) while the old handle was still closing", dev.overlap.Load())
+	}
+	if dev.opens.Load() != 2 {
+		t.Fatalf("opens=%d want 2", dev.opens.Load())
+	}
 }

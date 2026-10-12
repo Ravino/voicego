@@ -81,10 +81,11 @@ type sinkEntry struct {
 	achieved           apisink.AchievedParams
 	streamConfigurable bool // the opened sink resamples per stream (Variant C)
 
-	attempt  *openAttempt // non-nil while an open is in flight
-	used     bool         // the configured plugin instance has been handed to Open
-	failures int          // consecutive failed opens
-	nextTry  time.Time    // no new open before this instant
+	attempt  *openAttempt  // non-nil while an open is in flight
+	closing  chan struct{} // closed when the most recently dropped handle has finished Close
+	used     bool          // the configured plugin instance has been handed to Open
+	failures int           // consecutive failed opens
+	nextTry  time.Time     // no new open before this instant
 	lastErr  error
 }
 
@@ -98,6 +99,7 @@ const (
 	defaultSinkOpenTimeout = 10 * time.Second
 	sinkBackoffBase        = 100 * time.Millisecond
 	sinkBackoffMax         = 2 * time.Second
+	sinkCloseWait          = 500 * time.Millisecond // max wait for a dropped handle to close before reopening
 )
 
 // defaultSinkBackoff doubles from 100 ms up to 2 s.
@@ -201,12 +203,14 @@ func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMF
 			a := &openAttempt{done: make(chan struct{})}
 			e.attempt = a
 			plugin, err := c.pluginForAttempt(module, e)
+			closing := e.closing
+			e.closing = nil
 			c.mu.Unlock()
 			if err != nil {
 				c.finishAttempt(module, e, a, nil, pcm, apisink.Config{}, err)
 				continue
 			}
-			go c.runOpen(module, e, a, plugin, pcm)
+			go c.runOpen(module, e, a, plugin, pcm, closing)
 		}
 	}
 }
@@ -227,7 +231,7 @@ func (c *sinkCache) pluginForAttempt(module string, e *sinkEntry) (apisink.Plugi
 }
 
 // runOpen performs one Open attempt on its own goroutine.
-func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin apisink.Plugin, pcm types.PCMFormat) {
+func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin apisink.Plugin, pcm types.PCMFormat, closing <-chan struct{}) {
 	cfg, hasCfg := c.configs[module]
 	if !hasCfg {
 		cfg = apisink.Config{Name: module}
@@ -246,15 +250,43 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 		openCfg.Name = module
 	}
 
-	var err error
-	func() {
+	// Let a handle that was just dropped finish closing first (bounded), so an
+	// exclusive device is not still busy when the new open starts.
+	if closing != nil {
+		select {
+		case <-closing:
+		case <-time.After(sinkCloseWait):
+		case <-c.ctx.Done():
+		}
+	}
+
+	// The attempt timeout is enforced here, not left to the plugin: some
+	// backends (ALSA) ignore the context passed to Open. A timed-out Open is
+	// abandoned and, if it ever succeeds, its handle is closed.
+	ctx, cancel := context.WithTimeout(c.ctx, c.openTimeout)
+	defer cancel()
+	res := make(chan error, 1)
+	go func() {
 		defer safego.Recover(c.logger, "dispatch.sink_open", func(v any) {
-			err = fmt.Errorf("panic: %v", v)
+			res <- fmt.Errorf("panic: %v", v)
 		})
-		ctx, cancel := context.WithTimeout(c.ctx, c.openTimeout)
-		defer cancel()
-		err = plugin.Open(ctx, openCfg)
+		res <- plugin.Open(ctx, openCfg)
 	}()
+	var err error
+	select {
+	case err = <-res:
+	case <-ctx.Done():
+		select { // prefer a result that arrived at the same moment
+		case err = <-res:
+		default:
+			err = fmt.Errorf("open timed out after %s: %w", c.openTimeout, ctx.Err())
+			go func() {
+				if lateErr := <-res; lateErr == nil {
+					closeQuietly(c.logger, module, plugin)
+				}
+			}()
+		}
+	}
 	c.finishAttempt(module, e, a, plugin, pcm, openCfg, err)
 }
 
@@ -339,10 +371,15 @@ func (c *sinkCache) invalidate(module string, s apisink.Plugin, cause error) {
 	e.s = nil
 	e.failures = 0
 	e.nextTry = time.Time{} // reopen on the next SPEAK; backoff starts if that fails
+	closed := make(chan struct{})
+	e.closing = closed
 	c.mu.Unlock()
 	c.logger.Warn("sink failed; will reopen on next use",
 		slog.String("module", module), slog.String("err", cause.Error()))
-	go closeQuietly(c.logger, module, s)
+	go func() {
+		defer close(closed)
+		closeQuietly(c.logger, module, s)
+	}()
 }
 
 // closeQuietly closes a discarded sink, containing panics and logging errors.
