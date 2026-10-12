@@ -283,8 +283,9 @@ and never under a request context, so a STOP during the first open cannot
 poison it. The attempt is bounded by the cache itself (`sink_open_timeout_ms`,
 default 1500 ms), because some backends ignore the context. While the device
 is down a SPEAK therefore fails after at most that long, with
-`502-<msg_id>` / `502 ERR INTERNAL` (the reply carries the message id like the
-`225` reply). A timed-out Open is abandoned; while it is still pending further
+`502 ERR INTERNAL`; in binary-framing sessions the reply carries the message id
+on a continuation line, `502-<msg_id>` / `502 ERR INTERNAL`, like the `225` reply
+(text sessions keep the bare line). A timed-out Open is abandoned; while it is still pending further
 SPEAKs fail immediately instead of piling up more Opens, and if it ever
 succeeds its handle is closed so the next attempt starts clean. A failed open
 is remembered only until an exponential backoff (100 ms doubling to 2 s)

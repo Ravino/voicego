@@ -118,6 +118,10 @@ type session struct {
 	// writerPoisoned is set after a panic in the writer; see dispatchWriteOp.
 	writerPoisoned atomic.Bool
 
+	// binaryMode records the wire framing chosen in selectEncoding, before the
+	// writer starts; it is read by the event callbacks afterwards.
+	binaryMode bool
+
 	// writesDropped counts ALL writeOps dropped by enqueueWrite when writeCh
 	// was full (W6: triple-worker dispatch.EventSink callbacks MUST NOT
 	// block — a stalled SSIP reader on the client side would otherwise wedge
@@ -402,6 +406,7 @@ func (s *session) selectEncoding() bool {
 		return false
 	}
 	if binaryMode {
+		s.binaryMode = true
 		s.r = ssip.NewFramedReader(s.br, s.maxFrameSize)
 		s.w = ssip.NewFramedWriter(s.bw)
 		s.logger.Debug("session: binary SSIP framing selected",
@@ -1986,8 +1991,15 @@ func (s *session) OnError(msgID types.MessageID, err error) {
 	// is waiting for one of {END, CANCELLED, ERR} per active msg id, so
 	// route it onto the critical lane so a paused-reader client cannot
 	// silently lose the failure notification.
-	// The reply carries the message id on a continuation line, like the 225
-	// reply, so a client that multiplexes messages knows which one failed.
+	if !s.binaryMode {
+		// Stock SSIP clients treat only 7xx lines as asynchronous; an
+		// unsolicited multi-line 5xx would be read as the answer to their next
+		// command. Text sessions keep the historical bare line.
+		s.replyCritical(code, msg)
+		return
+	}
+	// Binary-framing sessions get the message id on a continuation line, like
+	// the 225 reply, so a client that multiplexes messages knows which failed.
 	_ = s.enqueueWrite(writeOp{multi: &multiOp{code: code, lines: []string{itoa64(uint64(msgID))}, final: msg}}, priorityCritical)
 }
 

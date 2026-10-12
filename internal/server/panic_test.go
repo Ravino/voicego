@@ -1,7 +1,10 @@
 package server
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -67,9 +70,10 @@ func TestSession_WriterPanicClosesConnection(t *testing.T) {
 	}
 }
 
-// An asynchronous failure must say which message failed: the 502 reply carries
-// the message id on a continuation line, like the 225 reply.
-func TestSession_OnErrorCarriesMessageID(t *testing.T) {
+// Text-SSIP sessions keep the historical bare error line: stock clients treat
+// only 7xx as asynchronous, so an extra continuation line would be taken as the
+// answer to their next command.
+func TestSession_OnErrorTextIsBare(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
@@ -78,10 +82,54 @@ func TestSession_OnErrorCarriesMessageID(t *testing.T) {
 	f.sess.markActive(4242)
 	f.sess.OnError(4242, errors.New("sink unavailable"))
 	fr := expectCode(t, frames, 2*time.Second, 502)
-	if len(fr.body) == 0 || strings.TrimSpace(fr.body[0]) != "4242" {
-		t.Fatalf("502 reply body=%v, want the message id 4242", fr.body)
+	if len(fr.body) != 1 || fr.body[0] != "ERR INTERNAL" {
+		t.Fatalf("text 502 reply body=%v, want the single bare line", fr.body)
 	}
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
+	waitClosed(t, done, time.Second)
+}
+
+func writeFrame(t *testing.T, c net.Conn, payload string) {
+	t.Helper()
+	b := make([]byte, 4, 4+len(payload))
+	binary.BigEndian.PutUint32(b, uint32(len(payload)))
+	if _, err := c.Write(append(b, payload...)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFrame(t *testing.T, c net.Conn) string {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var h [4]byte
+	if _, err := io.ReadFull(c, h[:]); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	b := make([]byte, binary.BigEndian.Uint32(h[:]))
+	if _, err := io.ReadFull(c, b); err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	return string(b)
+}
+
+// Binary-framing sessions get the message id on a continuation line.
+func TestSession_OnErrorBinaryCarriesMessageID(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	done := f.startSessionLoop()
+	if _, err := f.client.Write([]byte{0xAA, 'V', 'G', 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	writeFrame(t, f.client, "HELLO")
+	if got := readFrame(t, f.client); !strings.HasPrefix(got, "200") {
+		t.Fatalf("HELLO reply %q", got)
+	}
+	f.sess.markActive(4242)
+	f.sess.OnError(4242, errors.New("sink unavailable"))
+	if got := readFrame(t, f.client); got != "502-4242\r\n502 ERR INTERNAL\r\n" {
+		t.Fatalf("binary 502 frame=%q, want the id on a continuation line", got)
+	}
+	writeFrame(t, f.client, "QUIT")
+	readFrame(t, f.client)
 	waitClosed(t, done, time.Second)
 }

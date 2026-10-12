@@ -7,8 +7,10 @@
   the device is down a SPEAK fails after at most that long; further SPEAKs fail
   immediately while the abandoned open is pending, and speech resumes when the
   device is back.
-- The asynchronous error reply now carries the message id on a continuation line
-  (`502-<id>` / `502 ERR INTERNAL`, `503-<id>` / `503 ERR ENGINE_DEAD`), like `225`.
+- In binary-framing sessions the asynchronous error reply carries the message id
+  on a continuation line (`502-<id>` / `502 ERR INTERNAL`, `503-<id>` /
+  `503 ERR ENGINE_DEAD`), like `225`. Text-SSIP sessions keep the bare line,
+  because stock clients treat only 7xx lines as asynchronous.
 
 ## Stability fixes (merged from fix/p0-stability)
 
