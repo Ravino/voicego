@@ -1,6 +1,6 @@
 # voicego — Changelog
 
-## Unreleased — P0 stability fixes (branch fix/p0-stability)
+## Unreleased — stability fixes (branch fix/p0-stability)
 
 - **STOP/SPEAK race (fixed)**: a SPEAK accepted between a STOP and the moment
   the cancelled worker finished unwinding was drained as `703 CANCELED`
@@ -27,6 +27,13 @@
   the Synthesize call was reported as a synthesis failure (bare `502 ERR
   INTERNAL`, no terminal event for the message). It is now `703`. Found by the
   STOP/CANCEL soak. Test: `TestStopDuringSynthesizeStartIsCancelled`.
+- **STOP racing with request pickup (fixed)**: the worker re-checks its quit
+  signal when a request becomes active, so a request picked up as the STOP
+  arrives is cancelled. Test: `TestStopRacingWithPickupNeverEscapes`.
+- Hardening: consecutive plugin-manager panics are capped (engine goes DEAD
+  after three); the sink cache enforces the open timeout itself and waits for
+  the old handle to close before reopening; a session closes after a writer
+  panic.
 - `gofmt` applied to six files that were not formatted.
 
 Not done: boot-time sink prewarm. It needs a device rate chosen by the owner

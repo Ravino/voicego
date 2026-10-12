@@ -8,6 +8,7 @@ import (
 
 	"voicego/internal/dispatch/dispatchtest"
 	"voicego/internal/types"
+	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
 
 	"google.golang.org/grpc/codes"
@@ -117,16 +118,38 @@ func TestStopThenSpeakNotLost(t *testing.T) {
 	}
 }
 
+// blockingSynth models a Synthesize RPC that is still starting when STOP
+// arrives: it blocks until its context is cancelled and then fails the way
+// gRPC does, with a status error of code Canceled (which does not wrap
+// context.Canceled).
+type blockingSynth struct {
+	*FakeSynthClient
+	started chan struct{}
+}
+
+func (c *blockingSynth) Synthesize(ctx context.Context, _ *enginev1.SynthRequest) (SynthStream, error) {
+	close(c.started)
+	<-ctx.Done()
+	return nil, status.Error(codes.Canceled, "context canceled")
+}
+
 // A STOP that lands while the Synthesize RPC is starting makes gRPC return a
 // status error with code Canceled. That must be reported as CANCELLED (703),
 // not as a 502-class failure with no message id.
 func TestStopDuringSynthesizeStartIsCancelled(t *testing.T) {
-	client := &FakeSynthClient{SynthErr: status.Error(codes.Canceled, "context canceled")}
-	f := newFixtureWithClient(t, client, Config{})
+	client := &blockingSynth{FakeSynthClient: &FakeSynthClient{}, started: make(chan struct{})}
+	f := newPanicFixture(t, client, &dispatchtest.CountingPlugin{NameVal: testSinkName})
 	defer f.shutdown(t)
+
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-client.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Synthesize never started")
+	}
+	f.d.CancelClient(1) // STOP while the RPC is starting
 	if got := terminalOf(t, f.events, 1)[1]; got != "cancel" {
 		t.Fatalf("terminal=%q want cancel", got)
 	}
