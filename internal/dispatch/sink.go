@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
+	"voicego/internal/safego"
 	apisink "voicego/pkg/api/sink"
 	"voicego/pkg/api/types"
 )
@@ -28,15 +30,30 @@ import (
 // different-rate request is rejected via errFormatMismatchInternal (the Phase 2
 // behaviour, preserved for any backend that cannot retune its input rate).
 //
-// Concurrency: the entries map is guarded by mu. The first opener for a key
-// takes a sync.Once-style barrier so concurrent first-time openers race only on
-// map access; once an entry exists, getOrOpen is lock-light. The pkg/api/sink
-// methods are not safe for concurrent callers, but the dispatcher drives each
-// opened sink from a single triple worker at a time (per-(module) serialised by
-// the one open handle), matching the contract.
+// Lifecycle (P0-3/P0-4): each module is closed, opening or open. An Open runs on
+// its own goroutine under the server-lifetime context and its failure is
+// remembered only until a short exponential backoff elapses, so a device that
+// is missing or busy at first use (PipeWire not up yet) is retried instead of
+// failing every SPEAK until restart. A sink that fails at runtime is dropped
+// with invalidate and reopened by the next getOrOpen.
+//
+// Concurrency: all entry state is guarded by mu. The pkg/api/sink methods are
+// not safe for concurrent callers, but the dispatcher drives each opened sink
+// from a single triple worker at a time (per-(module) serialised by the one
+// open handle), matching the contract.
 type sinkCache struct {
 	plugins map[string]apisink.Plugin
 	configs map[string]apisink.Config
+
+	// ctx is the server-lifetime context (the dispatcher's rootCtx) every
+	// Open runs under. It must never be a per-request context: a STOP during
+	// the first open would otherwise cancel the open and poison the cache.
+	ctx context.Context
+
+	// backoff returns how long after the nth consecutive failed open (n >= 1)
+	// the next open attempt is allowed. openTimeout bounds one Open call.
+	backoff     func(failures int) time.Duration
+	openTimeout time.Duration
 
 	// logger logs the achieved-params line at INFO (and the rate-mismatch
 	// warning at WARN) on first open per module. See DESIGN_PHASE2.md §1.3.
@@ -47,19 +64,41 @@ type sinkCache struct {
 	closed  bool
 }
 
+// sinkEntry is the lifecycle state of one output module: closed (s == nil),
+// opening (attempt != nil) or open (s != nil). A failed open is NOT cached
+// forever: it records lastErr and a nextTry deadline and a later call retries.
+// All fields are guarded by sinkCache.mu.
 type sinkEntry struct {
-	once     sync.Once
-	format   types.PCMFormat
-	achieved apisink.AchievedParams
-	s        apisink.Plugin
-	err      error
+	s                  apisink.Plugin
+	format             types.PCMFormat
+	achieved           apisink.AchievedParams
+	streamConfigurable bool // the opened sink resamples per stream (Variant C)
 
-	// streamConfigurable caches whether the opened sink accepts a per-stream
-	// input rate, resolved once inside once.Do via SupportsStreamConfigurable.
-	// When true the cache accepts a different INPUT sample rate on subsequent
-	// requests (the sink resamples per stream); when false the rate stays
-	// Open-pinned and a differing rate yields errFormatMismatchInternal.
-	streamConfigurable bool
+	attempt  *openAttempt // non-nil while an open is in flight
+	failures int          // consecutive failed opens
+	nextTry  time.Time    // no new open before this instant
+	lastErr  error
+}
+
+// openAttempt is one in-flight Open. Waiters block on done and then read err.
+type openAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+const (
+	defaultSinkOpenTimeout = 10 * time.Second
+	sinkBackoffBase        = 100 * time.Millisecond
+	sinkBackoffMax         = 2 * time.Second
+)
+
+// defaultSinkBackoff doubles from 100 ms up to 2 s.
+func defaultSinkBackoff(failures int) time.Duration {
+	d := sinkBackoffBase
+	for i := 1; i < failures && d < sinkBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, sinkBackoffMax)
 }
 
 // errFormatMismatchInternal flags a cache hit where the requested PCMFormat is
@@ -70,35 +109,98 @@ type sinkEntry struct {
 // at the worker.
 var errFormatMismatchInternal = errors.New("dispatch: sink cache format pinned")
 
-func newSinkCache(plugins map[string]apisink.Plugin, configs map[string]apisink.Config, logger *slog.Logger) *sinkCache {
+func newSinkCache(ctx context.Context, plugins map[string]apisink.Plugin, configs map[string]apisink.Config, logger *slog.Logger) *sinkCache {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &sinkCache{
-		plugins: plugins,
-		configs: configs,
-		logger:  logger,
-		entries: make(map[string]*sinkEntry),
+		plugins:     plugins,
+		configs:     configs,
+		ctx:         ctx,
+		backoff:     defaultSinkBackoff,
+		openTimeout: defaultSinkOpenTimeout,
+		logger:      logger,
+		entries:     make(map[string]*sinkEntry),
 	}
 }
 
-// getOrOpen returns the cached opened sink for module, opening it with pcm on
-// the first call. Subsequent calls with the same module return the same sink
+// getOrOpen returns the cached opened sink for module, opening it with pcm when
+// there is none. Subsequent calls with the same module return the same sink
 // when pcm is COMPATIBLE with the format the sink was first opened with: the
 // channel count and sample encoding must always match, and the sample rate must
 // match too UNLESS the opened sink is StreamConfigurable (Variant C — it
 // resamples per stream, so a differing input rate is accepted). An incompatible
 // format returns errFormatMismatchInternal.
 //
+// The Open itself runs on its own goroutine under the server-lifetime context,
+// so cancelling ctx (a STOP) only abandons the wait, never the open. A failed
+// open is remembered only until its backoff elapses; calls inside the backoff
+// window fail fast with the last error, later calls retry.
+//
 // Returns ErrShutdown if closeAll has already been called.
 func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMFormat) (apisink.Plugin, error) {
 	if module == "" {
 		return nil, errors.New("dispatch: empty output module")
 	}
-	plugin, ok := c.plugins[module]
-	if !ok {
+	if _, ok := c.plugins[module]; !ok {
 		return nil, fmt.Errorf("dispatch: unknown output module %q", module)
 	}
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, ErrShutdown
+		}
+		e, ok := c.entries[module]
+		if !ok {
+			e = &sinkEntry{}
+			c.entries[module] = e
+		}
+		switch {
+		case e.s != nil:
+			s, format, sc := e.s, e.format, e.streamConfigurable
+			c.mu.Unlock()
+			// Channel count and sample encoding are pinned for the sink's life
+			// and must always match. The sample rate must also match UNLESS the
+			// sink is StreamConfigurable, in which case it resamples per stream
+			// and the differing rate is accepted (the sink reads it off each
+			// AudioChunk.Format).
+			if format.Channels != pcm.Channels ||
+				format.SampleFormat != pcm.SampleFormat ||
+				!(format.SampleRate == pcm.SampleRate || sc) {
+				return nil, fmt.Errorf("%w: %q opened as %+v, requested %+v (stream_configurable=%t)",
+					errFormatMismatchInternal, module, format, pcm, sc)
+			}
+			return s, nil
+		case e.attempt != nil:
+			a := e.attempt
+			c.mu.Unlock()
+			select {
+			case <-a.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if a.err != nil {
+				return nil, a.err
+			}
+			// Opened: loop to take the normal path (and format check).
+		default:
+			if wait := time.Until(e.nextTry); wait > 0 {
+				err := fmt.Errorf("%w (next open attempt in %s)", e.lastErr, wait.Round(time.Millisecond))
+				c.mu.Unlock()
+				return nil, err
+			}
+			a := &openAttempt{done: make(chan struct{})}
+			e.attempt = a
+			plugin := c.plugins[module]
+			c.mu.Unlock()
+			go c.runOpen(module, e, a, plugin, pcm)
+		}
+	}
+}
+
+// runOpen performs one Open attempt on its own goroutine.
+func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin apisink.Plugin, pcm types.PCMFormat) {
 	cfg, hasCfg := c.configs[module]
 	if !hasCfg {
 		cfg = apisink.Config{Name: module}
@@ -117,63 +219,89 @@ func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMF
 		openCfg.Name = module
 	}
 
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, ErrShutdown
-	}
-	entry, ok := c.entries[module]
-	if !ok {
-		entry = &sinkEntry{format: pcm}
-		c.entries[module] = entry
-	}
-	c.mu.Unlock()
+	var err error
+	func() {
+		defer safego.Recover(c.logger, "dispatch.sink_open", func(v any) {
+			err = fmt.Errorf("panic: %v", v)
+		})
+		ctx, cancel := context.WithTimeout(c.ctx, c.openTimeout)
+		defer cancel()
+		err = plugin.Open(ctx, openCfg)
+	}()
+	c.finishAttempt(module, e, a, plugin, pcm, openCfg, err)
+}
 
-	entry.once.Do(func() {
-		if err := plugin.Open(ctx, openCfg); err != nil {
-			entry.err = fmt.Errorf("dispatch: open sink %q: %w", module, err)
-			return
-		}
-		entry.s = plugin
-		entry.streamConfigurable = plugin.SupportsStreamConfigurable()
-		achieved := plugin.Info().Achieved
-		entry.achieved = achieved
-		// Per DESIGN_PHASE2.md §1.3: log the achieved-params line at INFO; warn
-		// if the backend negotiated a different sample rate than requested.
-		c.logger.Info("sink opened",
+// finishAttempt publishes the outcome of an Open attempt and wakes waiters.
+func (c *sinkCache) finishAttempt(module string, e *sinkEntry, a *openAttempt, plugin apisink.Plugin, pcm types.PCMFormat, openCfg apisink.Config, err error) {
+	var discard apisink.Plugin
+	c.mu.Lock()
+	e.attempt = nil
+	switch {
+	case err != nil:
+		e.failures++
+		wait := c.backoff(e.failures)
+		e.nextTry = time.Now().Add(wait)
+		e.lastErr = fmt.Errorf("dispatch: open sink %q: %w", module, err)
+		a.err = e.lastErr
+		// The configured instance is retried as is, so it must not be closed
+		// here; the failed Open owns no resources worth releasing.
+		c.logger.Warn("sink open failed",
+			slog.String("module", module),
+			slog.Int("failures", e.failures),
+			slog.Duration("retry_in", wait),
+			slog.String("err", err.Error()))
+	case c.closed:
+		a.err = ErrShutdown
+		discard = plugin
+	default:
+		e.s = plugin
+		e.format = pcm
+		e.failures = 0
+		e.nextTry = time.Time{}
+		e.lastErr = nil
+		e.streamConfigurable = plugin.SupportsStreamConfigurable()
+		e.achieved = plugin.Info().Achieved
+	}
+	achieved, sc := e.achieved, e.streamConfigurable
+	c.mu.Unlock()
+	// Wake waiters only after the outcome is logged, so a caller that returns
+	// from getOrOpen can rely on the "sink opened" line being written.
+	defer close(a.done)
+
+	if discard != nil {
+		go closeQuietly(c.logger, module, discard)
+	}
+	if err != nil || a.err != nil {
+		return
+	}
+	// Per DESIGN_PHASE2.md §1.3: log the achieved-params line at INFO; warn
+	// if the backend negotiated a different sample rate than requested.
+	c.logger.Info("sink opened",
+		slog.String("module", module),
+		slog.Int("requested_rate", openCfg.Format.SampleRate),
+		slog.Int("rate", achieved.SampleRate),
+		slog.Int("period_frames", achieved.PeriodFrames),
+		slog.Int("buffer_frames", achieved.BufferFrames),
+		slog.Int("channels", achieved.Channels),
+		slog.Bool("stream_configurable", sc),
+		slog.Bool("backend_resample", achieved.BackendResample),
+	)
+	if achieved.SampleRate != 0 && achieved.SampleRate != openCfg.Format.SampleRate {
+		c.logger.Warn("sink achieved rate differs from requested; backend or sink resampling",
 			slog.String("module", module),
 			slog.Int("requested_rate", openCfg.Format.SampleRate),
-			slog.Int("rate", achieved.SampleRate),
-			slog.Int("period_frames", achieved.PeriodFrames),
-			slog.Int("buffer_frames", achieved.BufferFrames),
-			slog.Int("channels", achieved.Channels),
-			slog.Bool("stream_configurable", entry.streamConfigurable),
+			slog.Int("achieved_rate", achieved.SampleRate),
 			slog.Bool("backend_resample", achieved.BackendResample),
 		)
-		if achieved.SampleRate != 0 && achieved.SampleRate != openCfg.Format.SampleRate {
-			c.logger.Warn("sink achieved rate differs from requested; backend or sink resampling",
-				slog.String("module", module),
-				slog.Int("requested_rate", openCfg.Format.SampleRate),
-				slog.Int("achieved_rate", achieved.SampleRate),
-				slog.Bool("backend_resample", achieved.BackendResample),
-			)
-		}
-	})
-	if entry.err != nil {
-		return nil, entry.err
 	}
-	// Channel count and sample encoding are pinned for the sink's life and must
-	// always match. The sample rate must also match UNLESS the sink is
-	// StreamConfigurable, in which case it resamples per stream and the
-	// differing rate is accepted (the sink reads it off each AudioChunk.Format).
-	rateCompatible := entry.format.SampleRate == pcm.SampleRate || entry.streamConfigurable
-	if entry.format.Channels != pcm.Channels ||
-		entry.format.SampleFormat != pcm.SampleFormat ||
-		!rateCompatible {
-		return nil, fmt.Errorf("%w: %q opened as %+v, requested %+v (stream_configurable=%t)",
-			errFormatMismatchInternal, module, entry.format, pcm, entry.streamConfigurable)
+}
+
+// closeQuietly closes a discarded sink, containing panics and logging errors.
+func closeQuietly(logger *slog.Logger, module string, s apisink.Plugin) {
+	defer safego.Recover(logger, "dispatch.sink_close", nil)
+	if err := s.Close(); err != nil {
+		logger.Debug("discarded sink close", slog.String("module", module), slog.String("err", err.Error()))
 	}
-	return entry.s, nil
 }
 
 // prewarm opens (or no-ops if already cached) the sink for module at the given
@@ -201,7 +329,7 @@ func (c *sinkCache) closeAll() error {
 
 	var errs []error
 	for module, e := range entries {
-		if e.s == nil {
+		if e.s == nil { // never opened, or dropped after a failure
 			continue
 		}
 		if err := e.s.Close(); err != nil {

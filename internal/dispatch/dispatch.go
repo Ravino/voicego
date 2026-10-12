@@ -270,7 +270,7 @@ func New(
 		workers:     make(map[Triple]*tripleWorker),
 		engineGates: make(map[string]*engineGate),
 	}
-	d.sinkCache = newSinkCache(d.sinks, d.outputs, logger)
+	d.sinkCache = newSinkCache(rootCtx, d.sinks, d.outputs, logger)
 	return d, nil
 }
 

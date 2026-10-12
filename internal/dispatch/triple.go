@@ -814,6 +814,12 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					// §2.1). The null sink (integration-test sink) ignores it.
 					opened, ok := w.openSink(ctx, outMod, rr.chunk, req)
 					if !ok {
+						if ctx.Err() != nil {
+							// STOP arrived while the sink was opening; the
+							// open itself carries on in the background.
+							safeOnCancel(req.Events, req.MessageID, w.log)
+							return streamCancelled, nil
+						}
 						return streamFailed, nil // openSink emitted OnError.
 					}
 					s = opened
@@ -861,6 +867,9 @@ func (w *tripleWorker) openSink(ctx context.Context, outMod string, chunk *engin
 				"chunk_format", uint8(pcm.SampleFormat))
 			safeOnError(req.Events, req.MessageID, ErrFormatMismatch, w.log)
 			return nil, false
+		}
+		if ctx.Err() != nil {
+			return nil, false // cancelled while opening; the caller reports it.
 		}
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, err, w.log)
