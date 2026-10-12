@@ -182,6 +182,9 @@ func (p *enginePlugin) manage(ctx context.Context) {
 		case req := <-p.spawnReq:
 			p.protect("handleSpawnRequest", func() { p.handleSpawnRequest(ctx, req) })
 		case err := <-p.crashCh:
+			if p.getState() == StateDead {
+				continue // DEAD is terminal; ignore a late crash report
+			}
 			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
 		}
 	}
@@ -207,7 +210,7 @@ func (p *enginePlugin) protect(step string, fn func()) {
 			err := fmt.Errorf("manager panic in %s: %v", step, v)
 			if p.panicStreak >= maxManagerPanics {
 				p.log.Error("engine manager keeps panicking; marking dead", "panics", p.panicStreak)
-				p.setState(StateDead, err)
+				p.markDead(err)
 				return
 			}
 			select {
@@ -220,6 +223,21 @@ func (p *enginePlugin) protect(step string, fn func()) {
 	if !panicked {
 		p.panicStreak = 0
 	}
+}
+
+// markDead makes DEAD terminal: the state is published first (waking waiters),
+// then the health watcher is stopped and the plugin process killed, so neither
+// leaks and a late crash report cannot restart the engine. Manager goroutine
+// only; the caller's recover covers a panic in Kill.
+func (p *enginePlugin) markDead(cause error) {
+	p.setState(StateDead, cause)
+	p.stopHealthWatcher()
+	if p.gpClient != nil {
+		p.killBounded()
+	}
+	p.mu.Lock()
+	p.client = nil
+	p.mu.Unlock()
 }
 
 // handleSpawnRequest processes an EnsureReady/KickSpawn request. If the plugin

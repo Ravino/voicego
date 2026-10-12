@@ -308,3 +308,78 @@ func TestSinkReopenWaitsForOldHandleClose(t *testing.T) {
 		t.Fatalf("opens=%d want 2", dev.opens.Load())
 	}
 }
+
+// rawSink keeps unsynchronised state, like the real ALSA plugin: Open writes
+// it and Close reads it, so any overlap between an abandoned Open and a Close
+// is a data race the detector reports.
+type rawSink struct {
+	hold    chan struct{}
+	opened  *atomic.Int32
+	closed  *atomic.Int32
+	handle  int // plain field, deliberately unguarded
+	started chan struct{}
+}
+
+func (s *rawSink) Info() apisink.Info                              { return apisink.Info{Name: testSinkName} }
+func (s *rawSink) SupportsStreamConfigurable() bool                { return true }
+func (s *rawSink) Write(context.Context, apisink.AudioChunk) error { return nil }
+func (s *rawSink) Drain(context.Context) error                     { return nil }
+func (s *rawSink) Cancel(context.Context) error                    { return nil }
+
+func (s *rawSink) Open(context.Context, apisink.Config) error {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-s.hold // ignores ctx, like the ALSA backend
+	s.handle = 1
+	s.opened.Add(1)
+	return nil
+}
+
+func (s *rawSink) Close() error {
+	_ = s.handle
+	s.closed.Add(1)
+	return nil
+}
+
+// After an Open timeout the abandoned Open still owns the instance: the cache
+// must not close it concurrently (data race with Open, double close). The
+// late-result path closes it exactly once after the Open finishes.
+func TestSinkTimedOutOpenIsNotClosedConcurrently(t *testing.T) {
+	var opened, closed atomic.Int32
+	hold := make(chan struct{})
+	started := make(chan struct{}, 1)
+	mk := func() *rawSink {
+		return &rawSink{hold: hold, opened: &opened, closed: &closed, started: started}
+	}
+	client := &FakeSynthClient{Chunks: dispatchtest.SilenceChunks(2, 2)}
+	f := newFixtureWithClient(t, client, Config{})
+	d, err := New(f.router,
+		map[string]apisink.Plugin{testSinkName: mk()},
+		map[string]apisink.Config{testSinkName: {Name: testSinkName}},
+		Defaults{Engine: testEngineName, OutputModule: testSinkName},
+		Config{SinkFactory: func(string) (apisink.Plugin, error) { return mk(), nil }},
+		dispatchtest.DiscardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.sinkCache.openTimeout = 50 * time.Millisecond
+	d.sinkCache.backoff = func(int) time.Duration { return time.Hour }
+	f.d = d
+	defer f.shutdown(t)
+
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, 1)[1]; got != "error" {
+		t.Fatalf("terminal=%q want error (open timed out)", got)
+	}
+	time.Sleep(100 * time.Millisecond) // a wrongly-eager Close would run now
+	close(hold)                        // the abandoned Open finishes
+	waitFor(t, 2*time.Second, func() bool { return closed.Load() >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	if opened.Load() != 1 || closed.Load() != 1 {
+		t.Fatalf("opened=%d closed=%d want 1 and 1 (single close after the late Open)", opened.Load(), closed.Load())
+	}
+}

@@ -49,7 +49,8 @@ type sinkCache struct {
 	// a single-use handle (Open -> Write* -> Close), so reopening after a
 	// device loss needs a new instance. nil means "reuse the configured
 	// instance" (Close, then Open again), which only works for plugins that
-	// tolerate it; production wires the real factory.
+	// tolerate it, and after an Open timeout would reuse an instance the abandoned
+	// Open still holds, so it is for test fakes only; production wires the real factory.
 	factory func(module string) (apisink.Plugin, error)
 
 	// ctx is the server-lifetime context (the dispatcher's rootCtx) every
@@ -272,6 +273,10 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 		})
 		res <- plugin.Open(ctx, openCfg)
 	}()
+	// owned is the handle finishAttempt may close on failure. After a timeout
+	// the abandoned Open goroutine still uses the instance, so ownership moves
+	// to the late-result goroutine below; closing it here would race with Open.
+	owned := plugin
 	var err error
 	select {
 	case err = <-res:
@@ -280,6 +285,7 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 		case err = <-res:
 		default:
 			err = fmt.Errorf("open timed out after %s: %w", c.openTimeout, ctx.Err())
+			owned = nil
 			go func() {
 				if lateErr := <-res; lateErr == nil {
 					closeQuietly(c.logger, module, plugin)
@@ -287,7 +293,7 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 			}()
 		}
 	}
-	c.finishAttempt(module, e, a, plugin, pcm, openCfg, err)
+	c.finishAttempt(module, e, a, owned, pcm, openCfg, err)
 }
 
 // finishAttempt publishes the outcome of an Open attempt and wakes waiters.

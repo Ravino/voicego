@@ -15,6 +15,10 @@ func newProtectPlugin() *enginePlugin {
 // forever: after maxManagerPanics in a row the engine is DEAD.
 func TestProtectCapsConsecutivePanics(t *testing.T) {
 	p := newProtectPlugin()
+	// A running health watcher must be stopped when the engine goes DEAD.
+	p.healthStop = make(chan struct{})
+	p.healthDone = make(chan struct{})
+	go func() { <-p.healthStop; close(p.healthDone) }()
 	for i := 0; i < maxManagerPanics; i++ {
 		p.protect("step", func() { panic("boom") })
 		if i < maxManagerPanics-1 {
@@ -27,6 +31,9 @@ func TestProtectCapsConsecutivePanics(t *testing.T) {
 	}
 	if got := p.getState(); got != StateDead {
 		t.Fatalf("state=%v want DEAD after %d consecutive panics", got, maxManagerPanics)
+	}
+	if p.healthStop != nil {
+		t.Fatal("health watcher still running after DEAD")
 	}
 }
 
