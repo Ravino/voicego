@@ -524,7 +524,11 @@ func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesd
 			// Silent-synth guard: fail loudly so voicegod surfaces SSIP 502
 			// rather than confirming "speech complete" on a silent client.
 			text := req.GetText()
-			if text != "" {
+			// SET VOLUME -100 maps to espeak volume 0: silence is what the
+			// client asked for, not a corrupted synthesizer, so it must not
+			// become a bare 502 after BEGIN.
+			intentionalSilence := mapParams(req.GetRate(), req.GetPitch(), req.GetVolume()).Volume <= espeakVolumeMin
+			if text != "" && !intentionalSilence {
 				// Shape 1: zero bytes — the original display-name reproducer.
 				if framesWritten == 0 {
 					e.logger.Warn("espeak-ng: silent-synth guard fired (zero bytes)",

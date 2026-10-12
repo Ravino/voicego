@@ -246,3 +246,32 @@ func TestSilentSynthGuard_NormalSynth_ReturnsNil(t *testing.T) {
 		t.Errorf("mockSink received 0 PCM bytes on normal synth; expected > 0")
 	}
 }
+
+// TestSilentSynthGuard_VolumeMinimumIsNotAnError pins that SET VOLUME -100
+// (native volume 0) is legal silence: the zero-amplitude audio it produces
+// must not be turned into ErrSilentSynth (which reached clients as a bare 502
+// after BEGIN).
+func TestSilentSynthGuard_VolumeMinimumIsNotAnError(t *testing.T) {
+	e := newSilentSynthEngine(t)
+	sb := e.backend.(*stubBackend)
+	sb.mu.Lock()
+	sb.bytesPerSynth = 8 * 1024
+	sb.chunks = 4
+	sb.chunkInterval = 0
+	sb.mu.Unlock()
+	sb.produceSilentFramesNext.Store(true)
+
+	sink := &mockSink{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := e.Synthesize(ctx, &enginev1.SynthRequest{
+		Text:        "non-empty test",
+		Voice:       "russian",
+		Language:    "ru",
+		Volume:      -100,
+		UtteranceId: "guard-volume-min",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Synthesize at volume -100 returned %v, want nil (silence was requested)", err)
+	}
+}
