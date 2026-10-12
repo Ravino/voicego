@@ -1,0 +1,42 @@
+package enginehost
+
+import (
+	"log/slog"
+	"sync"
+	"testing"
+)
+
+func newProtectPlugin() *enginePlugin {
+	var wg sync.WaitGroup
+	return newEnginePlugin(Discovered{Name: "x"}, LoadLazy, "", Config{Logger: slog.New(slog.DiscardHandler)}, &wg)
+}
+
+// A manager step that panics every time must not re-feed the crash path
+// forever: after maxManagerPanics in a row the engine is DEAD.
+func TestProtectCapsConsecutivePanics(t *testing.T) {
+	p := newProtectPlugin()
+	for i := 0; i < maxManagerPanics; i++ {
+		p.protect("step", func() { panic("boom") })
+		if i < maxManagerPanics-1 {
+			select {
+			case <-p.crashCh:
+			default:
+				t.Fatalf("panic %d did not enter the crash path", i+1)
+			}
+		}
+	}
+	if got := p.getState(); got != StateDead {
+		t.Fatalf("state=%v want DEAD after %d consecutive panics", got, maxManagerPanics)
+	}
+}
+
+// A healthy step resets the streak.
+func TestProtectStreakResets(t *testing.T) {
+	p := newProtectPlugin()
+	p.protect("step", func() { panic("boom") })
+	<-p.crashCh
+	p.protect("step", func() {})
+	if p.panicStreak != 0 {
+		t.Fatalf("streak=%d want 0", p.panicStreak)
+	}
+}

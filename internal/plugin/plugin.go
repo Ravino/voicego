@@ -68,6 +68,8 @@ type enginePlugin struct {
 	lastErr  error          // last spawn/crash error for logs + EnsureReady
 	readyGen uint64         // bumped each time we reach READY (waiter wakeups)
 	waiters  []chan waitRes // EnsureReady waiters parked until READY/DEAD/EXCLUDED
+
+	panicStreak int // consecutive panicking manager steps (manager goroutine only)
 }
 
 // spawnRequest asks the manager to ensure the plugin is spawning/spawned. block
@@ -185,19 +187,39 @@ func (p *enginePlugin) manage(ctx context.Context) {
 	}
 }
 
+// maxManagerPanics bounds consecutive panicking manager steps. A panic that
+// repeats deterministically (before the crash budget is charged, for example in
+// Kill) would otherwise re-enter the crash path forever.
+const maxManagerPanics = 3
+
 // protect runs one manager step and contains a panic to this engine. The
 // panic is logged with its stack and then fed into the normal crash path
 // (CRASHED -> RESTARTING -> ... -> DEAD after the backoff budget), so parked
 // EnsureReady waiters are eventually answered and no other engine, session or
-// the process is affected.
+// the process is affected. After maxManagerPanics consecutive panics the
+// engine is declared DEAD directly.
 func (p *enginePlugin) protect(step string, fn func()) {
-	defer safego.Recover(p.log, "plugin.manager."+step, func(v any) {
-		select {
-		case p.crashCh <- fmt.Errorf("manager panic in %s: %v", step, v):
-		default:
-		}
-	})
-	fn()
+	panicked := false
+	func() {
+		defer safego.Recover(p.log, "plugin.manager."+step, func(v any) {
+			panicked = true
+			p.panicStreak++
+			err := fmt.Errorf("manager panic in %s: %v", step, v)
+			if p.panicStreak >= maxManagerPanics {
+				p.log.Error("engine manager keeps panicking; marking dead", "panics", p.panicStreak)
+				p.setState(StateDead, err)
+				return
+			}
+			select {
+			case p.crashCh <- err:
+			default:
+			}
+		})
+		fn()
+	}()
+	if !panicked {
+		p.panicStreak = 0
+	}
 }
 
 // handleSpawnRequest processes an EnsureReady/KickSpawn request. If the plugin
