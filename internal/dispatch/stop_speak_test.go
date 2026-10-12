@@ -9,6 +9,9 @@ import (
 	"voicego/internal/dispatch/dispatchtest"
 	"voicego/internal/types"
 	apisink "voicego/pkg/api/sink"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // slowCancelPlugin delays Cancel like a real device (snd_pcm_drop, plugin
@@ -111,5 +114,20 @@ func TestStopThenSpeakNotLost(t *testing.T) {
 				t.Fatalf("SPEAK after STOP lost in %d/%d iterations", lost, iterations)
 			}
 		})
+	}
+}
+
+// A STOP that lands while the Synthesize RPC is starting makes gRPC return a
+// status error with code Canceled. That must be reported as CANCELLED (703),
+// not as a 502-class failure with no message id.
+func TestStopDuringSynthesizeStartIsCancelled(t *testing.T) {
+	client := &FakeSynthClient{SynthErr: status.Error(codes.Canceled, "context canceled")}
+	f := newFixtureWithClient(t, client, Config{})
+	defer f.shutdown(t)
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, 1)[1]; got != "cancel" {
+		t.Fatalf("terminal=%q want cancel", got)
 	}
 }

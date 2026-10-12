@@ -461,7 +461,11 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 			"stream_ctx_err", ctxErrString(streamCtx))
 	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A STOP that lands while the Synthesize RPC is starting surfaces as a
+		// gRPC status error (code Canceled), which does not wrap
+		// context.Canceled; classify it by the stream context and the status.
+		if st, ok := grpcStatus(err); streamCtx.Err() != nil || (ok && st == grpcCodeCancelled) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			// 2026-06-07 plugin Cancel RPC fix: streamCtx is done, but the
 			// plugin may have started its backend (CGo backend.synth) before
 			// returning the stream. Issue Cancel so its serializer can
