@@ -115,6 +115,9 @@ type session struct {
 	// run goroutine (cleanup runs as run's deferred call), so no sync needed.
 	writerLaunched bool
 
+	// writerPoisoned is set after a panic in the writer; see dispatchWriteOp.
+	writerPoisoned atomic.Bool
+
 	// writesDropped counts ALL writeOps dropped by enqueueWrite when writeCh
 	// was full (W6: triple-worker dispatch.EventSink callbacks MUST NOT
 	// block — a stalled SSIP reader on the client side would otherwise wedge
@@ -529,9 +532,18 @@ func (s *session) closeWriter() {
 // level — the connection is presumably dying, and the read goroutine will
 // notice on its next ReadCommand attempt.
 func (s *session) dispatchWriteOp(op writeOp) {
-	// A panic while encoding one op drops that op only; the writer goroutine
-	// must survive so later replies and the cleanup drain still work.
-	defer safego.Recover(s.logger, "session.writer", nil)
+	if s.writerPoisoned.Load() {
+		return
+	}
+	// A panic while encoding an op may have left a half-written frame on the
+	// wire, so the stream can no longer be trusted. Poison the writer (later
+	// ops are dropped) and close the connection: the read loop then ends the
+	// session through the normal cleanup. Only this session is affected.
+	defer safego.Recover(s.logger, "session.writer", func(any) {
+		s.writerPoisoned.Store(true)
+		s.cancel()
+		_ = s.conn.Close()
+	})
 	switch {
 	case op.reply != nil:
 		if err := s.w.Reply(op.reply.code, op.reply.msg); err != nil {

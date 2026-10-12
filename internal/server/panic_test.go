@@ -36,3 +36,31 @@ func TestSession_HandlerPanicIsContained(t *testing.T) {
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
+
+type panicWriter struct{}
+
+func (panicWriter) Reply(int, string) error                 { panic("injected writer panic") }
+func (panicWriter) ReplyMulti(int, []string, string) error  { panic("injected writer panic") }
+func (panicWriter) Event(int, uint64, uint64, string) error { panic("injected writer panic") }
+
+// A panic while writing may leave a half-written frame, so the session must
+// close its connection instead of carrying on with a corrupt stream.
+func TestSession_WriterPanicClosesConnection(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	f.sess.w = panicWriter{}
+	f.sess.dispatchWriteOp(writeOp{reply: &replyOp{code: 200, msg: "OK"}})
+
+	if !f.sess.writerPoisoned.Load() {
+		t.Fatal("writer not poisoned after a panic")
+	}
+	f.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := f.client.Read(make([]byte, 1)); err == nil || err.Error() == "" {
+		t.Fatalf("client read err=%v, want the connection closed", err)
+	}
+	// Later ops are dropped without touching the writer again.
+	before := safego.Panics()
+	f.sess.dispatchWriteOp(writeOp{reply: &replyOp{code: 200, msg: "OK"}})
+	if safego.Panics() != before {
+		t.Fatal("poisoned writer was used again")
+	}
+}
