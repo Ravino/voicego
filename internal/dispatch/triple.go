@@ -300,6 +300,15 @@ func (w *tripleWorker) process(req Request) {
 	w.activeMsgID = req.MessageID
 	w.activeCancel = cancel
 	w.activeBusy = true
+	// A STOP that arrived after the run loop's quit check but before this
+	// request became active found nothing to cancel, and the worker is already
+	// out of the workers map so a second STOP cannot reach it either. Honour
+	// the quit signal here, under the same lock cancelClient takes.
+	select {
+	case <-w.quit:
+		cancel()
+	default:
+	}
 	w.activeMu.Unlock()
 	defer func() {
 		w.activeMu.Lock()

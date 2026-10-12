@@ -131,3 +131,36 @@ func TestStopDuringSynthesizeStartIsCancelled(t *testing.T) {
 		t.Fatalf("terminal=%q want cancel", got)
 	}
 }
+
+// A request that the worker picks up right as STOP arrives must still be
+// cancelled: the worker has already left the workers map, so a second STOP
+// cannot reach it, and an escaped request would play to the end and hold the
+// engine gate.
+func TestStopRacingWithPickupNeverEscapes(t *testing.T) {
+	client := &FakeSynthClient{
+		Chunks:        dispatchtest.SilenceChunks(40, 2),
+		PerChunkDelay: time.Millisecond,
+	}
+	f := newFixtureWithClient(t, client, Config{})
+	defer f.shutdown(t)
+
+	const rounds = 1500
+	escaped := 0
+	for i := 0; i < rounds; i++ {
+		id := types.MessageID(i + 1)
+		if err := f.d.Enqueue(t.Context(), makeReq(1, id, types.PriorityText, f.events)); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		spin := time.Now().Add(time.Duration(i%61) * time.Microsecond)
+		for time.Now().Before(spin) {
+		}
+		f.d.CancelClient(1)
+		f.d.CancelClient(1) // a second STOP, as an impatient user would send
+		if terminalOf(t, f.events, id)[id] != "cancel" {
+			escaped++
+		}
+	}
+	if escaped != 0 {
+		t.Fatalf("%d/%d requests escaped STOP and played to the end", escaped, rounds)
+	}
+}

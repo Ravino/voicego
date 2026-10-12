@@ -293,7 +293,9 @@ handle is single-use, so reopening builds a fresh one through
 dispatcher lock before their quit channel is closed). A SPEAK sent right after,
 pipelined or after the `210`, therefore starts a fresh worker instead of being
 queued on a worker that is about to drain its queue as `703`. Messages accepted
-before the STOP are still cancelled; messages accepted after it never are.
+before the STOP are cancelled, including a request the worker picked up just as
+the STOP arrived (the worker re-checks its quit signal when it registers the
+request as active); messages accepted after it never are.
 
 ## Audio path under v2
 

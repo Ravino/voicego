@@ -136,7 +136,7 @@ func speakUntilEnd(t *testing.T, f *fixture, firstID types.MessageID, within tim
 	}
 }
 
-// P0-3: an open failure must not be cached forever. The device is busy for the
+// An open failure must not be cached forever. The device is busy for the
 // first opens; speech must start working once it frees up.
 func TestSinkOpenFailureIsRetried(t *testing.T) {
 	dev := &device{failOpen: 3}
@@ -152,7 +152,7 @@ func TestSinkOpenFailureIsRetried(t *testing.T) {
 	}
 }
 
-// P0-3: calls inside the backoff window fail fast instead of hammering the
+// Calls inside the backoff window fail fast instead of hammering the
 // device with an Open per SPEAK.
 func TestSinkOpenBackoffLimitsAttempts(t *testing.T) {
 	dev := &device{openErr: errors.New("no such device")}
@@ -173,7 +173,7 @@ func TestSinkOpenBackoffLimitsAttempts(t *testing.T) {
 	}
 }
 
-// P0-3: the Open must not run under the first request's context. A STOP while
+// The Open must not run under the first request's context. A STOP while
 // the very first open is in flight used to cancel the open and cache
 // "context canceled" for the life of the process.
 func TestSinkOpenSurvivesStopDuringFirstOpen(t *testing.T) {
@@ -206,7 +206,7 @@ func TestSinkOpenSurvivesStopDuringFirstOpen(t *testing.T) {
 	}
 }
 
-// P0-4: after the device is lost (audio server restart) the broken handle is
+// After the device is lost (audio server restart) the broken handle is
 // dropped and reopened, with backoff while the device is still down.
 func TestSinkReopensAfterDeviceLoss(t *testing.T) {
 	dev := &device{}
