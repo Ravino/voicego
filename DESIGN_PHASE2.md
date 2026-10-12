@@ -1422,7 +1422,7 @@ Must pass with `-race`:
   the SPSC producer; cmdCh fan-in ensures one goroutine talks to
   `jack_ringbuffer_write` at a time).
 - AchievedParams contract: parallel `Plugin.Open` for the same module on
-  the dispatcher's sinkCache asserts `sync.Once`-style behaviour.
+  the dispatcher's sinkCache asserts a single backend Open (superseded by the open state machine, see docs/ARCHITECTURE_V2.md "Sink lifecycle").
 
 ### 8.3 Benchmarks (`go test -bench=. -benchmem`)
 

@@ -1,5 +1,34 @@
 # voicego — Changelog
 
+## Unreleased — P0 stability fixes (branch fix/p0-stability)
+
+- **STOP/SPEAK race (fixed)**: a SPEAK accepted between a STOP and the moment
+  the cancelled worker finished unwinding was drained as `703 CANCELED`
+  (65 of 100 pipelined `STOP; SPEAK` pairs, 60 of 60 with a 3 ms sink cancel).
+  `CancelClient` now retires the worker under the dispatcher lock before
+  signalling quit, so the next Enqueue spawns a fresh worker. Test:
+  `TestStopThenSpeakNotLost`.
+- **Panic containment (fixed)**: a panic in any session, worker, Recv pump,
+  plugin manager or sink writer used to terminate the daemon. New package
+  `internal/safego` recovers and logs value and stack at every goroutine
+  boundary; the failure is confined to the session, request or engine
+  concerned (see `docs/ARCHITECTURE_V2.md`, "Panic containment").
+- **Sink open failure was permanent (fixed)**: the sink cache cached the first
+  open error forever and passed the first request's context to `Open`, so a
+  STOP during the first open cached `context canceled`. The open now runs under
+  the server-lifetime context and failures are retried with exponential
+  backoff (100 ms to 2 s).
+- **No device recovery (fixed)**: a `Write`/`Drain` error now drops the sink
+  handle and the next SPEAK reopens the device (PipeWire restart, unplug).
+  Adds `dispatch.Config.SinkFactory`.
+- **`SET VOLUME -100` (fixed)**: espeak-ng volume 0 is requested silence, no
+  longer reported as `ErrSilentSynth` / bare `502`. Fixes `TestReal_Params`.
+- `gofmt` applied to six files that were not formatted.
+
+Not done: boot-time sink prewarm. It needs a device rate chosen by the owner
+(see the "Sink prewarm decision" comment in `cmd/voicegod/main.go`); the lazy
+open is now retried, so the first utterance no longer depends on it.
+
 ## v2.0.4 (in flight) — W6 SSIP read/write robustness
 
 Two release-blockers surfaced by daily real-Orca use (gorca select-all

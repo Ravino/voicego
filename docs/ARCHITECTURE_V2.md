@@ -256,6 +256,45 @@ serving the other engines (graceful degradation — the screen reader does not g
 silent because one engine misbehaves). A SPEAK routed to a dead engine returns a
 clean SSIP error, not a hang.
 
+### Panic containment
+
+A panic must degrade only the actor it happened in. `internal/safego` recovers,
+counts and logs (value and stack) at every goroutine boundary of the daemon:
+
+| Boundary | Effect of a panic |
+|---|---|
+| SSIP command handler | `502 ERR INTERNAL` for that command; the session keeps serving |
+| session goroutine / session writer op | that session (or that one reply) only |
+| accept loop | logged, loop re-entered |
+| triple worker, per request | terminal error event for that message; the worker keeps serving |
+| triple worker loop itself | worker retired, queued messages cancelled, next SPEAK spawns a new one |
+| Recv pump | stream error for that request |
+| plugin manager step, health watcher | routed into the normal CRASHED / restart / DEAD path for that engine |
+| ALSA / JACK sink writer command | the call returns `ErrWriterPanic`; the dispatcher then reopens the sink |
+
+Engine plugins are separate processes and are not covered here: a panic there
+already ends in the supervisor's restart policy.
+
+### Sink lifecycle
+
+`sinkCache` keeps one state machine per output module: closed, opening, open.
+The `Open` runs on its own goroutine under the dispatcher's lifetime context and
+never under a request context, so a STOP during the first open cannot poison it.
+A failed open is remembered only until an exponential backoff (100 ms doubling
+to 2 s) elapses; calls inside the window fail fast, later calls retry. A `Write`
+or `Drain` error that is not a cancellation drops the handle and the next SPEAK
+reopens the device, which covers an audio-server restart or an unplug. A sink
+handle is single-use, so reopening builds a fresh one through
+`dispatch.Config.SinkFactory` (wired to `internal/sink/factory` in `voicegod`).
+
+### STOP followed by SPEAK
+
+`STOP` retires the client's workers (they leave the workers map under the
+dispatcher lock before their quit channel is closed). A SPEAK sent right after,
+pipelined or after the `210`, therefore starts a fresh worker instead of being
+queued on a worker that is about to drain its queue as `703`. Messages accepted
+before the STOP are still cancelled; messages accepted after it never are.
+
 ## Audio path under v2
 
 - **Sample-rate:** each engine plugin tags every `AudioChunk` with its native
