@@ -29,6 +29,7 @@ type device struct {
 	lostGen int          // handles opened before this generation fail Write
 	gen     int          // generation of the most recent successful open
 
+	openCalls                atomic.Int32 // Open invocations, including hung ones
 	opens, openFails, closes atomic.Int32
 	writes                   atomic.Int32
 }
@@ -53,6 +54,7 @@ func (s *deviceSink) SupportsStreamConfigurable() bool { return true }
 
 func (s *deviceSink) Open(ctx context.Context, _ apisink.Config) error {
 	d := s.dev
+	d.openCalls.Add(1)
 	d.mu.Lock()
 	hold := d.hold
 	d.mu.Unlock()
@@ -381,5 +383,72 @@ func TestSinkTimedOutOpenIsNotClosedConcurrently(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if opened.Load() != 1 || closed.Load() != 1 {
 		t.Fatalf("opened=%d closed=%d want 1 and 1 (single close after the late Open)", opened.Load(), closed.Load())
+	}
+}
+
+// While the device is down (Open hangs and ignores its context) a SPEAK fails
+// after the open timeout, later SPEAKs fail immediately without piling up more
+// Opens, and speech resumes once the device is back.
+func TestSinkDeviceDownFailsFastThenRecovers(t *testing.T) {
+	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
+	f := newDeviceFixture(t, dev)
+	f.d.sinkCache.openTimeout = 150 * time.Millisecond
+	defer f.shutdown(t)
+	released := false
+	defer func() {
+		if !released {
+			close(dev.hold)
+		}
+	}()
+
+	start := time.Now()
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, 1)[1]; got != "error" {
+		t.Fatalf("first SPEAK terminal=%q want error", got)
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("first SPEAK took %s to fail, want about the 150ms open timeout", el)
+	}
+
+	// Past the reopen backoff, the abandoned Open is still pending: fail fast.
+	time.Sleep(60 * time.Millisecond)
+	for id := types.MessageID(2); id <= 4; id++ {
+		t0 := time.Now()
+		if err := f.d.Enqueue(t.Context(), makeReq(1, id, types.PriorityText, f.events)); err != nil {
+			t.Fatal(err)
+		}
+		if got := terminalOf(t, f.events, id)[id]; got != "error" {
+			t.Fatalf("SPEAK %d terminal=%q want error", id, got)
+		}
+		if el := time.Since(t0); el > 100*time.Millisecond {
+			t.Fatalf("SPEAK %d took %s while the device is down, want a fast failure", id, el)
+		}
+	}
+	if got := dev.openCalls.Load(); got != 1 {
+		t.Fatalf("Open calls=%d want 1 (no pile-up while the first is pending)", got)
+	}
+
+	close(dev.hold) // the device comes back
+	released = true
+	speakUntilEnd(t, f, 5, 5*time.Second)
+}
+
+func TestSinkOpenTimeoutConfig(t *testing.T) {
+	f := newFixtureWithClient(t, &FakeSynthClient{}, Config{})
+	defer f.shutdown(t)
+	if got := f.d.sinkCache.openTimeout; got != 1500*time.Millisecond {
+		t.Fatalf("default open timeout=%s want 1.5s", got)
+	}
+	f2 := newFixtureWithClient(t, &FakeSynthClient{}, Config{SinkOpenTimeout: 700 * time.Millisecond})
+	defer f2.shutdown(t)
+	if got := f2.d.sinkCache.openTimeout; got != 700*time.Millisecond {
+		t.Fatalf("configured open timeout=%s want 700ms", got)
+	}
+	_, err := New(f.router, map[string]apisink.Plugin{testSinkName: f.plugin},
+		nil, Defaults{}, Config{SinkOpenTimeout: -1}, nil)
+	if err == nil {
+		t.Fatal("negative SinkOpenTimeout accepted")
 	}
 }

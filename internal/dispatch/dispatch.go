@@ -114,6 +114,13 @@ type Config struct {
 	// single-use). nil reopens the configured instance, which only suits
 	// plugins that tolerate Open after Close (test fakes).
 	SinkFactory func(module string) (apisink.Plugin, error)
+	// SinkOpenTimeout bounds one attempt to open an output device. While the
+	// device is down a SPEAK fails after at most this long, with an error
+	// event carrying its message id, instead of waiting. Default 1.5 s: a
+	// healthy open takes well under 100 ms and ALSA's own EBUSY retries add at
+	// most 850 ms, so 1.5 s never cuts a working open short yet keeps the wait
+	// short enough for a client to fall back to another speech service.
+	SinkOpenTimeout time.Duration
 }
 
 const (
@@ -249,6 +256,9 @@ func New(
 	if cfg.IdleTTL == 0 {
 		cfg.IdleTTL = defaultIdleTTL
 	}
+	if cfg.SinkOpenTimeout < 0 {
+		return nil, fmt.Errorf("dispatch: New: invalid SinkOpenTimeout=%s", cfg.SinkOpenTimeout)
+	}
 	if defaults.OutputModule != "" {
 		if _, ok := sinks[defaults.OutputModule]; !ok {
 			return nil, fmt.Errorf("dispatch: New: defaults.OutputModule=%q not in sinks map", defaults.OutputModule)
@@ -277,6 +287,9 @@ func New(
 	}
 	d.sinkCache = newSinkCache(rootCtx, d.sinks, d.outputs, logger)
 	d.sinkCache.factory = cfg.SinkFactory
+	if cfg.SinkOpenTimeout > 0 {
+		d.sinkCache.openTimeout = cfg.SinkOpenTimeout
+	}
 	return d, nil
 }
 

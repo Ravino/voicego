@@ -51,6 +51,7 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 |---|---|---|---|
 | `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` |
 | `queue_size` | int | `64` | Bounded per-triple dispatch queue depth |
+| `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; a SPEAK fails after at most this long while the device is down |
 | `pprof_addr` | string | `""` | Empty disables the pprof HTTP server |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 

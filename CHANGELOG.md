@@ -1,6 +1,16 @@
 # voicego — Changelog
 
-## Unreleased — stability fixes (branch fix/p0-stability)
+## Unreleased — fast sink open timeout
+
+- The audio-device open attempt is now bounded by 1.5 s (was 10 s), configurable
+  with `[server] sink_open_timeout_ms` / `dispatch.Config.SinkOpenTimeout`. While
+  the device is down a SPEAK fails after at most that long; further SPEAKs fail
+  immediately while the abandoned open is pending, and speech resumes when the
+  device is back.
+- The asynchronous error reply now carries the message id on a continuation line
+  (`502-<id>` / `502 ERR INTERNAL`, `503-<id>` / `503 ERR ENGINE_DEAD`), like `225`.
+
+## Stability fixes (merged from fix/p0-stability)
 
 - **STOP/SPEAK race (fixed)**: a SPEAK accepted between a STOP and the moment
   the cancelled worker finished unwinding was drained as `703 CANCELED`

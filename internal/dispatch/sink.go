@@ -83,6 +83,8 @@ type sinkEntry struct {
 	streamConfigurable bool // the opened sink resamples per stream (Variant C)
 
 	attempt  *openAttempt  // non-nil while an open is in flight
+	lateOpen bool          // a timed-out Open is still running in the background
+	lateAt   time.Time     // when it was abandoned; after lateOpenGrace a new attempt is allowed anyway
 	closing  chan struct{} // closed when the most recently dropped handle has finished Close
 	used     bool          // the configured plugin instance has been handed to Open
 	failures int           // consecutive failed opens
@@ -97,9 +99,10 @@ type openAttempt struct {
 }
 
 const (
-	defaultSinkOpenTimeout = 10 * time.Second
+	defaultSinkOpenTimeout = 1500 * time.Millisecond // see Config.SinkOpenTimeout
 	sinkBackoffBase        = 100 * time.Millisecond
 	sinkBackoffMax         = 2 * time.Second
+	lateOpenGrace          = 30 * time.Second       // max time an abandoned Open blocks new attempts
 	sinkCloseWait          = 500 * time.Millisecond // max wait for a dropped handle to close before reopening
 )
 
@@ -196,6 +199,14 @@ func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMF
 			}
 			// Opened: loop to take the normal path (and format check).
 		default:
+			if e.lateOpen && time.Since(e.lateAt) < lateOpenGrace {
+				// An abandoned Open has not returned yet (the device is still
+				// down and the backend is blocked in it). Do not pile up
+				// another one; fail fast until it comes back.
+				err := fmt.Errorf("%w (previous open attempt still pending)", e.lastErr)
+				c.mu.Unlock()
+				return nil, err
+			}
 			if wait := time.Until(e.nextTry); wait > 0 {
 				err := fmt.Errorf("%w (next open attempt in %s)", e.lastErr, wait.Round(time.Millisecond))
 				c.mu.Unlock()
@@ -286,8 +297,15 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 		default:
 			err = fmt.Errorf("open timed out after %s: %w", c.openTimeout, ctx.Err())
 			owned = nil
+			c.mu.Lock()
+			e.lateOpen, e.lateAt = true, time.Now()
+			c.mu.Unlock()
 			go func() {
-				if lateErr := <-res; lateErr == nil {
+				lateErr := <-res
+				c.mu.Lock()
+				e.lateOpen = false
+				c.mu.Unlock()
+				if lateErr == nil {
 					closeQuietly(c.logger, module, plugin)
 				}
 			}()

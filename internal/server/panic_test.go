@@ -1,6 +1,8 @@
 package server
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,4 +65,23 @@ func TestSession_WriterPanicClosesConnection(t *testing.T) {
 	if safego.Panics() != before {
 		t.Fatal("poisoned writer was used again")
 	}
+}
+
+// An asynchronous failure must say which message failed: the 502 reply carries
+// the message id on a continuation line, like the 225 reply.
+func TestSession_OnErrorCarriesMessageID(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	done := f.startSessionLoop()
+	frames := f.readFrames(t.Context())
+	f.sendLine("HELLO")
+	expectCode(t, frames, 2*time.Second, 200)
+	f.sess.markActive(4242)
+	f.sess.OnError(4242, errors.New("sink unavailable"))
+	fr := expectCode(t, frames, 2*time.Second, 502)
+	if len(fr.body) == 0 || strings.TrimSpace(fr.body[0]) != "4242" {
+		t.Fatalf("502 reply body=%v, want the message id 4242", fr.body)
+	}
+	f.sendLine("QUIT")
+	expectCode(t, frames, time.Second, 231)
+	waitClosed(t, done, time.Second)
 }

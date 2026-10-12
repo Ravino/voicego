@@ -26,6 +26,9 @@
 log_level  = "info"
 # queue_size: bounded per-triple dispatch queue depth. Default 64.
 queue_size = 64
+# sink_open_timeout_ms: how long one attempt to open the audio device may take.
+# While the device is down a SPEAK fails after at most this long. Default 1500.
+sink_open_timeout_ms = 1500
 # pprof_addr: empty disables the pprof HTTP server.
 pprof_addr = ""
 

@@ -1986,7 +1986,9 @@ func (s *session) OnError(msgID types.MessageID, err error) {
 	// is waiting for one of {END, CANCELLED, ERR} per active msg id, so
 	// route it onto the critical lane so a paused-reader client cannot
 	// silently lose the failure notification.
-	s.replyCritical(code, msg)
+	// The reply carries the message id on a continuation line, like the 225
+	// reply, so a client that multiplexes messages knows which one failed.
+	_ = s.enqueueWrite(writeOp{multi: &multiOp{code: code, lines: []string{itoa64(uint64(msgID))}, final: msg}}, priorityCritical)
 }
 
 // ---- active message tracking ----

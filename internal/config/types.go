@@ -346,6 +346,10 @@ type ServerSection struct {
 	// QueueSize is the bounded per-triple queue depth (DESIGN_PHASE1 §5.1,
 	// OPEN-AUDIT-H default 64).
 	QueueSize int `toml:"queue_size"`
+	// SinkOpenTimeoutMS bounds one attempt to open an audio device, in
+	// milliseconds. 0 selects the default (1500). While the device is down a
+	// SPEAK fails after at most this long.
+	SinkOpenTimeoutMS int `toml:"sink_open_timeout_ms"`
 }
 
 // DefaultsSection mirrors the [defaults] table of the root config.
