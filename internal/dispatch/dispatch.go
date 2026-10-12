@@ -109,6 +109,11 @@ type Config struct {
 	// IdleTTL is how long an idle triple worker survives before
 	// deregistering itself. Default 30 s.
 	IdleTTL time.Duration
+	// SinkFactory builds a fresh, unopened sink for an output module. It is
+	// used to reopen a sink after a device failure (a sink handle is
+	// single-use). nil reopens the configured instance, which only suits
+	// plugins that tolerate Open after Close (test fakes).
+	SinkFactory func(module string) (apisink.Plugin, error)
 }
 
 const (
@@ -271,6 +276,7 @@ func New(
 		engineGates: make(map[string]*engineGate),
 	}
 	d.sinkCache = newSinkCache(rootCtx, d.sinks, d.outputs, logger)
+	d.sinkCache.factory = cfg.SinkFactory
 	return d, nil
 }
 

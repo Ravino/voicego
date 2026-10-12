@@ -45,6 +45,13 @@ type sinkCache struct {
 	plugins map[string]apisink.Plugin
 	configs map[string]apisink.Config
 
+	// factory builds a fresh unopened sink for a module. pkg/api/sink.Plugin is
+	// a single-use handle (Open -> Write* -> Close), so reopening after a
+	// device loss needs a new instance. nil means "reuse the configured
+	// instance" (Close, then Open again), which only works for plugins that
+	// tolerate it; production wires the real factory.
+	factory func(module string) (apisink.Plugin, error)
+
 	// ctx is the server-lifetime context (the dispatcher's rootCtx) every
 	// Open runs under. It must never be a per-request context: a STOP during
 	// the first open would otherwise cancel the open and poison the cache.
@@ -75,6 +82,7 @@ type sinkEntry struct {
 	streamConfigurable bool // the opened sink resamples per stream (Variant C)
 
 	attempt  *openAttempt // non-nil while an open is in flight
+	used     bool         // the configured plugin instance has been handed to Open
 	failures int          // consecutive failed opens
 	nextTry  time.Time    // no new open before this instant
 	lastErr  error
@@ -192,11 +200,30 @@ func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMF
 			}
 			a := &openAttempt{done: make(chan struct{})}
 			e.attempt = a
-			plugin := c.plugins[module]
+			plugin, err := c.pluginForAttempt(module, e)
 			c.mu.Unlock()
+			if err != nil {
+				c.finishAttempt(module, e, a, nil, pcm, apisink.Config{}, err)
+				continue
+			}
 			go c.runOpen(module, e, a, plugin, pcm)
 		}
 	}
+}
+
+// pluginForAttempt picks the plugin instance for the next Open. The configured
+// instance serves the first attempt; later attempts use the factory (a fresh
+// instance) or, without one, the same instance again. Called with c.mu held.
+func (c *sinkCache) pluginForAttempt(module string, e *sinkEntry) (apisink.Plugin, error) {
+	if !e.used || c.factory == nil {
+		e.used = true
+		return c.plugins[module], nil
+	}
+	p, err := c.factory(module)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch: rebuild sink %q: %w", module, err)
+	}
+	return p, nil
 }
 
 // runOpen performs one Open attempt on its own goroutine.
@@ -243,8 +270,9 @@ func (c *sinkCache) finishAttempt(module string, e *sinkEntry, a *openAttempt, p
 		e.nextTry = time.Now().Add(wait)
 		e.lastErr = fmt.Errorf("dispatch: open sink %q: %w", module, err)
 		a.err = e.lastErr
-		// The configured instance is retried as is, so it must not be closed
-		// here; the failed Open owns no resources worth releasing.
+		if c.factory != nil { // the failed instance is never reused: release it
+			discard = plugin
+		}
 		c.logger.Warn("sink open failed",
 			slog.String("module", module),
 			slog.Int("failures", e.failures),
@@ -294,6 +322,27 @@ func (c *sinkCache) finishAttempt(module string, e *sinkEntry, a *openAttempt, p
 			slog.Bool("backend_resample", achieved.BackendResample),
 		)
 	}
+}
+
+// invalidate drops the opened sink s of module after it failed at runtime (a
+// Write/Drain error such as a device lost to a PipeWire restart or an unplug).
+// The next getOrOpen reopens the device. Only the instance that failed is
+// dropped: if another worker already replaced it, this is a no-op. The old
+// handle is closed in the background so a wedged Close cannot stall the worker.
+func (c *sinkCache) invalidate(module string, s apisink.Plugin, cause error) {
+	c.mu.Lock()
+	e, ok := c.entries[module]
+	if c.closed || !ok || e.s != s {
+		c.mu.Unlock()
+		return
+	}
+	e.s = nil
+	e.failures = 0
+	e.nextTry = time.Time{} // reopen on the next SPEAK; backoff starts if that fails
+	c.mu.Unlock()
+	c.logger.Warn("sink failed; will reopen on next use",
+		slog.String("module", module), slog.String("err", cause.Error()))
+	go closeQuietly(c.logger, module, s)
 }
 
 // closeQuietly closes a discarded sink, containing panics and logging errors.

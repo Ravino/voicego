@@ -21,13 +21,20 @@ type device struct {
 	openErr  error         // returned by Open while set
 	failOpen int           // fail this many more Opens, then succeed
 	hold     chan struct{} // when non-nil, Open blocks until it is closed
+	lostGen  int           // handles opened before this generation fail Write
 	gen      int           // generation of the most recent successful open
 
 	opens, openFails, closes atomic.Int32
 	writes                   atomic.Int32
 }
 
-// newSink returns a sink handle on the device.
+func (d *device) lose() {
+	d.mu.Lock()
+	d.lostGen = d.gen + 1
+	d.mu.Unlock()
+}
+
+// newSink is the SinkFactory: every call returns a fresh single-use handle.
 func (d *device) newSink() *deviceSink { return &deviceSink{dev: d} }
 
 type deviceSink struct {
@@ -74,6 +81,12 @@ func (s *deviceSink) Write(ctx context.Context, _ apisink.AudioChunk) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.dev.mu.Lock()
+	lost := s.gen < s.dev.lostGen
+	s.dev.mu.Unlock()
+	if lost {
+		return errors.New("device gone (ENODEV)")
+	}
 	s.dev.writes.Add(1)
 	return nil
 }
@@ -94,7 +107,7 @@ func newDeviceFixture(t *testing.T, dev *device) *fixture {
 		map[string]apisink.Plugin{testSinkName: dev.newSink()},
 		map[string]apisink.Config{testSinkName: {Name: testSinkName}},
 		Defaults{Engine: testEngineName, OutputModule: testSinkName},
-		Config{},
+		Config{SinkFactory: func(string) (apisink.Plugin, error) { return dev.newSink(), nil }},
 		dispatchtest.DiscardLogger())
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -191,4 +204,40 @@ func TestSinkOpenSurvivesStopDuringFirstOpen(t *testing.T) {
 	if dev.opens.Load() != 1 || dev.openFails.Load() != 0 {
 		t.Fatalf("opens=%d openFails=%d want 1 and 0", dev.opens.Load(), dev.openFails.Load())
 	}
+}
+
+// P0-4: after the device is lost (audio server restart) the broken handle is
+// dropped and reopened, with backoff while the device is still down.
+func TestSinkReopensAfterDeviceLoss(t *testing.T) {
+	dev := &device{}
+	f := newDeviceFixture(t, dev)
+	defer f.shutdown(t)
+
+	id, _ := speakUntilEnd(t, f, 1, 5*time.Second)
+	if dev.opens.Load() != 1 {
+		t.Fatalf("opens=%d want 1", dev.opens.Load())
+	}
+
+	dev.lose() // PipeWire restarts: live handles now fail
+	dev.mu.Lock()
+	dev.failOpen = 2 // ...and it is still down for the next two open attempts
+	dev.mu.Unlock()
+
+	if err := f.d.Enqueue(t.Context(), makeReq(1, id+1, types.PriorityText, f.events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := terminalOf(t, f.events, id+1)[id+1]; got != "error" {
+		t.Fatalf("SPEAK on the lost device terminal=%q want error", got)
+	}
+
+	if _, attempts := speakUntilEnd(t, f, id+2, 5*time.Second); attempts < 1 {
+		t.Fatal("unreachable")
+	}
+	if dev.opens.Load() != 2 {
+		t.Fatalf("opens=%d want 2 (initial + reopen)", dev.opens.Load())
+	}
+	if dev.openFails.Load() != 2 {
+		t.Fatalf("openFails=%d want 2 (device down during backoff)", dev.openFails.Load())
+	}
+	waitFor(t, 2*time.Second, func() bool { return dev.closes.Load() == 1 })
 }

@@ -534,6 +534,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 			}
 			wrapped := fmt.Errorf("dispatch: drain: %w", err)
 			w.log.Error("dispatch: drain", "err", err, "msg_id", uint64(req.MessageID))
+			w.d.sinkCache.invalidate(outMod, s, err)
 			safeOnError(req.Events, req.MessageID, wrapped, w.log)
 			return true
 		}
@@ -836,6 +837,9 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					}
 					wrapped := fmt.Errorf("dispatch: write: %w", err)
 					w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
+					// The device may be gone (audio server restart, unplug):
+					// drop this handle so the next SPEAK reopens it.
+					w.d.sinkCache.invalidate(outMod, s, err)
 					safeOnError(req.Events, req.MessageID, wrapped, w.log)
 					return streamFailed, nil
 				}

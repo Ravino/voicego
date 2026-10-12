@@ -199,6 +199,11 @@ func run(cfgPath string, grace time.Duration) error {
 
 	disp, err := dispatch.New(router, sinks, outputs, dispatchDefaults, dispatch.Config{
 		QueueSize: loaded.Root.Server.QueueSize, // 0 → dispatch picks 64
+		// A sink handle is single-use; reopening after a device loss needs a
+		// fresh instance from the same factory that built the first one.
+		SinkFactory: func(module string) (apisink.Plugin, error) {
+			return sinkfactory.New(module, logger)
+		},
 	}, logger)
 	if err != nil {
 		shutdownSupervisor(rootCtx, supervisor, logger)
