@@ -179,7 +179,7 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 			}
 		}
 	}()
-	return &FakeStream{out: out}, nil
+	return &FakeStream{out: out, ctx: ctx}, nil
 }
 
 func (c *FakeSynthClient) SynthCount() int {
@@ -221,12 +221,16 @@ type recvItem struct {
 // FakeStream is a SynthStream over a producer channel.
 type FakeStream struct {
 	out <-chan recvItem
+	ctx context.Context // like a gRPC stream, Recv reports cancellation instead of a clean EOF
 }
 
 // Recv implements SynthStream.
 func (s *FakeStream) Recv() (*enginev1.AudioChunk, error) {
 	item, ok := <-s.out
 	if !ok {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return nil, s.ctx.Err()
+		}
 		return nil, io.EOF
 	}
 	if item.err != nil {

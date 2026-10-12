@@ -93,6 +93,14 @@ func (d *Dispatcher) spawnLocked(key Triple) *tripleWorker {
 // Workers respond by draining pending lanes (emitting OnCancel for
 // each) and cancelling any in-flight request context.
 func (w *tripleWorker) cancelClient() {
+	// Retire the worker BEFORE signalling quit. Under d.mu the worker is
+	// marked not-alive and removed from the workers map, so any Enqueue
+	// that follows (a SPEAK pipelined behind STOP, or sent after the 210)
+	// spawns a fresh worker instead of landing on this dying one, whose
+	// queue is drained as CANCELLED once the in-flight request unwinds.
+	// Requests already accepted before this point are still drained as
+	// cancelled, which is the intended STOP semantics.
+	w.d.deregister(w.key, w)
 	w.quitOnce.Do(func() {
 		close(w.quit)
 	})
