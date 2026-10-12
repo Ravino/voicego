@@ -31,8 +31,8 @@ package dispatch
 // SSIP events.
 
 import (
-	"voicego/internal/types"
 	"unicode"
+	"voicego/internal/types"
 )
 
 // splitSentences cuts `text` into utterance-sized segments on sentence
@@ -49,12 +49,12 @@ import (
 // under-split is a wedged synthesis stalled for the recvDeadline.
 //
 // Heuristics:
-//   * minSegmentBytes — segments shorter than this are merged with
+//   - minSegmentBytes — segments shorter than this are merged with
 //     the next (avoids a flood of single-word segments from a
 //     fragmenty input). Smaller values increase responsiveness on
 //     short ENGINE first-chunk latency; larger values reduce
 //     per-segment overhead.
-//   * maxSegmentBytes — even if no boundary is found, we cut here so
+//   - maxSegmentBytes — even if no boundary is found, we cut here so
 //     no engine sees more than this many bytes per call. Chosen well
 //     below the empirical wedge threshold (~few KB) with room to
 //     spare.
@@ -187,10 +187,10 @@ func strings_trim(rs []rune) string {
 // per-segment Synthesize is sequential within one process() call, so
 // the writes / reads happen on the same goroutine.
 type dropBeginAndEndSink struct {
-	inner    EventSink
-	begun    bool
-	ended    bool
-	emitEnd  bool // set to true ONLY for the LAST segment
+	inner   EventSink
+	begun   bool
+	ended   bool
+	emitEnd bool // set to true ONLY for the LAST segment
 }
 
 func (e *dropBeginAndEndSink) OnBegin(id types.MessageID) {

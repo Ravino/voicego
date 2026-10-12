@@ -124,10 +124,10 @@ type FakeSynthClient struct {
 	StreamErr     error // returned AFTER the chunks (→ 502 unless CANCELLED)
 	SynthErr      error // Synthesize itself fails immediately
 
-	mu          sync.Mutex
-	synthSeen   []*enginev1.SynthRequest
-	cancelSeen  []string
-	active      sync.WaitGroup
+	mu         sync.Mutex
+	synthSeen  []*enginev1.SynthRequest
+	cancelSeen []string
+	active     sync.WaitGroup
 }
 
 // Synthesize implements SynthClient.

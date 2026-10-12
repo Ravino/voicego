@@ -170,11 +170,11 @@ func (b *BlockingEngine) ReleaseAll() {
 // Concurrent callers serialise on its mutex; per-triple workers already
 // serialise per-sink so this matches production semantics.
 type RecordingSink struct {
-	mu       sync.Mutex
-	Writes   [][]byte
-	Drained  int
+	mu        sync.Mutex
+	Writes    [][]byte
+	Drained   int
 	Cancelled int
-	Closed   int
+	Closed    int
 }
 
 func (r *RecordingSink) record(ctx context.Context, pcm []byte) error {
