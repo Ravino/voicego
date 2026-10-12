@@ -23,6 +23,10 @@
   Adds `dispatch.Config.SinkFactory`.
 - **`SET VOLUME -100` (fixed)**: espeak-ng volume 0 is requested silence, no
   longer reported as `ErrSilentSynth` / bare `502`. Fixes `TestReal_Params`.
+- **STOP during Synthesize start (fixed)**: a gRPC `Canceled` status returned by
+  the Synthesize call was reported as a synthesis failure (bare `502 ERR
+  INTERNAL`, no terminal event for the message). It is now `703`. Found by the
+  STOP/CANCEL soak. Test: `TestStopDuringSynthesizeStartIsCancelled`.
 - `gofmt` applied to six files that were not formatted.
 
 Not done: boot-time sink prewarm. It needs a device rate chosen by the owner
