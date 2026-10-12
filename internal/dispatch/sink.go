@@ -62,6 +62,7 @@ type sinkCache struct {
 	// the next open attempt is allowed. openTimeout bounds one Open call.
 	backoff     func(failures int) time.Duration
 	openTimeout time.Duration
+	lateGrace   time.Duration // see lateOpenGrace
 
 	// logger logs the achieved-params line at INFO (and the rate-mismatch
 	// warning at WARN) on first open per module. See DESIGN_PHASE2.md §1.3.
@@ -82,14 +83,14 @@ type sinkEntry struct {
 	achieved           apisink.AchievedParams
 	streamConfigurable bool // the opened sink resamples per stream (Variant C)
 
-	attempt  *openAttempt  // non-nil while an open is in flight
-	lateOpen bool          // a timed-out Open is still running in the background
-	lateAt   time.Time     // when it was abandoned; after lateOpenGrace a new attempt is allowed anyway
-	closing  chan struct{} // closed when the most recently dropped handle has finished Close
-	used     bool          // the configured plugin instance has been handed to Open
-	failures int           // consecutive failed opens
-	nextTry  time.Time     // no new open before this instant
-	lastErr  error
+	attempt   *openAttempt  // non-nil while an open is in flight
+	lateOpens int           // timed-out Opens still running in the background
+	lateAt    time.Time     // when the newest was abandoned; after lateOpenGrace one more attempt is allowed
+	closing   chan struct{} // closed when the most recently dropped handle has finished Close
+	used      bool          // the configured plugin instance has been handed to Open
+	failures  int           // consecutive failed opens
+	nextTry   time.Time     // no new open before this instant
+	lastErr   error
 }
 
 // openAttempt is one in-flight Open. Waiters block on done and then read err.
@@ -102,6 +103,7 @@ const (
 	defaultSinkOpenTimeout = 1500 * time.Millisecond // see Config.SinkOpenTimeout
 	sinkBackoffBase        = 100 * time.Millisecond
 	sinkBackoffMax         = 2 * time.Second
+	maxLateOpens           = 2                      // cap on abandoned Opens in flight per module
 	lateOpenGrace          = 30 * time.Second       // max time an abandoned Open blocks new attempts
 	sinkCloseWait          = 500 * time.Millisecond // max wait for a dropped handle to close before reopening
 )
@@ -133,6 +135,7 @@ func newSinkCache(ctx context.Context, plugins map[string]apisink.Plugin, config
 		ctx:         ctx,
 		backoff:     defaultSinkBackoff,
 		openTimeout: defaultSinkOpenTimeout,
+		lateGrace:   lateOpenGrace,
 		logger:      logger,
 		entries:     make(map[string]*sinkEntry),
 	}
@@ -199,11 +202,17 @@ func (c *sinkCache) getOrOpen(ctx context.Context, module string, pcm types.PCMF
 			}
 			// Opened: loop to take the normal path (and format check).
 		default:
-			if e.lateOpen && time.Since(e.lateAt) < lateOpenGrace {
-				// An abandoned Open has not returned yet (the device is still
-				// down and the backend is blocked in it). Do not pile up
-				// another one; fail fast until it comes back.
-				err := fmt.Errorf("%w (previous open attempt still pending)", e.lastErr)
+			if e.lateOpens >= maxLateOpens || (e.lateOpens > 0 && time.Since(e.lateAt) < c.lateGrace) {
+				// Abandoned Opens have not returned yet (the device is still
+				// down and the backend is blocked in them). Each one pins a
+				// goroutine and an OS thread, so do not start another until
+				// one returns (hard cap maxLateOpens, one more after the grace).
+				var err error
+				if e.lastErr != nil {
+					err = fmt.Errorf("%w (previous open attempt still pending)", e.lastErr)
+				} else {
+					err = fmt.Errorf("dispatch: open sink %q: previous open attempt still pending", module)
+				}
 				c.mu.Unlock()
 				return nil, err
 			}
@@ -298,12 +307,13 @@ func (c *sinkCache) runOpen(module string, e *sinkEntry, a *openAttempt, plugin 
 			err = fmt.Errorf("open timed out after %s: %w", c.openTimeout, ctx.Err())
 			owned = nil
 			c.mu.Lock()
-			e.lateOpen, e.lateAt = true, time.Now()
+			e.lateOpens++
+			e.lateAt = time.Now()
 			c.mu.Unlock()
 			go func() {
 				lateErr := <-res
 				c.mu.Lock()
-				e.lateOpen = false
+				e.lateOpens--
 				c.mu.Unlock()
 				if lateErr == nil {
 					closeQuietly(c.logger, module, plugin)

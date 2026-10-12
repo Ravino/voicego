@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"voicego/internal/dispatch/dispatchtest"
 	"voicego/internal/types"
 	apisink "voicego/pkg/api/sink"
+	apitypes "voicego/pkg/api/types"
 )
 
 // device models the audio device behind a family of fake sinks: it can be made
@@ -450,5 +452,76 @@ func TestSinkOpenTimeoutConfig(t *testing.T) {
 		nil, Defaults{}, Config{SinkOpenTimeout: -1}, nil)
 	if err == nil {
 		t.Fatal("negative SinkOpenTimeout accepted")
+	}
+}
+
+// Abandoned Opens pin a goroutine and an OS thread each, so a device that stays
+// hung must not get a new one forever: after the grace one more is allowed,
+// then none until one returns.
+func TestSinkAbandonedOpensAreCapped(t *testing.T) {
+	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
+	f := newDeviceFixture(t, dev)
+	f.d.sinkCache.openTimeout = 30 * time.Millisecond
+	f.d.sinkCache.lateGrace = 50 * time.Millisecond
+	defer f.shutdown(t)
+	released := false
+	defer func() {
+		if !released {
+			close(dev.hold)
+		}
+	}()
+
+	fail := func(id types.MessageID) {
+		t.Helper()
+		if err := f.d.Enqueue(t.Context(), makeReq(1, id, types.PriorityText, f.events)); err != nil {
+			t.Fatal(err)
+		}
+		if got := terminalOf(t, f.events, id)[id]; got != "error" {
+			t.Fatalf("SPEAK %d terminal=%q want error", id, got)
+		}
+	}
+	fail(1) // first Open hangs and is abandoned
+	if got := dev.openCalls.Load(); got != 1 {
+		t.Fatalf("Open calls=%d want 1", got)
+	}
+	time.Sleep(80 * time.Millisecond) // past the (shortened) grace
+	fail(2)                           // one more abandoned Open is allowed
+	if got := dev.openCalls.Load(); got != 2 {
+		t.Fatalf("Open calls=%d want 2", got)
+	}
+	time.Sleep(80 * time.Millisecond)
+	for id := types.MessageID(3); id <= 5; id++ {
+		fail(id) // at the cap: fail without a new Open
+	}
+	if got := dev.openCalls.Load(); got != 2 {
+		t.Fatalf("Open calls=%d want 2 (cap on abandoned Opens)", got)
+	}
+
+	close(dev.hold) // device back: both late Opens return
+	released = true
+	speakUntilEnd(t, f, 6, 5*time.Second)
+}
+
+// A finished older abandoned Open must not clear the pending state of a newer
+// one: the count is per Open, not a flag.
+func TestSinkAbandonedOpenCountIsPerOpen(t *testing.T) {
+	c := newSinkCache(t.Context(), map[string]apisink.Plugin{"m": &dispatchtest.CountingPlugin{NameVal: "m"}}, nil, nil)
+	e := &sinkEntry{lateOpens: 2, lateAt: time.Now()}
+	c.entries["m"] = e
+	c.mu.Lock()
+	e.lateOpens-- // one of two returns
+	c.mu.Unlock()
+	if _, err := c.getOrOpen(t.Context(), "m", apitypes.PCMFormat{}); err == nil {
+		t.Fatal("open allowed while an abandoned Open is still pending inside the grace")
+	}
+}
+
+// The fail-fast message must be well formed when there is no previous error.
+func TestSinkPendingErrorWithoutLastErr(t *testing.T) {
+	c := newSinkCache(t.Context(), map[string]apisink.Plugin{"m": &dispatchtest.CountingPlugin{NameVal: "m"}}, nil, nil)
+	c.entries["m"] = &sinkEntry{lateOpens: maxLateOpens, lateAt: time.Now()}
+	_, err := c.getOrOpen(t.Context(), "m", apitypes.PCMFormat{})
+	if err == nil || strings.Contains(err.Error(), "%!") {
+		t.Fatalf("err=%v, want a well-formed error", err)
 	}
 }
