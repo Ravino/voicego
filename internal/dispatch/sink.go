@@ -30,7 +30,7 @@ import (
 // different-rate request is rejected via errFormatMismatchInternal (the Phase 2
 // behaviour, preserved for any backend that cannot retune its input rate).
 //
-// Lifecycle (P0-3/P0-4): each module is closed, opening or open. An Open runs on
+// Lifecycle: each module is closed, opening or open. An Open runs on
 // its own goroutine under the server-lifetime context and its failure is
 // remembered only until a short exponential backoff elapses, so a device that
 // is missing or busy at first use (PipeWire not up yet) is retried instead of
