@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"voicego/internal/safego"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -111,6 +112,7 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 		bootWG.Add(1)
 		go func(p *enginePlugin) {
 			defer bootWG.Done()
+			defer safego.Recover(p.log, "plugin.eager_boot", nil)
 			client, err := s.ensureReadyOn(ctx, p)
 			if err != nil {
 				// Eager failure is warn-and-exclude (D-V2-3); the manager has

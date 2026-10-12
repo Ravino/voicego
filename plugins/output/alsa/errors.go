@@ -43,6 +43,10 @@ var (
 	// ErrBadState reports a -EBADFD (handle in wrong state). Fatal.
 	ErrBadState = errors.New("alsa: pcm handle in bad state (EBADFD)")
 
+	// ErrWriterPanic reports a panic contained inside the writer goroutine.
+	// The handle state is unknown afterwards, so callers should reopen.
+	ErrWriterPanic = errors.New("alsa: writer panicked")
+
 	// ErrSinkClosed is returned by Write/Drain after Close has been
 	// called.
 	ErrSinkClosed = errors.New("alsa: sink closed")

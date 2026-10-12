@@ -37,9 +37,11 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/safego"
 	"voicego/internal/types"
 	apitransport "voicego/pkg/api/transport"
 )
@@ -269,11 +271,29 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.acceptWG.Add(1)
 		go func(bt *boundTransport) {
 			defer s.acceptWG.Done()
-			s.acceptLoop(ctx, bt)
+			for !s.acceptLoopProtected(ctx, bt) {
+				// The loop panicked; it was logged. Re-enter it unless the
+				// server is shutting down, so one bad connection cannot stop
+				// a transport from accepting.
+				select {
+				case <-s.shutdownCh:
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
 		}(t)
 	}
 	s.acceptWG.Wait()
 	return nil
+}
+
+// acceptLoopProtected runs acceptLoop and reports whether it returned normally
+// (false means it panicked and was recovered).
+func (s *Server) acceptLoopProtected(ctx context.Context, bt *boundTransport) (ok bool) {
+	ok = true
+	defer safego.Recover(s.logger, "server.accept_loop", func(any) { ok = false })
+	s.acceptLoop(ctx, bt)
+	return ok
 }
 
 // acceptLoop accepts connections from one transport until it is closed.
@@ -358,7 +378,13 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 	go func() {
 		defer s.wg.Done()
 		defer bt.release(id)
-		sess.run()
+		// A panic anywhere in this session is contained here: run's deferred
+		// cleanup has already cancelled the session's work and closed its
+		// connection while unwinding; other sessions are unaffected.
+		func() {
+			defer safego.Recover(s.logger, "server.session", nil)
+			sess.run()
+		}()
 		s.mu.Lock()
 		delete(s.sessions, sess)
 		remaining := len(s.sessions)

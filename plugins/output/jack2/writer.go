@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"voicego/internal/safego"
 )
 
 // cmdKind enumerates the command types the writer goroutine handles.
@@ -305,18 +307,31 @@ func (w *writer) run(ready chan<- struct{}) {
 			cmd.done <- ErrSinkClosed
 			continue
 		}
-		switch cmd.kind {
-		case cmdKindWrite:
-			cmd.done <- w.serveWrite(cmd.ctx, cmd.pcm)
-		case cmdKindDrain:
-			cmd.done <- w.serveDrain(cmd.ctx)
-		case cmdKindCancel:
-			cmd.done <- w.serveCancel(cmd.ctx)
-		case cmdKindSetRate:
-			cmd.done <- w.serveSetRate(cmd.rate)
-		default:
-			cmd.done <- fmt.Errorf("jack2: unknown cmdKind %d", cmd.kind)
+		w.serveCmd(cmd)
+	}
+}
+
+// serveCmd executes one writer command. A panic is contained here: the
+// submitter gets ErrWriterPanic (the dispatcher treats a sink error as
+// "reopen the device") and the writer goroutine survives.
+func (w *writer) serveCmd(cmd *writeCmd) {
+	defer safego.Recover(w.logger, "jack2.writer", func(v any) {
+		select {
+		case cmd.done <- fmt.Errorf("%w: %v", ErrWriterPanic, v):
+		default: // the command already completed; nothing is waiting
 		}
+	})
+	switch cmd.kind {
+	case cmdKindWrite:
+		cmd.done <- w.serveWrite(cmd.ctx, cmd.pcm)
+	case cmdKindDrain:
+		cmd.done <- w.serveDrain(cmd.ctx)
+	case cmdKindCancel:
+		cmd.done <- w.serveCancel(cmd.ctx)
+	case cmdKindSetRate:
+		cmd.done <- w.serveSetRate(cmd.rate)
+	default:
+		cmd.done <- fmt.Errorf("jack2: unknown cmdKind %d", cmd.kind)
 	}
 }
 

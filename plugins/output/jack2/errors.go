@@ -29,6 +29,10 @@ var (
 	// ErrRingbufferAllocFailed wraps a jack_ringbuffer_create failure.
 	ErrRingbufferAllocFailed = errors.New("jack2: jack_ringbuffer_create failed")
 
+	// ErrWriterPanic reports a panic contained inside the writer goroutine.
+	// The client state is unknown afterwards, so callers should reopen.
+	ErrWriterPanic = errors.New("jack2: writer panicked")
+
 	// ErrSinkClosed is returned by Write/Drain after Close has been called.
 	ErrSinkClosed = errors.New("jack2: sink closed")
 

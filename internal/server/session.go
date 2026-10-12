@@ -15,6 +15,7 @@ import (
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/safego"
 	"voicego/internal/ssip"
 	"voicego/internal/types"
 	apitransport "voicego/pkg/api/transport"
@@ -357,10 +358,19 @@ func (s *session) run() {
 			continue
 		}
 		s.logger.Debug("session: cmd", "line", line)
-		if s.handle(line) {
+		if s.handleProtected(line) {
 			return
 		}
 	}
+}
+
+// handleProtected runs one command handler and contains a panic to that
+// command: the client gets "502 ERR INTERNAL" and the session keeps serving.
+func (s *session) handleProtected(line string) (quit bool) {
+	defer safego.Recover(s.logger, "session.handle", func(any) {
+		s.reply(ssip.CodeErrInternal, "ERR INTERNAL")
+	})
+	return s.handle(line)
 }
 
 // selectEncoding decides the wire encoding ONCE at session start and assigns
@@ -519,6 +529,9 @@ func (s *session) closeWriter() {
 // level — the connection is presumably dying, and the read goroutine will
 // notice on its next ReadCommand attempt.
 func (s *session) dispatchWriteOp(op writeOp) {
+	// A panic while encoding one op drops that op only; the writer goroutine
+	// must survive so later replies and the cleanup drain still work.
+	defer safego.Recover(s.logger, "session.writer", nil)
 	switch {
 	case op.reply != nil:
 		if err := s.w.Reply(op.reply.code, op.reply.msg); err != nil {

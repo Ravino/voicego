@@ -11,6 +11,7 @@ import (
 
 	plugin "github.com/hashicorp/go-plugin"
 
+	"voicego/internal/safego"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -177,11 +178,26 @@ func (p *enginePlugin) manage(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case req := <-p.spawnReq:
-			p.handleSpawnRequest(ctx, req)
+			p.protect("handleSpawnRequest", func() { p.handleSpawnRequest(ctx, req) })
 		case err := <-p.crashCh:
-			p.handleCrash(ctx, err)
+			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
 		}
 	}
+}
+
+// protect runs one manager step and contains a panic to this engine. The
+// panic is logged with its stack and then fed into the normal crash path
+// (CRASHED -> RESTARTING -> ... -> DEAD after the backoff budget), so parked
+// EnsureReady waiters are eventually answered and no other engine, session or
+// the process is affected.
+func (p *enginePlugin) protect(step string, fn func()) {
+	defer safego.Recover(p.log, "plugin.manager."+step, func(v any) {
+		select {
+		case p.crashCh <- fmt.Errorf("manager panic in %s: %v", step, v):
+		default:
+		}
+	})
+	fn()
 }
 
 // handleSpawnRequest processes an EnsureReady/KickSpawn request. If the plugin
@@ -280,6 +296,9 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 	//   or is abandoned when hctx fires; gpClient.Kill by the caller unblocks a
 	//   wedged Start. observed via resCh (buffered, never leaks a blocked send).
 	go func() {
+		defer safego.Recover(p.log, "plugin.dispense", func(v any) {
+			resCh <- dispRes{err: fmt.Errorf("plugin dispense panic: %v", v)}
+		})
 		rpc, err := gpClient.Client()
 		if err != nil {
 			resCh <- dispRes{err: err}
@@ -392,6 +411,12 @@ func (p *enginePlugin) startHealthWatcher() {
 
 	go func() {
 		defer close(done)
+		defer safego.Recover(p.log, "plugin.health_watcher", func(v any) {
+			select {
+			case crashCh <- fmt.Errorf("health watcher panic: %v", v):
+			case <-stop:
+			}
+		})
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -553,8 +578,9 @@ func (p *enginePlugin) killBounded() {
 	//   select. If it overruns our KillTimeout we return and let it finish in
 	//   the background — the process is being killed regardless.
 	go func() {
+		defer close(done)
+		defer safego.Recover(p.log, "plugin.kill", nil)
 		gpClient.Kill()
-		close(done)
 	}()
 	select {
 	case <-done:

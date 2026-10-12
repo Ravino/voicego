@@ -40,6 +40,7 @@ import (
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
 	enginehost "voicego/internal/plugin"
+	"voicego/internal/safego"
 	"voicego/internal/server"
 	sinkfactory "voicego/internal/sink/factory"
 	"voicego/internal/transport"
@@ -280,7 +281,10 @@ func run(cfgPath string, grace time.Duration) error {
 					return
 				case <-hupCh:
 					logger.Info("voicegod: SIGHUP, reloading mTLS cert + revoked set")
-					tlsMgr.Reload()
+					func() {
+						defer safego.Recover(logger, "voicegod.sighup_reload", nil)
+						tlsMgr.Reload()
+					}()
 				}
 			}
 		}()
@@ -362,6 +366,9 @@ func run(cfgPath string, grace time.Duration) error {
 	// Observation point: serveErr chan receives the return value.
 	serveErr := make(chan error, 1)
 	go func() {
+		defer safego.Recover(logger, "voicegod.serve", func(v any) {
+			serveErr <- fmt.Errorf("serve panic: %v", v)
+		})
 		serveErr <- srv.Serve(rootCtx)
 	}()
 
@@ -637,6 +644,7 @@ func installPprofOnSIGUSR2(ctx context.Context, logger *slog.Logger, disp *dispa
 				}
 				go func() {
 					defer func() { <-gate }()
+					defer safego.Recover(logger, "voicegod.pprof_bundle", nil)
 					capturePprofBundle(ctx, logger, disp, sup)
 				}()
 			}

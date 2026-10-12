@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"voicego/internal/safego"
 	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
@@ -152,6 +153,12 @@ func (w *tripleWorker) cancelMessage(msgID types.MessageID) {
 func (w *tripleWorker) run() {
 	defer w.d.wg.Done()
 	defer w.drainLanesOnExit()
+	// A panic in the worker loop itself (lane bookkeeping, not a request)
+	// retires this worker only. Deregister first so the next Enqueue spawns a
+	// fresh one; drainLanesOnExit then reports queued requests as cancelled.
+	defer safego.Recover(w.log, "dispatch.worker.run", func(any) {
+		w.d.deregister(w.key, w)
+	})
 
 	idle := time.NewTimer(w.d.cfg.IdleTTL)
 	defer idle.Stop()
@@ -182,7 +189,7 @@ func (w *tripleWorker) run() {
 				default:
 				}
 			}
-			w.process(req)
+			w.processProtected(req)
 			idle.Reset(w.d.cfg.IdleTTL)
 			continue
 		}
@@ -260,6 +267,18 @@ emit:
 		}
 		w.lanes[i] = nil
 	}
+}
+
+// processProtected runs process and contains a panic to the request that
+// caused it: the client gets a terminal error event for that message and the
+// worker (and every other triple) keeps running. process's own defers have
+// already released the engine gate and cancelled the request context by the
+// time this recover runs.
+func (w *tripleWorker) processProtected(req Request) {
+	defer safego.Recover(w.log, "dispatch.worker.process", func(v any) {
+		safeOnError(req.Events, req.MessageID, fmt.Errorf("dispatch: internal panic: %v", v), w.log)
+	})
+	w.process(req)
 }
 
 // process runs one request end-to-end (Phase 4.4 plugin routing): acquire the
@@ -575,6 +594,7 @@ func (w *tripleWorker) cancelPluginUtterance(client SynthClient, utteranceID str
 	msgID := req.MessageID
 	log := w.log
 	go func() {
+		defer safego.Recover(log, "dispatch.plugin_cancel", nil)
 		ctx, cancel := context.WithTimeout(context.Background(), pluginCancelTimeout)
 		defer cancel()
 		if err := client.Cancel(ctx, utteranceID); err != nil {
@@ -669,6 +689,14 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	// outstanding and the pump cannot leak (ctx cancel unblocks the in-flight
 	// Recv).
 	go func() {
+		// A panic inside Recv (or a misbehaving stream adapter) becomes a
+		// stream error for this request instead of killing the process.
+		defer safego.Recover(w.log, "dispatch.recv_pump", func(v any) {
+			select {
+			case recvCh <- recvResult{err: fmt.Errorf("dispatch: recv pump panic: %v", v)}:
+			case <-ctx.Done():
+			}
+		})
 		var seq int64
 		for {
 			chunk, err := stream.Recv()
@@ -1002,8 +1030,6 @@ func safeOnError(es EventSink, id types.MessageID, err error, log *slog.Logger) 
 
 func recoverEventSink(log *slog.Logger, name string) {
 	if r := recover(); r != nil {
-		if log != nil {
-			log.Error("dispatch: EventSink panic", "cb", name, "panic", fmt.Sprint(r))
-		}
+		safego.Report(log, "dispatch.eventsink."+name, r)
 	}
 }

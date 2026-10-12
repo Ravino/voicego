@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"voicego/internal/safego"
 	"voicego/internal/sink"
 )
 
@@ -381,19 +382,33 @@ func (w *writer) run(ready chan<- openResult) {
 				cmd.done <- ErrSinkClosed
 				continue
 			}
-			switch cmd.kind {
-			case cmdKindCancel:
-				cmd.done <- w.serveCancel()
-			case cmdKindWrite:
-				cmd.done <- w.serveWriteResampled(cmd.pcm)
-			case cmdKindDrain:
-				cmd.done <- w.serveDrain(cmd.done)
-			case cmdKindSetRate:
-				cmd.done <- w.serveSetRate(cmd.rate)
-			default:
-				cmd.done <- fmt.Errorf("alsa: unknown cmdKind %d", cmd.kind)
-			}
+			w.serveCmd(cmd)
 		}
+	}
+}
+
+// serveCmd executes one writer command. A panic inside the backend or the
+// resampler is contained here: the submitter gets ErrWriterPanic (the
+// dispatcher treats a sink error as "reopen the device") and the writer
+// goroutine, and with it the daemon, survives.
+func (w *writer) serveCmd(cmd *writeCmd) {
+	defer safego.Recover(w.logger, "alsa.writer", func(v any) {
+		select {
+		case cmd.done <- fmt.Errorf("%w: %v", ErrWriterPanic, v):
+		default: // the command already completed; nothing is waiting
+		}
+	})
+	switch cmd.kind {
+	case cmdKindCancel:
+		cmd.done <- w.serveCancel()
+	case cmdKindWrite:
+		cmd.done <- w.serveWriteResampled(cmd.pcm)
+	case cmdKindDrain:
+		cmd.done <- w.serveDrain(cmd.done)
+	case cmdKindSetRate:
+		cmd.done <- w.serveSetRate(cmd.rate)
+	default:
+		cmd.done <- fmt.Errorf("alsa: unknown cmdKind %d", cmd.kind)
 	}
 }
 
