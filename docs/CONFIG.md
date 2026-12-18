@@ -25,6 +25,13 @@ voicego v2 splits configuration into **two files with two owners**:
 enabled, eager or lazy, and **the path to its own config file**. That is the
 entire extent of voicegod's knowledge of any engine's configuration.
 
+The root file is decoded **strictly**: an unknown key in `voicego.toml` is a
+load error (`config: parse root <path>: unknown key(s): ...`) instead of being
+silently ignored, because a typo like `max_connection` would otherwise hide a
+setting that has no effect. Per-engine and per-output config files are
+deliberately opaque to voicegod, so strict decoding applies to the root file
+only.
+
 `voicegod` **never opens, parses, or validates** an engine's own config. It
 hands the path to the plugin via the `VOICEGO_PLUGIN_CONFIG` environment
 variable at spawn (SPEC_V2 §4.6); the plugin reads it itself with a standard
@@ -50,15 +57,26 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` |
-| `queue_size` | int | `64` | Bounded per-triple dispatch queue depth |
-| `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; a SPEAK fails after at most this long while the device is down |
+| `queue_size` | int | `64` | Per-triple dispatch input-channel capacity; `0` selects the default `64`; must be `>= 0` |
+| `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; `0` selects the default `1500`; must be `>= 0`. A SPEAK fails after at most this long while the device is down |
 | `pprof_addr` | string | `""` | Empty disables the pprof HTTP server |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
+Both numeric limits are checked by `config.Validate` at startup: a negative
+value is a configuration error, not a fallback to the default. The full
+bounded-queue/preemption redesign is tracked in ADR-0002 and is not part of
+this schema yet.
+
 ### `[transports.unix]` / `[transports.tcp]` — listeners (Phase 3, FROZEN)
 
-At least one transport must be enabled. See `docs/TRANSPORTS.md` for the full
-hardening policy (idle timeouts, plain-TCP admission policy, per-IP limits).
+At least one transport must be enabled. See `TRANSPORTS.md` (repo root) for
+the full hardening policy (idle timeouts, plain-TCP admission policy, per-IP
+limits). In addition to the schema checks, a UNIX transport takes an exclusive
+`flock` on `<path>.lock` (opened `O_NOFOLLOW`), refuses to remove a non-socket
+path or a socket with a live listener, and removes only a stale
+(`ECONNREFUSED`) socket after re-checking its inode. It records the bound
+socket's inode/device and unlinks on `Close` only if the path still names that
+inode.
 
 ### `[ssip.limits]` — connection + frame caps (Phase 3, FROZEN)
 
@@ -70,8 +88,8 @@ hardening policy (idle timeouts, plain-TCP admission policy, per-IP limits).
 
 ### `[mtls]` — process-wide mutual-TLS (Phase 3, FROZEN)
 
-See `docs/MTLS_SETUP.md`. Only consulted when at least one transport sets
-`mtls_enabled = true`.
+See `MTLS_SETUP.md` (repo root). Only consulted when at least one transport
+sets `mtls_enabled = true`.
 
 ### `[defaults]` — SSIP request defaults (FROZEN)
 
@@ -112,7 +130,7 @@ non-empty when at least one `[[engines.engine]]` is declared.
 | `enabled` | bool | `true` | A `false` entry is NOT forwarded to the supervisor; its binary + config file existence are NOT enforced. Use to drop an engine without removing its block. |
 | `load` | string | `"eager"` | `"eager"` spawn + cascade-validate at boot. `"lazy"` REGISTER at boot, spawn on first SPEAK / `SET OUTPUT_MODULE` (SPEC_V2 §3.1). |
 | `config` | string | (required when enabled) | Path to the plugin's OWN config file. voicegod passes this via `VOICEGO_PLUGIN_CONFIG` and **never opens it**. The file must exist + be readable for an enabled entry; the plugin's own parse failure surfaces via the handshake (an unparseable file → handshake fail → EXCLUDED, D-V2-3). |
-| `validate` | string | `"warn"` | Cascade policy on Validate/handshake failure: `"warn"` exclude-and-warn (current default; the only behaviour wired at 4.11); `"strict"` fatal at boot. **Boot is fatal if ZERO engines end up available regardless.** |
+| `validate` | string | `"warn"` | Cascade policy on Validate/handshake failure: `"warn"` exclude-and-warn (current default; the only behaviour wired today). The `"strict"` token is accepted and schema-validated, but strict boot semantics are **not wired yet**. **Boot is fatal if ZERO engines end up available regardless.** |
 
 #### Engine-name to binary-suffix mapping
 
@@ -128,16 +146,26 @@ The four engines that exist today and their `name` values:
 ### `[[include.output]]` — in-process sinks (FROZEN)
 
 Sinks stay in-process (RT timing; no subprocess jitter) and are loaded from
-operator-supplied config files. **ALSA is REQUIRED** (SPEC §9.1 always-loaded
-compatibility fallback); voicegod refuses to start without it.
+operator-supplied config files. `[defaults].output_module` must name one of
+the included outputs (or a registered sink in legacy mode).
+
+The legacy in-process model (no `[engines]`) still requires an `alsa` sink
+(SPEC §9.1 always-loaded compatibility fallback). A v2 configuration with
+`[[engines.engine]]` entries chooses its own sink set (`alsa`, `jack2`,
+`null`, ...); the ALSA-required rule is not applied there.
 
 ---
 
 ## 3. Validation cascade
 
-`internal/config.Validate` is called once at boot. It aggregates every
-failure into a single `*ConfigError` (operators see all issues at once) and
-returns it via `errors.Is(err, ErrConfigInvalid)`.
+`internal/config.Validate` runs at startup before any side effect (plugin
+spawn, socket bind, device open) and is also run by `voicegod -lint`. It
+aggregates every failure into a single `*ConfigError` (operators see all
+issues at once) and returns it via `errors.Is(err, ErrConfigInvalid)`. It
+covers transports, `[server]` limits (`queue_size`, `sink_open_timeout_ms`),
+`[ssip.limits]`, `[mtls]`, `[defaults]`, `[[include.output]]` names and the
+`[engines]` entries below. Unknown root keys are rejected earlier, by
+`config.Load`.
 
 The checks `Validate` runs that are specific to `[engines]`:
 
@@ -185,8 +213,9 @@ data path on the owner's host is `/usr/lib/x86_64-linux-gnu/espeak-ng-data`
 Install: the non-free `rhvoice-*` voice packages (Debian non-free). Data path
 `/usr/share/RHVoice`. The owner's preferred default is the Russian voice
 `Irina`. **Cold-load watchlist:** ~192 ms on first SPEAK after spawn (catalogue
-+ glue load); 4.14 may add a warmup synth to hide this behind the eager
-handshake but it is NOT wired today.
++ glue load); eager engines are warmed at boot by the supervisor's warmup
+synthesis (`engine warmed` log), which moves that cost out of the first user
+SPEAK.
 
 ### `configs/engines/piper.toml` — Piper-VITS (quality tier, lazy)
 
@@ -254,7 +283,8 @@ to the v2 cascade automatically when it sees `[engines]` non-empty.
 | Architecture overview | `docs/ARCHITECTURE_V2.md` |
 | Engine gRPC contract + lifecycle | `docs/SPEC_V2.md` §1–§7 |
 | Plugin discovery + handshake | `docs/SPEC_V2.md` §4 |
-| Transports (UNIX / TCP, idle, limits) | `docs/TRANSPORTS.md` |
-| mTLS (cert/key/CA/revoked, reload) | `docs/MTLS_SETUP.md` |
+| Transports (UNIX / TCP, idle, limits) | `TRANSPORTS.md` (repo root) |
+| mTLS (cert/key/CA/revoked, reload) | `MTLS_SETUP.md` (repo root) |
 | Crash + restart policy | `docs/SPEC_V2.md` §6 |
 | Per-engine empirical perf numbers | the engine plugin's `<engine>.example.toml` header + this doc §4 |
+| Planner bounds / preemption ADRs | `docs/adr/0001-output-sink-ownership.md`, `docs/adr/0002-bounded-priority-queue.md` |
