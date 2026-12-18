@@ -39,7 +39,7 @@ func TestLint_UnknownGlobalDefaultEngine(t *testing.T) {
 	if !strings.Contains(err.Error(), "ghost-engine") {
 		t.Errorf("error message should name the offending engine; got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "[defaults].engine") {
+	if !strings.Contains(err.Error(), "defaults.engine") {
 		t.Errorf("error message should call out the offending TOML key; got: %v", err)
 	}
 }
@@ -59,7 +59,7 @@ func TestLint_UnknownGlobalDefaultOutputModule(t *testing.T) {
 	if !strings.Contains(err.Error(), "phantom-sink") {
 		t.Errorf("error message should name the offending sink; got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "[defaults].output_module") {
+	if !strings.Contains(err.Error(), "defaults.output_module") {
 		t.Errorf("error message should call out the offending TOML key; got: %v", err)
 	}
 }
@@ -151,10 +151,14 @@ func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 		load: enginehost.LoadEager,
 	})
 
-	var engineCfgPath string
-	if opts.engineTOMLBody != "" {
-		engineCfgPath = writeStubTOML(t, opts.engineTOMLBody)
+	// Every enabled engine needs a readable config file under the strict
+	// config validation now wired into lint. Tests that don't care about the
+	// body get a minimal stub file.
+	engineBody := opts.engineTOMLBody
+	if engineBody == "" {
+		engineBody = "# stub engine config\n"
 	}
+	engineCfgPath := writeStubTOML(t, engineBody)
 
 	rootDir := t.TempDir()
 
@@ -181,9 +185,7 @@ func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 	b.WriteString("name = \"" + opts.engineName + "\"\n")
 	b.WriteString("enabled = true\n")
 	b.WriteString("load = \"eager\"\n")
-	if engineCfgPath != "" {
-		b.WriteString("config = \"" + engineCfgPath + "\"\n")
-	}
+	b.WriteString("config = \"" + engineCfgPath + "\"\n")
 	b.WriteString("\n[[include.output]]\n")
 	b.WriteString("path = \"" + sinkPath + "\"\n")
 
