@@ -42,6 +42,7 @@ import (
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/metrics"
 	"voicego/internal/safego"
 	"voicego/internal/types"
 	apitransport "voicego/pkg/api/transport"
@@ -135,6 +136,11 @@ type Server struct {
 	// defaultEngine is [defaults].engine — the X-ENGINES "default" marker
 	// (FROZEN wire). Immutable after New.
 	defaultEngine string
+
+	// metrics is the optional metrics registry injected via SetMetrics before
+	// Serve. Sessions read it without synchronisation (happens-before the
+	// session goroutine spawn). nil-safe.
+	metrics *metrics.Registry
 
 	// shutdownOnce guards a single shutdown sequence: closing every
 	// transport, cancelling per-session contexts, then waiting on sessions.
@@ -262,6 +268,12 @@ func New(
 	// thereafter; sessions read it by value.
 	srv.caps = srv.snapshotCapabilities()
 	return srv, nil
+}
+
+// SetMetrics injects the optional metrics registry. Call after New and BEFORE
+// Serve so every session goroutine observes it without synchronisation.
+func (s *Server) SetMetrics(m *metrics.Registry) {
+	s.metrics = m
 }
 
 // SetEngineDirectory injects the engine-plugin directory the catalog verbs and
@@ -422,6 +434,7 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 	s.sessions[sess] = struct{}{}
 	count := len(s.sessions)
 	s.wg.Add(1)
+	s.metrics.SessionConnected()
 	s.mu.Unlock()
 	s.logger.Info("server: client connected",
 		slog.Uint64("client_id", uint64(sess.id)),
@@ -445,6 +458,7 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 		s.mu.Lock()
 		delete(s.sessions, sess)
 		remaining := len(s.sessions)
+		s.metrics.SessionDisconnected()
 		s.mu.Unlock()
 		s.logger.Info("server: client disconnected",
 			slog.Uint64("client_id", uint64(sess.id)),
