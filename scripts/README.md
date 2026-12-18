@@ -10,6 +10,104 @@ acceptance runs.
 > directory. `start_test_daemon.sh` refuses to operate on prod paths or on
 > the bare process name `voicegod`.
 
+## `with_test_tmp.sh`
+
+**Purpose.** Run any command with `TMPDIR` pointing at a short, isolated
+scratch directory under `build/tmp/` and remove it on exit (including failed
+runs). The Go test harnesses build stub plugin binaries at runtime with
+`os.MkdirTemp("", "voicego*-bin-")` and never delete them; without this
+wrapper they leak ~200 MB per full suite in `/tmp`.
+
+```bash
+scripts/with_test_tmp.sh go test -shuffle=on ./...
+```
+
+The Makefile's `test`, `race`, `fuzz-smoke` and `bench` targets use it
+automatically (`TEST_TMP_ROOT` overrides the parent dir). The leaf is two hex
+chars so AF_UNIX test socket paths stay under the 107-byte limit. Set
+`VOICEGO_TEST_KEEP_TMP=1` to keep the directory for debugging.
+
+## `clean_test_tmp.sh`
+
+**Purpose.** Remove stale scratch directories left by the old harness
+(`/tmp/voicego*-bin-*`, `/tmp/voicego-guard-regress.*`, abandoned
+`with_test_tmp.sh` run dirs). Only directories owned by the current user are
+touched; by default only those older than 30 minutes are removed so a
+concurrent test run is not disturbed. `make clean-test-tmp` wraps it;
+`CLEAN_ARGS="--all --dry-run"` passes flags through.
+
+## `verify_ldd.sh` and `build_verify_ldd.sh`
+
+**Purpose.** Assert the hard linkage invariant: `voicegod` links no TTS
+library and only audio CGO (`asound`/`jack`/`samplerate`); the classic `espeak`
+plugin links `libespeak.so*` and never `libespeak-ng`; `espeak-ng` links
+`libespeak-ng` and never classic `libespeak.so*`; `rhvoice` links `librhvoice`;
+`piper` links `libsherpa-onnx-c-api` and `libonnxruntime`; no plugin links
+another engine's TTS library.
+
+`build_verify_ldd.sh` builds the five `*-ldd` binaries under
+`$(VERIFY_BUILD)` (default `build/verify-ldd`) only when the target's native
+prerequisites pass `check_native_prereqs.sh`. Binaries whose prerequisites are
+missing are reported as `SKIP ... prerequisite missing`, removed if stale, and
+listed in `$VERIFY_BUILD/skipped.txt`; they are **not** treated as linkage
+failures. A build failure after prerequisites passed is a hard failure.
+
+`verify_ldd.sh` asserts every binary that was built. Exit codes:
+- `0` — all five binaries built and every assertion passed.
+- `1` — a built binary violated the invariant (or its build failed).
+- `2` — usage/tool error, or a missing binary not marked prerequisite-skipped.
+- `3` — prerequisite-limited: some binaries were skipped for missing native
+  prerequisites; every binary that could be built passed all assertions. Not a
+  linkage violation.
+
+Invoked by `make verify-ldd` and by the real-backend stage of `make gate`.
+`make gate` still runs `build`/`test`/`vet`/`fmt-check`/`ctest` first, reports
+prerequisite skips clearly, and exits non-zero (make reports `Error 3`) when
+the host lacks the native dev packages rather than claiming full verification;
+when all prerequisite packages are present it also runs the whole-tree
+`REAL_TAGS` build. Missing prerequisites on Debian 13: `libespeak-dev`,
+`libespeak-ng-dev`, `librhvoice-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
+`libsamplerate0-dev`, `pkg-config`, and the
+`github.com/k2-fsa/sherpa-onnx-go-linux` Go module.
+
+## `check_native_prereqs.sh`
+
+**Purpose.** Probe and report host prerequisites for the real-tag builds
+without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for
+`voicegod` audio tags; header + link probe for classic `espeak`
+(`espeak/speak_lib.h`, `-lespeak`), `espeak-ng` (`espeak-ng/speak_lib.h`,
+`-lespeak-ng`) and `rhvoice` (`RHVoice.h`, `-lRHVoice`); presence of the
+sherpa-onnx Go module in the module cache for `piper`.
+
+```bash
+scripts/check_native_prereqs.sh              # all targets
+scripts/check_native_prereqs.sh espeak-ng    # one target
+make real-prereqs                            # same via Make
+```
+
+Exit `0` all present, `3` one or more missing (prerequisite-limited host, not a
+build/linkage failure), `2` usage/tool error. Respects `GO`, `CC` and
+`CGO_CFLAGS`.
+
+## `run_ctest.sh`
+
+**Purpose.** Run the C callback/ringbuffer tests in
+`cmd/voicego-engine-espeak/callback_ctest_test.go` and
+`cmd/voicego-engine-espeak-ng/callback_ctest_test.go` (plus their
+`ctest_hooks.go` cgo wrappers) using tags
+`espeak_real,voicego_ctest` and `espeak_ng_real,voicego_ctest` and
+`-run '^TestC_'`.
+
+Each suite compiles the real backend and therefore needs its engine's dev
+header+lib (probed via `check_native_prereqs.sh`). If missing, the suite prints
+`SKIP: ctest <name>: prerequisite missing on host` with the missing header/lib
+line and continues; when the prerequisite is present the suite runs and a
+failure fails the target. `CTEST_STRICT=1` turns a skipped prerequisite suite
+into exit `3` (use on CI/release hosts that expect native dev packages). Exit
+codes: `0` applicable suites passed (skips allowed unless strict), `1` test
+failure, `2` usage/tool error, `3` strict mode with a skipped suite. Wired into
+`make ctest`, which is a prerequisite of `make gate`.
+
 ## `test_harness_guard.sh`
 
 **Purpose.** Assert the in-memory image of a running PID matches the
@@ -130,11 +228,15 @@ repo for future rebuild-acceptance runs.
 
 ## `start_test_daemon.sh`
 
-**Purpose.** Single-entrypoint wrapped startup for a test daemon. Kills
-the named old process, removes the socket, copies LATEST disk binaries
-into the test install paths, launches via a caller-supplied launcher
-script, waits for the socket, then runs `test_harness_guard.sh` on the
-daemon PID *and every plugin child PID*. Exits 99 on any staleness.
+**Purpose.** Single-entrypoint wrapped startup for a test daemon. Stops a
+previous test daemon only if its PID is recorded in `<socket>.pid` AND that
+PID's `/proc/<pid>/exe` is exactly `--install-bin` (it never kills by process
+name), removes the socket, copies LATEST disk binaries into the test install
+paths, launches via a caller-supplied launcher script in its own
+session/process group (`setsid`), waits for the socket, then runs
+`test_harness_guard.sh` on the daemon PID (resolved by exact
+`/proc/<pid>/exe` match) *and every plugin child PID*. Exits 99 on any
+staleness. The daemon PID is recorded in `<socket>.pid` for the next run.
 
 **Refuses** to run if `--install-bin` resolves to a production path
 (`~/.local/bin/voicegod`, `/usr/local/bin/voicegod`, `/usr/bin/voicegod`)
@@ -146,10 +248,10 @@ or if `--procname` is `voicegod` (which would match production).
 scripts/start_test_daemon.sh \
   --procname vgod-t1bin \
   --socket /tmp/user/1000/voicego-test/voicego-t1.sock \
-  --src-bin /home/evgeniynekrasov/code/a11y-stack/voicego/voicegod \
+  --src-bin /www/voicego/voicegod \
   --install-bin /tmp/user/1000/voicego-test/vgod-t1bin \
-  --src-libexec /home/evgeniynekrasov/code/a11y-stack/voicego \
-  --libexec /tmp/user/1000/voicego-test-libexec \
+  --src-libexec /www/voicego \
+  --libexec /tmp/user/1000/voicego-test/libexec \
   --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
   --engines piper,espeak-ng
 ```
