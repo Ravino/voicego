@@ -53,6 +53,11 @@ func lintConfig(cfgPath string) error {
 		}
 		return fmt.Errorf("voicegod --lint: load config %s: %w", cfgPath, err)
 	}
+	// Run the same boot-time validation a normal start runs so -lint catches
+	// schema/limit/transport/mTLS/engine-entry errors before deployment.
+	if err := config.Validate(ctx, loaded, nil, nil, logger); err != nil {
+		return fmt.Errorf("voicegod --lint: validate config %s: %w", cfgPath, err)
+	}
 
 	if loaded.Root.Engines.PluginDir == "" || len(loaded.Root.Engines.Engine) == 0 {
 		return errors.New("voicegod --lint: no [engines] configured (set [engines].plugin_dir and at least one [[engines.engine]])")
