@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"voicego/internal/dispatch"
+	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/server"
 	enginev1 "voicego/pkg/api/engine/v1"
@@ -20,7 +22,36 @@ import (
 // import (they accept interfaces, return structs).
 
 // routerAdapter bridges the supervisor to dispatch.Router (the SPEAK path).
-type routerAdapter struct{ sup *enginehost.Supervisor }
+type routerAdapter struct {
+	sup     *enginehost.Supervisor
+	metrics *metrics.Registry
+	excl    *exclusionTracker
+}
+
+// exclusionTracker dedupes engine-exclusion observations so the counter counts
+// excluded engines rather than every SPEAK that hits one.
+type exclusionTracker struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+func newExclusionTracker() *exclusionTracker {
+	return &exclusionTracker{seen: make(map[string]struct{})}
+}
+
+// note records engine and reports whether it was newly observed.
+func (t *exclusionTracker) note(engine string) bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.seen[engine]; ok {
+		return false
+	}
+	t.seen[engine] = struct{}{}
+	return true
+}
 
 // EnsureReady implements dispatch.Router. It blocks until the engine is READY
 // (SPEC_V2 §3.1) and translates the supervisor's terminal sentinel
@@ -32,6 +63,12 @@ func (a routerAdapter) EnsureReady(ctx context.Context, engine string) (dispatch
 	if err != nil {
 		if errors.Is(err, enginehost.ErrEngineDead) {
 			return nil, dispatch.ErrEngineDead
+		}
+		if errors.Is(err, enginehost.ErrEngineExcluded) {
+			if a.metrics != nil && a.excl.note(engine) {
+				a.metrics.EngineExclusion()
+			}
+			return nil, dispatch.ErrEngineExcluded
 		}
 		return nil, err
 	}
