@@ -43,6 +43,15 @@ type Config struct {
 	// raise by that amount. Default 0.
 	Capitals int `toml:"capitals"`
 
+	// RateMin/RateNormal/RateMax are the wpm bounds for the SSIP-wire rate
+	// axis, matching speech-dispatcher's espeak-ng module config
+	// (EspeakMinRate/EspeakNormalRate/EspeakMaxRate). Defaults when absent:
+	// 80/175/450 (libespeak-ng's built-in bounds). Validation: each in
+	// 1..3000, min <= normal <= max.
+	RateMin    int `toml:"rate_min"`
+	RateNormal int `toml:"rate_normal"`
+	RateMax    int `toml:"rate_max"`
+
 	// VoiceSet selects the variant overlay set espeak-ng exposes through
 	// X-VOICES (and therefore Orca's Voice-Family dropdown). Two values:
 	//
@@ -72,6 +81,7 @@ type parsedConfig struct {
 	punctuation     int // espeakPUNCTUATION native value
 	capitals        int
 	voiceSet        string // "full" (default) | "curated"
+	rateAxis        rateAxis
 }
 
 // voice_set tokens. Keep the strings stable — voicegod operators may grep
@@ -94,15 +104,28 @@ const (
 // must prevent the handshake (main exits before Serve).
 func loadConfig(path string) (*parsedConfig, error) {
 	c := Config{}
+	defined := map[string]bool{}
 	if path != "" {
-		if _, err := toml.DecodeFile(path, &c); err != nil {
+		md, err := toml.DecodeFile(path, &c)
+		if err != nil {
 			return nil, fmt.Errorf("%w: parsing %q: %w", ErrConfig, path, err)
 		}
+		defined["rate_min"] = md.IsDefined("rate_min")
+		defined["rate_normal"] = md.IsDefined("rate_normal")
+		defined["rate_max"] = md.IsDefined("rate_max")
 	}
-	return c.normalize()
+	return c.normalize(defined)
 }
 
-func (c Config) normalize() (*parsedConfig, error) {
+// Rate bounds accepted by normalize: espeak-ng accepted 1500 wpm in testing, so
+// the ceiling is deliberately generous (3000 wpm) rather than libespeak's
+// built-in 450.
+const (
+	rateWPMFloor = 1
+	rateWPMCeil  = 3000
+)
+
+func (c Config) normalize(defined map[string]bool) (*parsedConfig, error) {
 	if c.BuflenMS < 0 {
 		return nil, fmt.Errorf("%w: buflen_ms must be >= 0, got %d", ErrConfig, c.BuflenMS)
 	}
@@ -112,6 +135,30 @@ func (c Config) normalize() (*parsedConfig, error) {
 	if c.Capitals < 0 {
 		return nil, fmt.Errorf("%w: capitals must be >= 0, got %d", ErrConfig, c.Capitals)
 	}
+	ra := defaultRateAxis
+	if defined["rate_min"] {
+		ra.min = c.RateMin
+	}
+	if defined["rate_normal"] {
+		ra.normal = c.RateNormal
+	}
+	if defined["rate_max"] {
+		ra.max = c.RateMax
+	}
+	for _, kv := range []struct {
+		name string
+		val  int
+	}{{"rate_min", ra.min}, {"rate_normal", ra.normal}, {"rate_max", ra.max}} {
+		if kv.val < rateWPMFloor || kv.val > rateWPMCeil {
+			return nil, fmt.Errorf("%w: %s must be in %d..%d wpm, got %d", ErrConfig, kv.name, rateWPMFloor, rateWPMCeil, kv.val)
+		}
+	}
+	if ra.min > ra.normal {
+		return nil, fmt.Errorf("%w: rate_min (%d) must be <= rate_normal (%d)", ErrConfig, ra.min, ra.normal)
+	}
+	if ra.normal > ra.max {
+		return nil, fmt.Errorf("%w: rate_normal (%d) must be <= rate_max (%d)", ErrConfig, ra.normal, ra.max)
+	}
 	p := &parsedConfig{
 		voiceDataPath:   c.VoiceDataPath,
 		defaultVoice:    c.DefaultVoice,
@@ -119,6 +166,7 @@ func (c Config) normalize() (*parsedConfig, error) {
 		buflenMS:        c.BuflenMS,
 		wordGap:         c.WordGap,
 		capitals:        c.Capitals,
+		rateAxis:        ra,
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
 	case "", "none":
