@@ -131,6 +131,24 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		root.Transports.TCP.IdleTimeoutDur = d
 	}
 
+	// Parse the [server].metrics_interval duration string. Presence is
+	// detected via TOML metadata so an explicit "0s" (disabled) is
+	// distinguishable from unset (60s default). An unparseable duration is a
+	// hard, structural config error, like a malformed TOML int.
+	root.Server.MetricsIntervalSet = md.IsDefined("server", "metrics_interval")
+	if root.Server.MetricsIntervalSet {
+		if root.Server.MetricsInterval == "" {
+			return nil, fmt.Errorf("config: parse server.metrics_interval: empty duration")
+		}
+		d, perr := time.ParseDuration(root.Server.MetricsInterval)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse server.metrics_interval %q: %w", root.Server.MetricsInterval, perr)
+		}
+		root.Server.MetricsIntervalDur = d
+	} else {
+		root.Server.MetricsIntervalDur = DefaultMetricsInterval
+	}
+
 	// Default the plain-TCP admission policy when unset. "loopback_only" is
 	// the safe default (accept only local peers). Validate enforces the
 	// enum membership and the subnets-non-empty rule.
