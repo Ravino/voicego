@@ -1,8 +1,15 @@
 # voicego.toml — operator-ready voicegod configuration sample (Phase 4.11).
 #
 # This file is the ROOT config voicegod parses (default search path
-# /etc/voicego/voicego.toml; XDG_CONFIG_HOME/voicego/voicego.toml is also probed
-# for non-root operators). It orchestrates the four-engine fleet:
+# /etc/voicego/voicego.toml; ~/.config/voicego/voicego.toml is also probed
+# for non-root operators). For a per-user install built with
+# `make install PREFIX=$HOME/.local`, copy this file to
+# ~/.config/voicego/voicego.toml and adjust the paths below:
+#   /etc/voicego/...       -> $HOME/.config/voicego/...
+#   /usr/libexec/voicego   -> $HOME/.local/libexec/voicego
+# The systemd user unit (contrib/systemd/voicegod.service) runs
+# `voicegod -config %h/.config/voicego/voicego.toml`. It orchestrates the
+# four-engine fleet:
 #
 #   - espeak-ng → latency-tier default (≤30 ms p99 budget per SPEC §1).
 #   - rhvoice   → Russian-native + extended voice variety.
@@ -40,7 +47,10 @@ pprof_addr = ""
 [transports.unix]
 enabled = true
 # Env-expanded at load time; $XDG_RUNTIME_DIR is per-uid (e.g. /run/user/1000).
-path = "$XDG_RUNTIME_DIR/voicego.sock"
+# Canonical path used by the systemd unit, contrib/orca and the docs:
+#   $XDG_RUNTIME_DIR/voicego/voicego.sock
+# (systemd RuntimeDirectory=voicego creates the 0700 parent directory).
+path = "$XDG_RUNTIME_DIR/voicego/voicego.sock"
 # idle_timeout: unset → infinite for UNIX (Orca/spd-say hold long-lived idle
 # connections over the fs-perm-gated socket). An explicit value is honoured.
 # idle_timeout = "0s"
@@ -95,7 +105,7 @@ engine        = "espeak-ng"
 # language: BCP-47 fallback applied when a request omits voice + language.
 language      = "en"
 # voice: engine-local voice id within the default engine (espeak-ng accepts
-# "en" / "en-us" / etc — see cmd/voicego-engine-espeak-ng/espeak-ng.example.toml).
+# "en" / "en-us" / etc — see configs/engines/espeak-ng.toml).
 voice         = "en"
 # output_module: in-process sink. Must match an [[include.output]] below. The
 # "alsa" sink is the SPEC §9.1 always-loaded compatibility tier.
@@ -157,14 +167,19 @@ load    = "eager"
 config  = "/etc/voicego/engines/espeak.toml"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# [[include.output]] — in-process sink plugins (FROZEN). Sinks stay in-process
-# (RT timing; no subprocess jitter) and are loaded from the operator-supplied
-# config files. ALSA is REQUIRED (SPEC §9.1 always-loaded compat fallback);
-# JACK is the latency-tier sink on the owner's stack (jackd owns hw:1).
+# [[include.output]] — in-process sink plugins. Sinks stay in-process (RT
+# timing; no subprocess jitter) and are loaded from the operator-supplied
+# config files. In this v2 [engines] configuration sinks are chosen by the
+# includes and [defaults].output_module must name one of them; ALSA is the
+# always-loaded compatibility tier in the legacy in-process model, while JACK2
+# is the latency tier on a JACK-managed stack (see configs/outputs/jack2.toml).
 # ─────────────────────────────────────────────────────────────────────────────
 [[include.output]]
 path = "/etc/voicego/outputs/alsa.toml"
 
-# Optional: JACK sink config. Drop in when running on a JACK-managed stack.
+# Optional: JACK2 sink config (configs/outputs/jack2.toml; client_name,
+# ports, drain_fudge_ms, drain_timeout_ms, ring_periods, max_chunk_frames).
+# Include it and set [defaults].output_module = "jack2" (or select it per
+# client with SSIP SET OUTPUT_MODULE jack2).
 # [[include.output]]
 # path = "/etc/voicego/outputs/jack2.toml"
