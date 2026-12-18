@@ -1,0 +1,185 @@
+#!/bin/bash
+# check_native_prereqs.sh — probe host prerequisites for the real-tag builds.
+#
+# The real engine/sink backends are behind build tags and need native packages
+# (headers + link libraries) or the sherpa-onnx Go module. This script reports
+# exactly which prerequisites are present and which are missing so that gate
+# tooling can distinguish "prerequisite missing on this host" from an actual
+# build or linkage violation.
+#
+# Usage:
+#   scripts/check_native_prereqs.sh [target ...]
+#
+# Targets (default: all):
+#   sinks      voicegod audio tags (alsa_real,jack_real): pkg-config alsa jack samplerate
+#   espeak     classic libespeak: <espeak/speak_lib.h> + -lespeak
+#   espeak-ng  libespeak-ng: <espeak-ng/speak_lib.h> + -lespeak-ng
+#   rhvoice    RHVoice: <RHVoice.h> + -lRHVoice
+#   piper      piper_real: github.com/k2-fsa/sherpa-onnx-go-linux in the module cache
+#
+# Exit codes:
+#   0  all requested prerequisites are present
+#   3  one or more prerequisites are missing (host is prerequisite-limited;
+#      this is NOT a build or linkage failure)
+#   2  usage / tool error
+#
+# Environment:
+#   GO          go command (default: go)
+#   CC          C compiler used for header/link probes (default: cc)
+#   CGO_CFLAGS  extra compiler flags (passed to the same probes)
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${HERE}/.." && pwd)"
+GO_BIN="${GO:-go}"
+CC_BIN="${CC:-$(command -v cc || command -v gcc || true)}"
+CGO_FLAGS=()
+if [ -n "${CGO_CFLAGS:-}" ]; then
+    # Word splitting is intentional: CGO_CFLAGS is a flag list.
+    read -r -a CGO_FLAGS <<< "${CGO_CFLAGS}"
+fi
+
+have_cc() {
+    [ -n "${CC_BIN}" ] && command -v "${CC_BIN}" >/dev/null 2>&1
+}
+
+# check_header <include-path> — true if the C compiler can preprocess it.
+check_header() {
+    local hdr=$1
+    have_cc || return 1
+    printf '#include <%s>\n' "${hdr}" | \
+        "${CC_BIN}" ${CGO_FLAGS[@]+"${CGO_FLAGS[@]}"} -E -x c - >/dev/null 2>&1
+}
+
+# check_link <libflag> [extra flags...] — true if the linker can resolve it.
+check_link() {
+    local lib=$1
+    shift
+    have_cc || return 1
+    printf 'int main(void){return 0;}\n' | \
+        "${CC_BIN}" ${CGO_FLAGS[@]+"${CGO_FLAGS[@]}"} -x c - "${lib}" "$@" -o /dev/null >/dev/null 2>&1
+}
+
+join_semi() {
+    local out="" item
+    for item in "$@"; do
+        if [ -z "${out}" ]; then
+            out="${item}"
+        else
+            out="${out}; ${item}"
+        fi
+    done
+    printf '%s' "${out}"
+}
+
+check_sinks() {
+    local missing=()
+    if ! command -v pkg-config >/dev/null 2>&1; then
+        echo "MISSING: sinks: pkg-config not found (install pkg-config + libasound2-dev libjack-jackd2-dev libsamplerate0-dev)"
+        return 3
+    fi
+    local p
+    for p in alsa jack samplerate; do
+        if ! pkg-config --exists "${p}" 2>/dev/null; then
+            missing+=("pkg-config ${p}")
+        fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      sinks: pkg-config alsa jack samplerate present"
+        return 0
+    fi
+    echo "MISSING: sinks: $(join_semi "${missing[@]}") not found (install libasound2-dev libjack-jackd2-dev libsamplerate0-dev)"
+    return 3
+}
+
+check_espeak() {
+    if ! have_cc; then
+        echo "MISSING: espeak_real: C compiler not found (set CC) (install libespeak-dev)"
+        return 3
+    fi
+    local missing=()
+    check_header 'espeak/speak_lib.h' || missing+=("header <espeak/speak_lib.h>")
+    check_link '-lespeak' -lm || missing+=("library -lespeak")
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      espeak_real: header <espeak/speak_lib.h> + -lespeak present"
+        return 0
+    fi
+    echo "MISSING: espeak_real: $(join_semi "${missing[@]}") not found (install libespeak-dev)"
+    return 3
+}
+
+check_espeak_ng() {
+    if ! have_cc; then
+        echo "MISSING: espeak_ng_real: C compiler not found (set CC) (install libespeak-ng-dev)"
+        return 3
+    fi
+    local missing=()
+    check_header 'espeak-ng/speak_lib.h' || missing+=("header <espeak-ng/speak_lib.h>")
+    check_link '-lespeak-ng' -lm || missing+=("library -lespeak-ng")
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      espeak_ng_real: header <espeak-ng/speak_lib.h> + -lespeak-ng present"
+        return 0
+    fi
+    echo "MISSING: espeak_ng_real: $(join_semi "${missing[@]}") not found (install libespeak-ng-dev)"
+    return 3
+}
+
+check_rhvoice() {
+    if ! have_cc; then
+        echo "MISSING: rhvoice_real: C compiler not found (set CC) (install librhvoice-dev)"
+        return 3
+    fi
+    local missing=()
+    check_header 'RHVoice.h' || missing+=("header <RHVoice.h>")
+    check_link '-lRHVoice' || missing+=("library -lRHVoice")
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      rhvoice_real: header <RHVoice.h> + -lRHVoice present"
+        return 0
+    fi
+    echo "MISSING: rhvoice_real: $(join_semi "${missing[@]}") not found (install librhvoice-dev)"
+    return 3
+}
+
+check_piper() {
+    local dir
+    dir="$(cd "${REPO}" && GOPROXY=off "${GO_BIN}" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux 2>/dev/null || true)"
+    if [ -n "${dir}" ] && [ -d "${dir}" ]; then
+        echo "ok:      piper_real: module github.com/k2-fsa/sherpa-onnx-go-linux present (${dir})"
+        return 0
+    fi
+    echo "MISSING: piper_real: module github.com/k2-fsa/sherpa-onnx-go-linux not in module cache (run 'go mod download github.com/k2-fsa/sherpa-onnx-go-linux')"
+    return 3
+}
+
+targets=("$@")
+if [ "${#targets[@]}" -eq 0 ]; then
+    targets=(sinks espeak espeak-ng rhvoice piper)
+fi
+
+overall=0
+for raw in "${targets[@]}"; do
+    case "${raw}" in
+        voicegod) target=sinks ;;
+        espeak_ng) target=espeak-ng ;;
+        *) target="${raw}" ;;
+    esac
+    case "${target}" in
+        sinks) check_sinks ;;
+        espeak) check_espeak ;;
+        espeak-ng) check_espeak_ng ;;
+        rhvoice) check_rhvoice ;;
+        piper) check_piper ;;
+        *)
+            echo "usage: $0 [sinks|espeak|espeak-ng|rhvoice|piper ...]" >&2
+            exit 2
+            ;;
+    esac
+    rc=$?
+    if [ "${rc}" -eq 3 ]; then
+        overall=3
+    elif [ "${rc}" -ne 0 ]; then
+        exit "${rc}"
+    fi
+done
+
+exit "${overall}"
