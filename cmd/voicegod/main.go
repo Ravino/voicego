@@ -115,6 +115,16 @@ func run(cfgPath string, grace time.Duration) error {
 		Level: parseLogLevel(loaded.Root.Server.LogLevel),
 	}))
 
+	// Validate the loaded configuration before any side effect (spawning a
+	// plugin, binding a socket, opening a device). Load rejects unknown root
+	// keys; Validate aggregates the schema/semantic failures (transports,
+	// limits, mTLS, [engines], defaults) into one ConfigError. v2 configs
+	// resolve defaults against the loaded [[include.output]] names and the
+	// enabled [[engines.engine]] entries (nil legacy registries).
+	if err := config.Validate(rootCtx, loaded, nil, nil, logger); err != nil {
+		return fmt.Errorf("voicegod: validate config %s: %w", cfgPath, err)
+	}
+
 	// v2 (Phase 4.4): construct the engine-plugin supervisor from [engines] and
 	// route SPEAK to gRPC engine plugins. The in-process engine.Engine path
 	// (internal/engine, plugins/speech/*) is SUPERSEDED — main no longer builds
@@ -364,6 +374,7 @@ func run(cfgPath string, grace time.Duration) error {
 	}
 	logger.Info("voicegod: ready",
 		slog.Int("pid", os.Getpid()),
+		slog.String("version", server.Version),
 		slog.Int("engines", len(supervisor.Engines())),
 		slog.Int("sinks", len(sinks)))
 
