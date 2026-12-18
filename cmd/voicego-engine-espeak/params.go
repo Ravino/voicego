@@ -33,12 +33,33 @@ const (
 	espeakRangeDef = 50
 )
 
+// rateAxis holds the configurable wpm bounds used for the SSIP-wire rate axis.
+// The defaults (80/175/450) match the historical hardcoded mapping; operators
+// can override them to match speech-dispatcher's espeak module
+// (EspeakMinRate/EspeakNormalRate/EspeakMaxRate, e.g. 375/500/1500).
+type rateAxis struct {
+	min    int
+	normal int
+	max    int
+}
+
+var defaultRateAxis = rateAxis{min: espeakRateMin, normal: espeakRateDef, max: espeakRateMax}
+
 // mapParams projects the SSIP-wire (-100..100, 0=default) rate/pitch/volume onto
-// classic espeak's native units. Range is left at the espeak default (no SSIP
-// wire axis for inflection). The result is fully clamped into espeak's domain.
+// classic espeak's native units using the default rate bounds. Range is left at
+// the espeak default (no SSIP wire axis for inflection). The result is fully
+// clamped into espeak's domain.
 func mapParams(wireRate, wirePitch, wireVolume int32) nativeParams {
+	return mapParamsWithRate(wireRate, wirePitch, wireVolume, defaultRateAxis)
+}
+
+// mapParamsWithRate is mapParams with explicit wpm rate bounds. The rate axis
+// follows speech-dispatcher's espeak formula: wire<0 maps
+// normal + (normal-min)*wire/100 (round-to-nearest), wire>=0 maps
+// normal + (max-normal)*wire/100.
+func mapParamsWithRate(wireRate, wirePitch, wireVolume int32, rate rateAxis) nativeParams {
 	return nativeParams{
-		Rate:   mapSigned(wireRate, espeakRateMin, espeakRateDef, espeakRateMax),
+		Rate:   mapSigned(wireRate, rate.min, rate.normal, rate.max),
 		Pitch:  mapSigned(wirePitch, espeakPitchMin, espeakPitchDef, espeakPitchMax),
 		Volume: mapSigned(wireVolume, espeakVolumeMin, espeakVolumeDef, espeakVolumeMax),
 		Range:  espeakRangeDef,
