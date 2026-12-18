@@ -10,7 +10,7 @@ is the acceptance runbook.
 
 ## 0. Pre-flight
 
-Audio stack precondition (from `voicego/CLAUDE.md`, verified 2026-05-24):
+Audio stack precondition (from `.claude/CLAUDE.md`, verified 2026-05-24):
 `jackd` owns `hw:1` exclusively (`-dalsa -dhw:1 -r48000 -p1024 -n3`).
 The ALSA sink targets `default` and routes through `dmix → snd-aloop
 → alsa_in → jackd`. Do NOT point the ALSA sink at `hw:1` raw — rationale
@@ -18,29 +18,31 @@ in `cmd/voicego-engine-piper/doc.go`.
 
 ```bash
 pgrep -a jackd || echo 'jackd NOT running — JACK sink will fail; ALSA sink falls through to silence on this box'
-echo "$XDG_RUNTIME_DIR"                       # voicego.sock parent (expect /run/user/1000)
-make verify-ldd | grep -A1 'voicegod libespeak\|voicegod librhvoice\|voicegod sherpa'
+echo "$XDG_RUNTIME_DIR/voicego"               # socket dir (expect /run/user/1000/voicego)
+make verify-ldd                               # fails on any linkage violation
 ```
 
 ---
 
 ## 1. Build & install
 
-The 4.14 fix is supervisor-only (warmup-synth on eager spawn); the four
-plugins are unchanged in code.
+The 4.14 fix was supervisor-only (warmup-synth on eager spawn); the four
+plugins have since received Sprint 0 native fixes (callback EOS handling,
+classic error mapping), so rebuild all binaries from the current tree.
 
 ```bash
 cd voicego/
+mkdir -p build
 
-go build -tags espeak_real     -o /tmp/voicego-engine-espeak    ./cmd/voicego-engine-espeak
-go build -tags espeak_ng_real  -o /tmp/voicego-engine-espeak-ng  ./cmd/voicego-engine-espeak-ng
-go build -tags rhvoice_real    -o /tmp/voicego-engine-rhvoice   ./cmd/voicego-engine-rhvoice
-go build -tags piper_real      -o /tmp/voicego-engine-piper     ./cmd/voicego-engine-piper
-go build -tags alsa_real,jack_real -o /tmp/voicegod              ./cmd/voicegod
+go build -tags espeak_real     -o build/voicego-engine-espeak    ./cmd/voicego-engine-espeak
+go build -tags espeak_ng_real  -o build/voicego-engine-espeak-ng  ./cmd/voicego-engine-espeak-ng
+go build -tags rhvoice_real    -o build/voicego-engine-rhvoice   ./cmd/voicego-engine-rhvoice
+go build -tags piper_real      -o build/voicego-engine-piper     ./cmd/voicego-engine-piper
+go build -tags alsa_real,jack_real -o build/voicegod              ./cmd/voicegod
 
 # FHS path supervisor discovery scans (SPEC_V2 §4.1).
 sudo install -d /usr/libexec/voicego
-sudo install -m 0755 /tmp/voicego-engine-* /usr/libexec/voicego/
+sudo install -m 0755 build/voicego-engine-* /usr/libexec/voicego/
 ```
 
 Production install paths: see `docs/DEPLOYMENT.md §1`.
@@ -76,7 +78,7 @@ queue_size = 64
 
 [transports.unix]
 enabled = true
-path    = "$XDG_RUNTIME_DIR/voicego.sock"
+path    = "$XDG_RUNTIME_DIR/voicego/voicego.sock"
 
 [defaults]
 engine        = "espeak-ng"
@@ -123,8 +125,17 @@ Full schema: `docs/CONFIG.md`.
 ## 3. Start voicegod, watch the warmup log
 
 ```bash
-/tmp/voicegod --config voicegod-listen-alsa.toml
+build/voicegod -lint -config voicegod-listen-alsa.toml
+build/voicegod -config voicegod-listen-alsa.toml
 ```
+
+The daemon holds an exclusive `flock` on `<socket>.lock` (opened `O_NOFOLLOW`),
+refuses to start a second instance on the same socket, and removes only a stale
+(`ECONNREFUSED`) socket left by a crashed run after re-checking its inode; a
+non-socket path is never deleted. On exit it unlinks only the socket inode it
+actually bound. If an earlier listening daemon is still running, stop it
+normally (SIGTERM) so it unlinks its own socket before starting the next
+config.
 
 Per-engine boot lines on stderr — the 4.14 fix at work:
 
@@ -158,7 +169,7 @@ one-liner. Save as `~/listen.py`:
 # Usage: listen.py CMD... | listen.py speak ENGINE TEXT...
 import os, socket, sys
 
-sock_path = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'voicego.sock')
+sock_path = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'voicego', 'voicego.sock')
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sock_path)
 f = s.makefile('rwb', buffering=0)
 
@@ -212,7 +223,7 @@ Speak probes (DO emit audio):
 `spd-say` for quick spot checks:
 
 ```bash
-SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego.sock spd-say -o piper 'Document loaded'
+SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock spd-say -o piper 'Document loaded'
 ```
 
 ---
@@ -245,9 +256,9 @@ pitch/volume not being supported by VITS = expected.
 ```bash
 for i in 1 2 3 4 5; do ~/listen.py speak <engine> "Sequential $i."; done
 ```
-Expect: no degradation, no growing latency, no clicks. (Listener-side
-proof of the FROZEN MaxConcurrentWrites=1 / sink serialisation that
-4.12 verified.)
+Expect: no degradation, no growing latency, no clicks. (Sequential speech on
+one client; the current cached sink handle is shared per output module and
+cross-engine sink ownership is still tracked in ADR-0001.)
 
 **E — Engine switch mid-session.**
 ```bash
@@ -273,7 +284,7 @@ plays cleanly.
 
 ## 6. Crash simulation
 
-**Single crash → 502 ENGINE_TRANSIENT → restart → next clean.**
+**Single crash → post-admission failure → restart → next clean.**
 ```bash
 ~/listen.py speak piper 'A sentence to interrupt with a crash.' &
 sleep 0.05
@@ -282,21 +293,28 @@ wait
 sleep 1
 ~/listen.py speak piper 'After the crash, it should restart.'
 ```
-Expect: interrupted SPEAK returns `502 ERR ENGINE_TRANSIENT` (SPEC §1.6, §6);
-voicegod log shows `engine crashed` → `engine restarting after backoff`
-→ `engine restarted and ready`; second SPEAK gets normal `225-<id>`
-and audio.
+Expect: the SPEAK is admitted with `225-<id>` / `225 OK MESSAGE QUEUED`; the
+interrupted utterance then ends with a post-admission failure (SPEC §1.6, §6):
+a terminal `703 CANCELED` event on a text session, or an id-carrying `502 ERR
+INTERNAL` reply on binary framing (the cause is in the voicegod log). Note the
+`~/listen.py` helper above stops reading at `225 `, so watch the daemon log or
+use a client that keeps reading for the terminal event. voicegod log shows
+`engine crashed` → `engine restarting after backoff` → `engine restarted and
+ready`; second SPEAK gets normal `225-<id>` and audio.
 
-**Five crashes → DEAD → 503 ENGINE_DEAD.** FROZEN backoff is 1/2/4/8/16s,
-5 attempts then DEAD:
+**Five crashes → DEAD → post-admission 503 ENGINE_DEAD.** FROZEN backoff is
+1/2/4/8/16s, 5 attempts then DEAD:
 ```bash
 for i in 1 2 3 4 5 6; do
   pgrep -f voicego-engine-piper | xargs -r kill -9 || true
   sleep 0.5
 done
-~/listen.py speak piper 'This should return 503.'
+~/listen.py speak piper 'This should fail post-admission.'
 ```
-Expect: `503` (not 502), no audio, no hang. Restart voicegod to un-DEAD.
+Expect: `225-<id>` / `225 OK MESSAGE QUEUED` is returned first (the request is
+admitted, then refused by the DEAD engine); the terminal failure is a `703
+CANCELED` event on a text session or an id-carrying `503-<id>` / `503 ERR
+ENGINE_DEAD` on binary framing; no audio, no hang. Restart voicegod to un-DEAD.
 
 ---
 
@@ -310,8 +328,8 @@ Expect: `503` (not 502), no audio, no hang. Restart voicegod to un-DEAD.
 | Echo / per-word doubling (ALSA only) | Owner flagged Phase 2 — fix landed | ALSA-stack regression on this host's dmix/aloop chain. |
 | Long silence on piper before first audio | piper per-sentence streaming; warmup hides cold-load | Either warmup didn't run (check boot log) or streaming gating regressed. |
 | First SPEAK on rhvoice/piper takes ~200ms / ~1s | 4.14 warmup moves cold-load to boot | Warmup did NOT run. Check boot log for `engine warmed engine=<name>`. If absent: WARN log says why. |
-| JACK idle-tail underrun warnings | Known benign (Phase 5 polish candidate) | Count them; small handful is OK. |
-| Audible interleave when two clients SPEAK concurrently | MaxConcurrentWrites=1 + sink serialisation verified 4.12 | Sink serialisation regression. |
+| JACK idle-tail underrun warnings | Active gate is cleared before the trailing-period wait (Sprint 0) | Should be 0 on a clean utterance; a non-zero count indicates a regression or a real glitch. |
+| Audible interleave when two clients SPEAK concurrently | Current cached sink handle is shared per output module; cross-engine ownership is planned in ADR-0001 | Known Sprint 0 limitation until ADR-0001 lands. |
 | voicegod links ANY TTS lib | The invariant | Build broke. Run `make verify-ldd`. |
 
 ---
@@ -360,8 +378,9 @@ Sink stack at run:  jackd PID ____________  (-dalsa -dhw:1 -r48000 -p1024 -n3)
 | Configuration schema | `docs/CONFIG.md` |
 | Wire + lifecycle spec | `docs/SPEC_V2.md` |
 | Per-engine details | `docs/ENGINES.md` |
-| Audio rationale (jackd/ALSA/aloop) | `voicego/CLAUDE.md` + `cmd/voicego-engine-piper/doc.go` |
+| Audio rationale (jackd/ALSA/aloop) | `.claude/CLAUDE.md` + `cmd/voicego-engine-piper/doc.go` |
 | SSIP verb inventory | `SSIP_VERBS.md` (repo root) |
-| Sample root voicegod.toml | `configs/voicego.toml.example` |
+| Sample root voicego.toml | `configs/voicego.toml.example` |
 | Sample ALSA sink config | `configs/outputs/alsa.toml` |
-| Sample engine configs | `cmd/voicego-engine-<name>/<name>.example.toml` |
+| Sample JACK sink config | `configs/outputs/jack2.toml` |
+| Sample engine configs | `configs/engines/<name>.toml` (also `cmd/voicego-engine-<name>/<name>.example.toml`) |
