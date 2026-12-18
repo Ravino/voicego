@@ -2,21 +2,24 @@
 # [[include.output]] list). This is an in-process sink (RT timing; no subprocess
 # jitter — sinks stay in-process per the Phase-2 architectural decision).
 #
-# The ALSA sink is the SPEC §9.1 always-loaded compatibility tier: voicegod
-# REFUSES to start without it (config.Validate enforces this). On the owner's
-# stack the ALSA-default device is dmix → snd-aloop → alsa_in → jackd, giving
-# real ~50-150 ms — sufficient for compat, not the latency tier (use JACK for
-# that — see plugins/output/jack2 + a parallel jack2.toml include).
+# ALSA is the SPEC §9.1 always-loaded compatibility tier in the legacy
+# in-process model (voicegod was formerly unable to start without it); in v2
+# [engines] configs the includes choose the sink set, and this sample uses
+# ALSA as the default. On Debian 13's PipeWire-ALSA setup `default` resolves
+# through /etc/alsa/conf.d/99-pipewire-default.conf to the PipeWire graph; on
+# a jackd/dmix host it routes through plug/dmix. It gives compatibility
+# latency (~50-150 ms on a loopback stack), not the JACK latency tier — see
+# configs/outputs/jack2.toml for direct libjack playback.
 #
-# Schema: see plugins/output/alsa/config.go.
+# Schema: plugins/output/alsa/config.go.
 
 name = "alsa"
 
 # device: the ALSA PCM device name passed to snd_pcm_open AS-GIVEN.
-# "default" is the user-facing logical device (system asound.conf wires it
-# through plug/dmix → the host's audio routing). Raw "hw:N,M" is NOT recommended
-# unless the operator owns the device exclusively (jackd-owned hw:1 on the
-# owner's box is exclusive — DO NOT target it here).
+# "default" is the user-facing logical device (PipeWire via pipewire-alsa on
+# Debian 13, or plug/dmix per asound.conf). Raw "hw:N,M" is NOT recommended
+# unless the operator owns the device exclusively (a jackd-owned device is
+# exclusive — DO NOT target it here).
 device = "default"
 
 # period_us: target hardware period in microseconds. Default 10000 (10 ms).
