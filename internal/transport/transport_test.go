@@ -100,10 +100,19 @@ func TestUnix_ListenAcceptClose(t *testing.T) {
 func TestUnix_RemovesStaleSocket(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "voicego.sock")
-	// Plant a stale file at the socket path (as a crashed previous run
-	// would leave behind). Listen must remove it rather than fail.
-	if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
+	// Plant a real STALE socket at the socket path (a crashed previous run
+	// leaves one: bound, then closed with unlink-on-close disabled). Listen
+	// probes it, gets ECONNREFUSED, removes it and binds.
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
 		t.Fatalf("plant stale socket: %v", err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close stale listener: %v", err)
+	}
+	if _, err := os.Lstat(sock); err != nil {
+		t.Fatalf("planted stale socket missing: %v", err)
 	}
 
 	tr := NewUnix(sock)
