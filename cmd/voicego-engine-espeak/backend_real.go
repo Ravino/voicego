@@ -282,7 +282,7 @@ func (b *realBackend) setVoice(name string) error {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
 	rc := C.espeak_SetVoiceByName(cname)
-	return mapEspeakError(int(rc), "espeak_SetVoiceByName("+name+")")
+	return mapEspeakError(int(rc), "espeak_SetVoiceByName("+name+")", true)
 }
 
 // setParams RECORDS the per-request rate/pitch/volume for synth() to inject as an
@@ -326,15 +326,17 @@ func (b *realBackend) setCapitals(mode int) error {
 
 // mapEspeakError translates a classic espeak_ERROR into a Go error. EE_OK → nil.
 // classic espeak has only EE_OK=0, EE_INTERNAL_ERROR=-1, EE_BUFFER_FULL=1 — there
-// is no dedicated not-found code, so SetVoiceByName failure (EE_INTERNAL_ERROR)
-// for an unknown voice maps to ErrVoiceNotFound when the op is a voice set;
-// otherwise it wraps ErrEspeakSynth.
-func mapEspeakError(code int, op string) error {
+// is no dedicated not-found code, so a voiceSet operation's EE_INTERNAL_ERROR
+// maps to ErrVoiceNotFound; synth/Synchronize failures wrap ErrEspeakSynth.
+func mapEspeakError(code int, op string, voiceSet bool) error {
 	switch code {
 	case int(C.EE_OK):
 		return nil
-	case int(C.EE_INTERNAL_ERROR): // -1: classic espeak's failure code (incl. unknown voice)
-		return fmt.Errorf("%s: %w", op, ErrVoiceNotFound)
+	case int(C.EE_INTERNAL_ERROR): // -1: classic espeak's generic failure code
+		if voiceSet {
+			return fmt.Errorf("%s: %w", op, ErrVoiceNotFound)
+		}
+		return fmt.Errorf("%s: %w (code=%d)", op, ErrEspeakSynth, code)
 	default:
 		return fmt.Errorf("%s: %w (code=%d)", op, ErrEspeakSynth, code)
 	}
@@ -416,10 +418,40 @@ func (b *realBackend) synth(text string, ssml bool) (synthHandle, error) {
 		// +1 on size to include espeak's expected NUL terminator.
 		rc := C.voicego_espeakc_synth(cstr, C.size_t(len(ctext)+1), cssml, ctx)
 		h.status.Store(int32(rc))
+		h.finishSynthStatus(int(rc))
 	}(wrapped)
 
 	return h, nil
 }
+
+// finishSynthStatus signals ringbuffer completion when the synchronous native
+// espeak_Synth call returns a non-OK status. A rejected synth can return non-OK
+// WITHOUT ever invoking the synth callback (so no wav==NULL completion
+// arrives); without setting eos here the consumer would poll (eos && empty)
+// until the dispatcher's wedge timer fires. Setting cancelled too matches the
+// other failure paths and unblocks any producer parked in
+// voicego_espeakc_write_blocking. OK status is a no-op: the callback owns eos.
+func (h *realHandle) finishSynthStatus(st int) {
+	if st == int(C.EE_OK) || h.ctx == nil {
+		return
+	}
+	C.voicego_espeakc_set_cancelled(h.ctx)
+	C.voicego_espeakc_set_eos(h.ctx)
+}
+
+// statusErr maps the recorded native synth status to a Go error (nil on
+// EE_OK). The worker stores status before finishSynthStatus publishes eos, so
+// a consumer that observed eos sees the final status. synchronize() returns the
+// same error for the serializer-side diagnostic.
+func (h *realHandle) statusErr() error {
+	rc := int(h.status.Load())
+	if rc == int(C.EE_OK) {
+		return nil
+	}
+	return mapEspeakError(rc, "espeak_Synth", false)
+}
+
+func (h *realHandle) statusDone() <-chan struct{} { return h.synthDone }
 
 func (b *realBackend) synchronize() error {
 	b.mu.Lock()
@@ -429,8 +461,8 @@ func (b *realBackend) synchronize() error {
 		return nil
 	}
 	<-h.synthDone
-	if rc := int(h.status.Load()); rc != int(C.EE_OK) {
-		return mapEspeakError(rc, "espeak_Synth")
+	if err := h.statusErr(); err != nil {
+		return err
 	}
 	// 2026-06-07 — load-bearing call to espeak_Synchronize, restored after a
 	// failed Synchronize-removal experiment:
@@ -482,6 +514,7 @@ func (b *realBackend) cancel() error {
 	b.mu.Unlock()
 	if h != nil && h.ctx != nil {
 		C.voicego_espeakc_set_cancelled(h.ctx)
+		C.voicego_espeakc_set_eos(h.ctx)
 	}
 	if rc := C.espeak_Cancel(); rc != C.EE_OK {
 		return fmt.Errorf("espeak: espeak_Cancel = %d", int(rc))
