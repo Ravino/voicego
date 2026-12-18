@@ -38,6 +38,10 @@ queue_size = 64
 sink_open_timeout_ms = 1500
 # pprof_addr: empty disables the pprof HTTP server.
 pprof_addr = ""
+# metrics_interval: cadence of the structured INFO "metrics snapshot" log line
+# (and of the final snapshot logged at shutdown). "0s" disables both.
+# Default "60s"; a negative value is rejected at startup.
+metrics_interval = "60s"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [transports.*] — listener configuration (Phase 3, FROZEN).
