@@ -34,13 +34,28 @@ VOICEGOD_TAGS ?= alsa_real,jack_real
 # /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
 VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
 
-.PHONY: all build test race vet lint fmt-check gate \
+# Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
+# that is removed on exit. The runtime test harnesses build stub plugins with
+# os.MkdirTemp("", "voicego*-bin-") and never delete them; this stops the
+# ~200 MB/run leak under /tmp and survives failed tests. The directory name is
+# kept short so AF_UNIX test sockets stay under the 107-byte path limit.
+TEST_TMP_ROOT ?= $(CURDIR)/build/tmp
+HERMETIC_RUN   = VOICEGO_TEST_TMP_ROOT="$(TEST_TMP_ROOT)" "$(CURDIR)/scripts/with_test_tmp.sh"
+FUZZTIME      ?= 5s
+BENCH_PKGS    ?= ./...
+# C callback/ringbuffer tests (scripts/run_ctest.sh): when a required native
+# header/lib is missing the suite is SKIPPED with an explicit message. Set
+# CTEST_STRICT=1 on a CI/release host to turn that skip into a failure.
+CTEST_STRICT  ?= 0
+
+.PHONY: all build test race ctest fuzz-smoke bench vet lint fmt-check gate \
+        real-prereqs \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
         engine-rhvoice engine-rhvoice-real install-engine-rhvoice \
         engine-piper engine-piper-real install-engine-piper \
         voicegod-real install-voicegod install \
-        verify-ldd clean
+        verify-ldd clean-test-tmp clean
 
 all: build
 
@@ -48,12 +63,45 @@ all: build
 build:
 	$(GO) build ./...
 
-## test / race / vet: standard gates.
+## test / race / vet: standard gates. Tests run with -shuffle=on so
+## order-dependent tests surface; race covers every pure-Go package (the
+## default stub build); scratch TMPDIR is isolated and cleaned per run.
 test:
-	$(GO) test ./...
+	$(HERMETIC_RUN) $(GO) test -shuffle=on ./...
 
 race:
-	$(GO) test -race ./internal/plugin/... ./internal/dispatch/... ./internal/server/... ./cmd/voicegod/... ./cmd/voicego-engine-espeak/... ./cmd/voicego-engine-espeak-ng/... ./cmd/voicego-engine-rhvoice/... ./cmd/voicego-engine-piper/...
+	$(HERMETIC_RUN) $(GO) test -race -shuffle=on ./...
+
+## real-prereqs: report host prerequisites for the real-tag builds (native dev
+## headers/libraries + sherpa module). Exit 0 when all are present, 3 when any
+## is missing (prerequisite-limited host, not a build/linkage failure), 2 on
+## usage/tool error. See scripts/check_native_prereqs.sh.
+real-prereqs:
+	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
+
+## ctest: run the C callback/ringbuffer tests in
+## cmd/voicego-engine-espeak and cmd/voicego-engine-espeak-ng with
+## `espeak_real,voicego_ctest` / `espeak_ng_real,voicego_ctest`. Each suite
+## requires its engine's dev header+lib; when absent it is SKIPPED with a
+## clear prerequisite message (never silently). CTEST_STRICT=1 makes a skipped
+## prerequisite suite fail (exit 3).
+ctest:
+	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
+
+## fuzz-smoke: short bounded fuzz runs for the SSIP parser and binary framing.
+## Not part of `gate` (a fuzz run is timed, not deterministic); run explicitly
+## or in CI on a schedule. FUZZTIME=5s per target by default.
+fuzz-smoke:
+	@set -e; \
+	for f in FuzzReaderTextDecode FuzzSplitCommand FuzzFramedReaderDecode; do \
+		echo "== fuzz $$f ($(FUZZTIME)) =="; \
+		$(HERMETIC_RUN) $(GO) test -run=^$$ -fuzz=^$$f$$ -fuzztime=$(FUZZTIME) ./internal/ssip; \
+	done
+
+## bench: simple benchmark wrapper (test-only benchmarks, no timing assertions).
+## perf-engineer owns baselines/benchstat comparisons; override BENCH_PKGS.
+bench:
+	$(HERMETIC_RUN) $(GO) test -run=^$$ -bench=. -benchmem $(BENCH_PKGS)
 
 vet:
 	$(GO) vet ./...
@@ -63,19 +111,44 @@ lint:
 	$$HOME/go/bin/golangci-lint run ./...
 
 fmt-check:
-	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
+	@out=$$(find . \( -path ./.git -o -path ./.toolchain -o -path ./.claude -o -path ./build \) -prune -o -name '*.go' -print | xargs gofmt -l); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
 
-## gate: the full Phase-4.10 gate (default + real compiles + tests + vet + fmt).
-## The classic-espeak (espeak_real) + espeak-ng (espeak_ng_real) compiles prove
-## the two colliding-symbol libraries each build into their OWN binary; the
-## whole-tree REAL_TAGS build proves all FOUR engines + sinks coexist (separate
-## processes, so no symbol clash).
-gate: build test vet fmt-check
-	$(GO) build -tags espeak_real ./cmd/voicego-engine-espeak
-	$(GO) build -tags espeak_ng_real ./cmd/voicego-engine-espeak-ng
-	$(GO) build -tags rhvoice_real ./cmd/voicego-engine-rhvoice
-	$(GO) build -tags piper_real ./cmd/voicego-engine-piper
-	$(GO) build -tags $(REAL_TAGS) ./...
+## gate: the full Phase-4.10 gate (default + ctest + real compiles + linkage
+## proof + tests + vet + fmt). Prerequisites: build, test, vet, fmt-check and
+## ctest (ctest skips a suite with a clear message when its host header/lib is
+## absent; CTEST_STRICT=1 makes that fail). The real-backend stage is
+## scripts/build_verify_ldd.sh: it builds each real-tag binary whose native
+## prerequisites are present and runs scripts/verify_ldd.sh, which ASSERTS the
+## hard linkage invariant on every binary that was built (any violation exits
+## 1). Missing native prerequisites are reported as SKIP/MISSING, not as a
+## linkage violation: that stage exits 3 and gate stops with a clear
+## "PREREQUISITE-LIMITED" message (run `make real-prereqs` for details). When
+## all prerequisites are present, the whole-tree REAL_TAGS build also proves
+## all FOUR engines + sinks coexist (separate processes, so no symbol clash).
+## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
+## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, pkg-config and the
+## sherpa-onnx Go module.
+gate: build test vet fmt-check ctest
+	@set -u; \
+	echo "== real-backend builds + linkage invariant =="; \
+	GO="$(GO)" VERIFY_BUILD="$(VERIFY_BUILD)" VOICEGOD_TAGS="$(VOICEGOD_TAGS)" \
+	    "$(CURDIR)/scripts/build_verify_ldd.sh"; rc=$$?; \
+	if [ $$rc -eq 1 ] || [ $$rc -eq 2 ]; then \
+	    echo "gate: FAILED (build error or linkage invariant violation; see FAIL/verify-ldd above)" >&2; \
+	    exit $$rc; \
+	fi; \
+	if [ $$rc -eq 3 ]; then \
+	    echo "gate: PREREQUISITE-LIMITED (exit 3): pure-Go gates and every buildable real binary passed;" >&2; \
+	    echo "gate: no linkage invariant violation was found, but full real-tag verification was skipped" >&2; \
+	    echo "gate: because native prerequisites are missing on this host. Run 'make real-prereqs'." >&2; \
+	    exit 3; \
+	fi; \
+	if [ $$rc -ne 0 ]; then \
+	    echo "gate: FAILED (unexpected verify-ldd exit $$rc)" >&2; \
+	    exit $$rc; \
+	fi; \
+	echo "== whole-tree REAL_TAGS build =="; \
+	$(GO) build -tags $(REAL_TAGS) ./... && echo "gate: all checks passed"
 
 ## engine-espeak: build the CLASSIC espeak plugin with the STUB backend (CI / no
 ## libespeak). DISTINCT binary from engine-espeak-ng — links libespeak.so.1, not -ng.
@@ -192,29 +265,22 @@ install: install-voicegod install-engine-espeak install-engine-espeak-ng \
 ## libonnxruntime — but NOT libespeak / libespeak-ng / librhvoice (disjointness
 ## across all four engines). voicegod's only CGO is the audio stack
 ## (asound/jack/samplerate).
+## verify-ldd asserts that voicegod links NO TTS library and each engine plugin
+## links only its own TTS library. scripts/build_verify_ldd.sh builds each
+## binary when its native prerequisites are present and calls
+## scripts/verify_ldd.sh, which exits 0 (all verified), 1 (linkage violation or
+## build failure), 2 (usage/tool) or 3 (prerequisite-limited: some binaries
+## could not be built; every built binary passed). Combined gate handling of
+## exit 3 is in the `gate` recipe above.
 verify-ldd:
 	@mkdir -p $(VERIFY_BUILD)
-	@$(GO) build -tags $(REAL_TAGS) -o $(VERIFY_BUILD)/voicegod-ldd ./cmd/voicegod
-	@$(GO) build -tags espeak_real -o $(VERIFY_BUILD)/voicego-engine-espeak-ldd ./cmd/voicego-engine-espeak
-	@$(GO) build -tags espeak_ng_real -o $(VERIFY_BUILD)/voicego-engine-espeak-ng-ldd ./cmd/voicego-engine-espeak-ng
-	@$(GO) build -tags rhvoice_real -o $(VERIFY_BUILD)/voicego-engine-rhvoice-ldd ./cmd/voicego-engine-rhvoice
-	@$(GO) build -tags piper_real -o $(VERIFY_BUILD)/voicego-engine-piper-ldd ./cmd/voicego-engine-piper
-	@echo "voicegod libespeak/espeak-ng links (want NONE):"; ldd $(VERIFY_BUILD)/voicegod-ldd | grep -i espeak || echo "  none (GOOD)"
-	@echo "voicegod librhvoice links (want NONE):"; ldd $(VERIFY_BUILD)/voicegod-ldd | grep -i rhvoice || echo "  none (GOOD)"
-	@echo "voicegod sherpa/onnx links (want NONE):"; ldd $(VERIFY_BUILD)/voicegod-ldd | grep -iE 'sherpa|onnx' || echo "  none (GOOD)"
-	@echo "voicegod audio CGO links (want asound/jack/samplerate):"; ldd $(VERIFY_BUILD)/voicegod-ldd | grep -iE 'asound|jack|samplerate' || echo "  none"
-	@echo "CLASSIC espeak plugin libespeak links (want libespeak.so.1, NOT -ng):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ldd | grep -i espeak || echo "  NONE (BAD)"
-	@echo "CLASSIC espeak plugin libespeak-NG links (want NONE — mislink check):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ldd | grep -i 'espeak-ng' || echo "  none (GOOD)"
-	@echo "CLASSIC espeak plugin sherpa/onnx links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ldd | grep -iE 'sherpa|onnx' || echo "  none (GOOD)"
-	@echo "espeak-ng plugin libespeak links (want libespeak-ng):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ng-ldd | grep -i espeak || echo "  NONE (BAD)"
-	@echo "espeak-ng plugin librhvoice links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ng-ldd | grep -i rhvoice || echo "  none (GOOD)"
-	@echo "espeak-ng plugin sherpa/onnx links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-espeak-ng-ldd | grep -iE 'sherpa|onnx' || echo "  none (GOOD)"
-	@echo "rhvoice plugin librhvoice links (want libRHVoice):"; ldd $(VERIFY_BUILD)/voicego-engine-rhvoice-ldd | grep -i rhvoice || echo "  NONE (BAD)"
-	@echo "rhvoice plugin libespeak links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-rhvoice-ldd | grep -i espeak || echo "  none (GOOD)"
-	@echo "rhvoice plugin sherpa/onnx links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-rhvoice-ldd | grep -iE 'sherpa|onnx' || echo "  none (GOOD)"
-	@echo "piper plugin sherpa/onnx links (want libsherpa-onnx-c-api + libonnxruntime):"; ldd $(VERIFY_BUILD)/voicego-engine-piper-ldd | grep -iE 'sherpa|onnx' || echo "  NONE (BAD)"
-	@echo "piper plugin libespeak/espeak-ng links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-piper-ldd | grep -i espeak || echo "  none (GOOD)"
-	@echo "piper plugin librhvoice links (want NONE):"; ldd $(VERIFY_BUILD)/voicego-engine-piper-ldd | grep -i rhvoice || echo "  none (GOOD)"
+	@GO="$(GO)" VERIFY_BUILD="$(VERIFY_BUILD)" VOICEGOD_TAGS="$(VOICEGOD_TAGS)" \
+	    "$(CURDIR)/scripts/build_verify_ldd.sh"
+
+## clean-test-tmp: remove stale harness scratch dirs (default: older than 30m;
+## CLEAN_ARGS=--all overrides). Safe for concurrent test runs by default.
+clean-test-tmp:
+	@"$(CURDIR)/scripts/clean_test_tmp.sh" $(CLEAN_ARGS)
 
 clean:
 	rm -f voicegod voicego-engine-espeak voicego-engine-espeak-ng voicego-engine-rhvoice voicego-engine-piper
