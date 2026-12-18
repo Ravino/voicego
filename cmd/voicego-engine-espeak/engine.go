@@ -672,7 +672,7 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 		return
 	}
 
-	np := mapParams(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume())
+	np := mapParamsWithRate(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume(), e.cfg.rateAxis)
 	if err := e.backend.setParams(np); err != nil {
 		e.disarmCancel(cmd)
 		cmd.readyErr <- err
