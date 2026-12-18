@@ -106,10 +106,11 @@ tokenizer (`SplitCommand`) and verb handler — every non-SPEAK verb is
 dispatched by the **identical** code path as text mode. There is no per-verb
 binary code.
 
-- An empty command frame (`L == 0`) maps to the empty command line `""`, which
-  the existing handler treats as `ERR NO COMMAND` — identical to a text-mode
-  empty line. (Readers return a non-nil empty payload, so `payload[0]` is never
-  indexed.)
+- An empty command frame (`L == 0`) is answered with a framed
+  `411 ERR NO COMMAND` and the session remains usable. This differs from
+  text mode, where an empty line is ignored without a reply: a binary client
+  waiting on a reply to its zero-length frame would otherwise hang. (Readers
+  return a non-nil empty payload, so `payload[0]` is never indexed.)
 
 ### Example: `SET self RATE 50`
 
