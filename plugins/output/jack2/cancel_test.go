@@ -278,8 +278,84 @@ func TestCancelDrainsResidualBeforeReturn(t *testing.T) {
 	}
 }
 
+// TestCancelAfterCancelledDrainDiscardsResidual pins the M1 follow-up: when a
+// Drain is cancelled by ctx, serveDrain's defer clears streaming and active
+// while residual audio may still sit in the ring. The dispatcher then calls
+// Sink.Cancel; that Cancel must still run the RT-side discard barrier (not
+// early-return because streaming is now false), so the cancelled utterance's
+// tail cannot be replayed in front of the next Write.
+func TestCancelAfterCancelledDrainDiscardsResidual(t *testing.T) {
+	p := newTestPlugin(t)
+	cfg := sink.OutputConfig{Name: "jack2", Extra: map[string]any{
+		"ring_periods":     64,
+		"max_chunk_frames": 8192,
+	}}
+	s, _, err := p.Open(t.Context(), cfg, defaultPCM())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	stub := stubFromSink(t, s)
+	setStubFastTick(stub, true)
+
+	// Keep the RT thread pinned so the ring holds residual and Drain's barrier
+	// parks until its ctx fires.
+	setStubPinned(stub, true)
+	pcm := makeSilenceS16(22050 * 30 / 1000)
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if stubPending(stub) == 0 {
+		t.Fatal("expected residual in ring after Write")
+	}
+
+	// Cancel the Drain while it is waiting for the ring to empty.
+	dctx, dcancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		dcancel()
+	}()
+	derr := s.Drain(dctx)
+	dcancel()
+	if !errors.Is(derr, context.Canceled) {
+		t.Fatalf("Drain err=%v want context.Canceled", derr)
+	}
+	if stubPending(stub) == 0 {
+		t.Fatal("test precondition: cancelled Drain unexpectedly emptied the pinned ring")
+	}
+
+	// Unpin the RT thread, then issue the dispatcher's post-cancel Cancel. It
+	// must observe the residual, wait for the RT idle-discard to drain it, and
+	// leave the sink clean for the next utterance.
+	discBefore := getStubIdleDiscards(stub)
+	setStubPinned(stub, false)
+
+	start := time.Now()
+	if err := s.Cancel(context.Background()); err != nil {
+		t.Fatalf("Cancel after cancelled Drain: %v", err)
+	}
+	elapsed := time.Since(start)
+	if pend := stubPending(stub); pend != 0 {
+		t.Fatalf("Cancel after cancelled Drain returned with %d bytes still queued", pend)
+	}
+	if getStubIdleDiscards(stub) <= discBefore {
+		t.Fatal("Cancel after cancelled Drain did not wait for RT-idle discard")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Cancel after cancelled Drain took %s; bounded wait did not release", elapsed)
+	}
+
+	// The next utterance must re-arm cleanly on the emptied ring.
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("post-cancel Write: %v", err)
+	}
+	if !getStubActive(stub) {
+		t.Fatal("post-cancel Write did not re-arm the active flag")
+	}
+}
+
 // TestCancelOnIdleNoBlock confirms Cancel on a writer that has never
-// streamed (or has already drained) is a fast no-op — the !streaming
+// streamed (or has already drained) is a fast no-op — the empty-ring
 // short-circuit must come BEFORE the discard wait.
 func TestCancelOnIdleNoBlock(t *testing.T) {
 	p := newTestPlugin(t)
