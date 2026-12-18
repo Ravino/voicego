@@ -11,7 +11,7 @@
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
 # its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
 # plugin reads + parses it before completing the go-plugin handshake. Point your
-# voicegod.toml [[engines.engine]].config at a copy of this file (the matching
+# voicego.toml [[engines.engine]].config at a copy of this file (the matching
 # engine name is "espeak" — see voicego.toml.example).
 #
 # Every key is optional with a documented default; an empty/absent file yields a
