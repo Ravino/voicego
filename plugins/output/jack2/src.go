@@ -63,15 +63,14 @@ type resampler interface {
 
 // minSupportedInputRate is the lowest engine input PCM rate the JACK sink
 // is sized to resample FROM (Variant C). The current engine lineup is
-// piper 16000, espeak-ng 22050, rhvoice 24000; piper's 16000 Hz is the
-// floor. Output buffers (writer.monoOut/stereoOut and the SRC's C outBuf)
-// are sized at Open for this worst case so a per-utterance setInputRate to
-// any supported rate never overruns a fixed buffer — keeping the writer
-// zero-alloc on the hot path regardless of which engine streams. An input
-// rate below this floor would still resample correctly but could overrun
-// the preallocated output buffer; serveWrite's nOut > buffer guard turns
-// that into a clean error rather than memory corruption.
-const minSupportedInputRate = 16000
+// piper 16000, espeak-ng 22050, rhvoice 24000; we size for 8000 Hz so lower
+// rates (8 kHz telephony, 11.025 kHz) also work. Output buffers
+// (writer.monoOut/stereoOut and the SRC's C outBuf) are sized at Open for
+// this worst case so a per-utterance setInputRate to any supported rate
+// stays zero-alloc on the hot path. A rate below this floor still resamples
+// for chunks that fit; if the fixed output buffer fills, process returns an
+// error rather than silently dropping unconsumed input.
+const minSupportedInputRate = 8000
 
 // maxOutSamples returns the worst-case output sample count for an SRC
 // run of nIn input samples converting from srcRate to dstRate. The
