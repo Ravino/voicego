@@ -400,13 +400,17 @@ func configFileReadable(path string) error {
 }
 
 // validateServerSettings enforces non-negative process-level limits. Zero
-// means "use the built-in default" for queue_size and sink_open_timeout_ms.
+// means "use the built-in default" for queue_size and sink_open_timeout_ms;
+// for metrics_interval zero explicitly disables periodic reporting.
 func validateServerSettings(s ServerSection, errs *ConfigError) {
 	if s.QueueSize < 0 {
 		errs.add("server.queue_size", "must be >= 0")
 	}
 	if s.SinkOpenTimeoutMS < 0 {
 		errs.add("server.sink_open_timeout_ms", "must be >= 0")
+	}
+	if s.MetricsIntervalDur < 0 {
+		errs.add("server.metrics_interval", "must be >= 0 (0s disables periodic metrics logging)")
 	}
 }
 

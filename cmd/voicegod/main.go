@@ -39,6 +39,7 @@ import (
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/safego"
 	"voicego/internal/server"
@@ -125,6 +126,11 @@ func run(cfgPath string, grace time.Duration) error {
 		return fmt.Errorf("voicegod: validate config %s: %w", cfgPath, err)
 	}
 
+	// Process-local metrics registry (SPEC §10 / observability foundation).
+	// Constructed here and injected into the router adapter, dispatcher, server
+	// and /metrics endpoint; nil-safe everywhere so tests can omit it.
+	metricsReg := metrics.New()
+
 	// v2 (Phase 4.4): construct the engine-plugin supervisor from [engines] and
 	// route SPEAK to gRPC engine plugins. The in-process engine.Engine path
 	// (internal/engine, plugins/speech/*) is SUPERSEDED — main no longer builds
@@ -171,7 +177,15 @@ func run(cfgPath string, grace time.Duration) error {
 	}
 	// Supervisor shutdown is sequenced in the drain phase below (after the
 	// server stops accepting + the dispatcher drains in-flight SPEAK).
-	router := routerAdapter{sup: supervisor}
+	excl := newExclusionTracker()
+	for _, name := range supervisor.Engines() {
+		if st, ok := supervisor.State(name); ok && st == enginehost.StateExcluded {
+			if excl.note(name) {
+				metricsReg.EngineExclusion()
+			}
+		}
+	}
+	router := routerAdapter{sup: supervisor, metrics: metricsReg, excl: excl}
 
 	// Build the sinks map. v2 (Phase 4.5): sinks stay IN-PROCESS (RT timing;
 	// no subprocess jitter) but now sit behind pkg/api/sink.Plugin, obtained
@@ -215,6 +229,7 @@ func run(cfgPath string, grace time.Duration) error {
 		SinkFactory: func(module string) (apisink.Plugin, error) {
 			return sinkfactory.New(module, logger)
 		},
+		Metrics: metricsReg,
 	}, logger)
 	if err != nil {
 		shutdownSupervisor(rootCtx, supervisor, logger)
@@ -269,6 +284,7 @@ func run(cfgPath string, grace time.Duration) error {
 	// OUTPUT_MODULE read the supervisor's cached snapshots (§7.6). Set BEFORE
 	// Serve so every session goroutine observes it (happens-before edge).
 	srv.SetEngineDirectory(engineDirAdapter{sup: supervisor})
+	srv.SetMetrics(metricsReg)
 
 	// mTLS watchers + SIGHUP. Start the cert/revoked watchers now that the
 	// server is bound, and wire SIGHUP to the SAME reload path the watchers
@@ -322,16 +338,10 @@ func run(cfgPath string, grace time.Duration) error {
 	// anonymous goroutine returns when http.Server.Serve exits.
 	var pprofShutdown func(context.Context) error
 	if addr := loaded.Root.Server.PprofAddr; addr != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/debug/pprof/", pprof.Index)
-		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 		// BUG 2 wedge diagnostic endpoint (2026-06-05): one-shot snapshot
 		// of dispatcher counters the probe needs to localise the wedge
 		// MECHANISM (vs SLOT-leak vs stream-Recv-stuck vs handoff).
-		mux.HandleFunc("/debug/wedge", func(w http.ResponseWriter, r *http.Request) {
+		mux := newDebugMux(metricsReg, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			fmt.Fprintf(w, "streams_in_flight=%d\n", disp.StreamsInFlight())
 			fmt.Fprintf(w, "active_triples=%d\n", disp.ActiveTriplesPublic())
@@ -378,6 +388,18 @@ func run(cfgPath string, grace time.Duration) error {
 		slog.Int("engines", len(supervisor.Engines())),
 		slog.Int("sinks", len(sinks)))
 
+	// Periodic metrics summary reporter. Logs one INFO "metrics snapshot" line
+	// per interval and a final snapshot when stopped in the drain phase.
+	// Disabled when [server].metrics_interval = "0s" (zero duration).
+	reporter := startMetricsReporter(metricsReg, logger, loaded.Root.Server.MetricsIntervalDur)
+	defer func() {
+		// Early-exit safety net; the main path below stops the reporter
+		// under the shutdown grace context.
+		ctx, cancel := context.WithTimeout(context.Background(), metricsReporterStopTimeout)
+		defer cancel()
+		reporter.stop(ctx)
+	}()
+
 	// Server.Serve owns the accept loop. Owner: main. Stop:
 	// server.Shutdown (called from the shutdown sequence below).
 	// Observation point: serveErr chan receives the return value.
@@ -422,6 +444,12 @@ func run(cfgPath string, grace time.Duration) error {
 	logger.Info("voicegod: stopping engine supervisor")
 	shutdownSupervisor(graceCtx, supervisor, logger)
 
+	// Final metrics snapshot: stop the reporter now that the server and
+	// dispatcher have drained so the final line reflects the end state.
+	// Bounded by the remaining shutdown grace so a blocked slog writer cannot
+	// hang shutdown.
+	reporter.stop(graceCtx)
+
 	if pprofShutdown != nil {
 		logger.Info("voicegod: stopping pprof")
 		if err := pprofShutdown(graceCtx); err != nil {
@@ -438,6 +466,64 @@ func run(cfgPath string, grace time.Duration) error {
 
 	logger.Info("voicegod: stopped")
 	return nil
+}
+
+// newDebugMux builds the optional HTTP debug mux served on [server].pprof_addr:
+// Prometheus /metrics, /debug/pprof/* and an optional /debug/wedge handler.
+func newDebugMux(reg *metrics.Registry, wedge http.HandlerFunc) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", reg)
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	if wedge != nil {
+		mux.HandleFunc("/debug/wedge", wedge)
+	}
+	return mux
+}
+
+// metricsReporterStopTimeout bounds the early-exit wait for the metrics
+// reporter's final snapshot so a blocked slog writer cannot hang shutdown.
+const metricsReporterStopTimeout = time.Second
+
+// metricsReporter owns the optional periodic metrics reporter goroutine.
+type metricsReporter struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// startMetricsReporter starts the periodic reporter for interval > 0 and
+// returns nil when reporting is disabled.
+func startMetricsReporter(reg *metrics.Registry, logger *slog.Logger, interval time.Duration) *metricsReporter {
+	if interval <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	reporter := &metrics.Reporter{Metrics: reg, Logger: logger, Interval: interval}
+	go func() {
+		defer close(done)
+		defer safego.Recover(logger, "voicegod.metrics_reporter", nil)
+		reporter.Run(ctx)
+	}()
+	logger.Info("voicegod: metrics reporter started", slog.Duration("interval", interval))
+	return &metricsReporter{cancel: cancel, done: done}
+}
+
+// stop cancels the reporter and waits for its final snapshot to be logged,
+// bounded by ctx. Safe to call on nil and more than once.
+func (r *metricsReporter) stop(ctx context.Context) {
+	if r == nil || r.cancel == nil {
+		return
+	}
+	r.cancel()
+	r.cancel = nil
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+	}
 }
 
 // buildListeners turns the loaded config into the concrete server.Listener

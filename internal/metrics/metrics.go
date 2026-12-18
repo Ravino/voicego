@@ -1,0 +1,560 @@
+// Package metrics provides a small, dependency-free, allocation-free runtime
+// metrics registry for voicegod.
+//
+// Design constraints:
+//   - No package-level mutable state: callers construct a Registry and inject
+//     it into the components they want to observe. A nil *Registry is a safe
+//     no-op so wiring is optional in tests.
+//   - The hot paths (counter increment, gauge add, histogram observe) use only
+//     sync/atomic operations and pre-allocated fixed-size storage; no locks,
+//     no map lookups and no allocations.
+//   - Latency histograms use a fixed exponential bucket set. Snapshots expose
+//     cumulative bucket counts plus min/max/sum/count and approximate
+//     percentiles (bucket upper bound clamped to max).
+package metrics
+
+import (
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+// Verb identifies the SSIP verb that admitted a request. The fixed enum keeps
+// the accepted-by-verb counter array allocation-free on the hot path.
+type Verb int
+
+const (
+	// VerbSpeak is the SSIP SPEAK verb.
+	VerbSpeak Verb = iota
+	// VerbChar is the SSIP CHAR verb.
+	VerbChar
+	// VerbKey is the SSIP KEY verb.
+	VerbKey
+	// VerbSoundIcon is the SSIP SOUND_ICON verb.
+	VerbSoundIcon
+	verbCount
+)
+
+// String returns the canonical label for v ("SPEAK", "CHAR", ...).
+func (v Verb) String() string {
+	switch v {
+	case VerbSpeak:
+		return "SPEAK"
+	case VerbChar:
+		return "CHAR"
+	case VerbKey:
+		return "KEY"
+	case VerbSoundIcon:
+		return "SOUND_ICON"
+	default:
+		return "unknown"
+	}
+}
+
+// ErrorClass groups request failures by cause. The fixed enum keeps the
+// failed-by-class counter array allocation-free.
+type ErrorClass int
+
+const (
+	// ErrorInternal is an unclassified local failure (e.g. a panic).
+	ErrorInternal ErrorClass = iota
+	// ErrorEngineDead means the target engine is DEAD (restart budget spent).
+	ErrorEngineDead
+	// ErrorEngineExcluded means the target engine was excluded at validation.
+	ErrorEngineExcluded
+	// ErrorEngineWedge means stream.Recv exceeded the wedge deadline.
+	ErrorEngineWedge
+	// ErrorSynthesize means EnsureReady/Synthesize/stream failed.
+	ErrorSynthesize
+	// ErrorSink means opening, writing to or draining the audio sink failed.
+	ErrorSink
+	// ErrorFormatMismatch means the engine/sink PCM format was incompatible.
+	ErrorFormatMismatch
+	errorClassCount
+)
+
+// String returns the canonical label for c.
+func (c ErrorClass) String() string {
+	switch c {
+	case ErrorInternal:
+		return "internal"
+	case ErrorEngineDead:
+		return "engine_dead"
+	case ErrorEngineExcluded:
+		return "engine_excluded"
+	case ErrorEngineWedge:
+		return "engine_wedge"
+	case ErrorSynthesize:
+		return "synthesize"
+	case ErrorSink:
+		return "sink"
+	case ErrorFormatMismatch:
+		return "format_mismatch"
+	default:
+		return "unknown"
+	}
+}
+
+// Counter is a monotonic uint64 counter. Safe for concurrent use.
+type Counter struct {
+	v atomic.Uint64
+}
+
+// Inc adds one.
+func (c *Counter) Inc() { c.v.Add(1) }
+
+// Add adds delta.
+func (c *Counter) Add(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	c.v.Add(delta)
+}
+
+// Load returns the current value.
+func (c *Counter) Load() uint64 { return c.v.Load() }
+
+// Gauge is an int64 gauge. Safe for concurrent use.
+type Gauge struct {
+	v atomic.Int64
+}
+
+// Add adds delta to the gauge.
+func (g *Gauge) Add(delta int64) {
+	if delta == 0 {
+		return
+	}
+	g.v.Add(delta)
+}
+
+// Set stores v.
+func (g *Gauge) Set(v int64) { g.v.Store(v) }
+
+// Load returns the current value.
+func (g *Gauge) Load() int64 { return g.v.Load() }
+
+// Histogram is a lock-free latency histogram with fixed upper bounds. Observe
+// is allocation-free; Snapshot allocates the exported copy.
+type Histogram struct {
+	bounds []int64         // nanosecond upper bounds, strictly increasing
+	counts []atomic.Uint64 // len(bounds)+1; last is the +Inf overflow bucket
+	count  atomic.Uint64
+	sum    atomic.Uint64 // nanoseconds
+	min    atomic.Int64  // nanoseconds; math.MaxInt64 when empty
+	max    atomic.Int64  // nanoseconds
+}
+
+// init resets h to an empty histogram with the supplied bounds. Call once
+// before the histogram is shared; not safe concurrently with Observe.
+func (h *Histogram) init(bounds []time.Duration) {
+	h.bounds = make([]int64, len(bounds))
+	for i, b := range bounds {
+		h.bounds[i] = int64(b)
+	}
+	h.counts = make([]atomic.Uint64, len(bounds)+1)
+	h.count.Store(0)
+	h.sum.Store(0)
+	h.min.Store(math.MaxInt64)
+	h.max.Store(0)
+}
+
+// Observe records one duration. Negative durations are clamped to zero.
+func (h *Histogram) Observe(d time.Duration) {
+	ns := int64(d)
+	if ns < 0 {
+		ns = 0
+	}
+	// Binary search for the first bound >= ns; fall through to +Inf.
+	idx := len(h.bounds)
+	lo, hi := 0, len(h.bounds)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if ns <= h.bounds[mid] {
+			idx = mid
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	h.counts[idx].Add(1)
+	h.count.Add(1)
+	h.sum.Add(uint64(ns))
+	for {
+		cur := h.min.Load()
+		if ns >= cur || h.min.CompareAndSwap(cur, ns) {
+			break
+		}
+	}
+	for {
+		cur := h.max.Load()
+		if ns <= cur || h.max.CompareAndSwap(cur, ns) {
+			break
+		}
+	}
+}
+
+// BucketCount is one cumulative histogram bucket in a snapshot.
+type BucketCount struct {
+	// UpperBound is the inclusive upper bound of the bucket.
+	UpperBound time.Duration
+	// Cumulative is the number of observations <= UpperBound.
+	Cumulative uint64
+}
+
+// HistogramSnapshot is a consistent-enough copy of a Histogram's counters.
+type HistogramSnapshot struct {
+	Count   uint64
+	Sum     time.Duration
+	Min     time.Duration
+	Max     time.Duration
+	Buckets []BucketCount // cumulative, in increasing bound order
+}
+
+// Quantile returns an approximate quantile (0..1) from the fixed buckets.
+// The estimate is the upper bound of the first bucket whose cumulative count
+// reaches the rank, clamped to [Min, Max]. Returns 0 when Count is 0.
+func (h HistogramSnapshot) Quantile(q float64) time.Duration {
+	if h.Count == 0 {
+		return 0
+	}
+	if q <= 0 {
+		return h.Min
+	}
+	if q >= 1 {
+		return h.Max
+	}
+	rank := uint64(math.Ceil(q * float64(h.Count)))
+	if rank == 0 {
+		rank = 1
+	}
+	for _, b := range h.Buckets {
+		if b.Cumulative >= rank {
+			upper := b.UpperBound
+			if upper > h.Max {
+				upper = h.Max
+			}
+			if upper < h.Min {
+				upper = h.Min
+			}
+			return upper
+		}
+	}
+	return h.Max
+}
+
+func (h *Histogram) snapshot() HistogramSnapshot {
+	cnt := h.count.Load()
+	hs := HistogramSnapshot{
+		Count: cnt,
+		Sum:   time.Duration(h.sum.Load()),
+	}
+	if cnt > 0 {
+		hs.Min = time.Duration(h.min.Load())
+		hs.Max = time.Duration(h.max.Load())
+	}
+	hs.Buckets = make([]BucketCount, 0, len(h.bounds)+1)
+	var cum uint64
+	for i := range h.counts {
+		cum += h.counts[i].Load()
+		upper := time.Duration(0)
+		if i < len(h.bounds) {
+			upper = time.Duration(h.bounds[i])
+		} else {
+			// +Inf bucket: expose the largest observed value as its upper bound
+			// in the snapshot. The Prometheus exporter labels this bucket +Inf.
+			upper = hs.Max
+		}
+		hs.Buckets = append(hs.Buckets, BucketCount{UpperBound: upper, Cumulative: cum})
+	}
+	return hs
+}
+
+// VerbCounts holds accepted-request totals by verb.
+type VerbCounts struct {
+	Speak     uint64
+	Char      uint64
+	Key       uint64
+	SoundIcon uint64
+}
+
+// Total returns the sum of all verb counts.
+func (v VerbCounts) Total() uint64 {
+	return v.Speak + v.Char + v.Key + v.SoundIcon
+}
+
+// ErrorCounts holds failed-request totals by error class.
+type ErrorCounts struct {
+	Internal       uint64
+	EngineDead     uint64
+	EngineExcluded uint64
+	EngineWedge    uint64
+	Synthesize     uint64
+	Sink           uint64
+	FormatMismatch uint64
+}
+
+// Total returns the sum of all error-class counts.
+func (e ErrorCounts) Total() uint64 {
+	return e.Internal + e.EngineDead + e.EngineExcluded + e.EngineWedge +
+		e.Synthesize + e.Sink + e.FormatMismatch
+}
+
+// Snapshot is a point-in-time copy of every metric in a Registry.
+type Snapshot struct {
+	SessionsConnected uint64
+	SessionsActive    int64
+
+	RequestsAccepted  VerbCounts
+	RequestsCompleted uint64
+	RequestsCancelled uint64
+	RequestsFailed    ErrorCounts
+
+	EngineRestarts   uint64
+	EngineExclusions uint64
+
+	SinkOpensOK   uint64
+	SinkOpensFail uint64
+
+	AudioBytesWritten uint64
+
+	QueueDepth      int64
+	QueueRejections uint64
+
+	QueueDwell HistogramSnapshot
+	FirstChunk HistogramSnapshot
+	Total      HistogramSnapshot
+}
+
+// Registry is the process-local metrics collector. Construct with New and
+// inject the pointer into servers, dispatchers and adapters. All methods are
+// safe for concurrent use and nil-safe (a nil *Registry records nothing).
+type Registry struct {
+	sessionsConnected Counter
+	sessionsActive    Gauge
+
+	requestsAccepted  [verbCount]Counter
+	requestsCompleted Counter
+	requestsCancelled Counter
+	requestsFailed    [errorClassCount]Counter
+
+	engineRestarts   Counter
+	engineExclusions Counter
+
+	sinkOpensOK   Counter
+	sinkOpensFail Counter
+
+	audioBytesWritten Counter
+
+	queueDepth      Gauge
+	queueRejections Counter
+
+	queueDwell Histogram
+	firstChunk Histogram
+	total      Histogram
+}
+
+// New constructs an empty Registry. It allocates all counters and histograms
+// up front; subsequent hot-path updates allocate nothing.
+func New() *Registry {
+	r := &Registry{}
+	r.queueDwell.initSeconds()
+	r.firstChunk.initSeconds()
+	r.total.initSeconds()
+	return r
+}
+
+func (h *Histogram) initSeconds() {
+	h.init([]time.Duration{
+		time.Millisecond,
+		2500 * time.Microsecond,
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		25 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2500 * time.Millisecond,
+		5 * time.Second,
+		10 * time.Second,
+		30 * time.Second,
+	})
+}
+
+// SessionConnected records a newly admitted client session and increments the
+// active-session gauge.
+func (r *Registry) SessionConnected() {
+	if r == nil {
+		return
+	}
+	r.sessionsConnected.Inc()
+	r.sessionsActive.Add(1)
+}
+
+// SessionDisconnected decrements the active-session gauge.
+func (r *Registry) SessionDisconnected() {
+	if r == nil {
+		return
+	}
+	r.sessionsActive.Add(-1)
+}
+
+// RequestAccepted records a request admitted to the dispatcher for verb.
+func (r *Registry) RequestAccepted(verb Verb) {
+	if r == nil || verb < 0 || verb >= verbCount {
+		return
+	}
+	r.requestsAccepted[verb].Inc()
+}
+
+// RequestCompleted records a request that reached END.
+func (r *Registry) RequestCompleted() {
+	if r == nil {
+		return
+	}
+	r.requestsCompleted.Inc()
+}
+
+// RequestCancelled records a request that ended in CANCELLED (or was dropped
+// when its session disconnected).
+func (r *Registry) RequestCancelled() {
+	if r == nil {
+		return
+	}
+	r.requestsCancelled.Inc()
+}
+
+// RequestFailed records a request that ended in an error of class c.
+func (r *Registry) RequestFailed(c ErrorClass) {
+	if r == nil || c < 0 || c >= errorClassCount {
+		return
+	}
+	r.requestsFailed[c].Inc()
+}
+
+// EngineRestart records an engine restart (wedge-triggered).
+func (r *Registry) EngineRestart() {
+	if r == nil {
+		return
+	}
+	r.engineRestarts.Inc()
+}
+
+// EngineExclusion records an engine exclusion.
+func (r *Registry) EngineExclusion() {
+	if r == nil {
+		return
+	}
+	r.engineExclusions.Inc()
+}
+
+// SinkOpenOK records a successful sink open.
+func (r *Registry) SinkOpenOK() {
+	if r == nil {
+		return
+	}
+	r.sinkOpensOK.Inc()
+}
+
+// SinkOpenFail records a failed sink open.
+func (r *Registry) SinkOpenFail() {
+	if r == nil {
+		return
+	}
+	r.sinkOpensFail.Inc()
+}
+
+// AudioBytesWritten records PCM bytes successfully handed to the sink.
+func (r *Registry) AudioBytesWritten(n int) {
+	if r == nil || n <= 0 {
+		return
+	}
+	r.audioBytesWritten.Add(uint64(n))
+}
+
+// QueueDepthAdd adjusts the current queue-depth gauge by delta.
+func (r *Registry) QueueDepthAdd(delta int64) {
+	if r == nil {
+		return
+	}
+	r.queueDepth.Add(delta)
+}
+
+// QueueRejected records one Enqueue rejection because the triple queue was
+// full.
+func (r *Registry) QueueRejected() {
+	if r == nil {
+		return
+	}
+	r.queueRejections.Inc()
+}
+
+// ObserveQueueDwell records enqueue-to-worker-pickup latency.
+func (r *Registry) ObserveQueueDwell(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.queueDwell.Observe(d)
+}
+
+// ObserveFirstChunk records enqueue-to-first-successful-sink-write latency
+// (the first non-empty PCM chunk handed to the audio device).
+func (r *Registry) ObserveFirstChunk(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.firstChunk.Observe(d)
+}
+
+// ObserveTotal records enqueue-to-END latency.
+func (r *Registry) ObserveTotal(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.total.Observe(d)
+}
+
+// Snapshot returns a point-in-time copy of all metrics.
+func (r *Registry) Snapshot() Snapshot {
+	if r == nil {
+		return Snapshot{}
+	}
+	var s Snapshot
+	s.SessionsConnected = r.sessionsConnected.Load()
+	s.SessionsActive = r.sessionsActive.Load()
+
+	s.RequestsAccepted = VerbCounts{
+		Speak:     r.requestsAccepted[VerbSpeak].Load(),
+		Char:      r.requestsAccepted[VerbChar].Load(),
+		Key:       r.requestsAccepted[VerbKey].Load(),
+		SoundIcon: r.requestsAccepted[VerbSoundIcon].Load(),
+	}
+	s.RequestsCompleted = r.requestsCompleted.Load()
+	s.RequestsCancelled = r.requestsCancelled.Load()
+	s.RequestsFailed = ErrorCounts{
+		Internal:       r.requestsFailed[ErrorInternal].Load(),
+		EngineDead:     r.requestsFailed[ErrorEngineDead].Load(),
+		EngineExcluded: r.requestsFailed[ErrorEngineExcluded].Load(),
+		EngineWedge:    r.requestsFailed[ErrorEngineWedge].Load(),
+		Synthesize:     r.requestsFailed[ErrorSynthesize].Load(),
+		Sink:           r.requestsFailed[ErrorSink].Load(),
+		FormatMismatch: r.requestsFailed[ErrorFormatMismatch].Load(),
+	}
+
+	s.EngineRestarts = r.engineRestarts.Load()
+	s.EngineExclusions = r.engineExclusions.Load()
+
+	s.SinkOpensOK = r.sinkOpensOK.Load()
+	s.SinkOpensFail = r.sinkOpensFail.Load()
+
+	s.AudioBytesWritten = r.audioBytesWritten.Load()
+
+	s.QueueDepth = r.queueDepth.Load()
+	s.QueueRejections = r.queueRejections.Load()
+
+	s.QueueDwell = r.queueDwell.snapshot()
+	s.FirstChunk = r.firstChunk.snapshot()
+	s.Total = r.total.snapshot()
+	return s
+}

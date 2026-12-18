@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"voicego/internal/metrics"
 	"voicego/internal/types"
 	apisink "voicego/pkg/api/sink"
 	apitypes "voicego/pkg/api/types"
@@ -87,6 +88,11 @@ type Request struct {
 	Spelling    bool
 	Events      EventSink
 	MessageID   types.MessageID
+
+	// enqueuedAt is stamped by Enqueue and used to measure queue dwell,
+	// first-chunk latency and total request latency. Unexported: callers do not
+	// set it.
+	enqueuedAt time.Time
 }
 
 // EventSink delivers SSIP-shaped lifecycle events back to the owning
@@ -121,6 +127,10 @@ type Config struct {
 	// most 850 ms, so 1.5 s never cuts a working open short yet keeps the wait
 	// short enough for a client to fall back to another speech service.
 	SinkOpenTimeout time.Duration
+	// Metrics is the optional metrics registry the dispatcher updates
+	// (queue depth/rejections, sink opens, audio bytes, engine wedge restarts,
+	// latency histograms). nil disables recording.
+	Metrics *metrics.Registry
 }
 
 const (
@@ -159,6 +169,9 @@ type Dispatcher struct {
 	// sinkCache holds opened sinks keyed by (output module, format)
 	// so identical triples share one backend instance.
 	sinkCache *sinkCache
+
+	// metrics is the optional registry injected via Config.Metrics; nil-safe.
+	metrics *metrics.Registry
 
 	// streamsInFlight is the live count of triple-worker streamChunks
 	// invocations currently in progress (entered streamChunks but not
@@ -284,8 +297,10 @@ func New(
 		shutdownCh:  make(chan struct{}),
 		workers:     make(map[Triple]*tripleWorker),
 		engineGates: make(map[string]*engineGate),
+		metrics:     cfg.Metrics,
 	}
 	d.sinkCache = newSinkCache(rootCtx, d.sinks, d.outputs, logger)
+	d.sinkCache.metrics = cfg.Metrics
 	d.sinkCache.factory = cfg.SinkFactory
 	if cfg.SinkOpenTimeout > 0 {
 		d.sinkCache.openTimeout = cfg.SinkOpenTimeout
@@ -362,6 +377,7 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request) error {
 	default:
 	}
 
+	req.enqueuedAt = time.Now()
 	key := Triple{ClientID: req.ClientID, Engine: req.Engine, Voice: req.Voice}
 	for {
 		w := d.getOrSpawn(key)
@@ -379,11 +395,20 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request) error {
 			d.mu.RUnlock()
 			continue
 		}
+		// Reserve the queue-depth slot BEFORE publishing the request to the
+		// worker. The worker may receive, pop and decrement the gauge as soon
+		// as the send completes; incrementing first keeps the modification
+		// order (+1 before -1) so a concurrent scrape never observes a
+		// transient negative depth. Roll the reservation back if the send is
+		// rejected because the worker's channel is full.
+		d.metrics.QueueDepthAdd(1)
 		select {
 		case w.ch <- req:
 			d.mu.RUnlock()
 			return nil
 		default:
+			d.metrics.QueueDepthAdd(-1)
+			d.metrics.QueueRejected()
 			d.mu.RUnlock()
 			return ErrQueueFull
 		}

@@ -1,5 +1,26 @@
 # voicego — Changelog
 
+## Unreleased — observability metrics
+
+- **Process-local metrics registry and periodic snapshots.** New
+  dependency-free `internal/metrics` package with atomic counters, gauges and
+  fixed-bucket latency histograms. `[server].metrics_interval` (default
+  `"60s"`, `"0s"` disables) logs one structured INFO `msg="metrics snapshot"`
+  line per interval and a final snapshot during shutdown. Snapshot lines cover
+  sessions, accepted requests by verb (SPEAK/CHAR/KEY/SOUND_ICON),
+  completed/cancelled/failed requests by error class, wedge-triggered engine
+  restarts, engine exclusions, sink open outcomes, audio bytes, queue
+  depth/rejections and queue-dwell / first-chunk (enqueue to first successful
+  audio sink write) / total latency percentiles (p50/p90/p99), min, max and
+  counts.
+- **Prometheus `/metrics` endpoint.** When `[server].pprof_addr` is non-empty,
+  the pprof HTTP server also serves `/metrics` (GET/HEAD) in Prometheus text
+  exposition format: the same counters and gauges plus fixed-bucket histograms
+  in seconds.
+- **Config validation.** `server.metrics_interval` is presence-aware: omitted
+  selects `60s`, explicit `"0s"` disables reporting; an empty or malformed
+  duration fails config load and a negative duration fails startup validation.
+
 ## Unreleased — Sprint 0 correctness fixes
 
 Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
