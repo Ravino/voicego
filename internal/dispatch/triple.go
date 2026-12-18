@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"voicego/internal/metrics"
 	"voicego/internal/safego"
 	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
@@ -182,6 +183,7 @@ func (w *tripleWorker) run() {
 		w.drainInboundNonBlocking()
 
 		if req, ok := w.popHighestLane(); ok {
+			w.d.metrics.QueueDepthAdd(-1)
 			// Reset idle timer because we have work.
 			if !idle.Stop() {
 				select {
@@ -258,8 +260,10 @@ drainInbound:
 		}
 	}
 emit:
+	var removed int64
 	for i := range w.lanes {
 		for _, req := range w.lanes[i] {
+			removed++
 			if _, skip := cancelled[req.MessageID]; skip {
 				continue
 			}
@@ -267,6 +271,7 @@ emit:
 		}
 		w.lanes[i] = nil
 	}
+	w.d.metrics.QueueDepthAdd(-removed)
 }
 
 // processProtected runs process and contains a panic to the request that
@@ -276,7 +281,8 @@ emit:
 // time this recover runs.
 func (w *tripleWorker) processProtected(req Request) {
 	defer safego.Recover(w.log, "dispatch.worker.process", func(v any) {
-		safeOnError(req.Events, req.MessageID, fmt.Errorf("dispatch: internal panic: %v", v), w.log)
+		safeOnError(req.Events, req.MessageID,
+			withErrorClass(fmt.Errorf("dispatch: internal panic: %v", v), metrics.ErrorInternal), w.log)
 	})
 	w.process(req)
 }
@@ -292,6 +298,12 @@ func (w *tripleWorker) processProtected(req Request) {
 // gRPC status → SSIP mapping (§1.6): EnsureReady ErrEngineDead → 503; any other
 // acquisition or stream failure → 502; ctx cancellation (STOP) → 703 CANCELLED.
 func (w *tripleWorker) process(req Request) {
+	enqueuedAt := req.enqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now()
+	}
+	w.d.metrics.ObserveQueueDwell(time.Since(enqueuedAt))
+	timing := &requestTiming{enqueuedAt: enqueuedAt}
 	if orderingOn() {
 		traceOrdering(w.log, "worker.process_enter", req.MessageID, w.key.Engine)
 	}
@@ -329,7 +341,7 @@ func (w *tripleWorker) process(req Request) {
 	if outMod == "" {
 		err := errors.New("dispatch: no output module configured")
 		w.log.Error("dispatch: process: no output module", "msg_id", uint64(req.MessageID))
-		safeOnError(req.Events, req.MessageID, err, w.log)
+		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorInternal), w.log)
 		return
 	}
 
@@ -368,6 +380,7 @@ func (w *tripleWorker) process(req Request) {
 		// the FROZEN well-formed-event invariant holds.
 		safeOnBegin(req.Events, req.MessageID, w.log)
 		safeOnEnd(req.Events, req.MessageID, w.log)
+		w.d.metrics.ObserveTotal(time.Since(enqueuedAt))
 		return
 	}
 	wrappedEvents := &dropBeginAndEndSink{inner: req.Events}
@@ -377,10 +390,20 @@ func (w *tripleWorker) process(req Request) {
 		segReq := req
 		segReq.Events = wrappedEvents
 		segReq.Text = segText
-		if w.processSegment(reqCtx, outMod, segReq) {
+		if w.processSegment(reqCtx, outMod, segReq, timing) {
 			return // cancelled / failed — pending segments dropped
 		}
 	}
+	w.d.metrics.ObserveTotal(time.Since(enqueuedAt))
+}
+
+// requestTiming carries per-request timing state from process into
+// processSegment/streamChunks so the first-chunk sample (recorded after the
+// first successful sink Write) is observed at most once per request even when
+// sentence segmentation is enabled.
+type requestTiming struct {
+	enqueuedAt         time.Time
+	firstChunkObserved bool
 }
 
 // processSegment runs ONE Synthesize → drain → END cycle. Resolves the
@@ -391,7 +414,7 @@ func (w *tripleWorker) process(req Request) {
 // The bounded-Recv / streamCancel machinery lives here so each segment
 // gets its OWN watchdog scope and helper goroutine — no leaked Recv loops
 // across segments.
-func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req Request) bool {
+func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req Request, timing *requestTiming) bool {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx))
@@ -451,10 +474,16 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 			safeOnCancel(req.Events, req.MessageID, w.log)
 		case IsEngineDead(err):
 			w.log.Warn("dispatch: SPEAK to dead engine", "engine", req.Engine, "msg_id", uint64(req.MessageID), "err", err)
-			safeOnError(req.Events, req.MessageID, fmt.Errorf("%w: %s", ErrEngineDead, req.Engine), w.log)
+			safeOnError(req.Events, req.MessageID,
+				withErrorClass(fmt.Errorf("%w: %s", ErrEngineDead, req.Engine), metrics.ErrorEngineDead), w.log)
+		case errors.Is(err, ErrEngineExcluded):
+			w.log.Warn("dispatch: SPEAK to excluded engine", "engine", req.Engine, "msg_id", uint64(req.MessageID), "err", err)
+			safeOnError(req.Events, req.MessageID,
+				withErrorClass(fmt.Errorf("dispatch: ensure ready: %w", err), metrics.ErrorEngineExcluded), w.log)
 		default:
 			w.log.Error("dispatch: engine not ready", "engine", req.Engine, "msg_id", uint64(req.MessageID), "err", err)
-			safeOnError(req.Events, req.MessageID, fmt.Errorf("dispatch: ensure ready: %w", err), w.log)
+			safeOnError(req.Events, req.MessageID,
+				withErrorClass(fmt.Errorf("dispatch: ensure ready: %w", err), metrics.ErrorSynthesize), w.log)
 		}
 		return true
 	}
@@ -486,11 +515,11 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		}
 		wrapped := fmt.Errorf("dispatch: synthesize: %w", err)
 		w.log.Error("dispatch: synthesize", "err", err, "msg_id", uint64(req.MessageID))
-		safeOnError(req.Events, req.MessageID, wrapped, w.log)
+		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSynthesize), w.log)
 		return true
 	}
 
-	res, s := w.streamChunks(streamCtx, streamCancel, stream, outMod, req)
+	res, s := w.streamChunks(streamCtx, streamCancel, stream, outMod, req, timing)
 	switch res {
 	case streamCancelled:
 		// 2026-06-07 plugin Cancel RPC fix: the host consumer stopped
@@ -575,7 +604,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 				w.log.Warn("dispatch: sink Cancel", "err", cerr, "msg_id", uint64(req.MessageID))
 			}
 			w.d.sinkCache.invalidate(outMod, s, err)
-			safeOnError(req.Events, req.MessageID, wrapped, w.log)
+			safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
 			return true
 		}
 	}
@@ -678,7 +707,7 @@ const (
 // buffer in between. Recv runs in a helper goroutine so the worker can still
 // service ctx cancellation + sibling CancelMessage promptly while a slow engine
 // is mid-Recv.
-func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request) (streamResult, apisink.Plugin) {
+func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request, timing *requestTiming) (streamResult, apisink.Plugin) {
 	// BUG 2 wedge instrumentation (2026-06-05): bounded-resource counter
 	// for in-flight streamChunks. atomic.AddInt64 +1 on entry, -1 via
 	// defer on every exit path. If post-wedge probe sees this counter
@@ -793,9 +822,10 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 			// recovery verified manually 2026-06-05). Non-blocking;
 			// the supervisor's manager handles the synthetic crash on
 			// its next iteration.
+			w.d.metrics.EngineRestart()
 			w.d.router.RestartOnWedge(req.Engine)
 			safeOnError(req.Events, req.MessageID,
-				fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline),
+				withErrorClass(fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline), metrics.ErrorEngineWedge),
 				w.log)
 			return streamFailed, s
 		case msgID := <-w.cancelMsgCh:
@@ -888,9 +918,17 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					// The device may be gone (audio server restart, unplug):
 					// drop this handle so the next SPEAK reopens it.
 					w.d.sinkCache.invalidate(outMod, s, err)
-					safeOnError(req.Events, req.MessageID, wrapped, w.log)
+					safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
 					return streamFailed, nil
 				}
+				// First-chunk latency is measured to the first successful
+				// sink Write, so lazy sink-open time is included and sink
+				// open/cancel/write failures record no sample.
+				if timing != nil && !timing.firstChunkObserved {
+					timing.firstChunkObserved = true
+					w.d.metrics.ObserveFirstChunk(time.Since(timing.enqueuedAt))
+				}
+				w.d.metrics.AudioBytesWritten(len(pcm))
 			}
 			// Interleaved IndexMark → 700 INDEX_MARK, AFTER the chunk's PCM was
 			// handed to the sink (§2.4 ordering). Progress is host-side only (no
@@ -917,14 +955,14 @@ func (w *tripleWorker) openSink(ctx context.Context, outMod string, chunk *engin
 				"err", err, "msg_id", uint64(req.MessageID),
 				"chunk_rate", pcm.SampleRate, "chunk_channels", pcm.Channels,
 				"chunk_format", uint8(pcm.SampleFormat))
-			safeOnError(req.Events, req.MessageID, ErrFormatMismatch, w.log)
+			safeOnError(req.Events, req.MessageID, withErrorClass(ErrFormatMismatch, metrics.ErrorFormatMismatch), w.log)
 			return nil, false
 		}
 		if ctx.Err() != nil {
 			return nil, false // cancelled while opening; the caller reports it.
 		}
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
-		safeOnError(req.Events, req.MessageID, err, w.log)
+		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
 		return nil, false
 	}
 	return s, true
@@ -946,7 +984,7 @@ func (w *tripleWorker) classifyStreamErr(ctx context.Context, err error, req Req
 	}
 	wrapped := fmt.Errorf("dispatch: synth stream: %w", err)
 	w.log.Error("dispatch: synth stream", "err", err, "msg_id", uint64(req.MessageID))
-	safeOnError(req.Events, req.MessageID, wrapped, w.log)
+	safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSynthesize), w.log)
 	return streamFailed
 }
 
@@ -988,7 +1026,8 @@ func (w *tripleWorker) drainInboundNonBlocking() {
 // dispatcher's CancelMessage fast-path; this function is a no-op in
 // that case (no queued copy to find).
 func (w *tripleWorker) handleCancelMessageID(msgID types.MessageID) {
-	cancelInLanes(&w.lanes, msgID, req2EventNotifier)
+	removed := cancelInLanes(&w.lanes, msgID, req2EventNotifier)
+	w.d.metrics.QueueDepthAdd(-int64(removed))
 }
 
 // popHighestLane is the method-bound shim over popHighest for clarity
@@ -1028,13 +1067,16 @@ func popHighest(lanes *[laneCount][]Request) (Request, bool) {
 }
 
 // cancelInLanes removes any queued request with msgID and notifies via
-// onCancel. Called from the worker goroutine only.
-func cancelInLanes(lanes *[laneCount][]Request, msgID types.MessageID, notify func(Request)) {
+// onCancel. Returns the number of removed requests so the caller can adjust
+// the queue-depth gauge. Called from the worker goroutine only.
+func cancelInLanes(lanes *[laneCount][]Request, msgID types.MessageID, notify func(Request)) int {
+	removed := 0
 	for i := range lanes {
 		lane := lanes[i]
 		w := 0
 		for _, req := range lane {
 			if req.MessageID == msgID {
+				removed++
 				notify(req)
 				continue
 			}
@@ -1047,6 +1089,7 @@ func cancelInLanes(lanes *[laneCount][]Request, msgID types.MessageID, notify fu
 		}
 		lanes[i] = lane[:w]
 	}
+	return removed
 }
 
 // req2EventNotifier emits OnCancel using nil-safe wrapper. Kept as a
