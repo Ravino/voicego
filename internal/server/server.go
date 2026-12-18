@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -46,11 +47,61 @@ import (
 	apitransport "voicego/pkg/api/transport"
 )
 
+// versionOverride can be set at build time with
+//
+//	-ldflags "-X voicego/internal/server.versionOverride=v2.0.4"
+//
+// and takes precedence over the build-info-derived value.
+var versionOverride string
+
 // Version is the voicego server version string advertised over SSIP by the
-// X-CAPABILITIES extension verb (Phase 3.7). It is the single source of truth
-// for the product version; bump it on a release. Kept deliberately minimal — a
-// richer build-info struct (commit, build date) is out of scope.
-const Version = "0.3.7"
+// X-CAPABILITIES extension verb (Phase 3.7). It is derived from Go build
+// information (module version, or vcs.revision for local/devel builds) unless
+// versionOverride was injected via -ldflags; it is never a stale hard-coded
+// literal.
+var Version = detectVersion(versionOverride, readBuildInfo())
+
+func readBuildInfo() *debug.BuildInfo {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return nil
+	}
+	return bi
+}
+
+// detectVersion resolves the advertised version from, in order: an explicit
+// -ldflags override, the main module version (release builds), the VCS
+// revision recorded in the binary (local/devel builds), or "devel".
+func detectVersion(override string, bi *debug.BuildInfo) string {
+	if override != "" {
+		return override
+	}
+	if bi != nil {
+		if v := bi.Main.Version; v != "" && v != "(devel)" {
+			return v
+		}
+		var rev string
+		modified := false
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				modified = s.Value == "true"
+			}
+		}
+		if rev != "" {
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			if modified {
+				return "devel-" + rev + "-dirty"
+			}
+			return "devel-" + rev
+		}
+	}
+	return "devel"
+}
 
 // Server is the SSIP front-end. One instance per process drives every
 // configured transport. Construct via New and then Serve(ctx) on a
@@ -87,7 +138,12 @@ type Server struct {
 
 	// shutdownOnce guards a single shutdown sequence: closing every
 	// transport, cancelling per-session contexts, then waiting on sessions.
+	// shutdownDone is closed once every session goroutine has exited; each
+	// Shutdown(ctx) caller waits on it with its own deadline, so an early
+	// call with an already-cancelled ctx (Serve's close-watcher) initiates
+	// teardown without preventing a later caller from actually draining.
 	shutdownOnce sync.Once
+	shutdownDone chan struct{}
 	shutdownErr  error
 
 	// shutdownCh is closed by Shutdown so the accept loops can distinguish
@@ -196,6 +252,7 @@ func New(
 		defaults:      defaults,
 		maxFrameSize:  maxFrameSize,
 		shutdownCh:    make(chan struct{}),
+		shutdownDone:  make(chan struct{}),
 		sessions:      make(map[*session]struct{}),
 		engines:       noopEngineDirectory{},
 		defaultEngine: defaults.Engine,
@@ -397,7 +454,13 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 
 // Shutdown closes every transport, cancels every live session's context,
 // then waits for the accept loops and every session goroutine to exit (or
-// ctx to fire). Idempotent; second call returns nil.
+// ctx to fire). Idempotent.
+//
+// The one-time teardown is initiated on the first call with whatever ctx that
+// caller has (Serve's close-watcher passes the already-cancelled root ctx, so
+// it returns promptly). Every call — including that first one and the later
+// explicit drain with a fresh grace deadline — waits on the same shutdownDone
+// channel using its OWN ctx, so the graceful drain actually runs.
 //
 // Shutdown does NOT close the dispatcher — main owns the dispatcher
 // lifecycle so it can sequence dispatcher shutdown after server shutdown.
@@ -430,23 +493,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			_ = sess.conn.Close()
 		}
 
-		done := make(chan struct{})
 		// Owner: Shutdown. Stop: wg.Wait returns once every session
 		// goroutine spawned by spawnSession has returned. Observation
-		// point: anonymous goroutine returns after Wait.
+		// point: shutdownDone closes after Wait.
 		go func() {
 			s.wg.Wait()
-			close(done)
+			close(s.shutdownDone)
 		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			if s.shutdownErr == nil {
-				s.shutdownErr = ctx.Err()
-			}
-		}
 	})
-	return s.shutdownErr
+	select {
+	case <-s.shutdownDone:
+		return s.shutdownErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ActiveSessions reports the count of live sessions. Exposed for tests
