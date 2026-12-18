@@ -249,13 +249,27 @@ deadline (§2.5) so an unresponsive plugin fails fast.
 
 | Condition (Layer 2) | gRPC status | Host action | SSIP reply (Layer 1, FROZEN codes) |
 |---|---|---|---|
-| Synthesis internal failure (engine lib returned error) | `INTERNAL` | abort utterance, log | `502 ERR INTERNAL` (`CodeErrInternal`) on the SPEAK; END not sent |
-| Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | abort utterance, log | `502 ERR INTERNAL` (input was host-validated; reaching here is a host bug) |
-| Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | mark crashed, trigger restart (§6) | `502 ERR INTERNAL` on the in-flight SPEAK; the utterance is lost + reported |
-| Plugin marked DEAD (restart budget exhausted, §6) — SPEAK routed to it | n/a (no call made) | refuse before calling | `503 ERR ENGINE_DEAD` immediately (no hang) — additive v2 code, see below |
-| RPC deadline exceeded (engine wedged, not crashed) | `DEADLINE_EXCEEDED` | cancel stream, treat as failed synth; health-check may demote plugin (§3) | `502 ERR INTERNAL` |
+| Synthesis internal failure (engine lib returned error) | `INTERNAL` | abort utterance, log | post-admission failure for the msg id: `703 CANCELED` event on text (cause in log), `502-<id>` / `502 ERR INTERNAL` on binary framing; END not sent |
+| Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | abort utterance, log | post-admission failure as above (`703 CANCELED` on text; `502 ERR INTERNAL` on binary; input was host-validated, so reaching here is a host bug) |
+| Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | mark crashed, trigger restart (§6) | post-admission failure as above (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary); the utterance is lost + reported |
+| Plugin marked DEAD (restart budget exhausted, §6) — SPEAK routed to it | n/a (no call made) | refuse before calling | post-admission failure for the msg id (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary framing), immediately, no hang — additive v2 code, see below |
+| RPC deadline exceeded (engine wedged, not crashed) | `DEADLINE_EXCEEDED` | cancel stream, treat as failed synth; health-check may demote plugin (§3) | post-admission failure as above (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary) |
 | Host-initiated `Cancel`/stream-context cancel | `CANCELLED` | normal stop; emit cancel event | `703 EVENT CANCELLED` (no error) |
 | `Validate` fails at boot | `FAILED_PRECONDITION` / `OK` with `valid=false` | exclude engine per cascade policy (§7) | n/a at request time — affects catalog (§7) |
+
+**Pre-admission enqueue failures** are separate: a dispatcher `Enqueue`
+failure (`ERR QUEUE FULL`, `ERR SERVER SHUTTING DOWN`, `ERR INTERNAL`) is
+refused before `225 OK MESSAGE QUEUED`, emits no 7xx event, and returns a
+synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN`
+/ `502 ERR INTERNAL` in both text and binary framing.
+
+**Delivery after admission.** For the post-admission failures above, `225 OK
+MESSAGE QUEUED` is already on the wire. Text sessions deliver the terminal
+failure as a `703 CANCELED` event for the msg id (a bare unsolicited 5xx would
+desynchronise stock libspeechd clients, which treat every non-7xx line as the
+reply to their next command; see `docs/WIRE_DIVERGENCES.md`). Binary-framing
+sessions preserve the id-carrying multi-line 5xx (`502-<id>` / `502 ERR
+INTERNAL`, or `503-<id>` / `503 ERR ENGINE_DEAD`).
 
 Rationale for `502 ERR INTERNAL` as the catch-all: the FROZEN `SSIP_VERBS.md`
 SPEAK path already uses `502` (`CodeErrInternal`) for enqueue/internal failures,
@@ -264,7 +278,9 @@ and Orca/spd-say already handle it. The richer gRPC status is captured in
 
 **Additive v2 code — `503 ERR ENGINE_DEAD`.** A SPEAK routed to an engine that
 the supervisor has marked DEAD (restart budget exhausted, §6) gets a dedicated
-reply code rather than the generic `502`. This is the **one** new SSIP wire code
+error code rather than the generic `502` — delivered post-admission as above
+(id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary framing, `703
+CANCELED` on text). This is the **one** new SSIP wire code
 v2 adds, mirroring how Phase 3 additively introduced the X- codes `280`/`281`
 (and the `282`/`283`/`284` X-ENGINES/X-LANGUAGES/X-VOICES codes targeted in §7).
 Code choice and rationale:
@@ -276,18 +292,21 @@ Code choice and rationale:
   (NotImplemented) and `502` (Internal), so `503` is free; it is **not** in the
   7xx async-event band (`700`–`705`), **not** in the `240`–`250` LIST/OK band,
   and **not** in the `280`–`284` X- band.
-- An additive error code in the 5xx server band is invisible to a stock
-  libspeechd client's happy path and is treated by Orca/spd-say like any other
-  `5xx` failure (they branch on the leading digit), so it does not break the
-  FROZEN-wire contract — it refines a failure that Phase 3 already surfaced as
-  `502`. A client that does not special-case `503` degrades to "module error",
-  exactly as before.
+- On binary framing, an additive error code in the 5xx server band is invisible
+  to a stock libspeechd client's happy path (stock text clients receive `703
+  CANCELED` instead, never an unsolicited 5xx), and a binary-framing client that
+  does not special-case `503` treats it like any other `5xx` failure (it branches
+  on the leading digit), so it does not break the FROZEN-wire contract — it
+  refines a failure that Phase 3 already surfaced as `502`.
 
 `CodeErrEngineDead = 503` is added to `internal/ssip/codes.go` during
-implementation (sub-phase 4.8). All OTHER plugin-layer failures (synth error,
-crash mid-stream, deadline, unknown voice) keep mapping to `502` per the table
-above — only the "SPEAK to an already-DEAD engine, refused before any gRPC call"
-case earns `503`.
+implementation (sub-phase 4.8). On binary framing, all OTHER plugin-layer
+failures (synth error, crash mid-stream, deadline, unknown voice) keep mapping
+to `502` per the table above, and only the "SPEAK to an already-DEAD engine,
+refused before any gRPC call" case earns `503`. On text sessions every
+post-admission failure — whether it maps to `502` or `503` — is delivered as
+`703 CANCELED` (see Delivery after admission above); the only synchronous `502`
+a text session sees is a pre-admission enqueue failure.
 
 **`503` vs `502` boundary + client guidance (clarification #1).** `503
 ENGINE_DEAD` is **permanent** for the session — the engine stays dead until
@@ -295,16 +314,21 @@ ENGINE_DEAD` is **permanent** for the session — the engine stays dead until
 ERR INTERNAL` is **transient** — a one-off synth/internal failure (or an
 in-flight loss during a not-yet-exhausted restart); a retry may succeed.
 Client guidance: on `503`, switch to a different engine; on `502`, retry the
-same engine or fall back to another.
+same engine or fall back to another. Note that on text sessions these
+post-admission codes are delivered as `703 CANCELED`; only the pre-admission
+enqueue failures (including `502 ERR QUEUE FULL`) arrive as a synchronous
+`502` on the SPEAK in both text and binary framing.
 
 `SET OUTPUT_MODULE <engine>` for an engine that is **dead** or **was never
 loaded** is handled exactly as Phase 3 does today (`216 OK OUTPUT MODULE SET` is
 accepted at SET time per the FROZEN SET sub-table — the value is stored on the
 session; the failure surfaces at SPEAK time). This preserves the FROZEN SET
 semantics; v2 does NOT add a new SET-time rejection that a client could not see in
-Phase 3. The SPEAK-time code distinguishes the cause: a SPEAK to a **DEAD** engine
-returns the dedicated `503 ERR ENGINE_DEAD` (the additive v2 code, below); a SPEAK
-to an engine that simply failed to synthesize returns `502 ERR INTERNAL`.
+Phase 3. On binary framing the SPEAK-time failure distinguishes the cause: a
+SPEAK to a **DEAD** engine gets the dedicated `503 ERR ENGINE_DEAD` (the additive
+v2 code, below); a SPEAK to an engine that simply failed to synthesize gets `502
+ERR INTERNAL`. Both are post-admission failures: text sessions receive `703
+CANCELED` per the table above, binary sessions the id-carrying 5xx.
 
 ### 1.7 Parameter mapping runs plugin-side (RESOLVED — D-V2-1)
 
@@ -515,7 +539,7 @@ validation is timed are specified in §3.1 and §7.7.
          │ attempts == 5 → mark dead
          ▼
    ┌──────────┐
-   │   DEAD   │  (critical log; SPEAK → clean 503 ENGINE_DEAD; other engines keep serving)
+   │   DEAD   │  (critical log; SPEAK → post-admission failure: 503 binary / 703 text; other engines keep serving)
    └──────────┘
 ```
 
@@ -579,9 +603,10 @@ spawn, not at boot.
 **Failure on first lazy spawn:** if a lazy engine fails handshake/Validate at
 first use, it goes to EXCLUDED (not boot-fatal — the server is already up serving
 other engines, so the warn-and-exclude policy §7.1 applies regardless of the
-`strict`/`warn` setting that governed boot). The triggering SPEAK fails per §1.6
-(`502`); a triggering `SET` already returned `216`, so the failure surfaces on the
-subsequent SPEAK. The zero-engines-fatal rule (§5.3, D-V2-3) is a **boot** rule;
+`strict`/`warn` setting that governed boot). The triggering SPEAK fails as a post-admission
+failure per §1.6 (`703 CANCELED` on text, id-carrying `502 ERR INTERNAL` on
+binary framing); a triggering `SET` already returned `216`, so the failure
+surfaces on the subsequent SPEAK. The zero-engines-fatal rule (§5.3, D-V2-3) is a **boot** rule;
 it does not retroactively kill a running server if a lazy engine later fails.
 
 **Concurrent first SPEAKs** to the same not-yet-spawned lazy engine coalesce onto
@@ -904,16 +929,20 @@ Preserves SPEC §7.4 intent over the plugin boundary:
   **Other engines keep serving** — the screen reader does not go silent because
   one engine crash-loops.
 - **In-flight loss:** a crash mid-`Synthesize` loses that utterance. The host
-  reports it as a clean `502 ERR INTERNAL` on the SPEAK (§1.6) and emits no `702
-  END`. **Restart preserves nothing in-flight** — there is no replay; the failed
-  utterance is lost and reported, never silently retried (a retried utterance
-  could double-speak, which on a screen reader is worse than a lost one).
+  reports it as a post-admission failure for the message (§1.6: `703 CANCELED`
+  on text sessions, id-carrying `502-<id>` / `502 ERR INTERNAL` on
+  binary-framing sessions) and emits no `702 END`. **Restart preserves nothing
+  in-flight** — there is no replay; the failed utterance is lost and reported,
+  never silently retried (a retried utterance could double-speak, which on a
+  screen reader is worse than a lost one).
 - **SPEAK to a dead engine:** refused before any gRPC call → immediate
-  `503 ERR ENGINE_DEAD` (§1.6, the additive v2 code, D-V2-5), never a hang. This
-  is the one case that earns the dedicated code rather than `502`; a `SET
-  OUTPUT_MODULE <dead-engine>` still returns `216 OK` at SET time (FROZEN) and the
-  failure surfaces as `503` on the subsequent SPEAK. The dead engine stays in the
-  catalog marked dead (§7.6, D-V2-5).
+  post-admission `503 ERR ENGINE_DEAD` delivery (§1.6, the additive v2 code,
+  D-V2-5: `703 CANCELED` on text, id-carrying `503-<id>` / `503 ERR
+  ENGINE_DEAD` on binary framing), never a hang. This is the one case that
+  earns the dedicated code rather than `502`; a `SET OUTPUT_MODULE
+  <dead-engine>` still returns `216 OK` at SET time (FROZEN) and the failure
+  surfaces at the subsequent SPEAK. The dead engine stays in the catalog marked
+  dead (§7.6, D-V2-5).
 - **Recovery paths (clarification #3):** DEAD is terminal for the running
   `voicegod` — there is **no automatic** un-dead in v2 (after the 5 attempts we
   do not retry indefinitely; rationale: protect against crash loops and give the
@@ -1031,9 +1060,11 @@ set does not change — §1.2). Therefore:
   mid-session would change the X-/LIST output a client already observed, whereas
   keeping it preserves the FROZEN behaviour where `SET OUTPUT_MODULE <dead>`
   returns `216 OK` and the failure surfaces at SPEAK time. The SPEAK to a dead
-  engine returns the dedicated **`503 ERR ENGINE_DEAD`** (§1.6, §6) rather than
-  the generic `502` — that is the additive v2 wire signal that distinguishes
-  "permanently dead module" from a transient internal error.
+  engine gets the dedicated **`503 ERR ENGINE_DEAD`** (§1.6, §6) rather than
+  the generic `502` — the additive v2 wire signal that distinguishes
+  "permanently dead module" from a transient internal error, delivered as a
+  post-admission failure (`703 CANCELED` on text sessions, id-carrying `503` on
+  binary-framing sessions).
 
 ### 7.7 Lazy engine in the catalog (before first spawn)
 
@@ -1216,10 +1247,10 @@ in a scenario. Behaviours (keys in the stub's config file):
 | `mode = "crash_on_synth"` | process `os.Exit`/panic on first `Synthesize` chunk → exercises CRASHED → restart/backoff (§3, §6). |
 | `mode = "crash_on_init"` | panic during config-read/handshake/`GetInfo` → exercises HANDSHAKING → EXCLUDED/CRASHED. |
 | `mode = "slow_synth"`, `first_chunk_delay = "500ms"` | delays first chunk → exercises deadline/latency paths and backpressure. |
-| `mode = "error_synth"`, `error_code = "INTERNAL"` | returns the named gRPC status → exercises §1.6 error mapping to SSIP `502`. |
+| `mode = "error_synth"`, `error_code = "INTERNAL"` | returns the named gRPC status → exercises §1.6 error mapping to SSIP post-admission failure (`703 CANCELED` on text, id-carrying `502 ERR INTERNAL` on binary framing). |
 | `mode = "validate_fail"` | `Validate` returns `valid=false` → exercises cascade exclude/fatal (§7.1) under both `warn` and `strict`. |
 | `load = "lazy"` (set in `[engines.stub]`, not the stub's own file) | exercises the REGISTERED → first-spawn path (§3.1) and lazy catalog representation (§7.7); first SPEAK pays the spawn. |
-| `crash_marker = "<path>"` (+ optional `crash_after = "<dur>"`) | filesystem-marker realisation of the §11 "force the stub to keep crashing → DEAD" scenario, deterministic and config-only (no out-of-band process killing). First spawn: marker absent → process creates the marker, reaches READY, exits after `crash_after` (default `50ms`). Every respawn: marker present → process exits immediately (failed handshake). After the supervisor's 5 failed restarts the engine → DEAD, exercising `503 ERR ENGINE_DEAD` on a subsequent SPEAK (§1.6, §6, §7.6). Source: `cmd/voicego-engine-stub/config.go` `CrashMarker` / `CrashAfter`. |
+| `crash_marker = "<path>"` (+ optional `crash_after = "<dur>"`) | filesystem-marker realisation of the §11 "force the stub to keep crashing → DEAD" scenario, deterministic and config-only (no out-of-band process killing). First spawn: marker absent → process creates the marker, reaches READY, exits after `crash_after` (default `50ms`). Every respawn: marker present → process exits immediately (failed handshake). After the supervisor's 5 failed restarts the engine → DEAD, exercising post-admission `503 ERR ENGINE_DEAD` on a subsequent SPEAK (id-carrying on binary framing, `703 CANCELED` on text; §1.6, §6, §7.6). Source: `cmd/voicego-engine-stub/config.go` `CrashMarker` / `CrashAfter`. |
 | `sample_rate = 24000` (or `16000`, `22050`) | emits at a configurable rate → exercises the per-chunk-rate → sink-resample contract (§2.1) across the rates the real engines use (rhvoice 24000, piper 16000/22050, espeak-ng 22050). |
 | `format = "f32le"` | emits F32LE → exercises §1.4 format handling end-to-end (piper's native float path). |
 | `emit_marks = true`, `marks = ["m1@100ms","m2@300ms"]` | injects `IndexMark` events at PCM positions → exercises §2.4 INDEX MARK ordering → SSIP `700`. |
@@ -1274,13 +1305,14 @@ this document. They are retained here as a decision log.
   `503 ERR ENGINE_DEAD`. RESOLVED.** A dead engine stays listed in
   X-ENGINES/X-VOICES/X-LANGUAGES (marked dead in logs/metrics only — the FROZEN
   wire has no dead field), preserving the FROZEN observed output where `SET
-  OUTPUT_MODULE <dead>` returns `216 OK`. A SPEAK routed to a dead engine returns
-  the **additive v2 wire code `503 ERR ENGINE_DEAD`** (`CodeErrEngineDead = 503`),
-  chosen because it sits in the 5xx server-error band right after `502 ERR
-  INTERNAL`, collides with nothing (5xx holds only 500/502 today; not in the 7xx
-  async band, not in 240–250, not in 280–284), and degrades gracefully on a client
-  that branches on the leading `5` — mirroring how 282/283/284 were added
-  additively (§1.6, §6, §7.6).
+  OUTPUT_MODULE <dead>` returns `216 OK`. A SPEAK routed to a dead engine is a
+  post-admission failure that delivers the **additive v2 wire code `503 ERR
+  ENGINE_DEAD`** (`CodeErrEngineDead = 503`) on binary framing (`703 CANCELED`
+  on text), chosen because it sits in the 5xx server-error band right after
+  `502 ERR INTERNAL`, collides with nothing (5xx holds only 500/502 today; not in
+  the 7xx async band, not in 240–250, not in 280–284), and degrades gracefully
+  on a binary-framing client that branches on the leading `5` — mirroring how
+  282/283/284 were added additively (§1.6, §6, §7.6).
 
 - **D-V2-6 — FROZEN X-/LIST codes RE-IMPLEMENTED on `voicego-v2` from the
   `pre-pivot-snapshot` reference. RESOLVED.** The X-ENGINES/X-LANGUAGES/X-VOICES
