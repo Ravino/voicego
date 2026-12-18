@@ -5,6 +5,7 @@ package alsa
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -329,6 +330,169 @@ func TestDrainPadWriteIsCancellable(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Drain ctx-cancel during pad write too slow: %s (pad write not cancellable?)", elapsed)
+	}
+}
+
+// TestDrainPropagatesResamplerFlushError pins the S2 fix: a non-nil error from
+// the end-of-stream resampler flush must be surfaced (wrapped as
+// ErrSRCProcessFailed) instead of being silently discarded, and the failed
+// stream must be torn down (residual dropped, resampler reset, needsPrepare
+// armed) so the next utterance re-arms cleanly.
+func TestDrainPropagatesResamplerFlushError(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pcmFmt := defaultPCM()
+	var h *stubBackend
+	rs := &flushFailResampler{failNextFlush: true}
+	openFn := func() (pcmHandle, error) {
+		h = openStubBackend(extraConfig{Device: "flush-err", PeriodUS: 10000, BufferUS: 30000}, pcmFmt, logger)
+		return h, nil
+	}
+	mul, bypass := headroomScale(0)
+	w := newWriter(openFn, func(sink.AchievedParams) (alsaResampler, error) { return rs, nil },
+		pcmFmt.SampleRate, logger, mul, bypass)
+	if _, err := w.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	s := &alsaSink{w: w}
+	defer s.Close()
+
+	pcm := make([]byte, h.ach.PeriodFrames*2)
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	resetsBefore := rs.resets
+	err := s.Drain(t.Context())
+	if !errors.Is(err, ErrSRCProcessFailed) {
+		t.Fatalf("Drain err=%v, want errors.Is(..., ErrSRCProcessFailed)", err)
+	}
+	if !rs.flushAttempted {
+		t.Fatal("resampler flush was never attempted")
+	}
+	if rs.resets <= resetsBefore {
+		t.Fatalf("resets did not advance after flush error (%d -> %d): stream state was not reset",
+			resetsBefore, rs.resets)
+	}
+	if w.streamArmed {
+		t.Fatal("streamArmed still true after drain flush error")
+	}
+	if !w.needsPrepare {
+		t.Fatal("needsPrepare not armed after drain flush error")
+	}
+	h.mu.Lock()
+	pendingAfterErr := h.pending
+	h.mu.Unlock()
+	if pendingAfterErr != 0 {
+		t.Fatalf("residual pending=%d after flush-error drain, want 0 (buffer not dropped)", pendingAfterErr)
+	}
+
+	// Next utterance must re-arm cleanly (reset + prepare) and drain.
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("post-error Write: %v", err)
+	}
+	if err := s.Drain(t.Context()); err != nil {
+		t.Fatalf("post-error Drain: %v", err)
+	}
+}
+
+// TestDrainCancelDropsResidual pins the M1 follow-up for ALSA: a Drain
+// cancelled during the silence-pad write must snd_pcm_drop the hardware
+// buffer on the writer thread before returning, so the cancelled utterance's
+// residual is discarded even though the dispatcher's follow-up Sink.Cancel
+// sees streamArmed == false. The next Write+Drain must then succeed cleanly.
+func TestDrainCancelDropsResidual(t *testing.T) {
+	p := newTestPlugin(t)
+	cfg := sink.OutputConfig{Name: "alsa", Extra: defaultExtra("drop-on-drain-cancel")}
+	s, ach, err := p.Open(t.Context(), cfg, defaultPCM())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	stub := stubFromSink(t, s)
+
+	// Stage audio, then wedge the device full so the pad write parks and the
+	// Drain ctx cancels it.
+	pcm := make([]byte, ach.PeriodFrames*2)
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	stub.mu.Lock()
+	stub.stall = true
+	stub.pending = ach.BufferFrames
+	stub.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	if err := s.Drain(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Drain err=%v, want context.Canceled", err)
+	}
+	stub.mu.Lock()
+	pending := stub.pending
+	stub.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending=%d after cancelled Drain, want 0 (residual must be dropped)", pending)
+	}
+
+	// The dispatcher may still call Cancel after the cancelled Drain; it must
+	// be a harmless no-op and leave the sink usable for the next utterance.
+	if err := s.Cancel(context.Background()); err != nil {
+		t.Fatalf("Cancel after cancelled Drain: %v", err)
+	}
+	stub.mu.Lock()
+	stub.stall = false
+	stub.mu.Unlock()
+
+	if err := s.Write(t.Context(), engine.AudioChunk{PCM: pcm}); err != nil {
+		t.Fatalf("post-cancel Write: %v", err)
+	}
+	if err := s.Drain(t.Context()); err != nil {
+		t.Fatalf("post-cancel Drain: %v", err)
+	}
+}
+
+// flushFailResampler delegates to an optional inner resampler and fails the
+// NEXT end-of-input flush with ErrSRCProcessFailed, to exercise serveDrain's
+// flush-error propagation in the default (stub) build.
+type flushFailResampler struct {
+	inner          alsaResampler
+	failNextFlush  bool
+	flushAttempted bool
+	resets         int
+}
+
+func (r *flushFailResampler) process(src []byte, endOfInput bool) ([]byte, error) {
+	if endOfInput {
+		r.flushAttempted = true
+		if r.failNextFlush {
+			r.failNextFlush = false
+			return nil, fmt.Errorf("%w: forced flush failure", ErrSRCProcessFailed)
+		}
+	}
+	if r.inner != nil {
+		return r.inner.process(src, endOfInput)
+	}
+	if endOfInput {
+		return nil, nil
+	}
+	return src, nil
+}
+func (r *flushFailResampler) setInputRate(inputRate int) {
+	if r.inner != nil {
+		r.inner.setInputRate(inputRate)
+	}
+	r.reset()
+}
+func (r *flushFailResampler) reset() {
+	r.resets++
+	if r.inner != nil {
+		r.inner.reset()
+	}
+}
+func (r *flushFailResampler) close() {
+	if r.inner != nil {
+		r.inner.close()
 	}
 }
 
