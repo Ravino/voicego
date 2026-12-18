@@ -229,8 +229,8 @@ func TestSession_EnqueueWrite_DropLogRateLimited(t *testing.T) {
 }
 
 // TestSession_CriticalWriteDropsAccountedSeparately proves that a saturated
-// writer queue distinguishes terminal-frame drops (END/CANCELLED/ERR-via-
-// OnError) from advisory drops (BEGIN/INDEX_MARK/mid-reply). The advisory
+// writer queue distinguishes terminal-frame drops (END/CANCELED and
+// binary-session ERR-via-OnError) from advisory drops (BEGIN/INDEX_MARK/mid-reply). The advisory
 // counter sees ALL drops; the critical counter sees only the priority-
 // critical subset. This is the say_all-killer detector: non-zero critical
 // counts mean a client lost a completion notification.
