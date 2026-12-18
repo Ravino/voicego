@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"voicego/internal/metrics"
 	"voicego/internal/safego"
 	apisink "voicego/pkg/api/sink"
 	"voicego/pkg/api/types"
@@ -67,6 +68,9 @@ type sinkCache struct {
 	// logger logs the achieved-params line at INFO (and the rate-mismatch
 	// warning at WARN) on first open per module. See DESIGN_PHASE2.md §1.3.
 	logger *slog.Logger
+
+	// metrics records open outcomes; nil-safe.
+	metrics *metrics.Registry
 
 	mu      sync.Mutex
 	entries map[string]*sinkEntry
@@ -331,6 +335,7 @@ func (c *sinkCache) finishAttempt(module string, e *sinkEntry, a *openAttempt, p
 	e.attempt = nil
 	switch {
 	case err != nil:
+		c.metrics.SinkOpenFail()
 		e.failures++
 		wait := c.backoff(e.failures)
 		e.nextTry = time.Now().Add(wait)
@@ -348,6 +353,7 @@ func (c *sinkCache) finishAttempt(module string, e *sinkEntry, a *openAttempt, p
 		a.err = ErrShutdown
 		discard = plugin
 	default:
+		c.metrics.SinkOpenOK()
 		e.s = plugin
 		e.format = pcm
 		e.failures = 0
