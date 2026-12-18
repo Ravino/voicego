@@ -278,7 +278,8 @@ func TestIntegration_LazyEngineSpawnsOnSpeak(t *testing.T) {
 }
 
 // TestIntegration_DeadEngine503: a stub configured to crash-loop reaches DEAD;
-// a SPEAK to it returns 503 ERR ENGINE_DEAD.
+// a text-session SPEAK to it gets 225 then the 7xx-safe terminal 703 CANCELED
+// event (binary sessions carry the id-keyed 503 ERR ENGINE_DEAD reply).
 func TestIntegration_DeadEngine503(t *testing.T) {
 	marker := t.TempDir() + "/crash.marker"
 	h := startStubHarness(t, "dead",
@@ -306,8 +307,8 @@ func TestIntegration_DeadEngine503(t *testing.T) {
 	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("SPEAK ack: %v", err)
 	}
-	if _, err := client.expectCode(t, 3*time.Second, 503); err != nil {
-		t.Fatalf("expected 503 ERR ENGINE_DEAD: %v", err)
+	if _, err := client.expectCode(t, 3*time.Second, 703); err != nil {
+		t.Fatalf("expected 703 CANCELED event for the failed SPEAK: %v", err)
 	}
 
 	client.send(t, "QUIT")
@@ -346,7 +347,7 @@ func TestIntegration_IndexMark700(t *testing.T) {
 
 // TestIntegration_CancelMidStream: a slow_synth stub holds the first chunk for a
 // long delay; CANCEL self during that window tears down the gRPC stream (the
-// guaranteed stop, §2.3) and yields 703 CANCELLED promptly. (With the null sink
+// guaranteed stop, §2.3) and yields 703 CANCELED promptly. (With the null sink
 // there is no backpressure to pace a completed-audio stream, so the cancellation
 // window is the first-chunk delay — the realistic "engine still working" case.)
 func TestIntegration_CancelMidStream(t *testing.T) {
