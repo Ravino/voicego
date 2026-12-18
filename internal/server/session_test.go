@@ -1409,9 +1409,13 @@ func TestSession_V2_0_2_EspeakngRename(t *testing.T) {
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_SpeakDead503: a SPEAK routed to a DEAD engine surfaces the
-// additive v2 wire code 503 ERR ENGINE_DEAD (§1.6, §6) after the 225 queue ack.
-func TestSession_SpeakDead503(t *testing.T) {
+// TestSession_SpeakDeadUsesCancelledEvent: a SPEAK routed to a DEAD engine
+// surfaces the failure asynchronously after the 225 queue ack. On a text
+// session the async failure is the 7xx-safe terminal 703 CANCELED event (a
+// bare 5xx ERR reply would be mistaken for the next command's reply by
+// libspeechd); binary sessions still receive the id-carrying 503
+// ERR ENGINE_DEAD reply.
+func TestSession_SpeakDeadUsesCancelledEvent(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	// Mark the engine DEAD so the worker's EnsureReady returns ErrEngineDead.
 	f.router.dead = true
@@ -1420,9 +1424,61 @@ func TestSession_SpeakDead503(t *testing.T) {
 	frames := f.readFrames(t.Context())
 
 	f.sendSpeak("a")
-	expectCode(t, frames, time.Second, 230)
-	expectCode(t, frames, time.Second, 225)
-	expectCode(t, frames, time.Second, 503)
+	// Strict sequence: 230, then 225 BEFORE the worker's async 703 event.
+	if fr := nextFrame(t, frames); fr.code != 230 {
+		t.Fatalf("first frame = %d, want 230", fr.code)
+	}
+	if fr := nextFrame(t, frames); fr.code != 225 {
+		t.Fatalf("frame after 230 = %d, want 225 before any event", fr.code)
+	}
+	event := nextFrame(t, frames)
+	if event.code != 703 {
+		t.Fatalf("frame after 225 = %d, want 703", event.code)
+	}
+	if len(event.body) < 3 || event.body[len(event.body)-1] != "CANCELED" {
+		t.Fatalf("703 event body=%v, want CANCELED terminator", event.body)
+	}
+
+	f.sendLine("QUIT")
+	expectCode(t, frames, time.Second, 231)
+	waitClosed(t, done, time.Second)
+}
+
+// TestSession_EnqueueShutdownSyncErrorNo225: when the dispatcher refuses a
+// request (shutdown), SPEAK/CHAR get a synchronous 502 error reply with no 225
+// queued and no async event.
+func TestSession_EnqueueShutdownSyncErrorNo225(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := f.dispatcher.Shutdown(shutCtx); err != nil {
+		t.Fatalf("dispatcher.Shutdown: %v", err)
+	}
+
+	done := f.startSessionLoop()
+	frames := f.readFrames(t.Context())
+
+	f.sendSpeak("a")
+	if fr := nextFrame(t, frames); fr.code != 230 {
+		t.Fatalf("SPEAK first frame = %d, want 230", fr.code)
+	}
+	fr := nextFrame(t, frames)
+	if fr.code != 502 || !strings.Contains(strings.Join(fr.body, " "), "SERVER SHUTTING DOWN") {
+		t.Fatalf("SPEAK reply = %d %v, want synchronous 502 ERR SERVER SHUTTING DOWN", fr.code, fr.body)
+	}
+
+	// CHAR shares the admission path: only the synchronous 502.
+	f.sendLine("CHAR x")
+	fr = nextFrame(t, frames)
+	if fr.code != 502 || !strings.Contains(strings.Join(fr.body, " "), "SERVER SHUTTING DOWN") {
+		t.Fatalf("CHAR reply = %d %v, want synchronous 502 ERR SERVER SHUTTING DOWN", fr.code, fr.body)
+	}
+
+	// No leftover 225/703 frame from either refusal.
+	f.sendLine("HELLO")
+	if fr := nextFrame(t, frames); fr.code != 200 {
+		t.Fatalf("HELLO after refused enqueues = %d %v, want 200", fr.code, fr.body)
+	}
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -1973,14 +2029,15 @@ func TestSession_UnknownVoiceUnknownLang_FallsBackToGlobalDefaults(t *testing.T)
 // requirement: when enqueueSpeak returns dispatch.ErrQueueFull, the
 // session MUST emit a WARN log line carrying engine + voice + lang
 // so an operator can correlate "owner stuttered" with "which triple
-// is saturated under fast lang/voice nav". The wire reply stays
-// 502 ERR QUEUE FULL; only the log surface is new.
+// is saturated under fast lang/voice nav". The wire reply is the synchronous
+// 502 ERR QUEUE FULL (no 225 is emitted for a refused request) on every
+// enqueue path, including CHAR/KEY/SOUND_ICON.
 func TestSession_QueueFullLogged(t *testing.T) {
 	// Build a dispatcher with QueueSize=1 so we can saturate the
 	// triple worker's bounded buffer with two pre-existing in-flight
 	// SPEAKs: one parked inside Synthesize on the release gate, one
 	// sitting in the worker's chan (cap=1). The third SPEAK must hit
-	// ErrQueueFull → 502 reply + the new WARN line.
+	// ErrQueueFull → synchronous 502 reply + the new WARN line.
 	router := newFakeRouter()
 	plug := newTestPlugin()
 	disp, err := dispatch.New(
@@ -2056,12 +2113,31 @@ func TestSession_QueueFullLogged(t *testing.T) {
 	expectCode(t, frames, time.Second, 230)
 	expectCode(t, frames, time.Second, 225)
 
-	// Third SPEAK: queue is full → 502 ERR QUEUE FULL + WARN log line.
+	// Third SPEAK: queue is full → 230 then the synchronous 502 ERR QUEUE
+	// FULL. No 225 and no 703 are emitted for the refused request.
 	f.sendSpeak("three")
-	expectCode(t, frames, time.Second, 230)
-	fr := expectCode(t, frames, time.Second, 502)
-	if !strings.Contains(strings.Join(fr.body, " "), "QUEUE FULL") {
-		t.Fatalf("502 reply body=%v; want QUEUE FULL", fr.body)
+	if fr := nextFrame(t, frames); fr.code != 230 {
+		t.Fatalf("third SPEAK first frame = %d, want 230", fr.code)
+	}
+	fr := nextFrame(t, frames)
+	if fr.code != 502 || !strings.Contains(strings.Join(fr.body, " "), "QUEUE FULL") {
+		t.Fatalf("third SPEAK reply = %d %v, want synchronous 502 ERR QUEUE FULL", fr.code, fr.body)
+	}
+
+	// CHAR/KEY/SOUND_ICON share the same admission path: each is refused
+	// synchronously with 502 ERR QUEUE FULL and no 225.
+	for _, cmd := range []string{"CHAR x", "KEY Up", "SOUND_ICON bell"} {
+		f.sendLine(cmd)
+		got := nextFrame(t, frames)
+		if got.code != 502 || !strings.Contains(strings.Join(got.body, " "), "QUEUE FULL") {
+			t.Fatalf("%s reply = %d %v, want synchronous 502 ERR QUEUE FULL", cmd, got.code, got.body)
+		}
+	}
+
+	// A normal command sees no leftover 225/703 frame from the refusals.
+	f.sendLine("HELLO")
+	if fr := nextFrame(t, frames); fr.code != 200 {
+		t.Fatalf("HELLO after refused enqueues = %d %v, want 200", fr.code, fr.body)
 	}
 
 	// Pin the log surface: WARN level, expected message, and the three
