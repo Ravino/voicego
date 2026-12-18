@@ -106,6 +106,10 @@ size_t voicego_espeakc_write_blocking(voicego_espeakc_ctx *ctx, const uint8_t *s
 void voicego_espeakc_set_cancelled(voicego_espeakc_ctx *ctx);
 /* acquire-loads cancelled. Test/diagnostic helper. */
 int voicego_espeakc_cancelled(voicego_espeakc_ctx *ctx);
+/* release-stores eos = 1. Idempotent. Called from Go on cancel so a consumer
+ * parked on (eos && empty) exits even if the aborted synth delivers no final
+ * wav == NULL callback. */
+void voicego_espeakc_set_eos(voicego_espeakc_ctx *ctx);
 
 /* Consumer-side: copies up to n bytes out, returns the count copied. */
 size_t voicego_espeakc_read(voicego_espeakc_ctx *ctx, uint8_t *dst, size_t n);
