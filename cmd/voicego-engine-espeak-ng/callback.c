@@ -22,6 +22,11 @@
  * copy PCM into the ringbuffer before returning (we do NOT rely on espeak-ng's
  * `wav` surviving past the call).
  *
+ * CALLBACK CONTRACT (speak_lib.h): wav == NULL marks synthesis completion;
+ * numsamples may legitimately be zero on a non-NULL wav (an event-only block)
+ * and does NOT mean end of synthesis. We therefore set eos only when wav ==
+ * NULL, and always drain the event list for marks even on a zero-sample block.
+ *
  * INDEX MARKS: espeak-ng delivers espeakEVENT_MARK for SSML <mark name="..."/>.
  * We push each NAMED mark into the bounded mark queue with its audio position
  * (ms); the Go consumer drains it and emits an AudioChunk IndexMark, which the
@@ -33,13 +38,25 @@
 
 #include <espeak-ng/speak_lib.h>
 
-int voicego_espeak_ng_callback(short *wav, int numsamples, espeak_EVENT *events) {
+static void voicego_espeak_ng_emit_marks(voicego_espeak_ctx *ctx,
+                                         espeak_EVENT *events) {
     if (events == NULL) {
-        return 0; /* defensive — should never happen per espeak-ng's contract */
+        return;
     }
-    voicego_espeak_ctx *ctx = (voicego_espeak_ctx *)events[0].user_data;
+    for (espeak_EVENT *e = events; e->type != espeakEVENT_LIST_TERMINATED; e++) {
+        if (e->type == espeakEVENT_MARK && e->id.name != NULL) {
+            voicego_rb_push_mark(ctx, e->id.name, (int32_t)e->audio_position);
+        }
+    }
+}
+
+int voicego_espeak_ng_callback(short *wav, int numsamples, espeak_EVENT *events) {
+    voicego_espeak_ctx *ctx = NULL;
+    if (events != NULL) {
+        ctx = (voicego_espeak_ctx *)events[0].user_data;
+    }
     if (ctx == NULL) {
-        return 0; /* no per-request context — should never happen */
+        return 0; /* defensive — should never happen per espeak-ng's contract */
     }
 
     /* Cooperative cancel sidecar: if Go set the flag (via voicego_rb_set_cancel_sidecar
@@ -47,30 +64,34 @@ int voicego_espeak_ng_callback(short *wav, int numsamples, espeak_EVENT *events)
      * signal. Doing this here keeps libespeak-ng mutation confined to the
      * CGoExecutor's pinned OS thread: cancel() raises the flag from any
      * goroutine, but the synth itself only exits via the C callback running
-     * on the executor thread. */
+     * on the executor thread. Abort also completes this request's stream, so
+     * mark eos before the nonzero return. */
     if (atomic_load_explicit(&ctx->cancel_sidecar, memory_order_acquire)) {
         atomic_store_explicit(&ctx->eos, 1, memory_order_release);
         return 1;
     }
 
-    if (wav == NULL || numsamples <= 0) {
-        /* Synthesis complete — signal eos. */
+    if (wav == NULL) {
+        /* Synthesis complete — signal eos. Emit any marks carried on the final
+         * event list before publishing eos so the consumer can drain them. */
+        voicego_espeak_ng_emit_marks(ctx, events);
         atomic_store_explicit(&ctx->eos, 1, memory_order_release);
         return 0;
     }
 
-    /* wav points to numsamples shorts of S16 PCM at the engine sample rate. Copy
-     * into the ringbuffer with BACKPRESSURE: the call blocks (on espeak-ng's
-     * worker thread, NOT a Go thread) until the consumer drains enough space for
-     * every byte, OR the cancel flag fires. We always return 0 to continue — the
-     * cancel flag, not the return value, is how we stop early. */
-    size_t want = (size_t)numsamples * sizeof(short);
-    (void)voicego_rb_write_blocking(ctx, (const uint8_t *)wav, want);
-
-    for (espeak_EVENT *e = events; e->type != espeakEVENT_LIST_TERMINATED; e++) {
-        if (e->type == espeakEVENT_MARK && e->id.name != NULL) {
-            voicego_rb_push_mark(ctx, e->id.name, (int32_t)e->audio_position);
-        }
+    if (numsamples > 0) {
+        /* wav points to numsamples shorts of S16 PCM at the engine sample rate.
+         * Copy into the ringbuffer with BACKPRESSURE: the call blocks (on
+         * espeak-ng's worker thread, NOT a Go thread) until the consumer drains
+         * enough space for every byte, OR the cancel flag fires. We always
+         * return 0 to continue — the cancel flag, not the return value, is how
+         * we stop early. */
+        size_t want = (size_t)numsamples * sizeof(short);
+        (void)voicego_rb_write_blocking(ctx, (const uint8_t *)wav, want);
     }
+    /* numsamples <= 0 with a non-NULL wav is an event-only block: it is NOT
+     * end-of-synthesis (speak_lib.h). Fall through to emit the marks and keep
+     * the stream open for the remaining callbacks. */
+    voicego_espeak_ng_emit_marks(ctx, events);
     return 0;
 }
