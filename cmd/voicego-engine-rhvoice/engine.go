@@ -86,6 +86,13 @@ type rhvoiceEngine struct {
 	activeCmd   *synthCmd
 	pendingCmds map[*synthCmd]struct{}
 
+	// testSetupHook, when non-nil, is invoked by Synthesize after the cmd has
+	// been added to pendingCmds and before it is sent on cmdCh. Test-only
+	// ordering hook (nil in production, never set outside tests): it lets a
+	// test deterministically place a Cancel inside the setup window without
+	// relying on goroutine scheduling. Not part of the public engine API.
+	testSetupHook func()
+
 	cmdCh          chan *synthCmd
 	quitCh         chan struct{}
 	serializerDone chan struct{}
@@ -307,6 +314,11 @@ func (e *rhvoiceEngine) Synthesize(ctx context.Context, req *enginev1.SynthReque
 	// (closes cancelCh, bumps cancelTotal). Deregister on every return path.
 	e.registerPending(cmd)
 	defer e.deregisterPending(cmd)
+
+	// Test-only setup-window gate (see testSetupHook).
+	if e.testSetupHook != nil {
+		e.testSetupHook()
+	}
 
 	// Enqueue. Block on backpressure but respect ctx + shutdown.
 	select {
