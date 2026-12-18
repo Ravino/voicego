@@ -60,3 +60,18 @@ punctuation = "none"
 #   >2 = raise pitch by that amount on capitals.
 # classic espeak accepts this via espeak_SetParameter (EE_OK).
 capitals = 0
+
+# Rate mapping bounds (wpm) for the SSIP wire rate (-100..100, 0 = normal),
+# matching speech-dispatcher's espeak module config
+# (EspeakMinRate/EspeakNormalRate/EspeakMaxRate in modules/espeak.conf):
+#   wire < 0:  rate_normal + (rate_normal - rate_min) * wire / 100
+#   wire >= 0: rate_normal + (rate_max - rate_normal) * wire / 100
+# Unset defaults: 80 / 175 / 450 (libespeak's built-in bounds).
+# For parity with a speech-dispatcher config that sets 375 / 500 / 1500:
+#   rate_min    = 375
+#   rate_normal = 500
+#   rate_max    = 1500
+# Bounds: 1..3000 wpm, rate_min <= rate_normal <= rate_max.
+# rate_min    = 80
+# rate_normal = 175
+# rate_max    = 450
