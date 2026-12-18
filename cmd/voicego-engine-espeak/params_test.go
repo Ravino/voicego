@@ -60,3 +60,28 @@ func TestMapParamsMidpoints(t *testing.T) {
 		t.Errorf("wire -50 rate = %d, want %d", got, want)
 	}
 }
+
+func TestMapParamsWithConfiguredRateBounds(t *testing.T) {
+	// speech-dispatcher-compatible bounds (owner's modules/espeak.conf).
+	axis := rateAxis{min: 375, normal: 500, max: 1500}
+	cases := []struct {
+		wire int32
+		want int
+	}{
+		{-100, 375},
+		{0, 500},
+		{10, 600}, // 500 + (1500-500)*10/100
+		{100, 1500},
+	}
+	for _, c := range cases {
+		got := mapParamsWithRate(c.wire, 0, 0, axis).Rate
+		if got != c.want {
+			t.Errorf("wire %d with bounds 375/500/1500 → rate %d, want %d", c.wire, got, c.want)
+		}
+	}
+	// Pitch and volume axes are unaffected by the rate bounds.
+	p := mapParamsWithRate(0, 100, -100, axis)
+	if p.Pitch != espeakPitchMax || p.Volume != espeakVolumeMin {
+		t.Errorf("pitch/volume = %d/%d, want %d/%d", p.Pitch, p.Volume, espeakPitchMax, espeakVolumeMin)
+	}
+}
