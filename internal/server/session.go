@@ -15,6 +15,7 @@ import (
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/metrics"
 	"voicego/internal/safego"
 	"voicego/internal/ssip"
 	"voicego/internal/types"
@@ -788,8 +789,13 @@ func (s *session) cleanup() {
 	// Dispatcher.CancelClient is non-blocking and idempotent.
 	s.srv.dispatcher.CancelClient(s.id)
 	// Drop active messages so late-arriving dispatcher callbacks are
-	// recognised as unowned and silently dropped by event delivery.
+	// recognised as unowned and silently dropped by event delivery. Requests
+	// still active at teardown are cancelled by CancelClient above; count them
+	// as cancelled so accepted == completed + cancelled + failed.
 	s.activeMu.Lock()
+	for range s.activeMsgs {
+		s.srv.metrics.RequestCancelled()
+	}
 	s.activeMsgs = nil
 	s.activeMu.Unlock()
 	// Tell the writer to drain its queue and exit, then wait for the
@@ -856,7 +862,14 @@ func (s *session) handle(line string) bool {
 			s.reply(ssip.CodeErrInvalidCommand, "ERR BAD SYNTAX")
 			return false
 		}
-		id, err := s.enqueueSpeakOpts(strings.Join(args, " "), enqueueOpts{forcePlainText: true})
+		verbKind := metrics.VerbChar
+		switch verb {
+		case "KEY":
+			verbKind = metrics.VerbKey
+		case "SOUND_ICON":
+			verbKind = metrics.VerbSoundIcon
+		}
+		id, err := s.enqueueSpeakOpts(strings.Join(args, " "), enqueueOpts{forcePlainText: true, verb: verbKind})
 		if err != nil {
 			s.replyEnqueueError(id, err)
 			return false
@@ -1236,6 +1249,8 @@ func (s *session) replyEnqueueError(msgID types.MessageID, err error) {
 // SSML markup. See the per-char silence fix dated 2026-06-09 in cmdRun.
 type enqueueOpts struct {
 	forcePlainText bool
+	// verb is the accepted-by-verb metrics label. Zero value is VerbSpeak.
+	verb metrics.Verb
 }
 
 // enqueueSpeak is the SPEAK-path entry point. CHAR/KEY/SOUND_ICON route through
@@ -1465,6 +1480,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 		s.clearActive(msgID)
 		return msgID, err
 	}
+	s.srv.metrics.RequestAccepted(opts.verb)
 	s.replyQueued(uint64(msgID))
 	s.admissionMu.Unlock()
 	return msgID, nil
@@ -1989,6 +2005,7 @@ func (s *session) OnEnd(msgID types.MessageID) {
 	if !s.takeActive(msgID) {
 		return
 	}
+	s.srv.metrics.RequestCompleted()
 	s.eventCritical(ssip.CodeEventEnd, uint64(msgID), uint64(s.id), "")
 }
 
@@ -2003,6 +2020,7 @@ func (s *session) OnCancel(msgID types.MessageID) {
 	if !s.takeActive(msgID) {
 		return
 	}
+	s.srv.metrics.RequestCancelled()
 	s.eventCritical(ssip.CodeEventCancelled, uint64(msgID), uint64(s.id), "")
 }
 
@@ -2029,6 +2047,7 @@ func (s *session) OnError(msgID types.MessageID, err error) {
 	if !s.takeActive(msgID) {
 		return
 	}
+	s.srv.metrics.RequestFailed(dispatch.ErrorClassOf(err))
 	code := ssip.CodeErrInternal
 	msg := "ERR INTERNAL"
 	if dispatch.IsEngineDead(err) {
