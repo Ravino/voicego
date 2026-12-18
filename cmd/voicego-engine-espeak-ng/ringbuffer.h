@@ -60,7 +60,7 @@ typedef struct {
     size_t            cap;       /* MUST be a power of two */
     _Atomic size_t    head;      /* producer index, byte units, monotonic */
     _Atomic size_t    tail;      /* consumer index, byte units, monotonic */
-    _Atomic int       eos;       /* set to 1 by callback when wav==NULL */
+    _Atomic int       eos;       /* set to 1 by callback when wav==NULL (or by Go on a submit-error path) */
     _Atomic int       cancelled; /* set by Go to break a blocked write */
     _Atomic uint64_t  dropped;   /* bytes abandoned after cancel only */
 
@@ -134,6 +134,12 @@ int voicego_rb_cancelled(voicego_espeak_ctx *ctx);
 void voicego_rb_set_cancel_sidecar(voicego_espeak_ctx *ctx);
 /* acquire-loads cancel_sidecar. Test/diagnostic helper. */
 int voicego_rb_cancel_sidecar(voicego_espeak_ctx *ctx);
+
+/* release-stores eos = 1. Idempotent. Called from Go when a synth request
+ * can never produce a callback completion (e.g. the CGoExecutor Submit error
+ * path), so a consumer parked on (eos && empty) exits instead of polling
+ * forever. Normally eos is set by the C callback itself. */
+void voicego_rb_set_eos(voicego_espeak_ctx *ctx);
 
 /* Consumer-side: copies up to n bytes out, returns the count copied. */
 size_t voicego_rb_read(voicego_espeak_ctx *ctx, uint8_t *dst, size_t n);
