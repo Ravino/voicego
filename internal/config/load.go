@@ -66,6 +66,18 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: parse root %s: %w", rootPath, err)
 	}
+	// Strict root schema: an unknown key in the root file is almost always an
+	// operator typo (e.g. "max_connection" instead of "max_connections"), and
+	// silently ignoring it hides a setting that has no effect. Per-engine and
+	// per-output config files are intentionally opaque to voicegod (their keys
+	// belong to the plugin), so strict decoding applies to the root file only.
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		return nil, fmt.Errorf("config: parse root %s: unknown key(s): %s", rootPath, strings.Join(keys, ", "))
+	}
 
 	// Env expansion on root fields. Done once, post-decode, pre-validation.
 	root.Server.Socket = os.ExpandEnv(root.Server.Socket)
