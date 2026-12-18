@@ -21,6 +21,12 @@ type Config struct {
 	// detect a crashed/wedged process (SPEC_V2 §6 detection). Default 1s.
 	HealthInterval time.Duration
 
+	// HealthPingTimeout bounds each health-check Ping and the bounded wait for
+	// the health watcher to exit on stop. Default 1s. go-plugin's Ping uses
+	// context.Background(), so the supervisor issues its own context-bound
+	// gRPC health Check instead of calling it unbounded.
+	HealthPingTimeout time.Duration
+
 	// HandshakeTimeout bounds the DISCOVERED→READY sequence (go-plugin start +
 	// GetInfo + cascade Validate). A plugin that does not reach READY in this
 	// window is treated as a failed spawn. Default 30s (piper onnx cold start,
@@ -66,6 +72,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.HealthInterval <= 0 {
 		c.HealthInterval = 1 * time.Second
+	}
+	if c.HealthPingTimeout <= 0 {
+		c.HealthPingTimeout = 1 * time.Second
 	}
 	if c.HandshakeTimeout <= 0 {
 		c.HandshakeTimeout = 30 * time.Second
@@ -116,4 +125,13 @@ func (c Config) clientConfigFor(d Discovered, configPath string, logger *slog.Lo
 		StartTimeout:     c.HandshakeTimeout,
 		Managed:          false, // the supervisor owns Kill() explicitly (§3 step 4)
 	}
+}
+
+// healthPingTimeout returns the effective ping/stop timeout, applying the
+// default when a caller built Config by hand without withDefaults.
+func (c Config) healthPingTimeout() time.Duration {
+	if c.HealthPingTimeout <= 0 {
+		return 1 * time.Second
+	}
+	return c.HealthPingTimeout
 }
