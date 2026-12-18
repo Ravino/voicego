@@ -59,11 +59,21 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 | `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` |
 | `queue_size` | int | `64` | Per-triple dispatch input-channel capacity; `0` selects the default `64`; must be `>= 0` |
 | `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; `0` selects the default `1500`; must be `>= 0`. A SPEAK fails after at most this long while the device is down |
-| `pprof_addr` | string | `""` | Empty disables the pprof HTTP server |
+| `pprof_addr` | string | `""` | Non-empty starts the HTTP server on that address serving `/debug/pprof/*`, `/debug/wedge` and `/metrics` (Prometheus text exposition). Empty disables it |
+| `metrics_interval` | string | `"60s"` | Go duration (`30s`, `5m`) between structured INFO `msg="metrics snapshot"` log lines; `"0s"` disables the periodic summary and the final shutdown snapshot. Must parse and be `>= 0`; negative is a validation error and a malformed duration is a load error |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
-Both numeric limits are checked by `config.Validate` at startup: a negative
-value is a configuration error, not a fallback to the default. The full
+The numeric limits and duration fields are checked by `config.Validate` at
+startup: a negative value is a configuration error, not a fallback to the
+default. `metrics_interval` is presence-aware: omitting it selects `60s`, while
+an explicit `"0s"` disables periodic metrics logging. Each snapshot line
+includes session counters, per-verb accepted requests, completed/cancelled/
+failed requests by error class, engine restarts/exclusions, sink opens, audio
+bytes, queue depth/rejections and queue dwell / first-chunk (enqueue to first
+successful audio sink write) / total latency percentiles (p50/p90/p99), min,
+max and sample counts in milliseconds. When
+`pprof_addr` is non-empty, `/metrics` exposes the same counters and gauges plus
+fixed-bucket histograms in Prometheus text format. The full
 bounded-queue/preemption redesign is tracked in ADR-0002 and is not part of
 this schema yet.
 
