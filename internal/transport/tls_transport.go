@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -26,6 +27,15 @@ const handshakeWorkers = 32
 // on. A small buffer lets a worker finish and pick up the next handshake even
 // if Accept is momentarily slow to consume, without unbounded queueing.
 const handshakeResultBuffer = handshakeWorkers
+
+// Accept retry bounds for transient base-transport failures (EMFILE/ENFILE,
+// ECONNABORTED, listener reset, net.Error temporary/timeout). The plain TCP
+// accept loop retries such errors; the TLS pump must do the same instead of
+// delivering one terminal error and closing the pool for the process lifetime.
+const (
+	acceptRetryInitial = 5 * time.Millisecond
+	acceptRetryMax     = 1 * time.Second
+)
 
 // TLSTransport wraps a base Transport (unix or tcp) and upgrades every
 // accepted connection to mTLS. It is the single generic wrapper that serves
@@ -184,15 +194,41 @@ func (t *TLSTransport) acceptPump() {
 	defer close(t.resultCh)
 	defer t.workersWG.Wait() // ensure no worker is still about to send
 
+	retryDelay := acceptRetryInitial
 	for {
 		raw, err := t.base.Accept()
 		if err != nil {
-			// Terminal base error (shutdown or otherwise): deliver once so the
-			// server's accept loop can react, then stop pumping. Deferred
-			// workersWG.Wait drains in-flight handshakes before resultCh closes.
-			t.deliver(handshakeResult{err: err})
-			return
+			if errors.Is(err, net.ErrClosed) || t.poolCtx.Err() != nil {
+				// Terminal base error (shutdown): deliver once so the server's
+				// accept loop can react, then stop pumping. Deferred
+				// workersWG.Wait drains in-flight handshakes before resultCh closes.
+				t.deliver(handshakeResult{err: err})
+				return
+			}
+			// Transient (or unexpected) accept failure: log, back off and keep
+			// pumping. Exiting here would permanently disable the mTLS listener
+			// (Accept's closed channel maps to net.ErrClosed) while the daemon
+			// still reports ready.
+			t.logger.Warn("tls: accept failed; retrying",
+				slog.String("transport", t.Name()),
+				slog.String("err", err.Error()),
+				slog.Duration("backoff", retryDelay))
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-timer.C:
+			case <-t.poolCtx.Done():
+				timer.Stop()
+				return
+			}
+			if retryDelay < acceptRetryMax {
+				retryDelay *= 2
+				if retryDelay > acceptRetryMax {
+					retryDelay = acceptRetryMax
+				}
+			}
+			continue
 		}
+		retryDelay = acceptRetryInitial
 
 		// Acquire a worker slot. When the pool is saturated this blocks,
 		// applying backpressure: we stop pulling new raw conns and the OS
