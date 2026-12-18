@@ -11,6 +11,9 @@ import (
 
 	plugin "github.com/hashicorp/go-plugin"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health/grpc_health_v1"
+
 	"voicego/internal/safego"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
@@ -53,9 +56,10 @@ type enginePlugin struct {
 	attempts int            // restart attempts since the last successful handshake
 
 	// health watcher control (manager-owned):
-	healthStop chan struct{} // closed by the manager to stop the health watcher
-	healthDone chan struct{} // closed by the health watcher when it returns
-	crashCh    chan error    // health watcher → manager: a crash was observed
+	healthStop   chan struct{}      // closed by the manager to stop the health watcher
+	healthDone   chan struct{}      // closed by the health watcher when it returns
+	healthCancel context.CancelFunc // cancels an in-flight health Ping
+	crashCh      chan error         // health watcher → manager: a crash was observed
 
 	// --- request channels into the manager ---
 	spawnReq  chan spawnRequest // EnsureReady / KickSpawn → manager
@@ -101,10 +105,13 @@ func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg 
 		cfg:        cfg,
 		log:        cfg.Logger.With("engine", d.Name),
 		configPath: configPath,
-		spawnReq:   make(chan spawnRequest),
-		managerWG:  wg,
-		state:      initial,
-		crashCh:    make(chan error, 1),
+		// Buffered cap 1: KickSpawn sends non-blockingly and coalesces when a
+		// request is already queued, so the SSIP session loop never blocks on a
+		// manager busy spawning or waiting out restart backoff.
+		spawnReq:  make(chan spawnRequest, 1),
+		managerWG: wg,
+		state:     initial,
+		crashCh:   make(chan error, 1),
 	}
 }
 
@@ -443,15 +450,23 @@ func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
 func (p *enginePlugin) startHealthWatcher() {
 	p.healthStop = make(chan struct{})
 	p.healthDone = make(chan struct{})
+	pingCtx, pingCancel := context.WithCancel(context.Background())
+	p.healthCancel = pingCancel
 	gpClient := p.gpClient
 	interval := p.cfg.HealthInterval
+	if interval <= 0 {
+		interval = 1 * time.Second
+	}
+	pingTimeout := p.cfg.healthPingTimeout()
 	stop := p.healthStop
 	done := p.healthDone
 	crashCh := p.crashCh
+	log := p.log
 
 	go func() {
 		defer close(done)
-		defer safego.Recover(p.log, "plugin.health_watcher", func(v any) {
+		defer pingCancel()
+		defer safego.Recover(log, "plugin.health_watcher", func(v any) {
 			select {
 			case crashCh <- fmt.Errorf("health watcher panic: %v", v):
 			case <-stop:
@@ -463,6 +478,8 @@ func (p *enginePlugin) startHealthWatcher() {
 			select {
 			case <-stop:
 				return
+			case <-pingCtx.Done():
+				return
 			case <-t.C:
 				if gpClient.Exited() {
 					select {
@@ -471,10 +488,9 @@ func (p *enginePlugin) startHealthWatcher() {
 					}
 					return
 				}
-				rpc, err := gpClient.Client()
-				if err == nil {
-					err = rpc.Ping()
-				}
+				ctx, cancel := context.WithTimeout(pingCtx, pingTimeout)
+				err := pingPlugin(ctx, gpClient)
+				cancel()
 				if err != nil {
 					select {
 					case crashCh <- fmt.Errorf("health ping failed: %w", err):
@@ -487,14 +503,79 @@ func (p *enginePlugin) startHealthWatcher() {
 	}()
 }
 
+// pingPlugin performs one bounded health check of the go-plugin process.
+// go-plugin's ClientProtocol.Ping uses context.Background() and has no
+// timeout, so a wedged plugin would hang the watcher forever; we call the
+// plugin's gRPC health service directly with ctx when the protocol is gRPC
+// (the only protocol voicego enables), and fall back to a bounded goroutine
+// around Ping for any other ClientProtocol implementation.
+func pingPlugin(ctx context.Context, gpClient *plugin.Client) error {
+	proto, err := gpClient.Client()
+	if err != nil {
+		return err
+	}
+	if gc, ok := proto.(*plugin.GRPCClient); ok && gc.Conn != nil {
+		return healthCheck(ctx, gc.Conn)
+	}
+	return pingProtocolBounded(ctx, proto)
+}
+
+// healthCheck issues go-plugin's gRPC health check on conn, bounded by ctx.
+func healthCheck(ctx context.Context, conn *grpc.ClientConn) error {
+	_, err := grpc_health_v1.NewHealthClient(conn).Check(ctx,
+		&grpc_health_v1.HealthCheckRequest{Service: plugin.GRPCServiceName})
+	return err
+}
+
+func pingProtocolBounded(ctx context.Context, proto plugin.ClientProtocol) error {
+	ch := make(chan error, 1)
+	// One-shot ping goroutine. Owner: pingPlugin. Stop: proto.Ping returns or
+	// ctx fires (the connection is killed by the caller on timeout); the
+	// buffered channel means it never blocks on send.
+	go func() {
+		defer safego.Recover(nil, "plugin.ping", func(v any) {
+			ch <- fmt.Errorf("plugin ping panic: %v", v)
+		})
+		ch <- proto.Ping()
+	}()
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("plugin ping: %w", ctx.Err())
+	}
+}
+
 // stopHealthWatcher stops goroutine #2 and waits for it to return (manager-only).
-// Idempotent.
+// Idempotent. The in-flight Ping is cancelled via healthCancel and the wait is
+// bounded: a watcher stuck for any reason cannot deadlock RestartOnWedge or
+// shutdown. If it still does not return within the bound the plugin process is
+// killed to unblock any in-flight RPC, then we stop waiting.
 func (p *enginePlugin) stopHealthWatcher() {
 	if p.healthStop == nil {
 		return
 	}
 	close(p.healthStop)
-	<-p.healthDone
+	if p.healthCancel != nil {
+		p.healthCancel()
+		p.healthCancel = nil
+	}
+	wait := p.cfg.healthPingTimeout()
+	select {
+	case <-p.healthDone:
+	case <-time.After(wait):
+		p.log.Warn("health watcher did not stop within timeout; killing plugin to unblock",
+			"timeout", wait)
+		if p.gpClient != nil {
+			p.killBounded()
+		}
+		select {
+		case <-p.healthDone:
+		case <-time.After(wait):
+			p.log.Warn("health watcher still running after plugin kill; abandoning wait",
+				"timeout", wait)
+		}
+	}
 	p.healthStop = nil
 	p.healthDone = nil
 	// Drain any crash the watcher raced in just before stopping so a stale
