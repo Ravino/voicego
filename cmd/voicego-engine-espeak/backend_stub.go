@@ -58,6 +58,12 @@ type stubBackend struct {
 	synthErr error
 	voiceErr error
 
+	// synthStatusErr, when non-nil, is consumed by the NEXT synth: the producer
+	// completes immediately with this non-OK native synth status (no callback
+	// completion), marking EOS. Models a rejected/malformed C synth whose
+	// synchronous status is non-OK; synchronize returns the same error.
+	synthStatusErr error
+
 	active     *stubHandle
 	activeDone chan struct{}
 
@@ -174,7 +180,8 @@ func (b *stubBackend) synth(text string, _ bool) (synthHandle, error) {
 	h := newStubHandle(defaultRingbufferCap)
 	h.marks = append(h.marks, b.marks...)
 	b.active = h
-	b.activeDone = make(chan struct{})
+	h.doneCh = make(chan struct{})
+	b.activeDone = h.doneCh
 	total := b.bytesPerSynth
 	if total <= 0 {
 		total = 1
@@ -185,19 +192,27 @@ func (b *stubBackend) synth(text string, _ bool) (synthHandle, error) {
 	}
 	interval := b.chunkInterval
 	done := b.activeDone
+	statusErr := b.synthStatusErr
+	b.synthStatusErr = nil
 	b.mu.Unlock()
 
 	// Producer goroutine — simulates classic espeak's worker thread. Owner:
 	// stubBackend. Stop: all chunks emitted + eos set, OR h.cancel() flips the
 	// flag. Observation point: the for-loop. The deterministic PCM is a low sine
 	// so a manual run is audible; tests only check shape/length.
-	go b.producer(h, total, chunks, interval, done)
+	go b.producer(h, total, chunks, interval, done, statusErr)
 	return h, nil
 }
 
-func (b *stubBackend) producer(h *stubHandle, totalBytes, chunks int, interval time.Duration, doneCh chan<- struct{}) {
+func (b *stubBackend) producer(h *stubHandle, totalBytes, chunks int, interval time.Duration, doneCh chan<- struct{}, statusErr error) {
 	defer close(doneCh)
 	defer h.markEOS()
+	if statusErr != nil {
+		// Non-OK native synth status: record it before the deferred eos store so
+		// a consumer that wakes on eos observes the final status.
+		h.setStatusErr(statusErr)
+		return
+	}
 	chunkBytes := totalBytes / chunks
 	if chunkBytes < 2 {
 		chunkBytes = 2
@@ -248,9 +263,13 @@ func sineS16(phase, n int) ([]byte, int) {
 func (b *stubBackend) synchronize() error {
 	b.mu.Lock()
 	doneCh := b.activeDone
+	h := b.active
 	b.mu.Unlock()
 	if doneCh != nil {
 		<-doneCh
+	}
+	if h != nil {
+		return h.statusErr()
 	}
 	return nil
 }
@@ -299,6 +318,8 @@ type stubHandle struct {
 	cancelCh   chan struct{}
 	droppedCnt atomic.Uint64
 	marks      []markEvent
+	doneCh     chan struct{}
+	statusErrV error
 }
 
 func newStubHandle(capBytes int) *stubHandle {
@@ -370,6 +391,20 @@ func (h *stubHandle) popMark() (markEvent, bool) {
 }
 
 func (h *stubHandle) markEOS() { h.eosFlag.Store(true) }
+
+func (h *stubHandle) setStatusErr(err error) {
+	h.mu.Lock()
+	h.statusErrV = err
+	h.mu.Unlock()
+}
+
+func (h *stubHandle) statusErr() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.statusErrV
+}
+
+func (h *stubHandle) statusDone() <-chan struct{} { return h.doneCh }
 
 func (h *stubHandle) cancel() {
 	if h.cancelFlag.CompareAndSwap(false, true) {

@@ -15,15 +15,16 @@ package alsa
 //     utteranceDur = (frames written this utterance)/achievedRate. This
 //     bounds the drain so a wedged device cannot block forever; it mirrors
 //     the JACK sink's drain bound.
-//  2. Call snd_pcm_drain(handle), which blocks until the backend buffer
-//     empties. The backend runs it in BLOCKING mode in a dedicated goroutine
-//     so the deadline / ctx-cancel can interrupt it via snd_pcm_drop
-//     (backend_alsa.go drain). On the "default" plug chain snd_pcm_drain
-//     works correctly — no silence-pad, no snd_pcm_delay residual math, no
-//     avail busy-poll.
-//  3. On timeout → best-effort snd_pcm_drop + errDrainTimeout (surfaced so a
-//     stuck device cannot wedge the session). On ctx cancel → context.Canceled.
-//     Otherwise nil.
+//  2. Call snd_pcm_drain(handle) in NONBLOCK mode. On the writer's pinned
+//     thread the backend then polls snd_pcm_state() with short
+//     snd_pcm_wait() slices (backend_alsa.go drain) until the PCM reaches
+//     SETUP. No helper goroutine and no concurrent snd_pcm_drop: every
+//     libasound call stays on the one owning thread. On the "default" plug
+//     chain snd_pcm_drain works correctly — no silence-pad, no
+//     snd_pcm_delay residual math, no avail busy-poll.
+//  3. On timeout → snd_pcm_drop + errDrainTimeout on the same thread
+//     (surfaced so a stuck device cannot wedge the session). On ctx cancel →
+//     snd_pcm_drop + context.Canceled. Otherwise nil.
 //
 // Tests for the drain sequence live in alsa_test.go (stub) and
 // live_real_test.go (real hw).

@@ -170,18 +170,17 @@ func (p *APIPlugin) Close() error {
 // NanScrubbed returns the cumulative count of samples replaced by the
 // STEP S clamp (NaN, ±Inf, out-of-[-1,+1]) since the sink was opened.
 // Diagnostic accessor for the BUG 1 cancel-storm verification probe;
-// the writer goroutine increments under no lock so the read is relaxed
-// (eventually consistent), which is fine for the per-utterance delta
-// the harness uses to estimate the source-side NaN rate.
+// the writer goroutine increments through an atomic so the read is safe
+// from any goroutine.
 func (p *APIPlugin) NanScrubbed() uint64 {
 	if p.sink == nil {
 		return 0
 	}
-	return p.sink.w.nanScrubbed
+	return p.sink.w.nanScrubbed.Load()
 }
 
 // Snapshot returns the writer-side diagnostic state for wedge localisation
-// (BUG 2, 2026-06-05). Reads are relaxed.
+// (BUG 2, 2026-06-05).
 func (p *APIPlugin) Snapshot() WriterSnapshot {
 	if p.sink == nil {
 		return WriterSnapshot{}

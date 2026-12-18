@@ -330,7 +330,7 @@ func (e *espeakEngine) Synthesize(ctx context.Context, req *enginev1.SynthReques
 		h = <-cmd.handleCh
 	}
 
-	consumeErr := e.consume(ctx, h, sink)
+	consumeErr := e.consume(ctx, h, sink, cmd)
 
 	// WEDGE GUARD (2026-06-08 — port of the espeak-ng consumer-exit producer-
 	// abort fix to classic libespeak). When consume returns abnormally (ctx
@@ -370,15 +370,23 @@ func (e *espeakEngine) Synthesize(ctx context.Context, req *enginev1.SynthReques
 // write to pace espeak's worker — no audio is dropped.
 //
 // Returns nil on clean completion (the SDK ends the stream with EOF), ctx.Err()
-// on cancel, or the Sink error verbatim (fails the gRPC stream, §1.6).
-func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesdk.Sink) error {
+// on cancel, the native synth status error when the synchronous C synth returned
+// non-OK, or the Sink error verbatim (fails the gRPC stream, §1.6).
+func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesdk.Sink, cmd *synthCmd) error {
 	if h == nil {
 		return nil
 	}
 	buf := e.chunkBuf
+	cancelCh := (<-chan struct{})(nil)
+	if cmd != nil {
+		cancelCh = cmd.cancelCh
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if cmd != nil && cmd.cancelled() {
+			return context.Canceled
 		}
 		// Flush pending marks BEFORE PCM so an INDEX MARK precedes the audio that
 		// follows it (causal order, §2.4). The SDK's Sink.Mark flushes any buffered
@@ -420,6 +428,28 @@ func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesd
 				if err := sink.Mark(m.Name); err != nil {
 					return err
 				}
+			}
+			// Cancellation wins over any native status error: a user cancel can
+			// make espeak_Synth return non-OK, which must surface as CANCELED, not
+			// as an engine failure.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if cmd != nil && cmd.cancelled() {
+				return context.Canceled
+			}
+			// Wait for the native synth call to return so its final status is
+			// recorded: a malformed synth may deliver the final wav==NULL callback
+			// (setting eos) and only afterwards return a non-OK status.
+			select {
+			case <-h.statusDone():
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-cancelCh:
+				return context.Canceled
+			}
+			if err := h.statusErr(); err != nil {
+				return err
 			}
 			return nil
 		}

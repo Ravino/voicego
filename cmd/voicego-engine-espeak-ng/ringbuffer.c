@@ -100,6 +100,10 @@ int voicego_rb_cancel_sidecar(voicego_espeak_ctx *ctx) {
     return atomic_load_explicit(&ctx->cancel_sidecar, memory_order_acquire);
 }
 
+void voicego_rb_set_eos(voicego_espeak_ctx *ctx) {
+    atomic_store_explicit(&ctx->eos, 1, memory_order_release);
+}
+
 size_t voicego_rb_read(voicego_espeak_ctx *ctx, uint8_t *dst, size_t n) {
     if (n == 0) {
         return 0;

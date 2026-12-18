@@ -74,8 +74,11 @@ func maxOutFramesS16(inFrames, srcRate, dstRate int) int {
 }
 
 // minSupportedInputRate is the lowest engine input PCM rate the ALSA front-
-// stage is sized to resample FROM (piper 16000 is the floor; espeak-ng 22050,
-// rhvoice 24000 are higher). The output scratch is sized at Open for this worst
-// case so the per-utterance setInputRate to any supported rate stays zero-alloc
-// on the hot path.
-const minSupportedInputRate = 16000
+// stage is sized to resample FROM. The current lineup is piper 16000,
+// espeak-ng 22050, rhvoice 24000; we size for 8000 Hz so lower-rate engines
+// (8 kHz telephony, 11.025 kHz) also fit without per-chunk allocations. The
+// output scratch is sized at Open for this worst case so the per-utterance
+// setInputRate to any supported rate stays zero-alloc on the hot path. A rate
+// below this floor still works for chunks that fit; an overflowing chunk is
+// rejected with ErrSRCProcessFailed rather than silently truncated.
+const minSupportedInputRate = 8000

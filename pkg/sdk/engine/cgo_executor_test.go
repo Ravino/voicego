@@ -110,17 +110,9 @@ func TestCGoExecutor_CtxCancelBeforeRun(t *testing.T) {
 	}()
 	<-released
 
-	// Saturate the work buffer so the next Submit blocks on the send.
-	var parkedSubmits sync.WaitGroup
-	for range cgoExecutorWorkChanCap {
-		parkedSubmits.Add(1)
-		go func() {
-			defer parkedSubmits.Done()
-			_ = e.Submit(context.Background(), func() error { return nil })
-		}()
-	}
-	// Give the runtime a beat to enqueue.
-	time.Sleep(20 * time.Millisecond)
+	// Fill the work buffer deterministically (same package: no need to race
+	// goroutines against a sleep) so the next Submit cannot enqueue.
+	saturateWork(t, e)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -133,7 +125,19 @@ func TestCGoExecutor_CtxCancelBeforeRun(t *testing.T) {
 	}
 
 	close(park)
-	parkedSubmits.Wait()
+}
+
+// saturateWork fills the executor's buffered work channel while the worker is
+// parked. The dummy items run (as no-ops) once the worker resumes; their
+// buffered-1 result channels mean the worker never blocks publishing results.
+func saturateWork(t *testing.T, e *CGoExecutor) {
+	t.Helper()
+	for range cgoExecutorWorkChanCap {
+		e.work <- cgoWorkItem{
+			fn:       func() (any, error) { return nil, nil },
+			resultCh: make(chan cgoWorkItemResult, 1),
+		}
+	}
 }
 
 // TestCGoExecutor_CtxCancelDuringInFlightFn verifies a ctx cancelled while
@@ -200,14 +204,9 @@ func TestCGoExecutor_CtxCancelWhileQueued(t *testing.T) {
 	}()
 	<-parked
 
-	// Saturate the work-channel buffer so the next Submit must block on
-	// the send.
-	for range cgoExecutorWorkChanCap {
-		go func() {
-			_ = e.Submit(context.Background(), func() error { return nil })
-		}()
-	}
-	time.Sleep(50 * time.Millisecond)
+	// Fill the work-channel buffer deterministically so Submit cannot enqueue
+	// until the worker resumes.
+	saturateWork(t, e)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var ran atomic.Bool
@@ -218,7 +217,8 @@ func TestCGoExecutor_CtxCancelWhileQueued(t *testing.T) {
 			return nil
 		})
 	}()
-	time.Sleep(20 * time.Millisecond)
+	// Once cancelled, Submit's select has only ctx.Done ready (work is full),
+	// regardless of whether the goroutine reached the select before cancel.
 	cancel()
 
 	select {
@@ -255,13 +255,9 @@ func TestCGoExecutor_StopDrainsPending(t *testing.T) {
 	}()
 	<-parked
 
-	// Saturate the channel buffer so subsequent submits block on the send.
-	for range cgoExecutorWorkChanCap {
-		go func() {
-			_ = e.Submit(context.Background(), func() error { return nil })
-		}()
-	}
-	time.Sleep(20 * time.Millisecond)
+	// Fill the channel buffer deterministically so subsequent submits block
+	// on the send (or observe Stop once it closes the stopping channel).
+	saturateWork(t, e)
 
 	results := make(chan error, 4)
 	for range 4 {
@@ -269,7 +265,6 @@ func TestCGoExecutor_StopDrainsPending(t *testing.T) {
 			results <- e.Submit(context.Background(), func() error { return nil })
 		}()
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	close(park) // let the in-flight fn finish so Stop can join
 

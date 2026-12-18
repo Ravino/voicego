@@ -370,7 +370,15 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 // connectPort wires our local out_N port to a system playback port.
 // Failures are non-fatal; the operator can connect manually.
 func connectPort(client *C.jack_client_t, localClient, localPort, systemPort string, logger *slog.Logger) {
-	srcStr := localClient + ":" + localPort
+	// libjack may rename the client when the requested name is already taken
+	// (unless JackUseExactName is passed). Always connect using the ACTUAL
+	// client name libjack assigned; otherwise jack_connect silently fails and
+	// playback is silent until manual wiring.
+	actualClient := localClient
+	if name := C.jack_get_client_name(client); name != nil {
+		actualClient = C.GoString(name)
+	}
+	srcStr := actualClient + ":" + localPort
 	csrc := C.CString(srcStr)
 	defer C.free(unsafe.Pointer(csrc))
 	cdst := C.CString(systemPort)
@@ -512,8 +520,13 @@ func newSRCResampler(srcRate, dstRate, maxInFrames int) (*srcResampler, error) {
 	// which yields the largest upsampling ratio and the most output samples.
 	// Using srcRate alone would underflow if a later utterance arrives at a
 	// lower rate (e.g. open at 22050 then a 16000 engine), overrunning the
-	// fixed C buffer. minSupportedInputRate bounds this once at Open.
-	outCap := maxOutSamples(maxInFrames, minSupportedInputRate, dstRate)
+	// fixed C buffer. minSupportedInputRate bounds this once at Open; if the
+	// open-time rate itself is lower still, honour it.
+	worst := minSupportedInputRate
+	if srcRate > 0 && srcRate < worst {
+		worst = srcRate
+	}
+	outCap := maxOutSamples(maxInFrames, worst, dstRate)
 
 	inBuf := (*C.float)(C.malloc(C.size_t(inCap) * C.size_t(unsafe.Sizeof(C.float(0)))))
 	if inBuf == nil {
@@ -576,40 +589,110 @@ func (r *srcResampler) process(inMono []int16, outMono []float32, endOfInput boo
 		)
 	}
 
-	outFrames := len(outMono)
-	if outFrames > r.outCap {
-		outFrames = r.outCap
+	maxOut := len(outMono)
+	if maxOut > r.outCap {
+		maxOut = r.outCap
+	}
+	if maxOut <= 0 {
+		return 0, fmt.Errorf("%w: output buffer has zero capacity", ErrSRCProcessFailed)
 	}
 
-	// SRC_DATA points entirely at C memory → no Go pointers → no
-	// runtime.Pinner needed.
-	var data C.SRC_DATA
-	data.data_in = r.inBuf
-	data.data_out = r.outBuf
-	data.input_frames = C.long(len(inMono))
-	data.output_frames = C.long(outFrames)
-	data.src_ratio = r.ratio
+	inFrames := len(inMono)
+	inFloats := unsafe.Slice(r.inBuf, r.inCap)
+	produced := 0
+	consumed := 0
+
+	// Stage 1: feed the input, looping on input_frames_used. When the output
+	// buffer fills, src_process consumes only a prefix of the input and
+	// reports it in input_frames_used; the old single-call code returned the
+	// generated output and silently dropped the unconsumed remainder. We loop
+	// until all input is consumed, and return an error if the caller's fixed
+	// output buffer cannot hold the result (never truncate).
+	for consumed < inFrames {
+		remainingOut := maxOut - produced
+		if remainingOut <= 0 {
+			return produced, fmt.Errorf("%w: output buffer %d samples too small: consumed %d of %d input samples",
+				ErrSRCProcessFailed, maxOut, consumed, inFrames)
+		}
+		// SRC_DATA points entirely at C memory → no Go pointers → no
+		// runtime.Pinner needed.
+		var data C.SRC_DATA
+		data.data_in = &inFloats[consumed]
+		data.input_frames = C.long(inFrames - consumed)
+		data.data_out = r.outBuf
+		data.output_frames = C.long(remainingOut)
+		data.src_ratio = r.ratio
+		data.end_of_input = 0
+
+		if rc := C.src_process(r.state, &data); rc != 0 {
+			return produced, fmt.Errorf("%w: rc=%d", ErrSRCProcessFailed, int(rc))
+		}
+		used := int(data.input_frames_used)
+		gen := int(data.output_frames_gen)
+		if used < 0 || used > inFrames-consumed {
+			return produced, fmt.Errorf("%w: invalid input_frames_used=%d (remaining %d)",
+				ErrSRCProcessFailed, used, inFrames-consumed)
+		}
+		if gen < 0 || gen > remainingOut {
+			return produced, fmt.Errorf("%w: invalid output_frames_gen=%d (capacity %d)",
+				ErrSRCProcessFailed, gen, remainingOut)
+		}
+		if gen == remainingOut {
+			// The output buffer filled completely. libsamplerate may have
+			// consumed all input yet still hold generated/pending output in
+			// its internal buffer, so returning now would silently truncate
+			// the chunk. Fail loud instead; the fixed scratch is sized for
+			// the supported input floor so this only fires below it.
+			return produced, fmt.Errorf("%w: output buffer %d samples saturated after %d of %d input samples",
+				ErrSRCProcessFailed, maxOut, consumed+used, inFrames)
+		}
+		if gen > 0 {
+			// Single copy from the C output buffer into the caller's reused Go
+			// buffer. Zero-alloc (the destination is preallocated on the
+			// writer); keeps mono→stereo reading from Go memory unchanged.
+			copy(outMono[produced:produced+gen], unsafe.Slice((*float32)(unsafe.Pointer(r.outBuf)), gen))
+			produced += gen
+		}
+		consumed += used
+		if used == 0 && gen == 0 {
+			return produced, fmt.Errorf("%w: src_process made no progress (consumed %d of %d input samples)",
+				ErrSRCProcessFailed, consumed, inFrames)
+		}
+	}
+
+	// Stage 2: flush the resampler's internal filter tail at end of stream.
 	if endOfInput {
-		data.end_of_input = 1
+		for {
+			remainingOut := maxOut - produced
+			if remainingOut <= 0 {
+				return produced, fmt.Errorf("%w: output buffer %d samples too small for SRC flush tail",
+					ErrSRCProcessFailed, maxOut)
+			}
+			var data C.SRC_DATA
+			data.data_in = r.inBuf
+			data.input_frames = 0
+			data.data_out = r.outBuf
+			data.output_frames = C.long(remainingOut)
+			data.src_ratio = r.ratio
+			data.end_of_input = 1
+
+			if rc := C.src_process(r.state, &data); rc != 0 {
+				return produced, fmt.Errorf("%w: flush rc=%d", ErrSRCProcessFailed, int(rc))
+			}
+			gen := int(data.output_frames_gen)
+			if gen < 0 || gen > remainingOut {
+				return produced, fmt.Errorf("%w: invalid flush output_frames_gen=%d (capacity %d)",
+					ErrSRCProcessFailed, gen, remainingOut)
+			}
+			if gen == 0 {
+				break
+			}
+			copy(outMono[produced:produced+gen], unsafe.Slice((*float32)(unsafe.Pointer(r.outBuf)), gen))
+			produced += gen
+		}
 	}
 
-	if rc := C.src_process(r.state, &data); rc != 0 {
-		return 0, fmt.Errorf("%w: rc=%d", ErrSRCProcessFailed, int(rc))
-	}
-
-	gen := int(data.output_frames_gen)
-	if gen > len(outMono) {
-		gen = len(outMono)
-	}
-	// Single copy from the C output buffer into the caller's reused Go
-	// buffer. This is zero-alloc (the destination is preallocated on the
-	// writer) and keeps the mono→stereo interleave step reading from Go
-	// memory unchanged. An unsafe.Slice view over r.outBuf is a window,
-	// not an allocation.
-	if gen > 0 {
-		copy(outMono[:gen], unsafe.Slice((*float32)(unsafe.Pointer(r.outBuf)), gen))
-	}
-	return gen, nil
+	return produced, nil
 }
 
 // reset returns libsamplerate's SRC_STATE to its fresh, start-of-stream

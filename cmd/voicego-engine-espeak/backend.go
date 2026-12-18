@@ -97,6 +97,18 @@ type synthHandle interface {
 	// popMark drains one pending INDEX MARK event. Returns the mark + true if one
 	// was available; the zero mark + false otherwise.
 	popMark() (markEvent, bool)
+
+	// statusErr returns the Go error for the native synth call's synchronous
+	// status once the synth is done (nil on EE_OK). A rejected or malformed
+	// synth that returns non-OK after/instead of the callback must reach the
+	// consumer as an error, not a silent clean END.
+	statusErr() error
+
+	// statusDone returns a channel closed once the native synth call has
+	// returned and its final status has been recorded (and eos published on a
+	// non-OK status). The consumer waits on it after observing eos so a non-OK
+	// status returned just after the callback's final wav==NULL is not lost.
+	statusDone() <-chan struct{}
 }
 
 // markEvent is the backend-shape view of one classic espeak espeakEVENT_MARK.

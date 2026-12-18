@@ -1,5 +1,95 @@
 # voicego — Changelog
 
+## Unreleased — Sprint 0 correctness fixes
+
+Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
+(working tree). Docs: `docs/WIRE_DIVERGENCES.md`, `docs/CONFIG.md`,
+`docs/ARCHITECTURE_V2.md`.
+
+- **SSIP enqueue failures stay synchronous `502`.** A dispatcher `Enqueue`
+  failure (`ERR QUEUE FULL`, `ERR SERVER SHUTTING DOWN`, `ERR INTERNAL`) is
+  refused before admission: no `225` is sent and no 7xx event is emitted. The
+  session replies synchronously with a single-line `502 ERR ...` in both text
+  and binary framing (the pre-Sprint-0 retry contract used by voicego-orca).
+- **Post-admission SSIP failures are 7xx-safe on text.** Once `225` is on the
+  wire, asynchronous `OnError` failures are delivered on text sessions as a
+  terminal `703 CANCELED` event for the message id instead of a bare `502`/`503`
+  line (which stock Python/libspeechd clients treat as the reply to their next
+  command, desynchronising the stream). Binary-framing sessions keep the
+  id-carrying multi-line 5xx (`502-<id>` / `503-<id>`). Supersedes the earlier
+  "text sessions keep the bare line" bullet below.
+- **`225` precedes events.** For a successful `Dispatcher.Enqueue`,
+  `225 OK MESSAGE QUEUED` is queued while the session holds `admissionMu`, the
+  same lock the `EventSink` callbacks take, so `701`/`702`/`703`/`700`/error
+  frames for a message cannot overtake its `225`. This does not remove the
+  stock Python client's own callback-registration race (it registers after
+  parsing `225` and may discard an immediate event).
+- **Empty binary command frame** (`L == 0`) is answered with
+  `411 ERR NO COMMAND` instead of hanging the client; empty text lines stay
+  ignored.
+- **Strict root config + validation at startup.** `config.Load` rejects unknown
+  keys in the root `voicego.toml` (per-engine/output configs remain opaque to
+  voicegod). `config.Validate` now runs before any side effect in `voicegod`
+  and in `voicegod -lint`; it also validates `[server] queue_size` and
+  `sink_open_timeout_ms` as non-negative, resolves v2 `defaults` against loaded
+  `[[include.output]]`/`[[engines.engine]]` entries, and limits the legacy
+  ALSA-required rule to non-v2 (no `[engines]`) configs.
+- **Bounded plugin supervision.** Health checks use a context-bounded gRPC
+  health `Check` (`HealthPingTimeout`, default 1 s); stopping the health
+  watcher is bounded (cancels the in-flight ping, then kills the plugin if it
+  still does not return). `KickSpawn` uses a buffered, non-blocking coalescing
+  send, so the SSIP session loop cannot block on a spawning/backing-off
+  manager.
+- **TLS accept retry.** Transient base-listener `Accept` errors are retried
+  with exponential backoff (5 ms → 1 s) instead of permanently terminating the
+  mTLS accept pump; terminal/closed errors are still delivered once.
+- **Sink teardown on failure + shutdown drain.** Residual audio is cancelled
+  (`sink.Cancel`) on stream failure, `Write`/`Drain` errors and `Recv` errors;
+  `streamChunks` returns the opened sink on Recv-error/cancel outcomes (not
+  only clean-end) so the caller can run that terminal operation. A cancelled
+  `Drain` now calls `sink.Cancel(context.Background())` before `OnCancel` so
+  buffered device audio is dropped before the next utterance.
+  `Server.Shutdown` initiates teardown once and lets every caller wait on the
+  shared drain with its own context, so the graceful drain runs after the
+  cancelled-context close watcher.
+- **UNIX socket cleanup.** Listen takes an exclusive non-blocking `flock` on
+  `<socket>.lock` (opened `O_NOFOLLOW`), refuses a non-socket path or a live
+  listener, removes only an `ECONNREFUSED` stale socket after re-checking its
+  inode, records the bound socket's inode/device, and `Close` unlinks only the
+  path if it still names that bound inode (runtime unlink-on-close is
+  disabled), then releases the lock.
+- **Version from build info.** `server.Version` (`X-CAPABILITIES`) and the
+  `voicegod: ready` log now come from `-ldflags -X` override, module version,
+  or `vcs.revision` (`devel-<12>-dirty`), falling back to `devel`, instead of a
+  hard-coded literal.
+- **Native backend fixes.**
+  - espeak / espeak-ng callbacks: only `wav == NULL` marks end-of-synthesis; a
+    non-NULL zero-sample block is treated as an event-only block with its marks
+    drained. Cancel/abort paths and the espeak-ng submit-error path set `eos`
+    so consumers cannot park forever. Classic espeak maps only voice-set
+    internal errors to `ErrVoiceNotFound` (synth errors stay `ErrEspeakSynth`).
+  - ALSA: a zero-frame `writei` return is handled as EAGAIN instead of spinning;
+    `snd_pcm_drain` / `snd_pcm_wait` / `snd_pcm_drop` all run on the pinned
+    writer thread (no helper goroutine, no concurrent drop); drain-tail XRUN is
+    recovered without charging the underrun counter; close clears a stale
+    cancel signal before its bounded drain.
+  - JACK: auto-connect uses `jack_get_client_name` (actual assigned name);
+    the active gate is cleared before the trailing-period wait so clean
+    utterance tails do not count spurious underruns; writer diagnostics
+    (`Snapshot`/`NanScrubbed`) use atomics; `stop()` signals shutdown via a
+    `shutdownCh` instead of closing `cmdCh` (removes the send-on-closed-channel
+    panic).
+  - ALSA and JACK resamplers loop on libsamplerate's `input_frames_used`,
+    flush the filter tail at end of input, size output for an 8 kHz input
+    floor, and return an error rather than silently truncating a chunk.
+- **Gate and test tooling.** `make test`/`make race` run under an isolated
+  per-run `TMPDIR` in `build/tmp` (`scripts/with_test_tmp.sh`) with
+  `-shuffle=on`; `make race` covers all packages. New `make fuzz-smoke`,
+  `make bench` and `make clean-test-tmp` targets. `make verify-ldd` now runs
+  `scripts/verify_ldd.sh`, which asserts the linkage invariant and exits
+  non-zero on violation, and is a prerequisite of `make gate` (requires the
+  native dev packages; no silent skip).
+
 ## Unreleased — fast sink open timeout
 
 - The audio-device open attempt is now bounded by 1.5 s (was 10 s), configurable

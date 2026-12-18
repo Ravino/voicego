@@ -23,40 +23,49 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 | `/usr/libexec/voicego/voicego-engine-espeak` | classic libespeak plugin (`-tags espeak_real`) |
 | `/usr/local/libexec/voicego/voicego-engine-*` | Fallback search path for locally-built engines (SPEC_V2 §4.1) |
 
-Install via `make install-engine-<name>` (each `install-engine-<name>` target
-in the Makefile drops the binary under `$(PREFIX)/libexec/voicego/`).
-`PREFIX` defaults to `/usr`; override for a user install:
+Install everything with the one-shot real targets (`make install` builds
+`voicegod` with `alsa_real,jack_real` and every engine plugin with its own real
+tag, then installs the binaries and engine example configs):
 
 ```bash
-make engine-espeak-ng-real engine-rhvoice-real engine-piper-real
-DESTDIR=$HOME PREFIX=/.local make install-engine-espeak-ng install-engine-rhvoice install-engine-piper
+make install PREFIX=$HOME/.local     # per-user install
+# or: sudo make install PREFIX=/usr  # system install
 ```
 
-`make verify-ldd` enforces the hard invariant: voicegod links zero TTS libs,
-each engine plugin links its OWN lib only. Run it after every build.
+Individual targets (`install-engine-<name>`, `install-voicegod`) exist for
+partial installs. `PREFIX` defaults to `/usr`; `DESTDIR` is supported for
+staged packaging.
+
+`make verify-ldd` asserts the hard invariant: voicegod links zero TTS libs and
+only the audio CGO libraries; each engine plugin links only its own TTS
+library. The check fails non-zero on a violation and is a prerequisite of
+`make gate` (it needs the native dev packages for all engines). Run it after
+every build.
 
 ### Configuration
 
 | Path | Purpose |
 |---|---|
-| `/etc/voicego/voicego.toml` | Root config voicegod parses. `[server]` / `[transports.*]` / `[ssip.*]` / `[mtls.*]` / `[defaults]` / `[engines]` / `[[include.output]]`. Schema in `docs/CONFIG.md`. |
+| `/etc/voicego/voicego.toml` or `$XDG_CONFIG_HOME/voicego/voicego.toml` | Root config voicegod parses (the user path is probed first when present, otherwise `/etc/voicego/voicego.toml`; pass `-config` to override). `[server]` / `[transports.*]` / `[ssip.*]` / `[mtls.*]` / `[defaults]` / `[engines]` / `[[include.output]]`. Unknown root keys are rejected. Schema in `docs/CONFIG.md`. |
 | `/etc/voicego/engines/<name>.toml` | Per-plugin config. **voicegod NEVER opens these.** The path is handed to the plugin via `VOICEGO_PLUGIN_CONFIG` at spawn (SPEC_V2 §4.6). The plugin parses it itself. |
-| `/etc/voicego/outputs/alsa.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). |
+| `/etc/voicego/outputs/alsa.toml`, `jack2.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships both. |
 | `/etc/voicego/mtls/` | mTLS material (server cert/key, CA bundle, revoked-serials). Only consulted when a transport sets `mtls_enabled = true`. See `MTLS_SETUP.md` (repo root). |
 
 The sample `configs/voicego.toml.example` is the operator-ready starting
-point. Copy it to `/etc/voicego/voicego.toml` and copy each engine's
-example TOML to `/etc/voicego/engines/<name>.toml`:
+point. For a system install, copy it to `/etc/voicego/voicego.toml`; for the
+per-user layout used by `contrib/systemd/voicegod.service`, copy it to
+`~/.config/voicego/voicego.toml` and adjust its paths (`/etc/voicego/...` →
+`~/.config/voicego/...`, `/usr/libexec/voicego` → `~/.local/libexec/voicego`).
 
 ```bash
-sudo install -m0755 -d /etc/voicego/engines
+sudo install -m0755 -d /etc/voicego/engines /etc/voicego/outputs
 sudo install -m0644 configs/voicego.toml.example /etc/voicego/voicego.toml
-sudo install -m0644 cmd/voicego-engine-espeak-ng/espeak-ng.example.toml /etc/voicego/engines/espeak-ng.toml
-sudo install -m0644 cmd/voicego-engine-rhvoice/rhvoice.example.toml /etc/voicego/engines/rhvoice.toml
-sudo install -m0644 cmd/voicego-engine-piper/piper.example.toml /etc/voicego/engines/piper.toml
-sudo install -m0644 cmd/voicego-engine-espeak/espeak.example.toml /etc/voicego/engines/espeak.toml
-sudo install -m0755 -d /etc/voicego/outputs
+sudo install -m0644 configs/engines/espeak-ng.toml /etc/voicego/engines/espeak-ng.toml
+sudo install -m0644 configs/engines/rhvoice.toml /etc/voicego/engines/rhvoice.toml
+sudo install -m0644 configs/engines/piper.toml /etc/voicego/engines/piper.toml
+sudo install -m0644 configs/engines/espeak.toml /etc/voicego/engines/espeak.toml
 sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
+# optional JACK sink: configs/outputs/jack2.toml
 ```
 
 Edit each `<name>.toml` to match the host's reality — espeak-ng's data
@@ -64,7 +73,14 @@ path on Debian 13 is `/usr/lib/x86_64-linux-gnu/espeak-ng-data` (NOT
 `/usr/share/espeak-ng-data`); piper's `models_path` defaults to
 `/tmp/sherpapiper` (research location); RHVoice data lives at
 `/usr/share/RHVoice` on the non-free packages. See `docs/ENGINES.md` and
-each plugin's `*.example.toml` for per-host specifics.
+`configs/engines/*.toml` for per-host specifics.
+
+Validate before starting (does not bind transports; runs the same schema and
+catalog checks as boot):
+
+```bash
+voicegod -lint -config /etc/voicego/voicego.toml
+```
 
 ---
 
@@ -73,33 +89,37 @@ each plugin's `*.example.toml` for per-host specifics.
 voicegod is a Linux a11y component consumed by Orca, which runs in the
 user's session. The deployed unit is therefore a **systemd USER service**,
 not a system service. The shipped unit
-(`contrib/systemd/voicegod.service`) follows this pattern.
+(`contrib/systemd/voicegod.service`) runs the per-user layout, uses only the
+v2 flags (`-config`, `-shutdown-grace`, `-lint`), creates `%t/voicego` (0700)
+and `~/.local/state/voicego` via `RuntimeDirectory=voicego` /
+`StateDirectory=voicego`, and relies on `KillMode=mixed` + `TimeoutStopSec=10`
+to reap engine children without any killing by process name:
 
 ```ini
 [Unit]
-Description=voicego TTS server (SSIP)
+Description=VoiceGo SSIP-compatible speech server
 Documentation=https://github.com/evgeniynekrasov/voicego
-After=sound.target
-Wants=sound.target
+After=pipewire.service wireplumber.service pipewire-pulse.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/voicegod -config /etc/voicego/voicego.toml
+ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
 Restart=on-failure
 RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=10
 SuccessExitStatus=0
 
-# Resource boundaries. Tune via pprof.
-MemoryHigh=256M
-MemoryMax=512M
+RuntimeDirectory=voicego
+RuntimeDirectoryMode=0700
+StateDirectory=voicego
+StateDirectoryMode=0700
 
-# Sandboxing — voicegod needs filesystem access for the socket + logs + config,
-# and exec rights for the plugin binaries under /usr/libexec/voicego.
-PrivateTmp=false
-ProtectHome=read-only
-ReadWritePaths=%h/.local/state/voicego %t/voicego
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%S/voicego %t/voicego
+PrivateTmp=false
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -109,26 +129,58 @@ RestrictRealtime=false
 WantedBy=default.target
 ```
 
-Install + enable:
+No `MemoryMax`/`MemoryHigh` is set by default: engine plugin processes share
+the cgroup (piper holds roughly 50 MiB per resident voice model), so a tight
+cap can OOM-kill the whole speech stack; add limits after measuring your engine
+set. `contrib/systemd/voicegod.service.hardened` is an alternative
+restart-reliability profile with minimal sandboxing until the strict profile is
+re-verified against go-plugin spawning on the target host.
+
+There is **no socket-activation unit** (`voicegod.socket`) in this tree: the
+daemon does not read `LISTEN_FDS`, and systemd-owned socket paths would
+conflict with the daemon's own socket housekeeping. Socket activation and
+zero-downtime restart are deferred.
+
+The daemon owns socket hygiene: `UnixTransport` takes an exclusive `flock` on
+`<socket>.lock` (opened `O_NOFOLLOW`), refuses a non-socket path or a live
+listener, removes only a stale (`ECONNREFUSED`) socket after re-checking its
+inode, records the bound socket's inode/device, and unlinks on `Close` only if
+the path still names that inode. A second instance targeting the same socket
+fails loudly instead of unlinking the live one.
+
+Install + enable (per-user):
 
 ```bash
-mkdir -p ~/.config/systemd/user ~/.local/state/voicego
+make install PREFIX=$HOME/.local
+mkdir -p ~/.config/voicego ~/.config/systemd/user
+cp configs/voicego.toml.example ~/.config/voicego/voicego.toml   # edit paths for your prefix
 cp contrib/systemd/voicegod.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now voicegod.service
 ```
 
-Logs:
+The unit runs `-config %h/.config/voicego/voicego.toml`; see
+`contrib/systemd/README.md` for copying the engine/sink configs and optional
+hardened profile.
+
+Logs go to stderr → systemd user journal (there is no `-log` flag or log file):
 
 ```bash
 journalctl --user -u voicegod -f
 ```
 
-Point Orca / `spd-say` at voicegod:
+Point Orca / `spd-say` at voicegod (the sample config uses
+`$XDG_RUNTIME_DIR/voicego/voicego.sock`):
 
 ```bash
-export SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego.sock
+export SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock
 ```
+
+If voicegod is restarting, stock libspeechd/Python clients can autospawn
+upstream speech-dispatcher on this socket path; disable that with
+`DisableAutoSpawn` in `~/.config/speech-dispatcher/speechd.conf` or
+`SPEECHD_CMD=/bin/false` in the client environment. The in-tree Orca add-on
+passes `autospawn=False` itself.
 
 **No per-engine systemd unit.** voicegod spawns the plugin subprocesses
 under go-plugin; their lifecycle is owned by voicegod, NOT systemd.
@@ -167,28 +219,37 @@ mTLS is opt-in; the default config does not enable it.
 voicegod ships two in-process sinks. The choice depends on the host's
 audio stack.
 
-### ALSA (`alsa`) — the always-loaded compatibility tier
+### ALSA (`alsa`) — the compatibility tier
 
-- **REQUIRED.** SPEC §9.1 — voicegod refuses to start without an ALSA sink
-  loaded. `config.Validate` enforces this.
-- `device = "default"`. The ALSA "default" device routes through
-  `plug → dmix → ...` (the host's `asound.conf` decides what's downstream
-  — on the owner's stack, that's `snd-aloop → alsa_in → jackd`). Operator
-  experience: ~50–150 ms real latency, perfectly fine for the compat tier
-  but NOT inside the SPEC §13 ≤30 ms p99 budget.
+- In the **legacy** in-process model (config without `[engines]`), ALSA is
+  REQUIRED (SPEC §9.1) and `config.Validate` enforces it. In a **v2**
+  configuration (`[[engines.engine]]` entries) the `[[include.output]]` list
+  chooses the sink set, and `[defaults].output_module` must name one of them.
+- `device = "default"`. On Debian 13 with `pipewire-alsa`, ALSA `default`
+  routes through PipeWire; on the owner's stack it routes through
+  `plug → dmix → snd-aloop → alsa_in → jackd`. Operator experience is
+  ~50–150 ms latency — fine for the compat tier but NOT inside the SPEC §13
+  ≤30 ms p99 budget.
+- The ALSA sink resamples each stream from the engine's native rate to the
+  device rate with libsamplerate (Variant C).
 - **Do NOT target a raw `hw:N,M` device** unless the operator owns it
   exclusively. On the owner's stack `hw:1` is owned by `jackd`
   exclusively; targeting it via ALSA produces silence.
 
 ### JACK (`jack2`) — the latency tier
 
-- **Optional**, drop in a parallel `[[include.output]] path = "/etc/voicego/outputs/jack2.toml"` when running on a JACK-managed
-  host.
-- Direct `libjack` → `system:playback_*`. The only sink path that hits
-  SPEC §13 ≤30 ms p99.
+- **Optional**: include `configs/outputs/jack2.toml` via
+  `[[include.output]] path = "/etc/voicego/outputs/jack2.toml"` and set
+  `[defaults].output_module = "jack2"` (or select it per client with
+  `SET OUTPUT_MODULE jack2`).
+- Direct `libjack` → `system:playback_*` (the client resolves the actual
+  libjack-assigned name with `jack_get_client_name` for port auto-connect).
+  The only sink path that hits SPEC §13 ≤30 ms p99.
 - The Phase-2 invariants are preserved: process callback in the main
   process (no subprocess jitter), libsamplerate with `src_reset`,
-  ringbuffer drain barrier, 0-allocation hot path.
+  ringbuffer drain barrier, 0-allocation hot path. JACK server-restart
+  recovery is not implemented yet; if jackd restarts, switch to ALSA or
+  restart voicegod.
 
 ### Sink `max_chunk_frames` default (4.14.2)
 
@@ -247,7 +308,8 @@ matters.
 sinks did NOT move out of process in v2 — exactly to preserve this RT
 timing.
 
-PipeWire is deferred (the owner does not run it). Avoid PortAudio / SDL.
+There is no native PipeWire/Pulse sink; on a standard Debian 13 desktop the
+ALSA sink reaches PipeWire through `pipewire-alsa`. Avoid PortAudio / SDL.
 
 ---
 
@@ -290,21 +352,25 @@ documents what to expect.
 Quick smoke test after install:
 
 ```bash
-# Confirm voicegod runs, lists engines, accepts SSIP, exits clean.
+# Validate root config + engine catalogs before starting.
+voicegod -lint -config ~/.config/voicego/voicego.toml
+
+# Confirm voicegod runs and writes startup lines (incl. version from build info).
 systemctl --user start voicegod
 journalctl --user -u voicegod -n 100
 
-# Ask voicegod what engines it loaded (FROZEN X-verbs over SSIP).
-spd-say -S unix_socket:$XDG_RUNTIME_DIR/voicego.sock 'hello voicego'
+# Ask voicegod to speak (stock spd-say takes the address from SPEECHD_ADDRESS).
+SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock spd-say 'hello voicego'
 
-# Confirm the four engine binaries link only their own TTS lib.
+# Confirm the linkage invariant (non-zero exit on any violation).
 make verify-ldd
 ```
 
-`make verify-ldd` runs `ldd` on `voicegod` (built with the all-real tags)
-and each engine plugin, printing what each binary links. voicegod must
-show **NONE** for `libespeak*`, `librhvoice`, `sherpa`, `onnxruntime`;
-each engine binary must show ONLY its own lib.
+`make verify-ldd` runs `scripts/verify_ldd.sh` over `voicegod` (built with
+the real tags) and each engine plugin and **fails** on any violation. voicegod
+must show no `libespeak*`, `librhvoice`, `sherpa`, or `onnxruntime`, and its
+audio CGO libs (`libasound`, `libjack`, `libsamplerate`) must be present; each
+engine binary must show ONLY its own TTS lib.
 
 ---
 
@@ -322,6 +388,6 @@ each engine binary must show ONLY its own lib.
 | mTLS workflow | `MTLS_SETUP.md` (repo root) |
 | SSIP verbs | `SSIP_VERBS.md` (repo root) |
 | Binary SSIP framing | `BINARY_SSIP.md` (repo root) |
-| Sample voicegod.toml | `configs/voicego.toml.example` |
-| Sample sink config | `configs/outputs/alsa.toml` |
-| Shipped systemd unit | `contrib/systemd/voicegod.service` |
+| Sample voicego.toml | `configs/voicego.toml.example` |
+| Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/jack2.toml` |
+| Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.service.hardened` |

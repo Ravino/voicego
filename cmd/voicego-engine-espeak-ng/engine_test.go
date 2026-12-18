@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -479,6 +480,101 @@ func TestVoiceCacheReloadsOnVoiceChange(t *testing.T) {
 	// argument would arrive as "" → voiceChangeCount would be 2, not 3).
 	if got := stub.voiceChangeCount.Load(); got != 3 {
 		t.Errorf("voiceChangeCount = %d, want 3 (A→B→A must re-load A on cycle 2)", got)
+	}
+}
+
+// TestSynthesizeSynthStatusErrorSurfaces guards the S1 follow-up: a non-OK
+// synchronous native synth status (rejected/malformed synth that returns non-OK
+// and never invokes the callback) must surface as ErrEspeakSynth even when the
+// silent-synth guard would previously have caught the zero-byte stream. Status
+// errors take precedence over ErrSilentSynth; empty text must also error.
+func TestSynthesizeSynthStatusErrorSurfaces(t *testing.T) {
+	e := newTestEngine(t)
+	stub := e.backend.(*stubBackend)
+
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"nonempty", "rejected"},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub.mu.Lock()
+			stub.synthStatusErr = fmt.Errorf("espeak_ng_Synthesize: %w (status=0x1)", ErrEspeakSynth)
+			stub.mu.Unlock()
+
+			sink := &fakeSink{}
+			err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+				Text: tc.text, Voice: "russian", UtteranceId: "u-status-err",
+			}, sink)
+			if err == nil {
+				t.Fatal("Synthesize returned nil on non-OK native synth status; want ErrEspeakSynth")
+			}
+			if !errors.Is(err, ErrEspeakSynth) {
+				t.Fatalf("Synthesize err = %v, want errors.Is(..., ErrEspeakSynth)", err)
+			}
+			if errors.Is(err, ErrSilentSynth) {
+				t.Fatalf("Synthesize err = %v, must not be ErrSilentSynth when native status was non-OK", err)
+			}
+			if sink.pcmBytes != 0 {
+				t.Fatalf("delivered %d PCM bytes on a rejected synth, want 0", sink.pcmBytes)
+			}
+		})
+	}
+
+	// The engine must recover: the next clean synth delivers PCM and returns nil.
+	clean := &fakeSink{}
+	if err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text: "clean", Voice: "russian", UtteranceId: "u-status-ok",
+	}, clean); err != nil {
+		t.Fatalf("follow-up Synthesize after status error: %v", err)
+	}
+	if clean.pcmBytes == 0 {
+		t.Fatal("follow-up Synthesize delivered zero PCM")
+	}
+}
+
+// statusFakeHandle is a minimal synthHandle that is already at eos+empty with
+// an injected synchronous synth status error.
+type statusFakeHandle struct {
+	done     chan struct{}
+	injected error
+}
+
+func (h *statusFakeHandle) read([]byte) int             { return 0 }
+func (h *statusFakeHandle) eos() bool                   { return true }
+func (h *statusFakeHandle) empty() bool                 { return true }
+func (h *statusFakeHandle) dropped() uint64             { return 0 }
+func (h *statusFakeHandle) popMark() (markEvent, bool)  { return markEvent{}, false }
+func (h *statusFakeHandle) statusErr() error            { return h.injected }
+func (h *statusFakeHandle) statusDone() <-chan struct{} { return h.done }
+
+// TestConsumeCancelledWinsOverSynthStatusError ensures a user Cancel that
+// coincides with a non-OK native synth status remains CANCELED rather than
+// surfacing an engine error (or ErrSilentSynth).
+func TestConsumeCancelledWinsOverSynthStatusError(t *testing.T) {
+	e := &espeakEngine{chunkBuf: make([]byte, 64)}
+	done := make(chan struct{})
+	close(done)
+	h := &statusFakeHandle{
+		done:     done,
+		injected: fmt.Errorf("espeak_ng_Synthesize: %w (status=0x1)", ErrEspeakSynth),
+	}
+	req := &enginev1.SynthRequest{Text: "cancelled"}
+
+	cmd := &synthCmd{cancelCh: make(chan struct{})}
+	close(cmd.cancelCh)
+	if err := e.consume(context.Background(), h, &fakeSink{}, req, nil, cmd); !errors.Is(err, context.Canceled) {
+		t.Fatalf("consume with cancelled cmd = %v, want context.Canceled", err)
+	}
+
+	// ctx cancellation has the same priority.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	open := &synthCmd{cancelCh: make(chan struct{})}
+	if err := e.consume(ctx, h, &fakeSink{}, req, nil, open); !errors.Is(err, context.Canceled) {
+		t.Fatalf("consume with cancelled ctx = %v, want context.Canceled", err)
 	}
 }
 

@@ -52,6 +52,10 @@ func Validate(
 	// explicit-transports configs uniformly.
 	validateTransports(loaded.Root.Transports, errs)
 
+	// [server]: process-level limits must not be negative (Load/consumers
+	// apply the 0 = "use default" rule).
+	validateServerSettings(loaded.Root.Server, errs)
+
 	// [ssip.limits]: both connection limits must be positive (Load defaults
 	// a missing value to a positive default, so a non-positive value here
 	// can only come from an explicit operator override).
@@ -99,12 +103,22 @@ func Validate(
 		}
 	}
 
-	// Defaults.OutputModule must resolve in the sink registry.
+	// Defaults.OutputModule must resolve in the sink registry (legacy
+	// in-process path) or among the loaded [[include.output]] files (v2 main
+	// passes nil registries and resolves sink names from loaded.Outputs).
+	loadedOutputNames := make(map[string]struct{}, len(loaded.Outputs))
+	for _, out := range loaded.Outputs {
+		if out.Name != "" {
+			loadedOutputNames[out.Name] = struct{}{}
+		}
+	}
 	defaultSinkName := loaded.Root.Defaults.OutputModule
 	if defaultSinkName == "" {
 		errs.add("defaults.output_module", "must be set")
 	} else if _, ok := sinks[defaultSinkName]; !ok {
-		errs.add("defaults.output_module", "sink "+strconv.Quote(defaultSinkName)+" not in registry")
+		if _, inOutputs := loadedOutputNames[defaultSinkName]; !inOutputs {
+			errs.add("defaults.output_module", "sink "+strconv.Quote(defaultSinkName)+" not in registry")
+		}
 	}
 
 	// Defaults.Voice / Defaults.Language must exist in the default engine.
@@ -147,13 +161,15 @@ func Validate(
 		seenOutput[out.Name] = i
 	}
 
-	// ALSA always-loaded (SPEC §9.1). Fatal: if neither the loaded outputs
-	// nor the sink registry contain "alsa", refuse to start. We need both
-	// to be missing because either source — operator config or compiled-in
-	// default — is sufficient to satisfy the contract.
-	if _, inOutputs := seenOutput["alsa"]; !inOutputs {
-		if _, inRegistry := sinks["alsa"]; !inRegistry {
-			errs.add("include.output", "alsa sink required (SPEC §9.1)")
+	// ALSA always-loaded (SPEC §9.1) is a legacy in-process rule. v2
+	// configurations choose their own sink set (null/jack2/other); enforcing
+	// ALSA there would reject valid v2 configs. Legacy mode (no [engines])
+	// keeps the historical requirement.
+	if !enginesV2Configured {
+		if _, inOutputs := seenOutput["alsa"]; !inOutputs {
+			if _, inRegistry := sinks["alsa"]; !inRegistry {
+				errs.add("include.output", "alsa sink required (SPEC §9.1)")
+			}
 		}
 	}
 
@@ -381,6 +397,17 @@ func configFileReadable(path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// validateServerSettings enforces non-negative process-level limits. Zero
+// means "use the built-in default" for queue_size and sink_open_timeout_ms.
+func validateServerSettings(s ServerSection, errs *ConfigError) {
+	if s.QueueSize < 0 {
+		errs.add("server.queue_size", "must be >= 0")
+	}
+	if s.SinkOpenTimeoutMS < 0 {
+		errs.add("server.sink_open_timeout_ms", "must be >= 0")
+	}
 }
 
 // validateSSIPLimits enforces that both per-transport connection limits are

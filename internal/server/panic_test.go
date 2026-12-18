@@ -70,10 +70,11 @@ func TestSession_WriterPanicClosesConnection(t *testing.T) {
 	}
 }
 
-// Text-SSIP sessions keep the historical bare error line: stock clients treat
-// only 7xx as asynchronous, so an extra continuation line would be taken as the
-// answer to their next command.
-func TestSession_OnErrorTextIsBare(t *testing.T) {
+// Text-SSIP sessions deliver asynchronous failures as a terminal 703 CANCELED
+// event for the message id. Stock clients (libspeechd / Python speechd 0.12)
+// treat every non-7xx line as the reply to their next command, so a bare 502
+// or 503 would desynchronise the stream by one reply.
+func TestSession_OnErrorTextUsesCancelledEvent(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
@@ -81,9 +82,12 @@ func TestSession_OnErrorTextIsBare(t *testing.T) {
 	expectCode(t, frames, 2*time.Second, 200)
 	f.sess.markActive(4242)
 	f.sess.OnError(4242, errors.New("sink unavailable"))
-	fr := expectCode(t, frames, 2*time.Second, 502)
-	if len(fr.body) != 1 || fr.body[0] != "ERR INTERNAL" {
-		t.Fatalf("text 502 reply body=%v, want the single bare line", fr.body)
+	fr := expectCode(t, frames, 2*time.Second, 703)
+	if len(fr.body) < 2 || fr.body[0] != "4242" {
+		t.Fatalf("text 703 event body=%v, want msg id 4242", fr.body)
+	}
+	if len(fr.body) < 3 || fr.body[len(fr.body)-1] != "CANCELED" {
+		t.Fatalf("text 703 event body=%v, want CANCELED terminator", fr.body)
 	}
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)

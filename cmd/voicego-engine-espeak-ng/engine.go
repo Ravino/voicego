@@ -381,7 +381,7 @@ func (e *espeakEngine) Synthesize(ctx context.Context, req *enginev1.SynthReques
 		h = <-cmd.handleCh
 	}
 
-	consumeErr := e.consume(ctx, h, sink, req, cmd.trace)
+	consumeErr := e.consume(ctx, h, sink, req, cmd.trace, cmd)
 
 	// WEDGE GUARD (2026-06-08 — live-bug fix for the 43-minute synth-stuck-in-C
 	// shape observed on owner's pid 662601). When consume returns abnormally
@@ -415,7 +415,8 @@ func (e *espeakEngine) Synthesize(ctx context.Context, req *enginev1.SynthReques
 // write to pace espeak-ng's worker — no audio is dropped.
 //
 // Returns nil on clean completion (the SDK ends the stream with EOF), ctx.Err()
-// on cancel, or the Sink error verbatim (fails the gRPC stream, §1.6).
+// on cancel, the native synth status error when the synchronous C synth returned
+// non-OK, or the Sink error verbatim (fails the gRPC stream, §1.6).
 //
 // SILENT-SYNTH GUARD: for non-empty input text the consume loop sniffs the
 // produced PCM for the libespeak-ng silent-synth failure modes and converts
@@ -451,7 +452,7 @@ const (
 	silenceMinBytes int64 = 4 * 1024
 )
 
-func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesdk.Sink, req *enginev1.SynthRequest, tr *traceCtx) error {
+func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesdk.Sink, req *enginev1.SynthRequest, tr *traceCtx, cmd *synthCmd) error {
 	if h == nil {
 		return nil
 	}
@@ -460,9 +461,16 @@ func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesd
 	var maxAbsPCM int16     // peak |sample| over the whole utterance
 	firstRBSeen := false
 	firstWriteSeen := false
+	cancelCh := (<-chan struct{})(nil)
+	if cmd != nil {
+		cancelCh = cmd.cancelCh
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if cmd != nil && cmd.cancelled() {
+			return context.Canceled
 		}
 		// Flush pending marks BEFORE PCM so an INDEX MARK precedes the audio
 		// that follows it (causal order, §2.4). The SDK's Sink.Mark flushes any
@@ -520,6 +528,30 @@ func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesd
 				if err := sink.Mark(m.Name); err != nil {
 					return err
 				}
+			}
+			// Cancellation wins over any native status error: a user cancel can
+			// make espeak_ng_Synthesize return non-OK, which must surface as
+			// CANCELED, not as an engine failure.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if cmd != nil && cmd.cancelled() {
+				return context.Canceled
+			}
+			// Wait for the native synth call to return so its final status is
+			// recorded: a malformed synth may deliver the final wav==NULL callback
+			// (setting eos) and only afterwards return a non-OK status. Checking
+			// the status before the silent-synth guard means a real synth failure
+			// surfaces as ErrEspeakSynth rather than only as ErrSilentSynth.
+			select {
+			case <-h.statusDone():
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-cancelCh:
+				return context.Canceled
+			}
+			if err := h.statusErr(); err != nil {
+				return err
 			}
 			// Silent-synth guard: fail loudly so voicegod surfaces SSIP 502
 			// rather than confirming "speech complete" on a silent client.

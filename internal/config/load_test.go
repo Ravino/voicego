@@ -306,3 +306,42 @@ func TestLoad_ShippedFullFleetSample(t *testing.T) {
 		t.Errorf("espeak-ng load = %q, want \"eager\"", loaded.Root.Engines.Engine[0].Load)
 	}
 }
+
+// TestLoad_RejectsUnknownRootKey asserts strict root-schema decoding: an
+// unknown key in voicego.toml fails Load instead of being silently ignored.
+func TestLoad_RejectsUnknownRootKey(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	enginePath := fixture(t, "engine-null.toml")
+	outputPath := fixture(t, "output-null.toml")
+
+	cases := []struct {
+		name    string
+		edit    func(string) string
+		wantKey string
+	}{
+		{
+			name: "typo in server table",
+			edit: func(s string) string {
+				return strings.Replace(s, "[server]\n", "[server]\nmax_connection = 5\n", 1)
+			},
+			wantKey: "max_connection",
+		},
+		{
+			name:    "unknown top-level table",
+			edit:    func(s string) string { return s + "\n[bogus]\nx = 1\n" },
+			wantKey: "bogus",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeRoot(t, enginePath, outputPath, tc.edit)
+			_, err := Load(t.Context(), root)
+			if err == nil {
+				t.Fatalf("Load accepted unknown root key %q", tc.wantKey)
+			}
+			if !strings.Contains(err.Error(), tc.wantKey) {
+				t.Errorf("Load error %q does not name unknown key %q", err, tc.wantKey)
+			}
+		})
+	}
+}

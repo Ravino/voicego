@@ -31,11 +31,16 @@ type fakeSink struct {
 	channels uint32
 	format   enginev1.PCMFormat
 
-	gate chan struct{} // if non-nil, WritePCM blocks on it (backpressure test)
-	err  error         // if non-nil, WritePCM returns it
+	gate       chan struct{} // if non-nil, WritePCM blocks on it (backpressure test)
+	firstWrite chan struct{} // if non-nil, closed on entry to the first WritePCM
+	firstOnce  sync.Once
+	err        error // if non-nil, WritePCM returns it
 }
 
 func (s *fakeSink) WritePCM(pcm []byte, rate, channels uint32, format enginev1.PCMFormat) error {
+	if s.firstWrite != nil {
+		s.firstOnce.Do(func() { close(s.firstWrite) })
+	}
 	if s.gate != nil {
 		<-s.gate
 	}
@@ -373,17 +378,25 @@ func TestSynthesizeCtxCancel(t *testing.T) {
 	sb.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	sink := &fakeSink{}
+	// Gate the first WritePCM so the test can cancel deterministically: once
+	// firstWrite fires the consumer is parked in WritePCM (handle held, cmd
+	// still pending), so Cancel must be accepted and the ctx cancel is
+	// observed on the next consume iteration after the gate opens.
+	sink := &fakeSink{gate: make(chan struct{}), firstWrite: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
 		done <- e.Synthesize(ctx, &enginev1.SynthRequest{Text: "long", Voice: "Irina", UtteranceId: "u5"}, sink)
 	}()
-	// Let some audio flow, then cancel both the ctx and via the Cancel RPC.
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-sink.firstWrite:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first WritePCM never fired — synth never started")
+	}
 	if accepted, _ := e.Cancel(context.Background(), "u5"); !accepted {
 		t.Error("Cancel should be accepted for the in-flight utterance")
 	}
 	cancel()
+	close(sink.gate)
 	select {
 	case err := <-done:
 		if err == nil || !errors.Is(err, context.Canceled) {

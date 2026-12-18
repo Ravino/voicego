@@ -98,9 +98,9 @@ type writeCmd struct {
 // Lifecycle (DESIGN_PHASE2.md §6 row 5):
 //   - Spawned by Plugin.Open after backend negotiation succeeds.
 //   - Owner: the jack2Sink instance returned by Plugin.Open.
-//   - Stop: Sink.Close closes cmdCh → run drains pending with
-//     ErrSinkClosed → handle.close releases ringbuffer + ports + client
-//     → run returns → done is closed.
+//   - Stop: Sink.Close closes shutdownCh → run exits (pending commands
+//     receive ErrSinkClosed) → handle.close releases ringbuffer + ports +
+//     client → run returns → done is closed.
 //   - Observation point: writer.run's select loop.
 //
 // The writer is NOT runtime.LockOSThread-pinned: it does not touch
@@ -138,19 +138,16 @@ type writer struct {
 	// pushing but RT-side audio goes silent, bytesIn grows while
 	// handle.readSpace() stays at the same level — confirming the wedge
 	// is in the RT consumer (active-gate stuck at 0) rather than upstream.
-	// Touched only by the writer goroutine; Snapshot reads relaxed.
-	bytesIn uint64
+	// Atomic so Snapshot can read it from another goroutine without a race.
+	bytesIn atomic.Uint64
 
 	// nanScrubbed counts how many samples the per-write STEP S clamp
 	// replaced (NaN, ±Inf, out-of-[-1,+1]) since the writer was opened.
 	// Read via NanScrubbed() for tests + the cancel-storm probe; the
 	// real metric for the BUG 1 investigation is the per-utterance
 	// delta, which the test harness computes by sampling before/after
-	// each utterance. Touched only by the writer goroutine — no lock
-	// (NanScrubbed reads it under no lock too; that is a relaxed
-	// read for diagnostic purposes, not part of a synchronisation
-	// contract).
-	nanScrubbed uint64
+	// each utterance. Atomic so Snapshot/NanScrubbed can read it safely.
+	nanScrubbed atomic.Uint64
 
 	// curRate is the input rate the resampler is currently armed for, tracked
 	// so a redundant same-rate utterance does not force a setInputRate (which
@@ -169,9 +166,9 @@ type writer struct {
 	// streaming tracks whether a stream is currently in flight. It
 	// flips true on the first Write after idle (which triggers the
 	// one-period silence pre-fill + setActive(true)) and false after a
-	// Drain completes (which calls setActive(false)). Touched ONLY by
-	// the writer goroutine, so no synchronisation is needed.
-	streaming bool
+	// Drain completes (which calls setActive(false)). Atomic because
+	// Snapshot reads it from another goroutine; only the writer mutates.
+	streaming atomic.Bool
 
 	// utterFrames is the per-utterance tally of stereo output frames the
 	// writer has pushed into the ringbuffer SINCE the current stream
@@ -201,8 +198,15 @@ type writer struct {
 
 	// cmdCh is the inbound queue. Capacity 1: per-Sink there is one
 	// upstream caller (the triple worker) at any moment; backpressure
-	// on a full chan is the right signal.
+	// on a full chan is the right signal. It is NEVER closed: closing a
+	// channel that submit() may concurrently send on is a send-on-closed
+	// panic. Shutdown is signalled via shutdownCh instead.
 	cmdCh chan *writeCmd
+
+	// shutdownCh is closed once by stop() (under closeOnce) to tell run()
+	// to exit. Receiving from it in run's select is safe regardless of how
+	// many concurrent submit() callers exist.
+	shutdownCh chan struct{}
 
 	// done is closed by the writer goroutine when it exits.
 	done chan struct{}
@@ -254,8 +258,9 @@ func newWriter(handle jackHandle, r resampler, logger *slog.Logger, engineRate, 
 		monoOut:   make([]float32, maxOut),
 		stereoOut: make([]byte, maxOut*stereoBytesPerFrame),
 
-		cmdCh: make(chan *writeCmd, 1),
-		done:  make(chan struct{}),
+		cmdCh:      make(chan *writeCmd, 1),
+		shutdownCh: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	w.cmdPool.New = func() any { return &writeCmd{} }
 	w.donePool.New = func() any { return make(chan error, 1) }
@@ -267,7 +272,7 @@ func newWriter(handle jackHandle, r resampler, logger *slog.Logger, engineRate, 
 func (w *writer) start() {
 	ready := make(chan struct{})
 	// The writer goroutine. Owner: this writer (and thus the Sink).
-	// Stop: stop() closes cmdCh, run drains and exits. Observation
+	// Stop: stop() closes shutdownCh, run exits. Observation
 	// point: the select inside run().
 	go w.run(ready)
 	<-ready
@@ -286,6 +291,13 @@ func (w *writer) run(ready chan<- struct{}) {
 	defer tick.Stop()
 
 	for {
+		// Prefer shutdown over queued commands so Close always makes
+		// progress even under continuous submit traffic.
+		select {
+		case <-w.shutdownCh:
+			return
+		default:
+		}
 		var cmd *writeCmd
 		var ok bool
 		select {
@@ -293,12 +305,14 @@ func (w *writer) run(ready chan<- struct{}) {
 			if !ok {
 				return
 			}
+		case <-w.shutdownCh:
+			return
 		case <-tick.C:
 			w.logger.Debug("jack2: WSNAP",
-				"streaming", w.streaming,
-				"bytes_in", w.bytesIn,
+				"streaming", w.streaming.Load(),
+				"bytes_in", w.bytesIn.Load(),
 				"read_space", w.handle.readSpace(),
-				"nan_scrubbed", w.nanScrubbed,
+				"nan_scrubbed", w.nanScrubbed.Load(),
 				"pending_rate", w.pendingRate,
 				"utter_frames", w.utterFrames)
 			continue
@@ -359,7 +373,7 @@ func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
 	// check so a malformed first chunk still arms the stream consistently
 	// with the active flag; a non-streaming Write that errors out below
 	// leaves streaming=true, which a later Drain will reset.
-	if !w.streaming {
+	if !w.streaming.Load() {
 		// Variant C per-utterance input rate: if this stream's input rate
 		// differs from the rate the resampler is currently armed for, retune
 		// the SRC ratio (achievedRate/inputRate) here, before the first
@@ -386,7 +400,7 @@ func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
 			w.resampler.reset()
 		}
 		w.pendingRate = 0
-		w.streaming = true
+		w.streaming.Store(true)
 		w.handle.setActive(true)
 		// Reset the per-utterance output-frame tally for the new stream.
 		// This is the per-utterance value the drain deadline is derived
@@ -437,7 +451,7 @@ func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
 		v := mono[i]
 		if v != v || v > 1.0e30 || v < -1.0e30 { // NaN / ±Inf
 			mono[i] = 0
-			w.nanScrubbed++
+			w.nanScrubbed.Add(1)
 			continue
 		}
 		if v > 1.0 {
@@ -502,7 +516,7 @@ func (w *writer) pushToRing(ctx context.Context, stereo []byte) error {
 	for off < len(stereo) {
 		n := w.handle.writeStereo(stereo[off:])
 		off += n
-		w.bytesIn += uint64(n)
+		w.bytesIn.Add(uint64(n))
 		if off >= len(stereo) {
 			return nil
 		}
@@ -517,9 +531,8 @@ func (w *writer) pushToRing(ctx context.Context, stereo []byte) error {
 }
 
 // Snapshot captures the current writer-side state for the wedge-localisation
-// probe (BUG 2, 2026-06-05). Read with no lock — the writer goroutine is the
-// sole mutator of bytesIn/streaming/pendingRate, and a torn read is acceptable
-// for a diagnostic that runs at human-perceivable cadence.
+// probe (BUG 2, 2026-06-05). The fields it reads are atomics so a diagnostic
+// probe from another goroutine cannot race the writer.
 type WriterSnapshot struct {
 	Streaming   bool   // serveWrite stream-start gate
 	BytesIn     uint64 // total stereo bytes pushed to the JACK ringbuffer
@@ -528,13 +541,13 @@ type WriterSnapshot struct {
 }
 
 // Snapshot exposes the writer state for diagnostics. Safe to call from any
-// goroutine — reads are relaxed (no locking) by design.
+// goroutine.
 func (w *writer) Snapshot() WriterSnapshot {
 	return WriterSnapshot{
-		Streaming:   w.streaming,
-		BytesIn:     w.bytesIn,
+		Streaming:   w.streaming.Load(),
+		BytesIn:     w.bytesIn.Load(),
 		ReadSpace:   w.handle.readSpace(),
-		NanScrubbed: w.nanScrubbed,
+		NanScrubbed: w.nanScrubbed.Load(),
 	}
 }
 
@@ -584,7 +597,7 @@ func (w *writer) serveDrain(ctx context.Context) error {
 	// observes the store, then switches to discard. No ring-pointer mutation
 	// ever crosses threads (the writer only ever READS read_space).
 	defer func() {
-		w.streaming = false
+		w.streaming.Store(false)
 		w.handle.setActive(false)
 	}()
 
@@ -631,10 +644,17 @@ func (w *writer) serveDrain(ctx context.Context) error {
 			ErrDrainTimeout, w.handle.readSpace(), w.drainDeadline())
 	}
 
-	// 4. The ring is empty: the RT thread consumed every byte. Wait ~2 JACK
-	//    periods so the last-consumed period propagates through JACK's
-	//    internal output buffer and reaches the hardware DAC before we
-	//    report the utterance complete.
+	// 4. The ring is empty: the RT thread consumed every byte. Clear the
+	//    active gate BEFORE the trailing-period wait: otherwise each empty
+	//    RT period during that wait takes the active==1 short-read branch
+	//    and increments the underrun counter (~2 spurious WARNs per
+	//    utterance). With active=false the RT callback silences without
+	//    counting an underrun. The defer also clears it on error/cancel paths.
+	w.handle.setActive(false)
+
+	// Wait ~2 JACK periods so the last-consumed period propagates through
+	// JACK's internal output buffer and reaches the hardware DAC before we
+	// report the utterance complete.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -695,7 +715,7 @@ func (w *writer) trailingPeriodWait() time.Duration {
 // the default-build linear resampler emits a one-sample group-delay
 // stand-in so the same control flow is exercised in CI.
 func (w *writer) flushResampler(ctx context.Context) error {
-	if !w.streaming {
+	if !w.streaming.Load() {
 		return nil
 	}
 	// Empty input + endOfInput=true asks the resampler to emit whatever
@@ -806,11 +826,24 @@ const cancelDiscardPoll = 1 * time.Millisecond
 // (the discard is the RT thread's job, exactly as before). Ctx is
 // honoured so a sink Close racing the cancel cannot wedge here.
 func (w *writer) serveCancel(ctx context.Context) error {
-	if !w.streaming {
+	// Fast path: no stream is armed AND the ring holds no residual — e.g.
+	// Cancel on a fresh sink or after a clean drain whose barrier already
+	// emptied the ring. This stays a cheap no-op.
+	//
+	// IMPORTANT: do NOT return early on !streaming alone. serveDrain's defer
+	// clears streaming (and active) when a Drain is cancelled, while the RT
+	// thread may still hold the cancelled utterance's residual in the ring.
+	// The dispatcher follows a cancelled Drain with Sink.Cancel; that Cancel
+	// MUST run the discard barrier below (otherwise the next Write re-arms
+	// active=true before the RT thread sees the active==0 epoch, replaying
+	// the old residual in front of the new utterance).
+	if !w.streaming.Load() && w.handle.readSpace() == 0 {
 		return nil
 	}
 	// 1. Release-store active=0 — RT thread will silence outputs and
-	//    read-advance the residual on its next wake.
+	//    read-advance the residual on its next wake. Unconditional: after a
+	//    cancelled Drain this re-stores false (idempotent) so the RT side is
+	//    guaranteed to observe a discard epoch before the next Write re-arms.
 	w.handle.setActive(false)
 	// 2. Wait for the RT thread to actually observe active==0 and
 	//    discard the residual. This closes the rate-static-hrip race
@@ -837,7 +870,7 @@ func (w *writer) serveCancel(ctx context.Context) error {
 				// ringbuffer outright. Reset writer-local state below so
 				// a re-arm after a partial cancel is still clean.
 				w.resampler.reset()
-				w.streaming = false
+				w.streaming.Store(false)
 				w.pendingRate = 0
 				w.utterFrames = 0
 				return ctx.Err()
@@ -851,7 +884,7 @@ func (w *writer) serveCancel(ctx context.Context) error {
 	// 4. Clear the streaming flag so the next serveWrite takes the
 	//    !streaming branch (re-arm: setActive(true), prefill silence,
 	//    pendingRate→ratio, utterance-frame tally fresh).
-	w.streaming = false
+	w.streaming.Store(false)
 	w.pendingRate = 0
 	w.utterFrames = 0
 	// Diagnostic line for the BUG 1 verification: log how many out-of-
@@ -859,17 +892,18 @@ func (w *writer) serveCancel(ctx context.Context) error {
 	// utterance. Owner reads this from the journal to compare with /
 	// without the fix.
 	w.logger.Debug("jack2: serveCancel",
-		"nan_scrubbed_total", w.nanScrubbed)
+		"nan_scrubbed_total", w.nanScrubbed.Load())
 	return nil
 }
 
-// stop transitions the writer to closed state: closes cmdCh so run
+// stop transitions the writer to closed state: closes shutdownCh so run
 // observes shutdown, waits for done, releases the handle. Idempotent.
+// cmdCh is never closed (submit may be sending on it concurrently).
 func (w *writer) stop() error {
 	var closeErr error
 	w.closeOnce.Do(func() {
 		w.closed.Store(true)
-		close(w.cmdCh)
+		close(w.shutdownCh)
 		<-w.done
 		w.resampler.close()
 		closeErr = w.handle.close()
@@ -885,6 +919,8 @@ func (w *writer) submit(ctx context.Context, cmd *writeCmd) error {
 	}
 	select {
 	case w.cmdCh <- cmd:
+	case <-w.shutdownCh:
+		return ErrSinkClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-w.done:

@@ -1,133 +1,73 @@
-# voicegod.service.hardened — restart-reliability template
+# voicegod.service.hardened — restart-reliability drop-in template
 #
-# Drop-in upgrade for ~/.config/systemd/user/voicegod.service that survives the
-# rapid-restart failure modes uncovered during the 2026-06-02 PART 0 audit:
+# Drop-in upgrade for ~/.config/systemd/user/voicegod.service. It keeps the
+# restart and shutdown behaviour that matters for a rapid-restart desktop:
 #
-#   - `systemctl --user restart voicegod` would sometimes leave silence even
-#     though the unit reported `active (running)`. Two confirmed causes:
+#   - KillMode=mixed + TimeoutStopSec=10 sends SIGTERM to voicegod, then
+#     SIGKILL to the whole cgroup (engine plugins included) so no orphan
+#     voicego-engine-* process survives a stop/restart.
+#   - Restart=on-failure + RestartSec=2s retries a crashed daemon.
+#   - The daemon itself owns socket hygiene: internal/transport/unix.go takes
+#     an exclusive flock on <socket>.lock, refuses a live socket, and removes
+#     only a stale socket left by a crashed process. There is deliberately no
+#     ExecStartPre pkill/rm/sleep here: killing by name can hit a live instance
+#     or a test daemon, and removing the socket path can unlink a running one.
+#   - Orphan cleanup after a SIGKILL is handled by the cgroup above; engine
+#     child-death signalling (Pdeathsig/process group) is core supervisor work.
 #
-#       1. Plugin subprocess race on start. The previous voicegod's engine
-#          plugin processes (`voicego-engine-{espeak,espeak-ng,piper,…}`) were
-#          still being reaped when the new voicegod tried to spawn its own
-#          set; `hashicorp/go-plugin` start raced an as-yet-running binary
-#          (occasional ETXTBSY on a fresh `install` / `cp` to libexec).
+# Install (user prefix, same layout as voicegod.service):
 #
-#       2. Stale SSIP socket. The previous instance's `voicego.sock` lingered
-#          in `$XDG_RUNTIME_DIR/voicego/`; the new instance failed to bind
-#          AF_UNIX but `Type=simple` does not surface the error to systemd,
-#          so the unit was reported active with no listening socket.
-#
-# The hardening below addresses both:
-#
-#   - ExecStartPre cleans up orphan plugin subprocesses and the stale socket
-#     BEFORE voicegod starts. Best-effort (always `exit 0`).
-#   - ExecStopPost removes the socket on stop.
-#   - KillMode=mixed + TimeoutStopSec=10 ensures cgroup-level cleanup of every
-#     subprocess (plugins included) at shutdown — even if voicegod itself
-#     fails to reap them.
-#
-# Install:
-#
-#   cp voicego/contrib/systemd/voicegod.service.hardened \
+#   make install PREFIX=$HOME/.local
+#   mkdir -p ~/.config/voicego ~/.config/systemd/user
+#   cp configs/voicego.toml.example ~/.config/voicego/voicego.toml   # edit paths
+#   cp contrib/systemd/voicegod.service.hardened \
 #      ~/.config/systemd/user/voicegod.service
 #   systemctl --user daemon-reload
-#   systemctl --user restart voicegod.service
+#   systemctl --user enable --now voicegod.service
 #
-# Verify (expect 1 voicegod + 4 voicego-engine-* processes for the
-# espeak / espeak-ng / piper / null catalog):
+# Verify:
 #
-#   pgrep -x voicegod
-#   pgrep -af 'voicego-engine' | grep -v Test
+#   systemctl --user status voicegod.service
 #   ls -la /run/user/$(id -u)/voicego/voicego.sock
+#   journalctl --user -u voicegod -f
 #
-# Stress test (10 rapid restarts; engines must always come back):
-#
-#   for i in $(seq 1 10); do
-#     systemctl --user restart voicegod.service
-#     sleep 2
-#     n=$(pgrep -af 'voicego-engine' | grep -v Test | wc -l)
-#     echo "round $i: $n engines"
-#   done
-#
-# Every round must print "round N: 4". A 0/1/3 indicates the ExecStartPre
-# cleanup window or the KillMode change needs more work — bounce back to the
-# implementor.
+# This profile intentionally uses minimal sandboxing (see the comment near
+# NoNewPrivileges). Use voicegod.service for the strict ProtectSystem profile.
 
 [Unit]
 Description=voicego v2 — SSIP-compatible TTS server (hardened restart profile)
 Documentation=https://github.com/evgeniynekrasov/voicego
-After=sound.target
-Wants=sound.target
+After=pipewire.service wireplumber.service pipewire-pulse.service
 
 [Service]
 Type=simple
 
-# Pre-cleanup: kill any orphan engine subprocess from a previous incomplete
-# shutdown. `pkill -f` matches the libexec path of every installed engine
-# plugin (`voicego-engine-espeak`, `voicego-engine-espeak-ng`,
-# `voicego-engine-piper`, …). The `sleep 1` gives the kernel time to reap
-# them before voicegod starts spawning replacements (avoids the ETXTBSY race
-# observed during back-to-back `install` + `restart`). `exit 0` ensures the
-# pre-step never blocks start even when there is nothing to kill.
-#
-# NOTE: pkill matches by command line; voicego-engine-* binaries live under
-# %h/.local/libexec/voicego/ on the owner's box. Adjust the path if your
-# install prefix differs.
-# BUG FIX (2026-06-03): the previous shell-wrapper form
-#   ExecStartPre=/bin/sh -c 'pkill -f %h/.../voicego-engine- ...'
-# self-terminated because the wrapper shell's own cmdline contained the
-# pkill pattern → pkill killed sh → control process exited code=killed
-# status=15/TERM → systemd treated unit as failed → restart loop.
-#
-# Fix: invoke pkill DIRECTLY (no shell wrapper). pkill filters its own pid
-# by default, and without a wrapper the cmdline that holds the pattern is
-# just pkill's argv — pkill doesn't kill itself. The leading `-` makes
-# systemd ignore the exit code (pkill returns 1 when no match found).
-ExecStartPre=-/usr/bin/pkill -f %h/.local/libexec/voicego/voicego-engine-
+# v2 takes `-config <path>` only; the legacy `-f -audio -log` flags are gone.
+# Config file name is voicego.toml (not voicegod.toml).
+ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
 
-# Brief settle so the kernel reaps the children we just terminated, avoiding
-# the ETXTBSY race where the new voicegod tries to execve a binary still
-# being unlinked. Sleep is its own ExecStartPre so we don't reintroduce a
-# shell wrapper that would re-trigger the self-kill bug.
-ExecStartPre=/bin/sleep 1
-
-# Remove a stale SSIP socket so the new voicegod can bind. Direct rm, same
-# reasoning — no shell wrapper, leading `-` ignores "file not present".
-ExecStartPre=-/bin/rm -f %t/voicego/voicego.sock
-
-# Main process. v2 takes `-config <path>` only; the legacy
-# `-f -audio -log` arguments are gone.
-ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicegod.toml
-
-# Post-stop: remove the socket so a future `start` is not blocked by leftover
-# state if voicegod crashed before its own deferred cleanup ran. Direct rm
-# (no shell wrapper) for the same reason as ExecStartPre — keep argv clean.
-ExecStopPost=-/bin/rm -f %t/voicego/voicego.sock
-
-# Stop semantics:
-#   - KillMode=mixed sends SIGTERM to the main process only, then SIGKILL to
-#     the WHOLE cgroup (including engine plugins) at TimeoutStopSec. This
-#     guarantees plugin subprocesses go down even if voicegod fails to reap
-#     them on exit — the cgroup is the source of truth.
-#   - TimeoutStopSec=10 is generous: piper / rhvoice graceful shutdown can
-#     take a few hundred ms; 10s leaves headroom but caps the worst case.
+# Stop semantics: SIGTERM to the main process, then SIGKILL to the whole
+# cgroup (engine plugins included) after TimeoutStopSec. No ExecStopPost rm:
+# the daemon unlinks its own socket on clean exit and the startup lock/stale
+# check handles a crash-left socket.
 KillMode=mixed
 TimeoutStopSec=10
 
-# Restart policy. on-failure retries crashed voicegod; RestartSec gives the
-# cleanup ExecStartPre breathing room.
+# Restart policy. on-failure retries a crashed voicegod.
 Restart=on-failure
 RestartSec=2s
 SuccessExitStatus=0
 
-# Resource boundaries (loose; tune via pprof if needed).
-MemoryHigh=256M
-MemoryMax=512M
+# State/runtime dirs exist for the daemon and match the service unit.
+RuntimeDirectory=voicego
+RuntimeDirectoryMode=0700
+StateDirectory=voicego
+StateDirectoryMode=0700
 
-# Sandboxing intentionally minimal. The strict profile (ProtectSystem=strict
-# / ProtectHome=read-only) was proven to break the go-plugin handshake during
-# Phase 5 Gate-4 verification (plugins under %h/.local/libexec/voicego/
-# cannot establish stdio pipes); see the legacy unit comment for context.
+# Minimal sandbox: kept deliberately loose until the strict profile in
+# voicegod.service is re-verified against go-plugin engine spawning on the
+# target host. NoNewPrivileges is safe; RestrictRealtime=false lets JACK/RT
+# threads keep working when the user has RT limits.
 NoNewPrivileges=true
 RestrictRealtime=false
 

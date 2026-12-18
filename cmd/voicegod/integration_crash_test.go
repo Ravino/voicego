@@ -8,11 +8,12 @@
 //   - Crash detection: gRPC connection loss (go-plugin's native).
 //   - Restart policy: exponential backoff 1 / 2 / 4 / 8 / 16 seconds, max 5
 //     retries, then mark DEAD (no auto-restart; only voicegod-restart un-deads).
-//   - SPEAK on DEAD engine returns 503 ERR ENGINE_DEAD SYNCHRONOUSLY.
+//   - SPEAK on DEAD engine returns 225 then the prompt terminal failure:
+//     703 CANCELED on text sessions, id-carrying 503 ERR ENGINE_DEAD on binary.
 //   - SET OUTPUT_MODULE on DEAD engine still returns 216 instant (FROZEN wire);
-//     the subsequent SPEAK gets 503.
-//   - In-flight synth crash → stream returns 502 (transient); next SPEAK after
-//     restart gets 701/702.
+//     the subsequent SPEAK gets the same 225 + terminal failure.
+//   - In-flight synth crash → text session gets 703 CANCELED (binary gets
+//     id-carrying 502 ERR INTERNAL); next SPEAK after restart gets 701/702.
 //   - Cascade exclusion: Validate-fail engine → EXCLUDED, server keeps booting
 //     if ≥1 engine healthy; voicegod-restart un-deads (no DB; in-memory only).
 //
@@ -126,7 +127,8 @@ func startCrashHarness(t *testing.T, fast bool, specs ...stubEngineSpec) *integr
 //
 // CR-1 — single crash mid-synth:
 //   - SPEAK crashes mid-synth (crash_on_synth_n=1, the FIRST Synthesize aborts
-//     the process) → in-flight stream returns 502 (transient internal, §1.6).
+//     the process) → text session gets the terminal 703 CANCELED event
+//     (binary sessions get the id-carrying 502 ERR INTERNAL reply, §1.6).
 //   - Supervisor: CRASHED → RESTARTING(backoff) → READY (process respawned).
 //   - We assert the supervisor state machine recovered to READY.
 //
@@ -136,12 +138,12 @@ func startCrashHarness(t *testing.T, fast bool, specs ...stubEngineSpec) *integr
 // 702" we'd need either a NEW config knob (e.g. "crash only once for the
 // supervisor's lifetime") or to rebuild the harness, which mixes test
 // scenarios. CR-1's load-bearing assertion is the supervisor lifecycle:
-// CRASHED → RESTARTING → READY → 502 on the in-flight message. CR-3 covers
-// the budget-exhaustion path; CR-6 covers voicegod-restart recovery.
+// CRASHED → RESTARTING → READY → terminal 703 CANCELED on the in-flight
+// message. CR-3 covers the budget-exhaustion path; CR-6 covers voicegod-restart
+// recovery.
 //
-// STOP triggers: in-flight stream returns anything OTHER than 502 (or 503 if
-// supervisor went straight to DEAD on the first crash); supervisor stays
-// stuck without reaching READY.
+// STOP triggers: the in-flight message surfaces as 702 END; the supervisor
+// stays stuck without reaching READY.
 func TestCR1_CrashMidSynth_RestartsAndRecovers(t *testing.T) {
 	h := startCrashHarness(t, true, stubEngineSpec{
 		name: "stub", load: enginehost.LoadEager,
@@ -158,29 +160,27 @@ min_duration = "10ms"`,
 		t.Fatalf("HELLO: %v", err)
 	}
 
-	// SPEAK crashes mid-synth → expect 502 on the in-flight message.
+	// SPEAK crashes mid-synth → expect 225 then 703 CANCELED on the in-flight
+	// message (text session).
 	client.sendSpeak(t, "this will crash the engine")
 	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("SPEAK ack: %v", err)
 	}
-	// On a crashed Synthesize stream: dispatcher emits OnError → session writes
-	// 502 ERR INTERNAL (the transient catch-all; SPEC §1.6 table). If the test
-	// sees 503 here it means the supervisor incorrectly went STRAIGHT to DEAD
-	// on the FIRST crash — a STOP-and-discuss deviation.
+	// On a crashed Synthesize stream: dispatcher emits OnError; the text
+	// session delivers it as the 7xx-safe terminal 703 CANCELED event. (Binary
+	// sessions carry 502-<id> ERR INTERNAL.) If the test sees 702 here the
+	// crashed stream was wrongly reported as a clean END.
 	fr, err := client.expectFrame(t, 5*time.Second, func(fr ssipFrame) bool {
-		return fr.code == 502 || fr.code == 503 || fr.code == 702
+		return fr.code == 703 || fr.code == 502 || fr.code == 503 || fr.code == 702
 	})
 	if err != nil {
 		t.Fatalf("in-flight SPEAK after crash: %v", err)
 	}
-	if fr.code == 503 {
-		t.Fatalf("STOP §6: in-flight crash mid-synth must return 502 transient, not 503 DEAD on the FIRST crash (saw 503)")
-	}
 	if fr.code == 702 {
 		t.Fatalf("STOP §1.6: in-flight stream that crashed must NOT emit 702 END (saw clean END)")
 	}
-	if fr.code != 502 {
-		t.Fatalf("expected 502 (transient internal) on in-flight crash, got %d", fr.code)
+	if fr.code != 703 {
+		t.Fatalf("expected 703 CANCELED (text-safe terminal failure) on in-flight crash, got %d", fr.code)
 	}
 
 	// Wait for the engine to recover: CRASHED → RESTARTING → READY.
@@ -195,7 +195,7 @@ min_duration = "10ms"`,
 	if st, _ := h.supervisor.State("stub"); st != enginehost.StateReady {
 		t.Fatalf("STOP §6: engine did not return to READY after crash mid-synth (state=%s)", st)
 	}
-	t.Log("CR-1 invariants validated: 502 on in-flight crash; CRASHED→RESTARTING→READY")
+	t.Log("CR-1 invariants validated: 703 on in-flight crash; CRASHED→RESTARTING→READY")
 }
 
 // TestCR2_CrashOnInit_BackoffThenReady
@@ -347,13 +347,14 @@ min_duration = "10ms"`,
 //
 //   - 5 sequential restart attempts → 6th is NOT attempted.
 //   - Engine transitions to DEAD.
-//   - SPEAK returns 503 SYNCHRONOUSLY (§1.6 §6 D-V2-5: a DEAD engine is refused
-//     before any gRPC call).
-//   - Subsequent SPEAK still 503 (no auto-recover).
+//   - SPEAK returns 225 then the prompt terminal failure: 703 CANCELED on a
+//     text session (binary sessions get the id-carrying 503 ERR ENGINE_DEAD
+//     reply). A DEAD engine is refused before any gRPC call (§1.6 §6 D-V2-5).
+//   - Subsequent SPEAK fails the same way (no auto-recover).
 //   - We measure the 5 backoff gaps; owner allows ±500ms tolerance under CI load.
 //
-// STOP triggers: 503 NOT synchronous; DEAD recovers without restart; max-retries
-// != 5; backoff intervals not approximately 1/2/4/8/16s.
+// STOP triggers: failure event NOT prompt; DEAD recovers without restart;
+// max-retries != 5; backoff intervals not approximately 1/2/4/8/16s.
 func TestCR3_FiveAttemptsThenDead_503Synchronous(t *testing.T) {
 	if testing.Short() {
 		t.Skip("CR-3 exercises full SPEC §6 backoff (~31s)")
@@ -441,12 +442,11 @@ min_duration = "10ms"`,
 		}
 	}
 
-	// SPEAK to DEAD: must be 503 SYNCHRONOUS. The session emits 225 OK
-	// MESSAGE QUEUED first (FROZEN wire), then the dispatcher's EnsureReady
-	// returns ErrEngineDead → OnError → 503. "Synchronous" in this context
-	// means: no waiting on a backoff (which there isn't, the engine is DEAD
-	// and the supervisor immediately returns ErrEngineDead) — the 503 lands
-	// PROMPTLY, not after seconds of restart wait.
+	// SPEAK to DEAD: the session emits 225 OK MESSAGE QUEUED (FROZEN wire),
+	// then the dispatcher's EnsureReady returns ErrEngineDead → OnError → the
+	// text-safe terminal 703 CANCELED event (binary sessions get the id-keyed
+	// 503 ERR ENGINE_DEAD reply). The failure lands PROMPTLY: no waiting on a
+	// backoff, the engine is DEAD and EnsureReady returns at once.
 	client := h.dialClient(t)
 	client.send(t, "HELLO")
 	if _, err := client.expectCode(t, 2*time.Second, 200); err != nil {
@@ -457,22 +457,22 @@ min_duration = "10ms"`,
 	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("SPEAK ack: %v", err)
 	}
-	if _, err := client.expectCode(t, 2*time.Second, 503); err != nil {
-		t.Fatalf("STOP §1.6/§6: SPEAK on DEAD engine must return 503 ERR ENGINE_DEAD: %v", err)
+	if _, err := client.expectCode(t, 2*time.Second, 703); err != nil {
+		t.Fatalf("STOP §1.6/§6: SPEAK on DEAD engine must return the 703 CANCELED failure event: %v", err)
 	}
 	speakLatency := time.Since(speakStart)
 	t.Logf("CR-3 SPEAK-on-DEAD latency = %s (must be prompt; not blocked on a phantom backoff)", speakLatency)
 	if speakLatency > 1*time.Second {
-		t.Errorf("STOP §1.6: SPEAK on DEAD took %s — SPEC §1.6 says 503 fires SYNCHRONOUSLY (no hang)", speakLatency)
+		t.Errorf("STOP §1.6: SPEAK on DEAD took %s — the failure event must fire promptly (no hang)", speakLatency)
 	}
 
-	// Second SPEAK on the same DEAD engine: still 503 (no auto-recover).
+	// Second SPEAK on the same DEAD engine: still 703 (no auto-recover).
 	client.sendSpeak(t, "again")
 	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("second SPEAK ack: %v", err)
 	}
-	if _, err := client.expectCode(t, 2*time.Second, 503); err != nil {
-		t.Fatalf("STOP §6: subsequent SPEAK on DEAD must still 503 (no auto-recover): %v", err)
+	if _, err := client.expectCode(t, 2*time.Second, 703); err != nil {
+		t.Fatalf("STOP §6: subsequent SPEAK on DEAD must still fail with 703 (no auto-recover): %v", err)
 	}
 
 	// Confirm the DEAD engine retains its last-known catalog (§7.6, D-V2-5).
@@ -485,7 +485,8 @@ min_duration = "10ms"`,
 //
 // CR-4 — SET on DEAD:
 //   - SET OUTPUT_MODULE <dead> returns 216 INSTANT (FROZEN wire; D1 fix).
-//   - Subsequent SPEAK gets 503.
+//   - Subsequent SPEAK gets 225 then 703 CANCELED on text sessions (binary
+//     sessions get id-carrying 503 ERR ENGINE_DEAD).
 //   - GET returns the engine name regardless of state.
 //
 // STOP triggers: SET returns anything but 216 OK (would break FROZEN Orca
@@ -541,13 +542,13 @@ min_duration = "10ms"`,
 		t.Errorf("STOP §7.6/D-V2-5: GET OUTPUT_MODULE should return 'doomed' even when DEAD; got %v", fr.body)
 	}
 
-	// SPEAK to doomed → 503.
+	// SPEAK to doomed → 225 then the text-safe terminal 703 failure event.
 	client.sendSpeak(t, "to dead via SET")
 	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("SPEAK ack: %v", err)
 	}
-	if _, err := client.expectCode(t, 2*time.Second, 503); err != nil {
-		t.Fatalf("STOP §1.6: SPEAK on SET-selected DEAD engine must return 503: %v", err)
+	if _, err := client.expectCode(t, 2*time.Second, 703); err != nil {
+		t.Fatalf("STOP §1.6: SPEAK on SET-selected DEAD engine must return 703 failure event: %v", err)
 	}
 }
 

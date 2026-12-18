@@ -1,0 +1,138 @@
+//go:build espeak_real && voicego_ctest
+
+package main
+
+// Test-only wrappers around the production C ringbuffer + synth callback.
+// Built ONLY with the explicit `voicego_ctest` tag in addition to
+// `espeak_real`, so production real-tag builds carry no test-only code.
+//
+// cgo is not permitted in _test.go files, hence these thin wrappers. They do
+// not touch libespeak state; they only allocate a ctx/ringbuffer and invoke
+// the pure-C callback with synthetic events.
+
+/*
+#include <stdlib.h>
+#include <string.h>
+#include <espeak/speak_lib.h>
+#include "ringbuffer.h"
+
+int voicego_espeakc_callback(short *wav, int numsamples, espeak_EVENT *events);
+
+static voicego_espeakc_ctx *vc_ctx_new(size_t cap) {
+    voicego_espeakc_ctx *ctx = (voicego_espeakc_ctx *)malloc(sizeof(*ctx));
+    if (ctx == NULL) {
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (buf == NULL) {
+        free(ctx);
+        return NULL;
+    }
+    voicego_espeakc_init(ctx, buf, cap);
+    return ctx;
+}
+
+static void vc_ctx_free(voicego_espeakc_ctx *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    free(ctx->buf);
+    free(ctx);
+}
+
+static int vc_call_callback(voicego_espeakc_ctx *ctx, int has_pcm, int numsamples,
+                            const char *mark_name, int mark_pos, int want_mark) {
+    static const short zero_pcm[8];
+    espeak_EVENT events[2];
+    memset(events, 0, sizeof(events));
+    events[0].user_data = ctx;
+    events[1].type = espeakEVENT_LIST_TERMINATED;
+    if (want_mark) {
+        events[0].type = espeakEVENT_MARK;
+        events[0].id.name = (char *)mark_name;
+        events[0].audio_position = mark_pos;
+    }
+    short *wav = has_pcm ? (short *)zero_pcm : NULL;
+    if (numsamples > 8) {
+        numsamples = 8;
+    }
+    return voicego_espeakc_callback(wav, numsamples, events);
+}
+
+static int vc_call_callback_null_events(void) {
+    return voicego_espeakc_callback(NULL, 0, NULL);
+}
+*/
+import "C"
+
+import "unsafe"
+
+type ctRB struct {
+	ctx *C.voicego_espeakc_ctx
+}
+
+func ctNewRB(capBytes int) *ctRB {
+	ctx := C.vc_ctx_new(C.size_t(capBytes))
+	if ctx == nil {
+		panic("vc_ctx_new failed")
+	}
+	return &ctRB{ctx: ctx}
+}
+
+func (r *ctRB) free() {
+	if r.ctx != nil {
+		C.vc_ctx_free(r.ctx)
+		r.ctx = nil
+	}
+}
+
+func boolInt(b bool) C.int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (r *ctRB) callback(hasPCM bool, numsamples int, mark string, markPos int, wantMark bool) int {
+	var cmark *C.char
+	if wantMark {
+		cmark = C.CString(mark)
+		defer C.free(unsafe.Pointer(cmark))
+	}
+	return int(C.vc_call_callback(r.ctx, boolInt(hasPCM), C.int(numsamples),
+		cmark, C.int(markPos), boolInt(wantMark)))
+}
+
+func (r *ctRB) callbackNullEvents() int {
+	return int(C.vc_call_callback_null_events())
+}
+
+func (r *ctRB) writeBlocking(p []byte) int {
+	if len(p) == 0 {
+		return 0
+	}
+	return int(C.voicego_espeakc_write_blocking(r.ctx,
+		(*C.uchar)(unsafe.Pointer(&p[0])), C.size_t(len(p))))
+}
+
+func (r *ctRB) read(dst []byte) int {
+	if len(dst) == 0 {
+		return 0
+	}
+	return int(C.voicego_espeakc_read(r.ctx,
+		(*C.uchar)(unsafe.Pointer(&dst[0])), C.size_t(len(dst))))
+}
+
+func (r *ctRB) empty() bool     { return C.voicego_espeakc_empty(r.ctx) != 0 }
+func (r *ctRB) eos() bool       { return C.voicego_espeakc_eos(r.ctx) != 0 }
+func (r *ctRB) dropped() uint64 { return uint64(C.voicego_espeakc_dropped(r.ctx)) }
+func (r *ctRB) setCancelled()   { C.voicego_espeakc_set_cancelled(r.ctx) }
+func (r *ctRB) setEOS()         { C.voicego_espeakc_set_eos(r.ctx) }
+func (r *ctRB) cancelled() bool { return C.voicego_espeakc_cancelled(r.ctx) != 0 }
+func (r *ctRB) popMark() (string, int, bool) {
+	var cm C.voicego_mark_t
+	if C.voicego_espeakc_pop_mark(r.ctx, &cm) == 0 {
+		return "", 0, false
+	}
+	return C.GoString(&cm.name[0]), int(cm.audio_position_ms), true
+}

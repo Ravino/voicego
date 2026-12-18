@@ -152,7 +152,7 @@ the full rationale.
 | **#1 Symbol collisions** — classic espeak and espeak-ng both export `espeak_*`; one process binds them all to the first lib on the link line. The Phase 4.2 build-tag mutex (classic OR ng, never both) capped the lineup but did not generalise. | Each engine in its OWN process. The 22 colliding symbols never meet in one address space. Build-tag mutex removed. Proven by `cmd/voicegod/integration_symbol_isolation_test.go`. |
 | **#2 Configuration conflation (D1)** — `SET OUTPUT_MODULE` drove both the engine and the sink from one value; a name that matched only the engine produced a swallowed 502 + hung client. | D1 preserved + clarified: `OUTPUT_MODULE` selects the **engine plugin**; the sink is chosen separately (single global sink per D6). SPEC_V2 §5. |
 | **#3 Sample-rate heterogeneity** — the in-process sink cache pinned one PCM format per sink; engines at different rates (espeak-ng 22050, rhvoice 24000, piper per-voice) clashed; the Variant-C patch stopped at ALSA in the monolith. | Variant C is natural in v2: every `AudioChunk` carries its `sample_rate / channels / format`; the in-process sink resamples per-stream. Proven by `cmd/voicegod/integration_*_test.go` and the four-engine ldd matrix. |
-| **#4 No crash isolation** — any CGO segfault in any engine took down voicegod and the screen-reader user went silent. On an a11y stack this is a *safety* problem. | Plugin process death is detected by go-plugin; the supervisor restarts with backoff (1/2/4/8/16 s, max 5), then marks DEAD. Other engines keep serving. SPEAK to a DEAD engine returns the additive `503 ERR ENGINE_DEAD` (D-V2-5). Proven by the 4.12 crash-injection integration suite (`cmd/voicegod/integration_crash_test.go`). |
+| **#4 No crash isolation** — any CGO segfault in any engine took down voicegod and the screen-reader user went silent. On an a11y stack this is a *safety* problem. | Plugin process death is detected by go-plugin; the supervisor restarts with backoff (1/2/4/8/16 s, max 5), then marks DEAD. Other engines keep serving. A SPEAK to a DEAD engine is a post-admission failure: `703 CANCELED` on text sessions, id-carrying `503 ERR ENGINE_DEAD` on binary framing (D-V2-5). Proven by the 4.12 crash-injection integration suite (`cmd/voicegod/integration_crash_test.go`). |
 
 The architectural proofs landed across 4.7–4.12. Each integration test
 file under `cmd/voicegod/integration_*_test.go` is a regression test for
@@ -164,11 +164,12 @@ one of these flaws.
 
 The only operator-visible change is good news: a per-engine crash now
 degrades to "that engine unavailable" instead of taking down the server
-(SPEC_V2 §6). A SPEAK routed to a dead engine returns the new
-`503 ERR ENGINE_DEAD` (the one additive v2 SSIP code, see SPEC_V2 §1.6
-and §1.6's wire-band justification) rather than the generic `502`.
-Stock libspeechd clients branch on the leading `5` and treat it as a
-module error — the FROZEN wire is preserved.
+(SPEC_V2 §6). A SPEAK routed to a dead engine is a post-admission failure:
+binary framing gets the new id-carrying `503-<id>` / `503 ERR ENGINE_DEAD`
+(the one additive v2 SSIP code, see SPEC_V2 §1.6 and §1.6's wire-band
+justification) rather than `502 ERR INTERNAL`; text sessions get the terminal
+`703 CANCELED` event, so stock libspeechd clients stay in sync — the FROZEN
+wire is preserved.
 
 ---
 

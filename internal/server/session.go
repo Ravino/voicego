@@ -88,15 +88,15 @@ type session struct {
 
 	// writeCh feeds the per-session writer goroutine. Buffered generously
 	// (writeChCap, default 512) so transient slow-reader stalls do not
-	// silently drop SSIP events — including the terminal END / CANCELLED
-	// / ERR frames that client-side say_all loops wait on. A single
+	// silently drop SSIP events — including the terminal END / CANCELED
+	// and binary 5xx ERR frames that client-side say_all loops wait on. A single
 	// strict-FIFO channel is required to preserve SSIP per-msgID ordering
 	// (BEGIN before END) — splitting into critical / advisory lanes
 	// scrambles the per-msgID sequence at the writer's select. When this
 	// channel does fill (severe slow-client), drop is the only safe
 	// non-blocking response; the drop counters classify the lost frame
 	// type so operators can distinguish advisory loss (BEGIN /
-	// INDEX_MARK / mid-reply) from terminal loss (END / CANCELLED / 5xx
+	// INDEX_MARK / mid-reply) from terminal loss (END / CANCELED / binary 5xx
 	// reply — say_all-killer).
 	writeCh chan writeOp
 	// writeClose is closed by closeWriter to signal both producers and
@@ -130,10 +130,11 @@ type session struct {
 	// reset only by session teardown. Touched only via sync/atomic.
 	writesDropped atomic.Uint64
 	// criticalDropped counts the subset of dropped writeOps that carried a
-	// TERMINAL notification — 702 END, 703 CANCELLED, or a 5xx ERR reply
-	// emitted via OnError. Non-zero here is a say_all-killer signal: a
-	// client waiting for END / CANCELLED / ERR per active msg id will hang
-	// on those msg ids. Distinct counter so operators can distinguish
+	// TERMINAL notification — 702 END, 703 CANCELED (including the text-session
+	// OnError terminal), or a binary-session 5xx ERR reply emitted by OnError.
+	// Non-zero here is a say_all-killer signal: a client waiting for a terminal
+	// event per active msg id will hang on those msg ids. Distinct counter so
+	// operators can distinguish
 	// transient advisory loss (BEGIN / INDEX_MARK / mid-reply) from
 	// completion-notification loss. Exported via CriticalWritesDropped().
 	criticalDropped atomic.Uint64
@@ -180,6 +181,15 @@ type session struct {
 	// we suppress duplicate event delivery and recognise CANCEL targets.
 	activeMu   sync.Mutex
 	activeMsgs map[types.MessageID]struct{}
+
+	// admissionMu serialises a SPEAK admission (dispatcher.Enqueue plus the
+	// 225 OK MESSAGE QUEUED reply) against the EventSink callbacks. The
+	// callbacks take this lock before queueing any 701/702/703 frame, so a
+	// message's 225 is always on the writer channel before its first event
+	// even though Enqueue now happens before the 225 is queued. Holding it
+	// only around a non-blocking Enqueue and a non-blocking reply keeps the
+	// callbacks non-blocking in practice.
+	admissionMu sync.Mutex
 }
 
 // writeOp is one unit of serialised work the writer goroutine performs.
@@ -362,6 +372,13 @@ func (s *session) run() {
 			return
 		}
 		if line == "" {
+			// Text protocol: an empty line is ignored (historical behaviour).
+			// Binary framing: a zero-length command frame has no other reply,
+			// so a client waiting on it would hang; answer 411 ERR NO COMMAND
+			// (matches BINARY_SSIP.md).
+			if s.binaryMode {
+				s.reply(ssip.CodeErrInvalidCommand, "ERR NO COMMAND")
+			}
 			continue
 		}
 		s.logger.Debug("session: cmd", "line", line)
@@ -588,7 +605,7 @@ const dropLogRateLimit = time.Second
 // writeChCap is the per-session writer-channel capacity. Default 32 was sized
 // for "modest backlog smoothing", which was easily exhausted (32-event burst)
 // when a single SSIP client paused its read side for ~6 s under sustained
-// dispatcher traffic — terminal END / CANCELLED / 5xx ERR frames were
+// dispatcher traffic — terminal END / CANCELED / binary 5xx ERR frames were
 // silently dropped, wedging say_all-style client loops on those msg ids.
 // Cap 512 buys headroom for a multi-second slow-client stall on a 64-deep
 // dispatcher queue without losing terminal frames: each in-flight msg id
@@ -601,8 +618,9 @@ const writeChCap = 512
 // writePriority labels a writeOp as either advisory (droppable on backlog;
 // loss is visible but not fatal — BEGIN, INDEX_MARK, intermediate replies)
 // or critical (completion notifications; loss wedges client-side say_all
-// loops — END, CANCELLED, ERR replies emitted from OnError). Critical ops
-// land on criticalCh, which is sized for the worst-case in-flight burst.
+// loops — END, CANCELED, and binary-session ERR replies emitted from OnError).
+// Critical ops stay on the same strict-FIFO channel; the tag only routes drop
+// accounting and ERROR-level logging.
 //
 // Hot path: branch is a single comparison, no allocs.
 type writePriority uint8
@@ -698,9 +716,9 @@ func (s *session) WritesDropped() uint64 {
 }
 
 // CriticalWritesDropped reports the subset of dropped writeOps that carried
-// a TERMINAL notification (702 END, 703 CANCELLED, or a 5xx ERR reply
-// emitted by OnError). Should be zero in healthy operation; non-zero is the
-// say_all-wedge indicator — a client waiting for END / CANCELLED / ERR per
+// a TERMINAL notification (702 END, 703 CANCELED, or a binary-session 5xx ERR
+// reply emitted by OnError). Should be zero in healthy operation; non-zero is
+// the say_all-wedge indicator — a client waiting for a terminal event per
 // active msg id will hang on those msg ids. Safe to call from any goroutine.
 func (s *session) CriticalWritesDropped() uint64 {
 	return s.criticalDropped.Load()
@@ -715,12 +733,12 @@ func (s *session) reply(code int, msg string) {
 	_ = s.enqueueWrite(writeOp{reply: &replyOp{code: code, msg: msg}}, priorityAdvisory)
 }
 
-// replyCritical is reply for completion-notifying responses: 5xx ERR replies
-// emitted from OnError (delivered as the terminal signal for the msg id; a
-// say_all client waits for END or ERR). Tags the writeOp as critical so a
-// drop is accounted against CriticalWritesDropped() and logged at ERROR —
-// FIFO ordering on the wire is preserved (no separate channel; a single
-// strict-FIFO queue keeps the per-msg-id BEGIN-before-END contract intact).
+// replyCritical is reply for completion-notifying responses, such as an
+// id-carrying 5xx ERR reply on a binary session (a say_all client waits for a
+// terminal event per msg id). Tags the writeOp as critical so a drop is
+// accounted against CriticalWritesDropped() and logged at ERROR — FIFO
+// ordering on the wire is preserved (no separate channel; a single strict-FIFO
+// queue keeps the per-msg-id BEGIN-before-END contract intact).
 func (s *session) replyCritical(code int, msg string) {
 	_ = s.enqueueWrite(writeOp{reply: &replyOp{code: code, msg: msg}}, priorityCritical)
 }
@@ -739,7 +757,7 @@ func (s *session) replyQueued(msgID uint64) {
 // event queues an asynchronous 7xx SSIP event frame as ADVISORY. Per
 // dispatch.EventSink contract this MUST NOT block; enqueueWrite enforces
 // non-blocking semantics and drops + counts on backlog. Use eventCritical
-// for terminal events (702 END, 703 CANCELLED) whose loss wedges the client.
+// for terminal events (702 END, 703 CANCELED) whose loss wedges the client.
 func (s *session) event(code int, msgID, clientID uint64, indexMark string) {
 	_ = s.enqueueWrite(writeOp{event: &eventOp{
 		code:      code,
@@ -750,7 +768,7 @@ func (s *session) event(code int, msgID, clientID uint64, indexMark string) {
 }
 
 // eventCritical queues a terminal 7xx SSIP event frame (702 END, 703
-// CANCELLED). Tags the writeOp as critical so a drop is accounted against
+// CANCELED). Tags the writeOp as critical so a drop is accounted against
 // CriticalWritesDropped() and logged at ERROR — FIFO ordering on the wire
 // is preserved.  MUST NOT block.
 func (s *session) eventCritical(code int, msgID, clientID uint64, indexMark string) {
@@ -840,10 +858,9 @@ func (s *session) handle(line string) bool {
 		}
 		id, err := s.enqueueSpeakOpts(strings.Join(args, " "), enqueueOpts{forcePlainText: true})
 		if err != nil {
-			s.reply(ssip.CodeErrInternal, "ERR INTERNAL")
+			s.replyEnqueueError(id, err)
 			return false
 		}
-		s.replyQueued(uint64(id))
 	case "STOP":
 		_ = scopeArg(args)
 		if dispatch.OrderingOn() {
@@ -944,7 +961,7 @@ func (s *session) cmdSet(args []string) {
 		// 422 ERR COULDN'T SET OUTPUT MODULE (the canonical speech-dispatcher
 		// 4xx for an unsettable output module, msg.h ERR_COULDNT_SET_OUTPUT_MODULE).
 		// Prior to v2.0.2 voicegod replied 216 OK to ANY engine name and let the
-		// failure surface as a 502 at SPEAK time — owner-friendly for "lazy
+		// failure surface at SPEAK time (text 703 CANCELED / binary 502) — owner-friendly for "lazy
 		// engine warming up", catastrophic for "client typed an obsolete name
 		// (e.g. legacy 'espeakng')" because the misconfiguration was hidden
 		// from a blind operator until the very moment speech was needed. The
@@ -977,8 +994,9 @@ func (s *session) cmdSet(args []string) {
 		s.engineName = v
 		s.settingsMu.Unlock()
 		// 216 OK is accepted at SET time for a KNOWN engine regardless of its
-		// spawn state (§1.6) — a SPEAK to a DEAD engine still surfaces 503
-		// later. Reply 216 IMMEDIATELY, then kick a background spawn for a
+		// spawn state (§1.6) — a SPEAK to a DEAD engine still fails later (703
+		// CANCELED on text, id-carrying 503 ERR ENGINE_DEAD on binary). Reply
+		// 216 IMMEDIATELY, then kick a background spawn for a
 		// lazy/REGISTERED engine so the cold start overlaps the gap before the
 		// first SPEAK (§3.1). KickSpawn is non-blocking and a no-op for an
 		// already-spawned/terminal/unknown engine — SET never blocks (Orca-safe).
@@ -1169,37 +1187,46 @@ func (s *session) cmdSpeak() bool {
 	}
 	id, err := s.enqueueSpeak(text)
 	if err != nil {
-		if errors.Is(err, dispatch.ErrQueueFull) {
-			// Observability for owner-facing back-pressure (P3,
-			// 2026-06-09). Fast lang/voice nav fans out into many
-			// per-(client,engine,voice) triples; any one of them
-			// can saturate its bounded queue. The wire reply is
-			// unchanged (502 ERR QUEUE FULL) — the SSIP client
-			// (voicego-orca) handles 502 as transient pressure
-			// with bounded retry; operators need a live log line
-			// to correlate "owner felt a stutter" with "which
-			// triple is hot".
-			s.settingsMu.Lock()
-			engine := s.engineName
-			voice := s.settings.Voice
-			lang := s.settings.Language
-			s.settingsMu.Unlock()
-			s.logger.Warn("session: triple queue full; replying 502 ERR QUEUE FULL",
-				slog.String("engine", engine),
-				slog.String("voice", voice),
-				slog.String("lang", lang))
-			s.reply(ssip.CodeErrInternal, "ERR QUEUE FULL")
-			return false
-		}
-		if errors.Is(err, dispatch.ErrShutdown) {
-			s.reply(ssip.CodeErrInternal, "ERR SERVER SHUTTING DOWN")
-			return false
-		}
-		s.reply(ssip.CodeErrInternal, "ERR INTERNAL")
+		s.replyEnqueueError(id, err)
 		return false
 	}
-	s.replyQueued(uint64(id))
 	return false
+}
+
+// replyEnqueueError reports a dispatcher.Enqueue failure. Enqueue refused the
+// request before admission, so no 225 OK MESSAGE QUEUED was queued for it and
+// the dispatcher will emit no 7xx events. The failure is therefore delivered as
+// the normal synchronous non-2xx reply to the SPEAK/CHAR/KEY/SOUND_ICON command
+// (the pre-Sprint-0 contract, which stock clients and voicego-orca's bounded
+// retry on 502 ERR QUEUE FULL rely on).
+func (s *session) replyEnqueueError(msgID types.MessageID, err error) {
+	code := ssip.CodeErrInternal
+	msg := "ERR INTERNAL"
+	switch {
+	case errors.Is(err, dispatch.ErrQueueFull):
+		// Observability for owner-facing back-pressure (P3, 2026-06-09). Fast
+		// lang/voice nav fans out into many per-(client,engine,voice) triples;
+		// any one of them can saturate its bounded queue. Operators need a live
+		// log line to correlate "owner felt a stutter" with "which triple is
+		// hot".
+		s.settingsMu.Lock()
+		engine := s.engineName
+		voice := s.settings.Voice
+		lang := s.settings.Language
+		s.settingsMu.Unlock()
+		s.logger.Warn("session: triple queue full; refusing SPEAK",
+			slog.String("engine", engine),
+			slog.String("voice", voice),
+			slog.String("lang", lang))
+		msg = "ERR QUEUE FULL"
+	case errors.Is(err, dispatch.ErrShutdown):
+		msg = "ERR SERVER SHUTTING DOWN"
+	default:
+		s.logger.Warn("session: enqueue SPEAK failed",
+			slog.Uint64("msg_id", uint64(msgID)),
+			slog.String("err", err.Error()))
+	}
+	s.reply(code, msg)
 }
 
 // enqueueOpts toggles per-verb knobs on the otherwise-shared SPEAK enqueue path
@@ -1419,6 +1446,13 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			Volume: settings.Volume,
 		},
 	}
+	// Enqueue and the 225 OK MESSAGE QUEUED reply are admitted as one unit
+	// under admissionMu: the EventSink callbacks also take admissionMu, so the
+	// worker cannot queue 701 BEGIN / 702 END / 703 CANCELED for this message
+	// before its 225 is on the writer channel (strict FIFO). On Enqueue
+	// failure no 225 is queued and the caller sends the synchronous error
+	// reply; on success 225 is queued while the lock is still held.
+	s.admissionMu.Lock()
 	if dispatch.OrderingOn() {
 		dispatch.TraceOrdering(s.logger, "session.speak_enqueue", msgID, engineName,
 			"client_id", uint64(s.id),
@@ -1427,9 +1461,12 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			"text_len", len(text))
 	}
 	if err := s.srv.dispatcher.Enqueue(s.ctx, req); err != nil {
+		s.admissionMu.Unlock()
 		s.clearActive(msgID)
-		return 0, err
+		return msgID, err
 	}
+	s.replyQueued(uint64(msgID))
+	s.admissionMu.Unlock()
 	return msgID, nil
 }
 
@@ -1927,10 +1964,15 @@ func boolStr(b bool) string {
 // ---- dispatch.EventSink implementation ----
 //
 // Callbacks fire from the triple worker goroutine. They MUST NOT block
-// (DESIGN_PHASE1 §2.3) — each method enqueues a writeOp and returns.
+// (DESIGN_PHASE1 §2.3) — each method enqueues a writeOp and returns. They take
+// admissionMu only to serialise against enqueueSpeakOpts' Enqueue + 225
+// admission (both non-blocking), guaranteeing that no 701/702/703 frame for a
+// message can precede its 225 reply.
 
 // OnBegin emits a 701 BEGIN event for msgID.
 func (s *session) OnBegin(msgID types.MessageID) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	s.event(ssip.CodeEventBegin, uint64(msgID), uint64(s.id), "")
 }
 
@@ -1942,17 +1984,22 @@ func (s *session) OnBegin(msgID types.MessageID) {
 // (BEGIN before END on the same msg id) is preserved by the single FIFO
 // writer channel; the priority tag is for drop accounting only.
 func (s *session) OnEnd(msgID types.MessageID) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}
 	s.eventCritical(ssip.CodeEventEnd, uint64(msgID), uint64(s.id), "")
 }
 
-// OnCancel emits a 703 CANCELLED event and clears the message. Like END,
-// CANCELLED is a terminal completion notification — the client is waiting
-// for one of {END, CANCELLED, ERR} per active msg id. Priority-tagged as
-// critical for drop accounting.
+// OnCancel emits a 703 CANCELED event and clears the message. Like END,
+// CANCELED is a terminal completion notification — the client is waiting
+// for one of {END, CANCELED} per active msg id (binary sessions may instead
+// receive an id-carrying 5xx ERR reply). Priority-tagged as critical for drop
+// accounting.
 func (s *session) OnCancel(msgID types.MessageID) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}
@@ -1961,19 +2008,24 @@ func (s *session) OnCancel(msgID types.MessageID) {
 
 // OnIndexMark emits a 700 INDEX_MARK event.
 func (s *session) OnIndexMark(msgID types.MessageID, name string) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	s.event(ssip.CodeEventIndexMark, uint64(msgID), uint64(s.id), name)
 }
 
-// OnError surfaces a SPEAK-time synthesis failure as an SSIP error reply
-// (SPEC_V2 §1.6). The SPEAK itself already returned 225 OK MESSAGE QUEUED (the
-// FROZEN queued model), so the failure is delivered as an asynchronous error
-// line keyed to the message: a DEAD engine (dispatch.ErrEngineDead, refused
-// before any gRPC call) → 503 ERR ENGINE_DEAD; every other plugin-layer failure
-// (synth INTERNAL, crash mid-stream, deadline, unknown voice) → 502 ERR
-// INTERNAL. A stock libspeechd client branches on the leading 5, so both read as
-// "module error" exactly as Phase 3's 703 did — the codes refine the cause
-// without breaking the FROZEN wire (the additive 503 is the one new v2 code).
+// OnError surfaces a SPEAK-time synthesis failure (SPEC_V2 §1.6). The SPEAK
+// itself already returned 225 OK MESSAGE QUEUED (the FROZEN queued model), so
+// the failure is delivered asynchronously as a terminal notification for the
+// message. Text sessions receive the 7xx-safe 703 CANCELED event (stock
+// libspeechd / Python speechd 0.12.0 clients treat every non-7xx line as the
+// reply to their next command). Binary-framing sessions receive the
+// id-carrying 5xx reply: a DEAD engine (dispatch.ErrEngineDead, refused before
+// any gRPC call) → 503 ERR ENGINE_DEAD; every other plugin-layer failure (synth
+// INTERNAL, crash mid-stream, deadline, unknown voice) → 502 ERR INTERNAL. The
+// error cause is always logged.
 func (s *session) OnError(msgID types.MessageID, err error) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}
@@ -1983,23 +2035,29 @@ func (s *session) OnError(msgID types.MessageID, err error) {
 		code = ssip.CodeErrEngineDead
 		msg = "ERR ENGINE_DEAD"
 	}
+	errStr := "<nil>"
+	if err != nil {
+		errStr = err.Error()
+	}
 	s.logger.Warn("session: dispatcher error",
 		slog.Uint64("msg_id", uint64(msgID)),
 		slog.Int("code", code),
-		slog.String("err", err.Error()))
-	// 5xx ERR is the SSIP terminal signal for a failed SPEAK; the client
-	// is waiting for one of {END, CANCELLED, ERR} per active msg id, so
-	// route it onto the critical lane so a paused-reader client cannot
-	// silently lose the failure notification.
+		slog.String("err", errStr))
+	s.asyncError(msgID, code, msg)
+}
+
+// asyncError delivers a terminal failure for msgID without desynchronising
+// stock text SSIP clients. Binary-framing sessions get the id-carrying 5xx
+// reply unchanged (the continuation line names the failed message). Text
+// sessions must not emit an unsolicited non-7xx line: libspeechd / Python
+// speechd 0.12.0 treat every non-7xx line as the reply to their next command,
+// shifting every subsequent reply by one. Emit the terminal 703 CANCELED event
+// for the msgID instead; the error cause stays in the log.
+func (s *session) asyncError(msgID types.MessageID, code int, msg string) {
 	if !s.binaryMode {
-		// Stock SSIP clients treat only 7xx lines as asynchronous; an
-		// unsolicited multi-line 5xx would be read as the answer to their next
-		// command. Text sessions keep the historical bare line.
-		s.replyCritical(code, msg)
+		s.eventCritical(ssip.CodeEventCancelled, uint64(msgID), uint64(s.id), "")
 		return
 	}
-	// Binary-framing sessions get the message id on a continuation line, like
-	// the 225 reply, so a client that multiplexes messages knows which failed.
 	_ = s.enqueueWrite(writeOp{multi: &multiOp{code: code, lines: []string{itoa64(uint64(msgID))}, final: msg}}, priorityCritical)
 }
 

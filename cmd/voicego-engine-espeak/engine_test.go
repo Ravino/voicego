@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -390,6 +391,85 @@ func TestSerializeConcurrent(t *testing.T) {
 		if err != nil {
 			t.Errorf("stream %d: %v", i, err)
 		}
+	}
+}
+
+// TestSynthesizeSynthStatusErrorSurfaces guards the S1 follow-up: a non-OK
+// synchronous native synth status (rejected/malformed synth that returns non-OK
+// and never invokes the callback) must reach the consumer as ErrEspeakSynth,
+// not a silent clean END after the ringbuffer wake.
+func TestSynthesizeSynthStatusErrorSurfaces(t *testing.T) {
+	e := newTestEngine(t)
+	stub := e.backend.(*stubBackend)
+	stub.mu.Lock()
+	stub.synthStatusErr = fmt.Errorf("espeak_Synth: %w (code=-1)", ErrEspeakSynth)
+	stub.mu.Unlock()
+
+	sink := &fakeSink{}
+	err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text: "rejected", Voice: "default", UtteranceId: "u-status-err",
+	}, sink)
+	if err == nil {
+		t.Fatal("Synthesize returned nil on non-OK native synth status; want ErrEspeakSynth")
+	}
+	if !errors.Is(err, ErrEspeakSynth) {
+		t.Fatalf("Synthesize err = %v, want errors.Is(..., ErrEspeakSynth)", err)
+	}
+	if sink.pcmBytes != 0 {
+		t.Fatalf("delivered %d PCM bytes on a rejected synth, want 0", sink.pcmBytes)
+	}
+
+	// The engine must recover: the next clean synth delivers PCM and returns nil.
+	clean := &fakeSink{}
+	if err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text: "clean", Voice: "default", UtteranceId: "u-status-ok",
+	}, clean); err != nil {
+		t.Fatalf("follow-up Synthesize after status error: %v", err)
+	}
+	if clean.pcmBytes == 0 {
+		t.Fatal("follow-up Synthesize delivered zero PCM")
+	}
+}
+
+// statusFakeHandle is a minimal synthHandle that is already at eos+empty with
+// an injected synchronous synth status error.
+type statusFakeHandle struct {
+	done     chan struct{}
+	injected error
+}
+
+func (h *statusFakeHandle) read([]byte) int             { return 0 }
+func (h *statusFakeHandle) eos() bool                   { return true }
+func (h *statusFakeHandle) empty() bool                 { return true }
+func (h *statusFakeHandle) dropped() uint64             { return 0 }
+func (h *statusFakeHandle) popMark() (markEvent, bool)  { return markEvent{}, false }
+func (h *statusFakeHandle) statusErr() error            { return h.injected }
+func (h *statusFakeHandle) statusDone() <-chan struct{} { return h.done }
+
+// TestConsumeCancelledWinsOverSynthStatusError ensures a user Cancel that
+// coincides with a non-OK native synth status remains CANCELED rather than
+// surfacing an engine error.
+func TestConsumeCancelledWinsOverSynthStatusError(t *testing.T) {
+	e := &espeakEngine{chunkBuf: make([]byte, 64)}
+	done := make(chan struct{})
+	close(done)
+	h := &statusFakeHandle{
+		done:     done,
+		injected: fmt.Errorf("espeak_Synth: %w (code=1)", ErrEspeakSynth),
+	}
+
+	cmd := &synthCmd{cancelCh: make(chan struct{})}
+	close(cmd.cancelCh)
+	if err := e.consume(context.Background(), h, &fakeSink{}, cmd); !errors.Is(err, context.Canceled) {
+		t.Fatalf("consume with cancelled cmd = %v, want context.Canceled", err)
+	}
+
+	// ctx cancellation has the same priority.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	open := &synthCmd{cancelCh: make(chan struct{})}
+	if err := e.consume(ctx, h, &fakeSink{}, open); !errors.Is(err, context.Canceled) {
+		t.Fatalf("consume with cancelled ctx = %v, want context.Canceled", err)
 	}
 }
 

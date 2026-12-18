@@ -235,9 +235,17 @@ func (s *Supervisor) KickSpawn(name string) error {
 		return err
 	}
 	select {
-	case p.spawnReq <- spawnRequest{block: false}:
 	case <-s.ctx.Done():
 		return ErrSupervisorClosed
+	default:
+	}
+	// Non-blocking, coalescing send. spawnReq has capacity 1, so this never
+	// waits for the manager goroutine (which may be busy in a handshake or in
+	// restart backoff). If the buffer is already occupied a kick/EnsureReady
+	// is pending and that request will drive the spawn.
+	select {
+	case p.spawnReq <- spawnRequest{block: false}:
+	default:
 	}
 	return nil
 }

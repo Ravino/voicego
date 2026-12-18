@@ -13,8 +13,9 @@ import (
 // per-output TOML (see config.toml below).
 type extraConfig struct {
 	// ClientName is the jack_client_open client name. Default "voicego".
-	// JackNameNotUnique handling: if libjack reports the name is taken,
-	// the open path falls back to ClientName + "-" + short-suffix.
+	// If the name is already taken libjack may assign a unique suffixed name;
+	// auto-connect resolves the ACTUAL assigned name via
+	// jack_get_client_name so wiring still succeeds.
 	ClientName string
 
 	// Ports is the ordered list of system ports to auto-connect our

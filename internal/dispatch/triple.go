@@ -533,6 +533,18 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		// may still be running — we want it to release ASAP so the
 		// next SPEAK on this engine doesn't wait on the gate.
 		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+		// Teardown the sink on failure too: PCM already handed to the device
+		// (ALSA hardware buffer / JACK ring) must not keep playing under the
+		// next utterance after the engine failed mid-stream. Write-error and
+		// drain-error paths already cancel before invalidating and return a
+		// nil sink; this covers Recv errors and the wedge timer, where the
+		// handle stays cached.
+		if s != nil {
+			if cerr := s.Cancel(context.Background()); cerr != nil {
+				w.log.Warn("dispatch: sink Cancel on stream failure",
+					"err", cerr, "msg_id", uint64(req.MessageID))
+			}
+		}
 		return true // OnError/format-mismatch already emitted; abort.
 	}
 	// streamDone for THIS segment. Drain the sink so the segment audio fully
@@ -542,11 +554,26 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 	if s != nil {
 		if err := s.Drain(reqCtx); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// A cancelled Drain still tears the sink down: the sink may
+				// hold buffered PCM (ALSA hardware buffer / JACK ring) that
+				// would otherwise keep playing under the next utterance.
+				// Cancel is sequenced AFTER the cancelled Drain has returned
+				// (the sink contract allows Cancel immediately after an
+				// in-flight call returned with ctx.Err). Use
+				// context.Background because reqCtx is already done; the
+				// teardown itself is non-blocking by contract.
+				if cerr := s.Cancel(context.Background()); cerr != nil {
+					w.log.Warn("dispatch: sink Cancel after cancelled drain",
+						"err", cerr, "msg_id", uint64(req.MessageID))
+				}
 				safeOnCancel(req.Events, req.MessageID, w.log)
 				return true
 			}
 			wrapped := fmt.Errorf("dispatch: drain: %w", err)
 			w.log.Error("dispatch: drain", "err", err, "msg_id", uint64(req.MessageID))
+			if cerr := s.Cancel(context.Background()); cerr != nil {
+				w.log.Warn("dispatch: sink Cancel", "err", cerr, "msg_id", uint64(req.MessageID))
+			}
 			w.d.sinkCache.invalidate(outMod, s, err)
 			safeOnError(req.Events, req.MessageID, wrapped, w.log)
 			return true
@@ -809,7 +836,10 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					traceOrdering(w.log, "stream.recv_err", req.MessageID, req.Engine,
 						"err", rr.err.Error(), "begun", begun)
 				}
-				return w.classifyStreamErr(ctx, rr.err, req), nil
+				// Return the opened sink on BOTH outcomes so processSegment can
+				// cancel any residual audio (streamFailed) or reset the handle
+				// (streamCancelled).
+				return w.classifyStreamErr(ctx, rr.err, req), s
 			}
 			if !begun {
 				// First chunk → 701 BEGIN (host-synthesised, §2.4). This is the
@@ -850,6 +880,11 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					}
 					wrapped := fmt.Errorf("dispatch: write: %w", err)
 					w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
+					// Discard any residual audio before dropping/or closing the
+					// handle (the cancel runs before invalidate's async Close).
+					if cerr := s.Cancel(context.Background()); cerr != nil {
+						w.log.Warn("dispatch: sink Cancel", "err", cerr, "msg_id", uint64(req.MessageID))
+					}
 					// The device may be gone (audio server restart, unplug):
 					// drop this handle so the next SPEAK reopens it.
 					w.d.sinkCache.invalidate(outMod, s, err)

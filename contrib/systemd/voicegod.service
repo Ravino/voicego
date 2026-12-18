@@ -1,33 +1,54 @@
 [Unit]
-Description=VoiceGo speech-dispatcher-compatible TTS server
+Description=VoiceGo SSIP-compatible speech server
 Documentation=https://github.com/evgeniynekrasov/voicego
-After=sound.target
-Wants=sound.target
+# systemd user manager has no sound.target; order after the user audio units
+# when they are present (ordering alone does not start them).
+After=pipewire.service wireplumber.service pipewire-pulse.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/voicegod -f -audio auto -log %h/.local/state/voicego/voicegod.log
+# Matches `make install PREFIX=$HOME/.local` (voicegod in ~/.local/bin,
+# engines in ~/.local/libexec/voicego). Copy configs/voicego.toml.example to
+# ~/.config/voicego/voicego.toml and adjust its paths to your prefix; voicegod
+# also probes /etc/voicego/voicego.toml. v2 flags are only -config,
+# -shutdown-grace and -lint.
+ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
 Restart=on-failure
 RestartSec=2s
-# Keep VoiceGo alive across deliberate STOP/CANCEL — the daemon itself
-# never exits because of inactivity; only when systemd or signals tell it to.
+# Engine plugins are children in this cgroup. mixed sends SIGTERM to voicegod
+# and SIGKILL to the whole cgroup after TimeoutStopSec, so plugin children are
+# always reaped without a kill-by-name pre-step.
+KillMode=mixed
+TimeoutStopSec=10
 SuccessExitStatus=0
 
-# Resource boundaries (loose; tune via pprof).
-MemoryHigh=256M
-MemoryMax=512M
+# RuntimeDirectory creates %t/voicego (0700) for the default socket
+#   $XDG_RUNTIME_DIR/voicego/voicego.sock
+# StateDirectory creates ~/.local/state/voicego. Both are listed in
+# ReadWritePaths so they stay writable under ProtectSystem=strict.
+RuntimeDirectory=voicego
+RuntimeDirectoryMode=0700
+StateDirectory=voicego
+StateDirectoryMode=0700
 
-# Sandboxing: voicego only needs filesystem access for socket + log + config,
-# and exec rights for the synth binaries (espeak-ng, piper, aplay, etc).
-PrivateTmp=false
-ProtectHome=read-only
-ReadWritePaths=%h/.local/state/voicego %t/voicego
+# Logging goes to stderr -> journald (`journalctl --user -u voicegod`).
+# There is no -log flag and no file log.
+
+# Sandboxing. The daemon needs write access only to the socket and state dirs
+# (plus read/execute for the binary, engine plugins and config files).
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%S/voicego %t/voicego
+PrivateTmp=false
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 RestrictRealtime=false
+
+# No MemoryMax/MemoryHigh here by default: engine plugin processes share this
+# cgroup (piper holds ~50 MiB per resident voice model), so a 512 MiB cap can
+# OOM-kill the whole speech stack. Add limits after measuring your engine set.
 
 [Install]
 WantedBy=default.target

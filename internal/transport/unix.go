@@ -8,13 +8,17 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 )
 
 // UnixTransport is a UNIX domain socket listener. It owns the socket-file
 // housekeeping that used to live in cmd/voicegod/main.go: it creates the
-// containing directory (0o755), removes a stale socket left by a crashed
-// previous run, binds the listener, tightens the socket file to 0o600, and
-// unlinks the socket file on Close.
+// containing directory (0o755), takes an exclusive advisory lock on
+// "<path>.lock" so two instances cannot target the same socket, removes only
+// a STALE socket left by a crashed previous run (a live listener or a
+// non-socket path is refused, never unlinked), binds the listener, tightens
+// the socket file to 0o600, and unlinks its own socket file on Close.
 //
 // The configured path is taken verbatim. Env-var expansion of the path is
 // the config package's job (config.Load runs os.ExpandEnv once); this
@@ -22,9 +26,64 @@ import (
 type UnixTransport struct {
 	path string
 
-	mu       sync.Mutex
-	listener net.Listener
-	closed   bool
+	mu          sync.Mutex
+	listener    net.Listener
+	closed      bool
+	ownedSocket bool
+	socketID    socketIdentity
+	lockFile    *os.File
+}
+
+// socketIdentity identifies the socket inode we bound. Cleanup compares the
+// current path's inode/device against it so Close never unlinks a file that a
+// foreign process placed at the path after our bind.
+type socketIdentity struct {
+	dev uint64
+	ino uint64
+	ok  bool
+}
+
+func identityOfInfo(fi os.FileInfo) socketIdentity {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return socketIdentity{}
+	}
+	return socketIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino), ok: true}
+}
+
+func identityOfPath(path string) (socketIdentity, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return socketIdentity{}, err
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return socketIdentity{}, fmt.Errorf("%s is not a socket", path)
+	}
+	id := identityOfInfo(fi)
+	if !id.ok {
+		return socketIdentity{}, errors.New("unsupported stat format")
+	}
+	return id, nil
+}
+
+func (id socketIdentity) matches(fi os.FileInfo) bool {
+	if !id.ok {
+		return false
+	}
+	cur := identityOfInfo(fi)
+	return cur.ok && cur.dev == id.dev && cur.ino == id.ino
+}
+
+// matchesPath reports whether path still names the inode described by id.
+func (id socketIdentity) matchesPath(path string) bool {
+	if !id.ok {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return id.matches(fi)
 }
 
 // NewUnix constructs a UNIX transport bound to path on Listen. path must be
@@ -33,11 +92,9 @@ func NewUnix(path string) *UnixTransport {
 	return &UnixTransport{path: path}
 }
 
-// Listen creates the socket directory, clears any stale socket file, binds
-// the listener, and chmods the socket to 0o600. A chmod failure is not
-// fatal (some filesystems reject it) but is surfaced as an error so the
-// caller can decide; the listener is left open in that case for the caller
-// to Close.
+// Listen creates the socket directory, takes the instance lock, removes a
+// stale socket file (only if stale), binds the listener, and chmods the
+// socket to 0o600. A chmod failure closes the listener and fails Listen.
 func (t *UnixTransport) Listen(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -49,27 +106,150 @@ func (t *UnixTransport) Listen(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
 		return fmt.Errorf("transport: unix: mkdir socket dir: %w", err)
 	}
-	// A socket file left behind by a crashed previous run would make
-	// net.Listen fail with EADDRINUSE; remove it first. A missing file is
-	// fine, so only a non-ErrNotExist error is propagated.
-	if err := os.Remove(t.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("transport: unix: remove stale socket %s: %w", t.path, err)
+	// Single-instance lock first: a second daemon pointing at the same socket
+	// must fail loudly instead of racing the unlink/bind sequence and
+	// unlinking the live daemon's socket.
+	if err := t.acquireLock(); err != nil {
+		return err
+	}
+	if err := t.removeStaleSocket(); err != nil {
+		t.releaseLock()
+		return err
 	}
 
 	lc := &net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "unix", t.path)
 	if err != nil {
+		t.releaseLock()
 		return fmt.Errorf("transport: unix: listen %s: %w", t.path, err)
+	}
+	uln, ok := ln.(*net.UnixListener)
+	if !ok {
+		_ = ln.Close()
+		t.releaseLock()
+		return fmt.Errorf("transport: unix: listener %T is not a UNIX listener", ln)
+	}
+	// Disable the runtime's unlink-on-Close: it removes whatever file is at
+	// the path when Close runs, even if a foreign process replaced our socket.
+	// Close unlinks explicitly only when the path still names our inode.
+	uln.SetUnlinkOnClose(false)
+
+	// Record the bound socket's identity while the instance lock is still
+	// held, immediately after bind. Cleanup compares this inode/device against
+	// the path before unlinking.
+	id, err := identityOfPath(t.path)
+	if err != nil {
+		_ = uln.Close()
+		t.releaseLock()
+		return fmt.Errorf("transport: unix: identify socket %s: %w", t.path, err)
 	}
 
 	if err := os.Chmod(t.path, 0o600); err != nil {
-		_ = ln.Close()
+		_ = uln.Close()
+		if id.matchesPath(t.path) {
+			_ = os.Remove(t.path)
+		}
+		t.releaseLock()
 		return fmt.Errorf("transport: unix: chmod socket %s: %w", t.path, err)
 	}
 
 	t.mu.Lock()
 	t.listener = ln
+	t.ownedSocket = true
+	t.socketID = id
 	t.mu.Unlock()
+	return nil
+}
+
+// lockPath returns the sidecar flock path for the socket. Keeping the lock
+// file persistent (not unlinked) avoids the classic flock+unlink race.
+func (t *UnixTransport) lockPath() string { return t.path + ".lock" }
+
+// acquireLock takes a non-blocking exclusive flock on the sidecar lock file.
+// The descriptor stays open for the transport's lifetime; Close releases it.
+func (t *UnixTransport) acquireLock() error {
+	t.mu.Lock()
+	existing := t.lockFile
+	t.mu.Unlock()
+	if existing != nil {
+		return fmt.Errorf("transport: unix: %s already locked by this transport", t.lockPath())
+	}
+	f, err := os.OpenFile(t.lockPath(), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600) //nolint:gosec // operator-supplied socket path
+	if err != nil {
+		return fmt.Errorf("transport: unix: open lock %s: %w", t.lockPath(), err)
+	}
+	if fi, serr := f.Stat(); serr != nil {
+		_ = f.Close()
+		return fmt.Errorf("transport: unix: stat lock %s: %w", t.lockPath(), serr)
+	} else if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("transport: unix: lock %s is not a regular file", t.lockPath())
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("transport: unix: another instance holds lock %s (socket %s in use)", t.lockPath(), t.path)
+		}
+		return fmt.Errorf("transport: unix: lock %s: %w", t.lockPath(), err)
+	}
+	t.mu.Lock()
+	t.lockFile = f
+	t.mu.Unlock()
+	return nil
+}
+
+// releaseLock closes the lock file, releasing the flock. Idempotent.
+func (t *UnixTransport) releaseLock() {
+	t.mu.Lock()
+	f := t.lockFile
+	t.lockFile = nil
+	t.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// removeStaleSocket removes the socket path only when it is a socket with no
+// live listener. A non-socket file is refused (never deleted), and a socket
+// that still accepts connections belongs to another live process and is
+// refused too. The inode is re-checked after the probe so a path replaced in
+// between is refused rather than unlinked.
+func (t *UnixTransport) removeStaleSocket() error {
+	fi, err := os.Lstat(t.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("transport: unix: stat socket %s: %w", t.path, err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("transport: unix: %s exists and is not a socket; refusing to remove it", t.path)
+	}
+	staleID := identityOfInfo(fi)
+	conn, derr := net.DialTimeout("unix", t.path, 200*time.Millisecond)
+	if derr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("transport: unix: socket %s is already in use by a live process", t.path)
+	}
+	if errors.Is(derr, os.ErrNotExist) {
+		return nil
+	}
+	if !errors.Is(derr, syscall.ECONNREFUSED) {
+		return fmt.Errorf("transport: unix: probe existing socket %s failed: %w", t.path, derr)
+	}
+	cur, err := os.Lstat(t.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("transport: unix: stat socket %s after probe: %w", t.path, err)
+	}
+	if cur.Mode()&os.ModeSocket == 0 || !staleID.matches(cur) {
+		return fmt.Errorf("transport: unix: socket %s changed while probing; refusing to remove it", t.path)
+	}
+	if err := os.Remove(t.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("transport: unix: remove stale socket %s: %w", t.path, err)
+	}
 	return nil
 }
 
@@ -85,7 +265,9 @@ func (t *UnixTransport) Accept() (net.Conn, error) {
 	return ln.Accept()
 }
 
-// Close closes the listener and unlinks the socket file. Idempotent.
+// Close closes the listener and unlinks the socket file, but only if the path
+// still names the socket inode we bound (a foreign process may have replaced
+// it after our bind). Idempotent.
 func (t *UnixTransport) Close() error {
 	t.mu.Lock()
 	if t.closed {
@@ -94,6 +276,10 @@ func (t *UnixTransport) Close() error {
 	}
 	t.closed = true
 	ln := t.listener
+	owned := t.ownedSocket
+	id := t.socketID
+	t.ownedSocket = false
+	t.socketID = socketIdentity{}
 	t.mu.Unlock()
 
 	var err error
@@ -102,13 +288,14 @@ func (t *UnixTransport) Close() error {
 			err = fmt.Errorf("transport: unix: close listener: %w", cerr)
 		}
 	}
-	// Unlink the socket file. net.UnixListener.Close already removes the
-	// socket when it was created with Listen and Unlink semantics, but we
-	// remove explicitly so the file is gone even if the listener was never
-	// successfully bound or the runtime's unlink-on-close didn't fire.
-	if rerr := os.Remove(t.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && err == nil {
-		err = fmt.Errorf("transport: unix: remove socket %s: %w", t.path, rerr)
+	// Unlink only the socket we actually bound. If Listen failed or never
+	// ran, or the path was replaced after bind, it must not be touched.
+	if owned && id.matchesPath(t.path) {
+		if rerr := os.Remove(t.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && err == nil {
+			err = fmt.Errorf("transport: unix: remove socket %s: %w", t.path, rerr)
+		}
 	}
+	t.releaseLock()
 	return err
 }
 

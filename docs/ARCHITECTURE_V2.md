@@ -256,6 +256,12 @@ serving the other engines (graceful degradation — the screen reader does not g
 silent because one engine misbehaves). A SPEAK routed to a dead engine returns a
 clean SSIP error, not a hang.
 
+Health checks are bounded by `HealthPingTimeout` (default 1 s) using a
+context-bound gRPC health `Check`; stopping the health watcher cancels an
+in-flight ping and is itself bounded (kill the plugin if the watcher does not
+return). `KickSpawn` uses a buffered, non-blocking coalescing request, so the
+SSIP session loop never blocks on a spawning or backing-off manager.
+
 ### Panic containment
 
 A panic must degrade only the actor it happened in. `internal/safego` recovers,
@@ -282,10 +288,16 @@ The `Open` runs on its own goroutine under the dispatcher's lifetime context
 and never under a request context, so a STOP during the first open cannot
 poison it. The attempt is bounded by the cache itself (`sink_open_timeout_ms`,
 default 1500 ms), because some backends ignore the context. While the device
-is down a SPEAK therefore fails after at most that long, with
-`502 ERR INTERNAL`; in binary-framing sessions the reply carries the message id
-on a continuation line, `502-<msg_id>` / `502 ERR INTERNAL`, like the `225` reply
-(text sessions keep the bare line). A timed-out Open is abandoned; while it is still pending further
+is down a SPEAK therefore fails after at most that long. On **text** sessions
+any post-admission asynchronous failure is delivered as a terminal `703
+CANCELED` event for the message id (a bare `502`/`503` would desynchronise
+stock libspeechd clients; see `docs/WIRE_DIVERGENCES.md`); in
+**binary-framing** sessions the reply carries the message id on continuation
+lines, e.g. `502-<msg_id>` / `502 ERR INTERNAL` or `503-<msg_id>` / `503 ERR
+ENGINE_DEAD`, like `225`. Pre-admission enqueue failures are instead a
+synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN`
+/ `502 ERR INTERNAL` in both framings. A
+timed-out Open is abandoned; while it is still pending further
 SPEAKs fail immediately instead of piling up more Opens, and if it ever
 succeeds its handle is closed so the next attempt starts clean. A failed open
 is remembered only until an exponential backoff (100 ms doubling to 2 s)
@@ -295,6 +307,40 @@ reopens the device, after the old handle has finished closing. This covers an
 audio-server restart or an unplug. A sink handle is single-use, so reopening
 builds a fresh one through `dispatch.Config.SinkFactory` (wired to
 `internal/sink/factory` in `voicegod`).
+
+On stream failure, `Write`/`Drain` errors and `Recv` errors the dispatcher now
+calls `sink.Cancel` so residual device audio is dropped before the next
+utterance; a cancelled `Drain` also calls `sink.Cancel(context.Background())`
+before `OnCancel`. `streamChunks` returns the opened sink on Recv-error and
+cancel outcomes (not only clean-end) so the caller can run that terminal
+operation. `Server.Shutdown` initiates teardown once and lets every caller
+wait on the shared drain with its own context, so the graceful session drain
+still runs after the cancelled-context close watcher.
+
+**Sink ownership status (planned, not landed).** `sinkCache` still hands one
+cached handle per output module to every triple; cross-engine concurrent
+`Open`/`Write`/`Drain`/`Cancel`/`Close` is not yet serialised. The Sprint 0
+stop-gap (per-module claim, claim-scoped terminal op, close fencing) and the
+Sprint 1 per-module Output Arbiter are specified in
+[`docs/adr/0001-output-sink-ownership.md`](adr/0001-output-sink-ownership.md)
+(Objectives S0.1–S0.7) and are the planned target; do not assume single-owner
+enforcement from the current tree.
+
+### Dispatch queue and ordering status
+
+The per-triple worker retains a bounded input channel (`[server].queue_size`)
+that it drains into per-priority lane slices; the effective pending queue is
+therefore not yet hard-bounded, and active/queued preemption and STOP/CANCEL
+scope handling are not implemented. Sprint 0 added the `225` admission
+ordering: `Dispatcher.Enqueue` and the `225 OK MESSAGE QUEUED` reply run as
+one unit under `admissionMu`, which the `EventSink` callbacks also take. On
+success the `225` is queued while the lock is held, so it precedes any
+`700`/`701`/`702`/`703`/error for that message id; on an enqueue failure no
+`225` is queued and the session sends a synchronous single-line `502` with no
+dispatcher events. This does not close the stock Python client's own callback
+registration race. The bounded single-queue redesign, aging, admission-time
+preemption and the full ordering contract are specified as a planned target
+in [`docs/adr/0002-bounded-priority-queue.md`](adr/0002-bounded-priority-queue.md).
 
 ### STOP followed by SPEAK
 
@@ -369,7 +415,7 @@ v2 ships Go-only); GPU execution providers; PipeWire.
 - Plugin discovery = directory scan + config override; handshake = go-plugin
   magic cookie. **Default plugin dir = `/usr/libexec/voicego/`** (FHS for helper
   executables), fallback `/usr/local/libexec/voicego/` for locally-built builds,
-  override via `voicegod.toml` `[engines].plugin_dir`.
+  override via `voicego.toml` `[engines].plugin_dir`.
 - **Plugin binary naming = `voicego-engine-<name>`** (`voicego-engine-espeak-ng`,
   `voicego-engine-rhvoice`, `voicego-engine-piper`, `voicego-engine-espeak`).
 - Crash policy = exponential backoff (1/2/4/8/16 s), max 5, then mark dead.
@@ -386,7 +432,7 @@ v2 ships Go-only); GPU execution providers; PipeWire.
   restarting → dead) and transitions; graceful-shutdown ordering.
 - Plugin discovery (the `voicego-engine-*` dir, config override) and the
   handshake/version/capability negotiation specifics.
-- Configuration model (`voicegod.toml` `[engines]`, per-engine sections, paths,
+- Configuration model (`voicego.toml` `[engines]`, per-engine sections, paths,
   permissions, enabled/exclude).
 - How cascade validation + the X-/LIST catalogs aggregate across the plugin
   boundary at boot.

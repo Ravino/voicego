@@ -633,15 +633,21 @@ func (w *writer) serveDrain(_ chan error) error {
 	// It routes through the SAME serveWrite path (so it gets headroom + the
 	// snd_pcm_wait loop + the uttFrames tally), then we clear streamArmed so the
 	// next utterance re-arms the resampler. On the identity path the resampler
-	// returns nothing to flush. A flush error before any audio still leaves the
-	// stream needing re-arm; clear the flag regardless.
+	// returns nothing to flush. A flush error MUST be surfaced (wrapped as
+	// ErrSRCProcessFailed) after dropping/clearing the stream state, not
+	// silently discard the tail and report success.
 	if w.streamArmed && w.resampler != nil {
 		tail, ferr := w.resampler.process(nil, true)
-		if ferr == nil && len(tail) > 0 {
+		if ferr != nil {
+			w.abortStream()
+			if errors.Is(ferr, ErrSRCProcessFailed) {
+				return fmt.Errorf("alsa: drain resampler flush: %w", ferr)
+			}
+			return fmt.Errorf("%w: drain resampler flush: %w", ErrSRCProcessFailed, ferr)
+		}
+		if len(tail) > 0 {
 			if werr := w.serveWrite(w.applyHeadroom(tail)); werr != nil {
-				w.streamArmed = false
-				w.uttFrames = 0
-				w.needsPrepare = true
+				w.abortStream()
 				return werr
 			}
 		}
@@ -654,11 +660,12 @@ func (w *writer) serveDrain(_ chan error) error {
 	// computed below covers draining them. A cancelled pad write returns
 	// context.Canceled promptly; surface it without draining.
 	if err := w.writePad(); err != nil {
-		// A cancelled or failed pad write still leaves the PCM needing a
-		// re-prepare (snd_pcm_drop on cancel lands in SETUP); mark it so the
-		// next utterance re-arms, and surface the error to the caller.
-		w.uttFrames = 0
-		w.needsPrepare = true
+		// A cancelled or failed pad write must discard any PCM already in the
+		// hardware buffer on THIS writer thread (snd_pcm_drop). Mere
+		// needsPrepare=true is not enough: a later Sink.Cancel hits
+		// serveCancel's !streamArmed idle path and would skip the drop, so the
+		// cancelled utterance would keep playing under the next one.
+		w.abortStream()
 		return err
 	}
 
@@ -672,15 +679,12 @@ func (w *writer) serveDrain(_ chan error) error {
 	w.needsPrepare = true
 
 	if err := w.handle.drain(deadline); err != nil {
-		// S6 release-blocker fix 2026-06-09: drain any stale cancel signal
-		// even on the error path so it cannot poison the next utterance's
-		// first waitWritable. handle.drain returns context.Canceled when
-		// the cancel flag fires during the wait, but a signalCancel that
-		// raced past the drain wait (i.e. arrived after handle.drain
-		// returned its result) would otherwise persist in cancelCh.
-		w.handle.clearCancel()
-		// errDrainTimeout / context.Canceled are surfaced as-is so the
-		// caller can distinguish a bounded drop from a clean drain.
+		// Drop any residual not already dropped by the backend's timeout/cancel
+		// branch, reset per-utterance stream state, and clear any stale cancel
+		// signal (S6) so the next utterance's first waitWritable is not
+		// poisoned. errDrainTimeout / context.Canceled are surfaced as-is so
+		// the caller can distinguish a bounded drop from a clean drain.
+		w.abortStream()
 		return err
 	}
 	// S6 release-blocker fix 2026-06-09: drain any stale cancel signal so
@@ -690,6 +694,33 @@ func (w *writer) serveDrain(_ chan error) error {
 	// pcmHandle.clearCancel for the wedge this prevents.
 	w.handle.clearCancel()
 	return nil
+}
+
+// abortStream discards any PCM buffered in the device and resets the writer's
+// per-utterance stream state: drop (on the writer's pinned thread), resampler
+// reset, re-arm flags (needsPrepare so the next utterance snd_pcm_prepare's),
+// and a stale-cancel drain. Used by serveDrain on flush/pad/drain errors and
+// cancellation. Keeping the drop here (rather than only in serveCancel) is
+// required because serveDrain already cleared streamArmed before writePad, so
+// a follow-up Sink.Cancel would otherwise take serveCancel's idle path and
+// leave the cancelled utterance's residual playing. Runs only on the writer
+// goroutine, preserving alsa-lib's per-handle thread affinity.
+func (w *writer) abortStream() {
+	if w.handle != nil {
+		if derr := w.handle.drop(); derr != nil {
+			if w.logger != nil {
+				w.logger.Debug("alsa: abortStream drop", "err", derr)
+			}
+		}
+		w.handle.clearCancel()
+	}
+	if w.resampler != nil {
+		w.resampler.reset()
+	}
+	w.streamArmed = false
+	w.pendingRate = 0
+	w.uttFrames = 0
+	w.needsPrepare = true
 }
 
 // serveCancel implements the writer-side teardown for sink.Plugin.Cancel

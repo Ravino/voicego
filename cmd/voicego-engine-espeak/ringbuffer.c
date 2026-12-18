@@ -78,6 +78,10 @@ int voicego_espeakc_cancelled(voicego_espeakc_ctx *ctx) {
     return atomic_load_explicit(&ctx->cancelled, memory_order_acquire);
 }
 
+void voicego_espeakc_set_eos(voicego_espeakc_ctx *ctx) {
+    atomic_store_explicit(&ctx->eos, 1, memory_order_release);
+}
+
 size_t voicego_espeakc_read(voicego_espeakc_ctx *ctx, uint8_t *dst, size_t n) {
     if (n == 0) {
         return 0;

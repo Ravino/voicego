@@ -158,32 +158,42 @@ applies:
 | gRPC condition (Layer 2) | gRPC status | SSIP reply (Layer 1) |
 |---|---|---|
 | Stream context cancelled (host STOP/CANCEL) | `CANCELLED` | `703 EVENT CANCELLED` (no error) |
-| Synth internal failure (engine lib returned error) | `INTERNAL` | `502 ERR INTERNAL` |
-| Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | `502 ERR INTERNAL` (input was host-validated; reaching here is a host bug) |
-| Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | `502 ERR INTERNAL`; supervisor marks CRASHED + restart |
-| RPC deadline exceeded (engine wedged) | `DEADLINE_EXCEEDED` | `502 ERR INTERNAL` |
-| SPEAK routed to a DEAD engine (refused before any gRPC call) | n/a — no call made | `503 ERR ENGINE_DEAD` (the additive v2 code, D-V2-5) |
+| Synth internal failure (engine lib returned error) | `INTERNAL` | post-admission failure: `703 CANCELED` event on text sessions; `502-<id>` / `502 ERR INTERNAL` on binary framing |
+| Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | same post-admission delivery (`703 CANCELED` on text; `502 ERR INTERNAL` on binary; input was host-validated, so reaching here is a host bug) |
+| Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | same post-admission delivery (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary); supervisor marks CRASHED + restart |
+| RPC deadline exceeded (engine wedged) | `DEADLINE_EXCEEDED` | same post-admission delivery (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary) |
+| SPEAK routed to a DEAD engine (refused before any gRPC call) | n/a — no call made | same post-admission delivery with the additive v2 code (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary, D-V2-5) |
 | `Validate` fails at boot | `FAILED_PRECONDITION` or `valid=false` | n/a at request time; engine excluded per cascade policy |
+
+Every row after the cancel row is post-admission: `225 OK MESSAGE QUEUED` is
+already on the wire. Text sessions therefore emit a terminal `703 CANCELED`
+event for the message id (a bare unsolicited 5xx would desynchronise stock
+libspeechd clients); binary-framing sessions preserve the id-carrying 5xx.
+Pre-admission `Enqueue` failures are different: no `225` and no 7xx event are
+sent; the command gets a synchronous single-line `502 ERR QUEUE FULL` /
+`502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` in both text and binary
+framing.
 
 Three SSIP codes carry this:
 
 - **`703 EVENT CANCELLED`** — clean stop, no error.
   `internal/ssip/codes.go::CodeEventCancelled`.
 - **`502 ERR INTERNAL`** — the catch-all for transient/internal Layer-2
-  failure. Phase 3's existing SPEAK-failure code; Orca/spd-say already
-  handle it. `internal/ssip/codes.go::CodeErrInternal`.
+  failure. Post-admission on text sessions it is delivered as `703 CANCELED`;
+  on binary framing and for pre-admission enqueue failures the `502` reaches
+  the wire. `internal/ssip/codes.go::CodeErrInternal`.
 - **`503 ERR ENGINE_DEAD`** — the ONE additive v2 wire code (D-V2-5).
   Permanent for the session: the engine stays dead until voicegod
   restarts; a retry will not help. Sits in the 5xx server-error band
-  immediately after 502; a stock libspeechd client (which branches on
-  the leading `5`) treats it as a module error exactly like 502, so it
-  does not break the FROZEN-wire contract.
-  `internal/ssip/codes.go::CodeErrEngineDead`.
+  immediately after 502; a binary-framing client sees the id-carrying 5xx and
+  text sessions see `703 CANCELED`, so it does not break the FROZEN-wire
+  contract. `internal/ssip/codes.go::CodeErrEngineDead`.
 
 Boundary: `503 ERR ENGINE_DEAD` is **permanent** — switch to another
 engine. `502 ERR INTERNAL` is **transient** — a retry may succeed.
 A `SET OUTPUT_MODULE <dead-engine>` still returns `216 OK` at SET time
-(FROZEN); the failure surfaces as `503` on the subsequent SPEAK.
+(FROZEN); the failure surfaces at the subsequent SPEAK as the post-admission
+`503` delivery above.
 
 ---
 
