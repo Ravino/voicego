@@ -46,6 +46,11 @@ const (
 // whose [transports.tcp].idle_timeout is unset (DoS protection).
 const DefaultTCPIdleTimeout = time.Hour
 
+// DefaultMetricsInterval is the periodic metrics snapshot cadence applied when
+// [server].metrics_interval is unset. An explicit "0s" disables periodic
+// logging.
+const DefaultMetricsInterval = 60 * time.Second
+
 // DefaultRevokedCheckInterval is the periodic revoked-set reload interval when
 // [mtls].revoked_check_interval is unset.
 const DefaultRevokedCheckInterval = 5 * time.Minute
@@ -350,6 +355,17 @@ type ServerSection struct {
 	// milliseconds. 0 selects the default (1500). While the device is down a
 	// SPEAK fails after at most this long.
 	SinkOpenTimeoutMS int `toml:"sink_open_timeout_ms"`
+	// MetricsInterval is the periodic metrics snapshot cadence as a Go duration
+	// string ("60s", "5m"). Empty/unset defaults to 60s; "0s" disables the
+	// periodic metrics log line. Parsed into MetricsIntervalDur by Load.
+	MetricsInterval string `toml:"metrics_interval"`
+	// MetricsIntervalDur is the parsed MetricsInterval. Load fills it; an
+	// unset value becomes DefaultMetricsInterval (60s). Validate rejects
+	// negative values; zero disables periodic reporting.
+	MetricsIntervalDur time.Duration `toml:"-"`
+	// MetricsIntervalSet records whether MetricsInterval was present in the
+	// TOML, so an explicit "0s" is distinguishable from unset.
+	MetricsIntervalSet bool `toml:"-"`
 }
 
 // DefaultsSection mirrors the [defaults] table of the root config.
