@@ -84,3 +84,69 @@ func TestExampleConfigParses(t *testing.T) {
 		t.Fatalf("example config does not parse: %v", err)
 	}
 }
+
+func TestConfigRateBoundsDefaults(t *testing.T) {
+	p, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig(\"\"): %v", err)
+	}
+	want := rateAxis{min: 80, normal: 175, max: 450}
+	if p.rateAxis != want {
+		t.Errorf("default rateAxis = %+v, want %+v", p.rateAxis, want)
+	}
+}
+
+func TestConfigRateBoundsOverride(t *testing.T) {
+	body := `rate_min = 375
+rate_normal = 500
+rate_max = 1500`
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	want := rateAxis{min: 375, normal: 500, max: 1500}
+	if p.rateAxis != want {
+		t.Errorf("rateAxis = %+v, want %+v", p.rateAxis, want)
+	}
+}
+
+func TestConfigRateBoundsPartialOverride(t *testing.T) {
+	body := `rate_max = 600`
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	want := rateAxis{min: 80, normal: 175, max: 600}
+	if p.rateAxis != want {
+		t.Errorf("rateAxis = %+v, want %+v", p.rateAxis, want)
+	}
+}
+
+func TestConfigRateBoundsInvalid(t *testing.T) {
+	cases := map[string]string{
+		"min zero":      "rate_min = 0\nrate_normal = 175\nrate_max = 450",
+		"min negative":  "rate_min = -1\nrate_normal = 175\nrate_max = 450",
+		"max zero":      "rate_min = 80\nrate_normal = 175\nrate_max = 0",
+		"max too high":  "rate_min = 80\nrate_normal = 175\nrate_max = 3001",
+		"min over norm": "rate_min = 500\nrate_normal = 400\nrate_max = 600",
+		"norm over max": "rate_min = 80\nrate_normal = 700\nrate_max = 600",
+		"normal zero":   "rate_min = 1\nrate_normal = 0\nrate_max = 600",
+	}
+	for name, body := range cases {
+		path := filepath.Join(t.TempDir(), "c.toml")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); !errors.Is(err, ErrConfig) {
+			t.Errorf("%s: err = %v, want ErrConfig", name, err)
+		}
+	}
+}

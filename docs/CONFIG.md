@@ -206,7 +206,10 @@ templates. Each one is a verbatim copy of the matching plugin's
 
 Install: `apt install libespeak-ng-dev libespeak-ng-data` (Debian 13). The
 data path on the owner's host is `/usr/lib/x86_64-linux-gnu/espeak-ng-data`
-(NOT `/usr/share`). Recommended defaults: `default_voice = "en"`.
+(NOT `/usr/share`). Recommended defaults: `default_voice = "en"`. Optional
+rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450 wpm)
+override the SSIP rate mapping; set 375/500/1500 to match a speech-dispatcher
+`modules/espeak-ng.conf` (`EspeakMinRate`/`EspeakNormalRate`/`EspeakMaxRate`).
 
 ### `configs/engines/rhvoice.toml` — RHVoice (ru + extra variety)
 
@@ -240,6 +243,10 @@ espeak-ng: classic's `espeak_Initialize` APPENDS `"espeak-data"` to the path
 argument, so set the value to the PARENT directory
 (`/usr/lib/x86_64-linux-gnu` on the owner's host). Different voice names
 than espeak-ng (`"default"` for en, `"russian"` for ru — NOT `"en"` / `"Russian"`).
+
+Optional rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450
+wpm) work the same way as in espeak-ng (see `modules/espeak.conf` for the
+speech-dispatcher equivalents).
 
 Off by default in `configs/voicego.toml.example`. Enable only when the
 operator needs the classic-vs-ng behaviour differences (different voice

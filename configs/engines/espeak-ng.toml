@@ -56,3 +56,18 @@ capitals = 0
 # m1..m7, f1..f5, klatt family, whisper/whisperf, Storm allowlist) if you
 # want Orca's Voice-Family dropdown trimmed.
 voice_set = "full"
+
+# Rate mapping bounds (wpm) for the SSIP wire rate (-100..100, 0 = normal),
+# matching speech-dispatcher's espeak-ng module config
+# (EspeakMinRate/EspeakNormalRate/EspeakMaxRate in modules/espeak-ng.conf):
+#   wire < 0:  rate_normal + (rate_normal - rate_min) * wire / 100
+#   wire >= 0: rate_normal + (rate_max - rate_normal) * wire / 100
+# Unset defaults: 80 / 175 / 450 (libespeak-ng's built-in bounds).
+# For parity with a speech-dispatcher config that sets 375 / 500 / 1500:
+#   rate_min    = 375
+#   rate_normal = 500
+#   rate_max    = 1500
+# Bounds: 1..3000 wpm, rate_min <= rate_normal <= rate_max.
+# rate_min    = 80
+# rate_normal = 175
+# rate_max    = 450
