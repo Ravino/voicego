@@ -357,6 +357,12 @@ func (b *realBackend) writeFrames(data []byte, nFrames int) (int, error) {
 	}
 	rc := C.snd_pcm_writei(b.pcm, unsafe.Pointer(&data[0]), C.snd_pcm_uframes_t(nFrames))
 	if rc >= 0 {
+		if rc == 0 {
+			// Writing >0 frames must make progress; a zero return with a
+			// positive request would make the writer's loop spin at 100% CPU.
+			// Treat it like EAGAIN so the writer waits for writability.
+			return 0, errAgain
+		}
 		return int(rc), nil
 	}
 	switch -int(rc) {
@@ -457,60 +463,127 @@ func (b *realBackend) avail() (int, error) {
 }
 
 // drain blocks until the backend buffer empties via snd_pcm_drain, bounded
-// by deadline. snd_pcm_drain is the canonical ALSA primitive that blocks
-// until the buffer is fully played out; on the "default" device (a proper
-// plug chain) it works correctly (unlike the old raw-aduplex path that made
-// it lie).
+// by deadline. snd_pcm_drain is the canonical ALSA primitive that drains the
+// buffer; on the "default" device (a proper plug chain) it works correctly
+// (unlike the old raw-aduplex path that made it lie).
 //
-// Approach (spec option b): snd_pcm_drain blocks, so we cannot time it out
-// with a Go timer while it blocks. We therefore put the handle into BLOCKING
-// mode, run snd_pcm_drain in a dedicated goroutine, and wait on three
-// events: the drain finishing, the deadline, or a cancel signal. On deadline
-// → best-effort snd_pcm_drop (which forces the blocked snd_pcm_drain to
-// return) + errDrainTimeout; on cancel → snd_pcm_drop + context.Canceled.
-// The handle is restored to NONBLOCK before returning so subsequent writes
-// keep their non-blocking semantics.
-func (b *realBackend) drain(deadline time.Duration) (err error) {
-	// snd_pcm_drain only blocks-to-empty in BLOCKING mode; the handle is
-	// opened NONBLOCK for writei backpressure, so flip it for the drain.
-	if rc := C.snd_pcm_nonblock(b.pcm, 0); rc < 0 {
-		return fmt.Errorf("snd_pcm_nonblock(0): %s", C.GoString(C.snd_strerror(rc)))
-	}
-	defer func() {
-		if rc := C.snd_pcm_nonblock(b.pcm, 1); rc < 0 && err == nil {
-			err = fmt.Errorf("snd_pcm_nonblock(1): %s", C.GoString(C.snd_strerror(rc)))
-		}
-	}()
-
-	// drainResult carries the blocking snd_pcm_drain return.
-	// Owner: this drain() call. Buffered (cap 1) so the goroutine never
-	// blocks on send even if we have already returned via deadline/cancel.
-	// Stop: the goroutine returns the moment snd_pcm_drain returns (which
-	// snd_pcm_drop, below, forces on the timeout/cancel path). Observation
-	// point: the select in this function.
-	drainResult := make(chan C.int, 1)
-	go func() {
-		drainResult <- C.snd_pcm_drain(b.pcm)
-	}()
-
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-
-	select {
-	case rc := <-drainResult:
-		if rc < 0 && -int(rc) != int(syscall.EAGAIN) {
-			return fmt.Errorf("snd_pcm_drain: %s", C.GoString(C.snd_strerror(rc)))
-		}
-		return nil
-	case <-timer.C:
-		// Force the blocked snd_pcm_drain to return, then reap its result.
-		C.snd_pcm_drop(b.pcm)
-		<-drainResult
-		return errDrainTimeout
-	case <-b.cancelCh:
-		C.snd_pcm_drop(b.pcm)
-		<-drainResult
+// Thread affinity: EVERY libasound call MUST stay on the writer goroutine's
+// pinned OS thread (alsa-lib's per-handle thread-affinity rule). We therefore
+// never call snd_pcm_drain from a helper goroutine and never race it with
+// snd_pcm_drop from another thread. The handle stays in NONBLOCK mode:
+//
+//  1. Check for a pending cancel (drop + context.Canceled if set).
+//  2. Call snd_pcm_drain once. In NONBLOCK mode it starts the drain and
+//     returns immediately (or returns EAGAIN if already draining); some
+//     plugins (null/plug on simple paths) complete synchronously and leave
+//     the PCM in SND_PCM_STATE_SETUP.
+//  3. Poll snd_pcm_state() with short snd_pcm_wait() slices on THIS thread
+//     until the PCM reaches SETUP, the deadline expires, or cancel arrives.
+//     On deadline → snd_pcm_drop + errDrainTimeout; on cancel →
+//     snd_pcm_drop + context.Canceled. Both calls run on the same pinned
+//     thread as the drain, so the handle is never mutated concurrently.
+//
+// A drain-tail XRUN/EPIPE is recovered as end-of-drain and is NOT charged to
+// the underrun counter (the utterance finished playing; only write-path
+// underruns are real glitches).
+func (b *realBackend) drain(deadline time.Duration) error {
+	// A cancel that arrived before drain starts aborts immediately; drop the
+	// buffered tail on this same (writer) thread.
+	if b.cancelObserved() {
+		_ = C.snd_pcm_drop(b.pcm)
 		return context.Canceled
+	}
+
+	rc := C.snd_pcm_drain(b.pcm)
+	if rc < 0 && -int(rc) != int(syscall.EAGAIN) {
+		st := C.snd_pcm_state(b.pcm)
+		if st == C.SND_PCM_STATE_SETUP ||
+			st == C.SND_PCM_STATE_PREPARED ||
+			st == C.SND_PCM_STATE_PAUSED {
+			return nil
+		}
+		return fmt.Errorf("snd_pcm_drain: %s", C.GoString(C.snd_strerror(rc)))
+	}
+
+	end := time.Now().Add(deadline)
+	for {
+		st := C.snd_pcm_state(b.pcm)
+		switch st {
+		case C.SND_PCM_STATE_SETUP:
+			return nil
+		case C.SND_PCM_STATE_PREPARED, C.SND_PCM_STATE_PAUSED:
+			// Nothing is playing; nothing left to drain.
+			return nil
+		case C.SND_PCM_STATE_DRAINING, C.SND_PCM_STATE_RUNNING:
+			// Keep waiting below.
+		default:
+			// XRUN/SUSPENDED/DISCONNECTED/OPEN: drop best-effort and surface.
+			_ = C.snd_pcm_drop(b.pcm)
+			return fmt.Errorf("snd_pcm_drain: unexpected PCM state %s",
+				C.GoString(C.snd_pcm_state_name(st)))
+		}
+
+		if b.cancelObserved() {
+			_ = C.snd_pcm_drop(b.pcm)
+			return context.Canceled
+		}
+		remaining := time.Until(end)
+		if remaining <= 0 {
+			_ = C.snd_pcm_drop(b.pcm)
+			return errDrainTimeout
+		}
+		waitMS := int(remaining / time.Millisecond)
+		if waitMS > waitTimeoutMS {
+			waitMS = waitTimeoutMS
+		}
+		if waitMS < 1 {
+			waitMS = 1
+		}
+
+		waitStart := time.Now()
+		wrc := C.snd_pcm_wait(b.pcm, C.int(waitMS))
+		if wrc < 0 {
+			code := -int(wrc)
+			if code == int(syscall.EINTR) {
+				continue
+			}
+			st = C.snd_pcm_state(b.pcm)
+			switch st {
+			case C.SND_PCM_STATE_SETUP, C.SND_PCM_STATE_PREPARED, C.SND_PCM_STATE_PAUSED:
+				return nil
+			case C.SND_PCM_STATE_DRAINING, C.SND_PCM_STATE_RUNNING:
+				// Wait returned an error while the PCM is still draining.
+				// Sleep out this slice instead of spinning; the deadline
+				// still bounds the wait.
+				time.Sleep(time.Duration(waitMS) * time.Millisecond)
+				continue
+			case C.SND_PCM_STATE_XRUN:
+				// Drain-tail XRUN: recover and treat as drained. Do not
+				// increment b.underruns (not a write-path underrun).
+				if rerr := b.recover(errStubLikeEPIPE); rerr != nil && !errors.Is(rerr, errRecovered) {
+					return rerr
+				}
+				return nil
+			}
+			if code == int(syscall.EPIPE) || code == int(syscall.ESTRPIPE) {
+				want := errStubLikeEPIPE
+				if code == int(syscall.ESTRPIPE) {
+					want = errStubLikeESTRPIPE
+				}
+				if rerr := b.recover(want); rerr != nil && !errors.Is(rerr, errRecovered) {
+					return rerr
+				}
+				return nil
+			}
+			_ = C.snd_pcm_drop(b.pcm)
+			return fmt.Errorf("snd_pcm_drain wait: %s", C.GoString(C.snd_strerror(wrc)))
+		}
+		// wrc >= 0 (ready or timeout): re-read state at the loop top. Some
+		// plugin PCMs report writable-ready while still DRAINING; pace those
+		// immediate returns so the state poll cannot spin at 100% CPU.
+		if wrc > 0 && time.Since(waitStart) < time.Millisecond {
+			time.Sleep(time.Millisecond)
+		}
 	}
 }
 
@@ -631,10 +704,14 @@ func (b *realBackend) clearCancel() {
 func (b *realBackend) close() error {
 	var err error
 	b.closeOnce.Do(func() {
+		// Close is going to release the handle: discard any stale cancel
+		// signal left by writer stop() so the bounded graceful drain below
+		// actually runs instead of short-circuiting as cancelled.
+		b.clearCancel()
 		// Graceful drain BEFORE close. Reuse the existing drain primitive so
-		// the timeout, the blocking-mode flip, and the snd_pcm_drop-on-deadline
-		// behaviour are identical to the per-utterance drain path. Errors here
-		// are non-fatal: we log and proceed to close.
+		// the timeout, the non-blocking state-machine poll, and the
+		// snd_pcm_drop-on-deadline behaviour are identical to the per-utterance
+		// drain path. Errors here are non-fatal: we log and proceed to close.
 		if derr := b.drain(closeDrainTimeout); derr != nil {
 			b.logger.Warn("alsa: snd_pcm_drain before close failed; proceeding to close",
 				"err", derr)
