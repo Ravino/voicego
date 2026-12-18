@@ -642,6 +642,7 @@ func (b *realBackend) synthInternal(text string, ssml bool, tr *traceCtx, log *s
 			// +1 on size to include espeak-ng's expected NUL terminator.
 			st := C.voicego_ng_synth(cstr, C.size_t(len(ctext)+1), cssml, ctx)
 			h.status.Store(int32(st))
+			h.finishSynthStatus(int(st))
 			// DIAGNOSTIC: after espeak_ng_Synthesize returns (synchronous
 			// callback model), the C ringbuffer ctx carries the wall-clock
 			// nanoseconds of the first PCM write. Compute the delta from the
@@ -667,13 +668,45 @@ func (b *realBackend) synthInternal(text string, ssml bool, tr *traceCtx, log *s
 			// ENS_OK is 0; -1 is outside the espeak_ng_STATUS enum and is
 			// mapped by mapEspeakNgError into ErrEspeakSynth.
 			h.status.Store(-1)
-			// Mark eos so a parked consumer wakes.
-			C.voicego_rb_set_cancelled(ctx)
+			// Mark both cancelled (wakes a producer parked in
+			// voicego_rb_write_blocking) and eos (wakes a consumer parked on
+			// eos && empty). Without eos the consumer polls forever because
+			// no synth callback ever ran to publish completion.
+			h.finishSynthStatus(-1)
 		}
 	}(text)
 
 	return h, nil
 }
+
+// finishSynthStatus signals ringbuffer completion when the synchronous native
+// espeak_ng_Synthesize call returns a non-OK status. A rejected synth can
+// return non-OK WITHOUT ever invoking the synth callback (so no wav==NULL
+// completion arrives); without setting eos here the consumer would poll
+// (eos && empty) until the dispatcher's wedge timer fires. Setting cancelled
+// too matches the submit-error path and unblocks any producer parked in
+// voicego_rb_write_blocking. OK status is a no-op: the callback owns eos.
+func (h *realHandle) finishSynthStatus(st int) {
+	if st == int(C.ENS_OK) || h.ctx == nil {
+		return
+	}
+	C.voicego_rb_set_cancelled(h.ctx)
+	C.voicego_rb_set_eos(h.ctx)
+}
+
+// statusErr maps the recorded native synth status to a Go error (nil on
+// ENS_OK). The executor body stores status before finishSynthStatus publishes
+// eos, so a consumer that observed eos sees the final status. synchronize()
+// returns the same error for the serializer-side diagnostic.
+func (h *realHandle) statusErr() error {
+	st := int(h.status.Load())
+	if st == int(C.ENS_OK) {
+		return nil
+	}
+	return mapEspeakNgError(st, "espeak_ng_Synthesize")
+}
+
+func (h *realHandle) statusDone() <-chan struct{} { return h.synthDone }
 
 func (b *realBackend) synchronize() error {
 	b.mu.Lock()
@@ -683,10 +716,7 @@ func (b *realBackend) synchronize() error {
 		return nil
 	}
 	<-h.synthDone
-	if st := int(h.status.Load()); st != int(C.ENS_OK) {
-		return mapEspeakNgError(st, "espeak_ng_Synthesize")
-	}
-	return nil
+	return h.statusErr()
 }
 
 func (b *realBackend) cancel() error {
