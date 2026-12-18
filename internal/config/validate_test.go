@@ -644,3 +644,121 @@ config  = "` + pluginCfg + `"
 		}
 	}
 }
+
+// TestValidate_V2NilRegistries confirms Validate is usable from the v2 daemon
+// startup path: nil legacy registries, defaults.engine resolved against the
+// enabled [[engines.engine]] entries and defaults.output_module resolved
+// against the loaded [[include.output]] files (NO ALSA requirement in v2).
+func TestValidate_V2NilRegistries(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	pcfg := writePluginCfg(t)
+	outPath := filepath.Join(t.TempDir(), "output-null.toml")
+	if err := os.WriteFile(outPath, []byte("name = \"null\"\n"), 0o600); err != nil {
+		t.Fatalf("write output config: %v", err)
+	}
+	rootTOML := `
+[server]
+log_level = "info"
+queue_size = 64
+
+[transports.unix]
+enabled = true
+path = "/run/user/1000/voicego.sock"
+
+[ssip.limits]
+max_connections = 100
+max_connections_per_client = 5
+max_frame_size = 1048576
+
+[defaults]
+engine = "espeak-ng"
+language = "en"
+voice = "en"
+output_module = "null"
+
+[engines]
+plugin_dir = "/usr/libexec/voicego"
+
+[[engines.engine]]
+name = "espeak-ng"
+enabled = true
+load = "eager"
+config = "` + pcfg + `"
+
+[[include.output]]
+path = "` + outPath + `"
+`
+	rootPath := filepath.Join(t.TempDir(), "voicego.toml")
+	if err := os.WriteFile(rootPath, []byte(rootTOML), 0o600); err != nil {
+		t.Fatalf("write root: %v", err)
+	}
+	loaded, err := Load(t.Context(), rootPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := Validate(t.Context(), loaded, nil, nil, nil); err != nil {
+		t.Fatalf("Validate v2 nil registries: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		mutate   func(*Loaded)
+		wantPath string
+	}{
+		{
+			name: "max_frame_size over ceiling",
+			mutate: func(l *Loaded) {
+				l.Root.SSIP.Limits.MaxFrameSize = MaxFrameSizeCeiling + 1
+			},
+			wantPath: "ssip.limits.max_frame_size",
+		},
+		{
+			name: "negative max_connections",
+			mutate: func(l *Loaded) {
+				l.Root.SSIP.Limits.MaxConnections = -1
+			},
+			wantPath: "ssip.limits.max_connections",
+		},
+		{
+			name: "negative queue_size",
+			mutate: func(l *Loaded) {
+				l.Root.Server.QueueSize = -1
+			},
+			wantPath: "server.queue_size",
+		},
+		{
+			name: "unknown default output module",
+			mutate: func(l *Loaded) {
+				l.Root.Defaults.OutputModule = "phantom"
+			},
+			wantPath: "defaults.output_module",
+		},
+		{
+			name: "unknown default engine",
+			mutate: func(l *Loaded) {
+				l.Root.Defaults.Engine = "phantom"
+			},
+			wantPath: "defaults.engine",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, lerr := Load(t.Context(), rootPath)
+			if lerr != nil {
+				t.Fatalf("Load: %v", lerr)
+			}
+			tc.mutate(cp)
+			verr := Validate(t.Context(), cp, nil, nil, nil)
+			if verr == nil {
+				t.Fatalf("Validate accepted invalid config")
+			}
+			var cfgErr *ConfigError
+			if !errors.As(verr, &cfgErr) {
+				t.Fatalf("errors.As(*ConfigError): %v", verr)
+			}
+			if !hasFieldPath(cfgErr, tc.wantPath) {
+				t.Errorf("missing field path %q; got %+v", tc.wantPath, cfgErr.Fields)
+			}
+		})
+	}
+}
