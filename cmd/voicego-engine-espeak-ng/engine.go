@@ -559,7 +559,7 @@ func (e *espeakEngine) consume(ctx context.Context, h synthHandle, sink enginesd
 			// SET VOLUME -100 maps to espeak volume 0: silence is what the
 			// client asked for, not a corrupted synthesizer, so it must not
 			// become a bare 502 after BEGIN.
-			intentionalSilence := mapParams(req.GetRate(), req.GetPitch(), req.GetVolume()).Volume <= espeakVolumeMin
+			intentionalSilence := mapParamsWithRate(req.GetRate(), req.GetPitch(), req.GetVolume(), e.cfg.rateAxis).Volume <= espeakVolumeMin
 			if text != "" && !intentionalSilence {
 				// Shape 1: zero bytes — the original display-name reproducer.
 				if framesWritten == 0 {
@@ -861,7 +861,7 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 	if voice != "" && voice == e.lastVoiceLoaded {
 		prepareVoice = ""
 	}
-	np := mapParams(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume())
+	np := mapParamsWithRate(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume(), e.cfg.rateAxis)
 	if err := e.backend.prepare(prepareVoice, np); err != nil {
 		e.disarmCancel(cmd)
 		cmd.readyErr <- err
