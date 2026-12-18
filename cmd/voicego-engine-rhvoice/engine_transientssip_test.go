@@ -106,31 +106,16 @@ func TestTransientSSIP_CancelDuringSetup_DoesNotWedge(t *testing.T) {
 }
 
 // TestCancelInSetup_PropagatesAsCanceled drives a deterministic ordering:
-// Cancel FIRST, then Synthesize. The serializer must observe cancelCh
-// closed during setup and return context.Canceled, without calling
-// backend.synth (synthCalls counter unchanged from pre-call).
+// Cancel lands while the cmd is registered in pendingCmds (setup window) but
+// before the serializer runs it. The serializer must observe cancelCh closed
+// during setup and return context.Canceled, without calling backend.synth.
 //
-// This is the unit-test surface for the cancel-in-setup short-circuit
-// path. The previous shape did not have an early bail; this test pins
-// that the new shape DOES bail.
+// The testSetupHook gates Synthesize after registerPending and before the
+// cmdCh send, so the Cancel ordering is exact rather than a goroutine race:
+// every cycle waits for the hook, cancels synchronously, then releases.
 func TestCancelInSetup_PropagatesAsCanceled(t *testing.T) {
 	e := newTestEngine(t)
 	stub := e.backend.(*stubBackend)
-
-	// We want the cancel to win the race. Easiest: register a cmd manually
-	// in pendingCmds, fire Cancel against its utteranceID, THEN start
-	// Synthesize with the same id. Since Cancel walks pendingCmds under
-	// cancelMu, and we register the manual cmd under the same lock, the
-	// ordering is deterministic.
-	//
-	// Simpler approach: chain the calls. Synthesize blocks on cmdCh send
-	// when no one is dequeueing; the serializer dequeues after dequeue.
-	// We can't easily inject "Cancel before serveCmd" deterministically
-	// because the serializer is always running. Instead we EXPECT the
-	// race to land enough times in a tight loop that ONE of them shows
-	// the short-circuit. We assert via synthCalls: across N cycles where
-	// every Cancel arrives first-ish, fewer than N synthCalls means the
-	// short-circuit fired at least once.
 
 	stub.mu.Lock()
 	stub.bytesPerSynth = 4 * 1024
@@ -139,14 +124,15 @@ func TestCancelInSetup_PropagatesAsCanceled(t *testing.T) {
 	stub.mu.Unlock()
 
 	const cycles = 200
-	var canceledReturns int
+	var canceledReturns, acceptedCancels int
 	for i := range cycles {
-		_ = i
 		sink := &fakeSink{}
-		// Pre-fire the cancel before the call: it observes empty pendingCmds
-		// AND returns false (no-op). Then Synthesize runs unimpeded. This
-		// path is harmless. The actually interesting case is the race in
-		// the inner block below.
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		e.testSetupHook = func() {
+			close(entered)
+			<-release
+		}
 
 		done := make(chan error, 1)
 		go func() {
@@ -155,32 +141,55 @@ func TestCancelInSetup_PropagatesAsCanceled(t *testing.T) {
 				UtteranceId: "u",
 			}, sink)
 		}()
-		// Cancel concurrently with the start so SOMETIMES it lands while the
-		// cmd is in pendingCmds but before the serializer dequeues.
-		go func() { _, _ = e.Cancel(context.Background(), "u") }()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatalf("cycle %d: Synthesize never reached the setup hook", i)
+		}
+
+		// Cancel is now guaranteed to observe this cmd in pendingCmds before
+		// the serializer dequeues it (Cancel closes cancelCh; it does not
+		// touch ctx, so the short-circuit must come from serveCmd).
+		accepted, err := e.Cancel(context.Background(), "u")
+		if err != nil {
+			close(release)
+			t.Fatalf("cycle %d: Cancel returned error: %v", i, err)
+		}
+		if accepted {
+			acceptedCancels++
+		} else {
+			t.Errorf("cycle %d: Cancel not accepted while cmd is pending in setup window", i)
+		}
+		close(release)
 
 		select {
 		case err := <-done:
 			if errors.Is(err, context.Canceled) {
 				canceledReturns++
+			} else {
+				t.Errorf("cycle %d: Synthesize = %v, want context.Canceled", i, err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("cycle %d: Synthesize never returned", i)
 		}
 	}
+	e.testSetupHook = nil
 
-	if canceledReturns == 0 {
-		// We expect SOME cycles to short-circuit with context.Canceled,
-		// because the cancelCh-during-setup path returns that error. On
-		// extremely lopsided schedulers all cycles might complete first,
-		// but with 200 cycles + a non-zero synth duration this is
-		// effectively impossible. If it happens the fix's short-circuit
-		// path is dead.
-		t.Errorf("0/%d cycles returned context.Canceled — cancel-in-setup short-circuit appears dead",
-			cycles)
+	if canceledReturns != cycles {
+		t.Errorf("%d/%d cycles returned context.Canceled — cancel-in-setup short-circuit appears dead",
+			canceledReturns, cycles)
 	}
-	if got := e.cancelTotal.Load(); got == 0 {
-		t.Error("cancelTotal = 0 after barrage — pendingCmds wiring broken")
+	if acceptedCancels != cycles {
+		t.Errorf("%d/%d Cancels matched a pending cmd — pendingCmds wiring broken",
+			acceptedCancels, cycles)
+	}
+	if got := stub.synthCalls.Load(); got != 0 {
+		t.Errorf("backend.synth called %d times for cancelled-in-setup cycles, want 0", got)
+	}
+	if got := e.cancelTotal.Load(); got != cycles {
+		t.Errorf("cancelTotal = %d after %d Cancel calls, want %d", got, cycles, cycles)
 	}
 }
 
@@ -236,10 +245,13 @@ func TestConsumerExit_RaisesProducerAbort_NextSynthRuns(t *testing.T) {
 
 	// Drain any further blocked WritePCM calls in the background so the
 	// producer can finish unwinding past its current chunk.
+	stopDrain := make(chan struct{})
 	go func() {
 		for {
 			select {
 			case sink.gate <- struct{}{}:
+			case <-stopDrain:
+				return
 			case <-time.After(2 * time.Second):
 				return
 			}
@@ -248,6 +260,7 @@ func TestConsumerExit_RaisesProducerAbort_NextSynthRuns(t *testing.T) {
 
 	select {
 	case err := <-done1:
+		close(stopDrain)
 		if err == nil {
 			// Acceptable but rare — the cancel raced past consume's exit check.
 			t.Logf("first Synthesize returned nil despite ctx cancel (raced past)")
@@ -255,6 +268,7 @@ func TestConsumerExit_RaisesProducerAbort_NextSynthRuns(t *testing.T) {
 			t.Logf("first Synthesize returned non-canceled err (acceptable): %v", err)
 		}
 	case <-time.After(5 * time.Second):
+		close(stopDrain)
 		t.Fatal("first Synthesize never returned after ctx cancel — engine wedged in consumer leg")
 	}
 
