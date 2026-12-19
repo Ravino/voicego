@@ -25,7 +25,7 @@ var (
 func buildStub(t testing.TB) string {
 	t.Helper()
 	stubOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-bin-")
+		dir, err := newTestBuildDir("voicego-engine-bin-")
 		if err != nil {
 			stubErr = err
 			return
@@ -201,6 +201,7 @@ func newSupervisorForTest(t *testing.T, dir, configPath string, specs []EngineSp
 	t.Helper()
 	cfg := Config{
 		Logger:             testLogger(t),
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		DrainTimeout:       2 * time.Second,
