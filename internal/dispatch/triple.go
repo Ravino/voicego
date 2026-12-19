@@ -253,7 +253,19 @@ func (w *tripleWorker) retire() {
 	}
 }
 
-// cancelClient retires the worker (STOP/CANCEL/cleanup semantics).
+// stopActive cancels only the currently active request's context. Pending
+// lanes and the worker goroutine remain, so queued messages survive and run
+// after the active one unwinds (SSIP STOP semantics).
+func (w *tripleWorker) stopActive() {
+	w.stateMu.Lock()
+	active := w.active
+	w.stateMu.Unlock()
+	if active != nil && active.cancel != nil {
+		active.cancel()
+	}
+}
+
+// cancelClient retires the worker (CANCEL/cleanup/shutdown semantics).
 func (w *tripleWorker) cancelClient() { w.retire() }
 
 func (w *tripleWorker) cancelMessage(msgID types.MessageID) {
