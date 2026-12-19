@@ -3,6 +3,7 @@ package enginehost
 import (
 	"strings"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -80,8 +81,12 @@ func buildDefaultVoiceByLang(voices []*enginev1.Voice) map[string]string {
 		if name == "" || lang == "" {
 			continue
 		}
-		if _, ok := out[lang]; !ok {
-			out[lang] = name
+		norm := types.NormalizeLanguageTag(lang)
+		if norm == "" {
+			continue
+		}
+		if _, ok := out[norm]; !ok {
+			out[norm] = name
 		}
 	}
 	// Second pass: index the primary 2-letter tag (the part before '-') when
@@ -97,8 +102,9 @@ func buildDefaultVoiceByLang(voices []*enginev1.Voice) map[string]string {
 		if name == "" || lang == "" {
 			continue
 		}
-		primary := primaryLangTag(lang)
-		if primary == "" || primary == lang {
+		norm := types.NormalizeLanguageTag(lang)
+		primary := primaryLangTag(norm)
+		if primary == "" || primary == norm {
 			continue
 		}
 		if _, ok := out[primary]; !ok {
@@ -127,13 +133,13 @@ func buildCatalogIndexes(languages []*enginev1.Language, voices []*enginev1.Voic
 	nameToLang = make(map[string]string, len(voices))
 	langSet = make(map[string]struct{}, len(languages)+len(voices))
 	for _, l := range languages {
-		if code := l.GetCode(); code != "" {
+		if code := types.NormalizeLanguageTag(l.GetCode()); code != "" {
 			langSet[code] = struct{}{}
 		}
 	}
 	for _, v := range voices {
 		name := v.GetName()
-		lang := v.GetLanguage()
+		lang := types.NormalizeLanguageTag(v.GetLanguage())
 		if name != "" {
 			nameSet[name] = struct{}{}
 			if _, ok := nameToLang[name]; !ok {
