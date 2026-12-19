@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -41,6 +42,13 @@ type Supervisor struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // joins all manager goroutines at Shutdown
 
+	launcher           *procLauncher
+	runtimePluginDir   string   // plugin socket TempDir (shared if lock owner, else isolated)
+	isolatedRuntimeDir string   // non-empty iff runtimePluginDir is per-owner isolated
+	runtimeLock        *os.File // exclusive ownership lock for the shared runtime dir (nil if busy)
+	socketDirs         *socketDirTracker
+	shutdownInfo       *shutdownState
+
 	mu      sync.RWMutex
 	plugins map[string]*enginePlugin // by <name>
 	closed  bool
@@ -58,22 +66,66 @@ func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) 
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	runtimeDir, err := resolveRuntimePluginDir(cfg.RuntimeBase)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	runtimeLock, owned, err := acquireRuntimeLock(runtimeDir)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	isolatedDir := ""
+	if !owned {
+		runtimeLock = nil
+		// Shared runtime dir is owned by another live instance. Use a private
+		// per-owner path so a later lock holder cannot reap our live socket
+		// dirs; stale reaping is disabled for this instance.
+		isolated, ierr := resolveIsolatedRuntimePluginDir(runtimeDir)
+		if ierr != nil {
+			cancel()
+			return nil, ierr
+		}
+		isolatedDir = isolated
+		cfg.Logger.Debug("plugin runtime dir lock busy; using isolated runtime dir and disabling stale reaping",
+			"shared_dir", runtimeDir, "dir", isolated)
+		runtimeDir = isolated
+	}
+	launcher := newProcLauncher()
+	socketDirs := newSocketDirTracker()
+	shutInfo := &shutdownState{}
 	s := &Supervisor{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		ctx:     ctx,
-		cancel:  cancel,
-		plugins: make(map[string]*enginePlugin, len(specs)),
+		cfg:                cfg,
+		log:                cfg.Logger,
+		ctx:                ctx,
+		cancel:             cancel,
+		launcher:           launcher,
+		runtimePluginDir:   runtimeDir,
+		isolatedRuntimeDir: isolatedDir,
+		runtimeLock:        runtimeLock,
+		socketDirs:         socketDirs,
+		shutdownInfo:       shutInfo,
+		plugins:            make(map[string]*enginePlugin, len(specs)),
 	}
 
 	for _, spec := range specs {
 		d, ok := discovered[spec.Name]
 		if !ok {
 			cancel()
+			launcher.close()
+			releaseRuntimeLock(runtimeLock)
+			if isolatedDir != "" {
+				_ = os.RemoveAll(isolatedDir)
+			}
 			return nil, fmt.Errorf("engine %q enabled but no binary %s%s found on search path",
 				spec.Name, binaryPrefix, spec.Name)
 		}
 		p := newEnginePlugin(d, spec.Load, spec.ConfigPath, cfg, &s.wg)
+		p.launcher = launcher
+		p.runtimePluginDir = runtimeDir
+		p.socketDirs = socketDirs
+		p.shutdownInfo = shutInfo
 		s.plugins[spec.Name] = p
 	}
 	return s, nil
@@ -139,8 +191,36 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 
 	if !s.anyAvailable() {
 		// No engine can ever serve → boot FATAL (D-V2-3, §5.3). Tear down.
+		// Fence late starts and bound the launcher join: a failed spawn may
+		// still have a blocked cmd.Start on the pinned thread, and Boot must
+		// not hang on it.
+		s.shutdownInfo.markStopping()
 		s.cancel()
 		s.wg.Wait()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		closeCtx, cancelClose := context.WithTimeout(ctx, s.cfg.KillTimeout)
+		closeErr := s.launcher.closeContext(closeCtx)
+		cancelClose()
+		if closeErr != nil {
+			s.killAllProcessGroups()
+			s.log.Warn("supervisor boot cleanup: launcher did not stop within timeout", "err", closeErr)
+			go func() {
+				<-s.launcher.done
+				if !s.anyKillAbandoned() {
+					s.socketDirs.cleanup()
+					s.cleanupIsolatedRuntimeDir()
+				}
+				s.releaseRuntimeResources()
+			}()
+		} else {
+			if !s.anyKillAbandoned() {
+				s.socketDirs.cleanup()
+				s.cleanupIsolatedRuntimeDir()
+			}
+			s.releaseRuntimeResources()
+		}
 		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
 	}
 	return nil
@@ -275,14 +355,18 @@ func (s *Supervisor) RestartOnWedge(name string) error {
 	select {
 	case <-s.ctx.Done():
 		return ErrSupervisorClosed
-	case p.crashCh <- fmt.Errorf("dispatcher wedge: stream.Recv exceeded deadline"):
+	case p.crashCh <- fmt.Errorf("%w: stream.Recv exceeded deadline", errCrashWedge):
 		s.log.Warn("supervisor: restart-on-wedge requested",
-			slog.String("engine", name))
+			slog.String("engine", name),
+			slog.String("cause", "wedge"),
+			slog.String("source", "dispatcher_wedge"))
 		return nil
 	default:
 		// crashCh full → a crash is already queued; respawn is imminent.
 		s.log.Debug("supervisor: restart-on-wedge dropped (crash already queued)",
-			slog.String("engine", name))
+			slog.String("engine", name),
+			slog.String("cause", "wedge"),
+			slog.String("source", "dispatcher_wedge"))
 		return nil
 	}
 }
@@ -305,7 +389,7 @@ func (s *Supervisor) EnsureReady(ctx context.Context, name string) (*Client, err
 func (s *Supervisor) ensureReadyOn(ctx context.Context, p *enginePlugin) (*Client, error) {
 	resp := make(chan waitRes, 1)
 	select {
-	case p.spawnReq <- spawnRequest{block: true, resp: resp}:
+	case p.spawnReq <- spawnRequest{block: true, ctx: ctx, resp: resp}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-s.ctx.Done():
@@ -369,6 +453,39 @@ func (s *Supervisor) lookup(name string) (*enginePlugin, error) {
 	return p, nil
 }
 
+// Healthy reports whether the supervisor is running and at least one engine
+// is in a non-terminal state (READY, BUSY, HANDSHAKING, RESTARTING, or a
+// not-yet-spawned lazy REGISTERED). Used by the systemd watchdog predicate:
+// all-DEAD/EXCLUDED withholds keepalive so systemd restarts the daemon and
+// resets the restart budget. A closed supervisor is never healthy.
+func (s *Supervisor) Healthy() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	closed := s.closed
+	plugins := make([]*enginePlugin, 0, len(s.plugins))
+	for _, p := range s.plugins {
+		plugins = append(plugins, p)
+	}
+	s.mu.RUnlock()
+	if closed || len(plugins) == 0 {
+		return false
+	}
+	for _, p := range plugins {
+		st := p.getState()
+		switch st {
+		case StateReady, StateBusy, StateHandshaking, StateRestarting, StateDiscovered:
+			return true
+		case StateRegistered:
+			if p.load == LoadLazy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Shutdown gracefully stops all plugins (SPEC_V2 §3 graceful shutdown). It
 // cancels the supervisor ctx, which makes every manager goroutine run its
 // teardownOnExit (Shutdown RPC → Kill, bounded by the configured timeouts), and
@@ -381,6 +498,9 @@ func (s *Supervisor) lookup(name string) (*enginePlugin, error) {
 // SPEAK, so Shutdown goes straight to per-plugin Shutdown-RPC + Kill. The drain
 // deadline (DrainTimeout) is honoured as the upper bound on the whole teardown.
 func (s *Supervisor) Shutdown(shutCtx context.Context) error {
+	if shutCtx == nil {
+		shutCtx = context.Background()
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -389,6 +509,13 @@ func (s *Supervisor) Shutdown(shutCtx context.Context) error {
 	s.closed = true
 	s.mu.Unlock()
 
+	if dl, ok := shutCtx.Deadline(); ok {
+		s.shutdownInfo.setDeadline(dl)
+	}
+	// Fence new process starts before any pid snapshot: from this point on a
+	// late onStarted callback kills its child immediately and the launcher
+	// rejects new submissions.
+	s.shutdownInfo.markStopping()
 	s.cancel() // every manager observes ctx.Done() → teardownOnExit
 
 	done := make(chan struct{})
@@ -402,10 +529,170 @@ func (s *Supervisor) Shutdown(shutCtx context.Context) error {
 
 	select {
 	case <-done:
+		// Bound the launcher join by the caller deadline: a manager may have
+		// exited while its launcher task is still stuck in a slow cmd.Start.
+		if err := s.launcher.closeContext(shutCtx); err != nil {
+			s.killAllProcessGroups()
+			s.log.Warn("supervisor shutdown: launcher did not stop within deadline", "err", err)
+			// Managers are done; keep the runtime-dir ownership lock until the
+			// stuck launcher task finishes so a sibling cannot reap a dir still
+			// referenced by that start path.
+			go func() {
+				<-s.launcher.done
+				if !s.anyKillAbandoned() {
+					s.socketDirs.cleanup()
+					s.cleanupIsolatedRuntimeDir()
+				}
+				s.releaseRuntimeResources()
+			}()
+			return err
+		}
+		if s.anyKillAbandoned() {
+			// A Kill goroutine was abandoned; leave its plugin-dir for the next
+			// startup reap (§1.6).
+			s.log.Warn("supervisor shutdown left abandoned plugin runtime dir for next-startup reap")
+		} else {
+			s.socketDirs.cleanup()
+			s.cleanupIsolatedRuntimeDir()
+		}
+		s.releaseRuntimeResources()
 		s.log.Info("supervisor shutdown complete")
 		return nil
 	case <-shutCtx.Done():
+		// I-P1: no engine process group may outlive Shutdown's return. Fence new
+		// starts first, then take a fresh pid snapshot and SIGKILL every live
+		// engine process group. A launcher task that completes after this
+		// snapshot observes the stopping flag in onProcessStarted and kills the
+		// late child itself.
+		s.launcher.requestStop()
+		s.killAllProcessGroups()
+		// Keep the runtime-dir ownership lock while managers (and their live
+		// plugin socket dirs) are still winding down in the background; release
+		// it as soon as they and the launcher finish. On daemon exit the fd
+		// closes with the process.
+		go func() {
+			<-done
+			<-s.launcher.done
+			if !s.anyKillAbandoned() {
+				s.socketDirs.cleanup()
+				s.cleanupIsolatedRuntimeDir()
+			}
+			s.releaseRuntimeResources()
+		}()
 		s.log.Warn("supervisor shutdown deadline exceeded; managers still finishing", "err", shutCtx.Err())
 		return shutCtx.Err()
+	}
+}
+
+// cleanupIsolatedRuntimeDir removes this supervisor's private per-owner
+// runtime dir (non-lock-holder case) once its engine socket dirs are done.
+// Idempotent.
+func (s *Supervisor) cleanupIsolatedRuntimeDir() {
+	s.mu.Lock()
+	dir := s.isolatedRuntimeDir
+	s.isolatedRuntimeDir = ""
+	s.mu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// releaseRuntimeResources releases the runtime-dir ownership lock. Called at
+// Shutdown return (managers and launcher are done or fenced). Idempotent.
+func (s *Supervisor) releaseRuntimeResources() {
+	s.mu.Lock()
+	lock := s.runtimeLock
+	s.runtimeLock = nil
+	s.mu.Unlock()
+	releaseRuntimeLock(lock)
+}
+
+// anyKillAbandoned reports whether any engine abandoned a bounded Kill wait.
+func (s *Supervisor) anyKillAbandoned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.plugins {
+		if p.killAbandoned.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// socketDirTracker records the go-plugin UNIX socket directories created for
+// THIS supervisor's engines (runnerFuncFor receives them from go-plugin) so
+// clean shutdown removes only our own directories, never a concurrent
+// supervisor/test sharing the same runtime base.
+type socketDirTracker struct {
+	mu   sync.Mutex
+	dirs map[string]struct{}
+}
+
+func newSocketDirTracker() *socketDirTracker {
+	return &socketDirTracker{dirs: make(map[string]struct{})}
+}
+
+func (t *socketDirTracker) add(dir string) {
+	if t == nil || dir == "" {
+		return
+	}
+	t.mu.Lock()
+	t.dirs[dir] = struct{}{}
+	t.mu.Unlock()
+}
+
+// contains reports whether dir is one of this supervisor's tracked socket
+// directories.
+func (t *socketDirTracker) contains(dir string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	_, ok := t.dirs[dir]
+	t.mu.Unlock()
+	return ok
+}
+
+// cleanup best-effort removes every recorded socket directory.
+func (t *socketDirTracker) cleanup() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	dirs := make([]string, 0, len(t.dirs))
+	for d := range t.dirs {
+		dirs = append(dirs, d)
+	}
+	t.dirs = make(map[string]struct{})
+	t.mu.Unlock()
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
+}
+
+// killAllProcessGroups synchronously SIGKILLs every recorded live engine
+// process group (I-P1). Only pids started by this supervisor are addressed.
+func (s *Supervisor) killAllProcessGroups() {
+	s.mu.RLock()
+	plugins := make([]*enginePlugin, 0, len(s.plugins))
+	for _, p := range s.plugins {
+		plugins = append(plugins, p)
+	}
+	s.mu.RUnlock()
+	for _, p := range plugins {
+		// Serialize with onProcessStarted via procMu: a start that raced
+		// markStopping (read stopping=false before it, then published after
+		// this snapshot) either publishes before killAndClearPID takes procMu
+		// and is killed here, or observes stopping=true and kills itself. No
+		// child can be published after Shutdown returns.
+		pid, err := p.killAndClearPIDErr()
+		if pid <= 0 {
+			continue
+		}
+		if err != nil {
+			s.log.Debug("supervisor: process group kill on timeout",
+				"engine", p.disc.Name, "pid", pid, "pgid", pid, "err", err)
+		}
+		s.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
 	}
 }
