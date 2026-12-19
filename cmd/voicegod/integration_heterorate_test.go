@@ -51,7 +51,7 @@ var (
 func buildPluginBinary(t testing.TB, pkg, bin string, once *sync.Once, path *string, errp *error) string {
 	t.Helper()
 	once.Do(func() {
-		dir, err := os.MkdirTemp("", "voicegod-het-bin-")
+		dir, err := newTestBuildDir("voicegod-het-bin-")
 		if err != nil {
 			*errp = err
 			return
@@ -107,6 +107,7 @@ default_language = "ru"`)
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sup, err := enginehost.New(enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 15 * time.Second,
 		DrainTimeout:     2 * time.Second,
