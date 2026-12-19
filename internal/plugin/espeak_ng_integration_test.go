@@ -31,7 +31,7 @@ var (
 func buildEspeakNG(t testing.TB) string {
 	t.Helper()
 	ngBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-ng-bin-")
+		dir, err := newTestBuildDir("voicego-engine-ng-bin-")
 		if err != nil {
 			ngBuildErr = err
 			return
