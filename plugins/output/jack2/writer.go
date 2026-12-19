@@ -214,6 +214,21 @@ type writer struct {
 	// closed flips on Sink.Close so submit() short-circuits new work.
 	closed atomic.Bool
 
+	// deviceLost is a writer-side mirror of the backend's sticky
+	// lost/resync status, set from the writer goroutine when any operation
+	// observes the device is gone so submit() can fail fast without touching
+	// the handle from an arbitrary goroutine (the handle may be freed by a
+	// concurrent Close after the writer exits).
+	deviceLost       atomic.Bool
+	deviceLostStatus atomic.Int32
+
+	// rtStalled is set when a full ringbuffer makes no progress across more
+	// than two JACK periods while streaming/awaiting drain. It is the
+	// monitor's fallback loss signal for libjack variants that never invoke
+	// the shutdown callback (contract §3.2); it does not itself change the
+	// writer's error (Drain still reports ErrDrainTimeout).
+	rtStalled atomic.Bool
+
 	closeOnce sync.Once
 
 	cmdPool  sync.Pool
@@ -360,6 +375,9 @@ func (w *writer) serveCmd(cmd *writeCmd) {
 // performs zero allocations after warmup (verified by
 // BenchmarkJackWriteToRingbuffer).
 func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
+	if err := w.checkDevice(); err != nil {
+		return err
+	}
 	if len(pcm) == 0 {
 		return nil
 	}
@@ -501,10 +519,49 @@ func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
 // streaming) takes effect on the next utterance, not retroactively. A
 // non-positive rate is recorded as 0 (no change pending). Never errors.
 func (w *writer) serveSetRate(rate int) error {
+	if err := w.checkDevice(); err != nil {
+		return err
+	}
 	if rate > 0 {
 		w.pendingRate = rate
 	}
 	return nil
+}
+
+// deviceLostErr wraps ErrDeviceLost with the backend status code when known.
+func deviceLostErr(status int) error {
+	if status == 0 {
+		return fmt.Errorf("%w: jack device lost", ErrDeviceLost)
+	}
+	return fmt.Errorf("%w: jack status 0x%x", ErrDeviceLost, status)
+}
+
+// checkDevice fails fast when the backend reports loss or a sample-rate
+// reset. Called only from the writer goroutine (and before handle.close).
+// It also mirrors the state into atomics so submit() can short-circuit
+// without touching the handle from another goroutine.
+func (w *writer) checkDevice() error {
+	lost, resync, status := w.handle.deviceStatus()
+	if !lost && !resync {
+		return nil
+	}
+	w.deviceLost.Store(true)
+	if lost {
+		w.deviceLostStatus.Store(int32(status))
+		return deviceLostErr(status)
+	}
+	w.deviceLostStatus.Store(0)
+	return fmt.Errorf("%w: jack sample rate reset to %d", ErrDeviceLost, w.handle.resetSampleRate())
+}
+
+// stallThreshold is "more than two JACK periods" of zero RT progress while
+// the ringbuffer is full (contract §3.2 fallback loss detector).
+func (w *writer) stallThreshold() time.Duration {
+	d := 2 * time.Duration(w.periodNs)
+	if d < 20*time.Millisecond {
+		d = 20 * time.Millisecond
+	}
+	return d
 }
 
 // pushToRing implements the §4.10 ctx-cancellable backpressure loop.
@@ -513,12 +570,26 @@ func (w *writer) serveSetRate(rate int) error {
 // so the stub and real paths share this control flow.
 func (w *writer) pushToRing(ctx context.Context, stereo []byte) error {
 	off := 0
+	var stalledSince time.Time
 	for off < len(stereo) {
+		if err := w.checkDevice(); err != nil {
+			return err
+		}
 		n := w.handle.writeStereo(stereo[off:])
 		off += n
 		w.bytesIn.Add(uint64(n))
+		if n > 0 {
+			stalledSince = time.Time{}
+		}
 		if off >= len(stereo) {
 			return nil
+		}
+		// Ringbuffer full with zero accepted bytes across >2 periods is
+		// the fallback loss signal (the shutdown callback is primary).
+		if stalledSince.IsZero() {
+			stalledSince = time.Now()
+		} else if time.Since(stalledSince) > w.stallThreshold() {
+			w.rtStalled.Store(true)
 		}
 		// Ringbuffer full — wait one period of wall-clock and retry.
 		select {
@@ -600,6 +671,9 @@ func (w *writer) serveDrain(ctx context.Context) error {
 		w.streaming.Store(false)
 		w.handle.setActive(false)
 	}()
+	if err := w.checkDevice(); err != nil {
+		return err
+	}
 
 	// 1. Flush libsamplerate's internal group delay (~10-20 samples) so the
 	//    last few ms of the utterance are queued into the ring, not silently
@@ -620,9 +694,27 @@ func (w *writer) serveDrain(ctx context.Context) error {
 
 	// 3. Poll read_space until the RT thread has consumed every byte of
 	//    this utterance, checking ctx every drainPollInterval (≈5 ms).
+	//    A device-loss/reset status fails fast; a full ring with no RT
+	//    progress across >2 periods arms the monitor's fallback signal.
+	lastRS := w.handle.readSpace()
+	var stalledSince time.Time
 	for time.Now().Before(deadline) {
-		if w.handle.readSpace() == 0 {
+		if err := w.checkDevice(); err != nil {
+			return err
+		}
+		rs := w.handle.readSpace()
+		if rs == 0 {
 			break
+		}
+		if rs != lastRS {
+			lastRS = rs
+			stalledSince = time.Time{}
+		} else if w.handle.writeSpace() == 0 {
+			if stalledSince.IsZero() {
+				stalledSince = time.Now()
+			} else if time.Since(stalledSince) > w.stallThreshold() {
+				w.rtStalled.Store(true)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -826,6 +918,17 @@ const cancelDiscardPoll = 1 * time.Millisecond
 // (the discard is the RT thread's job, exactly as before). Ctx is
 // honoured so a sink Close racing the cancel cannot wedge here.
 func (w *writer) serveCancel(ctx context.Context) error {
+	resetState := func() {
+		w.resampler.reset()
+		w.streaming.Store(false)
+		w.pendingRate = 0
+		w.utterFrames = 0
+	}
+	if err := w.checkDevice(); err != nil {
+		w.handle.setActive(false)
+		resetState()
+		return err
+	}
 	// Fast path: no stream is armed AND the ring holds no residual — e.g.
 	// Cancel on a fresh sink or after a clean drain whose barrier already
 	// emptied the ring. This stays a cheap no-op.
@@ -856,6 +959,10 @@ func (w *writer) serveCancel(ctx context.Context) error {
 	if rs := w.handle.readSpace(); rs > 0 {
 		deadline := time.Now().Add(cancelDiscardDeadline)
 		for time.Now().Before(deadline) {
+			if err := w.checkDevice(); err != nil {
+				resetState()
+				return err
+			}
 			if w.handle.readSpace() == 0 {
 				break
 			}
@@ -869,10 +976,7 @@ func (w *writer) serveCancel(ctx context.Context) error {
 				// client immediately after this returns, freeing the
 				// ringbuffer outright. Reset writer-local state below so
 				// a re-arm after a partial cancel is still clean.
-				w.resampler.reset()
-				w.streaming.Store(false)
-				w.pendingRate = 0
-				w.utterFrames = 0
+				resetState()
 				return ctx.Err()
 			case <-time.After(cancelDiscardPoll):
 			}
@@ -916,6 +1020,9 @@ func (w *writer) stop() error {
 func (w *writer) submit(ctx context.Context, cmd *writeCmd) error {
 	if w.closed.Load() {
 		return ErrSinkClosed
+	}
+	if w.deviceLost.Load() {
+		return deviceLostErr(int(w.deviceLostStatus.Load()))
 	}
 	select {
 	case w.cmdCh <- cmd:
