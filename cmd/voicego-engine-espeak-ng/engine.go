@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	enginesdk "voicego/pkg/sdk/engine"
 )
@@ -916,9 +917,11 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 }
 
 // bcp47Like matches the conservative subset of BCP-47 tags the espeak-ng
-// catalogue advertises as Voice.language (the WIRE-code dimension): 2-letter
-// primary tag, optional 2..8-character subtag, lowercase only (espeak-ng emits
-// "ru", "en", "en-us", "fr-fr", "es-419"). The pattern serves two purposes:
+// catalogue advertises as Voice.language (the WIRE-code dimension): 2-or-3
+// letter primary tag plus zero or more 1..8-character alphanumeric subtags,
+// lowercase only (espeak-ng emits "ru", "en", "en-us", "fr-fr", "es-419",
+// "cmn", "en-us-nyc", "en-gb-x-gbclan", "chr-us-qaaa-x-west"). The pattern
+// serves two purposes:
 //
 //  1. In resolveVoice it gates the "pass through verbatim" branch — a wire
 //     `voice` field that already looks like a BCP-47 tag is forwarded unchanged
@@ -935,8 +938,19 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 //     names like "Russian", "French (France)", and the legacy voice-file
 //     identifiers) keeps the SetVoiceByName path.
 //
-// Must NEVER match a display name — the regex is intentionally strict.
-var bcp47Like = regexp.MustCompile(`^[a-z]{2}(-[a-z0-9]{2,8})?$`)
+// Must NEVER match a display name — the regex is intentionally strict
+// (lowercase-only, short primary tag). Callers pass espeak-native lower-case
+// tokens; canonical wire tags are normalized first via espeakLangToken.
+var bcp47Like = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{1,8})*$`)
+
+// espeakLangToken converts a BCP-47 wire tag into the lower-case internal token
+// form espeak-ng accepts as SetVoiceByProperties/BY-NAME language input. It
+// canonicalizes first (so "en_us" / "EN-us" -> "en-US") and then lower-cases
+// the whole tag ("en-US" -> "en-us", "es-419" -> "es-419", "en-US-nyc" ->
+// "en-us-nyc"). Idempotent over callers that already pass internal tokens.
+func espeakLangToken(tag string) string {
+	return strings.ToLower(types.NormalizeLanguageTag(tag))
+}
 
 // resolveVoice picks the SetVoiceByName argument from the wire (voice,
 // language) pair, preferring the BCP-47 language identifier over the catalog
@@ -985,25 +999,38 @@ func (e *espeakEngine) resolveVoice(voice, lang string) string {
 		return e.cfg.defaultVoice
 	}
 	if voice == "" {
-		return lang
+		return espeakLangToken(lang)
 	}
 	if lang != "" && e.catalog != nil {
-		for _, v := range e.catalog.listVoices(lang) {
-			if v.GetName() == voice {
-				// Catalog confirms: lang and voice point at the same espeak-ng
-				// voice. If it carries a Variant, reconstruct the
-				// "<lang>+<variant>" form espeak-ng accepts; otherwise return
-				// the bare lang code (the only token that reliably synthesizes
-				// for the base voice on this platform).
-				if vr := v.GetVariant(); vr != "" {
-					return lang + "+" + vr
-				}
-				return lang
+		if v := e.catalog.findVoice(lang, voice); v != nil {
+			// Catalog confirms: lang and voice point at the same espeak-ng
+			// voice. Return the matched catalogue entry's canonical language
+			// in espeak-native lower-case (so canonical wire "en-US" resolves
+			// to "en-us" even when the request was region-less "en"). If it
+			// carries a Variant, reconstruct the "<lang>+<variant>" form
+			// espeak-ng accepts; otherwise return the bare lang code (the only
+			// token that reliably synthesizes for the base voice on this
+			// platform).
+			tag := espeakLangToken(v.GetLanguage())
+			if tag == "" {
+				tag = espeakLangToken(lang)
 			}
+			if vr := v.GetVariant(); vr != "" {
+				return tag + "+" + vr
+			}
+			return tag
 		}
 	}
-	if lang == "" && bcp47Like.MatchString(voice) {
-		return voice
+	if lang == "" {
+		// A BCP-47-shaped wire token (canonical "en-US" or already-internal
+		// "en-us" / "en-us-nyc") is passed on in safe espeak-native lower-case
+		// form when the catalogue knows the language. Anything else (display
+		// names, unknown tags) falls through verbatim.
+		if nt := espeakLangToken(voice); bcp47Like.MatchString(nt) {
+			if e.catalog == nil || e.catalog.hasLanguage(nt) {
+				return nt
+			}
+		}
 	}
 	return voice
 }
