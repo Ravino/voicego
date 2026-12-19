@@ -16,7 +16,7 @@ import (
 
 // shortRuntimeBase returns a short temp directory for the plugin runtime base
 // (the go-plugin socket path must stay under Linux's 108-byte sun_path limit).
-func shortRuntimeBase(t *testing.T) string {
+func shortRuntimeBase(t testing.TB) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "vg-rt-")
 	if err != nil {
