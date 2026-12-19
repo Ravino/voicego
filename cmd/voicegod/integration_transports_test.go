@@ -47,6 +47,7 @@ func dialClientNet(t *testing.T, network, addr string) *ssipClient {
 		close(c.stop)
 		_ = conn.Close()
 	})
+	c.subscribeAll(t)
 	return c
 }
 
