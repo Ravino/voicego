@@ -371,6 +371,12 @@ func (a *outputArbiter) handleWedgeTimeout() {
 		if op.reply != nil {
 			sendReply(op.reply, arbReply{err: ErrSinkStuck})
 		}
+		if op.kind == execClose && op.onClose != nil {
+			// The executor is wedged; this queued discarded-close can no
+			// longer run. Surface the failure to its logger callback instead
+			// of dropping it silently.
+			op.onClose(ErrSinkStuck)
+		}
 		if op.ctxCancel != nil {
 			op.ctxCancel()
 		}
@@ -792,10 +798,16 @@ func (a *outputArbiter) startOpenIfPossible() bool {
 	}
 	a.nextAttempt++
 	att := &sinkOpenAttempt{
-		id:       a.nextAttempt,
-		plugin:   plugin,
-		pcm:      pcm,
-		openCfg:  cfg,
+		id:      a.nextAttempt,
+		plugin:  plugin,
+		pcm:     pcm,
+		openCfg: cfg,
+		// With a factory configured, every instance is single-use: the first
+		// configed instance (never reused because a.used is now true) and
+		// every later factory instance may be closed after a failed Open.
+		// Without a factory, configed is reused across attempts, so a failed
+		// Open must leave it open for the retry.
+		owned:    a.factory != nil,
 		resultCh: make(chan error, 1),
 	}
 	a.opening = att
@@ -876,11 +888,15 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 		a.openTimer = nil
 	}
 	if err != nil {
-		// Open has returned and no other call can be live on this instance:
-		// close the constructed plugin so a backend that allocated a device or
-		// client before failing does not leak it.
-		if att.plugin != nil {
-			go closeQuietly(a.logger, a.module, att.plugin)
+		// Open has returned and no other call can be live on this instance.
+		// Queue the discard Close on the executor (not a detached goroutine)
+		// so a backend that allocated a device or client before failing is
+		// closed, and a hanging Close is contained by the executor's wedge
+		// timer instead of leaking untracked. Only close instances owned by
+		// the sink factory path; a nil-factory configed instance is reused by
+		// the next Open attempt.
+		if att.plugin != nil && att.owned {
+			a.enqueueDiscardClose(att.plugin)
 		}
 		a.handleOpenFailure(err)
 		return
@@ -949,8 +965,12 @@ func (a *outputArbiter) handleOpenTimeout() {
 		select {
 		case a.lateCh <- res:
 		case <-a.done:
-			if att.plugin != nil {
-				go closeQuietly(a.logger, a.module, att.plugin)
+			// The arbiter has already exited, so there is no control loop
+			// left to supervise a Close. Close the owned plugin inline from
+			// this goroutine (no additional untracked helper goroutine) and
+			// leave the reused nil-factory configed instance open.
+			if att.plugin != nil && att.owned {
+				closeQuietly(a.logger, a.module, att.plugin)
 			}
 		}
 	}(att)
@@ -966,8 +986,30 @@ func (a *outputArbiter) handleLateOpen(res lateOpenResult) {
 	plugin := res.attempt.plugin
 	if res.err != nil {
 		// The late Open failed after abandonment (or timed out and then
-		// returned an error): close the failed instance.
-		go closeQuietly(a.logger, a.module, plugin)
+		// returned an error): close the failed instance via the executor so
+		// the bound is supervised and a hung Close is contained. A reused
+		// nil-factory configed instance is left open for the next attempt.
+		if res.attempt.owned {
+			a.enqueueDiscardClose(plugin)
+		}
+		return
+	}
+	// A late Open succeeded after the attempt was abandoned: a factory-owned
+	// instance is not tracked by the arbiter state, so queue a close to
+	// release backend resources (executor-supervised). A reused nil-factory
+	// configed instance is left open: it may be the arbiter's live handle
+	// after a retry succeeded (or the only instance future Opens reuse).
+	if res.attempt.owned {
+		a.enqueueDiscardClose(plugin)
+	}
+}
+
+// enqueueDiscardClose queues a Close for a sink instance that is not (or no
+// longer) the arbiter's active handle. Running it on the single executor keeps
+// Close ordered against all other device calls and puts a hung Close under the
+// existing wedge-timer/stuck-op containment (no untracked goroutine leak).
+func (a *outputArbiter) enqueueDiscardClose(plugin apisink.Plugin) {
+	if plugin == nil {
 		return
 	}
 	a.opQueue = append(a.opQueue, &deviceOp{
