@@ -51,7 +51,7 @@ func newPrewarmDispatcher(t *testing.T) (*Dispatcher, *dispatchtest.CountingPlug
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 	return d, plugin
 }
@@ -136,7 +136,7 @@ func TestPrewarmSinkOpenError(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	if err := d.PrewarmSink(t.Context(), testSinkName, pcmFromCaps(prewarmCaps)); err == nil {
@@ -162,7 +162,7 @@ func TestPrewarmSinkAfterShutdown(t *testing.T) {
 	d, _ := newPrewarmDispatcher(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	err := d.PrewarmSink(t.Context(), testSinkName, pcmFromCaps(prewarmCaps))
