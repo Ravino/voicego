@@ -58,9 +58,9 @@
 //     names; espeak-ng uses "en"/"Russian"). primaryLanguage() strips the
 //     leading priority byte exactly as for ng.
 //   - PUNCTUATION / CAPITALS / WORDGAP: classic espeak's espeak_SetParameter
-//     ACCEPTS all three (returns EE_OK) — unlike espeak-ng 1.52 which rejects
-//     PUNCTUATION/CAPITALS with EINVAL (the ng plugin's Finding-1). So this
-//     plugin sets them directly without the ng skip-on-default workaround.
+//     accepts all three and returns EE_OK. (espeak-ng 1.52 returns a non-OK
+//     status for PUNCTUATION/CAPITALS but still applies the value — re-verified
+//     2026-12-19 — so both plugins now apply per-request SSIP values.)
 //
 // CONFIG (VOICEGO_PLUGIN_CONFIG, §4.6): plugin-owned TOML — espeak data path,
 // default voice/lang, optional gap/punctuation/capitals. voicegod never parses
