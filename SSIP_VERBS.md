@@ -33,8 +33,10 @@ what the server *actually* accepts today.
 ## 2. Verb table
 
 Argument scopes: `SET`/`STOP`/`CANCEL`/`PAUSE`/`RESUME` take a leading
-scope token (`SELF`/`ALL`/`<id>`). Today only `SELF` semantics are
-honoured — see the per-row notes and §3.
+scope token. `STOP`/`CANCEL` honour `SELF` (default), `ALL` and a numeric
+numeric **client UID** (`<client_uid>`, not a message id); `SET` is still
+`SELF`-only and `PAUSE`/`RESUME` ignore the scope. See the per-row notes
+and §3.
 
 | Verb / sub-form | Args + accepted range | Success code | Error code(s) | Behaviour | Status |
 |---|---|---|---|---|---|
@@ -43,8 +45,8 @@ honoured — see the per-row notes and §3.
 | `CHAR` | one arg (the char/string) | `225-<id>` / `225 OK MESSAGE QUEUED` (`CodeOKMessageQueued`, codes.go:30) on successful enqueue | `411 ERR BAD SYNTAX` (`CodeErrInvalidCommand`, codes.go:67) if no arg; synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` on pre-admission enqueue failure (no `225`); post-admission failures follow the SPEAK delivery (`703 CANCELED` on text, id-carrying 5xx on binary) | **No distinct backend handling** — joins args and routes through the same `enqueueSpeakOpts` path as SPEAK. | **Partial / aliased to SPEAK** — `session.go:836-861` |
 | `KEY` | one arg (key name) | as `CHAR` | as `CHAR` | Same alias as `CHAR`; no key-name → phrase mapping. | **Partial / aliased to SPEAK** — `session.go:836-861` |
 | `SOUND_ICON` | one arg (icon name) | as `CHAR` (`225 OK MESSAGE QUEUED`) | as `CHAR` | Same alias; **does not** use `CodeOKSoundIconQueued`(226) or `CodeErrUnknownICON`(407); icon name is spoken verbatim as text. | **Partial / aliased to SPEAK** — `session.go:836-861` |
-| `STOP [self\|all\|<id>]` | scope token (parsed, ignored) | `210 OK STOPPED` (`CodeOKStopped`, codes.go:19) | — | Scope is read via `scopeArg` then discarded; always calls `dispatcher.CancelClient(self)`. | **Partial** (self-only; scope ignored) — `session.go:329` |
-| `CANCEL [self\|all\|<id>]` | scope token | `213 OK CANCELED` (`CodeOKCancelled`, codes.go:22) | — | `all`/`self` → `CancelClient(self)`. Any other token (incl. a numeric `<id>`) **also** falls through to `CancelClient(self)` — per-message cancel is not implemented. | **Partial** (self-only; per-id is a no-op-equivalent) — `session.go:333-346` |
+| `STOP [self\|all\|<client_uid>]` | scope token (default `self`); numeric is client UID | `210 OK STOPPED` (`CodeOKStopped`, codes.go:19) | `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:109) for a non-numeric unknown token; `406 ERR ID DOESNT EXIST` (`CodeErrIDNotExist`, codes.go:107) for numeric `<= 0` | Cancels matching clients' active requests (`703`) and drains their queued requests (`703`). Currently same effect as `CANCEL` (ADR-0002 §2.3; upstream `STOP` is active-only). Reply may be observed before or after the issuing client's own `703`. | **Implemented** (ADR-0002) — `session.go` `parseCancelScope`/`cancelScope` |
+| `CANCEL [self\|all\|<client_uid>]` | scope token (default `self`); numeric is client UID | `213 OK CANCELED` (`CodeOKCancelled`, codes.go:22) | `410 ERR INVALID PARAM` (codes.go:109); `406 ERR ID DOESNT EXIST` (codes.go:107) for numeric `<= 0` | Cancels matching clients' active and queued requests (`703`). Numeric token is a **client UID** (`HISTORY GET CLIENT_ID`), not a message id. Reply may be observed before or after the issuing client's own `703`. | **Implemented** (ADR-0002) — `session.go` `parseCancelScope`/`cancelScope` |
 | `PAUSE [scope]` | scope token (parsed, ignored) | `211 OK PAUSED` (`CodeOKPaused`, codes.go:20) | — | Wire ack only; **no behavioural pause** at the dispatcher. | **Stub** (ack only) — `session.go:347-357` |
 | `RESUME [scope]` | scope token (parsed, ignored) | `212 OK RESUMED` (`CodeOKResumed`, codes.go:21) | — | Wire ack only; **no behavioural resume**. | **Stub** (ack only) — `session.go:347-357` |
 | `BLOCK BEGIN` | none | `260 OK INSIDE BLOCK` (`CodeOKInsideBlock`, codes.go:46) | `413 ERR MISSING PARAMETER` (`CodeErrMissingParameter`, codes.go:69); `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:66) on unknown sub-form | Ack only; block boundary **not** tracked — messages are not grouped atomically. | **Stub** (ack only) — `session.go:358,643` |
@@ -135,9 +137,10 @@ real behaviour:
 - **`BLOCK BEGIN` / `BLOCK END`** — acks only; `WireSettings`/`Message`
   have an `InBlock`/`Pause` flag plumbed in `types`, but the session does
   not set or honour block grouping.
-- **`STOP` / `CANCEL` scope + per-id** — scope token is parsed then
-  discarded; everything collapses to `CancelClient(self)`. There is no
-  `CANCEL <msg_id>` path and no `ALL`-across-clients path.
+- **`STOP` / `CANCEL`** — scoped cancellation (`self`/`all`/numeric client
+  UID) is implemented per ADR-0002. There is no per-message-id `CANCEL
+  <msg_id>`; `STOP` currently drains queued work like `CANCEL` (upstream
+  `STOP` is active-only; pending ADR amendment).
 - **`CHAR` / `KEY` / `SOUND_ICON`** — aliased to a plain SPEAK of the
   argument string. No char/key/icon-specific backend behaviour, no use of
   the dedicated `226`/`407`/`431`/`433` sound-icon codes.
