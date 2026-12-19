@@ -70,6 +70,11 @@ type realBackend struct {
 	cancelCh chan struct{}
 
 	closeOnce sync.Once
+	// underruns counts write-path -EPIPE xruns (writeFrames and
+	// waitWritable, plus EPIPE reported via avail). -ESTRPIPE is a device
+	// suspend/resume event, not a buffer underrun, and a drain-tail EPIPE
+	// is not counted (the utterance finished playing); neither is added
+	// here. Atomic: read by Diagnostics from another goroutine.
 	underruns atomic.Uint64
 }
 
@@ -454,6 +459,9 @@ func (b *realBackend) avail() (int, error) {
 	n := C.snd_pcm_avail(b.pcm)
 	if n < 0 {
 		// Recover from XRUN reported via avail.
+		if -int(n) == int(syscall.EPIPE) {
+			b.underruns.Add(1)
+		}
 		if rerr := b.recover(classifyAvailErr(int(n))); rerr != nil && !errors.Is(rerr, errRecovered) {
 			return 0, rerr
 		}
@@ -731,6 +739,10 @@ func (b *realBackend) close() error {
 const closeDrainTimeout = 500 * time.Millisecond
 
 func (b *realBackend) achieved() sink.AchievedParams { return b.ach }
+
+// underrunCount returns the cumulative write-path -EPIPE underrun count.
+// Atomic load; safe from any goroutine.
+func (b *realBackend) underrunCount() uint64 { return b.underruns.Load() }
 
 // classifyAvailErr converts an snd_pcm_avail negative return into one of
 // the stub-like sentinel errors so recover() dispatches uniformly.
