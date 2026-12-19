@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	enginesdk "voicego/pkg/sdk/engine"
 )
@@ -104,6 +106,10 @@ type rhvoiceEngine struct {
 	// bytes into. Safe to share: synthesis is serialised, so at most one
 	// Synthesize is draining at a time.
 	chunkBuf []byte
+
+	// warner emits one-time warnings for unsupported/approximated params
+	// (PITCH_RANGE, child voice types, unresolved voice_type).
+	warner unsupportedKnobWarner
 
 	// synthTotal / cancelTotal mirror the espeak-ng diagnostic counters
 	// (Fix #3, 2026-06-03 + cancel-in-setup hardening, 2026-06-07). Best-effort
@@ -212,12 +218,17 @@ func (e *rhvoiceEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		PluginVersion:  pluginVersion,
 		LibraryVersion: e.libVersion,
 		Caps: &enginev1.Capabilities{
-			SupportsCancel:     true,
-			SupportsIndexMarks: true,
-			SupportsSsml:       true,
-			SupportsProgress:   false,
-			ReentrantSynthesis: false, // per-engine shared RHVoice state
-			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+			SupportsCancel:       true,
+			SupportsIndexMarks:   true,
+			SupportsSsml:         true,
+			SupportsProgress:     false,
+			ReentrantSynthesis:   false, // per-engine shared RHVoice state
+			SharingMode:          enginev1.SharingMode_SHARING_SHARED,
+			SupportsPunctuation:  true,
+			SupportsCapLetRecogn: true,
+			SupportsPitchRange:   false, // no native pitch-range parameter
+			SupportsVoiceType:    true,  // gender matching; child_* age approximate
+			SupportsSpelling:     true,  // plain-text rune pre-expansion; SSML skipped
 		},
 		DefaultFormat: enginev1.PCMFormat_PCM_S16LE,
 		// v2.0.3 (Bug #6): report the plugin's per-config defaults so voicegod's
@@ -615,6 +626,64 @@ func (e *rhvoiceEngine) serializerLoop() {
 // never engaged. On success readyErr=nil and the Synthesize goroutine drains the
 // handle in parallel; serveCmd blocks on synchronize() then waits for
 // consumerDone before release.
+// languageDefaultVoice returns the catalogue's first voice for lang ("" when
+// the language is empty or absent). This is the G5 language-default tier used
+// before falling back to the plugin's configured default voice.
+func (e *rhvoiceEngine) languageDefaultVoice(lang string) string {
+	if lang == "" {
+		return ""
+	}
+	if vs := e.catalog.listVoices(lang); len(vs) > 0 {
+		return vs[0].GetName()
+	}
+	return ""
+}
+
+// selectVoiceForType resolves a symbolic VOICE_TYPE token against the cached
+// catalogue for lang ("" = any language). Returns the language-default voice
+// when the catalogue has no voice of the requested gender for lang ("" when
+// the language is absent; the caller then falls back to the plugin default).
+func (e *rhvoiceEngine) selectVoiceForType(lang, voiceType string) string {
+	gender, ordinal, child, ok := mapVoiceType(voiceType)
+	if !ok {
+		return ""
+	}
+	if child {
+		e.warner.warnChildAge(e.logger, voiceType)
+	}
+	candidates := e.catalog.listVoices(lang)
+	matches := make([]string, 0, len(candidates))
+	for _, v := range candidates {
+		if strings.EqualFold(v.GetGender(), gender) {
+			matches = append(matches, v.GetName())
+		}
+	}
+	if len(matches) == 0 {
+		e.warner.warnVoiceTypeUnresolved(e.logger, lang, voiceType)
+		return e.languageDefaultVoice(lang)
+	}
+	if ordinal >= len(matches) {
+		ordinal = len(matches) - 1
+	}
+	return matches[ordinal]
+}
+
+// rhSpeakableKeyToken maps the raw CHAR/KEY token to a speakable word (" " →
+// "space", matching the espeak plugins' key table). Other tokens pass through.
+func rhSpeakableKeyToken(token string) string {
+	switch token {
+	case " ":
+		return "space"
+	case "\t":
+		return "tab"
+	case "_":
+		return "underscore"
+	case `"`:
+		return "double-quote"
+	}
+	return token
+}
+
 func (e *rhvoiceEngine) serveCmd(cmd *synthCmd) {
 	cmd.trace.stage1(e.logger, "serializer_dequeue")
 	if err := cmd.ctx.Err(); err != nil {
@@ -651,7 +720,19 @@ func (e *rhvoiceEngine) serveCmd(cmd *synthCmd) {
 		return
 	}
 
+	// G5 precedence: explicit Voice > VOICE_TYPE (gender/ordinal match against
+	// the catalogue for this language) > language default > plugin default.
 	voice := cmd.req.GetVoice()
+	lang := types.NormalizeLanguageTag(cmd.req.GetLanguage())
+	if lang == "" {
+		lang = types.NormalizeLanguageTag(e.cfg.defaultLanguage)
+	}
+	if voice == "" && cmd.req.GetVoiceType() != "" {
+		voice = e.selectVoiceForType(lang, strings.ToLower(strings.TrimSpace(cmd.req.GetVoiceType())))
+	}
+	if voice == "" {
+		voice = e.languageDefaultVoice(lang)
+	}
 	if voice == "" {
 		voice = e.cfg.defaultVoice
 	}
@@ -661,16 +742,34 @@ func (e *rhvoiceEngine) serveCmd(cmd *synthCmd) {
 	// single grep pulls all four plugins out of the journal.
 	e.logger.Debug("rhvoice: setVoice → C library", "name", voice)
 	np := mapParams(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume())
+	e.warner.warnPitchRange(e.logger, cmd.req.GetPitchRange())
+
+	text := cmd.req.GetText()
+	ssml := cmd.req.GetSsml()
+	kind := cmd.req.GetKind()
+	// G13: CHAR/KEY/SOUND_ICON speak their mapped token/name as text (RHVoice
+	// has no sound-icon folder). Map the server's "space" token back to a
+	// speakable word for CHAR/KEY.
+	if kind == enginev1.UtteranceKind_UTTERANCE_KIND_KEY || kind == enginev1.UtteranceKind_UTTERANCE_KIND_CHAR {
+		text = rhSpeakableKeyToken(text)
+	}
+	if cmd.req.GetSpelling() && kind == enginev1.UtteranceKind_UTTERANCE_KIND_TEXT {
+		if ssml {
+			e.logger.Debug("rhvoice: SPELLING not applied to SSML utterance")
+		} else {
+			text = expandSpellingText(text)
+		}
+	}
 
 	h, err := e.backend.synth(synthRequest{
-		Text:        cmd.req.GetText(),
-		SSML:        cmd.req.GetSsml(),
+		Text:        text,
+		SSML:        ssml,
 		Voice:       voice,
 		Rate:        np.Rate,
 		Pitch:       np.Pitch,
 		Volume:      np.Volume,
-		Punctuation: e.cfg.punctuation,
-		Capitals:    e.cfg.capitals,
+		Punctuation: mapPunctuation(cmd.req.GetPunctuation(), e.cfg.punctuation),
+		Capitals:    mapCapLetRecogn(cmd.req.GetCapLetRecogn(), e.cfg.capitals),
 	})
 	if err != nil {
 		cmd.trace.stageErr(e.logger, "backend_synth_return", err)
