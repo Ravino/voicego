@@ -1,0 +1,583 @@
+#!/bin/bash
+# build_release.sh — build the voicego release stage, UPX-pack binaries, and
+# produce the release tarball/.deb (via packaging/build_packages.sh when
+# present, otherwise a built-in fallback).
+#
+# Stage contract:
+#   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
+#     usr/bin/voicegod
+#     usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}
+#     usr/libexec/voicego/lib/{libsherpa-onnx-c-api.so,libonnxruntime.so,libsherpa-onnx-cxx-api.so}
+#     usr/share/voicego/build-info.txt
+#   plus (when packaging/build_packages.sh exists) its overlays:
+#     etc/voicego/..., usr/lib/systemd/user/..., usr/share/doc/voicego/...
+#   Artifacts land in <repo>/build/release/:
+#     voicego-<artifact-version>-linux-<arch>.tar.gz
+#     voicego_<deb-version>_<arch>.deb
+#     SHA256SUMS
+#
+# Builds:
+#   - voicegod with -tags alsa_real,jack_real (links NO TTS library; invariant
+#     checked by scripts/verify_ldd.sh stage mode before UPX);
+#   - all four engine plugins with their *_real tags;
+#   - piper real + bundled sherpa-onnx/onnxruntime shared libraries copied from
+#     the Go module cache into usr/libexec/voicego/lib (the piper plugin's
+#     rpath is $ORIGIN/lib) and verified to resolve there, never to the module
+#     cache path.
+#
+# Flags: -trimpath, -ldflags "-s -w -X voicego/internal/server.versionOverride=<VERSION>".
+# UPX (default on) packs every staged executable with `upx --best --lzma` and
+# verifies with `upx -t`. Linkage is verified on the pre-UPX stage (UPX removes
+# the outer ELF dynamic section, so ldd must inspect a decompressed copy —
+# scripts/verify_ldd.sh and scripts/release_check.sh handle that).
+#
+# Environment:
+#   VERSION / RELEASE_VERSION  release version; default:
+#                              `git describe --tags --always --dirty` with a
+#                              leading "voicego-" stripped (e.g. v2.0.4 or
+#                              v2.0.4-12-gabc1234-dirty). A leading "v" is
+#                              stripped for artifact/stage file names.
+#   ARCH                       amd64 (default) or arm64; native cgo build only
+#   GOAMD64                    amd64 micro-architecture level, default v1 for
+#                              broad Linux compatibility (v3 optional)
+#   UPX                        1 (default) pack with upx --best --lzma; 0 off
+#   PGO                        auto (default: use cmd/voicegod/default.pgo or
+#                              PGO_PROFILE if present, else off), 1 (generate a
+#                              fresh profile with scripts/gen_pgo.sh), 0/off.
+#                              PGO is optional: generated profiles vary run to
+#                              run (not byte-reproducible) and the existing
+#                              perf analysis shows no Go hotspot it could fix.
+#   PGO_PROFILE                explicit profile path (implies PGO on)
+#   ALLOW_MISSING_ENGINES      1 = local dry-run: warn-skip engines whose
+#                              prerequisites or build are unavailable (never
+#                              for release/CI, which require all four)
+#   RELEASE_ROOT               output/stage parent (default build/release)
+#   GO                         go command (default go)
+#   SKIP_PACKAGING             1 = build stage only (no tarball/.deb)
+#
+# Exit codes: 0 success, 1 build/packaging failure, 2 usage/tool error,
+# 3 prerequisite-limited (an engine prerequisite is missing and
+# ALLOW_MISSING_ENGINES is not 1).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${HERE}/.." && pwd)"
+CALLER_PWD="${PWD}"
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        echo "FATAL: unexpected argument: $1 (see --help)" >&2
+        exit 2
+        ;;
+esac
+
+# resolve_abs PATH — make a caller-relative path absolute before any cd.
+resolve_abs() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "${CALLER_PWD}" "$1" ;;
+    esac
+}
+
+resolve_go() {
+    local p="${GO:-go}"
+    local resolved
+    resolved="$(command -v "${p}" 2>/dev/null || true)"
+    if [ -n "${resolved}" ]; then
+        printf '%s' "${resolved}"
+        return 0
+    fi
+    case "${p}" in
+        /*) printf '%s' "${p}" ;;
+        *) printf '%s/%s' "${CALLER_PWD}" "${p}" ;;
+    esac
+}
+GO_BIN="$(resolve_go)"
+if ! command -v "${GO_BIN}" >/dev/null 2>&1; then
+    echo "FATAL: go command not found: ${GO:-go}" >&2
+    exit 2
+fi
+
+VERSION_INPUT="${VERSION:-${RELEASE_VERSION:-}}"
+if [ -z "${VERSION_INPUT}" ]; then
+    VERSION_INPUT="$(git -C "${REPO}" describe --tags --always --dirty 2>/dev/null || echo "0.0.0-dev")"
+fi
+VERSION="${VERSION_INPUT#voicego-}"
+ARTIFACT_VERSION="${VERSION#v}"
+if [ -z "${VERSION}" ] || [ -z "${ARTIFACT_VERSION}" ]; then
+    echo "FATAL: empty release version" >&2
+    exit 2
+fi
+case "${VERSION}" in
+    *[!A-Za-z0-9.+~_-]*)
+        echo "FATAL: version contains unsupported characters: ${VERSION}" >&2
+        exit 2
+        ;;
+esac
+
+ARCH="${ARCH:-amd64}"
+case "${ARCH}" in
+    x86_64) ARCH="amd64" ;;
+    aarch64) ARCH="arm64" ;;
+esac
+case "${ARCH}" in
+    amd64|arm64) ;;
+    *) echo "FATAL: unsupported ARCH=${ARCH} (supported: amd64, arm64)" >&2; exit 2 ;;
+esac
+HOST_ARCH="$("${GO_BIN}" env GOHOSTARCH)"
+if [ "${HOST_ARCH}" != "${ARCH}" ]; then
+    echo "FATAL: ARCH=${ARCH} but go host arch is ${HOST_ARCH}; real CGO release builds must be native" >&2
+    exit 2
+fi
+
+GOAMD64_VALUE=""
+if [ "${ARCH}" = "amd64" ]; then
+    GOAMD64_VALUE="${GOAMD64:-v1}"
+    case "${GOAMD64_VALUE}" in
+        v1|v2|v3|v4) ;;
+        *) echo "FATAL: GOAMD64 must be v1..v4, got ${GOAMD64_VALUE}" >&2; exit 2 ;;
+    esac
+    export GOAMD64="${GOAMD64_VALUE}"
+fi
+
+UPX="${UPX:-1}"
+ALLOW_MISSING_ENGINES="${ALLOW_MISSING_ENGINES:-0}"
+case "${ALLOW_MISSING_ENGINES}" in 0|1) ;; *) echo "FATAL: ALLOW_MISSING_ENGINES must be 0 or 1" >&2; exit 2 ;; esac
+case "${UPX}" in 0|1) ;; *) echo "FATAL: UPX must be 0 or 1" >&2; exit 2 ;; esac
+SKIP_PACKAGING="${SKIP_PACKAGING:-0}"
+
+if [ -z "${RELEASE_ROOT:-}" ]; then
+    RELEASE_ROOT="${REPO}/build/release"
+fi
+case "${RELEASE_ROOT}" in
+    /*) ;;
+    *) RELEASE_ROOT="${CALLER_PWD}/${RELEASE_ROOT}" ;;
+esac
+mkdir -p "${RELEASE_ROOT}"
+RELEASE_ROOT="$(cd "${RELEASE_ROOT}" && pwd)"
+STAGE_DIR="${RELEASE_ROOT}/voicego-${ARTIFACT_VERSION}-linux-${ARCH}"
+export CGO_ENABLED=1
+
+echo "== voicego release build =="
+echo "version:   ${VERSION} (artifacts: ${ARTIFACT_VERSION})"
+echo "arch:      ${ARCH}${GOAMD64_VALUE:+ GOAMD64=${GOAMD64_VALUE}}"
+echo "stage:     ${STAGE_DIR}"
+echo "upx:       ${UPX}"
+echo "go:        $("${GO_BIN}" version)"
+
+# --- PGO selection ----------------------------------------------------------
+pgo_arg="-pgo=off"
+pgo_state="off"
+PGO_MODE="${PGO:-auto}"
+if [ -n "${PGO_PROFILE:-}" ]; then
+    PGO_PROFILE="$(resolve_abs "${PGO_PROFILE}")"
+    if [ ! -r "${PGO_PROFILE}" ]; then
+        echo "FATAL: PGO_PROFILE is not readable: ${PGO_PROFILE}" >&2
+        exit 2
+    fi
+    pgo_arg="-pgo=${PGO_PROFILE}"
+    pgo_state="file:${PGO_PROFILE}"
+else
+    case "${PGO_MODE}" in
+        0|false|off)
+            ;;
+        1|true|on)
+            mkdir -p "${RELEASE_ROOT}/.pgo"
+            PGO_PROFILE="${RELEASE_ROOT}/.pgo/voicegod.pgo"
+            GO="${GO_BIN}" PGO_OUTPUT="${PGO_PROFILE}" "${HERE}/gen_pgo.sh" >/dev/null
+            pgo_arg="-pgo=${PGO_PROFILE}"
+            pgo_state="generated"
+            ;;
+        auto)
+            if [ -r "${REPO}/cmd/voicegod/default.pgo" ]; then
+                pgo_arg="-pgo=${REPO}/cmd/voicegod/default.pgo"
+                pgo_state="default.pgo"
+            fi
+            ;;
+        *)
+            PGO_MODE="$(resolve_abs "${PGO_MODE}")"
+            if [ -r "${PGO_MODE}" ]; then
+                pgo_arg="-pgo=${PGO_MODE}"
+                pgo_state="file:${PGO_MODE}"
+            else
+                echo "FATAL: PGO must be auto|0|1 or a readable profile path, got ${PGO_MODE}" >&2
+                exit 2
+            fi
+            ;;
+    esac
+fi
+echo "pgo:       ${pgo_state}"
+
+LDFLAGS_STR="-s -w -X voicego/internal/server.versionOverride=${VERSION}"
+GO_BUILD_COMMON=(-trimpath -ldflags "${LDFLAGS_STR}")
+
+rm -rf "${STAGE_DIR}"
+mkdir -p "${STAGE_DIR}/usr/bin" "${STAGE_DIR}/usr/libexec/voicego" "${STAGE_DIR}/usr/share/voicego"
+STAGE_DIR="$(cd "${STAGE_DIR}" && pwd)"
+
+engines_built=()
+engines_skipped=()
+piper_libs_ok=0
+
+# probe_prereq <label> <outvar> — returns 0 present, 3 missing, else fatal.
+probe_prereq() {
+    local label=$1
+    local out rc
+    set +e
+    out="$("${HERE}/check_native_prereqs.sh" "${label}" 2>&1)"
+    rc=$?
+    set -e
+    if [ "${rc}" -eq 3 ]; then
+        echo "SKIP: prerequisite missing for ${label}:" >&2
+        printf '%s\n' "${out}" | sed 's/^/      /' >&2
+        return 3
+    fi
+    if [ "${rc}" -ne 0 ]; then
+        echo "FATAL: prerequisite probe failed for ${label} (rc=${rc})" >&2
+        printf '%s\n' "${out}" >&2
+        exit 2
+    fi
+    return 0
+}
+
+# --- voicegod (audio-sink real tags, NO TTS library) ------------------------
+echo "BUILD: voicegod (-tags alsa_real,jack_real)"
+set +e
+prc=0
+probe_prereq sinks || prc=$?
+set -e
+if [ "${prc}" -ne 0 ]; then
+    echo "FATAL: voicegod sink prerequisites are missing (pkg-config alsa jack samplerate)" >&2
+    exit 3
+fi
+if ! (cd "${REPO}" && "${GO_BIN}" build "${GO_BUILD_COMMON[@]}" "${pgo_arg}" -tags alsa_real,jack_real -o "${STAGE_DIR}/usr/bin/voicegod" ./cmd/voicegod); then
+    echo "FATAL: voicegod build failed" >&2
+    exit 1
+fi
+chmod 0755 "${STAGE_DIR}/usr/bin/voicegod"
+
+# --- engine plugins ---------------------------------------------------------
+build_engine() {
+    local name=$1 tags=$2 prereq=$3 pkg=$4
+    local out="${STAGE_DIR}/usr/libexec/voicego/voicego-engine-${name}"
+    local prc=0
+    probe_prereq "${prereq}" || prc=$?
+    if [ "${prc}" -ne 0 ]; then
+        if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+            echo "SKIP:    engine ${name} (prerequisite missing; allowed by ALLOW_MISSING_ENGINES=1)" >&2
+            engines_skipped+=("${name}")
+            return 0
+        fi
+        echo "FATAL: prerequisite missing for engine ${name}; install native dev packages or set ALLOW_MISSING_ENGINES=1 for a local dry-run (release/CI requires all four engines)" >&2
+        exit 3
+    fi
+    echo "BUILD:   voicego-engine-${name} (-tags ${tags})"
+    if ! (cd "${REPO}" && "${GO_BIN}" build "${GO_BUILD_COMMON[@]}" -pgo=off -tags "${tags}" -o "${out}" "${pkg}"); then
+        if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+            echo "SKIP:    engine ${name} (build failed; allowed by ALLOW_MISSING_ENGINES=1; see error above)" >&2
+            rm -f "${out}"
+            engines_skipped+=("${name}")
+            return 0
+        fi
+        echo "FATAL: engine ${name} build failed (-tags ${tags})" >&2
+        exit 1
+    fi
+    chmod 0755 "${out}"
+    engines_built+=("${name}")
+}
+
+build_engine espeak-ng espeak_ng_real espeak-ng ./cmd/voicego-engine-espeak-ng
+build_engine espeak espeak_real espeak ./cmd/voicego-engine-espeak
+build_engine rhvoice rhvoice_real rhvoice ./cmd/voicego-engine-rhvoice
+build_engine piper piper_real piper ./cmd/voicego-engine-piper
+
+# --- bundle piper shared libraries -----------------------------------------
+piper_bin="${STAGE_DIR}/usr/libexec/voicego/voicego-engine-piper"
+if [ -x "${piper_bin}" ]; then
+    moddir="$(cd "${REPO}" && GOPROXY=off "${GO_BIN}" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux 2>/dev/null || true)"
+    if [ -z "${moddir}" ] || [ ! -d "${moddir}" ]; then
+        echo "FATAL: sherpa-onnx Go module directory not found in module cache; run 'go mod download github.com/k2-fsa/sherpa-onnx-go-linux'" >&2
+        exit 1
+    fi
+    case "${ARCH}" in
+        amd64) sherpa_arch="x86_64-unknown-linux-gnu" ;;
+        arm64) sherpa_arch="aarch64-unknown-linux-gnu" ;;
+    esac
+    libsrc="${moddir}/lib/${sherpa_arch}"
+    if [ ! -d "${libsrc}" ]; then
+        echo "FATAL: sherpa-onnx lib dir missing: ${libsrc}" >&2
+        exit 1
+    fi
+    libdst="${STAGE_DIR}/usr/libexec/voicego/lib"
+    mkdir -p "${libdst}"
+    copied_libs=()
+    while IFS= read -r -d '' lib; do
+        install -m 0644 "${lib}" "${libdst}/${lib##*/}"
+        copied_libs+=("${lib##*/}")
+    done < <(find "${libsrc}" -maxdepth 1 -type f -name '*.so*' -print0 | sort -z)
+    if [ ! -f "${libdst}/libsherpa-onnx-c-api.so" ] || [ ! -f "${libdst}/libonnxruntime.so" ]; then
+        echo "FATAL: required piper libs (libsherpa-onnx-c-api.so, libonnxruntime.so) not found under ${libsrc}" >&2
+        exit 1
+    fi
+    piper_libs_ok=1
+    echo "LIBS:    staged piper libs: ${copied_libs[*]}"
+
+    # Best-effort: strip the build-host Go module-cache fallback from the
+    # piper engine's DT_RUNPATH. The linker merges sherpa-onnx-go-linux's
+    # -Wl,-rpath,<GOMODCACHE>/... with our $ORIGIN/lib:$ORIGIN, which leaks a
+    # build path into the ELF. $ORIGIN/lib stays first, so the fallback is
+    # harmless when patchelf is unavailable; warn, don't fail.
+    find_patchelf() {
+        local cand
+        for cand in "${PATCHELF:-}" "$(command -v patchelf 2>/dev/null || true)" \
+            "${REPO}/.toolchain/gopath/bin/patchelf" \
+            "${REPO}/.toolchain/bin/patchelf"; do
+            if [ -n "${cand}" ] && [ -x "${cand}" ]; then
+                printf '%s' "${cand}"
+                return 0
+            fi
+        done
+        return 1
+    }
+    patchelf_bin="$(find_patchelf || true)"
+    if [ -n "${patchelf_bin}" ]; then
+        if "${patchelf_bin}" --set-rpath '$ORIGIN/lib:$ORIGIN' "${piper_bin}"; then
+            echo "ok:      piper RUNPATH normalized to \$ORIGIN/lib:\$ORIGIN (patchelf ${patchelf_bin})"
+        else
+            echo "WARN:    patchelf failed to normalize piper RUNPATH; keeping builder rpath fallback" >&2
+            patchelf_bin=""
+        fi
+    else
+        echo "WARN:    patchelf not found; piper DT_RUNPATH keeps the build-host module-cache fallback after \$ORIGIN/lib:\$ORIGIN (harmless: bundled libs take precedence; install patchelf to strip it)" >&2
+    fi
+    rpath_line="$(readelf -d "${piper_bin}" 2>/dev/null | grep -E '\((RPATH|RUNPATH)\)' || true)"
+    if [ -n "${rpath_line}" ] && printf '%s\n' "${rpath_line}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
+        if [ -n "${patchelf_bin}" ]; then
+            echo "FATAL: piper DT_RUNPATH still contains a build-host path after patchelf:" >&2
+            printf '%s\n' "${rpath_line}" | sed 's/^/      /' >&2
+            exit 1
+        fi
+    elif [ -n "${rpath_line}" ]; then
+        echo "ok:      piper DT_RUNPATH: ${rpath_line#"${rpath_line%%[*}"}"
+    fi
+
+    # Verify the staged plugin resolves sherpa/onnxruntime from its sibling lib/
+    # (rpath $ORIGIN/lib), NOT the build host module cache path.
+    ldd_out="$(ldd "${piper_bin}" 2>&1 || true)"
+    if printf '%s\n' "${ldd_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
+        echo "FATAL: piper plugin still resolves libraries from the Go module cache (missing/ineffective \$ORIGIN/lib rpath):" >&2
+        printf '%s\n' "${ldd_out}" | sed 's/^/      /' >&2
+        exit 1
+    fi
+    for lib in libsherpa-onnx-c-api.so libonnxruntime.so; do
+        line="$(printf '%s\n' "${ldd_out}" | grep -E "${lib} => " || true)"
+        case "${line}" in
+            *"${libdst}/"*) ;;
+            *)
+                echo "FATAL: piper ${lib} did not resolve under ${libdst}:" >&2
+                printf '%s\n' "${ldd_out}" | sed 's/^/      /' >&2
+                exit 1
+                ;;
+        esac
+    done
+    echo "ok:      piper libs resolve from ${libdst} (not the module cache)"
+fi
+
+# --- build-info metadata ----------------------------------------------------
+{
+    echo "format=1"
+    echo "version=${VERSION}"
+    echo "artifact_version=${ARTIFACT_VERSION}"
+    echo "arch=${ARCH}"
+    echo "goamd64=${GOAMD64_VALUE}"
+    echo "pgo=${pgo_state}"
+    echo "upx=${UPX}"
+    echo "engines_built=${engines_built[*]:-}"
+    echo "engines_skipped=${engines_skipped[*]:-}"
+    echo "piper_libs=${piper_libs_ok}"
+} > "${STAGE_DIR}/usr/share/voicego/build-info.txt"
+
+# --- linkage invariant on the pre-UPX stage --------------------------------
+skip_manifest="$(mktemp "${RELEASE_ROOT}/.verify-ldd-skip.XXXXXX")"
+trap 'rm -f "${skip_manifest}"' EXIT
+for e in ${engines_skipped[@]+"${engines_skipped[@]}"}; do
+    printf 'voicego-engine-%s\n' "${e}" >> "${skip_manifest}"
+done
+set +e
+VERIFY_STAGE_ROOT="${STAGE_DIR}" VERIFY_SKIPPED_FILE="${skip_manifest}" \
+    VERIFY_TMP_DIR="${REPO}/build/verify-ldd-tmp" \
+    "${HERE}/verify_ldd.sh"
+vrc=$?
+set -e
+if [ "${vrc}" -eq 3 ] && [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+    echo "NOTE: linkage invariant verified for built binaries; skipped engines: ${engines_skipped[*]:-none}"
+elif [ "${vrc}" -ne 0 ]; then
+    echo "FATAL: verify_ldd failed on staged binaries (rc=${vrc})" >&2
+    exit "${vrc}"
+fi
+rm -f "${skip_manifest}"
+trap - EXIT
+
+# --- UPX pack ---------------------------------------------------------------
+if [ "${UPX}" -eq 1 ]; then
+    if ! command -v upx >/dev/null 2>&1; then
+        echo "FATAL: UPX=1 but upx command not found (install upx-ucl or set UPX=0)" >&2
+        exit 2
+    fi
+    shopt -s nullglob
+    for bin in "${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
+        [ -f "${bin}" ] || continue
+        before="$(stat -c '%s' "${bin}")"
+        # UPX also reads an environment variable named UPX as command-line
+        # options (and rejects "UPX=1"); clear it for the tool invocation while
+        # keeping the build flag interface below.
+        if ! upx_out="$(env -u UPX upx --best --lzma "${bin}" 2>&1)"; then
+            echo "FATAL: upx --best --lzma failed on ${bin}; build with UPX=0 only if packing is intentionally disabled" >&2
+            printf '%s\n' "${upx_out}" | sed 's/^/      /' >&2
+            exit 1
+        fi
+        if ! env -u UPX upx -t "${bin}" >/dev/null 2>&1; then
+            echo "FATAL: upx -t failed on packed ${bin}" >&2
+            exit 1
+        fi
+        after="$(stat -c '%s' "${bin}")"
+        echo "UPX:     $(basename "${bin}"): ${before} -> ${after} bytes"
+    done
+    shopt -u nullglob
+fi
+
+# --- packaging --------------------------------------------------------------
+if [ "${SKIP_PACKAGING}" -eq 1 ]; then
+    echo "SKIP: packaging (SKIP_PACKAGING=1)"
+    echo "stage ready: ${STAGE_DIR}"
+    exit 0
+fi
+
+if [ -x "${REPO}/packaging/build_packages.sh" ] || [ -f "${REPO}/packaging/build_packages.sh" ]; then
+    pack_args=(--stage "${STAGE_DIR}" --version "${ARTIFACT_VERSION}" --arch "${ARCH}" --out "${RELEASE_ROOT}")
+    if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+        pack_args+=(--allow-missing-engines)
+        if [ "${piper_libs_ok}" -ne 1 ]; then
+            pack_args+=(--allow-missing-piper-libs)
+        fi
+    fi
+    echo "PACK:    packaging/build_packages.sh ${pack_args[*]}"
+    if ! bash "${REPO}/packaging/build_packages.sh" "${pack_args[@]}"; then
+        echo "FATAL: packaging/build_packages.sh failed" >&2
+        exit 1
+    fi
+else
+    echo "PACK:    packaging/build_packages.sh absent; using scripts fallback packaging"
+    # Overlay configs + rootfs assets the same way the packaging plan does.
+    if [ -d "${REPO}/configs/release" ]; then
+        mkdir -p "${STAGE_DIR}/etc/voicego"
+        cp -a "${REPO}/configs/release/." "${STAGE_DIR}/etc/voicego/"
+    elif [ -d "${REPO}/configs" ]; then
+        mkdir -p "${STAGE_DIR}/etc/voicego"
+        cp -a "${REPO}/configs/engines" "${REPO}/configs/outputs" "${STAGE_DIR}/etc/voicego/"
+        if [ -f "${REPO}/configs/voicego.toml.example" ]; then
+            cp "${REPO}/configs/voicego.toml.example" "${STAGE_DIR}/etc/voicego/voicego.toml"
+        fi
+    fi
+    if [ -d "${REPO}/packaging/rootfs" ]; then
+        cp -a "${REPO}/packaging/rootfs/." "${STAGE_DIR}/"
+    fi
+    mkdir -p "${STAGE_DIR}/usr/share/doc/voicego"
+    for f in "${REPO}/LICENSE" "${REPO}/docs/INSTALL.md"; do
+        [ -f "${f}" ] && install -m 0644 "${f}" "${STAGE_DIR}/usr/share/doc/voicego/"
+    done
+    tar_name="voicego-${ARTIFACT_VERSION}-linux-${ARCH}.tar.gz"
+    tar_path="${RELEASE_ROOT}/${tar_name}"
+    tar --owner=0 --group=0 --numeric-owner -czf "${tar_path}" \
+        -C "${RELEASE_ROOT}" "voicego-${ARTIFACT_VERSION}-linux-${ARCH}"
+    echo "built:   ${tar_path}"
+    if command -v dpkg-deb >/dev/null 2>&1 && dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
+        deb_version="${ARTIFACT_VERSION}"
+        case "${deb_version}" in
+            *-*) ;;
+            *) deb_version="${deb_version}-1" ;;
+        esac
+        if [[ ! "${deb_version}" =~ ^[0-9] ]]; then
+            deb_version="0~${deb_version}"
+        fi
+        deb_arch="${ARCH}"
+        case "${ARCH}" in x86_64) deb_arch="amd64" ;; esac
+        deb_work="$(mktemp -d "${RELEASE_ROOT}/.debroot.XXXXXX")"
+        cp -a "${STAGE_DIR}/." "${deb_work}/"
+        rm -rf "${deb_work}/DEBIAN"
+        installed_size="$(du -sk "${deb_work}" | awk '{print $1}')"
+        mkdir -p "${deb_work}/DEBIAN"
+        if [ -f "${REPO}/packaging/deb/DEBIAN/control.in" ]; then
+            sed -e "s|@VERSION@|${deb_version}|g" -e "s|@ARCH@|${deb_arch}|g" \
+                -e "s|@MAINTAINER@|VoiceGo Maintainers <maintainers@voicego.invalid>|g" \
+                -e "s|@INSTALLED_SIZE@|${installed_size}|g" \
+                "${REPO}/packaging/deb/DEBIAN/control.in" > "${deb_work}/DEBIAN/control"
+        else
+            cat > "${deb_work}/DEBIAN/control" <<EOF
+Package: voicego
+Version: ${deb_version}
+Architecture: ${deb_arch}
+Maintainer: VoiceGo Maintainers <maintainers@voicego.invalid>
+Installed-Size: ${installed_size}
+Section: sound
+Priority: optional
+Description: SSIP-compatible speech server
+EOF
+        fi
+        chmod 0644 "${deb_work}/DEBIAN/control"
+        if [ -f "${REPO}/packaging/deb/DEBIAN/postinst" ]; then
+            install -m 0755 "${REPO}/packaging/deb/DEBIAN/postinst" "${deb_work}/DEBIAN/postinst"
+        fi
+        deb_name="voicego_${deb_version}_${deb_arch}.deb"
+        deb_path="${RELEASE_ROOT}/${deb_name}"
+        dpkg-deb --root-owner-group --build "${deb_work}" "${deb_path}" >/dev/null
+        rm -rf "${deb_work}"
+        echo "built:   ${deb_path}"
+    fi
+    # SHA256SUMS (merge entries for other arches, atomic replace).
+    sums_tmp="${RELEASE_ROOT}/.SHA256SUMS.tmp.$$"
+    if [ -f "${RELEASE_ROOT}/SHA256SUMS" ]; then
+        grep -vE "[[:space:]](voicego-${ARTIFACT_VERSION}-linux-${ARCH}\\.tar\\.gz|voicego_.*_${ARCH}\\.deb)$" \
+            "${RELEASE_ROOT}/SHA256SUMS" > "${sums_tmp}" || true
+    else
+        : > "${sums_tmp}"
+    fi
+    (cd "${RELEASE_ROOT}" && sha256sum "${tar_name}" >> "${sums_tmp}")
+    if [ -f "${deb_path:-}" ]; then
+        (cd "${RELEASE_ROOT}" && sha256sum "$(basename "${deb_path}")" >> "${sums_tmp}")
+    fi
+    LC_ALL=C sort -k2 "${sums_tmp}" > "${RELEASE_ROOT}/SHA256SUMS"
+    rm -f "${sums_tmp}"
+fi
+
+# Refresh existing <artifact>.sha256 sidecars: packaging/build_packages.sh
+# updates SHA256SUMS but leaves pre-existing sidecars untouched, so a rebuild
+# at the same version would otherwise leave stale checksums behind.
+shopt -s nullglob
+for side in "${RELEASE_ROOT}"/voicego-*-linux-"${ARCH}".tar.gz.sha256 \
+            "${RELEASE_ROOT}"/voicego_*_"${ARCH}".deb.sha256; do
+    base="${side%.sha256}"
+    [ -f "${base}" ] || continue
+    hash="$(sha256sum "${base}" | awk '{print $1}')"
+    side_tmp="${side}.tmp.$$"
+    printf '%s  %s\n' "${hash}" "$(basename "${base}")" > "${side_tmp}"
+    mv -- "${side_tmp}" "${side}"
+done
+shopt -u nullglob
+
+echo "== release build complete =="
+echo "stage: ${STAGE_DIR}"
+if [ "${#engines_skipped[@]}" -gt 0 ]; then
+    echo "NOTE: skipped engines (ALLOW_MISSING_ENGINES=1 local dry-run): ${engines_skipped[*]}"
+fi
+ls -lh "${RELEASE_ROOT}"/voicego-* "${RELEASE_ROOT}"/*.deb "${RELEASE_ROOT}/SHA256SUMS" 2>/dev/null | sed 's/^/  /' || true
