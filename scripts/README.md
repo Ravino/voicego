@@ -341,3 +341,139 @@ scripts/assert_real_sink.sh --emit-sidecar /tmp/user/1000/voicego-test/alsa-aloo
 
 Lives in `scripts/` (survives reboot) so future capture runs cannot repeat the
 silent-capture waste.
+
+---
+
+## Performance measurement scripts
+
+These scripts support `make bench`, the stored baselines under
+`docs/reports/bench-baselines/` (see that directory's `README.md`) and the
+idle-RSS budget. The default benchmark/gate targets use only stub backends,
+in-process servers, temp sockets and the null sink — **no daemon, audio device
+or production path is touched**. Only `measure_idle_rss.sh` starts an isolated
+test daemon, and only through `scripts/start_test_daemon.sh`.
+
+### `bench_conditions.sh`
+
+Prints the condition record for a benchmark run (UTC date, git commit +
+worktree dirty state, hostname, CPU model, kernel, CPU governor, loadavg,
+`free -g`, `/proc/pressure/memory`, Go version, GOMAXPROCS, build tags,
+TMPDIR, audio/daemon note, `benchstat` availability and the command lines).
+`make bench` writes it to `build/bench/runs/<UTC ts>/CONDITIONS.txt`; a new
+baseline stores the same content as `CONDITIONS.md`.
+
+```bash
+GO=go scripts/bench_conditions.sh "go test ..." "go test ..."
+```
+
+### `bench_gate.sh`
+
+Compares a benchmark run directory against a stored baseline (contract §3.2–
+§3.3):
+
+```bash
+scripts/bench_gate.sh docs/reports/bench-baselines/2026-12-19 build/bench/runs/<UTC ts>
+# or via Make (see below); BENCHSTAT=/path/to/benchstat overrides the tool path
+```
+
+- Parses the raw `go test -bench` output with a small awk median parser
+  (replicates are grouped after stripping the `-<GOMAXPROCS>` suffix) and
+  enforces the per-benchmark absolute ns/op ceilings, relative ns/op limits
+  and the hard `allocs/op` freeze (any increase vs baseline fails; stated
+  absolute alloc ceilings apply too). `B/op` is informational. Linear-scan
+  catalog reference benchmarks are informational only.
+- If `benchstat` exists at `$BENCHSTAT` (default
+  `.toolchain/gopath/bin/benchstat`), its output is saved to
+  `benchstat.txt` and a significant (p<0.05) ns/op regression >10% also
+  fails. If absent it prints a clear message that p-values were skipped and
+  uses the median fallback. Install with:
+  `GOBIN=/www/voicego/.toolchain/gopath/bin go install golang.org/x/perf/cmd/benchstat@<pinned-version>`
+  (pin/record the exact version; the module is not cached in the local
+  toolchain by default).
+- Writes the table, any `FAIL` lines and the benchstat output to
+  `<run-dir>/compare.txt`. Raw `micro.txt`/`e2e.txt` are never modified and a
+  failing comparison is preserved. Exit `0` pass, `1` gate failure, `2`
+  usage/missing inputs.
+
+Gated benchmarks and thresholds live in the script's awk `BEGIN` block
+(dispatch enqueue-only and enqueue→first chunk, SSIP text/framed read, E2E
+first-chunk, synth first chunk, espeak stub, ALSA stub write, JACK hot path
+and full ring write, metrics observe hot path, and indexed catalog lookups).
+
+### `measure_idle_rss.sh`
+
+OS-level idle-RSS / idle-connection measurement (contract §3.3; **not** in
+`make gate`; run only under `/live-test`-style isolated test-daemon rules):
+
+```bash
+. ./.envrc
+scripts/measure_idle_rss.sh            # stages 0,10,50,100; default budgets
+scripts/measure_idle_rss.sh --keep     # keep the per-run test dir for debugging
+```
+
+What it does:
+1. Builds stub `voicegod` and `cmd/voicego-engine-stub` (default tags; no
+   native TTS libs, no real audio) into
+   `${VOICEGO_TEST_DIR:-/tmp/user/1000/voicego-test}/rss-<UTC ts>/`.
+2. Writes an isolated config with the `null` sink, the stub engine, a socket
+   under that test dir, `metrics_interval = "0s"` and raised connection
+   limits, then starts the daemon through `scripts/start_test_daemon.sh`
+   (recorded pidfile, MD5 staleness guard, process-group launch, refuses
+   production paths/procnames).
+3. Opens 0/10/50/100 idle SSIP connections (each sends `HELLO`, reads `200`,
+   then stays silent), reads `/proc/<pid>/status` `VmRSS`/`VmHWM` at each
+   stage and prints a table.
+4. Pass/fail: idle `<= 30 MB` VmRSS, 100 idle connections `<= 45 MB` VmRSS
+   (30 MB + 100 × 128 KiB ≈ 42.8 MB rounded), and per-session RSS slope
+   `<= 128 KiB/session` between sampled nonzero stages (`--stages`,
+   `--idle-budget-mb`, `--conn100-budget-mb`, `--slope-budget-kib` override).
+5. Stops only the process group it started, after verifying
+   `/proc/<pid>/exe` is the test binary; never kills by name. Raw output and
+   conditions are preserved under `build/bench/runs/<UTC ts>-idle-rss/`
+   (`idle_rss.txt`, `CONDITIONS.txt`, `voicegod.log`). The per-run test dir
+   under `/tmp/user/1000/voicego-test/` is removed unless `--keep` /
+   `VOICEGO_RSS_KEEP=1`.
+
+Exit `0` pass, `1` budget failure, `2` usage/startup error.
+
+### Make bench targets
+
+```bash
+make -n bench                          # dry-run the commands
+make bench                             # micro + e2e; unique run dir, ~1-3 min
+make bench-gate                        # fresh bench + scripts/bench_gate.sh
+make bench-compare BENCH_RUN_DIR=build/bench/runs/<UTC ts>
+make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
+                    BENCH_BASELINE_DST=docs/reports/bench-baselines/<date>
+```
+
+- `make bench` runs `bench-micro` (`-p 1`, `-run '^$'`, `-bench=.`,
+  `-benchmem -benchtime=200ms -count=5 -timeout=2m` over
+  `BENCH_MICRO_PKGS`) then `bench-e2e` (`-p 1`, `-run '^$'`,
+  `-bench='BenchmarkSynthFirstChunk|BenchmarkE2EFirstChunkLatency|BenchmarkMTLS_SpeakToBegin'`,
+  `-benchmem -benchtime=500ms -count=3 -timeout=4m` over `BENCH_E2E_PKGS`),
+  wrapped in `scripts/with_test_tmp.sh` and an outer
+  `timeout -k 5s $(BENCH_TIMEOUT)` (default `5m`). Outputs are written to
+  `build/bench/runs/<UTC ts>/{micro,e2e}.txt`, optional
+  `{micro,e2e}.stderr.txt`, and `CONDITIONS.txt`; the timestamped directory is
+  never reused automatically, so failed runs are kept alongside reruns.
+  Note: Go's `go test -timeout` stops its alarm before running benchmarks
+  (`testing/testing.go` calls `stopAlarm()` before `runBenchmarks`), so the
+  outer `timeout` is the real bound for a hanging benchmark. `go test` also
+  merges test-binary stderr (go-plugin logs) into stdout, which can interleave
+  mTLS benchmark result lines; `bench_gate.sh` reassembles continuation lines.
+  The current baseline is provisional (dirty `feat/latency-gates` tree, shared
+  powersave host): `BenchmarkE2EFirstChunkLatency` now subscribes to
+  notifications after HELLO and sets a read deadline, so it completes and is
+  present in `e2e.txt`. The pre-fix capture is preserved under
+  `docs/reports/bench-baselines/2026-12-19/pre-fix-20261219T081533Z/`; see
+  `docs/reports/bench-baselines/2026-12-19/NOTES.md`. Run `make bench` only
+  on a quiet host: concurrent compilation/tests on the shared host can make
+  every benchmark 1.5–2x slower and fail the relative gates.
+- `bench-gate` depends on `bench` and compares the fresh run against
+  `BENCH_BASELINE` (default `docs/reports/bench-baselines/2026-12-19`).
+- `bench-baseline` is an explicit, non-automatic promotion of a named run
+  directory; it requires orchestrator approval and refuses to overwrite an
+  existing baseline directory.
+- `BENCH_RUN_DIR`, `BENCH_BASELINE`, `BENCH_MICRO_PKGS`, `BENCH_E2E_PKGS`,
+  `BENCH_TIMEOUT`, `BENCHSTAT` are overridable from the Make command line.
