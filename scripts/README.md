@@ -26,8 +26,12 @@ scripts/with_test_tmp.sh go test -shuffle=on ./...
 
 The Makefile's `test`, `race`, `ctest`, `real-prereq-tests`,
 `real-headless-tests`, `client-conformance`, `fuzz-smoke` and `bench` targets
-use it automatically (`TEST_TMP_ROOT` overrides the parent dir). Set
-`VOICEGO_TEST_KEEP_TMP=1` to keep the directory for debugging.
+use it automatically (`TEST_TMP_ROOT` overrides the parent dir; the Makefile
+passes it to the script as `VOICEGO_TEST_TMP_ROOT`). Set
+`VOICEGO_TEST_KEEP_TMP=1` to keep the directory for debugging. The CI and
+release workflows set `TEST_TMP_ROOT=/tmp/vg` because GitHub-hosted runner
+work-tree paths (`/home/runner/work/.../build/tmp/xx`) exceed the 31-char
+limit; local runs keep the `build/tmp` default.
 
 ## `clean_test_tmp.sh`
 
@@ -56,8 +60,11 @@ Static verification of `contrib/systemd/voicegod.service`,
 documented paths/shutdown semantics in `contrib/systemd/README.md`,
 `docs/DEPLOYMENT.md` and `docs/CONFIG.md`. It never starts a daemon or a unit;
 when `systemd-analyze` is installed it also runs a syntax-only `verify`
-(tolerating the pre-install missing-ExecStart-binary warning). Wired into
-`make systemd-units` and `make gate`.
+(tolerating only benign pre-install/runner warnings: missing ExecStart
+binary, non-strict user/group names, removed-option notices from dependency
+units such as `CPUAccounting=`, and man-page verification failures). Any
+other output still fails the check. Wired into `make systemd-units` and
+`make gate`.
 
 ## `verify_ldd.sh` and `build_verify_ldd.sh`
 
@@ -267,8 +274,10 @@ default `-pgo=auto` uses `default.pgo` when present; `-pgo=off` disables it.
 
 ## CI workflow (`.github/workflows/ci.yml`)
 
-Authored for the GitHub repository `Ravino/voicego`; it has **not** been run on
-GitHub-hosted runners here. Jobs: `build-vet-fmt` (`go mod download` before
+Authored for the GitHub repository `Ravino/voicego`. The workflow sets
+`TEST_TMP_ROOT=/tmp/vg` (and `VOICEGO_TEST_TMP_ROOT=/tmp/vg`) at workflow env
+level so GitHub runner work-tree paths never push AF_UNIX test sockets over
+the 107-byte limit. Jobs: `build-vet-fmt` (`go mod download` before
 `go mod verify`, stub build, `CGO_ENABLED=0` build, vet, fmt-check,
 `make systemd-units`, `make clean-tmp-regression`), `test` (`make test` +
 `make race`, `GOMAXPROCS=6`), `ctest` (apt installs `pkg-config
@@ -825,8 +834,12 @@ jammy's `librhvoice-core4` — never hardcode `librhvoice-core10`, which is
 Debian 13 only; per-release runtime package notes live in packaging/docs),
 `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`, `patchelf` and
 `bzip2`. UPX 4.2.4 is downloaded from the official release tarball and
-verified by SHA-256; this pinned binary is the release build tool (jammy's
+verified by SHA-256; the workflow also checks `upx --version` case-insensitively
+for the exact `4.2.4` token (`upx 4.2.4` is lowercase on UPX 4.x), invoked
+with `env -u UPX`. This pinned binary is the release build tool (jammy's
 distro `upx-ucl` 3.96-3 may work for ad-hoc packing, but CI does not use it).
+The workflow sets `TEST_TMP_ROOT`/`VOICEGO_TEST_TMP_ROOT` to `/tmp/vg` and
+`RELEASE_CHECK_ROOT` to `/tmp/vg/rc` for short AF_UNIX socket paths.
 `scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) builds all four
 real engines, normalizes piper's RUNPATH via `patchelf`, generates a CycloneDX
 SBOM via `scripts/gen_sbom.sh`, verifies the tarball and .deb with
