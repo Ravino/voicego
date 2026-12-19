@@ -14,6 +14,8 @@ was run in this pass). It does not patch the Orca package.
 
 ## Install
 
+From the source tree:
+
 ```bash
 mkdir -p ~/.local/share/orca
 
@@ -21,6 +23,22 @@ cp contrib/orca/voicegofactory.py ~/.local/share/orca/voicegofactory.py
 cp contrib/orca/orca-customizations.py ~/.local/share/orca/orca-customizations.py
 # If you already have an orca-customizations.py, merge the body manually.
 ```
+
+From an installed package, the add-on files and this README are shipped in
+the documentation directory — `/usr/share/doc/voicego/orca/` for the `.deb`
+(or `--system` tarball install), or `~/.local/share/doc/voicego/orca/` for a
+per-user tarball install (`$PREFIX/share/doc/voicego/orca/` for a custom
+prefix):
+
+```bash
+mkdir -p ~/.local/share/orca
+cp /usr/share/doc/voicego/orca/voicegofactory.py ~/.local/share/orca/
+cp /usr/share/doc/voicego/orca/orca-customizations.py ~/.local/share/orca/
+# merge orca-customizations.py if you already have one
+```
+
+Installation, engine selection, and systemd setup for the packages are
+covered in [`docs/INSTALL.md`](../../docs/INSTALL.md).
 
 Restart Orca:
 
