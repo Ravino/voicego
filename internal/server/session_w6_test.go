@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"voicego/internal/ssip"
-	"voicego/internal/types"
 )
 
 // TestSessionReader_AcceptsLargeSPEAKLine sends a SPEAK whose single-line data
@@ -228,12 +227,12 @@ func TestSession_EnqueueWrite_DropLogRateLimited(t *testing.T) {
 	<-drainDone
 }
 
-// TestSession_CriticalWriteDropsAccountedSeparately proves that a saturated
-// writer queue distinguishes terminal-frame drops (END/CANCELED and
-// binary-session ERR-via-OnError) from advisory drops (BEGIN/INDEX_MARK/mid-reply). The advisory
-// counter sees ALL drops; the critical counter sees only the priority-
-// critical subset. This is the say_all-killer detector: non-zero critical
-// counts mean a client lost a completion notification.
+// TestSession_CriticalWriteDropsAccountedSeparately proves two things:
+// (1) a saturated writer distinguishes terminal-frame drops (critical) from
+// advisory drops, and (2) C-7: the first dropped critical frame (reply /
+// 225 / END / CANCELED / 5xx) poisons the session and closes the connection
+// after a bounded drain so the peer observes EOF instead of hanging on a
+// missing terminal frame.
 func TestSession_CriticalWriteDropsAccountedSeparately(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	frames := f.readFrames(t.Context())
@@ -252,50 +251,38 @@ func TestSession_CriticalWriteDropsAccountedSeparately(t *testing.T) {
 	// fills, its goroutine stops draining the pipe, the writer goroutine
 	// stops draining writeCh, and writeCh (cap writeChCap = 512) fills.
 
-	// Mix 4096 advisory BEGINs with 1024 critical ENDs interleaved. Use
-	// markActive first so takeActive (inside OnEnd) does not early-return.
+	// First saturate with advisory BEGINs only. Advisory drops are counted
+	// but must NOT close the session (ordinary events may be dropped under
+	// pressure).
 	const advisoryBurst = 4096
-	const criticalBurst = 1024
-	for i := 0; i < criticalBurst; i++ {
-		f.sess.markActive(types.MessageID(i + 1))
-	}
 	for i := 0; i < advisoryBurst; i++ {
 		f.sess.event(ssip.CodeEventBegin, uint64(i), uint64(f.sess.id), "")
 	}
-	for i := 0; i < criticalBurst; i++ {
-		f.sess.OnEnd(types.MessageID(i + 1))
-	}
-
 	advisoryDropped := f.sess.WritesDropped()
-	criticalDropped := f.sess.CriticalWritesDropped()
-
-	// The vast majority of the 5120-event combined burst dropped (writeCh
-	// cap 512 + a few hundred slack). Most of those drops are advisory;
-	// criticalDropped must be > 0 (some ENDs landed after the channel
-	// filled) AND criticalDropped <= advisoryDropped (advisory counts
-	// EVERY drop; critical is a subset).
-	if criticalDropped == 0 {
-		t.Fatalf("CriticalWritesDropped=0 after %d ENDs against a saturated writer; "+
-			"the critical-drop path is broken", criticalBurst)
+	if advisoryDropped == 0 {
+		t.Fatalf("advisory burst did not exercise the drop path (cap=%d)", cap(f.sess.writeCh))
 	}
-	if criticalDropped > advisoryDropped {
-		t.Fatalf("CriticalWritesDropped=%d > WritesDropped=%d (critical must be a subset of total)",
-			criticalDropped, advisoryDropped)
-	}
-	if advisoryDropped+uint64(cap(f.sess.writeCh))+1024 < uint64(advisoryBurst+criticalBurst) {
-		t.Fatalf("WritesDropped=%d too low for %d-event burst against cap %d",
-			advisoryDropped, advisoryBurst+criticalBurst, cap(f.sess.writeCh))
+	select {
+	case <-f.sess.writeClose:
+		t.Fatal("advisory-only writer drops must not close the session")
+	default:
 	}
 
-	// Cleanup: drain pipe, close client, join session.
-	drainDone := make(chan struct{})
-	go func() {
-		defer close(drainDone)
-		_, _ = io.Copy(io.Discard, f.client)
-	}()
-	_ = f.client.Close()
+	// Now emit one critical END against the saturated queue: it drops, bumping
+	// the critical counter, and triggers the poisoned-session close.
+	f.sess.markActive(1)
+	f.sess.OnEnd(1)
+
+	if got := f.sess.CriticalWritesDropped(); got != 1 {
+		t.Fatalf("CriticalWritesDropped=%d, want 1 (the first critical drop poisons the writer)", got)
+	}
+	if got := f.sess.WritesDropped(); got != advisoryDropped+1 {
+		t.Fatalf("WritesDropped=%d, want advisory %d + 1 critical drop", got, advisoryDropped)
+	}
+	// The session's auto-close must tear down the connection even though the
+	// client never reads (bounded drain, then close). run's deferred cleanup
+	// exits once the connection closes.
 	waitClosed(t, done, 3*time.Second)
-	<-drainDone
 }
 
 // warnCountHandler is a minimal slog.Handler that counts records at WARN+ for
