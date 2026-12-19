@@ -76,6 +76,13 @@ concurrency:
 env:
   GOTOOLCHAIN: local
   GOMAXPROCS: "6"
+  # Keep hermetic test/release-check scratch paths short on the hosted runner:
+  # GitHub's /home/runner/work/... prefix would push AF_UNIX sockets past the
+  # 107-byte limit. Each job is a fresh VM, so a fixed root is safe; the local
+  # default build/tmp is unchanged.
+  TEST_TMP_ROOT: /tmp/vg
+  VOICEGO_TEST_TMP_ROOT: /tmp/vg
+  RELEASE_CHECK_ROOT: /tmp/vg/rc
 
 jobs:
   release:
@@ -176,8 +183,11 @@ jobs:
           printf '%s  %s\n' "${upx_sha256}" "build/tools/${upx_tar}" | sha256sum -c -
           tar -xJf "build/tools/${upx_tar}" -C build/tools
           upx_dir="${PWD}/build/tools/upx-${upx_ver}-amd64_linux"
-          env -u UPX "${upx_dir}/upx" --version | sed -n '1,2p'
-          env -u UPX "${upx_dir}/upx" --version | grep -q "UPX ${upx_ver}" || {
+          upx_out="$(env -u UPX "${upx_dir}/upx" --version)"
+          printf '%s\n' "${upx_out}" | sed -n '1,2p'
+          # UPX prints "upx 4.2.4" (lowercase) on 4.x; match case-insensitively
+          # and require the exact version token (not a prefix like 4.2.40).
+          grep -Eqi '^upx[[:space:]]+4\.2\.4([[:space:]]|$)' <<< "${upx_out}" || {
             echo "unexpected upx version" >&2; exit 1;
           }
           echo "${upx_dir}" >> "${GITHUB_PATH}"

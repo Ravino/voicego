@@ -12,8 +12,10 @@
 #     DirectoryMode, RemoveOnStop, no PartOf)
 #   - socket drop-in keys (Requires/After/RuntimeDirectoryPreserve)
 #   - docs describe the actual socket/profile paths and shutdown semantics
-#   - optional `systemd-analyze verify` syntax check when installed (missing
-#     ExecStart binary warnings are tolerated because the gate runs pre-install)
+#   - optional `systemd-analyze verify` syntax check when installed. Benign
+#     pre-install/runner warnings are tolerated (missing ExecStart binary,
+#     strict user/group name notices, removed-option notices from other units,
+#     man-page verification commands); real unit errors still fail.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -128,12 +130,15 @@ verify_unit() {
     fi
     # Pre-install on the gate host the ExecStart binary may not exist and the
     # login user/group name may be non-strict; ignore only those benign lines.
+    # Ubuntu runners may also warn about removed options in dependency units
+    # (e.g. CPUAccounting=) or fail to render man pages referenced by them.
     bad=$(printf '%s\n' "$out" | grep -Ev \
-        '^Accepting user/group name .* does not match strict user/group name rules\.$|^[^:]+: Command .* is not executable: No such file or directory$' || true)
+        '^Accepting user/group name .* does not match strict user/group name rules\.$|^([^:]+: )?Command .* is not executable: No such file or directory$|^([^:]+(:[0-9]+)?: )?Support for option [A-Za-z0-9_]+= has been removed and it is ignored\.?$|^[^:]+: Command ['"'"'"]man .*['"'"'"] failed with code [0-9]+$' || true)
     if [ -n "$bad" ]; then
         echo "$bad" >&2
         return 1
     fi
+    return 0
 }
 verify_unit "$svc" || { note_fail "systemd-analyze verify failed for $svc"; }
 verify_unit "$sock" || { note_fail "systemd-analyze verify failed for $sock"; }

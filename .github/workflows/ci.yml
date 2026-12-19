@@ -61,6 +61,13 @@ env:
   # Bound test parallelism on small shared runners (matches the local budget
   # rule used for heavy voicego test runs).
   GOMAXPROCS: "6"
+  # GitHub-hosted work-tree paths are too long for AF_UNIX test sockets
+  # (/home/runner/work/.../build/tmp/xx > 31 chars). Each job runs on its own
+  # VM, so a fixed short scratch root is safe; the local default build/tmp is
+  # unchanged. TEST_TMP_ROOT is read by the Makefile, VOICEGO_TEST_TMP_ROOT by
+  # the test scripts directly.
+  TEST_TMP_ROOT: /tmp/vg
+  VOICEGO_TEST_TMP_ROOT: /tmp/vg
 
 jobs:
   build-vet-fmt:
