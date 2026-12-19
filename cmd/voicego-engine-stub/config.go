@@ -52,6 +52,12 @@ type Config struct {
 	// Parsed as a Go duration string ("500ms"). Default 500ms.
 	FirstChunkDelay string `toml:"first_chunk_delay"`
 
+	// StartMarker: optional file path (test synchronization only). When set,
+	// Synthesize creates/truncates it at entry before any mode delay/chunk, so
+	// a test can deterministically wait until an utterance is in flight before
+	// issuing STOP/CANCEL. Best-effort; never changes synthesis behaviour.
+	StartMarker string `toml:"start_marker"`
+
 	// ErrorCode: for mode=error_synth, the gRPC status code name to return
 	// ("INTERNAL", "INVALID_ARGUMENT", "UNAVAILABLE", ...). Default "INTERNAL".
 	ErrorCode string `toml:"error_code"`
@@ -149,6 +155,7 @@ type parsed struct {
 	mode            string
 	crashOnSynthN   int
 	firstChunkDelay time.Duration
+	startMarker     string
 	errorCode       string
 	sampleRate      uint32
 	channels        uint32
@@ -204,6 +211,7 @@ func (c Config) normalize() (*parsed, error) {
 		reentrant:       boolOr(c.Reentrant, true),
 		supportsCancel:  boolOr(c.SupportsCancel, true),
 		name:            orDefault(c.Name, defaultEngineName()),
+		startMarker:     c.StartMarker,
 		crashMarker:     c.CrashMarker,
 		hangOnShutdown:  c.HangOnShutdown,
 		defaultVoice:    c.DefaultVoice,
