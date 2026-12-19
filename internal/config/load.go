@@ -149,6 +149,16 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		root.Server.MetricsIntervalDur = DefaultMetricsInterval
 	}
 
+	// Sink prewarm defaults: presence-aware boolean defaulting to true, and a
+	// requested device-open rate defaulting to 22050 Hz when 0/unset.
+	root.Server.SinkPrewarmSet = md.IsDefined("server", "sink_prewarm")
+	if !root.Server.SinkPrewarmSet {
+		root.Server.SinkPrewarm = true
+	}
+	if root.Server.SinkPrewarmRateHz == 0 {
+		root.Server.SinkPrewarmRateHz = DefaultSinkPrewarmRateHz
+	}
+
 	// Default the plain-TCP admission policy when unset. "loopback_only" is
 	// the safe default (accept only local peers). Validate enforces the
 	// enum membership and the subnets-non-empty rule.
