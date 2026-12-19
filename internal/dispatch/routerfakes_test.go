@@ -136,23 +136,26 @@ type FakeSynthClient struct {
 	StreamErr     error // returned AFTER the chunks (→ 502 unless CANCELLED)
 	SynthErr      error // Synthesize itself fails immediately
 
-	mu         sync.Mutex
-	synthSeen  []*enginev1.SynthRequest
-	cancelSeen []string
-	active     sync.WaitGroup
+	mu          sync.Mutex
+	synthCount  int
+	lastSynth   *enginev1.SynthRequest
+	cancelCount int
+	active      sync.WaitGroup
 }
 
 // Synthesize implements SynthClient.
 func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthRequest) (SynthStream, error) {
 	c.mu.Lock()
-	c.synthSeen = append(c.synthSeen, req)
+	c.synthCount++
+	c.lastSynth = req
 	if c.SynthErr != nil {
 		err := c.SynthErr
 		c.mu.Unlock()
 		return nil, err
 	}
-	chunks := make([]*enginev1.AudioChunk, len(c.Chunks))
-	copy(chunks, c.Chunks)
+	// Chunks are immutable after construction, so the pump shares the backing
+	// array instead of copying it on every Synthesize call.
+	chunks := c.Chunks
 	gate := c.GateChan
 	delay := c.PerChunkDelay
 	streamErr := c.StreamErr
@@ -197,14 +200,14 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 func (c *FakeSynthClient) SynthCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.synthSeen)
+	return c.synthCount
 }
 
 // Cancel implements SynthClient. It records the utteranceID for
 // assertions and always returns nil (the fake plugin always accepts).
 func (c *FakeSynthClient) Cancel(_ context.Context, utteranceID string) error {
 	c.mu.Lock()
-	c.cancelSeen = append(c.cancelSeen, utteranceID)
+	c.cancelCount++
 	c.mu.Unlock()
 	return nil
 }
@@ -213,16 +216,13 @@ func (c *FakeSynthClient) Cancel(_ context.Context, utteranceID string) error {
 func (c *FakeSynthClient) CancelCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.cancelSeen)
+	return c.cancelCount
 }
 
 func (c *FakeSynthClient) LastRequest() *enginev1.SynthRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.synthSeen) == 0 {
-		return nil
-	}
-	return c.synthSeen[len(c.synthSeen)-1]
+	return c.lastSynth
 }
 
 type recvItem struct {
