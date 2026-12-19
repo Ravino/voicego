@@ -78,7 +78,7 @@ func TestAchievedParamsLoggedInfo(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)
@@ -141,7 +141,7 @@ func TestAchievedParamsLoggedWarnOnMismatch(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)
