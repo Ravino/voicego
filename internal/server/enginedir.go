@@ -97,6 +97,37 @@ type EngineCatalogSnapshot struct {
 	VoiceLangsByName map[string]map[string]struct{}
 	VoiceNameToLang  map[string]string
 	LanguageSet      map[string]struct{}
+
+	// ProtocolMinor and Caps are the plugin's advertised EngineInfo version
+	// and capability bits, projected so SPEAK-time resolution can decide
+	// whether the engine itself can resolve VOICE_TYPE. Both are zero/nil for
+	// a never-spawned lazy engine (and for fixtures that do not set them);
+	// supportsVoiceType treats that unknown state as delegated to the plugin
+	// to preserve historical behaviour.
+	ProtocolMinor uint32
+	Caps          *enginev1.Capabilities
+}
+
+// supportsVoiceType reports whether the host should leave Voice empty and let
+// the plugin resolve a symbolic VOICE_TYPE itself. That requires ProtocolMinor
+// >= 2 and Capabilities.supports_voice_type; when no EngineInfo metadata is
+// known yet (lazy engine / zero fixture) it returns true so the historical
+// delegation behaviour is preserved. An older plugin or an engine that does
+// not implement voice_type returns false so the host applies its language /
+// default voice tier instead.
+func (c EngineCatalogSnapshot) supportsVoiceType() bool {
+	if c.ProtocolMinor == 0 && c.Caps == nil {
+		return true
+	}
+	return c.ProtocolMinor >= 2 && c.GetCaps().GetSupportsVoiceType()
+}
+
+// GetCaps is a nil-safe accessor for the projected capability bits.
+func (c EngineCatalogSnapshot) GetCaps() *enginev1.Capabilities {
+	if c.Caps == nil {
+		return nil
+	}
+	return c.Caps
 }
 
 // voicesForLanguage returns the snapshot's voices whose Language matches code
