@@ -51,6 +51,16 @@ const DefaultTCPIdleTimeout = time.Hour
 // logging.
 const DefaultMetricsInterval = 60 * time.Second
 
+// DefaultSinkPrewarmRateHz is the requested device-open sample rate for
+// startup sink prewarm when [server].sink_prewarm_rate_hz is unset or 0.
+const DefaultSinkPrewarmRateHz = 22050
+
+// Allowed range for [server].sink_prewarm_rate_hz.
+const (
+	MinSinkPrewarmRateHz = 8000
+	MaxSinkPrewarmRateHz = 192000
+)
+
 // DefaultRevokedCheckInterval is the periodic revoked-set reload interval when
 // [mtls].revoked_check_interval is unset.
 const DefaultRevokedCheckInterval = 5 * time.Minute
@@ -378,6 +388,17 @@ type ServerSection struct {
 	// MetricsIntervalSet records whether MetricsInterval was present in the
 	// TOML, so an explicit "0s" is distinguishable from unset.
 	MetricsIntervalSet bool `toml:"-"`
+	// SinkPrewarm enables asynchronous prewarm of the [defaults].output_module
+	// sink at startup. Presence-aware: absent defaults to true; an explicit
+	// false restores pure lazy open.
+	SinkPrewarm bool `toml:"sink_prewarm"`
+	// SinkPrewarmSet records whether SinkPrewarm was present in the TOML, so
+	// the true default is applied only when the key was absent.
+	SinkPrewarmSet bool `toml:"-"`
+	// SinkPrewarmRateHz is the requested device-open sample rate for prewarm
+	// (mono S16LE). 0/unset selects DefaultSinkPrewarmRateHz (22050); explicit
+	// values must be within MinSinkPrewarmRateHz..MaxSinkPrewarmRateHz.
+	SinkPrewarmRateHz int `toml:"sink_prewarm_rate_hz"`
 }
 
 // DefaultsSection mirrors the [defaults] table of the root config.
