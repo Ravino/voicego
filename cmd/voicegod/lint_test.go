@@ -195,3 +195,20 @@ func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 	}
 	return lintFixture{rootPath: rootPath}
 }
+
+// TestLint_ClaimsActivationBeforeBoot verifies --lint runs the same socket
+// activation preparation as the normal startup path before any eager engine
+// can spawn (MF-1/I-P4 nit).
+func TestLint_ClaimsActivationBeforeBoot(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+	})
+	t.Setenv("LISTEN_FDS", "not-a-number")
+	t.Setenv("LISTEN_PID", "")
+	err := lintConfig(f.rootPath)
+	if err == nil || !strings.Contains(err.Error(), "socket activation") {
+		t.Fatalf("lintConfig err = %v, want socket activation error before boot", err)
+	}
+}
