@@ -75,6 +75,14 @@ const (
 // [mtls].min_tls_version is unset. Only "1.3" is accepted (TLS 1.3 only).
 const DefaultMinTLSVersion = "1.3"
 
+// SSIP reply-code profiles. Upstream speech-dispatcher numbers are the
+// default (C-1); "legacy" preserves the historical voicego 4xx family for one
+// release (deprecated).
+const (
+	ReplyCodeProfileUpstream = "upstream"
+	ReplyCodeProfileLegacy   = "legacy"
+)
+
 // Root is the typed shape of the root TOML config file.
 type Root struct {
 	// Server holds process-level settings (socket path, log level, pprof, queue size).
@@ -266,6 +274,10 @@ type TCPTransportSection struct {
 
 // SSIPSection mirrors the [ssip] table of the root config.
 type SSIPSection struct {
+	// ReplyCodeProfile selects the SSIP error-code numbering: "upstream"
+	// (default; speech-dispatcher msg.h numbers) or "legacy" (voicego's
+	// historical 4xx family, deprecated for one release).
+	ReplyCodeProfile string `toml:"reply_code_profile"`
 	// Limits holds the connection-count limits applied per transport.
 	Limits SSIPLimitsSection `toml:"limits"`
 }
