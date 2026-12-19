@@ -1,9 +1,6 @@
 package server
 
-import (
-	"strconv"
-	"strings"
-)
+import "strconv"
 
 // unquote strips a single pair of surrounding double quotes. If the input
 // is not doubly quoted, it is returned unchanged.
@@ -12,16 +9,6 @@ func unquote(s string) string {
 		return s[1 : len(s)-1]
 	}
 	return s
-}
-
-// scopeArg returns the lower-cased scope argument (SELF / ALL / <client_uid>)
-// from a SSIP verb's argument list. Defaults to "self" when absent. STOP and
-// CANCEL use parseCancelScope instead; PAUSE/RESUME still ignore the scope.
-func scopeArg(args []string) string {
-	if len(args) == 0 {
-		return "self"
-	}
-	return strings.ToLower(args[0])
 }
 
 // parseClampedInt parses value as a signed decimal integer and clamps it
