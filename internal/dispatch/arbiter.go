@@ -41,6 +41,14 @@ type LeaseRequest struct {
 	MessageID itypes.MessageID
 	Priority  itypes.Priority
 	Format    apitypes.PCMFormat
+
+	// cancel is an optional request-owned cancel func. When set, the arbiter
+	// uses the caller's context directly as the lease context and calls cancel
+	// to revoke the lease (preemption/abandon) instead of allocating a child
+	// context per lease. Internal to package dispatch (the triple worker sets
+	// it to the stream cancel); direct Acquire callers leave it nil and keep
+	// the historical derived-context behaviour.
+	cancel context.CancelFunc
 }
 
 // Lease is held by one triple worker for one utterance. Exactly one terminal
@@ -74,6 +82,7 @@ const (
 	residualCancelTimeout  = 2 * time.Second
 	defaultTeardownBudget  = 2 * time.Second
 	defaultAgingStep       = 5 * time.Second
+	underrunPollInterval   = time.Second // optional Diagnostics poll cadence
 )
 
 // defaultSinkBackoff doubles from 100 ms up to 2 s.
@@ -91,12 +100,14 @@ const (
 	arbReqAcquire arbReqKind = iota
 	arbReqAbandonAcquire
 	arbReqPrewarm
+	arbReqAbandonPrewarm
 	arbReqWrite
 	arbReqDrain
 	arbReqCancel
 	arbReqRelease
 	arbReqClose
-	arbReqWaiters // internal inspection: reply carries the current lease-waiter count
+	arbReqWaiters        // internal inspection: reply carries the current lease-waiter count
+	arbReqPrewarmWaiters // internal inspection: reply carries the queued prewarm count
 )
 
 type arbReply struct {
@@ -136,6 +147,7 @@ type prewarmWaiter struct {
 	admittedAt time.Time
 	ctx        context.Context
 	done       chan error
+	abandonAck chan struct{}
 	cancelled  atomic.Bool
 }
 
@@ -214,6 +226,7 @@ type execCmd struct {
 	ctx    context.Context
 	chunk  apisink.AudioChunk
 	done   chan error
+	op     *deviceOp // supplied for lease ops so the executor can reply directly on success
 }
 
 type deviceOp struct {
@@ -223,6 +236,7 @@ type deviceOp struct {
 	chunk     apisink.AudioChunk
 	lease     *sinkLease
 	internal  bool
+	replied   int32 // atomic: 1 when this op's caller has been answered exactly once
 	reply     chan arbReply
 	ctxCancel context.CancelFunc
 	onClose   func(error)
@@ -238,8 +252,15 @@ type sinkOpenAttempt struct {
 	// factory is configured). When false the instance is the caller-supplied
 	// configed plugin reused for every open because no factory exists; a
 	// failed Open must NOT close it (the next retry reuses the same instance).
-	owned    bool
-	resultCh chan error
+	owned bool
+	// startedAt is the monotonic wall-clock time the Open attempt began; used
+	// for the sink_open duration histogram and open log lines.
+	startedAt time.Time
+	// prewarmOnly reports that the attempt started with no live lease waiter
+	// (it was initiated solely for a prewarm). Its failure must not arm the
+	// lazy-open backoff unless a live SPEAK waiter joined during the attempt.
+	prewarmOnly bool
+	resultCh    chan error
 }
 
 type lateOpenResult struct {
@@ -285,39 +306,48 @@ type outputArbiter struct {
 	handle             apisink.Plugin
 	format             apitypes.PCMFormat
 	streamConfigurable bool
-	achieved           apisink.AchievedParams
-	used               bool
-	failures           int
-	nextTry            time.Time
-	lastErr            error
-	opening            *sinkOpenAttempt
-	openTimer          *time.Timer
-	lateOpens          int
-	lateAt             time.Time
-	waiters            []*leaseWaiter
-	prewarms           []*prewarmWaiter
-	active             *sinkLease
-	barrier            *sinkLease
-	broken             bool
-	brokenCause        error
-	handleClosing      bool
-	closeDeadline      time.Time
-	closeTimer         *time.Timer
-	closing            bool
-	closed             bool
-	closeWaiters       []chan arbReply
-	closeErrors        []error
-	closeGen           uint64
-	stuck              bool
-	opStuck            bool
-	opQueue            []*deviceOp
-	curOp              *deviceOp
-	curDone            chan error
-	curCtxDone         <-chan struct{}
-	wedgeTimer         *time.Timer
-	wedgeArmed         bool
-	nextSeq            uint64
-	nextAttempt        uint64
+	// prewarmedUnused marks a handle opened by a prewarm-only attempt that has
+	// not been leased yet. A live request whose channel count/encoding cannot
+	// use it discards it and opens lazily at its own format, preserving the
+	// lazy-open behavior for non-mono/non-S16LE engines.
+	prewarmedUnused bool
+	achieved        apisink.AchievedParams
+	used            bool
+	failures        int
+	nextTry         time.Time
+	lastErr         error
+	opening         *sinkOpenAttempt
+	openTimer       *time.Timer
+	lateOpens       int
+	lateAt          time.Time
+	waiters         []*leaseWaiter
+	prewarms        []*prewarmWaiter
+	active          *sinkLease
+	barrier         *sinkLease
+	broken          bool
+	brokenCause     error
+	handleClosing   bool
+	closeDeadline   time.Time
+	closeTimer      *time.Timer
+	closing         bool
+	closed          bool
+	closeWaiters    []chan arbReply
+	closeErrors     []error
+	closeGen        uint64
+	stuck           bool
+	opStuck         bool
+	opQueue         []*deviceOp
+	opFree          []*deviceOp // control-goroutine-owned deviceOp reuse list
+	curOp           *deviceOp
+	curDone         chan error
+	execResult      chan error // single reusable exec-result channel (one op in flight)
+	curCtxDone      <-chan struct{}
+	wedgeTimer      *time.Timer
+	wedgeArmed      bool
+	nextSeq         uint64
+	nextAttempt     uint64
+	healthTicker    *time.Ticker
+	lastUnderruns   uint64
 }
 
 func newOutputArbiter(d *Dispatcher, module string, cfg apisink.Config, plugin apisink.Plugin, logger *slog.Logger, ctx context.Context) *outputArbiter {
@@ -353,6 +383,8 @@ func newOutputArbiter(d *Dispatcher, module string, cfg apisink.Config, plugin a
 		agingStep:      aging,
 		reqCh:          make(chan arbRequest),
 		execCh:         make(chan execCmd, 1),
+		execResult:     make(chan error, 1),
+		opQueue:        make([]*deviceOp, 0, 4),
 		lateCh:         make(chan lateOpenResult),
 		controlStop:    make(chan struct{}),
 		execDone:       make(chan struct{}),
@@ -389,6 +421,15 @@ func (a *outputArbiter) execLoop() {
 				err = cmd.handle.Close()
 			}
 		}()
+		// On success, answer the waiting lease op straight from the executor so
+		// the worker wakes without waiting for a control-goroutine handoff.
+		// The atomic replied flag guarantees exactly one reply even if a wedge
+		// timeout already answered the caller; errors stay on the control path.
+		if cmd.op != nil && err == nil && cmd.op.reply != nil {
+			if atomic.CompareAndSwapInt32(&cmd.op.replied, 0, 1) {
+				sendReply(cmd.op.reply, arbReply{})
+			}
+		}
 		cmd.done <- err
 	}
 }
@@ -402,10 +443,9 @@ func (a *outputArbiter) Acquire(ctx context.Context, req LeaseRequest) (Lease, e
 	}
 	a.ensureStarted()
 	w := &leaseWaiter{
-		req:        req,
-		ctx:        ctx,
-		done:       make(chan arbReply, 1),
-		abandonAck: make(chan struct{}),
+		req:  req,
+		ctx:  ctx,
+		done: make(chan arbReply, 1),
 	}
 	msg := arbRequest{kind: arbReqAcquire, ctx: ctx, req: req, waiter: w}
 	select {
@@ -427,10 +467,15 @@ func (a *outputArbiter) Acquire(ctx context.Context, req LeaseRequest) (Lease, e
 		return r.lease, nil
 	case <-ctx.Done():
 		w.cancelled.Store(true)
+		// The abandon acknowledgement is only needed on this rare cancellation
+		// path; assigning it before the channel send publishes it to the
+		// control goroutine (channel send happens-before receive).
+		ack := make(chan struct{})
+		w.abandonAck = ack
 		select {
 		case a.reqCh <- arbRequest{kind: arbReqAbandonAcquire, waiter: w}:
 			select {
-			case <-w.abandonAck:
+			case <-ack:
 			case <-a.done:
 			}
 		case <-a.done:
@@ -455,12 +500,15 @@ func (a *outputArbiter) Prewarm(ctx context.Context, module string, format apity
 	}
 	a.ensureStarted()
 	pw := &prewarmWaiter{
-		format: format,
-		ctx:    ctx,
-		done:   make(chan error, 1),
+		format:     format,
+		ctx:        ctx,
+		done:       make(chan error, 1),
+		abandonAck: make(chan struct{}),
 	}
 	select {
 	case a.reqCh <- arbRequest{kind: arbReqPrewarm, ctx: ctx, format: format, prewarm: pw}:
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-a.done:
 		return ErrShutdown
 	}
@@ -469,6 +517,16 @@ func (a *outputArbiter) Prewarm(ctx context.Context, module string, format apity
 		return err
 	case <-ctx.Done():
 		pw.cancelled.Store(true)
+		// Tell the control goroutine to drop the waiter now rather than
+		// leaving a stale entry until the next open/close event.
+		select {
+		case a.reqCh <- arbRequest{kind: arbReqAbandonPrewarm, prewarm: pw}:
+			select {
+			case <-pw.abandonAck:
+			case <-a.done:
+			}
+		case <-a.done:
+		}
 		return ctx.Err()
 	case <-a.done:
 		return ErrShutdown
@@ -515,11 +573,37 @@ func (a *outputArbiter) waitersCount() int {
 	}
 }
 
+// prewarmsCount returns the number of queued prewarm waiters. Internal test
+// inspection helper; synchronises through the control goroutine.
+func (a *outputArbiter) prewarmsCount() int {
+	a.ensureStarted()
+	reply := make(chan arbReply, 1)
+	select {
+	case a.reqCh <- arbRequest{kind: arbReqPrewarmWaiters, reply: reply}:
+	case <-a.done:
+		return -1
+	}
+	select {
+	case r := <-reply:
+		return r.count
+	case <-a.done:
+		return -1
+	}
+}
+
+// arbReplyPool recycles the one-shot reply channels used by lease Write/Drain/
+// Cancel operations. Each operation receives exactly one reply; the wedged-op
+// path marks deviceOp.replied so a late executor result never double-sends into
+// a recycled channel.
+var arbReplyPool = sync.Pool{
+	New: func() any { return make(chan arbReply, 1) },
+}
+
 func (a *outputArbiter) leaseOp(l *sinkLease, kind arbReqKind, chunk apisink.AudioChunk, ctx context.Context) error {
 	if ctx == nil {
 		ctx = l.ctx
 	}
-	reply := make(chan arbReply, 1)
+	reply := arbReplyPool.Get().(chan arbReply)
 	req := arbRequest{kind: kind, lease: l, chunk: chunk, ctx: ctx, reply: reply}
 	// Write and Drain observe both the caller context and the lease context
 	// (cancelled on preemption/cancel/shutdown); Cancel must still reach the
@@ -535,6 +619,7 @@ func (a *outputArbiter) leaseOp(l *sinkLease, kind arbReqKind, chunk apisink.Aud
 		}
 		select {
 		case r := <-reply:
+			arbReplyPool.Put(reply)
 			return r.err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -553,6 +638,7 @@ func (a *outputArbiter) leaseOp(l *sinkLease, kind arbReqKind, chunk apisink.Aud
 	}
 	select {
 	case r := <-reply:
+		arbReplyPool.Put(reply)
 		return r.err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -561,6 +647,38 @@ func (a *outputArbiter) leaseOp(l *sinkLease, kind arbReqKind, chunk apisink.Aud
 	case <-a.done:
 		return ErrShutdown
 	}
+}
+
+// allocDeviceOp returns a zeroed deviceOp from the arbiter's control-owned
+// reuse list (or a fresh one when empty). Only the control goroutine may call
+// it. releaseDeviceOp clears references and returns op to the list.
+func (a *outputArbiter) allocDeviceOp() *deviceOp {
+	if n := len(a.opFree); n > 0 {
+		op := a.opFree[n-1]
+		a.opFree[n-1] = nil
+		a.opFree = a.opFree[:n-1]
+		*op = deviceOp{}
+		return op
+	}
+	return new(deviceOp)
+}
+
+func (a *outputArbiter) releaseDeviceOp(op *deviceOp) {
+	if op == nil {
+		return
+	}
+	*op = deviceOp{}
+	if len(a.opFree) < 16 {
+		a.opFree = append(a.opFree, op)
+	}
+}
+
+func (a *outputArbiter) popQueuedDeviceOp() *deviceOp {
+	op := a.opQueue[0]
+	copy(a.opQueue, a.opQueue[1:])
+	a.opQueue[len(a.opQueue)-1] = nil
+	a.opQueue = a.opQueue[:len(a.opQueue)-1]
+	return op
 }
 
 func sendReply(ch chan arbReply, r arbReply) {

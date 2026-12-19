@@ -37,11 +37,16 @@ Design constraints:
   observations use only `sync/atomic` operations over pre-allocated fixed-size
   storage: no locks, map lookups or heap allocations. Snapshots and Prometheus
   encoding allocate off the request path.
-- **Fixed histogram buckets.** All three latency histograms share a fixed
-  exponential bucket set, so observations need no per-bucket allocation:
-  1 ms, 2.5 ms, 5 ms, 10 ms, 25 ms, 50 ms, 100 ms, 250 ms, 500 ms, 1 s,
-  2.5 s, 5 s, 10 s, 30 s, and `+Inf`. Observations are cumulative in
-  snapshots; negative durations clamp to zero.
+- **Fixed histogram buckets.** All latency histograms share one fixed bucket
+  set, so observations need no per-bucket allocation: 100 µs, 250 µs, 500 µs,
+  1 ms, 2.5 ms, 5 ms, 10 ms, 25 ms, 30 ms, 50 ms, 100 ms, 250 ms, 500 ms,
+  1 s, 1.5 s, 2.5 s, 5 s, 10 s, 30 s, and `+Inf`. 30 ms is the synth-start
+  target, 50 ms the first-chunk target and 1.5 s the default sink-open timeout;
+  sub-millisecond bounds resolve local queue-dwell/median samples.
+  **Dashboard note:** the added bounds (100 µs–30 ms and 1.5 s) change the
+  `le` label series of every histogram compared with the earlier 1 ms–30 s
+  set; dashboards/queries keyed on `le` must be updated (pre-1.0, documented).
+  Observations are cumulative in snapshots; negative durations clamp to zero.
 - **Approximate percentiles.** `HistogramSnapshot.Quantile(q)` returns the
   upper bound of the first bucket whose cumulative count reaches the rank,
   clamped to the observed `[min, max]`; it returns 0 for an empty histogram.
@@ -63,6 +68,35 @@ Design constraints:
 The key is presence-aware (`ServerSection.MetricsIntervalSet`): an omitted key
 selects the 60 s default, while an explicit `"0s"` disables reporting.
 `Load` parses the string into `ServerSection.MetricsIntervalDur`.
+
+### `[server].sink_prewarm` / `sink_prewarm_rate_hz`
+
+| Field | Value |
+|---|---|
+| `sink_prewarm` default | `true` when absent (`ServerSection.SinkPrewarmSet` false) |
+| Disable | explicit `sink_prewarm = false` restores lazy open |
+| `sink_prewarm_rate_hz` default | `22050` when absent or 0 |
+| Validation | explicit rate must be in `8000..192000` |
+
+Startup prewarm opens `[defaults].output_module` at mono S16LE with the
+configured rate in a rootCtx-owned, panic-recovered goroutine before `Serve`;
+readiness and `Serve` never wait for it. Only stream-configurable plugins are
+prewarmed (the plugin's `SupportsStreamConfigurable()` method is authoritative;
+disagreeing `Info().Caps` metadata is ignored), and only when the default
+engine's cached handshake catalog is known and advertises mono S16LE; lazy or
+unbooted engines and `default_format = f32le` engines log one INFO skip and
+stay lazy. Because `formatCompatible` pins channel count and sample encoding,
+an unused prewarmed handle whose channel count/encoding cannot serve the first
+live SPEAK is discarded and reopened lazily at the chunk format, preserving
+lazy-open behavior for stereo/F32LE engines. A prewarm-only Open failure logs
+WARN, counts `sink_open`/`sink_opens_fail_total` and
+`voicegod_sink_prewarm_total{result="fail"}` and does **not** arm the
+lazy-open backoff; a prewarm Open that times out consumes the late-open cap
+like a lazy timeout (next SPEAK within the 30 s grace fails fast with
+"previous open attempt still pending"). A prewarm aborted by shutdown or
+context cancellation returns `ErrShutdown`/ctx error to its caller but is not
+counted as `result="fail"` (nor as a failed open). The arbiter records all
+prewarm metrics and open durations (see §3).
 
 ### Reporter lifecycle (`cmd/voicegod/main.go`)
 
@@ -113,22 +147,33 @@ Prometheus names and log fields are emitted from the same `Snapshot()`.
 | `voicegod_requests_failed_total{class="internal"\|"engine_dead"\|"engine_excluded"\|"engine_wedge"\|"synthesize"\|"sink"\|"format_mismatch"}` | counter | `requests_failed_total`, `requests_failed_<class>_total` | Requests that ended in `OnError`, classified by dispatch error class (unknown errors count as `internal`) |
 | `voicegod_engine_restarts_total` | counter | `engine_restarts_total` | Engine restarts triggered by the dispatcher on a stream `Recv` wedge (`RestartOnWedge`) |
 | `voicegod_engine_exclusions_total` | counter | `engine_exclusions_total` | Engines observed in `StateExcluded` (boot or first-use), deduplicated per engine |
-| `voicegod_sink_opens_total{result="ok"\|"fail"}` | counter | `sink_opens_ok_total`, `sink_opens_fail_total` | Sink open attempts by outcome (dispatch sink cache) |
+| `voicegod_sink_opens_total{result="ok"\|"fail"}` | counter | `sink_opens_ok_total`, `sink_opens_fail_total` | Sink open attempts by outcome (dispatch output arbiter, including prewarm attempts) |
+| `voicegod_sink_prewarm_total{result="ok"\|"fail"}` | counter | `sink_prewarm_ok_total`, `sink_prewarm_fail_total` | Startup/explicit prewarm outcomes (a prewarm reusing an already-open compatible handle counts `ok`; shutdown/cancellation-aborted prewarms are not counted) |
+| `voicegod_sink_underruns_total` | counter | `sink_underruns_total` | Cumulative device underruns/xruns from the active sink's optional `sink.Diagnostics` interface (global across modules; sampled on the 1 s tick, on release, and once after a handle's Close to include Close-time final drains) |
 | `voicegod_audio_bytes_written_total` | counter | `audio_bytes_written_total` | PCM bytes successfully written to a sink |
 | `voicegod_queue_depth` | gauge | `queue_depth` | Requests currently queued across all triple workers |
 | `voicegod_queue_rejections_total` | counter | `queue_rejections_total` | `Enqueue` rejections because the target triple queue was full |
 
 ### Latency histograms
 
-| Prometheus metric | Log keys | Observation |
+All histograms share the fixed bucket set described in §1 and emit log keys
+`<prefix>_ms_{p50,p90,p99,min,max,sum,overflow}` plus `<prefix>_count`.
+`overflow` is the observation count above the largest finite bucket.
+
+| Prometheus metric | Log prefix | Observation |
 |---|---|---|
-| `voicegod_request_queue_dwell_seconds` | `queue_dwell_ms_p50`, `p90`, `p99`, `min`, `max`, `queue_dwell_count` | Enqueue to worker pickup, observed when a worker starts processing a request |
-| `voicegod_request_first_chunk_seconds` | `first_chunk_ms_p50`, `p90`, `p99`, `min`, `max`, `first_chunk_count` | Enqueue to the first successfully written non-empty PCM chunk (after any lazy sink open, i.e. first audio handed to the sink); recorded at most once per request even when sentence segmentation produces several segments; sink-open failures, cancelled requests and failed writes record no sample |
-| `voicegod_request_total_seconds` | `total_ms_p50`, `p90`, `p99`, `min`, `max`, `total_count` | Enqueue to completion, observed on successful completion (including empty/whitespace requests; cancelled/failed requests are not observed) |
+| `voicegod_request_queue_dwell_seconds` | `queue_dwell` | Enqueue (`t0`) to worker pickup, observed when a worker starts processing a request |
+| `voicegod_request_synth_start_seconds` | `synth_start` | `t0` to arrival of the first non-empty engine PCM chunk; at most once per request even with segmentation; recorded even if the sink later fails or the request is cancelled after PCM arrival; no sample for empty utterances or cancel-before-PCM |
+| `voicegod_request_synth_rpc_seconds` | `synth_rpc` | Just before the `Synthesize` call of the segment that produces the first PCM → that first PCM arrival; once per request alongside `synth_start` |
+| `voicegod_sink_open_seconds` | `sink_open` | One per `Open` attempt in the output arbiter (including prewarm): start of `Open` → result, error or timeout; timeout records the timeout duration; a late completion is not observed again |
+| `voicegod_request_sink_handoff_seconds` | `sink_handoff` | First non-empty PCM arrival → first successful `lease.Write` return (lease queue wait + lazy sink open + write handoff); at most once per request; no sample on open/write failure or cancel before write |
+| `voicegod_request_first_chunk_seconds` | `first_chunk` | `t0` to the first successful non-empty `lease.Write` return; at most once per request; sink-open/write failures and cancel before write record no sample. This is the real first-audio-handoff stop point; production `701 BEGIN` fires earlier on first engine PCM |
+| `voicegod_request_total_seconds` | `total` | `t0` to completion, observed on successful completion (including empty/whitespace requests; cancelled/failed requests are not observed) |
 
 Histograms are exported in Prometheus format as `<name>_bucket{le="<seconds>"}`
 (cumulative, ending in `le="+Inf"`), `<name>_sum` (seconds) and `<name>_count`.
-Log snapshot latencies are in milliseconds.
+Log snapshot latencies are in milliseconds. Quantile values are bucket
+estimates (upper bound clamped to `[min,max]`), not exact quantile math.
 
 ### Component wiring
 
@@ -138,9 +183,10 @@ Log snapshot latencies are in milliseconds.
   dispatch error class.
 - **Dispatcher** (`internal/dispatch`): queue depth (+1 on enqueue, −1 on
   pickup and on removal/cancel/drain), queue-full rejections, queue-dwell,
-  first-chunk (enqueue to first successful sink write) and total latency,
-  audio bytes written, wedge-triggered engine restarts, and sink-open outcomes
-  from the sink cache.
+  synth-start/synth-RPC/sink-handoff/first-chunk/total latency, audio bytes
+  written, wedge-triggered engine restarts, and sink-open outcomes,
+  sink-open duration, prewarm outcomes and optional sink underruns from the
+  output arbiter.
 - **Engine adapter** (`cmd/voicegod/engineadapter.go`): excluded-engine
   observations from boot inspection and `EnsureReady` failures, deduplicated
   with an `exclusionTracker`.
@@ -166,11 +212,15 @@ fields are flat key/value pairs (cumulative since process start):
   `requests_failed_format_mismatch_total`
 - `engine_restarts_total`, `engine_exclusions_total`
 - `sink_opens_ok_total`, `sink_opens_fail_total`,
-  `audio_bytes_written_total`
+  `sink_prewarm_ok_total`, `sink_prewarm_fail_total`,
+  `sink_underruns_total`, `audio_bytes_written_total`
 - `queue_depth`, `queue_rejections_total`
-- `queue_dwell_ms_{p50,p90,p99,min,max}`, `queue_dwell_count`
-- `first_chunk_ms_{p50,p90,p99,min,max}`, `first_chunk_count`
-- `total_ms_{p50,p90,p99,min,max}`, `total_count`
+- For each of `queue_dwell`, `synth_start`, `synth_rpc`, `sink_open`,
+  `sink_handoff`, `first_chunk`, `total`:
+  `<prefix>_ms_{p50,p90,p99,min,max,sum,overflow}` and `<prefix>_count`
+
+Bucket arrays are not logged (Prometheus `/metrics` remains the bucket
+source).
 
 The final shutdown snapshot uses the same format and message.
 
@@ -180,15 +230,24 @@ The final shutdown snapshot uses the same format and message.
 
 Current coverage lives in:
 - `internal/metrics/metrics_test.go` — registry, nil-safe paths, histogram
-  buckets/quantiles, Prometheus exposition and HTTP handler, log snapshot
-  fields, reporter lifecycle.
-- `internal/config/metrics_interval_test.go` — default/presence/zero,
-  malformed/empty load errors, negative validation, strict root key check.
-- `internal/dispatch/metrics_test.go` — dispatcher/triple metric recording.
+  buckets/quantiles/overflow, Prometheus exposition and HTTP handler, log
+  snapshot fields, reporter lifecycle, zero-alloc hot path.
+- `internal/config/metrics_interval_test.go` and
+  `internal/config/sink_prewarm_test.go` — defaults/presence/validation and
+  strict root key checks.
+- `internal/dispatch/metrics_test.go`, `latency_clocks_test.go`,
+  `prewarm_semantics_test.go`, `underrun_metrics_test.go` — dispatcher/triple
+  clock boundaries, prewarm failure/cancel/shutdown semantics and underrun
+  delta accounting.
 - `internal/server/metrics_test.go` — session and request counters through the
   server (SPEAK/CHAR/KEY/SOUND_ICON).
-- `cmd/voicegod/metrics_wiring_test.go` — debug mux `/metrics` routing and
-  reporter start/stop/bounded-stop lifecycle (no daemon started).
+- `cmd/voicegod/metrics_wiring_test.go`, `prewarm_wiring_test.go`,
+  `perf_gate_test.go` — debug mux `/metrics` routing, reporter lifecycle,
+  prewarm wiring decision (stream-configurable + engine-format gating) and the
+  E2E first-sink-write gate (300 samples, p99 thresholds, cold/prewarmed and
+  30 ms slow-open stop-point proof; race runs relax only the host gate).
+- `internal/ssip/limited_reader_test.go`, `internal/server/longline_test.go` —
+  fragmented long text lines and over-cap rejection.
 
 ---
 
@@ -208,9 +267,14 @@ tree.
   the fixed path `/metrics`; decoupling the listener is planned.
 - **Per-sink and per-module metrics.** There are no per-sink/per-engine label
   dimensions and no sink-side histograms yet: no writer submit-wait latency,
-  underrun/XRUN counters, active sink state gauge, hardware-pointer progress
-  counter, drain latency or recovery counters. Only host-side sink open
-  outcomes and audio bytes are exported, globally.
+  per-module underrun/XRUN labels, active sink state gauge, hardware-pointer
+  progress counter, drain latency or recovery counters. A global
+  `voicegod_sink_underruns_total` counter is exported when the active sink
+  implements the optional `pkg/api/sink.Diagnostics` interface; the ALSA and
+  JACK plugins implement it, and the arbiter samples deltas on the 1 s health
+  tick, on lease release and once after a handle's Close so a sink's final
+  Close-time drain (JACK's monitor) is included. Host-side sink open outcomes,
+  open durations, prewarm outcomes and audio bytes are global.
 - **Full engine lifecycle counters.** `voicegod_engine_restarts_total` counts
   only dispatcher wedge-triggered restarts. Supervisor crash detection,
   backoff respawn attempts, restart-budget exhaustion (`DEAD`) and per-engine

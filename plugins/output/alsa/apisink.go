@@ -152,6 +152,17 @@ func (p *APIPlugin) Close() error {
 	return p.sink.Close()
 }
 
+// Underruns returns the cumulative count of ALSA write-path underruns
+// (-EPIPE) since Open. This is the optional Diagnostics extension
+// (Underruns() uint64); it does not change the required Plugin method set.
+// Safe for concurrent calls and allocation-free.
+func (p *APIPlugin) Underruns() uint64 {
+	if p == nil || p.sink == nil {
+		return 0
+	}
+	return p.sink.Underruns()
+}
+
 // toEngineFormat maps the host-side types.SampleFormat to the FROZEN
 // engine.SampleFormat the internal sink contract uses (1:1; explicit switch).
 func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
@@ -164,3 +175,4 @@ func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
 }
 
 var _ apisink.Plugin = (*APIPlugin)(nil)
+var _ apisink.Diagnostics = (*APIPlugin)(nil)

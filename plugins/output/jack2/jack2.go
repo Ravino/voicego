@@ -240,6 +240,16 @@ func (s *jack2Sink) Close() error {
 	return s.w.stop()
 }
 
+// Underruns returns the cumulative count of JACK RT underruns drained by
+// the monitor since Open. Safe for concurrent calls and allocation-free;
+// the optional diagnostics shape (Underruns() uint64).
+func (s *jack2Sink) Underruns() uint64 {
+	if s == nil || s.mon == nil {
+		return 0
+	}
+	return s.mon.Underruns()
+}
+
 // init registers the Plugin with the global sink registry. The
 // registered Plugin uses slog.Default(); operators wanting custom
 // logging swap the registry entry (Phase 3 wiring concern) or

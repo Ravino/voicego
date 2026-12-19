@@ -1,0 +1,169 @@
+goos: linux
+goarch: amd64
+pkg: voicego/internal/metrics
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkObserveHotPath-16    	 1245381	       194.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkObserveHotPath-16    	 1231550	       191.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkObserveHotPath-16    	 1219946	       195.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkObserveHotPath-16    	 1240350	       194.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkObserveHotPath-16    	 1225758	       196.5 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	voicego/internal/metrics	2.200s
+goos: linux
+goarch: amd64
+pkg: voicego/internal/dispatch
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkDispatchEnqueueToFirstChunk-16    	   16662	     14248 ns/op	    1769 B/op	      19 allocs/op
+BenchmarkDispatchEnqueueToFirstChunk-16    	   15219	     15309 ns/op	    1764 B/op	      19 allocs/op
+BenchmarkDispatchEnqueueToFirstChunk-16    	   17097	     14177 ns/op	    1763 B/op	      19 allocs/op
+BenchmarkDispatchEnqueueToFirstChunk-16    	   15674	     14930 ns/op	    1763 B/op	      19 allocs/op
+BenchmarkDispatchEnqueueToFirstChunk-16    	   16170	     14794 ns/op	    1763 B/op	      19 allocs/op
+BenchmarkDispatchEnqueueOnly-16            	  958440	       240.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchEnqueueOnly-16            	  950890	       241.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchEnqueueOnly-16            	  998980	       239.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchEnqueueOnly-16            	 1000000	       237.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchEnqueueOnly-16            	  961602	       242.4 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	voicego/internal/dispatch	2.374s
+goos: linux
+goarch: amd64
+pkg: voicego/internal/ssip
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkFramedReadCommand-16    	 4397602	        58.19 ns/op	      19 B/op	       1 allocs/op
+BenchmarkFramedReadCommand-16    	 3948379	        55.48 ns/op	      19 B/op	       1 allocs/op
+BenchmarkFramedReadCommand-16    	 3998162	        59.16 ns/op	      19 B/op	       1 allocs/op
+BenchmarkFramedReadCommand-16    	 3907389	        57.98 ns/op	      19 B/op	       1 allocs/op
+BenchmarkFramedReadCommand-16    	 4020766	        59.68 ns/op	      19 B/op	       1 allocs/op
+BenchmarkSSIPReadCommand-16      	 7414614	        34.94 ns/op	      15 B/op	       0 allocs/op
+BenchmarkSSIPReadCommand-16      	 7381212	        36.46 ns/op	      15 B/op	       0 allocs/op
+BenchmarkSSIPReadCommand-16      	 7553695	        31.99 ns/op	      15 B/op	       0 allocs/op
+BenchmarkSSIPReadCommand-16      	 7640142	        35.70 ns/op	      15 B/op	       0 allocs/op
+BenchmarkSSIPReadCommand-16      	 6526810	        40.14 ns/op	      15 B/op	       0 allocs/op
+PASS
+ok  	voicego/internal/ssip	4.421s
+goos: linux
+goarch: amd64
+pkg: voicego/internal/server
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkSnapshotHasVoice_HitLast_Indexed-16     	19991140	        12.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Indexed-16     	19115187	        13.16 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Indexed-16     	19174929	        14.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Indexed-16     	18801602	        13.10 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Indexed-16     	21027598	        11.35 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Linear-16      	   13909	     17753 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Linear-16      	   13573	     17549 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Linear-16      	   13366	     16854 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Linear-16      	   13398	     17569 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_HitLast_Linear-16      	   14662	     17805 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Indexed-16        	20924641	        10.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Indexed-16        	23377375	        10.40 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Indexed-16        	23239515	        10.32 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Indexed-16        	23282168	        10.45 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Indexed-16        	21372944	        10.97 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Linear-16         	   15408	     16631 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Linear-16         	   15465	     16754 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Linear-16         	   14302	     16559 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Linear-16         	   14571	     16475 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_Miss_Linear-16         	   14380	     15581 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_WithLang_Indexed-16    	10110606	        20.69 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_WithLang_Indexed-16    	11409726	        22.24 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_WithLang_Indexed-16    	11458135	        21.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_WithLang_Indexed-16    	11496963	        22.11 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasVoice_WithLang_Indexed-16    	10766672	        23.70 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasLanguage_Indexed-16          	17980789	        12.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasLanguage_Indexed-16          	20234012	        12.45 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasLanguage_Indexed-16          	17947114	        12.36 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasLanguage_Indexed-16          	19267674	        12.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSnapshotHasLanguage_Indexed-16          	20747374	        12.64 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	voicego/internal/server	12.825s
+goos: linux
+goarch: amd64
+pkg: voicego/cmd/voicego-engine-espeak-ng
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkHasVoice_Miss-16                   	34268770	         6.974 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_Miss-16                   	34574365	         6.986 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_Miss-16                   	32892363	         7.320 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_Miss-16                   	34399117	         6.990 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_Miss-16                   	35057212	         7.286 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitLast-16                	30653557	         7.780 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitLast-16                	28938902	         7.727 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitLast-16                	29017435	         8.193 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitLast-16                	31254663	         8.114 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitLast-16                	30541185	        10.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitFirst-16               	31112764	         8.139 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitFirst-16               	27849134	         7.752 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitFirst-16               	31145018	         7.872 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitFirst-16               	31046046	         8.120 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoice_HitFirst-16               	31061354	         7.724 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_Miss-16       	   15927	     17097 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_Miss-16       	   14150	     16079 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_Miss-16       	   15654	     16086 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_Miss-16       	   14247	     16025 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_Miss-16       	   15198	     16969 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_HitLast-16    	   14204	     18069 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_HitLast-16    	   14030	     17563 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_HitLast-16    	   13539	     17518 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_HitLast-16    	   14085	     17565 ns/op	       0 B/op	       0 allocs/op
+BenchmarkHasVoiceLegacyLinear_HitLast-16    	   13614	     17159 ns/op	       0 B/op	       0 allocs/op
+BenchmarkNewCatalog_Full-16                 	      62	   4216772 ns/op	 5408254 B/op	   16171 allocs/op
+BenchmarkNewCatalog_Full-16                 	      76	   3995157 ns/op	 5408231 B/op	   16171 allocs/op
+BenchmarkNewCatalog_Full-16                 	      57	   4095826 ns/op	 5408182 B/op	   16171 allocs/op
+BenchmarkNewCatalog_Full-16                 	      62	   4106623 ns/op	 5408089 B/op	   16171 allocs/op
+BenchmarkNewCatalog_Full-16                 	      74	   4156233 ns/op	 5408084 B/op	   16171 allocs/op
+PASS
+ok  	voicego/cmd/voicego-engine-espeak-ng	11.062s
+goos: linux
+goarch: amd64
+pkg: voicego/cmd/voicego-engine-piper
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkSanitizeForPiper_FastPath-16       	 2724790	        84.46 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSanitizeForPiper_FastPath-16       	 2676090	        82.72 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSanitizeForPiper_FastPath-16       	 2906559	        82.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSanitizeForPiper_FastPath-16       	 2872678	        85.83 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSanitizeForPiper_FastPath-16       	 2672436	        82.08 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSanitizeForPiper_SSMLPayload-16    	 2106266	       112.6 ns/op	      96 B/op	       1 allocs/op
+BenchmarkSanitizeForPiper_SSMLPayload-16    	 2220108	       110.3 ns/op	      96 B/op	       1 allocs/op
+BenchmarkSanitizeForPiper_SSMLPayload-16    	 2066205	       128.1 ns/op	      96 B/op	       1 allocs/op
+BenchmarkSanitizeForPiper_SSMLPayload-16    	 1545831	       145.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkSanitizeForPiper_SSMLPayload-16    	 1710694	       162.1 ns/op	      96 B/op	       1 allocs/op
+PASS
+ok  	voicego/cmd/voicego-engine-piper	3.529s
+goos: linux
+goarch: amd64
+pkg: voicego/plugins/speech/espeak
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkEspeakFirstChunk-16    	    2880	     99543 ns/op	    9421 B/op	      10 allocs/op
+BenchmarkEspeakFirstChunk-16    	    2788	    120142 ns/op	    9388 B/op	      10 allocs/op
+BenchmarkEspeakFirstChunk-16    	    1825	    129052 ns/op	    9411 B/op	      10 allocs/op
+BenchmarkEspeakFirstChunk-16    	    1882	    127781 ns/op	    9410 B/op	      10 allocs/op
+BenchmarkEspeakFirstChunk-16    	    1440	    145702 ns/op	    9421 B/op	      10 allocs/op
+PASS
+ok  	voicego/plugins/speech/espeak	1.318s
+goos: linux
+goarch: amd64
+pkg: voicego/plugins/output/alsa
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkAlsaWriteLatency-16    	   21978	     10529 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlsaWriteLatency-16    	   28959	      8001 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlsaWriteLatency-16    	   21567	     10590 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlsaWriteLatency-16    	   24032	     10266 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAlsaWriteLatency-16    	   24045	      9941 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	voicego/plugins/output/alsa	1.190s
+goos: linux
+goarch: amd64
+pkg: voicego/plugins/output/jack2
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkJackWriteToRingbuffer-16    	  158181	      1492 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriteToRingbuffer-16    	  160563	      1466 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriteToRingbuffer-16    	  166606	      1488 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriteToRingbuffer-16    	  167233	      1766 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriteToRingbuffer-16    	  162153	      1649 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriterHotPath-16        	   61936	      3513 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriterHotPath-16        	   70250	      3431 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriterHotPath-16        	   51644	      4184 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriterHotPath-16        	   69176	      3414 ns/op	       0 B/op	       0 allocs/op
+BenchmarkJackWriterHotPath-16        	   61114	      3535 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	voicego/plugins/output/jack2	2.456s

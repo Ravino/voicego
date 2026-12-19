@@ -203,11 +203,14 @@ type BucketCount struct {
 
 // HistogramSnapshot is a consistent-enough copy of a Histogram's counters.
 type HistogramSnapshot struct {
-	Count   uint64
-	Sum     time.Duration
-	Min     time.Duration
-	Max     time.Duration
-	Buckets []BucketCount // cumulative, in increasing bound order
+	Count uint64
+	Sum   time.Duration
+	Min   time.Duration
+	Max   time.Duration
+	// Overflow is the number of observations above the largest finite bucket
+	// (i.e. the count in the +Inf bucket).
+	Overflow uint64
+	Buckets  []BucketCount // cumulative, in increasing bound order
 }
 
 // Quantile returns an approximate quantile (0..1) from the fixed buckets.
@@ -255,7 +258,8 @@ func (h *Histogram) snapshot() HistogramSnapshot {
 	hs.Buckets = make([]BucketCount, 0, len(h.bounds)+1)
 	var cum uint64
 	for i := range h.counts {
-		cum += h.counts[i].Load()
+		n := h.counts[i].Load()
+		cum += n
 		upper := time.Duration(0)
 		if i < len(h.bounds) {
 			upper = time.Duration(h.bounds[i])
@@ -263,6 +267,7 @@ func (h *Histogram) snapshot() HistogramSnapshot {
 			// +Inf bucket: expose the largest observed value as its upper bound
 			// in the snapshot. The Prometheus exporter labels this bucket +Inf.
 			upper = hs.Max
+			hs.Overflow = n
 		}
 		hs.Buckets = append(hs.Buckets, BucketCount{UpperBound: upper, Cumulative: cum})
 	}
@@ -312,8 +317,13 @@ type Snapshot struct {
 	EngineRestarts   uint64
 	EngineExclusions uint64
 
-	SinkOpensOK   uint64
-	SinkOpensFail uint64
+	SinkOpensOK      uint64
+	SinkOpensFail    uint64
+	SinkPrewarmsOK   uint64
+	SinkPrewarmsFail uint64
+	// SinkUnderruns counts cumulative device underruns/xruns reported by the
+	// active sink's optional Diagnostics interface.
+	SinkUnderruns uint64
 	// SinkResidualCancels counts arbiter-issued residual Cancel calls on
 	// preemption or a missing worker terminal op.
 	SinkResidualCancels uint64
@@ -332,9 +342,13 @@ type Snapshot struct {
 	QueueDepth      int64
 	QueueRejections uint64
 
-	QueueDwell HistogramSnapshot
-	FirstChunk HistogramSnapshot
-	Total      HistogramSnapshot
+	QueueDwell  HistogramSnapshot
+	SynthStart  HistogramSnapshot
+	SynthRPC    HistogramSnapshot
+	SinkOpen    HistogramSnapshot
+	SinkHandoff HistogramSnapshot
+	FirstChunk  HistogramSnapshot
+	Total       HistogramSnapshot
 }
 
 // Registry is the process-local metrics collector. Construct with New and
@@ -352,8 +366,11 @@ type Registry struct {
 	engineRestarts   Counter
 	engineExclusions Counter
 
-	sinkOpensOK   Counter
-	sinkOpensFail Counter
+	sinkOpensOK      Counter
+	sinkOpensFail    Counter
+	sinkPrewarmsOK   Counter
+	sinkPrewarmsFail Counter
+	sinkUnderruns    Counter
 
 	sinkResidualCancels Counter
 	sinkStuckEvents     Counter
@@ -365,9 +382,13 @@ type Registry struct {
 	queueDepth      Gauge
 	queueRejections Counter
 
-	queueDwell Histogram
-	firstChunk Histogram
-	total      Histogram
+	queueDwell  Histogram
+	synthStart  Histogram
+	synthRPC    Histogram
+	sinkOpen    Histogram
+	sinkHandoff Histogram
+	firstChunk  Histogram
+	total       Histogram
 }
 
 // New constructs an empty Registry. It allocates all counters and histograms
@@ -375,28 +396,43 @@ type Registry struct {
 func New() *Registry {
 	r := &Registry{}
 	r.queueDwell.initSeconds()
+	r.synthStart.initSeconds()
+	r.synthRPC.initSeconds()
+	r.sinkOpen.initSeconds()
+	r.sinkHandoff.initSeconds()
 	r.firstChunk.initSeconds()
 	r.total.initSeconds()
 	return r
 }
 
+// latencyBounds is the shared fixed bucket set for every latency histogram.
+// It includes the 30 ms synth-start target, the 50 ms first-chunk target and
+// the 1.5 s default sink-open timeout, plus sub-millisecond bounds for local
+// queue-dwell/median resolution.
+var latencyBounds = []time.Duration{
+	100 * time.Microsecond,
+	250 * time.Microsecond,
+	500 * time.Microsecond,
+	time.Millisecond,
+	2500 * time.Microsecond,
+	5 * time.Millisecond,
+	10 * time.Millisecond,
+	25 * time.Millisecond,
+	30 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+	1500 * time.Millisecond,
+	2500 * time.Millisecond,
+	5 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
+}
+
 func (h *Histogram) initSeconds() {
-	h.init([]time.Duration{
-		time.Millisecond,
-		2500 * time.Microsecond,
-		5 * time.Millisecond,
-		10 * time.Millisecond,
-		25 * time.Millisecond,
-		50 * time.Millisecond,
-		100 * time.Millisecond,
-		250 * time.Millisecond,
-		500 * time.Millisecond,
-		time.Second,
-		2500 * time.Millisecond,
-		5 * time.Second,
-		10 * time.Second,
-		30 * time.Second,
-	})
+	h.init(latencyBounds)
 }
 
 // SessionConnected records a newly admitted client session and increments the
@@ -482,6 +518,31 @@ func (r *Registry) SinkOpenFail() {
 	r.sinkOpensFail.Inc()
 }
 
+// SinkPrewarmOK records a successful sink prewarm (including a prewarm that
+// reused an already-open compatible handle).
+func (r *Registry) SinkPrewarmOK() {
+	if r == nil {
+		return
+	}
+	r.sinkPrewarmsOK.Inc()
+}
+
+// SinkPrewarmFail records a failed sink prewarm.
+func (r *Registry) SinkPrewarmFail() {
+	if r == nil {
+		return
+	}
+	r.sinkPrewarmsFail.Inc()
+}
+
+// SinkUnderrunsAdd adds delta to the cumulative device xrun/underrun counter.
+func (r *Registry) SinkUnderrunsAdd(delta uint64) {
+	if r == nil || delta == 0 {
+		return
+	}
+	r.sinkUnderruns.Add(delta)
+}
+
 // SinkResidualCancel records one arbiter-issued residual sink Cancel.
 func (r *Registry) SinkResidualCancel() {
 	if r == nil {
@@ -548,6 +609,41 @@ func (r *Registry) ObserveQueueDwell(d time.Duration) {
 	r.queueDwell.Observe(d)
 }
 
+// ObserveSynthStart records enqueue-to-first-non-empty-engine-PCM latency.
+func (r *Registry) ObserveSynthStart(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.synthStart.Observe(d)
+}
+
+// ObserveSynthRPC records Synthesize-call-to-first-PCM latency for the
+// segment that produced the first PCM.
+func (r *Registry) ObserveSynthRPC(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.synthRPC.Observe(d)
+}
+
+// ObserveSinkOpen records one sink Open attempt duration (including prewarm
+// attempts and failures/timeouts).
+func (r *Registry) ObserveSinkOpen(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.sinkOpen.Observe(d)
+}
+
+// ObserveSinkHandoff records first-PCM-arrival-to-first-successful-sink-write
+// latency.
+func (r *Registry) ObserveSinkHandoff(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.sinkHandoff.Observe(d)
+}
+
 // ObserveFirstChunk records enqueue-to-first-successful-sink-write latency
 // (the first non-empty PCM chunk handed to the audio device).
 func (r *Registry) ObserveFirstChunk(d time.Duration) {
@@ -597,6 +693,9 @@ func (r *Registry) Snapshot() Snapshot {
 
 	s.SinkOpensOK = r.sinkOpensOK.Load()
 	s.SinkOpensFail = r.sinkOpensFail.Load()
+	s.SinkPrewarmsOK = r.sinkPrewarmsOK.Load()
+	s.SinkPrewarmsFail = r.sinkPrewarmsFail.Load()
+	s.SinkUnderruns = r.sinkUnderruns.Load()
 	s.SinkResidualCancels = r.sinkResidualCancels.Load()
 	s.SinkStuckEvents = r.sinkStuckEvents.Load()
 	s.PreemptionsQueued = r.preemptionsQueued.Load()
@@ -608,6 +707,10 @@ func (r *Registry) Snapshot() Snapshot {
 	s.QueueRejections = r.queueRejections.Load()
 
 	s.QueueDwell = r.queueDwell.snapshot()
+	s.SynthStart = r.synthStart.snapshot()
+	s.SynthRPC = r.synthRPC.snapshot()
+	s.SinkOpen = r.sinkOpen.snapshot()
+	s.SinkHandoff = r.sinkHandoff.snapshot()
 	s.FirstChunk = r.firstChunk.snapshot()
 	s.Total = r.total.snapshot()
 	return s

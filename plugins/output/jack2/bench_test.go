@@ -5,6 +5,7 @@ package jack2
 import (
 	"io"
 	"log/slog"
+	"runtime"
 	"testing"
 
 	"voicego/internal/engine"
@@ -17,14 +18,15 @@ import (
 // recv → cmd pool release. Reports allocs/op to catch hot-path
 // regressions.
 //
-// HONEST CAVEAT: the stub's simulated RT thread holds the same Go
-// mutex the writer's writeStereo path locks, so this bench is
-// rate-limited to roughly "writes per drainer tick" (~21 ms per
-// 1024-stereo-frame tick). The ns/op number reflects that scheduling
-// artifact, NOT the real writer compute cost. For the latter see
-// BenchmarkJackWriterHotPath. We use a fixed N below (ignoring the
-// dynamic b.Loop adapter) so the bench finishes in reasonable wall
-// time even on the rate-limited path.
+// The stub's simulated RT drainer is pinned (frozen) and the Go ring
+// is enlarged to 8 MiB, so the stub's mutex/ticker cadence does not
+// gate the measurement. Inside the timed b.Loop() the ring is reset
+// per iteration (pending/head/tail) so it never fills; the pools are
+// warmed before timing. This measures the full stub handoff path, not
+// real hardware compute; BenchmarkJackWriterHotPath isolates the
+// writer compute without the goroutine handoff. A single sink is
+// opened per benchmark run and closed via b.Cleanup, so no goroutines
+// are created per iteration or leaked across runs.
 func BenchmarkJackWriteToRingbuffer(b *testing.B) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p := NewPlugin(logger)
@@ -43,25 +45,39 @@ func BenchmarkJackWriteToRingbuffer(b *testing.B) {
 	b.Cleanup(func() { _ = s.Close() })
 
 	stub := s.(*jack2Sink).w.handle.(*stubBackend)
+	// Huge ring + pinned drainer so the simulated RT thread cannot gate
+	// the benchmark. Reset the ring before each timed Write below.
 	stub.mu.Lock()
 	stub.ring = make([]byte, 8<<20)
 	stub.ringCap = len(stub.ring)
 	stub.pending = 0
 	stub.head, stub.tail = 0, 0
+	stub.pinned = true
 	stub.mu.Unlock()
 
 	pcm := makeSilenceS16(22) // 1 ms @ 22050
 	chunk := engine.AudioChunk{PCM: pcm}
 	ctx := b.Context()
 
-	// Warm the pools.
+	// Warm the pools (cmd/done) and the writer before timing.
 	if err := s.Write(ctx, chunk); err != nil {
 		b.Fatalf("warmup Write: %v", err)
 	}
+	stub.mu.Lock()
+	stub.pending = 0
+	stub.head, stub.tail = 0, 0
+	stub.mu.Unlock()
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
+		// Reset the ringbuffer between iterations so it never fills
+		// (the drainer is pinned). Same harness as
+		// BenchmarkJackWriterHotPath.
+		stub.mu.Lock()
+		stub.pending = 0
+		stub.head, stub.tail = 0, 0
+		stub.mu.Unlock()
 		if err := s.Write(ctx, chunk); err != nil {
 			b.Fatalf("Write: %v", err)
 		}
@@ -139,4 +155,52 @@ func BenchmarkJackWriterHotPath(b *testing.B) {
 // callback with clock_gettime + emit a counter (see DESIGN_PHASE2 §8.3).
 func BenchmarkJackProcessCallback(b *testing.B) {
 	b.Skip("BenchmarkJackProcessCallback requires -tags jack_real for the libjack process callback; see TODO in bench_test.go")
+}
+
+// TestJackWriteBenchHarnessNoGoroutineLeak exercises the same
+// pinned-drainer / per-iteration-ring-reset harness the benchmark uses
+// and asserts the sink's writer, monitor and simulated-RT goroutines all
+// exit on Close (no goroutine is created per write iteration).
+func TestJackWriteBenchHarnessNoGoroutineLeak(t *testing.T) {
+	before := runtime.NumGoroutine()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pcm := makeSilenceS16(22)
+	for cycle := 0; cycle < 2; cycle++ {
+		p := NewPlugin(logger)
+		cfg := sink.OutputConfig{Name: "jack2", Extra: map[string]any{
+			"ringbuffer_periods": 64,
+			"max_chunk_frames":   8192,
+		}}
+		s, _, err := p.Open(t.Context(), cfg, sink.PCMFormat{
+			SampleRate:   22050,
+			Channels:     1,
+			SampleFormat: engine.FormatS16LE,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		stub := s.(*jack2Sink).w.handle.(*stubBackend)
+		stub.mu.Lock()
+		stub.ring = make([]byte, 8<<20)
+		stub.ringCap = len(stub.ring)
+		stub.pending = 0
+		stub.head, stub.tail = 0, 0
+		stub.pinned = true
+		stub.mu.Unlock()
+
+		chunk := engine.AudioChunk{PCM: pcm}
+		for i := 0; i < 50; i++ {
+			stub.mu.Lock()
+			stub.pending = 0
+			stub.head, stub.tail = 0, 0
+			stub.mu.Unlock()
+			if err := s.Write(t.Context(), chunk); err != nil {
+				t.Fatalf("cycle %d Write %d: %v", cycle, i, err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("cycle %d Close: %v", cycle, err)
+		}
+	}
+	assertNoGoroutineLeak(t, before)
 }

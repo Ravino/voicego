@@ -167,6 +167,18 @@ func (p *APIPlugin) Close() error {
 	return p.sink.Close()
 }
 
+// Underruns returns the cumulative count of JACK RT underruns drained by
+// the monitor since Open (including the final shutdown drain after Close).
+// This is the optional Diagnostics extension: Underruns() uint64; it does
+// not change the required Plugin method set. Safe for concurrent calls and
+// allocation-free.
+func (p *APIPlugin) Underruns() uint64 {
+	if p == nil || p.sink == nil {
+		return 0
+	}
+	return p.sink.Underruns()
+}
+
 // NanScrubbed returns the cumulative count of samples replaced by the
 // STEP S clamp (NaN, ±Inf, out-of-[-1,+1]) since the sink was opened.
 // Diagnostic accessor for the BUG 1 cancel-storm verification probe;
@@ -203,3 +215,4 @@ func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
 
 // Compile-time assertion that the adapter satisfies the v2 sink contract.
 var _ apisink.Plugin = (*APIPlugin)(nil)
+var _ apisink.Diagnostics = (*APIPlugin)(nil)

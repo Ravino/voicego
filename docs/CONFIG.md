@@ -61,22 +61,45 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 | `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; `0` selects the default `1500`; must be `>= 0`. A SPEAK fails after at most this long while the device is down |
 | `pprof_addr` | string | `""` | Non-empty starts the HTTP server on that address serving `/debug/pprof/*`, `/debug/wedge` and `/metrics` (Prometheus text exposition). Empty disables it |
 | `metrics_interval` | string | `"60s"` | Go duration (`30s`, `5m`) between structured INFO `msg="metrics snapshot"` log lines; `"0s"` disables the periodic summary and the final shutdown snapshot. Must parse and be `>= 0`; negative is a validation error and a malformed duration is a load error |
+| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the `[defaults].output_module` sink at startup (before `Serve`) so the cold device open is not on the first SPEAK path. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine) or advertises a non-mono-S16LE format (`default_format = f32le`), preserving lazy open for other formats; if an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
+| `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono S16LE). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
 The numeric limits and duration fields are checked by `config.Validate` at
 startup: a negative value is a configuration error, not a fallback to the
-default. `metrics_interval` is presence-aware: omitting it selects `60s`, while
-an explicit `"0s"` disables periodic metrics logging. Each snapshot line
-includes session counters, per-verb accepted requests, completed/cancelled/
-failed requests by error class, engine restarts/exclusions, sink opens, audio
+default. `metrics_interval` and `sink_prewarm` are presence-aware: omitting
+them selects their defaults (`"60s"` and `true`), while an explicit `"0s"`
+disables periodic metrics logging and an explicit `sink_prewarm = false`
+disables startup prewarm. Each snapshot line includes session counters,
+per-verb accepted requests, completed/cancelled/failed requests by error class,
+engine restarts/exclusions, sink opens, sink prewarms, sink underruns, audio
 bytes, queue depth/rejections, residual sink cancels, stuck-output events,
-queued/active preemptions and queue dwell / first-chunk (enqueue to first
-successful audio sink write) / total latency percentiles (p50/p90/p99), min,
-max and sample counts in milliseconds. When
-`pprof_addr` is non-empty, `/metrics` exposes the same counters and gauges plus
-fixed-bucket histograms in Prometheus text format. Queue aging uses a fixed
-5 s-per-lane step and preemption follows ADR-0002; neither adds a config knob
-in this schema.
+queued/active preemptions and latency percentiles (p50/p90/p99), min, max, sum,
+overflow count and sample count in milliseconds for queue dwell, synth start
+(enqueue to first non-empty engine PCM), synth RPC (Synthesize call to first
+PCM), sink open (per Open attempt), sink handoff (first PCM to first successful
+sink write), first chunk (enqueue to first successful sink write) and total.
+When `pprof_addr` is non-empty, `/metrics` exposes the same counters and gauges
+plus fixed-bucket histograms in Prometheus text format. Queue aging uses a
+fixed 5 s-per-lane step and preemption follows ADR-0002; neither adds a config
+knob in this schema.
+
+Startup prewarm operates only on `[defaults].output_module`, and only when the
+default engine is known to be mono S16LE (see `sink_prewarm` above). If the
+device is down at boot, prewarm fails within `sink_open_timeout_ms` with a WARN
+log and `voicegod_sink_prewarm_total{result="fail"}`, plus
+`sink_opens_fail_total` and a `sink_open` sample; the daemon stays ready and the
+first SPEAK attempts its own lazy open (no background retry loop). A prewarm
+open that times out also consumes the late-open cap, like a lazy timeout: an
+immediate first SPEAK within the 30 s grace fails fast with "previous open
+attempt still pending" rather than starting a second open. If the device
+disappears after prewarm, the affected request fails as today and the next
+SPEAK reopens lazily; automatic re-prewarm after device loss is deferred.
+On shutdown a pending prewarm returns `ErrShutdown`/ctx error; the dispatcher
+close path closes the arbiter, which unblocks `PrewarmSink`, and the prewarm
+goroutine exits on its own (bounded by `dispatcher.Shutdown`). A
+shutdown/cancellation-aborted prewarm is not counted as
+`voicegod_sink_prewarm_total{result="fail"}` (nor as a failed open).
 
 ### `[transports.unix]` / `[transports.tcp]` — listeners (Phase 3, FROZEN)
 
@@ -119,7 +142,7 @@ Related runtime behaviour with no configuration knob (verified in
 |---|---|---|
 | `max_connections` | 1000 | Per-transport session ceiling |
 | `max_connections_per_client` | 10 | Per-peer-identity session ceiling |
-| `max_frame_size` | `1048576` (1 MiB) | Binary-SSIP frame cap (ceiling 16 MiB) |
+| `max_frame_size` | `1048576` (1 MiB) | Binary-SSIP frame cap and text-line length cap (ceiling 16 MiB). Each session's eager bufio reader is capped at 64 KiB; longer text lines/bodies are accumulated in fragments up to `max_frame_size`, and an over-cap line closes the connection |
 
 ### `[mtls]` — process-wide mutual-TLS (Phase 3, FROZEN)
 
@@ -197,7 +220,8 @@ The legacy in-process model (no `[engines]`) still requires an `alsa` sink
 spawn, socket bind, device open) and is also run by `voicegod -lint`. It
 aggregates every failure into a single `*ConfigError` (operators see all
 issues at once) and returns it via `errors.Is(err, ErrConfigInvalid)`. It
-covers transports, `[server]` limits (`queue_size`, `sink_open_timeout_ms`),
+covers transports, `[server]` limits (`queue_size`, `sink_open_timeout_ms`,
+`sink_prewarm_rate_hz`),
 `[ssip]` (`reply_code_profile`), `[ssip.limits]`, `[mtls]`, `[defaults]`,
 `[[include.output]]` names and the
 `[engines]` entries below. Unknown root keys are rejected earlier, by

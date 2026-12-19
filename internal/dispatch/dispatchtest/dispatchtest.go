@@ -175,6 +175,12 @@ type RecordingSink struct {
 	Drained   int
 	Cancelled int
 	Closed    int
+	// writeCount counts Write calls even when DiscardWrites is set.
+	writeCount int
+	// DiscardWrites skips copying/retaining PCM payloads (still counts Write
+	// calls). Used by steady-state benchmarks so the test sink does not grow
+	// unboundedly and dominate GC/alloc measurements.
+	DiscardWrites bool
 }
 
 func (r *RecordingSink) record(ctx context.Context, pcm []byte) error {
@@ -182,6 +188,10 @@ func (r *RecordingSink) record(ctx context.Context, pcm []byte) error {
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	r.writeCount++
+	if r.DiscardWrites {
+		return nil
 	}
 	cp := make([]byte, len(pcm))
 	copy(cp, pcm)
@@ -223,6 +233,9 @@ func (r *RecordingSink) close() error {
 func (r *RecordingSink) WriteCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.writeCount != 0 || r.DiscardWrites {
+		return r.writeCount
+	}
 	return len(r.Writes)
 }
 

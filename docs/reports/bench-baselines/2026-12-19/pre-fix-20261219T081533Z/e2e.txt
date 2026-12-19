@@ -1,0 +1,52 @@
+goos: linux
+goarch: amd64
+pkg: voicego/internal/plugin
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkSynthFirstChunk-16    	    4233	    142205 ns/op	    8958 B/op	     109 allocs/op
+BenchmarkSynthFirstChunk-16    	    4071	    130616 ns/op	    8958 B/op	     109 allocs/op
+BenchmarkSynthFirstChunk-16    	    4447	    132188 ns/op	    8955 B/op	     109 allocs/op
+PASS
+ok  	voicego/internal/plugin	3.571s
+2026-12-19T11:16:53.174+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix1182782068/001/voicego-engine-null id=840168
+goos: linux
+goarch: amd64
+pkg: voicego/cmd/voicegod
+cpu: Intel(R) Core(TM) Ultra 9 285H
+BenchmarkMTLS_SpeakToBegin/unix-16         	2026-12-19T11:16:53.214+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix3980493713/004/voicego-engine-null id=840178
+2026-12-19T11:16:53.952+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix989995088/007/voicego-engine-null id=840190
+    2152	    336038 ns/op	   30139 B/op	     351 allocs/op
+BenchmarkMTLS_SpeakToBegin/unix-16         	2026-12-19T11:16:53.970+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix3586370653/001/voicego-engine-null id=840222
+2026-12-19T11:16:54.008+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix2603500046/004/voicego-engine-null id=840231
+2026-12-19T11:16:54.764+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix3296061674/007/voicego-engine-null id=840242
+    2214	    334345 ns/op	   30118 B/op	     351 allocs/op
+BenchmarkMTLS_SpeakToBegin/unix-16         	2026-12-19T11:16:54.781+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix590370101/001/voicego-engine-null id=840261
+2026-12-19T11:16:54.819+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix2578059819/004/voicego-engine-null id=840270
+2026-12-19T11:16:55.608+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBeginunix3790108494/007/voicego-engine-null id=840281
+    2260	    342323 ns/op	   30098 B/op	     351 allocs/op
+2026-12-19T11:16:55.625+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp2414765816/001/voicego-engine-null id=840313
+BenchmarkMTLS_SpeakToBegin/tcp-16          	2026-12-19T11:16:55.671+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp3825838881/004/voicego-engine-null id=840322
+2026-12-19T11:16:56.498+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp1416049983/007/voicego-engine-null id=840333
+    1737	    467073 ns/op	   30033 B/op	     350 allocs/op
+BenchmarkMTLS_SpeakToBegin/tcp-16          	2026-12-19T11:16:56.519+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp3853304731/001/voicego-engine-null id=840693
+2026-12-19T11:16:56.567+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp1188605697/004/voicego-engine-null id=840703
+2026-12-19T11:16:57.329+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp675326333/007/voicego-engine-null id=840714
+    1777	    418972 ns/op	   30086 B/op	     351 allocs/op
+BenchmarkMTLS_SpeakToBegin/tcp-16          	2026-12-19T11:16:57.350+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp328807369/001/voicego-engine-null id=840791
+2026-12-19T11:16:57.430+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp3430329097/004/voicego-engine-null id=840809
+2026-12-19T11:16:57.888+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp623904517/007/voicego-engine-null id=840822
+2026-12-19T11:16:58.419+0300 [INFO]  go-plugin: plugin process exited: plugin=/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp989769744/010/voicego-engine-null id=840845
+    1332	    383211 ns/op	   30073 B/op	     351 allocs/op
+2026-12-19T11:16:58.442+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls3168780974/002/voicego-engine-null" id=840865
+BenchmarkMTLS_SpeakToBegin/tcp+mtls-16     	2026-12-19T11:16:58.493+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls1988748387/005/voicego-engine-null" id=840874
+2026-12-19T11:16:59.335+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls3821904325/008/voicego-engine-null" id=840885
+    1626	    505412 ns/op	   30619 B/op	     357 allocs/op
+BenchmarkMTLS_SpeakToBegin/tcp+mtls-16     	2026-12-19T11:16:59.359+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls3939519785/002/voicego-engine-null" id=840969
+2026-12-19T11:16:59.423+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls2862834604/005/voicego-engine-null" id=840977
+2026-12-19T11:17:00.273+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls1094371652/008/voicego-engine-null" id=840988
+    1339	    616642 ns/op	   30488 B/op	     357 allocs/op
+BenchmarkMTLS_SpeakToBegin/tcp+mtls-16     	2026-12-19T11:17:00.298+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls3699990755/002/voicego-engine-null" id=841088
+2026-12-19T11:17:00.364+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls694078702/005/voicego-engine-null" id=841100
+2026-12-19T11:17:00.970+0300 [INFO]  go-plugin: plugin process exited: plugin="/www/voicego/build/tmp/5c/BenchmarkMTLS_SpeakToBegintcp+mtls3656804596/008/voicego-engine-null" id=841118
+    1255	    467096 ns/op	   30595 B/op	     357 allocs/op
+PASS
+ok  	voicego/cmd/voicegod	8.452s

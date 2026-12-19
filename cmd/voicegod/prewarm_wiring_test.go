@@ -1,0 +1,265 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"voicego/internal/config"
+	enginev1 "voicego/pkg/api/engine/v1"
+	apisink "voicego/pkg/api/sink"
+	apitypes "voicego/pkg/api/types"
+)
+
+type wiringSinkPlugin struct {
+	name     string
+	methodSC bool // SupportsStreamConfigurable() return value
+	capsSC   bool // Info().Caps.StreamConfigurable value
+}
+
+func (p *wiringSinkPlugin) Info() apisink.Info {
+	return apisink.Info{
+		Name: p.name,
+		Caps: apisink.Caps{StreamConfigurable: p.capsSC},
+	}
+}
+func (p *wiringSinkPlugin) Open(context.Context, apisink.Config) error { return nil }
+func (p *wiringSinkPlugin) SupportsStreamConfigurable() bool {
+	return p.methodSC
+}
+func (p *wiringSinkPlugin) Write(context.Context, apisink.AudioChunk) error { return nil }
+func (p *wiringSinkPlugin) Drain(context.Context) error                     { return nil }
+func (p *wiringSinkPlugin) Cancel(context.Context) error                    { return nil }
+func (p *wiringSinkPlugin) Close() error                                    { return nil }
+
+var _ apisink.Plugin = (*wiringSinkPlugin)(nil)
+
+func prewarmRoot(enabled bool, rate int, module string) config.Root {
+	var root config.Root
+	root.Server.SinkPrewarm = enabled
+	root.Server.SinkPrewarmRateHz = rate
+	root.Defaults.OutputModule = module
+	root.Defaults.Engine = "espeak-ng"
+	return root
+}
+
+var knownMonoS16 = prewarmEngineFormat{
+	Name:         "espeak-ng",
+	Known:        true,
+	Channels:     1,
+	SampleFormat: apitypes.FormatS16LE,
+}
+
+func TestSinkPrewarmPlan(t *testing.T) {
+	streamable := &wiringSinkPlugin{name: "null", methodSC: true, capsSC: true}
+	fixed := &wiringSinkPlugin{name: "fixed"}
+
+	t.Run("default true and default rate", func(t *testing.T) {
+		module, pcm, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if !ok || reason != "" {
+			t.Fatalf("ok=%t reason=%q, want enabled", ok, reason)
+		}
+		if module != "null" {
+			t.Errorf("module = %q, want null", module)
+		}
+		want := apitypes.PCMFormat{SampleRate: 22050, Channels: 1, SampleFormat: apitypes.FormatS16LE}
+		if pcm != want {
+			t.Errorf("pcm = %+v, want %+v", pcm, want)
+		}
+	})
+
+	t.Run("explicit disabled", func(t *testing.T) {
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(false, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if ok || reason != prewarmSkipDisabled {
+			t.Fatalf("ok=%t reason=%q, want disabled", ok, reason)
+		}
+	})
+
+	t.Run("custom rate", func(t *testing.T) {
+		_, pcm, ok, _ := sinkPrewarmPlan(
+			prewarmRoot(true, 48000, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if !ok || pcm.SampleRate != 48000 || pcm.Channels != 1 || pcm.SampleFormat != apitypes.FormatS16LE {
+			t.Fatalf("pcm = %+v ok=%t, want 48000/mono/s16le", pcm, ok)
+		}
+	})
+
+	t.Run("zero rate selects default", func(t *testing.T) {
+		_, pcm, ok, _ := sinkPrewarmPlan(
+			prewarmRoot(true, 0, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if !ok || pcm.SampleRate != config.DefaultSinkPrewarmRateHz {
+			t.Fatalf("pcm = %+v ok=%t, want default rate", pcm, ok)
+		}
+	})
+
+	t.Run("non-stream-configurable skipped", func(t *testing.T) {
+		module, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "fixed"),
+			map[string]apisink.Plugin{"fixed": fixed},
+			knownMonoS16,
+		)
+		if ok || reason != prewarmSkipNotStreamConfigurable || module != "fixed" {
+			t.Fatalf("ok=%t reason=%q module=%q, want not-stream-configurable", ok, reason, module)
+		}
+	})
+
+	t.Run("method false overrides conflicting Info capability", func(t *testing.T) {
+		conflict := &wiringSinkPlugin{name: "conflict", methodSC: false, capsSC: true}
+		module, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "conflict"),
+			map[string]apisink.Plugin{"conflict": conflict},
+			knownMonoS16,
+		)
+		if ok || reason != prewarmSkipNotStreamConfigurable || module != "conflict" {
+			t.Fatalf("ok=%t reason=%q module=%q, want not-stream-configurable", ok, reason, module)
+		}
+	})
+
+	t.Run("method true overrides conflicting Info capability", func(t *testing.T) {
+		conflict := &wiringSinkPlugin{name: "conflict", methodSC: true, capsSC: false}
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "conflict"),
+			map[string]apisink.Plugin{"conflict": conflict},
+			knownMonoS16,
+		)
+		if !ok || reason != "" {
+			t.Fatalf("ok=%t reason=%q, want allowed (method is authoritative)", ok, reason)
+		}
+	})
+
+	t.Run("unknown module", func(t *testing.T) {
+		module, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "missing"),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if ok || reason != prewarmSkipUnknownModule || module != "missing" {
+			t.Fatalf("ok=%t reason=%q module=%q", ok, reason, module)
+		}
+	})
+
+	t.Run("no default module", func(t *testing.T) {
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, ""),
+			map[string]apisink.Plugin{"null": streamable},
+			knownMonoS16,
+		)
+		if ok || reason != prewarmSkipNoModule {
+			t.Fatalf("ok=%t reason=%q, want no-default-module", ok, reason)
+		}
+	})
+
+	t.Run("unknown engine format skipped", func(t *testing.T) {
+		unknown := prewarmEngineFormat{Name: "lazy-engine"}
+		module, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			unknown,
+		)
+		if ok || reason != prewarmSkipUnknownEngineFormat || module != "null" {
+			t.Fatalf("ok=%t reason=%q module=%q, want unknown-engine-format", ok, reason, module)
+		}
+	})
+
+	t.Run("F32LE engine skipped", func(t *testing.T) {
+		f32 := prewarmEngineFormat{Name: "f32", Known: true, Channels: 1, SampleFormat: apitypes.FormatF32LE}
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			f32,
+		)
+		if ok || reason != prewarmSkipEngineFormat {
+			t.Fatalf("ok=%t reason=%q, want engine-not-mono-s16le", ok, reason)
+		}
+	})
+
+	t.Run("stereo engine skipped", func(t *testing.T) {
+		stereo := prewarmEngineFormat{Name: "stereo", Known: true, Channels: 2, SampleFormat: apitypes.FormatS16LE}
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			stereo,
+		)
+		if ok || reason != prewarmSkipEngineFormat {
+			t.Fatalf("ok=%t reason=%q, want engine-not-mono-s16le", ok, reason)
+		}
+	})
+}
+
+func TestEngineInfoPrewarmFormat(t *testing.T) {
+	if got := engineInfoPrewarmFormat("lazy", nil); got.Known {
+		t.Fatalf("nil info = %+v, want unknown", got)
+	}
+	s16 := engineInfoPrewarmFormat("espeak", &enginev1.EngineInfo{Name: "espeak", DefaultFormat: enginev1.PCMFormat_PCM_S16LE})
+	if !s16.Known || s16.Channels != 1 || s16.SampleFormat != apitypes.FormatS16LE {
+		t.Fatalf("S16LE info = %+v, want known mono S16LE", s16)
+	}
+	f32 := engineInfoPrewarmFormat("f32", &enginev1.EngineInfo{Name: "f32", DefaultFormat: enginev1.PCMFormat_PCM_F32LE})
+	if !f32.Known || f32.SampleFormat != apitypes.FormatF32LE {
+		t.Fatalf("F32LE info = %+v, want known F32LE", f32)
+	}
+}
+
+func TestMaybeStartSinkPrewarmSkipsNonConfigurableAndLogs(t *testing.T) {
+	var b strings.Builder
+	logger := slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	fixed := &wiringSinkPlugin{name: "fixed"}
+	started := maybeStartSinkPrewarm(
+		t.Context(), nil, logger,
+		prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "fixed"),
+		map[string]apisink.Plugin{"fixed": fixed},
+		knownMonoS16,
+	)
+	if started {
+		t.Fatal("maybeStartSinkPrewarm started for a non-stream-configurable plugin")
+	}
+	if got := b.String(); !strings.Contains(got, "sink prewarm skipped: module not stream-configurable") {
+		t.Fatalf("missing skip log: %s", got)
+	}
+}
+
+func TestMaybeStartSinkPrewarmSkipsF32LEEngineAndLogs(t *testing.T) {
+	var b strings.Builder
+	logger := slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	streamable := &wiringSinkPlugin{name: "null", methodSC: true, capsSC: true}
+	started := maybeStartSinkPrewarm(
+		t.Context(), nil, logger,
+		prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+		map[string]apisink.Plugin{"null": streamable},
+		prewarmEngineFormat{Name: "f32", Known: true, Channels: 1, SampleFormat: apitypes.FormatF32LE},
+	)
+	if started {
+		t.Fatal("maybeStartSinkPrewarm started for an F32LE engine")
+	}
+	if got := b.String(); !strings.Contains(got, "sink prewarm skipped: default engine is not mono S16LE") {
+		t.Fatalf("missing skip log: %s", got)
+	}
+}
+
+func TestMaybeStartSinkPrewarmDisabledDoesNotStart(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	streamable := &wiringSinkPlugin{name: "null", methodSC: true, capsSC: true}
+	started := maybeStartSinkPrewarm(
+		t.Context(), nil, logger,
+		prewarmRoot(false, config.DefaultSinkPrewarmRateHz, "null"),
+		map[string]apisink.Plugin{"null": streamable},
+		knownMonoS16,
+	)
+	if started {
+		t.Fatal("maybeStartSinkPrewarm started while sink_prewarm=false")
+	}
+}
