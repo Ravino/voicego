@@ -46,14 +46,181 @@ import (
 	sinkfactory "voicego/internal/sink/factory"
 	"voicego/internal/transport"
 	"voicego/internal/types"
+	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
 	apitransport "voicego/pkg/api/transport"
+	apitypes "voicego/pkg/api/types"
 )
 
 // shutdownGrace is the default deadline used for the post-Serve drain
 // (server.Shutdown + dispatcher.Shutdown). The operator can extend it via
 // the -shutdown-grace flag.
 const shutdownGrace = 5 * time.Second
+
+// Sink prewarm skip reasons returned by sinkPrewarmPlan.
+const (
+	prewarmSkipDisabled              = "disabled"
+	prewarmSkipNoModule              = "no-default-module"
+	prewarmSkipUnknownModule         = "unknown-module"
+	prewarmSkipNotStreamConfigurable = "not-stream-configurable"
+	prewarmSkipUnknownEngineFormat   = "unknown-engine-format"
+	prewarmSkipEngineFormat          = "engine-not-mono-s16le"
+)
+
+// prewarmEngineFormat is what voicegod knows about the default engine's
+// output PCM format when deciding whether startup prewarm is safe. The
+// prewarmed device handle is opened at mono S16LE; formatCompatible pins
+// channel count and sample encoding, so opening it for an engine that emits a
+// different encoding (or channels) would turn a previously valid first SPEAK
+// into a format mismatch. Known=false means the default engine's handshake
+// catalog is unavailable (lazy never-spawned engine or excluded engine) and
+// prewarm is skipped.
+type prewarmEngineFormat struct {
+	Name         string
+	Known        bool
+	Channels     int
+	SampleFormat apitypes.SampleFormat
+}
+
+// engineInfoPrewarmFormat derives the prewarm format gate from an engine's
+// handshake EngineInfo. EngineInfo advertises the default sample encoding
+// (DefaultFormat: S16LE/F32LE) but no channel count; the v2 engine contract
+// fixes current engine output at mono (AudioChunk.channels = 1), and the
+// output arbiter additionally falls back to a lazy open if an engine's first
+// chunk actually carries a different channel count or encoding.
+func engineInfoPrewarmFormat(name string, info *enginev1.EngineInfo) prewarmEngineFormat {
+	f := prewarmEngineFormat{Name: name}
+	if info == nil {
+		return f
+	}
+	f.Known = true
+	f.Channels = 1
+	f.SampleFormat = apitypes.FormatS16LE
+	if info.GetDefaultFormat() == enginev1.PCMFormat_PCM_F32LE {
+		f.SampleFormat = apitypes.FormatF32LE
+	}
+	return f
+}
+
+// prewarmEngineFormatFor looks up the default engine's cached catalog. A lazy
+// engine that has never spawned (or an excluded engine) has no catalog, which
+// is reported as Known=false so prewarm stays lazy.
+func prewarmEngineFormatFor(sup *enginehost.Supervisor, engine string) prewarmEngineFormat {
+	f := prewarmEngineFormat{Name: engine}
+	if sup == nil || engine == "" {
+		return f
+	}
+	cat, ok := sup.Catalog(engine)
+	if !ok || cat == nil || cat.Info == nil {
+		return f
+	}
+	return engineInfoPrewarmFormat(engine, cat.Info)
+}
+
+// sinkPrewarmPlan decides whether the default output module should be
+// prewarmed at startup and at which device-open PCM format (mono S16LE). It is
+// a pure decision helper so the wiring policy is unit-testable without a
+// daemon or audio device.
+func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine prewarmEngineFormat) (module string, pcm apitypes.PCMFormat, ok bool, reason string) {
+	if !root.Server.SinkPrewarm {
+		return "", apitypes.PCMFormat{}, false, prewarmSkipDisabled
+	}
+	module = root.Defaults.OutputModule
+	if module == "" {
+		return "", apitypes.PCMFormat{}, false, prewarmSkipNoModule
+	}
+	plugin, exists := sinks[module]
+	if !exists || plugin == nil {
+		return module, apitypes.PCMFormat{}, false, prewarmSkipUnknownModule
+	}
+	rate := root.Server.SinkPrewarmRateHz
+	if rate == 0 {
+		rate = config.DefaultSinkPrewarmRateHz
+	}
+	pcm = apitypes.PCMFormat{
+		SampleRate:   rate,
+		Channels:     1,
+		SampleFormat: apitypes.FormatS16LE,
+	}
+	// The plugin method is authoritative (the arbiter records it at open as
+	// the handle's stream_configurable flag); Info().Caps is static metadata
+	// and must not override it.
+	if !plugin.SupportsStreamConfigurable() {
+		return module, pcm, false, prewarmSkipNotStreamConfigurable
+	}
+	if !engine.Known {
+		return module, pcm, false, prewarmSkipUnknownEngineFormat
+	}
+	if engine.SampleFormat != apitypes.FormatS16LE || engine.Channels != 1 {
+		return module, pcm, false, prewarmSkipEngineFormat
+	}
+	return module, pcm, true, ""
+}
+
+// maybeStartSinkPrewarm applies sinkPrewarmPlan and, when allowed, starts one
+// panic-recovered prewarm goroutine owned by ctx. It never blocks and reports
+// whether a goroutine was started.
+func maybeStartSinkPrewarm(ctx context.Context, d *dispatch.Dispatcher, logger *slog.Logger, root config.Root, sinks map[string]apisink.Plugin, engine prewarmEngineFormat) bool {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	module, pcm, ok, reason := sinkPrewarmPlan(root, sinks, engine)
+	if !ok {
+		switch reason {
+		case prewarmSkipNotStreamConfigurable:
+			logger.Info("voicegod: sink prewarm skipped: module not stream-configurable",
+				slog.String("module", module))
+		case prewarmSkipUnknownModule:
+			logger.Warn("voicegod: sink prewarm skipped: unknown output module",
+				slog.String("module", module))
+		case prewarmSkipUnknownEngineFormat:
+			logger.Info("voicegod: sink prewarm skipped: default engine format unknown",
+				slog.String("module", module),
+				slog.String("engine", engine.Name))
+		case prewarmSkipEngineFormat:
+			logger.Info("voicegod: sink prewarm skipped: default engine is not mono S16LE",
+				slog.String("module", module),
+				slog.String("engine", engine.Name),
+				slog.String("sample_format", engine.SampleFormat.String()),
+				slog.Int("channels", engine.Channels))
+		case prewarmSkipNoModule:
+			logger.Debug("voicegod: sink prewarm skipped: no default output module")
+		}
+		return false
+	}
+	if d == nil {
+		return false
+	}
+	go prewarmSink(ctx, d, logger, module, pcm)
+	return true
+}
+
+// prewarmSink opens and warms the configured default output module. Metrics
+// are recorded inside the output arbiter (sink_open duration,
+// sink_prewarm_total, sink_opens_total), so this goroutine only logs.
+func prewarmSink(ctx context.Context, d *dispatch.Dispatcher, logger *slog.Logger, module string, pcm apitypes.PCMFormat) {
+	defer safego.Recover(logger, "voicegod.sink_prewarm", nil)
+	start := time.Now()
+	err := d.PrewarmSink(ctx, module, pcm)
+	dur := float64(time.Since(start)) / float64(time.Millisecond)
+	if err != nil {
+		if errors.Is(err, dispatch.ErrShutdown) || errors.Is(err, context.Canceled) {
+			logger.Info("voicegod: sink prewarm stopped",
+				slog.String("module", module),
+				slog.Float64("duration_ms", dur),
+				slog.String("err", err.Error()))
+			return
+		}
+		logger.Warn("voicegod: sink prewarm failed",
+			slog.String("module", module),
+			slog.Float64("duration_ms", dur),
+			slog.String("err", err.Error()))
+		return
+	}
+	logger.Info("voicegod: sink prewarm complete",
+		slog.String("module", module),
+		slog.Float64("duration_ms", dur))
+}
 
 func main() {
 	cfgPath := flag.String("config", defaultConfigPath(), "path to root TOML config file")
@@ -357,25 +524,18 @@ func run(cfgPath string, grace time.Duration) error {
 		pprofShutdown = httpSrv.Shutdown
 	}
 
-	// Sink prewarm decision (Phase 4.5).
-	//
-	// Variant C makes prewarm MECHANICALLY possible: Dispatcher.PrewarmSink
-	// opens the sink at a device-open rate, and a StreamConfigurable sink
-	// (alsa/jack2/null) then resamples each per-utterance input rate (carried
-	// on the chunk) to that device rate — so a prewarm rate no longer risks a
-	// first-chunk format mismatch the way the Phase-1 fixed-format pin did.
-	//
-	// We nonetheless KEEP lazy open here (no prewarm at boot) for 4.5:
-	//   1. The FROZEN Phase-2 audio path is the most bug-prone part of the
-	//      tree; the cold-start underrun prewarm was meant to fix is only
-	//      OBSERVABLE on real hardware (CI has no audio device), so its benefit
-	//      — and the right device-open rate (the JACK 48000 device rate vs the
-	//      first-chunk rate) — needs the owner's 4.14 listening box to confirm.
-	//   2. Lazy open preserves the exact 4.4 behaviour the integration tests
-	//      pin (the null sink opens on the first chunk), so this change carries
-	//      zero behavioural risk into 4.5.
-	// PrewarmSink remains available for the owner to wire (with a chosen device
-	// rate) once 4.14 measures the cold-start cost on the real stack.
+	// Sink prewarm (default-on unless [server].sink_prewarm = false): open
+	// and warm the configured [defaults].output_module sink asynchronously
+	// before Serve, so the cold device open is not on the first SPEAK's
+	// first-chunk path. Prewarm runs as one rootCtx-owned goroutine and does
+	// not block readiness or Serve; failures are non-fatal and do not arm the
+	// lazy-open backoff. Non-stream-configurable modules are skipped (logged)
+	// and other output modules stay lazy. A SPEAK arriving during the
+	// prewarm open shares that single open through the output arbiter. Prewarm
+	// is skipped when the default engine's advertised format is unknown or not
+	// mono S16LE (the prewarmed handle format) so other formats keep lazy open.
+	engineFmt := prewarmEngineFormatFor(supervisor, loaded.Root.Defaults.Engine)
+	maybeStartSinkPrewarm(rootCtx, disp, logger, loaded.Root, sinks, engineFmt)
 
 	// Log every listening transport (name + bound address).
 	for _, t := range srv.Transports() {
