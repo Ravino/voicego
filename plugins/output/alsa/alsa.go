@@ -186,6 +186,22 @@ func (s *alsaSink) Close() error {
 	return s.w.stop()
 }
 
+// Underruns returns the cumulative count of device buffer underruns/xruns
+// observed since Open. This is the optional Diagnostics shape
+// (Underruns() uint64); it does not change the required Plugin method set.
+// The handle pointer is published before writer.start returns and never
+// cleared, so the read is race-free; the backend count itself is atomic.
+func (s *alsaSink) Underruns() uint64 {
+	if s == nil || s.w == nil {
+		return 0
+	}
+	h := s.w.handle
+	if h == nil {
+		return 0
+	}
+	return h.underrunCount()
+}
+
 // init registers the Plugin with the global sink registry. The
 // registered Plugin uses slog.Default(); operators wanting custom
 // logging swap the registry entry (Phase 3 wiring concern) or import
