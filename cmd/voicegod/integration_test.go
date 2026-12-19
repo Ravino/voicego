@@ -478,6 +478,7 @@ func TestIntegration_CascadeAllFailFatal(t *testing.T) {
 		{Name: "bad2", Load: enginehost.LoadEager, ConfigPath: writeStubTOML(t, "mode=\"validate_fail\"")},
 	}
 	sup, err := enginehost.New(enginehost.Config{
+		RuntimeBase:      shortRuntimeBase(t),
 		HandshakeTimeout: 10 * time.Second,
 		Backoff:          []time.Duration{5 * time.Millisecond},
 	}, dir, specs)
