@@ -9,6 +9,7 @@
 ## 0. Changelog
 
 - 2026-12-19 — Proposed. Fixes the effective queue bound, defines lane priority with aging, overflow behavior, per-triple preemption, STOP/CANCEL interaction, and the 225/701/702/703 ordering contract; records upstream speech-dispatcher `resolve_priorities` evidence and the intentional differences.
+- 2026-12-19 — Amendment 1 (§6): `STOP` is active-only and leaves queues intact; `CANCEL` is active + queued and retires the worker. Supersedes the old "STOP/CANCEL effect on queues" bullets and related rows; original text kept below for history.
 
 ## 1. Context
 
@@ -147,3 +148,55 @@ Tests that must exist:
 8. **Drain/preemption residual:** preempted/cancelled utterance never emits `702`; sink `Cancel` runs before next utterance's first `Write` (coupled with ADR-0001 tests).
 9. **Metrics/counters:** `queue_full_total`, pending gauges per lane, `preemptions_total{by,of}`, `cancelled_queued`, `cancelled_active`, aging promotions; `/metrics` exposure in the observability task.
 10. **Benchmarks:** enqueue latency/allocations with QueueSize 64 (hot path target <= ~10 µs, zero alloc stretch), cancel-scan cost, and IMPORTANT admission latency under full queue; compare before/after via `make bench`/benchstat baselines.
+
+## 6. Amendment 1 (2026-12-19): STOP is active-only; CANCEL is active + queued
+
+**Status:** amends §2.1 (retirement bullet), §2.3 (STOP/CANCEL effect on queues), §2.4 rule 4 (STOP wording), and §4 failure-mode table; original sections stay for history and this section wins on conflict. Inputs: upstream speech-dispatcher `src/server/parse.c:696-763` and `speaking.c:505-620,968-987`; conformance contract G8/§4.1 in `docs/reports/2026-12-19-architect-ssip-conformance-contract.md:647-709,1104-1110`; reviewer risk note in `docs/reports/2026-12-19-reviewer-arbiter-queue.md:336-341`.
+
+Current code implements STOP == CANCEL: `session.go:868-891` routes both to `cancelScope` (`session.go:956-965`), which calls `CancelClient`/`CancelAll` (`dispatch.go:502-531`); those call `tripleWorker.retire` (`triple.go:217-254`), cancelling active, draining lanes with `703`, and retiring the worker. This amendment splits the semantics; `STOP` must never drain lanes or retire a worker.
+
+### 6.1 Request states: what STOP and CANCEL target
+
+A triple worker `(ClientID, Engine, Voice)` (`dispatch.go:44-48`, `triple.go:40-66`) has **one active request** (`w.active`, installed under `stateMu` by `popNextActive` at `triple.go:169-206`, cleared by `finishActive` at `triple.go:210-215`) and zero or more **queued** requests in `w.lanes` (`triple.go:26-31,111-164`). "Active" is defined by `w.active != nil`, **not** by whether `701 BEGIN` was emitted.
+
+| Request state | Code anchor | `STOP` | `CANCEL` |
+|---|---|---|---|
+| **Queued** in a priority lane (admitted, `225` already queued, not popped) | `w.lanes`, `triple.go:111-164`, `dispatch.go:386-453` | Untouched: stays in lane, remains ordered, runs later (then `701`/`702`) | Removed under `stateMu`; exactly one `703 CANCELED`, no `701` (`safeOnCancel` after unlock, `triple.go:235-253`); never touches engine/sink |
+| **Active, pre-gate** (popped, before engine contact; empty-text check or `processSegment` entry) | `triple.go:459-470`, `triple.go:508-517` | `active.cancel()` -> `703` only, no `Synthesize`, no `701` | Same |
+| **Active, engine-gate wait** | `triple.go:546`, `dispatch.go:705-748` | `active.cancel()` -> `703` without calling `Synthesize` or owning the gate | Same |
+| **Active, in-flight** (`Synthesize` open, streaming, drain; lease held) | `triple.go:593`, `triple.go:826-1071`, `triple.go:676-690` | Stream/ctx cancel -> worker emits `703`; plugin fire-and-forget `Cancel` (`triple.go:639,775-799`); residual lease `Cancel` per §6.4 | Same |
+| **Active, lease wait** (blocked in arbiter `Acquire`) | `triple.go:1024-1038,1076-1113`; `arbiter.go:388-442` | `active.cancel()`; `Acquire` withdraws waiter/returns ctx error; no sink `Write`; `703` | Same |
+| **Terminal** (`702 END`, `703 CANCELED`, or failure 5xx already emitted) | `session.go:2028-2051,2121-2128` (`takeActive`) | No-op for that message id; no second terminal | No-op for that message id |
+
+Rules:
+
+- **Admitted but not yet started.** A request is admitted when its `225` is queued by the admission callback under `stateMu` (`dispatch.go:432`, `session.go:1508-1512`). Until the worker pops it into `w.active`, it is **queued**: `STOP` leaves it alone and it runs later; `CANCEL` removes it with `703` only (no `701`). Once popped it is **active** even with no chunk/`701` yet (pre-gate, gate wait, lease wait): both `STOP` and `CANCEL` cancel it with `703` only, no `701`. A request that already emitted `701` and is cancelled before terminal emits `703`, never `702`; if it already emitted `702`, that terminal stands, no `703`.
+- **STOP leaves the queue and worker intact.** `StopClient`/`StopAll` only cancels matching workers' current `w.active`; they do not touch `w.lanes`, `w.pending`, `retired`, `alive`, `quit`, or the `d.workers` map. A `SPEAK` after `STOP` is admitted to the **same worker** behind surviving queued work (overrides the §2.1 `STOP -> fresh worker` sentence). If `w.active == nil` or no worker matches, `STOP` is a successful no-op (no events).
+- **CANCEL retires as today.** `CancelClient`/`CancelAll` keep the existing `retire` path (`triple.go:217-254`): under `d.mu -> stateMu`, set `retired`/`alive=false`, remove from `d.workers`, drain lanes (`703` each), cancel active, close `quit`; a `SPEAK` after `CANCEL` spawns a fresh worker (`dispatch.go:416-452,472-495`). Disconnect `cleanup` (`session.go:778-781`) and `Shutdown` (`dispatch.go:559-579`) keep CANCEL semantics.
+- **Locking/linearization.** Preserve the global order `Dispatcher.mu -> worker.stateMu` (§2.1): snapshot matching workers under `d.mu.RLock`, release, then per worker take `stateMu` and call `w.active.cancel()` iff non-nil. Never take `d.mu` while holding `stateMu`. Each worker linearizes `STOP` at its `stateMu` acquisition; a request popped after that survives. `STOP all` is not globally atomic across triples (another worker may pop/start next work concurrently). Concurrent `STOP`, `CANCEL`, and preemption share one terminal transition per message.
+
+### 6.2 Scopes, replies, and terminal events
+
+- **Grammar/replies unchanged** (`parseCancelScope`, `session.go:924-954`; `CancelNoOp` test `session_test.go:889-916`): `STOP`/`CANCEL` accept optional `self` (default, including missing arg), `all`, or a positive decimal **client UID** (never a message id). Non-integer token -> `410 ERR INVALID PARAM` (legacy; canonical `514` under C-1); numeric `<= 0` -> `406 ERR ID DOESNT EXIST`; unknown positive UID -> success no-op. Replies: `210 OK STOPPED` for `STOP`, `213 OK CANCELED` for `CANCEL`.
+- **Scope selection:** `self` = `Triple.ClientID == s.id`; `<uid>` = `Triple.ClientID == uid`; `all` = every worker in `d.workers`. Scope covers all engines/voices (all triples) of the target client(s), targeting each matching worker's single active request. Unknown UID emits no events. When PAUSE lands (G9), `STOP`/`CANCEL` clear the target's pause gate; `STOP` still leaves pending work queued.
+- **Reply vs events:** the reply is queued immediately after the synchronous cancel/stop trigger returns; `703` frames for active requests are emitted asynchronously by workers and for queued CANCEL removals by the cancel path (e.g. `retire` emits before returning, `triple.go:251-253`). Therefore `210`/`213` and `703` may appear in either order on the wire, and cross-message order between queued `703`s and active `703`s is unspecified (see `TestServer_AllScopes`, `ordering_scope_test.go:401-486`, and MF-1 in the reviewer report). Only per-message ordering is guaranteed.
+- **Terminal event:** cancelled requests always use `703 CANCELED` (never `702`). Once notification gating (C-6/G1) lands, `703` delivery follows the message's snapshot `Notify.Cancel` bit (default off); the failure safety exception does not apply to cancellation. A cancellation racing a failure emits one terminal only: if failure wins, existing `OnError` mapping (text `703`, binary id-carrying 5xx) is that terminal (`session.go:2064-2081`).
+
+### 6.3 Ordering with 225/701/702 and interaction with preemption
+
+- **225 barrier unchanged:** `225` is enqueued under `stateMu` before the worker is woken (`dispatch.go:386-453`, `session.go:1508-1512`); every `701`/`702`/`703`/5xx for an admitted message follows its `225`. A message that failed admission has no `225` and receives no `703` from STOP/CANCEL. Writer-drop caveat remains §2.4(6).
+- **701/702:** `701` is emitted at first chunk or empty utterance (`triple.go:467,997,1013-1022`). The cancellation checks before gate/lease/`701` (`triple.go:463,511,556,978`) guarantee cancelled-before-start yields `703` only. After `701`, cancellation yields exactly one `703` and suppresses `702` (post-drain check `triple.go:672-703`); a clean `702` already emitted is never followed by `703`. Extend the exactly-one-terminal race pattern (`queue_flow_test.go:354`) to STOP/CANCEL.
+- **Preemption:** queued preemption (§2.2) already removes pending victims with `703` only (`triple.go:125-141`, `dispatch.go:446-448`); those ids are then no-ops for STOP/CANCEL. Active preemption cancels `w.active.cancel()` (`triple.go:153-156`), the same primitive as STOP; a later STOP/CANCEL for that id is a no-op and both races yield one `703`. Preemption never retires a worker; STOP cancels only the active request visible at its `stateMu` snapshot, so a newly admitted higher-priority request that becomes active later is not cancelled retroactively.
+
+### 6.4 Output arbiter lease and residual cancel
+
+- **Stopped/cancelled active with lease:** ctx/preempt cancellation makes the stream loop return `streamCancelled` (`triple.go:918-933,1039-1048`); worker emits `703`, sends fire-and-forget plugin `Cancel`, and unless the lease was already arbiter-preempted runs terminal `lease.Cancel` with `residualCancelTimeout` (`triple.go:645-647,723-732`) so residual audio is dropped before the next `Write` (ADR-0001). If arbiter device preemption closed `lease.Preempted()` first (`triple.go:711-721`), the arbiter owns the residual `Cancel` before the next lease and the worker skips its own; still exactly one `703`, and the arbiter never emits SSIP events.
+- **Stopped/cancelled while waiting for lease:** `Acquire` observes ctx cancellation (`arbiter.go:420-438`), abandons the waiter; if a grant raced, the lease is released without `Write` (`arbiter.go:413-418`); worker emits `703`, sink untouched. Requests removed from a queue by `CANCEL` never reach the arbiter.
+- **Preemption/lease races:** STOP/CANCEL only cancel the request context; they do not directly call arbiter preemption or close leases. All residual teardown stays on the worker/arbiter rules above.
+
+### 6.5 Implementation checklist (code and tests to update)
+
+1. Split dispatcher API: add `StopClient(clientID)` / `StopAll()` (active-only, non-retiring, under `stateMu`, no 703 emitted by caller); keep `CancelClient` / `CancelAll` retiring; keep `CancelMessage(clientID,msgID)` internal-only. Route `session.go:868-891` STOP to `Stop*`, CANCEL to `Cancel*` (split `cancelScope`).
+2. Make the engine-gate barrier wait context-aware so a gate-wait active request cancelled by STOP/CANCEL emits `703` promptly without waiting for the current gate holder (current gap: `g.mu.Lock()` at `dispatch.go:733`; `TestServer_CancelNumericIsClientUID` currently releases the gate to observe c1's `703`, `ordering_scope_test.go:316-399`). Cancelling a waiter must not cancel the healthy gate owner (`dispatch.go:714-725`).
+3. Update tests that encode old STOP==CANCEL: `TestServer_StopSelfThenSpeakFreshWorker` (`ordering_scope_test.go:488-552`) and the STOP-labelled `CancelClient` tests in `stop_speak_test.go:60-200` (keep them as CANCEL tests; add STOP counterparts); adjust `TestServer_AllScopes` (`ordering_scope_test.go:401-486`) for STOP ALL not draining queues. Add coverage: STOP self/uid/all active-only leaves queued second message running (701/702); STOP with queued-only is no-op; STOP active at pre-gate, gate wait, lease wait, in-flight -> 703 no 701; STOP between 701 and terminal -> 703 not 702; STOP vs 702 race exactly one terminal; post-STOP SPEAK queues on same worker behind pending; CANCEL drains and retires; STOP/CANCEL race; 703 after 225; unknown UID no-op.
+4. Docs outside this ADR: update `docs/WIRE_DIVERGENCES.md:118-138,189-193` and `SSIP_VERBS.md:48,140-143` to drop the provisional "STOP same as CANCEL" note, and update `session.go:879,891` comments/metrics labels.
