@@ -1,8 +1,10 @@
 #!/bin/bash
-# run_ctest.sh — run the engine C callback/ringbuffer tests.
+# run_ctest.sh — run the engine C callback/ringbuffer and real-parameter tests.
 #
 # The tests live in cmd/voicego-engine-{espeak,espeak-ng}/callback_ctest_test.go
-# (with cgo wrappers in ctest_hooks.go) behind the extra `voicego_ctest` tag:
+# and cmd/voicego-engine-espeak-ng/params_real_test.go (TestC_* names, with cgo
+# wrappers in ctest_hooks.go / params_real_test.go) behind the extra
+# `voicego_ctest` tag:
 #   espeak_real,voicego_ctest      -> cmd/voicego-engine-espeak
 #   espeak_ng_real,voicego_ctest   -> cmd/voicego-engine-espeak-ng
 # They compile the real backend, so each suite needs its engine's dev header +
