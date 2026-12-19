@@ -212,3 +212,80 @@ func TestLint_ClaimsActivationBeforeBoot(t *testing.T) {
 		t.Fatalf("lintConfig err = %v, want socket activation error before boot", err)
 	}
 }
+
+// TestLint_ExcludedAndMissingEnginesWarnNotFail: portable all-engines-enabled
+// configs must lint cleanly when an optional engine is excluded (validate
+// failure / missing runtime library) or its binary is not installed, as long
+// as another enabled engine is available and [defaults].engine still names an
+// enabled [[engines.engine]] entry.
+func TestLint_ExcludedAndMissingEnginesWarnNotFail(t *testing.T) {
+	pluginDir := pluginDirFor(t,
+		stubEngineSpec{name: "bad", load: enginehost.LoadEager},
+		stubEngineSpec{name: "good", load: enginehost.LoadEager},
+	)
+	badCfg := writeStubTOML(t, `mode = "validate_fail"`)
+	goodCfg := writeStubTOML(t, `mode = "silence"`)
+	rootDir := t.TempDir()
+	sinkPath := filepath.Join(rootDir, "sink-null.toml")
+	if err := os.WriteFile(sinkPath, []byte("name = \"null\"\n"), 0o600); err != nil {
+		t.Fatalf("write sink toml: %v", err)
+	}
+	body := `[server]
+log_level = "warn"
+queue_size = 8
+
+[transports.unix]
+enabled = true
+path = "` + filepath.Join(rootDir, "voicego.sock") + `"
+
+[defaults]
+engine = "bad"
+language = "en"
+voice = "default"
+output_module = "null"
+
+[engines]
+plugin_dir = "` + pluginDir + `"
+
+[[engines.engine]]
+name = "bad"
+enabled = true
+load = "eager"
+validate = "warn"
+config = "` + badCfg + `"
+
+[[engines.engine]]
+name = "good"
+enabled = true
+load = "eager"
+validate = "warn"
+config = "` + goodCfg + `"
+
+[[engines.engine]]
+name = "ghost"
+enabled = true
+load = "eager"
+validate = "warn"
+config = "` + goodCfg + `"
+
+[[include.output]]
+path = "` + sinkPath + `"
+`
+	rootPath := filepath.Join(rootDir, "voicegod.toml")
+	if err := os.WriteFile(rootPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write root toml: %v", err)
+	}
+	if err := lintConfig(rootPath); err != nil {
+		t.Fatalf("lintConfig should warn-not-fail on excluded/missing engines with a healthy fallback: %v", err)
+	}
+
+	// config.Validate still requires [defaults].engine to name an enabled entry.
+	bodyBadDefault := strings.Replace(body, `engine = "bad"`, `engine = "ghost-missing"`, 1)
+	if err := os.WriteFile(rootPath, []byte(bodyBadDefault), 0o600); err != nil {
+		t.Fatalf("rewrite root toml: %v", err)
+	}
+	err := lintConfig(rootPath)
+	if err == nil || !strings.Contains(err.Error(), "validate config") {
+		t.Fatalf("lintConfig with unknown default engine = %v, want config validation error", err)
+	}
+}

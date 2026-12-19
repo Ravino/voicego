@@ -1,0 +1,85 @@
+[Unit]
+Description=VoiceGo SSIP-compatible speech server
+Documentation=https://github.com/Ravino/voicego
+# systemd user manager has no sound.target; order after the user audio units
+# when they are present (ordering alone does not start them).
+After=pipewire.service wireplumber.service pipewire-pulse.service
+# Socket activation is opt-in: see /usr/share/voicego/examples/ (or
+# contrib/systemd/voicegod-socket.conf in the source tree) and the INSTALL
+# guide. Install the drop-in as voicegod.service.d/10-socket.conf.
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+# The daemon pings WATCHDOG=1 every WatchdogSec/2 (15 s) while the accept
+# loops and at least one engine are healthy.
+WatchdogSec=30s
+# Eager boot waits for engine handshake (30 s) + warmup (30 s) in parallel.
+TimeoutStartSec=120s
+# -shutdown-grace default is 5 s; 15 s leaves room for bounded teardown before
+# systemd sends SIGKILL to the cgroup (KillMode=mixed).
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=1s
+SuccessExitStatus=0
+
+# Packaged layout: binary in /usr/bin, root config in /etc/voicego.
+# A per-user tarball install rewrites this line to its prefix and
+# ~/.config/voicego/voicego.toml.
+ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml
+
+# Engine plugins are children in this cgroup. mixed sends SIGTERM to voicegod
+# and SIGKILL to the whole cgroup after TimeoutStopSec, so plugin children are
+# always reaped without a kill-by-name pre-step.
+KillMode=mixed
+
+# RuntimeDirectory creates %t/voicego (0700) for the default socket
+#   $XDG_RUNTIME_DIR/voicego/voicego.sock
+# the instance lock <socket>.lock and the go-plugin socket directory
+# %t/voicego/plugins. StateDirectory creates ~/.local/state/voicego (0700),
+# the durable path for SIGUSR2 profile bundles (%S/voicego/profiles). Both are
+# listed in ReadWritePaths so they stay writable under ProtectSystem=strict.
+RuntimeDirectory=voicego
+RuntimeDirectoryMode=0700
+StateDirectory=voicego
+StateDirectoryMode=0700
+
+# Limits. The service is a systemd *user* unit, so these cannot exceed the
+# hard limits the user manager inherited (login/PAM limits). See
+# docs/DEPLOYMENT.md and contrib/systemd/README.md for the PAM and
+# user@.service profiles.
+LimitNOFILE=8192
+LimitMEMLOCK=64M
+LimitRTPRIO=95
+
+# Sandboxing. The daemon needs write access only to the runtime/state dirs
+# (plus read/execute for the binary, engine plugins, model files and config).
+# ProtectHome=read-only keeps home configs/models readable/executable;
+# StateDirectory/ReadWritePaths make the state dir writable. PrivateTmp stays
+# false while piper's legacy /tmp/sherpapiper candidate can be used; move
+# models to ~/.local/share/voicego/models or /usr/share/voicego/piper-models
+# and then set PrivateTmp=true. Engine stack/pprof dumps under /tmp are
+# best-effort only under this profile (use SIGUSR2 daemon profiles in
+# ~/.local/state/voicego/profiles instead).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%S/voicego %t/voicego
+PrivateTmp=false
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+# Keep false: libjack sets its callback thread to SCHED_FIFO when allowed.
+RestrictRealtime=false
+
+# No MemoryMax/MemoryHigh here by default: engine plugin processes share this
+# cgroup (piper holds ~50 MiB per resident voice model), so a 512 MiB cap can
+# OOM-kill the whole speech stack. Add limits after measuring your engine set.
+
+# Logging goes to stderr -> journald (`journalctl --user -u voicegod`).
+# There is no -log flag and no file log.
+
+[Install]
+WantedBy=default.target

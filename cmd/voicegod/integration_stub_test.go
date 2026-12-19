@@ -204,6 +204,9 @@ func startStubHarness(t *testing.T, defaultEngine string, specs ...stubEngineSpe
 	if err := sup.Boot(bootCtx); err != nil {
 		t.Fatalf("supervisor Boot: %v", err)
 	}
+	// Mirror run(): if the configured default engine was excluded at boot,
+	// the harness wires every downstream consumer with the effective default.
+	defaultEngine = resolveEffectiveDefaultEngine(defaultEngine, sup, logger)
 
 	nullPlugin, err := sinkfactory.New("null", logger)
 	if err != nil {

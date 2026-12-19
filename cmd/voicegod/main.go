@@ -227,7 +227,16 @@ func main() {
 	cfgPath := flag.String("config", defaultConfigPath(), "path to root TOML config file")
 	graceFlag := flag.Duration("shutdown-grace", shutdownGrace, "maximum time for graceful shutdown before forcing exit")
 	lintMode := flag.Bool("lint", false, "validate config + plugin catalogs and exit (0=valid, 1=errors). Boots the same supervisor as a normal start but does not bind any transport.")
+	versionMode := flag.Bool("version", false, "print version and build information and exit")
 	flag.Parse()
+
+	if *versionMode {
+		if err := printVersion(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *lintMode {
 		if err := lintConfig(*cfgPath); err != nil {
@@ -333,32 +342,15 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	// in-process engines or wires them into the dispatcher. The supervisor owns
 	// discovery, the per-plugin lifecycle, crash/restart, and the cascade
 	// validation at boot (D-V2-3). main requires [engines] to be configured.
-	if loaded.Root.Engines.PluginDir == "" || len(loaded.Root.Engines.Engine) == 0 {
-		return errors.New("voicegod: no [engines] configured: set [engines].plugin_dir and at least one [[engines.engine]] (v2 routes SPEAK to engine plugins)")
-	}
-	// Filter disabled entries: a [[engines.engine]] with enabled=false is an
-	// inert reminder of what could be enabled later and is NOT forwarded to the
-	// supervisor (Phase 4.11, config-only). config.Validate already enforces
+	// Disabled entries are inert and never forwarded (Phase 4.11); enabled
+	// entries whose plugin binary is missing are warn-excluded by
+	// buildSupervisorSpecs provided at least one engine binary is installed
+	// (portable all-engines-enabled configs). config.Validate already enforces
 	// name uniqueness, the load/validate enum tokens, and the config-file
 	// existence for enabled entries.
-	specs := make([]enginehost.EngineSpec, 0, len(loaded.Root.Engines.Engine))
-	for _, ec := range loaded.Root.Engines.Engine {
-		if ec.Name == "" {
-			return errors.New("voicegod: [[engines.engine]] entry with empty name")
-		}
-		if !ec.Enabled {
-			logger.Info("voicegod: engine disabled by config; skipping",
-				slog.String("engine", ec.Name))
-			continue
-		}
-		specs = append(specs, enginehost.EngineSpec{
-			Name:       ec.Name,
-			Load:       enginehost.ParseLoad(ec.Load),
-			ConfigPath: ec.Config,
-		})
-	}
-	if len(specs) == 0 {
-		return errors.New("voicegod: [engines] configured but every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
+	specs, err := buildSupervisorSpecs(loaded, logger)
+	if err != nil {
+		return err
 	}
 	supervisor, err := enginehost.New(enginehost.Config{Logger: logger, Metrics: metricsReg}, loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
@@ -370,6 +362,17 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	// engines validate at first spawn (§7.7).
 	if err := supervisor.Boot(rootCtx); err != nil {
 		return fmt.Errorf("voicegod: boot engine supervisor: %w", err)
+	}
+	// SPEC_V2 §7.4: if the configured [defaults].engine ended up
+	// EXCLUDED/unavailable after boot, fall back to the first available
+	// engine and warn. Substituting it here (before the dispatcher and server
+	// are constructed) makes X-ENGINES' default marker, GET OUTPUT_MODULE,
+	// sink prewarm and SPEAK resolution all use the same effective default.
+	// config.Validate still required the configured name to be an enabled
+	// [[engines.engine]] entry; an explicit SET OUTPUT_MODULE to an excluded
+	// engine keeps its existing error semantics.
+	if effective := resolveEffectiveDefaultEngine(loaded.Root.Defaults.Engine, supervisor, logger); effective != loaded.Root.Defaults.Engine {
+		loaded.Root.Defaults.Engine = effective
 	}
 	// Supervisor shutdown is sequenced in the drain phase below (after the
 	// server stops accepting + the dispatcher drains in-flight SPEAK).

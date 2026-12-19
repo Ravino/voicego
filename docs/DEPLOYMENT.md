@@ -22,6 +22,13 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 | `/usr/libexec/voicego/voicego-engine-piper` | piper / VITS plugin (`-tags piper_real`) |
 | `/usr/libexec/voicego/voicego-engine-espeak` | classic libespeak plugin (`-tags espeak_real`) |
 | `/usr/local/libexec/voicego/voicego-engine-*` | Fallback search path for locally-built engines (SPEC_V2 §4.1) |
+| `/usr/libexec/voicego/lib/` | Bundled `libsherpa-onnx-c-api.so*` / `libonnxruntime.so*` for the piper plugin (`$ORIGIN/lib` rpath); copied from the sherpa-onnx module lib dir by the release build |
+
+Release packages (`.deb`, tarball via `packaging/build_packages.sh`) install
+`voicegod` to `/usr/bin`, the four engine plugins and piper libs to
+`/usr/libexec/voicego`, configs to `/etc/voicego`, and systemd user units to
+`/usr/lib/systemd/user`. End-user install instructions are in
+[`docs/INSTALL.md`](INSTALL.md).
 
 Install everything with the one-shot real targets (`make install` builds
 `voicegod` with `alsa_real,jack_real` and every engine plugin with its own real
@@ -53,11 +60,45 @@ every build.
 | `/etc/voicego/outputs/alsa.toml`, `alsa-pipewire.toml`, `jack2.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships `alsa.toml`, the desktop PipeWire variant `alsa-pipewire.toml` (same sink name `alsa`; include one or the other), and `jack2.toml`. |
 | `/etc/voicego/mtls/` | mTLS material (server cert/key, CA bundle, revoked-serials). Only consulted when a transport sets `mtls_enabled = true`. See `MTLS_SETUP.md` (repo root). |
 
-The sample `configs/voicego.toml.example` is the operator-ready starting
-point. For a system install, copy it to `/etc/voicego/voicego.toml`; for the
+The sample `configs/voicego.toml.example` is the source-tree operator starting
+point. **Packaged releases use `configs/release/`** instead, installed by
+`packaging/build_packages.sh` into `usr/share`/`etc`:
+`configs/release/voicego.toml` (all four engines enabled with
+`validate = "warn"`, canonical nested UNIX socket, `[defaults]` engine
+`espeak-ng`/language `en`/voice `en`, ALSA sink included), the four
+`configs/release/engines/*.toml`, and copies of `alsa.toml`,
+`alsa-pipewire.toml` and `jack2.toml` under `configs/release/outputs/`.
+Notable differences from the hand-copied source layout:
+
+- `engines/espeak-ng.toml` leaves `voice_data_path = ""` (libespeak-ng's
+  compiled-in path — portable across multiarch directories) and sets
+  `default_voice = "English (America)"` / `default_language = "en-US"` so the
+  plugin defaults match espeak-ng 1.52's real catalogue (bare `en` is not a
+  catalogue voice/language name; `-lint` checks exact membership).
+- `engines/espeak.toml` leaves `voice_data_path = ""` and keeps classic names
+  `default`/`en`; `engines/rhvoice.toml` uses
+  `data_path = "/usr/share/RHVoice"`, `default_voice = "Irina"`,
+  `default_language = "ru"`.
+- `engines/piper.toml` omits `models_path` so the plugin probes
+  `~/.local/share/voicego/models`, `/tmp/sherpapiper`,
+  `/usr/share/voicego/piper-models`, `/usr/local/share/voicego/piper-models`
+  (the plugin does not expand `~`/environment variables), and sets
+  `default_voice = ""` / `default_language = ""` so partial model sets load.
+- An unavailable engine (missing plugin binary, `libespeak*`/`librhvoice*`,
+  voice data, or piper model/libs) is excluded with a WARN and the daemon
+  serves the remaining engines; boot is fatal only with zero available
+  engines. If `[defaults].engine` is excluded, the daemon warns and falls back
+  to the first available enabled engine. Piper is lazy (excluded on first use
+  unless `load = "eager"`). `voicegod -lint` logs excluded engines as WARNs
+  (not errors). See `docs/INSTALL.md` §5 for toggle instructions.
+
+For a manual system install from the source tree, copy
+`configs/voicego.toml.example` to `/etc/voicego/voicego.toml`; for the
 per-user layout used by `contrib/systemd/voicegod.service`, copy it to
 `~/.config/voicego/voicego.toml` and adjust its paths (`/etc/voicego/...` →
 `~/.config/voicego/...`, `/usr/libexec/voicego` → `~/.local/libexec/voicego`).
+The release tarball's `packaging/install.sh` performs these rewrites
+automatically.
 
 ```bash
 sudo install -m0755 -d /etc/voicego/engines /etc/voicego/outputs
@@ -285,7 +326,38 @@ removal, and closes only its duped listener without unlinking the path.
 
 ### 2.5 Install and client setup
 
-Install + enable (per-user, standalone):
+**Packaged install (release artifacts).** `scripts/build_release.sh` builds
+all four real engines plus `voicegod`, copies the piper shared libraries into
+`usr/libexec/voicego/lib`, verifies the linkage invariant, UPX-packs the
+executables by default (`UPX=0` disables; tested with UPX 4.2.4, and release
+CI uses pinned UPX 4.2.4 verified by SHA-256; distro packer versions may
+differ — see `docs/INSTALL.md` §9), and hands the stage to
+`packaging/build_packages.sh`, which produces `voicego_<ver>_<arch>.deb` and
+`voicego-<ver>-linux-<arch>.tar.gz` (plus `SHA256SUMS`). Release CI verifies
+the artifacts in an isolated prefix with `scripts/release_check.sh` (null
+sink, private socket; no live paths). The packages ship a package-layout unit
+at `/usr/lib/systemd/user/voicegod.service`
+(`ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml`) and the
+`configs/release/` config tree under `/etc/voicego/`. The `.deb` does **not**
+enable or start the user unit from maintainer scripts; the user enables it:
+
+```bash
+sudo apt install ./voicego_<ver>_<arch>.deb
+systemctl --user daemon-reload
+systemctl --user enable --now voicegod.service
+```
+
+For the tarball, `./install.sh` installs into `$HOME/.local` plus
+`~/.config/voicego` and `~/.config/systemd/user` with all config/unit paths
+rewritten, backs up differing existing configs/units, and prints the enable
+commands; `./install.sh --system` (root) installs the `/usr` + `/etc/voicego`
+layout (custom `--prefix`/`--config-dir` are also rewritten in the config and
+unit `ExecStart=`). See [`docs/INSTALL.md`](INSTALL.md) for `.deb`/tarball installation,
+engine toggling (`enabled = false`), graceful exclusion of engines missing
+libraries/voice data/models, Piper model placement, PipeWire/ALSA selection,
+Orca/Gorca socket setup, UPX notes and uninstall.
+
+Install + enable from source (per-user, standalone):
 
 ```bash
 make install PREFIX=$HOME/.local
@@ -707,6 +779,9 @@ engine binary must show ONLY its own TTS lib.
 | mTLS workflow | `MTLS_SETUP.md` (repo root) |
 | SSIP verbs | `SSIP_VERBS.md` (repo root) |
 | Binary SSIP framing | `BINARY_SSIP.md` (repo root) |
+| End-user install guide (`.deb`, tarball, engines, audio, clients) | `docs/INSTALL.md` |
+| Packaged config tree | `configs/release/voicego.toml`, `configs/release/engines/*.toml`, `configs/release/outputs/*.toml` |
+| Packaging scripts and templates | `packaging/build_packages.sh`, `packaging/install.sh`, `packaging/rootfs/`, `packaging/deb/` |
 | Sample voicego.toml | `configs/voicego.toml.example` |
 | Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/alsa-pipewire.toml`, `configs/outputs/jack2.toml` |
 | Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.socket`, `contrib/systemd/voicegod-socket.conf`, `contrib/systemd/voicegod-limits.conf` (`voicegod.service.hardened` is a legacy alias identical to `voicegod.service`) |

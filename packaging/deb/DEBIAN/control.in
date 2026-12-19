@@ -1,0 +1,25 @@
+Package: voicego
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6 (>= 2.34), libasound2t64 | libasound2, libjack-jackd2-0, libsamplerate0, libstdc++6, libgcc-s1
+Recommends: libespeak-ng1, espeak-ng-data, libespeak1, espeak-data
+Suggests: librhvoice5, librhvoice-audio2, rhvoice-russian, rhvoice-english, pipewire-alsa, python3-speechd, orca
+Section: sound
+Priority: optional
+Homepage: https://github.com/Ravino/voicego
+Description: SSIP-compatible speech server (speech-dispatcher protocol)
+ VoiceGo is a modern, parallel, text-to-speech daemon written in Go that
+ implements the speech-dispatcher SSIP wire protocol for existing
+ libspeechd clients such as Orca and spd-say.
+ .
+ It ships espeak-ng, classic espeak, RHVoice and Piper (sherpa-onnx) engine
+ plugins plus ALSA, PipeWire-compatible ALSA and JACK2 audio sinks. All
+ engines are enabled in the packaged configuration; an engine whose runtime
+ library, voice data or model directory is unavailable is excluded at
+ startup with a warning while the remaining engines keep serving.
+ .
+ The daemon runs as a systemd user service (voicegod.service) under
+ /usr/lib/systemd/user. It is not started or enabled automatically by this
+ package; see /usr/share/doc/voicego/INSTALL.md.

@@ -1,0 +1,31 @@
+# voicego-engine-espeak-ng plugin config (packaged release default).
+#
+# Latency-tier default engine. This is the plugin's OWN config, passed by
+# voicegod via VOICEGO_PLUGIN_CONFIG; voicegod never parses it.
+# Every key is optional. Schema notes: configs/engines/espeak-ng.toml.
+
+# Voice-data directory passed to espeak_ng_InitializePath. Empty uses
+# libespeak-ng's compiled-in default location, which works on Debian/Ubuntu
+# multiarch layouts without hard-coding x86_64/aarch64 paths.
+voice_data_path = ""
+
+# Default voice used when a request omits both voice and language.
+# espeak-ng 1.52 the catalogue exposes display names ("English (America)",
+# "Russian") and per-language tags ("en-US", "en-GB", "ru"); voicegod's
+# `-lint` requires plugin defaults to match the engine catalogue exactly.
+# `en` is NOT a catalogue voice name (it is a language selector that the host
+# sends via SSIP defaults instead).
+default_voice = "English (America)"
+
+# Advertised wire fallback language. Canonical BCP-47 case; espeak-ng's
+# catalogue has "en-US"/"en-GB", not bare "en".
+default_language = "en-US"
+
+buflen_ms = 0
+word_gap = 0
+punctuation = "none"
+capitals = 0
+
+# "full" exposes every !v/ timbre overlay (~105 entries per language);
+# "curated" trims Orca's Voice-Family dropdown to ~20 named variants.
+voice_set = "full"

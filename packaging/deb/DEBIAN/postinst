@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+# Deliberately do NOT enable or start the systemd user unit from the package
+# maintainer script: dpkg runs as root and must not touch any user's systemd
+# manager or audio stack. Print the per-user commands instead.
+if [ "$1" = "configure" ]; then
+    cat <<'EOF'
+VoiceGo installed. To start it as your desktop user:
+
+  systemctl --user daemon-reload
+  systemctl --user enable --now voicegod.service
+
+Then check status/logs and read /usr/share/doc/voicego/INSTALL.md:
+
+  systemctl --user status voicegod.service
+  journalctl --user -u voicegod -b
+EOF
+fi
+
+exit 0

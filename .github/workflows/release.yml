@@ -1,0 +1,288 @@
+# voicego release workflow — GitHub Actions.
+#
+# Triggers ONLY on tags matching voicego-v* (existing tag convention:
+# voicego-v2.0.4) and manual workflow_dispatch. It never runs on pushes to
+# main/feature branches.
+#
+# Runner choice: ubuntu-22.04 (glibc 2.35) is preferred over ubuntu-24.04
+# (glibc 2.39) so the real-CGO release binaries run on a wider range of
+# Debian/Ubuntu-derived systems (the Debian package declares libc6 >= 2.34).
+# Retirement risk: GitHub-hosted runner images are periodically deprecated;
+# ubuntu-22.04 is on the older end. If it is retired, move this job to an
+# ubuntu:22.04 container on ubuntu-latest (preserving glibc 2.35) or accept
+# ubuntu-24.04/glibc 2.39 and update the package dependency floor.
+# The jammy rhvoice_real compile has NOT been verified locally (the dev host
+# lacks librhvoice-dev); jammy 1.2.3 headers were inspected against the plugin
+# API, but the first CI run must confirm it.
+#
+# Build/probe steps:
+#   - Go 1.26.12 (keep in sync with go.mod toolchain);
+#   - native prerequisites: pkg-config, libespeak-dev (classic),
+#     libespeak-ng-dev, librhvoice-dev + librhvoice5 (multiverse), rhvoice-russian
+#     voice data (so rhvoice is exercised instead of warn-excluded),
+#     libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, patchelf, bzip2;
+#     librhvoice5 pulls the release-correct core package (librhvoice-core4 on
+#     jammy; noble/trixie pull core7/core10) — never hardcode a core package
+#     name here (packaging/docs carry the per-release runtime note);
+#   - pinned UPX 4.2.4 from the official release tarball with a SHA-256 check
+#     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4);
+#   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real) +
+#     all four real engine plugins, bundles piper's sherpa/onnxruntime libs,
+#     normalizes the piper RUNPATH with patchelf (drops the module-cache
+#     fallback), verifies the linkage invariant, UPX-packs every executable,
+#     and calls packaging/build_packages.sh for the .deb + .tar.gz + SHA256SUMS;
+#   - scripts/gen_sbom.sh writes a deterministic CycloneDX SBOM;
+#   - scripts/release_check.sh verifies both artifacts in an isolated prefix
+#     (package layout/units/docs, tarball install.sh smoke, lint, linkage, UPX,
+#     debug.ReadBuildInfo version, isolated null-sink daemon + SSIP probe,
+#     checksums). A piper SPEAK smoke runs only for workflow_dispatch with
+#     inputs.piper_smoke=true (downloads the small official amy-low model;
+#     unset on tag pushes so release builds stay deterministic and offline);
+#   - artifacts are uploaded and a GitHub Release is created with gh CLI
+#     (push on voicego-v* always publishes; workflow_dispatch publishes only
+#     when inputs.publish is true and inputs.version is supplied).
+name: release
+
+on:
+  push:
+    tags:
+      - "voicego-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the voicego- prefix (e.g. v2.0.5-dev); empty = git describe"
+        type: string
+        default: ""
+      publish:
+        description: "Create a GitHub Release for this dispatch (version/tag must be new or existing tag)"
+        type: boolean
+        default: false
+      pgo:
+        description: "Generate and apply a PGO profile to voicegod (optional; makes builds non-reproducible)"
+        type: boolean
+        default: false
+      piper_smoke:
+        description: "Download the official amy-low piper model and run the piper SPEAK smoke in release_check (workflow_dispatch only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+  GOMAXPROCS: "6"
+
+jobs:
+  release:
+    name: build / verify / publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git describe / tags for the default version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          cache: true
+
+      - name: Resolve release version
+        id: rel
+        env:
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+          INPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
+          INPUT_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.pgo || false }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            case "${tag}" in
+              voicego-v*) ;;
+              *) echo "tag ${tag} does not match voicego-v*" >&2; exit 1 ;;
+            esac
+            version="${tag#voicego-}"
+            publish=true
+          else
+            raw="${INPUT_VERSION}"
+            if [ -z "${raw}" ]; then
+              if [ "${INPUT_PUBLISH}" = "true" ]; then
+                echo "workflow_dispatch publish=true requires inputs.version" >&2
+                exit 1
+              fi
+              raw="$(git describe --tags --always --dirty)"
+            fi
+            version="${raw#voicego-}"
+            case "${version}" in
+              v*) tag="voicego-${version}" ;;
+              *)  tag="voicego-v${version}" ;;
+            esac
+            publish="${INPUT_PUBLISH}"
+          fi
+          artifact_version="${version#v}"
+          pgo_mode="auto"
+          if [ "${INPUT_PGO}" = "true" ]; then
+            pgo_mode="1"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_version=${artifact_version}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          echo "pgo=${pgo_mode}" >> "${GITHUB_OUTPUT}"
+          echo "release tag=${tag} version=${version} artifact_version=${artifact_version} publish=${publish} pgo=${pgo_mode}"
+
+      - name: Download Go modules
+        run: |
+          go mod download
+          go mod verify
+          go mod download github.com/k2-fsa/sherpa-onnx-go-linux
+
+      - name: Install native build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          # Ensure universe (libespeak-dev, upx-ucl, ...) and multiverse
+          # (librhvoice-dev) are enabled on the runner image.
+          sudo add-apt-repository -y multiverse
+          sudo add-apt-repository -y universe
+          sudo apt-get update
+          # librhvoice5 pulls the jammy core package (librhvoice-core4); do
+          # not add librhvoice-core10 (Debian 13 only). rhvoice-russian
+          # provides the voices the release config's default Irina needs.
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libespeak-dev libespeak-ng-dev librhvoice-dev librhvoice5 \
+            rhvoice-russian \
+            libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            patchelf bzip2
+          command -v patchelf
+          patchelf --version
+
+      - name: Install pinned UPX 4.2.4
+        run: |
+          set -euo pipefail
+          upx_ver="4.2.4"
+          upx_tar="upx-${upx_ver}-amd64_linux.tar.xz"
+          upx_sha256="75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193"
+          mkdir -p build/tools
+          curl -fsSL --retry 3 --retry-delay 2 -o "build/tools/${upx_tar}" \
+            "https://github.com/upx/upx/releases/download/v${upx_ver}/${upx_tar}"
+          printf '%s  %s\n' "${upx_sha256}" "build/tools/${upx_tar}" | sha256sum -c -
+          tar -xJf "build/tools/${upx_tar}" -C build/tools
+          upx_dir="${PWD}/build/tools/upx-${upx_ver}-amd64_linux"
+          env -u UPX "${upx_dir}/upx" --version | sed -n '1,2p'
+          env -u UPX "${upx_dir}/upx" --version | grep -q "UPX ${upx_ver}" || {
+            echo "unexpected upx version" >&2; exit 1;
+          }
+          echo "${upx_dir}" >> "${GITHUB_PATH}"
+
+      - name: Optional piper model download (workflow_dispatch smoke)
+        if: github.event_name == 'workflow_dispatch' && inputs.piper_smoke
+        run: |
+          set -euo pipefail
+          mkdir -p build/piper-model
+          url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2"
+          curl -fsSL --retry 3 --retry-delay 2 -o build/piper-model/model.tar.bz2 "${url}"
+          tar -xjf build/piper-model/model.tar.bz2 -C build/piper-model
+          rm -f build/piper-model/model.tar.bz2
+          model_dir="$(find build/piper-model -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          [ -n "${model_dir}" ] || { echo "piper model archive had no top-level dir" >&2; exit 1; }
+          find "${model_dir}" -maxdepth 1 -name '*.onnx' | grep -q . || {
+            echo "piper model dir has no .onnx" >&2; exit 1;
+          }
+          echo "PIPER_MODEL_DIR=${PWD}/${model_dir}" >> "${GITHUB_ENV}"
+
+      - name: Build release artifacts (all four real engines, UPX, packages)
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          PGO: ${{ steps.rel.outputs.pgo }}
+          ALLOW_MISSING_ENGINES: "0"
+        run: |
+          set -euo pipefail
+          ARCH=amd64 GOAMD64=v1 UPX=1 scripts/build_release.sh
+
+      - name: Generate SBOM
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          sbom="build/release/voicego-${ARTIFACT_VERSION}.sbom.cdx.json"
+          VOICEGO_SBOM_VERSION="${VERSION}" scripts/gen_sbom.sh "${sbom}"
+          (cd build/release && sha256sum "$(basename "${sbom}")" >> SHA256SUMS)
+          (cd build/release && LC_ALL=C sort -k2 SHA256SUMS -o SHA256SUMS)
+
+      - name: Verify release artifacts in isolated prefix
+        run: |
+          set -euo pipefail
+          mapfile -t artifacts < <(find build/release -maxdepth 1 -type f \( -name 'voicego-*-linux-amd64.tar.gz' -o -name 'voicego_*_amd64.deb' \) | sort)
+          if [ "${#artifacts[@]}" -ne 2 ]; then
+            echo "expected one tarball and one .deb, found: ${artifacts[*]}" >&2
+            exit 1
+          fi
+          ALLOW_MISSING_ENGINES=0 scripts/release_check.sh "${artifacts[@]}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-release-${{ steps.rel.outputs.artifact_version }}
+          path: |
+            build/release/voicego-*-linux-amd64.tar.gz
+            build/release/voicego_*_amd64.deb
+            build/release/*.sha256
+            build/release/SHA256SUMS
+            build/release/*.sbom.cdx.json
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.rel.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.rel.outputs.tag }}
+          VERSION: ${{ steps.rel.outputs.version }}
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          notes="build/release/RELEASE_NOTES.md"
+          {
+            echo "## VoiceGo ${VERSION}"
+            echo
+            echo "Built from commit \`${GITHUB_SHA}\` on ${RUNNER_OS} (ubuntu-22.04, glibc 2.35)."
+            echo
+            echo "### Artifacts"
+            echo
+            echo "- \`voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz\` — relocatable tarball (per-user \`install.sh\` or \`--system\`)"
+            echo "- \`voicego_*_amd64.deb\` — Debian/Ubuntu package"
+            echo "- \`voicego-${ARTIFACT_VERSION}.sbom.cdx.json\` — CycloneDX 1.5 SBOM"
+            echo "- \`SHA256SUMS\` / \`*.sha256\` — checksums"
+            echo
+            echo "### Changes"
+            echo
+            awk 'f && /^## / { exit } /^## / { f=1; next } f && n < 200 { print; n++ }' CHANGELOG.md
+          } > "${notes}"
+          assets=()
+          for f in \
+            build/release/voicego-*-linux-amd64.tar.gz \
+            build/release/voicego_*_amd64.deb \
+            build/release/voicego-*.tar.gz.sha256 \
+            build/release/voicego_*.deb.sha256 \
+            build/release/SHA256SUMS \
+            build/release/voicego-*.sbom.cdx.json; do
+            [ -f "${f}" ] && assets+=("${f}")
+          done
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+            gh release edit "${TAG}" --notes-file "${notes}"
+          else
+            gh release create "${TAG}" "${assets[@]}" \
+              --title "VoiceGo ${VERSION}" \
+              --notes-file "${notes}" \
+              --target "${GITHUB_SHA}"
+          fi

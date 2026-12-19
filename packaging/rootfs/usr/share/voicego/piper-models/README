@@ -1,0 +1,28 @@
+Piper / VITS voice models for voicego-engine-piper
+==================================================
+
+Place each voice as a subdirectory bundle here (system-wide), or under
+~/.local/share/voicego/models for a per-user install:
+
+  <models_path>/<bundle>/<voice>.onnx
+                         <voice>.onnx.json
+                         tokens.txt
+                         espeak-ng-data/
+
+The voice name advertised by the engine is the .onnx stem, for example
+"en_US-amy-low" or "ru_RU-denis-medium".
+
+Fetch bundles from the sherpa-onnx releases page
+(https://github.com/k2-fsa/sherpa-onnx/releases, tag "tts-models",
+assets "vits-piper-*.tar.bz2"), for example:
+
+  sudo mkdir -p /usr/share/voicego/piper-models
+  sudo wget -P /usr/share/voicego/piper-models \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
+  sudo tar -C /usr/share/voicego/piper-models -xjf \
+    /usr/share/voicego/piper-models/vits-piper-en_US-amy-low.tar.bz2
+
+For a single user, extract to ~/.local/share/voicego/models instead. The
+piper engine probes ~/.local/share/voicego/models first, then /tmp/sherpapiper,
+then /usr/share/voicego/piper-models, then /usr/local/share/voicego/piper-models.
+Restart voicegod.service after adding voices so the catalog is rescanned.

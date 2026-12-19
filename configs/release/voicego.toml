@@ -1,0 +1,147 @@
+# voicego.toml — packaged voicegod configuration (release layout).
+#
+# Installed as /etc/voicego/voicego.toml by the .deb and installed by
+# install.sh --system; a per-user tarball install writes it to
+# ${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml with plugin_dir and the
+# include/engine config paths rewritten to that prefix.
+#
+# All four engine plugins are enabled here. An engine whose plugin binary,
+# runtime library, voice data or model directory is unavailable is excluded
+# with a WARN at startup (validate = "warn"); the daemon keeps serving the
+# remaining engines. Boot is fatal only if ZERO engines are available. If
+# [defaults].engine is unavailable, the daemon logs a WARN and falls back to
+# the first available enabled engine. To turn an engine off explicitly, set
+# `enabled = false` in its [[engines.engine]] block and restart
+# voicegod.service (this also skips its config-file checks and spawn attempt).
+#
+# Schema reference: docs/CONFIG.md. End-user guide: docs/INSTALL.md.
+
+[server]
+log_level = "info"
+queue_size = 64
+sink_open_timeout_ms = 1500
+pprof_addr = ""
+metrics_interval = "60s"
+sink_prewarm = true
+sink_prewarm_rate_hz = 22050
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [transports.*] — listeners. At least one must be enabled.
+# ─────────────────────────────────────────────────────────────────────────────
+[transports.unix]
+enabled = true
+# Canonical path used by the packaged systemd user unit
+# (RuntimeDirectory=voicego creates the 0700 parent), contrib/orca and the
+# docs. Clients:
+#   - Orca add-on (contrib/orca): uses this path by default.
+#   - stock libspeechd / spd-say: SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock
+#   - Gorca: its default is the flat $XDG_RUNTIME_DIR/voicego.sock; start it
+#     with --voicego-socket=$XDG_RUNTIME_DIR/voicego/voicego.sock, or change
+#     this line to "$XDG_RUNTIME_DIR/voicego.sock" (and drop/disable
+#     RuntimeDirectory in the unit if you run without systemd).
+path = "$XDG_RUNTIME_DIR/voicego/voicego.sock"
+mtls_enabled = false
+
+[transports.tcp]
+# TCP is OFF by default; enable only for cross-host SSIP clients.
+enabled = false
+host = "127.0.0.1"
+port = 6560
+plain_allowed = "loopback_only"
+mtls_enabled = false
+
+[ssip.limits]
+max_connections = 1000
+max_connections_per_client = 10
+max_frame_size = 1048576
+
+[mtls]
+# Only consulted when a transport sets mtls_enabled = true.
+# server_cert = "/etc/voicego/tls/server.crt"
+# server_key = "/etc/voicego/tls/server.key"
+# ca_path = "/etc/voicego/tls/ca-bundle.pem"
+# revoked_serials_path = "/etc/voicego/tls/revoked-serials.txt"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [defaults] — SSIP request defaults.
+# ─────────────────────────────────────────────────────────────────────────────
+[defaults]
+# espeak-ng is the latency-tier default and is present on nearly every system.
+engine = "espeak-ng"
+# General default is English. For Russian, set language = "ru" and
+# voice = "ru" (or choose an RHVoice voice such as "Irina" on
+# engine = "rhvoice").
+language = "en"
+voice = "en"
+output_module = "alsa"
+
+[defaults.params]
+rate = 0
+pitch = 0
+volume = 0
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [engines] — engine-plugin orchestration.
+# plugin_dir is prepended to the FHS search order (/usr/libexec/voicego,
+# /usr/local/libexec/voicego). All four plugins ship enabled.
+# ─────────────────────────────────────────────────────────────────────────────
+[engines]
+plugin_dir = "/usr/libexec/voicego"
+
+# espeak-ng — latency-tier default (~1.6 ms first-chunk, no cold-load).
+[[engines.engine]]
+name = "espeak-ng"
+enabled = true
+load = "eager"
+config = "/etc/voicego/engines/espeak-ng.toml"
+validate = "warn"
+
+# rhvoice — Russian-native + extended voice variety (~5 ms steady, ~192 ms
+# cold after spawn). Requires librhvoice5 (which pulls the distro's matching
+# librhvoice-core4/-core7/-core10) and at least one rhvoice-* voice package;
+# unavailable installs are excluded.
+[[engines.engine]]
+name = "rhvoice"
+enabled = true
+load = "eager"
+config = "/etc/voicego/engines/rhvoice.toml"
+validate = "warn"
+
+# classic espeak — legacy compatibility (~30 ms intrinsic first-chunk).
+# Requires libespeak1 + espeak-data; unavailable installs are excluded.
+[[engines.engine]]
+name = "espeak"
+enabled = true
+load = "eager"
+config = "/etc/voicego/engines/espeak.toml"
+validate = "warn"
+
+# piper — quality tier (sherpa-onnx VITS). Lazy: registered at boot, spawned
+# on first use, so its cold-load is not paid until piper is selected. If its
+# bundled libs or voice models are missing, the first piper use fails and the
+# engine is excluded; set load = "eager" to validate/exclude it at boot.
+[[engines.engine]]
+name = "piper"
+enabled = true
+load = "lazy"
+config = "/etc/voicego/engines/piper.toml"
+validate = "warn"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [[include.output]] — in-process sinks.
+# Include EITHER alsa.toml or alsa-pipewire.toml (both name the sink "alsa").
+# ─────────────────────────────────────────────────────────────────────────────
+[[include.output]]
+path = "/etc/voicego/outputs/alsa.toml"
+
+# PipeWire desktops whose ALSA "default" is pinned by ~/.asoundrc: install
+# uses the "pipewire" PCM (follows the WirePlumber default sink). Replace the
+# include above with:
+#   [[include.output]]
+#   path = "/etc/voicego/outputs/alsa-pipewire.toml"
+#
+# Optional direct JACK2 sink (requires a running jackd; see docs/DEPLOYMENT.md):
+#   [[include.output]]
+#   path = "/etc/voicego/outputs/jack2.toml"
+#   # and set [defaults].output_module = "jack2" (or select it per client
+#   # with SSIP SET OUTPUT_MODULE jack2).

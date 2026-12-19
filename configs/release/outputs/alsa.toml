@@ -1,0 +1,66 @@
+# voicego ALSA sink config (Phase 2, FROZEN; included from voicego.toml's
+# [[include.output]] list). This is an in-process sink (RT timing; no subprocess
+# jitter — sinks stay in-process per the Phase-2 architectural decision).
+#
+# ALSA is the SPEC §9.1 always-loaded compatibility tier in the legacy
+# in-process model (voicegod was formerly unable to start without it); in v2
+# [engines] configs the includes choose the sink set, and this sample uses
+# ALSA as the default. `default` is whatever ~/.asoundrc / /etc/asound.conf
+# maps pcm.!default to:
+#   - On a stock PipeWire install /etc/alsa/conf.d/99-pipewire-default.conf
+#     maps it to type pipewire, BUT a user ~/.asoundrc overrides that. On a
+#     desktop where ~/.asoundrc pins `default` to a specific card (for example
+#     plug:internal_duplex = built-in speakers) while WirePlumber's default
+#     sink is headphones/HDMI/Bluetooth, use configs/outputs/alsa-pipewire.toml
+#     (device = "pipewire") instead — same sink name "alsa", include one or
+#     the other, never both.
+#   - On a jackd/dmix host it routes through plug/dmix.
+# It gives compatibility latency (~50-150 ms on a loopback stack), not the
+# JACK latency tier — see configs/outputs/jack2.toml for direct libjack
+# playback.
+#
+# Schema: plugins/output/alsa/config.go.
+
+name = "alsa"
+
+# device: the ALSA PCM device name passed to snd_pcm_open AS-GIVEN.
+# "default" is the user-facing logical device as mapped by asound.conf /
+# ~/.asoundrc (pipewire-alsa if not overridden, or plug/dmix). On a PipeWire
+# desktop where pcm.!default is pinned to internal speakers, prefer the
+# alsa-pipewire.toml variant (device = "pipewire"), which follows the
+# WirePlumber default sink. Raw "hw:N,M" is NOT recommended unless the operator
+# owns the device exclusively (a jackd-owned device is exclusive — DO NOT
+# target it here).
+device = "default"
+
+# period_us: target hardware period in microseconds. Default 10000 (10 ms).
+# The backend may snap to a nearby value the device supports.
+period_us = 10000
+
+# buffer_us: target ring buffer in microseconds. Default 30000 (30 ms).
+buffer_us = 30000
+
+# max_chunk_frames: caps the largest per-Write input chunk the Variant C
+# resample front-stage will see (sizes the resampler's input + output buffers
+# ONCE at Open so process() stays zero-alloc on the hot path). Default 65536.
+#
+# The SDK chunker (pkg/sdk/engine/chunker.go) guarantees that every AudioChunk
+# the sink sees is ≤ ~441 frames at 22050 Hz (the §2.2 ~20 ms target slice
+# size), regardless of how large the engine's internal callback buffer is —
+# piper-VITS hands a whole sentence (21000–27000 samples at 16 kHz) to the SDK
+# in one WritePCM, but the chunker re-frames it before any chunk hits the
+# gRPC stream. So this ceiling is DEFENSE-IN-DEPTH — a backstop for a
+# hypothetical non-conforming engine that bypasses the SDK chunker — NOT the
+# load-bearing size guarantee. With the conforming SDK in this tree it is
+# never approached. The cap sizes a working buffer ONCE at Open, NOT per call,
+# so the larger ceiling costs ~512 KiB resident scratch and zero per-chunk CPU.
+# Operators usually do NOT need to override this default.
+max_chunk_frames = 65536
+
+# headroom_db: anti-clip attenuation applied to the S16LE PCM in the writer's
+# write path before snd_pcm_writei. ALSA-only (JACK's float SRC gets the
+# headroom for free). espeak at amplitude 200 (wire volume 100) is a ~0 dBFS
+# rail-level signal with no headroom; the integer plug-SRC overshoots and
+# clicks without this attenuation. Default 3.0 dB. See ALSA_ARTIFACTS.md
+# Artifact 1 for the empirical reasoning. 0 disables scaling entirely.
+headroom_db = 3.0

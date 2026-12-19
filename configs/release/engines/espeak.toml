@@ -1,0 +1,20 @@
+# voicego-engine-espeak plugin config (packaged release default) — CLASSIC
+# libespeak (libespeak.so.1), NOT espeak-ng.
+#
+# Legacy-compatibility engine. Shipped enabled; if libespeak1/espeak-data are
+# not installed the plugin fails to load and is excluded with a WARN.
+# Schema notes: configs/engines/espeak.toml.
+
+# Parent directory CONTAINING espeak-data (classic espeak_Initialize appends
+# "espeak-data" itself). Empty uses libespeak's compiled-in default location,
+# which is portable across multiarch directories.
+voice_data_path = ""
+
+# Classic libespeak catalogue names: "default" (English), "russian", etc.
+default_voice = "default"
+default_language = "en"
+
+buflen_ms = 0
+word_gap = 0
+punctuation = "none"
+capitals = 0

@@ -63,23 +63,12 @@ func lintConfig(cfgPath string) error {
 		return errors.New("voicegod --lint: no [engines] configured (set [engines].plugin_dir and at least one [[engines.engine]])")
 	}
 
-	// Build supervisor specs from enabled engines only (same filter as run()).
-	specs := make([]enginehost.EngineSpec, 0, len(loaded.Root.Engines.Engine))
-	for _, ec := range loaded.Root.Engines.Engine {
-		if ec.Name == "" {
-			return errors.New("voicegod --lint: [[engines.engine]] entry with empty name")
-		}
-		if !ec.Enabled {
-			continue
-		}
-		specs = append(specs, enginehost.EngineSpec{
-			Name:       ec.Name,
-			Load:       enginehost.ParseLoad(ec.Load),
-			ConfigPath: ec.Config,
-		})
-	}
-	if len(specs) == 0 {
-		return errors.New("voicegod --lint: every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
+	// Build supervisor specs exactly like run(): disabled entries are skipped
+	// and enabled entries whose binary is missing are warn-excluded when
+	// another engine binary is installed.
+	specs, err := buildSupervisorSpecs(loaded, logger)
+	if err != nil {
+		return fmt.Errorf("voicegod --lint: %w", err)
 	}
 
 	// Parse and claim socket activation BEFORE any eager engine can spawn
@@ -108,9 +97,14 @@ func lintConfig(cfgPath string) error {
 	if err := supervisor.Boot(ctx); err != nil {
 		return fmt.Errorf("voicegod --lint: boot engine supervisor: %w", err)
 	}
+	// Mirror the runtime default-engine fallback so --lint logs when the
+	// configured [defaults].engine is unavailable and another engine will
+	// serve instead (not an error: config.Validate already required the
+	// configured name to be an enabled [[engines.engine]] entry).
+	_ = resolveEffectiveDefaultEngine(loaded.Root.Defaults.Engine, supervisor, logger)
 
-	issues := lintCheckCatalogs(supervisor)
-	issues = append(issues, lintCheckGlobalDefaults(loaded, supervisor)...)
+	issues := lintCheckCatalogs(supervisor, logger)
+	issues = append(issues, lintCheckGlobalDefaults(loaded)...)
 
 	if len(issues) == 0 {
 		return nil
@@ -123,15 +117,20 @@ func lintConfig(cfgPath string) error {
 // lintCheckCatalogs validates each loaded engine's plugin-reported defaults
 // against the engine's own cached catalogue. Lazy engines that never spawned
 // have a nil catalog (§7.7) — those are skipped (not a misconfig, just
-// "no data yet"). EXCLUDED engines (cascade-validation failure on boot)
-// surface as their own issue, distinct from a default-voice mismatch.
-func lintCheckCatalogs(supervisor *enginehost.Supervisor) []string {
+// "no data yet"). EXCLUDED engines (cascade-validation / loader failure on
+// boot) are logged as a WARN and not treated as config errors: release configs
+// enable all four engines and rely on warn-and-exclude + default-engine
+// fallback when an optional engine's library or voice data is unavailable.
+func lintCheckCatalogs(supervisor *enginehost.Supervisor, logger *slog.Logger) []string {
 	var issues []string
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	for _, name := range supervisor.Engines() {
 		st, _ := supervisor.State(name)
 		if st == enginehost.StateExcluded {
-			issues = append(issues,
-				fmt.Sprintf("engine %q: EXCLUDED at boot (cascade validation failed; check plugin logs)", name))
+			logger.Warn("voicegod --lint: engine excluded at boot; unavailable at runtime",
+				slog.String("engine", name))
 			continue
 		}
 		cat, ok := supervisor.Catalog(name)
@@ -179,20 +178,22 @@ func lintCheckCatalogs(supervisor *enginehost.Supervisor) []string {
 }
 
 // lintCheckGlobalDefaults validates the root [defaults] section references
-// resources the supervisor actually loaded. defaults.engine must be one of
-// the supervisor's enabled engines; defaults.output_module must be one of
-// the loaded sinks. defaults.voice / defaults.language are NOT checked
-// against the default engine's catalogue here — the per-engine validation
-// above plus the runtime catalog-aware fallback (enqueueSpeak, Bug #5/#6)
-// give the operator a working voice even when the global defaults are
-// mismatched.
-func lintCheckGlobalDefaults(loaded *config.Loaded, supervisor *enginehost.Supervisor) []string {
+// resources the configuration actually declares (matching config.Validate):
+// defaults.engine must name an enabled [[engines.engine]] entry and
+// defaults.output_module must be one of the loaded sinks. A declared engine
+// whose binary or library is missing is warn-excluded separately and covered
+// by the runtime effective-default fallback. defaults.voice / defaults.language
+// are NOT checked against the default engine's catalogue here — the
+// per-engine validation above plus the runtime catalog-aware fallback
+// (enqueueSpeak, Bug #5/#6) give the operator a working voice even when the
+// global defaults are mismatched.
+func lintCheckGlobalDefaults(loaded *config.Loaded) []string {
 	var issues []string
 
 	if want := loaded.Root.Defaults.Engine; want != "" {
 		found := false
-		for _, name := range supervisor.Engines() {
-			if name == want {
+		for _, ec := range loaded.Root.Engines.Engine {
+			if ec.Enabled && ec.Name == want {
 				found = true
 				break
 			}

@@ -271,6 +271,56 @@ architecture decisions in [`docs/adr/`](docs/adr/) (index in
 
 ## Build &amp; install
 
+### Install from a release (prebuilt)
+
+Prebuilt Linux release artifacts are attached to each
+[GitHub Release](https://github.com/Ravino/voicego/releases):
+
+- `voicego_<version>_<arch>.deb` — Debian/Ubuntu package with `voicegod`, all
+  four engine plugins and bundled piper libraries under `/usr/libexec/voicego`,
+  configs in `/etc/voicego` (dpkg conffiles), systemd **user** units in
+  `/usr/lib/systemd/user/voicegod.{service,socket}`, docs and the Orca add-on.
+  The package does not start or enable the service.
+- `voicego-<version>-linux-<arch>.tar.gz` — relocatable tarball with
+  `install.sh` (per-user into `~/.local` by default, `--system` for the
+  `/usr` + `/etc/voicego` layout; supports `--uninstall`/`--purge-config`).
+- `SHA256SUMS` and a CycloneDX SBOM.
+
+Step-by-step install, first-run verification, engine and audio setup and
+troubleshooting are in [`docs/INSTALL.md`](docs/INSTALL.md). For the `.deb`:
+
+```sh
+sudo apt install ./voicego_<version>_<arch>.deb
+systemctl --user daemon-reload
+systemctl --user enable --now voicegod.service
+```
+
+For the tarball, extract it and run `./install.sh` as your user (then enable
+`voicegod.service` as above); `sudo ./install.sh --system` (or
+`--system --uninstall`) is supported too.
+
+**Engines.** All four engines (espeak-ng, classic espeak, RHVoice, piper) ship
+enabled in the packaged config, with piper's `sherpa-onnx`/`onnxruntime` shared
+libraries bundled in `/usr/libexec/voicego/lib/`. Engine runtime libraries and
+voice data come from system packages where available; an engine whose binary,
+runtime library, voice data or model directory is missing is excluded with a
+warning at startup and the daemon keeps serving the rest (boot fails only with
+zero available engines; if the configured default engine is excluded, voicego
+falls back to the first available enabled engine). Piper voice models are not
+bundled — download them from the
+[sherpa-onnx `tts-models` release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)
+and follow [`docs/INSTALL.md`](docs/INSTALL.md) §5.
+
+**UPX note.** Release executables (`voicegod` and the engine plugins) are
+packed with `upx --best --lzma` to roughly 29% of their size; bundled `.so`
+libraries are not packed. They decompress at each spawn, trading slightly
+slower startup and extra exec-time RAM for a smaller download. Rebuild with
+`UPX=0 make release` or unpack with `upx -d` if you prefer unpacked binaries;
+`ldd`/`go version -m` do not work on packed binaries, while `voicegod -version`
+reads the embedded build info.
+
+### Build from source
+
 > [!IMPORTANT]
 > **Build the real audio backends.** voicego's audio sinks are CGO-linked and
 > gated behind build tags. A plain `go build ./cmd/voicegod` compiles a **stub**

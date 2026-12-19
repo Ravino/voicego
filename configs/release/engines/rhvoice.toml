@@ -1,0 +1,21 @@
+# voicego-engine-rhvoice plugin config (packaged release default).
+#
+# Russian-native + extended voice-variety engine. Shipped enabled; if
+# librhvoice5 (which depends on the distro's librhvoice-core4/-core7/-core10)
+# or the voice data are not installed, the plugin fails to initialise and is
+# excluded with a WARN.
+# Schema notes: configs/engines/rhvoice.toml.
+
+# Directory holding RHVoice voices/ and languages/ (Debian/Ubuntu rhvoice-*
+# word packages). Empty would use librhvoice's compiled-in default.
+data_path = "/usr/share/RHVoice"
+
+# Voice-profile name; must exist in the installed rhvoice-* voice data.
+# Irina is in rhvoice-russian; English voices are Alan, BDL, CLB, SLT in
+# rhvoice-english. With only rhvoice-english installed, set default_voice to
+# an English voice (or empty) or the engine is excluded for missing Irina.
+default_voice = "Irina"
+default_language = "ru"
+
+punctuation = "default"
+capitals = "default"

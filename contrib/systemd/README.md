@@ -10,10 +10,38 @@ This directory ships the per-user systemd units and optional drop-in templates:
 | `voicegod-socket.conf` | Drop-in enabling socket activation with `voicegod.service` |
 | `voicegod-limits.conf` | Commented optional tuning drop-in (memory/CPU/nofile overrides) |
 
+## Packaged installs (`.deb` / release tarball)
+
+Release packages ship a package-layout copy of this unit at
+`/usr/lib/systemd/user/voicegod.service` with
+`ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml` (and
+`/usr/lib/systemd/user/voicegod.socket`). Configs come from
+`configs/release/` under `/etc/voicego/`. The `.deb` does not enable or start
+the unit; run as your user:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now voicegod.service
+```
+
+The tarball's `packaging/install.sh` installs the per-user layout below into
+`$HOME/.local`, `~/.config/voicego` and `~/.config/systemd/user` (overridable
+with `--prefix`/`--config-dir`/`--systemd-dir`) and rewrites `ExecStart=` and
+the config's `plugin_dir`/engine/output paths to that prefix/config directory
+(`--system` with a custom `--prefix`/`--config-dir` rewrites them the same
+way). Optional socket-activation/limits drop-ins are installed as
+reference files under `/usr/share/voicego/examples/systemd/` (package) or
+`~/.local/share/voicego/examples/systemd/` (tarball user install) — copy them
+into `~/.config/systemd/user/voicegod.service.d/` as shown below. Full
+end-user instructions (engine toggling, graceful engine exclusion, audio,
+Orca/Gorca) are in `docs/INSTALL.md`.
+
 ## Install (per user, no root)
 
 VoiceGo v2 installs under a private prefix (`$HOME/.local`) with `voicegod` in
-`~/.local/bin` and engine plugins in `~/.local/libexec/voicego`:
+`~/.local/bin` and engine plugins in `~/.local/libexec/voicego` (source-tree
+layout; the release tarball and `.deb` add `configs/release/` configs, piper
+libs and the Orca add-on — see `docs/INSTALL.md`):
 
 ```bash
 make install PREFIX=$HOME/.local
@@ -22,13 +50,17 @@ make install PREFIX=$HOME/.local
 # (/etc/voicego/... -> ~/.config/voicego/..., /usr/libexec/voicego ->
 # ~/.local/libexec/voicego). The daemon also probes /etc/voicego/voicego.toml.
 mkdir -p ~/.config/voicego/{engines,outputs}
-cp configs/voicego.toml.example ~/.config/voicego/voicego.toml
-cp configs/engines/espeak-ng.toml ~/.config/voicego/engines/
-cp configs/engines/rhvoice.toml   ~/.config/voicego/engines/
-cp configs/engines/piper.toml    ~/.config/voicego/engines/
-cp configs/engines/espeak.toml   ~/.config/voicego/engines/
-cp configs/outputs/alsa.toml     ~/.config/voicego/outputs/
-# Optional: cp configs/outputs/jack2.toml ~/.config/voicego/outputs/
+cp configs/release/voicego.toml ~/.config/voicego/voicego.toml   # or configs/voicego.toml.example
+cp configs/release/engines/espeak-ng.toml ~/.config/voicego/engines/
+cp configs/release/engines/rhvoice.toml   ~/.config/voicego/engines/
+cp configs/release/engines/piper.toml    ~/.config/voicego/engines/
+cp configs/release/engines/espeak.toml   ~/.config/voicego/engines/
+cp configs/release/outputs/alsa.toml     ~/.config/voicego/outputs/
+cp configs/release/outputs/alsa-pipewire.toml ~/.config/voicego/outputs/
+# Optional: cp configs/release/outputs/jack2.toml ~/.config/voicego/outputs/
+# configs/release uses /etc/voicego and /usr/libexec/voicego: adjust those
+# paths for the ~/.config/voicego / ~/.local/libexec/voicego prefix, or use
+# the release tarball's install.sh which rewrites them automatically.
 
 # Validate the config before starting (does not bind transports)
 ~/.local/bin/voicegod -lint -config ~/.config/voicego/voicego.toml
