@@ -60,7 +60,22 @@ func dialUnixClient(t *testing.T, socketPath string) *ssipClient {
 		close(c.stop)
 		_ = conn.Close()
 	})
+	// Notifications default off (upstream speech-dispatcher behaviour); these
+	// integration scenarios assert 701/702/703 lifecycle events, so subscribe
+	// the session to all events (the stock Python SSIPClient does the same
+	// during its handshake).
+	c.subscribeAll(t)
 	return c
+}
+
+// subscribeAll enables all notification events on this session and consumes
+// the 220 ack so tests start with a clean frame stream.
+func (c *ssipClient) subscribeAll(tb testing.TB) {
+	tb.Helper()
+	c.sendTB(tb, "SET self NOTIFICATION all on")
+	if _, err := c.expectCodeTB(tb, 2*time.Second, 220); err != nil {
+		tb.Fatalf("subscribe all notifications: %v", err)
+	}
 }
 
 // ssipFrame is one complete SSIP wire frame.
