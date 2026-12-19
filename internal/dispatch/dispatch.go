@@ -64,9 +64,10 @@ type Defaults struct {
 // plugin owns all clamping/native-unit mapping; voicegod does NOT clamp or
 // scale). The triple worker copies these straight into the gRPC SynthRequest.
 type WireParams struct {
-	Rate   int
-	Pitch  int
-	Volume int
+	Rate       int
+	Pitch      int
+	PitchRange int // SSIP wire -100..100; 0 = native default range (ProtocolMinor 2)
+	Volume     int
 }
 
 // Request bundles everything a triple worker needs to process one SPEAK.
@@ -75,17 +76,20 @@ type WireParams struct {
 // over gRPC (Synthesize) verbatim — there is no host-side Normalize (SPEC_V2
 // §1.7). The worker assigns a unique UtteranceID for Cancel correlation (§2.3).
 type Request struct {
-	ClientID    types.ClientID
-	Priority    types.Priority
-	Engine      string
-	Voice       string
-	Language    string
-	OutputMod   string
-	Text        string
-	Params      WireParams
-	SSML        bool
-	Punctuation string
-	Spelling    bool
+	ClientID     types.ClientID
+	Priority     types.Priority
+	Engine       string
+	Voice        string
+	Language     string
+	OutputMod    string
+	Text         string
+	Params       WireParams
+	SSML         bool
+	Punctuation  string // "" = plugin config default; else none|some|most|all
+	Spelling     bool
+	CapLetRecogn string            // "" = plugin config default; else none|spell|icon
+	VoiceType    string            // "" = unset; else male1..male3/female1..female3/child_male/child_female
+	Kind         types.MessageKind // SSIP verb kind (SPEAK/CHAR/KEY/SOUND_ICON)
 	// Notify is the message's immutable notification subscription snapshot
 	// taken from the session's SET NOTIFICATION state when the message was
 	// admitted. Zero means no 7xx lifecycle events are emitted for this
@@ -184,6 +188,13 @@ type Dispatcher struct {
 
 	// metrics is the optional registry injected via Config.Metrics; nil-safe.
 	metrics *metrics.Registry
+
+	// warnMu guards warnedFeatures, the once-per-(engine, feature) WARN
+	// latches for ProtocolMinor-2 parameters withheld from older plugins.
+	// Keyed by engine so the warning is emitted once per engine process
+	// configuration rather than once per (client, engine, voice) worker.
+	warnMu         sync.Mutex
+	warnedFeatures map[string]struct{}
 
 	// streamsInFlight is the live count of triple-worker streamChunks
 	// invocations currently in progress (entered streamChunks but not
@@ -302,18 +313,19 @@ func New(
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
-		router:      router,
-		sinks:       sinks,
-		outputs:     outputs,
-		defaults:    defaults,
-		cfg:         cfg,
-		logger:      logger,
-		rootCtx:     rootCtx,
-		rootCancel:  rootCancel,
-		shutdownCh:  make(chan struct{}),
-		workers:     make(map[Triple]*tripleWorker),
-		engineGates: make(map[string]*engineGate),
-		metrics:     cfg.Metrics,
+		router:         router,
+		sinks:          sinks,
+		outputs:        outputs,
+		defaults:       defaults,
+		cfg:            cfg,
+		logger:         logger,
+		rootCtx:        rootCtx,
+		rootCancel:     rootCancel,
+		shutdownCh:     make(chan struct{}),
+		workers:        make(map[Triple]*tripleWorker),
+		engineGates:    make(map[string]*engineGate),
+		warnedFeatures: make(map[string]struct{}),
+		metrics:        cfg.Metrics,
 	}
 	d.arbiters = make(map[string]*outputArbiter, len(sinks))
 	for name, plugin := range sinks {
