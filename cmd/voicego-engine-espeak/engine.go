@@ -6,10 +6,12 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	enginesdk "voicego/pkg/sdk/engine"
 )
@@ -732,12 +734,19 @@ func (e *espeakEngine) disarmCancel(cmd *synthCmd) {
 }
 
 // bcp47Like matches the conservative subset of BCP-47 tags classic libespeak
-// 1.48 accepts directly via espeak_SetVoiceByName: 2-letter primary tag,
-// optional 2..8-character subtag. Lowercase only (espeak's voice file ids are
-// lowercase: "ru", "en", "en-us"). The pattern is intentionally strict — it
-// gates the "pass through verbatim" branch of resolveVoice and must NEVER match
-// a display name like "Russian".
-var bcp47Like = regexp.MustCompile(`^[a-z]{2}(-[a-z0-9]{2,8})?$`)
+// 1.48 accepts directly via espeak_SetVoiceByName: 2-or-3-letter primary tag
+// plus zero or more 1..8-character alphanumeric subtags ("ru", "en", "en-us",
+// "es-419", "en-us-nyc", "cmn"). Lowercase only. The pattern is intentionally
+// strict — it gates the "pass through verbatim" branch of resolveVoice and
+// must NEVER match a display name like "Russian".
+var bcp47Like = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{1,8})*$`)
+
+// espeakLangToken converts a BCP-47 wire tag into the lower-case internal token
+// form classic espeak accepts (canonicalize, then lower-case: "en-US" ->
+// "en-us", "es-419" -> "es-419").
+func espeakLangToken(tag string) string {
+	return strings.ToLower(types.NormalizeLanguageTag(tag))
+}
 
 // resolveVoice picks the SetVoiceByName argument from the wire (voice,
 // language) pair, preferring the BCP-47 language identifier over the catalog
@@ -781,25 +790,32 @@ func (e *espeakEngine) resolveVoice(voice, lang string) string {
 		return e.cfg.defaultVoice
 	}
 	if voice == "" {
-		return lang
+		return espeakLangToken(lang)
 	}
 	if lang != "" && e.catalog != nil {
-		for _, v := range e.catalog.listVoices(lang) {
-			if v.GetName() == voice {
-				// Catalog confirms: lang and voice point at the same espeak
-				// voice. If it carries a Variant, reconstruct the
-				// "<lang>+<variant>" form espeak accepts; otherwise return
-				// the bare lang code (the token that resolves to the correct
-				// voice file on this platform).
-				if vr := v.GetVariant(); vr != "" {
-					return lang + "+" + vr
-				}
-				return lang
+		if v := e.catalog.findVoice(lang, voice); v != nil {
+			// Catalog confirms: lang and voice point at the same espeak voice.
+			// Return the matched catalogue entry's canonical language in
+			// espeak-native lower-case. If it carries a Variant, reconstruct
+			// the "<lang>+<variant>" form espeak accepts; otherwise return the
+			// bare lang code (the token that resolves to the correct voice
+			// file on this platform).
+			tag := espeakLangToken(v.GetLanguage())
+			if tag == "" {
+				tag = espeakLangToken(lang)
 			}
+			if vr := v.GetVariant(); vr != "" {
+				return tag + "+" + vr
+			}
+			return tag
 		}
 	}
-	if lang == "" && bcp47Like.MatchString(voice) {
-		return voice
+	if lang == "" {
+		if nt := espeakLangToken(voice); bcp47Like.MatchString(nt) {
+			if e.catalog == nil || e.catalog.hasLanguage(nt) {
+				return nt
+			}
+		}
 	}
 	return voice
 }
