@@ -5,21 +5,32 @@
 # ALSA is the SPEC §9.1 always-loaded compatibility tier in the legacy
 # in-process model (voicegod was formerly unable to start without it); in v2
 # [engines] configs the includes choose the sink set, and this sample uses
-# ALSA as the default. On Debian 13's PipeWire-ALSA setup `default` resolves
-# through /etc/alsa/conf.d/99-pipewire-default.conf to the PipeWire graph; on
-# a jackd/dmix host it routes through plug/dmix. It gives compatibility
-# latency (~50-150 ms on a loopback stack), not the JACK latency tier — see
-# configs/outputs/jack2.toml for direct libjack playback.
+# ALSA as the default. `default` is whatever ~/.asoundrc / /etc/asound.conf
+# maps pcm.!default to:
+#   - On a stock PipeWire install /etc/alsa/conf.d/99-pipewire-default.conf
+#     maps it to type pipewire, BUT a user ~/.asoundrc overrides that. On a
+#     desktop where ~/.asoundrc pins `default` to a specific card (for example
+#     plug:internal_duplex = built-in speakers) while WirePlumber's default
+#     sink is headphones/HDMI/Bluetooth, use configs/outputs/alsa-pipewire.toml
+#     (device = "pipewire") instead — same sink name "alsa", include one or
+#     the other, never both.
+#   - On a jackd/dmix host it routes through plug/dmix.
+# It gives compatibility latency (~50-150 ms on a loopback stack), not the
+# JACK latency tier — see configs/outputs/jack2.toml for direct libjack
+# playback.
 #
 # Schema: plugins/output/alsa/config.go.
 
 name = "alsa"
 
 # device: the ALSA PCM device name passed to snd_pcm_open AS-GIVEN.
-# "default" is the user-facing logical device (PipeWire via pipewire-alsa on
-# Debian 13, or plug/dmix per asound.conf). Raw "hw:N,M" is NOT recommended
-# unless the operator owns the device exclusively (a jackd-owned device is
-# exclusive — DO NOT target it here).
+# "default" is the user-facing logical device as mapped by asound.conf /
+# ~/.asoundrc (pipewire-alsa if not overridden, or plug/dmix). On a PipeWire
+# desktop where pcm.!default is pinned to internal speakers, prefer the
+# alsa-pipewire.toml variant (device = "pipewire"), which follows the
+# WirePlumber default sink. Raw "hw:N,M" is NOT recommended unless the operator
+# owns the device exclusively (a jackd-owned device is exclusive — DO NOT
+# target it here).
 device = "default"
 
 # period_us: target hardware period in microseconds. Default 10000 (10 ms).
