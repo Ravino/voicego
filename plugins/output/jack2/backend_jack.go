@@ -290,6 +290,56 @@ package jack2
 // static void voicego_jack_set_active(voicego_jack_ctx *ctx, int active) {
 //     atomic_store_explicit(&ctx->active, active, memory_order_release);
 // }
+//
+// // Test hooks used only by ctest_hooks_real.go under the explicit
+// // jack_real,voicego_ctest tags. They shim the static pure-C supervision
+// // callbacks and one-shot helpers to plain void*/int signatures so the C
+// // callback state machine can be exercised without a running jackd. No
+// // production Go code calls these; they contain no logic of their own.
+// // Compiled ONLY when VOICEGO_JACK_CTEST is defined, which the
+// // tag-gated ctest_hooks_real.go does via #cgo CFLAGS; production
+// // jack_real builds carry none of these symbols.
+// #ifdef VOICEGO_JACK_CTEST
+// void *voicego_jack_test_alloc_ctx(void) {
+//     return voicego_jack_alloc_ctx();
+// }
+//
+// void voicego_jack_test_free_ctx(void *ctx) {
+//     voicego_jack_free_ctx((voicego_jack_ctx *)ctx);
+// }
+//
+// void voicego_jack_test_fire_info_shutdown(void *ctx, int status) {
+//     voicego_jack_info_shutdown_cb((jack_status_t)status, "test shutdown", ctx);
+// }
+//
+// void voicego_jack_test_fire_shutdown(void *ctx) {
+//     voicego_jack_shutdown_cb(ctx);
+// }
+//
+// void voicego_jack_test_fire_rate_change(void *ctx, int rate) {
+//     (void)voicego_jack_sample_rate_cb((jack_nframes_t)rate, ctx);
+// }
+//
+// int voicego_jack_test_take_shutdown(void *ctx, int *status) {
+//     return voicego_jack_take_shutdown((voicego_jack_ctx *)ctx, status);
+// }
+//
+// int voicego_jack_test_take_rate_change(void *ctx) {
+//     return voicego_jack_take_rate_change((voicego_jack_ctx *)ctx);
+// }
+//
+// int voicego_jack_test_is_lost(void *ctx, int *status) {
+//     return voicego_jack_is_lost((voicego_jack_ctx *)ctx, status);
+// }
+//
+// int voicego_jack_test_rate_changed(void *ctx) {
+//     return voicego_jack_rate_changed((voicego_jack_ctx *)ctx);
+// }
+//
+// int voicego_jack_test_last_rate(void *ctx) {
+//     return voicego_jack_last_rate((voicego_jack_ctx *)ctx);
+// }
+// #endif
 import "C"
 
 import (

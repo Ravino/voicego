@@ -1061,10 +1061,14 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	// serves the next request. Helper goroutine leak verified absent
 	// 2026-06-05 with 20 successive timeouts (goroutines 79→79, no
 	// stuck stream.Recv frames).
-	const (
+	firstChunkDeadline := w.d.cfg.FirstChunkDeadline
+	if firstChunkDeadline <= 0 {
 		firstChunkDeadline = 12 * time.Second
+	}
+	interChunkDeadline := w.d.cfg.InterChunkDeadline
+	if interChunkDeadline <= 0 {
 		interChunkDeadline = 3 * time.Second
-	)
+	}
 	recvTimer := w.recvTimer
 	if recvTimer == nil {
 		recvTimer = time.NewTimer(firstChunkDeadline)

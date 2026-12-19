@@ -77,7 +77,7 @@ duration_per_char = "1ms"`},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	sup, err := enginehost.New(enginehost.Config{
-		Logger: logger, HealthInterval: 50 * time.Millisecond,
+		Logger: logger, RuntimeBase: shortRuntimeBase(t), HealthInterval: 50 * time.Millisecond,
 		HandshakeTimeout: 15 * time.Second,
 		Backoff:          []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
 	}, dir, hostSpecs)

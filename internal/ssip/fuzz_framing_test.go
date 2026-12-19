@@ -61,6 +61,8 @@ func FuzzFramedReaderDecode(f *testing.F) {
 	f.Add([]byte{magicByte0, 0x00, 0x00, 0x00, 0x00})
 	f.Add([]byte{magicByte0, magicByte1, magicByte2, FormatVersion1, 0xFF, 0xFF, 0xFF, 0xFF})
 	f.Add([]byte("HELLO\r\n"))
+	f.Add(frame([]byte("SET self NOTIFICATION all on")))
+	f.Add(append(frame([]byte("SPEAK 5")), frame([]byte("😀日本"))...))
 	f.Add([]byte{magicByte0})
 	f.Add([]byte{magicByte0, magicByte1})
 
@@ -144,4 +146,73 @@ func assertExpectedDecodeErr(t *testing.T, err error) {
 	default:
 		t.Fatalf("unexpected decode error class: %v", err)
 	}
+}
+
+// FuzzFramedWriterSymmetry checks the symmetric-writer invariant: a sequence
+// of Reply / ReplyMulti / Event calls serialised through NewFramedWriter must
+// produce length-prefixed frames whose payloads are byte-for-byte the bytes
+// the text *Writer emits for the same calls (each logical response in its own
+// frame, internal CRLFs preserved). Arbitrary strings/IDs/codes must never
+// panic or desynchronise framing.
+func FuzzFramedWriterSymmetry(f *testing.F) {
+	f.Add(200, "OK HELLO", "line", "mark-1", uint64(7), uint64(3))
+	f.Add(225, "OK MESSAGE QUEUED", "", "", uint64(0), uint64(0))
+	f.Add(702, "END", "a\r\nb", "m\r\n", ^uint64(0), uint64(1))
+	f.Add(513, "ERR PARAMETER NOT ON OR OFF", "é", "日本語", uint64(42), uint64(99))
+
+	f.Fuzz(func(t *testing.T, code int, msg, line, mark string, msgID, clientID uint64) {
+		var textBuf bytes.Buffer
+		tw := NewWriter(bufio.NewWriter(&textBuf))
+		var framedBuf bytes.Buffer
+		fw := NewFramedWriter(bufio.NewWriter(&framedBuf))
+
+		if err := tw.Reply(code, msg); err != nil {
+			t.Fatalf("text Reply: %v", err)
+		}
+		if err := fw.Reply(code, msg); err != nil {
+			t.Fatalf("framed Reply: %v", err)
+		}
+		if err := tw.ReplyMulti(code, []string{line}, msg); err != nil {
+			t.Fatalf("text ReplyMulti: %v", err)
+		}
+		if err := fw.ReplyMulti(code, []string{line}, msg); err != nil {
+			t.Fatalf("framed ReplyMulti: %v", err)
+		}
+		eventCode := CodeEventBegin
+		if code%2 == 0 {
+			eventCode = CodeEventIndexMark
+		}
+		if err := tw.Event(eventCode, msgID, clientID, mark); err != nil {
+			t.Fatalf("text Event: %v", err)
+		}
+		if err := fw.Event(eventCode, msgID, clientID, mark); err != nil {
+			t.Fatalf("framed Event: %v", err)
+		}
+
+		// Decode the three framed payloads and compare their concatenation with
+		// the reference text-writer bytes.
+		br := bufio.NewReader(&framedBuf)
+		var got bytes.Buffer
+		for i := 0; i < 3; i++ {
+			var hdr [4]byte
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+				t.Fatalf("frame %d header: %v", i, err)
+			}
+			l := binary.BigEndian.Uint32(hdr[:])
+			if int(l) > 1<<20 {
+				t.Fatalf("frame %d declared %d bytes (unexpectedly huge)", i, l)
+			}
+			payload := make([]byte, l)
+			if _, err := io.ReadFull(br, payload); err != nil {
+				t.Fatalf("frame %d payload: %v", i, err)
+			}
+			got.Write(payload)
+		}
+		if br.Buffered() != 0 {
+			t.Fatalf("trailing bytes after three frames: %d", br.Buffered())
+		}
+		if !bytes.Equal(got.Bytes(), textBuf.Bytes()) {
+			t.Fatalf("framed payload mismatch:\n got %q\nwant %q", got.Bytes(), textBuf.Bytes())
+		}
+	})
 }

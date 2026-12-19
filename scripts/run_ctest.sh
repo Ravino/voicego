@@ -1,14 +1,16 @@
 #!/bin/bash
-# run_ctest.sh — run the engine C callback/ringbuffer and real-parameter tests.
+# run_ctest.sh — run the engine and sink C callback/ringbuffer tests.
 #
-# The tests live in cmd/voicego-engine-{espeak,espeak-ng}/callback_ctest_test.go
-# and cmd/voicego-engine-espeak-ng/params_real_test.go (TestC_* names, with cgo
-# wrappers in ctest_hooks.go / params_real_test.go) behind the extra
-# `voicego_ctest` tag:
+# The tests live in cmd/voicego-engine-{espeak,espeak-ng}/callback_ctest_test.go,
+# cmd/voicego-engine-espeak-ng/params_real_test.go and
+# plugins/output/jack2/ctest_hooks_real_test.go (TestC_* names, with cgo
+# wrappers in ctest_hooks.go / params_real_test.go / ctest_hooks_real.go)
+# behind the extra `voicego_ctest` tag:
 #   espeak_real,voicego_ctest      -> cmd/voicego-engine-espeak
 #   espeak_ng_real,voicego_ctest   -> cmd/voicego-engine-espeak-ng
-# They compile the real backend, so each suite needs its engine's dev header +
-# library (see scripts/check_native_prereqs.sh).
+#   jack_real,voicego_ctest        -> plugins/output/jack2
+# They compile the real backend, so each suite needs its engine's or sink's dev
+# headers + libraries (see scripts/check_native_prereqs.sh).
 #
 # Missing prerequisite -> the suite is SKIPPED with an explicit message and the
 # prerequisite details; it is never skipped silently when the prerequisite is
@@ -72,6 +74,7 @@ run_suite() {
 
 run_suite espeak espeak espeak_real,voicego_ctest ./cmd/voicego-engine-espeak
 run_suite espeak-ng espeak-ng espeak_ng_real,voicego_ctest ./cmd/voicego-engine-espeak-ng
+run_suite jack sinks jack_real,voicego_ctest ./plugins/output/jack2
 
 if [ "${probe_failed}" -ne 0 ]; then
     exit 2

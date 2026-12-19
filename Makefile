@@ -70,11 +70,16 @@ BENCH_BASELINE_DST ?= $(CURDIR)/docs/reports/bench-baselines/$(BENCH_BASELINE_DA
 # header/lib is missing the suite is SKIPPED with an explicit message. Set
 # CTEST_STRICT=1 on a CI/release host to turn that skip into a failure.
 CTEST_STRICT  ?= 0
+# Real-tag sink unit tests (plugins/output/{alsa,jack2}, scripts/
+# run_real_headless_tests.sh): same skip semantics; strict turns a skip into
+# exit 3.
+REAL_HEADLESS_STRICT ?= 0
 
-.PHONY: all build test race ctest fuzz-smoke bench bench-micro bench-e2e \
+.PHONY: all build test race ctest real-headless-tests clean-tmp-regression \
+        client-conformance fuzz-smoke bench bench-micro bench-e2e \
         bench-gate bench-compare bench-baseline vet lint fmt-check gate \
         systemd-units \
-        real-prereqs \
+        real-prereqs real-prereq-tests \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
         engine-rhvoice engine-rhvoice-real install-engine-rhvoice \
@@ -91,6 +96,8 @@ build:
 ## test / race / vet: standard gates. Tests run with -shuffle=on so
 ## order-dependent tests surface; race covers every pure-Go package (the
 ## default stub build); scratch TMPDIR is isolated and cleaned per run.
+## Host-dependent real-tag compile/run checks are opt-in and excluded from
+## these lanes (see real-prereq-tests).
 test:
 	$(HERMETIC_RUN) $(GO) test -shuffle=on ./...
 
@@ -104,6 +111,15 @@ race:
 real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
+## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
+## espeak/rhvoice/piper real backends (cmd/voicego-engine-*/native_prereq_test.go,
+## gated behind the voicego_real_prereq build tag). Never part of default
+## `make test`/`make race`; each test skips clearly when cgo/cc, headers/libs,
+## the sherpa module, voice data or the piper model is absent.
+real-prereq-tests:
+	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
+		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
+
 ## ctest: run the C callback/ringbuffer tests in
 ## cmd/voicego-engine-espeak and cmd/voicego-engine-espeak-ng with
 ## `espeak_real,voicego_ctest` / `espeak_ng_real,voicego_ctest`. Each suite
@@ -113,14 +129,39 @@ real-prereqs:
 ctest:
 	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
 
-## fuzz-smoke: short bounded fuzz runs for the SSIP parser and binary framing.
-## Not part of `gate` (a fuzz run is timed, not deterministic); run explicitly
-## or in CI on a schedule. FUZZTIME=5s per target by default.
+## real-headless-tests: compile + run the real-tag sink unit tests
+## (`-tags alsa_real ./plugins/output/alsa` and `-tags jack_real
+## ./plugins/output/jack2`) hermetically: ALSA software `null` PCM and injected
+## fake JACK handles only; live-device/dummy-server opt-ins are unset by the
+## script. Skips with a clear message when sink native prerequisites are absent.
+real-headless-tests:
+	@REAL_HEADLESS_STRICT="$(REAL_HEADLESS_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_real_headless_tests.sh"
+
+## clean-tmp-regression: self-contained regression for scripts/clean_test_tmp.sh
+## (age guard, shape filter, legacy roots) using a scratch dir under the work
+## tree; never touches /tmp.
+clean-tmp-regression:
+	@bash "$(CURDIR)/scripts/test_clean_tmp_regression.sh"
+
+## client-conformance: real Python speechd / libspeechd (spd-say + C probe)
+## matrix against the isolated stub harness (null sink, temp socket). Each test
+## skips cleanly when its client is absent, so `make test` / `gate` stay
+## portable; this target is the explicit focused run for conformance work.
+client-conformance:
+	$(HERMETIC_RUN) $(GO) test -count=1 -v -run '^(TestSpeechdPython_Conformance|TestLibSpeechd_)' ./cmd/voicegod
+
+## fuzz-smoke: short bounded fuzz runs for the SSIP parser, binary framing,
+## framed-writer symmetry and dispatch sentence segmentation. Not part of
+## `gate` (a fuzz run is timed, not deterministic); run explicitly or in CI on
+## a schedule. FUZZTIME=5s per target by default.
 fuzz-smoke:
 	@set -e; \
-	for f in FuzzReaderTextDecode FuzzSplitCommand FuzzFramedReaderDecode; do \
-		echo "== fuzz $$f ($(FUZZTIME)) =="; \
-		$(HERMETIC_RUN) $(GO) test -run=^$$ -fuzz=^$$f$$ -fuzztime=$(FUZZTIME) ./internal/ssip; \
+	for pair in FuzzReaderTextDecode:./internal/ssip FuzzSplitCommand:./internal/ssip \
+	            FuzzFramedReaderDecode:./internal/ssip FuzzFramedWriterSymmetry:./internal/ssip \
+	            FuzzSplitSentences:./internal/dispatch; do \
+		f=$${pair%%:*}; pkg=$${pair##*:}; \
+		echo "== fuzz $$f ($(FUZZTIME)) in $$pkg =="; \
+		$(HERMETIC_RUN) $(GO) test -run=^$$ -fuzz=^$$f$$ -fuzztime=$(FUZZTIME) $$pkg; \
 	done
 
 ## bench: serialized, timed stub-build benchmarks (micro + E2E suites).
@@ -208,10 +249,12 @@ fmt-check:
 systemd-units:
 	@bash "$(CURDIR)/scripts/check_systemd_units.sh"
 
-## gate: the full Phase-4.10 gate (default + ctest + real compiles + linkage
-## proof + tests + vet + fmt). Prerequisites: build, test, vet, fmt-check and
-## ctest (ctest skips a suite with a clear message when its host header/lib is
-## absent; CTEST_STRICT=1 makes that fail). The real-backend stage is
+## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
+## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt).
+## Prerequisites: build, test, vet, fmt-check, ctest, real-headless-tests and
+## clean-tmp-regression (ctest and real-headless-tests skip a suite with a clear
+## message when its host prerequisite is absent; CTEST_STRICT=1 /
+## REAL_HEADLESS_STRICT=1 make a skip fail). The real-backend stage is
 ## scripts/build_verify_ldd.sh: it builds each real-tag binary whose native
 ## prerequisites are present and runs scripts/verify_ldd.sh, which ASSERTS the
 ## hard linkage invariant on every binary that was built (any violation exits
@@ -223,7 +266,7 @@ systemd-units:
 ## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
 ## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, pkg-config and the
 ## sherpa-onnx Go module.
-gate: build test vet fmt-check ctest systemd-units
+gate: build test vet fmt-check ctest real-headless-tests clean-tmp-regression systemd-units
 	@set -u; \
 	echo "== real-backend builds + linkage invariant =="; \
 	GO="$(GO)" VERIFY_BUILD="$(VERIFY_BUILD)" VOICEGOD_TAGS="$(VOICEGOD_TAGS)" \

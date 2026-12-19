@@ -33,7 +33,7 @@ var (
 func buildRHVoice(t testing.TB) string {
 	t.Helper()
 	rhBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-rh-bin-")
+		dir, err := newTestBuildDir("voicego-engine-rh-bin-")
 		if err != nil {
 			rhBuildErr = err
 			return

@@ -36,6 +36,22 @@ func FuzzReaderTextDecode(f *testing.F) {
 		"SPEAK\r\npartial-no-terminator",
 		strings.Repeat("A", 8192) + "\r\n",
 		"SPEAK\r\n" + strings.Repeat("B", 8192) + "\r\n.\r\n",
+		"SET self NOTIFICATION all on\r\n",
+		"SET self NOTIFICATION index_marks off\r\n",
+		"SET self PUNCTUATION none\r\n",
+		"SET self CAP_LET_RECOGN icon\r\n",
+		"SET self PITCH_RANGE -50\r\n",
+		"SET self VOICE_TYPE female1\r\n",
+		"SET self SPELLING on\r\n",
+		"BLOCK BEGIN\r\n",
+		"BLOCK END\r\n",
+		"STOP all\r\n",
+		"CANCEL -1\r\n",
+		"CHAR space\r\n",
+		"KEY Up\r\n",
+		"SOUND_ICON bell\r\n",
+		"SPEAK\r\nПривет, мир!\r\n日本語 😀\r\n.\r\n",
+		"SET self CLIENT_NAME \"orca:\t\"\r\n",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -101,7 +117,14 @@ func FuzzSplitCommand(f *testing.F) {
 	f.Add("SET  self  CLIENT_NAME \"orca:reader:main\"")
 	f.Add("X-LANGUAGES espeak-ng")
 	f.Add("SPEAK")
-	for _, s := range []string{"\x00", "é è", "İstanbul", "A\r\nB"} {
+	f.Add("SET self NOTIFICATION index_marks on")
+	f.Add("STOP all")
+	f.Add("CANCEL -1")
+	f.Add("BLOCK BEGIN")
+	f.Add("CHAR space")
+	f.Add("KEY Up")
+	f.Add("SOUND_ICON bell")
+	for _, s := range []string{"\x00", "é è", "İstanbul", "A\r\nB", "日本語 😀", "\uFFFD\uFEFF"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, line string) {

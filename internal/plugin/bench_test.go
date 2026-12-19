@@ -27,6 +27,7 @@ func BenchmarkSynthFirstChunk(b *testing.B) {
 duration_per_char = "1ms"
 min_duration = "20ms"`)
 	cfg := Config{
+		RuntimeBase:        shortRuntimeBase(b),
 		HealthInterval:     time.Second,
 		HandshakeTimeout:   10 * time.Second,
 		ShutdownRPCTimeout: time.Second,

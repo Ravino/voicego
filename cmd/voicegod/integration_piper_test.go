@@ -36,7 +36,7 @@ var (
 func buildPiperBinary(t testing.TB) string {
 	t.Helper()
 	piperE2EBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicegod-piper-bin-")
+		dir, err := newTestBuildDir("voicegod-piper-bin-")
 		if err != nil {
 			piperE2EBuildErr = err
 			return
@@ -99,6 +99,7 @@ voice_lru_cap = 1
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sup, err := enginehost.New(enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 15 * time.Second,
 		DrainTimeout:     2 * time.Second,

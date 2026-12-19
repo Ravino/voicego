@@ -30,6 +30,7 @@ min_duration = "5ms"`)
 
 	cfg := Config{
 		Logger:             logger,
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		DrainTimeout:       2 * time.Second,
@@ -82,6 +83,7 @@ func TestWarmup_LazyEngineNotWarmed(t *testing.T) {
 
 	cfg := Config{
 		Logger:             logger,
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		DrainTimeout:       2 * time.Second,
@@ -134,6 +136,7 @@ error_code = "INTERNAL"`)
 
 	cfg := Config{
 		Logger:             logger,
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		DrainTimeout:       2 * time.Second,

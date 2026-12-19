@@ -4,6 +4,8 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -319,5 +321,87 @@ func TestC_RingbufferCancelBreaksBlockedWriter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("write_blocking did not return within 2s of cancel")
+	}
+}
+
+// TestC_CallbackMarkQueueOverflowFIFO pins the bounded SPSC mark queue
+// (VOICEGO_MARK_QUEUE_CAP=64): once full, extra marks are dropped (counted in
+// marks_dropped) while the first 64 stay FIFO; after draining, new marks work.
+func TestC_CallbackMarkQueueOverflowFIFO(t *testing.T) {
+	rb := ctNewRB(1024)
+	defer rb.free()
+
+	const total = 70
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("m%02d", i)
+		if rc := rb.callback(true, 0, name, i*10, true); rc != 0 {
+			t.Fatalf("mark %d callback returned %d, want 0", i, rc)
+		}
+		if rb.eos() {
+			t.Fatalf("mark %d event-only callback set eos", i)
+		}
+	}
+	if got := rb.marksDropped(); got != total-64 {
+		t.Fatalf("marksDropped=%d, want %d", got, total-64)
+	}
+	for i := 0; i < 64; i++ {
+		name, pos, ok := rb.popMark()
+		want := fmt.Sprintf("m%02d", i)
+		if !ok || name != want || pos != i*10 {
+			t.Fatalf("pop %d=(%q,%d,%v), want (%q,%d,true)", i, name, pos, ok, want, i*10)
+		}
+	}
+	if name, pos, ok := rb.popMark(); ok {
+		t.Fatalf("unexpected extra mark (%q,%d) after draining 64", name, pos)
+	}
+	if got := rb.marksDropped(); got != total-64 {
+		t.Fatalf("marksDropped changed to %d after pops", got)
+	}
+	// After draining, the queue accepts new marks again.
+	if rc := rb.callback(true, 0, "after", 999, true); rc != 0 {
+		t.Fatalf("post-drain callback returned %d", rc)
+	}
+	if name, pos, ok := rb.popMark(); !ok || name != "after" || pos != 999 {
+		t.Fatalf("post-drain mark=(%q,%d,%v), want (after,999,true)", name, pos, ok)
+	}
+}
+
+// TestC_CallbackMarkNameTruncation pins VOICEGO_MARK_NAME_MAX-1 truncation of
+// overlong mark names (the struct field is fixed 64 bytes).
+func TestC_CallbackMarkNameTruncation(t *testing.T) {
+	rb := ctNewRB(1024)
+	defer rb.free()
+
+	long := strings.Repeat("x", 100)
+	if rc := rb.callback(true, 0, long, 7, true); rc != 0 {
+		t.Fatalf("callback returned %d", rc)
+	}
+	name, pos, ok := rb.popMark()
+	if !ok || pos != 7 {
+		t.Fatalf("popMark=(%q,%d,%v), want ok/pos 7", name, pos, ok)
+	}
+	if len(name) != 63 || name != strings.Repeat("x", 63) {
+		t.Fatalf("mark name len=%d, want truncated 63", len(name))
+	}
+	if got := rb.marksDropped(); got != 0 {
+		t.Fatalf("marksDropped=%d, want 0", got)
+	}
+}
+
+// TestC_PushMarkDirectFIFO covers the direct push helper's FIFO ordering.
+func TestC_PushMarkDirectFIFO(t *testing.T) {
+	rb := ctNewRB(1024)
+	defer rb.free()
+
+	rb.pushMark("a", 1)
+	rb.pushMark("b", 2)
+	for i, want := range []struct {
+		name string
+		pos  int
+	}{{"a", 1}, {"b", 2}} {
+		name, pos, ok := rb.popMark()
+		if !ok || name != want.name || pos != want.pos {
+			t.Fatalf("pop %d=(%q,%d,%v), want (%q,%d,true)", i, name, pos, ok, want.name, want.pos)
+		}
 	}
 }

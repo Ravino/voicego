@@ -283,9 +283,12 @@ func startPerfHarness(t *testing.T, openDelay time.Duration) *perfHarness {
 	const engineName = "stub"
 	dir := pluginDirFor(t, stubEngineSpec{name: engineName})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	sup, err := enginehost.New(enginehost.Config{Logger: logger, HandshakeTimeout: 10 * time.Second},
-		dir, []enginehost.EngineSpec{{Name: engineName, Load: enginehost.LoadEager,
-			ConfigPath: writeStubTOML(t, "mode=\"silence\"\nmin_duration=\"10ms\"")}})
+	sup, err := enginehost.New(enginehost.Config{
+		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
+		HandshakeTimeout: 10 * time.Second,
+	}, dir, []enginehost.EngineSpec{{Name: engineName, Load: enginehost.LoadEager,
+		ConfigPath: writeStubTOML(t, "mode=\"silence\"\nmin_duration=\"10ms\"")}})
 	if err != nil {
 		t.Fatalf("supervisor New: %v", err)
 	}

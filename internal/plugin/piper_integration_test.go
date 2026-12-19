@@ -33,7 +33,7 @@ var (
 func buildPiper(t testing.TB) string {
 	t.Helper()
 	piperBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-piper-bin-")
+		dir, err := newTestBuildDir("voicego-engine-piper-bin-")
 		if err != nil {
 			piperBuildErr = err
 			return

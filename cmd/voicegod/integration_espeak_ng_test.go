@@ -34,7 +34,7 @@ var (
 func buildEspeakNGBinary(t testing.TB) string {
 	t.Helper()
 	ngE2EBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicegod-ng-bin-")
+		dir, err := newTestBuildDir("voicegod-ng-bin-")
 		if err != nil {
 			ngE2EBuildErr = err
 			return
@@ -69,6 +69,7 @@ func startEspeakNGHarness(t *testing.T, cfgBody string) *integrationHarness {
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sup, err := enginehost.New(enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 15 * time.Second,
 		DrainTimeout:     2 * time.Second,

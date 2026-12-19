@@ -140,6 +140,15 @@ type Config struct {
 	// (queue depth/rejections, sink opens, audio bytes, engine wedge restarts,
 	// latency histograms). nil disables recording.
 	Metrics *metrics.Registry
+	// FirstChunkDeadline bounds the wait from Synthesize-OK to the first chunk
+	// on a stream; exceeding it cancels the stream, emits an engine-wedge
+	// error, and requests an engine restart. Zero uses the 12 s production
+	// default (a cold piper model load). Injectable so tests exercise the
+	// wedge path without sleeping 12 s.
+	FirstChunkDeadline time.Duration
+	// InterChunkDeadline bounds the gap between two subsequent chunks after
+	// the first arrived. Zero uses the 3 s production default.
+	InterChunkDeadline time.Duration
 }
 
 const (
