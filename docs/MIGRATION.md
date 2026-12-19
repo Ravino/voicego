@@ -1,9 +1,10 @@
 # Migration — Phase 1 / 2 / 3 / Phase-4 monolith → voicego v2
 
 This doc covers what changes for an operator moving from earlier voicego
-to v2's subprocess-plugin model, and what stays exactly the same. The
-short version: SSIP Layer 1 is unchanged (Orca compatibility 100%); the
-engine layer moved out of process.
+to v2's subprocess-plugin model, and what stays compatible. The short
+version: SSIP Layer 1 remains protocol-compatible for stock clients (Orca,
+`spd-say`, libspeechd) with documented behavioural divergences in
+`docs/WIRE_DIVERGENCES.md`; the engine layer moved out of process.
 
 For the architecture rationale see `docs/ARCHITECTURE_V2.md`. For the
 detailed config schema see `docs/CONFIG.md`.
@@ -12,21 +13,29 @@ detailed config schema see `docs/CONFIG.md`.
 
 ## 1. What stays the same (FROZEN)
 
-The Layer-1 SSIP wire is preserved byte-for-byte. Orca, `spd-say`, and any
-other libspeechd client see no difference.
+The Layer-1 SSIP wire keeps the same protocol shape and stock clients keep
+working. Voicego is not byte-for-byte identical to speech-dispatcher on every
+error path: divergences are enumerated in `docs/WIRE_DIVERGENCES.md`, and
+`[ssip] reply_code_profile` selects upstream canonical error codes (default)
+or the deprecated legacy voicego 4xx family.
 
 | Surface | Status |
 |---|---|
-| **SSIP wire** (text and binary-framed) | UNCHANGED — `SSIP_VERBS.md`, `BINARY_SSIP.md` (repo root) |
-| **Transports** — UNIX, TCP, mTLS | UNCHANGED — `TRANSPORTS.md`, `MTLS_SETUP.md` (repo root) |
-| **X-verbs** — `X-ENGINES` (282), `X-LANGUAGES` (283), `X-VOICES` (284) | UNCHANGED — re-implemented on v2 against the Phase-3-monolith reference (D-V2-6) |
-| **LIST verbs** — `LIST OUTPUT_MODULES` (250), `LIST SYNTHESIS_VOICES` (249), `LIST VOICES` (247) | UNCHANGED — sourced from the cascaded engine-plugin catalog |
-| **D1–D6 decisions** | UNCHANGED — `SET OUTPUT_MODULE` selects the engine plugin; cascade validation runs against the plugin RPCs |
-| **Phase 2 sink behaviour** | UNCHANGED — JACK process callback, libsamplerate, src_reset, ringbuffer drain barrier; ALSA xrun avoidance, snd_pcm_wait, 3×buffer silence pad, -3 dB headroom, prepare-on-reuse |
+| **SSIP wire** (text and binary-framed) | COMPATIBLE — `SSIP_VERBS.md`, `BINARY_SSIP.md`, and divergences in `docs/WIRE_DIVERGENCES.md` (repo root) |
+| **Transports** — UNIX, TCP, mTLS | UNCHANGED — `TRANSPORTS.md`, `MTLS_SETUP.md` (repo root); optional systemd socket activation for the UNIX transport (ADR-0004) |
+| **X-verbs** — `X-ENGINES` (282), `X-LANGUAGES` (283), `X-VOICES` (284) | IMPLEMENTED — re-implemented on v2 against the Phase-3-monolith reference (D-V2-6) |
+| **LIST verbs** — `LIST OUTPUT_MODULES` (250), `LIST SYNTHESIS_VOICES` (249), `LIST VOICES` (247) | IMPLEMENTED — sourced from the cascaded engine-plugin catalog; `LIST SYNTHESIS_VOICES` supports language/variant filters |
+| **SSIP conformance wave** | SET NOTIFICATION (default off, safety exception on failure), shared `self`/`all`/client-UID scopes for `SET`/`STOP`/`CANCEL`/`PAUSE`/`RESUME`, canonical reply codes, language-tag normalization, `CHAR`/`KEY`/`SOUND_ICON` kinds, empty-text SPEAK `227`, GET OUTPUT_MODULE. Deferred: `BLOCK` grouping/`332` gating (G7), behavioural `PAUSE`/`RESUME` + `704`/`705` (G9, ack-only), full `HISTORY` (`380`). See `SSIP_VERBS.md` §8 and `docs/WIRE_DIVERGENCES.md`. |
+| **Engine parameter wave** | `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`, `SPELLING` and `CHAR`/`KEY`/`SOUND_ICON` forwarded over engine ProtocolMinor 2 (fields 11–14 + `UtteranceKind`); plugins at minor < 2 keep legacy behaviour with one WARN per engine/feature. See `docs/ENGINE_CONTRACT.md` §8b. |
+| **D1–D6 decisions** | UNCHANGED — `SET OUTPUT_MODULE` selects the engine plugin; cascade validation runs against the plugin RPCs; `[[engines.engine]] validate = "strict"` is accepted by config validation but only warn-and-exclude is wired today |
+| **Phase 2 sink behaviour** | DSP/timing preserved — JACK process callback, libsamplerate, src_reset, ringbuffer drain barrier; ALSA xrun avoidance, snd_pcm_wait, 3×buffer silence pad, -3 dB headroom, prepare-on-reuse. Ownership is now a per-module Output Arbiter with per-utterance leases and device-loss reopen (ADR-0001, ADR-0006). Startup sink prewarm (`[server].sink_prewarm`, default `true`) opens the default module asynchronously before `Serve`. |
 | **Sink build tags** | UNCHANGED — `alsa_real`, `jack_real`; sinks stay in-process |
+| **Queue/dispatch semantics** | Per-triple pending queue is bounded by `[server].queue_size` with lane aging, per-triple preemption and scoped STOP/CANCEL (ADR-0002 and Amendment 1) |
 | **`[server].socket` legacy compat-alias** | PRESERVED — when no `[transports.*]` section is loaded, `[server].socket` synthesises an enabled `transports.unix` (Phase-3 admission). Detail in `internal/config/load.go`. |
 
-The screen-reader user does not see a single byte-level change.
+The screen-reader user keeps the same socket and client workflow; see
+`docs/WIRE_DIVERGENCES.md` for the exact wire differences and `SSIP_VERBS.md`
+for the supported verb/parameter matrix.
 
 ---
 
@@ -132,7 +141,8 @@ binaries on disk".
 | `voicegod` ldd | Linked TTS libs (under build tags) | **NO TTS libs** — only the sink CGO (libasound/libjack/libsamplerate) |
 | Build-tag mutex `espeak_real` vs `espeak_ng_real` | REQUIRED — both libs in one process → 22 colliding `espeak_*` symbols | **GONE** — each engine is its own process, both plugins coexist |
 | Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; engine plugins go to `/usr/libexec/voicego/voicego-engine-*` (FHS) or `/usr/local/libexec/voicego/` |
-| systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children. No per-engine systemd units. |
+| systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children (no per-engine units). It is now `Type=notify` with readiness/watchdog, optional `voicegod.socket` activation, `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004; `contrib/systemd/README.md`). |
+| Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (ADR-0003). |
 
 `make verify-ldd` enforces that voicegod links zero TTS libs even when
 built with `-tags espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real`.
@@ -160,16 +170,34 @@ one of these flaws.
 
 ---
 
-## 5. Behavioural changes visible to operators (none on the SSIP wire)
+## 5. Behavioural changes visible to operators
 
-The only operator-visible change is good news: a per-engine crash now
-degrades to "that engine unavailable" instead of taking down the server
-(SPEC_V2 §6). A SPEAK routed to a dead engine is a post-admission failure:
-binary framing gets the new id-carrying `503-<id>` / `503 ERR ENGINE_DEAD`
-(the one additive v2 SSIP code, see SPEC_V2 §1.6 and §1.6's wire-band
-justification) rather than `502 ERR INTERNAL`; text sessions get the terminal
-`703 CANCELED` event, so stock libspeechd clients stay in sync — the FROZEN
-wire is preserved.
+On the SSIP wire, stock libspeechd clients stay protocol-compatible, with
+these operator-visible differences:
+
+- A per-engine crash degrades to "that engine unavailable" instead of taking
+  down the server (SPEC_V2 §6). A SPEAK routed to a dead engine is a
+  post-admission failure: binary framing gets the id-carrying `503-<id>` /
+  `503 ERR ENGINE_DEAD` (see SPEC_V2 §1.6), while text sessions get the
+  terminal `703 CANCELED` event so stock libspeechd clients stay in sync.
+- Reply codes follow the upstream canonical profile by default; the legacy
+  voicego 4xx family is available via `[ssip] reply_code_profile = "legacy"`
+  for one release (`docs/WIRE_DIVERGENCES.md` §1).
+- Notifications default **off**; clients subscribe with
+  `SET self NOTIFICATION <event> on` (stock Python/libspeechd clients do this
+  in their handshake). `STOP` cancels only the active request; `CANCEL` also
+  drains queued requests. `BLOCK` and `PAUSE`/`RESUME` are acknowledged but
+  not yet behavioural (G7/G9 deferred).
+- On shutdown/restart, existing connections and in-flight speech are not
+  migrated (ADR-0005); socket activation keeps the listening socket up across
+  a service restart so clients reconnect cleanly. The unit is `Type=notify`
+  and needs an `sd_notify`-capable `voicegod` build.
+- `-shutdown-grace` drives bounded shutdown phases; the session-drain phase
+  gets 20% of the grace (1 s at the default 5 s), so an active utterance may
+  finish only within that window before its session is cancelled; `<= 0`
+  forces immediate cancellation and process-group kills on normal shutdown
+  (startup-error cleanup after supervisor boot falls back to a fresh 5 s
+  bounded context; see `docs/CONFIG.md` "Shutdown grace and phases").
 
 ---
 
