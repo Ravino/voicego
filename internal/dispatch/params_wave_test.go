@@ -89,7 +89,7 @@ func TestDispatcher_DegradesParamWaveForOldMinorWithWarn(t *testing.T) {
 	defer func() {
 		ctx, cancel := contextWithTimeout(t, 5*time.Second)
 		defer cancel()
-		if err := d.Shutdown(ctx); err != nil {
+		if err := shutdownDispatcher(d, ctx); err != nil {
 			t.Fatalf("Shutdown: %v", err)
 		}
 	}()
@@ -189,7 +189,7 @@ func TestDispatcher_OldMinorWarnsExplicitNoneAndOncePerEngine(t *testing.T) {
 	defer func() {
 		ctx, cancel := contextWithTimeout(t, 5*time.Second)
 		defer cancel()
-		if err := d.Shutdown(ctx); err != nil {
+		if err := shutdownDispatcher(d, ctx); err != nil {
 			t.Fatalf("Shutdown: %v", err)
 		}
 	}()
