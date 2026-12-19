@@ -63,6 +63,12 @@ type tripleWorker struct {
 	quitOnce sync.Once
 	// wake carries a one-slot "work available" signal; never blocks senders.
 	wake chan struct{}
+	// recvTimer is the per-worker reusable bounded-Recv watchdog timer
+	// (streamChunks runs sequentially on the worker goroutine).
+	recvTimer *time.Timer
+	// wrappedEvents is the reused segmentation event wrapper (only used when
+	// a request is split into multiple segments).
+	wrappedEvents dropBeginAndEndSink
 }
 
 // spawnLocked constructs and starts a new tripleWorker for key.
@@ -195,9 +201,6 @@ func (w *tripleWorker) popNextActive() (Request, context.Context, context.Cancel
 	copy(lane[bestIdx:], lane[bestIdx+1:])
 	lane[len(lane)-1] = pendingRequest{}
 	w.lanes[bestLane] = lane[:len(lane)-1]
-	if len(w.lanes[bestLane]) == 0 {
-		w.lanes[bestLane] = nil
-	}
 	w.pending--
 	w.d.metrics.QueueDepthAdd(-1)
 	reqCtx, cancel := context.WithCancel(w.d.rootCtx)
@@ -465,8 +468,10 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 	// compiled so they remain test-coverable and a single env flag
 	// enables them once the 502 regression is fixed.
 	segments := []string{req.Text}
+	segmented := false
 	if os.Getenv("VOICEGO_SEGMENT_SPEAK") == "1" {
 		segments = splitSentences(req.Text)
+		segmented = len(segments) > 1
 	}
 	if len(segments) == 0 {
 		// Empty / whitespace-only SPEAK: emit one BEGIN / END pair so
@@ -481,14 +486,22 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 		w.d.metrics.ObserveTotal(time.Since(enqueuedAt))
 		return
 	}
-	wrappedEvents := &dropBeginAndEndSink{inner: req.Events}
+	var wrappedEvents *dropBeginAndEndSink
+	if segmented {
+		wrappedEvents = &w.wrappedEvents
+		wrappedEvents.inner = req.Events
+		wrappedEvents.begun = false
+		wrappedEvents.ended = false
+		wrappedEvents.emitEnd = false
+	}
 	for segIdx, segText := range segments {
-		isLast := segIdx == len(segments)-1
-		wrappedEvents.emitEnd = isLast
 		segReq := req
-		segReq.Events = wrappedEvents
+		if segmented {
+			wrappedEvents.emitEnd = segIdx == len(segments)-1
+			segReq.Events = wrappedEvents
+		}
 		segReq.Text = segText
-		if w.processSegment(reqCtx, outMod, segReq, timing) {
+		if w.processSegment(reqCtx, cancel, segmented, outMod, segReq, timing) {
 			return // cancelled / failed — pending segments dropped
 		}
 	}
@@ -496,11 +509,15 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 }
 
 // requestTiming carries per-request timing state from process into
-// processSegment/streamChunks so the first-chunk sample (recorded after the
-// first successful sink Write) is observed at most once per request even when
-// sentence segmentation is enabled.
+// processSegment/streamChunks so each first-audio clock (synth_start,
+// synth_rpc, sink_handoff, first_chunk) is observed at most once per request
+// even when sentence segmentation is enabled. All fields are plain values set
+// and read only by the owning triple worker goroutine (no allocations).
 type requestTiming struct {
 	enqueuedAt         time.Time
+	firstPCMObserved   bool
+	firstPCMAt         time.Time
+	segmentSynthSentAt time.Time
 	firstChunkObserved bool
 }
 
@@ -609,7 +626,7 @@ func utteranceKind(k types.MessageKind) enginev1.UtteranceKind {
 	}
 }
 
-func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req Request, timing *requestTiming) bool {
+func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.CancelFunc, ownCtx bool, outMod string, req Request, timing *requestTiming) bool {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx))
@@ -637,8 +654,17 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		Spelling:    req.Spelling,
 	}
 
-	streamCtx, streamCancel := context.WithCancel(reqCtx)
-	defer streamCancel()
+	// Single-segment requests reuse the request context directly (no child
+	// context allocation per utterance); segmented requests still derive a
+	// per-segment context so cancelling one segment does not cancel the
+	// request for the next. The request's cancel func is also handed to the
+	// lease so preemption can revoke it without another derived context.
+	streamCtx := reqCtx
+	streamCancel := reqCancel
+	if ownCtx {
+		streamCtx, streamCancel = context.WithCancel(reqCtx)
+		defer streamCancel()
+	}
 
 	if orderingOn() {
 		traceOrdering(w.log, "worker.gate_acquire_start", req.MessageID, w.key.Engine)
@@ -707,6 +733,11 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 	// asked for a value the engine cannot understand.
 	w.forwardMinor2Params(synthReq, req)
 
+	// Timestamp the Synthesize call so synth_rpc can measure pure
+	// gRPC+engine synthesis for the segment that delivers the first PCM.
+	if timing != nil {
+		timing.segmentSynthSentAt = time.Now()
+	}
 	stream, err := client.Synthesize(streamCtx, synthReq)
 	if orderingOn() {
 		errStr := ""
@@ -940,6 +971,35 @@ const (
 // buffer in between. Recv runs in a helper goroutine so the worker can still
 // service ctx cancellation + sibling CancelMessage promptly while a slow engine
 // is mid-Recv.
+// recvPump is the single bounded-Recv helper goroutine for one stream. It is
+// a method (not a closure) so starting it does not allocate a closure object
+// per utterance. A panic inside Recv (or a misbehaving stream adapter) becomes
+// a stream error for this request instead of killing the process.
+func (w *tripleWorker) recvPump(ctx context.Context, stream SynthStream, recvCh chan recvResult) {
+	defer safego.Recover(w.log, "dispatch.recv_pump", func(v any) {
+		select {
+		case recvCh <- recvResult{err: fmt.Errorf("dispatch: recv pump panic: %v", v)}:
+		case <-ctx.Done():
+		}
+	})
+	var seq int64
+	for {
+		chunk, err := stream.Recv()
+		if err == nil {
+			seq++
+			streamDebugRecv(w.log, seq, len(chunk.GetPcm()))
+		}
+		select {
+		case recvCh <- recvResult{chunk: chunk, err: err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request, timing *requestTiming) (streamResult, Lease) {
 	// BUG 2 wedge instrumentation (2026-06-05): bounded-resource counter
 	// for in-flight streamChunks. atomic.AddInt64 +1 on entry, -1 via
@@ -976,8 +1036,14 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 		firstChunkDeadline = 12 * time.Second
 		interChunkDeadline = 3 * time.Second
 	)
-	recvTimer := time.NewTimer(firstChunkDeadline)
-	defer recvTimer.Stop()
+	recvTimer := w.recvTimer
+	if recvTimer == nil {
+		recvTimer = time.NewTimer(firstChunkDeadline)
+		w.recvTimer = recvTimer
+	} else {
+		resetIdleTimer(recvTimer, firstChunkDeadline)
+	}
+	defer stopTimer(recvTimer)
 	begun := false
 	var lease Lease // acquired lazily on the first PCM chunk
 	defer func() {
@@ -999,32 +1065,7 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	// next Recv after we consume the previous result, so at most one Recv is
 	// outstanding and the pump cannot leak (ctx cancel unblocks the in-flight
 	// Recv).
-	go func() {
-		// A panic inside Recv (or a misbehaving stream adapter) becomes a
-		// stream error for this request instead of killing the process.
-		defer safego.Recover(w.log, "dispatch.recv_pump", func(v any) {
-			select {
-			case recvCh <- recvResult{err: fmt.Errorf("dispatch: recv pump panic: %v", v)}:
-			case <-ctx.Done():
-			}
-		})
-		var seq int64
-		for {
-			chunk, err := stream.Recv()
-			if err == nil {
-				seq++
-				streamDebugRecv(w.log, seq, len(chunk.GetPcm()))
-			}
-			select {
-			case recvCh <- recvResult{chunk: chunk, err: err}:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
+	go w.recvPump(ctx, stream, recvCh)
 
 	for {
 		var preemptCh <-chan struct{}
@@ -1127,23 +1168,40 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 				// (streamCancelled).
 				return w.classifyStreamErr(ctx, rr.err, req), lease
 			}
+			pcm := rr.chunk.GetPcm()
+			if len(pcm) > 0 {
+				// First non-empty engine PCM: synth clocks stop at PCM arrival,
+				// before 701 BEGIN delivery, lease acquisition and sink write,
+				// so a slow event sink does not inflate synth_start and the
+				// samples are still recorded if the sink later fails or the
+				// request is cancelled after PCM arrival. Empty utterances and
+				// cancels before PCM record no sample.
+				if timing != nil && !timing.firstPCMObserved {
+					now := time.Now()
+					timing.firstPCMObserved = true
+					timing.firstPCMAt = now
+					w.d.metrics.ObserveSynthStart(now.Sub(timing.enqueuedAt))
+					if !timing.segmentSynthSentAt.IsZero() {
+						w.d.metrics.ObserveSynthRPC(now.Sub(timing.segmentSynthSentAt))
+					}
+				}
+			}
 			if !begun {
-				// First chunk → 701 BEGIN (host-synthesised, §2.4). This is the
-				// first-chunk-latency stop point (§10).
+				// First chunk → 701 BEGIN (host-synthesised, §2.4).
 				if orderingOn() {
 					traceOrdering(w.log, "stream.first_chunk_begin", req.MessageID, req.Engine,
-						"pcm_bytes", len(rr.chunk.GetPcm()))
+						"pcm_bytes", len(pcm))
 				}
 				safeOnBegin(req.Events, req.MessageID, w.log)
 				begun = true
 			}
-			if pcm := rr.chunk.GetPcm(); len(pcm) > 0 {
+			if len(pcm) > 0 {
 				if lease == nil {
 					// Acquire the output lease on the first PCM chunk, deriving
 					// the format from the chunk itself (sample_rate is
 					// authoritative per §2.1). Acquire blocks cancellably until
 					// the output arbiter grants this utterance the device.
-					opened, ok := w.acquireLease(ctx, outMod, req, rr.chunk)
+					opened, ok := w.acquireLease(ctx, streamCancel, outMod, req, rr.chunk)
 					if !ok {
 						if ctx.Err() != nil {
 							safeOnCancel(req.Events, req.MessageID, w.log)
@@ -1170,10 +1228,18 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 				}
 				// First-chunk latency is measured to the first successful
 				// sink Write, so lazy sink-open time is included and sink
-				// open/cancel/write failures record no sample.
+				// open/cancel/write failures record no sample. 701 BEGIN was
+				// emitted earlier on first engine chunk; this is the real
+				// first-audio-handoff stop point. sink_handoff isolates the
+				// PCM-arrival-to-write portion (lease queue, lazy open,
+				// handoff).
 				if timing != nil && !timing.firstChunkObserved {
 					timing.firstChunkObserved = true
-					w.d.metrics.ObserveFirstChunk(time.Since(timing.enqueuedAt))
+					now := time.Now()
+					w.d.metrics.ObserveFirstChunk(now.Sub(timing.enqueuedAt))
+					if !timing.firstPCMAt.IsZero() {
+						w.d.metrics.ObserveSinkHandoff(now.Sub(timing.firstPCMAt))
+					}
 				}
 				w.d.metrics.AudioBytesWritten(len(pcm))
 			}
@@ -1190,7 +1256,7 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 // acquireLease asks the output arbiter for the module lease on the first PCM
 // chunk. A cancellation while waiting returns ok=false and the caller emits
 // 703 without touching the sink; open/format errors emit OnError here.
-func (w *tripleWorker) acquireLease(ctx context.Context, outMod string, req Request, chunk *enginev1.AudioChunk) (Lease, bool) {
+func (w *tripleWorker) acquireLease(ctx context.Context, streamCancel context.CancelFunc, outMod string, req Request, chunk *enginev1.AudioChunk) (Lease, bool) {
 	a, err := w.d.arbiter(outMod)
 	if err != nil {
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
@@ -1204,6 +1270,7 @@ func (w *tripleWorker) acquireLease(ctx context.Context, outMod string, req Requ
 		MessageID: req.MessageID,
 		Priority:  req.Priority,
 		Format:    pcm,
+		cancel:    streamCancel,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
