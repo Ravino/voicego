@@ -1,5 +1,77 @@
 # voicego — Changelog
 
+## Unreleased — latency gates, prewarm and performance gates
+
+- **Startup sink prewarm (`[server]`).** Presence-aware `sink_prewarm`
+  (default `true`; explicit `false` restores lazy open) and
+  `sink_prewarm_rate_hz` (default `22050`; `0` selects the default; explicit
+  values must be in `8000..192000`) open the `[defaults].output_module` sink
+  asynchronously at startup as mono S16LE, taking the cold device open off the
+  first SPEAK path. Prewarm runs in one rootCtx-owned, panic-recovered
+  goroutine before `Serve`; readiness and `Serve` never wait for it, and a
+  SPEAK arriving mid-prewarm shares the single in-flight `Open`. It is skipped
+  (one INFO log) when the plugin does not report `SupportsStreamConfigurable()`,
+  when the default engine's cached handshake catalog is unknown
+  (lazy/excluded engine) or advertises non-mono-S16LE (`default_format =
+  f32le`), and an unused prewarmed handle whose channel count/encoding cannot
+  serve the first SPEAK is discarded and reopened lazily at the chunk format.
+  A prewarm-only open failure logs WARN, counts `sink_open`,
+  `sink_opens_fail_total` and `voicegod_sink_prewarm_total{result="fail"}`,
+  and does not arm the lazy-open backoff; a prewarm-only timeout consumes the
+  late-open cap like a lazy timeout. Shutdown/cancellation-aborted prewarms
+  are not counted as failures. Automatic re-prewarm after device loss is
+  deferred.
+- **Split latency clocks and audio-health telemetry.** New histograms
+  `voicegod_request_synth_start_seconds` (enqueue → first non-empty engine
+  PCM), `voicegod_request_synth_rpc_seconds` (`Synthesize` call → first PCM),
+  `voicegod_sink_open_seconds` (per `Open` attempt, including prewarm, failure
+  and timeout) and `voicegod_request_sink_handoff_seconds` (first PCM → first
+  successful sink write), alongside clarified `first_chunk` (enqueue → first
+  successful non-empty write; production `701 BEGIN` still fires earlier on
+  first PCM) and `total`. Each per-request clock is recorded at most once
+  across segmented requests; no `first_chunk`/`sink_handoff` sample on write
+  failure or cancel before write. Shared histogram buckets change from
+  1 ms–30 s to 100 µs–30 s (adding 100/250/500 µs, 30 ms and 1.5 s): every
+  histogram's Prometheus `le` series is relabeled, so dashboards and queries
+  must be updated. Periodic snapshots and Prometheus also expose
+  `<prefix>_ms_{sum,overflow}` per histogram and counters
+  `sink_prewarm_ok_total`, `sink_prewarm_fail_total` and
+  `sink_underruns_total`. New optional additive `sink.Diagnostics`
+  (`Underruns() uint64`) interface in `pkg/api/sink`, implemented by ALSA
+  (write-path `-EPIPE` only; `-ESTRPIPE` and drain-tail EPIPE excluded) and
+  JACK (periodic plus final-drain RT underruns); the output arbiter samples
+  deltas on a 1 s tick, on release and once after handle `Close` (capturing
+  Close-time final drains), resetting the baseline on each new handle.
+- **64 KiB session reader with fragmented long lines.** Each session's eager
+  `bufio.Reader` is now capped at `min(max_frame_size, 64 KiB)` instead of the
+  full `max_frame_size` (1 MiB default), shrinking idle-session memory. The
+  text reader (`ssip.NewReaderLimited`) accumulates `bufio.ErrBufferFull`
+  fragments for command lines and SPEAK data lines up to `max_frame_size`
+  (ceiling 16 MiB), returning `ErrLineTooLong` and closing the connection over
+  the cap. Legacy `NewReader` behavior and the binary framed reader are
+  unchanged.
+- **Benchmark, E2E latency and RSS gates.** `make bench` now runs serialized,
+  timed `bench-micro` (stub micro suites, `-count=5`) and `bench-e2e`
+  (first-chunk/synth/mTLS benchmarks, `-count=3`) into a unique timestamped
+  `build/bench/runs/<UTC ts>/` with a `CONDITIONS.txt` (host, governor, load,
+  memory, toolchain, commands). `make bench-gate` and
+  `make bench-compare` run `scripts/bench_gate.sh` (absolute ns/op ceilings,
+  >10% regression limit, hard `allocs/op` freeze, optional benchstat p<0.05,
+  median fallback); `make bench-baseline` promotes a run only explicitly and
+  refuses to overwrite. Provisional raw baseline stored under
+  `docs/reports/bench-baselines/2026-12-19/` (`micro.txt`, `e2e.txt`,
+  `CONDITIONS.md`, `NOTES.md`, preserved pre-fix run).
+  `BenchmarkJackWriteToRingbuffer` no longer hangs: pinned stub drainer, 8 MiB
+  ring reset per `b.Loop()` iteration, pools warmed (0 allocs/op, ~1.5 µs/op
+  in the baseline). `cmd/voicegod/perf_gate_test.go` adds the E2E
+  first-sink-write p99 gate (`TestPerf_E2EFirstSinkWriteP99`: 300 samples,
+  ≤5 ms p99 non-race / ≤15 ms race host gate, hard ≤30/≤50 ms budgets, cold
+  ≤30 ms, optional stored-baseline guard) and the slow-open stop-point proof.
+  New `scripts/measure_idle_rss.sh` (isolated test daemon only, not in
+  `make gate`) checks idle ≤30 MB, 100 idle connections ≤45 MB and
+  ≤128 KiB/session slope; `scripts/bench_conditions.sh`, `scripts/bench_gate.sh`
+  and `scripts/README.md` document the harness.
+
 ## Unreleased — observability metrics
 
 - **Process-local metrics registry and periodic snapshots.** New
@@ -163,6 +235,11 @@ Not done: boot-time sink prewarm. It needs a device rate chosen by the owner
 (see the "Sink prewarm decision" comment in `cmd/voicegod/main.go`); the lazy
 open is now retried, so the first utterance no longer depends on it.
 
+> **Later note (Unreleased — latency gates):** boot-time sink prewarm is now
+> implemented (`[server].sink_prewarm` default `true`,
+> `sink_prewarm_rate_hz` default `22050`); see the top section. The paragraph
+> above records the state at the time of the stability fixes.
+
 ## v2.0.4 (in flight) — W6 SSIP read/write robustness
 
 Two release-blockers surfaced by daily real-Orca use (gorca select-all
@@ -175,7 +252,10 @@ on a long buffer) and a code re-audit of the session writer path:
   The buffer is now sized to `srv.maxFrameSize` (1 MiB by default,
   config-controlled), floor `minReaderBufferSize = 64 KiB`. Test:
   `TestSessionReader_AcceptsLargeSPEAKLine` (`internal/server`,
-  100 KiB body, asserts 225 OK MESSAGE QUEUED).
+  100 KiB body, asserts 225 OK MESSAGE QUEUED). **Later change (Unreleased —
+  latency gates):** the eager session reader is now capped at 64 KiB and
+  longer text lines are accumulated in fragments up to `max_frame_size`; see
+  the top section.
 
 - **FINDING #2 (fixed)**: `session.enqueueWrite` blocked when
   `writeCh` (cap 32) was full and `writeClose` was still open, in
