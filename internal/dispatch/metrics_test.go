@@ -54,7 +54,7 @@ func TestMetricsDispatchHotPath(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = f.d.Shutdown(ctx)
+		_ = shutdownDispatcher(f.d, ctx)
 	})
 
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
@@ -95,7 +95,7 @@ func TestMetricsQueueRejectionAndDepth(t *testing.T) {
 		closeGate()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = f.d.Shutdown(ctx)
+		_ = shutdownDispatcher(f.d, ctx)
 	})
 
 	// First request is picked up by the worker and blocks in the gated engine.
@@ -149,7 +149,7 @@ func TestMetricsSinkOpenFailureAndErrorClass(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)
@@ -223,7 +223,7 @@ func newMetricsDispatcher(t *testing.T, sink apisink.Plugin, client *FakeSynthCl
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 	return d
 }
@@ -304,7 +304,7 @@ func TestMetricsQueueDepthNeverNegativeUnderTraffic(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = f.d.Shutdown(ctx)
+		_ = shutdownDispatcher(f.d, ctx)
 	})
 
 	var negative atomic.Bool
@@ -380,7 +380,7 @@ func TestMetricsDeadEngineErrorClass(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = f.d.Shutdown(ctx)
+		_ = shutdownDispatcher(f.d, ctx)
 	})
 	f.router.MarkDead(testEngineName)
 
