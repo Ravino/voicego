@@ -39,7 +39,7 @@ var (
 func buildStubBinary(t testing.TB) string {
 	t.Helper()
 	stubBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicegod-stub-bin-")
+		dir, err := newTestBuildDir("voicegod-stub-bin-")
 		if err != nil {
 			stubBuildErr = err
 			return
@@ -82,6 +82,22 @@ func moduleRootDir(t testing.TB) string {
 		}
 		dir = parent
 	}
+}
+
+// shortRuntimeBase returns a short temp directory used as the supervisor's
+// plugin runtime base. Keeping test supervisors out of $XDG_RUNTIME_DIR/voicego
+// isolates them from any live production daemon's runtime lock/dirs and avoids
+// leaving stale plugin-dir entries under the user's real runtime directory.
+// The short name keeps go-plugin UNIX socket paths under Linux's 108-byte
+// sun_path limit.
+func shortRuntimeBase(t testing.TB) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "vg-rt-")
+	if err != nil {
+		t.Fatalf("mkdtemp runtime base: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 // stubEngineSpec configures one engine the harness manages.
@@ -146,6 +162,7 @@ func writeStubTOML(t testing.TB, body string) string {
 type integrationHarness struct {
 	t          *testing.T
 	socketPath string
+	slowMarker string
 	supervisor *enginehost.Supervisor
 	dispatcher *dispatch.Dispatcher
 	server     *server.Server
@@ -169,6 +186,7 @@ func startStubHarness(t *testing.T, defaultEngine string, specs ...stubEngineSpe
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sup, err := enginehost.New(enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 10 * time.Second,
 		DrainTimeout:     2 * time.Second,
@@ -255,9 +273,12 @@ func newStubDispatcher(t testing.TB, engineName string) (*dispatch.Dispatcher, *
 	t.Helper()
 	dir := pluginDirFor(t, stubEngineSpec{name: engineName})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	sup, err := enginehost.New(enginehost.Config{Logger: logger, HandshakeTimeout: 10 * time.Second},
-		dir, []enginehost.EngineSpec{{Name: engineName, Load: enginehost.LoadEager,
-			ConfigPath: writeStubTOML(t, "mode=\"silence\"\nmin_duration=\"10ms\"")}})
+	sup, err := enginehost.New(enginehost.Config{
+		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
+		HandshakeTimeout: 10 * time.Second,
+	}, dir, []enginehost.EngineSpec{{Name: engineName, Load: enginehost.LoadEager,
+		ConfigPath: writeStubTOML(t, "mode=\"silence\"\nmin_duration=\"10ms\"")}})
 	if err != nil {
 		t.Fatalf("supervisor New: %v", err)
 	}
