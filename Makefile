@@ -43,12 +43,36 @@ TEST_TMP_ROOT ?= $(CURDIR)/build/tmp
 HERMETIC_RUN   = VOICEGO_TEST_TMP_ROOT="$(TEST_TMP_ROOT)" "$(CURDIR)/scripts/with_test_tmp.sh"
 FUZZTIME      ?= 5s
 BENCH_PKGS    ?= ./...
+# Benchmark runs (serialized, timed, stub backends only; no daemon/audio).
+# Each `make bench` writes a unique timestamped run dir so a failing run is
+# preserved next to reruns and can never overwrite the committed baseline.
+BENCH_RUN_ID   := $(shell date -u +%Y%m%dT%H%M%SZ)
+BENCH_RUN_DIR  ?= $(CURDIR)/build/bench/runs/$(BENCH_RUN_ID)
+BENCH_BASELINE ?= $(CURDIR)/docs/reports/bench-baselines/2026-12-19
+BENCH_MICRO_PKGS ?= ./internal/metrics ./internal/dispatch ./internal/ssip \
+  ./internal/server ./cmd/voicego-engine-espeak-ng ./cmd/voicego-engine-piper \
+  ./plugins/speech/espeak ./plugins/output/alsa ./plugins/output/jack2
+BENCH_E2E_PKGS ?= ./internal/plugin ./cmd/voicegod
+BENCH_TIMEOUT  ?= 5m
+BENCH_MICRO_FLAGS ?= -p 1 -run '^$$' -bench=. -benchmem -benchtime=200ms -count=5 -timeout=2m
+BENCH_E2E_FLAGS   ?= -p 1 -run '^$$' -bench='BenchmarkSynthFirstChunk|BenchmarkE2EFirstChunkLatency|BenchmarkMTLS_SpeakToBegin' -benchmem -benchtime=500ms -count=3 -timeout=4m
+# benchstat is optional (see scripts/bench_gate.sh); install into the local
+# toolchain GOPATH bin when available, otherwise the gate uses its median
+# fallback and reports that p-values were skipped.
+BENCHSTAT ?= $(CURDIR)/.toolchain/gopath/bin/benchstat
+# Explicit baseline-update source/destination (never automatic; set by the
+# operator after orchestrator approval). Dest refuses to overwrite an
+# existing baseline directory.
+BENCH_BASELINE_SRC ?=
+BENCH_BASELINE_DATE ?= $(shell date -u +%Y-%m-%d)
+BENCH_BASELINE_DST ?= $(CURDIR)/docs/reports/bench-baselines/$(BENCH_BASELINE_DATE)
 # C callback/ringbuffer tests (scripts/run_ctest.sh): when a required native
 # header/lib is missing the suite is SKIPPED with an explicit message. Set
 # CTEST_STRICT=1 on a CI/release host to turn that skip into a failure.
 CTEST_STRICT  ?= 0
 
-.PHONY: all build test race ctest fuzz-smoke bench vet lint fmt-check gate \
+.PHONY: all build test race ctest fuzz-smoke bench bench-micro bench-e2e \
+        bench-gate bench-compare bench-baseline vet lint fmt-check gate \
         real-prereqs \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
@@ -98,10 +122,75 @@ fuzz-smoke:
 		$(HERMETIC_RUN) $(GO) test -run=^$$ -fuzz=^$$f$$ -fuzztime=$(FUZZTIME) ./internal/ssip; \
 	done
 
-## bench: simple benchmark wrapper (test-only benchmarks, no timing assertions).
-## perf-engineer owns baselines/benchstat comparisons; override BENCH_PKGS.
-bench:
-	$(HERMETIC_RUN) $(GO) test -run=^$$ -bench=. -benchmem $(BENCH_PKGS)
+## bench: serialized, timed stub-build benchmarks (micro + E2E suites).
+## Writes raw `go test -bench` output and a CONDITIONS.txt into a unique
+## timestamped BENCH_RUN_DIR (default build/bench/runs/<UTC ts>/); never writes
+## the committed baseline. No daemon, audio device or production path is
+## touched: stub backends, in-process servers, temp sockets and the null sink.
+## Use `make bench-gate` to compare against BENCH_BASELINE, or `make
+## bench-compare BENCH_RUN_DIR=...` to compare an existing run.
+bench: bench-micro bench-e2e
+
+bench-micro:
+	@mkdir -p "$(BENCH_RUN_DIR)"
+	@if [ ! -s "$(BENCH_RUN_DIR)/CONDITIONS.txt" ]; then \
+		GO="$(GO)" "$(CURDIR)/scripts/bench_conditions.sh" \
+			"$(GO) test $(BENCH_MICRO_FLAGS) $(BENCH_MICRO_PKGS)" \
+			"$(GO) test $(BENCH_E2E_FLAGS) $(BENCH_E2E_PKGS)" \
+			> "$(BENCH_RUN_DIR)/CONDITIONS.txt"; \
+	fi
+	@out="$(BENCH_RUN_DIR)/micro.txt"; err="$(BENCH_RUN_DIR)/micro.stderr.txt"; \
+	$(HERMETIC_RUN) timeout -k 5s $(BENCH_TIMEOUT) $(GO) test $(BENCH_MICRO_FLAGS) $(BENCH_MICRO_PKGS) > "$$out" 2> "$$err"; \
+	rc=$$?; cat "$$out"; if [ -s "$$err" ]; then cat "$$err" >&2; fi; exit $$rc
+
+bench-e2e:
+	@mkdir -p "$(BENCH_RUN_DIR)"
+	@if [ ! -s "$(BENCH_RUN_DIR)/CONDITIONS.txt" ]; then \
+		GO="$(GO)" "$(CURDIR)/scripts/bench_conditions.sh" \
+			"$(GO) test $(BENCH_MICRO_FLAGS) $(BENCH_MICRO_PKGS)" \
+			"$(GO) test $(BENCH_E2E_FLAGS) $(BENCH_E2E_PKGS)" \
+			> "$(BENCH_RUN_DIR)/CONDITIONS.txt"; \
+	fi
+	@out="$(BENCH_RUN_DIR)/e2e.txt"; err="$(BENCH_RUN_DIR)/e2e.stderr.txt"; \
+	$(HERMETIC_RUN) timeout -k 5s $(BENCH_TIMEOUT) $(GO) test $(BENCH_E2E_FLAGS) $(BENCH_E2E_PKGS) > "$$out" 2> "$$err"; \
+	rc=$$?; cat "$$out"; if [ -s "$$err" ]; then cat "$$err" >&2; fi; exit $$rc
+
+## bench-gate: run a fresh `make bench` and compare it against BENCH_BASELINE
+## using scripts/bench_gate.sh (thresholds + alloc freeze + optional benchstat).
+bench-gate: bench
+	@BENCHSTAT="$(BENCHSTAT)" "$(CURDIR)/scripts/bench_gate.sh" "$(BENCH_BASELINE)" "$(BENCH_RUN_DIR)"
+
+## bench-compare: compare an existing run dir against BENCH_BASELINE without
+## rerunning benchmarks (`make bench-compare BENCH_RUN_DIR=build/bench/runs/...`).
+bench-compare:
+	@if [ ! -d "$(BENCH_RUN_DIR)" ]; then \
+		echo "FATAL: BENCH_RUN_DIR does not exist: $(BENCH_RUN_DIR) (run 'make bench' first or pass BENCH_RUN_DIR=...)" >&2; \
+		exit 2; \
+	fi
+	@BENCHSTAT="$(BENCHSTAT)" "$(CURDIR)/scripts/bench_gate.sh" "$(BENCH_BASELINE)" "$(BENCH_RUN_DIR)"
+
+## bench-baseline: explicitly promote a completed run dir to a new dated
+## baseline (requires orchestrator approval; never automatic). Refuses to
+## overwrite an existing baseline directory so a failing/old baseline is kept.
+bench-baseline:
+	@if [ -z "$(BENCH_BASELINE_SRC)" ]; then \
+		echo "usage: make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<ts> [BENCH_BASELINE_DST=docs/reports/bench-baselines/<date>]" >&2; \
+		echo "       (promoting a baseline requires orchestrator approval; never overwrite an existing one)" >&2; \
+		exit 2; \
+	fi
+	@for f in micro.txt e2e.txt CONDITIONS.txt; do \
+		if [ ! -r "$(BENCH_BASELINE_SRC)/$$f" ]; then \
+			echo "FATAL: $(BENCH_BASELINE_SRC)/$$f missing; run 'make bench' to completion first" >&2; exit 2; \
+		fi; \
+	done
+	@if [ -e "$(BENCH_BASELINE_DST)" ]; then \
+		echo "FATAL: $(BENCH_BASELINE_DST) already exists; refusing to overwrite a stored baseline (choose a new date/host-labelled BENCH_BASELINE_DST)" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p "$(BENCH_BASELINE_DST)"
+	@cp "$(BENCH_BASELINE_SRC)/micro.txt" "$(BENCH_BASELINE_SRC)/e2e.txt" "$(BENCH_BASELINE_DST)/"
+	@cp "$(BENCH_BASELINE_SRC)/CONDITIONS.txt" "$(BENCH_BASELINE_DST)/CONDITIONS.md"
+	@echo "promoted baseline: $(BENCH_BASELINE_SRC) -> $(BENCH_BASELINE_DST) (micro.txt, e2e.txt, CONDITIONS.md)"
 
 vet:
 	$(GO) vet ./...
