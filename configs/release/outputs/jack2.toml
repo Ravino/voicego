@@ -1,0 +1,52 @@
+# voicego JACK2 sink config (included from voicego.toml's [[include.output]]).
+# This is an in-process libjack client sink (no subprocess, direct RT callback
+# + libsamplerate SRC), built with `-tags jack_real` (part of make gate /
+# `make install`). Requires libjack (JACK2, e.g. libjack-jackd2-0) at runtime
+# and a running JACK server (jackd, or a PipeWire JACK bridge if installed).
+#
+# On Debian 13 (this host): libjack-jackd2-0 1.9.22 is installed, no
+# pipewire-jack package. The default ports below match the common
+# jackd system:playback_1/2 wiring; adjust if your graph differs. If the JACK
+# server is down at Open, voicegod fails the SPEAK / sink open (it never
+# starts jackd itself). JACK server loss/reset is reported through the sink's
+# optional EventSource (jack_on_info_shutdown/jack_on_shutdown plus a status
+# poll fallback); the output arbiter marks the broken handle unusable and
+# reopens a fresh handle for queued leases, while the active utterance fails
+# once as a normal post-admission failure (ADR-0006). If JACK is already down
+# at Open, the SPEAK / sink open still fails; switch to the ALSA sink if you do
+# not intend to run jackd.
+#
+# Schema: plugins/output/jack2/config.go. Every key is optional.
+
+name = "jack2"
+
+# client_name: jack_client_open client name. Default "voicego". If the name is
+# taken, libjack may assign a suffixed name; voicego resolves the actual
+# registered name via jack_get_client_name for port wiring/logs.
+client_name = "voicego"
+
+# ports: ordered list of exactly two system ports our out_1/out_2 ports
+# auto-connect to. Default ["system:playback_1", "system:playback_2"].
+# A failed connect logs WARN and continues (connect manually with qjackctl or
+# pw-link). Must have exactly 2 entries.
+ports = ["system:playback_1", "system:playback_2"]
+
+# drain_fudge_ms: extra wall-clock sleep at the tail of Drain to absorb
+# jackd's ~1 period jitter. Default 20 ms (matches p=1024 @ 48 kHz).
+drain_fudge_ms = 20
+
+# drain_timeout_ms: deadline override for Drain (ms). Default 0 derives the
+# deadline from the utterance duration (utteranceDur * 2 + 2 s). Set a positive
+# value only for a tighter/looser bound while diagnosing a wedged jackd.
+# drain_timeout_ms = 0
+
+# ring_periods: jack_ringbuffer size in periods (preferred key; the legacy
+# alias `ringbuffer_periods` is also accepted, ring_periods wins). Default 8.
+# Larger = more writer slack against underruns, but more audio discarded on
+# cancel. Does not add first-chunk latency. Must be >= 2.
+ring_periods = 8
+
+# max_chunk_frames: pre-sizes the writer's SRC/interleave scratch buffers for
+# the worst-case engine chunk (mono int16 frames). Default 65536; normally do
+# not override.
+max_chunk_frames = 65536
