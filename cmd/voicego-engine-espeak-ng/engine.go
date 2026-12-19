@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"runtime"
 	"strings"
@@ -131,6 +133,18 @@ type espeakEngine struct {
 	// path — process-global libespeak-ng state survives session/client
 	// teardown, so the cache stays valid across them.
 	lastVoiceLoaded string
+
+	// lastPunctuation / lastCapitals cache the effective espeakPUNCTUATION /
+	// espeakCAPITALS modes applied to process-global state so per-request SET
+	// overrides only call the C library when the mode actually changes. They
+	// start at the plugin config defaults applied in init(). Touched only by
+	// the serializer goroutine.
+	lastPunctuation int
+	lastCapitals    int
+
+	// soundIconsDir is the validated optional SOUND_ICON directory (empty when
+	// unset or missing). Read-only after init.
+	soundIconsDir string
 }
 
 // synthCmd is one queued command for the serializer goroutine. The serializer
@@ -208,10 +222,10 @@ func (e *espeakEngine) init() error {
 	if v := e.backend.version(); v != "" {
 		e.libVersion = v
 	}
-	// Apply static, request-independent config to the process-global state once.
-	// These persist across synths (the serializer only swaps voice + per-request
-	// params). Gap/punctuation/capitals are not on the SSIP wire, so they are
-	// pure config.
+	// Apply the plugin config defaults to process-global state once. Gap is
+	// static; punctuation/capitals are the operator defaults used when the
+	// client has not issued SET PUNCTUATION / SET CAP_LET_RECOGN (the serializer
+	// applies explicit per-request overrides when they change).
 	if err := e.backend.setGap(e.cfg.wordGap); err != nil {
 		return fmt.Errorf("%w: %w", ErrEspeakInit, err)
 	}
@@ -220,6 +234,16 @@ func (e *espeakEngine) init() error {
 	}
 	if err := e.backend.setCapitals(e.cfg.capitals); err != nil {
 		return fmt.Errorf("%w: %w", ErrEspeakInit, err)
+	}
+	e.lastPunctuation = e.cfg.punctuation
+	e.lastCapitals = e.cfg.capitals
+	if dir := e.cfg.soundIconsDir; dir != "" {
+		if st, serr := os.Stat(dir); serr == nil && st.IsDir() {
+			e.soundIconsDir = dir
+		} else {
+			e.logger.Warn("espeak-ng: sound_icons_dir is not a readable directory; SOUND_ICON will speak names as text",
+				"dir", dir, "err", serr)
+		}
 	}
 	// Build the catalogue NOW (espeak-ng cannot enumerate voices before init).
 	// No serializer is running yet and no Synthesize can race, so the
@@ -246,12 +270,17 @@ func (e *espeakEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		PluginVersion:  pluginVersion,
 		LibraryVersion: e.libVersion,
 		Caps: &enginev1.Capabilities{
-			SupportsCancel:     true,
-			SupportsIndexMarks: true,
-			SupportsSsml:       true,
-			SupportsProgress:   false,
-			ReentrantSynthesis: false, // process-global libespeak-ng
-			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+			SupportsCancel:       true,
+			SupportsIndexMarks:   true,
+			SupportsSsml:         true,
+			SupportsProgress:     false,
+			ReentrantSynthesis:   false, // process-global libespeak-ng
+			SharingMode:          enginev1.SharingMode_SHARING_SHARED,
+			SupportsPunctuation:  true,
+			SupportsCapLetRecogn: true,
+			SupportsPitchRange:   true,
+			SupportsVoiceType:    true,
+			SupportsSpelling:     true,
 		},
 		DefaultFormat: enginev1.PCMFormat_PCM_S16LE,
 		// v2.0.3 (Bug #6): report the plugin's per-config defaults so voicegod's
@@ -836,7 +865,27 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 	// silent-synth bug, so resolveVoice prefers the BCP-47 lang code whenever
 	// the catalog confirms voice + lang refer to the same voice. See
 	// resolveVoice's doc-comment for the empirical reproducer.
-	voice := e.resolveVoice(cmd.req.GetVoice(), cmd.req.GetLanguage())
+	//
+	// G5 precedence: explicit Voice > VOICE_TYPE > language default > plugin
+	// default. When the client set VOICE_TYPE and no explicit voice, the host
+	// leaves Voice empty and we select via espeak_SetVoiceByProperties.
+	var selection voiceSelection
+	cacheKey := ""
+	if cmd.req.GetVoice() == "" && cmd.req.GetVoiceType() != "" {
+		langTok := espeakLangToken(cmd.req.GetLanguage())
+		if langTok == "" {
+			langTok = espeakLangToken(e.cfg.defaultLanguage)
+		}
+		selection = voiceSelection{
+			Language:  langTok,
+			VoiceType: strings.ToLower(strings.TrimSpace(cmd.req.GetVoiceType())),
+		}
+		cacheKey = "type:" + selection.Language + ":" + selection.VoiceType
+	} else {
+		voice := e.resolveVoice(cmd.req.GetVoice(), cmd.req.GetLanguage())
+		selection = voiceSelection{Name: voice}
+		cacheKey = voice
+	}
 
 	// Fix #3 hypothesis (a) (2026-06-03): the voice load and parameter updates
 	// are BATCHED into a single backend.prepare call so they run as one
@@ -858,24 +907,88 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 	// SET LANGUAGE and SET SYNTHESIS_VOICE on every ACSS.FAMILY change. See
 	// the lastVoiceLoaded field doc-comment for the full protocol rationale
 	// and the cross-link to the P1 espeak-ng death hypothesis.
-	prepareVoice := voice
-	if voice != "" && voice == e.lastVoiceLoaded {
-		prepareVoice = ""
+	prepareSel := selection
+	if cacheKey != "" && cacheKey == e.lastVoiceLoaded {
+		prepareSel = voiceSelection{}
 	}
-	np := mapParamsWithRate(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume(), e.cfg.rateAxis)
-	if err := e.backend.prepare(prepareVoice, np); err != nil {
+	np := mapParamsForRequest(cmd.req.GetRate(), cmd.req.GetPitch(), cmd.req.GetVolume(),
+		cmd.req.GetPitchRange(), e.cfg.rateAxis, e.cfg.pitchRangeBaseline)
+	prepareErr := e.backend.prepare(prepareSel, np)
+	if prepareErr != nil && selection.VoiceType != "" && errors.Is(prepareErr, ErrVoiceNotFound) {
+		// G5 precedence: explicit Voice > VOICE_TYPE > language default >
+		// plugin default. An unresolved symbolic type (e.g. a language whose
+		// catalogue has no matching gender, or an unknown language returning
+		// legacy EE_NOT_FOUND) must not abort the utterance; fall back to the
+		// language default, then the plugin default, then keep the current
+		// library voice.
+		baseErr := prepareErr
+		recovered := false
+		for _, cand := range e.fallbackVoiceSelections(cmd.req.GetLanguage()) {
+			trialSel := cand
+			trialKey := cand.Name
+			if trialKey == e.lastVoiceLoaded {
+				trialSel = voiceSelection{}
+			}
+			if err := e.backend.prepare(trialSel, np); err == nil {
+				e.logger.Warn("espeak-ng: VOICE_TYPE unresolved; falling back to language/default voice",
+					"voice_type", selection.VoiceType,
+					"language", cmd.req.GetLanguage(),
+					"fallback", cand.Name,
+					"err", baseErr)
+				selection = cand
+				cacheKey = trialKey
+				prepareSel = trialSel
+				prepareErr = nil
+				recovered = true
+				break
+			}
+		}
+		if !recovered {
+			if err := e.backend.prepare(voiceSelection{}, np); err == nil {
+				e.logger.Warn("espeak-ng: VOICE_TYPE unresolved; no language/plugin default voice, keeping current voice",
+					"voice_type", selection.VoiceType,
+					"language", cmd.req.GetLanguage(),
+					"err", baseErr)
+				selection = voiceSelection{}
+				cacheKey = ""
+				prepareSel = voiceSelection{}
+				prepareErr = nil
+			}
+		}
+	}
+	if prepareErr != nil {
 		e.disarmCancel(cmd)
-		cmd.readyErr <- err
+		cmd.readyErr <- prepareErr
 		return
 	}
 	// Update the cache only on a successful load. A failed prepare leaves
 	// libespeak-ng's process-global voice state at whatever it was — possibly
 	// the previously-loaded voice, possibly something undefined — so we keep
 	// lastVoiceLoaded unchanged and let the next SPEAK retry the load.
-	if prepareVoice != "" {
-		e.lastVoiceLoaded = voice
+	if cacheKey != "" && (prepareSel.Name != "" || prepareSel.VoiceType != "") {
+		e.lastVoiceLoaded = cacheKey
 	}
 	cmd.trace.stage1(e.logger, "prepare_done")
+
+	// G2/G3: apply per-request punctuation/capitals only when the effective
+	// mode changed. Unsupported builds degrade with a WARN (the backend logs);
+	// never fail the utterance for a display preference.
+	if mode := mapPunctuation(cmd.req.GetPunctuation(), e.cfg.punctuation); mode != e.lastPunctuation {
+		if err := e.backend.setPunctuation(mode); err != nil {
+			// Leave the cache at the previous applied mode so the next
+			// request retries the setter instead of assuming it landed.
+			e.logger.Warn("espeak-ng: applying punctuation mode failed; continuing", "mode", mode, "err", err)
+		} else {
+			e.lastPunctuation = mode
+		}
+	}
+	if mode := mapCapLetRecogn(cmd.req.GetCapLetRecogn(), e.cfg.capitals, e.cfg.capitalPitchRise); mode != e.lastCapitals {
+		if err := e.backend.setCapitals(mode); err != nil {
+			e.logger.Warn("espeak-ng: applying capitals mode failed; continuing", "mode", mode, "err", err)
+		} else {
+			e.lastCapitals = mode
+		}
+	}
 
 	// Cancel-in-setup short-circuit #3: cancel may have raced INTO prepare. The
 	// C state was mutated (voice + params loaded) but no synthesis ran yet — the
@@ -888,7 +1001,12 @@ func (e *espeakEngine) serveCmd(cmd *synthCmd) {
 		return
 	}
 
-	h, err := e.backend.synthTrace(cmd.req.GetText(), cmd.req.GetSsml(), cmd.trace, e.logger)
+	if cmd.req.GetSpelling() && cmd.req.GetSsml() && cmd.req.GetKind() == enginev1.UtteranceKind_UTTERANCE_KIND_TEXT {
+		e.logger.Debug("espeak-ng: SPELLING not applied to SSML utterance")
+	}
+	synthText, synthSSML := prepareUtteranceText(cmd.req.GetText(), cmd.req.GetSsml(),
+		cmd.req.GetSpelling(), cmd.req.GetKind(), e.soundIconsDir)
+	h, err := e.backend.synthTrace(synthText, synthSSML, cmd.trace, e.logger)
 	if err != nil {
 		e.disarmCancel(cmd)
 		cmd.readyErr <- err
@@ -950,6 +1068,29 @@ var bcp47Like = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{1,8})*$`)
 // "en-us-nyc"). Idempotent over callers that already pass internal tokens.
 func espeakLangToken(tag string) string {
 	return strings.ToLower(types.NormalizeLanguageTag(tag))
+}
+
+// fallbackVoiceSelections returns the G5 language-default and plugin-default
+// voice selections to try when a symbolic VOICE_TYPE cannot be resolved by
+// espeak_SetVoiceByProperties. The result is ordered and de-duplicated.
+func (e *espeakEngine) fallbackVoiceSelections(language string) []voiceSelection {
+	out := make([]voiceSelection, 0, 2)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		for _, s := range out {
+			if s.Name == name {
+				return
+			}
+		}
+		out = append(out, voiceSelection{Name: name})
+	}
+	if language != "" {
+		add(e.resolveVoice("", language))
+	}
+	add(e.resolveVoice("", ""))
+	return out
 }
 
 // resolveVoice picks the SetVoiceByName argument from the wire (voice,
