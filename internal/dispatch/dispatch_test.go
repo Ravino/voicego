@@ -146,10 +146,10 @@ func TestSpawnOnFirstEnqueue(t *testing.T) {
 	}
 }
 
-// TestPriorityOrdering covers DESIGN §13.1 row 2. The per-triple priority-lane
-// model is unchanged by the plugin-routing refactor; this re-verifies it over
-// the gRPC-stream path. BEGIN now fires on the first chunk (§2.4), which arrives
-// only after a gate Release.
+// TestPriorityOrdering covers ADR-0002 preemption on admission: an IMPORTANT
+// arrival cancels the active TEXT request and removes preemptible queued TEXT
+// work (one 703 each, no 701), then runs first. BEGIN fires on the first chunk
+// (§2.4), which arrives only after a gate Release.
 func TestPriorityOrdering(t *testing.T) {
 	f, gate := newGatedFixture(t, Config{})
 	release := func() { gate <- struct{}{} }
@@ -167,32 +167,38 @@ func TestPriorityOrdering(t *testing.T) {
 		f.shutdown(t)
 	}()
 
-	// Enqueue a TEXT — it spawns the triple and starts synth, which blocks on
-	// the gate before the first chunk.
-	textReq := makeReq(1, 100, types.PriorityText, f.events)
-	if err := f.d.Enqueue(t.Context(), textReq); err != nil {
+	// Enqueue TEXT(100) — it becomes active and blocks on the gate before the
+	// first chunk.
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 100, types.PriorityText, f.events)); err != nil {
 		t.Fatalf("Enqueue TEXT: %v", err)
 	}
 	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
 
-	// Stack TEXT(101) then IMPORTANT(102). The worker pops IMPORTANT first.
+	// Stack TEXT(101) then IMPORTANT(102). IMPORTANT preempts both.
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 101, types.PriorityText, f.events)); err != nil {
 		t.Fatalf("Enqueue TEXT 101: %v", err)
 	}
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 102, types.PriorityImportant, f.events)); err != nil {
 		t.Fatalf("Enqueue IMPORTANT: %v", err)
 	}
-	time.Sleep(20 * time.Millisecond)
+	cancelled := map[types.MessageID]bool{}
+	deadline := time.After(2 * time.Second)
+	for len(cancelled) < 2 {
+		select {
+		case ev := <-f.events.Ch:
+			if ev.Kind == "cancel" && (ev.MessageID == 100 || ev.MessageID == 101) {
+				cancelled[ev.MessageID] = true
+				continue
+			}
+			if ev.MessageID == 102 {
+				t.Fatalf("event for 102 before IMPORTANT ran: %+v", ev)
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for preemption cancellations, got %v", cancelled)
+		}
+	}
 
-	// Release the in-flight TEXT's only chunk → begin then end for 100.
-	release()
-	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 100) {
-		t.Fatalf("expected TEXT begin 100, got %+v", ev)
-	}
-	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == 100) {
-		t.Fatalf("expected TEXT end 100, got %+v", ev)
-	}
-	// Worker picks IMPORTANT before TEXT 101.
+	// Release the gate for IMPORTANT 102's only chunk.
 	release()
 	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 102) {
 		t.Fatalf("expected IMPORTANT begin, got %+v", ev)
@@ -200,12 +206,62 @@ func TestPriorityOrdering(t *testing.T) {
 	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == 102) {
 		t.Fatalf("expected IMPORTANT end, got %+v", ev)
 	}
-	release()
-	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 101) {
-		t.Fatalf("expected TEXT 101 begin, got %+v", ev)
+}
+
+// TestPriorityOrderingWithoutPreemption verifies lane ordering and FIFO within
+// a lane for non-preempting priority classes (ADR-0002 §2.1).
+func TestPriorityOrderingWithoutPreemption(t *testing.T) {
+	f, gate := newGatedFixture(t, Config{})
+	release := func() { gate <- struct{}{} }
+	defer func() {
+		go func() {
+			for {
+				select {
+				case gate <- struct{}{}:
+				case <-time.After(200 * time.Millisecond):
+					return
+				}
+			}
+		}()
+		f.shutdown(t)
+	}()
+
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 200, types.PriorityText, f.events)); err != nil {
+		t.Fatalf("Enqueue TEXT 200: %v", err)
 	}
-	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == 101) {
-		t.Fatalf("expected TEXT 101 end, got %+v", ev)
+	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
+
+	// These classes do not preempt the active TEXT nor each other.
+	for _, r := range []struct {
+		id  types.MessageID
+		pri types.Priority
+	}{
+		{201, types.PriorityMessage},
+		{202, types.PriorityText},
+		{203, types.PriorityNotification},
+	} {
+		if err := f.d.Enqueue(t.Context(), makeReq(1, r.id, r.pri, f.events)); err != nil {
+			t.Fatalf("Enqueue %d: %v", r.id, err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	release()
+	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 200) {
+		t.Fatalf("expected TEXT begin 200, got %+v", ev)
+	}
+	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == 200) {
+		t.Fatalf("expected TEXT end 200, got %+v", ev)
+	}
+	// Lane order: MESSAGE 201, then TEXT 202, then NOTIFICATION 203.
+	for _, id := range []types.MessageID{201, 202, 203} {
+		release()
+		if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == id) {
+			t.Fatalf("expected begin %d, got %+v", id, ev)
+		}
+		if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == id) {
+			t.Fatalf("expected end %d, got %+v", id, ev)
+		}
 	}
 }
 
