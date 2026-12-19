@@ -120,7 +120,7 @@ func newDiagDispatcher(t *testing.T, dev *diagDevice, m *metrics.Registry) *Disp
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 	return d
 }
@@ -165,7 +165,7 @@ func TestUnderrunDeltaAccountingAndFinalFlush(t *testing.T) {
 	dev.setCurrentUnderruns(12)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if got := m.Snapshot().SinkUnderruns; got != 12 {
@@ -242,7 +242,7 @@ func TestUnderrunFinalDrainInsideCloseFlushed(t *testing.T) {
 	dev.setCloseUnderruns(7)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if got := m.Snapshot().SinkUnderruns; got != 12 {
