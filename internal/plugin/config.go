@@ -7,6 +7,7 @@ import (
 
 	plugin "github.com/hashicorp/go-plugin"
 
+	"voicego/internal/metrics"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -54,6 +55,29 @@ type Config struct {
 	// execs the discovered path. The supervisor always layers the magic cookie
 	// + VOICEGO_PLUGIN_CONFIG env on top (SPEC_V2 §4.2, §4.6).
 	runnerFor func(d Discovered, configPath string) *exec.Cmd
+
+	// startCmd is the process-start primitive executed on the pinned launcher
+	// thread. nil => (*exec.Cmd).Start. Tests override it to simulate a slow
+	// or blocked cmd.Start deterministically.
+	startCmd func(*exec.Cmd) error
+
+	// Metrics is the optional process-local metrics registry the supervisor
+	// updates at engine state transitions (state gauge, crash/restart
+	// counters, backoff histogram, dead gauge, kill-abandoned). nil disables
+	// recording; existing zero-arg API stays valid.
+	Metrics *metrics.Registry
+
+	// StableResetAfter is how long a respawned engine must stay READY before
+	// its restart-attempt budget resets to zero (crash-loop guard). Zero
+	// selects the default 60s; tests override with ~50ms. A crash before the
+	// window keeps consuming the remaining budget.
+	StableResetAfter time.Duration
+
+	// RuntimeBase overrides the base directory under which the go-plugin
+	// socket runtime directory (<RuntimeBase>/plugins, 0700) is created.
+	// Empty selects $XDG_RUNTIME_DIR/voicego (when usable) else
+	// os.TempDir()/voicego-<uid>. Tests set it to an isolated temp dir.
+	RuntimeBase string
 }
 
 // defaultBackoff is the SPEC_V2 §6 restart schedule: attempts at 1, 2, 4, 8,
@@ -91,40 +115,84 @@ func (c Config) withDefaults() Config {
 	if c.Backoff == nil {
 		c.Backoff = defaultBackoff
 	}
+	if c.StableResetAfter <= 0 {
+		c.StableResetAfter = defaultStableResetAfter
+	}
 	return c
+}
+
+// defaultStableResetAfter is the stability window after a successful respawn
+// before the restart-attempt budget is reset (crash-loop guard, contract §1.4).
+const defaultStableResetAfter = 60 * time.Second
+
+// spawnPlan pairs the go-plugin ClientConfig with the *exec.Cmd it will
+// start. The manager reads the child PID from the command (via the launcher
+// runner's start callback) so bounded group kill can SIGKILL the whole engine
+// process group.
+type spawnPlan struct {
+	cfg *plugin.ClientConfig
+	cmd *exec.Cmd
 }
 
 // clientConfigFor builds the go-plugin ClientConfig for a discovered engine
 // (SPEC_V2 §4.2): the shared handshake (magic cookie + ProtocolVersion),
 // gRPC-only AllowedProtocols, the Cmd with VOICEGO_PLUGIN_CONFIG layered on
-// (§4.6), and the engine PluginSet keyed by enginev1.PluginName.
-func (c Config) clientConfigFor(d Discovered, configPath string, logger *slog.Logger) *plugin.ClientConfig {
+// (§4.6), process attributes (Pdeathsig/Setpgid), a sanitized environment, and
+// the engine PluginSet keyed by enginev1.PluginName.
+//
+// The child is started through a RunnerFunc backed by the supervisor's pinned
+// launcher thread (runner.go). go-plugin places the plugin's UNIX socket under
+// UnixSocketConfig.TempDir (<runtimePluginDir>/plugin-dir*).
+//
+// SkipHostEnv is intentionally true (ADR-006 follow-up): go-plugin otherwise
+// re-appends os.Environ() raw after our sanitized env, reintroducing LISTEN_*,
+// NOTIFY_SOCKET, WATCHDOG_* and host PLUGIN_* variables. Our cmd.Env already
+// carries the full sanitized host environment, so engines still see HOME,
+// PATH, locale and model paths.
+func (c Config) clientConfigFor(
+	d Discovered,
+	configPath string,
+	logger *slog.Logger,
+	launcher *procLauncher,
+	runtimePluginDir string,
+	onStarted func(pid int),
+	onSocketDir func(dir string),
+) spawnPlan {
 	var cmd *exec.Cmd
 	if c.runnerFor != nil {
 		cmd = c.runnerFor(d, configPath)
 	} else {
 		cmd = exec.Command(d.Path) //nolint:gosec // path is a discovered, executable engine binary (§4.1)
 	}
+	applyProcAttrs(cmd)
 	// Layer the host-supplied env on top of whatever the runner set. cmd.Environ
 	// returns the fully-resolved env (the runner's cmd.Env if set, else the
-	// host's os.Environ); we append the cookie + config path so they always
-	// win. The magic cookie gates the handshake (§4.2); VOICEGO_PLUGIN_CONFIG
-	// hands the plugin its own config path out of band (§4.6). voicegod never
-	// opens that file.
-	cmd.Env = append(cmd.Environ(),
+	// host's os.Environ); sanitizedEnv strips systemd activation/notify vars and
+	// appends the cookie + config path so they always win. The magic cookie
+	// gates the handshake (§4.2); VOICEGO_PLUGIN_CONFIG hands the plugin its own
+	// config path out of band (§4.6). voicegod never opens that file.
+	cmd.Env = sanitizedEnv(cmd.Environ(),
 		enginev1.MagicCookieKey+"="+enginev1.MagicCookieValue,
 		enginev1.PluginConfigEnv+"="+configPath,
 	)
 
-	return &plugin.ClientConfig{
+	var usc *plugin.UnixSocketConfig
+	if runtimePluginDir != "" {
+		usc = &plugin.UnixSocketConfig{TempDir: runtimePluginDir}
+	}
+
+	cc := &plugin.ClientConfig{
 		HandshakeConfig:  enginev1.Handshake(),
 		Plugins:          plugin.PluginSet{enginev1.PluginName: &enginev1.GRPCPlugin{}},
-		Cmd:              cmd,
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
 		Logger:           hclogFromSlog(logger),
 		StartTimeout:     c.HandshakeTimeout,
 		Managed:          false, // the supervisor owns Kill() explicitly (§3 step 4)
+		SkipHostEnv:      true,  // cmd.Env already carries the sanitized host env
+		UnixSocketConfig: usc,
+		RunnerFunc:       runnerFuncFor(cmd, launcher, onStarted, onSocketDir, c.startCmd),
 	}
+	return spawnPlan{cfg: cc, cmd: cmd}
 }
 
 // healthPingTimeout returns the effective ping/stop timeout, applying the
