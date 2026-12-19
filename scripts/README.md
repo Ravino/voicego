@@ -655,3 +655,185 @@ make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
   existing baseline directory.
 - `BENCH_RUN_DIR`, `BENCH_BASELINE`, `BENCH_MICRO_PKGS`, `BENCH_E2E_PKGS`,
   `BENCH_TIMEOUT`, `BENCHSTAT` are overridable from the Make command line.
+
+## Release build and verification scripts
+
+These scripts are for release packaging (not the `/live-test` test daemon); they
+never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`, the running
+systemd user unit or the audio stack). All temporary output lives under
+`build/`.
+
+### `build_release.sh`
+
+Builds the staged release rootfs, UPX-packs the executables, and produces the
+tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
+`RELEASE_ARCH`, `RELEASE_GOAMD64`, `RELEASE_UPX`, `RELEASE_PGO`,
+`ALLOW_MISSING_ENGINES`).
+
+- **Inputs:** `VERSION`/`RELEASE_VERSION` (default
+  `git describe --tags --always --dirty` with a leading `voicego-` stripped),
+  `ARCH` (`amd64` default, `arm64`; native CGO build only), `GOAMD64` (default
+  `v1` for broad compatibility; `v3` optional), `UPX` (`1` default), `PGO`
+  (`auto` default, `1`, `0`/`off`, or a profile path via `PGO_PROFILE`),
+  `ALLOW_MISSING_ENGINES` (`0` default; `1` is a local dry-run only),
+  `RELEASE_ROOT` (default `build/release`), `SKIP_PACKAGING=1`.
+- **Stage layout:** `build/release/voicego-<artifact-version>-linux-<arch>/`
+  with `usr/bin/voicegod` (`-tags alsa_real,jack_real`, no TTS libraries),
+  `usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}` (real
+  tags), `usr/libexec/voicego/lib/` (piper's `libsherpa-onnx-c-api.so`,
+  `libonnxruntime.so`, `libsherpa-onnx-cxx-api.so` copied from the Go module
+  cache), and `usr/share/voicego/build-info.txt`. Packaging then overlays
+  `configs/release/` → `etc/voicego/`, `packaging/rootfs/`, docs/contrib from
+  `packaging/build_packages.sh` (when present) or a built-in fallback.
+- **Build flags:** `-trimpath -ldflags "-s -w -X
+  voicego/internal/server.versionOverride=<VERSION>"`; engines always build
+  with `-pgo=off`.
+- **Piper libraries:** the piper plugin's real build sets an `$ORIGIN/lib`
+  rpath, but the linker also merges the sherpa-onnx-go-linux module's
+  `-Wl,-rpath,<GOMODCACHE>/...` into `DT_RUNPATH`. `build_release.sh` copies
+  the module-cache shared libraries into `usr/libexec/voicego/lib/` and
+  asserts via `ldd` that they resolve there, rejecting any
+  `pkg/mod|.toolchain|sherpa-onnx-go-linux@` path. When `patchelf` is
+  available (`PATH`, `$PATCHELF`, or project-local
+  `.toolchain/gopath/bin/patchelf`), it rewrites the RUNPATH to exactly
+  `$ORIGIN/lib:$ORIGIN` and fails if a build-host path remains; without
+  `patchelf` it warns and keeps the harmless fallback (`$ORIGIN/lib` is
+  first). Install it locally without system changes by extracting the
+  `patchelf` package into `.toolchain/gopath/bin/`.
+- **PGO paths:** relative `PGO_PROFILE` and `PGO=<profile-path>` values are
+  resolved against the caller's working directory before `build_release.sh`
+  changes directory for `go build`; `gen_pgo.sh` likewise canonicalizes its
+  output path. After packaging, existing `<artifact>.sha256` sidecars are
+  refreshed so a same-version rebuild cannot leave stale checksums next to an
+  updated `SHA256SUMS`.
+- **UPX (default on):** every staged executable is packed with
+  `upx --best --lzma` and verified with `upx -t`; UPX 4.2.4 shrinks these Go
+  binaries to ~29% of their size. The tool parses an environment variable
+  literally named `UPX` as options, so the script invokes upx with
+  `env -u UPX` while keeping `UPX=0/1` as the build flag. Set `UPX=0` to skip.
+  UPX removes the outer ELF dynamic section/section headers, so external `ldd`
+  reports "not a dynamic executable" and `go version -m` reports "not a Go
+  executable" on a packed binary. The binaries still execute normally (the
+  runtime `voicegod -version` reads embedded `debug.ReadBuildInfo`, go-plugin
+  spawn works, `$ORIGIN/lib` resolves). Linkage verification on packed
+  artifacts decompresses a scratch copy with `upx -d` (see `verify_ldd.sh`).
+- **Packaging:** if `packaging/build_packages.sh` exists it is called with
+  `--stage --version --arch --out` (plus `--allow-missing-engines` and
+  `--allow-missing-piper-libs` only for `ALLOW_MISSING_ENGINES=1` dry-runs)
+  and produces `voicego_<deb-version>_<arch>.deb` (via `dpkg-deb
+  --root-owner-group --build`), `voicego-<version>-linux-<arch>.tar.gz`, and
+  `SHA256SUMS`. Without that script, a built-in fallback overlays
+  configs/rootfs, builds the tarball and (if supported) the .deb, and writes
+  `SHA256SUMS`.
+- **Missing engines:** without `ALLOW_MISSING_ENGINES=1`, a missing native
+  prerequisite or engine compile failure aborts (exit 3 prerequisite-limited /
+  exit 1 compile failure): release/CI requires all four real engines. With
+  `ALLOW_MISSING_ENGINES=1`, missing engines are warned and recorded in
+  `build-info.txt` (`engines_skipped`) for local dry-runs.
+
+### `gen_pgo.sh`
+
+Generates a PGO profile for `cmd/voicegod` from the E2E benchmark
+(`BenchmarkE2EFirstChunkLatency`) via the hermetic test wrapper, then converts
+it with `go tool pprof -proto` (atomic rename). Usage:
+
+```bash
+scripts/gen_pgo.sh                      # -> build/pgo/default.pgo
+make pgo-profile                        # same via Make
+PGO=1 scripts/build_release.sh          # generate + build voicegod with it
+```
+
+PGO is **optional**: two generations of the profile differ byte-for-byte
+(profiles embed run-specific data), so using PGO makes release binaries
+non-reproducible; the existing perf analysis found no Go hotspot it could fix.
+PGO is not the only source of variation: binaries can differ with the host
+toolchain/module path (mitigated for piper by the RUNPATH rewrite) and
+tar/deb archives carry mtimes, so only the SBOM is deterministic; treat
+release binaries/packages as non-byte-reproducible even with `PGO=off`.
+Default `PGO=auto` therefore uses `cmd/voicegod/default.pgo` (or
+`PGO_PROFILE`) only when one was explicitly added, otherwise passes
+`-pgo=off`.
+
+### `release_check.sh`
+
+Unpacks one or more artifacts (`.tar.gz`, `.deb`, or a stage directory) into an
+isolated prefix under `build/rc/` (short path for AF_UNIX sockets) and checks,
+without touching live paths or audio devices:
+
+- artifact safety/file list (voicegod, engine plugins, bundled piper libs,
+  packaged configs, systemd units, docs/Orca add-on, examples, piper-models
+  README, `build-info.txt`); tarballs must carry executable `install.sh`,
+  `INSTALL.md` and `LICENSE`; `.deb` control must have Maintainer/Description/
+  Depends and a conffiles list matching the `etc/voicego` payload;
+- `voicegod -version` (runtime version + embedded `debug.ReadBuildInfo` on a
+  packed binary) against `build-info.txt`;
+- for tarballs, a per-user `install.sh` smoke test in a scratch prefix
+  (path/config/unit rewrites, idempotent reinstall, installed `-lint`,
+  uninstall keeps config, `--purge-config` removes it);
+- UPX packing (`upx -t`) when the artifact was built with `UPX=1`;
+- the linkage invariant via `verify_ldd.sh` stage mode, decompressing UPX
+  copies and verifying piper libs resolve outside the Go module cache;
+- `voicegod -lint` with the packaged config rewritten into the scratch prefix;
+- an isolated daemon start with the packaged config switched to the `null`
+  sink and a private socket, followed by an SSIP probe (`HELLO`,
+  `X-CAPABILITIES` version, `X-ENGINES` default marker, `GET OUTPUT_MODULE`,
+  `SPEAK` 230/225/702 via null sink unless `RELEASE_CHECK_SPEAK=0`, `QUIT`),
+  then a clean shutdown and a check for lingering extracted-artifact processes;
+- optional piper SPEAK: when `PIPER_MODEL_DIR` points at a piper voice bundle
+  (or parent dir of bundles), the probe runs `SET self OUTPUT_MODULE piper` +
+  `SPEAK` 230/225/702 on piper; unset prints a SKIP;
+- SHA-256 verification/generation for `<artifact>.sha256` and `SHA256SUMS`.
+
+Usage: `scripts/release_check.sh [artifact ...]` or `make release-check
+RELEASE_ARTIFACT="build/release/...tar.gz build/release/...deb"`. Set
+`ALLOW_MISSING_ENGINES=1` only for local dry-run artifacts; release/CI keeps
+`0` so all four engines are required. The daemon is started under `setsid`
+(its `launch_pid` is recorded immediately, so cleanup kills and reaps the
+process group even if startup hangs before the READY line); it is verified by
+`/proc/<pid>/exe` to be the extracted binary, and only its own process group
+is terminated; any verified stray `${root}/...` process is terminated before
+failure. `KEEP=1` keeps the prefix on success and failure; `LD_LIBRARY_PATH`,
+`LD_PRELOAD` and `LD_AUDIT` are unset for isolation. All three scripts support
+`--help` (header comment printed without leaking code) and reject unknown
+options.
+
+### `verify_ldd.sh` release stage and UPX mode
+
+Besides the legacy `VERIFY_BUILD` layout, `VERIFY_STAGE_ROOT=<stage>` checks
+`usr/bin/voicegod` and the four `usr/libexec/voicego/voicego-engine-*`
+binaries in a release stage. In stage mode every `NEEDED` library must resolve
+(no `not found`), and piper's sherpa/onnxruntime lines must resolve from the
+staged `lib/` directory, never the Go module cache. If a binary is UPX-packed,
+`verify_ldd.sh` decompresses a temporary copy (symlinking `$ORIGIN/lib`) and
+runs `ldd` on that copy. `VERIFY_SKIPPED_FILE` lists basenames missing for a
+prerequisite-limited local build; those produce `SKIP` and exit 3 only when all
+present binaries pass.
+
+### `.github/workflows/release.yml`
+
+Runs only on tags matching `voicego-v*` and manual `workflow_dispatch` (never
+on pushes to main). Uses `ubuntu-22.04` (glibc 2.35) for wider binary
+compatibility; GitHub runner images are periodically retired, so if
+`ubuntu-22.04` goes away, move to an `ubuntu:22.04` container on
+`ubuntu-latest` or accept `ubuntu-24.04`/glibc 2.39 and update the package
+floor. The jammy `rhvoice_real` compile is unverified locally (no
+`librhvoice-dev` on the dev host; jammy 1.2.3 headers were inspected against
+the plugin API) and must be confirmed by the first workflow run. Installs
+`pkg-config`, `libespeak-dev`, `libespeak-ng-dev`, `librhvoice-dev`,
+`librhvoice5`, `rhvoice-russian` (multiverse enabled; `librhvoice5` pulls
+jammy's `librhvoice-core4` — never hardcode `librhvoice-core10`, which is
+Debian 13 only; per-release runtime package notes live in packaging/docs),
+`libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`, `patchelf` and
+`bzip2`. UPX 4.2.4 is downloaded from the official release tarball and
+verified by SHA-256; this pinned binary is the release build tool (jammy's
+distro `upx-ucl` 3.96-3 may work for ad-hoc packing, but CI does not use it).
+`scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) builds all four
+real engines, normalizes piper's RUNPATH via `patchelf`, generates a CycloneDX
+SBOM via `scripts/gen_sbom.sh`, verifies the tarball and .deb with
+`scripts/release_check.sh`, uploads workflow artifacts, and publishes a GitHub
+Release with `gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
+`workflow_dispatch` takes optional `version`, `publish`, `pgo` and
+`piper_smoke` inputs; `piper_smoke=true` downloads the small official
+`vits-piper-en_US-amy-low` model and exports `PIPER_MODEL_DIR` so
+`release_check` runs the piper SPEAK (tag pushes skip it, so release builds
+stay deterministic/offline).
