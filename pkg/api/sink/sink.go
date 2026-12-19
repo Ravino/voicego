@@ -122,6 +122,17 @@ type Plugin interface {
 	Close() error
 }
 
+// Diagnostics is an optional, additive extension implemented by sinks that
+// expose cumulative device audio health. It does not change the required
+// Plugin method set, so external and test implementations stay valid.
+// Callers type-assert a Plugin to Diagnostics.
+type Diagnostics interface {
+	// Underruns returns the cumulative count of buffer underruns/xruns
+	// since Open (for example ALSA EPIPE/recover-path underruns or JACK RT
+	// underruns). It MUST be safe for concurrent calls and allocation-free.
+	Underruns() uint64
+}
+
 // AudioChunk is the host-side unit fed to Plugin.Write. Unlike the FROZEN
 // Phase 1 engine.AudioChunk (whose format was pinned at sink.Open and which
 // carried no rate), the v2 sink chunk carries its OWN Format (rate + channels +
