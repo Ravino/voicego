@@ -277,3 +277,35 @@ func TestResolveModelsPath_ConfiguredWins(t *testing.T) {
 		t.Errorf("resolveModelsPath(%q) = %q, want configured value", dir, got)
 	}
 }
+
+// TestCatalog_CanonicalTagLookup pins that piper's catalog keys are canonical
+// BCP-47 and that canonical/lower-case/region-less wire queries resolve.
+func TestCatalog_CanonicalTagLookup(t *testing.T) {
+	bundles := []voiceBundle{
+		{Name: "en_US-amy-low", Language: "en_us", Country: "US", SampleRateHint: 16000},
+		{Name: "es_MX-claude", Language: "es-mx", Country: "MX", SampleRateHint: 22050},
+		{Name: "es_419-latam", Language: "es_419", Country: "419", SampleRateHint: 22050},
+	}
+	c := newCatalog(bundles, 16000)
+	if !c.hasLanguage("en-US") || !c.hasLanguage("en-us") {
+		t.Error("catalog does not accept canonical/lower-case en-US")
+	}
+	if !c.hasLanguage("es-419") {
+		t.Error("catalog does not accept es-419")
+	}
+	if c.hasLanguage("es-ES") {
+		t.Error("es-419/es-MX catalog must not match es-ES")
+	}
+	if vs := c.listVoices("en-US"); len(vs) != 1 || vs[0].GetName() != "en_US-amy-low" {
+		t.Errorf("listVoices(en-US) = %v", vs)
+	}
+	if vs := c.listVoices("es-MX"); len(vs) != 1 || vs[0].GetName() != "es_MX-claude" {
+		t.Errorf("listVoices(es-MX) = %v", vs)
+	}
+	if vs := c.listVoices("es-419"); len(vs) != 1 || vs[0].GetName() != "es_419-latam" {
+		t.Errorf("listVoices(es-419) = %v", vs)
+	}
+	if vs := c.listVoices("es"); len(vs) != 2 {
+		t.Errorf("listVoices(es) = %d voices, want 2", len(vs))
+	}
+}
