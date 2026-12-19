@@ -2,8 +2,7 @@ package ssip
 
 import (
 	"bufio"
-	"fmt"
-	"strings"
+	"strconv"
 	"sync"
 )
 
@@ -17,13 +16,38 @@ type Writer struct {
 
 func NewWriter(bw *bufio.Writer) *Writer { return &Writer{bw: bw} }
 
+// writeCodeLine writes "CCC<sep>text\r\n" without allocating.
+func writeCodeLine(bw *bufio.Writer, code int, sep byte, text string) error {
+	var buf [16]byte
+	p := strconv.AppendInt(buf[:0], int64(code), 10)
+	p = append(p, sep)
+	if _, err := bw.Write(p); err != nil {
+		return err
+	}
+	if _, err := bw.WriteString(text); err != nil {
+		return err
+	}
+	_, err := bw.WriteString("\r\n")
+	return err
+}
+
+// writeCodeUintLine writes "CCC<sep>value\r\n" without allocating.
+func writeCodeUintLine(bw *bufio.Writer, code int, sep byte, value uint64) error {
+	var buf [48]byte
+	p := strconv.AppendInt(buf[:0], int64(code), 10)
+	p = append(p, sep)
+	p = strconv.AppendUint(p, value, 10)
+	p = append(p, '\r', '\n')
+	_, err := bw.Write(p)
+	return err
+}
+
 // Reply writes a single-line response. msg should already NOT have a leading
 // code (the code is prepended automatically) and must not contain CRLF.
 func (w *Writer) Reply(code int, msg string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, err := fmt.Fprintf(w.bw, "%d %s\r\n", code, msg)
-	if err != nil {
+	if err := writeCodeLine(w.bw, code, ' ', msg); err != nil {
 		return err
 	}
 	return w.bw.Flush()
@@ -35,11 +59,11 @@ func (w *Writer) ReplyMulti(code int, lines []string, final string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, l := range lines {
-		if _, err := fmt.Fprintf(w.bw, "%d-%s\r\n", code, l); err != nil {
+		if err := writeCodeLine(w.bw, code, '-', l); err != nil {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(w.bw, "%d %s\r\n", code, final); err != nil {
+	if err := writeCodeLine(w.bw, code, ' ', final); err != nil {
 		return err
 	}
 	return w.bw.Flush()
@@ -51,7 +75,15 @@ func (w *Writer) ReplyMulti(code int, lines []string, final string) error {
 //	225-<id>\r\n
 //	225 OK MESSAGE QUEUED\r\n
 func (w *Writer) ReplyQueued(msgID uint64) error {
-	return w.ReplyMulti(CodeOKMessageQueued, []string{fmt.Sprintf("%d", msgID)}, "OK MESSAGE QUEUED")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := writeCodeUintLine(w.bw, CodeOKMessageQueued, '-', msgID); err != nil {
+		return err
+	}
+	if err := writeCodeLine(w.bw, CodeOKMessageQueued, ' ', "OK MESSAGE QUEUED"); err != nil {
+		return err
+	}
+	return w.bw.Flush()
 }
 
 // Event writes an asynchronous SSIP notification (700-series). Format:
@@ -63,14 +95,27 @@ func (w *Writer) ReplyQueued(msgID uint64) error {
 func (w *Writer) Event(code int, msgID, clientID uint64, indexMark string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d-%d\r\n", code, msgID)
-	fmt.Fprintf(&b, "%d-%d\r\n", code, clientID)
-	if indexMark != "" {
-		fmt.Fprintf(&b, "%d-%s\r\n", code, indexMark)
+	if err := writeCodeUintLine(w.bw, code, '-', msgID); err != nil {
+		return err
 	}
-	fmt.Fprintf(&b, "%d %s\r\n", code, eventTag(code))
-	if _, err := w.bw.WriteString(b.String()); err != nil {
+	if err := writeCodeUintLine(w.bw, code, '-', clientID); err != nil {
+		return err
+	}
+	if indexMark != "" {
+		var buf [16]byte
+		p := strconv.AppendInt(buf[:0], int64(code), 10)
+		p = append(p, '-')
+		if _, err := w.bw.Write(p); err != nil {
+			return err
+		}
+		if _, err := w.bw.WriteString(indexMark); err != nil {
+			return err
+		}
+		if _, err := w.bw.WriteString("\r\n"); err != nil {
+			return err
+		}
+	}
+	if err := writeCodeLine(w.bw, code, ' ', eventTag(code)); err != nil {
 		return err
 	}
 	return w.bw.Flush()
