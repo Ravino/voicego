@@ -256,6 +256,35 @@ func (w *tripleWorker) retire() {
 	}
 }
 
+// activeDone reports whether this worker currently has no in-flight request.
+func (w *tripleWorker) activeDone() bool {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	return w.active == nil
+}
+
+// cancelQueued drops every pending request from the lanes and emits the
+// terminal 703 CANCELED event for each, leaving the active request and the
+// worker goroutine untouched (Dispatcher.Drain semantics).
+func (w *tripleWorker) cancelQueued() {
+	var removed []Request
+	w.stateMu.Lock()
+	for i := range w.lanes {
+		for _, p := range w.lanes[i] {
+			removed = append(removed, p.req)
+		}
+		w.lanes[i] = nil
+	}
+	if len(removed) > 0 {
+		w.pending = 0
+		w.d.metrics.QueueDepthAdd(-int64(len(removed)))
+	}
+	w.stateMu.Unlock()
+	for _, req := range removed {
+		safeOnCancel(req.Events, req.MessageID, w.log)
+	}
+}
+
 // stopActive cancels only the currently active request's context. Pending
 // lanes and the worker goroutine remain, so queued messages survive and run
 // after the active one unwinds (SSIP STOP semantics).
