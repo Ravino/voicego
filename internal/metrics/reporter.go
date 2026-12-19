@@ -58,7 +58,7 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := r.Snapshot()
-	logger.Info("metrics snapshot",
+	attrs := []slog.Attr{
 		slog.Uint64("sessions_connected_total", s.SessionsConnected),
 		slog.Int64("sessions_active", s.SessionsActive),
 		slog.Uint64("requests_accepted_speak", s.RequestsAccepted.Speak),
@@ -79,6 +79,9 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("engine_exclusions_total", s.EngineExclusions),
 		slog.Uint64("sink_opens_ok_total", s.SinkOpensOK),
 		slog.Uint64("sink_opens_fail_total", s.SinkOpensFail),
+		slog.Uint64("sink_prewarm_ok_total", s.SinkPrewarmsOK),
+		slog.Uint64("sink_prewarm_fail_total", s.SinkPrewarmsFail),
+		slog.Uint64("sink_underruns_total", s.SinkUnderruns),
 		slog.Uint64("sink_residual_cancels_total", s.SinkResidualCancels),
 		slog.Uint64("sink_stuck_events_total", s.SinkStuckEvents),
 		slog.Uint64("preemptions_queued_total", s.PreemptionsQueued),
@@ -86,24 +89,38 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("audio_bytes_written_total", s.AudioBytesWritten),
 		slog.Int64("queue_depth", s.QueueDepth),
 		slog.Uint64("queue_rejections_total", s.QueueRejections),
-		slog.Float64("queue_dwell_ms_p50", durationMillis(s.QueueDwell.Quantile(0.50))),
-		slog.Float64("queue_dwell_ms_p90", durationMillis(s.QueueDwell.Quantile(0.90))),
-		slog.Float64("queue_dwell_ms_p99", durationMillis(s.QueueDwell.Quantile(0.99))),
-		slog.Float64("queue_dwell_ms_min", durationMillis(s.QueueDwell.Min)),
-		slog.Float64("queue_dwell_ms_max", durationMillis(s.QueueDwell.Max)),
-		slog.Uint64("queue_dwell_count", s.QueueDwell.Count),
-		slog.Float64("first_chunk_ms_p50", durationMillis(s.FirstChunk.Quantile(0.50))),
-		slog.Float64("first_chunk_ms_p90", durationMillis(s.FirstChunk.Quantile(0.90))),
-		slog.Float64("first_chunk_ms_p99", durationMillis(s.FirstChunk.Quantile(0.99))),
-		slog.Float64("first_chunk_ms_min", durationMillis(s.FirstChunk.Min)),
-		slog.Float64("first_chunk_ms_max", durationMillis(s.FirstChunk.Max)),
-		slog.Uint64("first_chunk_count", s.FirstChunk.Count),
-		slog.Float64("total_ms_p50", durationMillis(s.Total.Quantile(0.50))),
-		slog.Float64("total_ms_p90", durationMillis(s.Total.Quantile(0.90))),
-		slog.Float64("total_ms_p99", durationMillis(s.Total.Quantile(0.99))),
-		slog.Float64("total_ms_min", durationMillis(s.Total.Min)),
-		slog.Float64("total_ms_max", durationMillis(s.Total.Max)),
-		slog.Uint64("total_count", s.Total.Count),
+	}
+	histograms := []struct {
+		prefix string
+		h      HistogramSnapshot
+	}{
+		{"queue_dwell", s.QueueDwell},
+		{"synth_start", s.SynthStart},
+		{"synth_rpc", s.SynthRPC},
+		{"sink_open", s.SinkOpen},
+		{"sink_handoff", s.SinkHandoff},
+		{"first_chunk", s.FirstChunk},
+		{"total", s.Total},
+	}
+	for _, item := range histograms {
+		attrs = appendLatencyAttrs(attrs, item.prefix, item.h)
+	}
+	logger.LogAttrs(context.Background(), slog.LevelInfo, "metrics snapshot", attrs...)
+}
+
+// appendLatencyAttrs appends the standard latency log fields for one
+// histogram: p50/p90/p99/min/max/sum (milliseconds; bucket estimates for the
+// quantiles), overflow observation count and total count.
+func appendLatencyAttrs(attrs []slog.Attr, prefix string, h HistogramSnapshot) []slog.Attr {
+	return append(attrs,
+		slog.Float64(prefix+"_ms_p50", durationMillis(h.Quantile(0.50))),
+		slog.Float64(prefix+"_ms_p90", durationMillis(h.Quantile(0.90))),
+		slog.Float64(prefix+"_ms_p99", durationMillis(h.Quantile(0.99))),
+		slog.Float64(prefix+"_ms_min", durationMillis(h.Min)),
+		slog.Float64(prefix+"_ms_max", durationMillis(h.Max)),
+		slog.Float64(prefix+"_ms_sum", durationMillis(h.Sum)),
+		slog.Uint64(prefix+"_ms_overflow", h.Overflow),
+		slog.Uint64(prefix+"_count", h.Count),
 	)
 }
 
