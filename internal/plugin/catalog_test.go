@@ -23,8 +23,8 @@ func TestBuildDefaultVoiceByLang_PrefixIndexing(t *testing.T) {
 
 	cases := map[string]string{
 		"ru":    "Russian",
-		"en-us": "English_(America)",
-		"en-gb": "English_(Great_Britain)",
+		"en-US": "English_(America)",
+		"en-GB": "English_(Great_Britain)",
 		"en":    "English_(America)", // primary-tag prefix, first English voice wins
 	}
 	for lang, want := range cases {
@@ -53,9 +53,9 @@ func TestBuildDefaultVoiceByLang_ExactBeatsPrefix(t *testing.T) {
 		t.Errorf("DefaultVoiceByLang[\"en\"]=%q; want %q (exact match must win)",
 			got["en"], "EnglishGeneric")
 	}
-	if got["en-us"] != "EnglishUS" {
-		t.Errorf("DefaultVoiceByLang[\"en-us\"]=%q; want %q",
-			got["en-us"], "EnglishUS")
+	if got["en-US"] != "EnglishUS" {
+		t.Errorf("DefaultVoiceByLang[\"en-US\"]=%q; want %q",
+			got["en-US"], "EnglishUS")
 	}
 }
 
