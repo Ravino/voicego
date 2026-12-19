@@ -52,7 +52,7 @@ while [ "$#" -gt 0 ]; do
         --idle-budget-mb) IDLE_BUDGET_MB=$2; shift 2;;
         --conn100-budget-mb) CONN100_BUDGET_MB=$2; shift 2;;
         --slope-budget-kib) SLOPE_BUDGET_KIB=$2; shift 2;;
-        -h|--help) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+        -h|--help) sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
         *) echo "unknown arg: $1" >&2; exit 2;;
     esac
 done
