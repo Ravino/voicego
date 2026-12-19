@@ -76,6 +76,13 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("requests_failed_sink_total", s.RequestsFailed.Sink),
 		slog.Uint64("requests_failed_format_mismatch_total", s.RequestsFailed.FormatMismatch),
 		slog.Uint64("engine_restarts_total", s.EngineRestarts),
+		slog.Uint64("engine_restarts_ok_total", sumEngineCounts(s.EngineRestartsOK)),
+		slog.Uint64("engine_restart_triggers_total", s.EngineRestartTriggers),
+		slog.Uint64("engine_restart_attempts_total", sumEngineCounts(s.EngineRestartAttempts)),
+		slog.Uint64("engine_crashes_total", sumEngineReasonCounts(s.EngineCrashes)),
+		slog.Int64("engine_dead_count", countEngineDead(s.EngineDead)),
+		slog.Uint64("engine_kill_abandoned_total", sumEngineCounts(s.EngineKillAbandoned)),
+		slog.String("engine_states", s.EngineStatesString()),
 		slog.Uint64("engine_exclusions_total", s.EngineExclusions),
 		slog.Uint64("sink_opens_ok_total", s.SinkOpensOK),
 		slog.Uint64("sink_opens_fail_total", s.SinkOpensFail),
@@ -84,6 +91,7 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("sink_underruns_total", s.SinkUnderruns),
 		slog.Uint64("sink_residual_cancels_total", s.SinkResidualCancels),
 		slog.Uint64("sink_stuck_events_total", s.SinkStuckEvents),
+		slog.Uint64("sink_device_loss_total", sumSinkDeviceLoss(s.SinkDeviceLoss)),
 		slog.Uint64("preemptions_queued_total", s.PreemptionsQueued),
 		slog.Uint64("preemptions_active_total", s.PreemptionsActive),
 		slog.Uint64("audio_bytes_written_total", s.AudioBytesWritten),
@@ -101,6 +109,7 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		{"sink_handoff", s.SinkHandoff},
 		{"first_chunk", s.FirstChunk},
 		{"total", s.Total},
+		{"engine_restart_backoff", s.EngineRestartBackoff},
 	}
 	for _, item := range histograms {
 		attrs = appendLatencyAttrs(attrs, item.prefix, item.h)
@@ -126,4 +135,38 @@ func appendLatencyAttrs(attrs []slog.Attr, prefix string, h HistogramSnapshot) [
 
 func durationMillis(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
+}
+
+func sumEngineCounts(in []EngineCount) uint64 {
+	var n uint64
+	for _, e := range in {
+		n += e.Count
+	}
+	return n
+}
+
+func sumEngineReasonCounts(in []EngineReasonCount) uint64 {
+	var n uint64
+	for _, e := range in {
+		n += e.Count
+	}
+	return n
+}
+
+func countEngineDead(in []EngineDeadSample) int64 {
+	var n int64
+	for _, e := range in {
+		if e.Dead {
+			n++
+		}
+	}
+	return n
+}
+
+func sumSinkDeviceLoss(in []SinkDeviceLossCount) uint64 {
+	var n uint64
+	for _, e := range in {
+		n += e.Count
+	}
+	return n
 }
