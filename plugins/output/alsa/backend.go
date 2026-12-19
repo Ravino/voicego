@@ -104,6 +104,12 @@ type pcmHandle interface {
 
 	// achieved returns the AchievedParams negotiated at open.
 	achieved() sink.AchievedParams
+
+	// underrunCount returns the cumulative count of write-path underruns
+	// (-EPIPE on writeFrames/waitWritable) since open. It is a lock-free
+	// atomic load: safe to call from a goroutine other than the writer
+	// while the handle is open (used by Diagnostics polling).
+	underrunCount() uint64
 }
 
 // pcmState mirrors the subset of snd_pcm_state_t values the writer needs
