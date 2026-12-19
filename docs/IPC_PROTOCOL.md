@@ -69,13 +69,18 @@ narrative.)
   format the engine defaults to when a voice does not override). It does NOT
   carry param bounds — wire-to-native param mapping is plugin-internal by
   D-V2-1.
-- `Capabilities` is 6 booleans + a `SharingMode` enum: `supports_cancel`,
+- `Capabilities` is 11 booleans + a `SharingMode` enum: `supports_cancel`,
   `supports_index_marks`, `supports_ssml`, `supports_progress`,
-  `reentrant_synthesis`, `sharing_mode = {SHARED, PER_CLIENT}`.
+  `reentrant_synthesis`, `sharing_mode = {SHARED, PER_CLIENT}`, plus the
+  ProtocolMinor 2 advisory bits `supports_punctuation`, `supports_cap_let_recogn`,
+  `supports_pitch_range`, `supports_voice_type`, `supports_spelling`.
 - `SynthRequest` carries `text`, `voice`, `language`, `rate/pitch/volume`
   (`int32` on the SSIP wire scale `-100..+100`, forwarded VERBATIM —
   SPEC_V2 §1.7), `ssml`, `utterance_id` (host-assigned, backs Cancel),
-  `punctuation`, `spelling`.
+  `punctuation` (field 9), `spelling` (field 10), and the ProtocolMinor 2
+  additions `pitch_range` (11), `cap_let_recogn` (12), `voice_type` (13) and
+  `kind` (14, `UtteranceKind` TEXT/CHAR/KEY/SOUND_ICON). Fields 11–14 are only
+  populated when the plugin advertises `protocol_minor >= 2`.
 - `AudioChunk` is the load-bearing v2 change. Every chunk carries `pcm`,
   `sample_rate`, `channels`, `format`, `timestamp_us`, and a `oneof event`
   (`IndexMark` or `Progress`). A chunk MAY be PCM-only, event-only, or
