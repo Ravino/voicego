@@ -63,6 +63,14 @@ static int vc_call_callback_null_events(void) {
     return voicego_espeak_ng_callback(NULL, 0, NULL);
 }
 
+static void vc_push_mark(voicego_espeak_ctx *ctx, const char *name, int pos) {
+    voicego_rb_push_mark(ctx, name, (int32_t)pos);
+}
+
+static uint64_t vc_marks_dropped(voicego_espeak_ctx *ctx) {
+    return atomic_load_explicit(&ctx->marks_dropped, memory_order_relaxed);
+}
+
 static int vc_get_int_param(int param, int current) {
     return espeak_GetParameter((espeak_PARAMETER)param, current);
 }
@@ -140,6 +148,12 @@ func (r *ctRB) setCancelSidecar()   { C.voicego_rb_set_cancel_sidecar(r.ctx) }
 func (r *ctRB) setEOS()             { C.voicego_rb_set_eos(r.ctx) }
 func (r *ctRB) cancelled() bool     { return C.voicego_rb_cancelled(r.ctx) != 0 }
 func (r *ctRB) cancelSidecar() bool { return C.voicego_rb_cancel_sidecar(r.ctx) != 0 }
+func (r *ctRB) pushMark(name string, pos int) {
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	C.vc_push_mark(r.ctx, cname, C.int(pos))
+}
+func (r *ctRB) marksDropped() uint64 { return uint64(C.vc_marks_dropped(r.ctx)) }
 func (r *ctRB) popMark() (string, int, bool) {
 	var cm C.voicego_mark_t
 	if C.voicego_rb_pop_mark(r.ctx, &cm) == 0 {
