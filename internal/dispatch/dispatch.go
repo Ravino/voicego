@@ -166,9 +166,16 @@ type Dispatcher struct {
 	// wg tracks all live triple workers so Shutdown can join them.
 	wg sync.WaitGroup
 
-	// sinkCache holds opened sinks keyed by (output module, format)
-	// so identical triples share one backend instance.
-	sinkCache *sinkCache
+	// arbiters holds one output arbiter per configured output module. Each
+	// arbiter owns that module's single sink handle and serialises every
+	// device operation across triples/engines.
+	arbitersMu sync.Mutex
+	arbiters   map[string]*outputArbiter
+
+	// clock and agingStep are injectable for deterministic queue/lease aging
+	// tests. Zero clock means time.Now; zero agingStep means the 5 s default.
+	clock     func() time.Time
+	agingStep time.Duration
 
 	// metrics is the optional registry injected via Config.Metrics; nil-safe.
 	metrics *metrics.Registry
@@ -299,33 +306,31 @@ func New(
 		engineGates: make(map[string]*engineGate),
 		metrics:     cfg.Metrics,
 	}
-	d.sinkCache = newSinkCache(rootCtx, d.sinks, d.outputs, logger)
-	d.sinkCache.metrics = cfg.Metrics
-	d.sinkCache.factory = cfg.SinkFactory
-	if cfg.SinkOpenTimeout > 0 {
-		d.sinkCache.openTimeout = cfg.SinkOpenTimeout
+	d.arbiters = make(map[string]*outputArbiter, len(sinks))
+	for name, plugin := range sinks {
+		d.arbiters[name] = newOutputArbiter(d, name, outputs[name], plugin, logger, rootCtx)
 	}
 	return d, nil
 }
 
-// PrewarmSink opens and caches the sink for module at the given PCM
-// format ahead of the first SPEAK, so the audio backend (JACK client +
-// ports + libsamplerate state) is fully warm by the time real audio
-// flows. Without this, the sink opens lazily on the first Write and the
-// cold-start cost (jack_client_open + port registration + SRC warmup)
-// lands while the RT thread is already draining — producing the
-// first-utterance underruns the owner observed on real hardware.
+// PrewarmSink asks the module's Output Arbiter to open and retain the
+// sink handle at the given PCM format ahead of the first SPEAK, so the
+// audio backend (JACK client + ports + libsamplerate state) is fully
+// warm by the time real audio flows. Without this, the sink opens lazily
+// on the first Write and the cold-start cost (jack_client_open + port
+// registration + SRC warmup) lands while the RT thread is already
+// draining — producing the first-utterance underruns the owner observed
+// on real hardware.
 //
-// PrewarmSink populates the SAME cache the triple workers consult via
-// getOrOpen, keyed on module. A subsequent Enqueue whose triple resolves
-// to (module, fmt) reuses the prewarmed Sink with no second Open. Calling
-// PrewarmSink twice (or with the cache already populated by a worker) is
-// a no-op beyond the first.
+// The arbiter owns the single handle; a subsequent Enqueue whose triple
+// resolves to (module, fmt) reuses the prewarmed handle with no second
+// Open. Calling PrewarmSink again (or when the handle is already open) is
+// a no-op beyond the first open.
 //
 // Returns a wrapped error if the module is unknown or the backend Open
 // fails. Returns ErrShutdown if the dispatcher is already shutting down.
 // Safe for concurrent use; concurrent prewarm + Enqueue for the same
-// module race only on the entry's sync.Once.
+// module are serialised by the arbiter's control goroutine.
 func (d *Dispatcher) PrewarmSink(ctx context.Context, module string, pcm apitypes.PCMFormat) error {
 	if ctx == nil {
 		return errors.New("dispatch: PrewarmSink: nil ctx")
@@ -336,18 +341,49 @@ func (d *Dispatcher) PrewarmSink(ctx context.Context, module string, pcm apitype
 	if _, ok := d.sinks[module]; !ok {
 		return fmt.Errorf("dispatch: PrewarmSink: unknown output module %q", module)
 	}
-	return d.sinkCache.prewarm(ctx, module, pcm)
+	select {
+	case <-d.shutdownCh:
+		return ErrShutdown
+	default:
+	}
+	a, err := d.arbiter(module)
+	if err != nil {
+		return err
+	}
+	return a.Prewarm(ctx, module, pcm)
+}
+
+func (d *Dispatcher) arbiter(module string) (*outputArbiter, error) {
+	d.arbitersMu.Lock()
+	defer d.arbitersMu.Unlock()
+	a, ok := d.arbiters[module]
+	if !ok {
+		return nil, fmt.Errorf("dispatch: unknown output module %q", module)
+	}
+	return a, nil
+}
+
+func (d *Dispatcher) allArbiters() []*outputArbiter {
+	d.arbitersMu.Lock()
+	defer d.arbitersMu.Unlock()
+	out := make([]*outputArbiter, 0, len(d.arbiters))
+	for _, a := range d.arbiters {
+		out = append(out, a)
+	}
+	return out
 }
 
 // Enqueue submits one Request for routing. Returns ErrShutdown if the
-// dispatcher is shutting down, ErrQueueFull if the target triple's
-// bounded buffer is saturated, or ctx.Err() if ctx fires while waiting
-// for the dispatcher gate.
+// dispatcher is shutting down, ErrQueueFull if the target triple's bounded
+// pending queue is saturated, or ctx.Err() if ctx is already done.
 //
-// The call is non-blocking on a healthy triple: enqueue is a single
-// non-blocking chan send. Validation that the engine name resolves is
-// done here; voice/language validation is deferred to the engine.
-func (d *Dispatcher) Enqueue(ctx context.Context, req Request) error {
+// The optional onAdmitted callback runs under the per-triple admission lock
+// after the request is in its priority lane and before the worker is woken.
+// The session uses it to queue the 225 OK MESSAGE QUEUED reply, guaranteeing
+// that no 701/702/703/5xx event for the message can precede it. The callback
+// MUST be non-blocking and MUST NOT call back into the dispatcher; panics are
+// recovered.
+func (d *Dispatcher) Enqueue(ctx context.Context, req Request, onAdmitted ...func()) error {
 	if ctx == nil {
 		return errors.New("dispatch: Enqueue: nil ctx")
 	}
@@ -357,18 +393,12 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request) error {
 	if req.Events == nil {
 		return errors.New("dispatch: Enqueue: nil EventSink")
 	}
-	// The engine name is NOT validated here: the supervisor owns the engine set
-	// (lazy engines may not be spawned yet, a DEAD engine is still selectable),
-	// and an unknown/dead engine surfaces at SPEAK time in the worker via
-	// router.EnsureReady → SSIP 502/503 (SPEC_V2 §1.6). Enqueue stays a fast,
-	// non-blocking chan send.
 	if req.OutputMod != "" {
 		if _, ok := d.sinks[req.OutputMod]; !ok {
 			return fmt.Errorf("dispatch: Enqueue: unknown output module %q", req.OutputMod)
 		}
 	}
 
-	// Acceptance gate: refuse new work after Shutdown has begun.
 	select {
 	case <-d.shutdownCh:
 		return ErrShutdown
@@ -377,42 +407,63 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request) error {
 	default:
 	}
 
-	req.enqueuedAt = time.Now()
+	var admitted func()
+	if len(onAdmitted) > 0 {
+		admitted = onAdmitted[0]
+	}
+	req.enqueuedAt = d.nowFunc()
 	key := Triple{ClientID: req.ClientID, Engine: req.Engine, Voice: req.Voice}
 	for {
 		w := d.getOrSpawn(key)
 		if w == nil {
-			// Spawn lost the race against Shutdown.
 			return ErrShutdown
 		}
-		// Hold d.mu in RLock for the duration of the send so the
-		// worker's idle-exit (which takes d.mu in write mode via
-		// deregister) cannot race with our send. If the worker
-		// already deregistered between getOrSpawn and here, the
-		// alive flag will be false and we'll respawn.
 		d.mu.RLock()
 		if !w.alive {
 			d.mu.RUnlock()
 			continue
 		}
-		// Reserve the queue-depth slot BEFORE publishing the request to the
-		// worker. The worker may receive, pop and decrement the gauge as soon
-		// as the send completes; incrementing first keeps the modification
-		// order (+1 before -1) so a concurrent scrape never observes a
-		// transient negative depth. Roll the reservation back if the send is
-		// rejected because the worker's channel is full.
-		d.metrics.QueueDepthAdd(1)
-		select {
-		case w.ch <- req:
+		w.stateMu.Lock()
+		if !w.alive {
+			w.stateMu.Unlock()
 			d.mu.RUnlock()
-			return nil
-		default:
-			d.metrics.QueueDepthAdd(-1)
-			d.metrics.QueueRejected()
-			d.mu.RUnlock()
-			return ErrQueueFull
+			continue
 		}
+		preempted, err := w.admitLocked(req, req.enqueuedAt, admitted)
+		w.stateMu.Unlock()
+		if err != nil {
+			d.mu.RUnlock()
+			d.metrics.QueueRejected()
+			return err
+		}
+		// Emit preemption 703s for queued victims before waking the worker.
+		// Per-message ordering (225 before any event for the same id) holds
+		// because admission already queued 225 for the new request; note the
+		// worker, if already active, does not need the wake and may pop the
+		// new request and emit its 701 before these 703s, so cross-message
+		// 703-before-701 ordering is NOT guaranteed (conformance contract G8
+		// accepts either order). signalWake only wakes an idle worker.
+		for _, p := range preempted {
+			safeOnCancel(p.Events, p.MessageID, w.log)
+		}
+		w.signalWake()
+		d.mu.RUnlock()
+		return nil
 	}
+}
+
+func (d *Dispatcher) nowFunc() time.Time {
+	if d.clock != nil {
+		return d.clock()
+	}
+	return time.Now()
+}
+
+func (d *Dispatcher) agingStepOrZero() time.Duration {
+	if d.agingStep > 0 {
+		return d.agingStep
+	}
+	return defaultAgingStep
 }
 
 // getOrSpawn returns the worker for key, creating one if absent. Returns
@@ -443,10 +494,11 @@ func (d *Dispatcher) getOrSpawn(key Triple) *tripleWorker {
 	return w
 }
 
-// CancelClient signals every triple worker owned by clientID to drop
-// its pending lanes and cancel any in-flight request ctx. Non-blocking
-// and idempotent — duplicate calls coalesce on the per-worker quit
-// channel.
+// CancelClient signals every triple worker owned by clientID to retire:
+// pending lanes are drained as CANCELLED (one 703 each), the active request's
+// ctx is cancelled, and the worker leaves the workers map so a subsequent
+// SPEAK spawns a fresh worker. Non-blocking for sessions (EventSink callbacks
+// must not block).
 func (d *Dispatcher) CancelClient(clientID types.ClientID) {
 	d.mu.RLock()
 	matching := make([]*tripleWorker, 0)
@@ -461,7 +513,20 @@ func (d *Dispatcher) CancelClient(clientID types.ClientID) {
 			"client_id", uint64(clientID), "workers", len(matching))
 	}
 	for _, w := range matching {
-		w.cancelClient()
+		w.retire()
+	}
+}
+
+// CancelAll retires every triple worker across all clients (STOP/CANCEL ALL).
+func (d *Dispatcher) CancelAll() {
+	d.mu.RLock()
+	all := make([]*tripleWorker, 0, len(d.workers))
+	for _, w := range d.workers {
+		all = append(all, w)
+	}
+	d.mu.RUnlock()
+	for _, w := range all {
+		w.retire()
 	}
 }
 
@@ -486,9 +551,15 @@ func (d *Dispatcher) CancelMessage(clientID types.ClientID, msgID types.MessageI
 // drain, waits for every worker to exit (or ctx to fire), then closes
 // every opened sink. Subsequent Enqueue calls return ErrShutdown.
 //
-// Returns ctx.Err() if ctx fires before all workers exit; nil otherwise.
-// Idempotent — second call returns nil immediately.
+// The sink-close phase uses the caller's ctx, capped by an upper bound of
+// shutdownCloseBudget, and closes arbiters concurrently. Returns ctx.Err()
+// if ctx fires before all workers exit or the close phase completes;
+// otherwise returns any sink close errors joined. Idempotent: a later
+// call returns nil once arbiters are closed.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.shutdownOnce.Do(func() {
 		close(d.shutdownCh)
 		// Snapshot the workers so cancelClient sees a stable set.
@@ -502,7 +573,7 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 			w.cancelClient()
 		}
 		// Cancel the root ctx so any goroutine still reading from
-		// rootCtx.Done() (notably the sink cache's Open calls)
+		// rootCtx.Done() (notably sink Open calls and lease waits)
 		// unblocks promptly.
 		d.rootCancel()
 	})
@@ -518,14 +589,43 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// All workers exited cleanly; safe to close cached sinks now.
-		if err := d.sinkCache.closeAll(); err != nil {
-			d.logger.Error("dispatch: sink cache close", "err", err)
+		// All workers exited cleanly; no lease can remain, so close every
+		// output arbiter and its device handle now. Derive the close-phase
+		// deadline from the caller's ctx with a documented upper bound; a
+		// shorter caller deadline wins.
+		closeCtx, cancel := context.WithTimeout(ctx, shutdownCloseBudget)
+		defer cancel()
+		if err := d.closeArbiters(closeCtx); err != nil {
+			d.logger.Error("dispatch: sink close", "err", err)
+			return err
 		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// shutdownCloseBudget caps the sink-close phase of Shutdown when the caller
+// passes a context without a shorter deadline.
+const shutdownCloseBudget = 5 * time.Second
+
+// closeArbiters stops every per-module output arbiter concurrently and closes
+// its handle within the shared ctx deadline.
+func (d *Dispatcher) closeArbiters(ctx context.Context) error {
+	arbs := d.allArbiters()
+	errs := make([]error, len(arbs))
+	var wg sync.WaitGroup
+	for i, a := range arbs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.Close(ctx); err != nil {
+				errs[i] = fmt.Errorf("dispatch: close sink %q: %w", a.module, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // deregister removes the triple from the workers map and marks the
