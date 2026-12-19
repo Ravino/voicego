@@ -269,6 +269,21 @@ func TestMetricsFirstChunkNotObservedOnWriteFailure(t *testing.T) {
 	if s.FirstChunk.Count != 0 {
 		t.Errorf("first chunk samples = %d, want 0 after write failure", s.FirstChunk.Count)
 	}
+	if s.SynthStart.Count != 1 {
+		t.Errorf("synth start samples = %d, want 1 (PCM arrived before write failure)", s.SynthStart.Count)
+	}
+	if s.SynthRPC.Count != 1 {
+		t.Errorf("synth rpc samples = %d, want 1", s.SynthRPC.Count)
+	}
+	if s.SinkOpen.Count != 1 {
+		t.Errorf("sink open samples = %d, want 1", s.SinkOpen.Count)
+	}
+	if s.SinkHandoff.Count != 0 {
+		t.Errorf("sink handoff samples = %d, want 0 after write failure", s.SinkHandoff.Count)
+	}
+	if s.SinkUnderruns != 0 {
+		t.Errorf("underruns = %d, want 0", s.SinkUnderruns)
+	}
 	if s.AudioBytesWritten != 0 {
 		t.Errorf("audio bytes = %d, want 0 after write failure", s.AudioBytesWritten)
 	}
