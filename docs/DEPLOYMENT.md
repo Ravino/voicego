@@ -25,7 +25,9 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 
 Install everything with the one-shot real targets (`make install` builds
 `voicegod` with `alsa_real,jack_real` and every engine plugin with its own real
-tag, then installs the binaries and engine example configs):
+tag, then installs the binaries and engine example configs). Builds require Go
+1.26+ (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`); real-backend builds
+need the native dev packages listed in `README.md` and `make real-prereqs`:
 
 ```bash
 make install PREFIX=$HOME/.local     # per-user install
@@ -48,7 +50,7 @@ every build.
 |---|---|
 | `/etc/voicego/voicego.toml` or `$XDG_CONFIG_HOME/voicego/voicego.toml` | Root config voicegod parses (the user path is probed first when present, otherwise `/etc/voicego/voicego.toml`; pass `-config` to override). `[server]` / `[transports.*]` / `[ssip.*]` / `[mtls.*]` / `[defaults]` / `[engines]` / `[[include.output]]`. Unknown root keys are rejected. Schema in `docs/CONFIG.md`. |
 | `/etc/voicego/engines/<name>.toml` | Per-plugin config. **voicegod NEVER opens these.** The path is handed to the plugin via `VOICEGO_PLUGIN_CONFIG` at spawn (SPEC_V2 §4.6). The plugin parses it itself. |
-| `/etc/voicego/outputs/alsa.toml`, `jack2.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships both. |
+| `/etc/voicego/outputs/alsa.toml`, `alsa-pipewire.toml`, `jack2.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships `alsa.toml`, the desktop PipeWire variant `alsa-pipewire.toml` (same sink name `alsa`; include one or the other), and `jack2.toml`. |
 | `/etc/voicego/mtls/` | mTLS material (server cert/key, CA bundle, revoked-serials). Only consulted when a transport sets `mtls_enabled = true`. See `MTLS_SETUP.md` (repo root). |
 
 The sample `configs/voicego.toml.example` is the operator-ready starting
@@ -65,6 +67,9 @@ sudo install -m0644 configs/engines/rhvoice.toml /etc/voicego/engines/rhvoice.to
 sudo install -m0644 configs/engines/piper.toml /etc/voicego/engines/piper.toml
 sudo install -m0644 configs/engines/espeak.toml /etc/voicego/engines/espeak.toml
 sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
+# Desktop PipeWire variant instead of alsa.toml (same sink name "alsa" —
+# point [[include.output]] at this file and remove the alsa.toml include):
+# sudo install -m0644 configs/outputs/alsa-pipewire.toml /etc/voicego/outputs/alsa-pipewire.toml
 # optional JACK sink: configs/outputs/jack2.toml
 ```
 
@@ -109,7 +114,7 @@ kill-by-name pre-step:
 ```ini
 [Unit]
 Description=VoiceGo SSIP-compatible speech server
-Documentation=https://github.com/evgeniynekrasov/voicego
+Documentation=https://github.com/Ravino/voicego
 After=pipewire.service wireplumber.service pipewire-pulse.service
 StartLimitIntervalSec=120
 StartLimitBurst=10
@@ -178,7 +183,9 @@ Paths used by the unit:
   within `-shutdown-grace` (default 5 s). The session-drain phase gets 20% of
   the grace (1 s default), so an active utterance is allowed to finish only in
   that window before its session is cancelled; a `-shutdown-grace <= 0` forces
-  immediate cancellation/process-group kills. `TimeoutStopSec=15s` leaves room
+  immediate cancellation/process-group kills on normal shutdown (startup-error
+  cleanup after supervisor boot falls back to a fresh 5 s bounded context; see
+  `docs/CONFIG.md` "Shutdown grace and phases"). `TimeoutStopSec=15s` leaves room
   for teardown before `KillMode=mixed` sends SIGKILL to the whole cgroup.
 - `Restart=on-failure`, `RestartSec=1s`; `StartLimitIntervalSec=120` /
   `StartLimitBurst=10` cap crash loops. Clear an exhausted limit with
@@ -316,6 +323,15 @@ upstream speech-dispatcher on this socket path; disable that with
 passes `autospawn=False` itself. Socket activation keeps the socket present
 across restarts, but keep autospawn disabled for crash/stop windows.
 
+**Socket path conventions.** The shipped unit, sample config and in-tree Orca
+add-on all default to the nested canonical path
+`$XDG_RUNTIME_DIR/voicego/voicego.sock`. Gorca's own default is the flat
+`$XDG_RUNTIME_DIR/voicego.sock`; when sharing the canonical daemon, start
+Gorca with
+`--voicego-socket=$XDG_RUNTIME_DIR/voicego/voicego.sock` (the Orca add-on
+honors `VOICEGO_SOCKET`/`SPEECHD_ADDRESS`; stock libspeechd clients use
+`SPEECHD_ADDRESS` as shown above).
+
 **No per-engine systemd unit.** voicegod spawns the plugin subprocesses
 under go-plugin; their lifecycle is owned by voicegod, NOT systemd.
 systemd manages voicegod itself; voicegod manages the plugins (spawn,
@@ -344,7 +360,9 @@ rm -rf "$tmp"
 If any transport sets `mtls_enabled = true`, voicegod consults the
 `[mtls]` block: server cert + key, CA bundle, optional revoked-serials
 list with reload interval, min TLS version (default `1.3`), optional
-auto-reload-on-change.
+auto-reload-on-change. TLS 1.3 connections use Go's default hybrid
+post-quantum key exchange (`X25519MLKEM768`; `GODEBUG=tlsmlkem=0` disables the
+hybrid groups).
 
 Workflow (cert generation, CA bundle, revoked serials, hot reload) is
 documented in **`MTLS_SETUP.md`** (repo root). This deployment doc does
@@ -375,16 +393,107 @@ audio stack.
   REQUIRED (SPEC §9.1) and `config.Validate` enforces it. In a **v2**
   configuration (`[[engines.engine]]` entries) the `[[include.output]]` list
   chooses the sink set, and `[defaults].output_module` must name one of them.
-- `device = "default"`. On Debian 13 with `pipewire-alsa`, ALSA `default`
-  routes through PipeWire; on the owner's stack it routes through
-  `plug → dmix → snd-aloop → alsa_in → jackd`. Operator experience is
-  ~50–150 ms latency — fine for the compat tier but NOT inside the SPEC §13
-  ≤30 ms p99 budget.
+- `configs/outputs/alsa.toml` uses `device = "default"`. ALSA `default` is
+  whatever `~/.asoundrc` / `/etc/asound.conf` maps `pcm.!default` to: on the
+  legacy jackd stack it routes through
+  `plug → dmix → snd-aloop → alsa_in → jackd` (~50–150 ms latency — fine for
+  the compat tier but NOT inside the SPEC §13 ≤30 ms p99 budget); on a stock
+  PipeWire install `/etc/alsa/conf.d/99-pipewire-default.conf` maps it to
+  `type pipewire`, but a user `~/.asoundrc` overrides that (see
+  "Desktop PipeWire routing" below).
 - The ALSA sink resamples each stream from the engine's native rate to the
   device rate with libsamplerate (Variant C).
 - **Do NOT target a raw `hw:N,M` device** unless the operator owns it
   exclusively. On the owner's stack `hw:1` is owned by `jackd`
   exclusively; targeting it via ALSA produces silence.
+
+### Desktop PipeWire routing (`configs/outputs/alsa-pipewire.toml`)
+
+Modern GNOME/KDE desktops run PipeWire + WirePlumber. On the owner's Debian 13
+desktop (verified 2026-12-19), `~/.asoundrc` sets `pcm.!default` playback to
+`plug:internal_duplex` (built-in speakers), while speech-dispatcher
+(`AudioOutputMethod pulse`) and desktop apps follow the WirePlumber default
+sink (headphones/HDMI/Bluetooth). Using `device = "default"` therefore plays
+on the built-in speakers and ignores the desktop default sink.
+
+Use the `pipewire` ALSA PCM instead: `pipewire-alsa` ships
+`/etc/alsa/conf.d/50-pipewire.conf`, which defines `pcm.pipewire` with
+`playback_node "-1"` (the current WirePlumber default sink). The shipped
+sample **`configs/outputs/alsa-pipewire.toml`** is a variant of `alsa.toml`
+with `device = "pipewire"`. Both files declare `name = "alsa"`, so include
+**either** `alsa.toml` or `alsa-pipewire.toml` in `[[include.output]]`, never
+both (`config.Validate` rejects the duplicate sink name);
+`[defaults].output_module` stays `"alsa"`. Verified live on this host:
+`device = "pipewire"` opened at 22050 Hz mono without plug fallback, achieved
+period/buffer 220/660 frames (10/30 ms), and followed the WirePlumber default
+sink.
+
+```bash
+# per-user install of the PipeWire variant
+cp configs/outputs/alsa-pipewire.toml ~/.config/voicego/outputs/
+# In ~/.config/voicego/voicego.toml use:
+#   [[include.output]]
+#   path = "$HOME/.config/voicego/outputs/alsa-pipewire.toml"
+# and remove the alsa.toml include (both register sink "alsa").
+```
+
+#### Selecting the sink and device
+
+Voicego has no PipeWire node knob and no SSIP verb to pick an audio device;
+it opens the ALSA PCM named by `device` and follows the WirePlumber default
+sink at Open time. Select the sink with the desktop/WirePlumber tools:
+
+```bash
+wpctl status                 # '*' marks the default sink; note its node ID
+wpctl set-default <ID>       # make that sink the WirePlumber default
+pavucontrol                  # Output Devices -> default; Playback -> move stream
+```
+
+With the default `[server].sink_prewarm = true` the sink opens asynchronously
+shortly after service start. A default-sink change made afterwards may not
+move an already-open stream (PipeWire policy dependent; not relied on); move
+the stream in `pavucontrol` or restart the unit (`systemctl --user restart
+voicegod.service`). `configs/outputs/jack2.toml` / `[defaults].output_module
+= "jack2"` select a sink module, not a PipeWire node.
+
+#### Troubleshooting: speakers vs headphones
+
+```bash
+# Which device did the ALSA sink open? Expect device=pipewire, ideally
+# used_plug_fallback=false and backend_resample=false.
+journalctl --user -u voicegod | grep 'alsa backend opened'
+
+# Is the daemon talking to PipeWire or a kernel ALSA device?
+ls -l "/proc/$(systemctl --user show -p MainPID --value voicegod.service)/fd" \
+  | grep /dev/snd
+lsof -p "$(systemctl --user show -p MainPID --value voicegod.service)" \
+  | grep -E 'pipewire-memfd|/dev/snd'
+# /dev/snd/pcmC*D* fds mean a direct kernel ALSA PCM (for example device=default
+# pinned by ~/.asoundrc to internal speakers). The PipeWire ALSA plugin path
+# holds no /dev/snd descriptors; it connects a Unix socket to the PipeWire
+# daemon (/run/user/<uid>/pipewire-0) and allocates pipewire-memfd buffers for
+# the stream. While an utterance plays, the stream also appears in
+# `wpctl status` / `pavucontrol` Playback.
+```
+
+Checklist when speech comes out of the wrong device:
+
+1. `wpctl status` — confirm the `*` default sink is headphones/HDMI/Bluetooth,
+   not the internal speakers.
+2. `journalctl --user -u voicegod | grep 'alsa backend opened'` — if
+   `device=default`, the config still includes `alsa.toml`; switch the
+   `[[include.output]]` to `alsa-pipewire.toml`.
+3. If `snd_pcm_open(pipewire)` fails, check `dpkg -l pipewire-alsa`, confirm
+   `/etc/alsa/conf.d/50-pipewire.conf` exists, and verify the user service
+   environment exposes `XDG_RUNTIME_DIR` for the live PipeWire session.
+4. `ls -l /proc/<pid>/fd | grep /dev/snd` and
+   `lsof -p <pid> | grep -E 'pipewire-memfd|/dev/snd'` — `/dev/snd/*` means
+   the process bypassed PipeWire; no `/dev/snd` fds plus PipeWire sockets /
+   `pipewire-memfd` buffers mean it is routed through PipeWire.
+5. PipeWire adds its graph latency (quantum plus sink latency, typically tens
+   of ms), so this stays the compatibility tier; Bluetooth sinks add codec
+   latency. A larger `buffer_us` (e.g. 40000–60000) can reduce underruns under
+   desktop load at the cost of tail latency.
 
 ### JACK (`jack2`) — the latency tier
 
@@ -397,9 +506,22 @@ audio stack.
   The only sink path that hits SPEC §13 ≤30 ms p99.
 - The Phase-2 invariants are preserved: process callback in the main
   process (no subprocess jitter), libsamplerate with `src_reset`,
-  ringbuffer drain barrier, 0-allocation hot path. JACK server-restart
-  recovery is not implemented yet; if jackd restarts, switch to ALSA or
-  restart voicegod.
+  ringbuffer drain barrier, 0-allocation hot path. Server exit/sample-rate
+  change is reported asynchronously through `sink.EventSource`: the output
+  arbiter fails the active lease once and reopens a fresh handle for queued
+  leases (ADR-0006); live dummy-`jackd` stop/restart validation remains a
+  `/live-test` follow-up.
+
+### JACK under PipeWire
+
+- On this Debian 13 host only JACK2 (`libjack-jackd2-0`) is installed;
+  `pipewire-jack` is **absent**, so the `jack2` sink connects to a `jackd`
+  server, not to PipeWire, and its default ports `system:playback_1/2` assume
+  the jackd graph. It does not follow the WirePlumber default sink.
+- If `pipewire-jack` is installed, libjack talks to the PipeWire JACK bridge
+  instead; port names/graph wiring (`pw-link`, `qjackctl`) differ from jackd,
+  and voicego's fixed default ports still apply. That configuration is not
+  tested here — on a PipeWire desktop prefer the ALSA `pipewire` PCM.
 
 ### Sink `max_chunk_frames` default (4.14.2)
 
@@ -458,8 +580,26 @@ matters.
 sinks did NOT move out of process in v2 — exactly to preserve this RT
 timing.
 
-There is no native PipeWire/Pulse sink; on a standard Debian 13 desktop the
-ALSA sink reaches PipeWire through `pipewire-alsa`. Avoid PortAudio / SDL.
+### Native Pulse/PipeWire sink (future work)
+
+There is no native libpipewire or libpulse sink in voicego yet
+(`internal/sink/factory` registers only `alsa`, `jack2`, `null`). On a
+standard Debian 13 desktop the ALSA sink reaches PipeWire through
+`pipewire-alsa` (`device = "pipewire"` or `default` on a stock setup).
+Voicego does not read `speechd.conf`, so speech-dispatcher's
+`AudioOutputMethod pulse` has no effect; a native PipeWire/Pulse sink remains
+future work. Avoid PortAudio / SDL.
+
+### D-Bus Spiel — explicit non-goal
+
+Voicego exposes SSIP only (UNIX, TCP, mTLS-wrapped TCP). It has no D-Bus
+dependency and does not implement the `org.freedesktop.Speech.Provider` /
+Spiel interface (the earlier `spiel` stub was removed; Orca 48.1's stock
+`spiel` backend does not talk to voicego). D-Bus Spiel integration is an
+explicit non-goal: clients either speak SSIP (libspeechd, Orca's Speech
+Dispatcher backend with `SPEECHD_ADDRESS`, `spd-say`, Gorca) or use upstream
+speech-dispatcher. AT-SPI consumers such as Orca remain the accessibility
+bridge; voicego needs no AT-SPI registration.
 
 ---
 
@@ -529,6 +669,10 @@ ls -la "$XDG_RUNTIME_DIR/voicego/" ~/.local/state/voicego/
 # Optional: SIGUSR2 writes a pprof bundle to ~/.local/state/voicego/profiles/
 # (no /tmp bundle in the supervision build).
 
+# Confirm which ALSA/PipeWire path the sink opened (device=pipewire on a
+# PipeWire desktop; see §4 troubleshooting).
+journalctl --user -u voicegod -b | grep 'alsa backend opened'
+
 # Ask voicegod to speak (stock spd-say takes the address from SPEECHD_ADDRESS).
 SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock spd-say 'hello voicego'
 
@@ -564,6 +708,6 @@ engine binary must show ONLY its own TTS lib.
 | SSIP verbs | `SSIP_VERBS.md` (repo root) |
 | Binary SSIP framing | `BINARY_SSIP.md` (repo root) |
 | Sample voicego.toml | `configs/voicego.toml.example` |
-| Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/jack2.toml` |
+| Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/alsa-pipewire.toml`, `configs/outputs/jack2.toml` |
 | Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.socket`, `contrib/systemd/voicegod-socket.conf`, `contrib/systemd/voicegod-limits.conf` (`voicegod.service.hardened` is a legacy alias identical to `voicegod.service`) |
 | systemd install, watchdog, limits, socket activation | `contrib/systemd/README.md` |
