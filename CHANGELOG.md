@@ -1,6 +1,80 @@
 # voicego — Changelog
 
-## Unreleased — Go 1.26.12 toolchain, supply-chain tooling and final polish
+## v2.1.0 — 2026-12-20
+
+Release and packaging wave: prebuilt Linux artifacts (`.deb` and tarball with
+`install.sh`), UPX-compressed executables, bundled piper libraries, all-engine
+packaging with graceful exclusion and default-engine fallback, and a GitHub
+release pipeline. The accumulated post-v2.0.4 changes are detailed in the
+v2.1.0 sections below.
+
+- **Release build and packaging.** `scripts/build_release.sh`
+  (`make release`) builds `voicegod` (`alsa_real,jack_real`, linking no TTS
+  library) and all four real engine plugins (`espeak-ng`, `espeak`, `rhvoice`,
+  `piper`), verifies the linkage invariant on the staged binaries, and produces
+  `voicego-<version>-linux-<arch>.tar.gz` and
+  `voicego_<version>_<arch>.deb` via `packaging/build_packages.sh`, with
+  `SHA256SUMS`. Release CI also generates a deterministic CycloneDX 1.5 SBOM
+  with `scripts/gen_sbom.sh`. The package carries `/usr/bin/voicegod`, engine
+  plugins and piper libraries under `/usr/libexec/voicego`, configs from
+  `configs/release/` under `/etc/voicego` (dpkg conffiles), systemd user units
+  under `/usr/lib/systemd/user/voicegod.{service,socket}` (not enabled or
+  started by maintainer scripts), and docs plus the Orca add-on under
+  `/usr/share/doc/voicego`. `packaging/install.sh` installs the tarball per
+  user (`~/.local` default) or with `--system`, rewrites config and unit paths
+  to the installed prefix, backs up differing files, and supports
+  `--uninstall`/`--purge-config`; it never starts or stops services.
+- **UPX-compressed release executables.** Release builds pack `voicegod` and
+  every engine plugin with `upx --best --lzma` (`UPX=1` default; `UPX=0`
+  disables) and verify each with `upx -t`. Bundled shared libraries are not
+  packed. Packed binaries run normally: `voicegod -version` reads embedded
+  build info and piper's `$ORIGIN/lib` rpath resolves its bundled libraries;
+  linkage verification decompresses a scratch copy with `upx -d`. The
+  trade-off (decompression at each spawn) is documented in `docs/INSTALL.md`
+  §9.
+- **Bundled piper libraries.** The release build copies
+  `libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so` and
+  `libonnxruntime.so` from the sherpa-onnx Go module into
+  `/usr/libexec/voicego/lib/` and asserts via `ldd` that the piper plugin
+  resolves them there rather than from the build host's module cache. Voice
+  models are not shipped; placement is covered in `docs/INSTALL.md` §5 and
+  `/usr/share/voicego/piper-models/README`.
+- **All engines enabled: graceful exclusion and default-engine fallback.** The
+  packaged root config enables all four engines. An engine whose binary,
+  runtime library, voice data or model directory is unavailable is logged at
+  WARN and excluded at startup while the remaining engines keep serving; boot
+  is fatal only with zero available engines. Piper stays lazy (excluded on
+  first failed use unless `load = "eager"`). If `[defaults].engine` is
+  excluded, the daemon logs a WARN and falls back to the first available
+  enabled engine (preferring a ready eager engine) for `GET OUTPUT_MODULE`,
+  prewarm and requests. `voicegod -lint` logs excluded engines as WARNs and
+  fails when no engine is available at boot or on invalid config/defaults.
+  New `voicegod -version` prints the runtime version, Go version/OS/arch and
+  embedded `debug.ReadBuildInfo` metadata (VCS revision, `GOAMD64`).
+- **GitHub release pipeline.** `.github/workflows/release.yml` runs on
+  `voicego-v*` tags and manual `workflow_dispatch` (optional `version`,
+  `publish` and `pgo` inputs): builds on `ubuntu-22.04` (glibc 2.35) with Go
+  1.26.12 and the native prerequisites, generates the SBOM, verifies the
+  tarball and `.deb` with `scripts/release_check.sh` in an isolated prefix
+  (null sink, private socket, UPX/linkage/version/lint/SSIP probes), uploads
+  workflow artifacts, and publishes a GitHub Release with changelog notes.
+  Authored and validated locally; not yet executed on GitHub-hosted runners.
+- **End-user and packaging documentation.** New `docs/INSTALL.md` covers
+  `.deb` and tarball installation, first-run verification, engine
+  enabling/disabling and graceful degradation, piper models, audio output,
+  client setup, binary size/UPX and troubleshooting; `packaging/README.md`
+  documents the packaging assets and `scripts/README.md` covers the release
+  build/check/PGO scripts. `docs/DEPLOYMENT.md`, `contrib/systemd/README.md`
+  and `contrib/orca/README.md` were updated for packaged installs.
+- **Also in v2.1.0.** Go 1.26.12 toolchain and dependency bump with clean
+  `govulncheck` scan; hybrid post-quantum TLS key exchange test; supervision
+  hardening and systemd notify/watchdog/socket activation (ADRs 0003–0006);
+  SSIP conformance and engine parameter wave over ProtocolMinor 2;
+  latency/bench gates and startup sink prewarm; observability metrics; and
+  stability fixes (STOP/SPEAK race, panic containment, sink recovery). See the
+  v2.1.0 sections below for details.
+
+## v2.1.0 (2026-12-20) — Go 1.26.12 toolchain, supply-chain tooling and final polish
 
 - **Go 1.26.12 toolchain and dependency bump.** `go.mod` now declares `go 1.26.0`
   and `toolchain go1.26.12` (was `go 1.24.0` / `toolchain go1.24.4`); the
@@ -50,7 +124,7 @@
   fixes, and safe PID-scoped shutdown/crash-simulation guidance in
   `docs/LISTENING.md` §6 (no kill-by-name commands).
 
-## Unreleased — supervision, systemd integration and sink device events
+## v2.1.0 (2026-12-20) — supervision, systemd integration and sink device events
 
 Supervision hardening, service integration and optional sink device events
 (ADRs 0003–0006). Latency/prewarm gates are in the section below; SSIP
@@ -141,7 +215,7 @@ conformance and engine parameters follow after this one.
   proposed records ADR-006/ADR-007; they are filed as 0003–0005 after the
   existing sequence.
 
-## Unreleased — SSIP conformance and engine parameter wave
+## v2.1.0 (2026-12-20) — SSIP conformance and engine parameter wave
 
 Client-conformance fixes (G1/G8/G10/G11/G12/G14) and the ProtocolMinor 2
 parameter wave (G2–G6/G13). Detailed wire mapping in
@@ -214,7 +288,7 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   remain ack-only; full `HISTORY` operations return `380`/`299`. Equal-priority
   `TEXT`/`NOTIFICATION` preemption stays gated on `BLOCK` grouping.
 
-## Unreleased — testing, CI and final polish
+## v2.1.0 (2026-12-20) — testing, CI and final polish
 
 - **Test lanes and Makefile targets.** Default `make test`/`make race` stay
   stub-only, run with `-shuffle=on` under an isolated per-run `TMPDIR`
@@ -253,7 +327,7 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   baselines and comparison rules remain under
   `docs/reports/bench-baselines/` (see the latency section below).
 
-## Unreleased — latency gates, prewarm and performance gates
+## v2.1.0 (2026-12-20) — latency gates, prewarm and performance gates
 
 - **Startup sink prewarm (`[server]`).** Presence-aware `sink_prewarm`
   (default `true`; explicit `false` restores lazy open) and
@@ -325,7 +399,7 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   ≤128 KiB/session slope; `scripts/bench_conditions.sh`, `scripts/bench_gate.sh`
   and `scripts/README.md` document the harness.
 
-## Unreleased — observability metrics
+## v2.1.0 (2026-12-20) — observability metrics
 
 - **Process-local metrics registry and periodic snapshots.** New
   dependency-free `internal/metrics` package with atomic counters, gauges and
@@ -352,7 +426,7 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   > counters and queue preemption counters; see the top sections and
   > `DESIGN_OBSERVABILITY.md` §3.
 
-## Unreleased — Sprint 0 correctness fixes
+## v2.1.0 (2026-12-20) — Sprint 0 correctness fixes
 
 Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
 (working tree). Docs: `docs/WIRE_DIVERGENCES.md`, `docs/CONFIG.md`,
@@ -453,7 +527,7 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   > callback tests, real-tag headless sink tests, clean-tmp regression and
   > systemd-unit checks; see the testing/CI section at the top.
 
-## Unreleased — fast sink open timeout
+## v2.1.0 (2026-12-20) — fast sink open timeout
 
 - The audio-device open attempt is now bounded by 1.5 s (was 10 s), configurable
   with `[server] sink_open_timeout_ms` / `dispatch.Config.SinkOpenTimeout`. While
@@ -470,7 +544,7 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   > below. Pre-admission enqueue failures stay synchronous `502` in both
   > framings.
 
-## Stability fixes (merged from fix/p0-stability)
+## v2.1.0 (2026-12-20) — stability fixes (merged from fix/p0-stability)
 
 - **STOP/SPEAK race (fixed)**: a SPEAK accepted between a STOP and the moment
   the cancelled worker finished unwinding was drained as `703 CANCELED`
