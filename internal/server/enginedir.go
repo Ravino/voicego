@@ -3,6 +3,7 @@ package server
 import (
 	"sort"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -101,9 +102,12 @@ type EngineCatalogSnapshot struct {
 // voicesForLanguage returns the snapshot's voices whose Language matches code
 // (catalogue order preserved). Used by X-VOICES.
 func (c EngineCatalogSnapshot) voicesForLanguage(code string) []*enginev1.Voice {
+	if code == "" {
+		return nil
+	}
 	out := make([]*enginev1.Voice, 0, len(c.Voices))
 	for _, v := range c.Voices {
-		if v.GetLanguage() == code {
+		if types.MatchLanguage(v.GetLanguage(), code) {
 			out = append(out, v)
 		}
 	}
@@ -127,19 +131,34 @@ func (c EngineCatalogSnapshot) hasVoice(name, lang string) bool {
 			_, ok := c.VoiceNameSet[name]
 			return ok
 		}
-	} else if c.VoiceLangsByName != nil {
+		for _, v := range c.Voices {
+			if v.GetName() == name {
+				return true
+			}
+		}
+		return false
+	}
+	normLang := types.NormalizeLanguageTag(lang)
+	if c.VoiceLangsByName != nil {
 		langs, ok := c.VoiceLangsByName[name]
 		if !ok {
 			return false
 		}
-		_, ok = langs[lang]
-		return ok
+		if _, ok := langs[normLang]; ok {
+			return true
+		}
+		for catLang := range langs {
+			if types.MatchLanguage(catLang, normLang) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, v := range c.Voices {
 		if v.GetName() != name {
 			continue
 		}
-		if lang == "" || v.GetLanguage() == lang {
+		if types.MatchLanguage(v.GetLanguage(), normLang) {
 			return true
 		}
 	}
@@ -155,17 +174,31 @@ func (c EngineCatalogSnapshot) hasLanguage(code string) bool {
 	if code == "" {
 		return false
 	}
+	norm := types.NormalizeLanguageTag(code)
+	if norm == "" {
+		return false
+	}
 	if c.LanguageSet != nil {
-		_, ok := c.LanguageSet[code]
-		return ok
+		if _, ok := c.LanguageSet[norm]; ok {
+			return true
+		}
+		// Primary-tag fallback: "en" matches "en-US"/"en-us"; a region-less
+		// catalog tag "en" matches a requested "en-US". Full normalized codes
+		// with differing regions ("en-GB" vs "en-US") still miss.
+		for catLang := range c.LanguageSet {
+			if types.MatchLanguage(catLang, norm) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, l := range c.Languages {
-		if l.GetCode() == code {
+		if types.MatchLanguage(l.GetCode(), norm) {
 			return true
 		}
 	}
 	for _, v := range c.Voices {
-		if v.GetLanguage() == code {
+		if types.MatchLanguage(v.GetLanguage(), norm) {
 			return true
 		}
 	}
@@ -190,7 +223,7 @@ func (c EngineCatalogSnapshot) voiceLanguage(name string) string {
 	}
 	if c.VoiceNameToLang != nil {
 		if lang, ok := c.VoiceNameToLang[name]; ok {
-			return lang
+			return types.NormalizeLanguageTag(lang)
 		}
 		// Index is authoritative when present — a name absent from
 		// VoiceNameToLang is absent from Voices (both are populated from the
@@ -200,7 +233,7 @@ func (c EngineCatalogSnapshot) voiceLanguage(name string) string {
 	}
 	for _, v := range c.Voices {
 		if v.GetName() == name {
-			return v.GetLanguage()
+			return types.NormalizeLanguageTag(v.GetLanguage())
 		}
 	}
 	return ""
@@ -233,62 +266,46 @@ func (c EngineCatalogSnapshot) defaultVoiceForLanguage(code string) string {
 	if code == "" {
 		return ""
 	}
-	if v, ok := c.DefaultVoiceByLang[code]; ok && v != "" {
+	norm := types.NormalizeLanguageTag(code)
+	if norm == "" {
+		return ""
+	}
+	if v, ok := c.DefaultVoiceByLang[norm]; ok && v != "" {
 		return v
 	}
-	// Prefix lookup: index by the 2-letter primary tag so "en" hits the
-	// "en-US" voice the host pre-indexed. The host already populates the
-	// primary-tag key, so this is mostly a backstop for snapshots where the
-	// caller passes a region-tagged code we did not pre-index under that
-	// region key (defensive — no real plugin currently exercises it).
-	if primary := primaryTagOf(code); primary != "" && primary != code {
+	// Prefix lookup: for a region-less request ("en") the host pre-indexes the
+	// primary tag, so "en" hits the first "en-*" voice in catalogue order.
+	if primary := types.PrimaryLanguageSubtag(norm); primary != "" && primary != norm {
 		if v, ok := c.DefaultVoiceByLang[primary]; ok && v != "" {
 			return v
 		}
 	}
+	// Fallback scan when the pre-built map is absent or lacks an entry; uses
+	// the same case-insensitive/primary-tag rule as hasLanguage.
 	for _, v := range c.Voices {
-		if v.GetLanguage() == code {
+		if types.MatchLanguage(v.GetLanguage(), norm) {
 			return v.GetName()
 		}
 	}
 	return ""
 }
 
-// primaryTagOf is the server-side mirror of enginehost.primaryLangTag (the two
-// live in different packages — duplicating six lines is cheaper than exporting
-// the internal helper just for this consumer).
-func primaryTagOf(code string) string {
-	if code == "" {
-		return ""
-	}
-	for i := 0; i < len(code); i++ {
-		if code[i] == '-' {
-			return toLowerASCII(code[:i])
-		}
-	}
-	return toLowerASCII(code)
-}
-
-// toLowerASCII lower-cases an ASCII string (wire lang tags are ASCII per
-// BCP-47). Avoids pulling strings.ToLower into the hot path.
-func toLowerASCII(s string) string {
-	out := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		out[i] = c
-	}
-	return string(out)
-}
-
-// languageCodes returns the snapshot's wire language codes in catalogue order,
-// for the X-VOICES unsupported-language hint.
+// languageCodes returns the snapshot's canonical wire language codes in
+// catalogue order (duplicates removed), for the X-VOICES unsupported-language
+// hint.
 func (c EngineCatalogSnapshot) languageCodes() []string {
 	codes := make([]string, 0, len(c.Languages))
+	seen := make(map[string]struct{}, len(c.Languages))
 	for _, l := range c.Languages {
-		codes = append(codes, l.GetCode())
+		code := types.NormalizeLanguageTag(l.GetCode())
+		if code == "" {
+			continue
+		}
+		if _, ok := seen[code]; ok {
+			continue
+		}
+		seen[code] = struct{}{}
+		codes = append(codes, code)
 	}
 	return codes
 }
