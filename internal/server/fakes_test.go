@@ -76,6 +76,8 @@ type fakeSynthClient struct {
 	gate *releaseGate
 
 	mu        sync.Mutex
+	empty     bool   // when set, Synthesize produces no chunks (empty utterance)
+	mark      string // when non-empty, the emitted chunk carries an IndexMark
 	synthSeen int
 	lastReq   *enginev1.SynthRequest
 	cancelled chan struct{}
@@ -90,11 +92,16 @@ func (c *fakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 	c.synthSeen++
 	c.lastReq = req
 	gateActive := c.gate.active()
+	empty := c.empty
+	mark := c.mark
 	c.mu.Unlock()
 
 	out := make(chan synthItem)
 	go func() {
 		defer close(out)
+		if empty {
+			return
+		}
 		if gateActive {
 			select {
 			case <-ctx.Done():
@@ -103,14 +110,33 @@ func (c *fakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 			case <-c.gate.wait():
 			}
 		}
+		chunk := &enginev1.AudioChunk{Pcm: []byte{0, 0}, SampleRate: 22050, Channels: 1, Format: enginev1.PCMFormat_PCM_S16LE}
+		if mark != "" {
+			chunk.Event = &enginev1.AudioChunk_Mark{Mark: &enginev1.IndexMark{Name: mark}}
+		}
 		select {
-		case out <- synthItem{chunk: &enginev1.AudioChunk{Pcm: []byte{0, 0}, SampleRate: 22050, Channels: 1, Format: enginev1.PCMFormat_PCM_S16LE}}:
+		case out <- synthItem{chunk: chunk}:
 		case <-ctx.Done():
 			c.markCancelled()
 			return
 		}
 	}()
 	return &fakeStream{out: out, ctx: ctx, onCancel: c.markCancelled}, nil
+}
+
+// setEmpty switches Synthesize between the normal single-chunk stream and an
+// empty utterance (no PCM chunks, immediate EOF).
+func (c *fakeSynthClient) setEmpty(empty bool) {
+	c.mu.Lock()
+	c.empty = empty
+	c.mu.Unlock()
+}
+
+// setMark attaches an IndexMark to every emitted chunk (empty string clears).
+func (c *fakeSynthClient) setMark(name string) {
+	c.mu.Lock()
+	c.mark = name
+	c.mu.Unlock()
 }
 
 func (c *fakeSynthClient) markCancelled() {
