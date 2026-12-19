@@ -1,5 +1,258 @@
 # voicego — Changelog
 
+## Unreleased — Go 1.26.12 toolchain, supply-chain tooling and final polish
+
+- **Go 1.26.12 toolchain and dependency bump.** `go.mod` now declares `go 1.26.0`
+  and `toolchain go1.26.12` (was `go 1.24.0` / `toolchain go1.24.4`); the
+  project-local toolchain was updated to Go 1.26.12 with the 1.24.4 tree kept
+  as a fallback. Dependencies were bumped to `google.golang.org/grpc v1.86.0`,
+  `golang.org/x/net v0.65.0`, `golang.org/x/sys v0.51.0`,
+  `golang.org/x/text v0.45.0`, `google.golang.org/protobuf v1.36.12` and a
+  newer `google.golang.org/genproto/googleapis/rpc`; `sherpa-onnx-go-linux` is
+  now a direct requirement. With these versions the pinned `govulncheck`
+  (`golang.org/x/vuln v1.11.0`, run via `make vuln`) reports 0 vulnerabilities,
+  clearing the gRPC/`x/net` findings from the pre-bump scan recorded in
+  `docs/reports/2026-12-20-go-engineer-toolchain-ci.md`.
+- **Post-quantum hybrid key exchange for mTLS.** Go 1.26's default TLS 1.3
+  configuration negotiates `X25519MLKEM768` out of the box (no
+  `CurvePreferences` override); new `internal/transport/pqc_test.go`
+  (`TestTLSTransport_PQCHybridKeyExchangeDefault`) verifies the negotiated
+  group and that full mTLS client-certificate verification is unchanged.
+  `GODEBUG=tlsmlkem=0` disables the hybrid groups. Documented in
+  `MTLS_SETUP.md` and `README.md`.
+- **CI workflow.** Added `.github/workflows/ci.yml` (pinned to Go 1.26.12):
+  stub build / `CGO_ENABLED=0` build, vet and gofmt; tests + race; native
+  `ctest` + `make verify-ldd`; real-headless sink tests; SBOM artifact +
+  govulncheck; optional `workflow_dispatch` `bench-gate` and
+  `client-conformance` jobs. Authored and YAML-validated locally; not yet
+  executed on GitHub-hosted runners.
+- **Supply-chain and optimization targets.** New `make vuln`
+  (`scripts/check_vuln.sh`: pinned govulncheck v1.11.0 installed under
+  `build/tools/`, preserving its exit codes without touching
+  `go.mod`/`go.sum`), `make sbom` (`scripts/gen_sbom.sh` + `scripts/sbom.go`:
+  deterministic CycloneDX 1.5 JSON from the Go toolchain, no timestamps or
+  host paths) and `make pgo` (prints the manual PGO workflow; no
+  `default.pgo` is committed). Documented in `scripts/README.md`.
+- **PipeWire sample sink config and listening docs.** Added
+  `configs/outputs/alsa-pipewire.toml` (`device = "pipewire"`, following the
+  WirePlumber default sink, same sink name `alsa` as `alsa.toml`, so include
+  exactly one) and documented desktop PipeWire vs legacy JACK2 listening
+  setups, sink selection and verification in `docs/LISTENING.md` and
+  `docs/DEPLOYMENT.md`.
+- **ADR records.** Finalized ADR-0001/0002 as accepted/implemented (output
+  arbiter; bounded priority queue with scoped STOP/CANCEL) and added
+  ADRs 0003–0006 (plugin process lifecycle, systemd readiness/watchdog/socket
+  activation, restart/session-handoff non-goal, optional sink device events and
+  diagnostics) with rows in `docs/decisions.md`; see the supervision section
+  below for details.
+- **Docs and safety pass.** Consistent Go 1.26.12 references, PQC mTLS note,
+  systemd unit repository links, JACK2 restart-recovery comment, ADR citation
+  fixes, and safe PID-scoped shutdown/crash-simulation guidance in
+  `docs/LISTENING.md` §6 (no kill-by-name commands).
+
+## Unreleased — supervision, systemd integration and sink device events
+
+Supervision hardening, service integration and optional sink device events
+(ADRs 0003–0006). Latency/prewarm gates are in the section below; SSIP
+conformance and engine parameters follow after this one.
+
+- **Engine plugin process lifecycle (ADR-0003).** Linux plugin children now
+  get `Pdeathsig=SIGKILL`, `Setpgid` (their own process group) and a 2 s
+  `WaitDelay`, started from a supervisor-owned pinned OS thread so the death
+  signal stays armed; kills address only process groups the daemon created and
+  escalate from go-plugin `Kill` to group `SIGKILL` after `KillTimeout`
+  (default 3 s), with an abandoned-kill counter. Children receive a sanitized
+  environment (systemd `LISTEN_*`/`NOTIFY_SOCKET`/`WATCHDOG_*`,
+  `VOICEGO_DAEMONIZED`, the magic-cookie key, `VOICEGO_PLUGIN_CONFIG` and host
+  `PLUGIN_*` removed) with go-plugin `SkipHostEnv=true` and a runner merge so
+  synthetic handshake keys override host values. go-plugin sockets live under
+  a per-daemon 0700 runtime directory (`$XDG_RUNTIME_DIR/voicego/plugins`, else
+  `<tempdir>/voicego-<uid>/plugins`); an ownership lock scopes stale
+  `plugin-dir*` reaping, and non-holding supervisors use isolated per-owner
+  dirs so sibling daemons are never reaped. Restart budget resets only after a
+  respawned engine stays READY for `StableResetAfter` (default 60 s), crash
+  causes are classified `exit`/`health`/`wedge`/`spawn`, health checks use a
+  context-bounded `Check` (1 s interval/timeout), and repeated manager panics
+  are capped (engine `DEAD`). Shutdown is phased within `-shutdown-grace`
+  (default 5 s): stop accepting → session drain/shutdown (20%) → dispatcher
+  drain/workers (40%, reserving 35% engine + sink reserve) → engine shutdown →
+  sink close → auxiliary; `-shutdown-grace <= 0` forces immediate cancellation
+  and process-group kills, and startup error paths use a fresh bounded context.
+  `Server.Serve` returning unexpectedly is a non-nil `run` error (non-zero
+  exit). Metrics: `voicegod_engine_state`, `_crashes_total`,
+  `_restart_attempts_total`, `_restarts_total`, `_restart_triggers_total`,
+  `_dead`, `_kill_abandoned_total`, `_restart_backoff_seconds`.
+- **systemd readiness, watchdog and socket activation (ADR-0004).** New
+  stdlib-only `internal/sdnotify` (`READY=1`, `STOPPING=1`, `WATCHDOG=1`,
+  `WATCHDOG_USEC/2` clamped 100 ms–30 s). `voicegod` sends `READY=1` only
+  after validation, supervisor boot, sink/TLS construction and all accept
+  loops are running (`-lint` never sends it), `STOPPING=1` immediately on
+  SIGTERM/SIGINT before drain, and `WATCHDOG=1` every `WatchdogSec/2` only
+  while accept loops are alive and at least one engine is non-terminal
+  (lazy `REGISTERED` counts healthy; all-`DEAD` withholds keepalive).
+  `contrib/systemd/voicegod.service` is now `Type=notify` with
+  `NotifyAccess=main`, `WatchdogSec=30s`, `TimeoutStartSec=120s`,
+  `TimeoutStopSec=15s`, `Restart=on-failure`, `RestartSec=1s`,
+  `StartLimitIntervalSec=120`/`StartLimitBurst=10`, `KillMode=mixed`,
+  `RuntimeDirectory=voicego`/`StateDirectory=voicego` (0700),
+  `LimitNOFILE=8192`/`LimitMEMLOCK=64M`/`LimitRTPRIO=95` and the strict
+  sandbox; `.hardened` is kept as an identical compatibility filename.
+  Optional `voicegod.socket` (+ `voicegod-socket.conf` drop-in) enables UNIX
+  socket activation: `LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES` parsing
+  (max 1024, PID mismatch falls back), descriptor selection by name
+  (`voicego`, then `ssip`, or sole fd), claim **before** any engine spawn
+  (CLOEXEC duplicate, unselected fds closed), sidecar `<socket>.lock`,
+  configured path/inode verification via `unix_diag` with `/proc/net/unix`
+  fallback, no unlink of an activated path on close, error if
+  `transports.unix.enabled=false`, and explicit rejection of mTLS on an
+  activated UNIX socket. `scripts/check_systemd_units.sh` + `make
+  systemd-units` statically verify unit keys/paths and run in `make gate`.
+  Live systemd/sandbox/socket-activation verification remains a `/live-test`
+  follow-up (docs mark it pending).
+- **Restart / session handoff non-goal (ADR-0005).** Full zero-downtime
+  restart, live SSIP connection migration, session-state transfer and engine
+  handoff are explicitly non-goals. Supported upgrade is socket activation
+  keeping the listener/inode alive plus bounded drain: new SPEAK/CHAR/KEY/
+  SOUND_ICON during drain get synchronous `502 ERR SERVER SHUTTING DOWN`,
+  queued requests get `703`, an active utterance may finish only within the
+  20% session-drain window (~1 s default) or ends `703`/EOF, clients reconnect,
+  and queued messages are not replayed across processes. Documented in
+  `docs/DEPLOYMENT.md` §2.3 and `contrib/systemd/README.md`.
+- **Optional sink device events and diagnostics (ADR-0006).** Additive
+  `pkg/api/sink/events.go` defines `EventKind` (`DeviceLost`, `DeviceReset`),
+  `Event` and the optional `EventSource` interface (`Events() <-chan Event`;
+  buffered, non-blocking, RT-safe, closed once during `Close`), plus
+  `Caps.EventSource`. The JACK2 sink registers `jack_on_info_shutdown`/
+  `jack_on_shutdown` with a status-poll fallback, emits loss/reset from a
+  non-RT monitor, and fails fast on write/drain after loss; the output arbiter
+  marks the handle broken, revokes the active lease without calling the dead
+  backend, reopens a fresh handle for queued leases (at the new rate for a
+  reset), ignores unknown kinds, treats a closed channel as teardown, and
+  records `voicegod_sink_device_loss_total{module,kind}`. ALSA keeps
+  error-driven recovery and implements the optional `Diagnostics`
+  (`Underruns`) interface added in the latency section. Also exposes
+  `voicegod_preemptions_{queued,active}_total`,
+  `voicegod_sink_residual_cancels_total` and `voicegod_sink_stuck_events_total`.
+- **ADR records.** Accepted ADR-0001/ADR-0002 (implemented) and added
+  ADR-0003 (plugin process lifecycle/env/shutdown), ADR-0004 (systemd
+  readiness/watchdog/socket activation), ADR-0005 (restart non-goal) and
+  ADR-0006 (sink device events/diagnostics) with rows in
+  `docs/decisions.md`. The supervision contract numbered the first three
+  proposed records ADR-006/ADR-007; they are filed as 0003–0005 after the
+  existing sequence.
+
+## Unreleased — SSIP conformance and engine parameter wave
+
+Client-conformance fixes (G1/G8/G10/G11/G12/G14) and the ProtocolMinor 2
+parameter wave (G2–G6/G13). Detailed wire mapping in
+`docs/WIRE_DIVERGENCES.md`, verb matrix in `SSIP_VERBS.md`, engine behaviour in
+`docs/ENGINE_CONTRACT.md` §8b.
+
+- **Notifications (G1/C-6).** `SET self NOTIFICATION <event> on|off` for
+  `begin`, `end`, `index_marks`, `pause`, `resume`, `cancel`, `all`
+  (case-insensitive) answers `220 OK NOTIFICATION SET`; notifications default
+  **off** (mask 0). The mask is snapshotted per accepted message at admission;
+  `701`/`700`/`702`/`703` are gated by their bits, while post-admission
+  terminal failures bypass the mask (safety exception, text `703`/binary
+  id-carrying error). `pause`/`resume` bits are stored but no `704`/`705`
+  events are emitted while PAUSE/RESUME are ack-only.
+- **STOP vs CANCEL and scope grammar (G8/C-3).** `STOP`, `CANCEL`, `PAUSE`,
+  `RESUME` and `SET` share the `self` / `all` / positive numeric client-UID
+  scope parser (numeric tokens are never message ids; omitted scope on
+  STOP/CANCEL/PAUSE/RESUME means `self`). `STOP` cancels only the active
+  request per matching triple and leaves queues/workers intact
+  (`210 OK STOPPED`); `CANCEL` cancels active plus drains queued requests with
+  `703` (no `701`) and retires the worker (`213 OK CANCELED`); unknown
+  positive UID is a success no-op; `<= 0` is `406`, invalid token `514`
+  (legacy `410`). This implements ADR-0002 Amendment 1
+  (`docs/adr/0002-bounded-priority-queue.md` §6).
+- **Reply-code profiles and SET/GET validation (C-1, G10, G14).** New
+  `[ssip] reply_code_profile` selects `"upstream"` (default; canonical
+  speech-dispatcher codes/phrases such as `205/206/207/220/245/263`,
+  `301–317`, `340`, `380`, `406`, `500/501/510/511/513/514`) or `"legacy"`
+  (deprecated historical voicego 4xx family, kept for one release); unknown
+  values fail config validation. `SET NOTIFICATION`/`SET` scope errors,
+  missing/extra args, non-integer and non-boolean values map per profile;
+  numeric `RATE`/`PITCH`/`VOLUME`/`PITCH_RANGE` still clamp to `[-100, 100]`;
+  unknown `SET OUTPUT_MODULE` remains fail-fast `312` (legacy `422`); empty
+  SPEAK payload answers `227 OK MESSAGE CANCELED`; `GET OUTPUT_MODULE`
+  returns the effective engine, `GET VOICE_TYPE` returns `NO_VOICE`/uppercase,
+  `GET LANGUAGE` returns the canonical tag; `HISTORY GET CLIENT_ID` stays
+  `245`, unsupported `HISTORY` forms return `380` (legacy `299`).
+- **Language tags (G11).** BCP-47 tags are normalized case-insensitively on
+  `SET LANGUAGE`, catalog lookup/fallback and `LIST`/`X-` output (canonical
+  emission, primary-tag fallback, deduped language lists); invalid UTF-8 is
+  `501`. Engine plugins normalize their catalogs/resolution accordingly.
+- **LIST filters (G12/G14).** `LIST SYNTHESIS_VOICES [language [variant]]`
+  supports case-insensitive language (with primary-tag fallback) and
+  case-insensitive variant filters (`none` matches the empty variant), emits
+  `249-<name>\t<language>\t<variant>` with `none` for empty fields, and still
+  sends the `249` terminator on an empty match. Single-argument `X-VOICES`
+  underscore tags remain unnormalized (use `en-US` or the two-argument form).
+- **Engine parameter wave — ProtocolMinor 2 (G2–G6, G13).** `SynthRequest`
+  gains fields 11–14 (`pitch_range`, `cap_let_recogn`, `voice_type`,
+  `kind: UtteranceKind` for SPEAK/CHAR/KEY/SOUND_ICON) and `Capabilities` gains
+  advisory bits 7–11 (`supports_punctuation`, `supports_cap_let_recogn`,
+  `supports_pitch_range`, `supports_voice_type`, `supports_spelling`); the
+  effective minor is `min(host, plugin)`. `PUNCTUATION`, `CAP_LET_RECOGN`,
+  `PITCH_RANGE`, `VOICE_TYPE`, `SPELLING` and verb kind are snapshotted per
+  message at admission. Fields 9–10 (`punctuation`, `spelling`) are always
+  forwarded; fields 11–14 are filled only for plugins at minor >= 2, and for
+  older plugins the host restores `CHAR`/`KEY "space"` to the literal token
+  and logs one WARN per (engine, dropped feature) when the client explicitly
+  requested it. Updated engines: espeak-ng and classic espeak apply all
+  parameters (espeak-ng `PUNCTUATION`, capitals/pitch-rise, pitch range around
+  baseline 50, `SetVoiceByProperties` voice type, rune-wise spelling, upstream
+  `tts:char`/`tts:key`/`<audio>` markup; new TOML `capital_pitch_rise`,
+  `pitch_range_baseline`, `sound_icons_dir`); RHVoice applies punctuation,
+  capitals, voice type with language-default fallback, plain-text spelling and
+  WARNs once for pitch range; piper maps CHAR/KEY tokens and picks the
+  catalogue language-default voice, treating other parameters as no-ops with
+  once-per-process WARNs.
+- **Deferred (documented).** `BLOCK` grouping and `332` in-block errors (G7)
+  remain ack-only; behavioural `PAUSE`/`RESUME` and `704`/`705` events (G9)
+  remain ack-only; full `HISTORY` operations return `380`/`299`. Equal-priority
+  `TEXT`/`NOTIFICATION` preemption stays gated on `BLOCK` grouping.
+
+## Unreleased — testing, CI and final polish
+
+- **Test lanes and Makefile targets.** Default `make test`/`make race` stay
+  stub-only, run with `-shuffle=on` under an isolated per-run `TMPDIR`
+  (`scripts/with_test_tmp.sh`), and `make race` covers all packages; host
+  prerequisite compile/run checks are opt-in. New targets: `make real-prereqs`
+  (`scripts/check_native_prereqs.sh` reports headers/libs/sherpa/voice data),
+  `make real-prereq-tests` (`-tags voicego_real_prereq`, `TestRealPrereq_*`),
+  `make ctest` (espeak/espeak-ng C callback/ringbuffer suites via
+  `scripts/run_ctest.sh`, `CTEST_STRICT=1` makes skips fail), `make
+  real-headless-tests` (real-tag ALSA `null` PCM and fake-JACK-handle sink
+  tests via `scripts/run_real_headless_tests.sh`, `REAL_HEADLESS_STRICT=1`),
+  `make clean-tmp-regression` (`scripts/test_clean_tmp_regression.sh`),
+  `make client-conformance` (Python speechd/libspeechd tests) and
+  `make systemd-units`. `make gate` now includes `ctest`,
+  `real-headless-tests`, `clean-tmp-regression`, `systemd-units` and the
+  real-tag build/linkage verification.
+- **Test coverage and harness hygiene.** Added coverage across
+  `internal/daemon`, `cmd/voicegod` (harness cleanup, short-socket paths,
+  supervisor shutdown, conformance against stock Python `speechd` and
+  libspeechd with clean skips when absent), `internal/dispatch` (sentence
+  segmentation, wedge deadlines, queue/params wave), `internal/plugin` (state
+  machine, supervision, shutdown race, test artifact cleanup in `TestMain`),
+  `internal/safego`, `internal/server` (engine directory/X-verbs, long lines),
+  `internal/sink/factory` (fresh instance per open), `pkg/sdk/engine` chunker
+  edges, `internal/ssip` fuzz targets, and real-tag ALSA/JACK edge tests.
+  `scripts/clean_test_tmp.sh` gains age/shape/legacy-root guards plus its
+  regression test; test binaries built in `cmd/voicegod` and `internal/plugin`
+  are removed by package `TestMain` so direct `go test` runs do not leak
+  scratch binaries.
+- **Docs and ADRs.** Final polish pass on `README.md`, `docs/ROADMAP.md`
+  (explicit non-goals: D-Bus Spiel, live session handoff; backlog: native
+  PipeWire/Pulse sink, engine pool/piper streaming, SIMD after profiling),
+  `docs/MIGRATION.md`, `docs/SPEC_V2.md`, `docs/ARCHITECTURE_V2.md`,
+  `DESIGN_OBSERVABILITY.md` and `docs/ENGINE_CONTRACT.md`; accepted ADRs
+  0001/0002 and added 0003–0006 with `docs/decisions.md` rows. Benchmark
+  baselines and comparison rules remain under
+  `docs/reports/bench-baselines/` (see the latency section below).
+
 ## Unreleased — latency gates, prewarm and performance gates
 
 - **Startup sink prewarm (`[server]`).** Presence-aware `sink_prewarm`
@@ -92,6 +345,12 @@
 - **Config validation.** `server.metrics_interval` is presence-aware: omitted
   selects `60s`, explicit `"0s"` disables reporting; an empty or malformed
   duration fails config load and a negative duration fails startup validation.
+  > **Later note (Unreleased — supervision/latency waves):** the registry now
+  > also exports engine lifecycle/restart/kill metrics (`voicegod_engine_*`),
+  > split request clocks (`synth_start`, `synth_rpc`, `sink_open`,
+  > `sink_handoff`), sink prewarm/underrun/device-loss/residual-cancel/stuck
+  > counters and queue preemption counters; see the top sections and
+  > `DESIGN_OBSERVABILITY.md` §3.
 
 ## Unreleased — Sprint 0 correctness fixes
 
@@ -133,6 +392,10 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   still does not return). `KickSpawn` uses a buffered, non-blocking coalescing
   send, so the SSIP session loop cannot block on a spawning/backing-off
   manager.
+  > **Later note (Unreleased — supervision):** this was the first bounded-health
+  > step; full process groups/`Pdeathsig`, bounded group kills, sanitized env,
+  > runtime dirs, stability-window restarts and phased shutdown budgets landed
+  > in ADR-0003 (top section).
 - **TLS accept retry.** Transient base-listener `Accept` errors are retried
   with exponential backoff (5 ms → 1 s) instead of permanently terminating the
   mTLS accept pump; terminal/closed errors are still delivered once.
@@ -145,6 +408,10 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   `Server.Shutdown` initiates teardown once and lets every caller wait on the
   shared drain with its own context, so the graceful drain runs after the
   cancelled-context close watcher.
+  > **Later note (Unreleased — supervision):** shutdown is now sequenced in
+  > per-phase budgets within `-shutdown-grace` with sink close after engine
+  > stop (ADR-0003); the residual-cancel guarantees above are preserved by the
+  > Output Arbiter (ADR-0001/ADR-0006).
 - **UNIX socket cleanup.** Listen takes an exclusive non-blocking `flock` on
   `<socket>.lock` (opened `O_NOFOLLOW`), refuses a non-socket path or a live
   listener, removes only an `ECONNREFUSED` stale socket after re-checking its
@@ -182,6 +449,9 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   `scripts/verify_ldd.sh`, which asserts the linkage invariant and exits
   non-zero on violation, and is a prerequisite of `make gate` (requires the
   native dev packages; no silent skip).
+  > **Later note (Unreleased — testing/CI):** `make gate` now also runs C
+  > callback tests, real-tag headless sink tests, clean-tmp regression and
+  > systemd-unit checks; see the testing/CI section at the top.
 
 ## Unreleased — fast sink open timeout
 
@@ -194,6 +464,11 @@ Correctness, SSIP safety and native-backend fixes from the Sprint 0 audit
   on a continuation line (`502-<id>` / `502 ERR INTERNAL`, `503-<id>` /
   `503 ERR ENGINE_DEAD`), like `225`. Text-SSIP sessions keep the bare line,
   because stock clients treat only 7xx lines as asynchronous.
+  > **Later note (Unreleased — Sprint 0 correctness fixes):** text sessions now
+  > deliver post-admission failures as a terminal `703 CANCELED` event so stock
+  > Python/libspeechd clients are not desynchronised; see the Sprint 0 section
+  > below. Pre-admission enqueue failures stay synchronous `502` in both
+  > framings.
 
 ## Stability fixes (merged from fix/p0-stability)
 

@@ -12,11 +12,15 @@ References:
   validation.
 - `cmd/voicegod/main.go`, `cmd/voicegod/engineadapter.go` — wiring, reporter
   lifecycle, `/metrics` handler, engine exclusion adapter.
-- `internal/dispatch/dispatch.go`, `triple.go`, `sink.go`, `errors.go`.
-- `internal/server/server.go`, `session.go`.
+- `internal/dispatch/` — `dispatch.go`, `triple.go`, `arbiter.go`,
+  `arbiter_control.go`, `errors.go`, and `event_source_test.go`.
+- `internal/plugin/` — supervisor/plugin lifecycle metrics (`supervisor.go`,
+  `plugin.go`); `internal/server/server.go`, `session.go`.
 - `docs/CONFIG.md`, `configs/voicego.toml.example`.
 - `SPEC.md` §10 (observability) and §13 (latency targets).
-- `docs/adr/0002-bounded-priority-queue.md` (future queue/preemption metrics).
+- `docs/adr/0002-bounded-priority-queue.md` (queue/preemption metrics),
+  `docs/adr/0006-sink-device-events.md` (device loss/diagnostics),
+  `docs/adr/0003-plugin-process-lifecycle.md` (engine lifecycle metrics).
 
 ---
 
@@ -157,6 +161,10 @@ Prometheus names and log fields are emitted from the same `Snapshot()`.
 | `voicegod_sink_opens_total{result="ok"\|"fail"}` | counter | `sink_opens_ok_total`, `sink_opens_fail_total` | Sink open attempts by outcome (dispatch output arbiter, including prewarm attempts) |
 | `voicegod_sink_prewarm_total{result="ok"\|"fail"}` | counter | `sink_prewarm_ok_total`, `sink_prewarm_fail_total` | Startup/explicit prewarm outcomes (a prewarm reusing an already-open compatible handle counts `ok`; shutdown/cancellation-aborted prewarms are not counted) |
 | `voicegod_sink_underruns_total` | counter | `sink_underruns_total` | Cumulative device underruns/xruns from the active sink's optional `sink.Diagnostics` interface (global across modules; sampled on the 1 s tick, on release, and once after a handle's Close to include Close-time final drains) |
+| `voicegod_sink_residual_cancels_total` | counter | `sink_residual_cancels_total` | Residual `sink.Cancel` calls issued by an output arbiter (preemption/cancel/teardown before the next lease's first `Write`) |
+| `voicegod_sink_stuck_events_total` | counter | `sink_stuck_events_total` | Output modules marked stuck after a device operation ignored cancellation |
+| `voicegod_preemptions_queued_total` | counter | `preemptions_queued_total` | Queued requests removed by priority preemption (per-triple and device-lease preemption) |
+| `voicegod_preemptions_active_total` | counter | `preemptions_active_total` | Active requests cancelled by priority preemption (per-triple and device-lease preemption) |
 | `voicegod_audio_bytes_written_total` | counter | `audio_bytes_written_total` | PCM bytes successfully written to a sink |
 | `voicegod_queue_depth` | gauge | `queue_depth` | Requests currently queued across all triple workers |
 | `voicegod_queue_rejections_total` | counter | `queue_rejections_total` | `Enqueue` rejections because the target triple queue was full |
@@ -190,11 +198,12 @@ estimates (upper bound clamped to `[min,max]`), not exact quantile math.
   session-teardown active messages → cancelled, `OnError` → failed with the
   dispatch error class.
 - **Dispatcher** (`internal/dispatch`): queue depth (+1 on enqueue, −1 on
-  pickup and on removal/cancel/drain), queue-full rejections, queue-dwell,
-  synth-start/synth-RPC/sink-handoff/first-chunk/total latency, audio bytes
-  written, wedge-triggered engine restarts, and sink-open outcomes,
-  sink-open duration, prewarm outcomes and optional sink underruns from the
-  output arbiter.
+  pickup and on removal/cancel/drain), queue-full rejections, queued/active
+  preemption counters, queue-dwell, synth-start/synth-RPC/sink-handoff/
+  first-chunk/total latency, audio bytes written, wedge-triggered engine
+  restarts, and sink-open outcomes, sink-open duration, prewarm outcomes,
+  residual cancels, stuck-module events, device-loss/reset events and optional
+  sink underruns from the output arbiter.
 - **Engine adapter** (`cmd/voicegod/engineadapter.go`): excluded-engine
   observations from boot inspection and `EnsureReady` failures, deduplicated
   with an `exclusionTracker`.
@@ -253,9 +262,11 @@ Current coverage lives in:
   `internal/config/sink_prewarm_test.go` — defaults/presence/validation and
   strict root key checks.
 - `internal/dispatch/metrics_test.go`, `latency_clocks_test.go`,
-  `prewarm_semantics_test.go`, `underrun_metrics_test.go` — dispatcher/triple
-  clock boundaries, prewarm failure/cancel/shutdown semantics and underrun
-  delta accounting.
+  `prewarm_semantics_test.go`, `underrun_metrics_test.go`,
+  `event_source_test.go`, `arbiter_flow_test.go` — dispatcher/triple clock
+  boundaries, prewarm failure/cancel/shutdown semantics, underrun delta
+  accounting, device-loss/reset metrics and preemption/residual-cancel/stuck
+  counters.
 - `internal/server/metrics_test.go` — session and request counters through the
   server (SPEAK/CHAR/KEY/SOUND_ICON).
 - `cmd/voicegod/metrics_wiring_test.go`, `prewarm_wiring_test.go`,
@@ -285,21 +296,24 @@ tree.
 - **Per-sink and per-module metrics.** There are no per-sink/per-engine label
   dimensions and no sink-side histograms yet: no writer submit-wait latency,
   per-module underrun/XRUN labels, active sink state gauge, hardware-pointer
-  progress counter, drain latency or recovery counters. A global
-  `voicegod_sink_underruns_total` counter is exported when the active sink
-  implements the optional `pkg/api/sink.Diagnostics` interface; the ALSA and
-  JACK plugins implement it, and the arbiter samples deltas on the 1 s health
-  tick, on lease release and once after a handle's Close so a sink's final
-  Close-time drain (JACK's monitor) is included. Host-side sink open outcomes,
-  open durations, prewarm outcomes and audio bytes are global.
+  progress counter or drain latency. A global `voicegod_sink_underruns_total`
+  counter is exported when the active sink implements the optional
+  `pkg/api/sink.Diagnostics` interface; the ALSA and JACK plugins implement it,
+  and the arbiter samples deltas on the 1 s health tick, on lease release and
+  once after a handle's Close so a sink's final Close-time drain (JACK's
+  monitor) is included. Device-loss/reset events are counted per
+  module/kind (`voicegod_sink_device_loss_total{module,kind}`); residual
+  cancels and stuck-module events are global counters. Host-side sink open
+  outcomes, open durations, prewarm outcomes and audio bytes are global.
 - **Engine lifecycle counters.** Supervisor crash detection, backoff attempts,
   restart-budget exhaustion (`DEAD`), per-engine restarts and kill-abandoned
   outcomes are now exported (see §3); per-reason exclusion labels and
   per-engine subprocess-internal metrics remain out of scope.
-- **Queue and backpressure detail.** Only global queue depth and queue-full
-  rejections exist. Per-lane/per-triple depth, preemption, per-lane
-  cancellation and aging counters from `docs/adr/0002-bounded-priority-queue.md`
-  are planned.
+- **Queue and backpressure detail.** Global queue depth, queue-full rejections
+  and preemption counters (`voicegod_preemptions_queued_total`,
+  `voicegod_preemptions_active_total`) exist. Per-lane/per-triple depth,
+  per-lane cancellation and aging/promotion counters from
+  `docs/adr/0002-bounded-priority-queue.md` are planned.
 - **Metrics server extras.** No `/healthz` endpoint on a metrics listener and
   no configurable metrics path.
 

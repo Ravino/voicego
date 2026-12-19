@@ -78,6 +78,21 @@ does not allow restricting them. `min_tls_version` accepts only `"1.3"`; anythin
 lower is rejected by config validation. Session resumption tickets are left
 enabled (Go default, auto-rotated); there is no renegotiation in TLS 1.3.
 
+## Post-quantum hybrid key exchange
+
+With Go 1.26 and the default TLS 1.3 settings, voicego negotiates the
+post-quantum hybrid key exchange `X25519MLKEM768` out of the box (Go 1.26
+also enables `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`; the first common
+preference wins). `BuildServerTLSConfig` leaves `CurvePreferences` empty so
+the groups come from `crypto/tls` defaults, not a hard-coded list.
+`TestTLSTransport_PQCHybridKeyExchangeDefault` in
+`internal/transport/pqc_test.go` verifies that the default mTLS transport
+negotiates TLS 1.3 with `X25519MLKEM768` while full client-certificate
+verification and cert-bound identity still hold — mTLS behaviour is
+unchanged. This is key exchange only; certificate authentication remains
+X.509. `GODEBUG=tlsmlkem=0` disables the hybrid groups (the test asserts the
+default posture and fails under that override).
+
 ## Client identity is bound to the certificate
 
 On an mTLS connection the client's identity is derived from its **verified leaf

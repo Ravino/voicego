@@ -1,11 +1,15 @@
 # voicego v2 — Architecture (engine plugins via hashicorp/go-plugin + gRPC)
 
-**Status:** architecture decision record for the v2 pivot. DOC ONLY — no code
-in this document; the detailed wire/lifecycle spec is `SPEC_V2.md` (next step,
-not started until this is reviewed). Branch `voicego-v2`, forked from
-`voicego-phase3-complete`. The monolithic Phase 4 work (incl. the D1 fix and the
+**Status:** architecture decision record for the v2 pivot, **implemented** and
+living with the code. The detailed wire/lifecycle spec is `SPEC_V2.md`; current
+implementation status (including later supervision, conformance and SSIP
+divergence notes) is recorded there and in `docs/decisions.md` and `docs/adr/`.
+Historical note: the pivot was developed on branch `voicego-v2`, forked from
+`voicego-phase3-complete`; the monolithic Phase 4 work (incl. the D1 fix and the
 in-process Variant-C sample-rate resampling) is preserved for reference at tag
-`pre-pivot-phase4-snapshot` / branch `pre-pivot-snapshot`.
+`pre-pivot-phase4-snapshot` / branch `pre-pivot-snapshot`. The sections below
+are the original pivot record; later decisions are listed after "Decisions
+recorded (owner)".
 
 ## TL;DR
 
@@ -226,10 +230,12 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
 **Preserved (frozen):**
 - **Phase 3 wire** — SSIP commands/replies, UNIX/TCP/mTLS, binary framing,
   X-PING/X-CAPABILITIES, X-ENGINES/X-LANGUAGES/X-VOICES (**282/283/284**), LIST
-  OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (**250/249/247**). **Orca and spd-say
-  see no difference.**
+  OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (**250/249/247**). Orca and
+  spd-say keep working; deliberate divergences are documented in
+  `docs/WIRE_DIVERGENCES.md` (canonical reply-code default, notifications
+  default off, scoped STOP/CANCEL, additive `503 ERR ENGINE_DEAD`, etc.).
 - **D1–D6** — engine selection via `SET OUTPUT_MODULE` (sd module == synthesizer
-  == our engine plugin), strict cascade validation, scan-authoritative voices,
+  == our engine plugin), cascade validation, scan-authoritative voices,
   single global sink. They move into the gRPC contract + supervisor.
 - **Phase 2 audio** — JACK process-callback timing, libsamplerate, src_reset,
   ringbuffer drain barrier; ALSA xrun avoidance, drain, silence-pad, −3 dB
@@ -357,7 +363,12 @@ executor goroutine is the only caller of `Write`, `Drain`, `Cancel` and
 Triple workers acquire a per-utterance lease when their first PCM chunk
 arrives, so cross-engine speech to one module is serialised (priority + aging
 ordered), and `IMPORTANT` can preempt an active non-`IMPORTANT` lease after
-running residual `Cancel`. The `Open` runs under the dispatcher's lifetime
+running residual `Cancel`. Startup sink prewarm (`[server].sink_prewarm`, default true, at
+`sink_prewarm_rate_hz` default 22050 as mono S16LE) runs asynchronously before
+`Serve` and shares the single in-flight `Open` with an early SPEAK; it is
+skipped when the module is not stream-configurable or the default engine's
+cached format is unknown/non-mono-S16LE (see `DESIGN_OBSERVABILITY.md` §2).
+The `Open` runs under the dispatcher's lifetime
 context and never under a request context, so a STOP during the first open
 cannot poison it. The attempt is bounded by the arbiter itself
 (`sink_open_timeout_ms`, default 1500 ms), because some backends ignore the
@@ -507,9 +518,41 @@ v2 ships Go-only); GPU execution providers; PipeWire.
 - Crash policy = exponential backoff (1/2/4/8/16 s), max 5, then mark dead.
 - Sample-rate = per-chunk metadata; sink resamples; ALSA solved properly.
 - Branch `voicego-v2`; `master` and `pre-pivot-snapshot` untouched; commits in the
-  owner's name, multi-commit per sub-phase; merge → master + tag at completion.
+  owner's name, multi-commit per sub-phase; merge → master + tag at completion
+  (historical process note).
+
+### Later decisions (2026-12 supervision/conformance waves)
+
+Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
+
+- **ADR-0001 / ADR-0002 — accepted and landed:** per-module Output Arbiter and
+  the single bounded per-triple priority queue with aging/preemption; see the
+  "Sink lifecycle" and "Dispatch queue and ordering status" sections below.
+- **ADR-0003 — plugin process lifecycle:** `Pdeathsig` + `Setpgid`, pinned
+  launcher thread, bounded group kills, sanitized child env with
+  `SkipHostEnv`, per-daemon runtime plugin dirs, `StableResetAfter=60 s`, and
+  per-phase `-shutdown-grace` shutdown budgets.
+- **ADR-0004 — systemd service integration:** `Type=notify` readiness, health-
+  gated watchdog, `STOPPING=1`, runtime/state dirs, limits/sandbox, optional
+  UNIX socket activation with `LISTEN_FDS`/`LISTEN_FDNAMES` claim before engine
+  spawn and explicit mTLS+activation rejection.
+- **ADR-0005 — zero-downtime restart / session handoff non-goal:** restart
+  resilience comes from socket activation + bounded drain; live connections
+  and in-flight speech are not migrated.
+- **ADR-0006 — optional sink device events/diagnostics:** `EventSource`
+  (`DeviceLost`/`DeviceReset`), `Diagnostics` (`Underruns`), and arbiter
+  reopen/metrics behaviour.
+- **SSIP conformance and engine parameters:** see `SSIP_VERBS.md`,
+  `docs/WIRE_DIVERGENCES.md`, and `docs/ENGINE_CONTRACT.md` §8b; notifications
+  default off, canonical reply-code profile, ProtocolMinor 2 parameter wave,
+  `BLOCK` and behavioural `PAUSE`/`RESUME` deferred.
+- **Explicit non-goals** (see `docs/ROADMAP.md`): D-Bus Spiel, subprocess sinks
+  and transports, GPU execution providers, live session/engine handoff.
 
 ## Open questions → SPEC_V2
+
+Most of the items below were resolved by `SPEC_V2.md` (§4.4–§4.6, §7, §11) and
+the implementation; the original list is kept as the pivot record.
 
 - The full `engine.proto`: messages, error model, and the **streaming +
   backpressure** rules for `Synthesize` (chunk sizing, flow control, mid-stream

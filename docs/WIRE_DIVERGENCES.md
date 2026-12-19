@@ -5,12 +5,16 @@ document records verified wire-visible behaviour that differs from (or makes
 explicit a choice relative to) upstream speech-dispatcher 0.12.0
 `src/server/msg.h` / `parse.c` and the stock libspeechd/Python `speechd`
 clients. The server-side SSIP conformance wave implemented the C-1, C-3, C-6,
-C-7 and G1/G8/G10/G11/G12/G14 host items; engine-side parameter/proto changes
-(G2–G6, G7, G9, G13) are follow-ups.
+C-7 and G1/G8/G10/G11/G12/G14 host items, and the engine-side parameter/proto
+changes G2–G6 and G13 are implemented over engine ProtocolMinor 2 (§7, §7.1).
+Remaining follow-ups are G7 (`BLOCK` grouping / `332` in-block error gating),
+G9 (behavioural `PAUSE`/`RESUME` and `704`/`705` events) and full `HISTORY`
+(`380`/`299`).
 
 Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
 `src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-19 (SSIP conformance wave).
+Last reviewed: 2026-12-20 (header synced with landed G2–G6/G13; body reviewed
+2026-12-19).
 
 ## 1. Reply-code profiles (C-1)
 

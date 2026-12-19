@@ -1,0 +1,73 @@
+# voicego ALSA sink config for modern PipeWire desktops (GNOME/KDE with
+# pipewire-alsa + WirePlumber). This is a VARIANT of configs/outputs/alsa.toml
+# for hosts where the ALSA `pipewire` PCM is available
+# (/etc/alsa/conf.d/50-pipewire.conf from the pipewire-alsa package). It is
+# NOT a second sink: keep name = "alsa" and include EITHER this file OR
+# alsa.toml in voicego.toml's [[include.output]] list, never both
+# (config.Validate rejects duplicate sink names).
+#
+# Why not device = "default":
+#   ALSA `default` is whatever ~/.asoundrc or /etc/asound.conf maps
+#   pcm.!default to. On desktop sessions a user asoundrc may pin playback to a
+#   specific card (for example plug:internal_duplex = built-in speakers),
+#   while PipeWire/WirePlumber — and Pulse/PipeWire clients such as
+#   speech-dispatcher with AudioOutputMethod pulse — follow the desktop default
+#   sink (headphones, HDMI, Bluetooth). The `pipewire` PCM is defined by
+#   /etc/alsa/conf.d/50-pipewire.conf with playback_node "-1", i.e. the current
+#   WirePlumber default sink, so voicego plays where the rest of the desktop
+#   plays.
+#
+# Verified live on Debian 13 (PipeWire 1.4.2, WirePlumber 0.5.8, pipewire-alsa)
+# on 2026-12-19: device = "pipewire" opened at the engine's 22050 Hz mono with
+# no plug fallback (achieved period 220 frames / buffer 660 frames = 10/30 ms)
+# and followed the WirePlumber default sink.
+#
+# Select the PipeWire node with the desktop/WirePlumber tools:
+#   wpctl status                  # '*' marks the default sink; note its node ID
+#   wpctl set-default <ID>        # make that sink the WirePlumber default
+#   pavucontrol                   # Output Devices -> default; Playback -> move
+# With [server].sink_prewarm = true (the default) the PCM is opened shortly
+# after service start. A default-sink change made afterwards may not move an
+# already-open stream (PipeWire policy dependent); move it in pavucontrol or
+# restart voicegod.service.
+#
+# Caveats:
+#   - Requires the pipewire-alsa package and a reachable PipeWire session
+#     socket in the daemon's environment ($XDG_RUNTIME_DIR/pipewire-0). If the
+#     `pipewire` PCM is missing, snd_pcm_open fails with an unknown-PCM error.
+#   - Latency is the PipeWire graph tier (quantum plus sink latency, typically
+#     tens of ms), not the direct-JACK2 <=30 ms tier. Period/buffer values
+#     below are requested ALSA targets that the PipeWire ALSA plugin may snap;
+#     a larger buffer_us (e.g. 40000-60000) can absorb scheduler jitter on a
+#     loaded desktop at the cost of added tail latency.
+#   - Native Pulse/PipeWire sinks and JACK under PipeWire (pipewire-jack) are
+#     not implemented/tested here; see docs/DEPLOYMENT.md §4.
+#
+# Schema: plugins/output/alsa/config.go.
+
+name = "alsa"
+
+# device: ALSA PCM name "pipewire" from /etc/alsa/conf.d/50-pipewire.conf
+# (playback_node "-1" = WirePlumber default sink). Do NOT use raw "hw:N,M".
+device = "pipewire"
+
+# period_us: target hardware period in microseconds. Default 10000 (10 ms).
+# The backend requests the nearest supported value at the engine's rate; the
+# verified PipeWire host achieved 220 frames (10 ms) at 22050 Hz.
+period_us = 10000
+
+# buffer_us: target ring buffer in microseconds. Default 30000 (30 ms).
+# Achieved 660 frames (30 ms) at 22050 Hz on the verified host. Raise (e.g.
+# 40000-60000) if the journal shows ALSA/PipeWire underruns under desktop load.
+buffer_us = 30000
+
+# max_chunk_frames: SRC scratch ceiling (mono S16LE frames), allocated once at
+# Open, never on the hot path. Default 65536; normally leave unset/default.
+# See configs/outputs/alsa.toml for the full rationale.
+max_chunk_frames = 65536
+
+# headroom_db: anti-clip attenuation applied to the S16LE PCM before
+# snd_pcm_writei (default 3.0 dB; 0 disables scaling). Keep the default unless
+# you have verified that your full voice/volume range cannot clip: espeak at
+# wire volume 100 is rail-level and the ALSA conversion path can overshoot.
+headroom_db = 3.0

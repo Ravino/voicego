@@ -23,7 +23,7 @@
 
 [Unit]
 Description=VoiceGo SSIP-compatible speech server
-Documentation=https://github.com/evgeniynekrasov/voicego
+Documentation=https://github.com/Ravino/voicego
 # systemd user manager has no sound.target; order after the user audio units
 # when they are present (ordering alone does not start them).
 After=pipewire.service wireplumber.service pipewire-pulse.service

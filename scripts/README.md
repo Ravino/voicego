@@ -173,6 +173,119 @@ Each test probes cgo/compiler/module/voice data and skips clearly when its
 prerequisite is missing; nested `go` builds run in their own process group and
 are killed as a group on timeout.
 
+### Client conformance (`make client-conformance`)
+
+Focused run of the real-client conformance tests in `cmd/voicegod`:
+`TestSpeechdPython_Conformance*` (stock Python `speechd` package) and
+`TestLibSpeechd_*` (`spd-say` and a C probe linked against `-lspeechd`). They
+drive the isolated stub harness (stub engines, `null` sink, temp UNIX socket,
+explicit `SPEECHD_ADDRESS`) and skip cleanly when the client pieces are
+absent, so they are excluded from default `make test` and `make gate`; run
+this target explicitly:
+
+```bash
+make client-conformance
+```
+
+Focused `-count=1 -v` run under `scripts/with_test_tmp.sh`. Install the
+clients on Debian/Ubuntu with `speech-dispatcher python3-speechd
+libspeechd-dev`.
+
+## `check_vuln.sh` (`make vuln`)
+
+**Purpose.** Run `govulncheck` against the module build with a pinned tool
+version (`golang.org/x/vuln v1.11.0`, verified with the project toolchain Go
+1.26.12) without touching `go.mod`/`go.sum` or installing globally. The script
+builds the pinned tool with `go install ...@${GOVULNCHECK_VERSION}` into
+`build/tools/` (inside the work tree), then executes it directly so
+govulncheck's exit code is preserved. Exit codes (govulncheck v1.11.0's own):
+`0` no vulnerabilities found, `3` vulnerabilities found, `1` other
+govulncheck/package scan error, `2` govulncheck usage error or this script's
+setup failure (missing `go`, non-executable `GOVULNCHECK`, failed `go
+install`). govulncheck v1.11.0 itself returns `2` for usage errors (bad
+flags, no packages) and `1` for package-resolution/scan errors, so `2` is
+shared with script setup failures. Relative `GO`, `GOVULNCHECK` and
+`GOVULNCHECK_TOOLS_DIR` paths are resolved against the caller's cwd before
+the script cds to the repo root. The first run downloads the tool and the
+vulnerability DB into the Go module cache; set `GOVULNCHECK` to a preinstalled
+binary for offline runs (`GOPROXY=off` with the default install path fails at
+`go install` with exit 2), or `GOVULNCHECK_VERSION` to bump the pin after
+re-verifying.
+
+```bash
+make vuln                               # scripts/check_vuln.sh ./...
+make vuln VULN_ARGS='-show verbose ./...'
+mkdir -p build && scripts/check_vuln.sh -json ./... > build/vuln.json
+```
+
+The initial scan on 2026-12-20 reported 9 call-graph-reachable findings in 2
+modules (`golang.org/x/net v0.47.0` and `google.golang.org/grpc v1.78.0`) plus
+lower-confidence module findings; details are in
+`docs/reports/2026-12-20-go-engineer-toolchain-ci.md`. The subsequent
+dependency bump to `golang.org/x/net v0.65.0` and
+`google.golang.org/grpc v1.86.0` cleared them: a rerun against the current
+module reports `No vulnerabilities found.` (exit 0) with the same pinned tool.
+Dependencies are not auto-bumped by this target — upgrade them in a separate
+dependency change and re-run `make vuln`. The CI `security` job runs
+`make vuln` blocking: the scan is clean with current dependencies, so future
+findings or tool/setup failures fail the job.
+
+## `gen_sbom.sh` (`make sbom`)
+
+**Purpose.** Emit a deterministic CycloneDX 1.5 JSON SBOM for the voicego
+module using only the Go toolchain (`go list -m -json all` + `go mod edit
+-json`, parsed by the build-ignored helper `scripts/sbom.go`). No syft,
+cyclonedx-gomod or jq is required. The output contains no timestamps, host
+paths or random IDs; components are sorted by module path and runs on the same
+tree/toolchain are byte-identical. The root version defaults to
+`0.0.0-devel` and can be set with `VOICEGO_SBOM_VERSION`; direct dependencies
+(from `go.mod` non-indirect requires) are marked with the `go:direct`
+property and listed in the root `dependencies.dependsOn`.
+
+`make sbom` uses the script's output-file mode, which resolves a relative
+output path against the caller's cwd, writes to a unique `mktemp` file in the
+target directory and renames it into place only on success (`mv --`), so an
+existing SBOM is never truncated or overwritten by a failed generation.
+
+```bash
+make sbom                               # -> build/sbom/voicego.cdx.json
+scripts/gen_sbom.sh                     # JSON to stdout
+scripts/gen_sbom.sh build/voicego.cdx.json
+```
+
+## Profile-Guided Optimization (`make pgo`)
+
+No `cmd/voicegod/default.pgo` is committed. The only available profiles come
+from stub-backend benchmarks on a shared host; committing one would bake in
+unrepresentative, host-specific branch weights and perturb the latency
+baselines. `make pgo` prints the manual workflow: collect CPU profiles from a
+representative workload (stub benchmark or load-tested test daemon's
+`/debug/pprof/profile`), merge with `go tool pprof -proto -output
+cmd/voicegod/default.pgo ...`, rebuild, and re-measure against the committed
+baseline before committing the profile with perf-engineer sign-off. Go's
+default `-pgo=auto` uses `default.pgo` when present; `-pgo=off` disables it.
+
+## CI workflow (`.github/workflows/ci.yml`)
+
+Authored for the GitHub repository `Ravino/voicego`; it has **not** been run on
+GitHub-hosted runners here. Jobs: `build-vet-fmt` (`go mod download` before
+`go mod verify`, stub build, `CGO_ENABLED=0` build, vet, fmt-check,
+`make systemd-units`, `make clean-tmp-regression`), `test` (`make test` +
+`make race`, `GOMAXPROCS=6`), `ctest` (apt installs `pkg-config
+libespeak-dev libespeak-ng-dev librhvoice-dev libasound2-dev
+libjack-jackd2-dev libsamplerate0-dev`; `librhvoice-dev` is in Ubuntu
+multiverse, enabled by default on `ubuntu-latest` and present in jammy/noble/
+resolute; `CTEST_STRICT=1 make ctest`; `go mod download
+github.com/k2-fsa/sherpa-onnx-go-linux` before `make verify-ldd` so the
+offline piper probe sees the extracted module on a cold runner),
+`real-headless-tests` (apt installs only the sink prerequisites `pkg-config
+libasound2-dev libjack-jackd2-dev libsamplerate0-dev`; `REAL_HEADLESS_STRICT=1
+make real-headless-tests`), `security` (SBOM artifact + blocking `make vuln`),
+and `workflow_dispatch`-only optional jobs `bench-gate` and
+`client-conformance` (installs `speech-dispatcher python3-speechd
+libspeechd-dev`). The workflow pins Go 1.26.12 — keep it in sync with
+`go.mod`'s `toolchain` line.
+
 ## `test_harness_guard.sh`
 
 **Purpose.** Assert the in-memory image of a running PID matches the

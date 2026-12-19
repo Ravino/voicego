@@ -1,6 +1,6 @@
 [Unit]
 Description=VoiceGo SSIP socket
-Documentation=https://github.com/evgeniynekrasov/voicego
+Documentation=https://github.com/Ravino/voicego
 # Do NOT add PartOf=voicegod.service here: the socket unit must stay active
 # across service restarts so clients queue instead of seeing ENOENT/ECONNREFUSED.
 

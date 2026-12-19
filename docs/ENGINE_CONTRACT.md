@@ -65,8 +65,10 @@ template closest to your library:
 
 - **`espeak-ng`** (`cmd/voicego-engine-espeak-ng/params.go`): rate maps to
   espeak-ng's WPM curve; pitch and volume map to espeak's
-  `espeak_PARAMETER` ranges via `espeak_SetParameter` set ONCE before
-  `espeak_Synth`.
+  `espeak_PARAMETER` ranges via `espeak_SetParameter` before `espeak_Synth`.
+  (Per-request punctuation/capitals/pitch-range/voice-type from ProtocolMinor 2
+  are applied similarly, cached and changed only when the effective value
+  changes; see §8b.)
 - **`rhvoice`** (`cmd/voicego-engine-rhvoice/params.go`): rate/pitch/volume
   ride the per-message `synth_params` struct passed to `RHVoice_speak_text` —
   no global setter, no cost to override per utterance.
@@ -74,10 +76,11 @@ template closest to your library:
   linear onto sherpa's `speed` parameter (`-100 → 0.5`, `0 → 1.0`,
   `+100 → 2.0`). Pitch and volume are **not supported** by VITS — accepted
   as no-ops with a one-time-per-process WARN if non-zero.
-- **`classic-espeak`** (`cmd/voicego-engine-espeak/prosody.go`): pitch maps
-  via inline SSML `<prosody>` tags wrapped around the text, because the
-  classic `espeak_SetParameter` path is expensive on libespeak 1.48 — the
-  prosody route is cheaper per utterance.
+- **`classic-espeak`** (`cmd/voicego-engine-espeak/prosody.go`): pitch and
+  volume map via inline SSML `<prosody>` tags wrapped around the text, because
+  the classic `espeak_SetParameter` path is expensive on libespeak 1.48 — the
+  prosody route is cheaper per utterance. Pitch range is applied via
+  `espeak_SetParameter(espeakRANGE)` only when the mapped value changes (§8b).
 
 The pattern: figure out where your library's "default" is, map `0` to it, and
 clamp the extremes to whatever the library accepts. Never return an error

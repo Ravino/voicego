@@ -1,0 +1,213 @@
+# voicego CI — GitHub Actions (repository Ravino/voicego).
+#
+# Status: authored/validated locally as YAML only; it has NOT been executed on
+# GitHub-hosted runners. The toolchain pin below must stay in sync with
+# go.mod's `go` / `toolchain` directives.
+#
+# Jobs:
+#   build-vet-fmt       default stub build (cgo on + CGO_ENABLED=0), vet, gofmt,
+#                       module download + checksum verify, systemd-unit and
+#                       tmp-cleanup static regressions
+#   test                make test + make race (stub backends, no native deps)
+#   ctest               native prerequisites via apt, strict C callback tests,
+#                       plus `make verify-ldd` linkage-invariant proof (downloads
+#                       the sherpa-onnx module explicitly for piper_real)
+#   real-headless-tests native sink prerequisites via apt, strict real-tag
+#                       ALSA/JACK unit tests (null PCM / injected JACK handles)
+#   security            deterministic SBOM artifact + blocking govulncheck
+#   bench-gate          optional (workflow_dispatch): needs a quiet, matching
+#                       perf host; hosted-runner numbers will not match the
+#                       committed baseline reliably
+#   client-conformance  optional (workflow_dispatch): installs speech-dispatcher
+#                       + python3-speechd + libspeechd-dev; tests skip cleanly
+#                       when a client is absent
+#
+# Native prerequisite packages (Debian/Ubuntu names) installed via apt below:
+#   ctest:               pkg-config libespeak-dev libespeak-ng-dev
+#                        librhvoice-dev libasound2-dev libjack-jackd2-dev
+#                        libsamplerate0-dev
+#                        (librhvoice-dev is in Ubuntu multiverse, enabled by
+#                        default on ubuntu-latest; verified present in jammy,
+#                        noble and resolute)
+#   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
+#                        libsamplerate0-dev (sink tests only; no TTS headers)
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bench_gate:
+        description: "Run make bench-gate (optional; needs a quiet perf host)"
+        type: boolean
+        default: false
+      client_conformance:
+        description: "Run make client-conformance (installs speech-dispatcher clients)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Use the exact toolchain installed by setup-go; never auto-download another.
+  GOTOOLCHAIN: local
+  # Bound test parallelism on small shared runners (matches the local budget
+  # rule used for heavy voicego test runs).
+  GOMAXPROCS: "6"
+
+jobs:
+  build-vet-fmt:
+    name: build / vet / fmt-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          cache: true
+      # Download the full module cache before verifying so `go mod verify`
+      # checks extracted source zips, not just `.mod` metadata on a cold runner.
+      - name: Download Go modules
+        run: go mod download
+      - name: Verify module checksums
+        run: go mod verify
+      - name: Build (default stub backends)
+        run: make build
+      - name: Build with CGO disabled
+        run: CGO_ENABLED=0 make build
+      - name: Vet
+        run: make vet
+      - name: gofmt check
+        run: make fmt-check
+      - name: Systemd unit static checks
+        run: make systemd-units
+      - name: Test tmp cleanup regression
+        run: make clean-tmp-regression
+
+  test:
+    name: test / race
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Tests (stub backends)
+        run: make test
+      - name: Race tests (stub backends)
+        run: make race
+
+  ctest:
+    name: ctest (native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Install native dev prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libespeak-dev libespeak-ng-dev librhvoice-dev \
+            libasound2-dev libjack-jackd2-dev libsamplerate0-dev
+      - name: C callback/ringbuffer tests (strict)
+        run: CTEST_STRICT=1 make ctest
+      # `make ctest` does not import piper_real, so the sherpa-onnx module zip
+      # is never fetched/extracted by that build. `make verify-ldd` builds
+      # piper_real and probes the module directory offline (GOPROXY=off), so
+      # download it explicitly first; otherwise check_piper returns 3 and
+      # verify-ldd exits 3 on a cold hosted runner.
+      - name: Download sherpa-onnx module for piper_real linkage check
+        run: go mod download github.com/k2-fsa/sherpa-onnx-go-linux
+      - name: Linkage invariant (real-tag builds + ldd)
+        run: make verify-ldd
+
+  real-headless-tests:
+    name: real-headless-tests (native sinks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Install native dev prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libjack-jackd2-dev libsamplerate0-dev
+      - name: Real-tag sink unit tests (strict, hermetic)
+        run: REAL_HEADLESS_STRICT=1 make real-headless-tests
+
+  security:
+    name: SBOM / govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Generate CycloneDX SBOM
+        run: make sbom
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-sbom
+          path: build/sbom/voicego.cdx.json
+      # Blocking: the earlier grpc v1.78.0 / x/net v0.47.0 findings were
+      # cleared by the grpc v1.86.0 / x/net v0.65.0 bump (`make vuln` reports
+      # no vulnerabilities with govulncheck v1.11.0). Keep this step blocking
+      # so future findings or tool/setup failures fail the job.
+      - name: govulncheck (pinned)
+        run: make vuln
+
+  bench-gate:
+    name: bench-gate (optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.bench_gate == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      # The committed baseline was captured on a specific host; a hosted
+      # runner will not match it and relative gates may need re-baselining.
+      - name: Bench gate (stub backends)
+        run: make bench-gate
+
+  client-conformance:
+    name: client-conformance (optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.client_conformance == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Install speech-dispatcher clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            speech-dispatcher python3-speechd libspeechd-dev
+      - name: Client conformance (skips absent clients)
+        run: make client-conformance

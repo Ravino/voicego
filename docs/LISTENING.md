@@ -10,14 +10,29 @@ is the acceptance runbook.
 
 ## 0. Pre-flight
 
-Audio stack precondition (from `.claude/CLAUDE.md`, verified 2026-05-24):
-`jackd` owns `hw:1` exclusively (`-dalsa -dhw:1 -r48000 -p1024 -n3`).
-The ALSA sink targets `default` and routes through `dmix → snd-aloop
-→ alsa_in → jackd`. Do NOT point the ALSA sink at `hw:1` raw — rationale
-in `cmd/voicego-engine-piper/doc.go`.
+Audio stack preconditions — two host layouts are relevant:
+
+- **Current desktop (GNOME + PipeWire 1.4.2 + WirePlumber 0.5.8, verified
+  2026-12-19):** PipeWire owns the audio graph. `~/.asoundrc` pins ALSA
+  `pcm.!default` playback to `plug:internal_duplex` (built-in speakers), while
+  speech-dispatcher (`AudioOutputMethod pulse`) and desktop apps follow the
+  WirePlumber default sink (headphones/HDMI/Bluetooth). ALSA `default` is
+  therefore NOT the desktop default sink; the `pipewire` PCM from
+  `/etc/alsa/conf.d/50-pipewire.conf` is. Use
+  `configs/outputs/alsa-pipewire.toml` (`device = "pipewire"`) to listen
+  where the desktop plays.
+- **Legacy JACK stack (verified 2026-05-24):** `jackd` owns `hw:1` exclusively
+  (`-dalsa -dhw:1 -r48000 -p1024 -n3`); ALSA `default` routes through
+  `dmix → snd-aloop → alsa_in → jackd`. Do NOT point the ALSA sink at `hw:1`
+  raw — rationale in `cmd/voicego-engine-piper/doc.go`.
+
+`pipewire-jack` is not installed on this host (JACK2 only), so the `jack2`
+sink talks to `jackd`, not PipeWire.
 
 ```bash
-pgrep -a jackd || echo 'jackd NOT running — JACK sink will fail; ALSA sink falls through to silence on this box'
+wpctl status                                 # '*' marks the default sink
+echo "$XDG_RUNTIME_DIR/pipewire-0"           # PipeWire session socket for the daemon env
+pgrep -a jackd || echo 'jackd NOT running — the JACK sink will fail'
 echo "$XDG_RUNTIME_DIR/voicego"               # socket dir (expect /run/user/1000/voicego)
 make verify-ldd                               # fails on any linkage violation
 ```
@@ -28,7 +43,8 @@ make verify-ldd                               # fails on any linkage violation
 
 The 4.14 fix was supervisor-only (warmup-synth on eager spawn); the four
 plugins have since received Sprint 0 native fixes (callback EOS handling,
-classic error mapping), so rebuild all binaries from the current tree.
+classic error mapping), so rebuild all binaries from the current tree. Builds
+require Go 1.26+ (`go.mod` pins `toolchain go1.26.12`).
 
 ```bash
 cd voicego/
@@ -112,11 +128,52 @@ config = "/etc/voicego/engines/espeak.toml"
 path = "/etc/voicego/outputs/alsa.toml"
 ```
 
+### `voicegod-listen-alsa-pipewire.toml`
+
+Same as `voicegod-listen-alsa.toml` except the include points at the
+desktop-PipeWire variant:
+
+```toml
+[[include.output]]
+path = "/etc/voicego/outputs/alsa-pipewire.toml"
+```
+
+Keep `[defaults] output_module = "alsa"`. `alsa.toml` and
+`alsa-pipewire.toml` both register the sink name `alsa`; include exactly one
+in a root config. `device = "pipewire"` follows the WirePlumber default sink.
+
 ### `voicegod-listen-jack.toml`
 
 Same as above but with `[defaults] output_module = "jack2"` and
 `[[include.output]] path = "/etc/voicego/outputs/jack2.toml"` (the JACK
 sink registers as `jack2` — see `plugins/output/jack2/jack2.go`).
+
+### Desktop PipeWire selection and checks
+
+- Select the sink with `wpctl set-default <ID>` (`wpctl status` lists node
+  IDs and marks the default with `*`) or `pavucontrol` (Output Devices ->
+  default; Playback -> move the stream). Voicego opens the PCM at startup
+  prewarm or first SPEAK; a default-sink change made later may not move an
+  already-open stream — move it in pavucontrol or restart the test daemon.
+- Confirm the sink path in the daemon log line `alsa backend opened`: expect
+  `device=pipewire`, `used_plug_fallback=false`, and the achieved
+  `period_frames`/`buffer_frames` (verified host: 220/660 frames = 10/30 ms at
+  22050 Hz).
+- Distinguish PipeWire from direct kernel ALSA via file descriptors:
+  `ls -l /proc/<voicegod-pid>/fd | grep /dev/snd` and
+  `lsof -p <voicegod-pid> | grep -E 'pipewire-memfd|/dev/snd'`. A
+  `/dev/snd/pcmC*D*` fd means the PCM opened a kernel device directly (for
+  example `device=default` pinned by `~/.asoundrc` to internal speakers); the
+  PipeWire path has no `/dev/snd` fds and connects a Unix socket to
+  `pipewire-0` with `pipewire-memfd` buffers for the stream. While speaking,
+  the stream also appears in `wpctl status` / `pavucontrol` Playback.
+- If `snd_pcm_open(pipewire)` fails, check `dpkg -l pipewire-alsa`,
+  `/etc/alsa/conf.d/50-pipewire.conf`, and that the daemon sees the session's
+  `$XDG_RUNTIME_DIR`.
+- There is no native Pulse/PipeWire sink yet (only `alsa`, `jack2`, `null`);
+  speech-dispatcher's `AudioOutputMethod pulse` is ignored. JACK under
+  PipeWire (`pipewire-jack`) is absent/untested on this host; direct JACK2 on
+  `jackd` is the legacy path. See `docs/DEPLOYMENT.md` §4.
 
 Full schema: `docs/CONFIG.md`.
 
@@ -129,13 +186,28 @@ build/voicegod -lint -config voicegod-listen-alsa.toml
 build/voicegod -config voicegod-listen-alsa.toml
 ```
 
+To address this instance safely in §6 (crash simulation, restart), record its
+PID when starting it and keep its stderr in a log file; never look it up by
+process name:
+
+```bash
+VOICEGOD_LOG="$XDG_RUNTIME_DIR/voicegod-listen.log"
+build/voicegod -config voicegod-listen-alsa.toml 2>"$VOICEGOD_LOG" &
+echo $! > "$XDG_RUNTIME_DIR/voicegod-listen.pid"
+# optional, in another terminal: tail -f "$VOICEGOD_LOG"
+```
+
+Verify the recorded PID really is your binary before signalling it
+(`readlink "/proc/$(cat "$XDG_RUNTIME_DIR/voicegod-listen.pid")/exe"` should
+end in `.../build/voicegod`). Stop it only with `kill -TERM` on that PID.
+
 The daemon holds an exclusive `flock` on `<socket>.lock` (opened `O_NOFOLLOW`),
 refuses to start a second instance on the same socket, and removes only a stale
 (`ECONNREFUSED`) socket left by a crashed run after re-checking its inode; a
 non-socket path is never deleted. On exit it unlinks only the socket inode it
 actually bound. If an earlier listening daemon is still running, stop it
-normally (SIGTERM) so it unlinks its own socket before starting the next
-config.
+normally (SIGTERM to its recorded PID) so it unlinks its own socket before
+starting the next config.
 
 Per-engine boot lines on stderr — the 4.14 fix at work:
 
@@ -154,7 +226,8 @@ Missing warmup line on an eager engine = warmup failed (a WARN log
 will say why). The engine still serves, just paying the cold-load on
 first user SPEAK. That's recoverable, not a hard fail.
 
-For the JACK sink, kill that voicegod and start the JACK config.
+For the JACK sink, stop that voicegod with `kill -TERM` on the PID you recorded
+and start the JACK config (never stop or signal processes by name).
 
 ---
 
@@ -257,8 +330,8 @@ pitch/volume not being supported by VITS = expected.
 for i in 1 2 3 4 5; do ~/listen.py speak <engine> "Sequential $i."; done
 ```
 Expect: no degradation, no growing latency, no clicks. (Sequential speech on
-one client; the current cached sink handle is shared per output module and
-cross-engine sink ownership is still tracked in ADR-0001.)
+one client; the per-module Output Arbiter owns the sink handle and serialises
+cross-engine speech through per-utterance leases — ADR-0001.)
 
 **E — Engine switch mid-session.**
 ```bash
@@ -284,13 +357,80 @@ plays cleanly.
 
 ## 6. Crash simulation
 
+Never kill processes by name (`pkill`, `killall`, `pgrep -f ... | xargs kill`):
+a production `voicegod` or production engine plugins may be running. Address
+only the listening `voicegod` you started in §3 and its verified engine
+children.
+
+Run the setup below in one shell and keep using that shell. It resolves the
+recorded PID, verifies it is your `build/voicegod`, and defines helpers that
+find and crash only the piper engine child of that exact PID:
+
+```bash
+VOICEGOD_PID=$(cat "$XDG_RUNTIME_DIR/voicegod-listen.pid")
+VOICEGOD_LOG="$XDG_RUNTIME_DIR/voicegod-listen.log"
+ps -o pid,comm,args -p "$VOICEGOD_PID"
+readlink "/proc/$VOICEGOD_PID/exe"    # expect .../build/voicegod
+
+piper_child_pid() {
+  local pid exe
+  for pid in $(pgrep -P "$VOICEGOD_PID"); do
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+    if [ "${exe##*/}" = "voicego-engine-piper" ]; then
+      echo "$pid"
+      return 0
+    fi
+  done
+  return 1
+}
+
+crash_piper() {
+  local pid exe
+  pid=$(piper_child_pid) || { echo "no piper child under $VOICEGOD_PID" >&2; return 1; }
+  exe=$(readlink "/proc/$pid/exe")
+  case "${exe##*/}" in
+    voicego-engine-piper) kill -9 "$pid" ;;
+    *) echo "refusing to kill $pid: $exe" >&2; return 1 ;;
+  esac
+}
+
+# Count completed respawns for piper in the daemon log (the supervisor logs
+# msg="engine restarted and ready" engine=piper attempt=N after each handshake).
+piper_ready_count() {
+  grep -c 'msg="engine restarted and ready" engine=piper' "$VOICEGOD_LOG" 2>/dev/null || true
+}
+
+# Wait up to 45 s (max 16 s backoff + handshake) for a respawn newer than $1.
+wait_piper_ready_after() {
+  local before="$1" deadline=$((SECONDS + 45)) now
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    now=$(piper_ready_count)
+    if [ "${now:-0}" -gt "$before" ]; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+```
+
+`readlink "/proc/$(piper_child_pid)/exe"` should show the
+`voicego-engine-piper` binary from the `plugin_dir` you configured. The crash
+simulation deliberately uses SIGKILL on that verified child PID only;
+stopping the daemon itself always uses `kill -TERM "$VOICEGOD_PID"` (never by
+process name).
+
+Both crash scenarios below consume the per-engine restart budget (reset only
+after the engine stays READY for 60 s, or by restarting voicegod). Run them
+from a fresh instance, or wait 60 s in READY between scenarios, so the
+expected attempt counts hold.
+
 **Single crash → post-admission failure → restart → next clean.**
 ```bash
+before=$(piper_ready_count)
 ~/listen.py speak piper 'A sentence to interrupt with a crash.' &
 sleep 0.05
-pgrep -f voicego-engine-piper | xargs -r kill -9
+crash_piper
 wait
-sleep 1
+wait_piper_ready_after "$before"   # 1 s backoff + handshake (piper ~1 s)
 ~/listen.py speak piper 'After the crash, it should restart.'
 ```
 Expect: the SPEAK is admitted with `225-<id>` / `225 OK MESSAGE QUEUED`; the
@@ -302,19 +442,37 @@ use a client that keeps reading for the terminal event. voicegod log shows
 `engine crashed` → `engine restarting after backoff` → `engine restarted and
 ready`; second SPEAK gets normal `225-<id>` and audio.
 
-**Five crashes → DEAD → post-admission 503 ENGINE_DEAD.** FROZEN backoff is
-1/2/4/8/16s, 5 attempts then DEAD:
+**Five restart attempts → DEAD → post-admission 503 ENGINE_DEAD.** FROZEN
+backoff is 1/2/4/8/16 s: each crash schedules one restart attempt and the
+engine reaches DEAD after the 5-attempt budget is exhausted (the sixth crash,
+after the fifth successful respawn). The procedure waits for each respawn's
+`engine restarted and ready` log line before killing it again; killing during
+the handshake consumes an attempt without the ready line and breaks the
+expected schedule, and leaving an engine READY for 60 s resets the attempt
+budget (ADR-0003). Expect roughly 31 s of backoff plus five piper handshakes
+(~1 s each):
 ```bash
-for i in 1 2 3 4 5 6; do
-  pgrep -f voicego-engine-piper | xargs -r kill -9 || true
-  sleep 0.5
+for attempt in 1 2 3 4 5; do
+  before=$(piper_ready_count)
+  crash_piper
+  wait_piper_ready_after "$before" || { echo "piper attempt $attempt did not restart" >&2; break; }
 done
+crash_piper   # 6th crash: attempts == 5 -> DEAD
+for _ in $(seq 1 100); do
+  grep -q 'msg="engine dead" engine=piper' "$VOICEGOD_LOG" && break
+  sleep 0.1
+done
+grep 'msg="engine dead" engine=piper' "$VOICEGOD_LOG"   # attempts=5, state=dead
 ~/listen.py speak piper 'This should fail post-admission.'
 ```
-Expect: `225-<id>` / `225 OK MESSAGE QUEUED` is returned first (the request is
-admitted, then refused by the DEAD engine); the terminal failure is a `703
-CANCELED` event on a text session or an id-carrying `503-<id>` / `503 ERR
-ENGINE_DEAD` on binary framing; no audio, no hang. Restart voicegod to un-DEAD.
+Expect: the log shows `engine crashed` / `engine restarting after backoff` with
+`backoff_ms` 1000, 2000, 4000, 8000, 16000 and `engine restarted and ready` for
+attempts 1–5, then `engine dead` (`attempts=5`, `state=dead`). The SPEAK returns
+`225-<id>` / `225 OK MESSAGE QUEUED` first (the request is admitted, then
+refused by the DEAD engine); the terminal failure is a `703 CANCELED` event on
+a text session or an id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary
+framing; no audio, no hang. Stop the listening voicegod with
+`kill -TERM "$VOICEGOD_PID"` and start a fresh instance per §3 to un-DEAD.
 
 ---
 
@@ -329,7 +487,8 @@ ENGINE_DEAD` on binary framing; no audio, no hang. Restart voicegod to un-DEAD.
 | Long silence on piper before first audio | piper per-sentence streaming; warmup hides cold-load | Either warmup didn't run (check boot log) or streaming gating regressed. |
 | First SPEAK on rhvoice/piper takes ~200ms / ~1s | 4.14 warmup moves cold-load to boot | Warmup did NOT run. Check boot log for `engine warmed engine=<name>`. If absent: WARN log says why. |
 | JACK idle-tail underrun warnings | Active gate is cleared before the trailing-period wait (Sprint 0) | Should be 0 on a clean utterance; a non-zero count indicates a regression or a real glitch. |
-| Audible interleave when two clients SPEAK concurrently | Current cached sink handle is shared per output module; cross-engine ownership is planned in ADR-0001 | Known Sprint 0 limitation until ADR-0001 lands. |
+| Audible interleave when two clients SPEAK concurrently | The per-module Output Arbiter serialises device access through per-utterance leases (ADR-0001) | Regression in the arbiter lease/priority path or a sink caller bypassing the arbiter; check preemption/lease logs. |
+| Sound from internal speakers while the desktop plays on headphones | `device = "pipewire"` follows the WirePlumber default sink | ALSA `default` is pinned by `~/.asoundrc` (e.g. `plug:internal_duplex`); switch the include to `configs/outputs/alsa-pipewire.toml` and check `alsa backend opened device=pipewire`. |
 | voicegod links ANY TTS lib | The invariant | Build broke. Run `make verify-ldd`. |
 
 ---
@@ -339,7 +498,7 @@ ENGINE_DEAD` on binary framing; no audio, no hang. Restart voicegod to un-DEAD.
 One row per (engine, sink). Per scenario, mark `pass` / `fail` / `n/a`.
 On `fail`, the notes column records what was heard.
 
-| Engine | Sink | A short | B long | C rate | C pitch | C vol | D 5-seq | E switch | F cancel | Crash 1 | Crash 5→DEAD | Notes |
+| Engine | Sink | A short | B long | C rate | C pitch | C vol | D 5-seq | E switch | F cancel | Crash 1 | Crash→DEAD | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | espeak-ng | alsa  |   |   |   |   |   |   |   |   |   |   |   |
 | espeak-ng | jack2 |   |   |   |   |   |   |   |   |   |   |   |
@@ -382,5 +541,6 @@ Sink stack at run:  jackd PID ____________  (-dalsa -dhw:1 -r48000 -p1024 -n3)
 | SSIP verb inventory | `SSIP_VERBS.md` (repo root) |
 | Sample root voicego.toml | `configs/voicego.toml.example` |
 | Sample ALSA sink config | `configs/outputs/alsa.toml` |
+| Sample ALSA PipeWire sink config | `configs/outputs/alsa-pipewire.toml` |
 | Sample JACK sink config | `configs/outputs/jack2.toml` |
 | Sample engine configs | `configs/engines/<name>.toml` (also `cmd/voicego-engine-<name>/<name>.example.toml`) |

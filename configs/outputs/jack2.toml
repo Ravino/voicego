@@ -8,9 +8,13 @@
 # pipewire-jack package. The default ports below match the common
 # jackd system:playback_1/2 wiring; adjust if your graph differs. If the JACK
 # server is down at Open, voicegod fails the SPEAK / sink open (it never
-# starts jackd itself). JACK server-restart recovery is not implemented yet
-# (tracked for a later sprint); switch to the ALSA sink or restart voicegod
-# after restarting jackd.
+# starts jackd itself). JACK server loss/reset is reported through the sink's
+# optional EventSource (jack_on_info_shutdown/jack_on_shutdown plus a status
+# poll fallback); the output arbiter marks the broken handle unusable and
+# reopens a fresh handle for queued leases, while the active utterance fails
+# once as a normal post-admission failure (ADR-0006). If JACK is already down
+# at Open, the SPEAK / sink open still fails; switch to the ALSA sink if you do
+# not intend to run jackd.
 #
 # Schema: plugins/output/jack2/config.go. Every key is optional.
 

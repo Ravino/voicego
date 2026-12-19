@@ -1,14 +1,15 @@
 # ADR-0001: Output sink ownership and per-module output arbiter
 
-- **Status:** Proposed
+- **Status:** Accepted (implemented; Sprint 1 Output Arbiter landed)
 - **Date:** 2026-12-19
 - **Deciders:** architect (proposal for orchestrator/owner approval)
 - **Supersedes:** None
-- **Related:** ADR-0002 (bounded priority queue and preemption); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-01, F-03, F-12, F-17, F-18 in `docs/reports/2026-12-19-architect-anamnesis.md`.
+- **Related:** ADR-0002 (bounded priority queue and preemption); ADR-0006 (optional sink device events and diagnostics); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-01, F-03, F-12, F-17, F-18 in `docs/reports/2026-12-19-architect-anamnesis.md`.
 
 ## 0. Changelog
 
 - 2026-12-19 — Proposed. Defines the Sprint 0 stop-gap (per-module claim, claim-scoped terminal sink op, safe invalidate/close) and the Sprint 1 target (one Output Arbiter per output module owning the single sink handle and executing all device operations from one goroutine).
+- 2026-12-20 — Accepted; implementation status recorded. The per-module Output Arbiter landed in `internal/dispatch/arbiter*.go` (single device-executor goroutine, per-utterance leases, priority/aging ordering, IMPORTANT preemption with residual Cancel, close fencing, device-loss reopen and wedge containment); see `docs/ARCHITECTURE_V2.md` "Sink lifecycle". Later deviations from the original Sprint 1 sketch are documented there (e.g. `ErrSinkStuck` wire mapping is terminal `703` on text / id-carrying `502` on binary, not retriable `502`).
 
 ## 1. Context
 
@@ -16,7 +17,13 @@
 
 `pkg/api/sink/sink.go:35-41` defines the sink lifecycle `Open -> (Write.../Drain)* -> Close` and states explicitly that methods are **not** safe for concurrent callers: "the sink owns a single writer goroutine ... and the dispatcher drives Write/Drain from that one goroutine." `Close` may not overlap any other method (`pkg/api/sink/sink.go:120-122`).
 
-`internal/dispatch/sink.go` contradicts that contract in production:
+> **Historical note (2026-12-20):** the pre-arbiter `internal/dispatch/sink.go`
+> described in this section was removed when the Output Arbiter landed
+> (`internal/dispatch/arbiter.go`, `internal/dispatch/arbiter_control.go`; see
+> §0 Changelog and ADR-0006). The `sink.go` file/line citations below describe
+> the pre-arbiter tree and are kept as historical context.
+
+`internal/dispatch/sink.go` contradicted that contract in production:
 
 - `sinkCache` opens and caches **one** `apisink.Plugin` handle per output module name (`internal/dispatch/sink.go:16-43,158-237`). Every triple worker that resolves to the same module receives the same handle; the comment at `internal/dispatch/sink.go:40-43` claims per-module serialisation that is not implemented.
 - The only serialisation on the synthesis path is the per-engine gate (`internal/dispatch/dispatch.go:546-623`, acquired at `internal/dispatch/triple.go:427-428`). It is keyed by engine name. Two different engines configured to the same output module — the normal multi-engine setup, since every real engine advertises `SHARING_SHARED` — hold different gates and call `Write` (`triple.go:845`), `Drain` (`triple.go:543`), and `Cancel` (`triple.go:520`) on the same handle concurrently.
@@ -42,7 +49,7 @@ Without an owner, "call `Cancel` before the next utterance's first `Write`" cann
 
 - Hard invariant: `voicegod` links no TTS library; sinks remain in-process (`alsa_real`/`jack_real` build tags) for RT timing. The public `pkg/api/sink.Plugin` contract stays valid and was recently versioned/additive; this ADR does not change it.
 - Latency targets: first audio chunk <= 50 ms after request, synth-start p99 <= 30 ms short utterances.
-- Existing open robustness must be preserved: open runs under server-lifetime context, 1.5 s outer timeout (ALSA ignores ctx), exponential backoff 100 ms -> 2 s, at most two abandoned late opens per module, bounded wait for dropped handle close (`internal/dispatch/sink.go:102-109,255-325`).
+- Existing open robustness must be preserved: open runs under server-lifetime context, 1.5 s outer timeout (ALSA ignores ctx), exponential backoff 100 ms -> 2 s, at most two abandoned late opens per module, bounded wait for dropped handle close (`internal/dispatch/arbiter.go`; pre-arbiter `internal/dispatch/sink.go:102-109,255-325`).
 - Shutdown currently closes sinks only if workers join before the shared grace context expires (`internal/dispatch/dispatch.go:466-504`).
 - Lock order hazard already noted in the anamnesis: adding a per-module lock creates `engineGate -> module lock -> sinkCache.mu`; the reverse order can deadlock against a worker that acquires the module claim and then waits on an engine gate.
 
@@ -224,5 +231,5 @@ Validation tests (must exist before merging each stage):
   9. Lease queue: priority + aging ordering; FIFO within effective lane; `IMPORTANT` preempts active non-`IMPORTANT` lease; cancel-to-silence time measured (target <= 200 ms p99 with a cooperative backend); preempted lease emits exactly one `703` and residual `Cancel` runs before next lease's first `Write`.
   10. Device loss mid-utterance: active fails, queued lease reopens fresh handle and completes; no Close overlap.
   11. Wedged-op containment: fake sink ignoring ctx for N seconds; new leases fail fast (no concurrent handle access), recovery after return; shutdown bounded.
-  12. Preemption/cancel/close interleavings under `-race`; synctest-driven timer tests once Go 1.25/1.26 is adopted.
+  12. Preemption/cancel/close interleavings under `-race`; synctest-driven timer tests (Go 1.26.12 toolchain adopted 2026-12-20).
   13. Metrics: sink open/close counts, open failures, late opens, lease wait time, cancel-to-silence, residual `Cancel` calls, stuck-module count, Close overlap (must stay 0).
