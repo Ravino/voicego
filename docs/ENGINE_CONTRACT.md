@@ -222,6 +222,57 @@ names (`en-us`, `en-gb`, `ru`); piper uses the `.onnx` filename stem
 
 ---
 
+## 8b. ProtocolMinor 2 — per-request SSIP parameter wave
+
+`ProtocolMinor` is 2. The additive fields are:
+
+- `SynthRequest.pitch_range` (11): SSIP wire `-100..100`, `0` = native default.
+- `SynthRequest.cap_let_recogn` (12): `""` = plugin config default; else
+  `none|spell|icon`.
+- `SynthRequest.voice_type` (13): `""` = unset; else one of the 8 symbolic
+  types (`male1..child_female`). Precedence in plugins: explicit `voice` >
+  `voice_type` > language default > plugin default. The host skips its own
+  voice-name substitution for `VOICE_TYPE` only when the plugin advertises
+  minor >= 2 and `Caps.supports_voice_type`; otherwise the host applies the
+  language/default voice tier. A plugin whose `voice_type` selector cannot
+  resolve a matching voice falls back to the language default, then the plugin
+  default (not an error). Legacy espeak `EE_NOT_FOUND` (2) classifies as
+  `ErrVoiceNotFound`.
+- `SynthRequest.kind` (14): `UTTERANCE_KIND_TEXT|CHAR|KEY|SOUND_ICON`.
+- `Capabilities.supports_punctuation/cap_let_recogn/pitch_range/voice_type/
+  spelling` (7..11): advisory bits; the host never gates a `SET` on them.
+
+Effective minor is `min(host, plugin)`. Fields 9 (`punctuation`) and 10
+(`spelling`) exist since minor 1 and are always forwarded for wire
+compatibility; older plugins ignore them. The host fills fields 11..14 only
+when the plugin advertises minor >= 2 and withholds them otherwise, restoring
+`CHAR`/`KEY "space"` to the literal `space` token for minor-1 plugins. For a
+plugin at minor < 2 the host logs one WARN per (engine, dropped feature) when
+the client explicitly requested a value: non-empty `punctuation` (including
+`none`), `spelling=true`, non-zero `pitch_range`, non-empty `cap_let_recogn`
+(including `none`), `voice_type`, or a non-`SPEAK` `kind`. `punctuation` is
+`""` until the client issues `SET PUNCTUATION` so plugin TOML `punctuation` and
+`capitals` remain operator defaults; an explicit SET including `none` overrides
+them. Engine mode caches advance only after a successful setter call.
+
+Reference engine behaviour:
+
+| Plugin | punctuation | cap_let_recogn | pitch_range | voice_type | spelling | kind |
+|---|---|---|---|---|---|---|
+| espeak-ng | per-request `espeak_SetParameter(PUNCTUATION)` (verified applies despite non-OK return; cache advances on success only) | `none`→800 Hz pitch rise, `spell`→2, `icon`→1 (cache advances on success only) | maps to `espeakRANGE` (baseline 50) | `espeak_SetVoiceByProperties`; unresolved falls back to language/plugin default; `child_*` resolves to female2 on 1.52 (upstream mapping) | plain-text `tts:char` SSML | upstream `tts:char`/`tts:key`/`<audio>` |
+| espeak (classic) | same, cached (SetParameter ~50 ms) | same, cached | `SetParameter(RANGE)` on change | `espeak_SetVoiceByProperties` | plain-text `tts:char` SSML | same |
+| rhvoice | per-message native enum (`most`→some) | per-message (`none`→off, `spell`→word, `icon`→sound) | unsupported, WARN once | gender match in catalogue; `child_*` first matching gender + WARN; unresolved falls back to language default then plugin default | rune pre-expansion (plain text) | token/name as text |
+| piper | unsupported, WARN once | unsupported, WARN once | unsupported, WARN once | unsupported, WARN once; empty voice selects catalogue language default before plugin default | unsupported, WARN once | token/name as text |
+| stub | ignores (acknowledged by host) | ignores | ignores | ignores | ignores | ignores |
+
+New optional plugin TOML keys (espeak-ng and classic espeak):
+`capital_pitch_rise` (default 800; 1/2 coerced to 0), `pitch_range_baseline`
+(0..100, default 50), `sound_icons_dir` (default empty; `<dir>/<name>.wav|.ogg`
+enables `<audio>` for SOUND_ICON, otherwise the name is spoken). Existing
+`punctuation`/`capitals` remain the defaults when the client does not SET.
+
+---
+
 ## 9. The four shipped plugins — what each one shows you
 
 These are the reference implementations. Read the one closest to your
