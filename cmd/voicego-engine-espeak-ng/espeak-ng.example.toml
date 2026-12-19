@@ -42,12 +42,29 @@ buflen_ms = 0
 word_gap = 0
 
 # Punctuation announcement: "none" (default) | "some" | "all".
+# Operator default used when the client has NOT issued SET PUNCTUATION; an
+# explicit SET PUNCTUATION (including "none") overrides it per request.
 punctuation = "none"
 
 # Capital-letter announcement (espeakCAPITALS):
 #   0 = none (default), 1 = sound a click, 2 = spell ("CAPITAL a"),
 #   >2 = raise pitch by that amount on capitals.
+# Operator default used when the client has NOT issued SET CAP_LET_RECOGN; an
+# explicit SET CAP_LET_RECOGN overrides it per request.
 capitals = 0
+
+# espeakCAPITALS value used for SET CAP_LET_RECOGN none (pitch-rise Hz;
+# upstream EspeakCapitalPitchRise default 800; 1/2 coerce to 0).
+# capital_pitch_rise = 800
+
+# Native espeakRANGE baseline (0..100, default 50) that SSIP PITCH_RANGE wire
+# 0 maps to (-100 -> 0, 0 -> baseline, +100 -> 100).
+# pitch_range_baseline = 50
+
+# Optional directory for SOUND_ICON clips (<dir>/<name>.wav or .ogg). When a
+# clip exists the plugin emits an SSML <audio> element; otherwise it speaks the
+# icon name as text. Empty/missing disables clip lookup.
+# sound_icons_dir = "/usr/share/voicego/sound-icons"
 
 # Variant overlay set surfaced through X-VOICES (drives Orca's Voice-Family
 # dropdown). Default is "full" — every !v/ overlay on disk (~104 per
