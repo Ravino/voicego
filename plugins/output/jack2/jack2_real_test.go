@@ -12,20 +12,38 @@ import (
 	"voicego/internal/sink"
 )
 
+// requireIsolatedDummyServer gates tests that need a live JACK server. They
+// MUST NOT connect to the user's desktop PipeWire/JACK stack: the operator has
+// to explicitly spawn an isolated dummy server (e.g.
+// `jackd -n voicego-test -d dummy -r 48000 -p 1024 -n 3`) and export
+// JACK_DEFAULT_SERVER=voicego-test (to point libjack at it) plus
+// VOICEGO_JACK_DUMMY_SERVER=1. Without both, these tests skip.
+func requireIsolatedDummyServer(t *testing.T) {
+	t.Helper()
+	if os.Getenv("VOICEGO_JACK_DUMMY_SERVER") != "1" {
+		t.Skip("VOICEGO_JACK_DUMMY_SERVER!=1; skipping JACK server test " +
+			"(spawn an isolated dummy jackd and set JACK_DEFAULT_SERVER=voicego-test; " +
+			"never connect tests to the user's live PipeWire/JACK server)")
+	}
+	srv := os.Getenv("JACK_DEFAULT_SERVER")
+	if srv == "" || srv == "default" {
+		t.Skipf("JACK_DEFAULT_SERVER=%q is empty/default; refusing to connect to the user's JACK server "+
+			"(point JACK_DEFAULT_SERVER at the isolated dummy test server)", srv)
+	}
+}
+
 // TestRealBackendOpenOwnerStack is an opt-in smoke test for the real
-// libjack-backed sink. It only runs when:
+// libjack-backed sink against an explicitly isolated dummy JACK server
+// (see requireIsolatedDummyServer). It only runs when:
 //
 //   - The binary is built with `-tags jack_real` (this file is tagged).
-//   - The env var VOICEGO_JACK_REAL=1 is set. CI never sets it; the
-//     test is effectively manual on the owner's box (where jackd is
-//     running with `-r 48000 -p 1024 -n 3`).
+//   - VOICEGO_JACK_DUMMY_SERVER=1 and a non-default JACK_DEFAULT_SERVER
+//     naming the disposable test server are exported.
 //
 // Asserts: open succeeds; achieved rate matches what jack_get_sample_rate
 // reports; period matches jack_get_buffer_size; channels=2.
 func TestRealBackendOpenOwnerStack(t *testing.T) {
-	if os.Getenv("VOICEGO_JACK_REAL") != "1" {
-		t.Skip("VOICEGO_JACK_REAL!=1; skipping real-hw open test")
-	}
+	requireIsolatedDummyServer(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p := NewPlugin(logger)
 	cfg := sink.OutputConfig{Name: "jack2", Extra: map[string]any{
@@ -59,9 +77,7 @@ func TestRealBackendOpenOwnerStack(t *testing.T) {
 // RT callback + ports + SRC are wired correctly. Aural verification
 // is on the human; this test only asserts no error.
 func TestRealBackendShortPlayback(t *testing.T) {
-	if os.Getenv("VOICEGO_JACK_REAL") != "1" {
-		t.Skip("VOICEGO_JACK_REAL!=1; skipping real-hw playback test")
-	}
+	requireIsolatedDummyServer(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p := NewPlugin(logger)
 	s, _, err := p.Open(t.Context(), sink.OutputConfig{Name: "jack2"}, sink.PCMFormat{
