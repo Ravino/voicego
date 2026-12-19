@@ -142,7 +142,7 @@ func TestPrewarmMonoHandleLazilyReopensForStereoAndF32LE(t *testing.T) {
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				_ = d.Shutdown(ctx)
+				_ = shutdownDispatcher(d, ctx)
 			})
 
 			if err := d.PrewarmSink(t.Context(), testSinkName, prewarmPCM); err != nil {
