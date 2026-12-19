@@ -44,6 +44,7 @@ func TestConfigParseAll(t *testing.T) {
 		IgnoreCancel:    true,
 		ProtocolMinor:   3,
 		Name:            "myengine",
+		StartMarker:     "/tmp/slow.marker",
 	}
 	p, err := c.normalize()
 	if err != nil {
@@ -66,6 +67,9 @@ func TestConfigParseAll(t *testing.T) {
 	}
 	if p.name != "myengine" {
 		t.Errorf("name = %q, want myengine", p.name)
+	}
+	if p.startMarker != "/tmp/slow.marker" {
+		t.Errorf("startMarker = %q, want /tmp/slow.marker", p.startMarker)
 	}
 }
 
