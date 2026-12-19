@@ -164,6 +164,10 @@ func (h *safetyFakeHandle) prefillSilence(frames int) int {
 
 func (h *safetyFakeHandle) readUnderruns() uint64         { return h.underruns.Swap(0) }
 func (h *safetyFakeHandle) achieved() sink.AchievedParams { return h.ach }
+func (h *safetyFakeHandle) deviceStatus() (bool, bool, int) {
+	return false, false, 0
+}
+func (h *safetyFakeHandle) resetSampleRate() int { return 0 }
 func (h *safetyFakeHandle) close() error {
 	h.closeOne.Do(func() {
 		h.mu.Lock()
