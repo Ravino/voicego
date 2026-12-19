@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"voicego/internal/safego"
@@ -17,6 +18,20 @@ func (a *outputArbiter) run() {
 	defer close(a.done)
 	defer safego.Recover(a.logger, "dispatch.sink_control", nil)
 	for {
+		// Hot path: with no open/close/wedge/health/device op armed the only
+		// live event source is reqCh; receive directly instead of paying
+		// selectgo's multi-channel lock/unlock on every lease request.
+		if a.opening == nil && a.lateOpens == 0 && a.openTimer == nil &&
+			a.closeTimer == nil && a.wedgeTimer == nil && a.healthTicker == nil &&
+			a.curOp == nil && a.curCtxDone == nil {
+			req := <-a.reqCh
+			a.handleRequest(req)
+			a.settle()
+			if a.closed {
+				return
+			}
+			continue
+		}
 		var openCh <-chan error
 		if a.opening != nil {
 			openCh = a.opening.resultCh
@@ -33,13 +48,21 @@ func (a *outputArbiter) run() {
 		if a.wedgeTimer != nil {
 			wedgeC = a.wedgeTimer.C
 		}
+		var healthC <-chan time.Time
+		if a.healthTicker != nil {
+			healthC = a.healthTicker.C
+		}
+		var lateCh <-chan lateOpenResult
+		if a.lateOpens > 0 {
+			lateCh = a.lateCh
+		}
 		select {
 		case req := <-a.reqCh:
 			a.handleRequest(req)
 		case err := <-openCh:
 			att := a.opening
 			a.finishOpen(att, err)
-		case res := <-a.lateCh:
+		case res := <-lateCh:
 			a.handleLateOpen(res)
 		case <-openTimerC:
 			a.handleOpenTimeout()
@@ -51,6 +74,8 @@ func (a *outputArbiter) run() {
 			a.handleOpCtxDone()
 		case <-wedgeC:
 			a.handleWedgeTimeout()
+		case <-healthC:
+			a.sampleUnderrunsLocked()
 		}
 		a.settle()
 		if a.closed {
@@ -67,6 +92,8 @@ func (a *outputArbiter) handleRequest(req arbRequest) {
 		a.handleAbandonAcquire(req)
 	case arbReqPrewarm:
 		a.handlePrewarm(req)
+	case arbReqAbandonPrewarm:
+		a.handleAbandonPrewarm(req)
 	case arbReqWrite:
 		a.handleWrite(req)
 	case arbReqDrain:
@@ -79,6 +106,9 @@ func (a *outputArbiter) handleRequest(req arbRequest) {
 		a.handleClose(req)
 	case arbReqWaiters:
 		sendReply(req.reply, arbReply{count: len(a.waiters)})
+	case arbReqPrewarmWaiters:
+		a.prunePrewarmsLocked()
+		sendReply(req.reply, arbReply{count: len(a.prewarms)})
 	}
 }
 
@@ -99,10 +129,16 @@ func (a *outputArbiter) handleAcquire(req arbRequest) {
 	now := a.now()
 	if a.handle != nil && !a.broken {
 		if !formatCompatible(a.format, a.streamConfigurable, req.req.Format) {
-			sendReply(w.done, arbReply{err: formatMismatchError(a.module, a.format, a.streamConfigurable, req.req.Format)})
-			return
-		}
-		if a.active != nil && !a.active.terminalDone && !a.active.revoked &&
+			if !a.shouldDropPrewarmFor(req.req.Format) {
+				sendReply(w.done, arbReply{err: formatMismatchError(a.module, a.format, a.streamConfigurable, req.req.Format)})
+				return
+			}
+			if err := a.openBlockedError(now); err != nil {
+				sendReply(w.done, arbReply{err: err})
+				return
+			}
+			a.dropPrewarmedHandleLocked()
+		} else if a.active != nil && !a.active.terminalDone && !a.active.revoked &&
 			shouldPreempt(req.req.Priority, a.active.req.Priority) {
 			a.initiatePreempt(a.active)
 		}
@@ -149,12 +185,13 @@ func (a *outputArbiter) handleAbandonAcquire(req arbRequest) {
 
 func (a *outputArbiter) handlePrewarm(req arbRequest) {
 	pw := req.prewarm
+	a.prunePrewarmsLocked()
 	if a.closed || a.closing {
-		sendErr(pw.done, ErrShutdown)
+		a.replyPrewarm(pw, ErrShutdown)
 		return
 	}
 	if a.stuck {
-		sendErr(pw.done, ErrSinkStuck)
+		a.replyPrewarm(pw, ErrSinkStuck)
 		return
 	}
 	if pw.ctx.Err() != nil {
@@ -164,15 +201,17 @@ func (a *outputArbiter) handlePrewarm(req arbRequest) {
 	now := a.now()
 	if a.handle != nil && !a.broken {
 		if !formatCompatible(a.format, a.streamConfigurable, req.format) {
-			sendErr(pw.done, formatMismatchError(a.module, a.format, a.streamConfigurable, req.format))
+			a.replyPrewarm(pw, formatMismatchError(a.module, a.format, a.streamConfigurable, req.format))
 			return
 		}
-		sendErr(pw.done, nil)
+		// Reusing an already-open compatible handle is a successful explicit
+		// prewarm call: count it so the outcome is visible.
+		a.replyPrewarm(pw, nil)
 		return
 	}
 	if a.handle == nil && a.opening == nil {
 		if err := a.openBlockedError(now); err != nil {
-			sendErr(pw.done, err)
+			a.replyPrewarm(pw, err)
 			return
 		}
 	}
@@ -180,6 +219,25 @@ func (a *outputArbiter) handlePrewarm(req arbRequest) {
 	pw.admittedAt = now
 	a.nextSeq++
 	a.prewarms = append(a.prewarms, pw)
+}
+
+func (a *outputArbiter) handleAbandonPrewarm(req arbRequest) {
+	pw := req.prewarm
+	if pw == nil {
+		return
+	}
+	pw.cancelled.Store(true)
+	for i, q := range a.prewarms {
+		if q == pw {
+			copy(a.prewarms[i:], a.prewarms[i+1:])
+			a.prewarms[len(a.prewarms)-1] = nil
+			a.prewarms = a.prewarms[:len(a.prewarms)-1]
+			break
+		}
+	}
+	if pw.abandonAck != nil {
+		close(pw.abandonAck)
+	}
 }
 
 func (a *outputArbiter) handleWrite(req arbRequest) {
@@ -208,14 +266,13 @@ func (a *outputArbiter) handleWrite(req arbRequest) {
 		sendReply(req.reply, arbReply{err: errLeaseInvalid})
 		return
 	}
-	op := &deviceOp{
-		kind:   execWrite,
-		handle: a.handle,
-		ctx:    l.ctx,
-		chunk:  req.chunk,
-		lease:  l,
-		reply:  req.reply,
-	}
+	op := a.allocDeviceOp()
+	op.kind = execWrite
+	op.handle = a.handle
+	op.ctx = l.ctx
+	op.chunk = req.chunk
+	op.lease = l
+	op.reply = req.reply
 	a.opQueue = append(a.opQueue, op)
 }
 
@@ -245,13 +302,12 @@ func (a *outputArbiter) handleDrain(req arbRequest) {
 		sendReply(req.reply, arbReply{err: errLeaseInvalid})
 		return
 	}
-	op := &deviceOp{
-		kind:   execDrain,
-		handle: a.handle,
-		ctx:    l.ctx,
-		lease:  l,
-		reply:  req.reply,
-	}
+	op := a.allocDeviceOp()
+	op.kind = execDrain
+	op.handle = a.handle
+	op.ctx = l.ctx
+	op.lease = l
+	op.reply = req.reply
 	a.opQueue = append(a.opQueue, op)
 }
 
@@ -283,14 +339,13 @@ func (a *outputArbiter) handleCancel(req arbRequest) {
 		ctx, cancel = context.WithTimeout(context.Background(), residualCancelTimeout)
 	}
 	l.terminalDone = true
-	op := &deviceOp{
-		kind:      execCancel,
-		handle:    a.handle,
-		ctx:       ctx,
-		lease:     l,
-		reply:     req.reply,
-		ctxCancel: cancel,
-	}
+	op := a.allocDeviceOp()
+	op.kind = execCancel
+	op.handle = a.handle
+	op.ctx = ctx
+	op.lease = l
+	op.reply = req.reply
+	op.ctxCancel = cancel
 	a.opQueue = append(a.opQueue, op)
 }
 
@@ -299,6 +354,8 @@ func (a *outputArbiter) handleRelease(req arbRequest) {
 	if l == nil {
 		return
 	}
+	// Sample optional device health off the hot Write path on lease release.
+	a.sampleUnderrunsLocked()
 	l.released = true
 	if l.revoked {
 		return
@@ -325,12 +382,7 @@ func (a *outputArbiter) handleClose(req arbRequest) {
 		}
 		a.waiters = nil
 	}
-	if len(a.prewarms) > 0 {
-		for _, pw := range a.prewarms {
-			sendErr(pw.done, ErrShutdown)
-		}
-		a.prewarms = nil
-	}
+	a.settlePrewarms(ErrShutdown)
 }
 
 func (a *outputArbiter) handleOpCtxDone() {
@@ -364,11 +416,12 @@ func (a *outputArbiter) handleWedgeTimeout() {
 	// executor cannot run them until the stuck call returns (or never), and
 	// every caller should fail fast with ErrSinkStuck instead of blocking on
 	// STOP/root-context cancellation or Shutdown.
-	if a.curOp != nil && a.curOp.reply != nil {
+	if a.curOp != nil && a.curOp.reply != nil &&
+		atomic.CompareAndSwapInt32(&a.curOp.replied, 0, 1) {
 		sendReply(a.curOp.reply, arbReply{err: ErrSinkStuck})
 	}
 	for _, op := range a.opQueue {
-		if op.reply != nil {
+		if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
 			sendReply(op.reply, arbReply{err: ErrSinkStuck})
 		}
 		if op.kind == execClose && op.onClose != nil {
@@ -385,16 +438,14 @@ func (a *outputArbiter) handleWedgeTimeout() {
 			op.lease.terminalDone = true
 			op.lease.cancelQueued = false
 		}
+		a.releaseDeviceOp(op)
 	}
-	a.opQueue = nil
+	a.opQueue = a.opQueue[:0]
 	for _, w := range a.waiters {
 		sendReply(w.done, arbReply{err: ErrSinkStuck})
 	}
 	a.waiters = nil
-	for _, pw := range a.prewarms {
-		sendErr(pw.done, ErrSinkStuck)
-	}
-	a.prewarms = nil
+	a.settlePrewarms(ErrSinkStuck)
 }
 
 func (a *outputArbiter) handleDeviceResult(err error) {
@@ -433,6 +484,11 @@ func (a *outputArbiter) completeDeviceOp(op *deviceOp, err error) {
 	if op.ctxCancel != nil {
 		op.ctxCancel()
 	}
+	replyIfUnanswered := func() {
+		if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
+			sendReply(op.reply, arbReply{err: err})
+		}
+	}
 	switch op.kind {
 	case execWrite:
 		if l := op.lease; l != nil {
@@ -445,7 +501,7 @@ func (a *outputArbiter) completeDeviceOp(op *deviceOp, err error) {
 				a.markHandleBrokenLocked(err)
 			}
 		}
-		sendReply(op.reply, arbReply{err: err})
+		replyIfUnanswered()
 	case execDrain:
 		if l := op.lease; l != nil {
 			l.terminalDone = true
@@ -453,7 +509,7 @@ func (a *outputArbiter) completeDeviceOp(op *deviceOp, err error) {
 				a.markHandleBrokenLocked(err)
 			}
 		}
-		sendReply(op.reply, arbReply{err: err})
+		replyIfUnanswered()
 	case execCancel:
 		if l := op.lease; l != nil {
 			l.terminalDone = true
@@ -466,12 +522,13 @@ func (a *outputArbiter) completeDeviceOp(op *deviceOp, err error) {
 				a.markHandleBrokenLocked(err)
 			}
 		}
-		sendReply(op.reply, arbReply{err: err})
+		replyIfUnanswered()
 	case execClose:
 		if op.onClose != nil {
 			op.onClose(err)
 		}
 	}
+	a.releaseDeviceOp(op)
 }
 
 func isCtxCancel(err error) bool {
@@ -480,8 +537,7 @@ func isCtxCancel(err error) bool {
 
 func (a *outputArbiter) pumpDeviceOps() {
 	for a.curOp == nil && len(a.opQueue) > 0 {
-		op := a.opQueue[0]
-		a.opQueue = a.opQueue[1:]
+		op := a.popQueuedDeviceOp()
 		if op.lease != nil && !op.internal {
 			terminalConflict := op.lease.terminalDone && op.kind != execCancel
 			if op.lease.revoked || op.lease.released || terminalConflict {
@@ -489,17 +545,23 @@ func (a *outputArbiter) pumpDeviceOps() {
 				if !op.lease.revoked {
 					err = errLeaseInvalid
 				}
-				sendReply(op.reply, arbReply{err: err})
+				if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
+					sendReply(op.reply, arbReply{err: err})
+				}
 				if op.ctxCancel != nil {
 					op.ctxCancel()
 				}
+				a.releaseDeviceOp(op)
 				continue
 			}
 			if (op.kind == execWrite || op.kind == execDrain) && op.ctx != nil && op.ctx.Err() != nil {
-				sendReply(op.reply, arbReply{err: op.ctx.Err()})
+				if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
+					sendReply(op.reply, arbReply{err: op.ctx.Err()})
+				}
 				if op.ctxCancel != nil {
 					op.ctxCancel()
 				}
+				a.releaseDeviceOp(op)
 				continue
 			}
 		}
@@ -507,7 +569,7 @@ func (a *outputArbiter) pumpDeviceOps() {
 			op.lease.writeAttempted = true
 		}
 		a.curOp = op
-		done := make(chan error, 1)
+		done := a.execResult
 		a.curDone = done
 		if op.kind == execClose {
 			// Close() takes no context; bound it with the same teardown budget
@@ -523,7 +585,7 @@ func (a *outputArbiter) pumpDeviceOps() {
 		} else {
 			a.curCtxDone = nil
 		}
-		a.execCh <- execCmd{kind: op.kind, handle: op.handle, ctx: op.ctx, chunk: op.chunk, done: done}
+		a.execCh <- execCmd{kind: op.kind, handle: op.handle, ctx: op.ctx, chunk: op.chunk, done: done, op: op}
 		return
 	}
 }
@@ -569,14 +631,13 @@ func (a *outputArbiter) queueResidualCancel(l *sinkLease) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), residualCancelTimeout)
-	op := &deviceOp{
-		kind:      execCancel,
-		handle:    h,
-		ctx:       ctx,
-		lease:     l,
-		internal:  true,
-		ctxCancel: cancel,
-	}
+	op := a.allocDeviceOp()
+	op.kind = execCancel
+	op.handle = h
+	op.ctx = ctx
+	op.lease = l
+	op.internal = true
+	op.ctxCancel = cancel
 	a.opQueue = append(a.opQueue, op)
 }
 
@@ -590,10 +651,16 @@ func (a *outputArbiter) rejectQueuedLeaseOps(l *sinkLease) {
 			if op.ctxCancel != nil {
 				op.ctxCancel()
 			}
-			sendReply(op.reply, arbReply{err: context.Canceled})
+			if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
+				sendReply(op.reply, arbReply{err: context.Canceled})
+			}
+			a.releaseDeviceOp(op)
 			continue
 		}
 		kept = append(kept, op)
+	}
+	for i := len(kept); i < len(a.opQueue); i++ {
+		a.opQueue[i] = nil
 	}
 	a.opQueue = kept
 }
@@ -619,6 +686,7 @@ func (a *outputArbiter) initiatePreempt(l *sinkLease) {
 }
 
 func (a *outputArbiter) settle() {
+	a.prunePrewarmsLocked()
 	for i := 0; i < 64; i++ {
 		if a.closed {
 			return
@@ -680,7 +748,10 @@ func (a *outputArbiter) progressOnce() bool {
 	return false
 }
 
-func (a *outputArbiter) hasWaitersOrPrewarms() bool { return len(a.waiters) > 0 || len(a.prewarms) > 0 }
+func (a *outputArbiter) hasWaitersOrPrewarms() bool {
+	a.prunePrewarmsLocked()
+	return len(a.waiters) > 0 || len(a.prewarms) > 0
+}
 
 func (a *outputArbiter) grantNext() bool {
 	now := a.now()
@@ -694,13 +765,36 @@ func (a *outputArbiter) grantNext() bool {
 			sendReply(w.done, arbReply{err: err})
 			continue
 		}
+		kept = append(kept, w)
+	}
+	// Clear tail references for GC.
+	for i := len(kept); i < len(a.waiters); i++ {
+		a.waiters[i] = nil
+	}
+	a.waiters = kept
+	if len(a.waiters) == 0 {
+		return false
+	}
+	// An unused prewarmed handle that cannot serve a live waiter's channel
+	// count/encoding is discarded; the waiter stays queued for a normal lazy
+	// open at its own format (matching pre-prewarm behavior).
+	if a.prewarmedUnused {
+		for _, w := range a.waiters {
+			if a.shouldDropPrewarmFor(w.req.Format) {
+				a.dropPrewarmedHandleLocked()
+				// Report progress so settle pumps the queued Close op.
+				return true
+			}
+		}
+	}
+	kept = a.waiters[:0]
+	for _, w := range a.waiters {
 		if !formatCompatible(a.format, a.streamConfigurable, w.req.Format) {
 			sendReply(w.done, arbReply{err: formatMismatchError(a.module, a.format, a.streamConfigurable, w.req.Format)})
 			continue
 		}
 		kept = append(kept, w)
 	}
-	// Clear tail references for GC.
 	for i := len(kept); i < len(a.waiters); i++ {
 		a.waiters[i] = nil
 	}
@@ -720,8 +814,13 @@ func (a *outputArbiter) grantNext() bool {
 	}
 	w := a.waiters[best]
 	a.waiters = append(a.waiters[:best], a.waiters[best+1:]...)
+	a.prewarmedUnused = false
 	w.granted = true
-	ctx, cancel := context.WithCancel(w.ctx)
+	ctx := w.ctx
+	cancel := w.req.cancel
+	if cancel == nil {
+		ctx, cancel = context.WithCancel(w.ctx)
+	}
 	l := &sinkLease{
 		arb:       a,
 		req:       w.req,
@@ -785,7 +884,13 @@ func (a *outputArbiter) startOpenIfPossible() bool {
 	} else {
 		plugin, err = a.factory(a.module)
 		if err != nil {
-			a.handleOpenFailure(fmt.Errorf("dispatch: rebuild sink %q: %w", a.module, err))
+			ferr := fmt.Errorf("dispatch: rebuild sink %q: %w", a.module, err)
+			if !a.hasLiveWaiters() {
+				// Prewarm-only rebuild failure must not arm lazy backoff.
+				a.handlePrewarmOnlyOpenFailure(ferr, 0)
+			} else {
+				a.handleOpenFailure(ferr, 0)
+			}
 			return true
 		}
 	}
@@ -807,8 +912,10 @@ func (a *outputArbiter) startOpenIfPossible() bool {
 		// every later factory instance may be closed after a failed Open.
 		// Without a factory, configed is reused across attempts, so a failed
 		// Open must leave it open for the retry.
-		owned:    a.factory != nil,
-		resultCh: make(chan error, 1),
+		owned:       a.factory != nil,
+		startedAt:   time.Now(),
+		prewarmOnly: !a.hasLiveWaiters(),
+		resultCh:    make(chan error, 1),
 	}
 	a.opening = att
 	a.openTimer = time.NewTimer(a.openTimeout)
@@ -827,6 +934,9 @@ func (a *outputArbiter) startOpenIfPossible() bool {
 }
 
 func (a *outputArbiter) nextOpenFormat() (apitypes.PCMFormat, bool) {
+	a.prunePrewarmsLocked()
+	// A live SPEAK waiter always outranks prewarm for open-format selection;
+	// only fall back to a prewarm format when no live lease waiter exists.
 	var bestSeq uint64 = ^uint64(0)
 	var pcm apitypes.PCMFormat
 	found := false
@@ -839,6 +949,9 @@ func (a *outputArbiter) nextOpenFormat() (apitypes.PCMFormat, bool) {
 			pcm = w.req.Format
 			found = true
 		}
+	}
+	if found {
+		return pcm, true
 	}
 	for _, pw := range a.prewarms {
 		if pw.cancelled.Load() || pw.ctx.Err() != nil {
@@ -853,18 +966,100 @@ func (a *outputArbiter) nextOpenFormat() (apitypes.PCMFormat, bool) {
 	return pcm, found
 }
 
+func (a *outputArbiter) hasLiveWaiters() bool {
+	for _, w := range a.waiters {
+		if !w.cancelled.Load() && w.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// prunePrewarmsLocked drops cancelled or expired prewarm waiters so they do
+// not keep the arbiter from settling or trigger an Open for a dead caller.
+func (a *outputArbiter) prunePrewarmsLocked() {
+	if len(a.prewarms) == 0 {
+		return
+	}
+	kept := a.prewarms[:0]
+	for _, pw := range a.prewarms {
+		if pw.cancelled.Load() || pw.ctx.Err() != nil {
+			err := pw.ctx.Err()
+			if err == nil {
+				err = context.Canceled
+			}
+			sendErr(pw.done, err)
+			continue
+		}
+		kept = append(kept, pw)
+	}
+	for i := len(kept); i < len(a.prewarms); i++ {
+		a.prewarms[i] = nil
+	}
+	a.prewarms = kept
+}
+
+// prewarmAborted reports an error that means the prewarm was stopped by
+// shutdown/cancellation rather than by a real device/open/format outcome.
+// Aborted prewarms return the error to the caller but are not recorded as
+// result="fail" so a clean operational shutdown does not report a failure.
+func prewarmAborted(err error) bool {
+	return errors.Is(err, ErrShutdown) || errors.Is(err, context.Canceled)
+}
+
+// replyPrewarm finishes a prewarm request that was answered immediately
+// (resolved without waiting for an Open) and records its outcome.
+func (a *outputArbiter) replyPrewarm(pw *prewarmWaiter, err error) {
+	if pw == nil {
+		return
+	}
+	if pw.cancelled.Load() || pw.ctx.Err() != nil {
+		sendErr(pw.done, err)
+		return
+	}
+	if err == nil {
+		a.metrics.SinkPrewarmOK()
+	} else if !prewarmAborted(err) {
+		a.metrics.SinkPrewarmFail()
+	}
+	sendErr(pw.done, err)
+}
+
+// settlePrewarm finishes one queued prewarm waiter and records its outcome.
+func (a *outputArbiter) settlePrewarm(pw *prewarmWaiter, err error) {
+	if pw == nil || pw.cancelled.Load() || pw.ctx.Err() != nil {
+		return
+	}
+	if err == nil {
+		a.metrics.SinkPrewarmOK()
+	} else if !prewarmAborted(err) {
+		a.metrics.SinkPrewarmFail()
+	}
+	sendErr(pw.done, err)
+}
+
+func (a *outputArbiter) settlePrewarms(err error) {
+	if len(a.prewarms) == 0 {
+		return
+	}
+	for _, pw := range a.prewarms {
+		a.settlePrewarm(pw, err)
+	}
+	for i := range a.prewarms {
+		a.prewarms[i] = nil
+	}
+	a.prewarms = nil
+}
+
 func (a *outputArbiter) failAllWaiters(err error) {
 	for _, w := range a.waiters {
 		sendReply(w.done, arbReply{err: err})
 	}
 	a.waiters = nil
-	for _, pw := range a.prewarms {
-		sendErr(pw.done, err)
-	}
-	a.prewarms = nil
+	a.settlePrewarms(err)
 }
 
-func (a *outputArbiter) handleOpenFailure(err error) {
+func (a *outputArbiter) handleOpenFailure(err error, dur time.Duration) {
 	a.metrics.SinkOpenFail()
 	a.failures++
 	wait := a.backoff(a.failures)
@@ -874,8 +1069,39 @@ func (a *outputArbiter) handleOpenFailure(err error) {
 		slog.String("module", a.module),
 		slog.Int("failures", a.failures),
 		slog.Duration("retry_in", wait),
+		slog.Float64("duration_ms", durationMillis(dur)),
 		slog.String("err", err.Error()))
 	a.failAllWaiters(a.lastErr)
+}
+
+// handlePrewarmOnlyOpenFailure handles an Open failure/timeout for an attempt
+// that had no live lease waiter. It counts the failed open and prewarm, logs
+// a WARN and fails pending prewarm waiters, but deliberately leaves the lazy
+// open backoff state (failures/nextTry/lastErr) untouched so the next SPEAK
+// starts its own Open immediately.
+func (a *outputArbiter) handlePrewarmOnlyOpenFailure(err error, dur time.Duration) {
+	wrapped := fmt.Errorf("dispatch: open sink %q: %w", a.module, err)
+	if prewarmAborted(err) {
+		// Shutdown/cancellation aborted the attempt; it is not a device/open
+		// failure, so do not raise sink_opens_fail_total or a WARN.
+		a.logger.Info("sink open stopped during shutdown",
+			slog.String("module", a.module),
+			slog.Float64("duration_ms", durationMillis(dur)),
+			slog.String("err", err.Error()))
+		a.settlePrewarms(wrapped)
+		return
+	}
+	a.metrics.SinkOpenFail()
+	a.logger.Warn("sink open failed",
+		slog.String("module", a.module),
+		slog.Float64("duration_ms", durationMillis(dur)),
+		slog.Bool("prewarm_only", true),
+		slog.String("err", err.Error()))
+	a.settlePrewarms(wrapped)
+}
+
+func durationMillis(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
 }
 
 func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
@@ -887,6 +1113,8 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 		stopTimer(a.openTimer)
 		a.openTimer = nil
 	}
+	dur := time.Since(att.startedAt)
+	a.metrics.ObserveSinkOpen(dur)
 	if err != nil {
 		// Open has returned and no other call can be live on this instance.
 		// Queue the discard Close on the executor (not a detached goroutine)
@@ -898,7 +1126,13 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 		if att.plugin != nil && att.owned {
 			a.enqueueDiscardClose(att.plugin)
 		}
-		a.handleOpenFailure(err)
+		if a.closing || (att.prewarmOnly && !a.hasLiveWaiters()) {
+			// A prewarm-only (or shutdown) failure must not poison the lazy
+			// first-open path with backoff state.
+			a.handlePrewarmOnlyOpenFailure(err, dur)
+			return
+		}
+		a.handleOpenFailure(err, dur)
 		return
 	}
 	a.metrics.SinkOpenOK()
@@ -908,7 +1142,10 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 	a.handle = att.plugin
 	a.format = att.pcm
 	a.streamConfigurable = att.plugin.SupportsStreamConfigurable()
+	a.prewarmedUnused = att.prewarmOnly
 	a.achieved = att.plugin.Info().Achieved
+	a.lastUnderruns = 0
+	a.startHealthTickerLocked()
 	sc := a.streamConfigurable
 	achieved := a.achieved
 	a.logger.Info("sink opened",
@@ -920,6 +1157,7 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 		slog.Int("channels", achieved.Channels),
 		slog.Bool("stream_configurable", sc),
 		slog.Bool("backend_resample", achieved.BackendResample),
+		slog.Float64("duration_ms", durationMillis(dur)),
 	)
 	if achieved.SampleRate != 0 && achieved.SampleRate != att.openCfg.Format.SampleRate {
 		a.logger.Warn("sink achieved rate differs from requested; backend or sink resampling",
@@ -934,10 +1172,10 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 			continue
 		}
 		if !formatCompatible(a.format, a.streamConfigurable, pw.format) {
-			sendErr(pw.done, formatMismatchError(a.module, a.format, a.streamConfigurable, pw.format))
+			a.settlePrewarm(pw, formatMismatchError(a.module, a.format, a.streamConfigurable, pw.format))
 			continue
 		}
-		sendErr(pw.done, nil)
+		a.settlePrewarm(pw, nil)
 	}
 	a.prewarms = nil
 }
@@ -956,9 +1194,16 @@ func (a *outputArbiter) handleOpenTimeout() {
 		stopTimer(a.openTimer)
 		a.openTimer = nil
 	}
+	// Observe the timed-out attempt once; a late completion is not observed.
+	a.metrics.ObserveSinkOpen(a.openTimeout)
 	a.lateOpens++
 	a.lateAt = a.now()
-	a.handleOpenFailure(fmt.Errorf("open timed out after %s: %w", a.openTimeout, context.DeadlineExceeded))
+	timeoutErr := fmt.Errorf("open timed out after %s: %w", a.openTimeout, context.DeadlineExceeded)
+	if a.closing || (att.prewarmOnly && !a.hasLiveWaiters()) {
+		a.handlePrewarmOnlyOpenFailure(timeoutErr, a.openTimeout)
+	} else {
+		a.handleOpenFailure(timeoutErr, a.openTimeout)
+	}
 	go func(att *sinkOpenAttempt) {
 		err := <-att.resultCh
 		res := lateOpenResult{attempt: att, err: err}
@@ -1012,16 +1257,16 @@ func (a *outputArbiter) enqueueDiscardClose(plugin apisink.Plugin) {
 	if plugin == nil {
 		return
 	}
-	a.opQueue = append(a.opQueue, &deviceOp{
-		kind:   execClose,
-		handle: plugin,
-		ctx:    context.Background(),
-		onClose: func(err error) {
-			if err != nil {
-				a.logger.Debug("discarded sink close", slog.String("module", a.module), slog.String("err", err.Error()))
-			}
-		},
-	})
+	op := a.allocDeviceOp()
+	op.kind = execClose
+	op.handle = plugin
+	op.ctx = context.Background()
+	op.onClose = func(err error) {
+		if err != nil {
+			a.logger.Debug("discarded sink close", slog.String("module", a.module), slog.String("err", err.Error()))
+		}
+	}
+	a.opQueue = append(a.opQueue, op)
 }
 
 func (a *outputArbiter) handleCloseDeadline() {
@@ -1034,10 +1279,21 @@ func (a *outputArbiter) scheduleHandleClose() {
 	if a.handle == nil {
 		return
 	}
+	// Flush the final optional device-health delta before detaching the handle
+	// so shutdown/close snapshots include the last sampled underruns.
+	a.sampleUnderrunsLocked()
+	prevUnderruns := a.lastUnderruns
+	var diag apisink.Diagnostics
+	if d, ok := a.handle.(apisink.Diagnostics); ok {
+		diag = d
+	}
+	a.stopHealthTickerLocked()
+	a.lastUnderruns = 0
 	h := a.handle
 	a.handle = nil
 	a.format = apitypes.PCMFormat{}
 	a.streamConfigurable = false
+	a.prewarmedUnused = false
 	a.broken = false
 	a.brokenCause = nil
 	a.handleClosing = true
@@ -1049,24 +1305,56 @@ func (a *outputArbiter) scheduleHandleClose() {
 	}
 	a.closeTimer = time.NewTimer(a.closeDeadline.Sub(a.now()))
 	module := a.module
-	a.opQueue = append(a.opQueue, &deviceOp{
-		kind:   execClose,
-		handle: h,
-		ctx:    context.Background(),
-		onClose: func(err error) {
-			if a.closeGen == gen {
-				a.handleClosing = false
-				if a.closeTimer != nil {
-					stopTimer(a.closeTimer)
-					a.closeTimer = nil
-				}
+	op := a.allocDeviceOp()
+	op.kind = execClose
+	op.handle = h
+	op.ctx = context.Background()
+	op.onClose = func(err error) {
+		// Some sinks (notably JACK's monitor) drain their final device
+		// xrun counter inside Close; sample once after Close so the final
+		// shutdown/close delta is not lost from sink_underruns_total.
+		if diag != nil {
+			if cur := diag.Underruns(); cur > prevUnderruns {
+				a.metrics.SinkUnderrunsAdd(cur - prevUnderruns)
 			}
-			if err != nil {
-				a.closeErrors = append(a.closeErrors, fmt.Errorf("dispatch: close sink %q: %w", module, err))
-				a.logger.Error("dispatch: sink close", slog.String("module", module), slog.String("err", err.Error()))
+		}
+		if a.closeGen == gen {
+			a.handleClosing = false
+			if a.closeTimer != nil {
+				stopTimer(a.closeTimer)
+				a.closeTimer = nil
 			}
-		},
-	})
+		}
+		if err != nil {
+			a.closeErrors = append(a.closeErrors, fmt.Errorf("dispatch: close sink %q: %w", module, err))
+			a.logger.Error("dispatch: sink close", slog.String("module", module), slog.String("err", err.Error()))
+		}
+	}
+	a.opQueue = append(a.opQueue, op)
+}
+
+// shouldDropPrewarmFor reports whether the current handle is an unused
+// prewarmed handle whose channel count or sample encoding cannot serve req.
+// A mismatching rate on a non-stream-configurable handle keeps its existing
+// format-mismatch error (explicit PrewarmSink semantics).
+func (a *outputArbiter) shouldDropPrewarmFor(req apitypes.PCMFormat) bool {
+	if !a.prewarmedUnused || a.handle == nil {
+		return false
+	}
+	return a.format.Channels != req.Channels || a.format.SampleFormat != req.SampleFormat
+}
+
+// dropPrewarmedHandleLocked discards an unused prewarmed handle so the next
+// live request opens lazily at its own format.
+func (a *outputArbiter) dropPrewarmedHandleLocked() {
+	if a.handle == nil || !a.prewarmedUnused {
+		return
+	}
+	a.logger.Info("dispatch: discarding prewarmed sink handle incompatible with request format",
+		slog.String("module", a.module),
+		slog.String("opened_format", a.format.String()),
+		slog.Bool("stream_configurable", a.streamConfigurable))
+	a.scheduleHandleClose()
 }
 
 func (a *outputArbiter) markHandleBrokenLocked(cause error) {
@@ -1083,10 +1371,52 @@ func (a *outputArbiter) markHandleBrokenLocked(cause error) {
 		slog.String("module", a.module), slog.String("err", errStr))
 }
 
+func (a *outputArbiter) startHealthTickerLocked() {
+	if a.healthTicker != nil {
+		return
+	}
+	// Only sinks implementing the optional Diagnostics extension need the
+	// periodic underrun poll; keeping the ticker nil for all other sinks
+	// removes an always-live channel/timer from the control select loop and a
+	// per-second wakeup.
+	if _, ok := a.handle.(apisink.Diagnostics); !ok {
+		return
+	}
+	a.healthTicker = time.NewTicker(underrunPollInterval)
+}
+
+func (a *outputArbiter) stopHealthTickerLocked() {
+	if a.healthTicker != nil {
+		a.healthTicker.Stop()
+		a.healthTicker = nil
+	}
+}
+
+// sampleUnderrunsLocked polls the active handle's optional Diagnostics
+// interface off the hot Write path and records only positive deltas against
+// the per-handle baseline. lastUnderruns is reset on every new handle.
+func (a *outputArbiter) sampleUnderrunsLocked() {
+	if a.handle == nil {
+		return
+	}
+	d, ok := a.handle.(apisink.Diagnostics)
+	if !ok {
+		return
+	}
+	cur := d.Underruns()
+	if cur > a.lastUnderruns {
+		a.metrics.SinkUnderrunsAdd(cur - a.lastUnderruns)
+	}
+	a.lastUnderruns = cur
+}
+
 func (a *outputArbiter) finalizeClose() {
 	if a.closed {
 		return
 	}
+	a.sampleUnderrunsLocked()
+	a.stopHealthTickerLocked()
+	a.lastUnderruns = 0
 	if a.openTimer != nil {
 		stopTimer(a.openTimer)
 		a.openTimer = nil
