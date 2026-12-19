@@ -364,12 +364,17 @@ func (e *piperEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		PluginVersion:  pluginVersion,
 		LibraryVersion: e.libVersion,
 		Caps: &enginev1.Capabilities{
-			SupportsCancel:     true,
-			SupportsIndexMarks: false, // VITS has no SSML mark surface
-			SupportsSsml:       false, // plain text in, plain text synthesised
-			SupportsProgress:   false,
-			ReentrantSynthesis: false, // sherpa OfflineTts not documented concurrent-safe
-			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+			SupportsCancel:       true,
+			SupportsIndexMarks:   false, // VITS has no SSML mark surface
+			SupportsSsml:         false, // plain text in, plain text synthesised
+			SupportsProgress:     false,
+			ReentrantSynthesis:   false, // sherpa OfflineTts not documented concurrent-safe
+			SharingMode:          enginev1.SharingMode_SHARING_SHARED,
+			SupportsPunctuation:  false,
+			SupportsCapLetRecogn: false,
+			SupportsPitchRange:   false,
+			SupportsVoiceType:    false, // catalogue has no gender metadata
+			SupportsSpelling:     false,
 		},
 		DefaultFormat: enginev1.PCMFormat_PCM_S16LE,
 		// v2.0.3 (Bug #6): report the plugin's per-config defaults so voicegod's
@@ -600,7 +605,10 @@ func (e *piperEngine) serveCmd(cmd *synthCmd) {
 	// the request bytes. Common case (plain text) returns the original string
 	// with no allocation.
 	cleanText := sanitizeForPiper(cmd.req.GetText())
+	cleanText = piperKindText(cleanText, int32(cmd.req.GetKind()))
 	cmd.trace.stage(e.logger, "sanitize_done")
+	e.warner.warnRequestParams(e.logger, cmd.req.GetPunctuation(), cmd.req.GetCapLetRecogn(),
+		cmd.req.GetPitchRange(), cmd.req.GetVoiceType(), cmd.req.GetSpelling())
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -609,11 +617,24 @@ func (e *piperEngine) serveCmd(cmd *synthCmd) {
 	defer e.disarmCancel(cmd)
 
 	voice := cmd.req.GetVoice()
+	// G5 precedence: explicit voice > voice_type > language default > plugin
+	// default. Piper has no gender metadata so voice_type is unsupported and
+	// no-op (warned above); when no explicit voice arrives, honour the request
+	// language with the catalogue's per-language default before falling back to
+	// the plugin's configured default (which may be an English voice).
+	if voice == "" {
+		if lang := cmd.req.GetLanguage(); lang != "" {
+			if vs := e.catalog.listVoices(lang); len(vs) > 0 {
+				voice = vs[0].GetName()
+			}
+		}
+	}
 	if voice == "" {
 		voice = e.cfg.defaultVoice
 	}
 	if voice == "" {
-		// No request voice, no config default — pick the first catalogue voice.
+		// No request voice, no language match, no config default — pick the
+		// first catalogue voice.
 		all := e.catalog.listVoices("")
 		if len(all) == 0 {
 			cmd.done <- fmt.Errorf("%w: catalogue empty", ErrModelNotFound)
