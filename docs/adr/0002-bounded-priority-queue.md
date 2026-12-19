@@ -1,15 +1,16 @@
 # ADR-0002: Bounded per-triple priority queue, overflow and preemption semantics
 
-- **Status:** Proposed
+- **Status:** Accepted (implemented with Amendment 1)
 - **Date:** 2026-12-19
 - **Deciders:** architect (proposal for orchestrator/owner approval)
 - **Supersedes:** None
-- **Related:** ADR-0001 (output sink ownership and arbiter); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
+- **Related:** ADR-0001 (output sink ownership and arbiter); ADR-0006 (optional sink device events); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
 
 ## 0. Changelog
 
 - 2026-12-19 — Proposed. Fixes the effective queue bound, defines lane priority with aging, overflow behavior, per-triple preemption, STOP/CANCEL interaction, and the 225/701/702/703 ordering contract; records upstream speech-dispatcher `resolve_priorities` evidence and the intentional differences.
 - 2026-12-19 — Amendment 1 (§6): `STOP` is active-only and leaves queues intact; `CANCEL` is active + queued and retires the worker. Supersedes the old "STOP/CANCEL effect on queues" bullets and related rows; original text kept below for history.
+- 2026-12-20 — Accepted; implementation status recorded. The single bounded queue, aging, per-triple preemption, 225 barrier and scoped STOP/CANCEL (with Amendment 1) landed in `internal/dispatch`; see `docs/ARCHITECTURE_V2.md` "Dispatch queue and ordering status" and `docs/WIRE_DIVERGENCES.md` §3. Equal-priority `TEXT`/`NOTIFICATION` preemption remains gated on `BLOCK` grouping (G7, deferred). File/line anchors in §1 and §6 record the pre-implementation tree when those sections were written; the current implementation is in `internal/dispatch/{arbiter,arbiter_control,triple,dispatch}.go`.
 
 ## 1. Context
 
@@ -41,7 +42,7 @@ Priority lanes (`internal/types/types.go:13-21`) only reorder what happens to ha
 - Triple = `(ClientID, Engine, Voice)` (`internal/dispatch/dispatch.go:44-48`). Different triples are independent workers and may synthesise concurrently; output contention is arbitrated separately by the output arbiter (ADR-0001).
 - STOP/CANCEL must remain non-blocking for the session read loop; EventSink callbacks must not block (`internal/dispatch/dispatch.go:92-102`).
 - Queue depth is a user-visible backpressure contract: overflow must be an explicit synchronous error, never a silent drop.
-- Go toolchain is 1.24.4 now; `testing/synctest` is available after the Go 1.25/1.26 upgrade (see `docs/reports/2026-12-19-architect-go-upgrade-window.md`).
+- Go toolchain is 1.26.12 as of 2026-12-20 (1.24.4 when this ADR was written); `testing/synctest` is available (see `docs/reports/2026-12-19-architect-go-upgrade-window.md`).
 
 ## 2. Decision
 
