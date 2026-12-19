@@ -169,10 +169,19 @@ func (c EngineCatalogSnapshot) hasVoice(name, lang string) bool {
 		}
 		return false
 	}
-	normLang := types.NormalizeLanguageTag(lang)
 	if c.VoiceLangsByName != nil {
 		langs, ok := c.VoiceLangsByName[name]
 		if !ok {
+			return false
+		}
+		// Exact-match fast path: the catalog key already matches the requested
+		// tag verbatim, so no canonicalisation is needed (the result would be
+		// identical to the normalised lookup below).
+		if _, ok := langs[lang]; ok {
+			return true
+		}
+		normLang := types.NormalizeLanguageTag(lang)
+		if normLang == "" {
 			return false
 		}
 		if _, ok := langs[normLang]; ok {
@@ -183,6 +192,10 @@ func (c EngineCatalogSnapshot) hasVoice(name, lang string) bool {
 				return true
 			}
 		}
+		return false
+	}
+	normLang := types.NormalizeLanguageTag(lang)
+	if normLang == "" {
 		return false
 	}
 	for _, v := range c.Voices {
@@ -205,11 +218,16 @@ func (c EngineCatalogSnapshot) hasLanguage(code string) bool {
 	if code == "" {
 		return false
 	}
-	norm := types.NormalizeLanguageTag(code)
-	if norm == "" {
-		return false
-	}
 	if c.LanguageSet != nil {
+		// Exact-match fast path: avoids canonicalisation when the catalog
+		// already carries the requested code verbatim.
+		if _, ok := c.LanguageSet[code]; ok {
+			return true
+		}
+		norm := types.NormalizeLanguageTag(code)
+		if norm == "" {
+			return false
+		}
 		if _, ok := c.LanguageSet[norm]; ok {
 			return true
 		}
@@ -221,6 +239,10 @@ func (c EngineCatalogSnapshot) hasLanguage(code string) bool {
 				return true
 			}
 		}
+		return false
+	}
+	norm := types.NormalizeLanguageTag(code)
+	if norm == "" {
 		return false
 	}
 	for _, l := range c.Languages {
