@@ -3,6 +3,8 @@ package main
 import (
 	"log/slog"
 	"sync/atomic"
+
+	enginev1 "voicego/pkg/api/engine/v1"
 )
 
 // Param mapping (D-V2-1): the plugin OWNS the SSIP-wire → native mapping;
@@ -94,7 +96,12 @@ func mapSignedFloatPiper(wire int32, minV, def, maxV float64) float64 {
 // journal. v2.0.4 removed the volume latch — volume is now supported via
 // plugin-side PCM gain, so it no longer warrants an unsupported-knob WARN.
 type unsupportedKnobWarner struct {
-	pitchWarned atomic.Bool
+	pitchWarned     atomic.Bool
+	punctuationWarn atomic.Bool
+	capLetWarn      atomic.Bool
+	pitchRangeWarn  atomic.Bool
+	voiceTypeWarn   atomic.Bool
+	spellingWarn    atomic.Bool
 }
 
 // warnIfSeen logs once-per-process for unsupported knobs that np reports
@@ -108,4 +115,54 @@ func (w *unsupportedKnobWarner) warnIfSeen(logger *slog.Logger, np piperNativePa
 		logger.Warn("piper: pitch parameter is not supported by sherpa-onnx OfflineTts (VITS bakes timbre); request value accepted as no-op",
 			"engine", engineName)
 	}
+}
+
+// warnRequestParams emits one-time-per-process warnings for SSIP per-request
+// parameters that piper/VITS cannot apply. Non-default values are accepted as
+// no-ops (the SSIP SET was already acknowledged by voicegod).
+func (w *unsupportedKnobWarner) warnRequestParams(logger *slog.Logger, punctuation, capLet string, pitchRange int32, voiceType string, spelling bool) {
+	if logger == nil {
+		return
+	}
+	if punctuation != "" && punctuation != "none" && w.punctuationWarn.CompareAndSwap(false, true) {
+		logger.Warn("piper: PUNCTUATION is not supported by sherpa-onnx OfflineTts; request value accepted as no-op",
+			"engine", engineName, "punctuation", punctuation)
+	}
+	if capLet != "" && capLet != "none" && w.capLetWarn.CompareAndSwap(false, true) {
+		logger.Warn("piper: CAP_LET_RECOGN is not supported by sherpa-onnx OfflineTts; request value accepted as no-op",
+			"engine", engineName, "cap_let_recogn", capLet)
+	}
+	if pitchRange != 0 && w.pitchRangeWarn.CompareAndSwap(false, true) {
+		logger.Warn("piper: PITCH_RANGE is not supported by sherpa-onnx OfflineTts; request value accepted as no-op",
+			"engine", engineName, "pitch_range", pitchRange)
+	}
+	if voiceType != "" && w.voiceTypeWarn.CompareAndSwap(false, true) {
+		logger.Warn("piper: VOICE_TYPE is not supported (piper catalogue has no gender metadata); request value accepted as no-op",
+			"engine", engineName, "voice_type", voiceType)
+	}
+	if spelling && w.spellingWarn.CompareAndSwap(false, true) {
+		logger.Warn("piper: SPELLING is not supported (rune pre-expansion would disrupt the phonemizer); request value accepted as no-op",
+			"engine", engineName)
+	}
+}
+
+// piperKindText maps a CHAR/KEY token to a speakable word for the piper text
+// pipeline (space → "space", tab → "tab", _ → "underscore", " → "double-quote").
+// SOUND_ICON and ordinary text pass through unchanged (the icon name is spoken).
+func piperKindText(text string, kind int32) string {
+	if kind != int32(enginev1.UtteranceKind_UTTERANCE_KIND_CHAR) &&
+		kind != int32(enginev1.UtteranceKind_UTTERANCE_KIND_KEY) {
+		return text
+	}
+	switch text {
+	case " ":
+		return "space"
+	case "\t":
+		return "tab"
+	case "_":
+		return "underscore"
+	case `"`:
+		return "double-quote"
+	}
+	return text
 }
