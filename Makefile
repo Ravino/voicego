@@ -80,10 +80,24 @@ GOVULNCHECK_VERSION ?= v1.11.0
 VULN_ARGS          ?= ./...
 SBOM_OUT           ?= $(CURDIR)/build/sbom/voicego.cdx.json
 
+# Release packaging (scripts/build_release.sh, scripts/release_check.sh,
+# scripts/gen_pgo.sh). Defaults: VERSION from `git describe --tags --always
+# --dirty`; ARCH=amd64; GOAMD64=v1 for broad Linux compatibility; UPX=1;
+# all four real engines required unless ALLOW_MISSING_ENGINES=1 (local
+# dry-run only). See scripts/README.md.
+RELEASE_VERSION    ?=
+RELEASE_ARCH       ?= amd64
+RELEASE_GOAMD64    ?= v1
+RELEASE_UPX        ?= 1
+RELEASE_PGO        ?= auto
+ALLOW_MISSING_ENGINES ?= 0
+RELEASE_ARTIFACT   ?=
+PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
+
 .PHONY: all build test race ctest real-headless-tests clean-tmp-regression \
         client-conformance fuzz-smoke bench bench-micro bench-e2e \
         bench-gate bench-compare bench-baseline vet lint fmt-check \
-        vuln sbom pgo gate \
+        vuln sbom pgo pgo-profile release release-check gate \
         systemd-units \
         real-prereqs real-prereq-tests \
         engine-espeak engine-espeak-real install-engine-espeak \
@@ -271,25 +285,50 @@ vuln:
 sbom:
 	@GO="$(GO)" "$(CURDIR)/scripts/gen_sbom.sh" "$(SBOM_OUT)"
 
-## pgo: print the manual Profile-Guided Optimization workflow for voicegod.
+## pgo: print the Profile-Guided Optimization workflow for voicegod.
 ## No default.pgo is committed by default: the available benchmark profiles
 ## use stub backends and a shared test host, so committing one would bake in
 ## unrepresentative, host-specific branch weights and perturb the committed
-## latency baselines. Generate/measure on a representative workload (and get
-## perf-engineer sign-off) before adding cmd/voicegod/default.pgo.
+## latency baselines. scripts/gen_pgo.sh automates profile generation for
+## optional release builds (scripts/build_release.sh PGO=1); two generations
+## differ run to run, so PGO stays optional (default PGO=auto uses
+## cmd/voicegod/default.pgo only if explicitly added).
 pgo:
 	@echo "voicego PGO: no default.pgo is committed (stub/host-specific profiles are not representative)."
+	@echo "Optional generated profile:"
+	@echo "  make pgo-profile             # scripts/gen_pgo.sh -> $(PGO_OUT)"
+	@echo "  PGO=1 scripts/build_release.sh   # generate + build voicegod with PGO"
 	@echo "Manual workflow when a representative profile is approved:"
 	@echo "  1. Collect a CPU profile under a representative workload (stub, no live daemons):"
 	@echo "       mkdir -p build/pgo"
-	@echo "       $(GO) test -cpuprofile build/pgo/voicegod.cpu -run '^\$$' \\"
-	@echo "           -bench 'BenchmarkE2EFirstChunkLatency' -benchtime=5s ./cmd/voicegod"
+	@echo "       scripts/gen_pgo.sh $(PGO_OUT)"
 	@echo "     or from a load-tested test daemon: fetch /debug/pprof/profile?seconds=30 into build/pgo/."
 	@echo "  2. Merge profiles into the main package (auto-used by -pgo=auto, the Go default):"
 	@echo "       $(GO) tool pprof -proto -output cmd/voicegod/default.pgo build/pgo/*.cpu"
 	@echo "  3. Rebuild and re-measure latency/throughput vs the existing baseline; commit"
 	@echo "     cmd/voicegod/default.pgo only with perf-engineer sign-off."
 	@echo "  Disable later with '$(GO) build -pgo=off' or by deleting the profile."
+
+## pgo-profile: generate a PGO profile for cmd/voicegod from its E2E benchmark
+## (scripts/gen_pgo.sh). Optional helper for release builds; not committed.
+pgo-profile:
+	GO="$(GO)" "$(CURDIR)/scripts/gen_pgo.sh" "$(PGO_OUT)"
+
+## release: build the release stage + tarball/.deb (scripts/build_release.sh).
+## Requires all four real engine prerequisites unless ALLOW_MISSING_ENGINES=1
+## for a local dry-run. Applies UPX (RELEASE_UPX=1 default).
+release:
+	GO="$(GO)" VERSION="$(RELEASE_VERSION)" ARCH="$(RELEASE_ARCH)" \
+	    GOAMD64="$(RELEASE_GOAMD64)" UPX="$(RELEASE_UPX)" PGO="$(RELEASE_PGO)" \
+	    ALLOW_MISSING_ENGINES="$(ALLOW_MISSING_ENGINES)" \
+	    "$(CURDIR)/scripts/build_release.sh"
+
+## release-check: verify a release artifact in an isolated temp prefix
+## (scripts/release_check.sh). Pass RELEASE_ARTIFACT=... or default to the
+## newest build/release/*.tar.gz. Never touches live paths; null sink only.
+release-check:
+	ALLOW_MISSING_ENGINES="$(ALLOW_MISSING_ENGINES)" \
+	    "$(CURDIR)/scripts/release_check.sh" $(RELEASE_ARTIFACT)
 
 ## systemd-units: static verification of contrib/systemd units + doc paths
 ## (scripts/check_systemd_units.sh; never starts a daemon or unit).
