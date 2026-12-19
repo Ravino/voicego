@@ -1,75 +1,119 @@
-# voicegod.service.hardened — restart-reliability drop-in template
+# voicegod.service.hardened — legacy compatibility filename.
 #
-# Drop-in upgrade for ~/.config/systemd/user/voicegod.service. It keeps the
-# restart and shutdown behaviour that matters for a rapid-restart desktop:
-#
-#   - KillMode=mixed + TimeoutStopSec=10 sends SIGTERM to voicegod, then
-#     SIGKILL to the whole cgroup (engine plugins included) so no orphan
-#     voicego-engine-* process survives a stop/restart.
-#   - Restart=on-failure + RestartSec=2s retries a crashed daemon.
-#   - The daemon itself owns socket hygiene: internal/transport/unix.go takes
-#     an exclusive flock on <socket>.lock, refuses a live socket, and removes
-#     only a stale socket left by a crashed process. There is deliberately no
-#     ExecStartPre pkill/rm/sleep here: killing by name can hit a live instance
-#     or a test daemon, and removing the socket path can unlink a running one.
-#   - Orphan cleanup after a SIGKILL is handled by the cgroup above; engine
-#     child-death signalling (Pdeathsig/process group) is core supervisor work.
+# The strict-sandbox profile and the restart-reliability profile are now the
+# same unit: install contrib/systemd/voicegod.service. This file is kept
+# identical to voicegod.service so existing copy/install instructions cannot
+# diverge; new installations should use voicegod.service directly.
 #
 # Install (user prefix, same layout as voicegod.service):
 #
 #   make install PREFIX=$HOME/.local
 #   mkdir -p ~/.config/voicego ~/.config/systemd/user
 #   cp configs/voicego.toml.example ~/.config/voicego/voicego.toml   # edit paths
-#   cp contrib/systemd/voicegod.service.hardened \
-#      ~/.config/systemd/user/voicegod.service
+#   cp contrib/systemd/voicegod.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now voicegod.service
 #
-# Verify:
+# Verify (static checks never start a service):
 #
+#   systemd-analyze --user verify ~/.config/systemd/user/voicegod.service
 #   systemctl --user status voicegod.service
 #   ls -la /run/user/$(id -u)/voicego/voicego.sock
 #   journalctl --user -u voicegod -f
-#
-# This profile intentionally uses minimal sandboxing (see the comment near
-# NoNewPrivileges). Use voicegod.service for the strict ProtectSystem profile.
 
 [Unit]
-Description=voicego v2 — SSIP-compatible TTS server (hardened restart profile)
+Description=VoiceGo SSIP-compatible speech server
 Documentation=https://github.com/evgeniynekrasov/voicego
+# systemd user manager has no sound.target; order after the user audio units
+# when they are present (ordering alone does not start them).
 After=pipewire.service wireplumber.service pipewire-pulse.service
+# Socket activation is opt-in: install contrib/systemd/voicegod-socket.conf as
+# ~/.config/systemd/user/voicegod.service.d/10-socket.conf, which adds
+# Requires=/After=voicegod.socket and RuntimeDirectoryPreserve=yes.
+StartLimitIntervalSec=120
+StartLimitBurst=10
 
 [Service]
-Type=simple
-
-# v2 takes `-config <path>` only; the legacy `-f -audio -log` flags are gone.
-# Config file name is voicego.toml (not voicegod.toml).
-ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
-
-# Stop semantics: SIGTERM to the main process, then SIGKILL to the whole
-# cgroup (engine plugins included) after TimeoutStopSec. No ExecStopPost rm:
-# the daemon unlinks its own socket on clean exit and the startup lock/stale
-# check handles a crash-left socket.
-KillMode=mixed
-TimeoutStopSec=10
-
-# Restart policy. on-failure retries a crashed voicegod.
+Type=notify
+NotifyAccess=main
+# The daemon pings WATCHDOG=1 every WatchdogSec/2 (15 s) while the accept
+# loops and at least one engine are healthy. See contrib/systemd/README.md.
+WatchdogSec=30s
+# Eager boot waits for engine handshake (30 s) + warmup (30 s) in parallel.
+TimeoutStartSec=120s
+# -shutdown-grace default is 5 s; 15 s leaves room for bounded teardown before
+# systemd sends SIGKILL to the cgroup (KillMode=mixed).
+TimeoutStopSec=15s
 Restart=on-failure
-RestartSec=2s
+RestartSec=1s
 SuccessExitStatus=0
 
-# State/runtime dirs exist for the daemon and match the service unit.
+# Matches `make install PREFIX=$HOME/.local` (voicegod in ~/.local/bin,
+# engines in ~/.local/libexec/voicego). Copy configs/voicego.toml.example to
+# ~/.config/voicego/voicego.toml and adjust its paths to your prefix; voicegod
+# also probes /etc/voicego/voicego.toml. v2 flags are only -config,
+# -shutdown-grace and -lint.
+ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
+
+# Engine plugins are children in this cgroup. mixed sends SIGTERM to voicegod
+# and SIGKILL to the whole cgroup after TimeoutStopSec, so plugin children are
+# always reaped without a kill-by-name pre-step.
+KillMode=mixed
+
+# RuntimeDirectory creates %t/voicego (0700) for the default socket
+#   $XDG_RUNTIME_DIR/voicego/voicego.sock
+# the instance lock <socket>.lock and the go-plugin socket directory
+# %t/voicego/plugins. StateDirectory creates ~/.local/state/voicego (0700),
+# the durable path for SIGUSR2 profile bundles (%S/voicego/profiles). Both are
+# listed in ReadWritePaths so they stay writable under ProtectSystem=strict.
 RuntimeDirectory=voicego
 RuntimeDirectoryMode=0700
 StateDirectory=voicego
 StateDirectoryMode=0700
 
-# Minimal sandbox: kept deliberately loose until the strict profile in
-# voicegod.service is re-verified against go-plugin engine spawning on the
-# target host. NoNewPrivileges is safe; RestrictRealtime=false lets JACK/RT
-# threads keep working when the user has RT limits.
+# Limits. The service is a systemd *user* unit, so these cannot exceed the
+# hard limits the user manager inherited (login/PAM limits). Paths that render
+# an invalid value or clamp it to the inherited hard limit are logged by
+# systemd; see contrib/systemd/README.md for the PAM and user@.service
+# profiles.
+# 8192 covers default max_connections=1000 on UNIX + TCP plus engine pipes and
+# sockets; raise together with ssip.limits if you need more.
+LimitNOFILE=8192
+# JACK ringbuffer + libjack internals; 64M is ample for normal period sizes.
+LimitMEMLOCK=64M
+# libjack needs to raise its callback thread to SCHED_FIFO (<= 95).
+LimitRTPRIO=95
+# Nice=0 (default). Do NOT set a negative Nice unless the user's RLIMIT_NICE
+# is raised; Go audio writer goroutines are not RT-scheduled anyway (the JACK
+# callback thread is).
+
+# Sandboxing. The daemon needs write access only to the runtime/state dirs
+# (plus read/execute for the binary, engine plugins, model files and config).
+# ProtectHome=read-only keeps ~/.local/bin, ~/.local/libexec/voicego and
+# ~/.local/share/voicego readable/executable; StateDirectory/ReadWritePaths
+# make the state dir writable. PrivateTmp stays false while piper's legacy
+# model path is /tmp/sherpapiper; move models to ~/.local/share/voicego/piper
+# and then set PrivateTmp=true. Engine stack/pprof dumps under /tmp are
+# best-effort only under this profile (use SIGUSR2 daemon profiles in
+# ~/.local/state/voicego/profiles instead).
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%S/voicego %t/voicego
+PrivateTmp=false
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+# Keep false: libjack sets its callback thread to SCHED_FIFO when allowed.
 RestrictRealtime=false
+
+# No MemoryMax/MemoryHigh here by default: engine plugin processes share this
+# cgroup (piper holds ~50 MiB per resident voice model), so a 512 MiB cap can
+# OOM-kill the whole speech stack. Add limits after measuring your engine set;
+# see contrib/systemd/voicegod-limits.conf.
+
+# Logging goes to stderr -> journald (`journalctl --user -u voicegod`).
+# There is no -log flag and no file log.
 
 [Install]
 WantedBy=default.target
