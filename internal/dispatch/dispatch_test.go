@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
@@ -69,9 +70,28 @@ func (f *fixture) shutdown(t *testing.T) {
 	t.Helper()
 	ctx, cancel := contextWithTimeout(t, 5*time.Second)
 	defer cancel()
-	if err := f.d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(f.d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
+}
+
+// shutdownDispatcher runs the post-split shutdown sequence tests need:
+// Shutdown (stop admission + join workers) followed by CloseSinks (close
+// arbiters/handles). Production main sequences them with engine shutdown in
+// between.
+func shutdownDispatcher(d *Dispatcher, ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := d.Shutdown(ctx)
+	cerr := d.CloseSinks(ctx)
+	if err != nil && cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	if err != nil {
+		return err
+	}
+	return cerr
 }
 
 // makeReq is a small helper for table-driven requests.
@@ -380,7 +400,7 @@ func TestShutdown(t *testing.T) {
 
 	ctx, cancel := contextWithTimeout(t, 5*time.Second)
 	defer cancel()
-	if err := f.d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(f.d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if got := f.d.activeTriples(); got != 0 {
@@ -389,7 +409,7 @@ func TestShutdown(t *testing.T) {
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 99, types.PriorityText, f.events)); !errors.Is(err, ErrShutdown) {
 		t.Fatalf("post-shutdown Enqueue err=%v want ErrShutdown", err)
 	}
-	if err := f.d.Shutdown(t.Context()); err != nil {
+	if err := shutdownDispatcher(f.d, t.Context()); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 }
@@ -436,7 +456,7 @@ func TestSinkReuse(t *testing.T) {
 	defer func() {
 		ctx, cancel := contextWithTimeout(t, 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	}()
 
 	events := dispatchtest.NewRecordingEvents(64)
