@@ -5,13 +5,14 @@
 **A modern, parallel, SSIP-compatible speech server in Go.**
 
 voicego is a text-to-speech (TTS) server that speaks the
-[speech-dispatcher](https://freebsoft.org/speechd) wire protocol (SSIP). Any
-existing libspeechd client — the [Orca](https://orca.gnome.org/) screen reader,
-`spd-say`, your own app — works unchanged: point it at voicego's socket and it
-just works. Under that familiar protocol, voicego runs each speech engine as an
-isolated subprocess, synthesizes independent voices in parallel, and adds
-optional mutual-TLS transport, a binary framing mode, and a direct JACK audio
-path.
+[speech-dispatcher](https://freebsoft.org/speechd) wire protocol (SSIP).
+Existing libspeechd clients — the [Orca](https://orca.gnome.org/) screen reader,
+`spd-say`, your own app — keep working: point them at voicego's socket, with
+behavioural divergences documented in
+[`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md). Under that familiar
+protocol, voicego runs each speech engine as an isolated subprocess,
+synthesizes independent voices in parallel, and adds optional mutual-TLS
+transport, a binary framing mode, and a direct JACK audio path.
 
 It is built for one job done well: **be the always-on voice of an accessibility
 setup** — a blind user's screen reader, a kiosk, an embedded a11y appliance —
@@ -30,6 +31,7 @@ where latency, reliability, and crash-isolation matter.
 - [Examples](#examples)
 - [The Orca add-on (contrib/orca)](#the-orca-add-on-contriborca)
 - [Writing your own engine plugin](#writing-your-own-engine-plugin)
+- [Scope, non-goals and roadmap](#scope-non-goals-and-roadmap)
 - [License](#license)
 - [Author &amp; contact](#author--contact)
 
@@ -45,25 +47,26 @@ voicego is a from-scratch Go implementation of a speech server with three goals:
 
 1. **Drop-in compatibility.** It implements SSIP, the protocol Orca and
    speech-dispatcher already speak. Switching is a matter of pointing the client
-   at a different socket; no client code changes.
+   at a different socket; no client code changes are needed. Behaviour that
+   deliberately differs from upstream speech-dispatcher is listed in
+   [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md).
 2. **True parallelism.** Modern machines have many cores. voicego dispatches
    each active `(client, engine, voice)` combination to its own worker, so
    independent utterances synthesize concurrently rather than queueing behind
    one global lock.
 3. **Isolation and safety.** Each speech engine (espeak-ng, RHVoice, piper, …)
-   runs as its **own subprocess**, supervised by voicego over gRPC. A crashing
-   or hanging engine degrades to "that one engine is unavailable" instead of
-   taking the whole speech server down.
+   runs as its **own subprocess**, supervised by voicego over gRPC with
+   process-group containment, sanitized environment and bounded restart/shutdown
+   budgets. A crashing or hanging engine degrades to "that one engine is
+   unavailable" instead of taking the whole speech server down.
 
-Note: the per-triple queue is currently a bounded input channel feeding five
-priority lanes; the fully bounded pending queue, aging and preemption are
-planned targets in [`docs/adr/0002-bounded-priority-queue.md`](docs/adr/0002-bounded-priority-queue.md).
-The shared output-sink handle is also being reworked under
-[`docs/adr/0001-output-sink-ownership.md`](docs/adr/0001-output-sink-ownership.md).
+The per-triple queue is bounded by `[server].queue_size` with lane aging and
+preemption (ADR-0002), and one per-module Output Arbiter owns each sink handle
+with per-utterance leases and device-loss recovery (ADR-0001, ADR-0006).
 
 The result is a speech server that stays responsive under fast navigation,
-survives an engine crash, and scales across cores — while every existing SSIP
-client keeps working.
+survives an engine crash, and scales across cores — while existing SSIP clients
+keep working.
 
 ---
 
@@ -76,20 +79,21 @@ wrong.
 
 | Capability | voicego |
 |---|---|
-| **Parallel synthesis** | One worker per `(client, engine, voice)` triple, with five priority lanes (IMPORTANT → MESSAGE → TEXT → NOTIFICATION → PROGRESS). Independent triples run concurrently. The fully bounded pending queue and preemption are planned in ADR-0002. |
-| **Engine crash isolation** | Engines are supervised subprocesses. A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, marks it dead, so later SPEAKs to that engine fail with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text). The server and other engines keep running. |
-| **Transports** | UNIX socket, TCP, and TCP wrapped in **mutual TLS** — selectable per transport. |
+| **Parallel synthesis** | One worker per `(client, engine, voice)` triple, with five priority lanes (IMPORTANT → MESSAGE → TEXT → NOTIFICATION → PROGRESS), a hard bounded pending queue, lane aging and per-triple preemption (ADR-0002). Independent triples run concurrently. |
+| **Engine crash isolation** | Engines are supervised subprocesses with process groups/`Pdeathsig`, bounded kills and a stability-window restart budget (ADR-0003). A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, marks it dead, so later SPEAKs to that engine fail with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text). |
+| **Transports** | UNIX socket, TCP, and **mutual TLS** wrapping (TLS 1.3, UNIX or TCP) — selectable per transport. Optional systemd socket activation for the UNIX transport (ADR-0004). |
 | **Wire framing** | Standard text SSIP, plus an optional **binary framing mode** auto-detected per connection (see [Features](#features)). |
-| **Audio output** | Pluggable sinks: `null`, `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. |
-| **First-chunk latency** | Streaming PCM: the engine's first audio chunk is flushed to the sink as early as possible (design target ≤ 50 ms after request; synth-start target ≤ 30 ms p99 for short utterances). |
+| **Audio output** | Pluggable in-process sinks: `null`, `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. One Output Arbiter per module serialises device access and recovers from device loss. |
+| **First-chunk latency** | Streaming PCM: the engine's first audio chunk is flushed to the sink as early as possible (design target ≤ 50 ms after request; synth-start target ≤ 30 ms p99 for short utterances), with startup sink prewarm and an E2E first-sink-write p99 test gate (≤ 5 ms steady-state host gate on the stub/null harness; no committed baseline yet). |
 
 For clients written against the libspeechd library (Orca, `spd-say`, the Python
-`speechd` module), voicego is a transparent substitute. A small number of
-status-code values differ from SD on certain error paths (voicego returns
-`4xx` "client error" codes where SD returns some `3xx` codes, and rejects an
-unknown output module immediately rather than at first synth); the wire
-*phrases* are identical and class-based clients are unaffected. See
-[`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md) and
+`speechd` module), voicego is a compatible substitute. Reply codes follow the
+upstream canonical speech-dispatcher profile by default; the deprecated legacy
+voicego 4xx family remains available via `[ssip] reply_code_profile =
+"legacy"` for one release. A small number of deliberate behavioural
+differences remain (for example, `SET OUTPUT_MODULE` rejects an unknown engine
+immediately instead of failing at first synth, and notifications default off).
+See [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md) and
 [`docs/MIGRATION.md`](docs/MIGRATION.md) for the exact list.
 
 ---
@@ -98,10 +102,14 @@ unknown output module immediately rather than at first synth); the wire
 
 ### Parallel, priority-aware dispatch
 Each `(client_id, engine, voice)` triple gets a dedicated worker goroutine with
-five priority lanes; queued requests are picked in priority order and separate
-triples do not block each other. The input channel is bounded by
-`[server].queue_size`; a single hard pending bound, aging and active
-preemption are planned targets (ADR-0002), not implemented yet.
+five priority lanes: the pending set is bounded by `[server].queue_size`
+(default 64, overflow is a synchronous `502 ERR QUEUE FULL` with no `225`),
+selection ages a request one lane per 5 s of residence with FIFO tie-break, and
+strictly higher priority classes preempt lower ones per triple (and `IMPORTANT`
+can preempt the active request/device lease). `STOP` cancels only the active
+request in scope; `CANCEL` cancels active plus drains queued requests (`703`
+each) and retires the worker. Scope is `self`, `all`, or a numeric client UID.
+See [`docs/adr/0002-bounded-priority-queue.md`](docs/adr/0002-bounded-priority-queue.md).
 
 ### Subprocess engine plugins (gRPC)
 Engines are not linked into the daemon. Each is a separate executable
@@ -110,6 +118,29 @@ Engines are not linked into the daemon. Each is a separate executable
 the classic problems of an in-process model: no symbol collisions between
 engines that export the same C names (espeak vs espeak-ng), per-engine sample
 rates handled cleanly, and a crash in one engine cannot corrupt the server.
+Engines run with their own process group and `Pdeathsig`, a sanitized
+environment (no systemd activation/notify variables or host `PLUGIN_*`
+shadows), and go-plugin sockets under a per-daemon 0700 runtime directory with
+lock-scoped stale reaping. Restart backoff is 1/2/4/8/16 s (max 5 attempts)
+with a 60 s stability window before the budget resets; health checks and kills
+are bounded. See [`docs/adr/0003-plugin-process-lifecycle.md`](docs/adr/0003-plugin-process-lifecycle.md).
+
+### SSIP conformance and engine parameters
+The daemon implements the conformance wave for stock libspeechd/Orca clients:
+`SET NOTIFICATION` (default off; post-admission failures still delivered as a
+safety exception), shared `self`/`all`/client-UID scope grammar, canonical
+upstream reply codes by default (`[ssip] reply_code_profile = "legacy"` keeps
+the historical 4xx family for one release), canonical BCP-47 language tags,
+`LIST SYNTHESIS_VOICES` language/variant filters, empty SPEAK payload `227`,
+`GET OUTPUT_MODULE`, and `CHAR`/`KEY`/`SOUND_ICON` message kinds. Engine
+parameters `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`,
+`SPELLING` and utterance kinds travel over engine protocol minor 2 (plugins at
+minor < 2 keep legacy behaviour with one WARN per engine/feature). Still
+ack-only/deferred: `BLOCK` grouping (`332` gating), behavioural `PAUSE`/`RESUME`
+(`704`/`705` events), and full `HISTORY` (`380`). See
+[`SSIP_VERBS.md`](SSIP_VERBS.md),
+[`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md), and
+[`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md).
 
 ### Pluggable audio sinks
 Pick the output path per deployment:
@@ -117,29 +148,67 @@ Pick the output path per deployment:
 - **`alsa`** — writes to the ALSA `default` device (compatibility tier);
   resamples each stream from the engine's native rate to the device rate with
   [libsamplerate](http://libsndfile.github.io/libsamplerate/) (on Debian 13,
-  ALSA `default` may route through PipeWire via `pipewire-alsa`).
+  ALSA `default` may route through PipeWire via `pipewire-alsa`; the
+  `configs/outputs/alsa-pipewire.toml` variant selects the `pipewire` PCM to
+  follow the WirePlumber default sink).
 - **`jack2`** — a direct [JACK](https://jackaudio.org/) client. Connects its
   output ports to the system playback ports and resamples each PCM chunk from
   the engine's native rate to JACK's rate with
   [libsamplerate](http://libsndfile.github.io/libsamplerate/) (`SRC_SINC_FASTEST`).
   This is the low-latency tier.
 
+Each output module has one Output Arbiter: a single device-executor goroutine
+owns the sink handle, serialises cross-engine speech through per-utterance
+leases (priority + aging), guarantees residual `Cancel` before the next lease
+and recovers from device loss by reopening a fresh handle. JACK reports
+asynchronous device loss/sample-rate reset through the optional
+`pkg/api/sink.EventSource` interface; ALSA and JACK expose underrun counts via
+optional `Diagnostics` for metrics. See
+[`docs/adr/0001-output-sink-ownership.md`](docs/adr/0001-output-sink-ownership.md)
+and [`docs/adr/0006-sink-device-events.md`](docs/adr/0006-sink-device-events.md).
+
 ### Mutual TLS
-Any TCP transport can be wrapped in mTLS (TLS 1.3 only,
-`RequireAndVerifyClientCert`). Configured via an `mtls_enabled = true` flag on
-the transport plus a process-wide `[mtls]` table: `server_cert`, `server_key`,
-`ca_path` (a single client-authentication CA), an optional
-`revoked_serials_path` CRL-style list with a periodic re-check, and
+The UNIX or TCP transport can be wrapped in mTLS (TLS 1.3 only,
+`RequireAndVerifyClientCert`); socket activation currently supports plain UNIX
+only (mTLS + activation is rejected at startup). Configured via an
+`mtls_enabled = true` flag on the transport plus a process-wide `[mtls]` table:
+`server_cert`, `server_key`, `ca_path` (a single client-authentication CA), an
+optional `revoked_serials_path` CRL-style list with a periodic re-check, and
 `auto_reload_on_change` for hot certificate rotation (SIGHUP / file-watch). Each
-client is identified by a stable `cert_id = hex(sha256(cert)[:16])`. See
-[`MTLS_SETUP.md`](MTLS_SETUP.md).
+client is identified by a stable `cert_id = hex(sha256(cert)[:16])`. TLS 1.3
+handshakes negotiate Go's default hybrid post-quantum key exchange
+(`X25519MLKEM768`; Go 1.26 also enables `SecP256r1MLKEM768` /
+`SecP384r1MLKEM1024`, with the first common preference selected;
+`GODEBUG=tlsmlkem=0` disables the hybrid groups). This is key exchange only —
+certificate authentication remains X.509. See [`MTLS_SETUP.md`](MTLS_SETUP.md).
 
 ### Multi-client isolation
 Per-client session state and connection limits are isolated — limits are keyed
 by identity (the socket peer for UNIX, the peer IP for plain TCP, the
 certificate id for mTLS), and each client's speech is dispatched through its
-own triples. One cached audio sink handle is currently shared per output module
-across triples; the ownership rework is tracked in ADR-0001.
+own triples. Output modules are shared through the per-module Output Arbiter
+(leases, priority/aging, `IMPORTANT` preemption), not concurrent sink handles.
+
+### systemd integration and observability
+`contrib/systemd/` ships a `Type=notify` user unit with `READY=1` after all
+accept loops start, health-gated `WATCHDOG=1` keepalives, `STOPPING=1` on
+signal, `RuntimeDirectory`/`StateDirectory`, limits and a strict sandbox; an
+optional `voicegod.socket` provides UNIX socket activation across restarts
+(mTLS + activation is explicitly rejected in this release). Shutdown drains in
+bounded phases within `-shutdown-grace` (default 5 s); full zero-downtime
+session/engine handoff is a non-goal (ADR-0005). See
+[`contrib/systemd/README.md`](contrib/systemd/README.md) and
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+Process-local metrics are logged as periodic snapshots and served at `/metrics`
+on `pprof_addr` (counters, gauges and latency histograms for sessions, engine
+lifecycle, queue, sink open/prewarm/underruns/device-loss and request stages).
+Startup sink prewarm (`[server].sink_prewarm`, default `true`) moves the cold
+device open off the first SPEAK path. Benchmark baselines and regression gates
+(`make bench`, `make bench-gate`) live under
+[`docs/reports/bench-baselines/`](docs/reports/bench-baselines/README.md); full
+metric details are in
+[`DESIGN_OBSERVABILITY.md`](DESIGN_OBSERVABILITY.md).
 
 ### Text **and** binary SSIP framing
 By default voicego speaks ordinary line-based SSIP. A connection may instead opt
@@ -192,7 +261,11 @@ interrupted utterance stops promptly and cleanly.
 
 Deep dives: [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md),
 [`docs/IPC_PROTOCOL.md`](docs/IPC_PROTOCOL.md),
-[`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md), [`SPEC.md`](SPEC.md).
+[`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md), [`SPEC.md`](SPEC.md),
+[`docs/SPEC_V2.md`](docs/SPEC_V2.md),
+architecture decisions in [`docs/adr/`](docs/adr/) (index in
+[`docs/decisions.md`](docs/decisions.md)), and the improvement plan in
+[`docs/reports/2026-12-19-master-anamnesis-and-plan.md`](docs/reports/2026-12-19-master-anamnesis-and-plan.md).
 
 ---
 
@@ -208,8 +281,8 @@ Deep dives: [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md),
 
 ### Requirements (Debian 13 / Ubuntu)
 
-- Go 1.24+
-- Daemon (audio): `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`
+- Go 1.26+ (the module pins `toolchain go1.26.12`; CI uses Go 1.26.12)
+- Daemon (audio): `pkg-config`, `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`
 - Engines (only the ones you build):
   - espeak: `libespeak-dev`
   - espeak-ng: `libespeak-ng-dev`
@@ -257,6 +330,9 @@ are subprocesses, each with its own tag.)
 ### Run
 
 ```sh
+# validate config and engine catalogs before starting
+voicegod -lint -config ~/.config/voicego/voicego.toml
+
 # user systemd service (see contrib/systemd/voicegod.service)
 systemctl --user enable --now voicegod.service
 
@@ -264,12 +340,37 @@ systemctl --user enable --now voicegod.service
 voicegod -config /etc/voicego/voicego.toml
 ```
 
+CLI flags are `-config <path>`, `-shutdown-grace <duration>` (default 5 s; a
+non-positive value forces immediate cancellation/process-group kills on normal
+shutdown, while startup-error cleanup after supervisor boot falls back to a
+fresh bounded context with the 5 s default — see
+[`docs/CONFIG.md`](docs/CONFIG.md) "Shutdown grace and phases") and `-lint`
+(validate config and engine catalogs, then exit without binding transports;
+the service runs `voicegod -config ...`).
+
 The sample config sets the socket to `$XDG_RUNTIME_DIR/voicego/voicego.sock`
 (`[transports.unix].path`; there is no built-in default). Point any SSIP client
 at it via `SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock`.
 Only one `voicegod` instance can hold a given socket (`<socket>.lock` flock).
+The unit uses `Type=notify` and optional `voicegod.socket` activation; see
+[`contrib/systemd/README.md`](contrib/systemd/README.md) for install, watchdog,
+socket-activation and limits details.
 
-Deployment details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Deployment details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). For
+development, `make gate` runs build, tests, vet, fmt-check, C callback tests,
+real-tag headless sink tests, clean-tmp regression, systemd-unit static checks
+and real-backend builds/linkage verification (`make verify-ldd`).
+
+Supply-chain and CI tooling: `make sbom` writes a deterministic CycloneDX 1.5
+SBOM to `build/sbom/voicego.cdx.json`; `make vuln` runs pinned govulncheck
+(`golang.org/x/vuln` v1.11.0) into `build/tools/`; `make pgo` prints the manual
+Profile-Guided Optimization workflow (no `default.pgo` is committed). GitHub
+Actions CI in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (pinned to
+Go 1.26.12; authored and validated as YAML locally, not yet executed on hosted
+runners) runs build/vet/fmt-check, tests + race, native `ctest` +
+`make verify-ldd`, real-headless sink tests, and a security job that uploads
+the SBOM artifact and runs `make vuln` (blocking; `make vuln` reports no
+vulnerabilities with govulncheck v1.11.0).
 
 ---
 
@@ -414,6 +515,25 @@ Full SDK guide and contract: [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md),
 [`pkg/api/engine/v1/engine.proto`](pkg/api/engine/v1/engine.proto).
 
 ---
+
+## Scope, non-goals and roadmap
+
+Immediate scope decisions and backlog live in [`docs/ROADMAP.md`](docs/ROADMAP.md)
+and the improvement plan in
+[`docs/reports/2026-12-19-master-anamnesis-and-plan.md`](docs/reports/2026-12-19-master-anamnesis-and-plan.md):
+
+- **D-Bus Spiel is a non-goal.** SSIP over the configured socket is the
+  supported protocol; `internal/spiel` was removed. Revisit only with a SPEC
+  change and concrete desktop demand.
+- **Zero-downtime restart / live session handoff is a non-goal** (ADR-0005).
+  Restart-resilient behaviour comes from socket activation plus bounded drain;
+  clients reconnect and in-flight speech is not migrated.
+- **Backlog:** a native PipeWire/Pulse sink and audio device lifecycle, the
+  engine concurrency/process pool (`DESIGN_ENGINE_POOL.md`) and piper streaming
+  off sherpa-onnx (`docs/ROADMAP.md` Path A), CPU features/SIMD after profiling
+  evidence (`make pgo` workflow and ONNX ISA checks first), and SSIP follow-ups
+  (`BLOCK` grouping, behavioural `PAUSE`/`RESUME`, full `HISTORY`). None of
+  these are implemented today.
 
 ## License
 
