@@ -62,6 +62,15 @@ static int vc_call_callback(voicego_espeak_ctx *ctx, int has_pcm, int numsamples
 static int vc_call_callback_null_events(void) {
     return voicego_espeak_ng_callback(NULL, 0, NULL);
 }
+
+static int vc_get_int_param(int param, int current) {
+    return espeak_GetParameter((espeak_PARAMETER)param, current);
+}
+
+static const char *vc_current_voice_id(void) {
+    espeak_VOICE *v = espeak_GetCurrentVoice();
+    return v ? v->identifier : NULL;
+}
 */
 import "C"
 
@@ -137,4 +146,19 @@ func (r *ctRB) popMark() (string, int, bool) {
 		return "", 0, false
 	}
 	return C.GoString(&cm.name[0]), int(cm.audio_position_ms), true
+}
+
+// ctGetParam reads espeak_GetParameter(param, current) (e.g. RANGE=4,
+// PUNCTUATION=5, CAPITALS=6 per speak_lib.h). Test-only (voicego_ctest).
+func ctGetParam(param, current int) int {
+	return int(C.vc_get_int_param(C.int(param), C.int(current)))
+}
+
+// ctCurrentVoiceID returns espeak_GetCurrentVoice()->identifier, or "".
+func ctCurrentVoiceID() string {
+	cv := C.vc_current_voice_id()
+	if cv == nil {
+		return ""
+	}
+	return C.GoString(cv)
 }

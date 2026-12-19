@@ -42,11 +42,23 @@ func (r *FakeRouter) AddEngine(name string, client *FakeSynthClient) *FakeRouter
 	defer r.mu.Unlock()
 	r.clients[name] = client
 	r.infos[name] = &enginev1.EngineInfo{
-		Name:          name,
-		DefaultFormat: enginev1.PCMFormat_PCM_S16LE,
-		Caps:          &enginev1.Capabilities{SupportsIndexMarks: true, SupportsCancel: true},
+		Name:            name,
+		ProtocolVersion: enginev1.ProtocolVersion,
+		ProtocolMinor:   enginev1.ProtocolMinor,
+		DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+		Caps:            &enginev1.Capabilities{SupportsIndexMarks: true, SupportsCancel: true},
 	}
 	return r
+}
+
+// SetProtocolMinor overrides the advertised engine protocol minor for the
+// named engine (fakes a legacy plugin for the ProtocolMinor-2 gating tests).
+func (r *FakeRouter) SetProtocolMinor(name string, minor uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if info, ok := r.infos[name]; ok {
+		info.ProtocolMinor = minor
+	}
 }
 
 func (r *FakeRouter) MarkDead(name string) {

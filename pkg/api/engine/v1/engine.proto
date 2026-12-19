@@ -104,6 +104,25 @@ message Capabilities {
   bool supports_progress = 4;    // emits Progress events
   bool reentrant_synthesis = 5;  // safe to run >1 Synthesize stream concurrently
   SharingMode sharing_mode = 6;  // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+
+  // v1.2 (SSIP conformance params, additive minor): ADVISORY capability bits
+  // for the per-request parameters added to SynthRequest fields 11..14. The
+  // host never gates a SET on these (SET is a session snapshot, not an engine
+  // RPC); engines may log once when asked for a value they cannot apply.
+  bool supports_punctuation = 7;    // per-request SynthRequest.punctuation
+  bool supports_cap_let_recogn = 8; // per-request SynthRequest.cap_let_recogn
+  bool supports_pitch_range = 9;    // per-request SynthRequest.pitch_range
+  bool supports_voice_type = 10;    // per-request SynthRequest.voice_type
+  bool supports_spelling = 11;      // per-request SynthRequest.spelling
+}
+
+// UtteranceKind distinguishes the SSIP verbs that share the synthesis path
+// (SPEAK vs CHAR / KEY / SOUND_ICON). additive MINOR (ProtocolMinor 2).
+enum UtteranceKind {
+  UTTERANCE_KIND_TEXT = 0;
+  UTTERANCE_KIND_CHAR = 1;
+  UTTERANCE_KIND_KEY = 2;
+  UTTERANCE_KIND_SOUND_ICON = 3;
 }
 
 // Language describes one BCP-47 language the engine supports. Returned in
@@ -166,8 +185,15 @@ message SynthRequest {
   int32 volume = 6;       // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
   bool ssml = 7;          // text is SSML (SET SSML_MODE on)
   string utterance_id = 8; // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
-  string punctuation = 9; // "none"|"some"|"most"|"all" (SSIP PUNCTUATION); engine may ignore
-  bool spelling = 10;     // SSIP SPELLING mode
+  // "" = plugin config default; otherwise "none"|"some"|"most"|"all"
+  // (SSIP SET PUNCTUATION snapshot). Added with field 9 in v1.0; the ""
+  // fallback semantics were formalised in ProtocolMinor 2.
+  string punctuation = 9;
+  bool spelling = 10;          // SSIP SPELLING mode
+  int32 pitch_range = 11;      // SSIP wire -100..100, 0 = native default range
+  string cap_let_recogn = 12;  // "" = plugin config default; none|spell|icon
+  string voice_type = 13;      // "" = unset; male1..male3/female1..female3/child_male/child_female
+  UtteranceKind kind = 14;     // SSIP verb that produced this request; default TEXT
 }
 
 // AudioChunk is one frame of the Synthesize stream (SPEC_V2 §1.5). A chunk MAY

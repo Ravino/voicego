@@ -61,7 +61,7 @@ func (r *fakeRouter) Catalog(engineName string) (dispatch.RouterCatalog, bool) {
 	if engineName != "fake" {
 		return dispatch.RouterCatalog{}, false
 	}
-	return dispatch.RouterCatalog{Info: &enginev1.EngineInfo{Name: "fake", DefaultFormat: enginev1.PCMFormat_PCM_S16LE, Caps: &enginev1.Capabilities{}}}, true
+	return dispatch.RouterCatalog{Info: &enginev1.EngineInfo{Name: "fake", ProtocolVersion: enginev1.ProtocolVersion, ProtocolMinor: enginev1.ProtocolMinor, DefaultFormat: enginev1.PCMFormat_PCM_S16LE, Caps: &enginev1.Capabilities{}}}, true
 }
 
 // fakeSynthClient streams exactly one small PCM chunk per Synthesize, unless its

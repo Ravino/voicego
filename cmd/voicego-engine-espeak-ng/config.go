@@ -40,8 +40,25 @@ type Config struct {
 	Punctuation string `toml:"punctuation"`
 
 	// Capitals maps to espeakCAPITALS: 0=none, 1=sound, 2=spelling, >2 = pitch
-	// raise by that amount. Default 0.
+	// raise by that amount. Default 0. Used when the client has NOT issued SET
+	// CAP_LET_RECOGN; an explicit SET overrides it.
 	Capitals int `toml:"capitals"`
+
+	// CapitalPitchRise is the espeakCAPITALS value used for SET CAP_LET_RECOGN
+	// none (pitch-raise amount in Hz; upstream EspeakCapitalPitchRise default
+	// 800). Values 1 or 2 collide with the icon/spell enums and are coerced to
+	// 0, matching upstream speech-dispatcher.
+	CapitalPitchRise int `toml:"capital_pitch_rise"`
+
+	// PitchRangeBaseline is the native espeakRANGE value that SSIP PITCH_RANGE
+	// wire 0 maps to (0..100, default 50; upstream
+	// espeak_voice_pitch_range_baseline).
+	PitchRangeBaseline int `toml:"pitch_range_baseline"`
+
+	// SoundIconsDir is the optional directory searched for SOUND_ICON files
+	// (<dir>/<name>.wav or .ogg). Empty or missing disables <audio> emission:
+	// the icon name is spoken as text instead.
+	SoundIconsDir string `toml:"sound_icons_dir"`
 
 	// RateMin/RateNormal/RateMax are the wpm bounds for the SSIP-wire rate
 	// axis, matching speech-dispatcher's espeak-ng module config
@@ -73,15 +90,18 @@ type Config struct {
 
 // parsedConfig is the validated, type-converted config the engine consumes.
 type parsedConfig struct {
-	voiceDataPath   string
-	defaultVoice    string
-	defaultLanguage string
-	buflenMS        int
-	wordGap         int
-	punctuation     int // espeakPUNCTUATION native value
-	capitals        int
-	voiceSet        string // "full" (default) | "curated"
-	rateAxis        rateAxis
+	voiceDataPath      string
+	defaultVoice       string
+	defaultLanguage    string
+	buflenMS           int
+	wordGap            int
+	punctuation        int // espeakPUNCTUATION native value
+	capitals           int
+	capitalPitchRise   int
+	pitchRangeBaseline int
+	soundIconsDir      string
+	voiceSet           string // "full" (default) | "curated"
+	rateAxis           rateAxis
 }
 
 // voice_set tokens. Keep the strings stable — voicegod operators may grep
@@ -113,6 +133,8 @@ func loadConfig(path string) (*parsedConfig, error) {
 		defined["rate_min"] = md.IsDefined("rate_min")
 		defined["rate_normal"] = md.IsDefined("rate_normal")
 		defined["rate_max"] = md.IsDefined("rate_max")
+		defined["capital_pitch_rise"] = md.IsDefined("capital_pitch_rise")
+		defined["pitch_range_baseline"] = md.IsDefined("pitch_range_baseline")
 	}
 	return c.normalize(defined)
 }
@@ -134,6 +156,24 @@ func (c Config) normalize(defined map[string]bool) (*parsedConfig, error) {
 	}
 	if c.Capitals < 0 {
 		return nil, fmt.Errorf("%w: capitals must be >= 0, got %d", ErrConfig, c.Capitals)
+	}
+	capitalPitchRise := defaultCapitalPitchRise
+	if defined["capital_pitch_rise"] {
+		if c.CapitalPitchRise < 0 {
+			return nil, fmt.Errorf("%w: capital_pitch_rise must be >= 0, got %d", ErrConfig, c.CapitalPitchRise)
+		}
+		capitalPitchRise = c.CapitalPitchRise
+		if capitalPitchRise == 1 || capitalPitchRise == 2 {
+			// Reserved espeakCAPITALS enum values (icon/spell): coerce per upstream.
+			capitalPitchRise = 0
+		}
+	}
+	pitchRangeBaseline := defaultPitchRangeBaseline
+	if defined["pitch_range_baseline"] {
+		if c.PitchRangeBaseline < 0 || c.PitchRangeBaseline > 100 {
+			return nil, fmt.Errorf("%w: pitch_range_baseline must be in 0..100, got %d", ErrConfig, c.PitchRangeBaseline)
+		}
+		pitchRangeBaseline = c.PitchRangeBaseline
 	}
 	ra := defaultRateAxis
 	if defined["rate_min"] {
@@ -160,13 +200,16 @@ func (c Config) normalize(defined map[string]bool) (*parsedConfig, error) {
 		return nil, fmt.Errorf("%w: rate_normal (%d) must be <= rate_max (%d)", ErrConfig, ra.normal, ra.max)
 	}
 	p := &parsedConfig{
-		voiceDataPath:   c.VoiceDataPath,
-		defaultVoice:    c.DefaultVoice,
-		defaultLanguage: c.DefaultLanguage,
-		buflenMS:        c.BuflenMS,
-		wordGap:         c.WordGap,
-		capitals:        c.Capitals,
-		rateAxis:        ra,
+		voiceDataPath:      c.VoiceDataPath,
+		defaultVoice:       c.DefaultVoice,
+		defaultLanguage:    c.DefaultLanguage,
+		buflenMS:           c.BuflenMS,
+		wordGap:            c.WordGap,
+		capitals:           c.Capitals,
+		capitalPitchRise:   capitalPitchRise,
+		pitchRangeBaseline: pitchRangeBaseline,
+		soundIconsDir:      strings.TrimSpace(c.SoundIconsDir),
+		rateAxis:           ra,
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
 	case "", "none":

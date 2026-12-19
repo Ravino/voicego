@@ -50,16 +50,27 @@ buflen_ms = 0
 word_gap = 0
 
 # Punctuation announcement: "none" (default) | "some" | "all".
-# NOTE: classic espeak accepts espeakPUNCTUATION via espeak_SetParameter (returns
-# EE_OK) — UNLIKE espeak-ng 1.52, which rejected it (the ng plugin's Finding-1).
-# So on classic this config knob actually takes effect.
+# Operator default used when the client has NOT issued SET PUNCTUATION; an
+# explicit SET PUNCTUATION (including "none") overrides it per request.
 punctuation = "none"
 
 # Capital-letter announcement (espeakCAPITALS):
 #   0 = none (default), 1 = sound a click, 2 = spell ("CAPITAL a"),
 #   >2 = raise pitch by that amount on capitals.
-# classic espeak accepts this via espeak_SetParameter (EE_OK).
+# Operator default used when the client has NOT issued SET CAP_LET_RECOGN; an
+# explicit SET CAP_LET_RECOGN overrides it per request.
 capitals = 0
+
+# espeakCAPITALS value used for SET CAP_LET_RECOGN none (pitch-rise Hz;
+# default 800; 1/2 coerce to 0).
+# capital_pitch_rise = 800
+
+# Native espeakRANGE baseline (0..100, default 50) for SSIP PITCH_RANGE wire 0
+# (-100 -> 0, 0 -> baseline, +100 -> 100).
+# pitch_range_baseline = 50
+
+# Optional directory for SOUND_ICON clips (<dir>/<name>.wav or .ogg).
+# sound_icons_dir = "/usr/share/voicego/sound-icons"
 
 # Rate mapping bounds (wpm) for the SSIP wire rate (-100..100, 0 = normal),
 # matching speech-dispatcher's espeak module config

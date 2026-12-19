@@ -61,7 +61,7 @@ of the command; sessions created later start from `[defaults]`.
 |---|---|---|---|---|
 | `HELLO` | none | `200 OK HELLO` | — | Stateless ack. |
 | `SPEAK` | data block follows | `230 OK RECEIVING DATA`, then `225-<id>` / `225 OK MESSAGE QUEUED` on admission | Zero-byte payload: `230` then `227 OK MESSAGE CANCELED` (no `225`, no events). Missing/pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (no `225`). Post-admission failure: text `703 CANCELED` event; binary id-carrying `502`/`503` (see `WIRE_DIVERGENCES.md` §4) | Reads payload, captures session settings + notification mask snapshot, resolves engine/voice/language via the engine catalog, enqueues; `225` is queued under admission lock before any event. Empty payload is answered `227` after `230`. |
-| `CHAR` / `KEY` / `SOUND_ICON` | one or more args (raw token; joined with spaces) | `225-<id>` / `225 OK MESSAGE QUEUED` | Missing arg: `510 ERR MISSING PARAMETER` (legacy `411 ERR BAD SYNTAX`); pre-admission enqueue failure as SPEAK; post-admission failure as SPEAK | Aliased to plain-text SPEAK (`SSML` forced off so strict-SSML engines accept a raw token); no distinct symbolic handling yet (G13 follow-up). |
+| `CHAR` / `KEY` / `SOUND_ICON` | first arg only (raw token) | `225-<id>` / `225 OK MESSAGE QUEUED` | Missing arg: `510 ERR MISSING PARAMETER` (legacy `411 ERR BAD SYNTAX`); invalid UTF-8: `501 ERR INVALID ENCODING`; pre-admission enqueue failure as SPEAK; post-admission failure as SPEAK | Plain-text lane (`SSML` forced off); `CHAR`/`KEY` map `space` → `" "`; carries `Request.Kind` (proto `UtteranceKind`) to the engine: espeak/espeak-ng emit upstream `tts:char`/`tts:key`/`<audio>` markup, RHVoice/piper speak the mapped token or icon name. |
 | `STOP [scope]` | optional scope | `210 OK STOPPED` | `514`/`410` invalid token; `406` numeric `<=0` | Cancels only the currently active request(s) of matching clients/triples (`703`). Queued requests and workers remain; queued work runs after the active request unwinds. Active `703` may arrive before or after `210` on the issuing client. |
 | `CANCEL [scope]` | optional scope | `213 OK CANCELED` | `514`/`410` invalid token; `406` numeric `<=0` | Retires matching workers: drains queued requests with `703` (no `701`), cancels active requests (`703`). Next SPEAK gets a fresh worker. |
 | `PAUSE [scope]` / `RESUME [scope]` | optional scope (parsed) | `211 OK PAUSED` / `212 OK RESUMED` | `514`/`410` invalid token; `406` numeric `<=0` | Ack only; no behavioural pause/resume and no `704`/`705` events yet (G9 follow-up). Notification `pause`/`resume` bits are accepted and stored. |
@@ -96,10 +96,10 @@ COULDNT_SET). `VOICE` and `VOICE_TYPE` clear each other.
 | `OUTPUT_MODULE` | self/all/uid | known enabled engine, or `""` (deferred lookup) | `216 OK OUTPUT MODULE SET` | unknown engine: `312` (fail-fast; includes known-engine hint) + KickSpawn; unknown UID: `312` |
 | `LANGUAGE` | self/all/uid | UTF-8 tag; stored canonical (`en_us` -> `en-US`, `zh-hans-cn` -> `zh-Hans-CN`) | `201 OK LANGUAGE SET` | invalid UTF-8: `501`; unknown UID: `302` |
 | `VOICE` / `SYNTHESIS_VOICE` | self/all/uid | any string; clears `VOICE_TYPE` | `209 OK VOICE SET` | unknown UID: `309` |
-| `VOICE_TYPE` | self/all/uid | one of the 8 symbolic names (case-insensitive); clears `VOICE`; **state-only** (validated/stored/GET-able on the host; no synth effect until G5 proto negotiation) | `209 OK VOICE SET` | invalid: `309`; unknown UID: `309` |
+| `VOICE_TYPE` | self/all/uid | one of the 8 symbolic names (case-insensitive); clears `VOICE`; forwarded per request (`proto field 13`); host skips voice-name substitution while active | `209 OK VOICE SET` | invalid: `309`; unknown UID: `309` |
 | `RATE` | self/all/uid | int, clamp ±100 | `203 OK RATE SET` | non-int: `511`; unknown UID: `303` |
 | `PITCH` | self/all/uid | int, clamp ±100 | `204 OK PITCH SET` | non-int: `511`; unknown UID: `304` |
-| `PITCH_RANGE` | self/all/uid | int, clamp ±100 | `263 OK PITCH RANGE SET` | non-int: `511`; unknown UID: `340` |
+| `PITCH_RANGE` | self/all/uid | int, clamp ±100; mapped to espeak `RANGE` around baseline 50 | `263 OK PITCH RANGE SET` | non-int: `511`; unknown UID: `340` |
 | `VOLUME` | self/all/uid | int, clamp ±100 | `218 OK VOLUME SET` | non-int: `511`; unknown UID: `314` |
 | `PUNCTUATION` | self/all/uid | `none`/`some`/`most`/`all` | `205 OK PUNCT MODE SET` | invalid: `514` (legacy `424`); unknown UID: `305` |
 | `SPELLING` | self/all/uid | `on`/`off` | `207 OK SPELLING SET` | invalid: `513`; unknown UID: `308` |
@@ -191,14 +191,25 @@ tls=<bool>` per bound transport, `mtls: <bool>`, one `engine: <name>`, and one
 
 ## 8. Deferred / known stubs
 
-- Engine-side parameter plumbing for G2–G6 (`pitch_range`, `cap_let_recogn`,
-  punctuation/spelling/SSML mapping, `VOICE_TYPE` symbolic mapping) is the next
-  wave; server state and `SynthRequest` fields exist where already present.
-  Engine catalogs (espeak/espeak-ng/piper/rhvoice) now normalize language tags
-  and resolve canonical BCP-47 wire tags. `VOICE_TYPE` is state-only until the
-  G5 proto field is negotiated.
-- `CHAR`/`KEY`/`SOUND_ICON` distinct utterance kinds and wire codes (`226`/
-  `407`/`431`/`433`) are deferred (G13); currently aliased to plain SPEAK.
+- Engine parameter wave G2–G6/G13 is implemented over engine proto minor 2:
+  `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`, `SPELLING` and
+  `CHAR`/`KEY`/`SOUND_ICON` kinds are snapshotted per message. Fields 11–14
+  (`pitch_range`, `cap_let_recogn`, `voice_type`, `kind`) are forwarded only
+  to plugins speaking minor >= 2; fields 9–10 (`punctuation`, `spelling`) are
+  always forwarded, but older plugins ignore them. For a plugin at effective
+  minor < 2 the host logs one WARN per (engine, dropped feature) when the
+  client explicitly requested a value (including `CAP_LET_RECOGN none`,
+  explicit `PUNCTUATION`, `SPELLING on`, `VOICE_TYPE`, non-zero `PITCH_RANGE`,
+  and non-`SPEAK` kinds), and restores `CHAR`/`KEY "space"` to the literal
+  `space` token so older plugins speak the word rather than a bare space.
+  `VOICE_TYPE` skips host voice-name substitution only when the engine
+  advertises minor >= 2 and `caps.supports_voice_type`; otherwise the host
+  applies the language/default voice tier. espeak-ng/espeak apply all
+  parameters; RHVoice applies punctuation, capitals, voice type (falling back
+  to the language default when unresolved) and plain-text spelling and WARNs
+  once for pitch range; piper accepts them as no-ops with once-per-process
+  WARNs except CHAR/KEY token mapping and language-default voice selection.
+  See `docs/WIRE_DIVERGENCES.md` §7.1 for the support matrix.
 - `BLOCK` grouping and `332` in-block error gating (G7) are deferred; BEGIN/END
   are ack-only.
 - `PAUSE`/`RESUME` behavioural pause and `704`/`705` events (G9) are deferred;

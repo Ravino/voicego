@@ -25,9 +25,9 @@ import "strings"
 
 // prosodyWrap wraps an SSML body in a <prosody rate=.. pitch=.. volume=..> element
 // carrying the native param values. body MUST already be valid SSML (plain text
-// is XML-escaped by the caller before wrapping). Range is not a <prosody>
-// attribute espeak honours per-utterance, so it is omitted (left at the espeak
-// default).
+// is XML-escaped by the caller before wrapping). Pitch range is not carried in
+// the <prosody> wrapper: the classic engine applies SSIP PITCH_RANGE separately
+// via espeak_SetParameter(espeakRANGE) (setRange, cached and called on change).
 func prosodyWrap(body string, p nativeParams) string {
 	var b strings.Builder
 	b.Grow(len(body) + 64)

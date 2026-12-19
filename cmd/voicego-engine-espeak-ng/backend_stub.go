@@ -60,6 +60,11 @@ type stubBackend struct {
 	synthErr error
 	voiceErr error
 
+	// setPunctuationErr / setCapitalsErr injected for the cache-retry error
+	// path (tests). Cleared by the test before the retry request.
+	setPunctuationErr error
+	setCapitalsErr    error
+
 	// synthStatusErr, when non-nil, is consumed by the NEXT synth: the producer
 	// completes immediately with this non-OK native synth status (no callback
 	// completion), marking EOS. Models a rejected/malformed C synth whose
@@ -115,6 +120,16 @@ type stubBackend struct {
 	lastSetVoiceTID  atomic.Int64
 	lastSetParamsTID atomic.Int64
 	lastSynthTID     atomic.Int64
+
+	// lastPunctuation / lastCapitals / lastParams / lastVoiceSelection record
+	// the effective per-request values applied by the engine so unit tests can
+	// assert the mapping without linking libespeak-ng. Guarded by mu.
+	lastPunctuation    int
+	lastCapitals       int
+	lastParams         nativeParams
+	lastVoiceSelection voiceSelection
+	lastSynthText      string
+	lastSynthSSML      bool
 }
 
 func newStubBackend(logger *slog.Logger) *stubBackend {
@@ -227,9 +242,38 @@ func (b *stubBackend) lastSetVoiceName() string {
 	return b.setVoiceLastName
 }
 
-func (b *stubBackend) setParams(_ nativeParams) error {
+// lastModes / lastNativeParams / lastSelection / lastSynth capture the last
+// applied per-request settings for unit tests.
+func (b *stubBackend) lastModes() (punctuation, capitals int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastPunctuation, b.lastCapitals
+}
+
+func (b *stubBackend) lastNativeParams() nativeParams {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastParams
+}
+
+func (b *stubBackend) lastSelection() voiceSelection {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastVoiceSelection
+}
+
+func (b *stubBackend) lastSynth() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastSynthText, b.lastSynthSSML
+}
+
+func (b *stubBackend) setParams(p nativeParams) error {
 	b.setParamCalls.Add(1)
 	b.lastSetParamsTID.Store(int64(syscall.Gettid()))
+	b.mu.Lock()
+	b.lastParams = p
+	b.mu.Unlock()
 	return nil
 }
 
@@ -239,16 +283,41 @@ func (b *stubBackend) setParams(_ nativeParams) error {
 // setParamCalls observe identical behaviour regardless of which path the
 // serializer took. This keeps the TID-confinement test (engine_threadfix_test)
 // covering BOTH dispatch shapes.
-func (b *stubBackend) prepare(voice string, p nativeParams) error {
-	if err := b.setVoice(voice); err != nil {
-		return err
+func (b *stubBackend) prepare(sel voiceSelection, p nativeParams) error {
+	b.mu.Lock()
+	b.lastVoiceSelection = sel
+	b.mu.Unlock()
+	if sel.VoiceType != "" {
+		if _, _, _, ok := mapVoiceType(sel.VoiceType); !ok {
+			return fmt.Errorf("%w: type %s", ErrVoiceNotFound, sel.VoiceType)
+		}
+	} else {
+		if err := b.setVoice(sel.Name); err != nil {
+			return err
+		}
 	}
 	return b.setParams(p)
 }
 
-func (b *stubBackend) setGap(_ int) error         { return nil }
-func (b *stubBackend) setPunctuation(_ int) error { return nil }
-func (b *stubBackend) setCapitals(_ int) error    { return nil }
+func (b *stubBackend) setGap(_ int) error { return nil }
+func (b *stubBackend) setPunctuation(mode int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.setPunctuationErr != nil {
+		return b.setPunctuationErr
+	}
+	b.lastPunctuation = mode
+	return nil
+}
+func (b *stubBackend) setCapitals(mode int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.setCapitalsErr != nil {
+		return b.setCapitalsErr
+	}
+	b.lastCapitals = mode
+	return nil
+}
 
 // synthTrace delegates to synth on the stub — the stub backend does not
 // reach the C ringbuffer write path, so no first_pcm_callback milestone is
@@ -258,10 +327,12 @@ func (b *stubBackend) synthTrace(text string, ssml bool, _ *traceCtx, _ *slog.Lo
 	return b.synth(text, ssml)
 }
 
-func (b *stubBackend) synth(text string, _ bool) (synthHandle, error) {
+func (b *stubBackend) synth(text string, ssml bool) (synthHandle, error) {
 	b.synthCalls.Add(1)
 	b.lastSynthTID.Store(int64(syscall.Gettid()))
 	b.mu.Lock()
+	b.lastSynthText = text
+	b.lastSynthSSML = ssml
 	if b.synthErr != nil {
 		err := b.synthErr
 		b.mu.Unlock()

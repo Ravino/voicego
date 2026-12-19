@@ -173,6 +173,11 @@ type session struct {
 	// snapshotted into each admitted message (Request.Notify) so a later SET
 	// never changes an already-queued message's subscription.
 	notifyMask types.NotifyMask
+	// punctSet distinguishes an explicit SET PUNCTUATION from the zero-value
+	// default (PunctNone). When false the snapshot forwards "" so the engine
+	// plugin's TOML punctuation default (operator config) stays in effect;
+	// an explicit SET PUNCTUATION none forwards "none" and overrides it.
+	punctSet bool
 	// debug and pauseContext record SET DEBUG / SET PAUSE_CONTEXT values
 	// (validated; GET does not expose them, matching upstream).
 	debug        bool
@@ -903,14 +908,29 @@ func (s *session) handle(line string) bool {
 				"ERR MISSING PARAMETER", "ERR BAD SYNTAX")
 			return false
 		}
+		// G13: only the FIRST parameter is the payload (upstream NO_CONV
+		// parser). Validate it as UTF-8 and apply the upstream CHAR/KEY
+		// "space" -> " " token mapping before dispatch.
+		arg := args[0]
+		if !utf8.ValidString(arg) {
+			s.replyErr(ssip.CodeCanonicalInvalidEncoding, ssip.CodeErrInvalidEncoding,
+				"ERR INVALID ENCODING", "ERR INVALID ENCODING")
+			return false
+		}
+		if (verb == "CHAR" || verb == "KEY") && arg == "space" {
+			arg = " "
+		}
 		verbKind := metrics.VerbChar
+		kind := types.MsgChar
 		switch verb {
 		case "KEY":
 			verbKind = metrics.VerbKey
+			kind = types.MsgKey
 		case "SOUND_ICON":
 			verbKind = metrics.VerbSoundIcon
+			kind = types.MsgSoundIcon
 		}
-		id, err := s.enqueueSpeakOpts(strings.Join(args, " "), enqueueOpts{forcePlainText: true, verb: verbKind})
+		id, err := s.enqueueSpeakOpts(arg, enqueueOpts{forcePlainText: true, verb: verbKind, kind: kind})
 		if err != nil {
 			s.replyEnqueueError(id, err)
 			return false
@@ -1380,6 +1400,7 @@ func (s *session) cmdSet(args []string) {
 		for _, t := range targets {
 			t.settingsMu.Lock()
 			t.settings.Punctuation = p
+			t.punctSet = true
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKPunctuationSet, "OK PUNCT MODE SET")
@@ -1729,6 +1750,9 @@ type enqueueOpts struct {
 	forcePlainText bool
 	// verb is the accepted-by-verb metrics label. Zero value is VerbSpeak.
 	verb metrics.Verb
+	// kind is the SSIP verb kind snapshot forwarded to the engine plugin
+	// (ProtocolMinor 2). Zero value is types.MsgSpeak.
+	kind types.MessageKind
 }
 
 // enqueueSpeak is the SPEAK-path entry point. CHAR/KEY/SOUND_ICON route through
@@ -1746,6 +1770,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	prio := s.priority
 	engineName := s.engineName
 	notify := s.notifyMask
+	punctSet := s.punctSet
 	s.settingsMu.Unlock()
 
 	// Capture the client-requested triple BEFORE any fallback / catalog
@@ -1755,9 +1780,23 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	requestedEngine := engineName
 	requestedVoice := settings.Voice
 	requestedLang := settings.Language
-
 	if engineName == "" {
 		engineName = s.srv.defaults.Engine
+	}
+	// G5: when VOICE_TYPE is set and no explicit voice is set, let the engine
+	// resolve the symbolic type rather than substituting a host voice name —
+	// but only when the plugin can actually resolve it (ProtocolMinor >= 2 and
+	// Capabilities.supports_voice_type). Older plugins or engines without
+	// voice_type support fall through to the normal voice/language-default
+	// tier instead of landing on the plugin default (e.g. piper's English
+	// default for a ru-RU request).
+	voiceTypeDelegated := false
+	if settings.VoiceType != "" && settings.Voice == "" {
+		if eng := s.srv.engines; eng == nil {
+			voiceTypeDelegated = true
+		} else if cat, ok := eng.Catalog(engineName); !ok || cat.supportsVoiceType() {
+			voiceTypeDelegated = true
+		}
 	}
 	outputMod := settings.OutputModule
 	if outputMod == "" {
@@ -1768,7 +1807,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 		lang = types.NormalizeLanguageTag(s.srv.defaults.Language)
 	}
 	voice := settings.Voice
-	if voice == "" {
+	if voice == "" && !voiceTypeDelegated {
 		voice = s.srv.defaults.Voice
 	}
 
@@ -1786,6 +1825,10 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	// the catalog says the client's pick would 502. Engine selection is left
 	// alone — the engine resolution chain above is the ONLY source of truth for
 	// which plugin handles this SPEAK.
+	//
+	// G5: when VOICE_TYPE is active (VoiceType set, Voice empty) the voice
+	// stage is skipped so the engine plugin resolves the symbolic voice type
+	// itself; language/engine resolution still runs.
 	if eng := s.srv.engines; eng != nil {
 		if cat, ok := eng.Catalog(engineName); ok {
 			// LANGUAGE STAGE (capture the client's requested lang BEFORE any
@@ -1823,7 +1866,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			//      (preserves the original v2.0.3 RHVoice "Russian" fix).
 			//
 			// All four branches log the decision so the journal shows the chain.
-			if voice != "" {
+			if !voiceTypeDelegated && voice != "" {
 				switch {
 				case cat.hasVoice(voice, lang):
 					// Fast path: voice is valid for the (possibly-substituted)
@@ -1865,7 +1908,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 						"fallback", cat.DefaultVoice)
 					voice = cat.DefaultVoice
 				}
-			} else if requestedLangPreSub != "" {
+			} else if !voiceTypeDelegated && requestedLangPreSub != "" {
 				// No voice requested but a language WAS — the v2.0.3 fast path
 				// left voice="" and relied on the engine's per-lang routing,
 				// which the piper bug demonstrated does NOT survive a plugin
@@ -1922,24 +1965,35 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	if opts.forcePlainText {
 		ssml = false
 	}
+	// C-4/G2: punctuation is forwarded only when the client explicitly SET it;
+	// "" keeps the plugin's TOML punctuation default in effect. CapLetRecogn
+	// is already "" when unset. G13 kind carries the verb snapshot.
+	punctuation := ""
+	if punctSet {
+		punctuation = settings.Punctuation.String()
+	}
 	req := dispatch.Request{
-		ClientID:    s.id,
-		Priority:    prio,
-		Engine:      engineName,
-		Voice:       voice,
-		Language:    lang,
-		OutputMod:   outputMod,
-		MessageID:   msgID,
-		Events:      s,
-		Text:        text,
-		SSML:        ssml,
-		Spelling:    settings.SpellingMode,
-		Punctuation: settings.Punctuation.String(),
-		Notify:      notify,
+		ClientID:     s.id,
+		Priority:     prio,
+		Engine:       engineName,
+		Voice:        voice,
+		Language:     lang,
+		OutputMod:    outputMod,
+		MessageID:    msgID,
+		Events:       s,
+		Text:         text,
+		SSML:         ssml,
+		Spelling:     settings.SpellingMode,
+		Punctuation:  punctuation,
+		CapLetRecogn: settings.CapLetRecog,
+		VoiceType:    settings.VoiceType,
+		Kind:         opts.kind,
+		Notify:       notify,
 		Params: dispatch.WireParams{
-			Rate:   settings.Rate,
-			Pitch:  settings.Pitch,
-			Volume: settings.Volume,
+			Rate:       settings.Rate,
+			Pitch:      settings.Pitch,
+			PitchRange: settings.PitchRange,
+			Volume:     settings.Volume,
 		},
 	}
 	// The admission callback runs under the worker's queue lock after the

@@ -374,13 +374,11 @@ func TestReal_IndexMark(t *testing.T) {
 	}
 }
 
-// TestReal_PunctuationCapitals is the classic-vs-ng difference proof: classic
-// libespeak's espeak_SetParameter ACCEPTS PUNCTUATION + CAPITALS (returns EE_OK),
-// unlike espeak-ng 1.52 (Finding-1). We init a fresh-config engine through the
-// real backend with non-default modes and assert init does not fail. (Shares the
-// process-global espeak, so this only checks the SetParameter calls succeed via
-// the backend directly — the shared engine is already initialised, so call the
-// backend setters directly.)
+// TestReal_PunctuationCapitals: classic libespeak's espeak_SetParameter accepts
+// PUNCTUATION + CAPITALS and returns EE_OK. (espeak-ng 1.52 returns a non-OK
+// status for the same calls but still applies the value, re-verified
+// 2026-12-19.) Shares the process-global espeak, so this calls the backend
+// setters directly and asserts they succeed.
 func TestReal_PunctuationCapitals(t *testing.T) {
 	e := sharedRealEngine(t)
 	if err := e.backend.setPunctuation(punctSome); err != nil {

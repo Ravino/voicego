@@ -60,6 +60,21 @@ package main
 //     return espeak_SetVoiceByProperties(&spec);
 // }
 //
+// // voicego_ng_set_voice_by_properties selects a voice by symbolic SSIP
+// // VOICE_TYPE criteria (upstream espeak_set_language_and_voice): gender (1 male,
+// // 2 female), variant index (0/1/2) and age (child=10). lang may be NULL.
+// static espeak_ERROR voicego_ng_set_voice_by_properties(const char *lang,
+//                                                        int gender, int variant,
+//                                                        int age) {
+//     espeak_VOICE spec;
+//     memset(&spec, 0, sizeof(spec));
+//     spec.languages = lang;
+//     spec.gender = (unsigned char)gender;
+//     spec.variant = (unsigned char)variant;
+//     spec.age = (unsigned char)age;
+//     return espeak_SetVoiceByProperties(&spec);
+// }
+//
 // // voicego_ng_set_voice_dialect_variant resolves the wire form
 // // "<bcp47-dialect>+<variant>" (e.g. "en-gb+Alex") that espeak-ng's
 // // SetVoiceByName CANNOT load on its own: when the dialect tag has no
@@ -477,24 +492,49 @@ func applyParamsLocked(p nativeParams) error {
 // races with the new synth's setup. Running both in one Submit closes that
 // gap. setVoice/setParams individually remain on the interface so the stub's
 // per-hook TID-capture tests still bind their existing seams.
-func (b *realBackend) prepare(voice string, p nativeParams) error {
-	var sel voiceSelector
-	if voice != "" {
-		sel = classifyVoiceToken(voice)
+func (b *realBackend) prepare(sel voiceSelection, p nativeParams) error {
+	var tok voiceSelector
+	if sel.Name != "" {
+		tok = classifyVoiceToken(sel.Name)
 		// PART 0 breadcrumb (Layer 3): the literal string handed to the C library
 		// + which selector path the batched submit will take.
 		b.logger.Debug("espeak-ng: setVoice → C library",
-			"name", voice,
-			"selector", selectorName(sel))
+			"name", sel.Name,
+			"selector", selectorName(tok))
+	} else if sel.VoiceType != "" {
+		b.logger.Debug("espeak-ng: setVoice → C library",
+			"voice_type", sel.VoiceType,
+			"language", sel.Language,
+			"selector", "properties")
 	}
 	return b.submitVoid(func() error {
-		if voice != "" {
-			if err := applyVoiceLocked(voice, sel); err != nil {
+		if sel.Name != "" {
+			if err := applyVoiceLocked(sel.Name, tok); err != nil {
+				return err
+			}
+		} else if sel.VoiceType != "" {
+			if err := applyVoiceSelectionLocked(sel); err != nil {
 				return err
 			}
 		}
 		return applyParamsLocked(p)
 	})
+}
+
+// applyVoiceSelectionLocked resolves a symbolic VOICE_TYPE selection via
+// espeak_SetVoiceByProperties. MUST run on the executor thread.
+func applyVoiceSelectionLocked(sel voiceSelection) error {
+	gender, variant, age, ok := mapVoiceType(sel.VoiceType)
+	if !ok {
+		return fmt.Errorf("espeak-ng: unknown voice_type %q: %w", sel.VoiceType, ErrVoiceNotFound)
+	}
+	var clang *C.char
+	if sel.Language != "" {
+		clang = C.CString(sel.Language)
+		defer C.free(unsafe.Pointer(clang))
+	}
+	st := C.voicego_ng_set_voice_by_properties(clang, C.int(gender), C.int(variant), C.int(age))
+	return mapEspeakNgError(int(st), "espeak_ng_SetVoiceByProperties(type="+sel.VoiceType+",lang="+sel.Language+")")
 }
 
 func (b *realBackend) setGap(gap10ms int) error {
@@ -506,51 +546,49 @@ func (b *realBackend) setGap(gap10ms int) error {
 	})
 }
 
-// setPunctuation / setCapitals: REAL-HW FINDING (espeak-ng 1.52 on Debian 13)
-// — espeak_ng_SetParameter(espeakPUNCTUATION|espeakCAPITALS, ...) returns
-// ENS_GROUP_ERRNO|EINVAL (status 22), and the legacy espeak_SetParameter returns
-// -1, for ANY value including the defaults, regardless of voice load order
-// (verified standalone). These two SSIP-side conveniences are simply not
-// settable via SetParameter on this build. Rather than fail init over a config
-// nicety, we skip the call when the value is the default (mode 0 — the common
-// case) and WARN-not-fail otherwise, leaving espeak-ng's own default in effect.
-// Punctuation/capitals are not on the SSIP wire, so this never affects a SPEAK's
-// rate/pitch/volume; it only means the optional config knobs are no-ops on a
-// build whose espeak-ng rejects them.
+// setPunctuation / setCapitals apply espeakPUNCTUATION / espeakCAPITALS in
+// process-global state. RE-VERIFIED 2026-12-19 on Debian 13 / espeak-ng 1.52:
+// both the legacy espeak_SetParameter and espeak_ng_SetParameter return a
+// non-OK status (-1 / ENS_GROUP_ERRNO|EINVAL) for PUNCTUATION/CAPITALS, yet the
+// value IS applied — espeak_GetParameter(..., current=1) reports the new mode
+// and synthesised PCM changes (punctuation-all emits ~58% more samples;
+// capitals spell/icon/pitch-rise all change output). Upstream speech-dispatcher
+// relies on the same legacy call sequence; we apply with espeak_SetParameter
+// and verify via espeak_GetParameter, logging on a genuine mismatch rather than
+// failing synthesis.
 func (b *realBackend) setPunctuation(mode int) error {
-	if mode == 0 {
-		return nil // default — nothing to set (and the call would EINVAL anyway)
-	}
 	return b.submitVoid(func() error {
-		if st := C.espeak_ng_SetParameter(C.espeakPUNCTUATION, C.int(mode), 0); st != C.ENS_OK {
-			b.logger.Warn("espeak-ng: SetParameter(PUNCTUATION) unsupported on this build; ignoring config",
-				"mode", mode, "status", int(st))
+		_ = C.espeak_SetParameter(C.espeakPUNCTUATION, C.int(mode), 0)
+		if cur := int(C.espeak_GetParameter(C.espeakPUNCTUATION, 1)); cur != mode {
+			b.logger.Warn("espeak-ng: SetParameter(PUNCTUATION) did not apply on this build",
+				"want", mode, "got", cur)
 		}
 		return nil
 	})
 }
 
 func (b *realBackend) setCapitals(mode int) error {
-	if mode == 0 {
-		return nil
-	}
 	return b.submitVoid(func() error {
-		if st := C.espeak_ng_SetParameter(C.espeakCAPITALS, C.int(mode), 0); st != C.ENS_OK {
-			b.logger.Warn("espeak-ng: SetParameter(CAPITALS) unsupported on this build; ignoring config",
-				"mode", mode, "status", int(st))
+		// Upstream passes relative=1 for capitals. Empirically the value lands
+		// as the absolute mode (0 none, 1 icon, 2 spell, >2 pitch rise Hz).
+		_ = C.espeak_SetParameter(C.espeakCAPITALS, C.int(mode), 1)
+		if cur := int(C.espeak_GetParameter(C.espeakCAPITALS, 1)); cur != mode {
+			b.logger.Warn("espeak-ng: SetParameter(CAPITALS) did not apply on this build",
+				"want", mode, "got", cur)
 		}
 		return nil
 	})
 }
 
-// mapEspeakNgError translates an espeak_ng_STATUS into a Go error. ENS_OK → nil;
-// ENS_VOICE_NOT_FOUND → ErrVoiceNotFound; else wraps ErrEspeakSynth with the op
-// + code.
+// mapEspeakNgError translates an espeak_ng_STATUS or legacy espeak_ERROR into
+// a Go error. ENS_OK → nil; ENS_VOICE_NOT_FOUND and the legacy EE_NOT_FOUND
+// (2, returned by the espeak_SetVoiceByProperties compatibility helpers) →
+// ErrVoiceNotFound; else wraps ErrEspeakSynth with the op + code.
 func mapEspeakNgError(code int, op string) error {
 	switch code {
 	case int(C.ENS_OK):
 		return nil
-	case int(C.ENS_VOICE_NOT_FOUND):
+	case int(C.ENS_VOICE_NOT_FOUND), int(C.EE_NOT_FOUND):
 		return fmt.Errorf("%s: %w", op, ErrVoiceNotFound)
 	default:
 		return fmt.Errorf("%s: %w (status=0x%x)", op, ErrEspeakSynth, code)

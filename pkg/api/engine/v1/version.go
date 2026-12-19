@@ -32,7 +32,13 @@ const (
 	//     additive optional fields the plugin populates from its
 	//     VOICEGO_PLUGIN_CONFIG so voicegod can do catalog-aware fallback at
 	//     SPEAK time (SPEC_V2 §1.7 amendment).
-	ProtocolMinor uint32 = 1
+	//   v1.2 (SSIP conformance params): SynthRequest.pitch_range (11),
+	//     cap_let_recogn (12), voice_type (13), kind (14) plus the advisory
+	//     Capabilities.supports_* bits (7..11). Existing fields 9 (punctuation)
+	//     and 10 (spelling) are now consumed by engines. Effective minor =
+	//     min(host, plugin); engines at minor < 2 ignore the new fields and the
+	//     host degrades with one WARN per (engine, explicitly requested feature).
+	ProtocolMinor uint32 = 2
 )
 
 // Handshake constants for the go-plugin magic-cookie gate (SPEC_V2 §4.2). The

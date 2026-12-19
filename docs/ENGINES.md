@@ -59,12 +59,13 @@ real-hw acceptance. Status: NOT wired today; pending 4.14.
 
 ### Known limitations
 
-- **`espeakPUNCTUATION` rejected with EINVAL on Debian 13 (espeak-ng 1.52).**
-  Finding-1 from 4.7. The plugin skips setting it when the value matches
-  the espeak-ng default, so the EINVAL is avoided for the common case;
-  setting it explicitly to a non-default value will still trip EINVAL.
-  classic libespeak (the `espeak` plugin) DOES accept punctuation —
-  that is one reason to keep the classic plugin available.
+- **`espeakPUNCTUATION`/`espeakCAPITALS` return non-OK on Debian 13
+  (espeak-ng 1.52) but still apply.** Re-verified 2026-12-19: the legacy
+  `espeak_SetParameter` returns -1 for both yet `espeak_GetParameter`
+  reports the new mode and synthesised PCM changes. The plugin applies
+  per-request SSIP `PUNCTUATION`/`CAP_LET_RECOGN` through this call and
+  verifies via the getter; an actual mismatch logs a WARN rather than
+  failing the utterance.
 
 ---
 
@@ -231,9 +232,11 @@ classic when:
 
 - The operator needs the classic-vs-ng voice differences (different
   names, different default voice).
-- The operator needs PUNCTUATION/CAPITALS actually applied (espeak-ng
-  1.52 rejects them with EINVAL on Debian 13; classic libespeak accepts
-  them — Finding-1 reversed).
+- The operator needs classic libespeak's voice catalogue/behaviour;
+  punctuation/capitals are now applied per request on both plugins
+  (espeak-ng returns non-OK but applies; classic returns EE_OK).
+- Classic espeak's `SetParameter` costs ~50 ms, so the plugin caches the
+  effective mode and only calls it when a request changes it.
 
 ### Voice catalog — known surprises
 

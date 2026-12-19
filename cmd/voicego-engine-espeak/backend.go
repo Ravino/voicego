@@ -44,15 +44,27 @@ type backend interface {
 
 	// setParams updates rate/pitch/volume/range in espeak's process-global state,
 	// in engine-NATIVE units (rate wpm, pitch 0..100, volume 0..200, range
-	// 0..100). Called by the serializer's critical section.
+	// 0..100). Called by the serializer's critical section. The real backend
+	// records the values (rate/pitch/volume ride SSML <prosody>); Range is
+	// applied separately via setRange when it changes.
 	setParams(p nativeParams) error
+
+	// setRange applies espeakRANGE (0..100) via espeak_SetParameter. Called by
+	// the serializer only when the mapped PITCH_RANGE value changes, because a
+	// classic SetParameter call blocks ~50 ms.
+	setRange(mode int) error
+
+	// setVoiceByType selects a voice via espeak_SetVoiceByProperties from the
+	// SSIP symbolic VOICE_TYPE token (male1..child_female) and language token.
+	setVoiceByType(lang, voiceType string) error
 
 	// setGap sets the inter-word gap in 10ms units (espeakWORDGAP). 0 = default.
 	setGap(gap10ms int) error
 
 	// setPunctuation / setCapitals set espeakPUNCTUATION / espeakCAPITALS in
 	// process-global state. Pass-through ints in espeak's native domain. UNLIKE
-	// espeak-ng, classic espeak accepts both directly.
+	// espeak-ng, classic espeak accepts both directly. Called at init with the
+	// config default and per request only when the effective mode changes.
 	setPunctuation(mode int) error
 	setCapitals(mode int) error
 

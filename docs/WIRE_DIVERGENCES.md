@@ -321,13 +321,19 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
 - The C-1 canonical reply-code profile is implemented and is the default;
   `legacy` is a compatibility switch and may be removed in a later major
   release.
-- Engine-side conformance remains next wave: proto/payload parameter plumbing
-  for G2–G6 (`pitch_range`, `cap_let_recogn`, punctuation/SSML variants,
-  `CHAR`/`KEY`/`SOUND_ICON` utterance kinds), `BLOCK` grouping/G7 (including
-  `332` in-block errors), and `PAUSE`/`RESUME` behavioural pause plus `704`/`705`
-  events. Engine catalogs (espeak, espeak-ng, piper, rhvoice) already
-  canonicalize language keys and resolve canonical BCP-47 wire tags;
-  `VOICE_TYPE` remains host-state-only until G5 proto negotiation.
+- Engine parameter wave G2–G6/G13 is implemented over engine proto
+  ProtocolMinor 2 (`SynthRequest` fields 11–14: `pitch_range`,
+  `cap_let_recogn`, `voice_type`, `kind`; capabilities 7–11 advisory). For a
+  plugin at effective minor < 2 the host forwards fields 9 (`punctuation`) and
+  10 (`spelling`) unchanged for wire compatibility — older plugins ignore them
+  — withholds fields 11–14, and restores `CHAR`/`KEY "space"` to the
+  pre-minor-2 literal `space` token. Explicitly requested values are logged at
+  WARN once per (engine, dropped feature): non-empty `punctuation` (including
+  `none`), `spelling=true`, non-zero `pitch_range`, non-empty `cap_let_recogn`
+  (including `none`), `voice_type`, and non-`SPEAK` `kind`. `VOICE_TYPE` skips
+  host voice-name substitution only when the plugin advertises minor >= 2 and
+  `Capabilities.supports_voice_type`; otherwise the host applies the
+  language/default voice tier. Per-engine behaviour is in §7.1 below.
 - Full `HISTORY` (`GET LAST`, client/message lists, sorting, cursors) remains
   unimplemented (`380`/`299`).
 - Intentional safety divergences above (fail-fast OUTPUT_MODULE, text `703`
@@ -337,3 +343,30 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   cancel-drains-queue `CANCEL` and per-module sink ownership follow
   `docs/adr/0002-bounded-priority-queue.md` (amended) and
   `docs/adr/0001-output-sink-ownership.md`.
+
+### 7.1 Per-engine parameter support (ProtocolMinor 2)
+
+Server snapshot semantics: `PUNCTUATION` is forwarded only after an explicit
+`SET PUNCTUATION` (`""` before that keeps the plugin TOML default);
+`CAP_LET_RECOGN`/`VOICE_TYPE` are `""` when unset; `PITCH_RANGE` 0 is the
+native default; `KIND` is TEXT for `SPEAK`. `CHAR`/`KEY` map exact `"space"` →
+`" "` for minor-2 plugins; the dispatcher restores `"space"` for minor-1
+plugins whose protocol has no `kind`, so old plugins speak the word instead of
+a silent bare space. Invalid UTF-8 is `501`. `VOICE_TYPE` selection skips host
+voice-name substitution only when the plugin advertises minor >= 2 and
+`Caps.supports_voice_type`; otherwise the host resolves the language default
+voice. Engines that support `voice_type` fall back from an unresolved type to
+the language default, then the plugin default (espeak-ng/classic also keep the
+current library voice if no default is configured). Per-request punctuation /
+capitals / range caches advance only when the engine setter succeeded, so a
+failed call is retried on the next request.
+
+| Parameter | espeak-ng / classic espeak | RHVoice | piper |
+|---|---|---|---|
+| `PUNCTUATION` | per-request `espeak_SetParameter(espeakPUNCTUATION)` (`all→all`, `most/some→some`, `none→none`), cached and applied only on change; cache advances only on success. espeak-ng 1.52's legacy call returns -1 but applies the value (verified via `espeak_GetParameter` and PCM). | mapped per message (`most→some`) | unsupported; ignored with WARN once per process (non-`none`) |
+| `CAP_LET_RECOGN` | `none→pitch rise` (default 800 Hz; 1/2 coerced to 0), `spell→2`, `icon→1`; cached/applied on change; cache advances only on success | `none→off`, `spell→word`, `icon→sound` | unsupported; WARN once per process (non-`none`) |
+| `PITCH_RANGE` | mapped around baseline 50 (`-100→0`, `0→50`, `+100→100`); espeak-ng applied in `prepare`, classic via `SetParameter(RANGE)` only on change (cache advances only on success) | unsupported; WARN once per process | unsupported; WARN once per process |
+| `VOICE_TYPE` | `espeak_SetVoiceByProperties` gender/variant/age matching upstream; legacy `EE_NOT_FOUND=2` maps to `ErrVoiceNotFound` and falls back. On espeak-ng 1.52 `child_male`/`child_female` both resolve to the female2 variant (upstream-identical mapping; library behaviour). | catalogue gender match for language (male/female ordinal); `child_*` picks first matching gender + WARN once (no age metadata); unresolved type falls back to the language default, then plugin default (no cross-language candidate fallback) | unsupported; WARN once per process; empty voice selects the catalogue's per-language voice before the plugin default |
+| `SPELLING` | plain text rewritten per rune to `<say-as interpret-as="tts:char">&#N;</say-as>`; SSML input left untouched | plain text rune-separated; SSML left untouched | unsupported; ignored with WARN once per process |
+| `CHAR`/`KEY` | upstream `tts:char` / `tts:key` markup (key table `space`/`tab`/`underscore`/`double-quote`); minor-1 plugins receive literal `space` for `"space"` | mapped token spoken as text | mapped token spoken as text |
+| `SOUND_ICON` | `<audio src>` only when `sound_icons_dir` holds `<name>.wav/.ogg`, else name as text | icon name spoken as text | icon name spoken as text |

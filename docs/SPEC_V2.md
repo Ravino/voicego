@@ -140,6 +140,12 @@ message Capabilities {
   bool supports_progress      = 4; // emits Progress events
   bool reentrant_synthesis    = 5; // safe to run >1 Synthesize stream concurrently
   SharingMode sharing_mode    = 6; // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+  // ProtocolMinor 2 additive advisory bits (host never gates SET on them):
+  bool supports_punctuation   = 7;  // applies SynthRequest.punctuation
+  bool supports_cap_let_recogn = 8; // applies SynthRequest.cap_let_recogn
+  bool supports_pitch_range   = 9;  // applies SynthRequest.pitch_range
+  bool supports_voice_type    = 10; // resolves SynthRequest.voice_type
+  bool supports_spelling      = 11; // applies SynthRequest.spelling
 }
 
 enum SharingMode {
@@ -186,8 +192,19 @@ message SynthRequest {
   int32  volume        = 6;  // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
   bool   ssml          = 7;  // text is SSML (SET SSML_MODE on)
   string utterance_id  = 8;  // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
-  string punctuation   = 9;  // "none"|"some"|"most"|"all" (SSIP PUNCTUATION); engine may ignore
+  string punctuation   = 9;  // "none"|"some"|"most"|"all" (SSIP PUNCTUATION); "" = plugin default
   bool   spelling      = 10; // SSIP SPELLING mode
+  int32  pitch_range   = 11; // SSIP wire -100..100, 0 = native default range
+  string cap_let_recogn = 12; // "" = plugin default; none|spell|icon
+  string voice_type    = 13; // "" = unset; male1..male3/female1..female3/child_male/child_female
+  UtteranceKind kind   = 14; // SSIP verb that produced this request; default TEXT
+}
+
+enum UtteranceKind {
+  UTTERANCE_KIND_TEXT = 0;
+  UTTERANCE_KIND_CHAR = 1;
+  UTTERANCE_KIND_KEY = 2;
+  UTTERANCE_KIND_SOUND_ICON = 3;
 }
 
 message AudioChunk {
@@ -206,6 +223,11 @@ message AudioChunk {
     Progress  progress = 11;  // optional coarse progress
   }
 }
+
+Fields 11–14 and `UtteranceKind` are additive ProtocolMinor 2 additions; the
+effective minor is `min(host, plugin)` and the host withholds fields 11–14 and
+restores the pre-minor-2 `CHAR`/`KEY` `"space"` token for older plugins (see
+`docs/ENGINE_CONTRACT.md` §8b).
 
 message IndexMark {
   string name      = 1;  // user-supplied mark id → SSIP 700 INDEX_MARK <name>

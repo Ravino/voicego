@@ -58,16 +58,18 @@ type backend interface {
 	// prepare is the BATCHED-PER-SYNTH equivalent of setVoice + setParams in one
 	// CGoExecutor Submit. Added 2026-06-03 (Fix #3 hypothesis (a)) so libespeak-
 	// ng's voice + parameter mutations run as ONE indivisible task on the
-	// executor's pinned thread, with no inter-Submit goroutine yield gap. Empty
-	// voice means "keep current". Implementations MAY no-op the voice call when
-	// name=="" but MUST still apply params atomically.
-	prepare(voice string, p nativeParams) error
+	// executor's pinned thread, with no inter-Submit goroutine yield gap. An empty
+	// selection means "keep current". Implementations MAY no-op the voice call
+	// when sel is empty but MUST still apply params atomically.
+	prepare(sel voiceSelection, p nativeParams) error
 
 	// setGap sets the inter-word gap in 10ms units (espeakWORDGAP). 0 = default.
 	setGap(gap10ms int) error
 
 	// setPunctuation / setCapitals set espeakPUNCTUATION / espeakCAPITALS in
 	// process-global state. Pass-through ints in espeak-ng's native domain.
+	// Called at init with the plugin config default and per request whenever
+	// the SSIP snapshot changes the effective value.
 	setPunctuation(mode int) error
 	setCapitals(mode int) error
 
@@ -154,6 +156,16 @@ type voiceInfo struct {
 	Language string
 	Variant  string
 	Gender   string
+}
+
+// voiceSelection is the per-request voice choice handed to backend.prepare.
+// Either Name (resolved voice token; existing path) OR Language+VoiceType
+// (SSIP symbolic VOICE_TYPE → espeak_SetVoiceByProperties) is set. Explicit
+// wire Voice takes precedence over VoiceType in the engine.
+type voiceSelection struct {
+	Name      string
+	Language  string
+	VoiceType string
 }
 
 // nativeParams are espeak-ng's parameters in native units, the output of

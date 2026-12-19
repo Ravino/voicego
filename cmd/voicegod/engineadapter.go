@@ -160,6 +160,8 @@ func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, 
 		VoiceLangsByName: cat.VoiceLangsByName,
 		VoiceNameToLang:  cat.VoiceNameToLang,
 		LanguageSet:      cat.LanguageSet,
+		ProtocolMinor:    cat.Info.GetProtocolMinor(),
+		Caps:             cat.Info.GetCaps(),
 	}, true
 }
 
