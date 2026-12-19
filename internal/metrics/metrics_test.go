@@ -31,7 +31,14 @@ func TestCounterAndGaugeAndNilRegistry(t *testing.T) {
 	nilReg.AudioBytesWritten(100)
 	nilReg.QueueDepthAdd(1)
 	nilReg.QueueRejected()
+	nilReg.SinkPrewarmOK()
+	nilReg.SinkPrewarmFail()
+	nilReg.SinkUnderrunsAdd(3)
 	nilReg.ObserveQueueDwell(time.Millisecond)
+	nilReg.ObserveSynthStart(time.Millisecond)
+	nilReg.ObserveSynthRPC(time.Millisecond)
+	nilReg.ObserveSinkOpen(time.Millisecond)
+	nilReg.ObserveSinkHandoff(time.Millisecond)
 	nilReg.ObserveFirstChunk(time.Millisecond)
 	nilReg.ObserveTotal(time.Millisecond)
 	if got := nilReg.Snapshot(); !reflect.DeepEqual(got, Snapshot{}) {
@@ -55,11 +62,18 @@ func TestCounterAndGaugeAndNilRegistry(t *testing.T) {
 	r.EngineExclusion()
 	r.SinkOpenOK()
 	r.SinkOpenFail()
+	r.SinkPrewarmOK()
+	r.SinkPrewarmFail()
+	r.SinkUnderrunsAdd(5)
 	r.AudioBytesWritten(160)
 	r.QueueDepthAdd(3)
 	r.QueueDepthAdd(-1)
 	r.QueueRejected()
 	r.ObserveQueueDwell(2 * time.Millisecond)
+	r.ObserveSynthStart(3 * time.Millisecond)
+	r.ObserveSynthRPC(1 * time.Millisecond)
+	r.ObserveSinkOpen(4 * time.Millisecond)
+	r.ObserveSinkHandoff(6 * time.Millisecond)
 	r.ObserveFirstChunk(10 * time.Millisecond)
 	r.ObserveTotal(50 * time.Millisecond)
 
@@ -85,14 +99,104 @@ func TestCounterAndGaugeAndNilRegistry(t *testing.T) {
 	if s.SinkOpensOK != 1 || s.SinkOpensFail != 1 {
 		t.Errorf("sink opens = %d/%d", s.SinkOpensOK, s.SinkOpensFail)
 	}
+	if s.SinkPrewarmsOK != 1 || s.SinkPrewarmsFail != 1 {
+		t.Errorf("sink prewarms = %d/%d", s.SinkPrewarmsOK, s.SinkPrewarmsFail)
+	}
+	if s.SinkUnderruns != 5 {
+		t.Errorf("sink underruns = %d, want 5", s.SinkUnderruns)
+	}
 	if s.AudioBytesWritten != 160 {
 		t.Errorf("audio bytes = %d", s.AudioBytesWritten)
 	}
 	if s.QueueDepth != 2 || s.QueueRejections != 1 {
 		t.Errorf("queue depth/rejections = %d/%d", s.QueueDepth, s.QueueRejections)
 	}
-	if s.QueueDwell.Count != 1 || s.FirstChunk.Count != 1 || s.Total.Count != 1 {
-		t.Errorf("latency counts = %d/%d/%d", s.QueueDwell.Count, s.FirstChunk.Count, s.Total.Count)
+	if s.QueueDwell.Count != 1 || s.SynthStart.Count != 1 || s.SynthRPC.Count != 1 ||
+		s.SinkOpen.Count != 1 || s.SinkHandoff.Count != 1 ||
+		s.FirstChunk.Count != 1 || s.Total.Count != 1 {
+		t.Errorf("latency counts = %d/%d/%d/%d/%d/%d/%d",
+			s.QueueDwell.Count, s.SynthStart.Count, s.SynthRPC.Count,
+			s.SinkOpen.Count, s.SinkHandoff.Count, s.FirstChunk.Count, s.Total.Count)
+	}
+}
+
+func TestHistogramBucketSetAndOverflow(t *testing.T) {
+	r := New()
+	r.ObserveSinkOpen(time.Second)             // exactly 1s bucket
+	r.ObserveSinkOpen(1500 * time.Millisecond) // exactly 1.5s bucket
+	r.ObserveSinkOpen(40 * time.Second)        // overflow (+Inf)
+	r.ObserveSinkOpen(30 * time.Millisecond)
+	h := r.Snapshot().SinkOpen
+	if h.Count != 4 || h.Overflow != 1 {
+		t.Fatalf("count=%d overflow=%d, want 4 and 1", h.Count, h.Overflow)
+	}
+	wantBounds := []time.Duration{
+		100 * time.Microsecond,
+		250 * time.Microsecond,
+		500 * time.Microsecond,
+		time.Millisecond,
+		2500 * time.Microsecond,
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		25 * time.Millisecond,
+		30 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		1500 * time.Millisecond,
+		2500 * time.Millisecond,
+		5 * time.Second,
+		10 * time.Second,
+		30 * time.Second,
+	}
+	if len(h.Buckets) != len(wantBounds)+1 {
+		t.Fatalf("buckets = %d, want %d", len(h.Buckets), len(wantBounds)+1)
+	}
+	for i, want := range wantBounds {
+		if got := h.Buckets[i].UpperBound; got != want {
+			t.Errorf("bucket[%d] bound = %v, want %v", i, got, want)
+		}
+	}
+	// All four histograms share the same bucket set.
+	s := r.Snapshot()
+	for name, got := range map[string]HistogramSnapshot{
+		"queue_dwell": s.QueueDwell, "synth_start": s.SynthStart,
+		"synth_rpc": s.SynthRPC, "sink_open": s.SinkOpen,
+		"sink_handoff": s.SinkHandoff, "first_chunk": s.FirstChunk,
+		"total": s.Total,
+	} {
+		if len(got.Buckets) != len(wantBounds)+1 {
+			t.Errorf("%s buckets = %d, want %d", name, len(got.Buckets), len(wantBounds)+1)
+			continue
+		}
+		if got.Buckets[len(wantBounds)-1].UpperBound != 30*time.Second {
+			t.Errorf("%s last finite bucket = %v, want 30s", name, got.Buckets[len(wantBounds)-1].UpperBound)
+		}
+	}
+}
+
+func TestObserveHotPathZeroAllocs(t *testing.T) {
+	r := New()
+	allocs := testing.AllocsPerRun(200, func() {
+		r.RequestAccepted(VerbSpeak)
+		r.RequestCompleted()
+		r.SinkPrewarmOK()
+		r.SinkUnderrunsAdd(2)
+		r.AudioBytesWritten(4)
+		r.QueueDepthAdd(1)
+		r.ObserveQueueDwell(12 * time.Millisecond)
+		r.ObserveSynthStart(9 * time.Millisecond)
+		r.ObserveSynthRPC(3 * time.Millisecond)
+		r.ObserveSinkOpen(2 * time.Millisecond)
+		r.ObserveSinkHandoff(time.Millisecond)
+		r.ObserveFirstChunk(12 * time.Millisecond)
+		r.ObserveTotal(12 * time.Millisecond)
+		r.QueueDepthAdd(-1)
+	})
+	if allocs != 0 {
+		t.Fatalf("hot-path metric updates allocate %.1f times/run, want 0", allocs)
 	}
 }
 
@@ -168,10 +272,17 @@ func TestPrometheusExposition(t *testing.T) {
 	r.EngineExclusion()
 	r.SinkOpenOK()
 	r.SinkOpenFail()
+	r.SinkPrewarmOK()
+	r.SinkPrewarmFail()
+	r.SinkUnderrunsAdd(7)
 	r.AudioBytesWritten(320)
 	r.QueueDepthAdd(4)
 	r.QueueRejected()
 	r.ObserveQueueDwell(time.Millisecond)
+	r.ObserveSynthStart(3 * time.Millisecond)
+	r.ObserveSynthRPC(2 * time.Millisecond)
+	r.ObserveSinkOpen(4 * time.Millisecond)
+	r.ObserveSinkHandoff(5 * time.Millisecond)
 	r.ObserveFirstChunk(20 * time.Millisecond)
 	r.ObserveTotal(time.Second)
 
@@ -198,14 +309,30 @@ func TestPrometheusExposition(t *testing.T) {
 		"voicegod_engine_exclusions_total 1\n",
 		`voicegod_sink_opens_total{result="ok"} 1`,
 		`voicegod_sink_opens_total{result="fail"} 1`,
+		`voicegod_sink_prewarm_total{result="ok"} 1`,
+		`voicegod_sink_prewarm_total{result="fail"} 1`,
+		"voicegod_sink_underruns_total 7\n",
 		"voicegod_audio_bytes_written_total 320\n",
 		"voicegod_queue_depth 4\n",
 		"voicegod_queue_rejections_total 1\n",
 		"# TYPE voicegod_request_queue_dwell_seconds histogram",
 		`voicegod_request_queue_dwell_seconds_bucket{le="0.001"} 1`,
+		`voicegod_request_queue_dwell_seconds_bucket{le="0.03"} 1`,
+		`voicegod_request_queue_dwell_seconds_bucket{le="0.1"} 1`,
 		`voicegod_request_queue_dwell_seconds_bucket{le="+Inf"} 1`,
 		"voicegod_request_queue_dwell_seconds_sum 0.001\n",
 		"voicegod_request_queue_dwell_seconds_count 1\n",
+		"# TYPE voicegod_request_synth_start_seconds histogram",
+		"voicegod_request_synth_start_seconds_count 1\n",
+		"voicegod_request_synth_start_seconds_sum 0.003\n",
+		"# TYPE voicegod_request_synth_rpc_seconds histogram",
+		"voicegod_request_synth_rpc_seconds_count 1\n",
+		"# TYPE voicegod_request_sink_handoff_seconds histogram",
+		"voicegod_request_sink_handoff_seconds_count 1\n",
+		"# TYPE voicegod_sink_open_seconds histogram",
+		"voicegod_sink_open_seconds_count 1\n",
+		`voicegod_sink_open_seconds_bucket{le="0.03"} 1`,
+		`voicegod_sink_open_seconds_bucket{le="1.5"} 1`,
 		"voicegod_request_first_chunk_seconds_count 1\n",
 		"voicegod_request_total_seconds_sum 1\n",
 		"voicegod_request_total_seconds_count 1\n",
@@ -249,10 +376,17 @@ func TestLogSnapshotFields(t *testing.T) {
 	r.RequestFailed(ErrorSynthesize)
 	r.EngineRestart()
 	r.SinkOpenOK()
+	r.SinkPrewarmOK()
+	r.SinkPrewarmFail()
+	r.SinkUnderrunsAdd(9)
 	r.AudioBytesWritten(64)
 	r.QueueDepthAdd(2)
 	r.QueueRejected()
 	r.ObserveQueueDwell(3 * time.Millisecond)
+	r.ObserveSynthStart(4 * time.Millisecond)
+	r.ObserveSynthRPC(2 * time.Millisecond)
+	r.ObserveSinkOpen(6 * time.Millisecond)
+	r.ObserveSinkHandoff(7 * time.Millisecond)
 	r.ObserveFirstChunk(12 * time.Millisecond)
 	r.ObserveTotal(40 * time.Millisecond)
 	r.LogSnapshot(logger)
@@ -269,6 +403,9 @@ func TestLogSnapshotFields(t *testing.T) {
 		"requests_failed_synthesize_total=1",
 		"engine_restarts_total=1",
 		"sink_opens_ok_total=1",
+		"sink_prewarm_ok_total=1",
+		"sink_prewarm_fail_total=1",
+		"sink_underruns_total=9",
 		"audio_bytes_written_total=64",
 		"queue_depth=2",
 		"queue_rejections_total=1",
@@ -276,12 +413,41 @@ func TestLogSnapshotFields(t *testing.T) {
 		"queue_dwell_ms_p99=",
 		"queue_dwell_ms_min=3",
 		"queue_dwell_ms_max=3",
+		"queue_dwell_ms_sum=3",
+		"queue_dwell_ms_overflow=0",
 		"queue_dwell_count=1",
+		"synth_start_ms_p50=",
+		"synth_start_ms_p90=",
+		"synth_start_ms_p99=",
+		"synth_start_ms_min=4",
+		"synth_start_ms_max=4",
+		"synth_start_ms_sum=4",
+		"synth_start_ms_overflow=0",
+		"synth_start_count=1",
+		"synth_rpc_ms_min=2",
+		"synth_rpc_ms_max=2",
+		"synth_rpc_ms_sum=2",
+		"synth_rpc_ms_overflow=0",
+		"synth_rpc_count=1",
+		"sink_open_ms_min=6",
+		"sink_open_ms_max=6",
+		"sink_open_ms_sum=6",
+		"sink_open_ms_overflow=0",
+		"sink_open_count=1",
+		"sink_handoff_ms_min=7",
+		"sink_handoff_ms_max=7",
+		"sink_handoff_ms_sum=7",
+		"sink_handoff_ms_overflow=0",
+		"sink_handoff_count=1",
 		"first_chunk_ms_min=12",
 		"first_chunk_ms_max=12",
+		"first_chunk_ms_sum=12",
+		"first_chunk_ms_overflow=0",
 		"first_chunk_count=1",
 		"total_ms_min=40",
 		"total_ms_max=40",
+		"total_ms_sum=40",
+		"total_ms_overflow=0",
 		"total_count=1",
 	}
 	for _, want := range wants {
@@ -426,11 +592,18 @@ func TestConcurrentUpdates(t *testing.T) {
 				r.EngineExclusion()
 				r.SinkOpenOK()
 				r.SinkOpenFail()
+				r.SinkPrewarmOK()
+				r.SinkPrewarmFail()
+				r.SinkUnderrunsAdd(1)
 				r.AudioBytesWritten(4)
 				r.QueueDepthAdd(1)
 				r.QueueDepthAdd(-1)
 				r.QueueRejected()
 				r.ObserveQueueDwell(time.Duration(i) * time.Microsecond)
+				r.ObserveSynthStart(time.Duration(i) * time.Microsecond)
+				r.ObserveSynthRPC(time.Duration(i) * time.Microsecond)
+				r.ObserveSinkOpen(time.Duration(i) * time.Microsecond)
+				r.ObserveSinkHandoff(time.Duration(i) * time.Microsecond)
 				r.ObserveFirstChunk(time.Duration(i) * time.Microsecond)
 				r.ObserveTotal(time.Duration(i) * time.Microsecond)
 			}
@@ -456,11 +629,17 @@ func TestConcurrentUpdates(t *testing.T) {
 		t.Errorf("audio bytes = %d, want %d", s.AudioBytesWritten, want*4)
 	}
 	for name, h := range map[string]HistogramSnapshot{
-		"queue": s.QueueDwell, "first": s.FirstChunk, "total": s.Total,
+		"queue": s.QueueDwell, "synth_start": s.SynthStart, "synth_rpc": s.SynthRPC,
+		"sink_open": s.SinkOpen, "sink_handoff": s.SinkHandoff,
+		"first": s.FirstChunk, "total": s.Total,
 	} {
 		if h.Count != want {
 			t.Errorf("%s count = %d, want %d", name, h.Count, want)
 		}
+	}
+	if s.SinkPrewarmsOK != want || s.SinkPrewarmsFail != want || s.SinkUnderruns != want {
+		t.Errorf("prewarm/underrun counters = %d/%d/%d, want %d each",
+			s.SinkPrewarmsOK, s.SinkPrewarmsFail, s.SinkUnderruns, want)
 	}
 }
 
@@ -481,8 +660,14 @@ func TestConcurrentObserveSnapshotAndScrape(t *testing.T) {
 				r.RequestFailed(ErrorClass(id % int(errorClassCount)))
 				r.QueueDepthAdd(1)
 				r.ObserveQueueDwell(time.Duration(i) * time.Microsecond)
+				r.ObserveSynthStart(time.Duration(i) * time.Microsecond)
+				r.ObserveSynthRPC(time.Duration(i) * time.Microsecond)
+				r.ObserveSinkOpen(time.Duration(i) * time.Microsecond)
+				r.ObserveSinkHandoff(time.Duration(i) * time.Microsecond)
 				r.ObserveFirstChunk(time.Duration(i) * time.Microsecond)
 				r.ObserveTotal(time.Duration(i) * time.Microsecond)
+				r.SinkPrewarmOK()
+				r.SinkUnderrunsAdd(1)
 				r.QueueDepthAdd(-1)
 			}
 		}(w)
@@ -539,11 +724,16 @@ func TestConcurrentObserveSnapshotAndScrape(t *testing.T) {
 		t.Errorf("queue depth = %d, want 0", s.QueueDepth)
 	}
 	for name, h := range map[string]HistogramSnapshot{
-		"queue": s.QueueDwell, "first": s.FirstChunk, "total": s.Total,
+		"queue": s.QueueDwell, "synth_start": s.SynthStart, "synth_rpc": s.SynthRPC,
+		"sink_open": s.SinkOpen, "sink_handoff": s.SinkHandoff,
+		"first": s.FirstChunk, "total": s.Total,
 	} {
 		if h.Count != want {
 			t.Errorf("%s count = %d, want %d", name, h.Count, want)
 		}
+	}
+	if s.SinkPrewarmsOK != want || s.SinkUnderruns != want {
+		t.Errorf("prewarm/underrun = %d/%d, want %d each", s.SinkPrewarmsOK, s.SinkUnderruns, want)
 	}
 }
 
@@ -558,6 +748,10 @@ func BenchmarkObserveHotPath(b *testing.B) {
 		r.AudioBytesWritten(4)
 		r.QueueDepthAdd(1)
 		r.ObserveQueueDwell(sample)
+		r.ObserveSynthStart(sample)
+		r.ObserveSynthRPC(sample)
+		r.ObserveSinkOpen(sample)
+		r.ObserveSinkHandoff(sample)
 		r.ObserveFirstChunk(sample)
 		r.ObserveTotal(sample)
 		r.QueueDepthAdd(-1)
