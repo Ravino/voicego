@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,6 +33,12 @@ type UnixTransport struct {
 	ownedSocket bool
 	socketID    socketIdentity
 	lockFile    *os.File
+
+	// prebound is an inherited systemd socket-activation listener claimed in
+	// Listen (activated mode). activated switches off mkdir/stale-removal and
+	// path unlinking on Close.
+	prebound  *net.UnixListener
+	activated bool
 }
 
 // socketIdentity identifies the socket inode we bound. Cleanup compares the
@@ -92,6 +99,15 @@ func NewUnix(path string) *UnixTransport {
 	return &UnixTransport{path: path}
 }
 
+// NewUnixFromListener constructs a systemd-socket-activated UNIX transport
+// that adopts ln instead of binding. Listen still takes the sidecar instance
+// lock and validates path against ln.Addr() and the filesystem socket; it
+// never creates the parent directory, never unlinks the socket on Close, and
+// skips the stale-socket probe (systemd owns the path).
+func NewUnixFromListener(path string, ln *net.UnixListener) *UnixTransport {
+	return &UnixTransport{path: path, prebound: ln, activated: true}
+}
+
 // Listen creates the socket directory, takes the instance lock, removes a
 // stale socket file (only if stale), binds the listener, and chmods the
 // socket to 0o600. A chmod failure closes the listener and fails Listen.
@@ -101,6 +117,12 @@ func (t *UnixTransport) Listen(ctx context.Context) error {
 	}
 	if t.path == "" {
 		return errors.New("transport: unix: empty socket path")
+	}
+	if t.prebound != nil {
+		return t.listenActivated()
+	}
+	if t.activated {
+		return errors.New("transport: unix: activated transport has no inherited listener")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
@@ -157,6 +179,48 @@ func (t *UnixTransport) Listen(ctx context.Context) error {
 	t.listener = ln
 	t.ownedSocket = true
 	t.socketID = id
+	t.mu.Unlock()
+	return nil
+}
+
+// listenActivated adopts the inherited systemd listener: it does NOT mkdir
+// the parent (systemd owns it), skips stale-socket removal, takes the sidecar
+// flock, verifies the bound address/inode matches the configured path, and
+// records ownedSocket=false so Close leaves the path untouched.
+func (t *UnixTransport) listenActivated() error {
+	ln := t.prebound
+	t.prebound = nil
+	if ln == nil {
+		return errors.New("transport: unix: activated transport has no inherited listener")
+	}
+	addr, ok := ln.Addr().(*net.UnixAddr)
+	if !ok {
+		_ = ln.Close()
+		return fmt.Errorf("transport: unix: inherited listener addr %v is not a UNIX address", ln.Addr())
+	}
+	bound := addr.Name
+	if strings.HasPrefix(bound, "@") || strings.ContainsRune(bound, 0) {
+		_ = ln.Close()
+		return fmt.Errorf("socket activation: abstract-name socket %q is not supported", bound)
+	}
+	if filepath.Clean(bound) != filepath.Clean(t.path) {
+		_ = ln.Close()
+		return fmt.Errorf("socket activation: inherited fd is bound to %s but transports.unix.path is %s", bound, t.path)
+	}
+	if err := t.acquireLock(); err != nil {
+		// Lock busy/creation failure: fail loudly and do not close or unlink
+		// anything at the path (the inherited listener remains open until the
+		// process exits; systemd still owns the socket).
+		return err
+	}
+	if err := verifyActivatedSocketIdentity(ln, t.path); err != nil {
+		t.releaseLock()
+		_ = ln.Close()
+		return err
+	}
+	t.mu.Lock()
+	t.listener = ln
+	t.ownedSocket = false
 	t.mu.Unlock()
 	return nil
 }
