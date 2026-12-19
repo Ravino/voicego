@@ -42,6 +42,21 @@ package main
 //     if (ssml) { flags |= espeakSSML; }
 //     return espeak_Synth(text, sz, 0, POS_CHARACTER, 0, flags, NULL, ctx);
 // }
+//
+// // voicego_espeakc_set_voice_by_properties implements the SSIP symbolic
+// // VOICE_TYPE selector: gender (1 male, 2 female), variant index (0/1/2) and
+// // age (child=10). lang may be NULL.
+// static espeak_ERROR voicego_espeakc_set_voice_by_properties(const char *lang,
+//                                                            int gender, int variant,
+//                                                            int age) {
+//     espeak_VOICE spec;
+//     memset(&spec, 0, sizeof(spec));
+//     spec.languages = lang;
+//     spec.gender = (unsigned char)gender;
+//     spec.variant = (unsigned char)variant;
+//     spec.age = (unsigned char)age;
+//     return espeak_SetVoiceByProperties(&spec);
+// }
 import "C"
 
 import (
@@ -297,6 +312,33 @@ func (b *realBackend) setParams(p nativeParams) error {
 	return nil
 }
 
+// setVoiceByType selects a voice via espeak_SetVoiceByProperties using the
+// upstream symbolic VOICE_TYPE mapping.
+func (b *realBackend) setVoiceByType(lang, voiceType string) error {
+	gender, variant, age, ok := mapVoiceType(voiceType)
+	if !ok {
+		return fmt.Errorf("espeak: unknown voice_type %q: %w", voiceType, ErrVoiceNotFound)
+	}
+	b.logger.Debug("espeak: setVoice → C library",
+		"voice_type", voiceType, "language", lang, "selector", "properties")
+	var clang *C.char
+	if lang != "" {
+		clang = C.CString(lang)
+		defer C.free(unsafe.Pointer(clang))
+	}
+	rc := C.voicego_espeakc_set_voice_by_properties(clang, C.int(gender), C.int(variant), C.int(age))
+	return mapEspeakError(int(rc), "espeak_SetVoiceByProperties(type="+voiceType+",lang="+lang+")", true)
+}
+
+// setRange applies espeakRANGE via SetParameter. Caller (the engine) caches
+// the mapped value and calls only when it changes to avoid the ~50 ms cost.
+func (b *realBackend) setRange(mode int) error {
+	if rc := C.espeak_SetParameter(C.espeakRANGE, C.int(mode), 0); rc != C.EE_OK {
+		return fmt.Errorf("espeak: SetParameter(RANGE,%d) = %d", mode, int(rc))
+	}
+	return nil
+}
+
 func (b *realBackend) setGap(gap10ms int) error {
 	if rc := C.espeak_SetParameter(C.espeakWORDGAP, C.int(gap10ms), 0); rc != C.EE_OK {
 		return fmt.Errorf("espeak: SetParameter(WORDGAP,%d) = %d", gap10ms, int(rc))
@@ -305,11 +347,11 @@ func (b *realBackend) setGap(gap10ms int) error {
 }
 
 // setPunctuation / setCapitals: classic espeak (libespeak 1.48 on Debian 13)
-// ACCEPTS both espeak_SetParameter(espeakPUNCTUATION|espeakCAPITALS, ...) and
-// returns EE_OK — verified standalone. This is the OPPOSITE of espeak-ng 1.52
-// (the ng plugin's Finding-1, where these returned EINVAL and had to be skipped).
-// So the classic plugin sets them directly; mode 0 (the default) is also a valid
-// SetParameter call here.
+// accepts both espeak_SetParameter(espeakPUNCTUATION|espeakCAPITALS, ...) and
+// returns EE_OK. (espeak-ng 1.52 returns non-OK yet still applies the value —
+// see the sibling plugin's re-verified note.) The engine calls these only when
+// the effective per-request mode changes because each classic SetParameter
+// blocks ~50 ms; mode 0 is a valid call here.
 func (b *realBackend) setPunctuation(mode int) error {
 	if rc := C.espeak_SetParameter(C.espeakPUNCTUATION, C.int(mode), 0); rc != C.EE_OK {
 		return fmt.Errorf("espeak: SetParameter(PUNCTUATION,%d) = %d", mode, int(rc))
@@ -318,21 +360,23 @@ func (b *realBackend) setPunctuation(mode int) error {
 }
 
 func (b *realBackend) setCapitals(mode int) error {
-	if rc := C.espeak_SetParameter(C.espeakCAPITALS, C.int(mode), 0); rc != C.EE_OK {
+	// Upstream speech-dispatcher passes relative=1 for CAPITALS; on espeak the
+	// mode lands as the absolute value (0 none, 1 icon, 2 spell, >2 pitch Hz).
+	if rc := C.espeak_SetParameter(C.espeakCAPITALS, C.int(mode), 1); rc != C.EE_OK {
 		return fmt.Errorf("espeak: SetParameter(CAPITALS,%d) = %d", mode, int(rc))
 	}
 	return nil
 }
 
 // mapEspeakError translates a classic espeak_ERROR into a Go error. EE_OK → nil.
-// classic espeak has only EE_OK=0, EE_INTERNAL_ERROR=-1, EE_BUFFER_FULL=1 — there
-// is no dedicated not-found code, so a voiceSet operation's EE_INTERNAL_ERROR
-// maps to ErrVoiceNotFound; synth/Synchronize failures wrap ErrEspeakSynth.
+// A voiceSet failure is classified as ErrVoiceNotFound for both the generic
+// EE_INTERNAL_ERROR (-1) and the legacy EE_NOT_FOUND (2) returned by
+// espeak_SetVoiceByProperties; synth/Synchronize failures wrap ErrEspeakSynth.
 func mapEspeakError(code int, op string, voiceSet bool) error {
 	switch code {
 	case int(C.EE_OK):
 		return nil
-	case int(C.EE_INTERNAL_ERROR): // -1: classic espeak's generic failure code
+	case int(C.EE_INTERNAL_ERROR), 2: // -1 generic failure; 2 = legacy EE_NOT_FOUND
 		if voiceSet {
 			return fmt.Errorf("%s: %w", op, ErrVoiceNotFound)
 		}
