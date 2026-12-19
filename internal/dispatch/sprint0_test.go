@@ -38,7 +38,7 @@ func TestStreamFailedCancelsSink(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)
@@ -152,7 +152,7 @@ func TestDrainCancelledCallsSinkCancel(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)

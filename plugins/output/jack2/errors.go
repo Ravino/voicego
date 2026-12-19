@@ -48,4 +48,10 @@ var (
 	// ErrOpenFailed wraps any other backend-level open failure. See
 	// DESIGN_PHASE2.md §4 for the open sequence.
 	ErrOpenFailed = errors.New("jack2: open failed")
+
+	// ErrDeviceLost is returned (wrapped) by Write/Drain/Cancel when the
+	// JACK server has shut down or the device was reset (sample-rate change)
+	// out from under the open handle. The handle is unusable and the owner
+	// must close it and open a fresh instance (supervision contract §3.2).
+	ErrDeviceLost = errors.New("jack2: device lost")
 )

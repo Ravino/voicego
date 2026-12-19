@@ -85,6 +85,14 @@ type stubBackend struct {
 	drainStop chan struct{}
 	drainDone chan struct{}
 
+	// Device supervision state (contract §3.2). Sticky for the handle's
+	// lifetime so both monitor and writer observe the same transition.
+	lost       atomic.Bool
+	lostStatus atomic.Int32
+	resync     atomic.Bool
+	resyncRate atomic.Int32
+	closeErr   error // guarded by mu
+
 	logger *slog.Logger
 }
 
@@ -332,6 +340,41 @@ func (b *stubBackend) readUnderruns() uint64 { return b.underruns.Swap(0) }
 
 func (b *stubBackend) achieved() sink.AchievedParams { return b.ach }
 
+// deviceStatus mirrors the real backend's shutdown/sample-rate callbacks.
+func (b *stubBackend) deviceStatus() (lost bool, resync bool, status int) {
+	return b.lost.Load(), b.resync.Load(), int(b.lostStatus.Load())
+}
+
+// resetSampleRate returns the rate supplied to injectRateChange.
+func (b *stubBackend) resetSampleRate() int {
+	if !b.resync.Load() {
+		return 0
+	}
+	return int(b.resyncRate.Load())
+}
+
+// injectDeviceLoss simulates a JACK server shutdown with the given
+// jack_status_t code. Test-only hook (contract §3.2/§3.4).
+func (b *stubBackend) injectDeviceLoss(code int) {
+	b.lostStatus.Store(int32(code))
+	b.lost.Store(true)
+}
+
+// injectRateChange simulates a JACK sample-rate change to rate Hz.
+// Test-only hook (contract §3.2/§3.4).
+func (b *stubBackend) injectRateChange(rate int) {
+	b.resyncRate.Store(int32(rate))
+	b.resync.Store(true)
+}
+
+// setCloseErr makes close() return err once the first time it runs.
+// Test-only hook for the close-after-loss error/idempotency tests.
+func (b *stubBackend) setCloseErr(err error) {
+	b.mu.Lock()
+	b.closeErr = err
+	b.mu.Unlock()
+}
+
 func (b *stubBackend) close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -339,10 +382,17 @@ func (b *stubBackend) close() error {
 		return nil
 	}
 	b.closed = true
+	closeErr := b.closeErr
 	b.mu.Unlock()
 	close(b.drainStop)
 	<-b.drainDone
-	return nil
+	if b.lost.Load() {
+		// After device loss the real backend ignores jack_deactivate /
+		// jack_client_close errors (logs debug, still frees). Mirror that:
+		// close is a no-op error-wise once the server is gone.
+		return nil
+	}
+	return closeErr
 }
 
 // setStubUnderrunCount lets tests inject an underrun count so the

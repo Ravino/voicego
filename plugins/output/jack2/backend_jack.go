@@ -39,6 +39,18 @@ package jack2
 //     jack_port_t       *port_r;
 //     _Atomic uint64_t   underruns;      // periods that had to silence-pad
 //     _Atomic int        active;         // 1 while the Go writer is streaming
+//     // Supervision contract §3.2: server shutdown / sample-rate change.
+//     // Only pure-C callbacks write these atomics (no allocation, no Go,
+//     // async-signal-safe); the Go monitor/writer goroutines only read them.
+//     // shutdown_flag/rate_changed are STICKY for the handle's lifetime so
+//     // deviceStatus stays true for both monitor and writer; the *_pending
+//     // flags are one-shot notification bits consumed by the take_* helpers.
+//     _Atomic int        shutdown_flag;    // 1 once server shutdown observed
+//     _Atomic int        shutdown_pending; // 1 until take_shutdown
+//     _Atomic int        shutdown_status;  // jack_status_t code (0 if unknown)
+//     _Atomic int        rate_changed;     // 1 once sample-rate change observed
+//     _Atomic int        rate_pending;     // 1 until take_rate_change
+//     _Atomic int        rate_new;         // latest reported rate (Hz)
 // } voicego_jack_ctx;
 //
 // // voicego_jack_process is the pure-C process callback. Invoked by
@@ -140,11 +152,98 @@ package jack2
 //     return 0;
 // }
 //
-// // voicego_jack_set_callback wraps jack_set_process_callback with our
-// // C function symbol — keeping the cgo Go side free of function-pointer
-// // gymnastics. arg is the voicego_jack_ctx*.
-// static int voicego_jack_set_callback(jack_client_t *client, void *arg) {
-//     return jack_set_process_callback(client, voicego_jack_process, arg);
+// // Supervision callbacks (contract §3.2). Pure C, atomic-only: executed on
+// // libjack's notification thread / server-driven context, never entering
+// // the Go runtime, never allocating, never logging. The reason string is
+// // valid only for the callback's duration and is intentionally not copied;
+// // EventDeviceLost carries "jack status 0x%x" built later on the monitor.
+// static void voicego_jack_record_shutdown(voicego_jack_ctx *ctx, int status) {
+//     atomic_store_explicit(&ctx->shutdown_status, status, memory_order_relaxed);
+//     atomic_store_explicit(&ctx->shutdown_flag, 1, memory_order_release);
+//     atomic_store_explicit(&ctx->shutdown_pending, 1, memory_order_release);
+// }
+//
+// static void voicego_jack_info_shutdown_cb(jack_status_t code,
+//                                           const char *reason, void *arg) {
+//     (void)reason;
+//     voicego_jack_record_shutdown((voicego_jack_ctx *)arg, (int)code);
+// }
+//
+// static void voicego_jack_shutdown_cb(void *arg) {
+//     voicego_jack_record_shutdown((voicego_jack_ctx *)arg, 0);
+// }
+//
+// static int voicego_jack_sample_rate_cb(jack_nframes_t nframes, void *arg) {
+//     voicego_jack_ctx *ctx = (voicego_jack_ctx *)arg;
+//     atomic_store_explicit(&ctx->rate_new, (int)nframes, memory_order_relaxed);
+//     atomic_store_explicit(&ctx->rate_changed, 1, memory_order_release);
+//     atomic_store_explicit(&ctx->rate_pending, 1, memory_order_release);
+//     // Accept the new rate, but the Go owner treats it as EventDeviceReset
+//     // and reopens the sink rather than servicing the change in place.
+//     return 0;
+// }
+//
+// // voicego_jack_set_callbacks registers the process callback plus the
+// // supervision callbacks. All registrations must happen BEFORE activate.
+// // jack_on_info_shutdown is a weak JACK_WEAK_EXPORT symbol in libjack2
+// // 1.9.22; runtime NULL check falls back to jack_on_shutdown on older
+// // libjack builds that lack it.
+// //
+// // Fallback liveness note: libjack 1.9.22's public headers expose no
+// // jack_client_get_status()/client-status query (verified against
+// // /usr/include/jack/jack.h). The shutdown callbacks are therefore the
+// // primary loss signal; resetSampleRate() also polls jack_get_sample_rate()
+// // as a rate-change fallback, and the Go monitor/RT-stall detector covers
+// // a variant whose shutdown callback never fires.
+// static int voicego_jack_set_callbacks(jack_client_t *client, void *arg) {
+//     int rc = jack_set_process_callback(client, voicego_jack_process, arg);
+//     if (rc != 0) {
+//         return rc;
+//     }
+//     if (jack_on_info_shutdown != NULL) {
+//         jack_on_info_shutdown(client, voicego_jack_info_shutdown_cb, arg);
+//     } else {
+//         jack_on_shutdown(client, voicego_jack_shutdown_cb, arg);
+//     }
+//     return jack_set_sample_rate_callback(client, voicego_jack_sample_rate_cb, arg);
+// }
+//
+// // voicego_jack_take_shutdown atomically consumes the one-shot shutdown
+// // notification and reports whether a shutdown was pending, copying the
+// // recorded jack_status_t into *status. Safe from the monitor goroutine;
+// // never called from the RT process callback. The sticky shutdown_flag is
+// // left set so deviceStatus keeps reporting the loss.
+// static int voicego_jack_take_shutdown(voicego_jack_ctx *ctx, int *status) {
+//     if (status) {
+//         *status = atomic_load_explicit(&ctx->shutdown_status, memory_order_relaxed);
+//     }
+//     return atomic_exchange_explicit(&ctx->shutdown_pending, 0, memory_order_acq_rel);
+// }
+//
+// // voicego_jack_take_rate_change atomically consumes the one-shot sample-
+// // rate-change notification. Safe from the monitor goroutine.
+// static int voicego_jack_take_rate_change(voicego_jack_ctx *ctx) {
+//     return atomic_exchange_explicit(&ctx->rate_pending, 0, memory_order_acq_rel);
+// }
+//
+// // voicego_jack_is_lost non-destructively reports the sticky lost flag and
+// // its status code. Safe from monitor/writer goroutines.
+// static int voicego_jack_is_lost(voicego_jack_ctx *ctx, int *status) {
+//     int lost = atomic_load_explicit(&ctx->shutdown_flag, memory_order_acquire);
+//     if (status) {
+//         *status = atomic_load_explicit(&ctx->shutdown_status, memory_order_relaxed);
+//     }
+//     return lost;
+// }
+//
+// // voicego_jack_rate_changed non-destructively reports the sticky
+// // sample-rate-change flag.
+// static int voicego_jack_rate_changed(voicego_jack_ctx *ctx) {
+//     return atomic_load_explicit(&ctx->rate_changed, memory_order_acquire);
+// }
+//
+// static int voicego_jack_last_rate(voicego_jack_ctx *ctx) {
+//     return atomic_load_explicit(&ctx->rate_new, memory_order_relaxed);
 // }
 //
 // // voicego_jack_alloc_ctx allocates the per-Sink context on the C
@@ -263,14 +362,14 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 
 	portL := C.jack_port_register(client, cportL, ctype, C.JackPortIsOutput, 0)
 	if portL == nil {
-		C.voicego_jack_free_ctx(cctx)
 		C.jack_client_close(client)
+		C.voicego_jack_free_ctx(cctx)
 		return nil, nil, fmt.Errorf("%w: out_1", ErrPortRegisterFailed)
 	}
 	portR := C.jack_port_register(client, cportR, ctype, C.JackPortIsOutput, 0)
 	if portR == nil {
-		C.voicego_jack_free_ctx(cctx)
 		C.jack_client_close(client)
+		C.voicego_jack_free_ctx(cctx)
 		return nil, nil, fmt.Errorf("%w: out_2", ErrPortRegisterFailed)
 	}
 	cctx.port_l = portL
@@ -281,15 +380,15 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 	rate := int(C.jack_get_sample_rate(client))
 	period := int(C.jack_get_buffer_size(client))
 	if rate <= 0 || period <= 0 {
-		C.voicego_jack_free_ctx(cctx)
 		C.jack_client_close(client)
+		C.voicego_jack_free_ctx(cctx)
 		return nil, nil, fmt.Errorf("%w: invalid jack params rate=%d period=%d", ErrOpenFailed, rate, period)
 	}
 	ringSize := period * cfg.RingbufferPeriods * stereoBytesPerFrame
 	rb := C.jack_ringbuffer_create(C.size_t(ringSize))
 	if rb == nil {
-		C.voicego_jack_free_ctx(cctx)
 		C.jack_client_close(client)
+		C.voicego_jack_free_ctx(cctx)
 		return nil, nil, fmt.Errorf("%w: size=%d", ErrRingbufferAllocFailed, ringSize)
 	}
 	// mlock so the RT thread never page-faults reading it.
@@ -298,19 +397,20 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 	}
 	cctx.rb = rb
 
-	// 5. Register the process callback.
-	if rc := C.voicego_jack_set_callback(client, unsafe.Pointer(cctx)); rc != 0 {
+	// 5. Register the process + supervision callbacks (shutdown, sample
+	//    rate). Must happen before jack_activate.
+	if rc := C.voicego_jack_set_callbacks(client, unsafe.Pointer(cctx)); rc != 0 {
+		C.jack_client_close(client)
 		C.jack_ringbuffer_free(rb)
 		C.voicego_jack_free_ctx(cctx)
-		C.jack_client_close(client)
-		return nil, nil, fmt.Errorf("%w: jack_set_process_callback rc=%d", ErrOpenFailed, int(rc))
+		return nil, nil, fmt.Errorf("%w: jack callback registration rc=%d", ErrOpenFailed, int(rc))
 	}
 
 	// 6. Activate.
 	if rc := C.jack_activate(client); rc != 0 {
+		C.jack_client_close(client)
 		C.jack_ringbuffer_free(rb)
 		C.voicego_jack_free_ctx(cctx)
-		C.jack_client_close(client)
 		return nil, nil, fmt.Errorf("%w: rc=%d", ErrActivateFailed, int(rc))
 	}
 
@@ -325,9 +425,9 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 	r, err := newSRCResampler(pcm.SampleRate, rate, cfg.MaxChunkFrames)
 	if err != nil {
 		C.jack_deactivate(client)
+		C.jack_client_close(client)
 		C.jack_ringbuffer_free(rb)
 		C.voicego_jack_free_ctx(cctx)
-		C.jack_client_close(client)
 		return nil, nil, err
 	}
 
@@ -349,9 +449,9 @@ func defaultOpenBackend(ctx context.Context, cfg extraConfig, pcm sink.PCMFormat
 	if silence == nil {
 		r.close()
 		C.jack_deactivate(client)
+		C.jack_client_close(client)
 		C.jack_ringbuffer_free(rb)
 		C.voicego_jack_free_ctx(cctx)
-		C.jack_client_close(client)
 		return nil, nil, fmt.Errorf("%w: calloc silence buffer (%d bytes)", ErrOpenFailed, int(silenceBytes))
 	}
 
@@ -447,17 +547,73 @@ func (b *realBackend) readUnderruns() uint64 {
 
 func (b *realBackend) achieved() sink.AchievedParams { return b.ach }
 
+// deviceStatus reports the sticky shutdown/sample-rate flags set by the
+// pure-C libjack callbacks. The take_* helpers consume the one-shot
+// notification bits; jack_get_sample_rate is a deterministic rate-change
+// fallback (libjack 1.9.22 exposes no client-status query).
+func (b *realBackend) deviceStatus() (lost bool, resync bool, status int) {
+	var cstatus C.int
+	C.voicego_jack_take_shutdown(b.cctx, &cstatus)
+	if C.voicego_jack_is_lost(b.cctx, &cstatus) != 0 {
+		lost = true
+		status = int(cstatus)
+	}
+	C.voicego_jack_take_rate_change(b.cctx)
+	if C.voicego_jack_rate_changed(b.cctx) != 0 {
+		resync = true
+	}
+	if !resync {
+		if r := int(C.jack_get_sample_rate(b.client)); r > 0 && r != b.ach.SampleRate {
+			resync = true
+		}
+	}
+	return lost, resync, status
+}
+
+// resetSampleRate returns the new device rate captured by the sample-rate
+// callback, or the rate reported by jack_get_sample_rate as a fallback.
+func (b *realBackend) resetSampleRate() int {
+	if r := int(C.voicego_jack_last_rate(b.cctx)); r > 0 {
+		return r
+	}
+	if r := int(C.jack_get_sample_rate(b.client)); r > 0 && r != b.ach.SampleRate {
+		return r
+	}
+	return 0
+}
+
 func (b *realBackend) close() error {
 	var err error
 	b.closeOnce.Do(func() {
+		// Snapshot the sticky loss state before deactivating: after a server
+		// shutdown jack_deactivate/jack_client_close may return JackServerError
+		// or nonzero, which the contract says to ignore (debug-log) because
+		// close must still reach the libjack thread-join point and free.
+		lost, _, status := b.deviceStatus()
+		lost = lost || (status&int(C.JackServerError)) != 0
 		if rc := C.jack_deactivate(b.client); rc != 0 {
-			err = errors.Join(err, fmt.Errorf("jack_deactivate rc=%d", int(rc)))
+			if lost {
+				if b.logger != nil {
+					b.logger.Debug("jack2: jack_deactivate after device loss",
+						"rc", int(rc), "status", status)
+				}
+			} else {
+				err = errors.Join(err, fmt.Errorf("jack_deactivate rc=%d", int(rc)))
+			}
 		}
 		if rc := C.jack_client_close(b.client); rc != 0 {
-			err = errors.Join(err, fmt.Errorf("jack_client_close rc=%d", int(rc)))
+			if lost {
+				if b.logger != nil {
+					b.logger.Debug("jack2: jack_client_close after device loss",
+						"rc", int(rc), "status", status)
+				}
+			} else {
+				err = errors.Join(err, fmt.Errorf("jack_client_close rc=%d", int(rc)))
+			}
 		}
-		// Ringbuffer + ctx freed AFTER client close so the RT thread
-		// is guaranteed to have stopped before we yank its memory.
+		// Ringbuffer + ctx freed ONLY AFTER jack_client_close returns: it is
+		// the libjack thread-join point, so no shutdown/sample-rate/process
+		// callback can touch cctx afterwards (no use-after-free).
 		C.jack_ringbuffer_free(b.cctx.rb)
 		C.voicego_jack_free_ctx(b.cctx)
 		if b.silence != nil {

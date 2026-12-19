@@ -165,7 +165,9 @@ type Dispatcher struct {
 	// shutdownCh is closed by Shutdown to slam the acceptance gate.
 	// Enqueue selects on it to refuse new work after shutdown begins.
 	shutdownCh chan struct{}
-	// shutdownOnce guards close(shutdownCh) and the cancel of rootCtx.
+	// admissionOnce guards close(shutdownCh) (stop accepting new work).
+	admissionOnce sync.Once
+	// shutdownOnce guards the one-time worker cancellation + rootCtx cancel.
 	shutdownOnce sync.Once
 
 	// mu guards workers. Writes only on spawn / deregister.
@@ -597,21 +599,70 @@ func (d *Dispatcher) CancelMessage(clientID types.ClientID, msgID types.MessageI
 	}
 }
 
-// Shutdown closes the acceptance gate, signals every triple worker to
-// drain, waits for every worker to exit (or ctx to fire), then closes
-// every opened sink. Subsequent Enqueue calls return ErrShutdown.
-//
-// The sink-close phase uses the caller's ctx, capped by an upper bound of
-// shutdownCloseBudget, and closes arbiters concurrently. Returns ctx.Err()
-// if ctx fires before all workers exit or the close phase completes;
-// otherwise returns any sink close errors joined. Idempotent: a later
-// call returns nil once arbiters are closed.
+// Drain is the graceful dispatcher phase (P1): it closes the acceptance gate
+// (Enqueue returns ErrShutdown), cancels queued pending requests with 703
+// CANCELED, then waits for in-flight active requests to finish until ctx
+// expires; on expiry it cancels the remaining active requests and returns the
+// ctx error. It does not close sink handles (call CloseSinks) and does not
+// wait for worker goroutines to unwind (call Shutdown afterwards).
+func (d *Dispatcher) Drain(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.closeAdmission()
+	cancelQueuedAndStop := func(stopActive bool) {
+		d.mu.RLock()
+		workers := make([]*tripleWorker, 0, len(d.workers))
+		for _, w := range d.workers {
+			workers = append(workers, w)
+		}
+		d.mu.RUnlock()
+		for _, w := range workers {
+			w.cancelQueued()
+			if stopActive {
+				w.stopActive()
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		cancelQueuedAndStop(true)
+		return ctx.Err()
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cancelQueuedAndStop(false)
+		d.mu.RLock()
+		active := 0
+		for _, w := range d.workers {
+			if !w.activeDone() {
+				active++
+			}
+		}
+		d.mu.RUnlock()
+		if active == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			cancelQueuedAndStop(true)
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// Shutdown closes the acceptance gate, signals every triple worker to drain,
+// and waits for every worker to exit (or ctx to fire). It does NOT close the
+// output arbiters/sink handles: main sequences CloseSinks after the engine
+// supervisor stops (SPEC §3 order). Idempotent; subsequent Enqueue calls return
+// ErrShutdown.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	d.shutdownOnce.Do(func() {
-		close(d.shutdownCh)
+		d.closeAdmission()
 		// Snapshot the workers so cancelClient sees a stable set.
 		d.mu.RLock()
 		workers := make([]*tripleWorker, 0, len(d.workers))
@@ -639,23 +690,34 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// All workers exited cleanly; no lease can remain, so close every
-		// output arbiter and its device handle now. Derive the close-phase
-		// deadline from the caller's ctx with a documented upper bound; a
-		// shorter caller deadline wins.
-		closeCtx, cancel := context.WithTimeout(ctx, shutdownCloseBudget)
-		defer cancel()
-		if err := d.closeArbiters(closeCtx); err != nil {
-			d.logger.Error("dispatch: sink close", "err", err)
-			return err
-		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// shutdownCloseBudget caps the sink-close phase of Shutdown when the caller
+// CloseSinks closes every per-module output arbiter and its device handle,
+// bounded by ctx. It is idempotent and may be called even if Shutdown timed
+// out (workers may still be unwinding; arbiters refuse new leases). Must be
+// called after workers and engine shutdown to honour the SPEC §3 ordering.
+func (d *Dispatcher) CloseSinks(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, shutdownCloseBudget)
+	defer cancel()
+	if err := d.closeArbiters(closeCtx); err != nil {
+		d.logger.Error("dispatch: sink close", "err", err)
+		return err
+	}
+	return nil
+}
+
+func (d *Dispatcher) closeAdmission() {
+	d.admissionOnce.Do(func() { close(d.shutdownCh) })
+}
+
+// shutdownCloseBudget caps the sink-close phase of CloseSinks when the caller
 // passes a context without a shorter deadline.
 const shutdownCloseBudget = 5 * time.Second
 

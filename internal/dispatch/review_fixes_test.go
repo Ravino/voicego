@@ -433,7 +433,7 @@ func TestHungFailedOpenCloseContainedAndShutdownBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = d.Shutdown(context.Background()) })
+	t.Cleanup(func() { _ = shutdownDispatcher(d, context.Background()) })
 	d.arbiters["rec"].teardownBudget = 60 * time.Millisecond
 	d.arbiters["rec"].backoff = func(int) time.Duration { return 0 }
 
@@ -471,7 +471,7 @@ func TestHungFailedOpenCloseContainedAndShutdownBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start = time.Now()
-	if err := d.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := shutdownDispatcher(d, ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown with hung discard Close err=%v want DeadlineExceeded", err)
 	}
 	if el := time.Since(start); el > time.Second {
@@ -486,7 +486,7 @@ func TestHungFailedOpenCloseContainedAndShutdownBounded(t *testing.T) {
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
-	if err := d.Shutdown(ctx2); err != nil {
+	if err := shutdownDispatcher(d, ctx2); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 	select {
@@ -696,7 +696,7 @@ func TestHungCloseContainedAndShutdownBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start = time.Now()
-	err = d.Shutdown(ctx)
+	err = shutdownDispatcher(d, ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown with hung Close err=%v want DeadlineExceeded", err)
 	}
@@ -715,7 +715,7 @@ func TestHungCloseContainedAndShutdownBounded(t *testing.T) {
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
-	if err := d.Shutdown(ctx2); err != nil {
+	if err := shutdownDispatcher(d, ctx2); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 	if got := closes.Load(); got != 1 {
@@ -859,7 +859,7 @@ func TestShutdownClosesArbitersConcurrentlyWithinCallerBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	shutdownErr := make(chan error, 1)
-	go func() { shutdownErr <- d.Shutdown(ctx) }()
+	go func() { shutdownErr <- shutdownDispatcher(d, ctx) }()
 
 	got := map[string]bool{}
 	deadline := time.NewTimer(120 * time.Millisecond)
@@ -884,7 +884,7 @@ func TestShutdownClosesArbitersConcurrentlyWithinCallerBudget(t *testing.T) {
 	close(release)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
-	if err := d.Shutdown(ctx2); err != nil {
+	if err := shutdownDispatcher(d, ctx2); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 }

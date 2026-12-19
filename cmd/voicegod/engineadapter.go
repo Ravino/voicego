@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 
 	"voicego/internal/dispatch"
@@ -26,6 +27,7 @@ type routerAdapter struct {
 	sup     *enginehost.Supervisor
 	metrics *metrics.Registry
 	excl    *exclusionTracker
+	log     *slog.Logger
 }
 
 // exclusionTracker dedupes engine-exclusion observations so the counter counts
@@ -93,7 +95,12 @@ func (a routerAdapter) Catalog(engine string) (dispatch.RouterCatalog, bool) {
 // supervisor (unknown engine, supervisor closed) are advisory — the
 // dispatch contract is fire-and-forget.
 func (a routerAdapter) RestartOnWedge(engine string) {
-	_ = a.sup.RestartOnWedge(engine)
+	if err := a.sup.RestartOnWedge(engine); err != nil && a.log != nil {
+		a.log.Warn("voicegod: restart-on-wedge failed",
+			slog.String("engine", engine),
+			slog.String("cause", "wedge"),
+			slog.String("err", err.Error()))
+	}
 }
 
 // clientAdapter wraps *enginehost.Client so its Synthesize returns a

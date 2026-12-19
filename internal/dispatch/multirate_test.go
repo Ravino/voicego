@@ -68,7 +68,7 @@ func TestMultiRateReuseStreamConfigurableSink(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := contextWithTimeout(t, 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(64)
@@ -159,7 +159,7 @@ func TestMultiRateReuseNonConfigurableStillMismatches(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := contextWithTimeout(t, 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(64)

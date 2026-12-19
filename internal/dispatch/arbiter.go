@@ -348,6 +348,8 @@ type outputArbiter struct {
 	nextAttempt     uint64
 	healthTicker    *time.Ticker
 	lastUnderruns   uint64
+	eventCh         <-chan apisink.Event // optional EventSource channel of the live handle
+	unknownEventLog bool                 // debug-logged one unknown event kind
 }
 
 func newOutputArbiter(d *Dispatcher, module string, cfg apisink.Config, plugin apisink.Plugin, logger *slog.Logger, ctx context.Context) *outputArbiter {

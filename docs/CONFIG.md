@@ -352,7 +352,118 @@ to the v2 cascade automatically when it sees `[engines]` non-empty.
 
 ---
 
-## 6. Cross-references
+## 6. Runtime integration with systemd (sd_notify, watchdog, socket activation, shutdown)
+
+None of these are `voicego.toml` keys; they are environment variables and one
+command-line flag consumed at runtime. The shipped unit files live under
+`contrib/systemd/` (see `contrib/systemd/README.md`).
+
+### sd_notify and watchdog
+
+| Input | Behaviour |
+|---|---|
+| `NOTIFY_SOCKET` | Path or abstract (`@name`) UNIX datagram socket for `sd_notify`. Unset → every notification is a silent no-op. A missing/unreachable socket is treated as "not sent" (debug log), never fatal. |
+| `WATCHDOG_USEC` | Enables the systemd watchdog keepalive. voicegod sends `WATCHDOG=1` every `WATCHDOG_USEC / 2`, clamped to 100 ms..30 s. Ignored when unset/malformed. |
+| `WATCHDOG_PID` | When set, the watchdog is enabled only if it equals voicegod's PID (systemd sets this). |
+
+Notification sequence:
+
+- `READY=1` is sent once, after `Server.Serve` has launched every accept loop
+  (`<-srv.Started()`) and before the first client is served. `-lint` never sends
+  READY or STOPPING.
+- `WATCHDOG=1` is withheld while the health predicate is false: the accept loops
+  are not all alive, or no engine is in a non-terminal state (all DEAD/EXCLUDED
+  and no lazy engine left). The predicate failure is logged at WARN; voicegod
+  itself never exits because of it (systemd decides from the missing pings).
+- `STOPPING=1` is sent immediately on SIGTERM/SIGINT (before the drain phases)
+  and stops the watchdog pinger.
+
+### Socket activation
+
+systemd passes listening sockets via the standard `LISTEN_FDS` /
+`LISTEN_PID` / `LISTEN_FDNAMES` variables (fds start at 3):
+
+| Variable | Behaviour |
+|---|---|
+| `LISTEN_FDS` | Number of inherited sockets. Unset/empty/`0` → normal bind (no activation). |
+| `LISTEN_PID` | Required to match voicegod's own PID. A mismatch (or malformed value) logs a WARN and falls back to the normal UNIX bind without closing any inherited descriptor. |
+| `LISTEN_FDNAMES` | Colon-separated names; missing entries default to `unknown`. Selection order: exactly one descriptor named `voicego`, else exactly one named `ssip`, else the sole descriptor when `LISTEN_FDS=1`. Ambiguous/unrecognised sets are a startup error. |
+
+Activated-mode rules:
+
+- Activation requires `transports.unix.enabled = true`; otherwise startup fails
+  with an explicit error.
+- Activation with `transports.unix.mtls_enabled = true` is rejected explicitly
+  in this release (use a filesystem-gated plain UNIX socket or a non-activated
+  mTLS listener).
+- The activated socket is adopted without `mkdir` or stale-socket removal. The
+  sidecar instance lock (`<path>.lock`) is still taken; a second instance fails
+  without unlinking the path. The inherited descriptor is verified to be the
+  socket currently at `transports.unix.path` (filesystem inode identity via
+  Linux `unix_diag`, with a `/proc/net/unix` fallback) before serving.
+- `Close` leaves the socket path intact (systemd owns it); no unlink occurs.
+  Unselected inherited fds are closed with a WARN.
+- A connection queued while the daemon restarts is accepted by the next
+  instance; the path inode does not change.
+
+### Engine child environment and file descriptors
+
+Engine plugin children receive a sanitized host environment: `LISTEN_FDS`,
+`LISTEN_PID`, `LISTEN_FDNAMES`, `NOTIFY_SOCKET`, `WATCHDOG_USEC`,
+`WATCHDOG_PID`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` handshake variables and
+stale magic-cookie / `VOICEGO_PLUGIN_CONFIG` entries are stripped; go-plugin's
+synthetic handshake environment overrides any host value, and the supervisor
+sets `SkipHostEnv` so go-plugin does not re-append the raw host environment.
+The rest of the environment (HOME, PATH, TMPDIR, locale, `XDG_*`, model paths)
+is preserved. Under socket activation the daemon claims the selected listener
+and closes unselected descriptors before starting any eager engine, so child
+processes never inherit the listening socket or activation descriptors.
+
+### UNIX socket path validation
+
+`config.Validate` requires an enabled `transports.unix.path` to be non-empty,
+absolute, cleaned (`filepath.Clean`-stable), free of NUL bytes and at most 100
+bytes long (leaving margin under Linux's 108-byte `sun_path` limit).
+
+### Shutdown grace and phases
+
+`-shutdown-grace <duration>` (default `5s`) bounds graceful shutdown. A value
+`<= 0` selects force-abort: normal shutdown gets zero budgets, so phases only
+perform synchronous, non-blocking teardown initiation (cancel sessions/workers,
+process-group SIGKILL) and return without drain waits. Startup error cleanup
+uses a fresh bounded context with the component default (`5s`) when grace is
+`<= 0`. The caller's context is a hard upper bound. Phases run in this order
+with budgets derived from the remaining grace:
+
+1. stop accepting (close listeners; activated socket path preserved);
+2. session drain (budget 20% of grace, default 1 s): new
+   SPEAK/CHAR/KEY/SOUND_ICON get `502 ERR SERVER SHUTTING DOWN`, idle sessions
+   flush and close; sessions with active requests may finish within this
+   window, then remaining sessions are cancelled and closed;
+3. dispatcher drain (40% of grace, reserving 35% for engines plus
+   `max(500ms, 10%)` for sink close): refuse new work, cancel queued with
+   `703`, wait active up to the phase budget, then cancel remaining active and
+   join workers;
+4. engine supervisor shutdown (remaining minus sink reserve): parallel
+   Shutdown RPC → bounded Kill → process-group SIGKILL; engines run in their
+   own process groups with `Pdeathsig`;
+5. close sinks (after workers and engines stopped);
+6. auxiliary stop (metrics reporter final snapshot, pprof shutdown, TLS watcher
+   stop, serve join).
+
+An active utterance therefore gets at most the phase-2 session-drain window
+(20% of `-shutdown-grace`, 1 s at the 5 s default) before its session is
+cancelled and the client sees `703`/EOF; it is not guaranteed the full grace.
+
+Every phase logs one INFO line `voicegod: shutdown phase` with `phase`,
+`duration_ms`, `err`, and the run ends with `voicegod: stopped` carrying
+`total_ms` and `phases_ok`. Startup error paths after the supervisor was
+booted use a fresh bounded context derived from the same grace, never a
+possibly-cancelled root context.
+
+---
+
+## 7. Cross-references
 
 | Topic | File |
 |---|---|

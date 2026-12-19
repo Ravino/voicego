@@ -247,6 +247,72 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
 - Sinks/transports: direct packages → behind `sink.Plugin` / `transport.Plugin`
   (in-process implementations; no behaviour change).
 
+## Supervision, process lifecycle and shutdown
+
+- **Engine process ownership.** Engine subprocesses are spawned on a single
+  supervisor-owned OS thread pinned for the supervisor's lifetime
+  (`runtime.LockOSThread`), because Linux delivers `PR_SET_PDEATHSIG` when the
+  creating *thread* exits. Every child gets `Pdeathsig=SIGKILL`,
+  `Setpgid=true` and a `WaitDelay`, so a `SIGKILL` of `voicegod` kills all
+  engines and a bounded kill can address the whole engine process group
+  (`kill(-pid, SIGKILL)`). Engine environments strip systemd
+  activation/notification variables (`LISTEN_*`, `NOTIFY_SOCKET`,
+  `WATCHDOG_*`), host `PLUGIN_*` handshake variables and stale magic-cookie /
+  `VOICEGO_PLUGIN_CONFIG` values; go-plugin's synthetic handshake env overrides
+  any host value, and `SkipHostEnv` is enabled so go-plugin does not re-append
+  the raw host environment. Socket-activation descriptors are claimed
+  (unselected closed, selected duplicated `CLOEXEC`) before eager engines
+  start, so children never inherit the daemon's listening fd. The rest of the
+  environment (HOME, PATH, locale, model paths) is preserved.
+- **Runtime plugin sockets.** go-plugin's per-plugin UNIX socket directories
+  (`plugin-dir*`) live under `<runtimeBase>/plugins` (0700), where
+  `runtimeBase` is `$XDG_RUNTIME_DIR/voicego` when usable else
+  `$TMPDIR/voicego-<uid>`, instead of shared `/tmp`. The supervisor holds an
+  exclusive `flock` on `<runtimeBase>/plugins/.lock` for its lifetime; stale
+  `plugin-dir*` entries older than process start, owned by our uid and not
+  tracked by this supervisor are reaped only while that lock is held (never
+  following symlinks). A second live instance that cannot take the lock uses a
+  private per-owner isolated plugin runtime dir under `<runtimeBase>` and skips
+  reaping rather than deleting a sibling daemon's directories. A clean shutdown
+  removes remaining entries; a killed/abandoned Kill leaves its entry for the
+  next startup reap.
+- **Health, crash and restart.** Health pings are bounded by
+  `HealthPingTimeout`; a hung ping, process exit or dispatcher wedge feeds the
+  same `CRASHED → RESTARTING` path with the 1,2,4,8,16 s backoff. Crashes are
+  classified `exit`/`health`/`wedge`/`spawn` (a `RestartOnWedge` error wraps the
+  wedge sentinel and logs `cause=wedge`); successful restarts are counted per
+  engine and the unlabeled restarts total is derived as their sum, while the
+  dispatcher's wedge request has its own trigger counter. The restart budget
+  resets only after the engine stays READY for `StableResetAfter` (default
+  60 s), so a crash-looping engine still reaches terminal `DEAD`. Bounded Kill
+  times out into a process-group SIGKILL; a `Kill` goroutine that cannot be
+  joined is abandoned with a counter and its runtime dir is left for startup
+  reap. A launcher task already submitted always completes; shutdown fences new
+  starts before taking the kill snapshot, kills any late-started process group,
+  and bounds the launcher join by the shutdown context.
+- **Phased shutdown.** `-shutdown-grace` (default 5 s) bounds the sequence:
+  stop accepting → drain sessions → drain dispatcher → stop engines → close
+  sinks → auxiliary stop. Each phase gets a budget derived from the remaining
+  grace with reserves for later phases; the caller context is a hard upper
+  bound and an already-expired context still initiates synchronous
+  cancellations and process-group kills. Sink handles are closed only after
+  workers and engines have stopped. Startup error paths after supervisor boot
+  use a fresh bounded shutdown context, never a possibly-cancelled root ctx.
+  Server `Serve` returning without shutdown and serve panics surface as a
+  non-nil `run` error (non-zero exit) instead of a silent exit 0.
+- **systemd integration.** When `NOTIFY_SOCKET` is set, voicegod sends
+  `READY=1` after all accept loops are running, keeps `WATCHDOG=1` alive only
+  while the accept loops and at least one engine are healthy, and sends
+  `STOPPING=1` on SIGTERM/SIGINT. With `LISTEN_FDS`/`LISTEN_PID` set it adopts
+  the inherited UNIX listener (sidecar lock, socket-identity verification
+  against the configured path, no unlink on Close) and falls back to a normal
+  bind on PID mismatch. See `docs/CONFIG.md` §6.
+- **Sink device events.** A sink plugin may optionally implement
+  `pkg/api/sink.EventSource`; asynchronous `DeviceLost`/`DeviceReset` events
+  mark the handle broken, revoke the active lease without calling into the
+  dead backend, and let the next lease reopen a fresh handle, with
+  `voicegod_sink_device_loss_total{module,kind}` recorded.
+
 ## Crash isolation + restart policy
 
 A plugin process dying is detected automatically by go-plugin (gRPC connection

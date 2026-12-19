@@ -183,6 +183,8 @@ type session struct {
 	// criticalCloseOnce ensures a critical-frame drop closes the connection
 	// at most once.
 	criticalCloseOnce sync.Once
+	// drainOnce ensures a DrainSessions wakeup (read-deadline poke) runs once.
+	drainOnce sync.Once
 	// displayName is the cosmetic client label. On an mTLS session it starts as
 	// the leaf CN and SET CLIENT_NAME updates ONLY this (never certID). On a
 	// non-mTLS session it is the self-asserted CLIENT_NAME (legacy behaviour).
@@ -826,6 +828,26 @@ func (s *session) eventCritical(code int, msgID, clientID uint64, indexMark stri
 		clientID:  clientID,
 		indexMark: indexMark,
 	}}, priorityCritical)
+}
+
+// hasActiveMessages reports whether the session has in-flight dispatcher
+// messages (activeMsgs tracks admitted through terminal events).
+func (s *session) hasActiveMessages() bool {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return len(s.activeMsgs) > 0
+}
+
+// triggerDrain wakes an idle session's ReadCommand so its run loop exits and
+// cleanup flushes the writer before closing the connection.
+func (s *session) triggerDrain() {
+	s.drainOnce.Do(func() {
+		if s.nc != nil {
+			_ = s.nc.SetReadDeadline(time.Now())
+			return
+		}
+		_ = s.conn.Close()
+	})
 }
 
 // cleanup tears down the session: cancel ctx (so any in-flight enqueue
@@ -1770,6 +1792,9 @@ func (s *session) enqueueSpeak(text string) (types.MessageID, error) {
 // enqueueSpeakOpts builds a dispatch.Request from session state and hands it
 // off. Returns the new message ID on success.
 func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.MessageID, error) {
+	if s.srv.draining.Load() {
+		return 0, dispatch.ErrShutdown
+	}
 	s.settingsMu.Lock()
 	settings := s.settings
 	prio := s.priority

@@ -40,7 +40,7 @@ func BenchmarkDispatchEnqueueToFirstChunk(b *testing.B) {
 	defer func() {
 		ctx, cancel := contextWithTimeoutB(b, 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	}()
 
 	events := dispatchtest.NewRecordingEvents(8192)
@@ -122,7 +122,7 @@ func BenchmarkDispatchEnqueueOnly(b *testing.B) {
 		d.mu.Unlock()
 		ctx, cancel := contextWithTimeoutB(b, 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := pauseWorkerEvents{}

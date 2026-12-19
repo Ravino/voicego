@@ -1,0 +1,19 @@
+[Unit]
+Description=VoiceGo SSIP socket
+Documentation=https://github.com/evgeniynekrasov/voicego
+# Do NOT add PartOf=voicegod.service here: the socket unit must stay active
+# across service restarts so clients queue instead of seeing ENOENT/ECONNREFUSED.
+
+[Socket]
+# Must match transports.unix.path in the voicego config
+# ($XDG_RUNTIME_DIR/voicego/voicego.sock by default). FileDescriptorName is
+# passed to the daemon via LISTEN_FDNAMES; the daemon selects the fd named
+# "voicego".
+ListenStream=%t/voicego/voicego.sock
+SocketMode=0600
+FileDescriptorName=voicego
+DirectoryMode=0700
+RemoveOnStop=true
+
+[Install]
+WantedBy=default.target

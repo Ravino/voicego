@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"voicego/internal/engine"
 	"voicego/internal/sink"
@@ -231,8 +233,26 @@ func validateTransports(tr TransportsSection, errs *ConfigError) {
 	if !tr.Unix.Enabled && !tr.TCP.Enabled {
 		errs.add("transports", "at least one transport must be enabled (transports.unix or transports.tcp)")
 	}
-	if tr.Unix.Enabled && tr.Unix.Path == "" {
-		errs.add("transports.unix.path", "must be non-empty when transports.unix is enabled")
+	if tr.Unix.Enabled {
+		switch {
+		case tr.Unix.Path == "":
+			errs.add("transports.unix.path", "must be non-empty when transports.unix is enabled")
+		default:
+			if strings.ContainsRune(tr.Unix.Path, 0) {
+				errs.add("transports.unix.path", "must not contain NUL bytes")
+			}
+			if !filepath.IsAbs(tr.Unix.Path) {
+				errs.add("transports.unix.path", "must be an absolute path, got "+strconv.Quote(tr.Unix.Path))
+			}
+			if cleaned := filepath.Clean(tr.Unix.Path); cleaned != tr.Unix.Path {
+				errs.add("transports.unix.path", "must be a cleaned path (want "+strconv.Quote(cleaned)+", got "+strconv.Quote(tr.Unix.Path)+")")
+			}
+			// Leave margin under Linux's 108-byte sun_path limit; systemd
+			// enforces its own limit too.
+			if len(tr.Unix.Path) > 100 {
+				errs.add("transports.unix.path", "must be at most 100 bytes (got "+strconv.Itoa(len(tr.Unix.Path))+")")
+			}
+		}
 	}
 	if tr.TCP.Enabled {
 		if tr.TCP.Host == "" {

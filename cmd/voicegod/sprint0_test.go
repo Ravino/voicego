@@ -31,7 +31,7 @@ max_frame_size = 999999999
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	err := run(cfg, time.Second)
+	err := run(t.Context(), cfg, time.Second)
 	if err == nil {
 		t.Fatal("run accepted max_frame_size over the 16 MiB ceiling")
 	}
@@ -62,7 +62,7 @@ output_module = "o"
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	err := run(cfg, time.Second)
+	err := run(t.Context(), cfg, time.Second)
 	if err == nil {
 		t.Fatal("run accepted an unknown root config key")
 	}

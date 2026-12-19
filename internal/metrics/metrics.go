@@ -15,6 +15,9 @@ package metrics
 
 import (
 	"math"
+	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -314,8 +317,33 @@ type Snapshot struct {
 	RequestsCancelled uint64
 	RequestsFailed    ErrorCounts
 
-	EngineRestarts   uint64
-	EngineExclusions uint64
+	// EngineRestarts is the unlabeled global sum of successful engine restarts,
+	// derived from EngineRestartsOK so it always equals the per-engine sum.
+	EngineRestarts uint64
+	// EngineRestartTriggers counts dispatcher wedge signals requesting an
+	// engine restart (distinct from the successful-restart counter; a trigger
+	// may coalesce with an in-flight crash or target a dead engine).
+	EngineRestartTriggers uint64
+	EngineExclusions      uint64
+
+	// EngineStates is the sorted one-hot map of engine lifecycle states:
+	// every (engine, state) pair observed since start, Active=true for the
+	// engine's current state and false for its previous states.
+	EngineStates []EngineStateSample
+	// EngineCrashes counts crashes by engine and bounded reason
+	// (exit|health|wedge|spawn).
+	EngineCrashes []EngineReasonCount
+	// EngineRestartAttempts counts scheduled restart attempts per engine.
+	EngineRestartAttempts []EngineCount
+	// EngineRestartsOK counts successful respawns per engine.
+	EngineRestartsOK []EngineCount
+	// EngineDead reports the per-engine DEAD gauge (1 when DEAD).
+	EngineDead []EngineDeadSample
+	// EngineKillAbandoned counts bounded-kill timeouts that escalated to a
+	// process-group SIGKILL per engine.
+	EngineKillAbandoned []EngineCount
+	// EngineRestartBackoff observes the backoff duration before each respawn.
+	EngineRestartBackoff HistogramSnapshot
 
 	SinkOpensOK      uint64
 	SinkOpensFail    uint64
@@ -330,6 +358,9 @@ type Snapshot struct {
 	// SinkStuckEvents counts modules marked stuck after an op ignored
 	// cancellation beyond the teardown budget.
 	SinkStuckEvents uint64
+	// SinkDeviceLoss counts asynchronous device-loss/reset events reported by
+	// EventSource sinks by module and kind (lost|reset).
+	SinkDeviceLoss []SinkDeviceLossCount
 
 	// PreemptionsQueued counts queued requests removed by admission-time
 	// preemption; PreemptionsActive counts active requests cancelled by
@@ -351,6 +382,42 @@ type Snapshot struct {
 	Total       HistogramSnapshot
 }
 
+// EngineStateSample is one voicegod_engine_state{engine,state} series.
+type EngineStateSample struct {
+	Engine string
+	State  string
+	Active bool
+}
+
+// EngineReasonCount is one labeled engine crash counter series.
+type EngineReasonCount struct {
+	Engine string
+	Reason string
+	Count  uint64
+}
+
+// EngineCount is one per-engine counter series.
+type EngineCount struct {
+	Engine string
+	Count  uint64
+}
+
+// EngineDeadSample is one per-engine DEAD gauge series.
+type EngineDeadSample struct {
+	Engine string
+	Dead   bool
+}
+
+// SinkDeviceLossCount is one per-module/kind device-loss counter series.
+type SinkDeviceLossCount struct {
+	Module string
+	Kind   string
+	Count  uint64
+}
+
+type engineReasonKey struct{ engine, reason string }
+type moduleKindKey struct{ module, kind string }
+
 // Registry is the process-local metrics collector. Construct with New and
 // inject the pointer into servers, dispatchers and adapters. All methods are
 // safe for concurrent use and nil-safe (a nil *Registry records nothing).
@@ -363,8 +430,22 @@ type Registry struct {
 	requestsCancelled Counter
 	requestsFailed    [errorClassCount]Counter
 
-	engineRestarts   Counter
-	engineExclusions Counter
+	engineRestartTriggers Counter
+	engineExclusions      Counter
+
+	// Cold-path labeled engine metrics, guarded by engineMu (never touched on
+	// the audio hot path).
+	engineMu               sync.Mutex
+	engineStateMap         map[string]map[string]bool // engine -> state -> active (key exists once seen)
+	engineCrashes          map[engineReasonKey]uint64
+	engineRestartAttempts  map[string]uint64
+	engineRestartsOK       map[string]uint64
+	engineDeadMap          map[string]bool
+	engineKillAbandonedMap map[string]uint64
+	engineRestartBackoff   Histogram
+
+	sinkDeviceLossMu sync.Mutex
+	sinkDeviceLoss   map[moduleKindKey]uint64
 
 	sinkOpensOK      Counter
 	sinkOpensFail    Counter
@@ -402,6 +483,19 @@ func New() *Registry {
 	r.sinkHandoff.initSeconds()
 	r.firstChunk.initSeconds()
 	r.total.initSeconds()
+	r.engineRestartBackoff.init([]time.Duration{
+		10 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		32 * time.Second,
+	})
 	return r
 }
 
@@ -486,12 +580,15 @@ func (r *Registry) RequestFailed(c ErrorClass) {
 	r.requestsFailed[c].Inc()
 }
 
-// EngineRestart records an engine restart (wedge-triggered).
+// EngineRestart records a dispatcher wedge signal requesting an engine restart
+// (the distinct dispatcher-side trigger counter). Successful restarts are
+// counted per engine by EngineRestartOK; the unlabeled restarts total is their
+// sum.
 func (r *Registry) EngineRestart() {
 	if r == nil {
 		return
 	}
-	r.engineRestarts.Inc()
+	r.engineRestartTriggers.Inc()
 }
 
 // EngineExclusion records an engine exclusion.
@@ -500,6 +597,121 @@ func (r *Registry) EngineExclusion() {
 		return
 	}
 	r.engineExclusions.Inc()
+}
+
+// EngineState sets the one-hot engine state gauge: engine's prior states are
+// cleared and state becomes the active series. Cold path (mutex-guarded).
+func (r *Registry) EngineState(engine, state string) {
+	if r == nil || engine == "" || state == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineStateMap == nil {
+		r.engineStateMap = make(map[string]map[string]bool)
+	}
+	m := r.engineStateMap[engine]
+	if m == nil {
+		m = make(map[string]bool)
+		r.engineStateMap[engine] = m
+	}
+	for k := range m {
+		m[k] = false
+	}
+	m[state] = true
+}
+
+// EngineCrash records an engine crash by bounded reason
+// (exit|health|wedge|spawn).
+func (r *Registry) EngineCrash(engine, reason string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineCrashes == nil {
+		r.engineCrashes = make(map[engineReasonKey]uint64)
+	}
+	r.engineCrashes[engineReasonKey{engine: engine, reason: reason}]++
+}
+
+// EngineRestartAttempt records a scheduled restart attempt (CRASHED→RESTARTING).
+func (r *Registry) EngineRestartAttempt(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRestartAttempts == nil {
+		r.engineRestartAttempts = make(map[string]uint64)
+	}
+	r.engineRestartAttempts[engine]++
+}
+
+// EngineRestartOK records a successful engine respawn per engine. The
+// unlabeled global EngineRestarts total is derived as the sum of these series
+// in Snapshot so the two can never diverge.
+func (r *Registry) EngineRestartOK(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRestartsOK == nil {
+		r.engineRestartsOK = make(map[string]uint64)
+	}
+	r.engineRestartsOK[engine]++
+}
+
+// EngineDead sets the per-engine DEAD gauge.
+func (r *Registry) EngineDead(engine string, dead bool) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineDeadMap == nil {
+		r.engineDeadMap = make(map[string]bool)
+	}
+	r.engineDeadMap[engine] = dead
+}
+
+// EngineKillAbandoned records one bounded-kill timeout that escalated to a
+// process-group SIGKILL.
+func (r *Registry) EngineKillAbandoned(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineKillAbandonedMap == nil {
+		r.engineKillAbandonedMap = make(map[string]uint64)
+	}
+	r.engineKillAbandonedMap[engine]++
+}
+
+// ObserveEngineBackoff records the backoff duration observed before a respawn.
+func (r *Registry) ObserveEngineBackoff(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.engineMu.Lock()
+	r.engineRestartBackoff.Observe(d)
+	r.engineMu.Unlock()
+}
+
+// SinkDeviceLoss records one asynchronous sink device-loss/reset event by
+// module and kind (lost|reset).
+func (r *Registry) SinkDeviceLoss(module, kind string) {
+	if r == nil || module == "" {
+		return
+	}
+	r.sinkDeviceLossMu.Lock()
+	defer r.sinkDeviceLossMu.Unlock()
+	if r.sinkDeviceLoss == nil {
+		r.sinkDeviceLoss = make(map[moduleKindKey]uint64)
+	}
+	r.sinkDeviceLoss[moduleKindKey{module: module, kind: kind}]++
 }
 
 // SinkOpenOK records a successful sink open.
@@ -688,7 +900,7 @@ func (r *Registry) Snapshot() Snapshot {
 		FormatMismatch: r.requestsFailed[ErrorFormatMismatch].Load(),
 	}
 
-	s.EngineRestarts = r.engineRestarts.Load()
+	s.EngineRestartTriggers = r.engineRestartTriggers.Load()
 	s.EngineExclusions = r.engineExclusions.Load()
 
 	s.SinkOpensOK = r.sinkOpensOK.Load()
@@ -713,5 +925,106 @@ func (r *Registry) Snapshot() Snapshot {
 	s.SinkHandoff = r.sinkHandoff.snapshot()
 	s.FirstChunk = r.firstChunk.snapshot()
 	s.Total = r.total.snapshot()
+
+	r.engineMu.Lock()
+	engines := make([]string, 0, len(r.engineStateMap))
+	seen := make(map[string]bool)
+	for eng := range r.engineStateMap {
+		seen[eng] = true
+	}
+	for k := range r.engineCrashes {
+		seen[k.engine] = true
+	}
+	for eng := range r.engineRestartAttempts {
+		seen[eng] = true
+	}
+	for eng := range r.engineRestartsOK {
+		seen[eng] = true
+	}
+	for eng := range r.engineDeadMap {
+		seen[eng] = true
+	}
+	for eng := range r.engineKillAbandonedMap {
+		seen[eng] = true
+	}
+	for eng := range seen {
+		engines = append(engines, eng)
+	}
+	sort.Strings(engines)
+	for _, eng := range engines {
+		states := make([]string, 0, len(r.engineStateMap[eng]))
+		for st := range r.engineStateMap[eng] {
+			states = append(states, st)
+		}
+		sort.Strings(states)
+		for _, st := range states {
+			s.EngineStates = append(s.EngineStates, EngineStateSample{
+				Engine: eng, State: st, Active: r.engineStateMap[eng][st],
+			})
+		}
+	}
+	crashKeys := make([]engineReasonKey, 0, len(r.engineCrashes))
+	for k := range r.engineCrashes {
+		crashKeys = append(crashKeys, k)
+	}
+	sort.Slice(crashKeys, func(i, j int) bool {
+		if crashKeys[i].engine != crashKeys[j].engine {
+			return crashKeys[i].engine < crashKeys[j].engine
+		}
+		return crashKeys[i].reason < crashKeys[j].reason
+	})
+	for _, k := range crashKeys {
+		s.EngineCrashes = append(s.EngineCrashes, EngineReasonCount{
+			Engine: k.engine, Reason: k.reason, Count: r.engineCrashes[k],
+		})
+	}
+	for _, eng := range engines {
+		if n, ok := r.engineRestartAttempts[eng]; ok {
+			s.EngineRestartAttempts = append(s.EngineRestartAttempts, EngineCount{Engine: eng, Count: n})
+		}
+		if n, ok := r.engineRestartsOK[eng]; ok {
+			s.EngineRestartsOK = append(s.EngineRestartsOK, EngineCount{Engine: eng, Count: n})
+			s.EngineRestarts += n
+		}
+		if dead, ok := r.engineDeadMap[eng]; ok {
+			s.EngineDead = append(s.EngineDead, EngineDeadSample{Engine: eng, Dead: dead})
+		}
+		if n, ok := r.engineKillAbandonedMap[eng]; ok {
+			s.EngineKillAbandoned = append(s.EngineKillAbandoned, EngineCount{Engine: eng, Count: n})
+		}
+	}
+	s.EngineRestartBackoff = r.engineRestartBackoff.snapshot()
+	r.engineMu.Unlock()
+
+	r.sinkDeviceLossMu.Lock()
+	lossKeys := make([]moduleKindKey, 0, len(r.sinkDeviceLoss))
+	for k := range r.sinkDeviceLoss {
+		lossKeys = append(lossKeys, k)
+	}
+	sort.Slice(lossKeys, func(i, j int) bool {
+		if lossKeys[i].module != lossKeys[j].module {
+			return lossKeys[i].module < lossKeys[j].module
+		}
+		return lossKeys[i].kind < lossKeys[j].kind
+	})
+	for _, k := range lossKeys {
+		s.SinkDeviceLoss = append(s.SinkDeviceLoss, SinkDeviceLossCount{
+			Module: k.module, Kind: k.kind, Count: r.sinkDeviceLoss[k],
+		})
+	}
+	r.sinkDeviceLossMu.Unlock()
 	return s
+}
+
+// EngineStatesString renders the active engine states as a compact sorted
+// string for logs (e.g. "espeak=ready,piper=restarting").
+func (s Snapshot) EngineStatesString() string {
+	var parts []string
+	for _, e := range s.EngineStates {
+		if e.Active {
+			parts = append(parts, e.Engine+"="+e.State)
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
 }

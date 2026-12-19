@@ -59,6 +59,7 @@ func TestCounterAndGaugeAndNilRegistry(t *testing.T) {
 	r.RequestFailed(ErrorEngineDead)
 	r.RequestFailed(ErrorSink)
 	r.EngineRestart()
+	r.EngineRestartOK("eng1")
 	r.EngineExclusion()
 	r.SinkOpenOK()
 	r.SinkOpenFail()
@@ -93,8 +94,9 @@ func TestCounterAndGaugeAndNilRegistry(t *testing.T) {
 	if s.RequestsFailed.EngineDead != 1 || s.RequestsFailed.Sink != 1 || s.RequestsFailed.Total() != 2 {
 		t.Errorf("failed = %+v", s.RequestsFailed)
 	}
-	if s.EngineRestarts != 1 || s.EngineExclusions != 1 {
-		t.Errorf("engine restarts/exclusions = %d/%d", s.EngineRestarts, s.EngineExclusions)
+	if s.EngineRestarts != 1 || s.EngineExclusions != 1 || s.EngineRestartTriggers != 1 {
+		t.Errorf("engine restarts/triggers/exclusions = %d/%d/%d, want 1/1/1",
+			s.EngineRestarts, s.EngineRestartTriggers, s.EngineExclusions)
 	}
 	if s.SinkOpensOK != 1 || s.SinkOpensFail != 1 {
 		t.Errorf("sink opens = %d/%d", s.SinkOpensOK, s.SinkOpensFail)
@@ -269,6 +271,7 @@ func TestPrometheusExposition(t *testing.T) {
 	r.RequestCompleted()
 	r.RequestFailed(ErrorEngineDead)
 	r.EngineRestart()
+	r.EngineRestartOK("eng1")
 	r.EngineExclusion()
 	r.SinkOpenOK()
 	r.SinkOpenFail()
@@ -306,6 +309,8 @@ func TestPrometheusExposition(t *testing.T) {
 		`voicegod_requests_failed_total{class="engine_dead"} 1`,
 		`voicegod_requests_failed_total{class="sink"} 0`,
 		"voicegod_engine_restarts_total 1\n",
+		`voicegod_engine_restarts_total{engine="eng1"} 1`,
+		"voicegod_engine_restart_triggers_total 1\n",
 		"voicegod_engine_exclusions_total 1\n",
 		`voicegod_sink_opens_total{result="ok"} 1`,
 		`voicegod_sink_opens_total{result="fail"} 1`,
@@ -374,7 +379,7 @@ func TestLogSnapshotFields(t *testing.T) {
 	r.RequestAccepted(VerbSpeak)
 	r.RequestCompleted()
 	r.RequestFailed(ErrorSynthesize)
-	r.EngineRestart()
+	r.EngineRestartOK("eng1")
 	r.SinkOpenOK()
 	r.SinkPrewarmOK()
 	r.SinkPrewarmFail()

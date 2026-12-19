@@ -38,6 +38,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"voicego/internal/config"
@@ -159,8 +160,20 @@ type Server struct {
 	shutdownDone chan struct{}
 	shutdownErr  error
 
-	// shutdownCh is closed by Shutdown so the accept loops can distinguish
-	// "Transport.Close because we're shutting down" from a backend failure.
+	// stopOnce guards StopAccepting (close listeners + shutdownCh only).
+	stopOnce sync.Once
+	// startedOnce guards closing startedCh after all accept loops launched.
+	startedOnce sync.Once
+	startedCh   chan struct{}
+	// serving is true while Serve's accept loops are running (watchdog).
+	serving atomic.Bool
+	// draining is set by DrainSessions so new SPEAK/CHAR/KEY/SOUND_ICON get
+	// the shutdown error reply while active requests finish.
+	draining atomic.Bool
+
+	// shutdownCh is closed by StopAccepting/Shutdown so the accept loops can
+	// distinguish "Transport.Close because we're shutting down" from a backend
+	// failure.
 	shutdownCh chan struct{}
 
 	// sessions tracks live sessions so Shutdown can cancel them. Each
@@ -266,6 +279,7 @@ func New(
 		maxFrameSize:  maxFrameSize,
 		shutdownCh:    make(chan struct{}),
 		shutdownDone:  make(chan struct{}),
+		startedCh:     make(chan struct{}),
 		sessions:      make(map[*session]struct{}),
 		engines:       noopEngineDirectory{},
 		defaultEngine: defaults.Engine,
@@ -338,24 +352,29 @@ func (s *Server) Transports() []TransportInfo {
 // Serve is intended to run on a dedicated goroutine in the caller. Only one
 // Serve call may be active per Server.
 func (s *Server) Serve(ctx context.Context) error {
-	// Cancel observer: if ctx is cancelled while accept loops are blocked
-	// in Accept, close every transport so each Accept returns net.ErrClosed
-	// promptly. Owner: Serve. Stop: closeWatcher channel close from Serve
-	// return. Observation point: anonymous goroutine's select.
+	s.serving.Store(true)
+	defer s.serving.Store(false)
+
+	// Cancel observer: if ctx is cancelled while accept loops are blocked in
+	// Accept, close every transport so each Accept returns net.ErrClosed
+	// promptly. It does NOT cancel live sessions: the caller drives the
+	// shutdown phase sequence (StopAccepting → dispatcher drain → Shutdown).
+	// Owner: Serve. Stop: closeWatcher channel close from Serve return.
+	// Observation point: anonymous goroutine's select.
 	closeWatcher := make(chan struct{})
 	defer close(closeWatcher)
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = s.Shutdown(ctx)
+			s.StopAccepting()
 		case <-closeWatcher:
 		}
 	}()
 
 	// One accept loop per transport. Owner: Serve. Stop: the transport's
-	// Close (from Shutdown or the close-watcher) makes Accept return
-	// net.ErrClosed. Observation point: acceptLoop's for/Accept loop;
-	// acceptWG.Wait below joins them all.
+	// Close (from StopAccepting/Shutdown) makes Accept return net.ErrClosed.
+	// Observation point: acceptLoop's for/Accept loop; acceptWG.Wait below
+	// joins them all.
 	for _, t := range s.transports {
 		s.acceptWG.Add(1)
 		go func(bt *boundTransport) {
@@ -372,8 +391,53 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 		}(t)
 	}
+	// All accept-loop goroutines have been launched; callers waiting for
+	// Started() (READY notification) may proceed.
+	s.startedOnce.Do(func() { close(s.startedCh) })
 	s.acceptWG.Wait()
-	return nil
+	// Accept loops only end normally after StopAccepting closed shutdownCh. If
+	// they all exited without that, a listener was closed out from under the
+	// server and the caller must treat it as a failure (not a clean stop).
+	select {
+	case <-s.shutdownCh:
+		return nil
+	default:
+		return errors.New("server: accept loops exited without shutdown")
+	}
+}
+
+// Started returns a channel closed once Serve has launched every accept-loop
+// goroutine. Used to gate systemd READY=1 on accept readiness.
+func (s *Server) Started() <-chan struct{} { return s.startedCh }
+
+// Healthy reports whether Serve is running and every accept loop is alive.
+// The watchdog predicate combines this with engine health.
+func (s *Server) Healthy() bool {
+	if !s.serving.Load() {
+		return false
+	}
+	for _, t := range s.transports {
+		if !t.alive.Load() {
+			return false
+		}
+	}
+	return true
+}
+
+// StopAccepting closes every bound transport listener and wakes the accept
+// loops without cancelling or closing live sessions. Idempotent. It is phase 0
+// of the shutdown sequence; Shutdown calls it too.
+func (s *Server) StopAccepting() {
+	s.stopOnce.Do(func() {
+		close(s.shutdownCh)
+		for _, t := range s.transports {
+			if err := t.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				if s.shutdownErr == nil {
+					s.shutdownErr = fmt.Errorf("server: close transport %s: %w", t.name, err)
+				}
+			}
+		}
+	})
 }
 
 // acceptLoopProtected runs acceptLoop and reports whether it returned normally
@@ -392,6 +456,8 @@ func (s *Server) acceptLoopProtected(ctx context.Context, bt *boundTransport) (o
 // connection-count limits (per-transport and per-client); a rejected
 // connection is closed and logged and NO session is spawned.
 func (s *Server) acceptLoop(ctx context.Context, bt *boundTransport) {
+	bt.alive.Store(true)
+	defer bt.alive.Store(false)
 	for {
 		conn, err := bt.ln.Accept()
 		if err != nil {
@@ -486,6 +552,72 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 	}()
 }
 
+// DrainSessions is the graceful session-drain phase (P1): it stops accepting
+// new connections, marks the server draining so new SPEAK/CHAR/KEY/SOUND_ICON
+// get the clean shutdown error reply, wakes idle sessions so they flush their
+// queued replies and close, and waits for sessions to finish until ctx expires.
+// Sessions with active requests keep running until their request completes or
+// ctx expires; the caller then calls Shutdown to force-close any remainder.
+//
+// An already-expired ctx still performs the synchronous initiation (stop
+// accepting, mark draining, wake idle sessions) and returns immediately.
+func (s *Server) DrainSessions(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.draining.Store(true)
+	s.StopAccepting()
+
+	triggerIdle := func() int {
+		s.mu.Lock()
+		live := make([]*session, 0, len(s.sessions))
+		for sess := range s.sessions {
+			live = append(live, sess)
+		}
+		s.mu.Unlock()
+		remainingActive := 0
+		for _, sess := range live {
+			if sess.hasActiveMessages() {
+				remainingActive++
+				continue
+			}
+			sess.triggerDrain()
+		}
+		return remainingActive
+	}
+
+	if ctx.Err() != nil {
+		triggerIdle()
+		return ctx.Err()
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		remaining := triggerIdle()
+		s.mu.Lock()
+		n := len(s.sessions)
+		s.mu.Unlock()
+		if n == 0 {
+			return nil
+		}
+		if remaining == 0 {
+			// All live sessions are idle and have been woken to drain; give
+			// them a short bounded opportunity to flush/close.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // Shutdown closes every transport, cancels every live session's context,
 // then waits for the accept loops and every session goroutine to exit (or
 // ctx to fire). Idempotent.
@@ -500,16 +632,7 @@ func (s *Server) spawnSession(parentCtx context.Context, bt *boundTransport, con
 // lifecycle so it can sequence dispatcher shutdown after server shutdown.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
-		close(s.shutdownCh)
-		// Close every transport. The first non-ErrClosed close error is
-		// retained; the rest are closed regardless so no listener leaks.
-		for _, t := range s.transports {
-			if err := t.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-				if s.shutdownErr == nil {
-					s.shutdownErr = fmt.Errorf("server: close transport %s: %w", t.name, err)
-				}
-			}
-		}
+		s.StopAccepting()
 		// Flip shuttingDown and snapshot the live sessions in one critical
 		// section. After this point spawnSession refuses to start new
 		// sessions (and does no wg.Add), so wg.Wait below cannot race a

@@ -23,7 +23,7 @@ func (a *outputArbiter) run() {
 		// selectgo's multi-channel lock/unlock on every lease request.
 		if a.opening == nil && a.lateOpens == 0 && a.openTimer == nil &&
 			a.closeTimer == nil && a.wedgeTimer == nil && a.healthTicker == nil &&
-			a.curOp == nil && a.curCtxDone == nil {
+			a.curOp == nil && a.curCtxDone == nil && a.eventCh == nil {
 			req := <-a.reqCh
 			a.handleRequest(req)
 			a.settle()
@@ -56,6 +56,10 @@ func (a *outputArbiter) run() {
 		if a.lateOpens > 0 {
 			lateCh = a.lateCh
 		}
+		var eventsC <-chan apisink.Event
+		if a.eventCh != nil {
+			eventsC = a.eventCh
+		}
 		select {
 		case req := <-a.reqCh:
 			a.handleRequest(req)
@@ -76,6 +80,14 @@ func (a *outputArbiter) run() {
 			a.handleWedgeTimeout()
 		case <-healthC:
 			a.sampleUnderrunsLocked()
+		case ev, ok := <-eventsC:
+			if !ok {
+				// Sink closed its event channel (or never had one): disable
+				// the arm; a closed channel is not a device loss.
+				a.eventCh = nil
+			} else {
+				a.handleDeviceEvent(ev)
+			}
 		}
 		a.settle()
 		if a.closed {
@@ -110,6 +122,65 @@ func (a *outputArbiter) handleRequest(req arbRequest) {
 		a.prunePrewarmsLocked()
 		sendReply(req.reply, arbReply{count: len(a.prewarms)})
 	}
+}
+
+// handleDeviceEvent processes one asynchronous EventSource notification
+// (device lost or reset) on the control goroutine. It marks the current handle
+// broken, revokes the active lease (without a priority-preemption metric) and
+// lets progressOnce close the handle and reopen a fresh one for queued waiters.
+func (a *outputArbiter) handleDeviceEvent(ev apisink.Event) {
+	switch ev.Kind {
+	case apisink.EventDeviceLost, apisink.EventDeviceReset:
+	case apisink.EventUnknown:
+		if !a.unknownEventLog {
+			a.unknownEventLog = true
+			a.logger.Debug("dispatch: ignoring unknown sink event kind",
+				slog.String("module", a.module), slog.Int("kind", int(ev.Kind)))
+		}
+		return
+	default:
+		if !a.unknownEventLog {
+			a.unknownEventLog = true
+			a.logger.Debug("dispatch: ignoring unknown sink event kind",
+				slog.String("module", a.module), slog.Int("kind", int(ev.Kind)))
+		}
+		return
+	}
+	if a.closed || a.handle == nil || a.handleClosing {
+		// Stale event from a handle already being closed/absent.
+		a.eventCh = nil
+		return
+	}
+	kind := "lost"
+	if ev.Kind == apisink.EventDeviceReset {
+		kind = "reset"
+	}
+	cause := fmt.Errorf("dispatch: sink device %s: %s", kind, ev.Reason)
+	if ev.Kind == apisink.EventDeviceReset && ev.SampleRate > 0 {
+		cause = fmt.Errorf("dispatch: sink device reset: %s (rate=%d)", ev.Reason, ev.SampleRate)
+	}
+	a.metrics.SinkDeviceLoss(a.module, kind)
+	a.logger.Warn("dispatch: sink device event; will reopen on next use",
+		slog.String("module", a.module),
+		slog.String("kind", kind),
+		slog.String("reason", ev.Reason),
+		slog.Int("sample_rate", ev.SampleRate))
+	a.markHandleBrokenLocked(cause)
+	if a.active != nil && !a.active.terminalDone && !a.active.released {
+		l := a.active
+		l.revoked = true
+		l.closePreempted()
+		if l.cancel != nil {
+			l.cancel()
+		}
+		a.rejectQueuedLeaseOps(l)
+		if a.barrier == nil {
+			a.barrier = l
+		}
+	}
+	// Stop reading the doomed handle's channel; it is closed by the sink
+	// during Close after the consumer (us) has stopped listening.
+	a.eventCh = nil
 }
 
 func (a *outputArbiter) handleAcquire(req arbRequest) {
@@ -624,7 +695,9 @@ func (a *outputArbiter) advanceBarrier() bool {
 
 func (a *outputArbiter) queueResidualCancel(l *sinkLease) {
 	h := a.handle
-	if h == nil {
+	if h == nil || a.broken {
+		// Device already gone/broken: never call into the dead backend; let
+		// the barrier clear and the reopen path proceed.
 		l.cancelled = true
 		l.terminalDone = true
 		l.cancelQueued = false
@@ -1140,6 +1213,13 @@ func (a *outputArbiter) finishOpen(att *sinkOpenAttempt, err error) {
 	a.nextTry = time.Time{}
 	a.lastErr = nil
 	a.handle = att.plugin
+	a.eventCh = nil
+	a.unknownEventLog = false
+	if es, ok := att.plugin.(apisink.EventSource); ok {
+		if ch := es.Events(); ch != nil {
+			a.eventCh = ch
+		}
+	}
 	a.format = att.pcm
 	a.streamConfigurable = att.plugin.SupportsStreamConfigurable()
 	a.prewarmedUnused = att.prewarmOnly
@@ -1291,6 +1371,8 @@ func (a *outputArbiter) scheduleHandleClose() {
 	a.lastUnderruns = 0
 	h := a.handle
 	a.handle = nil
+	a.eventCh = nil
+	a.unknownEventLog = false
 	a.format = apitypes.PCMFormat{}
 	a.streamConfigurable = false
 	a.prewarmedUnused = false

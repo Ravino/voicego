@@ -71,6 +71,24 @@ type jackHandle interface {
 	// achieved returns the AchievedParams jackd negotiated at open.
 	achieved() sink.AchievedParams
 
+	// deviceStatus reports asynchronous device health observed by the
+	// backend (supervision contract §3.2). It is safe to call from the
+	// monitor and writer goroutines, and MUST NOT block:
+	//
+	//   - lost: the JACK server shut down (or the stub was told to
+	//     simulate device loss). The handle is unusable; status carries
+	//     the jack_status_t code when known (0 otherwise).
+	//   - resync: the device sample rate changed; the owner reopens.
+	//   - status: jack_status_t code associated with lost (0 if unknown).
+	//
+	// Both flags are sticky for the handle's lifetime so a monitor event
+	// and a writer fail-fast check can observe the same transition.
+	deviceStatus() (lost bool, resync bool, status int)
+
+	// resetSampleRate returns the new device sample rate when
+	// deviceStatus reports resync, or 0 when the new rate is unknown.
+	resetSampleRate() int
+
 	// close releases backend resources (libsamplerate state, jack
 	// ringbuffer, jack ports, jack client). Idempotent.
 	close() error

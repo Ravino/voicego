@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	plugin "github.com/hashicorp/go-plugin"
@@ -17,6 +18,96 @@ import (
 	"voicego/internal/safego"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
+
+// Crash-cause sentinels classify why an engine crashed (bounded metric label
+// reason ∈ exit, health, wedge, spawn).
+var (
+	errCrashExit   = errors.New("engine process exited")
+	errCrashHealth = errors.New("engine health check failed")
+	errCrashWedge  = errors.New("dispatcher wedge")
+	errCrashSpawn  = errors.New("engine respawn failed")
+)
+
+func crashReasonOf(err error) string {
+	switch {
+	case errors.Is(err, errCrashExit):
+		return "exit"
+	case errors.Is(err, errCrashHealth):
+		return "health"
+	case errors.Is(err, errCrashWedge):
+		return "wedge"
+	case errors.Is(err, errCrashSpawn):
+		return "spawn"
+	default:
+		return "health"
+	}
+}
+
+// spawnFence marks one spawn/respawn attempt as abandoned once the manager has
+// given up on it (handshake timeout, crash kill, or shutdown teardown). A late
+// onProcessStarted callback that observes an abandoned fence SIGKILLs the
+// child's process group immediately instead of publishing it as a live engine.
+type spawnFence struct {
+	abandoned atomic.Bool
+}
+
+func (f *spawnFence) abandon() {
+	if f != nil {
+		f.abandoned.Store(true)
+	}
+}
+
+func (f *spawnFence) isAbandoned() bool {
+	return f != nil && f.abandoned.Load()
+}
+
+// shutdownState publishes Supervisor.Shutdown's deadline to managers so each
+// teardown derives its per-step budget from the caller's ctx.
+type shutdownState struct {
+	mu          sync.Mutex
+	deadline    time.Time
+	hasDeadline bool
+	stopping    bool
+}
+
+// markStopping fences new child starts at Shutdown entry: any onStarted
+// callback that runs afterwards immediately kills the child's process group.
+func (s *shutdownState) markStopping() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
+}
+
+func (s *shutdownState) isStopping() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+func (s *shutdownState) setDeadline(d time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.deadline = d
+	s.hasDeadline = true
+	s.mu.Unlock()
+}
+
+func (s *shutdownState) getDeadline() (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deadline, s.hasDeadline
+}
 
 // enginePlugin is the per-engine lifecycle handle and state machine (SPEC_V2
 // §3). One exists per discovered+enabled engine for the life of the supervisor.
@@ -50,10 +141,35 @@ type enginePlugin struct {
 	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6). The supervisor never opens it.
 	configPath string
 
+	// launcher / runtimePluginDir are shared supervisor resources.
+	launcher         *procLauncher
+	runtimePluginDir string
+	socketDirs       *socketDirTracker
+	shutdownInfo     *shutdownState
+
+	// pid is the live child PID (0 when not running), published so Shutdown
+	// can synchronously SIGKILL any surviving group on timeout (I-P1).
+	// procMu serializes pid publication in onProcessStarted against the
+	// abandoned-fence kill path so a late start can neither be overwritten by
+	// a stale clear nor published without a corresponding kill.
+	pid    atomic.Int64
+	procMu sync.Mutex
+	// afterStartCheckHook, when non-nil, runs while procMu is held after
+	// onProcessStarted has read the fence/shutdown state and before it
+	// publishes pid. Test-only hook for deterministic interleaving tests.
+	afterStartCheckHook func()
+	// killAbandoned records that a bounded Kill wait timed out and the process
+	// group SIGKILL was issued; the runtime plugin-dir is left for the next
+	// startup reap (§1.6).
+	killAbandoned atomic.Bool
+
 	// --- manager-owned (mutated ONLY by the manager goroutine) ---
-	gpClient *plugin.Client // live go-plugin client; nil when not spawned
-	client   *Client        // ergonomic wrapper over the dispensed gRPC client
-	attempts int            // restart attempts since the last successful handshake
+	gpClient     *plugin.Client // live go-plugin client; nil when not spawned
+	gpFence      *spawnFence    // fence for the spawn attempt owning gpClient
+	client       *Client        // ergonomic wrapper over the dispensed gRPC client
+	attempts     int            // restart attempts since the last stable READY window
+	stableTimer  *time.Timer    // resets attempts after StableResetAfter READY
+	killInFlight bool           // a kill goroutine was abandoned (leave runtime dir)
 
 	// health watcher control (manager-owned):
 	healthStop   chan struct{}      // closed by the manager to stop the health watcher
@@ -71,9 +187,15 @@ type enginePlugin struct {
 	catalog  *Catalog       // last-known catalog; survives DEAD (§7.6)
 	lastErr  error          // last spawn/crash error for logs + EnsureReady
 	readyGen uint64         // bumped each time we reach READY (waiter wakeups)
-	waiters  []chan waitRes // EnsureReady waiters parked until READY/DEAD/EXCLUDED
+	waiters  []parkedWaiter // EnsureReady waiters parked until READY/DEAD/EXCLUDED
 
 	panicStreak int // consecutive panicking manager steps (manager goroutine only)
+}
+
+// parkedWaiter is one EnsureReady caller parked until READY/DEAD/EXCLUDED.
+type parkedWaiter struct {
+	ctx  context.Context
+	resp chan waitRes
 }
 
 // spawnRequest asks the manager to ensure the plugin is spawning/spawned. block
@@ -81,6 +203,7 @@ type enginePlugin struct {
 // forget). For a blocking request the manager parks resp until terminal.
 type spawnRequest struct {
 	block bool
+	ctx   context.Context
 	resp  chan waitRes
 }
 
@@ -92,13 +215,6 @@ type waitRes struct {
 }
 
 func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg *sync.WaitGroup) *enginePlugin {
-	initial := StateRegistered
-	if load == LoadEager {
-		// Eager engines are queued for boot spawn; they start REGISTERED too and
-		// the supervisor's Boot kicks the spawn. Keeping the initial state
-		// uniform simplifies the manager.
-		initial = StateRegistered
-	}
 	return &enginePlugin{
 		disc:       d,
 		load:       load,
@@ -110,7 +226,7 @@ func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg 
 		// manager busy spawning or waiting out restart backoff.
 		spawnReq:  make(chan spawnRequest, 1),
 		managerWG: wg,
-		state:     initial,
+		state:     StateRegistered,
 		crashCh:   make(chan error, 1),
 	}
 }
@@ -130,8 +246,35 @@ func (p *enginePlugin) getCatalog() *Catalog {
 	return p.catalog
 }
 
+// stateLabel is the lowercase label used by the voicegod_engine_state gauge.
+func stateLabel(s State) string {
+	switch s {
+	case StateRegistered:
+		return "registered"
+	case StateDiscovered:
+		return "discovered"
+	case StateHandshaking:
+		return "handshaking"
+	case StateReady:
+		return "ready"
+	case StateBusy:
+		return "busy"
+	case StateCrashed:
+		return "crashed"
+	case StateRestarting:
+		return "restarting"
+	case StateDead:
+		return "dead"
+	case StateExcluded:
+		return "excluded"
+	default:
+		return "unknown"
+	}
+}
+
 // setState publishes a new state (manager only). It wakes parked waiters when
-// the state is terminal-for-EnsureReady (READY / DEAD / EXCLUDED).
+// the state is terminal-for-EnsureReady (READY / DEAD / EXCLUDED) and updates
+// the engine state/dead metrics.
 func (p *enginePlugin) setState(s State, err error) {
 	p.mu.Lock()
 	prev := p.state
@@ -139,7 +282,7 @@ func (p *enginePlugin) setState(s State, err error) {
 	if err != nil {
 		p.lastErr = err
 	}
-	var wake []chan waitRes
+	var wake []parkedWaiter
 	switch s {
 	case StateReady:
 		p.readyGen++
@@ -153,11 +296,28 @@ func (p *enginePlugin) setState(s State, err error) {
 	le := p.lastErr
 	p.mu.Unlock()
 
+	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(s))
+	p.cfg.Metrics.EngineDead(p.disc.Name, s == StateDead)
 	if prev != s {
-		p.log.Debug("state transition", "from", prev, "to", s)
+		attrs := []any{"from", prev.String(), "to", s.String()}
+		if err != nil {
+			attrs = append(attrs, "cause", err.Error())
+		}
+		switch s {
+		case StateReady, StateCrashed, StateRestarting, StateDead, StateExcluded:
+			p.log.Info("state transition", attrs...)
+		default:
+			p.log.Debug("state transition", attrs...)
+		}
 	}
 	for _, w := range wake {
-		w <- p.resultFor(s, client, le)
+		if w.ctx != nil && w.ctx.Err() != nil {
+			continue // caller already gave up; its channel is buffered so a send would be safe but useless
+		}
+		select {
+		case w.resp <- p.resultFor(s, client, le):
+		default:
+		}
 	}
 }
 
@@ -183,6 +343,11 @@ func (p *enginePlugin) manage(ctx context.Context) {
 	defer p.teardownOnExit()
 
 	for {
+		p.pruneWaiters()
+		var stableC <-chan time.Time
+		if p.stableTimer != nil {
+			stableC = p.stableTimer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -193,8 +358,38 @@ func (p *enginePlugin) manage(ctx context.Context) {
 				continue // DEAD is terminal; ignore a late crash report
 			}
 			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
+		case <-stableC:
+			p.stableTimer = nil
+			if p.getState() == StateReady {
+				p.attempts = 0
+				p.log.Info("engine stable; restart attempt budget reset",
+					"stable_after_ms", p.cfg.StableResetAfter.Milliseconds(),
+					"attempt", 0, "max_attempts", len(p.cfg.Backoff))
+			}
 		}
 	}
+}
+
+// pruneWaiters drops parked EnsureReady waiters whose caller context is done
+// so a long handshake/backoff cannot accumulate cancelled waiters (F-08).
+func (p *enginePlugin) pruneWaiters() {
+	p.mu.Lock()
+	if len(p.waiters) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	kept := p.waiters[:0]
+	for _, w := range p.waiters {
+		if w.ctx != nil && w.ctx.Err() != nil {
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(p.waiters); i++ {
+		p.waiters[i] = parkedWaiter{}
+	}
+	p.waiters = kept
+	p.mu.Unlock()
 }
 
 // maxManagerPanics bounds consecutive panicking manager steps. A panic that
@@ -237,10 +432,11 @@ func (p *enginePlugin) protect(step string, fn func()) {
 // leaks and a late crash report cannot restart the engine. Manager goroutine
 // only; the caller's recover covers a panic in Kill.
 func (p *enginePlugin) markDead(cause error) {
+	p.stopStableTimer()
 	p.setState(StateDead, cause)
 	p.stopHealthWatcher()
 	if p.gpClient != nil {
-		p.killBounded()
+		p.killClientBounded(p.gpClient, p.gpFence)
 	}
 	p.mu.Lock()
 	p.client = nil
@@ -258,17 +454,17 @@ func (p *enginePlugin) handleSpawnRequest(ctx context.Context, req spawnRequest)
 			p.mu.RLock()
 			c := p.client
 			p.mu.RUnlock()
-			req.resp <- waitRes{client: c}
+			sendWait(req.resp, waitRes{client: c})
 		}
 		return
 	case StateDead:
 		if req.block {
-			req.resp <- p.resultFor(StateDead, nil, p.snapErr())
+			sendWait(req.resp, p.resultFor(StateDead, nil, p.snapErr()))
 		}
 		return
 	case StateExcluded:
 		if req.block {
-			req.resp <- p.resultFor(StateExcluded, nil, p.snapErr())
+			sendWait(req.resp, p.resultFor(StateExcluded, nil, p.snapErr()))
 		}
 		return
 	}
@@ -277,7 +473,7 @@ func (p *enginePlugin) handleSpawnRequest(ctx context.Context, req spawnRequest)
 	// concurrent first SPEAKs onto a single spawn, §3.1).
 	if req.block {
 		p.mu.Lock()
-		p.waiters = append(p.waiters, req.resp)
+		p.waiters = append(p.waiters, parkedWaiter{ctx: req.ctx, resp: req.resp})
 		p.mu.Unlock()
 	}
 
@@ -287,6 +483,16 @@ func (p *enginePlugin) handleSpawnRequest(ctx context.Context, req spawnRequest)
 	if p.getState() == StateRegistered {
 		p.attempts = 0
 		p.spawn(ctx)
+	}
+}
+
+func sendWait(ch chan waitRes, r waitRes) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- r:
+	default:
 	}
 }
 
@@ -306,27 +512,33 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	p.setState(StateDiscovered, nil)
 	p.setState(StateHandshaking, nil)
 
-	cc := p.cfg.clientConfigFor(p.disc, p.configPath, p.log)
-	gpClient := plugin.NewClient(cc)
+	p.pid.Store(0)
+	fence := &spawnFence{}
+	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.log, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	gpClient := plugin.NewClient(plan.cfg)
 
 	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
-		gpClient.Kill()
+		p.killClientBounded(gpClient, fence)
 		p.log.Warn("engine spawn failed; excluding", "phase", spawnPhase(err), "err", err)
 		p.setState(StateExcluded, err)
 		return
 	}
 
 	p.gpClient = gpClient
-	p.attempts = 0 // successful handshake resets the restart counter (§6)
+	p.gpFence = fence
+	p.attempts = 0 // successful initial handshake resets the restart counter
+	p.stopStableTimer()
 	p.startHealthWatcher()
 	p.setState(StateReady, nil)
-	p.log.Info("engine ready", "voices", catalogVoiceCount(p.catalog))
+	p.log.Info("engine ready", "voices", catalogVoiceCount(p.catalog),
+		"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff))
 }
 
 // dispenseAndCatalog dials the plugin, runs GetInfo + version negotiation +
 // ListLanguages + ListVoices + Validate, and caches the catalog snapshot
 // (SPEC_V2 §3 steps 2-4, §7.1). On any failure it returns a *SpawnError and
-// leaves gpClient for the caller to Kill.
+// leaves gpClient for the caller to avoid blocking on.
 func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.Client) error {
 	hctx, cancel := context.WithTimeout(ctx, p.cfg.HandshakeTimeout)
 	defer cancel()
@@ -340,8 +552,8 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 	resCh := make(chan dispRes, 1)
 	// Goroutine: one-shot dispense worker.
 	//   owner: dispenseAndCatalog. stop: completes on its own (Client() returns)
-	//   or is abandoned when hctx fires; gpClient.Kill by the caller unblocks a
-	//   wedged Start. observed via resCh (buffered, never leaks a blocked send).
+	//   or is abandoned when hctx fires; killClientBounded by the caller unblocks
+	//   a wedged Start. observed via resCh (buffered, never leaks a blocked send).
 	go func() {
 		defer safego.Recover(p.log, "plugin.dispense", func(v any) {
 			resCh <- dispRes{err: fmt.Errorf("plugin dispense panic: %v", v)}
@@ -399,11 +611,7 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 	}
 
 	// Publish the immutable catalog snapshot (atomic replace from a reader's
-	// view, §7.6) and the live client. DefaultVoiceByLang is host-derived from
-	// Voices (proto stays stable — see Catalog.DefaultVoiceByLang docs) so the
-	// session cascade can answer the espeak-ng "client SET LANGUAGE=en but
-	// catalog only has en-us / en-gb" case without dropping the request onto
-	// the global DefaultVoice ("Russian").
+	// view, §7.6) and the live client.
 	nameSet, langsByName, nameToLang, langSet := buildCatalogIndexes(langs, voices)
 	p.mu.Lock()
 	p.client = client
@@ -425,9 +633,7 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 // negotiateVersion enforces the §4.4 MAJOR rule: EngineInfo.protocol_version
 // MUST equal the host's expected MAJOR (a mismatch that slipped past go-plugin's
 // transport-level guard → EXCLUDED). The MINOR is graceful (effective minor =
-// min(host, plugin)); the host simply uses min and ignores unknown fields, so a
-// minor mismatch is not an error here. Name mismatch (binary <name> ≠
-// EngineInfo.name) → EXCLUDED (§3 step 3).
+// min(host, plugin)).
 func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
 	if info.GetProtocolVersion() != enginev1.ProtocolVersion {
 		return fmt.Errorf("protocol MAJOR mismatch: host=%d plugin=%d",
@@ -468,7 +674,7 @@ func (p *enginePlugin) startHealthWatcher() {
 		defer pingCancel()
 		defer safego.Recover(log, "plugin.health_watcher", func(v any) {
 			select {
-			case crashCh <- fmt.Errorf("health watcher panic: %v", v):
+			case crashCh <- fmt.Errorf("%w: health watcher panic: %v", errCrashHealth, v):
 			case <-stop:
 			}
 		})
@@ -483,7 +689,7 @@ func (p *enginePlugin) startHealthWatcher() {
 			case <-t.C:
 				if gpClient.Exited() {
 					select {
-					case crashCh <- errors.New("plugin process exited"):
+					case crashCh <- fmt.Errorf("%w: plugin process exited", errCrashExit):
 					case <-stop:
 					}
 					return
@@ -492,8 +698,26 @@ func (p *enginePlugin) startHealthWatcher() {
 				err := pingPlugin(ctx, gpClient)
 				cancel()
 				if err != nil {
+					// A crashing child can make the ping fail just before
+					// go-plugin's wait observer marks Exited; give it a brief
+					// bounded moment so a real process exit is classified as
+					// reason=exit instead of reason=health.
+					reason, detail := errCrashHealth, fmt.Sprintf("health ping failed: %v", err)
+					exitWait := time.Now().Add(20 * time.Millisecond)
+					for !gpClient.Exited() && time.Now().Before(exitWait) {
+						select {
+						case <-stop:
+							return
+						case <-pingCtx.Done():
+							return
+						case <-time.After(2 * time.Millisecond):
+						}
+					}
+					if gpClient.Exited() {
+						reason, detail = errCrashExit, "plugin process exited"
+					}
 					select {
-					case crashCh <- fmt.Errorf("health ping failed: %w", err):
+					case crashCh <- fmt.Errorf("%w: %s", reason, detail):
 					case <-stop:
 					}
 					return
@@ -504,11 +728,6 @@ func (p *enginePlugin) startHealthWatcher() {
 }
 
 // pingPlugin performs one bounded health check of the go-plugin process.
-// go-plugin's ClientProtocol.Ping uses context.Background() and has no
-// timeout, so a wedged plugin would hang the watcher forever; we call the
-// plugin's gRPC health service directly with ctx when the protocol is gRPC
-// (the only protocol voicego enables), and fall back to a bounded goroutine
-// around Ping for any other ClientProtocol implementation.
 func pingPlugin(ctx context.Context, gpClient *plugin.Client) error {
 	proto, err := gpClient.Client()
 	if err != nil {
@@ -529,9 +748,6 @@ func healthCheck(ctx context.Context, conn *grpc.ClientConn) error {
 
 func pingProtocolBounded(ctx context.Context, proto plugin.ClientProtocol) error {
 	ch := make(chan error, 1)
-	// One-shot ping goroutine. Owner: pingPlugin. Stop: proto.Ping returns or
-	// ctx fires (the connection is killed by the caller on timeout); the
-	// buffered channel means it never blocks on send.
 	go func() {
 		defer safego.Recover(nil, "plugin.ping", func(v any) {
 			ch <- fmt.Errorf("plugin ping panic: %v", v)
@@ -567,7 +783,7 @@ func (p *enginePlugin) stopHealthWatcher() {
 		p.log.Warn("health watcher did not stop within timeout; killing plugin to unblock",
 			"timeout", wait)
 		if p.gpClient != nil {
-			p.killBounded()
+			p.killClientBounded(p.gpClient, p.gpFence)
 		}
 		select {
 		case <-p.healthDone:
@@ -586,34 +802,124 @@ func (p *enginePlugin) stopHealthWatcher() {
 	}
 }
 
+// startStableTimer arms the STABLE→budget-reset timer after a respawn reaches
+// READY (manager-only).
+func (p *enginePlugin) startStableTimer() {
+	p.stopStableTimer()
+	window := p.cfg.StableResetAfter
+	if window <= 0 {
+		return
+	}
+	p.stableTimer = time.NewTimer(window)
+}
+
+func (p *enginePlugin) stopStableTimer() {
+	if p.stableTimer != nil {
+		if !p.stableTimer.Stop() {
+			select {
+			case <-p.stableTimer.C:
+			default:
+			}
+		}
+		p.stableTimer = nil
+	}
+}
+
+// onProcessStarted records a newly started child PID and fences both the
+// Shutdown race (markStopping) and abandoned spawn attempts (handshake timeout
+// or crash teardown): a child whose attempt fence is abandoned, or that starts
+// after shutdown began, is killed immediately as its own process group instead
+// of being published as a live engine. This guarantees a cmd.Start that
+// completes after the handshake timeout cannot leave an orphan. The check and
+// publication are serialized by procMu with killAndClearPID (used by both the
+// teardown and timeout killAllProcessGroups paths), so a pid published by a
+// start check that raced markStopping is always observed and killed.
+func (p *enginePlugin) onProcessStarted(fence *spawnFence, pid int) {
+	if pid <= 0 {
+		return
+	}
+	p.procMu.Lock()
+	abandoned := fence.isAbandoned()
+	stopping := p.shutdownInfo.isStopping()
+	if p.afterStartCheckHook != nil {
+		p.afterStartCheckHook()
+	}
+	if !abandoned && !stopping {
+		p.pid.Store(int64(pid))
+		p.procMu.Unlock()
+		return
+	}
+	p.procMu.Unlock()
+	if err := killProcessGroup(pid, 9); err != nil {
+		p.log.Debug("late-start process group kill", "pid", pid, "pgid", pid,
+			"abandoned", abandoned, "stopping", stopping, "err", err)
+	}
+	p.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
+	p.log.Warn("engine started after spawn abandoned or shutdown began; killed process group",
+		"pid", pid, "pgid", pid, "abandoned", abandoned, "stopping", stopping)
+}
+
+// killAndClearPID SIGKILLs the currently published engine process group (if
+// any) and clears pid atomically with respect to onProcessStarted. Called
+// after the owning spawn attempt's fence is abandoned so a late onStarted
+// either observes the fence and kills its own child, or publishes its pid
+// before this runs and is killed here. Returns the pid addressed (0 if none).
+func (p *enginePlugin) killAndClearPID() int {
+	pid, _ := p.killAndClearPIDErr()
+	return pid
+}
+
+// killAndClearPIDErr is killAndClearPID returning the SIGKILL error (if any).
+func (p *enginePlugin) killAndClearPIDErr() (int, error) {
+	p.procMu.Lock()
+	defer p.procMu.Unlock()
+	pid := int(p.pid.Load())
+	if pid <= 0 {
+		return 0, nil
+	}
+	err := killProcessGroup(pid, 9)
+	if err != nil {
+		p.log.Debug("process group kill", "pid", pid, "pgid", pid, "err", err)
+	}
+	p.pid.Store(0)
+	return pid, err
+}
+
 // handleCrash drives CRASHED → RESTARTING (backoff) → respawn, or → DEAD after
-// the budget is exhausted (SPEC_V2 §6). Manager-only. Each crash increments the
-// attempt counter; a successful respawn (in spawn) resets it.
+// the budget is exhausted (SPEC_V2 §6). Manager-only.
 func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
+	reason := crashReasonOf(cause)
+	p.stopStableTimer()
 	p.stopHealthWatcher()
 	if p.gpClient != nil {
-		p.gpClient.Kill()
-		p.gpClient = nil
+		p.killClientBounded(p.gpClient, p.gpFence)
 	}
 	p.mu.Lock()
 	p.client = nil
 	p.mu.Unlock()
 
+	p.cfg.Metrics.EngineCrash(p.disc.Name, reason)
 	p.setState(StateCrashed, cause)
-	p.log.Warn("engine crashed", "attempt", p.attempts+1, "cause", cause)
+	p.log.Warn("engine crashed", "cause", cause, "reason", reason,
+		"attempt", p.attempts+1, "max_attempts", len(p.cfg.Backoff))
 
 	if p.attempts >= len(p.cfg.Backoff) {
 		// Budget exhausted → DEAD (critical line; removed from live routing set;
 		// catalog KEPT, §6, §7.6). Other engines keep serving.
-		p.log.Error("engine dead", "state", "dead", "attempts", p.attempts, "last_err", cause)
+		p.log.Error("engine dead", "state", "dead", "attempts", p.attempts,
+			"max_attempts", len(p.cfg.Backoff), "last_err", cause)
 		p.setState(StateDead, cause)
 		return
 	}
 
 	backoff := p.cfg.Backoff[p.attempts]
 	p.attempts++
+	p.cfg.Metrics.EngineRestartAttempt(p.disc.Name)
+	p.cfg.Metrics.ObserveEngineBackoff(backoff)
 	p.setState(StateRestarting, cause)
-	p.log.Info("engine restarting after backoff", "attempt", p.attempts, "backoff", backoff)
+	p.log.Info("engine restarting after backoff",
+		"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff),
+		"backoff_ms", backoff.Milliseconds(), "restart_in_ms", backoff.Milliseconds())
 
 	// Wait out the backoff WITHOUT blocking the manager from observing ctx
 	// cancellation. We do not service new spawnReq during backoff (an engine
@@ -631,29 +937,34 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 	// attempt itself failed) and recurse the backoff via a synthetic crash, so
 	// the budget is honoured exactly (5 attempts total).
 	if err := p.respawn(ctx); err != nil {
-		// feed the failure back as the next crash on the same manager goroutine
-		p.handleCrash(ctx, err)
+		p.handleCrash(ctx, fmt.Errorf("%w: %v", errCrashSpawn, err))
 	}
 }
 
 // respawn relaunches the plugin after a crash (RESTARTING → HANDSHAKING →
-// READY). Unlike spawn (used for boot/first-use), a respawn FAILURE is a failed
-// restart attempt (counts against the budget), not an EXCLUDED — so it returns
-// the error to handleCrash rather than going EXCLUDED. A SUCCESS resets the
-// attempt counter and re-caches the catalog (§7.6 restart re-fetch).
+// READY). A respawn FAILURE counts against the budget; a SUCCESS increments the
+// successful-restart metric, arms the stability window and re-caches the
+// catalog (§7.6 restart re-fetch). The attempt counter is NOT reset here unless
+// StableResetAfter later fires.
 func (p *enginePlugin) respawn(ctx context.Context) error {
 	p.setState(StateHandshaking, nil)
-	cc := p.cfg.clientConfigFor(p.disc, p.configPath, p.log)
-	gpClient := plugin.NewClient(cc)
+	p.pid.Store(0)
+	fence := &spawnFence{}
+	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.log, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	gpClient := plugin.NewClient(plan.cfg)
 	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
-		gpClient.Kill()
+		p.killClientBounded(gpClient, fence)
 		return err
 	}
 	p.gpClient = gpClient
-	p.attempts = 0
+	p.gpFence = fence
 	p.startHealthWatcher()
+	p.cfg.Metrics.EngineRestartOK(p.disc.Name)
+	p.startStableTimer()
 	p.setState(StateReady, nil)
-	p.log.Info("engine restarted and ready")
+	p.log.Info("engine restarted and ready", "attempt", p.attempts,
+		"max_attempts", len(p.cfg.Backoff))
 	return nil
 }
 
@@ -661,43 +972,71 @@ func (p *enginePlugin) respawn(ctx context.Context) error {
 // drain→Shutdown→exit→kill sequence (SPEC_V2 §3 graceful shutdown). A never-
 // spawned engine (no gpClient) is a no-op (§3 step 0: skip REGISTERED).
 func (p *enginePlugin) teardownOnExit() {
+	p.stopStableTimer()
 	p.stopHealthWatcher()
 	if p.gpClient == nil {
+		// stopHealthWatcher may have killed a wedged plugin and cleared the
+		// client; still publish the terminal shutdown state so the engine
+		// gauge does not stay READY/HANDSHAKING after supervisor shutdown.
+		switch st := p.getState(); st {
+		case StateDiscovered, StateHandshaking, StateReady, StateBusy, StateCrashed, StateRestarting:
+			p.setState(StateDead, errors.New("shutdown"))
+			p.cfg.Metrics.EngineDead(p.disc.Name, false)
+		}
 		return
 	}
 	// Step 3: Shutdown RPC so the plugin releases its TTS lib (§3 step 3),
-	// bounded by ShutdownRPCTimeout. (Step 1 "stop routing" and step 2 "drain"
-	// are the dispatcher's responsibility in 4.4 — at 4.3 there is no dispatcher
-	// driving SPEAK, so the supervisor goes straight to Shutdown + Kill. The
-	// drain hook is in Supervisor.Shutdown.)
+	// bounded by ShutdownRPCTimeout and the supervisor Shutdown deadline.
 	p.mu.RLock()
 	client := p.client
 	p.mu.RUnlock()
-	if client != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), p.cfg.ShutdownRPCTimeout)
+	deadline, hasDeadline := p.shutdownInfo.getDeadline()
+	skipRPC := false
+	rpcTimeout := p.cfg.ShutdownRPCTimeout
+	if hasDeadline {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			skipRPC = true
+		} else if rem < rpcTimeout {
+			rpcTimeout = rem
+		}
+	}
+	if client != nil && !skipRPC {
+		sctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 		if err := client.Shutdown(sctx); err != nil && !errors.Is(err, io.EOF) {
 			p.log.Debug("Shutdown RPC returned (continuing to Kill)", "err", err)
 		}
 		cancel()
 	}
-	// Steps 4-5: go-plugin Kill closes the connection and waits for the process
-	// to exit; if it wedges past KillTimeout, force it. go-plugin's Kill is
-	// synchronous, so we bound it on a watcher.
-	p.killBounded()
+	// Steps 4-5: bounded Kill + process-group SIGKILL.
+	if hasDeadline {
+		p.killClientWithDeadline(p.gpClient, p.gpFence, deadline)
+	} else {
+		p.killClientBounded(p.gpClient, p.gpFence)
+	}
+	// Shutdown is not a "dead" state for the engine_dead gauge (contract §1.4).
 	p.setState(StateDead, errors.New("shutdown"))
+	p.cfg.Metrics.EngineDead(p.disc.Name, false)
 }
 
-// killBounded calls go-plugin Kill() and bounds the wait by KillTimeout
-// (SPEC_V2 §3 step 5: a wedged engine never blocks voicegod shutdown).
-func (p *enginePlugin) killBounded() {
-	gpClient := p.gpClient
-	p.gpClient = nil
+// killClientBounded bounds go-plugin Kill by KillTimeout, logs/records a
+// timeout, then best-effort SIGKILLs the child's process group (descendants)
+// and clears the client references. The attempt's fence is abandoned before
+// the Kill wait so a cmd.Start that was blocked past the handshake timeout and
+// completes concurrently either kills its own child in onProcessStarted or has
+// its pid captured by killAndClearPID here; the pid is never snapshotted
+// before Kill or clobbered after.
+func (p *enginePlugin) killClientBounded(gpClient *plugin.Client, fence *spawnFence) {
+	if gpClient == nil {
+		return
+	}
+	fence.abandon()
+	pid := int(p.pid.Load())
 	done := make(chan struct{})
 	// Goroutine: one-shot kill watcher.
-	//   owner: killBounded. stop: Kill returns (always eventually; go-plugin
-	//   SIGKILLs on its own KillTimeout). observed via done + the bounding
-	//   select. If it overruns our KillTimeout we return and let it finish in
-	//   the background — the process is being killed regardless.
+	//   owner: killClientBounded. stop: Kill returns (always eventually).
+	//   observed via done + the bounding select. If it overruns our timeout we
+	//   return and let it finish in the background.
 	go func() {
 		defer close(done)
 		defer safego.Recover(p.log, "plugin.kill", nil)
@@ -706,8 +1045,85 @@ func (p *enginePlugin) killBounded() {
 	select {
 	case <-done:
 	case <-time.After(p.cfg.KillTimeout):
-		p.log.Warn("engine kill exceeded timeout; abandoning wait", "timeout", p.cfg.KillTimeout)
+		p.killInFlight = true
+		p.killAbandoned.Store(true)
+		p.log.Warn("engine kill exceeded timeout; abandoning wait",
+			"pid", pid, "pgid", pid, "timeout", p.cfg.KillTimeout)
+		p.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
 	}
+	// Reap any descendants that stayed in the engine process group (ESRCH is
+	// success). Only the pid/pgid we started with Setpgid is ever addressed.
+	// Residual risk: if the direct child was reaped and its pid recycled by an
+	// unrelated process before this call, kill(-pid) could address that group;
+	// the contract sequence keeps Setpgid leaders and bounds the window.
+	p.killAndClearPID()
+	if p.gpClient == gpClient {
+		p.gpClient = nil
+		p.gpFence = nil
+	}
+	p.mu.Lock()
+	p.client = nil
+	p.mu.Unlock()
+}
+
+// killClientWithDeadline is killClientBounded bounded by the Supervisor
+// Shutdown deadline. If the deadline has already passed it issues the group
+// SIGKILL synchronously and returns without waiting (I-P1). It uses the same
+// abandon-before-kill and post-Kill pid capture as killClientBounded.
+func (p *enginePlugin) killClientWithDeadline(gpClient *plugin.Client, fence *spawnFence, deadline time.Time) {
+	if gpClient == nil {
+		return
+	}
+	fence.abandon()
+	wait := p.cfg.KillTimeout
+	rem := time.Until(deadline)
+	pid := int(p.pid.Load())
+	if rem <= 0 {
+		p.killInFlight = true
+		p.killAbandoned.Store(true)
+		p.log.Warn("engine shutdown deadline passed; killing process group",
+			"pid", pid, "pgid", pid, "timeout", wait)
+		p.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
+		go func() {
+			defer safego.Recover(p.log, "plugin.kill", nil)
+			gpClient.Kill()
+		}()
+		p.killAndClearPID()
+		if p.gpClient == gpClient {
+			p.gpClient = nil
+			p.gpFence = nil
+		}
+		p.mu.Lock()
+		p.client = nil
+		p.mu.Unlock()
+		return
+	}
+	if rem < wait {
+		wait = rem
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer safego.Recover(p.log, "plugin.kill", nil)
+		gpClient.Kill()
+	}()
+	select {
+	case <-done:
+	case <-time.After(wait):
+		p.killInFlight = true
+		p.killAbandoned.Store(true)
+		p.log.Warn("engine kill exceeded shutdown deadline; abandoning wait",
+			"pid", pid, "pgid", pid, "timeout", wait)
+		p.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
+	}
+	p.killAndClearPID()
+	if p.gpClient == gpClient {
+		p.gpClient = nil
+		p.gpFence = nil
+	}
+	p.mu.Lock()
+	p.client = nil
+	p.mu.Unlock()
 }
 
 func catalogVoiceCount(c *Catalog) int {

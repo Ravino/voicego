@@ -47,6 +47,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"voicego/internal/engine"
@@ -84,6 +85,17 @@ func (*Plugin) Name() string { return sinkName }
 // Open implements sink.Plugin. See DESIGN_PHASE2.md §4 for the open
 // sequence and §1.2 for the AchievedParams contract.
 func (p *Plugin) Open(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFormat) (sink.Sink, sink.AchievedParams, error) {
+	return p.open(ctx, cfg, pcm, nil)
+}
+
+// openWithEvents is the APIPlugin entry point: it lets the adapter own the
+// EventSource channel for the whole sink lifetime (created before Open,
+// returned unchanged, closed by APIPlugin.Close after the sink is stopped).
+func (p *Plugin) openWithEvents(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFormat, events chan Event) (sink.Sink, sink.AchievedParams, error) {
+	return p.open(ctx, cfg, pcm, events)
+}
+
+func (p *Plugin) open(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFormat, events chan Event) (sink.Sink, sink.AchievedParams, error) {
 	if pcm.SampleFormat != engine.FormatS16LE {
 		return nil, sink.AchievedParams{}, fmt.Errorf("%w: only S16LE supported, got %d",
 			ErrFormatMismatch, pcm.SampleFormat)
@@ -125,10 +137,20 @@ func (p *Plugin) Open(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFo
 		time.Duration(extra.DrainTimeoutMS)*time.Millisecond)
 	w.start()
 
+	// Event channel (supervision contract §3.2): cap 1, coalescing the
+	// monitor's non-blocking sends. APIPlugin supplies its own channel so
+	// the same channel is returned before and after Open; direct Plugin.Open
+	// callers get one owned by the sink and closed on Close.
+	ownsEvents := false
+	if events == nil {
+		events = make(chan Event, 1)
+		ownsEvents = true
+	}
+
 	// Monitor goroutine. Its context is rooted at the sink's lifetime,
 	// not the caller's ctx (Open's ctx is for open-time setup only).
 	monCtx, monCancel := context.WithCancel(context.Background())
-	mon := newMonitor(handle, logger, extra.ClientName)
+	mon := newMonitor(handle, logger, extra.ClientName, events, w.rtStalled.Load)
 	mon.start(monCtx)
 
 	s := &jack2Sink{
@@ -136,6 +158,8 @@ func (p *Plugin) Open(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFo
 		mon:          mon,
 		monCancel:    monCancel,
 		drainFudgeMS: extra.DrainFudgeMS,
+		events:       events,
+		ownsEvents:   ownsEvents,
 	}
 	return s, handle.achieved(), nil
 }
@@ -149,6 +173,10 @@ type jack2Sink struct {
 	mon          *monitor
 	monCancel    context.CancelFunc
 	drainFudgeMS int
+
+	events     chan Event
+	ownsEvents bool
+	eventsOnce sync.Once
 }
 
 // setNextInputRate hands the per-utterance input sample rate (Variant C) to
@@ -233,11 +261,17 @@ func (s *jack2Sink) Cancel(ctx context.Context) error {
 //
 // Shutdown order matters: cancel the monitor first so we don't read a
 // freed handle in the closing window, then stop the writer (which
-// closes the JACK client + ringbuffer via handle.close).
+// closes the JACK client + ringbuffer via handle.close). Only after the
+// monitor has exited (no more event sends) is a sink-owned events channel
+// closed; APIPlugin owns/closes its externally supplied channel.
 func (s *jack2Sink) Close() error {
 	s.monCancel()
 	<-s.mon.Done()
-	return s.w.stop()
+	err := s.w.stop()
+	if s.ownsEvents && s.events != nil {
+		s.eventsOnce.Do(func() { close(s.events) })
+	}
+	return err
 }
 
 // Underruns returns the cumulative count of JACK RT underruns drained by

@@ -73,6 +73,7 @@ CTEST_STRICT  ?= 0
 
 .PHONY: all build test race ctest fuzz-smoke bench bench-micro bench-e2e \
         bench-gate bench-compare bench-baseline vet lint fmt-check gate \
+        systemd-units \
         real-prereqs \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
@@ -202,6 +203,11 @@ lint:
 fmt-check:
 	@out=$$(find . \( -path ./.git -o -path ./.toolchain -o -path ./.claude -o -path ./build \) -prune -o -name '*.go' -print | xargs gofmt -l); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
 
+## systemd-units: static verification of contrib/systemd units + doc paths
+## (scripts/check_systemd_units.sh; never starts a daemon or unit).
+systemd-units:
+	@bash "$(CURDIR)/scripts/check_systemd_units.sh"
+
 ## gate: the full Phase-4.10 gate (default + ctest + real compiles + linkage
 ## proof + tests + vet + fmt). Prerequisites: build, test, vet, fmt-check and
 ## ctest (ctest skips a suite with a clear message when its host header/lib is
@@ -217,7 +223,7 @@ fmt-check:
 ## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
 ## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, pkg-config and the
 ## sherpa-onnx Go module.
-gate: build test vet fmt-check ctest
+gate: build test vet fmt-check ctest systemd-units
 	@set -u; \
 	echo "== real-backend builds + linkage invariant =="; \
 	GO="$(GO)" VERIFY_BUILD="$(VERIFY_BUILD)" VOICEGOD_TAGS="$(VOICEGOD_TAGS)" \

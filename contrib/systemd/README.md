@@ -1,5 +1,15 @@
 # systemd user units for VoiceGo
 
+This directory ships the per-user systemd units and optional drop-in templates:
+
+| File | Purpose |
+|---|---|
+| `voicegod.service` | Canonical user service: `Type=notify`, watchdog, limits, strict sandbox, runtime/state dirs |
+| `voicegod.service.hardened` | Legacy compatibility filename, kept identical to `voicegod.service`; install `voicegod.service` instead |
+| `voicegod.socket` | Optional socket-activation unit for the UNIX transport |
+| `voicegod-socket.conf` | Drop-in enabling socket activation with `voicegod.service` |
+| `voicegod-limits.conf` | Commented optional tuning drop-in (memory/CPU/nofile overrides) |
+
 ## Install (per user, no root)
 
 VoiceGo v2 installs under a private prefix (`$HOME/.local`) with `voicegod` in
@@ -30,38 +40,285 @@ systemctl --user daemon-reload
 systemctl --user enable --now voicegod.service
 ```
 
-`voicegod.service.hardened` is an optional restart-reliability profile; install
-it as `~/.config/systemd/user/voicegod.service` instead of the default unit.
-Both units run `voicegod -config %h/.config/voicego/voicego.toml` (v2 flags are
-only `-config`, `-shutdown-grace`, `-lint`). They create
-`$XDG_RUNTIME_DIR/voicego` (mode 0700) via `RuntimeDirectory=voicego`, and the
-default socket path is:
+The unit runs `%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml`.
+v2 flags are only `-config`, `-shutdown-grace` (default `5s`) and `-lint`.
 
+`RuntimeDirectory=voicego` creates `$XDG_RUNTIME_DIR/voicego` (mode 0700) for
+the default socket `$XDG_RUNTIME_DIR/voicego/voicego.sock`, the instance lock
+`<socket>.lock`, and the go-plugin socket directory
+`$XDG_RUNTIME_DIR/voicego/plugins`. In systemd user units `$XDG_RUNTIME_DIR` is
+`%t` (`/run/user/$UID`).
+
+## Readiness and watchdog
+
+The unit uses `Type=notify`, `NotifyAccess=main` and `WatchdogSec=30s`:
+
+- The daemon sends `READY=1` only after config validation, supervisor boot,
+  sink construction, TLS setup and all accept loops are running. If the
+  process never becomes ready, `TimeoutStartSec=120s` bounds startup (30 s
+  engine handshake + 30 s warmup per eager engine, in parallel).
+- `WATCHDOG=1` is sent every `WatchdogSec/2` (15 s) only while the accept loops
+  are alive and at least one engine is non-terminal (or lazy/registered).
+  When every engine is DEAD, the keepalive is withheld and systemd restarts the
+  daemon, resetting the restart budget.
+- On SIGTERM/SIGINT the daemon sends `STOPPING=1` before bounded drain phases;
+  `TimeoutStopSec=15s` leaves room for the default 5 s `-shutdown-grace` plus
+  teardown before `KillMode=mixed` sends SIGKILL to the cgroup (engine plugins
+  included).
+- `Restart=on-failure`, `RestartSec=1s`; `StartLimitIntervalSec=120` and
+  `StartLimitBurst=10` prevent a tight crash loop. After a failed start limit,
+  clear it with `systemctl --user reset-failed voicegod.service`.
+
+These behaviors require the supervision-capable `voicegod` build
+(`internal/sdnotify`, READY/STOPPING/watchdog wiring). A build that does not
+send `READY=1` will not start under `Type=notify` and times out after
+`TimeoutStartSec`; install the units together with that build.
+
+## Socket activation (optional)
+
+`voicegod.socket` holds `%t/voicego/voicego.sock` across service restarts:
+
+```ini
+[Socket]
+ListenStream=%t/voicego/voicego.sock
+SocketMode=0600
+FileDescriptorName=voicego
+DirectoryMode=0700
+RemoveOnStop=true
 ```
-$XDG_RUNTIME_DIR/voicego/voicego.sock
+
+Do **not** add `PartOf=voicegod.service` to the socket unit: the socket must
+survive service restarts so queued `connect()` calls succeed instead of seeing
+`ENOENT`/`ECONNREFUSED` (this also closes the window where stock libspeechd
+clients could autospawn upstream speech-dispatcher).
+
+### Enabling socket activation
+
+1. Ensure `voicegod` is an activation-capable build: it parses `LISTEN_PID`,
+   `LISTEN_FDS` and `LISTEN_FDNAMES` (`FileDescriptorName=voicego`), claims the
+   inherited UNIX listener, verifies `transports.unix.path` matches the bound
+   path/inode, takes `<socket>.lock`, and never unlinks the activated path.
+   Without activation the daemon falls back to binding/unlinking the socket
+   itself.
+2. Set `transports.unix.path` in the config to the socket unit's path, usually
+   `$XDG_RUNTIME_DIR/voicego/voicego.sock` (the sample config already does).
+   The path must be absolute, clean and at most 100 bytes. An activated fd
+   with `transports.unix.enabled = false` fails startup. mTLS wrapping of an
+   activated UNIX socket is not supported in this sprint (plain UNIX only;
+   TCP/mTLS transports are unaffected).
+3. Install the drop-in and socket unit, then enable both:
+
+```bash
+mkdir -p ~/.config/systemd/user/voicegod.service.d
+cp contrib/systemd/voicegod-socket.conf \
+   ~/.config/systemd/user/voicegod.service.d/10-socket.conf
+cp contrib/systemd/voicegod.socket ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now voicegod.socket voicegod.service
 ```
 
-## Socket activation is not implemented yet
+The drop-in adds `Requires=voicegod.socket`, `After=voicegod.socket` and
+`RuntimeDirectoryPreserve=yes` to the service. `RuntimeDirectoryPreserve=yes`
+keeps the service's `RuntimeDirectory=voicego` cleanup from removing
+`%t/voicego`/`voicego.sock` owned by the socket unit when the service stops.
+This combination follows systemd's documented semantics; it has been verified
+statically only so far, not yet with a transient user unit on the target host
+(see "Verification status" below).
 
-There is **no** `voicegod.socket` unit in this tree. The daemon does not read
-`LISTEN_FDS`/`sd_listen_fds`, and systemd socket activation would bind the
-socket before the daemon starts while the daemon's own `UnixTransport` still
-expects to create and unlink its socket path. Socket activation (plus
-zero-downtime restart) is deferred to Sprint 2+; do not install a socket unit
-until that lands.
+Without these two files the service runs standalone and binds/unlinks the
+socket itself exactly as before.
 
-## Logs and state
+### Restart and upgrade semantics
+
+Socket activation makes restarts restart-resilient, not zero-downtime:
+
+- The listening socket (and its inode) stays up; connections opened during the
+  restart gap queue in the kernel backlog and are answered by the new
+  instance.
+- Existing connections and in-flight utterances are not handed off. Full
+  session/connection migration is a non-goal. On shutdown, queued requests get
+  a clean error (`703`), an active utterance may finish only within the
+  session-drain window (20% of `-shutdown-grace`, 1 s at the 5 s default) and
+  otherwise its session is cancelled and it ends with `703`/EOF, and clients
+  reconnect on their next request. `spd-say` in flight fails with a connection
+  error and succeeds when re-run; Orca reconnects on its communication-error
+  path.
+- No replay of queued messages across processes is guaranteed.
+
+## Logs and durable state
 
 The daemon logs only to stderr, which systemd captures in the user journal;
 there is no `-log` flag and no log file:
 
 ```bash
 journalctl --user -u voicegod -f
-# optional pprof bundle on SIGUSR2 (writes under /tmp currently)
+journalctl --user -u voicegod -b
 ```
 
-State/runtime directories are `~/.local/state/voicego` and
-`$XDG_RUNTIME_DIR/voicego`.
+The user journal is volatile on systems without `/var/log/journal`; if logs
+must survive reboot, enable persistent journal storage in
+`/etc/systemd/journald.conf` (`Storage=persistent`) as root.
+
+`StateDirectory=voicego` creates the durable state directory
+`~/.local/state/voicego` (mode 0700; `%S/voicego`), listed in
+`ReadWritePaths`. SIGUSR2 pprof bundles are written to
+`~/.local/state/voicego/profiles/` (`$XDG_STATE_HOME/voicego/profiles`,
+falling back to `/tmp` only when the state dir is unavailable). Earlier builds
+wrote those bundles to `/tmp`. Engine-side stack/pprof dumps may still target
+`/tmp`; under `ProtectSystem=strict` `/tmp` is read-only, so treat engine dumps
+as best-effort and use the daemon's SIGUSR2 profile bundle instead. To inspect
+a daemon profile:
+
+```bash
+kill -USR2 "$(systemctl --user show -p MainPID --value voicegod.service)"
+ls -l ~/.local/state/voicego/profiles/
+go tool pprof ~/.local/bin/voicegod ~/.local/state/voicego/profiles/voicegod-<pid>-<ts>-cpu.pprof
+```
+
+## Limits and ulimits
+
+The unit sets `LimitNOFILE=8192`, `LimitMEMLOCK=64M`, `LimitRTPRIO=95` and
+leaves `Nice=0`. Under a systemd **user** manager, `Limit*=` values can only
+lower the hard limits the user manager inherited from login/PAM; they cannot
+raise them. Two supported profiles:
+
+### 1. Desktop user, no root changes
+
+If the user manager's hard limits are already sufficient (check
+`cat /proc/$(systemctl show -p MainPID --value "user@$(id -u).service")/limits`
+and `prlimit --pid $(systemctl --user show -p MainPID --value voicegod.service)`
+for a running service in your own session), the unit limits take effect as
+written. If JACK RT or mlock fails, add a PAM limits file as root:
+
+```ini
+# /etc/security/limits.d/95-voicego.conf
+# <user>  hard  rtprio   95
+# <user>  soft  rtprio   95
+# <user>  hard  memlock  64M
+# <user>  soft  memlock  64M
+# <user>  hard  nofile   8192
+# <user>  soft  nofile   8192
+```
+
+Then log out and back in (the user manager inherits limits at login) and
+verify `ulimit -r`, `ulimit -l`, `ulimit -n` in a fresh login shell and
+`prlimit` for the service. VoiceGo only WARN-logs an mlock failure; JACK
+simply runs without RT if `rtprio` is denied.
+
+### 2. Kiosk / system deployment
+
+For a system **service** (root install), the unit's own `Limit*=` applies
+directly. For a kiosk using user units, root can raise the user manager's
+limits for all user services with a drop-in:
+
+```ini
+# /etc/systemd/system/user@.service.d/10-voicego-limits.conf
+[Service]
+LimitRTPRIO=95
+LimitMEMLOCK=64M
+LimitNOFILE=8192
+```
+
+This raises the ceiling for every service of that user manager; note the
+security trade-off. Then `systemctl daemon-reload` and restart the user
+manager/session.
+
+### Notes
+
+- `LimitNOFILE=8192` covers the default `max_connections=1000` on UNIX + TCP
+  plus engine pipes/sockets. Raise it together with `ssip.limits` if you raise
+  connection caps (see `voicegod-limits.conf`).
+- `LimitMEMLOCK=64M` covers the JACK ringbuffer and libjack internals; raise to
+  `infinity` only if JACK logs mlock failure (huge `ring_periods`).
+- Do **not** set negative `Nice` unless the user's `RLIMIT_NICE` is raised.
+  Go audio writer goroutines are not RT-scheduled; the JACK callback thread is
+  what needs `SCHED_FIFO` (`LimitRTPRIO=95`).
+- Leave `RestrictRealtime=false`: `true` blocks libjack's callback thread from
+  entering `SCHED_FIFO`.
+- CPU pinning (`AllowedCPUs=2-3`) is optional and kiosk-only; leave unset on a
+  desktop. JACK/PipeWire threads run outside this unit and are not pinned.
+- `MemoryMax`/`MemoryHigh` are unset by default because engines (piper voice
+  models ~50 MiB each) share the cgroup; add only after measuring.
+
+## Security notes
+
+`voicegod.service` applies a strict sandbox:
+
+- `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=read-only`,
+  `ReadWritePaths=%S/voicego %t/voicego`, `ProtectControlGroups=true`,
+  `ProtectKernelModules=true`, `ProtectKernelTunables=true`,
+  `RestrictRealtime=false`.
+- Read/execute access is preserved for `~/.local/bin/voicegod`,
+  `~/.local/libexec/voicego/voicego-engine-*`, `~/.config/voicego/**` and
+  model directories under `~/.local/share/voicego` (or `/usr/share/...`).
+  Engine plugin configs are passed by path and opened by the plugin; they
+  must be readable, not writable.
+- Engine child processes are deliberately NOT running under a separate unit;
+  they stay in this cgroup and inherit the sandbox. The daemon strips
+  `LISTEN_*`, `NOTIFY_SOCKET` and `WATCHDOG_*` from child environments, so
+  socket activation and notify fds do not leak to engines.
+- go-plugin sockets live under `%t/voicego/plugins` (writable via
+  `ReadWritePaths`), not `/tmp`.
+- `ProtectSystem=strict` makes `/tmp` read-only too. `PrivateTmp=false` is kept
+  only while piper's legacy `models_path = "/tmp/sherpapiper"` is in use; the
+  path still works read-only, but move models to `~/.local/share/voicego/piper`
+  and then enable `PrivateTmp=true`.
+- Never stop or restart the service by killing processes by name (`pkill`,
+  `killall`); use `systemctl --user` and let `KillMode=mixed` reap the cgroup.
+
+### Verification status
+
+- **Static:** `systemd-analyze --user verify` passes on both unit files once
+  the `ExecStart` binary is installed (systemd 257 on Debian 13). The only
+  expected diagnostic on a build host without `~/.local/bin/voicegod` is
+  `Command .../voicegod is not executable`.
+- **Live (pending, `/live-test` only):** the strict sandbox with go-plugin
+  spawning, `StateDirectory` writability under `ProtectHome=read-only`, the
+  socket-activation `RuntimeDirectoryPreserve` interaction, watchdog/READY
+  timing and RT limits have not yet been exercised in a transient user unit on
+  this host. Run that verification with a temp config, null sink, stub engine
+  and temp socket before claiming the profile verified; do not touch the
+  production unit or audio stack.
+
+## Verification commands (read-only unless noted)
+
+Static unit checks never start or stop a service:
+
+```bash
+systemd-analyze --user verify contrib/systemd/voicegod.service \
+                                  contrib/systemd/voicegod.socket
+systemd-analyze --user verify ~/.config/systemd/user/voicegod.service \
+                                  ~/.config/systemd/user/voicegod.socket
+
+# Equivalent syntax check on a host where ~/.local/bin/voicegod is not installed:
+tmp=$(mktemp -d)
+cp contrib/systemd/voicegod.service contrib/systemd/voicegod.socket "$tmp"/
+sed -i 's|^ExecStart=.*|ExecStart=/bin/true|' "$tmp/voicegod.service"
+systemd-analyze --user verify "$tmp/voicegod.service" "$tmp/voicegod.socket"
+rm -rf "$tmp"
+```
+
+After installing (operator commands; they query the running service):
+
+```bash
+systemctl --user status voicegod.service
+systemctl --user show -p Type -p NotifyAccess -p WatchdogUSec \
+  -p Restart -p TimeoutStopUSec -p MainPID voicegod.service
+ls -la "$XDG_RUNTIME_DIR/voicego/" ~/.local/state/voicego/
+journalctl --user -u voicegod -n 100
+# Expected boot lines (when the supervision build is running):
+journalctl --user -u voicegod -b | grep -E 'voicegod: (ready|stopped)'
+```
+
+With socket activation installed, verify the socket unit is independent of the
+service (`PartOf` must be absent) and that the path survives a restart:
+
+```bash
+systemctl --user cat voicegod.socket
+stat -c '%i %a %n' "$XDG_RUNTIME_DIR/voicego/voicego.sock"
+systemctl --user restart voicegod.service
+stat -c '%i %a %n' "$XDG_RUNTIME_DIR/voicego/voicego.sock"   # same inode, mode 600
+```
 
 ## Pointing clients at VoiceGo
 
@@ -91,4 +348,6 @@ VoiceGo:
 The provided Orca add-on passes `autospawn=False` itself. For `spd-say` and
 other C libspeechd clients, use one of the options above. Orca 48.1 can also
 use its stock Speech Dispatcher backend with `SPEECHD_ADDRESS` set; see
-`contrib/orca/README.md`.
+`contrib/orca/README.md`. With socket activation enabled, the socket stays
+present across restarts, removing the path-missing trigger for autospawn, but
+keep autospawn disabled for crash/stop windows.

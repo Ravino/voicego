@@ -42,6 +42,7 @@ import (
 	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/safego"
+	"voicego/internal/sdnotify"
 	"voicego/internal/server"
 	sinkfactory "voicego/internal/sink/factory"
 	"voicego/internal/transport"
@@ -237,7 +238,7 @@ func main() {
 		return
 	}
 
-	if err := run(*cfgPath, *graceFlag); err != nil {
+	if err := run(context.Background(), *cfgPath, *graceFlag); err != nil {
 		// run prints structured errors via slog; this last-resort
 		// stderr write covers the pre-logger failure window.
 		fmt.Fprintln(os.Stderr, err)
@@ -245,13 +246,25 @@ func main() {
 	}
 }
 
+// runSignalContext is the SIGINT/SIGTERM root-context factory. Overridden in
+// tests so run's real startup/shutdown wiring can be exercised without sending
+// process signals to the test binary itself.
+var runSignalContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+}
+
 // run is the actual main body. Split out so we can return errors instead of
-// calling os.Exit and lose the deferred cleanup chain.
-func run(cfgPath string, grace time.Duration) error {
+// calling os.Exit and lose the deferred cleanup chain. ctx is the caller's
+// hard upper bound for shutdown (tests pass a short/deadline context); the
+// signal-wired rootCtx cancels on SIGINT/SIGTERM.
+func run(ctx context.Context, cfgPath string, grace time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Root ctx wired to SIGINT/SIGTERM. signal.NotifyContext returns a
 	// stop func that uninstalls the signal handlers; we call it from a
 	// defer so signal delivery is restored if run returns early.
-	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	rootCtx, stopSignals := runSignalContext(ctx)
 	defer stopSignals()
 
 	// Provisional pre-config logger: text handler at info. Replaced
@@ -293,6 +306,22 @@ func run(cfgPath string, grace time.Duration) error {
 		return fmt.Errorf("voicegod: validate config %s: %w", cfgPath, err)
 	}
 
+	// Socket activation MUST be parsed and claimed before any eager engine is
+	// spawned (I-P4): claiming closes unselected inherited descriptors and
+	// replaces the selected listener with a CLOEXEC duplicate, so engine
+	// children never inherit the daemon's listening socket. Any early return
+	// before server.New closes the claimed listener.
+	activation, err := prepareSocketActivation(loaded.Root, logger)
+	if err != nil {
+		return fmt.Errorf("voicegod: socket activation: %w", err)
+	}
+	activationOwned := activation != nil
+	defer func() {
+		if activationOwned {
+			closeActivationFDs(activation, logger)
+		}
+	}()
+
 	// Process-local metrics registry (SPEC §10 / observability foundation).
 	// Constructed here and injected into the router adapter, dispatcher, server
 	// and /metrics endpoint; nil-safe everywhere so tests can omit it.
@@ -331,7 +360,7 @@ func run(cfgPath string, grace time.Duration) error {
 	if len(specs) == 0 {
 		return errors.New("voicegod: [engines] configured but every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
 	}
-	supervisor, err := enginehost.New(enginehost.Config{Logger: logger}, loaded.Root.Engines.PluginDir, specs)
+	supervisor, err := enginehost.New(enginehost.Config{Logger: logger, Metrics: metricsReg}, loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
 		return fmt.Errorf("voicegod: build engine supervisor: %w", err)
 	}
@@ -352,7 +381,7 @@ func run(cfgPath string, grace time.Duration) error {
 			}
 		}
 	}
-	router := routerAdapter{sup: supervisor, metrics: metricsReg, excl: excl}
+	router := routerAdapter{sup: supervisor, metrics: metricsReg, excl: excl, log: logger}
 
 	// Build the sinks map. v2 (Phase 4.5): sinks stay IN-PROCESS (RT timing;
 	// no subprocess jitter) but now sit behind pkg/api/sink.Plugin, obtained
@@ -365,6 +394,7 @@ func run(cfgPath string, grace time.Duration) error {
 	for _, oc := range loaded.Outputs {
 		plugin, err := sinkfactory.New(oc.Name, logger)
 		if err != nil {
+			cleanupSupervisorBounded(grace, supervisor, logger)
 			return fmt.Errorf("voicegod: build sink %q: %w (available: %v)",
 				oc.Name, err, sinkfactory.Names())
 		}
@@ -399,7 +429,7 @@ func run(cfgPath string, grace time.Duration) error {
 		Metrics: metricsReg,
 	}, logger)
 	if err != nil {
-		shutdownSupervisor(rootCtx, supervisor, logger)
+		cleanupSupervisorBounded(grace, supervisor, logger)
 		return fmt.Errorf("voicegod: build dispatcher: %w", err)
 	}
 
@@ -430,23 +460,31 @@ func run(cfgPath string, grace time.Duration) error {
 			MinVersion: tlsVersionFromConfig(loaded.Root.MTLS.MinTLSVersion),
 		}, logger)
 		if err != nil {
-			shutdownSupervisor(rootCtx, supervisor, logger)
+			cleanupSupervisorBounded(grace, supervisor, logger)
 			return fmt.Errorf("voicegod: build TLS manager: %w", err)
 		}
 	}
 
-	listeners, err := buildListeners(loaded.Root, tlsMgr, logger)
+	listeners, err := buildListenersWithActivation(loaded.Root, tlsMgr, activation, logger)
 	if err != nil {
-		shutdownSupervisor(rootCtx, supervisor, logger)
+		closeActivationFDs(activation, logger)
+		cleanupSupervisorBounded(grace, supervisor, logger)
 		return fmt.Errorf("voicegod: build transports: %w", err)
 	}
 
 	ids := types.NewAtomicIDSource()
 	srv, err := server.New(rootCtx, listeners, disp, ids, logger, loaded.Root.Defaults, loaded.Root.SSIP.Limits.MaxFrameSize)
 	if err != nil {
-		shutdownSupervisor(rootCtx, supervisor, logger)
+		closeActivationFDs(activation, logger)
+		cleanupSupervisorBounded(grace, supervisor, logger)
 		return fmt.Errorf("voicegod: build server: %w", err)
 	}
+	// The transports now own any activated listener; do not close it from the
+	// early-startup defer.
+	activationOwned = false
+	// Reap stale plugin-dir* left by a previous crashed/SIGKILLed process. This
+	// only runs while this supervisor holds the runtime-dir ownership lock.
+	supervisor.ReapStaleRuntimeDirs()
 	// Wire the engine directory so the SSIP catalog verbs (X-/LIST) and SET
 	// OUTPUT_MODULE read the supervisor's cached snapshots (§7.6). Set BEFORE
 	// Serve so every session goroutine observes it (happens-before edge).
@@ -460,8 +498,12 @@ func run(cfgPath string, grace time.Duration) error {
 	// the drain phase below.
 	if tlsMgr != nil {
 		if err := tlsMgr.Start(rootCtx); err != nil {
-			_ = srv.Shutdown(rootCtx)
-			shutdownSupervisor(rootCtx, supervisor, logger)
+			errCtx, errCancel := startupShutdownContext(grace)
+			_ = srv.Shutdown(errCtx)
+			_ = disp.Shutdown(errCtx)
+			_ = disp.CloseSinks(errCtx)
+			errCancel()
+			cleanupSupervisorBounded(grace, supervisor, logger)
 			return fmt.Errorf("voicegod: start TLS watchers: %w", err)
 		}
 		defer tlsMgr.Stop()
@@ -493,8 +535,10 @@ func run(cfgPath string, grace time.Duration) error {
 	// SIGUSR2 → on-disk pprof bundle. Owner-instructed file-based pprof for
 	// the production daemon, where the HTTP pprof endpoint may be off or
 	// unreachable. Each SIGUSR2 captures cpu+heap+mutex+block profiles plus a
-	// metrics snapshot to /tmp/voicegod-<pid>-<ts>-*.{pprof,txt}. The CPU
-	// profile duration defaults to 30s; VOICEGO_PPROF_SECONDS overrides it.
+	// metrics snapshot to $XDG_STATE_HOME/voicego/profiles (default
+	// ~/.local/state/voicego/profiles; os.TempDir() only when unavailable) as
+	// voicegod-<pid>-<ts>-*.{pprof,txt}. The CPU profile duration defaults to
+	// 30s; VOICEGO_PPROF_SECONDS overrides it.
 	// Owner: main. Stop: usr2Stop cancels the relay context (deferred) so the
 	// goroutine returns. Observation point: the select over the signal channel.
 	usr2Ctx, usr2Stop := context.WithCancel(context.Background())
@@ -537,18 +581,6 @@ func run(cfgPath string, grace time.Duration) error {
 	engineFmt := prewarmEngineFormatFor(supervisor, loaded.Root.Defaults.Engine)
 	maybeStartSinkPrewarm(rootCtx, disp, logger, loaded.Root, sinks, engineFmt)
 
-	// Log every listening transport (name + bound address).
-	for _, t := range srv.Transports() {
-		logger.Info("voicegod: transport listening",
-			slog.String("transport", t.Name),
-			slog.String("addr", t.Addr))
-	}
-	logger.Info("voicegod: ready",
-		slog.Int("pid", os.Getpid()),
-		slog.String("version", server.Version),
-		slog.Int("engines", len(supervisor.Engines())),
-		slog.Int("sinks", len(sinks)))
-
 	// Periodic metrics summary reporter. Logs one INFO "metrics snapshot" line
 	// per interval and a final snapshot when stopped in the drain phase.
 	// Disabled when [server].metrics_interval = "0s" (zero duration).
@@ -561,72 +593,149 @@ func run(cfgPath string, grace time.Duration) error {
 		reporter.stop(ctx)
 	}()
 
+	// sd_notify controller + watchdog predicate. Lint mode returns above and
+	// never sends READY/STOPPING/WATCHDOG. When NOTIFY_SOCKET is unset every
+	// send is a no-op (sent=false).
+	wdInterval, wdEnabled := sdnotify.Watchdog()
+	notify := newNotifyController(systemdNotifier{}, logger, daemonHealthy(srv, supervisor), wdInterval, wdEnabled)
+	defer notify.stopWatchdog()
+
 	// Server.Serve owns the accept loop. Owner: main. Stop:
-	// server.Shutdown (called from the shutdown sequence below).
-	// Observation point: serveErr chan receives the return value.
-	serveErr := make(chan error, 1)
+	// StopAccepting (phase 0) closes listeners; ctx cancel also calls
+	// StopAccepting from Serve's close-watcher. Observation point: serveErr.
+	serveErr := startServe(logger, rootCtx, srv.Serve)
+
+	// Wait for every accept loop to launch (READY gate) unless Serve exits
+	// first (startup panic/error) or a shutdown signal arrives. Selecting on
+	// serveErr prevents a pre-start panic from blocking main on Started().
+	var serveFailure error
+	serveReturned := false
+	recordServeExit := func(err error, beforeShutdown bool) {
+		serveReturned = true
+		if err != nil {
+			serveFailure = err
+			logger.Warn("voicegod: serve exited with error", "err", err)
+			return
+		}
+		if beforeShutdown && rootCtx.Err() == nil {
+			serveFailure = errors.New("serve exited without shutdown")
+			logger.Warn("voicegod: serve exited unexpectedly")
+		}
+	}
+	started := false
+	select {
+	case <-srv.Started():
+		started = true
+	case err := <-serveErr:
+		recordServeExit(err, true)
+	case <-rootCtx.Done():
+		logger.Info("voicegod: shutdown signal observed before server start")
+	}
+
+	if started && rootCtx.Err() == nil && !serveReturned {
+		select {
+		case err := <-serveErr:
+			recordServeExit(err, true)
+		default:
+		}
+	}
+	if started {
+		// Log every listening transport (name + bound address).
+		for _, t := range srv.Transports() {
+			logger.Info("voicegod: transport listening",
+				slog.String("transport", t.Name),
+				slog.String("addr", t.Addr))
+		}
+		logger.Info("voicegod: ready",
+			slog.Int("pid", os.Getpid()),
+			slog.String("version", server.Version),
+			slog.Int("engines", len(supervisor.Engines())),
+			slog.Int("sinks", len(sinks)))
+		// READY only if shutdown was not already requested while starting.
+		if rootCtx.Err() == nil && !serveReturned {
+			notify.Ready(rootCtx)
+		}
+	}
+
+	if !serveReturned {
+		// Wait for either Serve to return (listener died, ctx cancelled and
+		// Serve unwound) or rootCtx to cancel (SIGINT/SIGTERM observed).
+		select {
+		case err := <-serveErr:
+			recordServeExit(err, true)
+		case <-rootCtx.Done():
+			logger.Info("voicegod: shutdown signal observed")
+		}
+	}
+
+	// STOPPING=1 immediately on shutdown observation (before drain phases) and
+	// disarm the watchdog keepalive.
+	notify.Stopping()
+
+	// Phased shutdown with per-phase budgets derived from grace; the caller's
+	// ctx is a hard upper bound.
+	actions := shutdownActions{
+		stopAccepting:    srv.StopAccepting,
+		drainSessions:    srv.DrainSessions,
+		shutdownSessions: srv.Shutdown,
+		drainDispatcher:  disp.Drain,
+		shutdownDispatcher: func(c context.Context) error {
+			return disp.Shutdown(c)
+		},
+		shutdownEngines: func(c context.Context) error {
+			supErr := supervisor.Shutdown(c)
+			if supErr != nil {
+				logger.Warn("voicegod: supervisor shutdown", "err", supErr)
+			}
+			return supErr
+		},
+		closeSinks: disp.CloseSinks,
+		stopAux: func(c context.Context) error {
+			reporter.stop(c)
+			var errs []error
+			if pprofShutdown != nil {
+				logger.Info("voicegod: stopping pprof")
+				if err := pprofShutdown(c); err != nil {
+					logger.Warn("voicegod: pprof shutdown", "err", err)
+					errs = append(errs, err)
+				}
+			}
+			if tlsMgr != nil {
+				tlsMgr.Stop()
+			}
+			if !serveReturned {
+				select {
+				case err := <-serveErr:
+					recordServeExit(err, false)
+				case <-c.Done():
+					logger.Warn("voicegod: serve goroutine did not exit within grace")
+				}
+			}
+			return errors.Join(errs...)
+		},
+	}
+	ok := shutdownAll(ctx, grace, logger, actions)
+	if serveFailure != nil {
+		return fmt.Errorf("voicegod: server terminated unexpectedly: %w", serveFailure)
+	}
+	if !ok {
+		return errors.New("voicegod: shutdown phases failed")
+	}
+	return nil
+}
+
+// startServe launches serve on a goroutine with panic containment. A Serve
+// panic is converted into an error on the returned channel (so main can shut
+// down and exit non-zero instead of hanging or exiting 0).
+func startServe(logger *slog.Logger, ctx context.Context, serve func(context.Context) error) <-chan error {
+	ch := make(chan error, 1)
 	go func() {
 		defer safego.Recover(logger, "voicegod.serve", func(v any) {
-			serveErr <- fmt.Errorf("serve panic: %v", v)
+			ch <- fmt.Errorf("serve panic: %v", v)
 		})
-		serveErr <- srv.Serve(rootCtx)
+		ch <- serve(ctx)
 	}()
-
-	// Wait for either Serve to return (listener died, ctx cancelled and
-	// Serve unwound) or rootCtx to cancel (SIGINT/SIGTERM observed).
-	select {
-	case err := <-serveErr:
-		if err != nil {
-			logger.Warn("voicegod: serve exited with error", "err", err)
-		}
-	case <-rootCtx.Done():
-		logger.Info("voicegod: shutdown signal observed")
-	}
-
-	// Drain phase. Each step gets its own bounded deadline so a
-	// misbehaving sink can't hold the whole process open past grace.
-	graceCtx, graceCancel := context.WithTimeout(context.Background(), grace)
-	defer graceCancel()
-
-	logger.Info("voicegod: stopping server")
-	if err := srv.Shutdown(graceCtx); err != nil {
-		logger.Warn("voicegod: server shutdown", "err", err)
-	}
-
-	logger.Info("voicegod: stopping dispatcher")
-	if err := disp.Shutdown(graceCtx); err != nil {
-		logger.Warn("voicegod: dispatcher shutdown", "err", err)
-	}
-
-	// Supervisor shutdown comes AFTER the server stops accepting and the
-	// dispatcher drains in-flight SPEAK (SPEC_V2 §3 steps 1–2), so no triple
-	// worker is still streaming from a plugin when the supervisor runs each
-	// plugin's graceful drain → Shutdown RPC → Kill (§3 steps 3–5).
-	logger.Info("voicegod: stopping engine supervisor")
-	shutdownSupervisor(graceCtx, supervisor, logger)
-
-	// Final metrics snapshot: stop the reporter now that the server and
-	// dispatcher have drained so the final line reflects the end state.
-	// Bounded by the remaining shutdown grace so a blocked slog writer cannot
-	// hang shutdown.
-	reporter.stop(graceCtx)
-
-	if pprofShutdown != nil {
-		logger.Info("voicegod: stopping pprof")
-		if err := pprofShutdown(graceCtx); err != nil {
-			logger.Warn("voicegod: pprof shutdown", "err", err)
-		}
-	}
-
-	// Wait for the Serve goroutine to finish if it hasn't already.
-	select {
-	case <-serveErr:
-	case <-graceCtx.Done():
-		logger.Warn("voicegod: serve goroutine did not exit within grace")
-	}
-
-	logger.Info("voicegod: stopped")
-	return nil
+	return ch
 }
 
 // newDebugMux builds the optional HTTP debug mux served on [server].pprof_addr:
@@ -703,6 +812,14 @@ func (r *metricsReporter) stop(ctx context.Context) {
 //     connections Orca/spd-say hold over the fs-perm-gated local socket).
 //   - An explicit idle_timeout (incl. "0s" = infinite) is always honoured.
 func buildListeners(root config.Root, tlsMgr *transport.TLSManager, logger *slog.Logger) ([]server.Listener, error) {
+	return buildListenersWithActivation(root, tlsMgr, nil, logger)
+}
+
+// buildListenersWithActivation is buildListeners with optional systemd socket
+// activation for the UNIX transport. When act is non-nil the inherited
+// listener is claimed and adopted (the path is systemd-owned; it is never
+// unlinked by the daemon). mTLS + activation is rejected explicitly.
+func buildListenersWithActivation(root config.Root, tlsMgr *transport.TLSManager, act *socketActivation, logger *slog.Logger) ([]server.Listener, error) {
 	limits := root.SSIP.Limits
 	fc := transport.FactoryConfig{Logger: logger, TLSManager: tlsMgr}
 	var out []server.Listener
@@ -714,9 +831,18 @@ func buildListeners(root config.Root, tlsMgr *transport.TLSManager, logger *slog
 		// base UNIX transport has no plaintext gate to bypass; the mTLS plugin
 		// adds the cryptographic peer identity.
 		var p apitransport.Plugin
-		if root.Transports.Unix.MTLSEnabled {
+		switch {
+		case act != nil && root.Transports.Unix.MTLSEnabled:
+			return nil, errors.New("socket activation: mTLS on an activated UNIX socket is not supported in this release")
+		case act != nil:
+			uln, err := act.claim(logger)
+			if err != nil {
+				return nil, err
+			}
+			p = transport.NewUnixActivatedPlugin(fc, uln)
+		case root.Transports.Unix.MTLSEnabled:
 			p = transport.NewUnixMTLSPlugin(fc)
-		} else {
+		default:
 			p = transport.NewUnixPlugin(fc)
 		}
 		policy := server.Policy{
@@ -725,6 +851,8 @@ func buildListeners(root config.Root, tlsMgr *transport.TLSManager, logger *slog
 			MaxConnectionsPerClient: limits.MaxConnectionsPerClient,
 		}
 		out = append(out, server.NewPluginListener(p, root.Transports.Unix.Path, unixOptions(root, limits), policy))
+	} else if act != nil {
+		return nil, errors.New("socket activation: inherited UNIX listener passed but transports.unix.enabled is false")
 	}
 
 	if root.Transports.TCP.Enabled {
@@ -838,6 +966,25 @@ func shutdownSupervisor(ctx context.Context, sup *enginehost.Supervisor, logger 
 	}
 }
 
+// startupShutdownContext returns a FRESH bounded context for startup error
+// cleanup. It never derives from a possibly-cancelled root ctx; grace <= 0
+// falls back to the component default shutdownGrace.
+func startupShutdownContext(grace time.Duration) (context.Context, context.CancelFunc) {
+	if grace <= 0 {
+		grace = shutdownGrace
+	}
+	return context.WithTimeout(context.Background(), grace)
+}
+
+// cleanupSupervisorBounded stops the supervisor on a startup error path with a
+// fresh bounded context so an already-cancelled root ctx cannot let engine
+// children outlive the process (contract §1.5).
+func cleanupSupervisorBounded(grace time.Duration, sup *enginehost.Supervisor, logger *slog.Logger) {
+	ctx, cancel := startupShutdownContext(grace)
+	defer cancel()
+	shutdownSupervisor(ctx, sup, logger)
+}
+
 // defaultConfigPath picks /etc/voicego/voicego.toml as the primary
 // candidate. If the binary is run by a non-root user with
 // XDG_CONFIG_HOME set, the secondary candidate inside the user's config
@@ -862,13 +1009,16 @@ func defaultConfigPath() string {
 
 // installPprofOnSIGUSR2 wires SIGUSR2 to an on-disk pprof bundle capture.
 //
-// Each delivery writes five files under /tmp:
+// Each delivery writes five files under the durable state profile directory
+// ($XDG_STATE_HOME/voicego/profiles, defaulting to
+// ~/.local/state/voicego/profiles; /tmp is used only when that directory is
+// unavailable):
 //
-//	/tmp/voicegod-<pid>-<ts>-cpu.pprof
-//	/tmp/voicegod-<pid>-<ts>-heap.pprof
-//	/tmp/voicegod-<pid>-<ts>-mutex.pprof
-//	/tmp/voicegod-<pid>-<ts>-block.pprof
-//	/tmp/voicegod-<pid>-<ts>-metrics.txt
+//	<base>/voicegod-<pid>-<ts>-cpu.pprof
+//	<base>/voicegod-<pid>-<ts>-heap.pprof
+//	<base>/voicegod-<pid>-<ts>-mutex.pprof
+//	<base>/voicegod-<pid>-<ts>-block.pprof
+//	<base>/voicegod-<pid>-<ts>-metrics.txt
 //
 // where <ts> is unix epoch seconds. Multiple SIGUSR2 deliveries produce
 // distinct timestamped bundles (idempotent in the sense the previous bundle
@@ -917,13 +1067,14 @@ func installPprofOnSIGUSR2(ctx context.Context, logger *slog.Logger, disp *dispa
 }
 
 // capturePprofBundle writes the five-file bundle described on
-// installPprofOnSIGUSR2. Each file is opened O_EXCL+0600 so a symlink
-// planted at the predictable /tmp path cannot redirect the write. Errors
-// on any single file are logged but do not abort the rest of the bundle.
+// installPprofOnSIGUSR2. Each file is opened O_EXCL+0600 inside a 0700
+// owner-checked directory so a symlink planted at the predictable path cannot
+// redirect the write. Errors on any single file are logged but do not abort the
+// rest of the bundle.
 func capturePprofBundle(ctx context.Context, logger *slog.Logger, disp *dispatch.Dispatcher, sup *enginehost.Supervisor) {
 	pid := os.Getpid()
 	ts := time.Now().Unix()
-	prefix := fmt.Sprintf("/tmp/voicegod-%d-%d", pid, ts)
+	prefix := filepath.Join(pprofBundleBase(logger), fmt.Sprintf("voicegod-%d-%d", pid, ts))
 
 	cpuPath := prefix + "-cpu.pprof"
 	heapPath := prefix + "-heap.pprof"
@@ -1029,6 +1180,66 @@ func pprofSeconds() time.Duration {
 		return def
 	}
 	return time.Duration(n) * time.Second
+}
+
+// pprofBundleBase returns the directory for SIGUSR2 pprof bundles:
+// $XDG_STATE_HOME/voicego/profiles (default ~/.local/state/voicego/profiles),
+// created 0700 and verified to be owned by us, or os.TempDir() only when that
+// durable state directory is unavailable (so the daemon still produces a
+// diagnostic bundle).
+func pprofBundleBase(logger *slog.Logger) string {
+	if dir, ok := stateProfilesDir(); ok {
+		return dir
+	}
+	if logger != nil {
+		logger.Warn("voicegod: state profile dir unavailable; falling back to temp dir",
+			slog.String("dir", os.TempDir()))
+	}
+	return os.TempDir()
+}
+
+func stateProfilesDir() (string, bool) {
+	var stateHome string
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		stateHome = v
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		stateHome = filepath.Join(home, ".local", "state")
+	} else {
+		return "", false
+	}
+	if !filepath.IsAbs(stateHome) {
+		return "", false
+	}
+	dir := filepath.Join(stateHome, "voicego", "profiles")
+	if err := ensurePrivateDir(dir); err != nil {
+		return "", false
+	}
+	return dir, true
+}
+
+// ensurePrivateDir creates dir (0700), rejecting symlinks/non-directories and
+// directories owned by another uid, and tightening an existing owned
+// directory to 0700.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s: not a real directory", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s: owned by uid %d, want %d", dir, st.Uid, os.Getuid())
+	}
+	if fi.Mode().Perm() != 0o700 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // openPprofFile creates the target file with O_EXCL+0600 so a symlink planted

@@ -44,7 +44,7 @@ func newDispatcher1(t *testing.T, engineName string, client *FakeSynthClient, si
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 	return d
 }
@@ -81,7 +81,7 @@ func TestSinkCloseErrorDoesNotPanicShutdown(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); !errors.Is(err, closeErr) {
+	if err := shutdownDispatcher(d, ctx); !errors.Is(err, closeErr) {
 		t.Fatalf("Shutdown returned %v; want wrapped close error %v", err, closeErr)
 	}
 }
@@ -291,7 +291,7 @@ func TestSinkWriteError(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(16)
@@ -410,7 +410,7 @@ func TestPriorityPreemptionWithinTriple(t *testing.T) {
 		}()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 
 	events := dispatchtest.NewRecordingEvents(64)
