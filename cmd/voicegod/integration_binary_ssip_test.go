@@ -41,6 +41,10 @@ func (h *integrationHarness) dialBinClient(t *testing.T) *binClient {
 	}
 	c := &binClient{conn: conn, r: bufio.NewReader(conn)}
 	t.Cleanup(func() { _ = conn.Close() })
+	// Notifications default off; subscribe all so tests observing 701/702 see
+	// them. The 220 frame is consumed before returning.
+	c.command(t, "SET self NOTIFICATION all on")
+	c.expectCode(t, 2*time.Second, 220)
 	return c
 }
 
