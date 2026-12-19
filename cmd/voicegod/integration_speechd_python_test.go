@@ -188,7 +188,7 @@ except Exception as e:
     sys.exit(1)
 
 # v2.0.2 BREAKING: the canonical engine name is "espeak-ng" (with hyphen).
-# A stale "espeakng" would now be refused with 422; we are asserting the
+# A stale "espeakng" would now be refused with 312; we are asserting the
 # RENAMED name flows through speech-dispatcher's Python client unchanged.
 try:
     c.set_output_module("espeak-ng")
@@ -267,20 +267,20 @@ except Exception as e:
     traceback.print_exc()
     sys.exit(1)
 
-# The legacy "espeakng" identifier MUST be refused at SET time with a 422
+# The legacy "espeakng" identifier MUST be refused at SET time with a 312
 # from voicegod, which speechd's Python client surfaces as SSIPCommandError.
 try:
     c.set_output_module("espeakng")
 except speechd.SSIPCommandError as e:
     # Expected. SSIPCommandError stringifies as "<code>: <reason>" — the
-    # leading 3 digits are the SSIP code (422 for ERR COULDN'T SET OUTPUT
+    # leading 3 digits are the SSIP code (312 for ERR COULDN'T SET OUTPUT
     # MODULE). Pull them via the string form because the exception's
     # .code / .msg attributes are bound methods in older speechd Python
     # client builds (Debian's python3-speechd ships such a build).
     text = str(e)
     sys.stdout.write("REJECTED text=" + text + "\n")
     c.close()
-    if text.startswith("422"):
+    if text.startswith("312"):
         sys.exit(0)
     sys.exit(4)
 except Exception as e:
@@ -303,13 +303,13 @@ sys.exit(3)
 	if err != nil {
 		t.Fatalf("python3 speechd harness failed (err=%v):\n%s", err, outStr)
 	}
-	if !strings.Contains(outStr, "REJECTED text=422") {
-		t.Fatalf("legacy 'espeakng' was NOT rejected with 422 via speechd Python client:\n%s", outStr)
+	if !strings.Contains(outStr, "REJECTED text=312") {
+		t.Fatalf("legacy 'espeakng' was NOT rejected with 312 via speechd Python client:\n%s", outStr)
 	}
-	// The 422 reply MUST also include the canonical "espeak-ng" in the
+	// The 312 reply MUST also include the canonical "espeak-ng" in the
 	// known-engines hint so the operator sees the migration target.
 	if !strings.Contains(outStr, "espeak-ng") {
-		t.Fatalf("422 reply missing 'espeak-ng' migration hint:\n%s", outStr)
+		t.Fatalf("312 reply missing 'espeak-ng' migration hint:\n%s", outStr)
 	}
 }
 
