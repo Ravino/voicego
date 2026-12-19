@@ -82,6 +82,17 @@ func lintConfig(cfgPath string) error {
 		return errors.New("voicegod --lint: every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
 	}
 
+	// Parse and claim socket activation BEFORE any eager engine can spawn
+	// (I-P4), exactly like the normal run path: claiming closes unselected
+	// inherited descriptors and replaces the selected listener with a CLOEXEC
+	// duplicate so engine children never inherit the daemon's listening socket.
+	// --lint binds no transports, so release the listener on return.
+	activation, err := prepareSocketActivation(loaded.Root, logger)
+	if err != nil {
+		return fmt.Errorf("voicegod --lint: socket activation: %w", err)
+	}
+	defer closeActivationFDs(activation, logger)
+
 	supervisor, err := enginehost.New(enginehost.Config{Logger: logger}, loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
 		return fmt.Errorf("voicegod --lint: build engine supervisor: %w", err)
