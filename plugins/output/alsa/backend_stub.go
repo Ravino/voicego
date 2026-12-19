@@ -83,6 +83,9 @@ type stubBackend struct {
 	recoverCalls atomic.Uint64
 	drainCalls   atomic.Uint64
 	prepareCalls atomic.Uint64
+	// underruns models realBackend.underruns: incremented on a simulated
+	// -EPIPE write-path underrun, and injectable via setStubUnderrunCount.
+	underruns atomic.Uint64
 
 	// signalCh fires when signalCancel is called. Buffered so the
 	// signal is not lost if the writer isn't currently waiting.
@@ -446,6 +449,7 @@ func (b *stubBackend) recover(writeErr error) error {
 	//   - default → wrap and return
 	switch {
 	case errors.Is(writeErr, errStubEPIPE):
+		b.underruns.Add(1)
 		b.recoverCalls.Add(1)
 		_ = b.prepare()
 		return errRecovered
@@ -499,6 +503,16 @@ func (b *stubBackend) close() error {
 }
 
 func (b *stubBackend) achieved() sink.AchievedParams { return b.ach }
+
+// underrunCount returns the simulated write-path -EPIPE underrun count.
+func (b *stubBackend) underrunCount() uint64 { return b.underruns.Load() }
+
+// setStubUnderrunCount lets tests inject an underrun count (mirrors
+// jack2's setStubUnderrunCount helper) so the diagnostics accessor can be
+// exercised without driving the simulated PCM into EPIPE.
+func setStubUnderrunCount(b *stubBackend, n uint64) {
+	b.underruns.Store(n)
+}
 
 // framesAcceptedSinceDrain returns the total frames writeFrames has accepted
 // since the last drain. Used by the Variant C front-stage tests to assert the
