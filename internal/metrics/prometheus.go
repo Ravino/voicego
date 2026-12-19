@@ -89,6 +89,15 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	fmt.Fprintf(b, "voicegod_sink_opens_total{result=\"ok\"} %d\n", s.SinkOpensOK)
 	fmt.Fprintf(b, "voicegod_sink_opens_total{result=\"fail\"} %d\n", s.SinkOpensFail)
 
+	writeHelpType(b, "voicegod_sink_prewarm_total", "counter",
+		"Sink prewarm outcomes by result.")
+	fmt.Fprintf(b, "voicegod_sink_prewarm_total{result=\"ok\"} %d\n", s.SinkPrewarmsOK)
+	fmt.Fprintf(b, "voicegod_sink_prewarm_total{result=\"fail\"} %d\n", s.SinkPrewarmsFail)
+
+	writeHelpType(b, "voicegod_sink_underruns_total", "counter",
+		"Cumulative device buffer underruns/xruns reported by the active sink.")
+	writeUint(b, "voicegod_sink_underruns_total", s.SinkUnderruns)
+
 	writeHelpType(b, "voicegod_sink_residual_cancels_total", "counter",
 		"Residual sink Cancel calls issued by an output arbiter.")
 	writeUint(b, "voicegod_sink_residual_cancels_total", s.SinkResidualCancels)
@@ -119,6 +128,14 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 
 	writeHistogram(b, "voicegod_request_queue_dwell_seconds",
 		"Request enqueue to worker pickup latency in seconds.", s.QueueDwell)
+	writeHistogram(b, "voicegod_request_synth_start_seconds",
+		"Request enqueue to first non-empty engine PCM arrival latency in seconds.", s.SynthStart)
+	writeHistogram(b, "voicegod_request_synth_rpc_seconds",
+		"Synthesize call to first engine PCM arrival latency in seconds.", s.SynthRPC)
+	writeHistogram(b, "voicegod_request_sink_handoff_seconds",
+		"First engine PCM arrival to first successful sink write latency in seconds.", s.SinkHandoff)
+	writeHistogram(b, "voicegod_sink_open_seconds",
+		"Per-attempt audio sink open duration in seconds.", s.SinkOpen)
 	writeHistogram(b, "voicegod_request_first_chunk_seconds",
 		"Request enqueue to first successful audio sink write latency in seconds.", s.FirstChunk)
 	writeHistogram(b, "voicegod_request_total_seconds",
