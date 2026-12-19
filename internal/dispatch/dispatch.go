@@ -86,8 +86,13 @@ type Request struct {
 	SSML        bool
 	Punctuation string
 	Spelling    bool
-	Events      EventSink
-	MessageID   types.MessageID
+	// Notify is the message's immutable notification subscription snapshot
+	// taken from the session's SET NOTIFICATION state when the message was
+	// admitted. Zero means no 7xx lifecycle events are emitted for this
+	// message (terminal failures bypass the mask in the session).
+	Notify    types.NotifyMask
+	Events    EventSink
+	MessageID types.MessageID
 
 	// enqueuedAt is stamped by Enqueue and used to measure queue dwell,
 	// first-chunk latency and total request latency. Unexported: callers do not
@@ -225,7 +230,11 @@ type Dispatcher struct {
 // acquirer simply waits on mu without disturbing prev. atomic.Pointer
 // to a small struct keeps the load lock-free.
 type engineGate struct {
-	mu     sync.Mutex
+	// sem is a one-token semaphore: an owner receives the token on acquire
+	// and returns it on release. A waiter selects on the token and its own
+	// context so a request cancelled while waiting for the gate (STOP/CANCEL)
+	// aborts promptly instead of waiting for the current healthy owner.
+	sem    chan struct{}
 	active atomic.Pointer[gateOwner]
 }
 
@@ -494,6 +503,35 @@ func (d *Dispatcher) getOrSpawn(key Triple) *tripleWorker {
 	return w
 }
 
+// StopClient cancels only the currently active request of every triple worker
+// owned by clientID. Pending requests and the worker goroutines stay alive, so
+// the next queued message proceeds normally: upstream SSIP STOP semantics
+// (parse.c speaking_stop). Non-blocking; each cancelled active request emits
+// its normal terminal 703 CANCELED event from the worker.
+func (d *Dispatcher) StopClient(clientID types.ClientID) {
+	d.stopMatching(func(k Triple) bool { return k.ClientID == clientID })
+}
+
+// StopAll cancels the currently active request of every triple worker across
+// all clients, leaving queues and workers intact (STOP ALL).
+func (d *Dispatcher) StopAll() {
+	d.stopMatching(func(Triple) bool { return true })
+}
+
+func (d *Dispatcher) stopMatching(match func(Triple) bool) {
+	d.mu.RLock()
+	matching := make([]*tripleWorker, 0)
+	for k, w := range d.workers {
+		if match(k) {
+			matching = append(matching, w)
+		}
+	}
+	d.mu.RUnlock()
+	for _, w := range matching {
+		w.stopActive()
+	}
+}
+
 // CancelClient signals every triple worker owned by clientID to retire:
 // pending lanes are drained as CANCELLED (one 703 each), the active request's
 // ctx is cancelled, and the worker leaves the workers map so a subsequent
@@ -706,7 +744,8 @@ func (d *Dispatcher) acquireEngineGate(engine string, myCtx context.Context, myC
 	d.engineGatesMu.Lock()
 	g, ok := d.engineGates[engine]
 	if !ok {
-		g = &engineGate{}
+		g = &engineGate{sem: make(chan struct{}, 1)}
+		g.sem <- struct{}{} // initially free
 		d.engineGates[engine] = g
 	}
 	d.engineGatesMu.Unlock()
@@ -729,8 +768,20 @@ func (d *Dispatcher) acquireEngineGate(engine string, myCtx context.Context, myC
 			"cancelled_prev", cancelledPrev)
 	}
 
-	// Step 3: barrier — wait for previous owner to actually unwind.
-	g.mu.Lock()
+	// Step 3: barrier — wait for previous owner to actually unwind, but let
+	// MY OWN request cancellation abort the wait promptly. A cancelled waiter
+	// must emit terminal 703 without waiting for the healthy gate holder
+	// (and without disturbing that holder). Returning a no-op release lets
+	// the caller's deferred release run safely; the caller observes
+	// myCtx/reqCtx done immediately after and cancels the request.
+	select {
+	case <-g.sem:
+	case <-myCtx.Done():
+		if orderingOn() {
+			traceOrdering(d.logger, "gate.wait_abandoned", 0, engine)
+		}
+		return func() {}
+	}
 	if orderingOn() {
 		traceOrdering(d.logger, "gate.mu_acquired", 0, engine)
 	}
@@ -740,7 +791,7 @@ func (d *Dispatcher) acquireEngineGate(engine string, myCtx context.Context, myC
 
 	return func() {
 		g.active.Store(nil)
-		g.mu.Unlock()
+		g.sem <- struct{}{}
 		if orderingOn() {
 			traceOrdering(d.logger, "gate.released", 0, engine)
 		}
