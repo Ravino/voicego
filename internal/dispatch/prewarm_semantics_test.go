@@ -37,7 +37,7 @@ func newDeviceMetricsDispatcher(t *testing.T, dev *device, m *metrics.Registry, 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = d.Shutdown(ctx)
+		_ = shutdownDispatcher(d, ctx)
 	})
 	return d
 }
@@ -314,7 +314,7 @@ func TestPrewarmShutdownPendingBounded(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	shDone := make(chan error, 1)
-	go func() { shDone <- d.Shutdown(ctx) }()
+	go func() { shDone <- shutdownDispatcher(d, ctx) }()
 
 	// Once the prewarm waiter queue is empty the arbiter has processed the
 	// Close request and settled the pending prewarm with ErrShutdown.
