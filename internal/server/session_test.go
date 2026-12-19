@@ -899,9 +899,17 @@ func TestSession_CancelNoOp(t *testing.T) {
 	expectCode(t, frames, time.Second, 213)
 	f.sendLine("CANCEL")
 	expectCode(t, frames, time.Second, 213)
-	// Unknown scope falls back to self-cancel (Phase 1D).
+	// ADR-0002 §2.3 follows upstream grammar: unknown tokens are a parameter
+	// error and numeric <= 0 is id-not-exist (a numeric argument is a client
+	// UID, never a message id).
 	f.sendLine("CANCEL whatever")
-	expectCode(t, frames, time.Second, 213)
+	expectCode(t, frames, time.Second, 410)
+	f.sendLine("CANCEL 0")
+	expectCode(t, frames, time.Second, 406)
+	f.sendLine("STOP whatever")
+	expectCode(t, frames, time.Second, 410)
+	f.sendLine("STOP 0")
+	expectCode(t, frames, time.Second, 406)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -2034,9 +2042,9 @@ func TestSession_UnknownVoiceUnknownLang_FallsBackToGlobalDefaults(t *testing.T)
 // enqueue path, including CHAR/KEY/SOUND_ICON.
 func TestSession_QueueFullLogged(t *testing.T) {
 	// Build a dispatcher with QueueSize=1 so we can saturate the
-	// triple worker's bounded buffer with two pre-existing in-flight
-	// SPEAKs: one parked inside Synthesize on the release gate, one
-	// sitting in the worker's chan (cap=1). The third SPEAK must hit
+	// triple worker's bounded pending queue with two pre-existing in-flight
+	// SPEAKs: one parked inside Synthesize on the release gate (active), one
+	// pending in the lane queue (capacity 1). The third SPEAK must hit
 	// ErrQueueFull → synchronous 502 reply + the new WARN line.
 	router := newFakeRouter()
 	plug := newTestPlugin()

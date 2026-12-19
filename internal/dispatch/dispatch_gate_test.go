@@ -246,7 +246,7 @@ func TestEngineGateConcurrentManyClients(t *testing.T) {
 }
 
 // newGateTestDispatcher builds a minimal Dispatcher just so its private
-// fields (engineGatesMu, engineGates, sinkCache, etc.) are initialised
+// fields (engineGatesMu, engineGates, arbiters, etc.) are initialised
 // and acquireEngineGate is callable. It uses the package-private
 // FakeRouter / dispatchtest.CountingPlugin already in this test binary.
 func newGateTestDispatcher(t *testing.T) *Dispatcher {

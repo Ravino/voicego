@@ -22,141 +22,302 @@ import (
 // NOTIFICATION=3, PROGRESS=4. types.Priority values are 1..5.
 const laneCount = 5
 
+// pendingRequest is one admitted-but-not-yet-active request.
+type pendingRequest struct {
+	req        Request
+	seq        uint64
+	admittedAt time.Time
+	lane       int
+}
+
+// activeRequest is the single in-flight request of a triple. cancel cancels
+// its per-request context (preemption, STOP/CANCEL, retirement).
+type activeRequest struct {
+	req    Request
+	cancel context.CancelFunc
+}
+
 // tripleWorker owns one (ClientID, Engine, Voice) triple's request
-// pipeline. Exactly one goroutine — tripleWorker.run — owns the lanes
-// slice and the worker-local request lifecycle. Public methods called
-// from other goroutines (cancelClient, cancelMessage, the ch send in
-// Enqueue) interact via channels.
-//
-// Lifecycle:
-//   - Spawn: Dispatcher.spawnLocked, under Dispatcher.mu write lock.
-//   - Owner: Dispatcher (entry in workers map).
-//   - Stop: (a) idle timer fire → deregister + exit;
-//     (b) quit chan close from cancelClient/Shutdown.
-//   - Observation point: tripleWorker.run select loop.
+// pipeline. Exactly one goroutine — tripleWorker.run — processes requests.
+// Public methods called from other goroutines (Enqueue admission, cancel,
+// retire) synchronise through d.mu -> stateMu. The pending set lives in the
+// five lane slices themselves: pending <= QueueSize at all times.
 type tripleWorker struct {
 	d   *Dispatcher
 	key Triple
 	log *slog.Logger
 
-	// ch is the bounded inbound channel. Enqueue does a non-blocking
-	// select-default send onto this; full chan yields ErrQueueFull.
-	ch chan Request
+	stateMu sync.Mutex
+	lanes   [laneCount][]pendingRequest
+	pending int
+	nextSeq uint64
+	active  *activeRequest
+	retired bool
 
-	// quit is closed by cancelClient (also called by Shutdown) to
-	// terminate the worker after draining pending lanes.
+	// alive is true while the worker is willing to accept new admissions.
+	// Mutated only under Dispatcher.mu (write lock at spawn/deregister/retire).
+	alive bool
+
+	// quit is closed by retire (CancelClient / Shutdown).
 	quit     chan struct{}
 	quitOnce sync.Once
-
-	// cancelMsgCh carries CancelMessage requests so the owning
-	// goroutine can mutate lanes without external locking. Buffered
-	// so non-owner callers never block on the worker.
-	cancelMsgCh chan types.MessageID
-
-	// active tracks the currently in-flight request's MessageID and
-	// the func that cancels its per-request context. Written only by
-	// the worker goroutine; read under activeMu by cancelMessage.
-	activeMu     sync.Mutex
-	activeMsgID  types.MessageID
-	activeCancel context.CancelFunc
-	activeBusy   bool
-
-	// lanes is the priority queue of pending requests. Owned by the
-	// run goroutine — never touched from another goroutine.
-	lanes [laneCount][]Request
-
-	// alive is true while the worker is willing to accept new sends
-	// on w.ch. Mutated only under Dispatcher.mu (write lock at spawn
-	// and at deregister). Read by Enqueue under RLock.
-	alive bool
+	// wake carries a one-slot "work available" signal; never blocks senders.
+	wake chan struct{}
 }
 
 // spawnLocked constructs and starts a new tripleWorker for key.
 // MUST be called with Dispatcher.mu held in write mode.
 func (d *Dispatcher) spawnLocked(key Triple) *tripleWorker {
 	w := &tripleWorker{
-		d:           d,
-		key:         key,
-		log:         d.logger.With("triple_client", uint64(key.ClientID), "triple_engine", key.Engine, "triple_voice", key.Voice),
-		ch:          make(chan Request, d.cfg.QueueSize),
-		quit:        make(chan struct{}),
-		cancelMsgCh: make(chan types.MessageID, d.cfg.QueueSize),
-		alive:       true,
+		d:     d,
+		key:   key,
+		log:   d.logger.With("triple_client", uint64(key.ClientID), "triple_engine", key.Engine, "triple_voice", key.Voice),
+		alive: true,
+		quit:  make(chan struct{}),
+		wake:  make(chan struct{}, 1),
 	}
 	d.wg.Add(1)
-	// run is the worker's single goroutine. Owner: Dispatcher (via
-	// workers map). Stop: quit chan close OR idle timer fire.
-	// Observation point: tripleWorker.run select loop.
 	go w.run()
 	return w
 }
 
-// cancelClient closes the quit chan; idempotent thanks to sync.Once.
-// Workers respond by draining pending lanes (emitting OnCancel for
-// each) and cancelling any in-flight request context.
-func (w *tripleWorker) cancelClient() {
-	// Retire the worker BEFORE signalling quit. Under d.mu the worker is
-	// marked not-alive and removed from the workers map, so any Enqueue
-	// that follows (a SPEAK pipelined behind STOP, or sent after the 210)
-	// spawns a fresh worker instead of landing on this dying one, whose
-	// queue is drained as CANCELLED once the in-flight request unwinds.
-	// Requests already accepted before this point are still drained as
-	// cancelled, which is the intended STOP semantics.
-	w.d.deregister(w.key, w)
-	w.quitOnce.Do(func() {
-		close(w.quit)
-	})
-	// Best-effort: also cancel any active request immediately so the
-	// engine sees ctx.Done before the worker observes quit.
-	w.activeMu.Lock()
-	active := w.activeBusy
-	activeID := w.activeMsgID
-	if w.activeBusy && w.activeCancel != nil {
-		w.activeCancel()
-	}
-	w.activeMu.Unlock()
-	if orderingOn() {
-		traceOrdering(w.log, "worker.cancel_client_fired_active", activeID, w.key.Engine,
-			"active", active)
-	}
-}
-
-// cancelMessage hands a MessageID off to the worker for cancellation.
-// Non-blocking; if the cancel chan is full (cap = QueueSize, same as
-// inbound), the message simply isn't cancelled — backpressure-safe
-// rather than dropping cancels silently is a Phase 2 concern, but
-// in practice the worker drains cancelMsgCh on every loop iteration
-// so saturation would require a CancelMessage flood unrelated to
-// the in-flight set.
-func (w *tripleWorker) cancelMessage(msgID types.MessageID) {
-	// Active-request fast path: cancel ctx directly so the engine
-	// stops producing before the worker even reads the chan.
-	w.activeMu.Lock()
-	if w.activeBusy && w.activeMsgID == msgID && w.activeCancel != nil {
-		w.activeCancel()
-	}
-	w.activeMu.Unlock()
+func (w *tripleWorker) signalWake() {
 	select {
-	case w.cancelMsgCh <- msgID:
+	case w.wake <- struct{}{}:
 	default:
 	}
 }
 
-// run is the worker's owning goroutine. It accumulates inbound
-// requests into per-priority lanes and pops the highest-priority lane
-// before reading the inbound chan again — keeping PROGRESS from
-// starving IMPORTANT.
-//
-// Exit paths all deregister BEFORE wg.Done so Dispatcher.Shutdown
-// (which waits on wg) sees an empty workers map. Idle exit holds
-// d.mu for the dereg-and-check-empty step; cancelClient/Shutdown
-// paths dereg unconditionally because there's nothing to preserve.
+// shouldPreempt is the dispatcher's strict-higher preemption predicate.
+// Equal-priority rows in types.Preempts (TEXT/TEXT, NOTIFICATION/NOTIFICATION)
+// are deliberately not applied until BLOCK group IDs exist: without grouping
+// they would cancel a client's pipelined SPEAKs.
+func shouldPreempt(pushed, current types.Priority) bool {
+	return pushed < current && types.Preempts(pushed, current)
+}
+
+func laneIndex(p types.Priority) int {
+	idx := int(p) - 1
+	if idx < 0 || idx >= laneCount {
+		return laneCount - 1
+	}
+	return idx
+}
+
+// admitLocked inserts req if capacity (after any preemptible pending work is
+// removed) allows, invokes the admission callback while the state lock is still
+// held, and wakes the worker only after the callback has queued the 225 reply.
+// Called with stateMu held.
+func (w *tripleWorker) admitLocked(req Request, now time.Time, onAdmitted func()) ([]Request, error) {
+	// Compute the preemptible set first so a full queue can accept a
+	// strictly-higher-priority request without dropping anything on failure.
+	var preempted []Request
+	for i := range w.lanes {
+		for _, p := range w.lanes[i] {
+			if shouldPreempt(req.Priority, p.req.Priority) {
+				preempted = append(preempted, p.req)
+			}
+		}
+	}
+	if w.pending-len(preempted) >= w.d.cfg.QueueSize {
+		return nil, ErrQueueFull
+	}
+	if len(preempted) > 0 {
+		for i := range w.lanes {
+			lane := w.lanes[i]
+			out := lane[:0]
+			for _, p := range lane {
+				if shouldPreempt(req.Priority, p.req.Priority) {
+					continue
+				}
+				out = append(out, p)
+			}
+			for j := len(out); j < len(lane); j++ {
+				lane[j] = pendingRequest{}
+			}
+			w.lanes[i] = out
+		}
+		w.pending -= len(preempted)
+		w.d.metrics.PreemptionQueued(uint64(len(preempted)))
+	}
+	lane := laneIndex(req.Priority)
+	w.lanes[lane] = append(w.lanes[lane], pendingRequest{
+		req:        req,
+		seq:        w.nextSeq,
+		admittedAt: now,
+		lane:       lane,
+	})
+	w.nextSeq++
+	w.pending++
+	w.d.metrics.QueueDepthAdd(int64(1 - len(preempted)))
+	if w.active != nil && !w.retired && shouldPreempt(req.Priority, w.active.req.Priority) && w.active.cancel != nil {
+		w.active.cancel()
+		w.d.metrics.PreemptionActive()
+	}
+	if onAdmitted != nil {
+		func() {
+			defer recoverEventSink(w.log, "admission_callback")
+			onAdmitted()
+		}()
+	}
+	return preempted, nil
+}
+
+// popNextActive atomically picks the highest-priority pending request
+// (declared lane adjusted by aging, FIFO by admission sequence), installs it
+// as the active request with a fresh cancellable context, and returns it.
+func (w *tripleWorker) popNextActive() (Request, context.Context, context.CancelFunc, bool) {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.pending == 0 {
+		return Request{}, nil, nil, false
+	}
+	now := w.d.nowFunc()
+	bestLane, bestIdx := -1, -1
+	bestEff := laneCount
+	bestSeq := ^uint64(0)
+	for li := range w.lanes {
+		for pi, p := range w.lanes[li] {
+			eff := effectiveLane(p.req.Priority, p.admittedAt, now, w.d.agingStepOrZero())
+			if eff < bestEff || (eff == bestEff && p.seq < bestSeq) {
+				bestEff = eff
+				bestLane = li
+				bestIdx = pi
+				bestSeq = p.seq
+			}
+		}
+	}
+	if bestLane < 0 {
+		return Request{}, nil, nil, false
+	}
+	p := w.lanes[bestLane][bestIdx]
+	lane := w.lanes[bestLane]
+	copy(lane[bestIdx:], lane[bestIdx+1:])
+	lane[len(lane)-1] = pendingRequest{}
+	w.lanes[bestLane] = lane[:len(lane)-1]
+	if len(w.lanes[bestLane]) == 0 {
+		w.lanes[bestLane] = nil
+	}
+	w.pending--
+	w.d.metrics.QueueDepthAdd(-1)
+	reqCtx, cancel := context.WithCancel(w.d.rootCtx)
+	w.active = &activeRequest{req: p.req, cancel: cancel}
+	return p.req, reqCtx, cancel, true
+}
+
+// finishActive clears the active request after process returns and cancels
+// its context.
+func (w *tripleWorker) finishActive(cancel context.CancelFunc) {
+	w.stateMu.Lock()
+	w.active = nil
+	w.stateMu.Unlock()
+	cancel()
+}
+
+func (w *tripleWorker) retire() {
+	var removed []Request
+	w.d.mu.Lock()
+	if !w.alive {
+		w.d.mu.Unlock()
+		return
+	}
+	w.alive = false
+	if cur, ok := w.d.workers[w.key]; ok && cur == w {
+		delete(w.d.workers, w.key)
+	}
+	w.stateMu.Lock()
+	if w.retired {
+		w.stateMu.Unlock()
+		w.d.mu.Unlock()
+		return
+	}
+	w.retired = true
+	for i := range w.lanes {
+		for _, p := range w.lanes[i] {
+			removed = append(removed, p.req)
+		}
+		w.lanes[i] = nil
+	}
+	if len(removed) > 0 {
+		w.pending = 0
+		w.d.metrics.QueueDepthAdd(-int64(len(removed)))
+	}
+	if w.active != nil && w.active.cancel != nil {
+		w.active.cancel()
+	}
+	w.stateMu.Unlock()
+	w.d.mu.Unlock()
+	w.quitOnce.Do(func() { close(w.quit) })
+	for _, req := range removed {
+		safeOnCancel(req.Events, req.MessageID, w.log)
+	}
+}
+
+// cancelClient retires the worker (STOP/CANCEL/cleanup semantics).
+func (w *tripleWorker) cancelClient() { w.retire() }
+
+func (w *tripleWorker) cancelMessage(msgID types.MessageID) {
+	var removed []Request
+	w.stateMu.Lock()
+	for i := range w.lanes {
+		lane := w.lanes[i]
+		out := lane[:0]
+		for _, p := range lane {
+			if p.req.MessageID == msgID {
+				removed = append(removed, p.req)
+				continue
+			}
+			out = append(out, p)
+		}
+		for j := len(out); j < len(lane); j++ {
+			lane[j] = pendingRequest{}
+		}
+		w.lanes[i] = out
+	}
+	if len(removed) > 0 {
+		w.pending -= len(removed)
+		w.d.metrics.QueueDepthAdd(-int64(len(removed)))
+	}
+	if w.active != nil && w.active.req.MessageID == msgID && w.active.cancel != nil {
+		w.active.cancel()
+	}
+	w.stateMu.Unlock()
+	for _, req := range removed {
+		safeOnCancel(req.Events, req.MessageID, w.log)
+	}
+}
+
+func resetIdleTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
+}
+
+func (w *tripleWorker) tryIdleExit() bool {
+	w.d.mu.Lock()
+	defer w.d.mu.Unlock()
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.pending > 0 || w.active != nil {
+		return false
+	}
+	w.alive = false
+	if cur, ok := w.d.workers[w.key]; ok && cur == w {
+		delete(w.d.workers, w.key)
+	}
+	return true
+}
+
+// run is the worker's owning goroutine. It pops the highest-priority pending
+// request, processes it, and blocks on the wake signal / quit / idle timer
+// when the lanes are empty.
 func (w *tripleWorker) run() {
 	defer w.d.wg.Done()
 	defer w.drainLanesOnExit()
-	// A panic in the worker loop itself (lane bookkeeping, not a request)
-	// retires this worker only. Deregister first so the next Enqueue spawns a
-	// fresh one; drainLanesOnExit then reports queued requests as cancelled.
 	defer safego.Recover(w.log, "dispatch.worker.run", func(any) {
 		w.d.deregister(w.key, w)
 	})
@@ -165,113 +326,52 @@ func (w *tripleWorker) run() {
 	defer idle.Stop()
 
 	for {
-		// Check quit before any work so a cancelClient call
-		// terminates the worker promptly rather than draining the
-		// next lane request.
 		select {
 		case <-w.quit:
 			w.d.deregister(w.key, w)
 			return
 		default:
 		}
-
-		// Process all lanes before reading more, but check inbound
-		// chan first non-blockingly so a flood of low-priority work
-		// can't starve a high-priority arrival that just landed on
-		// the chan.
-		w.drainCancelChan()
-		w.drainInboundNonBlocking()
-
-		if req, ok := w.popHighestLane(); ok {
-			w.d.metrics.QueueDepthAdd(-1)
-			// Reset idle timer because we have work.
-			if !idle.Stop() {
-				select {
-				case <-idle.C:
-				default:
-				}
-			}
-			w.processProtected(req)
-			idle.Reset(w.d.cfg.IdleTTL)
+		if req, reqCtx, cancel, ok := w.popNextActive(); ok {
+			resetIdleTimer(idle, w.d.cfg.IdleTTL)
+			w.processProtected(req, reqCtx, cancel)
+			w.finishActive(cancel)
+			resetIdleTimer(idle, w.d.cfg.IdleTTL)
 			continue
 		}
-
-		// No lane work — block until something arrives, quit, or idle.
 		select {
-		case req := <-w.ch:
-			appendLane(&w.lanes, req)
-		case msgID := <-w.cancelMsgCh:
-			w.handleCancelMessageID(msgID)
 		case <-w.quit:
 			w.d.deregister(w.key, w)
 			return
+		case <-w.wake:
 		case <-idle.C:
-			// Take d.mu write-mode so any concurrent Enqueue that
-			// snapshotted us blocks on its RLock until we either
-			// commit to exit (deregister + alive=false) or commit
-			// to staying alive. The Enqueue side then either sees
-			// !alive (respawn) or successfully sends on a worker
-			// that is still reading w.ch.
-			w.d.mu.Lock()
-			select {
-			case req := <-w.ch:
-				appendLane(&w.lanes, req)
-				idle.Reset(w.d.cfg.IdleTTL)
-				w.d.mu.Unlock()
-			default:
-				// Inlined deregister so we don't re-enter the
-				// lock.
-				w.alive = false
-				if cur, ok := w.d.workers[w.key]; ok && cur == w {
-					delete(w.d.workers, w.key)
-				}
-				w.d.mu.Unlock()
+			if w.tryIdleExit() {
 				return
 			}
+			resetIdleTimer(idle, w.d.cfg.IdleTTL)
 		}
 	}
 }
 
-// drainLanesOnExit emits OnCancel for every queued request and any
-// in-flight ctx is cancelled by the caller (cancelClient). Also drains
-// the inbound chan so producers blocked on a buffered send unblock.
-// Called from run's defer.
+// drainLanesOnExit emits OnCancel for any queued request left on an abnormal
+// exit and adjusts the queue-depth gauge.
 func (w *tripleWorker) drainLanesOnExit() {
-	// Note any pending CancelMessage IDs so we don't double-emit
-	// OnCancel — those were already emitted (or will be) when the
-	// lane scan finds them.
-	cancelled := make(map[types.MessageID]struct{})
-	for {
-		select {
-		case msgID := <-w.cancelMsgCh:
-			cancelled[msgID] = struct{}{}
-		default:
-			goto drainInbound
-		}
-	}
-drainInbound:
-	// Non-blockingly drain the inbound chan into lanes.
-	for {
-		select {
-		case req := <-w.ch:
-			appendLane(&w.lanes, req)
-		default:
-			goto emit
-		}
-	}
-emit:
-	var removed int64
+	w.stateMu.Lock()
+	var removed []Request
 	for i := range w.lanes {
-		for _, req := range w.lanes[i] {
-			removed++
-			if _, skip := cancelled[req.MessageID]; skip {
-				continue
-			}
-			safeOnCancel(req.Events, req.MessageID, w.log)
+		for _, p := range w.lanes[i] {
+			removed = append(removed, p.req)
 		}
 		w.lanes[i] = nil
 	}
-	w.d.metrics.QueueDepthAdd(-removed)
+	if len(removed) > 0 {
+		w.pending = 0
+		w.d.metrics.QueueDepthAdd(-int64(len(removed)))
+	}
+	w.stateMu.Unlock()
+	for _, req := range removed {
+		safeOnCancel(req.Events, req.MessageID, w.log)
+	}
 }
 
 // processProtected runs process and contains a panic to the request that
@@ -279,12 +379,12 @@ emit:
 // worker (and every other triple) keeps running. process's own defers have
 // already released the engine gate and cancelled the request context by the
 // time this recover runs.
-func (w *tripleWorker) processProtected(req Request) {
+func (w *tripleWorker) processProtected(req Request, reqCtx context.Context, cancel context.CancelFunc) {
 	defer safego.Recover(w.log, "dispatch.worker.process", func(v any) {
 		safeOnError(req.Events, req.MessageID,
 			withErrorClass(fmt.Errorf("dispatch: internal panic: %v", v), metrics.ErrorInternal), w.log)
 	})
-	w.process(req)
+	w.process(reqCtx, cancel, req)
 }
 
 // process runs one request end-to-end (Phase 4.4 plugin routing): acquire the
@@ -297,7 +397,7 @@ func (w *tripleWorker) processProtected(req Request) {
 //
 // gRPC status → SSIP mapping (§1.6): EnsureReady ErrEngineDead → 503; any other
 // acquisition or stream failure → 502; ctx cancellation (STOP) → 703 CANCELLED.
-func (w *tripleWorker) process(req Request) {
+func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc, req Request) {
 	enqueuedAt := req.enqueuedAt
 	if enqueuedAt.IsZero() {
 		enqueuedAt = time.Now()
@@ -307,27 +407,8 @@ func (w *tripleWorker) process(req Request) {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.process_enter", req.MessageID, w.key.Engine)
 	}
-	reqCtx, cancel := context.WithCancel(w.d.rootCtx)
-	w.activeMu.Lock()
-	w.activeMsgID = req.MessageID
-	w.activeCancel = cancel
-	w.activeBusy = true
-	// A STOP that arrived after the run loop's quit check but before this
-	// request became active found nothing to cancel, and the worker is already
-	// out of the workers map so a second STOP cannot reach it either. Honour
-	// the quit signal here, under the same lock cancelClient takes.
-	select {
-	case <-w.quit:
-		cancel()
-	default:
-	}
-	w.activeMu.Unlock()
+	_ = cancel // run's finishActive cancels after process returns.
 	defer func() {
-		w.activeMu.Lock()
-		w.activeBusy = false
-		w.activeCancel = nil
-		w.activeMu.Unlock()
-		cancel()
 		if orderingOn() {
 			traceOrdering(w.log, "worker.process_exit", req.MessageID, w.key.Engine,
 				"req_ctx_err", ctxErrString(reqCtx))
@@ -377,7 +458,12 @@ func (w *tripleWorker) process(req Request) {
 	}
 	if len(segments) == 0 {
 		// Empty / whitespace-only SPEAK: emit one BEGIN / END pair so
-		// the FROZEN well-formed-event invariant holds.
+		// the FROZEN well-formed-event invariant holds. A request cancelled
+		// before any output emits 703 CANCELED only (ADR-0002 §2.4.4).
+		if reqCtx.Err() != nil {
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return
+		}
 		safeOnBegin(req.Events, req.MessageID, w.log)
 		safeOnEnd(req.Events, req.MessageID, w.log)
 		w.d.metrics.ObserveTotal(time.Since(enqueuedAt))
@@ -419,6 +505,16 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx))
 	}
+	// A request already cancelled (STOP/CANCEL/preemption/retirement) must
+	// not take the engine gate or reach the engine: cancel before any output
+	// is terminal 703 only (ADR-0002 §2.4.4).
+	if reqCtx.Err() != nil {
+		if orderingOn() {
+			traceOrdering(w.log, "worker.cancelled_before_gate", req.MessageID, w.key.Engine)
+		}
+		safeOnCancel(req.Events, req.MessageID, w.log)
+		return true
+	}
 	synthReq := &enginev1.SynthRequest{
 		Text:        req.Text,
 		Voice:       req.Voice,
@@ -454,6 +550,12 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		traceOrdering(w.log, "worker.gate_acquired", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx),
 			"stream_ctx_err", ctxErrString(streamCtx))
+	}
+	// Cancellation delivered while waiting on the gate: emit terminal 703
+	// without resolving or opening a Synthesize stream.
+	if reqCtx.Err() != nil {
+		safeOnCancel(req.Events, req.MessageID, w.log)
+		return true
 	}
 
 	// Stale-client micro-fix (2026-06-07): resolve the SynthClient AFTER
@@ -519,7 +621,10 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		return true
 	}
 
-	res, s := w.streamChunks(streamCtx, streamCancel, stream, outMod, req, timing)
+	res, lease := w.streamChunks(streamCtx, streamCancel, stream, outMod, req, timing)
+	if lease != nil {
+		defer lease.Release()
+	}
 	switch res {
 	case streamCancelled:
 		// 2026-06-07 plugin Cancel RPC fix: the host consumer stopped
@@ -532,24 +637,13 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		// the next SPEAK, and 0 BEGINs are emitted under a CANCEL
 		// storm. See cancelPluginUtterance docstring for the contract.
 		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
-		// BUG 1 fix (2026-06-04): teardown the sink BEFORE returning, so
-		// the next utterance does NOT play residual of the cancelled one
-		// interleaved with the new audio (the "speech-like noise" the
-		// owner reported under live navigation). When PCM ever reached
-		// the sink, s is non-nil; Cancel discards any in-flight audio
-		// (snd_pcm_drop on ALSA; setActive(false) → RT-side ring drain
-		// on JACK) and resets the per-utterance state (resampler, stream
-		// flags, prepare-on-reuse marker).
-		//
-		// Use context.Background — reqCtx is already cancelled (that is
-		// why we are on this branch), and the teardown itself is
-		// non-blocking (microseconds on JACK; one snd_pcm_drop syscall
-		// on ALSA) so a context-less call is safe and intended.
-		if s != nil {
-			if err := s.Cancel(context.Background()); err != nil {
-				w.log.Warn("dispatch: sink Cancel",
-					"err", err, "msg_id", uint64(req.MessageID))
-			}
+		// Residual audio must be dropped before the next utterance can
+		// write. A preempted lease already has its residual Cancel owned
+		// by the arbiter (which runs it before granting the next lease);
+		// every other cancellation runs the terminal Cancel here, while
+		// still holding the lease, with a fresh bounded background ctx.
+		if lease != nil && !leasePreempted(lease) {
+			w.cancelLease(lease, req.MessageID)
 		}
 		return true // OnCancel already emitted; abort segment loop.
 	case streamFailed:
@@ -564,15 +658,9 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
 		// Teardown the sink on failure too: PCM already handed to the device
 		// (ALSA hardware buffer / JACK ring) must not keep playing under the
-		// next utterance after the engine failed mid-stream. Write-error and
-		// drain-error paths already cancel before invalidating and return a
-		// nil sink; this covers Recv errors and the wedge timer, where the
-		// handle stays cached.
-		if s != nil {
-			if cerr := s.Cancel(context.Background()); cerr != nil {
-				w.log.Warn("dispatch: sink Cancel on stream failure",
-					"err", cerr, "msg_id", uint64(req.MessageID))
-			}
+		// next utterance after the engine failed mid-stream.
+		if lease != nil && !leasePreempted(lease) {
+			w.cancelLease(lease, req.MessageID)
 		}
 		return true // OnError/format-mismatch already emitted; abort.
 	}
@@ -580,39 +668,67 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 	// plays out before we issue the next Synthesize — keeps the inter-segment
 	// gap silent (engine plugin not racing with audio still in the ring).
 	// safeOnEnd via the wrapped sink fires for the FINAL segment only.
-	if s != nil {
-		if err := s.Drain(reqCtx); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				// A cancelled Drain still tears the sink down: the sink may
-				// hold buffered PCM (ALSA hardware buffer / JACK ring) that
-				// would otherwise keep playing under the next utterance.
-				// Cancel is sequenced AFTER the cancelled Drain has returned
-				// (the sink contract allows Cancel immediately after an
-				// in-flight call returned with ctx.Err). Use
-				// context.Background because reqCtx is already done; the
-				// teardown itself is non-blocking by contract.
-				if cerr := s.Cancel(context.Background()); cerr != nil {
-					w.log.Warn("dispatch: sink Cancel after cancelled drain",
-						"err", cerr, "msg_id", uint64(req.MessageID))
+	if lease != nil {
+		if leasePreempted(lease) {
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return true
+		}
+		if err := lease.Drain(reqCtx); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+				leasePreempted(lease) || reqCtx.Err() != nil {
+				if !leasePreempted(lease) {
+					w.cancelLease(lease, req.MessageID)
 				}
 				safeOnCancel(req.Events, req.MessageID, w.log)
 				return true
 			}
 			wrapped := fmt.Errorf("dispatch: drain: %w", err)
 			w.log.Error("dispatch: drain", "err", err, "msg_id", uint64(req.MessageID))
-			if cerr := s.Cancel(context.Background()); cerr != nil {
-				w.log.Warn("dispatch: sink Cancel", "err", cerr, "msg_id", uint64(req.MessageID))
-			}
-			w.d.sinkCache.invalidate(outMod, s, err)
+			w.cancelLease(lease, req.MessageID)
 			safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
 			return true
 		}
+	}
+	// Re-check cancellation after a nil Drain (or a no-PCM streamDone): a
+	// sink such as the null sink ignores the context and returns nil, so a
+	// cancellation delivered during Drain would otherwise end in 702 END
+	// instead of the mandated 703 CANCELED. Drain already completed the
+	// lease's single terminal call, so no extra Cancel is issued here.
+	if reqCtx.Err() != nil || leasePreempted(lease) {
+		if orderingOn() {
+			traceOrdering(w.log, "worker.cancelled_before_end", req.MessageID, w.key.Engine)
+		}
+		safeOnCancel(req.Events, req.MessageID, w.log)
+		return true
 	}
 	// Emit END through req.Events — if it's a dropBeginAndEndSink, the
 	// final-segment flag (emitEnd) decides whether to forward to the inner
 	// EventSink, so a non-final segment is silent here.
 	safeOnEnd(req.Events, req.MessageID, w.log)
 	return false
+}
+
+func leasePreempted(l Lease) bool {
+	if l == nil {
+		return false
+	}
+	select {
+	case <-l.Preempted():
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *tripleWorker) cancelLease(l Lease, msgID types.MessageID) {
+	if l == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), residualCancelTimeout)
+	defer cancel()
+	if err := l.Cancel(ctx); err != nil {
+		w.log.Warn("dispatch: sink Cancel", "err", err, "msg_id", uint64(msgID))
+	}
 }
 
 // pluginCancelTimeout caps the fire-and-forget Cancel RPC. A wedged
@@ -707,7 +823,7 @@ const (
 // buffer in between. Recv runs in a helper goroutine so the worker can still
 // service ctx cancellation + sibling CancelMessage promptly while a slow engine
 // is mid-Recv.
-func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request, timing *requestTiming) (streamResult, apisink.Plugin) {
+func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request, timing *requestTiming) (streamResult, Lease) {
 	// BUG 2 wedge instrumentation (2026-06-05): bounded-resource counter
 	// for in-flight streamChunks. atomic.AddInt64 +1 on entry, -1 via
 	// defer on every exit path. If post-wedge probe sees this counter
@@ -746,7 +862,15 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	recvTimer := time.NewTimer(firstChunkDeadline)
 	defer recvTimer.Stop()
 	begun := false
-	var s apisink.Plugin // opened lazily on first PCM chunk
+	var lease Lease // acquired lazily on the first PCM chunk
+	defer func() {
+		if r := recover(); r != nil {
+			if lease != nil {
+				lease.Release()
+			}
+			panic(r)
+		}
+	}()
 	recvCh := make(chan recvResult)
 	// recvPump: one helper goroutine that blocks on stream.Recv and forwards the
 	// result. Owner: streamChunks. Stop: stream EOF/error (cancelling ctx tears
@@ -786,6 +910,10 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	}()
 
 	for {
+		var preemptCh <-chan struct{}
+		if lease != nil {
+			preemptCh = lease.Preempted()
+		}
 		select {
 		case <-ctx.Done():
 			if orderingOn() {
@@ -798,7 +926,11 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 			// if PCM never arrived) so the dispatcher's streamCancelled
 			// arm can tear it down with sink.Cancel — without this the
 			// next utterance would play residual + new-data interleaved.
-			return streamCancelled, s
+			return streamCancelled, lease
+		case <-preemptCh:
+			streamCancel()
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return streamCancelled, lease
 		case <-recvTimer.C:
 			// BUG 2 bounded-Recv fix (2026-06-05): the engine plugin has
 			// stopped delivering chunks within recvDeadline. Cancel the
@@ -827,15 +959,7 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 			safeOnError(req.Events, req.MessageID,
 				withErrorClass(fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline), metrics.ErrorEngineWedge),
 				w.log)
-			return streamFailed, s
-		case msgID := <-w.cancelMsgCh:
-			if msgID == req.MessageID {
-				// In-flight cancel: activeCancel already fired via
-				// Dispatcher.CancelMessage; ctx.Done picks it up next iteration.
-				continue
-			}
-			w.drainInboundNonBlocking()
-			w.handleCancelMessageID(msgID)
+			return streamFailed, lease
 		case rr := <-recvCh:
 			// BUG 2 bounded-Recv: progress observed → re-arm with the
 			// TIGHTER inter-chunk deadline (the first-chunk-grace-period
@@ -847,6 +971,21 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 				}
 			}
 			recvTimer.Reset(interChunkDeadline)
+			// Both channels can be ready in the same select (a concurrently
+			// cancelled request plus a ready Recv result, including io.EOF).
+			// Cancellation/preemption wins: emit 703 and never emit 701 or
+			// return streamDone for a cancelled request (ADR-0002 §2.4.4).
+			if ctx.Err() != nil || leasePreempted(lease) {
+				if orderingOn() {
+					traceOrdering(w.log, "stream.cancelled_on_recv", req.MessageID, req.Engine,
+						"begun", begun,
+						"stream_ctx_err", ctxErrString(ctx),
+						"preempted", leasePreempted(lease))
+				}
+				streamCancel()
+				safeOnCancel(req.Events, req.MessageID, w.log)
+				return streamCancelled, lease
+			}
 			if rr.err != nil {
 				if errors.Is(rr.err, io.EOF) {
 					if !begun {
@@ -860,7 +999,7 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 					if orderingOn() {
 						traceOrdering(w.log, "stream.eof", req.MessageID, req.Engine, "begun", begun)
 					}
-					return streamDone, s
+					return streamDone, lease
 				}
 				if orderingOn() {
 					traceOrdering(w.log, "stream.recv_err", req.MessageID, req.Engine,
@@ -869,7 +1008,7 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 				// Return the opened sink on BOTH outcomes so processSegment can
 				// cancel any residual audio (streamFailed) or reset the handle
 				// (streamCancelled).
-				return w.classifyStreamErr(ctx, rr.err, req), s
+				return w.classifyStreamErr(ctx, rr.err, req), lease
 			}
 			if !begun {
 				// First chunk → 701 BEGIN (host-synthesised, §2.4). This is the
@@ -882,44 +1021,35 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 				begun = true
 			}
 			if pcm := rr.chunk.GetPcm(); len(pcm) > 0 {
-				if s == nil {
-					// Open the sink on the first PCM chunk, deriving the format
-					// from the chunk itself (sample_rate is authoritative per
-					// §2.1). The null sink (integration-test sink) ignores it.
-					opened, ok := w.openSink(ctx, outMod, rr.chunk, req)
+				if lease == nil {
+					// Acquire the output lease on the first PCM chunk, deriving
+					// the format from the chunk itself (sample_rate is
+					// authoritative per §2.1). Acquire blocks cancellably until
+					// the output arbiter grants this utterance the device.
+					opened, ok := w.acquireLease(ctx, outMod, req, rr.chunk)
 					if !ok {
 						if ctx.Err() != nil {
-							// STOP arrived while the sink was opening; the
-							// open itself carries on in the background.
 							safeOnCancel(req.Events, req.MessageID, w.log)
 							return streamCancelled, nil
 						}
-						return streamFailed, nil // openSink emitted OnError.
+						return streamFailed, nil // acquireLease emitted OnError.
 					}
-					s = opened
+					lease = opened
 				}
 				// Each chunk carries its OWN format (Variant C, §2.1). A
 				// StreamConfigurable sink reads the per-stream input rate off
 				// AudioChunk.Format and resamples to the device rate. Pass the
 				// chunk's authoritative rate/channels/format through.
-				if err := s.Write(ctx, apisink.AudioChunk{PCM: pcm, Format: chunkFormat(rr.chunk)}); err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if err := lease.Write(ctx, apisink.AudioChunk{PCM: pcm, Format: chunkFormat(rr.chunk)}); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+						leasePreempted(lease) || ctx.Err() != nil {
 						safeOnCancel(req.Events, req.MessageID, w.log)
-						// BUG 1 fix: return s so dispatcher tears down sink.
-						return streamCancelled, s
+						return streamCancelled, lease
 					}
 					wrapped := fmt.Errorf("dispatch: write: %w", err)
 					w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
-					// Discard any residual audio before dropping/or closing the
-					// handle (the cancel runs before invalidate's async Close).
-					if cerr := s.Cancel(context.Background()); cerr != nil {
-						w.log.Warn("dispatch: sink Cancel", "err", cerr, "msg_id", uint64(req.MessageID))
-					}
-					// The device may be gone (audio server restart, unplug):
-					// drop this handle so the next SPEAK reopens it.
-					w.d.sinkCache.invalidate(outMod, s, err)
 					safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
-					return streamFailed, nil
+					return streamFailed, lease
 				}
 				// First-chunk latency is measured to the first successful
 				// sink Write, so lazy sink-open time is included and sink
@@ -940,16 +1070,28 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	}
 }
 
-// openSink opens (or reuses the cached) sink for outMod at the PCM format of the
-// first chunk (SPEC_V2 §2.1 — the chunk carries the authoritative rate/channels/
-// format). It returns ok=false after emitting the appropriate OnError: a cached
-// sink pinned to a different format yields ErrFormatMismatch (the 4.5 sink
-// refactor removes this pin; the integration-test null sink is format-agnostic
-// so the pin never bites there).
-func (w *tripleWorker) openSink(ctx context.Context, outMod string, chunk *enginev1.AudioChunk, req Request) (apisink.Plugin, bool) {
-	pcm := chunkFormat(chunk)
-	s, err := w.d.sinkCache.getOrOpen(ctx, outMod, pcm)
+// acquireLease asks the output arbiter for the module lease on the first PCM
+// chunk. A cancellation while waiting returns ok=false and the caller emits
+// 703 without touching the sink; open/format errors emit OnError here.
+func (w *tripleWorker) acquireLease(ctx context.Context, outMod string, req Request, chunk *enginev1.AudioChunk) (Lease, bool) {
+	a, err := w.d.arbiter(outMod)
 	if err != nil {
+		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
+		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
+		return nil, false
+	}
+	pcm := chunkFormat(chunk)
+	lease, err := a.Acquire(ctx, LeaseRequest{
+		Module:    outMod,
+		ClientID:  req.ClientID,
+		MessageID: req.MessageID,
+		Priority:  req.Priority,
+		Format:    pcm,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false // request cancelled while waiting: caller reports 703.
+		}
 		if errors.Is(err, errFormatMismatchInternal) {
 			w.log.Error("dispatch: engine/sink PCM format mismatch",
 				"err", err, "msg_id", uint64(req.MessageID),
@@ -958,14 +1100,16 @@ func (w *tripleWorker) openSink(ctx context.Context, outMod string, chunk *engin
 			safeOnError(req.Events, req.MessageID, withErrorClass(ErrFormatMismatch, metrics.ErrorFormatMismatch), w.log)
 			return nil, false
 		}
-		if ctx.Err() != nil {
-			return nil, false // cancelled while opening; the caller reports it.
+		if errors.Is(err, ErrSinkStuck) {
+			w.log.Error("dispatch: open sink: module stuck", "err", err, "msg_id", uint64(req.MessageID))
+			safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorInternal), w.log)
+			return nil, false
 		}
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
 		return nil, false
 	}
-	return s, true
+	return lease, true
 }
 
 // classifyStreamErr maps a non-EOF Synthesize stream error to a streamResult and
@@ -992,114 +1136,6 @@ func (w *tripleWorker) classifyStreamErr(ctx context.Context, err error, req Req
 type recvResult struct {
 	chunk *enginev1.AudioChunk
 	err   error
-}
-
-// drainCancelChan applies pending CancelMessage requests to lanes.
-// Called from the owning goroutine only.
-func (w *tripleWorker) drainCancelChan() {
-	for {
-		select {
-		case msgID := <-w.cancelMsgCh:
-			w.handleCancelMessageID(msgID)
-		default:
-			return
-		}
-	}
-}
-
-// drainInboundNonBlocking moves all currently-available inbound
-// requests into lanes. Stops as soon as the chan would block.
-func (w *tripleWorker) drainInboundNonBlocking() {
-	for {
-		select {
-		case req := <-w.ch:
-			appendLane(&w.lanes, req)
-		default:
-			return
-		}
-	}
-}
-
-// handleCancelMessageID removes any queued request matching msgID from
-// the worker's lanes and emits OnCancel for each. If the in-flight
-// request matches, its ctx has already been cancelled by the
-// dispatcher's CancelMessage fast-path; this function is a no-op in
-// that case (no queued copy to find).
-func (w *tripleWorker) handleCancelMessageID(msgID types.MessageID) {
-	removed := cancelInLanes(&w.lanes, msgID, req2EventNotifier)
-	w.d.metrics.QueueDepthAdd(-int64(removed))
-}
-
-// popHighestLane is the method-bound shim over popHighest for clarity
-// at call sites that read w.lanes.
-func (w *tripleWorker) popHighestLane() (Request, bool) {
-	return popHighest(&w.lanes)
-}
-
-// appendLane places req in its priority lane. Lane index = Priority-1
-// for the canonical values 1..5; out-of-range priorities go to the
-// lowest (PROGRESS) lane to avoid panics on garbage input.
-func appendLane(lanes *[laneCount][]Request, req Request) {
-	idx := int(req.Priority) - 1
-	if idx < 0 || idx >= laneCount {
-		idx = laneCount - 1
-	}
-	lanes[idx] = append(lanes[idx], req)
-}
-
-// popHighest returns the next request in priority order and removes it
-// from its lane. ok=false if all lanes are empty.
-func popHighest(lanes *[laneCount][]Request) (Request, bool) {
-	for i := 0; i < laneCount; i++ {
-		if len(lanes[i]) == 0 {
-			continue
-		}
-		req := lanes[i][0]
-		lanes[i] = lanes[i][1:]
-		// Reset slice header to free backing array when fully drained,
-		// avoiding unbounded growth from append.
-		if len(lanes[i]) == 0 {
-			lanes[i] = nil
-		}
-		return req, true
-	}
-	return Request{}, false
-}
-
-// cancelInLanes removes any queued request with msgID and notifies via
-// onCancel. Returns the number of removed requests so the caller can adjust
-// the queue-depth gauge. Called from the worker goroutine only.
-func cancelInLanes(lanes *[laneCount][]Request, msgID types.MessageID, notify func(Request)) int {
-	removed := 0
-	for i := range lanes {
-		lane := lanes[i]
-		w := 0
-		for _, req := range lane {
-			if req.MessageID == msgID {
-				removed++
-				notify(req)
-				continue
-			}
-			lane[w] = req
-			w++
-		}
-		// Zero out the dropped tail for GC.
-		for j := w; j < len(lane); j++ {
-			lane[j] = Request{}
-		}
-		lanes[i] = lane[:w]
-	}
-	return removed
-}
-
-// req2EventNotifier emits OnCancel using nil-safe wrapper. Kept as a
-// package-level var to avoid allocating a closure per lane scan.
-var req2EventNotifier = func(req Request) {
-	if req.Events == nil {
-		return
-	}
-	defer recoverEventSink(nil, "OnCancel")
-	req.Events.OnCancel(req.MessageID)
 }
 
 // safe* helpers wrap EventSink callbacks so a misbehaving session

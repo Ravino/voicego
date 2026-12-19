@@ -15,7 +15,7 @@ import (
 
 // resampleSinkPlugin is a pkg/api/sink.Plugin whose Info().Achieved reports a
 // SampleRate intentionally differing from the requested rate; used to prove
-// the sinkCache emits the WARN log line per DESIGN_PHASE2.md §1.3.
+// the output arbiter emits the WARN log line per DESIGN_PHASE2.md §1.3.
 type resampleSinkPlugin struct {
 	achievedRate    int
 	backendResample bool

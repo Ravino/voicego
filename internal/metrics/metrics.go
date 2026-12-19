@@ -314,6 +314,18 @@ type Snapshot struct {
 
 	SinkOpensOK   uint64
 	SinkOpensFail uint64
+	// SinkResidualCancels counts arbiter-issued residual Cancel calls on
+	// preemption or a missing worker terminal op.
+	SinkResidualCancels uint64
+	// SinkStuckEvents counts modules marked stuck after an op ignored
+	// cancellation beyond the teardown budget.
+	SinkStuckEvents uint64
+
+	// PreemptionsQueued counts queued requests removed by admission-time
+	// preemption; PreemptionsActive counts active requests cancelled by
+	// preemption (per-triple and device-lease).
+	PreemptionsQueued uint64
+	PreemptionsActive uint64
 
 	AudioBytesWritten uint64
 
@@ -342,6 +354,11 @@ type Registry struct {
 
 	sinkOpensOK   Counter
 	sinkOpensFail Counter
+
+	sinkResidualCancels Counter
+	sinkStuckEvents     Counter
+	preemptionsQueued   Counter
+	preemptionsActive   Counter
 
 	audioBytesWritten Counter
 
@@ -465,6 +482,39 @@ func (r *Registry) SinkOpenFail() {
 	r.sinkOpensFail.Inc()
 }
 
+// SinkResidualCancel records one arbiter-issued residual sink Cancel.
+func (r *Registry) SinkResidualCancel() {
+	if r == nil {
+		return
+	}
+	r.sinkResidualCancels.Inc()
+}
+
+// SinkStuck records one module being marked stuck after a device op ignored
+// cancellation.
+func (r *Registry) SinkStuck() {
+	if r == nil {
+		return
+	}
+	r.sinkStuckEvents.Inc()
+}
+
+// PreemptionQueued records n queued requests removed by preemption.
+func (r *Registry) PreemptionQueued(n uint64) {
+	if r == nil || n == 0 {
+		return
+	}
+	r.preemptionsQueued.Add(n)
+}
+
+// PreemptionActive records one active request cancelled by preemption.
+func (r *Registry) PreemptionActive() {
+	if r == nil {
+		return
+	}
+	r.preemptionsActive.Inc()
+}
+
 // AudioBytesWritten records PCM bytes successfully handed to the sink.
 func (r *Registry) AudioBytesWritten(n int) {
 	if r == nil || n <= 0 {
@@ -547,6 +597,10 @@ func (r *Registry) Snapshot() Snapshot {
 
 	s.SinkOpensOK = r.sinkOpensOK.Load()
 	s.SinkOpensFail = r.sinkOpensFail.Load()
+	s.SinkResidualCancels = r.sinkResidualCancels.Load()
+	s.SinkStuckEvents = r.sinkStuckEvents.Load()
+	s.PreemptionsQueued = r.preemptionsQueued.Load()
+	s.PreemptionsActive = r.preemptionsActive.Load()
 
 	s.AudioBytesWritten = r.audioBytesWritten.Load()
 

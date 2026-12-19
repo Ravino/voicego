@@ -12,7 +12,6 @@ import (
 	"voicego/internal/dispatch/dispatchtest"
 	"voicego/internal/types"
 	apisink "voicego/pkg/api/sink"
-	apitypes "voicego/pkg/api/types"
 )
 
 // device models the audio device behind a family of fake sinks: it can be made
@@ -131,7 +130,7 @@ func newDeviceFixture(t *testing.T, dev *device) *fixture {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	d.sinkCache.backoff = func(int) time.Duration { return 20 * time.Millisecond }
+	d.arbiters[testSinkName].backoff = func(int) time.Duration { return 20 * time.Millisecond }
 	f.d = d
 	return f
 }
@@ -176,7 +175,7 @@ func TestSinkOpenFailureIsRetried(t *testing.T) {
 func TestSinkOpenBackoffLimitsAttempts(t *testing.T) {
 	dev := &device{openErr: errors.New("no such device")}
 	f := newDeviceFixture(t, dev)
-	f.d.sinkCache.backoff = func(int) time.Duration { return time.Hour }
+	f.d.arbiters[testSinkName].backoff = func(int) time.Duration { return time.Hour }
 	defer f.shutdown(t)
 
 	for id := types.MessageID(1); id <= 5; id++ {
@@ -204,12 +203,7 @@ func TestSinkOpenSurvivesStopDuringFirstOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Wait until the worker is inside the sink open, then STOP.
-	waitFor(t, 2*time.Second, func() bool {
-		f.d.sinkCache.mu.Lock()
-		defer f.d.sinkCache.mu.Unlock()
-		e := f.d.sinkCache.entries[testSinkName]
-		return e != nil && e.attempt != nil
-	})
+	waitFor(t, 2*time.Second, func() bool { return dev.openCalls.Load() > 0 })
 	f.d.CancelClient(1)
 	if got := terminalOf(t, f.events, 1)[1]; got != "cancel" {
 		t.Fatalf("stopped message terminal=%q want cancel", got)
@@ -267,7 +261,7 @@ func TestSinkReopensAfterDeviceLoss(t *testing.T) {
 func TestSinkHungOpenTimesOut(t *testing.T) {
 	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
 	f := newDeviceFixture(t, dev)
-	f.d.sinkCache.openTimeout = 100 * time.Millisecond
+	f.d.arbiters[testSinkName].openTimeout = 100 * time.Millisecond
 	defer f.shutdown(t)
 	defer func() {
 		select {
@@ -368,8 +362,8 @@ func TestSinkTimedOutOpenIsNotClosedConcurrently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.sinkCache.openTimeout = 50 * time.Millisecond
-	d.sinkCache.backoff = func(int) time.Duration { return time.Hour }
+	d.arbiters[testSinkName].openTimeout = 50 * time.Millisecond
+	d.arbiters[testSinkName].backoff = func(int) time.Duration { return time.Hour }
 	f.d = d
 	defer f.shutdown(t)
 
@@ -394,7 +388,7 @@ func TestSinkTimedOutOpenIsNotClosedConcurrently(t *testing.T) {
 func TestSinkDeviceDownFailsFastThenRecovers(t *testing.T) {
 	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
 	f := newDeviceFixture(t, dev)
-	f.d.sinkCache.openTimeout = 150 * time.Millisecond
+	f.d.arbiters[testSinkName].openTimeout = 150 * time.Millisecond
 	defer f.shutdown(t)
 	released := false
 	defer func() {
@@ -440,12 +434,12 @@ func TestSinkDeviceDownFailsFastThenRecovers(t *testing.T) {
 func TestSinkOpenTimeoutConfig(t *testing.T) {
 	f := newFixtureWithClient(t, &FakeSynthClient{}, Config{})
 	defer f.shutdown(t)
-	if got := f.d.sinkCache.openTimeout; got != 1500*time.Millisecond {
+	if got := f.d.arbiters[testSinkName].openTimeout; got != 1500*time.Millisecond {
 		t.Fatalf("default open timeout=%s want 1.5s", got)
 	}
 	f2 := newFixtureWithClient(t, &FakeSynthClient{}, Config{SinkOpenTimeout: 700 * time.Millisecond})
 	defer f2.shutdown(t)
-	if got := f2.d.sinkCache.openTimeout; got != 700*time.Millisecond {
+	if got := f2.d.arbiters[testSinkName].openTimeout; got != 700*time.Millisecond {
 		t.Fatalf("configured open timeout=%s want 700ms", got)
 	}
 	_, err := New(f.router, map[string]apisink.Plugin{testSinkName: f.plugin},
@@ -461,8 +455,8 @@ func TestSinkOpenTimeoutConfig(t *testing.T) {
 func TestSinkAbandonedOpensAreCapped(t *testing.T) {
 	dev := &device{hold: make(chan struct{}), ignoreCtx: true}
 	f := newDeviceFixture(t, dev)
-	f.d.sinkCache.openTimeout = 30 * time.Millisecond
-	f.d.sinkCache.lateGrace = 50 * time.Millisecond
+	f.d.arbiters[testSinkName].openTimeout = 30 * time.Millisecond
+	f.d.arbiters[testSinkName].lateGrace = 50 * time.Millisecond
 	defer f.shutdown(t)
 	released := false
 	defer func() {
@@ -505,22 +499,17 @@ func TestSinkAbandonedOpensAreCapped(t *testing.T) {
 // A finished older abandoned Open must not clear the pending state of a newer
 // one: the count is per Open, not a flag.
 func TestSinkAbandonedOpenCountIsPerOpen(t *testing.T) {
-	c := newSinkCache(t.Context(), map[string]apisink.Plugin{"m": &dispatchtest.CountingPlugin{NameVal: "m"}}, nil, nil)
-	e := &sinkEntry{lateOpens: 2, lateAt: time.Now()}
-	c.entries["m"] = e
-	c.mu.Lock()
-	e.lateOpens-- // one of two returns
-	c.mu.Unlock()
-	if _, err := c.getOrOpen(t.Context(), "m", apitypes.PCMFormat{}); err == nil {
+	a := &outputArbiter{module: "m", lateOpens: 2, lateAt: time.Now(), lateGrace: lateOpenGrace}
+	a.lateOpens-- // one of two returns
+	if err := a.openBlockedError(time.Now()); err == nil {
 		t.Fatal("open allowed while an abandoned Open is still pending inside the grace")
 	}
 }
 
 // The fail-fast message must be well formed when there is no previous error.
 func TestSinkPendingErrorWithoutLastErr(t *testing.T) {
-	c := newSinkCache(t.Context(), map[string]apisink.Plugin{"m": &dispatchtest.CountingPlugin{NameVal: "m"}}, nil, nil)
-	c.entries["m"] = &sinkEntry{lateOpens: maxLateOpens, lateAt: time.Now()}
-	_, err := c.getOrOpen(t.Context(), "m", apitypes.PCMFormat{})
+	a := &outputArbiter{module: "m", lateOpens: maxLateOpens, lateAt: time.Now(), lateGrace: lateOpenGrace}
+	err := a.openBlockedError(time.Now())
 	if err == nil || strings.Contains(err.Error(), "%!") {
 		t.Fatalf("err=%v, want a well-formed error", err)
 	}

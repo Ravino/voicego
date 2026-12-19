@@ -14,8 +14,9 @@ func unquote(s string) string {
 	return s
 }
 
-// scopeArg returns the lower-cased scope argument (SELF / ALL / <msg_id>)
-// from a SSIP verb's argument list. Defaults to "self" when absent.
+// scopeArg returns the lower-cased scope argument (SELF / ALL / <client_uid>)
+// from a SSIP verb's argument list. Defaults to "self" when absent. STOP and
+// CANCEL use parseCancelScope instead; PAUSE/RESUME still ignore the scope.
 func scopeArg(args []string) string {
 	if len(args) == 0 {
 		return "self"

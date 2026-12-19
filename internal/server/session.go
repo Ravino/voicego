@@ -182,15 +182,6 @@ type session struct {
 	// we suppress duplicate event delivery and recognise CANCEL targets.
 	activeMu   sync.Mutex
 	activeMsgs map[types.MessageID]struct{}
-
-	// admissionMu serialises a SPEAK admission (dispatcher.Enqueue plus the
-	// 225 OK MESSAGE QUEUED reply) against the EventSink callbacks. The
-	// callbacks take this lock before queueing any 701/702/703 frame, so a
-	// message's 225 is always on the writer channel before its first event
-	// even though Enqueue now happens before the 225 is queued. Holding it
-	// only around a non-blocking Enqueue and a non-blocking reply keeps the
-	// callbacks non-blocking in practice.
-	admissionMu sync.Mutex
 }
 
 // writeOp is one unit of serialised work the writer goroutine performs.
@@ -875,30 +866,28 @@ func (s *session) handle(line string) bool {
 			return false
 		}
 	case "STOP":
-		_ = scopeArg(args)
+		kind, uid, code, msg := parseCancelScope(args, s.id)
+		if code != 0 {
+			s.reply(code, msg)
+			break
+		}
 		if dispatch.OrderingOn() {
 			dispatch.TraceOrdering(s.logger, "session.stop_received", 0, "",
-				"client_id", uint64(s.id))
+				"client_id", uint64(s.id), "target", uint64(uid), "scope", int(kind))
 		}
-		s.srv.dispatcher.CancelClient(s.id)
+		s.cancelScope(kind, uid)
 		s.reply(ssip.CodeOKStopped, "OK STOPPED")
 	case "CANCEL":
-		scope := scopeArg(args)
+		kind, uid, code, msg := parseCancelScope(args, s.id)
+		if code != 0 {
+			s.reply(code, msg)
+			break
+		}
 		if dispatch.OrderingOn() {
 			dispatch.TraceOrdering(s.logger, "session.cancel_received", 0, "",
-				"client_id", uint64(s.id), "scope", scope)
+				"client_id", uint64(s.id), "target", uint64(uid), "scope", int(kind))
 		}
-		switch scope {
-		case "all", "self":
-			s.srv.dispatcher.CancelClient(s.id)
-		default:
-			// Treat anything else as self-cancel (CANCEL <msg_id> form
-			// isn't in Phase 1's SSIP scope: the per-message cancel
-			// path requires the dispatcher to expose CancelMessage on
-			// a single triple, which it already does, but the SSIP
-			// argument grammar for per-id cancel is Phase 4 work).
-			s.srv.dispatcher.CancelClient(s.id)
-		}
+		s.cancelScope(kind, uid)
 		s.reply(ssip.CodeOKCancelled, "OK CANCELED")
 	case "PAUSE", "RESUME":
 		// Phase 1D treats PAUSE/RESUME as no-ops at the dispatcher
@@ -930,6 +919,49 @@ func (s *session) handle(line string) bool {
 		s.reply(ssip.CodeErrUnknownCommand, "ERR UNKNOWN COMMAND")
 	}
 	return false
+}
+
+type cancelScopeKind int
+
+const (
+	cancelScopeSelf cancelScopeKind = iota
+	cancelScopeAll
+	cancelScopeClient
+)
+
+// parseCancelScope parses the SSIP STOP/CANCEL scope token: self (default),
+// all, or a numeric CLIENT UID (> 0; not a message id). Invalid tokens return
+// 410 ERR INVALID PARAM; numeric <= 0 returns 406 ERR ID DOESNT EXIST.
+func parseCancelScope(args []string, self types.ClientID) (cancelScopeKind, types.ClientID, int, string) {
+	token := "self"
+	if len(args) > 0 {
+		token = strings.ToLower(args[0])
+	}
+	switch token {
+	case "self":
+		return cancelScopeSelf, self, 0, ""
+	case "all":
+		return cancelScopeAll, 0, 0, ""
+	}
+	uid, err := strconv.ParseInt(token, 10, 64)
+	if err != nil {
+		return cancelScopeSelf, 0, ssip.CodeErrInvalidParameter, "ERR INVALID PARAM"
+	}
+	if uid <= 0 {
+		return cancelScopeSelf, 0, ssip.CodeErrIDNotExist, "ERR ID DOESNT EXIST"
+	}
+	return cancelScopeClient, types.ClientID(uid), 0, ""
+}
+
+func (s *session) cancelScope(kind cancelScopeKind, uid types.ClientID) {
+	switch kind {
+	case cancelScopeAll:
+		s.srv.dispatcher.CancelAll()
+	case cancelScopeClient:
+		s.srv.dispatcher.CancelClient(uid)
+	default:
+		s.srv.dispatcher.CancelClient(s.id)
+	}
 }
 
 // cmdSet processes SET. SPEC §7.5 requires clamping, not rejecting, so
@@ -1461,13 +1493,11 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			Volume: settings.Volume,
 		},
 	}
-	// Enqueue and the 225 OK MESSAGE QUEUED reply are admitted as one unit
-	// under admissionMu: the EventSink callbacks also take admissionMu, so the
-	// worker cannot queue 701 BEGIN / 702 END / 703 CANCELED for this message
-	// before its 225 is on the writer channel (strict FIFO). On Enqueue
-	// failure no 225 is queued and the caller sends the synchronous error
-	// reply; on success 225 is queued while the lock is still held.
-	s.admissionMu.Lock()
+	// The admission callback runs under the worker's queue lock after the
+	// request is admitted and before the worker is woken, so the 225 reply
+	// is on the writer channel before any 701/702/703/error event for this
+	// message can be queued. On Enqueue failure the callback is not called
+	// and the caller sends the synchronous error reply.
 	if dispatch.OrderingOn() {
 		dispatch.TraceOrdering(s.logger, "session.speak_enqueue", msgID, engineName,
 			"client_id", uint64(s.id),
@@ -1475,14 +1505,13 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			"lang", lang,
 			"text_len", len(text))
 	}
-	if err := s.srv.dispatcher.Enqueue(s.ctx, req); err != nil {
-		s.admissionMu.Unlock()
+	if err := s.srv.dispatcher.Enqueue(s.ctx, req, func() {
+		s.srv.metrics.RequestAccepted(opts.verb)
+		s.replyQueued(uint64(msgID))
+	}); err != nil {
 		s.clearActive(msgID)
 		return msgID, err
 	}
-	s.srv.metrics.RequestAccepted(opts.verb)
-	s.replyQueued(uint64(msgID))
-	s.admissionMu.Unlock()
 	return msgID, nil
 }
 
@@ -1980,15 +2009,12 @@ func boolStr(b bool) string {
 // ---- dispatch.EventSink implementation ----
 //
 // Callbacks fire from the triple worker goroutine. They MUST NOT block
-// (DESIGN_PHASE1 §2.3) — each method enqueues a writeOp and returns. They take
-// admissionMu only to serialise against enqueueSpeakOpts' Enqueue + 225
-// admission (both non-blocking), guaranteeing that no 701/702/703 frame for a
-// message can precede its 225 reply.
+// (DESIGN_PHASE1 §2.3) — each method enqueues a writeOp and returns. The 225
+// admission callback runs under the dispatcher's queue lock before the worker
+// is woken, so no 701/702/703 frame for a message can precede its 225 reply.
 
 // OnBegin emits a 701 BEGIN event for msgID.
 func (s *session) OnBegin(msgID types.MessageID) {
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	s.event(ssip.CodeEventBegin, uint64(msgID), uint64(s.id), "")
 }
 
@@ -2000,8 +2026,6 @@ func (s *session) OnBegin(msgID types.MessageID) {
 // (BEGIN before END on the same msg id) is preserved by the single FIFO
 // writer channel; the priority tag is for drop accounting only.
 func (s *session) OnEnd(msgID types.MessageID) {
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}
@@ -2015,8 +2039,6 @@ func (s *session) OnEnd(msgID types.MessageID) {
 // receive an id-carrying 5xx ERR reply). Priority-tagged as critical for drop
 // accounting.
 func (s *session) OnCancel(msgID types.MessageID) {
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}
@@ -2026,8 +2048,6 @@ func (s *session) OnCancel(msgID types.MessageID) {
 
 // OnIndexMark emits a 700 INDEX_MARK event.
 func (s *session) OnIndexMark(msgID types.MessageID, name string) {
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	s.event(ssip.CodeEventIndexMark, uint64(msgID), uint64(s.id), name)
 }
 
@@ -2042,8 +2062,6 @@ func (s *session) OnIndexMark(msgID types.MessageID, name string) {
 // INTERNAL, crash mid-stream, deadline, unknown voice) → 502 ERR INTERNAL. The
 // error cause is always logged.
 func (s *session) OnError(msgID types.MessageID, err error) {
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	if !s.takeActive(msgID) {
 		return
 	}

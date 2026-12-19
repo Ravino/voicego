@@ -146,10 +146,11 @@ func (p *throttledSinkPlugin) Drains() int {
 var _ apisink.Plugin = (*throttledSinkPlugin)(nil)
 
 // concurrentRateSinkPlugin extends the dispatchtest.RateRecordingPlugin model
-// with concurrent-safe Write counting + an explicit "one writer" assertion —
-// every Write here increments an in-flight gauge so we can prove the
-// dispatcher's per-(client,engine,voice) triple worker model NEVER lets two
-// streams race the sink. (Phase 1+2 invariant: one sink writer at a time.)
+// with in-flight Write counting. The per-module Output Arbiter is the single
+// owner of a sink handle, so a Write entry must observe in-flight == 1;
+// MaxConcurrentWrites is asserted <= 1 by the multi-engine stress test.
+// (The JSON-safe mutex below is for this harness's own counters only; it must
+// not hide a dispatcher concurrency bug.)
 type concurrentRateSinkPlugin struct {
 	NameVal string
 
@@ -194,11 +195,9 @@ func (p *concurrentRateSinkPlugin) Open(_ context.Context, cfg apisink.Config) e
 }
 
 func (p *concurrentRateSinkPlugin) Write(_ context.Context, chunk apisink.AudioChunk) error {
-	// Track in-flight Writes so concurrent-sink Writes are observable. The
-	// pkg/api/sink contract says the SINK serialises internally (its own
-	// writer goroutine); the dispatcher does NOT serialise across triple
-	// workers, so MaxConcurrentWrites may legitimately exceed 1. Tests that
-	// care assert on the byte / utterance totals, not on this gauge.
+	// Track in-flight Writes. pkg/api/sink requires a single caller; the
+	// per-module Output Arbiter must keep MaxConcurrentWrites at 1 across all
+	// triple workers/engines sharing the module.
 	now := p.inFlight.Add(1)
 	defer p.inFlight.Add(-1)
 	for {

@@ -269,9 +269,9 @@ min_duration = "100ms"`,
 
 // TestBackpressure_MultiClientSlowSink
 //
-// Multiple clients hit the slow sink concurrently. The shared sink serialises
-// internally; we assert bytes-totals across all clients match the sum of
-// engine emissions, and no SPEAK times out.
+// Multiple clients hit the slow sink concurrently. The per-module Output
+// Arbiter serialises calls to the shared sink; we assert bytes-totals across
+// all clients match the sum of engine emissions, and no SPEAK times out.
 func TestBackpressure_MultiClientSlowSink(t *testing.T) {
 	if testing.Short() {
 		t.Skip("multi-client backpressure runs N SPEAKs against a 30ms/chunk sink")

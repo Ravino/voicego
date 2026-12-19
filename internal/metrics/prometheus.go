@@ -89,6 +89,22 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	fmt.Fprintf(b, "voicegod_sink_opens_total{result=\"ok\"} %d\n", s.SinkOpensOK)
 	fmt.Fprintf(b, "voicegod_sink_opens_total{result=\"fail\"} %d\n", s.SinkOpensFail)
 
+	writeHelpType(b, "voicegod_sink_residual_cancels_total", "counter",
+		"Residual sink Cancel calls issued by an output arbiter.")
+	writeUint(b, "voicegod_sink_residual_cancels_total", s.SinkResidualCancels)
+
+	writeHelpType(b, "voicegod_sink_stuck_events_total", "counter",
+		"Output modules marked stuck after a device op ignored cancellation.")
+	writeUint(b, "voicegod_sink_stuck_events_total", s.SinkStuckEvents)
+
+	writeHelpType(b, "voicegod_preemptions_queued_total", "counter",
+		"Queued requests removed by priority preemption.")
+	writeUint(b, "voicegod_preemptions_queued_total", s.PreemptionsQueued)
+
+	writeHelpType(b, "voicegod_preemptions_active_total", "counter",
+		"Active requests cancelled by priority preemption.")
+	writeUint(b, "voicegod_preemptions_active_total", s.PreemptionsActive)
+
 	writeHelpType(b, "voicegod_audio_bytes_written_total", "counter",
 		"Total PCM bytes successfully written to audio sinks.")
 	writeUint(b, "voicegod_audio_bytes_written_total", s.AudioBytesWritten)

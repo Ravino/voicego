@@ -141,7 +141,8 @@ func startMultiEngineHarness(t *testing.T, defaultEngine string, specs ...stubEn
 // All engines use the same sample FORMAT (s16le); the per-rate variety
 // exercises Variant C (StreamConfigurable resample). Mixing s16le + f32le on
 // one shared sink is a separate, legitimately-rejected case (sample encoding
-// is pinned per Open; only the rate is per-stream — see sinkCache.getOrOpen).
+// is pinned per Open; only the rate is per-stream — see the output arbiter's
+// formatCompatible).
 func TestMultiEngine_ConcurrentSpeakNClients_NoCrossInterleave(t *testing.T) {
 	engines := []stubEngineSpec{
 		{name: "a", load: enginehost.LoadEager, tomlBody: `mode = "silence"
@@ -208,12 +209,13 @@ duration_per_char = "1ms"`},
 		}
 	}
 
-	// Observability: how concurrent did the sink Writes get? The pkg/api/sink
-	// contract says the SINK serialises internally (single writer goroutine);
-	// the dispatcher does NOT serialise per-sink, so >1 is legal and tells us
-	// concurrency reached the sink.
-	t.Logf("multi-engine concurrent: max concurrent sink Writes seen = %d (sink serialises internally per pkg/api/sink contract)",
-		h.sink.MaxConcurrentWrites())
+	// The per-module Output Arbiter serialises device operations across all
+	// triple workers/engines sharing this output module: max concurrent sink
+	// Writes must be exactly 1.
+	if got := h.sink.MaxConcurrentWrites(); got > 1 {
+		t.Errorf("max concurrent sink Writes = %d, want <= 1 (arbiter must serialise per module)", got)
+	}
+	t.Logf("multi-engine concurrent: max concurrent sink Writes seen = %d (want <=1)", h.sink.MaxConcurrentWrites())
 
 	// Goroutine sanity. After all triples have processed and idle-TTL'd or are
 	// idle, NumGoroutine should be close to baseline. Allow generous slack (the

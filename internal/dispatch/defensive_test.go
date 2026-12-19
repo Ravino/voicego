@@ -51,7 +51,7 @@ func newDispatcher1(t *testing.T, engineName string, client *FakeSynthClient, si
 
 // TestSinkCloseErrorDoesNotPanicShutdown wires a sink whose Close returns an
 // error, sends a SPEAK to open the cache entry, then calls Shutdown. Shutdown
-// must NOT propagate the close error.
+// must not panic and surfaces the close error to the caller (and logs it).
 func TestSinkCloseErrorDoesNotPanicShutdown(t *testing.T) {
 	client := &FakeSynthClient{Chunks: dispatchtest.SilenceChunks(1, 2)}
 	router := NewFakeRouter().AddEngine("fake", client)
@@ -81,8 +81,8 @@ func TestSinkCloseErrorDoesNotPanicShutdown(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
-		t.Fatalf("Shutdown returned %v; close error should be logged not surfaced", err)
+	if err := d.Shutdown(ctx); !errors.Is(err, closeErr) {
+		t.Fatalf("Shutdown returned %v; want wrapped close error %v", err, closeErr)
 	}
 }
 
@@ -439,32 +439,33 @@ func TestPriorityPreemptionWithinTriple(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Enqueue 99 IMPORTANT: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
-	// Release TEXT 10's chunk → begin then end for 10.
-	release()
-	if ev := mustEvent(t, events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 10) {
-		t.Fatalf("got %+v want begin 10", ev)
+	// IMPORTANT cancels the active TEXT 10 and preempts queued TEXT 20/21/22;
+	// each gets exactly one 703 and no 701.
+	cancelled := map[types.MessageID]bool{}
+	deadline := time.After(2 * time.Second)
+	for len(cancelled) < 4 {
+		select {
+		case ev := <-events.Ch:
+			if ev.Kind == "cancel" && (ev.MessageID == 10 || ev.MessageID == 20 || ev.MessageID == 21 || ev.MessageID == 22) {
+				cancelled[ev.MessageID] = true
+				continue
+			}
+			if ev.MessageID == 99 {
+				t.Fatalf("event for 99 before preemptions settled: %+v", ev)
+			}
+			t.Fatalf("unexpected event during preemption: %+v", ev)
+		case <-deadline:
+			t.Fatalf("timeout waiting for preemptions, got %v", cancelled)
+		}
 	}
-	if ev := mustEvent(t, events, time.Second); !(ev.Kind == "end" && ev.MessageID == 10) {
-		t.Fatalf("got %+v want end 10", ev)
-	}
-	// IMPORTANT 99 before TEXT 20/21/22.
+	// IMPORTANT 99 before TEXT 20/21/22 (all gone).
 	release()
 	if ev := mustEvent(t, events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 99) {
-		t.Fatalf("got %+v want begin 99 (IMPORTANT preempts queued TEXT)", ev)
+		t.Fatalf("got %+v want begin 99 (IMPORTANT preempts active/queued TEXT)", ev)
 	}
 	if ev := mustEvent(t, events, time.Second); !(ev.Kind == "end" && ev.MessageID == 99) {
 		t.Fatalf("got %+v want end 99", ev)
-	}
-	for _, id := range []types.MessageID{20, 21, 22} {
-		release()
-		if ev := mustEvent(t, events, time.Second); !(ev.Kind == "begin" && ev.MessageID == id) {
-			t.Fatalf("got %+v want begin %d", ev, id)
-		}
-		if ev := mustEvent(t, events, time.Second); !(ev.Kind == "end" && ev.MessageID == id) {
-			t.Fatalf("got %+v want end %d", ev, id)
-		}
 	}
 }
 
