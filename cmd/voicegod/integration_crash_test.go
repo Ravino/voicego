@@ -59,6 +59,7 @@ func startCrashHarness(t *testing.T, fast bool, specs ...stubEngineSpec) *integr
 
 	cfg := enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 10 * time.Second,
 		DrainTimeout:     2 * time.Second,
@@ -634,6 +635,7 @@ min_duration = "10ms"`)
 		{Name: "stub", Load: enginehost.LoadEager, ConfigPath: cfgPath},
 	}
 	cfg := enginehost.Config{
+		RuntimeBase:      shortRuntimeBase(t),
 		HandshakeTimeout: 10 * time.Second,
 		Backoff: []time.Duration{
 			5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond,
