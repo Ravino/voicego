@@ -2,6 +2,7 @@ package server
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	itransport "voicego/internal/transport"
@@ -80,6 +81,10 @@ type boundTransport struct {
 	ln     apitransport.Listener
 	name   string // transport Info().Name, for logs
 	policy Policy
+	// alive is true while the accept loop for this transport is running
+	// (including panic-restarted iterations). Read by Server.Healthy for the
+	// watchdog predicate.
+	alive atomic.Bool
 
 	mu        sync.Mutex
 	active    int            // total live sessions on this transport
