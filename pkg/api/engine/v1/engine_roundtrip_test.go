@@ -196,10 +196,75 @@ func TestRoundtrip_CancelAndEmpty(t *testing.T) {
 	roundtrip(t, &enginev1.ListVoicesRequest{Language: "en"}, &enginev1.ListVoicesRequest{})
 }
 
+func TestRoundtrip_SynthRequest_ParamWave(t *testing.T) {
+	// ProtocolMinor 2 additive fields: pitch_range / cap_let_recogn /
+	// voice_type / kind must survive the wire verbatim.
+	in := &enginev1.SynthRequest{
+		Text:         "hello",
+		Punctuation:  "most",
+		Spelling:     true,
+		PitchRange:   75,
+		CapLetRecogn: "spell",
+		VoiceType:    "female2",
+		Kind:         enginev1.UtteranceKind_UTTERANCE_KIND_SOUND_ICON,
+	}
+	out := roundtrip(t, in, &enginev1.SynthRequest{})
+	if out.GetPitchRange() != 75 || out.GetCapLetRecogn() != "spell" ||
+		out.GetVoiceType() != "female2" ||
+		out.GetKind() != enginev1.UtteranceKind_UTTERANCE_KIND_SOUND_ICON {
+		t.Errorf("param wave fields lost: %+v", out)
+	}
+	// Negative pitch_range (wire -100..100) must round-trip signed.
+	in2 := &enginev1.SynthRequest{PitchRange: -100, Kind: enginev1.UtteranceKind_UTTERANCE_KIND_CHAR}
+	out2 := roundtrip(t, in2, &enginev1.SynthRequest{})
+	if out2.GetPitchRange() != -100 {
+		t.Errorf("pitch_range = %d, want -100", out2.GetPitchRange())
+	}
+}
+
+func TestRoundtrip_CapabilitiesParamBits(t *testing.T) {
+	caps := &enginev1.Capabilities{
+		SupportsCancel:       true,
+		SupportsPunctuation:  true,
+		SupportsCapLetRecogn: true,
+		SupportsPitchRange:   true,
+		SupportsVoiceType:    true,
+		SupportsSpelling:     true,
+	}
+	out := roundtrip(t, caps, &enginev1.Capabilities{})
+	if !out.GetSupportsPunctuation() || !out.GetSupportsCapLetRecogn() ||
+		!out.GetSupportsPitchRange() || !out.GetSupportsVoiceType() ||
+		!out.GetSupportsSpelling() {
+		t.Errorf("capability bits lost: %+v", out)
+	}
+}
+
+func TestUtteranceKindEnumValues(t *testing.T) {
+	// Pin the wire values (ProtocolMinor 2): TEXT=0, CHAR=1, KEY=2, SOUND_ICON=3.
+	cases := []struct {
+		got  enginev1.UtteranceKind
+		want int32
+	}{
+		{enginev1.UtteranceKind_UTTERANCE_KIND_TEXT, 0},
+		{enginev1.UtteranceKind_UTTERANCE_KIND_CHAR, 1},
+		{enginev1.UtteranceKind_UTTERANCE_KIND_KEY, 2},
+		{enginev1.UtteranceKind_UTTERANCE_KIND_SOUND_ICON, 3},
+	}
+	for _, tc := range cases {
+		if int32(tc.got) != tc.want {
+			t.Errorf("UtteranceKind %v = %d, want %d", tc.got, int32(tc.got), tc.want)
+		}
+	}
+}
+
 func TestProtocolConstants(t *testing.T) {
 	// The proto package is voicego.engine.v1, so MAJOR is 1.
 	if enginev1.ProtocolVersion != 1 {
 		t.Errorf("ProtocolVersion = %d, want 1 (proto package is v1)", enginev1.ProtocolVersion)
+	}
+	// ProtocolMinor 2 carries the SSIP per-request parameter wave.
+	if enginev1.ProtocolMinor != 2 {
+		t.Errorf("ProtocolMinor = %d, want 2 (param wave)", enginev1.ProtocolMinor)
 	}
 	if enginev1.MagicCookieKey == "" || enginev1.MagicCookieValue == "" {
 		t.Error("magic cookie key/value must be non-empty")
