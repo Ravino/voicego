@@ -14,9 +14,14 @@ integration (ADR-0003, ADR-0004), latency/bench gates and startup sink prewarm,
 SSIP conformance wave G1/G8/G10/G11/G12/G14 and engine parameter wave
 G2–G6/G13 over ProtocolMinor 2, Go 1.26.12 toolchain upgrade, hybrid PQC mTLS
 negotiation test, deterministic SBOM (`make sbom`), pinned govulncheck
-(`make vuln`), manual PGO workflow (`make pgo`), and GitHub Actions CI
-(`.github/workflows/ci.yml`, validated locally only). This file lists what
-remains.
+(`make vuln`), manual PGO workflow (`make pgo`), GitHub Actions CI
+(`.github/workflows/ci.yml`, validated locally only), and release packaging:
+prebuilt `.deb` + tarball artifacts, `install.sh`, UPX-packed executables,
+bundled piper libraries, packaged configs (`configs/release/`) and systemd
+user units, all-engine graceful exclusion with default-engine fallback,
+`voicegod -version`, `docs/INSTALL.md`, and the GitHub release pipeline
+(`.github/workflows/release.yml`, authored and validated locally only). This
+file lists what remains.
 
 ---
 
@@ -210,14 +215,25 @@ after profiling evidence**:
 
 ## Backlog — packaging, distribution and CI
 
-- Packaging: man pages, shell completion, Debian/RPM/Arch packages, Flatpak,
-  SELinux/AppArmor notes, systemd user vs system units, upgrade tests.
-- CI hardening: run `.github/workflows/ci.yml` on hosted runners; drive
-  `benchstat` in the regression runner (currently optional with a median
-  fallback); schedule `make fuzz-smoke`; live `/live-test` systemd/JACK
-  profiles; confirm the now-blocking CI `govulncheck` job on the first clean
-  hosted run (`make vuln` is clean on the upgraded dependency graph); adopt
-  `testing/synctest` in timer tests now that Go 1.26 is in use.
+Landed (v2.1.0 wave): prebuilt `.deb` and tarball artifacts, tarball
+`install.sh` (per-user/`--system`/uninstall), packaged configs and systemd
+user units, UPX-packed executables, bundled piper libraries, all-engine
+graceful exclusion and default-engine fallback, `voicegod -version`, and
+`docs/INSTALL.md`. Remaining:
+
+- Packaging: man pages, shell completion, RPM/Arch packages, Flatpak,
+  SELinux/AppArmor notes, systemd user vs system units, upgrade tests;
+  arm64 release builds/UPX verification (release CI currently builds amd64
+  only), third-party license/notice staging for bundled piper libraries, and
+  `install.sh --system` custom-prefix handling (see
+  `docs/reports/2026-12-20-reviewer-release-packaging.md`).
+- CI hardening: run `.github/workflows/ci.yml` and
+  `.github/workflows/release.yml` on hosted runners; drive `benchstat` in the
+  regression runner (currently optional with a median fallback); schedule
+  `make fuzz-smoke`; live `/live-test` systemd/JACK profiles; confirm the
+  now-blocking CI `govulncheck` job on the first clean hosted run (`make vuln`
+  is clean on the upgraded dependency graph); adopt `testing/synctest` in
+  timer tests now that Go 1.26 is in use.
 
 ---
 
