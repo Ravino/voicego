@@ -45,8 +45,11 @@ Orca's environment before launching it.
   `getVoiceFamilies`, `getOutputModule`, `setOutputModule`,
   `updateCapitalizationStyle`, `updatePunctuationLevel`, etc.
 - Orca 48.1's SSML helper is `SSML.markupText`, not `markup_text`.
-- `voicegofactory.py` fails its import loudly if this Orca API is absent, so
-  a future Orca rename does not silently misbehave.
+- `voicegofactory.py` raises `ImportError` at import time when this Orca API
+  is absent (for example on a different Orca release), so a future Orca
+  rename does not silently misbehave. `orca-customizations.py` catches that
+  error so Orca still starts with its stock speech system rather than
+  failing; the VoiceGo entry is then simply not registered.
 
 ## Socket path and autospawn
 
@@ -58,6 +61,13 @@ speech-dispatcher spawn on VoiceGo's socket. Address selection:
 1. `VOICEGO_SOCKET` — a path or full SSIP address (`unix_socket:/path`);
 2. else `SPEECHD_ADDRESS` — standard libspeechd address;
 3. else `unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock`.
+
+The default is the canonical nested path used by `configs/voicego.toml.example`
+and `contrib/systemd/voicegod.socket`. Gorca's own default is the flat
+`$XDG_RUNTIME_DIR/voicego.sock`; the two defaults differ. When both clients
+share one daemon, start Gorca with
+`--voicego-socket=$XDG_RUNTIME_DIR/voicego/voicego.sock` (or point this add-on
+at the flat path with `VOICEGO_SOCKET`).
 
 Set the path explicitly if voicegod listens elsewhere:
 
@@ -76,22 +86,36 @@ and disable upstream autospawn — see `contrib/systemd/README.md`
 If you do not want the add-on, Orca 48.1's own `speechdispatcherfactory` can
 talk to VoiceGo over `SPEECHD_ADDRESS` once autospawn is disabled
 (`DisableAutoSpawn` or `SPEECHD_CMD=/bin/false`). That path works for basic
-speech and SSML marks but inherits the core SSIP gaps listed in the platform
-report (async error framing, notification subscriptions, CANCEL/STOP scope,
-punctuation/caps applied by engines, etc.).
+speech and SSML marks; the remaining wire differences are listed in
+[`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md) (for example,
+notifications default off, `BLOCK` and `PAUSE`/`RESUME` are ack-only, and full
+`HISTORY` is deferred).
 
-## Known core-side limitations (pending go-engineer work)
+## Known limitations
 
-- VoiceGo currently matches language tags case-sensitively; the add-on
-  lower-cases tags it sends (`en-US` -> `en-us`), but stock clients may still
-  send mixed-case tags.
-- `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`, `PAUSE`/
-  `RESUME`, `BLOCK`, `CANCEL ALL`/`STOP ALL` are accepted but not fully
-  applied/passed to engines; `SET NOTIFICATION` is acked but not enforced.
-- `say_all` progress depends on VoiceGo emitting `225` before `700`/`701`/
-  `702` and on mark handling (core Sprint 0/1 items).
-- PipeWire/Pulse native sinks and JACK server-restart recovery are not yet
-  implemented; ALSA-default and direct JACK2 are the available sinks.
+- **No native PipeWire/Pulse sink.** The available sinks are `alsa`, `jack2`
+  and `null`. On a PipeWire desktop use
+  [`configs/outputs/alsa-pipewire.toml`](../../configs/outputs/alsa-pipewire.toml)
+  (`device = "pipewire"` through `pipewire-alsa`) to follow the WirePlumber
+  default sink; see [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md) §4 for
+  sink setup and routing.
+- **No live Orca session in the automated gate.** The add-on is checked
+  structurally against Debian 13's Orca 48.1 API, and the SSIP paths are
+  covered by the raw-frame and libspeechd conformance tests.
+- **Deferred SSIP features** (not required for basic Orca speech, and shared
+  with stock clients): `BLOCK` grouping (`332` gating) and behavioural
+  `PAUSE`/`RESUME` (`704`/`705` events) are accepted but ack-only; full
+  `HISTORY` is unimplemented. Language-tag normalization, notification
+  subscriptions (default off), `STOP`/`CANCEL` scopes (`self`/`all`/client
+  UID), `PUNCTUATION`/`CAP_LET_RECOGN`/`PITCH_RANGE`/`VOICE_TYPE` (forwarded
+  via engine protocol minor 2), `225`-before-event ordering and the `X-*`
+  extension verbs are implemented. See
+  [`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md),
+  [`SSIP_VERBS.md`](../../SSIP_VERBS.md), and
+  [ADR-0002](../../docs/adr/0002-bounded-priority-queue.md).
+- **JACK recovery** from server loss or sample-rate changes is implemented by
+  the output arbiter ([ADR-0006](../../docs/adr/0006-sink-device-events.md));
+  ALSA detects unplug through `Write`/`Drain` errors only (no hotplug events).
 
 ## Uninstall
 
