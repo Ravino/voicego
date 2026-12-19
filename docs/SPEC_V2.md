@@ -1,19 +1,44 @@
 # voicego v2 — Specification (engine plugin wire + lifecycle)
 
-**Status:** detailed wire/lifecycle specification for the v2 engine-plugin pivot.
-DOC ONLY — no code, no committed `.proto`, no Go in this document. The proto
-blocks below are **illustrative** (they pin field numbers, types, and semantics
-the implementation must honour) but are NOT a committed schema; the canonical
-`engine.proto` is produced in implementation sub-phase 4.2.
+**Status:** detailed wire/lifecycle specification for the v2 engine-plugin pivot,
+**implemented** in the current tree (v2.0.x and the 2026-12 supervision /
+conformance waves). The canonical proto is
+`pkg/api/engine/v1/engine.proto`; the proto blocks below are illustrative and
+pin field numbers, types and semantics the implementation honours.
+
+**Implementation status (2026-12-20):** the engine-plugin architecture, config
+split, supervisor lifecycle, crash policy, catalogs, stub engine and error
+model are implemented. Additional implemented changes since this spec was
+written:
+
+- **Engine ProtocolMinor 2 (parameter wave G2–G6, G13):** `SynthRequest` fields
+  11–14 + `UtteranceKind`, `Capabilities` fields 7–11, host minor-gating and
+  minor-1 `CHAR`/`KEY "space"` restoration (`docs/ENGINE_CONTRACT.md` §8b).
+- **SSIP conformance wave (server items G1, G8, G10, G11, G12, G14):**
+  `SET NOTIFICATION` (default off, failure safety exception); shared
+  `self`/`all`/client-UID scope grammar with active-only `STOP` and
+  active+queued `CANCEL`; canonical upstream reply codes by default
+  (`[ssip] reply_code_profile = "legacy"` for the historical 4xx family);
+  language-tag normalization; `LIST SYNTHESIS_VOICES` filters; empty SPEAK
+  `227`; `GET OUTPUT_MODULE`; `CHAR`/`KEY`/`SOUND_ICON` kinds. **Deferred:**
+  `BLOCK` grouping and `332` in-block errors (G7 — ack-only), behavioural
+  `PAUSE`/`RESUME` and `704`/`705` events (G9 — ack-only), full `HISTORY`
+  (`380`). See `SSIP_VERBS.md` and `docs/WIRE_DIVERGENCES.md`.
+- **Dispatch/sink/supervision:** bounded per-triple queue with aging and
+  preemption (ADR-0002); per-module Output Arbiter, sink diagnostics and
+  optional device events (ADR-0001, ADR-0006); plugin process lifecycle and
+  shutdown budgets (ADR-0003); systemd readiness/watchdog/socket activation
+  (ADR-0004); zero-downtime handoff is a non-goal (ADR-0005); startup sink
+  prewarm `[server].sink_prewarm` default `true` with metrics.
 
 **Basis (do not contradict):** `docs/ARCHITECTURE_V2.md` is the APPROVED
 architecture; this document elaborates it, it does not re-decide it. The SSIP
 wire (`SPEC.md`, `SSIP_VERBS.md`, `TRANSPORTS.md`, `BINARY_SSIP.md`,
-`MTLS_SETUP.md`) is FROZEN for Orca compatibility — the plugin layer specified
-here sits strictly BELOW SSIP and changes no client-visible byte. The Phase 2
-sink behaviour is FROZEN — this document specifies the ENGINE-plugin + supervisor
-+ config layer and references the per-chunk-rate → sink-resample contract, but
-does not respec sink internals. Branch `voicego-v2`.
+`MTLS_SETUP.md`) is frozen for stock-client compatibility, with documented
+divergences in `docs/WIRE_DIVERGENCES.md` — the plugin layer specified here
+sits strictly BELOW SSIP. The Phase 2 sink behaviour is preserved — this
+document specifies the ENGINE-plugin + supervisor + config layer and references
+the per-chunk-rate → sink-resample contract, but does not respec sink internals.
 
 ---
 
@@ -624,8 +649,8 @@ spawn, not at boot.
 
 **Failure on first lazy spawn:** if a lazy engine fails handshake/Validate at
 first use, it goes to EXCLUDED (not boot-fatal — the server is already up serving
-other engines, so the warn-and-exclude policy §7.1 applies regardless of the
-`strict`/`warn` setting that governed boot). The triggering SPEAK fails as a post-admission
+other engines, so the warn-and-exclude policy §7.1 applies; the `strict` token
+is accepted by config validation but not enforced yet). The triggering SPEAK fails as a post-admission
 failure per §1.6 (`703 CANCELED` on text, id-carrying `502 ERR INTERNAL` on
 binary framing); a triggering `SET` already returned `216`, so the failure
 surfaces on the subsequent SPEAK. The zero-engines-fatal rule (§5.3, D-V2-3) is a **boot** rule;
@@ -656,6 +681,19 @@ host shutdown completes when all reach exit-or-killed. The in-process sink is
 closed AFTER all engine streams have stopped (the sink is downstream of the
 engines).
 
+**Implemented supervision details (ADR-0003, ADR-0004):** plugin children are
+started on a pinned launcher thread with `Pdeathsig=SIGKILL`, `Setpgid` and a
+2 s `WaitDelay`; teardown bounds drain (`DrainTimeout`, 5 s), `Shutdown` RPC
+(3 s) and kill (`KillTimeout`, 3 s), escalating to a group SIGKILL when needed.
+The overall daemon shutdown uses `-shutdown-grace` (default 5 s) with per-phase
+budgets (session drain 20%, dispatcher 40% reserving 35% engine + sink
+reserve, engine shutdown, sink close, auxiliary), not the older fixed ~5 s +
+~3 s deadlines above. Restart backoff is 1/2/4/8/16 s (max 5, then `DEAD`);
+the attempt budget resets only after the engine stays READY for
+`StableResetAfter` (default 60 s). Crash causes are classified as
+`exit`/`health`/`wedge`/`spawn`; health checks are context-bounded (default 1 s
+interval/timeout). See ADR-0003 for the exact contract.
+
 ---
 
 ## 4. Plugin discovery + handshake + version negotiation
@@ -676,9 +714,9 @@ engines).
   a build tree while the packaged engines still resolve from FHS.
 - The supervisor scans the resolved dirs for executable files matching
   `voicego-engine-*`, extracts `<name>` from the suffix, and applies the
-  per-engine `enabled` filter (§5.1 — `[engines.<name>].enabled`). A binary present
-  but not enabled (or with no `[engines.<name>]` section) is skipped (logged at
-  debug).
+  per-engine `enabled` filter (§5.1 — the `[[engines.engine]]` entry's
+  `enabled`). A binary present but not enabled (or with no matching
+  `[[engines.engine]]` entry) is skipped (logged at debug).
 - Discovery is **boot-time only** (no runtime hot-add; SPEC §11 OPEN-5 deferred
   hot-reload to "v2" meaning a later increment — config change ⇒ restart
   `voicegod`). A binary appearing in the dir after boot is not picked up until
@@ -699,9 +737,11 @@ unrelated binary:
   `ProtocolVersion`, giving a first-line breaking-change guard before any RPC.
 - gRPC mode is selected (not net/rpc) so the streaming `Synthesize` is available.
 - Alongside the magic cookie, the host sets **`VOICEGO_PLUGIN_CONFIG`** in the
-  spawned plugin's env (the `config` path from `[engines.<name>]`, §5.1). The
-  plugin reads + parses its own config from this path BEFORE completing the
-  handshake (§4.6).
+  spawned plugin's env (the `config` path from the matching
+  `[[engines.engine]]` entry, §5.1). The plugin reads + parses its own config
+  from this path BEFORE completing the handshake (§4.6). The child env is
+  sanitized (systemd activation/notify variables and host `PLUGIN_*` variables
+  stripped, ADR-0003).
 
 ### 4.3 Two-layer addressing (no confusion with SSIP)
 
@@ -764,16 +804,18 @@ The plugin's own config reaches it **out of band, before any RPC**, via the env
 var `VOICEGO_PLUGIN_CONFIG`:
 
 1. At spawn (§4.2) the supervisor sets `VOICEGO_PLUGIN_CONFIG=<config path>` in
-   the plugin process env — the path is the `config` key from `[engines.<name>]`
-   (§5.1). voicegod has not opened that file and does not know its contents.
+   the plugin process env — the path is the `config` key from the matching
+   `[[engines.engine]]` entry (§5.1). voicegod has not opened that file and
+   does not know its contents.
 2. The plugin reads + parses its own TOML with a standard parser, validates it,
    and **initialises its TTS library** (load data files, init onnx session, etc.).
 3. Only then does the plugin complete the go-plugin gRPC handshake — reporting
    ready, or failing with an error if init failed.
 4. **Init failures surface via the handshake error** (the process exits / never
-   serves → the supervisor sees a failed handshake → EXCLUDED/CRASHED per
-   `[engines].validate`) **or via a failing `GetInfo`/`Validate`** (§7) once the
-   handshake completes but the engine knows it cannot synthesize.
+   serves → the supervisor sees a failed handshake → EXCLUDED/CRASHED per the
+   entry's `validate` policy; warn-and-exclude is the wired default, §5.1/§7.1)
+   **or via a failing `GetInfo`/`Validate`** (§7) once the handshake completes
+   but the engine knows it cannot synthesize.
 
 There is **no gRPC unary `Init` RPC** in the `EngineService` contract (§1.2).
 Rationale: env-var delivery is simpler, keeps voicegod entirely out of the
@@ -820,60 +862,102 @@ semantics:
   Phase 1/2 allowed, but D6 single-global-sink governs at runtime).
 
 The Phase 1/2 `[[include.speech]]` mechanism (which pointed at in-process engine
-config files) is **replaced** by `[engines]` + per-engine `[engines.<name>]`
-sections, because engines are no longer compiled-in packages with bundled config
-files — they are discovered binaries with their own external config.
+config files) is **replaced** by `[engines]` + `[[engines.engine]]` entries,
+because engines are no longer compiled-in packages with bundled config files —
+they are discovered binaries with their own external config.
 `[[include.output]]` for sinks is **retained** (sinks stay in-process). This is
 the one operator-visible config break, covered by migration (§8).
 
 ### 5.1 Schema (`voicegod.toml`)
 
+The current root schema (see `docs/CONFIG.md` for the full reference and
+`configs/voicego.toml.example` for an annotated sample):
+
 ```toml
 [server]
-socket    = "/run/voicegod.sock"
+# socket is legacy; [transports.*] is authoritative when present
 log_level = "info"
+queue_size = 64
+sink_open_timeout_ms = 1500
+pprof_addr = ""
+metrics_interval = "60s"
+sink_prewarm = true
+sink_prewarm_rate_hz = 22050
 
-[sink]
-default = "alsa"
-device  = "default"
+[transports.unix]
+enabled = true
+path = "$XDG_RUNTIME_DIR/voicego/voicego.sock"
+mtls_enabled = false
+
+[transports.tcp]
+enabled = false
+host = "127.0.0.1"
+port = 6560
+plain_allowed = "loopback_only"
+
+[ssip]
+reply_code_profile = "upstream"        # "legacy" keeps the historical 4xx family
+
+[ssip.limits]
+max_connections = 1000
+max_connections_per_client = 10
+max_frame_size = 1048576
+
+[defaults]
+engine = "espeak-ng"
+language = "en"
+voice = "en"
+output_module = "alsa"
 
 [engines]
 plugin_dir = "/usr/libexec/voicego"   # override; PREPENDS the default FHS search order (§4.1, D-V2-2)
 
-[engines.espeak-ng]
-enabled = true
-load    = "eager"                      # default
-config  = "/etc/voicego/engines/espeak-ng.toml"
+[[engines.engine]]
+name     = "espeak-ng"
+enabled  = true
+load     = "eager"                      # default
+config   = "/etc/voicego/engines/espeak-ng.toml"
+validate = "warn"                       # schema accepts warn|strict; only warn is wired today
 
-[engines.rhvoice]
+[[engines.engine]]
+name    = "rhvoice"
 enabled = true
 load    = "eager"
 config  = "/etc/voicego/engines/rhvoice.toml"
 
-[engines.piper]
-enabled = false
+[[engines.engine]]
+name    = "piper"
+enabled = true
 load    = "lazy"
 config  = "/etc/voicego/engines/piper.toml"
+
+[[include.output]]
+path = "/etc/voicego/outputs/alsa.toml"
 ```
 
-Per-engine keys in `voicegod.toml` (this is the **complete** set voicegod
-understands per engine):
+Per-engine keys in each `[[engines.engine]]` entry (this is the **complete**
+set voicegod understands per engine):
 
 | Key | Meaning |
 |---|---|
+| `name` | required; matches `<name>` in `voicego-engine-<name>`; must be unique. |
 | `enabled` | bool — include this engine at all. A disabled engine is not spawned and not catalogued. |
 | `load` | `"eager"` (default) — spawn + validate at boot; `"lazy"` — register at boot, spawn on first use (§3, R4). |
-| `config` | path to the plugin's OWN config file. voicegod passes this path to the plugin via `VOICEGO_PLUGIN_CONFIG` (§4.6) and **never parses it**. |
+| `config` | path to the plugin's OWN config file. voicegod passes this path to the plugin via `VOICEGO_PLUGIN_CONFIG` (§4.6) and **never parses it**. Required and readable for an enabled entry. |
+| `validate` | `"warn"` (default) or `"strict"`. The token is schema-validated, but only warn-and-exclude is wired in the current tree; `strict` boot-fatal semantics remain a pending implementation (documented in `docs/CONFIG.md`). |
 
-`[engines].validate` (the cascade policy) defaults to **warn-and-exclude**
-(D-V2-3, §12): a plugin that fails `Validate`/handshake is excluded + logged, the
-rest serve — consistent with the v2 crash-isolation philosophy — **but boot is
-FATAL if ZERO engines end up available** (voicegod cannot start with no engine).
+The cascade policy defaults to **warn-and-exclude** (D-V2-3, §12): a plugin
+that fails `Validate`/handshake is excluded + logged, the rest serve —
+consistent with the v2 crash-isolation philosophy — **but boot is FATAL if
+ZERO engines end up available** (voicegod cannot start with no engine).
 
-> The `[server]`, `[sink]`, `[defaults]`, `[[include.output]]` (sinks), and
-> `[transports.*]`/`[ssip.*]`/`[mtls.*]` tables keep their Phase 1/2 / Phase 3
-> shape and semantics (`TRANSPORTS.md`, `MTLS_SETUP.md`). `[sink].default` /
-> `[sink].device` are the in-process sink selection; only the engine layer is new.
+> `[server]`, `[transports.*]`, `[ssip]`/`[ssip.limits]`, `[mtls]`,
+> `[defaults]` and `[[include.output]]` keep their documented shape and
+> semantics (`TRANSPORTS.md`, `MTLS_SETUP.md`, `docs/CONFIG.md`). The legacy
+> `[server].socket` synthesises an enabled `transports.unix` only when no
+> `[transports.*]` section is loaded. Sinks are selected by
+> `[defaults].output_module` + `[[include.output]]` (there is no `[sink]`
+> table in the current schema). Unknown root keys are rejected at load.
 
 ### 5.2 Responsibility split (who parses what)
 
@@ -892,8 +976,8 @@ This is the load-bearing rule of the v2 config model:
   data dir, piper `voices_dir`/`provider`/voice models, default voice, …). The
   plugin reads it via `VOICEGO_PLUGIN_CONFIG` with a standard TOML parser,
   validates it itself, and surfaces failures through the handshake error or a
-  failing `Validate` (§7) so the cascade can exclude/fatal it per
-  `[engines].validate`.
+  failing `Validate` (§7) so the cascade excludes it (warn-and-exclude; the
+  per-entry `validate = "strict"` token is accepted but not yet enforced).
 
 Because the plugin reads its own config from an env var, it is also independently
 runnable for debugging (§4.6, §9.2):
@@ -908,7 +992,8 @@ Preserves SPEC §7.4 intent over the plugin boundary:
 
 - `[defaults].engine` must resolve to an enabled, discovered engine. If that
   engine is **eager**, it must also be handshake-OK + Validate-OK at boot → else
-  it is excluded per `[engines].validate` (warn-and-exclude default, D-V2-3).
+  it is excluded per the entry's `validate` policy (warn-and-exclude default,
+  D-V2-3; see the §5.1 note on `strict`).
   Because the default engine being missing is severe, if the configured
   `[defaults].engine` ends up excluded, voicegod falls back to any other
   available engine and logs a warning; only if **no** engine is available is boot
@@ -943,8 +1028,16 @@ Preserves SPEC §7.4 intent over the plugin boundary:
 - **Detection:** go-plugin reports a lost connection / process exit / panic. The
   supervisor moves the plugin to CRASHED (§3) regardless of which state it was in.
 - **Backoff:** exponential — restart attempts at **1 s, 2 s, 4 s, 8 s, 16 s**,
-  **max 5 attempts**. The backoff timer is per-plugin; a successful handshake +
-  catalog re-cache resets the attempt counter to 0.
+  **max 5 attempts**. The backoff timer is per-plugin. The attempt counter is
+  **not** reset by a successful handshake/catalog re-cache; it resets to 0 only
+  after the respawned engine stays `READY` for `StableResetAfter` (default
+  60 s), so a crash-looping engine still reaches `DEAD`. Initial successful
+  boot resets the counter.
+- **Detection and containment (ADR-0003):** crash causes are classified as
+  `exit`, `health`, `wedge`, or `spawn`; health checks are bounded by
+  `HealthInterval`/`HealthPingTimeout` (default 1 s); a bounded `Kill`
+  escalates to a process-group `SIGKILL` after `KillTimeout` (default 3 s);
+  children run with `Pdeathsig=SIGKILL`, `Setpgid`, and a sanitized env.
 - **Mark dead:** after the 5th failed restart, the plugin → DEAD: a **critical**
   slog line (`engine=<name> state=dead attempts=5 last_err=...`), and the engine
   is removed from the live routing set (but kept in the catalog, §7.6).
@@ -1006,17 +1099,20 @@ message ValidationResult {
 }
 ```
 
-A plugin failing `Validate` (or any of GetInfo/ListVoices) is handled per
-`[engines].validate`:
+A plugin failing `Validate` (or any of GetInfo/ListVoices) is handled per the
+entry's `validate` setting (default `warn`; see the §5.1 implementation note on
+`strict`):
 
-- `warn` (**DEFAULT**, D-V2-3) → **exclude + WARN**, keep booting other engines
-  (graceful — partial speech beats no speech on an a11y appliance, and it is
-  consistent with the v2 crash-isolation philosophy: one bad engine never bricks
-  the server).
-- `strict` → **fatal at boot** (a misconfigured engine is treated as an operator
-  error to fix; fail fast). Opt-in.
+- `warn` (**DEFAULT**, D-V2-3; the only policy wired in the current tree) →
+  **exclude + WARN**, keep booting other engines (graceful — partial speech
+  beats no speech on an a11y appliance, and it is consistent with the v2
+  crash-isolation philosophy: one bad engine never bricks the server).
+- `strict` → intended **fatal at boot** (a misconfigured engine is treated as
+  an operator error to fix). The token is accepted and schema-validated, but
+  strict boot-fatal enforcement is **not wired yet**; current behaviour is
+  warn-and-exclude.
 
-**Regardless of `warn`/`strict`, boot is FATAL if ZERO engines end up available**
+**Regardless of the policy, boot is FATAL if ZERO engines end up available**
 (D-V2-3, §5.3): `voicegod` will not start a server that can never speak. So
 `warn` excludes the failures and proceeds *unless* it excluded everything, in
 which case boot fails loud.
@@ -1050,15 +1146,13 @@ Phase 3 behaviour where the module-name space is the engine space.)
 ### 7.5 LIST SYNTHESIS_VOICES / LIST VOICES (FROZEN codes 249 / 247)
 
 The voice catalog for the current/selected engine, rendered in the FROZEN
-`249`/`247` formats, sourced from the cached `ListVoices`.
-
-> Note: on branch `voicego-v2` the LIST verbs currently return `500 ERR NOT
-> IMPLEMENTED` (`internal/server/session.go:925` `cmdList`) and `codes.go` defines
-> X- codes only through `281`. The 282/283/284 and 249/247/250 codes+formats are
-> treated as FROZEN per the SPEC_V2 brief (Phase 3 Orca-compat wire). The gap
-> between that brief and the code on this branch is flagged in §12 (D-V2-6) —
-> SPEC_V2 specifies aggregation against those codes; whoever implements must
-> confirm the codes are landed (Phase 3.8) before wiring the aggregation.
+`249`/`247` formats, sourced from the cached `ListVoices`. Implemented:
+`LIST SYNTHESIS_VOICES [language [variant]]` accepts optional case-insensitive
+language (with primary-tag fallback) and variant filters, emits canonical
+language tags and `none` for empty fields, and still emits the `249` terminator
+on an empty match (see `SSIP_VERBS.md` §3). Single-argument `X-VOICES en_US`
+underscore tags are not normalized in the current implementation (use
+`en-US` or the two-argument form).
 
 ### 7.6 Catalog caching strategy
 
@@ -1125,7 +1219,7 @@ There are no real v1 operators yet, so this is light — a checklist, not a tool
 **Config changes:**
 
 - Remove `[[include.speech]]` entries (in-process engine configs). Add
-  `[engines]` + per-engine `[engines.<name>]` sections (§5.1) with `enabled`,
+  `[engines]` + `[[engines.engine]]` entries (§5.1) with `name`, `enabled`,
   `load` (eager/lazy), and `config` (path to the plugin's own config file).
 - Create each plugin's own config file at the `config` path (e.g.
   `/etc/voicego/engines/espeak-ng.toml`). Its schema is owned by the plugin author
@@ -1145,18 +1239,26 @@ There are no real v1 operators yet, so this is light — a checklist, not a tool
 - `voicegod` itself **no longer links any TTS library** (the espeak/espeak-ng
   build-tag mutex is GONE; sink build tags `alsa_real`/`jack_real` REMAIN —
   sinks are still in-process CGO).
-- **systemd:** `voicegod.service` is unchanged in shape (still one long-running
-  unit); it now spawns plugin subprocesses as children. The plugin dir must be
+- **systemd:** there is still one service unit, and it spawns plugin
+  subprocesses as children (no per-engine units). The unit is now `Type=notify`
+  with readiness/watchdog, optional `voicegod.socket` activation,
+  `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004;
+  `contrib/systemd/README.md`, `docs/DEPLOYMENT.md`). The plugin dir must be
   readable/executable, and each engine's `config` path readable, by the service
-  user (voicegod injects that path as `VOICEGO_PLUGIN_CONFIG` into the child env,
-  §4.6 — operators need not set it manually). No separate units per engine
-  (go-plugin manages the children's lifecycle, not systemd). Document the plugin
-  dir, the per-engine config files, and the `+N binaries` in `DEPLOYMENT.md`
-  (4.14).
+  user (voicegod injects that path as `VOICEGO_PLUGIN_CONFIG` into the child
+  env, §4.6 — operators need not set it manually). Plugin sockets live under
+  `$XDG_RUNTIME_DIR/voicego/plugins` (or a `/tmp/voicego-<uid>` fallback), and
+  engine children run with `Pdeathsig` + their own process group and a sanitized
+  environment (ADR-0003).
 
-**Behavioural changes visible to operators:** none on the SSIP wire (Orca/spd-say
-unaffected). A per-engine crash now degrades to "that engine unavailable" instead
-of taking down the server (improvement, §6).
+**Behavioural changes visible to operators:** the SSIP wire remains compatible
+for stock clients, with documented divergences in `docs/WIRE_DIVERGENCES.md`
+(including the additive `503 ERR ENGINE_DEAD`, canonical upstream reply-code
+defaults via `[ssip] reply_code_profile`, notifications default off, scoped
+`STOP`/`CANCEL`, and minor-2 engine parameters; `BLOCK` and behavioural
+`PAUSE`/`RESUME` remain deferred). A per-engine crash now degrades to "that
+engine unavailable" instead of taking down the server (improvement, §6).
+Restarts do not migrate live connections or in-flight speech (ADR-0005).
 
 ---
 
@@ -1259,9 +1361,10 @@ expected to add ≈ hundreds of µs (local socket, no TLS on Layer 2).
 
 `voicego-engine-stub` (binary name `voicego-engine-stub`) implements
 `EngineService` fully, links no TTS lib, and is driven by **its own config file**
-(read via `VOICEGO_PLUGIN_CONFIG`, §4.6 — the path is set by `[engines.stub].config`
-in a test's `voicegod.toml`, or directly in a standalone run) so a test can dial
-in a scenario. Behaviours (keys in the stub's config file):
+(read via `VOICEGO_PLUGIN_CONFIG`, §4.6 — the path is set by the
+`[[engines.engine]]` entry in a test's `voicegod.toml`, or directly in a
+standalone run) so a test can dial in a scenario. Behaviours (keys in the stub's
+config file):
 
 | Option (stub config file) | Effect |
 |---|---|
@@ -1270,8 +1373,8 @@ in a scenario. Behaviours (keys in the stub's config file):
 | `mode = "crash_on_init"` | panic during config-read/handshake/`GetInfo` → exercises HANDSHAKING → EXCLUDED/CRASHED. |
 | `mode = "slow_synth"`, `first_chunk_delay = "500ms"` | delays first chunk → exercises deadline/latency paths and backpressure. |
 | `mode = "error_synth"`, `error_code = "INTERNAL"` | returns the named gRPC status → exercises §1.6 error mapping to SSIP post-admission failure (`703 CANCELED` on text, id-carrying `502 ERR INTERNAL` on binary framing). |
-| `mode = "validate_fail"` | `Validate` returns `valid=false` → exercises cascade exclude/fatal (§7.1) under both `warn` and `strict`. |
-| `load = "lazy"` (set in `[engines.stub]`, not the stub's own file) | exercises the REGISTERED → first-spawn path (§3.1) and lazy catalog representation (§7.7); first SPEAK pays the spawn. |
+| `mode = "validate_fail"` | `Validate` returns `valid=false` → exercises cascade exclude (§7.1) under the wired `warn` policy (the `strict` token is accepted by config validation but not enforced yet). |
+| `load = "lazy"` (set in the `[[engines.engine]]` entry, not the stub's own file) | exercises the REGISTERED → first-spawn path (§3.1) and lazy catalog representation (§7.7); first SPEAK pays the spawn. |
 | `crash_marker = "<path>"` (+ optional `crash_after = "<dur>"`) | filesystem-marker realisation of the §11 "force the stub to keep crashing → DEAD" scenario, deterministic and config-only (no out-of-band process killing). First spawn: marker absent → process creates the marker, reaches READY, exits after `crash_after` (default `50ms`). Every respawn: marker present → process exits immediately (failed handshake). After the supervisor's 5 failed restarts the engine → DEAD, exercising post-admission `503 ERR ENGINE_DEAD` on a subsequent SPEAK (id-carrying on binary framing, `703 CANCELED` on text; §1.6, §6, §7.6). Source: `cmd/voicego-engine-stub/config.go` `CrashMarker` / `CrashAfter`. |
 | `sample_rate = 24000` (or `16000`, `22050`) | emits at a configurable rate → exercises the per-chunk-rate → sink-resample contract (§2.1) across the rates the real engines use (rhvoice 24000, piper 16000/22050, espeak-ng 22050). |
 | `format = "f32le"` | emits F32LE → exercises §1.4 format handling end-to-end (piper's native float path). |
@@ -1307,11 +1410,15 @@ this document. They are retained here as a decision log.
   shadow one packaged engine from a build tree while the rest still resolve from
   FHS (§4.1).
 
-- **D-V2-3 — `[engines].validate` default = WARN-AND-EXCLUDE, but FATAL if zero
+- **D-V2-3 — per-entry `validate` default = WARN-AND-EXCLUDE, but FATAL if zero
   engines. RESOLVED.** A plugin failing `Validate`/handshake is excluded + logged
-  and the rest serve (consistent with v2 crash-isolation); `strict` (boot-fatal on
-  any failure) is opt-in. Boot is FATAL only if ZERO engines end up available —
-  voicegod cannot start with no engine (§5.1, §5.3, §7.1).
+  and the rest serve (consistent with v2 crash-isolation); `strict` (intended
+  boot-fatal on any failure) is opt-in in the schema. Implementation status
+  (2026-12-20): the per-entry `[[engines.engine]].validate` token is accepted
+  and validated, but only warn-and-exclude is wired today — strict boot-fatal
+  semantics remain unimplemented (`docs/CONFIG.md` says the same). Boot is
+  FATAL only if ZERO engines end up available — voicegod cannot start with no
+  engine (§5.1, §5.3, §7.1).
 
 - **D-V2-4 — InitConfig delivery = ENV VAR. RESOLVED.** The plugin's config path
   is passed at spawn via `VOICEGO_PLUGIN_CONFIG=<path>`; the plugin reads + parses
@@ -1336,22 +1443,24 @@ this document. They are retained here as a decision log.
   on a binary-framing client that branches on the leading `5` — mirroring how
   282/283/284 were added additively (§1.6, §6, §7.6).
 
-- **D-V2-6 — FROZEN X-/LIST codes RE-IMPLEMENTED on `voicego-v2` from the
-  `pre-pivot-snapshot` reference. RESOLVED.** The X-ENGINES/X-LANGUAGES/X-VOICES
-  (282/283/284) + LIST OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (250/249/247)
-  codes and wire formats from the Phase-4-monolithic work on branch
-  `pre-pivot-snapshot` are the **authoritative reference**. They are NOT already
-  present on `voicego-v2` (`codes.go` here stops at 281; `cmdList` is a 500-stub),
-  so 4.11 RE-IMPLEMENTS them on this branch against that reference. §7 targets
-  those codes/formats as the implementation goal for 4.4/4.11 (§7.4, §7.5).
+- **D-V2-6 — FROZEN X-/LIST codes RE-IMPLEMENTED from the
+  `pre-pivot-snapshot` reference. RESOLVED and LANDED.** The
+  X-ENGINES/X-LANGUAGES/X-VOICES (282/283/284) + LIST
+  OUTPUT_MODULES/SYNTHESIS_VOICES/LANGUAGES (250/249/247) codes and wire formats
+  from the Phase-4-monolithic work on branch `pre-pivot-snapshot` are the
+  **authoritative reference**. They are implemented against that reference in
+  `internal/server` (the earlier `voicego-v2` state where `codes.go` stopped at
+  281 and `cmdList` returned 500 is historical); §7.4/§7.5 describe the
+  formats, with `LIST SYNTHESIS_VOICES` filters added in the conformance wave.
 
 - **D-V2-NEW — Configuration model (split responsibility). RESOLVED.** Two files,
-  two owners: `voicegod.toml` (owned + parsed by voicegod — `[server]`/`[sink]`/
-  `[engines]` with per-engine `enabled`/`load`/`config`) and each plugin's own
-  `/etc/voicego/engines/<name>.toml` (schema fully owned by the plugin author;
-  voicegod never parses it; the plugin reads it via `VOICEGO_PLUGIN_CONFIG`).
-  Eager vs lazy `load` lifecycle specified in §3/§3.1; catalog representation in
-  §7.7. Full schema + split in §5.
+  two owners: `voicegod.toml` (owned + parsed by voicegod —
+  `[server]`/`[transports.*]`/`[ssip]`/`[mtls]`/`[defaults]`/`[engines]` with
+  `[[engines.engine]]` entries carrying `name`/`enabled`/`load`/`config`) and
+  each plugin's own `/etc/voicego/engines/<name>.toml` (schema fully owned by
+  the plugin author; voicegod never parses it; the plugin reads it via
+  `VOICEGO_PLUGIN_CONFIG`). Eager vs lazy `load` lifecycle specified in
+  §3/§3.1; catalog representation in §7.7. Full schema + split in §5.
 
 > No new ambiguity surfaced while applying R1–R4 and the D-V2 resolutions; the
 > revisions were internally consistent with the rest of the spec. (If a future
