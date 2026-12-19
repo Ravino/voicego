@@ -12,38 +12,177 @@ import "strings"
 //
 // The transformation is idempotent: NormalizeLanguageTag(NormalizeLanguageTag(t))
 // == NormalizeLanguageTag(t).
+//
+// An already-canonical tag (the common case on the catalog lookup hot path) is
+// returned as a substring of the input without allocating.
 func NormalizeLanguageTag(tag string) string {
 	raw := strings.TrimSpace(tag)
 	if raw == "" {
 		return ""
 	}
-	s := strings.ReplaceAll(raw, "_", "-")
-	parts := strings.Split(s, "-")
-	for i, p := range parts {
-		if p == "" || !isASCIIAlnum(p) {
+	// Fast single pass: validate every subtag and detect whether any byte of
+	// the canonical form would differ from raw. An already-canonical tag (the
+	// common catalog hot path) returns raw without allocating.
+	n := len(raw)
+	subIdx := 0
+	start := 0
+	prevScript := false
+	needsChange := false
+	for i := 0; i <= n; i++ {
+		if i != n && raw[i] != '-' && raw[i] != '_' {
+			continue
+		}
+		p := raw[start:i]
+		kind, canonical, ok := subtagInfo(subIdx, p, prevScript)
+		if !ok {
 			return asciiLower(raw)
 		}
-		if i == 0 && !isASCIIAlpha(p) {
-			return asciiLower(raw)
+		if !canonical {
+			needsChange = true
 		}
+		if kind == langCaseTitle {
+			prevScript = true
+		} else if subIdx == 1 {
+			prevScript = false
+		}
+		if i < n && raw[i] != '-' {
+			needsChange = true
+		}
+		subIdx++
+		start = i + 1
 	}
-	out := make([]string, len(parts))
-	for i, p := range parts {
+	if !needsChange {
+		return raw
+	}
+
+	// Canonicalisation pass: build the transformed tag in one allocation
+	// (strings.Builder returns its buffer as the result string without an
+	// extra []byte -> string copy).
+	var sb strings.Builder
+	sb.Grow(n)
+	subIdx = 0
+	start = 0
+	prevScript = false
+	for i := 0; i <= n; i++ {
+		if i != n && raw[i] != '-' && raw[i] != '_' {
+			continue
+		}
+		p := raw[start:i]
+		kind := subtagCase(subIdx, p, prevScript)
+		if subIdx == 1 {
+			prevScript = len(p) == 4 && isASCIIAlpha(p)
+		}
+		for j := 0; j < len(p); j++ {
+			sb.WriteByte(canonicalSubtagByte(p[j], j, kind))
+		}
+		if i < n {
+			sb.WriteByte('-')
+		}
+		subIdx++
+		start = i + 1
+	}
+	return sb.String()
+}
+
+// subtagInfo validates one subtag and reports its canonical casing and whether
+// p already satisfies that casing. prevScript is true when subtag 1 has the
+// 4-letter script shape (needed for region position at subtag 2).
+func subtagInfo(idx int, p string, prevScript bool) (kind langCase, canonical, ok bool) {
+	if p == "" {
+		return langCaseLower, false, false
+	}
+	allAlpha, allDigit := true, true
+	hasUpper, hasLower := false, false
+	for i := 0; i < len(p); i++ {
+		c := p[i]
 		switch {
-		case i == 0:
-			out[i] = asciiLower(p)
-		case i == 1 && len(p) == 4 && isASCIIAlpha(p):
-			// Script subtag (e.g. Latn, Hans): Titlecase.
-			out[i] = asciiTitle(p)
-		case isRegionSubtag(p) && isRegionPosition(parts, i):
-			// Region subtag (e.g. US, RU, 419): UPPERCASE.
-			out[i] = asciiUpper(p)
+		case c >= 'a' && c <= 'z':
+			allDigit = false
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			allDigit = false
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			allAlpha = false
 		default:
-			// Variant (or extension) subtag: lower-case.
-			out[i] = asciiLower(p)
+			return langCaseLower, false, false
 		}
 	}
-	return strings.Join(out, "-")
+	if idx == 0 {
+		if !allAlpha {
+			return langCaseLower, false, false
+		}
+		return langCaseLower, !hasUpper, true
+	}
+	switch {
+	case idx == 1 && len(p) == 4 && allAlpha:
+		kind = langCaseTitle
+	case (idx == 1 || (idx == 2 && prevScript)) && ((len(p) == 2 && allAlpha) || (len(p) == 3 && allDigit)):
+		kind = langCaseUpper
+	default:
+		kind = langCaseLower
+	}
+	switch kind {
+	case langCaseUpper:
+		return kind, !hasLower, true
+	case langCaseTitle:
+		if p[0] >= 'a' && p[0] <= 'z' {
+			return kind, false, true
+		}
+		for j := 1; j < len(p); j++ {
+			if p[j] >= 'A' && p[j] <= 'Z' {
+				return kind, false, true
+			}
+		}
+		return kind, true, true
+	default:
+		return kind, !hasUpper, true
+	}
+}
+
+type langCase uint8
+
+const (
+	langCaseLower langCase = iota
+	langCaseTitle
+	langCaseUpper
+)
+
+// subtagCase reports the canonical casing for the subtag at index idx given
+// the prevScript flag (whether subtag 1 has the 4-letter script shape).
+func subtagCase(idx int, p string, prevScript bool) langCase {
+	if idx == 0 {
+		return langCaseLower
+	}
+	if idx == 1 && len(p) == 4 && isASCIIAlpha(p) {
+		return langCaseTitle
+	}
+	if (idx == 1 || (idx == 2 && prevScript)) && isRegionSubtag(p) {
+		return langCaseUpper
+	}
+	return langCaseLower
+}
+
+func canonicalSubtagByte(c byte, j int, kind langCase) byte {
+	switch kind {
+	case langCaseUpper:
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+	case langCaseTitle:
+		if j == 0 {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+		} else if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+	default:
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+	}
+	return c
 }
 
 // MatchLanguage reports whether two BCP-47 language tags refer to the same
@@ -83,35 +222,29 @@ func primaryLanguageSubtag(normalized string) string {
 	return normalized
 }
 
+// hasRegionSubtag reports whether a normalised tag carries a region subtag in
+// BCP-47 region position, without allocating (no strings.Split).
 func hasRegionSubtag(normalized string) bool {
-	if normalized == "" {
+	firstDash := strings.IndexByte(normalized, '-')
+	if firstDash <= 0 { // empty primary subtag or no subtags
 		return false
 	}
-	parts := strings.Split(normalized, "-")
-	for i := 1; i < len(parts); i++ {
-		p := parts[i]
-		if isRegionSubtag(p) && isRegionPosition(parts, i) {
+	subIdx := 1
+	start := firstDash + 1
+	prevScript := false
+	for i := start; i <= len(normalized); i++ {
+		if i != len(normalized) && normalized[i] != '-' {
+			continue
+		}
+		p := normalized[start:i]
+		if (subIdx == 1 || (subIdx == 2 && prevScript)) && isRegionSubtag(p) {
 			return true
 		}
-	}
-	return false
-}
-
-// isRegionPosition reports whether parts[i] occupies the BCP-47 region
-// position: right after the primary subtag, or right after a 4-letter script
-// subtag following the primary.
-func isRegionPosition(parts []string, i int) bool {
-	if i < 1 || i >= len(parts) {
-		return false
-	}
-	if len(parts[0]) == 0 {
-		return false
-	}
-	if i == 1 {
-		return true
-	}
-	if i == 2 && len(parts[1]) == 4 && isASCIIAlpha(parts[1]) {
-		return true
+		if subIdx == 1 {
+			prevScript = len(p) == 4 && isASCIIAlpha(p)
+		}
+		subIdx++
+		start = i + 1
 	}
 	return false
 }
@@ -161,38 +294,23 @@ func isASCIIAlnum(s string) bool {
 }
 
 func asciiLower(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
+	needs := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	b := make([]byte, len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-func asciiUpper(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-func asciiTitle(s string) string {
-	if s == "" {
-		return ""
-	}
-	b := []byte(asciiLower(s))
-	if b[0] >= 'a' && b[0] <= 'z' {
-		b[0] -= 'a' - 'A'
+		b[i] = c
 	}
 	return string(b)
 }
