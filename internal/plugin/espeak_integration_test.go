@@ -32,7 +32,7 @@ var (
 func buildEspeak(t testing.TB) string {
 	t.Helper()
 	espeakBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-espeak-bin-")
+		dir, err := newTestBuildDir("voicego-engine-espeak-bin-")
 		if err != nil {
 			espeakBuildErr = err
 			return
