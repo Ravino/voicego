@@ -512,6 +512,103 @@ type requestTiming struct {
 // The bounded-Recv / streamCancel machinery lives here so each segment
 // gets its OWN watchdog scope and helper goroutine — no leaked Recv loops
 // across segments.
+// forwardMinor2Params populates SynthRequest fields 11..14 (ProtocolMinor 2)
+// from the Request snapshot, or clears them with a one-time WARN per feature
+// when the target plugin speaks an older minor. Effective minor is
+// min(host, plugin); if the catalog/Info is unavailable the host minor is
+// assumed (protobuf forward-compatibility makes sending additive fields to an
+// older plugin harmless).
+func (w *tripleWorker) forwardMinor2Params(dst *enginev1.SynthRequest, req Request) {
+	pluginMinor := enginev1.ProtocolMinor
+	if cat, ok := w.d.router.Catalog(req.Engine); ok && cat.Info != nil {
+		if m := cat.Info.GetProtocolMinor(); m < pluginMinor {
+			pluginMinor = m
+		}
+	}
+	if pluginMinor >= 2 {
+		dst.PitchRange = int32(req.Params.PitchRange)
+		dst.CapLetRecogn = req.CapLetRecogn
+		dst.VoiceType = req.VoiceType
+		dst.Kind = utteranceKind(req.Kind)
+		return
+	}
+	// Older plugin: fields 11..14 are not understood. Restore the pre-minor-2
+	// CHAR/KEY "space" token: the server rewrites "space" -> " " for
+	// kind-aware minor-2 plugins, but a minor-1 plugin has no Kind handling
+	// and would hand a bare space to its TTS engine (silent on espeak-ng).
+	if (req.Kind == types.MsgChar || req.Kind == types.MsgKey) && req.Text == " " {
+		dst.Text = "space"
+	}
+	// Emit a once-per-(engine, feature) WARN only when the client explicitly
+	// requested a value the older plugin cannot honour. Fields 9/10
+	// (punctuation/spelling) remain on the wire for minor-1 compatibility, but
+	// older plugins ignore them; an explicit request still deserves the WARN.
+	var dropped []string
+	if req.Punctuation != "" {
+		dropped = append(dropped, "punctuation")
+	}
+	if req.Spelling {
+		dropped = append(dropped, "spelling")
+	}
+	if req.Params.PitchRange != 0 {
+		dropped = append(dropped, "pitch_range")
+	}
+	if req.CapLetRecogn != "" {
+		dropped = append(dropped, "cap_let_recogn")
+	}
+	if req.VoiceType != "" {
+		dropped = append(dropped, "voice_type")
+	}
+	if req.Kind != types.MsgSpeak {
+		dropped = append(dropped, "kind")
+	}
+	for _, feature := range dropped {
+		w.warnDroppedFeature(feature, req.Engine, pluginMinor)
+	}
+}
+
+// warnDroppedFeature logs at WARN once per (engine, feature) when a parameter
+// is not forwarded because the plugin's protocol minor is below 2. The latch
+// lives on the Dispatcher so workers spawned for different clients or voices
+// targeting the same engine do not repeat the warning.
+func (w *tripleWorker) warnDroppedFeature(feature, engine string, pluginMinor uint32) {
+	if !w.d.markFeatureWarned(engine, feature) {
+		return
+	}
+	w.log.Warn("dispatch: parameter not forwarded; engine speaks older protocol minor",
+		"engine", engine,
+		"feature", feature,
+		"plugin_minor", pluginMinor,
+		"host_minor", enginev1.ProtocolMinor)
+}
+
+// markFeatureWarned records engine+feature as warned and reports whether this
+// call was the first for the pair.
+func (d *Dispatcher) markFeatureWarned(engine, feature string) bool {
+	d.warnMu.Lock()
+	defer d.warnMu.Unlock()
+	key := engine + "\x00" + feature
+	if _, seen := d.warnedFeatures[key]; seen {
+		return false
+	}
+	d.warnedFeatures[key] = struct{}{}
+	return true
+}
+
+// utteranceKind maps the SSIP verb kind snapshot onto the proto enum.
+func utteranceKind(k types.MessageKind) enginev1.UtteranceKind {
+	switch k {
+	case types.MsgChar:
+		return enginev1.UtteranceKind_UTTERANCE_KIND_CHAR
+	case types.MsgKey:
+		return enginev1.UtteranceKind_UTTERANCE_KIND_KEY
+	case types.MsgSoundIcon:
+		return enginev1.UtteranceKind_UTTERANCE_KIND_SOUND_ICON
+	default:
+		return enginev1.UtteranceKind_UTTERANCE_KIND_TEXT
+	}
+}
+
 func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req Request, timing *requestTiming) bool {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
@@ -601,6 +698,14 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, outMod string, req
 		}
 		return true
 	}
+
+	// ProtocolMinor 2 gating: the new per-request fields (pitch_range,
+	// cap_let_recogn, voice_type, kind) are only forwarded when the plugin
+	// advertised minor >= 2 (effective minor = min(host, plugin)). Older
+	// plugins would ignore unknown fields anyway, but dropping them explicitly
+	// keeps the wire contract honest and WARNs once if the client actually
+	// asked for a value the engine cannot understand.
+	w.forwardMinor2Params(synthReq, req)
 
 	stream, err := client.Synthesize(streamCtx, synthReq)
 	if orderingOn() {
