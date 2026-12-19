@@ -218,6 +218,7 @@ min_duration = "10ms"`, marker))
 		logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 		sup, err := enginehost.New(enginehost.Config{
 			Logger:           logger,
+			RuntimeBase:      shortRuntimeBase(t),
 			HandshakeTimeout: 10 * time.Second,
 			Backoff: []time.Duration{
 				5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond,
