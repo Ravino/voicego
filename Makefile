@@ -74,10 +74,16 @@ CTEST_STRICT  ?= 0
 # run_real_headless_tests.sh): same skip semantics; strict turns a skip into
 # exit 3.
 REAL_HEADLESS_STRICT ?= 0
+# Supply-chain targets: pinned govulncheck module version (scripts/
+# check_vuln.sh) and deterministic SBOM output path (scripts/gen_sbom.sh).
+GOVULNCHECK_VERSION ?= v1.11.0
+VULN_ARGS          ?= ./...
+SBOM_OUT           ?= $(CURDIR)/build/sbom/voicego.cdx.json
 
 .PHONY: all build test race ctest real-headless-tests clean-tmp-regression \
         client-conformance fuzz-smoke bench bench-micro bench-e2e \
-        bench-gate bench-compare bench-baseline vet lint fmt-check gate \
+        bench-gate bench-compare bench-baseline vet lint fmt-check \
+        vuln sbom pgo gate \
         systemd-units \
         real-prereqs real-prereq-tests \
         engine-espeak engine-espeak-real install-engine-espeak \
@@ -243,6 +249,47 @@ lint:
 
 fmt-check:
 	@out=$$(find . \( -path ./.git -o -path ./.toolchain -o -path ./.claude -o -path ./build \) -prune -o -name '*.go' -print | xargs gofmt -l); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
+
+## vuln: run pinned govulncheck (golang.org/x/vuln v$(GOVULNCHECK_VERSION)
+## via scripts/check_vuln.sh) against the default build. The tool is built
+## into build/tools/ (no go.mod/go.sum change, no global install). Exit codes
+## are govulncheck's own (v1.11.0): 0 = no findings, 3 = vulnerabilities
+## found, 2 = govulncheck usage error or script setup/install failure
+## (missing go, non-executable GOVULNCHECK, failed go install), 1 = other
+## govulncheck/package scan error. Pass VULN_ARGS='-show verbose ./...' or
+## VULN_ARGS='-json ./...' as needed.
+vuln:
+	GO="$(GO)" GOVULNCHECK_VERSION="$(GOVULNCHECK_VERSION)" \
+	    "$(CURDIR)/scripts/check_vuln.sh" $(VULN_ARGS)
+
+## sbom: write a deterministic CycloneDX 1.5 SBOM (scripts/gen_sbom.sh;
+## only the Go toolchain is required) to SBOM_OUT. No timestamps/host paths;
+## repeat runs on the same tree/toolchain are byte-identical. The script's
+## output-file mode creates the parent dir, writes a temp file in the target
+## directory and renames it into place only on success, so an existing SBOM
+## is never truncated by a failed generation.
+sbom:
+	@GO="$(GO)" "$(CURDIR)/scripts/gen_sbom.sh" "$(SBOM_OUT)"
+
+## pgo: print the manual Profile-Guided Optimization workflow for voicegod.
+## No default.pgo is committed by default: the available benchmark profiles
+## use stub backends and a shared test host, so committing one would bake in
+## unrepresentative, host-specific branch weights and perturb the committed
+## latency baselines. Generate/measure on a representative workload (and get
+## perf-engineer sign-off) before adding cmd/voicegod/default.pgo.
+pgo:
+	@echo "voicego PGO: no default.pgo is committed (stub/host-specific profiles are not representative)."
+	@echo "Manual workflow when a representative profile is approved:"
+	@echo "  1. Collect a CPU profile under a representative workload (stub, no live daemons):"
+	@echo "       mkdir -p build/pgo"
+	@echo "       $(GO) test -cpuprofile build/pgo/voicegod.cpu -run '^\$$' \\"
+	@echo "           -bench 'BenchmarkE2EFirstChunkLatency' -benchtime=5s ./cmd/voicegod"
+	@echo "     or from a load-tested test daemon: fetch /debug/pprof/profile?seconds=30 into build/pgo/."
+	@echo "  2. Merge profiles into the main package (auto-used by -pgo=auto, the Go default):"
+	@echo "       $(GO) tool pprof -proto -output cmd/voicegod/default.pgo build/pgo/*.cpu"
+	@echo "  3. Rebuild and re-measure latency/throughput vs the existing baseline; commit"
+	@echo "     cmd/voicegod/default.pgo only with perf-engineer sign-off."
+	@echo "  Disable later with '$(GO) build -pgo=off' or by deleting the profile."
 
 ## systemd-units: static verification of contrib/systemd units + doc paths
 ## (scripts/check_systemd_units.sh; never starts a daemon or unit).
