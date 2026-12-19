@@ -13,7 +13,8 @@
 # The benchmark exercises the real v2 spine in-process: SSIP parse → session →
 # dispatcher → stub engine plugin over gRPC → null sink, measuring
 # SPEAK→701 first-chunk latency. The test harness builds a temporary stub
-# plugin under build/tmp via scripts/with_test_tmp.sh (cleaned on exit).
+# plugin under VOICEGO_TEST_TMP_ROOT (default: build/tmp) via scripts/with_test_tmp.sh
+# (cleaned on exit).
 #
 # Usage:
 #   scripts/gen_pgo.sh [output-profile]
@@ -26,6 +27,9 @@
 #   PGO_BENCH          benchmark regex (default: BenchmarkE2EFirstChunkLatency)
 #   PGO_BENCHTIME      -benchtime value (default: 2s)
 #   PGO_COUNT          -count value (default: 1)
+#   VOICEGO_TEST_TMP_ROOT / TEST_TMP_ROOT
+#                      scratch root for scripts/with_test_tmp.sh
+#                      (default: <repo>/build/tmp)
 #
 # Exit codes: 0 success, 1 benchmark/profile generation failure, 2 usage/tool.
 set -euo pipefail
@@ -83,7 +87,8 @@ count="${PGO_COUNT:-1}"
 
 echo "pgo: collecting CPU profile: go test -run '^\$' -bench '^${bench}\$' -benchtime=${benchtime} ${pkg}" >&2
 cd "${REPO}"
-if ! VOICEGO_TEST_TMP_ROOT="${REPO}/build/tmp" \
+TMP_ROOT="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO}/build/tmp}}"
+if ! VOICEGO_TEST_TMP_ROOT="${TMP_ROOT}" \
     "${HERE}/with_test_tmp.sh" \
     "${GO_BIN}" test -count="${count}" -run '^$' -bench "^${bench}\$" \
     -benchtime="${benchtime}" -cpuprofile "${cpu_profile}" "${pkg}" >&2; then
