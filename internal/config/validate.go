@@ -399,12 +399,13 @@ func configFileReadable(path string) error {
 	return f.Close()
 }
 
-// validateServerSettings enforces non-negative process-level limits. Zero
-// means "use the built-in default" for queue_size and sink_open_timeout_ms;
-// for metrics_interval zero explicitly disables periodic reporting.
+// validateServerSettings enforces process-level limits. Zero means "use the
+// built-in default" for queue_size and sink_open_timeout_ms; queue_size 0
+// selects the default 64 and an explicit value must be in 1..1024 (ADR-0002
+// §2.1). For metrics_interval zero explicitly disables periodic reporting.
 func validateServerSettings(s ServerSection, errs *ConfigError) {
-	if s.QueueSize < 0 {
-		errs.add("server.queue_size", "must be >= 0")
+	if s.QueueSize < 0 || s.QueueSize > 1024 {
+		errs.add("server.queue_size", "must be 0 (default) or between 1 and 1024")
 	}
 	if s.SinkOpenTimeoutMS < 0 {
 		errs.add("server.sink_open_timeout_ms", "must be >= 0")
