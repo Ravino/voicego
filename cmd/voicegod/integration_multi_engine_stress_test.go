@@ -68,6 +68,7 @@ func startMultiEngineHarness(t *testing.T, defaultEngine string, specs ...stubEn
 
 	sup, err := enginehost.New(enginehost.Config{
 		Logger:           logger,
+		RuntimeBase:      shortRuntimeBase(t),
 		HealthInterval:   50 * time.Millisecond,
 		HandshakeTimeout: 15 * time.Second,
 		Backoff:          []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
