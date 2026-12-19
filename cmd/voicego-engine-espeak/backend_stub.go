@@ -60,6 +60,12 @@ type stubBackend struct {
 	synthErr error
 	voiceErr error
 
+	// setPunctuationErr / setCapitalsErr / setRangeErr injected for the
+	// cache-retry error path (tests).
+	setPunctuationErr error
+	setCapitalsErr    error
+	setRangeErr       error
+
 	// synthStatusErr, when non-nil, is consumed by the NEXT synth: the producer
 	// completes immediately with this non-OK native synth status (no callback
 	// completion), marking EOS. Models a rejected/malformed C synth whose
@@ -74,6 +80,16 @@ type stubBackend struct {
 	cancelCalls   atomic.Uint64
 	setVoiceCalls atomic.Uint64
 	setParamCalls atomic.Uint64
+
+	// Per-request applied values recorded for unit tests (guarded by mu).
+	lastPunctuation int
+	lastCapitals    int
+	lastRange       int
+	lastParams      nativeParams
+	lastVoiceType   string
+	lastVoiceLang   string
+	lastSynthText   string
+	lastSynthSSML   bool
 }
 
 func newStubBackend(logger *slog.Logger) *stubBackend {
@@ -162,18 +178,60 @@ func (b *stubBackend) setVoice(name string) error {
 	return fmt.Errorf("%w: %s", ErrVoiceNotFound, name)
 }
 
-func (b *stubBackend) setParams(_ nativeParams) error {
+func (b *stubBackend) setParams(p nativeParams) error {
 	b.setParamCalls.Add(1)
+	b.mu.Lock()
+	b.lastParams = p
+	b.mu.Unlock()
 	return nil
 }
 
-func (b *stubBackend) setGap(_ int) error         { return nil }
-func (b *stubBackend) setPunctuation(_ int) error { return nil }
-func (b *stubBackend) setCapitals(_ int) error    { return nil }
+func (b *stubBackend) setRange(mode int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.setRangeErr != nil {
+		return b.setRangeErr
+	}
+	b.lastRange = mode
+	return nil
+}
 
-func (b *stubBackend) synth(text string, _ bool) (synthHandle, error) {
+func (b *stubBackend) setVoiceByType(lang, voiceType string) error {
+	if _, _, _, ok := mapVoiceType(voiceType); !ok {
+		return fmt.Errorf("%w: type %s", ErrVoiceNotFound, voiceType)
+	}
+	b.mu.Lock()
+	b.lastVoiceType = voiceType
+	b.lastVoiceLang = lang
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) setGap(_ int) error { return nil }
+func (b *stubBackend) setPunctuation(mode int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.setPunctuationErr != nil {
+		return b.setPunctuationErr
+	}
+	b.lastPunctuation = mode
+	return nil
+}
+func (b *stubBackend) setCapitals(mode int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.setCapitalsErr != nil {
+		return b.setCapitalsErr
+	}
+	b.lastCapitals = mode
+	return nil
+}
+
+func (b *stubBackend) synth(text string, ssml bool) (synthHandle, error) {
 	b.synthCalls.Add(1)
 	b.mu.Lock()
+	b.lastSynthText = text
+	b.lastSynthSSML = ssml
 	if b.synthErr != nil {
 		err := b.synthErr
 		b.mu.Unlock()
@@ -300,6 +358,30 @@ func (b *stubBackend) release(h synthHandle) {
 }
 
 // setMarks configures the INDEX MARK events queued per synth (test hook).
+func (b *stubBackend) lastModes() (punctuation, capitals, rng int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastPunctuation, b.lastCapitals, b.lastRange
+}
+
+func (b *stubBackend) lastNativeParams() nativeParams {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastParams
+}
+
+func (b *stubBackend) lastVoiceTypeSel() (lang, voiceType string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastVoiceLang, b.lastVoiceType
+}
+
+func (b *stubBackend) lastSynth() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastSynthText, b.lastSynthSSML
+}
+
 func (b *stubBackend) setMarks(marks []markEvent) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
