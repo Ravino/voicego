@@ -19,6 +19,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 
 	"voicego/internal/engine"
 	intsink "voicego/internal/sink"
@@ -34,9 +36,21 @@ type APIPlugin struct {
 	inner  *Plugin
 	logger *slog.Logger
 
-	// set after Open succeeds.
+	// mu guards the lifecycle state below (sink, closed, achieved) against
+	// concurrent Close/Open and the diagnostic/API accessors. It is not held
+	// across a blocking inner Write/Drain/Cancel call.
+	mu sync.Mutex
+
+	// sink is set after Open succeeds and cleared by Close; nil before Open
+	// and after Close. A Plugin handle is single-use: Open after Close is
+	// rejected (the events channel is closed for the plugin's lifetime).
 	sink     *jack2Sink
 	achieved apisink.AchievedParams
+	closed   bool
+	// closeDone is closed when the first Close finishes tearing down the
+	// sink and closing the events channel. Concurrent Close callers wait on
+	// it, so none returns before the channel is closed and they return nil.
+	closeDone chan struct{}
 
 	// armedRate is the input rate the sink's resampler is currently armed for,
 	// tracked so the adapter only issues a setInputRate when the per-utterance
@@ -47,6 +61,18 @@ type APIPlugin struct {
 	// completes; it tells the adapter that the next Write begins a new
 	// utterance and so must (re)apply the per-utterance input rate.
 	streamOpen bool
+
+	// events is the EventSource channel (cap 1), created before Open and
+	// returned unchanged for the plugin's lifetime (supervision contract
+	// §3.1/§3.2). Closed exactly once by Close, after the sink (monitor and
+	// writer) has stopped, so no sender can race the close. Because Open
+	// after Close is rejected, the channel is never reused after close.
+	events chan Event
+
+	// closedUnderruns retains the final cumulative underrun count after
+	// Close clears p.sink, so Diagnostics remains readable post-Close
+	// (including the monitor's final shutdown drain).
+	closedUnderruns atomic.Uint64
 }
 
 // NewAPIPlugin constructs the pkg/api/sink adapter around a jack2 Plugin with
@@ -55,16 +81,34 @@ func NewAPIPlugin(logger *slog.Logger) *APIPlugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &APIPlugin{inner: NewPlugin(logger), logger: logger}
+	return &APIPlugin{
+		inner:     NewPlugin(logger),
+		logger:    logger,
+		events:    make(chan Event, 1),
+		closeDone: make(chan struct{}),
+	}
+}
+
+// Events implements the optional EventSource extension (supervision contract
+// §3.1): it returns the same buffered channel before and after Open. The
+// monitor is the sole sender; Close closes it after stopping the sink.
+func (p *APIPlugin) Events() <-chan Event {
+	if p == nil {
+		return nil
+	}
+	return p.events
 }
 
 // Info implements pkg/api/sink.Plugin. Before Open the Achieved fields are
 // zero; after Open they report the JACK-negotiated geometry.
 func (p *APIPlugin) Info() apisink.Info {
+	p.mu.Lock()
+	achieved := p.achieved
+	p.mu.Unlock()
 	return apisink.Info{
 		Name:     sinkName,
-		Caps:     apisink.Caps{StreamConfigurable: true},
-		Achieved: p.achieved,
+		Caps:     apisink.Caps{StreamConfigurable: true, EventSource: true},
+		Achieved: achieved,
 	}
 }
 
@@ -77,6 +121,11 @@ func (p *APIPlugin) SupportsStreamConfigurable() bool { return true }
 // at the device (output) rate carried in cfg.Format, recording the achieved
 // geometry on Info(). Calling Open twice is a programming error.
 func (p *APIPlugin) Open(ctx context.Context, cfg apisink.Config) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return fmt.Errorf("jack2: Open after Close")
+	}
 	if p.sink != nil {
 		return fmt.Errorf("jack2: Open called twice")
 	}
@@ -85,7 +134,7 @@ func (p *APIPlugin) Open(ctx context.Context, cfg apisink.Config) error {
 		Channels:     cfg.Format.Channels,
 		SampleFormat: toEngineFormat(cfg.Format.SampleFormat),
 	}
-	s, achieved, err := p.inner.Open(ctx, intsink.OutputConfig{Name: cfg.Name, Extra: cfg.Extra}, pcm)
+	s, achieved, err := p.inner.openWithEvents(ctx, intsink.OutputConfig{Name: cfg.Name, Extra: cfg.Extra}, pcm, p.events)
 	if err != nil {
 		return err
 	}
@@ -112,7 +161,14 @@ func (p *APIPlugin) Open(ctx context.Context, cfg apisink.Config) error {
 // it applies the chunk's per-stream input rate (Variant C) before handing the
 // PCM to the tuned writer path. The chunk PCM is not retained past this call.
 func (p *APIPlugin) Write(ctx context.Context, chunk apisink.AudioChunk) error {
-	if p.sink == nil {
+	p.mu.Lock()
+	s := p.sink
+	if s == nil {
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return ErrSinkClosed
+		}
 		return fmt.Errorf("jack2: Write before Open")
 	}
 	if !p.streamOpen {
@@ -124,25 +180,35 @@ func (p *APIPlugin) Write(ctx context.Context, chunk apisink.AudioChunk) error {
 		// so the writer goroutine sees pendingRate when it runs the !streaming
 		// re-arm for this chunk.
 		if r := chunk.Format.SampleRate; r > 0 && r != p.armedRate {
-			if err := p.sink.setNextInputRate(ctx, r); err != nil {
+			if err := s.setNextInputRate(ctx, r); err != nil {
+				p.mu.Unlock()
 				return err
 			}
 			p.armedRate = r
 		}
 		p.streamOpen = true
 	}
-	return p.sink.Write(ctx, engine.AudioChunk{PCM: chunk.PCM})
+	p.mu.Unlock()
+	return s.Write(ctx, engine.AudioChunk{PCM: chunk.PCM})
 }
 
 // Drain implements pkg/api/sink.Plugin. It ends the current utterance so the
 // next Write re-applies the per-stream rate, then delegates to the tuned JACK
 // drain barrier.
 func (p *APIPlugin) Drain(ctx context.Context) error {
-	if p.sink == nil {
+	p.mu.Lock()
+	s := p.sink
+	if s == nil {
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return ErrSinkClosed
+		}
 		return fmt.Errorf("jack2: Drain before Open")
 	}
 	p.streamOpen = false
-	return p.sink.Drain(ctx)
+	p.mu.Unlock()
+	return s.Drain(ctx)
 }
 
 // Cancel implements pkg/api/sink.Plugin. Cancel-side counterpart to Drain
@@ -152,19 +218,53 @@ func (p *APIPlugin) Drain(ctx context.Context) error {
 // submits cmdKindCancel to the writer goroutine for the SPSC-safe
 // JACK-side teardown (see writer.go cmdKindCancel for the full ordering).
 func (p *APIPlugin) Cancel(ctx context.Context) error {
-	if p.sink == nil {
+	p.mu.Lock()
+	s := p.sink
+	if s == nil {
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return ErrSinkClosed
+		}
 		return fmt.Errorf("jack2: Cancel before Open")
 	}
 	p.streamOpen = false
-	return p.sink.Cancel(ctx)
+	p.mu.Unlock()
+	return s.Cancel(ctx)
 }
 
-// Close implements pkg/api/sink.Plugin. Idempotent.
+// Close implements pkg/api/sink.Plugin. Idempotent: the first caller stops the
+// monitor and writer (which joins libjack's threads), clears the sink
+// reference, and closes the events channel exactly once after the sink has
+// stopped so no send can race the close. Concurrent callers wait for that
+// teardown and then return nil. Open after Close is rejected.
 func (p *APIPlugin) Close() error {
-	if p.sink == nil {
+	p.mu.Lock()
+	if p.closed {
+		done := p.closeDone
+		p.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return nil
 	}
-	return p.sink.Close()
+	p.closed = true
+	s := p.sink
+	p.sink = nil
+	p.mu.Unlock()
+
+	var err error
+	if s != nil {
+		err = s.Close()
+		p.closedUnderruns.Store(s.Underruns())
+	}
+	if p.events != nil {
+		close(p.events)
+	}
+	if p.closeDone != nil {
+		close(p.closeDone)
+	}
+	return err
 }
 
 // Underruns returns the cumulative count of JACK RT underruns drained by
@@ -173,10 +273,16 @@ func (p *APIPlugin) Close() error {
 // not change the required Plugin method set. Safe for concurrent calls and
 // allocation-free.
 func (p *APIPlugin) Underruns() uint64 {
-	if p == nil || p.sink == nil {
+	if p == nil {
 		return 0
 	}
-	return p.sink.Underruns()
+	p.mu.Lock()
+	s := p.sink
+	p.mu.Unlock()
+	if s == nil {
+		return p.closedUnderruns.Load()
+	}
+	return s.Underruns()
 }
 
 // NanScrubbed returns the cumulative count of samples replaced by the
@@ -185,16 +291,21 @@ func (p *APIPlugin) Underruns() uint64 {
 // the writer goroutine increments through an atomic so the read is safe
 // from any goroutine.
 func (p *APIPlugin) NanScrubbed() uint64 {
-	if p.sink == nil {
+	p.mu.Lock()
+	s := p.sink
+	p.mu.Unlock()
+	if s == nil || s.w == nil {
 		return 0
 	}
-	return p.sink.w.nanScrubbed.Load()
+	return s.w.nanScrubbed.Load()
 }
 
 // Snapshot returns the writer-side diagnostic state for wedge localisation
 // (BUG 2, 2026-06-05).
 func (p *APIPlugin) Snapshot() WriterSnapshot {
-	if p.sink == nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sink == nil || p.sink.w == nil {
 		return WriterSnapshot{}
 	}
 	return p.sink.w.Snapshot()
@@ -216,3 +327,4 @@ func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
 // Compile-time assertion that the adapter satisfies the v2 sink contract.
 var _ apisink.Plugin = (*APIPlugin)(nil)
 var _ apisink.Diagnostics = (*APIPlugin)(nil)
+var _ apisink.EventSource = (*APIPlugin)(nil)
