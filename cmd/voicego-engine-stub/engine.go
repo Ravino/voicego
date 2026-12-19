@@ -95,6 +95,12 @@ func (e *stubEngine) Validate(_ context.Context, _ *enginev1.ValidateRequest) (*
 
 func (e *stubEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error {
 	n := e.synthCount.Add(1)
+	if e.cfg.startMarker != "" {
+		// Best-effort test synchronization marker (see Config.StartMarker).
+		if werr := os.WriteFile(e.cfg.startMarker, []byte(req.GetUtteranceId()), 0o600); werr != nil {
+			fmt.Fprintf(os.Stderr, "stub: start_marker: %v\n", werr)
+		}
+	}
 
 	switch e.cfg.mode {
 	case modeCrashOnSynth:
