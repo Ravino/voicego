@@ -727,6 +727,13 @@ path = "` + outPath + `"
 			wantPath: "server.queue_size",
 		},
 		{
+			name: "queue_size over ceiling",
+			mutate: func(l *Loaded) {
+				l.Root.Server.QueueSize = 1025
+			},
+			wantPath: "server.queue_size",
+		},
+		{
 			name: "unknown default output module",
 			mutate: func(l *Loaded) {
 				l.Root.Defaults.OutputModule = "phantom"
@@ -760,5 +767,18 @@ path = "` + outPath + `"
 				t.Errorf("missing field path %q; got %+v", tc.wantPath, cfgErr.Fields)
 			}
 		})
+	}
+
+	// Boundary values accepted by ADR-0002: 0 selects the default 64 and the
+	// explicit range is 1..1024.
+	for _, q := range []int{0, 1, 64, 1024} {
+		cp, lerr := Load(t.Context(), rootPath)
+		if lerr != nil {
+			t.Fatalf("Load: %v", lerr)
+		}
+		cp.Root.Server.QueueSize = q
+		if verr := Validate(t.Context(), cp, nil, nil, nil); verr != nil {
+			t.Errorf("queue_size=%d rejected: %v", q, verr)
+		}
 	}
 }
