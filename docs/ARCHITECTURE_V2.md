@@ -283,11 +283,19 @@ already ends in the supervisor's restart policy.
 
 ### Sink lifecycle
 
-`sinkCache` keeps one state machine per output module: closed, opening, open.
-The `Open` runs on its own goroutine under the dispatcher's lifetime context
-and never under a request context, so a STOP during the first open cannot
-poison it. The attempt is bounded by the cache itself (`sink_open_timeout_ms`,
-default 1500 ms), because some backends ignore the context. While the device
+Each configured output module has one Output Arbiter (`internal/dispatch/arbiter*.go`).
+A control goroutine owns the state machine (closed, opening, open, recovering,
+closing), the lease wait queue and open/backoff/close policy; a single device
+executor goroutine is the only caller of `Write`, `Drain`, `Cancel` and
+`Close`, and a helper goroutine runs `Open` so a hung backend can be abandoned.
+Triple workers acquire a per-utterance lease when their first PCM chunk
+arrives, so cross-engine speech to one module is serialised (priority + aging
+ordered), and `IMPORTANT` can preempt an active non-`IMPORTANT` lease after
+running residual `Cancel`. The `Open` runs under the dispatcher's lifetime
+context and never under a request context, so a STOP during the first open
+cannot poison it. The attempt is bounded by the arbiter itself
+(`sink_open_timeout_ms`, default 1500 ms), because some backends ignore the
+context. While the device
 is down a SPEAK therefore fails after at most that long. On **text** sessions
 any post-admission asynchronous failure is delivered as a terminal `703
 CANCELED` event for the message id (a bare `502`/`503` would desynchronise
@@ -317,40 +325,52 @@ operation. `Server.Shutdown` initiates teardown once and lets every caller
 wait on the shared drain with its own context, so the graceful session drain
 still runs after the cancelled-context close watcher.
 
-**Sink ownership status (planned, not landed).** `sinkCache` still hands one
-cached handle per output module to every triple; cross-engine concurrent
-`Open`/`Write`/`Drain`/`Cancel`/`Close` is not yet serialised. The Sprint 0
-stop-gap (per-module claim, claim-scoped terminal op, close fencing) and the
-Sprint 1 per-module Output Arbiter are specified in
-[`docs/adr/0001-output-sink-ownership.md`](adr/0001-output-sink-ownership.md)
-(Objectives S0.1–S0.7) and are the planned target; do not assume single-owner
-enforcement from the current tree.
+**Sink ownership status (landed).** The per-module Output Arbiter implements
+[`docs/adr/0001-output-sink-ownership.md`](adr/0001-output-sink-ownership.md):
+one handle per output module, leases with drain/cancel/release fencing,
+residual `Cancel` guaranteed before the next lease's first `Write`, close
+fencing (no `Close` under a live operation), device-loss reopen, and
+wedged-op containment (`ErrSinkStuck`: refused new leases fail fast until
+the stuck op returns and the handle is rebuilt; on the SSIP wire a
+post-admission failure is terminal `703` on text sessions and an id-carrying
+`502` on binary sessions).
 
 ### Dispatch queue and ordering status
 
-The per-triple worker retains a bounded input channel (`[server].queue_size`)
-that it drains into per-priority lane slices; the effective pending queue is
-therefore not yet hard-bounded, and active/queued preemption and STOP/CANCEL
-scope handling are not implemented. Sprint 0 added the `225` admission
-ordering: `Dispatcher.Enqueue` and the `225 OK MESSAGE QUEUED` reply run as
-one unit under `admissionMu`, which the `EventSink` callbacks also take. On
-success the `225` is queued while the lock is held, so it precedes any
-`700`/`701`/`702`/`703`/error for that message id; on an enqueue failure no
-`225` is queued and the session sends a synchronous single-line `502` with no
-dispatcher events. This does not close the stock Python client's own callback
-registration race. The bounded single-queue redesign, aging, admission-time
-preemption and the full ordering contract are specified as a planned target
-in [`docs/adr/0002-bounded-priority-queue.md`](adr/0002-bounded-priority-queue.md).
+The per-triple pending queue is the five priority-lane slices themselves,
+guarded by one worker state mutex; `pending <= [server].queue_size` is a hard
+bound (`resident <= queue_size + 1` including the active request). Overflow
+returns `ErrQueueFull` synchronously with no side effects, and the session
+replies single-line `502 ERR QUEUE FULL` with no `225` or 7xx event. Spoken
+priorities are selected by effective lane (one lane of aging per 5 s of
+residence, injectable clock for tests) with FIFO by admission sequence; aging
+never changes declared priority for preemption. Strictly higher priority
+classes preempt lower ones per `types.Preempts` (per triple), and `IMPORTANT`
+can preempt the active request and the device lease. `STOP`/`CANCEL` accept
+`self` (default), `all`, or a numeric client UID per
+[`docs/adr/0002-bounded-priority-queue.md`](adr/0002-bounded-priority-queue.md)
+and [`docs/WIRE_DIVERGENCES.md`](WIRE_DIVERGENCES.md).
+
+The `225` barrier is enforced by `Dispatcher.Enqueue(ctx, req, onAdmitted)`:
+the callback runs under the worker state lock after admission and before the
+worker is woken, so `225 OK MESSAGE QUEUED` is queued ahead of any
+`700`/`701`/`702`/`703`/error for that message id. EventSink callbacks are
+never invoked under the queue lock; preempted queued requests get their `703`
+after the lock is released. On an enqueue failure no `225` is queued and the
+session sends a synchronous single-line `502` with no dispatcher events. This
+does not close the stock Python client's own callback registration race.
 
 ### STOP followed by SPEAK
 
-`STOP` retires the client's workers (they leave the workers map under the
-dispatcher lock before their quit channel is closed). A SPEAK sent right after,
-pipelined or after the `210`, therefore starts a fresh worker instead of being
-queued on a worker that is about to drain its queue as `703`. Messages accepted
-before the STOP are cancelled, including a request the worker picked up just as
-the STOP arrived (the worker re-checks its quit signal when it registers the
-request as active); messages accepted after it never are.
+`STOP`/`CANCEL` with `self` or a client UID retire the matching client's
+workers (they leave the workers map under the dispatcher lock, drain pending
+lanes with one `703` each, and cancel the active request); `all` retires every
+worker. A SPEAK sent right after, pipelined or after the `210`/`213`, therefore
+starts a fresh worker instead of being queued on a worker that is about to
+drain its queue as `703`. Messages accepted before the STOP are cancelled,
+including a request the worker picked up just as the STOP arrived; messages
+accepted after it never are. Clients stop or cancel by `self`, `all`, or
+numeric client UID; numeric arguments are never interpreted as message ids.
 
 ## Audio path under v2
 
