@@ -3,6 +3,7 @@ package main
 import (
 	"sort"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -19,6 +20,11 @@ import (
 // primaryLanguage) as the WIRE code clients speak. Voice.name stays the
 // engine-internal name so the serializer hands it straight to
 // espeak_SetVoiceByName; Voice.language and Language.code carry the wire code.
+//
+// WIRE-CODE NORMALIZATION (2026-12-19): the C library reports lower-case tags
+// ("en-us"), while voicegod forwards canonical BCP-47 tags ("en-US"). Keys are
+// canonicalized with types.NormalizeLanguageTag and lookups normalize + fall
+// back to types.MatchLanguage.
 type catalog struct {
 	languages    []*enginev1.Language
 	voicesByLang map[string][]*enginev1.Voice
@@ -36,21 +42,22 @@ func newCatalog(infos []voiceInfo, sampleRate uint32) *catalog {
 	}
 	seenLang := make(map[string]struct{}, len(infos))
 	for _, in := range infos {
+		lang := types.NormalizeLanguageTag(in.Language)
 		v := &enginev1.Voice{
 			Name:       in.Name,
-			Language:   in.Language, // WIRE code (primaryLanguage already stripped)
+			Language:   lang, // canonical WIRE code
 			Variant:    in.Variant,
 			Gender:     in.Gender,
 			SampleRate: sampleRate,
 		}
 		c.allVoices = append(c.allVoices, v)
-		if in.Language == "" {
+		if lang == "" {
 			continue
 		}
-		c.voicesByLang[in.Language] = append(c.voicesByLang[in.Language], v)
-		if _, dup := seenLang[in.Language]; !dup {
-			seenLang[in.Language] = struct{}{}
-			c.languages = append(c.languages, &enginev1.Language{Code: in.Language})
+		c.voicesByLang[lang] = append(c.voicesByLang[lang], v)
+		if _, dup := seenLang[lang]; !dup {
+			seenLang[lang] = struct{}{}
+			c.languages = append(c.languages, &enginev1.Language{Code: lang})
 		}
 	}
 	sort.Slice(c.languages, func(i, j int) bool {
@@ -67,6 +74,8 @@ func (c *catalog) listLanguages() []*enginev1.Language {
 }
 
 // listVoices returns the voices for the given wire code; "" = all voices.
+// Exact canonical bucket wins; otherwise every types.MatchLanguage bucket is
+// concatenated in deterministic language order.
 func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if c == nil {
 		return nil
@@ -74,15 +83,72 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if language == "" {
 		return c.allVoices
 	}
-	return c.voicesByLang[language]
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return nil
+	}
+	if vs := c.voicesByLang[norm]; len(vs) > 0 {
+		return vs
+	}
+	var out []*enginev1.Voice
+	for _, l := range c.languages {
+		key := l.GetCode()
+		if key == norm || !types.MatchLanguage(key, norm) {
+			continue
+		}
+		out = append(out, c.voicesByLang[key]...)
+	}
+	return out
 }
 
 func (c *catalog) hasLanguage(language string) bool {
 	if c == nil {
 		return false
 	}
-	_, ok := c.voicesByLang[language]
-	return ok
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return false
+	}
+	if _, ok := c.voicesByLang[norm]; ok {
+		return true
+	}
+	for key := range c.voicesByLang {
+		if types.MatchLanguage(key, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// findVoice returns the catalogue entry named name under language (canonical
+// key first, then types.MatchLanguage).
+func (c *catalog) findVoice(language, name string) *enginev1.Voice {
+	if c == nil || name == "" {
+		return nil
+	}
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return nil
+	}
+	if vs := c.voicesByLang[norm]; vs != nil {
+		for _, v := range vs {
+			if v.GetName() == name {
+				return v
+			}
+		}
+	}
+	for _, l := range c.languages {
+		key := l.GetCode()
+		if key == norm || !types.MatchLanguage(key, norm) {
+			continue
+		}
+		for _, v := range c.voicesByLang[key] {
+			if v.GetName() == name {
+				return v
+			}
+		}
+	}
+	return nil
 }
 
 // hasVoice reports whether the engine has the named (internal) voice. The voice
