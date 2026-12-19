@@ -69,7 +69,7 @@ var (
 func buildPiperReal(t testing.TB) string {
 	t.Helper()
 	piperRealBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-piper-real-bin-")
+		dir, err := newTestBuildDir("voicego-engine-piper-real-bin-")
 		if err != nil {
 			piperRealBuildErr = err
 			return
@@ -98,7 +98,7 @@ var (
 func buildRHVoiceReal(t testing.TB) string {
 	t.Helper()
 	rhRealBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "voicego-engine-rhvoice-real-bin-")
+		dir, err := newTestBuildDir("voicego-engine-rhvoice-real-bin-")
 		if err != nil {
 			rhRealBuildErr = err
 			return
