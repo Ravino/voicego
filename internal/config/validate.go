@@ -414,6 +414,11 @@ func validateServerSettings(s ServerSection, errs *ConfigError) {
 	if s.MetricsIntervalDur < 0 {
 		errs.add("server.metrics_interval", "must be >= 0 (0s disables periodic metrics logging)")
 	}
+	if s.SinkPrewarmRateHz != 0 &&
+		(s.SinkPrewarmRateHz < MinSinkPrewarmRateHz || s.SinkPrewarmRateHz > MaxSinkPrewarmRateHz) {
+		errs.add("server.sink_prewarm_rate_hz",
+			"must be 0, or between "+strconv.Itoa(MinSinkPrewarmRateHz)+" and "+strconv.Itoa(MaxSinkPrewarmRateHz))
+	}
 }
 
 // validateSSIPReplyCodeProfile enforces membership in the supported reply-code
