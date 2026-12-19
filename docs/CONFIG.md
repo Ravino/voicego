@@ -284,6 +284,15 @@ Optional rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450
 wpm) work the same way as in espeak-ng (see `modules/espeak.conf` for the
 speech-dispatcher equivalents).
 
+Both the espeak-ng and classic espeak plugin configs also accept the optional
+`capital_pitch_rise` (default 800; espeakCAPITALS value for
+`SET CAP_LET_RECOGN none`), `pitch_range_baseline` (0..100, default 50; native
+`espeakRANGE` for SSIP `PITCH_RANGE` 0) and `sound_icons_dir` (default empty;
+`<dir>/<name>.wav|.ogg` enables `<audio>` for `SOUND_ICON`). The existing
+`punctuation`/`capitals` keys are operator defaults; an explicit client
+`SET PUNCTUATION`/`SET CAP_LET_RECOGN` overrides them per message. See
+`configs/engines/espeak-ng.toml` and `espeak.toml`.
+
 Off by default in `configs/voicego.toml.example`. Enable only when the
 operator needs the classic-vs-ng behaviour differences (different voice
 catalogue, different punctuation semantics).
