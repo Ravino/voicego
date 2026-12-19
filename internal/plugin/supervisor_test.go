@@ -253,6 +253,7 @@ func TestGracefulShutdown(t *testing.T) {
 	cfgPath := writeStubConfig(t, `mode = "silence"`)
 	cfg := Config{
 		Logger:             testLogger(t),
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		DrainTimeout:       2 * time.Second,
@@ -296,6 +297,7 @@ func TestShutdownNeverSpawnedLazy(t *testing.T) {
 	cfgPath := writeStubConfig(t, `mode = "silence"`)
 	cfg := Config{
 		Logger:             testLogger(t),
+		RuntimeBase:        shortRuntimeBase(t),
 		HealthInterval:     20 * time.Millisecond,
 		HandshakeTimeout:   10 * time.Second,
 		ShutdownRPCTimeout: 1 * time.Second,
