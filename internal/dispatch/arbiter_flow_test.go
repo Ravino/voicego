@@ -315,7 +315,7 @@ func TestArbiterTripwireTwoEngines(t *testing.T) {
 	events.wait(t, "end", 2, 3*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 
@@ -410,7 +410,7 @@ func TestArbiterCancelWhileWaiting(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 }
@@ -542,7 +542,7 @@ func TestArbiterDeviceLossWhileWaiterQueued(t *testing.T) {
 	events.wait(t, "end", 2, 3*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 
@@ -641,7 +641,7 @@ func TestArbiterResidualCancelBeforeNextWrite(t *testing.T) {
 	events.wait(t, "end", 2, 3*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 
@@ -682,7 +682,7 @@ func TestArbiterStreamErrorNoDrainCancelOnce(t *testing.T) {
 	events.wait(t, "error", 1, 2*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if writes.Load() != 2 || drainCalls.Load() != 0 || cancelCalls.Load() != 1 {
@@ -727,7 +727,7 @@ func TestArbiterShutdownActiveAndWaiter(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if el := time.Since(start); el > 2*time.Second {
@@ -832,7 +832,7 @@ func TestArbiterPrewarmConcurrentWithSpeak(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if violations != 0 || maxActive != 1 {
@@ -907,7 +907,7 @@ func TestArbiterSingleCaller(t *testing.T) {
 	events.wait(t, "error", 2, 2*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if overlaps.Load() != 0 {
@@ -1014,7 +1014,7 @@ func TestArbiterWedgedOpContainment(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 }
@@ -1076,7 +1076,7 @@ func TestArbiterDevicePreemption(t *testing.T) {
 	events.wait(t, "end", 2, 2*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	mu.Lock()
@@ -1184,7 +1184,7 @@ func TestArbiterSamePriorityDoesNotPreempt(t *testing.T) {
 	events.wait(t, "end", 2, 2*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
+	if err := shutdownDispatcher(d, ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 }
@@ -1375,7 +1375,7 @@ func TestArbiterWedgedOpShutdownBounded(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
-	err := d.Shutdown(ctx)
+	err := shutdownDispatcher(d, ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown with wedged op err=%v want DeadlineExceeded", err)
 	}
@@ -1393,7 +1393,7 @@ func TestArbiterWedgedOpShutdownBounded(t *testing.T) {
 	events.wait(t, "cancel", 1, 2*time.Second)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
-	if err := d.Shutdown(ctx2); err != nil {
+	if err := shutdownDispatcher(d, ctx2); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 	if got := closes.Load(); got != 1 {
