@@ -18,8 +18,10 @@ import (
 
 // ErrSinkStuck is returned by Acquire when a previous device operation ignored
 // cancellation beyond the teardown budget. The module refuses new leases until
-// the stuck operation returns; the condition is retriable (the client maps it
-// to 502 ERR INTERNAL).
+// the stuck operation returns; the condition is retriable. The worker reports
+// it through EventSink.OnError: text-framed sessions receive the 7xx-safe
+// terminal 703 CANCELED event, while binary-framed sessions receive the
+// id-carrying 502 ERR INTERNAL reply (see internal/server session.OnError).
 var ErrSinkStuck = errors.New("dispatch: output sink operation stuck")
 
 // errFormatMismatchInternal flags a cache hit where the requested PCMFormat is
@@ -227,10 +229,16 @@ type deviceOp struct {
 }
 
 type sinkOpenAttempt struct {
-	id       uint64
-	plugin   apisink.Plugin
-	pcm      apitypes.PCMFormat
-	openCfg  apisink.Config
+	id      uint64
+	plugin  apisink.Plugin
+	pcm     apitypes.PCMFormat
+	openCfg apisink.Config
+	// owned reports whether the attempt's plugin instance came from the
+	// configured SinkFactory (or is the disposable first instance when a
+	// factory is configured). When false the instance is the caller-supplied
+	// configed plugin reused for every open because no factory exists; a
+	// failed Open must NOT close it (the next retry reuses the same instance).
+	owned    bool
 	resultCh chan error
 }
 

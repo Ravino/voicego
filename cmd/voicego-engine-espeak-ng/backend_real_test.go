@@ -254,6 +254,87 @@ func TestReal_DialectTags(t *testing.T) {
 	}
 }
 
+// TestReal_CanonicalWireTagEnglish pins the 2026-12-19 MF-1 fix end-to-end:
+// voicegod forwards canonical BCP-47 tags ("en-US"), while the real espeak-ng
+// catalogue reports lower-case keys ("en-us"). resolveVoice must emit the
+// espeak-native lower-case token so the backend takes SetVoiceByProperties
+// (and the dialect+variant recovery for variants) instead of falling through
+// to a display name (which silent-synths on espeak-ng 1.52), and the real
+// synthesis must produce PCM.
+func TestReal_CanonicalWireTagEnglish(t *testing.T) {
+	e := sharedRealEngine(t)
+	if !e.catalog.hasLanguage("en-US") {
+		t.Fatal("real catalogue does not expose canonical en-US")
+	}
+	usVoices := e.catalog.listVoices("en-US")
+	if len(usVoices) == 0 {
+		t.Fatal("expected en-US voices")
+	}
+	base := ""
+	for _, v := range usVoices {
+		if v.GetVariant() == "" {
+			base = v.GetName()
+			break
+		}
+	}
+	if base == "" {
+		t.Fatal("expected an en-US base voice")
+	}
+	for _, tc := range []struct {
+		name, voice, lang, want string
+	}{
+		{"display+canonical", base, "en-US", "en-us"},
+		{"lang-only-canonical", "", "en-US", "en-us"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := e.resolveVoice(tc.voice, tc.lang); got != tc.want {
+				t.Fatalf("resolveVoice(%q,%q) = %q, want %q", tc.voice, tc.lang, got, tc.want)
+			}
+			sink := &timingSink{start: time.Now()}
+			err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+				Text:        "the quick brown fox jumps over the lazy dog",
+				Voice:       tc.voice,
+				Language:    tc.lang,
+				UtteranceId: "real-canonical-" + tc.name,
+			}, sink)
+			if err != nil {
+				t.Fatalf("Synthesize(voice=%q,lang=%q): %v", tc.voice, tc.lang, err)
+			}
+			if sink.totalPCM == 0 {
+				t.Fatalf("voice=%q lang=%q produced zero PCM", tc.voice, tc.lang)
+			}
+		})
+	}
+	// Variant path under canonical tag: resolveVoice emits "en-us+klatt" and
+	// the backend's dialect+variant recovery produces real PCM.
+	foundVariant := false
+	for _, v := range usVoices {
+		if v.GetName() == "klatt" && v.GetVariant() == "klatt" {
+			foundVariant = true
+			break
+		}
+	}
+	if !foundVariant {
+		t.Skip("klatt variant not in curated en-US catalogue")
+	}
+	if got := e.resolveVoice("klatt", "en-US"); got != "en-us+klatt" {
+		t.Fatalf("resolveVoice(klatt,en-US) = %q, want en-us+klatt", got)
+	}
+	sink := &timingSink{start: time.Now()}
+	err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text:        "variant under canonical tag",
+		Voice:       "klatt",
+		Language:    "en-US",
+		UtteranceId: "real-canonical-variant",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Synthesize(klatt,en-US): %v", err)
+	}
+	if sink.totalPCM == 0 {
+		t.Fatal("variant under canonical en-US produced zero PCM")
+	}
+}
+
 // wedgeSink is a Sink whose WritePCM blocks until released or aborted. It
 // pins the producer-abort regression on the REAL backend by simulating an
 // SSIP client disconnect mid-stream (gRPC ctx cancel arrives while espeak-ng's

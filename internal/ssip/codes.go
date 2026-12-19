@@ -146,4 +146,35 @@ const (
 	// OTHER plugin-layer failures (synth error, crash mid-stream, deadline,
 	// unknown voice) keep mapping to 502.
 	CodeErrEngineDead = 503
+
+	// Canonical upstream speech-dispatcher reply codes (SSIP conformance
+	// contract C-1, profile [ssip] reply_code_profile = "upstream", the
+	// default). These live alongside the legacy voicego 4xx family above,
+	// which is retained for the deprecated "legacy" profile. Phrases follow
+	// upstream msg.h; see docs/WIRE_DIVERGENCES.md.
+	CodeCanonicalCouldntSetPriority     = 301
+	CodeCanonicalCouldntSetLanguage     = 302
+	CodeCanonicalCouldntSetRate         = 303
+	CodeCanonicalCouldntSetPitch        = 304
+	CodeCanonicalCouldntSetPunctuation  = 305
+	CodeCanonicalCouldntSetCapLet       = 306
+	CodeCanonicalCouldntSetSpelling     = 308
+	CodeCanonicalCouldntSetVoice        = 309
+	CodeCanonicalCouldntSetClientName   = 311
+	CodeCanonicalCouldntSetOutputModule = 312
+	CodeCanonicalCouldntSetPauseContext = 313
+	CodeCanonicalCouldntSetVolume       = 314
+	CodeCanonicalCouldntSetSsmlMode     = 315
+	CodeCanonicalCouldntSetNotification = 316
+	CodeCanonicalCouldntSetDebugging    = 317
+	CodeCanonicalCouldntSetPitchRange   = 340
+
+	CodeCanonicalNotYetImplemented = 380
+	CodeCanonicalUnknownPriority   = 408
+	CodeCanonicalInvalidCommand    = 500
+	CodeCanonicalInvalidEncoding   = 501
+	CodeCanonicalMissingParameter  = 510
+	CodeCanonicalParamNotNumber    = 511
+	CodeCanonicalParamNotOnOff     = 513
+	CodeCanonicalParamInvalid      = 514
 )

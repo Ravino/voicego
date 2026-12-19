@@ -73,10 +73,19 @@ func (f *sharedWireFixture) newSession() *wireSession {
 	clientConn, serverConn := net.Pipe()
 	sessCtx, sessCancel := context.WithCancel(f.ctx)
 	sess := newSession(sessCtx, sessCancel, transport.WrapConn(serverConn), f.srv, 0)
+	// Register the test session in the server's live-session map exactly as
+	// production spawnSession does, so SET all / SET <uid> scope broadcast and
+	// lookup behave like production. Remove it when the session exits.
+	f.srv.mu.Lock()
+	f.srv.sessions[sess] = struct{}{}
+	f.srv.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		sess.run()
+		f.srv.mu.Lock()
+		delete(f.srv.sessions, sess)
+		f.srv.mu.Unlock()
 	}()
 	sf := &sessionFixture{t: f.t, client: clientConn}
 	ws := &wireSession{t: f.t, sess: sess, client: clientConn, frames: sf.readFrames(f.t.Context()), done: done}
@@ -98,6 +107,12 @@ func (w *wireSession) sendLine(line string) {
 	if _, err := io.WriteString(w.client, line+"\r\n"); err != nil {
 		w.t.Fatalf("sendLine %q: %v", line, err)
 	}
+}
+
+func (w *wireSession) subscribeAll() {
+	w.t.Helper()
+	w.sendLine("SET self NOTIFICATION all on")
+	expectCode(w.t, w.frames, 2*time.Second, 220)
 }
 
 func (w *wireSession) quit() {
@@ -127,6 +142,7 @@ func TestServer_225BeforeEventsStress(t *testing.T) {
 	f.router.client.setMark("stress-mark")
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	const n = 30
 	sendErr := make(chan error, 1)
@@ -280,6 +296,7 @@ func TestServer_EmptyUtteranceOrder(t *testing.T) {
 	f.router.client.setEmpty(true)
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	f.sendSpeak("nothing")
 	expectCode(t, frames, time.Second, 230)
@@ -317,6 +334,8 @@ func TestServer_CancelNumericIsClientUID(t *testing.T) {
 	f := newSharedWireFixture(t)
 	c1 := f.newSession() // client UID 1
 	c2 := f.newSession() // client UID 2
+	c1.subscribeAll()
+	c2.subscribeAll()
 	if c1.sess.id != 1 || c2.sess.id != 2 {
 		t.Fatalf("client ids=%d,%d want 1,2", c1.sess.id, c2.sess.id)
 	}
@@ -355,13 +374,27 @@ func TestServer_CancelNumericIsClientUID(t *testing.T) {
 	c2.sendLine("CANCEL 1")
 	expectCode(t, c2.frames, time.Second, 213)
 
-	// Queued c1 message id 3 is cancelled before start: 703, no 701.
-	cancel3 := nextFrame(t, c1.frames)
-	if cancel3.code != 703 {
-		t.Fatalf("c1 frame=%d want 703 for queued id 3", cancel3.code)
+	// c1's queued message id 3 and active (engine-gate-waiting) message id 2
+	// both receive 703; the active gate-wait cancellation must be prompt and
+	// must NOT wait for c2's healthy gate holder to release. Cross-message
+	// order between the two 703s is unspecified.
+	gotIDs := map[string]bool{}
+	for len(gotIDs) < 2 {
+		fr := nextFrame(t, c1.frames)
+		if fr.code != 703 {
+			t.Fatalf("c1 frame=%d body=%v want 703", fr.code, fr.body)
+		}
+		id, ok := frameID(fr)
+		if !ok {
+			t.Fatalf("c1 703 without numeric id: %+v", fr)
+		}
+		if gotIDs[id] {
+			t.Fatalf("c1 duplicate 703 for id %q", id)
+		}
+		gotIDs[id] = true
 	}
-	if id, _ := frameID(cancel3); id != "3" {
-		t.Fatalf("c1 cancelled id=%q want 3", id)
+	if !gotIDs["2"] || !gotIDs["3"] {
+		t.Fatalf("c1 cancelled ids=%v want 2 (active) and 3 (queued)", gotIDs)
 	}
 
 	// c2's own message id 1 must not be cancelled by CANCEL 1.
@@ -371,8 +404,7 @@ func TestServer_CancelNumericIsClientUID(t *testing.T) {
 	case <-time.After(60 * time.Millisecond):
 	}
 
-	// Release the engine gate: c2 completes, c1's active message cancels once
-	// it gets through the engine gate.
+	// Release the engine gate: c2 completes with 701/702.
 	f.router.client.gate.releaseAll()
 	b2 := nextFrame(t, c2.frames)
 	if b2.code != 701 {
@@ -384,13 +416,6 @@ func TestServer_CancelNumericIsClientUID(t *testing.T) {
 	e2 := nextFrame(t, c2.frames)
 	if e2.code != 702 {
 		t.Fatalf("c2 frame=%d want 702", e2.code)
-	}
-	cancel2 := nextFrame(t, c1.frames)
-	if cancel2.code != 703 {
-		t.Fatalf("c1 frame=%d want 703 for active id 2", cancel2.code)
-	}
-	if id, _ := frameID(cancel2); id != "2" {
-		t.Fatalf("c1 active cancelled id=%q want 2", id)
 	}
 	c1.quit()
 	c2.quit()
@@ -411,6 +436,8 @@ func TestServer_AllScopes(t *testing.T) {
 			f := newSharedWireFixture(t)
 			c1 := f.newSession()
 			c2 := f.newSession()
+			c1.subscribeAll()
+			c2.subscribeAll()
 			f.router.client.gate.gate(true)
 			defer f.router.client.gate.releaseAll()
 
@@ -482,12 +509,13 @@ func TestServer_AllScopes(t *testing.T) {
 	}
 }
 
-// TestServer_StopSelfThenSpeakFreshWorker: STOP retires the worker; a SPEAK
-// sent after it runs on a fresh worker and completes instead of being
-// cancelled by the preceding STOP.
-func TestServer_StopSelfThenSpeakFreshWorker(t *testing.T) {
+// TestServer_StopSelfLeavesQueuedAndWorker: STOP self cancels only the active
+// request (703) and leaves the queued second message and its worker intact;
+// the queued message then runs and completes with 701/702 (ADR-0002 §6.1).
+func TestServer_StopSelfLeavesQueuedAndWorker(t *testing.T) {
 	f := newSharedWireFixture(t)
 	c := f.newSession()
+	c.subscribeAll()
 	f.router.client.gate.gate(true)
 	defer f.router.client.gate.releaseAll()
 
@@ -499,6 +527,16 @@ func TestServer_StopSelfThenSpeakFreshWorker(t *testing.T) {
 	for f.router.client.synthCount() < 1 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
+
+	// Queue a second message behind the active one.
+	c.sendSpeak("second")
+	expectCode(t, c.frames, time.Second, 230)
+	q2 := expectCode(t, c.frames, time.Second, 225)
+	id2, _ := frameID(q2)
+	if id2 == id1 {
+		t.Fatalf("second SPEAK reused message id %q", id2)
+	}
+
 	c.sendLine("STOP")
 	gotStop, gotCancel := false, false
 	for !gotStop || !gotCancel {
@@ -509,41 +547,46 @@ func TestServer_StopSelfThenSpeakFreshWorker(t *testing.T) {
 		case 703:
 			id, _ := frameID(fr)
 			if id != id1 {
-				t.Fatalf("703 id=%q want %q", id, id1)
+				t.Fatalf("703 id=%q want active %q (STOP must not cancel queued %q)", id, id1, id2)
 			}
 			gotCancel = true
-		case 701:
-			t.Fatalf("stopped message emitted 701 before 703")
+		case 701, 702:
+			t.Fatalf("stopped message emitted %d", fr.code)
 		default:
 			t.Fatalf("unexpected frame %d body=%v", fr.code, fr.body)
 		}
 	}
 
-	c.sendSpeak("second")
-	expectCode(t, c.frames, time.Second, 230)
-	q2 := expectCode(t, c.frames, time.Second, 225)
-	id2, _ := frameID(q2)
-	if id2 == id1 {
-		t.Fatalf("second SPEAK reused message id %q", id2)
+	// The queued message must not have been cancelled by STOP.
+	select {
+	case fr := <-c.frames:
+		t.Fatalf("unexpected frame after STOP: %d body=%v", fr.code, fr.body)
+	case <-time.After(50 * time.Millisecond):
 	}
+
+	// Release the gate: the queued message starts and completes on the intact
+	// worker.
+	f.router.client.gate.releaseAll()
 	deadline = time.Now().Add(2 * time.Second)
 	for f.router.client.synthCount() < 2 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	if f.router.client.synthCount() < 2 {
-		t.Fatal("post-STOP SPEAK did not reach Synthesize on a fresh worker")
+		t.Fatal("queued post-STOP SPEAK never reached Synthesize")
 	}
-	f.router.client.gate.releaseAll()
 	b := nextFrame(t, c.frames)
 	if b.code != 701 {
-		t.Fatalf("post-STOP SPEAK frame=%d want 701", b.code)
+		t.Fatalf("queued SPEAK frame=%d want 701", b.code)
 	}
 	if id, _ := frameID(b); id != id2 {
-		t.Fatalf("post-STOP begin id=%q want %q", id, id2)
+		t.Fatalf("queued begin id=%q want %q", id, id2)
 	}
 	e := nextFrame(t, c.frames)
 	if e.code != 702 {
-		t.Fatalf("post-STOP SPEAK frame=%d want 702", e.code)
+		t.Fatalf("queued SPEAK frame=%d want 702", e.code)
+	}
+	if id, _ := frameID(e); id != id2 {
+		t.Fatalf("queued end id=%q want %q", id, id2)
 	}
 	c.quit()
 }
@@ -657,3 +700,388 @@ func TestServer_Binary225BeforeError(t *testing.T) {
 }
 
 var _ = strings.Contains
+
+// TestServer_AllScopesQueueSemantics verifies the G8/ADR-0002 split for ALL
+// scopes: STOP all cancels active requests only and leaves queued messages to
+// run; CANCEL all cancels active AND drains queued messages (one 703 each).
+func TestServer_AllScopesQueueSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		command    string
+		wantReply  int
+		wantQueued bool // true: queued message survives and completes
+	}{
+		{"stop-all-keeps-queue", "STOP all", 210, true},
+		{"cancel-all-drains-queue", "CANCEL all", 213, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedWireFixture(t)
+			c1 := f.newSession()
+			c2 := f.newSession()
+			c1.subscribeAll()
+			c2.subscribeAll()
+			f.router.client.gate.gate(true)
+			defer f.router.client.gate.releaseAll()
+
+			// c1 has one active + one queued message.
+			c1.sendSpeak("active")
+			expectCode(t, c1.frames, time.Second, 230)
+			q1 := expectCode(t, c1.frames, time.Second, 225)
+			id1, _ := frameID(q1)
+			deadline := time.Now().Add(2 * time.Second)
+			for f.router.client.synthCount() < 1 && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Millisecond)
+			}
+			c1.sendSpeak("queued")
+			expectCode(t, c1.frames, time.Second, 230)
+			q2 := expectCode(t, c1.frames, time.Second, 225)
+			id2, _ := frameID(q2)
+
+			c2.sendLine(tc.command)
+			expectCode(t, c2.frames, time.Second, tc.wantReply)
+
+			if tc.wantQueued {
+				// Only the active id1 is cancelled.
+				fr := nextFrame(t, c1.frames)
+				if fr.code != 703 {
+					t.Fatalf("c1 frame=%d want 703 for active id %s", fr.code, id1)
+				}
+				if id, _ := frameID(fr); id != id1 {
+					t.Fatalf("c1 cancelled id=%q want active %q", id, id1)
+				}
+				select {
+				case fr := <-c1.frames:
+					t.Fatalf("unexpected frame after STOP all: %d body=%v", fr.code, fr.body)
+				case <-time.After(50 * time.Millisecond):
+				}
+				f.router.client.gate.releaseAll()
+				deadline = time.Now().Add(2 * time.Second)
+				for f.router.client.synthCount() < 2 && time.Now().Before(deadline) {
+					time.Sleep(2 * time.Millisecond)
+				}
+				b := nextFrame(t, c1.frames)
+				if b.code != 701 {
+					t.Fatalf("queued msg frame=%d want 701", b.code)
+				}
+				if id, _ := frameID(b); id != id2 {
+					t.Fatalf("queued begin id=%q want %q", id, id2)
+				}
+				if e := nextFrame(t, c1.frames); e.code != 702 {
+					t.Fatalf("queued msg frame=%d want 702", e.code)
+				}
+			} else {
+				// Both active id1 and queued id2 receive 703; no 701/702.
+				got := map[string]bool{}
+				for len(got) < 2 {
+					fr := nextFrame(t, c1.frames)
+					if fr.code != 703 {
+						t.Fatalf("c1 frame=%d body=%v want 703", fr.code, fr.body)
+					}
+					id, _ := frameID(fr)
+					if got[id] {
+						t.Fatalf("duplicate 703 for id %q", id)
+					}
+					got[id] = true
+				}
+				if !got[id1] || !got[id2] {
+					t.Fatalf("cancelled ids=%v want active %q and queued %q", got, id1, id2)
+				}
+				f.router.client.gate.releaseAll()
+				select {
+				case fr := <-c1.frames:
+					t.Fatalf("unexpected frame after CANCEL all: %d body=%v", fr.code, fr.body)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			c1.quit()
+			c2.quit()
+		})
+	}
+}
+
+// TestServer_StopUIDScope: STOP <uid> targets only that client's active
+// request, leaving its queue intact and other clients unaffected; an unknown
+// positive UID is a successful no-op. STOP with no active work is a no-op.
+func TestServer_StopUIDScope(t *testing.T) {
+	f := newSharedWireFixture(t)
+	c1 := f.newSession()
+	c2 := f.newSession()
+	c1.subscribeAll()
+	c2.subscribeAll()
+	f.router.client.gate.gate(true)
+	defer f.router.client.gate.releaseAll()
+
+	c1.sendSpeak("active")
+	expectCode(t, c1.frames, time.Second, 230)
+	q1 := expectCode(t, c1.frames, time.Second, 225)
+	id1, _ := frameID(q1)
+	deadline := time.Now().Add(2 * time.Second)
+	for f.router.client.synthCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	c1.sendSpeak("queued")
+	expectCode(t, c1.frames, time.Second, 230)
+	q2 := expectCode(t, c1.frames, time.Second, 225)
+	id2, _ := frameID(q2)
+
+	// c2 targets c1's numeric client UID.
+	c2.sendLine("STOP 1")
+	expectCode(t, c2.frames, time.Second, 210)
+
+	fr := nextFrame(t, c1.frames)
+	if fr.code != 703 {
+		t.Fatalf("c1 frame=%d want 703 for active id %s", fr.code, id1)
+	}
+	if id, _ := frameID(fr); id != id1 {
+		t.Fatalf("c1 cancelled id=%q want %q", id, id1)
+	}
+	select {
+	case fr := <-c1.frames:
+		t.Fatalf("unexpected c1 frame after STOP 1: %d body=%v", fr.code, fr.body)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	f.router.client.gate.releaseAll()
+	deadline = time.Now().Add(2 * time.Second)
+	for f.router.client.synthCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	b := nextFrame(t, c1.frames)
+	if b.code != 701 {
+		t.Fatalf("queued msg frame=%d want 701", b.code)
+	}
+	if id, _ := frameID(b); id != id2 {
+		t.Fatalf("queued begin id=%q want %q", id, id2)
+	}
+	if e := nextFrame(t, c1.frames); e.code != 702 {
+		t.Fatalf("queued msg frame=%d want 702", e.code)
+	}
+
+	// Unknown positive UID: success no-op, no events.
+	c2.sendLine("STOP 9999")
+	if fr := nextFrame(t, c2.frames); fr.code != 210 {
+		t.Fatalf("STOP unknown UID frame=%d want 210", fr.code)
+	}
+	c2.sendLine("CANCEL 9999")
+	if fr := nextFrame(t, c2.frames); fr.code != 213 {
+		t.Fatalf("CANCEL unknown UID frame=%d want 213", fr.code)
+	}
+	select {
+	case fr := <-c1.frames:
+		t.Fatalf("c1 got event from unknown-UID STOP/CANCEL: %d", fr.code)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// STOP when nothing is active: success no-op.
+	c2.sendLine("STOP self")
+	if fr := nextFrame(t, c2.frames); fr.code != 210 {
+		t.Fatalf("idle STOP frame=%d want 210", fr.code)
+	}
+	c1.quit()
+	c2.quit()
+}
+
+// TestServer_StopAtEngineGateWait: c2 holds the per-engine gate inside
+// Synthesize; c1's active request is waiting on that gate (no 701 yet). STOP
+// self cancels c1's active request promptly with 703 without waiting for c2's
+// healthy gate holder, and c2 completes normally once released.
+func TestServer_StopAtEngineGateWait(t *testing.T) {
+	f := newSharedWireFixture(t)
+	c1 := f.newSession()
+	c2 := f.newSession()
+	c1.subscribeAll()
+	c2.subscribeAll()
+	f.router.client.gate.gate(true)
+	defer f.router.client.gate.releaseAll()
+
+	// c2 enters Synthesize and parks on the gate, owning the engine gate.
+	c2.sendSpeak("holder")
+	expectCode(t, c2.frames, time.Second, 230)
+	q2 := expectCode(t, c2.frames, time.Second, 225)
+	id2, _ := frameID(q2)
+	deadline := time.Now().Add(2 * time.Second)
+	for f.router.client.synthCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if f.router.client.synthCount() < 1 {
+		t.Fatal("c2 never entered Synthesize")
+	}
+
+	// c1's SPEAK becomes active and blocks waiting for the engine gate.
+	c1.sendSpeak("waiter")
+	expectCode(t, c1.frames, time.Second, 230)
+	q1 := expectCode(t, c1.frames, time.Second, 225)
+	id1, _ := frameID(q1)
+	time.Sleep(30 * time.Millisecond)
+	if got := f.router.client.synthCount(); got != 1 {
+		t.Fatalf("synthCount=%d want 1 (c1 still blocked on the engine gate)", got)
+	}
+
+	start := time.Now()
+	c1.sendLine("STOP self")
+	gotStop, gotCancel := false, false
+	for !gotStop || !gotCancel {
+		fr := nextFrame(t, c1.frames)
+		switch fr.code {
+		case 210:
+			if gotStop {
+				t.Fatal("duplicate 210 STOP reply")
+			}
+			gotStop = true
+		case 703:
+			id, _ := frameID(fr)
+			if id != id1 {
+				t.Fatalf("703 id=%q want active %q", id, id1)
+			}
+			if gotCancel {
+				t.Fatal("duplicate 703")
+			}
+			gotCancel = true
+		case 701:
+			t.Fatal("stopped gate-waiting request emitted 701")
+		default:
+			t.Fatalf("unexpected c1 frame %d body=%v", fr.code, fr.body)
+		}
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("STOP at engine-gate wait took %s, want prompt 703", el)
+	}
+	if got := f.router.client.synthCount(); got != 1 {
+		t.Fatalf("synthCount=%d want 1 (cancelled gate waiter must not call Synthesize)", got)
+	}
+
+	// c2 was unaffected; releasing the gate lets it complete with 701/702.
+	select {
+	case fr := <-c2.frames:
+		t.Fatalf("c2 got unexpected frame %d body=%v while c1 was stopped", fr.code, fr.body)
+	case <-time.After(30 * time.Millisecond):
+	}
+	f.router.client.gate.releaseAll()
+	b2 := nextFrame(t, c2.frames)
+	if b2.code != 701 {
+		t.Fatalf("c2 frame=%d want 701", b2.code)
+	}
+	if id, _ := frameID(b2); id != id2 {
+		t.Fatalf("c2 begin id=%q want %q", id, id2)
+	}
+	e2 := nextFrame(t, c2.frames)
+	if e2.code != 702 {
+		t.Fatalf("c2 frame=%d want 702", e2.code)
+	}
+	c1.quit()
+	c2.quit()
+}
+
+// TestServer_StopCancelRaceOrdering pipelines SPEAK + STOP self + CANCEL self
+// traffic and verifies the per-message wire invariants under the STOP/CANCEL
+// race: 225 precedes every event for that id, at most one 701, exactly one
+// terminal (702 or 703) per id, 702 only after 701, and no event after the
+// terminal.
+func TestServer_StopCancelRaceOrdering(t *testing.T) {
+	f := newSharedWireFixture(t)
+	c := f.newSession()
+	c.subscribeAll()
+
+	const n = 20
+	for i := 0; i < n; i++ {
+		if _, err := io.WriteString(c.client, "SPEAK\r\nhello\r\n.\r\nSTOP self\r\nCANCEL self\r\n"); err != nil {
+			t.Fatalf("write iteration %d: %v", i, err)
+		}
+	}
+
+	type msgState struct {
+		seen225  bool
+		begin    int
+		terminal int
+	}
+	states := map[string]*msgState{}
+	var speaks230, replies210, replies213, terminals int
+	deadline := time.After(8 * time.Second)
+	for terminals < n || replies210 < n || replies213 < n {
+		select {
+		case fr, ok := <-c.frames:
+			if !ok {
+				t.Fatalf("frames closed early: terminals=%d/20 210=%d 213=%d", terminals, replies210, replies213)
+			}
+			switch fr.code {
+			case 230:
+				speaks230++
+			case 210:
+				replies210++
+			case 213:
+				replies213++
+			case 225:
+				id, ok := frameID(fr)
+				if !ok {
+					t.Fatalf("225 without id: %+v", fr)
+				}
+				st := states[id]
+				if st == nil {
+					st = &msgState{}
+					states[id] = st
+				}
+				if st.seen225 {
+					t.Fatalf("duplicate 225 for id %s", id)
+				}
+				if st.begin != 0 || st.terminal != 0 {
+					t.Fatalf("225 for id %s after an event: %+v", id, st)
+				}
+				st.seen225 = true
+			case 701, 702, 703:
+				id, ok := frameID(fr)
+				if !ok {
+					t.Fatalf("event %d without id: %+v", fr.code, fr)
+				}
+				st := states[id]
+				if st == nil || !st.seen225 {
+					t.Fatalf("event %d for id %s before 225", fr.code, id)
+				}
+				if st.terminal != 0 {
+					t.Fatalf("event %d for id %s after terminal %d", fr.code, id, st.terminal)
+				}
+				switch fr.code {
+				case 701:
+					st.begin++
+					if st.begin > 1 {
+						t.Fatalf("duplicate 701 for id %s", id)
+					}
+				case 702:
+					if st.begin == 0 {
+						t.Fatalf("702 before 701 for id %s", id)
+					}
+					st.terminal = 702
+					terminals++
+				case 703:
+					st.terminal = 703
+					terminals++
+				}
+			case 500, 501, 502, 503, 511, 513, 514, 310:
+				t.Fatalf("unexpected error frame code=%d body=%v", fr.code, fr.body)
+			default:
+				t.Fatalf("unexpected frame code=%d body=%v", fr.code, fr.body)
+			}
+		case <-deadline:
+			t.Fatalf("timeout: terminals=%d/20 210=%d/20 213=%d/20", terminals, replies210, replies213)
+		}
+	}
+	if speaks230 != n {
+		t.Fatalf("230 replies=%d want %d", speaks230, n)
+	}
+	if len(states) != n {
+		t.Fatalf("distinct message ids=%d want %d", len(states), n)
+	}
+	for id, st := range states {
+		if st.terminal != 702 && st.terminal != 703 {
+			t.Fatalf("msg %s terminal=%d want 702 or 703", id, st.terminal)
+		}
+	}
+	// No late frame should arrive after all terminals are accounted for.
+	select {
+	case fr, ok := <-c.frames:
+		if ok {
+			t.Fatalf("unexpected late frame code=%d body=%v", fr.code, fr.body)
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.quit()
+}

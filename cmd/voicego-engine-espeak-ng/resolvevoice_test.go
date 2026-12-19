@@ -96,3 +96,101 @@ func TestResolveVoice_UnknownVoiceFallsThroughVerbatim(t *testing.T) {
 		t.Errorf("resolveVoice(\"klingon\",\"ru\") = %q, want %q (legacy fallback)", got, "klingon")
 	}
 }
+
+// TestCatalogCanonicalWireTags_LowercaseFixture mirrors the REAL espeak-ng
+// catalogue shape: the C library reports lower-case tags ("en-us", "en-gb",
+// "es-419", "en-us-nyc", "cmn"), while voicegod now forwards canonical BCP-47
+// tags ("en-US", "es-419", "en-US-nyc", "cmn"). The catalogue must canonicalize
+// its keys and resolveVoice must emit the lower-case espeak-native token so the
+// real backend takes the SetVoiceByProperties / dialect+variant path instead of
+// falling through to a display name (the silent-synth hazard).
+func TestCatalogCanonicalWireTags_LowercaseFixture(t *testing.T) {
+	infos := []voiceInfo{
+		{Name: "English_(America)", Language: "en-us"},
+		{Name: "English_(Great_Britain)", Language: "en-gb"},
+		{Name: "English_(America,_New_York_City)", Language: "en-us-nyc"},
+		{Name: "Spanish_(Latin_America)", Language: "es-419"},
+		{Name: "Mandarin", Language: "cmn"},
+		{Name: "klatt", Language: "en-us", Variant: "klatt"},
+		{Name: "Alex", Language: "es-419", Variant: "Alex"},
+	}
+	cat := newCatalog(infos, 22050)
+
+	// Canonical catalogue keys (what the host snapshot receives).
+	gotLangs := make(map[string]bool)
+	for _, l := range cat.listLanguages() {
+		gotLangs[l.GetCode()] = true
+	}
+	for _, want := range []string{"cmn", "en-GB", "en-US", "en-US-nyc", "es-419"} {
+		if !gotLangs[want] {
+			t.Errorf("Language.Code %q missing; got %v", want, gotLangs)
+		}
+	}
+	// Canonical and lower-case queries resolve the same bucket.
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"en-US", "English_(America)"},
+		{"en-us", "English_(America)"},
+		{"EN_us", "English_(America)"},
+		{"en-US-nyc", "English_(America,_New_York_City)"},
+		{"es-419", "Spanish_(Latin_America)"},
+		{"cmn", "Mandarin"},
+	} {
+		vs := cat.listVoices(tc.query)
+		if len(vs) == 0 || vs[0].GetName() != tc.want {
+			t.Errorf("listVoices(%q) = %d voices (first %v), want base voice %q first", tc.query, len(vs), vs, tc.want)
+		}
+		if !cat.hasLanguage(tc.query) {
+			t.Errorf("hasLanguage(%q) = false", tc.query)
+		}
+	}
+	if cat.hasLanguage("es-ES") {
+		t.Error("hasLanguage(es-ES) = true; es-419 must not match es-ES")
+	}
+	if cat.hasLanguage("en-GB-extra") {
+		t.Error("hasLanguage(en-GB-extra) = true")
+	}
+	// Region-less primary tag matches every matching bucket.
+	if got := len(cat.listVoices("en")); got != 4 { // en-US base+variant, en-GB, en-US-nyc
+		t.Errorf("listVoices(en) = %d voices, want 4 (all English buckets)", got)
+	}
+
+	e := &espeakEngine{cfg: &parsedConfig{defaultVoice: "English_(America)"}, catalog: cat}
+	for _, tc := range []struct {
+		voice, lang, want string
+	}{
+		{"English_(America)", "en-US", "en-us"},
+		{"English_(America)", "en-us", "en-us"},
+		{"English_(America)", "en", "en-us"},
+		{"English_(America)", "EN_us", "en-us"},
+		{"klatt", "en-US", "en-us+klatt"},
+		{"English_(America,_New_York_City)", "en-US-nyc", "en-us-nyc"},
+		{"Spanish_(Latin_America)", "es-419", "es-419"},
+		{"Alex", "es-419", "es-419+Alex"},
+		{"Mandarin", "cmn", "cmn"},
+		{"", "en-US", "en-us"},
+		{"", "es-419", "es-419"},
+		{"en-US", "", "en-us"},
+		{"es-419", "", "es-419"},
+	} {
+		if got := e.resolveVoice(tc.voice, tc.lang); got != tc.want {
+			t.Errorf("resolveVoice(%q,%q) = %q, want %q", tc.voice, tc.lang, got, tc.want)
+		}
+	}
+}
+
+func TestValidate_CanonicalLanguage(t *testing.T) {
+	infos := []voiceInfo{
+		{Name: "English_(America)", Language: "en-us"},
+		{Name: "Russian", Language: "ru"},
+	}
+	cat := newCatalog(infos, 22050)
+	if !cat.hasLanguage("en-US") || !cat.hasLanguage("en-US") {
+		t.Error("catalog does not accept canonical en-US")
+	}
+	if cat.hasLanguage("fr-FR") {
+		t.Error("catalog accepts unknown fr-FR")
+	}
+}

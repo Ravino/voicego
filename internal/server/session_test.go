@@ -106,6 +106,17 @@ func (f *sessionFixture) sendLine(line string) {
 	}
 }
 
+// subscribeAll enables all SSE/SSIP notification events for this session
+// (SET self NOTIFICATION all on) and waits for its 220 ack. Tests that expect
+// 700/701/702/703 events must call this after starting the session loop and
+// reading frames: notifications default OFF (upstream speech-dispatcher
+// behaviour, conformance contract C-6).
+func (f *sessionFixture) subscribeAll(t *testing.T, frames <-chan ssipFrame) {
+	t.Helper()
+	f.sendLine("SET self NOTIFICATION all on")
+	expectCode(t, frames, time.Second, 220)
+}
+
 // sendSpeak writes a SPEAK header + body + terminator.
 func (f *sessionFixture) sendSpeak(text string) {
 	f.t.Helper()
@@ -339,18 +350,19 @@ func TestSession_SetClamping(t *testing.T) {
 	}
 }
 
-// TestSession_SetNonInteger asserts SET RATE with a non-integer value
-// returns the per-param 4xx code (NOT a clamp).
+// TestSession_SetNonInteger asserts SET numeric parameters with a
+// non-integer value return canonical 511 ERR PARAMETER NOT A NUMBER (NOT a
+// clamp); legacy profile returns the per-param COULDNT_SET 4xx code.
 func TestSession_SetNonInteger(t *testing.T) {
 	cases := []struct {
 		name    string
 		line    string
 		errCode int
 	}{
-		{"rate-text", "SET self RATE not-a-number", 428},
-		{"pitch-text", "SET self PITCH banana", 429},
-		{"volume-text", "SET self VOLUME baz", 430},
-		{"pitchrange-text", "SET self PITCH_RANGE foo", 437},
+		{"rate-text", "SET self RATE not-a-number", 511},
+		{"pitch-text", "SET self PITCH banana", 511},
+		{"volume-text", "SET self VOLUME baz", 511},
+		{"pitchrange-text", "SET self PITCH_RANGE foo", 511},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,7 +400,7 @@ func TestSession_GetRoundTrip(t *testing.T) {
 		{"output-module", "SET self OUTPUT_MODULE fake", 216, "OUTPUT_MODULE", "fake"},
 		{"language", "SET self LANGUAGE de-DE", 201, "LANGUAGE", "de-DE"},
 		{"voice", "SET self VOICE somebody", 209, "VOICE", "somebody"},
-		{"voice-type", "SET self VOICE_TYPE male1", 209, "VOICE_TYPE", "male1"},
+		{"voice-type", "SET self VOICE_TYPE male1", 209, "VOICE_TYPE", "MALE1"},
 		{"punct-most", "SET self PUNCTUATION most", 205, "PUNCTUATION", "most"},
 		{"punct-none", "SET self PUNCTUATION none", 205, "PUNCTUATION", "none"},
 		{"spelling-on", "SET self SPELLING on", 207, "SPELLING", "on"},
@@ -421,88 +433,91 @@ func TestSession_GetRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSession_SetUnknownParameter asserts unknown SET parameters yield
-// 410 ERR INVALID PARAM rather than a silent ack.
+// TestSession_SetUnknownParameter asserts unknown SET parameters yield the
+// canonical upstream 500 ERR INVALID COMMAND rather than a silent ack.
 func TestSession_SetUnknownParameter(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("SET self NOPE banana")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 500)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_SetPriorityInvalid: bad priority yields 418 (couldnt-set-priority).
+// TestSession_SetPriorityInvalid: bad priority yields canonical 408
+// ERR UNKNOWN PRIORITY.
 func TestSession_SetPriorityInvalid(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("SET self PRIORITY garbage")
-	expectCode(t, frames, time.Second, 418)
+	expectCode(t, frames, time.Second, 408)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_SetPunctuationInvalid: bad punctuation yields 424.
+// TestSession_SetPunctuationInvalid: bad punctuation yields canonical 514
+// ERR PARAMETER INVALID.
 func TestSession_SetPunctuationInvalid(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("SET self PUNCTUATION whatever")
-	expectCode(t, frames, time.Second, 424)
+	expectCode(t, frames, time.Second, 514)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_SetBadSyntax: SET with <3 args yields 411 ERR BAD SYNTAX.
+// TestSession_SetBadSyntax: SET with <3 args yields canonical 510
+// ERR MISSING PARAMETER.
 func TestSession_SetBadSyntax(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("SET")
-	expectCode(t, frames, time.Second, 411)
+	expectCode(t, frames, time.Second, 510)
 
 	f.sendLine("SET self")
-	expectCode(t, frames, time.Second, 411)
+	expectCode(t, frames, time.Second, 510)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_GetMissingParameter: GET without args yields 413.
+// TestSession_GetMissingParameter: GET without args yields canonical 510.
 func TestSession_GetMissingParameter(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("GET")
-	expectCode(t, frames, time.Second, 413)
+	expectCode(t, frames, time.Second, 510)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_GetUnknownParameter: GET XYZ yields 410.
+// TestSession_GetUnknownParameter: GET XYZ yields canonical 514.
 func TestSession_GetUnknownParameter(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("GET NOPE")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 514)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -545,16 +560,17 @@ func TestSession_ListVerbsV2(t *testing.T) {
 	}
 }
 
-// TestSession_ListBadArg: unknown LIST argument yields 410.
+// TestSession_ListBadArg: unknown LIST argument yields canonical 514; bare
+// LIST yields canonical 510.
 func TestSession_ListBadArg(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("LIST GARBAGE")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 514)
 	f.sendLine("LIST")
-	expectCode(t, frames, time.Second, 411)
+	expectCode(t, frames, time.Second, 510)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -573,9 +589,9 @@ func TestSession_BlockBeginEnd(t *testing.T) {
 	f.sendLine("BLOCK END")
 	expectCode(t, frames, time.Second, 261)
 	f.sendLine("BLOCK")
-	expectCode(t, frames, time.Second, 413)
+	expectCode(t, frames, time.Second, 510)
 	f.sendLine("BLOCK whatever")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 514)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -599,22 +615,23 @@ func TestSession_PauseResumeStubs(t *testing.T) {
 }
 
 // TestSession_HistoryStub: every HISTORY sub-form OTHER THAN GET CLIENT_ID
-// still returns 299 (OK BUT NOT IMPLEMENTED) — the pre-v2.0.1 catch-all
-// is preserved so libspeechd enumeration paths do not error-out the
-// connection.
+// answers canonical 380 ERR NOT YET IMPLEMENTED; malformed forms (bare verb /
+// GET without sub-verb) answer 510 ERR MISSING PARAMETER.
 func TestSession_HistoryStub(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("HISTORY GET LAST")
-	expectCode(t, frames, time.Second, 299)
+	expectCode(t, frames, time.Second, 380)
 	f.sendLine("HISTORY GET CLIENT_LIST")
-	expectCode(t, frames, time.Second, 299)
+	expectCode(t, frames, time.Second, 380)
 	f.sendLine("HISTORY SORT ASC TIME")
-	expectCode(t, frames, time.Second, 299)
+	expectCode(t, frames, time.Second, 380)
 	f.sendLine("HISTORY") // bare verb, no sub-form
-	expectCode(t, frames, time.Second, 299)
+	expectCode(t, frames, time.Second, 510)
+	f.sendLine("HISTORY GET") // GET without sub-verb
+	expectCode(t, frames, time.Second, 510)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -748,14 +765,15 @@ func TestSession_HistoryGetClientIDUniquePerSession(t *testing.T) {
 	waitClosed(t, d2, time.Second)
 }
 
-// TestSession_UnknownVerb: any unknown verb returns 420.
+// TestSession_UnknownVerb: any unknown verb returns canonical 500
+// ERR INVALID COMMAND (legacy 420).
 func TestSession_UnknownVerb(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("FROBNICATE")
-	expectCode(t, frames, time.Second, 420)
+	expectCode(t, frames, time.Second, 500)
 
 	f.sendLine("QUIT")
 	expectCode(t, frames, time.Second, 231)
@@ -787,6 +805,7 @@ func TestSession_SpeakHappyPath(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	f.sendSpeak("hello world")
 	expectCode(t, frames, time.Second, 230)
@@ -805,7 +824,7 @@ func TestSession_SpeakHappyPath(t *testing.T) {
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_CharVerbBadSyntax: CHAR/KEY/SOUND_ICON with no arg → 411.
+// TestSession_CharVerbBadSyntax: CHAR/KEY/SOUND_ICON with no arg → canonical 510.
 func TestSession_CharVerbBadSyntax(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
@@ -813,7 +832,7 @@ func TestSession_CharVerbBadSyntax(t *testing.T) {
 
 	for _, verb := range []string{"CHAR", "KEY", "SOUND_ICON"} {
 		f.sendLine(verb)
-		expectCode(t, frames, time.Second, 411)
+		expectCode(t, frames, time.Second, 510)
 	}
 
 	f.sendLine("QUIT")
@@ -835,6 +854,7 @@ func TestSession_CharVerbForcesPlainText(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	// HELLO + arm SSML_MODE on for the session, exactly as voicego-orca does
 	// at connect time (factory.py: set_data_mode(speechd.DataMode.SSML)).
@@ -903,11 +923,11 @@ func TestSession_CancelNoOp(t *testing.T) {
 	// error and numeric <= 0 is id-not-exist (a numeric argument is a client
 	// UID, never a message id).
 	f.sendLine("CANCEL whatever")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 514)
 	f.sendLine("CANCEL 0")
 	expectCode(t, frames, time.Second, 406)
 	f.sendLine("STOP whatever")
-	expectCode(t, frames, time.Second, 410)
+	expectCode(t, frames, time.Second, 514)
 	f.sendLine("STOP 0")
 	expectCode(t, frames, time.Second, 406)
 
@@ -1040,35 +1060,35 @@ func TestSession_QuotedClientName(t *testing.T) {
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_OutputModuleUnknownIsRejected422: v2.0.2 BREAKING change. SET
+// TestSession_OutputModuleUnknownIsRejected312: v2.0.2 BREAKING change. SET
 // OUTPUT_MODULE on a name that the EngineDirectory does NOT list is refused
-// AT SET TIME with 422 ERR COULDN'T SET OUTPUT MODULE (the canonical
-// speech-dispatcher 4xx for "couldn't set output module", msg.h). Prior to
+// AT SET TIME with canonical 312 ERR COULDN'T SET OUTPUT MODULE (legacy 422
+// under reply_code_profile = "legacy"). Prior to
 // v2.0.2 voicegod replied 216 INSTANTLY and surfaced the failure as 502 at
 // SPEAK time — owner-friendly for "lazy engine warming up", but catastrophic
 // for a blind operator who fat-fingered an obsolete name (e.g. legacy
 // 'espeakng' after the v2.0.2 rename) because the misconfiguration hid until
 // the very moment speech was needed. The session's engine selection is NOT
 // updated and no SPEAK ever reaches the dispatcher.
-func TestSession_OutputModuleUnknownIsRejected422(t *testing.T) {
+func TestSession_OutputModuleUnknownIsRejected312(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
 
 	f.sendLine("SET self OUTPUT_MODULE notreal")
-	fr := expectCode(t, frames, time.Second, 422)
-	// The 422 reply MUST embed the offending name verbatim and the
+	fr := expectCode(t, frames, time.Second, 312)
+	// The 312 reply MUST embed the offending name verbatim and the
 	// comma-separated known-engines hint so a blind operator reading the
 	// raw SSIP wire (or journald via spd-say) gets actionable diagnosis.
 	if len(fr.body) == 0 {
-		t.Fatalf("422 reply body empty; want it to embed the unknown name + hint")
+		t.Fatalf("312 reply body empty; want it to embed the unknown name + hint")
 	}
 	body := fr.body[len(fr.body)-1]
 	if !strings.Contains(body, `"notreal"`) {
-		t.Errorf("422 reply must quote the unknown name; got %q", body)
+		t.Errorf("312 reply must quote the unknown name; got %q", body)
 	}
 	if !strings.Contains(body, "fake") {
-		t.Errorf("422 reply must include the known-engines hint (fake); got %q", body)
+		t.Errorf("312 reply must include the known-engines hint (fake); got %q", body)
 	}
 
 	// The session's engine selection MUST NOT have been written: a follow-up
@@ -1199,15 +1219,16 @@ func TestSession_SetOutputModuleEmpty_IsDeferredLookup(t *testing.T) {
 	expectCode(t, frames, time.Second, 208)
 
 	// SET OUTPUT_MODULE with an empty value — speech-dispatcher's deferred
-	// lookup. Must reply 216, NOT 422.
+	// lookup. Must reply 216, NOT 312.
 	f.sendLine(`SET self OUTPUT_MODULE ""`)
 	expectCode(t, frames, time.Second, 216)
 
-	// GET reports the cleared selection (empty engineName).
+	// GET reports the EFFECTIVE engine (defaults.Engine = "fake"), never an
+	// empty continuation (Orca cycle_synthesizer skips empty modules).
 	f.sendLine("GET OUTPUT_MODULE")
 	fr := expectCode(t, frames, time.Second, 251)
-	if len(fr.body) < 1 || fr.body[0] != "" {
-		t.Errorf("GET OUTPUT_MODULE after SET empty: body=%v; want a single empty line", fr.body)
+	if len(fr.body) < 1 || fr.body[0] != "fake" {
+		t.Errorf("GET OUTPUT_MODULE after SET empty: body=%v; want [\"fake\"]", fr.body)
 	}
 
 	// SPEAK falls through the defaults chain (engineName == "" →
@@ -1298,20 +1319,19 @@ func TestSession_SetOutputModuleUnknown_SubsequentSpeakUsesPriorSelection(t *tes
 	f.sendLine("SET self OUTPUT_MODULE fake")
 	expectCode(t, frames, time.Second, 216)
 
-	// Now try an unknown name — must be refused with 422 (canonical voicego
-	// 4xx for ERR_COULDNT_SET_OUTPUT_MODULE; see WIRE_DIVERGENCES.md for the
-	// 4xx-vs-3xx pre-existing divergence).
+	// Now try an unknown name — must be refused with canonical 312
+	// ERR COULDN'T SET OUTPUT MODULE (legacy 422).
 	f.sendLine("SET self OUTPUT_MODULE nonexistent")
-	fr := expectCode(t, frames, time.Second, 422)
+	fr := expectCode(t, frames, time.Second, 312)
 	if len(fr.body) == 0 {
-		t.Fatalf("422 reply body empty; want it to embed the unknown name + hint")
+		t.Fatalf("312 reply body empty; want it to embed the unknown name + hint")
 	}
 	body := fr.body[len(fr.body)-1]
 	if !strings.Contains(body, `"nonexistent"`) {
-		t.Errorf("422 reply must quote the rejected name; got %q", body)
+		t.Errorf("312 reply must quote the rejected name; got %q", body)
 	}
 	if !strings.Contains(body, "fake") {
-		t.Errorf("422 reply must include the known-engines hint (fake); got %q", body)
+		t.Errorf("312 reply must include the known-engines hint (fake); got %q", body)
 	}
 
 	// The prior pin survives — GET must still report "fake", NOT
@@ -1400,16 +1420,16 @@ func TestSession_V2_0_2_EspeakngRename(t *testing.T) {
 
 	// 4. SET OUTPUT_MODULE espeakng (legacy) is refused at SET time.
 	f.sendLine("SET self OUTPUT_MODULE espeakng")
-	fr = expectCode(t, frames, time.Second, 422)
+	fr = expectCode(t, frames, time.Second, 312)
 	if len(fr.body) == 0 {
-		t.Fatalf("422 reply body empty; want it to embed the unknown name + hint")
+		t.Fatalf("312 reply body empty; want it to embed the unknown name + hint")
 	}
 	body := fr.body[len(fr.body)-1]
 	if !strings.Contains(body, `"espeakng"`) {
-		t.Errorf("422 reply must quote the legacy 'espeakng' name; got %q", body)
+		t.Errorf("312 reply must quote the legacy 'espeakng' name; got %q", body)
 	}
 	if !strings.Contains(body, "espeak-ng") {
-		t.Errorf("422 reply must include 'espeak-ng' as a known-engines hint; got %q", body)
+		t.Errorf("312 reply must include 'espeak-ng' as a known-engines hint; got %q", body)
 	}
 
 	f.sendLine("QUIT")
@@ -1726,48 +1746,23 @@ func (f *sessionFixture) installEspeakNgShapedCatalog() {
 
 // testBuildDefaultVoiceByLang mirrors the production buildDefaultVoiceByLang
 // the supervisor runs at handshake (internal/plugin/catalog.go), so test
-// fixtures get the same map a real plugin would. Duplicating six lines here
-// keeps internal/plugin out of the server's test imports.
+// fixtures get the same map a real plugin would (canonical normalized code
+// keys plus normalized primary-tag keys).
 func testBuildDefaultVoiceByLang(voices []*enginev1.Voice) map[string]string {
-	out := make(map[string]string, len(voices))
+	out := make(map[string]string, len(voices)*2)
 	for _, v := range voices {
 		name := v.GetName()
-		lang := v.GetLanguage()
-		if name == "" || lang == "" {
+		code := types.NormalizeLanguageTag(v.GetLanguage())
+		if name == "" || code == "" {
 			continue
 		}
-		if _, ok := out[lang]; !ok {
-			out[lang] = name
+		if _, ok := out[code]; !ok {
+			out[code] = name
 		}
-	}
-	for _, v := range voices {
-		name := v.GetName()
-		lang := v.GetLanguage()
-		if name == "" || lang == "" {
-			continue
-		}
-		primary := lang
-		for i := 0; i < len(lang); i++ {
-			if lang[i] == '-' {
-				primary = lang[:i]
-				break
+		if primary := types.PrimaryLanguageSubtag(code); primary != "" && primary != code {
+			if _, ok := out[primary]; !ok {
+				out[primary] = name
 			}
-		}
-		// lowercase ASCII
-		lp := make([]byte, len(primary))
-		for i := 0; i < len(primary); i++ {
-			c := primary[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			lp[i] = c
-		}
-		key := string(lp)
-		if key == "" || key == lang {
-			continue
-		}
-		if _, ok := out[key]; !ok {
-			out[key] = name
 		}
 	}
 	return out
@@ -1782,9 +1777,9 @@ func testBuildDefaultVoiceByLang(voices []*enginev1.Voice) map[string]string {
 //   - v2.0.3 hasVoice(denis, "en-US")=false → voice rewritten to amy (DefaultVoice)
 //   - dispatcher receives en_US-amy-low: blind owner hears English instead of Russian.
 //
-// New behaviour: when the client names a voice the catalog HAS (even under a
-// different lang than the one substitution chose), keep the named voice and
-// adopt its catalog language. The dispatcher receives denis + ru-RU.
+// New behaviour: when the client names a voice the catalog HAS, keep the named
+// voice. Under canonical MatchLanguage, "ru" already matches the catalog's
+// "ru-RU", so the requested language stays "ru" alongside the named voice.
 func TestSession_NamedVoiceWithMismatchedLang_AdoptsVoiceLanguage(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	f.installPiperShapedCatalog()
@@ -1811,9 +1806,9 @@ func TestSession_NamedVoiceWithMismatchedLang_AdoptsVoiceLanguage(t *testing.T) 
 		t.Errorf("SynthRequest.Voice=%q; want %q (Fix #2: named voice survives mismatched lang)",
 			got, "ru_RU-denis-medium")
 	}
-	if got := req.GetLanguage(); got != "ru-RU" {
-		t.Errorf("SynthRequest.Language=%q; want %q (Fix #2: adopt voice's catalog lang)",
-			got, "ru-RU")
+	if got := req.GetLanguage(); got != "ru" {
+		t.Errorf("SynthRequest.Language=%q; want %q (canonical MatchLanguage keeps requested primary tag)",
+			got, "ru")
 	}
 
 	f.sendLine("QUIT")
@@ -1947,9 +1942,9 @@ func TestSession_EspeakNgPrefixTag_EnglishStaysEnglish(t *testing.T) {
 		t.Errorf("SynthRequest.Voice=%q; want %q (hotfix: en prefix → first English voice, NOT Russian)",
 			got, "English_(America)")
 	}
-	if got := req.GetLanguage(); got != "en-us" {
-		t.Errorf("SynthRequest.Language=%q; want %q (hotfix: lang stays English, NOT ru)",
-			got, "en-us")
+	if got := req.GetLanguage(); got != "en-US" {
+		t.Errorf("SynthRequest.Language=%q; want %q (canonical BCP-47; lang stays English, NOT ru)",
+			got, "en-US")
 	}
 
 	f.sendLine("QUIT")

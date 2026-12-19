@@ -32,6 +32,7 @@ func TestSession_Queued225BeforeEvents(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	f.sendSpeak("hello")
 	if fr := nextFrame(t, frames); fr.code != 230 {
@@ -155,6 +156,7 @@ func TestSession_CharQueued225BeforeEvents(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
+	f.subscribeAll(t, frames)
 
 	f.sendLine("CHAR x")
 	queued := nextFrame(t, frames)

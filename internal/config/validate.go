@@ -59,6 +59,7 @@ func Validate(
 	// [ssip.limits]: both connection limits must be positive (Load defaults
 	// a missing value to a positive default, so a non-positive value here
 	// can only come from an explicit operator override).
+	validateSSIPReplyCodeProfile(loaded.Root.SSIP.ReplyCodeProfile, errs)
 	validateSSIPLimits(loaded.Root.SSIP.Limits, errs)
 
 	// [mtls]: when any transport opts into mTLS, the cert/key/CA paths are
@@ -412,6 +413,17 @@ func validateServerSettings(s ServerSection, errs *ConfigError) {
 	}
 	if s.MetricsIntervalDur < 0 {
 		errs.add("server.metrics_interval", "must be >= 0 (0s disables periodic metrics logging)")
+	}
+}
+
+// validateSSIPReplyCodeProfile enforces membership in the supported reply-code
+// profiles; Load defaults an omitted value to "upstream".
+func validateSSIPReplyCodeProfile(profile string, errs *ConfigError) {
+	switch profile {
+	case ReplyCodeProfileUpstream, ReplyCodeProfileLegacy:
+	default:
+		errs.add("ssip.reply_code_profile",
+			"must be "+strconv.Quote(ReplyCodeProfileUpstream)+" or "+strconv.Quote(ReplyCodeProfileLegacy)+", got "+strconv.Quote(profile))
 	}
 }
 

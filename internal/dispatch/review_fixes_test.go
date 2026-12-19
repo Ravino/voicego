@@ -326,7 +326,7 @@ func TestInvalidPriorityMapsToLowestLane(t *testing.T) {
 }
 
 // TestFailedOpenPluginClosed: a plugin whose Open fails is closed exactly once
-// after Open returns so backend resources allocated before the error leak.
+// after Open returns so backend resources allocated before the error do not leak.
 func TestFailedOpenPluginClosed(t *testing.T) {
 	var closes atomic.Int32
 	sink := &hookSink{name: "rec",
@@ -344,6 +344,161 @@ func TestFailedOpenPluginClosed(t *testing.T) {
 		t.Fatalf("failed Open plugin closes=%d want 1", got)
 	}
 	shutdownTest(t, d)
+}
+
+// TestFailedOpenNilFactoryReusesConfiguredPlugin: with no SinkFactory the
+// arbiter reuses its configured plugin instance for every Open attempt. A
+// failed Open must NOT close that instance (the retry needs it), whereas a
+// factory-owned instance is closed (TestFailedOpenPluginClosed).
+func TestFailedOpenNilFactoryReusesConfiguredPlugin(t *testing.T) {
+	var opens, closes atomic.Int32
+	sink := &hookSink{name: "rec",
+		openFn: func(context.Context, apisink.Config) error {
+			if opens.Add(1) == 1 {
+				return errors.New("first open failed")
+			}
+			return nil
+		},
+		closeFn: func() error { closes.Add(1); return nil },
+	}
+	client := &FakeSynthClient{Chunks: taggedChunks('A', 1)}
+	router := NewFakeRouter().AddEngine("e", client)
+	d, err := New(router,
+		map[string]apisink.Plugin{"rec": sink},
+		map[string]apisink.Config{"rec": {Name: "rec"}},
+		Defaults{Engine: "e", OutputModule: "rec"},
+		Config{}, dispatchtest.DiscardLogger())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { shutdownTest(t, d) })
+	d.arbiters["rec"].backoff = func(int) time.Duration { return 0 }
+
+	events := newTestEventLog()
+	enqueueTest(t, d, 1, 1, "e", types.PriorityText, events)
+	events.wait(t, "error", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond)
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("failed Open closed the nil-factory configured plugin %d time(s); want 0", got)
+	}
+
+	// Retry on the same configured instance succeeds (Open called again, not
+	// on a closed singleton).
+	events2 := newTestEventLog()
+	enqueueTest(t, d, 1, 2, "e", types.PriorityText, events2)
+	events2.wait(t, "end", 2, 2*time.Second)
+	if got := opens.Load(); got != 2 {
+		t.Fatalf("opens=%d want 2 (retry reuses configured instance)", got)
+	}
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("closes=%d before Shutdown want 0", got)
+	}
+}
+
+// TestHungFailedOpenCloseContainedAndShutdownBounded: a failing Open whose
+// discard Close hangs is tracked by the executor's wedge-timer containment
+// (not an untracked detached goroutine): the module marks stuck, a new
+// Acquire fails fast with ErrSinkStuck, and Shutdown honours the caller's ctx.
+func TestHungFailedOpenCloseContainedAndShutdownBounded(t *testing.T) {
+	closeEntered := make(chan struct{}, 1)
+	closeDone := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var opens, closes atomic.Int32
+	mk := func() apisink.Plugin {
+		opens.Add(1)
+		return &hookSink{name: "rec",
+			openFn: func(context.Context, apisink.Config) error { return errors.New("open failed") },
+			closeFn: func() error {
+				closes.Add(1)
+				select {
+				case closeEntered <- struct{}{}:
+				default:
+				}
+				<-releaseClose
+				close(closeDone)
+				return nil
+			},
+		}
+	}
+	first := mk()
+	client := &FakeSynthClient{Chunks: taggedChunks('A', 1)}
+	router := NewFakeRouter().AddEngine("e", client)
+	reg := metrics.New()
+	d, err := New(router,
+		map[string]apisink.Plugin{"rec": first},
+		map[string]apisink.Config{"rec": {Name: "rec"}},
+		Defaults{Engine: "e", OutputModule: "rec"},
+		Config{SinkFactory: func(string) (apisink.Plugin, error) { return mk(), nil }, Metrics: reg},
+		dispatchtest.DiscardLogger())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Shutdown(context.Background()) })
+	d.arbiters["rec"].teardownBudget = 60 * time.Millisecond
+	d.arbiters["rec"].backoff = func(int) time.Duration { return 0 }
+
+	events := newTestEventLog()
+	enqueueTest(t, d, 1, 1, "e", types.PriorityText, events)
+	events.wait(t, "error", 1, 2*time.Second)
+	select {
+	case <-closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("discard Close never entered the executor")
+	}
+
+	arb := d.arbiters["rec"]
+	start := time.Now()
+	lease, err := arb.Acquire(context.Background(), LeaseRequest{
+		Module: "rec", ClientID: 2, MessageID: 2,
+		Priority: types.PriorityText, Format: pcm22050,
+	})
+	if !errors.Is(err, ErrSinkStuck) {
+		if lease != nil {
+			lease.Release()
+		}
+		t.Fatalf("Acquire during hung discard Close err=%v want ErrSinkStuck", err)
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("Acquire took %s, want bounded by teardown budget", el)
+	}
+	if got := closes.Load(); got != 1 {
+		t.Fatalf("closes=%d want 1", got)
+	}
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("opens=%d want 1 (no second Open while Close hangs)", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if err := d.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown with hung discard Close err=%v want DeadlineExceeded", err)
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("Shutdown took %s, want bounded by caller ctx", el)
+	}
+
+	close(releaseClose)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hung Close did not return after release")
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if err := d.Shutdown(ctx2); err != nil {
+		t.Fatalf("second Shutdown: %v", err)
+	}
+	select {
+	case <-arb.done:
+	case <-time.After(time.Second):
+		t.Fatal("arbiter control goroutine did not exit")
+	}
+	select {
+	case <-arb.execDone:
+	case <-time.After(time.Second):
+		t.Fatal("arbiter executor goroutine did not exit")
+	}
 }
 
 // lateFailSink blocks in Open past the open timeout, then returns an error.
@@ -401,6 +556,79 @@ func TestLateFailedOpenPluginClosed(t *testing.T) {
 		t.Fatalf("late failed Open plugin closes=%d want 1", got)
 	}
 	shutdownTest(t, d)
+}
+
+// TestLateSuccessNilFactoryDoesNotCloseConfiguredPlugin: with no SinkFactory
+// the configured plugin instance is reused across Open attempts. An abandoned
+// Open that succeeds late must NOT queue a Close for it: after a retry has
+// succeeded the instance is the arbiter's live handle, and closing it would
+// break active leases and every future Open.
+func TestLateSuccessNilFactoryDoesNotCloseConfiguredPlugin(t *testing.T) {
+	hold := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var opens, closes atomic.Int32
+	sink := &hookSink{name: "rec",
+		openFn: func(context.Context, apisink.Config) error {
+			if opens.Add(1) == 1 {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-hold
+				return nil
+			}
+			return nil
+		},
+		closeFn: func() error { closes.Add(1); return nil },
+	}
+	client := &FakeSynthClient{Chunks: taggedChunks('A', 1)}
+	router := NewFakeRouter().AddEngine("e", client)
+	d, err := New(router,
+		map[string]apisink.Plugin{"rec": sink},
+		map[string]apisink.Config{"rec": {Name: "rec"}},
+		Defaults{Engine: "e", OutputModule: "rec"},
+		Config{}, dispatchtest.DiscardLogger())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { shutdownTest(t, d) })
+	arb := d.arbiters["rec"]
+	arb.openTimeout = 50 * time.Millisecond
+	arb.lateGrace = 0
+	arb.backoff = func(int) time.Duration { return 0 }
+
+	events := newTestEventLog()
+	enqueueTest(t, d, 1, 1, "e", types.PriorityText, events)
+	events.wait(t, "error", 1, 2*time.Second)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Open never entered")
+	}
+
+	// A retry is allowed (lateGrace=0) on the same configured instance while
+	// attempt 1 is still blocked inside Open; it succeeds.
+	time.Sleep(20 * time.Millisecond)
+	events2 := newTestEventLog()
+	enqueueTest(t, d, 1, 2, "e", types.PriorityText, events2)
+	events2.wait(t, "end", 2, 2*time.Second)
+	if got := opens.Load(); got != 2 {
+		t.Fatalf("opens=%d want 2 (retry reuses configured instance)", got)
+	}
+
+	// Attempt 1 now returns success late. The live configured handle must
+	// stay open and keep serving requests.
+	close(hold)
+	time.Sleep(100 * time.Millisecond)
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("late success closed the nil-factory configured plugin %d time(s); want 0", got)
+	}
+	events3 := newTestEventLog()
+	enqueueTest(t, d, 1, 3, "e", types.PriorityText, events3)
+	events3.wait(t, "end", 3, 2*time.Second)
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("closes=%d before Shutdown want 0", got)
+	}
 }
 
 // TestHungCloseContainedAndShutdownBounded: a backend Close that never returns

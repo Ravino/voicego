@@ -120,6 +120,13 @@ type Server struct {
 	// 1 MiB default in New). Text-mode sessions never consult it.
 	maxFrameSize int
 
+	// replyProfile selects the SSIP error-code numbering: canonical upstream
+	// speech-dispatcher numbers by default, or the deprecated legacy voicego
+	// 4xx family when explicitly configured. Set once via SetReplyCodeProfile
+	// before Serve; immutable thereafter, so sessions read it without
+	// synchronisation.
+	replyProfile string
+
 	// caps is the immutable capability snapshot (Phase 3.7) computed once in
 	// New from the bound transports + frame cap and handed to each session by
 	// value. The X-CAPABILITIES extension verb serialises it. It never changes
@@ -262,6 +269,7 @@ func New(
 		sessions:      make(map[*session]struct{}),
 		engines:       noopEngineDirectory{},
 		defaultEngine: defaults.Engine,
+		replyProfile:  config.ReplyCodeProfileUpstream,
 	}
 	// Compute the X-CAPABILITIES snapshot once, now that the transports are
 	// bound (so each transport's Name() reflects any TLS wrapper). Immutable
@@ -274,6 +282,18 @@ func New(
 // Serve so every session goroutine observes it without synchronisation.
 func (s *Server) SetMetrics(m *metrics.Registry) {
 	s.metrics = m
+}
+
+// SetReplyCodeProfile selects the SSIP error-code profile ("upstream" default
+// or "legacy"). Call after New and BEFORE Serve so every session goroutine
+// observes it without synchronisation. Empty or unknown values select the
+// canonical upstream profile (config.Validate rejects unknown values at load).
+func (s *Server) SetReplyCodeProfile(profile string) {
+	if profile == config.ReplyCodeProfileLegacy {
+		s.replyProfile = config.ReplyCodeProfileLegacy
+		return
+	}
+	s.replyProfile = config.ReplyCodeProfileUpstream
 }
 
 // SetEngineDirectory injects the engine-plugin directory the catalog verbs and
@@ -521,6 +541,31 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// sessionsSnapshot returns a locked snapshot of the live sessions for SET
+// scope broadcast (all). The slice is safe to mutate/iterate outside s.mu;
+// each target session guards its own settings with settingsMu.
+func (s *Server) sessionsSnapshot() []*session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		out = append(out, sess)
+	}
+	return out
+}
+
+// sessionByID returns the live session with the given client UID, or nil.
+func (s *Server) sessionByID(id types.ClientID) *session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sess := range s.sessions {
+		if sess.id == id {
+			return sess
+		}
+	}
+	return nil
 }
 
 // ActiveSessions reports the count of live sessions. Exposed for tests

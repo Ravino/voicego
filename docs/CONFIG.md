@@ -89,6 +89,30 @@ path or a socket with a live listener, and removes only a stale
 socket's inode/device and unlinks on `Close` only if the path still names that
 inode.
 
+### `[ssip]` — SSIP wire behaviour
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `reply_code_profile` | string | `"upstream"` | Error-code numbering for SSIP replies. `"upstream"` emits canonical speech-dispatcher codes (`3xx` COULDNT_SET, `5xx` syntax/parameter errors, `380` not implemented; see `docs/WIRE_DIVERGENCES.md` §1). `"legacy"` selects the deprecated voicego `4xx` family for compatibility with existing voicego-only clients. An omitted or empty value defaults to `"upstream"`; any other value fails `config.Validate` at startup (`ssip.reply_code_profile`). Success (`2xx`) and event (`7xx`) codes are identical in both profiles. |
+
+Related runtime behaviour with no configuration knob (verified in
+`docs/WIRE_DIVERGENCES.md` and `SSIP_VERBS.md`):
+
+- Notifications default **off**; clients subscribe with `SET self NOTIFICATION
+  ... on` (the stock Python `speechd` handshake already does). The mask is
+  snapshotted per `SPEAK` at admission; post-admission terminal failures are
+  always delivered (`703` on text, id-carrying `502`/`503` on binary).
+- `STOP` cancels only active requests (queued work survives); `CANCEL` drains
+  active + queued requests and retires the worker. Both accept `self`, `all`
+  and a numeric client UID (`HISTORY GET CLIENT_ID`). `SET` accepts the same
+  scopes for live sessions; `PRIORITY`, `CLIENT_NAME`, `NOTIFICATION` and
+  `HISTORY` are self-only.
+- Numeric `SET` values clamp into `[-100, 100]`; language tags are normalized
+  to canonical BCP-47 case for storage, matching and catalog output.
+- `SET OUTPUT_MODULE <unknown>` fails fast (`312` upstream / `422` legacy);
+  empty clears the selection for deferred lookup. `GET OUTPUT_MODULE` returns
+  the effective engine.
+
 ### `[ssip.limits]` — connection + frame caps (Phase 3, FROZEN)
 
 | Key | Default | Meaning |
@@ -174,7 +198,8 @@ spawn, socket bind, device open) and is also run by `voicegod -lint`. It
 aggregates every failure into a single `*ConfigError` (operators see all
 issues at once) and returns it via `errors.Is(err, ErrConfigInvalid)`. It
 covers transports, `[server]` limits (`queue_size`, `sink_open_timeout_ms`),
-`[ssip.limits]`, `[mtls]`, `[defaults]`, `[[include.output]]` names and the
+`[ssip]` (`reply_code_profile`), `[ssip.limits]`, `[mtls]`, `[defaults]`,
+`[[include.output]]` names and the
 `[engines]` entries below. Unknown root keys are rejected earlier, by
 `config.Load`.
 

@@ -556,6 +556,7 @@ func mtlsDriveFullCycle(t *testing.T, c *ssipClient, label string) {
 	if _, err := c.expectCode(t, 2*time.Second, 200); err != nil {
 		t.Fatalf("[%s] HELLO reply 200: %v", label, err)
 	}
+	c.subscribeAll(t)
 	c.sendSpeak(t, "mtls end-to-end utterance")
 	if _, err := c.expectCode(t, 2*time.Second, 225); err != nil {
 		t.Fatalf("[%s] SPEAK ack 225: %v", label, err)
@@ -836,6 +837,7 @@ func TestMTLS_Latency_FirstBegin(t *testing.T) {
 			if _, err := tc.client.expectCodeTB(t, 2*time.Second, 200); err != nil {
 				t.Fatalf("[%s] HELLO: %v", tc.name, err)
 			}
+			tc.client.subscribeAll(t)
 			// Warm up (the first SPEAK may pay one-time triple-worker spawn cost).
 			for i := 0; i < 5; i++ {
 				_ = measureSpeakToBegin(t, tc.client)
@@ -944,6 +946,7 @@ func benchHelloThenLoop(b *testing.B, c *ssipClient) {
 	if _, err := c.expectCodeTB(b, 2*time.Second, 200); err != nil {
 		b.Fatalf("bench HELLO: %v", err)
 	}
+	c.subscribeAll(b)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

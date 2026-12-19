@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
@@ -19,6 +20,7 @@ import (
 	"voicego/internal/safego"
 	"voicego/internal/ssip"
 	"voicego/internal/types"
+	enginev1 "voicego/pkg/api/engine/v1"
 	apitransport "voicego/pkg/api/transport"
 )
 
@@ -109,12 +111,11 @@ type session struct {
 	// writerStarted is closed once the writer goroutine has started.
 	writerStarted chan struct{}
 	// writerLaunched records whether startWriter actually spawned the writer
-	// goroutine. It is set true (in run, single-goroutine) before startWriter
-	// returns. cleanup consults it so that an early return from run — before
+	// goroutine. cleanup consults it so that an early return from run — before
 	// the writer is ever launched (e.g. a binary-version detection failure) —
-	// does not block forever on <-writerStarted. Written and read only by the
-	// run goroutine (cleanup runs as run's deferred call), so no sync needed.
-	writerLaunched bool
+	// does not block forever on <-writerStarted. Atomic because the
+	// critical-drop close helper may inspect it from another goroutine.
+	writerLaunched atomic.Bool
 
 	// writerPoisoned is set after a panic in the writer; see dispatchWriteOp.
 	writerPoisoned atomic.Bool
@@ -167,6 +168,18 @@ type session struct {
 	// settings holds the wire-shape per-session SET state.
 	settingsMu sync.Mutex
 	settings   types.WireSettings
+	// notifyMask is the per-session SET NOTIFICATION subscription mask
+	// (default 0 = no events, matching upstream speech-dispatcher). It is
+	// snapshotted into each admitted message (Request.Notify) so a later SET
+	// never changes an already-queued message's subscription.
+	notifyMask types.NotifyMask
+	// debug and pauseContext record SET DEBUG / SET PAUSE_CONTEXT values
+	// (validated; GET does not expose them, matching upstream).
+	debug        bool
+	pauseContext int
+	// criticalCloseOnce ensures a critical-frame drop closes the connection
+	// at most once.
+	criticalCloseOnce sync.Once
 	// displayName is the cosmetic client label. On an mTLS session it starts as
 	// the leaf CN and SET CLIENT_NAME updates ONLY this (never certID). On a
 	// non-mTLS session it is the self-asserted CLIENT_NAME (legacy behaviour).
@@ -178,10 +191,11 @@ type session struct {
 	// semantics (output_module == engine in the SSIP wire model).
 	engineName string
 
-	// activeMu guards activeMsgs which tracks in-flight message IDs so
-	// we suppress duplicate event delivery and recognise CANCEL targets.
+	// activeMu guards activeMsgs which tracks in-flight message IDs and the
+	// notification mask snapshotted for each at admission. It suppresses
+	// duplicate terminal events and gates event emission on the snapshot.
 	activeMu   sync.Mutex
-	activeMsgs map[types.MessageID]struct{}
+	activeMsgs map[types.MessageID]types.NotifyMask
 }
 
 // writeOp is one unit of serialised work the writer goroutine performs.
@@ -251,7 +265,7 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 		settings:      defaultsToWire(srv.defaults),
 		priority:      types.PriorityText,
 		engineName:    srv.defaults.Engine,
-		activeMsgs:    make(map[types.MessageID]struct{}),
+		activeMsgs:    make(map[types.MessageID]types.NotifyMask),
 	}
 
 	// Phase 3.3.5: bind the cert-derived identity for an mTLS connection. A
@@ -295,7 +309,7 @@ func netConnOf(conn apitransport.Connection) net.Conn {
 func defaultsToWire(d config.DefaultsSection) types.WireSettings {
 	return types.WireSettings{
 		OutputModule: d.OutputModule,
-		Language:     d.Language,
+		Language:     types.NormalizeLanguageTag(d.Language),
 		Voice:        d.Voice,
 		Rate:         d.Params.Rate,
 		Pitch:        d.Params.Pitch,
@@ -509,7 +523,7 @@ func isFramingViolation(err error) bool {
 // is the happens-before edge). writerLaunched is set so cleanup knows a writer
 // exists to join.
 func (s *session) startWriter() {
-	s.writerLaunched = true
+	s.writerLaunched.Store(true)
 	go func() {
 		defer close(s.writerDone)
 		close(s.writerStarted)
@@ -658,6 +672,13 @@ func (s *session) enqueueWrite(op writeOp, pri writePriority) error {
 		return nil
 	default:
 		s.recordWriteDrop(pri)
+		if pri == priorityCritical {
+			// A dropped reply / terminal frame would leave the client
+			// hanging on a reply or message id: poison the session and close
+			// the connection so it observes EOF instead of a silent stall
+			// (conformance contract C-7 / G14).
+			s.beginCriticalDropClose()
+		}
 		return errWriteBacklog
 	}
 }
@@ -700,6 +721,34 @@ func (s *session) recordWriteDrop(pri writePriority) {
 		slog.Int("queue_cap", cap(s.writeCh)))
 }
 
+// criticalDrainTimeout bounds how long the critical-drop close helper waits
+// for the writer goroutine to drain already-queued frames after a critical
+// frame was dropped before it closes the connection to unblock a stalled peer.
+const criticalDrainTimeout = 100 * time.Millisecond
+
+// beginCriticalDropClose implements the C-7 writer drop policy: a critical
+// frame (any command reply, 225/2xx terminator, 702 END, 703 CANCELED, binary
+// 5xx) dropped because writeCh was full cannot be silently ignored, or a
+// client-side say_all / command loop would hang. The session is poisoned:
+// further writes are refused (writeClose closed), the writer drains what it
+// can, and then the connection is closed so the client observes EOF. Runs at
+// most once per session.
+func (s *session) beginCriticalDropClose() {
+	s.criticalCloseOnce.Do(func() {
+		s.closeWriter()
+		go func() {
+			if s.writerLaunched.Load() {
+				select {
+				case <-s.writerDone:
+				case <-time.After(criticalDrainTimeout):
+				}
+			}
+			s.cancel()
+			_ = s.conn.Close()
+		}()
+	})
+}
+
 // WritesDropped reports the cumulative number of writeOps this session has
 // dropped because writeCh was full (any priority). Safe to call from any
 // goroutine. Intended for metrics exporters and integration tests.
@@ -722,7 +771,7 @@ func (s *session) CriticalWritesDropped() uint64 {
 // Use replyCritical for completion / error responses that the client treats
 // as a terminal signal for a msg id.
 func (s *session) reply(code int, msg string) {
-	_ = s.enqueueWrite(writeOp{reply: &replyOp{code: code, msg: msg}}, priorityAdvisory)
+	_ = s.enqueueWrite(writeOp{reply: &replyOp{code: code, msg: msg}}, priorityCritical)
 }
 
 // replyCritical is reply for completion-notifying responses, such as an
@@ -737,7 +786,7 @@ func (s *session) replyCritical(code int, msg string) {
 
 // replyMulti queues a multi-line SSIP response.
 func (s *session) replyMulti(code int, lines []string, final string) {
-	_ = s.enqueueWrite(writeOp{multi: &multiOp{code: code, lines: lines, final: final}}, priorityAdvisory)
+	_ = s.enqueueWrite(writeOp{multi: &multiOp{code: code, lines: lines, final: final}}, priorityCritical)
 }
 
 // replyQueued queues the canonical SPEAK reply with the message id on a
@@ -795,7 +844,7 @@ func (s *session) cleanup() {
 	// return from run before startWriter — e.g. a binary-version detection
 	// failure), skip the join: there is no goroutine to drain, and waiting on
 	// writerStarted would block forever.
-	if s.writerLaunched {
+	if s.writerLaunched.Load() {
 		<-s.writerStarted
 		s.closeWriter()
 		<-s.writerDone
@@ -823,7 +872,7 @@ func (s *session) handle(line string) bool {
 	}
 	switch verb {
 	case "":
-		s.reply(ssip.CodeErrInvalidCommand, "ERR NO COMMAND")
+		s.replyBadSyntax()
 	case "HELLO":
 		s.reply(ssip.CodeOK, "OK HELLO")
 	case "SET":
@@ -850,7 +899,8 @@ func (s *session) handle(line string) bool {
 		// engine always sees a synthesizable token; the wire SSIP
 		// SSML_MODE stays in effect for genuine SPEAK requests.
 		if len(args) == 0 {
-			s.reply(ssip.CodeErrInvalidCommand, "ERR BAD SYNTAX")
+			s.replyErr(ssip.CodeCanonicalMissingParameter, ssip.CodeErrInvalidCommand,
+				"ERR MISSING PARAMETER", "ERR BAD SYNTAX")
 			return false
 		}
 		verbKind := metrics.VerbChar
@@ -866,35 +916,38 @@ func (s *session) handle(line string) bool {
 			return false
 		}
 	case "STOP":
-		kind, uid, code, msg := parseCancelScope(args, s.id)
-		if code != 0 {
-			s.reply(code, msg)
+		scope, serr := s.parseScopeArgs(args)
+		if serr != nil {
+			s.reply(serr.code, serr.msg)
 			break
 		}
 		if dispatch.OrderingOn() {
 			dispatch.TraceOrdering(s.logger, "session.stop_received", 0, "",
-				"client_id", uint64(s.id), "target", uint64(uid), "scope", int(kind))
+				"client_id", uint64(s.id), "target", uint64(scope.UID), "scope", int(scope.Kind))
 		}
-		s.cancelScope(kind, uid)
+		s.stopScope(scope)
 		s.reply(ssip.CodeOKStopped, "OK STOPPED")
 	case "CANCEL":
-		kind, uid, code, msg := parseCancelScope(args, s.id)
-		if code != 0 {
-			s.reply(code, msg)
+		scope, serr := s.parseScopeArgs(args)
+		if serr != nil {
+			s.reply(serr.code, serr.msg)
 			break
 		}
 		if dispatch.OrderingOn() {
 			dispatch.TraceOrdering(s.logger, "session.cancel_received", 0, "",
-				"client_id", uint64(s.id), "target", uint64(uid), "scope", int(kind))
+				"client_id", uint64(s.id), "target", uint64(scope.UID), "scope", int(scope.Kind))
 		}
-		s.cancelScope(kind, uid)
+		s.cancelScope(scope)
 		s.reply(ssip.CodeOKCancelled, "OK CANCELED")
 	case "PAUSE", "RESUME":
-		// Phase 1D treats PAUSE/RESUME as no-ops at the dispatcher
-		// level. The wire-protocol surface stays so libspeechd doesn't
-		// trip on the verb during compat testing; behavioural pause is
-		// Phase 4 work alongside the SSIP LIST extensions.
-		_ = scopeArg(args)
+		// Phase 1D treats PAUSE/RESUME as no-ops at the dispatcher level.
+		// The wire-protocol surface (including the shared scope grammar)
+		// stays so libspeechd doesn't trip on the verb during compat
+		// testing; behavioural pause is tracked separately.
+		if _, serr := s.parseScopeArgs(args); serr != nil {
+			s.reply(serr.code, serr.msg)
+			break
+		}
 		if verb == "PAUSE" {
 			s.reply(ssip.CodeOKPaused, "OK PAUSED")
 		} else {
@@ -916,65 +969,208 @@ func (s *session) handle(line string) bool {
 		s.reply(ssip.CodeOKBye, "HAPPY HACKING")
 		return true
 	default:
-		s.reply(ssip.CodeErrUnknownCommand, "ERR UNKNOWN COMMAND")
+		s.replyUnknownCommand()
 	}
 	return false
 }
 
-type cancelScopeKind int
+// ---- reply-code profile helpers (conformance contract C-1) ----
+
+// legacyCodes reports whether the deprecated legacy voicego 4xx reply-code
+// family is active. The default is the canonical upstream speech-dispatcher
+// numbering ("upstream").
+func (s *session) legacyCodes() bool {
+	return s.srv.replyProfile == config.ReplyCodeProfileLegacy
+}
+
+// replyErr emits a reply selecting the canonical upstream code/phrase or the
+// legacy voicego code/phrase depending on the configured profile.
+func (s *session) replyErr(canonical, legacy int, canonicalMsg, legacyMsg string) {
+	if s.legacyCodes() {
+		s.reply(legacy, legacyMsg)
+		return
+	}
+	s.reply(canonical, canonicalMsg)
+}
+
+func (s *session) invalidParamCodeMsg() (int, string) {
+	if s.legacyCodes() {
+		return ssip.CodeErrInvalidParameter, "ERR INVALID PARAM"
+	}
+	return ssip.CodeCanonicalParamInvalid, "ERR PARAMETER INVALID"
+}
+
+func (s *session) replyInvalidParam() {
+	code, msg := s.invalidParamCodeMsg()
+	s.reply(code, msg)
+}
+
+func (s *session) replyInvalidParamHint(hint string) {
+	code, msg := s.invalidParamCodeMsg()
+	s.reply(code, msg+": "+hint)
+}
+
+// replyUnknownCommand answers an unknown verb / bad command syntax. Upstream
+// uses 500 ERR INVALID COMMAND; legacy voicego used 420 ERR UNKNOWN COMMAND.
+func (s *session) replyUnknownCommand() {
+	s.replyErr(ssip.CodeCanonicalInvalidCommand, ssip.CodeErrUnknownCommand,
+		"ERR INVALID COMMAND", "ERR UNKNOWN COMMAND")
+}
+
+// replyBadSyntax answers malformed command syntax. Canonical upstream reports
+// 500 ERR INVALID COMMAND; legacy voicego used 411 ERR BAD SYNTAX.
+func (s *session) replyBadSyntax() {
+	s.replyErr(ssip.CodeCanonicalInvalidCommand, ssip.CodeErrInvalidCommand,
+		"ERR INVALID COMMAND", "ERR BAD SYNTAX")
+}
+
+func (s *session) replyMissingParameter() {
+	s.replyErr(ssip.CodeCanonicalMissingParameter, ssip.CodeErrMissingParameter,
+		"ERR MISSING PARAMETER", "ERR MISSING PARAMETER")
+}
+
+// replyNotImplemented answers an unsupported HISTORY / SET HISTORY form.
+func (s *session) replyNotImplemented() {
+	s.replyErr(ssip.CodeCanonicalNotYetImplemented, ssip.CodeOKNotImplemented,
+		"ERR NOT YET IMPLEMENTED", "OK BUT NOT IMPLEMENTED")
+}
+
+// replyCouldntSet answers a SET failure whose canonical and legacy codes
+// differ but whose phrase is identical (all COULDNT SET * parameters).
+func (s *session) replyCouldntSet(canonical, legacy int, msg string) {
+	s.replyErr(canonical, legacy, msg, msg)
+}
+
+// replyNotANumber answers a non-integer numeric parameter. Canonical upstream
+// 511 ERR PARAMETER NOT A NUMBER; legacy voicego per-parameter COULDNT_SET.
+func (s *session) replyNotANumber(legacy int, legacyMsg string) {
+	s.replyErr(ssip.CodeCanonicalParamNotNumber, legacy, "ERR PARAMETER NOT A NUMBER", legacyMsg)
+}
+
+// replyNotOnOff answers a non-on/off boolean parameter. Canonical upstream
+// 513 ERR PARAMETER NOT ON OR OFF; legacy voicego per-parameter COULDNT_SET.
+func (s *session) replyNotOnOff(legacy int, legacyMsg string) {
+	s.replyErr(ssip.CodeCanonicalParamNotOnOff, legacy, "ERR PARAMETER NOT ON OR OFF", legacyMsg)
+}
+
+// ScopeKind is the SSIP command target selector shared by STOP, CANCEL,
+// PAUSE, RESUME and SET: self, all live sessions, or one numeric client UID
+// (the HISTORY GET CLIENT_ID value, never a message id).
+type ScopeKind int
 
 const (
-	cancelScopeSelf cancelScopeKind = iota
-	cancelScopeAll
-	cancelScopeClient
+	ScopeSelf ScopeKind = iota
+	ScopeAll
+	ScopeUID
 )
 
-// parseCancelScope parses the SSIP STOP/CANCEL scope token: self (default),
-// all, or a numeric CLIENT UID (> 0; not a message id). Invalid tokens return
-// 410 ERR INVALID PARAM; numeric <= 0 returns 406 ERR ID DOESNT EXIST.
-func parseCancelScope(args []string, self types.ClientID) (cancelScopeKind, types.ClientID, int, string) {
-	token := "self"
-	if len(args) > 0 {
-		token = strings.ToLower(args[0])
-	}
+// Scope is a parsed SSIP target scope.
+type Scope struct {
+	Kind ScopeKind
+	UID  types.ClientID
+}
+
+// ssipError is a protocol error reply (code + text) produced by parsing
+// helpers before any state is touched.
+type ssipError struct {
+	code int
+	msg  string
+}
+
+// parseScope parses one SSIP scope token (C-3 shared grammar). Missing
+// tokens are accepted as "self" (lenient voicego divergence; upstream returns
+// missing-parameter). Numeric tokens must be a positive client UID; numeric
+// <= 0 returns 406 ERR ID DOESNT EXIST and any other unknown token returns
+// 514 ERR PARAMETER INVALID (canonical) or 410 ERR INVALID PARAM (legacy).
+func (s *session) parseScope(token string) (Scope, *ssipError) {
+	token = strings.ToLower(strings.TrimSpace(token))
 	switch token {
-	case "self":
-		return cancelScopeSelf, self, 0, ""
+	case "", "self":
+		return Scope{Kind: ScopeSelf, UID: s.id}, nil
 	case "all":
-		return cancelScopeAll, 0, 0, ""
+		return Scope{Kind: ScopeAll}, nil
 	}
 	uid, err := strconv.ParseInt(token, 10, 64)
 	if err != nil {
-		return cancelScopeSelf, 0, ssip.CodeErrInvalidParameter, "ERR INVALID PARAM"
+		code, msg := s.invalidParamCodeMsg()
+		return Scope{}, &ssipError{code: code, msg: msg}
 	}
 	if uid <= 0 {
-		return cancelScopeSelf, 0, ssip.CodeErrIDNotExist, "ERR ID DOESNT EXIST"
+		return Scope{}, &ssipError{code: ssip.CodeErrIDNotExist, msg: "ERR ID DOESNT EXIST"}
 	}
-	return cancelScopeClient, types.ClientID(uid), 0, ""
+	return Scope{Kind: ScopeUID, UID: types.ClientID(uid)}, nil
 }
 
-func (s *session) cancelScope(kind cancelScopeKind, uid types.ClientID) {
-	switch kind {
-	case cancelScopeAll:
+// parseScopeArgs parses the optional leading scope argument of a verb.
+func (s *session) parseScopeArgs(args []string) (Scope, *ssipError) {
+	if len(args) == 0 {
+		return s.parseScope("")
+	}
+	return s.parseScope(args[0])
+}
+
+func (s *session) stopScope(scope Scope) {
+	switch scope.Kind {
+	case ScopeAll:
+		s.srv.dispatcher.StopAll()
+	case ScopeUID:
+		s.srv.dispatcher.StopClient(scope.UID)
+	default:
+		s.srv.dispatcher.StopClient(s.id)
+	}
+}
+
+func (s *session) cancelScope(scope Scope) {
+	switch scope.Kind {
+	case ScopeAll:
 		s.srv.dispatcher.CancelAll()
-	case cancelScopeClient:
-		s.srv.dispatcher.CancelClient(uid)
+	case ScopeUID:
+		s.srv.dispatcher.CancelClient(scope.UID)
 	default:
 		s.srv.dispatcher.CancelClient(s.id)
 	}
 }
 
-// cmdSet processes SET. SPEC §7.5 requires clamping, not rejecting, so
-// out-of-range numeric parameters silently clamp to their bound.
+// cmdSet processes SET. Numeric parameters clamp into [-100,100] per
+// SPEC §7.5 (lenient voicego divergence documented in WIRE_DIVERGENCES).
+// Validation failures use the configured reply-code profile: canonical
+// upstream speech-dispatcher codes by default, or the deprecated legacy
+// voicego 4xx family when [ssip] reply_code_profile = "legacy".
+//
+// Scope grammar (shared with STOP/CANCEL): self | all | <client_uid>. `self`
+// mutates the caller; `all` broadcasts to every live session; a numeric UID
+// targets that live session (unknown UID returns the parameter's COULDNT_SET
+// code). New sessions start from defaults and are unaffected by an earlier
+// `all`. PRIORITY, CLIENT_NAME, NOTIFICATION and HISTORY accept only self.
 func (s *session) cmdSet(args []string) {
-	if len(args) < 3 {
-		s.reply(ssip.CodeErrInvalidCommand, "ERR BAD SYNTAX")
+	if len(args) < 2 {
+		// Missing parameter (bare SET / SET without a parameter name).
+		s.replyErr(ssip.CodeCanonicalMissingParameter, ssip.CodeErrInvalidCommand,
+			"ERR MISSING PARAMETER", "ERR BAD SYNTAX")
 		return
 	}
-	// scope (args[0]) is honoured as SELF-only; Phase 4 wires ALL.
-	_ = strings.ToUpper(args[0])
+	scope, serr := s.parseScope(args[0])
+	if serr != nil {
+		s.reply(serr.code, serr.msg)
+		return
+	}
+	if len(args) < 3 {
+		s.replyMissingParameter()
+		return
+	}
 	param := strings.ToUpper(args[1])
 	value := unquote(strings.Join(args[2:], " "))
+
+	// selfOnlyInvalid rejects all/uid scopes for parameters that accept only
+	// the calling client's scope. Both profiles answer with the invalid-
+	// parameter code (canonical 514 / legacy 410).
+	selfOnlyInvalid := func() bool {
+		if scope.Kind == ScopeSelf {
+			return true
+		}
+		s.replyInvalidParam()
+		return false
+	}
 
 	switch param {
 	case "CLIENT_NAME":
@@ -986,14 +1182,28 @@ func (s *session) cmdSet(args []string) {
 		// numeric ClientID and the per-client limit keys on IP/@unix, neither
 		// of which CLIENT_NAME ever touched — so behaviour is byte-for-byte
 		// unchanged for the plain UNIX/TCP path.
+		if !selfOnlyInvalid() {
+			return
+		}
+		if value == "" {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetClientName, ssip.CodeErrCouldntSetClientName,
+				"ERR COULDNT SET CLIENT NAME")
+			return
+		}
 		s.settingsMu.Lock()
 		s.displayName = value
 		s.settingsMu.Unlock()
 		s.reply(ssip.CodeOKClientNameSet, "OK CLIENT NAME SET")
 	case "PRIORITY":
+		if scope.Kind != ScopeSelf {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetPriority, ssip.CodeErrCouldntSetPriority,
+				"ERR COULDNT SET PRIORITY")
+			return
+		}
 		p, ok := types.ParsePriority(strings.ToLower(value))
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetPriority, "ERR COULDNT SET PRIORITY")
+			s.replyErr(ssip.CodeCanonicalUnknownPriority, ssip.CodeErrCouldntSetPriority,
+				"ERR UNKNOWN PRIORITY", "ERR COULDNT SET PRIORITY")
 			return
 		}
 		s.settingsMu.Lock()
@@ -1002,171 +1212,396 @@ func (s *session) cmdSet(args []string) {
 		s.reply(ssip.CodeOKPrioritySet, "OK PRIORITY SET")
 	case "OUTPUT_MODULE":
 		v := strings.ToLower(value)
-		// v2.0.2 BREAKING: an UNKNOWN engine name is refused at SET time with
-		// 422 ERR COULDN'T SET OUTPUT MODULE (the canonical speech-dispatcher
-		// 4xx for an unsettable output module, msg.h ERR_COULDNT_SET_OUTPUT_MODULE).
-		// Prior to v2.0.2 voicegod replied 216 OK to ANY engine name and let the
-		// failure surface at SPEAK time (text 703 CANCELED / binary 502) — owner-friendly for "lazy
-		// engine warming up", catastrophic for "client typed an obsolete name
-		// (e.g. legacy 'espeakng')" because the misconfiguration was hidden
-		// from a blind operator until the very moment speech was needed. The
-		// renamed espeakng→espeak-ng cut leaves a real risk of stale Orca
-		// configs in the wild; surfacing the bad name at SET makes the failure
-		// loud and immediate. An empty name (deferred lookup) and a name that
-		// matches a managed engine (including DEAD ones; §7.6) still succeed.
-		//
-		// Empty value is a deferred lookup — clears any prior selection and
-		// falls through to defaults.Engine at SPEAK time. This matches the
-		// handler comment above ("An empty name (deferred lookup) … still
-		// succeed") and matches speech-dispatcher upstream semantics
-		// (refs/speech-dispatcher/src/server/parse.c:608-617 — empty arg is
-		// accepted at SET; failure surfaces later if at all). Non-empty
-		// names are validated against the known-engine catalogue; unknown
-		// names get 422 per the deliberate v2.0.2 narrowing (see CHANGELOG).
+		// v2.0.2 BREAKING: an UNKNOWN engine name is refused at SET time (fail
+		// fast: legacy 422 / canonical 312); empty is a deferred lookup that
+		// clears the pin.
 		if v != "" && !s.isKnownEngineName(v) {
-			s.reply(ssip.CodeErrCouldntSetOutputModule, "ERR COULDN'T SET OUTPUT MODULE: unknown module "+strconv.Quote(v)+"; known modules: "+s.knownEnginesHint())
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetOutputModule, ssip.CodeErrCouldntSetOutputModule,
+				"ERR COULDN'T SET OUTPUT MODULE: unknown module "+strconv.Quote(v)+"; known modules: "+s.knownEnginesHint())
 			return
 		}
-		s.settingsMu.Lock()
-		// SSIP has no separate SET ENGINE verb; the OUTPUT_MODULE name IS the
-		// engine selector (speech-dispatcher "module" == synthesizer == engine
-		// plugin in v2, D1). Per the D1 fix, OUTPUT_MODULE selects the ENGINE
-		// ONLY — the audio sink is a global config concern
-		// ([defaults].output_module), NOT runtime-selectable. We must NOT write
-		// settings.OutputModule here (the old voicego-v2 bug): doing so makes
-		// enqueueSpeak resolve the sink to an engine name and 502 dispatch. The
-		// sink continues to fall back to defaults.OutputModule in enqueueSpeak.
-		s.engineName = v
-		s.settingsMu.Unlock()
-		// 216 OK is accepted at SET time for a KNOWN engine regardless of its
-		// spawn state (§1.6) — a SPEAK to a DEAD engine still fails later (703
-		// CANCELED on text, id-carrying 503 ERR ENGINE_DEAD on binary). Reply
-		// 216 IMMEDIATELY, then kick a background spawn for a
-		// lazy/REGISTERED engine so the cold start overlaps the gap before the
-		// first SPEAK (§3.1). KickSpawn is non-blocking and a no-op for an
-		// already-spawned/terminal/unknown engine — SET never blocks (Orca-safe).
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetOutputModule, ssip.CodeErrCouldntSetOutputModule,
+				"ERR COULDN'T SET OUTPUT MODULE: no such client")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			// SSIP has no separate SET ENGINE verb; the OUTPUT_MODULE name IS
+			// the engine selector (D1). The sink stays a global config concern.
+			t.engineName = v
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKOutputModuleSet, "OK OUTPUT MODULE SET")
-		if err := s.srv.engines.KickSpawn(v); err != nil {
-			s.logger.Debug("session: SET OUTPUT_MODULE kick-spawn", "engine", v, "err", err)
+		if v != "" {
+			if err := s.srv.engines.KickSpawn(v); err != nil {
+				s.logger.Debug("session: SET OUTPUT_MODULE kick-spawn", "engine", v, "err", err)
+			}
 		}
 	case "LANGUAGE":
-		s.settingsMu.Lock()
-		s.settings.Language = value
-		s.settingsMu.Unlock()
+		if !utf8.ValidString(value) {
+			s.replyErr(ssip.CodeCanonicalInvalidEncoding, ssip.CodeErrInvalidEncoding,
+				"ERR INVALID ENCODING", "ERR INVALID ENCODING")
+			return
+		}
+		norm := types.NormalizeLanguageTag(value)
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetLanguage, ssip.CodeErrCouldntSetLanguage,
+				"ERR COULDNT SET LANGUAGE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Language = norm
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKLanguageSet, "OK LANGUAGE SET")
 	case "VOICE", "SYNTHESIS_VOICE":
-		s.settingsMu.Lock()
-		s.settings.Voice = value
-		s.settingsMu.Unlock()
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetVoice, ssip.CodeErrCouldntSetVoice,
+				"ERR COULDNT SET VOICE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Voice = value
+			t.settings.VoiceType = ""
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKVoiceSet, "OK VOICE SET")
 	case "VOICE_TYPE":
-		s.settingsMu.Lock()
-		s.settings.VoiceType = strings.ToLower(value)
-		s.settingsMu.Unlock()
-		s.reply(ssip.CodeOKVoiceSet, "OK VOICE TYPE SET")
+		if !isSymbolicVoiceType(value) {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetVoice, ssip.CodeErrCouldntSetVoice,
+				"ERR COULDNT SET VOICE")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetVoice, ssip.CodeErrCouldntSetVoice,
+				"ERR COULDNT SET VOICE")
+			return
+		}
+		vtype := strings.ToLower(strings.TrimSpace(value))
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.VoiceType = vtype
+			t.settings.Voice = ""
+			t.settingsMu.Unlock()
+		}
+		s.reply(ssip.CodeOKVoiceSet, "OK VOICE SET")
 	case "RATE":
 		n, ok := parseClampedInt(value, -100, 100)
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetRate, "ERR COULDNT SET RATE")
+			s.replyNotANumber(ssip.CodeErrCouldntSetRate, "ERR COULDNT SET RATE")
 			return
 		}
-		s.settingsMu.Lock()
-		s.settings.Rate = n
-		s.settingsMu.Unlock()
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetRate, ssip.CodeErrCouldntSetRate,
+				"ERR COULDNT SET RATE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Rate = n
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKRateSet, "OK RATE SET")
 	case "PITCH":
 		n, ok := parseClampedInt(value, -100, 100)
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetPitch, "ERR COULDNT SET PITCH")
+			s.replyNotANumber(ssip.CodeErrCouldntSetPitch, "ERR COULDNT SET PITCH")
 			return
 		}
-		s.settingsMu.Lock()
-		s.settings.Pitch = n
-		s.settingsMu.Unlock()
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetPitch, ssip.CodeErrCouldntSetPitch,
+				"ERR COULDNT SET PITCH")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Pitch = n
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKPitchSet, "OK PITCH SET")
 	case "PITCH_RANGE":
 		n, ok := parseClampedInt(value, -100, 100)
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetPitchRange, "ERR COULDNT SET PITCH RANGE")
+			s.replyNotANumber(ssip.CodeErrCouldntSetPitchRange, "ERR COULDNT SET PITCH RANGE")
 			return
 		}
-		s.settingsMu.Lock()
-		s.settings.PitchRange = n
-		s.settingsMu.Unlock()
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetPitchRange, ssip.CodeErrCouldntSetPitchRange,
+				"ERR COULDNT SET PITCH RANGE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.PitchRange = n
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKPitchRangeSet, "OK PITCH RANGE SET")
 	case "VOLUME":
 		n, ok := parseClampedInt(value, -100, 100)
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetVolume, "ERR COULDNT SET VOLUME")
+			s.replyNotANumber(ssip.CodeErrCouldntSetVolume, "ERR COULDNT SET VOLUME")
 			return
 		}
-		s.settingsMu.Lock()
-		s.settings.Volume = n
-		s.settingsMu.Unlock()
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetVolume, ssip.CodeErrCouldntSetVolume,
+				"ERR COULDNT SET VOLUME")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Volume = n
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKVolumeSet, "OK VOLUME SET")
 	case "PUNCTUATION":
 		p, ok := types.ParsePunctuation(strings.ToLower(value))
 		if !ok {
-			s.reply(ssip.CodeErrCouldntSetPunctuation, "ERR COULDNT SET PUNCTUATION")
+			s.replyErr(ssip.CodeCanonicalParamInvalid, ssip.CodeErrCouldntSetPunctuation,
+				"ERR PARAMETER INVALID", "ERR COULDNT SET PUNCT MODE")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetPunctuation, ssip.CodeErrCouldntSetPunctuation,
+				"ERR COULDNT SET PUNCT MODE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.Punctuation = p
+			t.settingsMu.Unlock()
+		}
+		s.reply(ssip.CodeOKPunctuationSet, "OK PUNCT MODE SET")
+	case "SPELLING":
+		on, ok := parseOnOff(value)
+		if !ok {
+			s.replyNotOnOff(ssip.CodeErrCouldntSetSpelling, "ERR COULDNT SET SPELLING")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetSpelling, ssip.CodeErrCouldntSetSpelling,
+				"ERR COULDNT SET SPELLING")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.SpellingMode = on
+			t.settingsMu.Unlock()
+		}
+		s.reply(ssip.CodeOKSpellingSet, "OK SPELLING SET")
+	case "CAP_LET_RECOGN":
+		v := strings.ToLower(value)
+		if v != "none" && v != "spell" && v != "icon" {
+			s.replyErr(ssip.CodeCanonicalParamInvalid, ssip.CodeErrCouldntSetCapLet,
+				"ERR PARAMETER INVALID", "ERR COULDNT SET CAP LET RECOGN")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetCapLet, ssip.CodeErrCouldntSetCapLet,
+				"ERR COULDNT SET CAP LET RECOGN")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.CapLetRecog = v
+			t.settingsMu.Unlock()
+		}
+		s.reply(ssip.CodeOKCapLetSet, "OK CAP LET RECOGN SET")
+	case "SSML_MODE":
+		on, ok := parseOnOff(value)
+		if !ok {
+			s.replyNotOnOff(ssip.CodeErrCouldntSetSsmlMode, "ERR COULDNT SET SSML MODE")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetSsmlMode, ssip.CodeErrCouldntSetSsmlMode,
+				"ERR COULDNT SET SSML MODE")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.settings.SsmlMode = on
+			t.settingsMu.Unlock()
+		}
+		s.reply(ssip.CodeOKSsmlModeSet, "OK SSML MODE SET")
+	case "NOTIFICATION":
+		if !selfOnlyInvalid() {
+			return
+		}
+		if len(args) < 4 {
+			s.replyMissingParameter()
+			return
+		}
+		if len(args) > 4 {
+			s.replyInvalidParam()
+			return
+		}
+		event := strings.ToLower(strings.TrimSpace(args[2]))
+		state := strings.ToLower(strings.TrimSpace(args[3]))
+		mask, ok := types.ParseNotifyEvent(event)
+		if !ok {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetNotification, ssip.CodeErrCouldntSetNotification,
+				"ERR COULDNT SET NOTIFICATION")
+			return
+		}
+		var on bool
+		switch state {
+		case "on":
+			on = true
+		case "off":
+			on = false
+		default:
+			s.replyInvalidParam()
 			return
 		}
 		s.settingsMu.Lock()
-		s.settings.Punctuation = p
+		if on {
+			s.notifyMask |= mask
+		} else {
+			s.notifyMask &^= mask
+		}
 		s.settingsMu.Unlock()
-		s.reply(ssip.CodeOKPunctuationSet, "OK PUNCTUATION SET")
-	case "SPELLING":
-		on := strings.EqualFold(value, "on")
-		s.settingsMu.Lock()
-		s.settings.SpellingMode = on
-		s.settingsMu.Unlock()
-		s.reply(ssip.CodeOKSpellingSet, "OK SPELLING SET")
-	case "CAP_LET_RECOGN":
-		s.settingsMu.Lock()
-		s.settings.CapLetRecog = strings.ToLower(value)
-		s.settingsMu.Unlock()
-		s.reply(ssip.CodeOKCapLetSet, "OK CAP LET RECOGNITION SET")
-	case "SSML_MODE":
-		on := strings.EqualFold(value, "on")
-		s.settingsMu.Lock()
-		s.settings.SsmlMode = on
-		s.settingsMu.Unlock()
-		s.reply(ssip.CodeOKSsmlModeSet, "OK SSML MODE SET")
-	case "NOTIFICATION":
 		s.reply(ssip.CodeOKNotificationSet, "OK NOTIFICATION SET")
 	case "DEBUG":
+		on, ok := parseOnOff(value)
+		if !ok {
+			s.replyNotOnOff(ssip.CodeErrCouldntSetDebugging, "ERR COULDNT SET DEBUGGING")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetDebugging, ssip.CodeErrCouldntSetDebugging,
+				"ERR COULDNT SET DEBUGGING")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.debug = on
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKDebugging, "OK DEBUGGING SET")
 	case "PAUSE_CONTEXT":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			s.replyNotANumber(ssip.CodeErrCouldntSetPauseContext, "ERR COULDNT SET PAUSE CONTEXT")
+			return
+		}
+		targets := s.scopeTargets(scope)
+		if targets == nil {
+			s.replyCouldntSet(ssip.CodeCanonicalCouldntSetPauseContext, ssip.CodeErrCouldntSetPauseContext,
+				"ERR COULDNT SET PAUSE CONTEXT")
+			return
+		}
+		for _, t := range targets {
+			t.settingsMu.Lock()
+			t.pauseContext = n
+			t.settingsMu.Unlock()
+		}
 		s.reply(ssip.CodeOKPauseContextSet, "OK PAUSE CONTEXT SET")
 	case "HISTORY":
-		s.reply(ssip.CodeOKNotImplemented, "OK BUT NOT IMPLEMENTED -- DOES NOTHING")
+		if !selfOnlyInvalid() {
+			return
+		}
+		s.replyErr(ssip.CodeCanonicalNotYetImplemented, ssip.CodeOKNotImplemented,
+			"ERR NOT YET IMPLEMENTED", "OK BUT NOT IMPLEMENTED -- DOES NOTHING")
 	default:
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM")
+		s.replyErr(ssip.CodeCanonicalInvalidCommand, ssip.CodeErrInvalidParameter,
+			"ERR INVALID COMMAND", "ERR INVALID PARAM")
 	}
+}
+
+// scopeTargets resolves a parsed SET scope to live session targets. A nil
+// slice means the numeric UID does not name a live session. For ScopeAll the
+// caller is always included even if a unit-test fixture did not register it.
+func (s *session) scopeTargets(scope Scope) []*session {
+	switch scope.Kind {
+	case ScopeAll:
+		live := s.srv.sessionsSnapshot()
+		for _, t := range live {
+			if t == s {
+				return live
+			}
+		}
+		return append(live, s)
+	case ScopeUID:
+		if scope.UID == s.id {
+			return []*session{s}
+		}
+		if t := s.srv.sessionByID(scope.UID); t != nil {
+			return []*session{t}
+		}
+		return nil
+	default:
+		return []*session{s}
+	}
+}
+
+func parseOnOff(value string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on":
+		return true, true
+	case "off":
+		return false, true
+	}
+	return false, false
+}
+
+// symbolicVoiceTypes is the FIXED 8-entry list of symbolic voice types
+// defined by upstream speech-dispatcher and surfaced as LIST VOICES and
+// accepted by SET VOICE_TYPE. Lower-case canonical names.
+var symbolicVoiceTypesLower = map[string]struct{}{
+	"male1": {}, "male2": {}, "male3": {},
+	"female1": {}, "female2": {}, "female3": {},
+	"child_male": {}, "child_female": {},
+}
+
+func isSymbolicVoiceType(value string) bool {
+	_, ok := symbolicVoiceTypesLower[strings.ToLower(strings.TrimSpace(value))]
+	return ok
 }
 
 // cmdGet emits one continuation line with the requested setting value.
 func (s *session) cmdGet(args []string) {
 	if len(args) == 0 {
-		s.reply(ssip.CodeErrMissingParameter, "ERR MISSING PARAMETER")
+		s.replyMissingParameter()
 		return
 	}
 	s.settingsMu.Lock()
 	settings := s.settings
 	prio := s.priority
-	engineName := s.engineName
 	s.settingsMu.Unlock()
 	var value string
 	switch strings.ToUpper(args[0]) {
 	case "OUTPUT_MODULE":
 		// D1: OUTPUT_MODULE == the engine selector (engineName), not the global
-		// sink. GET returns what SET OUTPUT_MODULE set.
-		value = engineName
+		// sink. GET returns the EFFECTIVE engine: engineName if set, else
+		// defaults.Engine, else the first enabled engine — never an empty
+		// continuation (Orca's cycle_synthesizer skips empty current modules).
+		value = s.effectiveEngineName()
 	case "LANGUAGE":
-		value = settings.Language
+		value = types.NormalizeLanguageTag(settings.Language)
 	case "VOICE", "SYNTHESIS_VOICE":
 		value = settings.Voice
 	case "VOICE_TYPE":
-		value = settings.VoiceType
+		if settings.VoiceType == "" {
+			value = "NO_VOICE"
+		} else {
+			value = strings.ToUpper(settings.VoiceType)
+		}
 	case "RATE":
 		value = itoa(settings.Rate)
 	case "PITCH":
@@ -1184,7 +1619,11 @@ func (s *session) cmdGet(args []string) {
 			value = "off"
 		}
 	case "CAP_LET_RECOGN":
-		value = settings.CapLetRecog
+		if settings.CapLetRecog == "" {
+			value = "none"
+		} else {
+			value = settings.CapLetRecog
+		}
 	case "SSML_MODE":
 		if settings.SsmlMode {
 			value = "on"
@@ -1194,7 +1633,7 @@ func (s *session) cmdGet(args []string) {
 	case "PRIORITY":
 		value = prio.String()
 	default:
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM")
+		s.replyInvalidParam()
 		return
 	}
 	s.replyMulti(ssip.CodeOKGet, []string{value}, "OK GET RETURNED")
@@ -1229,6 +1668,13 @@ func (s *session) cmdSpeak() bool {
 			s.logger.Warn("session: SPEAK data read", "err", err)
 		}
 		return true
+	}
+	if text == "" {
+		// Upstream parse.c enddata: a zero-byte SPEAK payload is answered
+		// with a single-line 227 OK MESSAGE CANCELED — no message id, no 225,
+		// no lifecycle events.
+		s.reply(ssip.CodeOKMsgCancelled, "OK MESSAGE CANCELED")
+		return false
 	}
 	id, err := s.enqueueSpeak(text)
 	if err != nil {
@@ -1299,6 +1745,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	settings := s.settings
 	prio := s.priority
 	engineName := s.engineName
+	notify := s.notifyMask
 	s.settingsMu.Unlock()
 
 	// Capture the client-requested triple BEFORE any fallback / catalog
@@ -1316,9 +1763,9 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	if outputMod == "" {
 		outputMod = s.srv.defaults.OutputModule
 	}
-	lang := settings.Language
+	lang := types.NormalizeLanguageTag(settings.Language)
 	if lang == "" {
-		lang = s.srv.defaults.Language
+		lang = types.NormalizeLanguageTag(s.srv.defaults.Language)
 	}
 	voice := settings.Voice
 	if voice == "" {
@@ -1353,7 +1800,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 					"engine", engineName,
 					"requested", lang,
 					"fallback", cat.DefaultLanguage)
-				lang = cat.DefaultLanguage
+				lang = types.NormalizeLanguageTag(cat.DefaultLanguage)
 			}
 
 			// VOICE STAGE. The substitution tree changed 2026-06-03 (Fix #2 for
@@ -1395,7 +1842,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 						"prev_lang", lang,
 						"adopted_lang", adoptedLang)
 					if adoptedLang != "" {
-						lang = adoptedLang
+						lang = types.NormalizeLanguageTag(adoptedLang)
 					}
 				case requestedLangPreSub != "" && cat.defaultVoiceForLanguage(requestedLangPreSub) != "":
 					perLangDefault := cat.defaultVoiceForLanguage(requestedLangPreSub)
@@ -1409,7 +1856,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 					// construction — restore lang to match so we don't ship a
 					// mismatched (voice, lang) pair downstream.
 					if newLang := cat.voiceLanguage(perLangDefault); newLang != "" {
-						lang = newLang
+						lang = types.NormalizeLanguageTag(newLang)
 					}
 				case cat.DefaultVoice != "":
 					s.logger.Debug("voicegod: voice not in engine catalog; falling back to plugin default",
@@ -1433,15 +1880,16 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 						"fallback", perLangDefault)
 					voice = perLangDefault
 					if newLang := cat.voiceLanguage(perLangDefault); newLang != "" {
-						lang = newLang
+						lang = types.NormalizeLanguageTag(newLang)
 					}
 				}
 			}
 		}
 	}
+	lang = types.NormalizeLanguageTag(lang)
 
 	msgID := s.srv.ids.NextMessageID()
-	s.markActive(msgID)
+	s.markActiveWithMask(msgID, notify)
 
 	// PART 0 breadcrumb (Layer 1): ONE Debug line per SPEAK that captures both
 	// the client-requested triple (engine/voice/lang BEFORE the catalog fallback
@@ -1487,6 +1935,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 		SSML:        ssml,
 		Spelling:    settings.SpellingMode,
 		Punctuation: settings.Punctuation.String(),
+		Notify:      notify,
 		Params: dispatch.WireParams{
 			Rate:   settings.Rate,
 			Pitch:  settings.Pitch,
@@ -1544,26 +1993,30 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 // to upstream's "uid = get_client_uid_by_fd" semantics. NO new counter or
 // state field is needed.
 func (s *session) cmdHistory(args []string) {
-	if len(args) >= 2 &&
-		strings.EqualFold(args[0], "GET") &&
-		strings.EqualFold(args[1], "CLIENT_ID") {
+	if len(args) == 0 || strings.EqualFold(args[0], "GET") && len(args) < 2 {
+		// Malformed HISTORY (bare verb or GET without a sub-verb): missing
+		// parameter (canonical 510 / legacy 413).
+		s.replyMissingParameter()
+		return
+	}
+	if strings.EqualFold(args[0], "GET") && strings.EqualFold(args[1], "CLIENT_ID") {
 		s.replyMulti(ssip.CodeOKClientIDSent,
 			[]string{itoa64(uint64(s.id))},
 			"OK CLIENT ID SENT")
 		return
 	}
-	// Every other HISTORY sub-form keeps the pre-v2.0.1 catch-all 299 stub
-	// so libspeechd enumeration paths (HISTORY GET CLIENT_LIST, GET LAST,
-	// SORT, etc.) do not error-out the connection. Full HISTORY remains a
-	// post-v2 watchlist item.
-	s.reply(ssip.CodeOKNotImplemented, "OK BUT NOT IMPLEMENTED")
+	// Every other HISTORY sub-form (GET LAST, GET CLIENT_LIST, GET
+	// CLIENT_MESSAGES, SORT, cursors, ...) replies 380 ERR NOT YET IMPLEMENTED
+	// under the canonical profile (legacy 299 OK BUT NOT IMPLEMENTED). Full
+	// HISTORY remains a later watchlist item.
+	s.replyNotImplemented()
 }
 
 // cmdBlock acknowledges BLOCK BEGIN/END. Phase 1D ignores the boundary;
 // per-block grouping is a Phase 4 dispatcher feature.
 func (s *session) cmdBlock(args []string) {
 	if len(args) == 0 {
-		s.reply(ssip.CodeErrMissingParameter, "ERR MISSING PARAMETER")
+		s.replyMissingParameter()
 		return
 	}
 	switch strings.ToUpper(args[0]) {
@@ -1572,7 +2025,7 @@ func (s *session) cmdBlock(args []string) {
 	case "END":
 		s.reply(ssip.CodeOKOutsideBlock, "OK OUTSIDE BLOCK")
 	default:
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM")
+		s.replyInvalidParam()
 	}
 }
 
@@ -1588,7 +2041,8 @@ func (s *session) cmdBlock(args []string) {
 // ResponseWriter so they are correct over both text and binary framing.
 func (s *session) cmdList(args []string) {
 	if len(args) == 0 {
-		s.reply(ssip.CodeErrInvalidCommand, "ERR BAD SYNTAX")
+		s.replyErr(ssip.CodeCanonicalMissingParameter, ssip.CodeErrInvalidCommand,
+			"ERR MISSING PARAMETER", "ERR BAD SYNTAX")
 		return
 	}
 	switch strings.ToUpper(args[0]) {
@@ -1600,7 +2054,7 @@ func (s *session) cmdList(args []string) {
 		lines := s.engineNames()
 		s.replyMulti(ssip.CodeOKModulesListSent, lines, "OK MODULE LIST SENT")
 	case "SYNTHESIS_VOICES":
-		s.cmdListSynthesisVoices()
+		s.cmdListSynthesisVoices(args[1:])
 	case "LANGUAGES":
 		s.cmdListLanguages()
 	case "VOICES":
@@ -1622,7 +2076,7 @@ func (s *session) cmdList(args []string) {
 		// the blind user still hears speech.
 		s.cmdListSymbolicVoices()
 	default:
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM")
+		s.replyInvalidParam()
 	}
 }
 
@@ -1673,24 +2127,34 @@ func (s *session) cmdListSymbolicVoices() {
 	s.replyMulti(ssip.CodeOKVoiceListSent, lines, "OK VOICE LIST SENT")
 }
 
-// cmdListSynthesisVoices implements LIST SYNTHESIS_VOICES: ALL synthesis voices
-// of the session's CURRENT output module (= current engine), one continuation
-// line "249-NAME\tLANGUAGE\tVARIANT" (TAB-separated), terminated by "249 OK
-// VOICE LIST SENT" — wire-identical to speech-dispatcher (refs/.../parse.c
-// parse_list synthesis_voices) and the pre-pivot-snapshot. libspeechd's
-// spd_list_synthesis_voices2 strsep's each line on TAB into {name,language,
-// variant}, so the TAB separator + field order are load-bearing for Orca.
+// cmdListSynthesisVoices implements LIST SYNTHESIS_VOICES [language [variant]]:
+// all voices of the session's CURRENT output module (= current engine), one
+// continuation line "249-NAME\tLANGUAGE\tVARIANT" (TAB-separated), terminated
+// by "249 OK VOICE LIST SENT". Optional language/variant arguments filter the
+// catalogue: language is matched case-insensitively with the primary-tag
+// fallback rule (G11); variant is case-insensitive exact, with "none" matching
+// an empty variant. No arguments lists every voice in catalogue order; an
+// empty match still emits the 249 terminator with zero continuation lines.
 //
 // Empty-field convention (matching upstream module_process.c): a missing
 // language or variant emits the literal token "none"; a nameless voice is
-// skipped. Source is the CURRENT engine's cached voice list (§7.6), in
-// catalogue order.
-func (s *session) cmdListSynthesisVoices() {
+// skipped. Emitted language codes are canonicalised (en-us -> en-US).
+func (s *session) cmdListSynthesisVoices(filterArgs []string) {
+	if len(filterArgs) > 2 {
+		s.replyInvalidParam()
+		return
+	}
 	cat, ok := s.resolveCurrentCatalog()
 	if !ok {
-		s.reply(ssip.CodeErrInvalidParameter,
-			"ERR INVALID PARAM: no current output module; known modules: "+s.knownEnginesHint())
+		s.replyInvalidParamHint("no current output module; known modules: " + s.knownEnginesHint())
 		return
+	}
+	var langFilter, variantFilter string
+	if len(filterArgs) >= 1 {
+		langFilter = strings.TrimSpace(filterArgs[0])
+	}
+	if len(filterArgs) >= 2 {
+		variantFilter = strings.TrimSpace(filterArgs[1])
 	}
 	lines := make([]string, 0, len(cat.Voices))
 	for _, v := range cat.Voices {
@@ -1698,9 +2162,17 @@ func (s *session) cmdListSynthesisVoices() {
 		if name == "" {
 			continue // upstream skips a nameless voice
 		}
+		if langFilter != "" && !types.MatchLanguage(v.GetLanguage(), langFilter) {
+			continue
+		}
+		if !variantMatches(variantFilter, v.GetVariant()) {
+			continue
+		}
 		lang := v.GetLanguage()
 		if lang == "" {
 			lang = "none"
+		} else {
+			lang = types.NormalizeLanguageTag(lang)
 		}
 		variant := v.GetVariant()
 		if variant == "" {
@@ -1711,27 +2183,49 @@ func (s *session) cmdListSynthesisVoices() {
 	s.replyMulti(ssip.CodeOKVoiceListSent, lines, "OK VOICE LIST SENT")
 }
 
+func variantMatches(filter, variant string) bool {
+	if filter == "" {
+		return true
+	}
+	f := strings.ToLower(filter)
+	if f == "none" {
+		return variant == ""
+	}
+	return strings.EqualFold(variant, f)
+}
+
 // cmdListLanguages implements LIST LANGUAGES: the CURRENT output module's
 // languages, one continuation line "WIRE-CODE HUMAN-NAME" (human name defaults
-// to the code when the engine reports none), terminated by "247 OK LANGUAGE LIST
-// SENT" (reply code 247 — the lone free slot in upstream's 240–250 LIST family).
-// Reproduces the pre-pivot-snapshot format exactly.
+// to the canonical code when the engine reports none), terminated by "247 OK
+// LANGUAGE LIST SENT". Emitted codes are canonicalised (G11).
 func (s *session) cmdListLanguages() {
 	cat, ok := s.resolveCurrentCatalog()
 	if !ok {
-		s.reply(ssip.CodeErrInvalidParameter,
-			"ERR INVALID PARAM: no current output module; known modules: "+s.knownEnginesHint())
+		s.replyInvalidParamHint("no current output module; known modules: " + s.knownEnginesHint())
 		return
 	}
-	lines := make([]string, 0, len(cat.Languages))
-	for _, l := range cat.Languages {
-		name := l.GetName()
-		if name == "" {
-			name = l.GetCode()
-		}
-		lines = append(lines, l.GetCode()+" "+name)
-	}
+	lines := languageLines(cat.Languages)
 	s.replyMulti(ssip.CodeOKLanguageListSent, lines, "OK LANGUAGE LIST SENT")
+}
+
+// effectiveEngineName resolves the session's effective output module
+// (= engine): the explicit engineName selection, else [defaults].engine, else
+// the first enabled engine. Used by GET OUTPUT_MODULE and the no-argument
+// X-LANGUAGES / X-VOICES forms so the wire value is never empty.
+func (s *session) effectiveEngineName() string {
+	s.settingsMu.Lock()
+	name := s.engineName
+	s.settingsMu.Unlock()
+	if name != "" {
+		return name
+	}
+	if s.srv.defaults.Engine != "" {
+		return s.srv.defaults.Engine
+	}
+	if names := s.engineNames(); len(names) > 0 {
+		return names[0]
+	}
+	return ""
 }
 
 // resolveCurrentCatalog returns the cached catalog for the session's CURRENT
@@ -1746,12 +2240,17 @@ func (s *session) resolveCurrentCatalog() (EngineCatalogSnapshot, bool) {
 	s.settingsMu.Unlock()
 
 	if current != "" {
-		if cat, ok := s.srv.engines.Catalog(current); ok {
+		if cat, ok := s.lookupEngineCatalog(current); ok {
 			return cat, true
 		}
 	}
 	if def := s.srv.defaults.Engine; def != "" && def != current {
-		if cat, ok := s.srv.engines.Catalog(def); ok {
+		if cat, ok := s.lookupEngineCatalog(def); ok {
+			return cat, true
+		}
+	}
+	if eff := s.effectiveEngineName(); eff != "" && eff != current {
+		if cat, ok := s.lookupEngineCatalog(eff); ok {
 			return cat, true
 		}
 	}
@@ -1781,7 +2280,7 @@ func (s *session) cmdExtension(verb string, args []string) {
 	case "X-VOICES":
 		s.cmdXVoices(args)
 	default:
-		s.reply(ssip.CodeErrUnknownCommand, "ERR UNKNOWN COMMAND")
+		s.replyUnknownCommand()
 	}
 }
 
@@ -1879,78 +2378,159 @@ func (s *session) cmdXEngines() {
 	s.replyMulti(ssip.CodeOKEngineList, lines, "OK ENGINE LIST SENT")
 }
 
-// cmdXLanguages emits the X-LANGUAGES <engine> reply: one continuation line per
-// language (wire code + human name), then "283 OK LANGUAGE LIST SENT".
-// Reproduces the pre-pivot-snapshot format. A lazy engine before first spawn has
-// an empty sub-catalog (§7.7), so this lists nothing for it (still 283 OK).
+// cmdXLanguages emits the X-LANGUAGES [engine] reply: one continuation line
+// per language (canonical wire code + human name), then "283 OK LANGUAGE LIST
+// SENT". The engine argument is optional; omitted it uses the session's
+// effective current engine. An explicit unknown/EXCLUDED engine is an error
+// with the known-engines hint. A lazy engine before first spawn has an empty
+// sub-catalog (§7.7), so this lists nothing for it (still 283 OK).
 //
-//	283-<wire-code> <human-name>
+//	283-<canonical-code> <human-name>
 //	...
 //	283 OK LANGUAGE LIST SENT
 func (s *session) cmdXLanguages(args []string) {
-	if len(args) == 0 {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: X-LANGUAGES requires an engine name")
+	if len(args) > 1 {
+		s.replyInvalidParam()
 		return
 	}
-	cat, ok := s.lookupEngineCatalog(args[0])
+	engine := s.effectiveEngineName()
+	if len(args) > 0 {
+		engine = args[0]
+	}
+	cat, ok := s.lookupEngineCatalog(engine)
 	if !ok {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: unknown engine "+args[0]+"; known engines: "+s.knownEnginesHint())
+		s.replyInvalidParamHint("unknown engine " + strconv.Quote(engine) + "; known engines: " + s.knownEnginesHint())
 		return
 	}
-	lines := make([]string, 0, len(cat.Languages))
-	for _, l := range cat.Languages {
-		name := l.GetName()
-		if name == "" {
-			name = l.GetCode()
-		}
-		lines = append(lines, l.GetCode()+" "+name)
-	}
+	lines := languageLines(cat.Languages)
 	s.replyMulti(ssip.CodeOKLanguageList, lines, "OK LANGUAGE LIST SENT")
 }
 
-// cmdXVoices emits the X-VOICES <engine> <language> reply: one continuation line
-// per voice for that language, then "284 OK VOICE LIST SENT". Reproduces the
-// pre-pivot-snapshot format:
+// languageLines formats a catalog's languages as canonical "code human-name"
+// lines, preserving catalogue order and collapsing canonical duplicates (e.g.
+// a catalog listing both "en-us" and "en-US"; the first entry's name wins).
+func languageLines(langs []*enginev1.Language) []string {
+	lines := make([]string, 0, len(langs))
+	seen := make(map[string]struct{}, len(langs))
+	for _, l := range langs {
+		code := types.NormalizeLanguageTag(l.GetCode())
+		if code == "" {
+			continue
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		name := l.GetName()
+		if name == "" {
+			name = code
+		}
+		lines = append(lines, code+" "+name)
+	}
+	return lines
+}
+
+// cmdXVoices emits the X-VOICES [engine [language]] reply: one continuation
+// line per voice, then "284 OK VOICE LIST SENT". The engine argument is
+// optional (omitted -> the session's effective current engine); a single
+// argument that is not a known engine but names a language is accepted as the
+// language filter for the current engine. The language argument is optional
+// (omitted -> all voices of the engine); when present it is matched by the
+// G11 case-insensitive/primary-tag rule, and an unknown language returns an
+// explicit error with the available-languages hint. A lazy engine before its
+// first spawn emits 284 with zero lines (§7.7).
 //
 //	284-<name> <gender> <preloaded|lazy>[ quality=N]
 //	...
 //	284 OK VOICE LIST SENT
-//
-// Per line: voice NAME, GENDER ("male"/"female", or "unknown"), then the
-// load-state token. NOTE (v2): the plugin catalog (proto Voice) does NOT carry
-// preloaded/quality (the host holds no per-engine load metadata, §1.7), so the
-// load-state token is always "lazy" and the quality token is omitted — the
-// FROZEN column structure is preserved (an SSIP client parses the columns it
-// recognises), the absent optional data simply does not appear.
 func (s *session) cmdXVoices(args []string) {
-	if len(args) == 0 {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: X-VOICES requires an engine name and a language")
+	if len(args) > 2 {
+		s.replyInvalidParam()
 		return
 	}
-	cat, ok := s.lookupEngineCatalog(args[0])
+	var engine, lang string
+	switch len(args) {
+	case 0:
+		engine = s.effectiveEngineName()
+	case 1:
+		if _, ok := s.lookupEngineCatalog(args[0]); ok {
+			engine = args[0]
+		} else if cur := s.effectiveEngineName(); cur != "" {
+			// Normalise the language shorthand before the tag-shape check so
+			// "en_US" behaves like "en-US" (as two-arg X-VOICES and
+			// LIST SYNTHESIS_VOICES already do).
+			tok := types.NormalizeLanguageTag(args[0])
+			if cat, ok := s.lookupEngineCatalog(cur); ok && (cat.hasLanguage(tok) || looksLikeLanguageTag(tok)) {
+				engine = cur
+				lang = tok
+			}
+		}
+		if engine == "" {
+			s.replyInvalidParamHint("unknown engine " + strconv.Quote(args[0]) + "; known engines: " + s.knownEnginesHint())
+			return
+		}
+	default:
+		engine = args[0]
+		lang = args[1]
+	}
+	cat, ok := s.lookupEngineCatalog(engine)
 	if !ok {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: unknown engine "+args[0]+"; known engines: "+s.knownEnginesHint())
+		s.replyInvalidParamHint("unknown engine " + strconv.Quote(engine) + "; known engines: " + s.knownEnginesHint())
 		return
 	}
-	if len(args) < 2 {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: X-VOICES requires a language; available: "+languagesHint(cat))
-		return
+	var voices []*enginev1.Voice
+	if lang != "" {
+		if !cat.hasLanguage(lang) {
+			s.replyInvalidParamHint("engine " + engine + " has no language " + lang + "; available: " + languagesHint(cat))
+			return
+		}
+		voices = cat.voicesForLanguage(lang)
+	} else {
+		voices = cat.Voices
 	}
-	lang := args[1]
-	if !cat.hasLanguage(lang) {
-		s.reply(ssip.CodeErrInvalidParameter, "ERR INVALID PARAM: engine "+args[0]+" has no language "+lang+"; available: "+languagesHint(cat))
-		return
-	}
-	voices := cat.voicesForLanguage(lang)
 	lines := make([]string, 0, len(voices))
 	for _, v := range voices {
+		name := v.GetName()
+		if name == "" {
+			continue
+		}
 		gender := v.GetGender()
 		if gender == "" {
 			gender = "unknown"
 		}
-		lines = append(lines, v.GetName()+" "+gender+" lazy")
+		lines = append(lines, name+" "+gender+" lazy")
 	}
 	s.replyMulti(ssip.CodeOKVoiceList, lines, "OK VOICE LIST SENT")
+}
+
+// looksLikeLanguageTag reports whether token has the shape of a BCP-47 tag
+// (a 2-3 letter primary subtag, optionally followed by '-' subtags), used to
+// decide whether a single X-VOICES argument that is not an engine name was
+// intended as a language filter.
+func looksLikeLanguageTag(token string) bool {
+	if token == "" {
+		return false
+	}
+	prim := token
+	if i := strings.IndexByte(token, '-'); i >= 0 {
+		prim = token[:i]
+		if i == len(token)-1 {
+			return false
+		}
+	}
+	if len(prim) < 2 || len(prim) > 3 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c == '-' {
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 // lookupEngineCatalog returns the cached catalog for an enabled, non-EXCLUDED
@@ -2013,8 +2593,12 @@ func boolStr(b bool) string {
 // admission callback runs under the dispatcher's queue lock before the worker
 // is woken, so no 701/702/703 frame for a message can precede its 225 reply.
 
-// OnBegin emits a 701 BEGIN event for msgID.
+// OnBegin emits a 701 BEGIN event for msgID when the message's notification
+// snapshot subscribes to BEGIN.
 func (s *session) OnBegin(msgID types.MessageID) {
+	if s.notifyMaskFor(msgID)&types.NotifyBegin == 0 {
+		return
+	}
 	s.event(ssip.CodeEventBegin, uint64(msgID), uint64(s.id), "")
 }
 
@@ -2022,33 +2606,74 @@ func (s *session) OnBegin(msgID types.MessageID) {
 // END is the SSIP completion notification for a message: a client-side
 // say_all loop waits for it before advancing to the next chunk. Tagged
 // priorityCritical so a drop on a saturated writer queue is accounted
-// against CriticalWritesDropped() and logged at ERROR — wire ordering
-// (BEGIN before END on the same msg id) is preserved by the single FIFO
-// writer channel; the priority tag is for drop accounting only.
+// against CriticalWritesDropped() and logged at ERROR (and closes the
+// poisoned connection) — wire ordering (BEGIN before END on the same msg id)
+// is preserved by the single FIFO writer channel. Emission is gated on the
+// message's Notify snapshot bit; metrics still record completion.
 func (s *session) OnEnd(msgID types.MessageID) {
-	if !s.takeActive(msgID) {
+	mask, ok := s.takeActiveMask(msgID)
+	if !ok {
 		return
 	}
 	s.srv.metrics.RequestCompleted()
+	if mask&types.NotifyEnd == 0 {
+		return
+	}
 	s.eventCritical(ssip.CodeEventEnd, uint64(msgID), uint64(s.id), "")
 }
 
 // OnCancel emits a 703 CANCELED event and clears the message. Like END,
-// CANCELED is a terminal completion notification — the client is waiting
-// for one of {END, CANCELED} per active msg id (binary sessions may instead
-// receive an id-carrying 5xx ERR reply). Priority-tagged as critical for drop
-// accounting.
+// CANCELED is a terminal completion notification — gated on the message's
+// Notify.Cancel snapshot bit; metrics still record cancellation.
 func (s *session) OnCancel(msgID types.MessageID) {
-	if !s.takeActive(msgID) {
+	mask, ok := s.takeActiveMask(msgID)
+	if !ok {
 		return
 	}
 	s.srv.metrics.RequestCancelled()
+	if mask&types.NotifyCancel == 0 {
+		return
+	}
 	s.eventCritical(ssip.CodeEventCancelled, uint64(msgID), uint64(s.id), "")
 }
 
-// OnIndexMark emits a 700 INDEX_MARK event.
+// OnIndexMark emits a 700 INDEX_MARK event when the message's snapshot
+// subscribes to index marks. The mark text is sanitised (CR/LF -> space,
+// length capped) so it cannot break SSIP line framing.
 func (s *session) OnIndexMark(msgID types.MessageID, name string) {
-	s.event(ssip.CodeEventIndexMark, uint64(msgID), uint64(s.id), name)
+	if s.notifyMaskFor(msgID)&types.NotifyIndexMarks == 0 {
+		return
+	}
+	s.event(ssip.CodeEventIndexMark, uint64(msgID), uint64(s.id), sanitizeIndexMark(name))
+}
+
+// maxIndexMarkRunes caps the index-mark text carried in a 700 event so a
+// misbehaving engine cannot inject an unbounded line into the client stream.
+const maxIndexMarkRunes = 256
+
+// sanitizeIndexMark replaces CR and LF (and other C0 control characters) with
+// spaces and truncates to maxIndexMarkRunes runes, preserving valid UTF-8.
+func sanitizeIndexMark(name string) string {
+	if name == "" {
+		return ""
+	}
+	if !utf8.ValidString(name) {
+		name = strings.ToValidUTF8(name, "�")
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	count := 0
+	for _, r := range name {
+		if count >= maxIndexMarkRunes {
+			break
+		}
+		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 {
+			r = ' '
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }
 
 // OnError surfaces a SPEAK-time synthesis failure (SPEC_V2 §1.6). The SPEAK
@@ -2061,8 +2686,12 @@ func (s *session) OnIndexMark(msgID types.MessageID, name string) {
 // any gRPC call) → 503 ERR ENGINE_DEAD; every other plugin-layer failure (synth
 // INTERNAL, crash mid-stream, deadline, unknown voice) → 502 ERR INTERNAL. The
 // error cause is always logged.
+//
+// Safety exception (conformance contract C-6): a terminal failure is ALWAYS
+// delivered regardless of the message's notification mask, because silently
+// losing a queued utterance is worse than an unsubscribed event.
 func (s *session) OnError(msgID types.MessageID, err error) {
-	if !s.takeActive(msgID) {
+	if _, ok := s.takeActiveMask(msgID); !ok {
 		return
 	}
 	s.srv.metrics.RequestFailed(dispatch.ErrorClassOf(err))
@@ -2100,10 +2729,17 @@ func (s *session) asyncError(msgID types.MessageID, code int, msg string) {
 
 // ---- active message tracking ----
 
+// markActive records msgID as active with the full notification mask. Kept
+// for tests that inject synthetic active ids; production enqueue uses
+// markActiveWithMask with the per-message snapshot.
 func (s *session) markActive(msgID types.MessageID) {
+	s.markActiveWithMask(msgID, types.NotifyAll)
+}
+
+func (s *session) markActiveWithMask(msgID types.MessageID, mask types.NotifyMask) {
 	s.activeMu.Lock()
 	if s.activeMsgs != nil {
-		s.activeMsgs[msgID] = struct{}{}
+		s.activeMsgs[msgID] = mask
 	}
 	s.activeMu.Unlock()
 }
@@ -2119,14 +2755,33 @@ func (s *session) clearActive(msgID types.MessageID) {
 // takeActive returns true iff msgID was in the active set; the entry is
 // removed atomically.
 func (s *session) takeActive(msgID types.MessageID) bool {
+	_, ok := s.takeActiveMask(msgID)
+	return ok
+}
+
+// takeActiveMask returns the message's snapshotted notification mask and
+// removes the entry atomically. ok=false means the id was not active.
+func (s *session) takeActiveMask(msgID types.MessageID) (types.NotifyMask, bool) {
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
 	if s.activeMsgs == nil {
-		return false
+		return 0, false
 	}
-	if _, ok := s.activeMsgs[msgID]; !ok {
-		return false
+	mask, ok := s.activeMsgs[msgID]
+	if !ok {
+		return 0, false
 	}
 	delete(s.activeMsgs, msgID)
-	return true
+	return mask, true
+}
+
+// notifyMaskFor returns the notification mask snapshotted for an active
+// message, or 0 when the id is not tracked.
+func (s *session) notifyMaskFor(msgID types.MessageID) types.NotifyMask {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.activeMsgs == nil {
+		return 0
+	}
+	return s.activeMsgs[msgID]
 }

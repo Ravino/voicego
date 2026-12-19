@@ -123,13 +123,13 @@ func TestXCapabilities_Binary(t *testing.T) {
 }
 
 // TestXUnknown_Binary asserts an unknown X-... verb over binary draws the
-// standard 420, and the session survives (a follow-up X-PING still works).
+// canonical 500, and the session survives (a follow-up X-PING still works).
 func TestXUnknown_Binary(t *testing.T) {
 	h := startHarness(t, nil, defaultsNull)
 	c := h.dialBinClient(t)
 
 	c.command(t, "X-NOPE arg")
-	_ = c.expectCode(t, 2*time.Second, ssip.CodeErrUnknownCommand)
+	_ = c.expectCode(t, 2*time.Second, ssip.CodeCanonicalInvalidCommand)
 
 	c.command(t, "X-PING")
 	_ = c.expectCode(t, 2*time.Second, ssip.CodeOKPong)

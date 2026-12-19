@@ -74,6 +74,13 @@ func TestServerMetricsSessionsAndRequests(t *testing.T) {
 		}
 	}
 
+	// Notifications default off; subscribe to all events so 702 END is
+	// emitted for each request.
+	if _, err := io.WriteString(conn, "SET self NOTIFICATION all on\r\n"); err != nil {
+		t.Fatalf("write SET NOTIFICATION: %v", err)
+	}
+	readUntilCode("220")
+
 	if _, err := io.WriteString(conn, "SPEAK\r\nhello\r\n.\r\n"); err != nil {
 		t.Fatalf("write SPEAK: %v", err)
 	}

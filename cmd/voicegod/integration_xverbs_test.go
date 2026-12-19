@@ -189,16 +189,16 @@ func TestXPing_MTLS(t *testing.T) {
 // Unknown X- verb — text framing.
 // ---------------------------------------------------------------------------
 
-// TestXUnknown_Text asserts an unrecognised X-... verb gets the standard
-// 420 ERR UNKNOWN COMMAND, never a crash, and the session survives (a
+// TestXUnknown_Text asserts an unrecognised X-... verb gets the canonical
+// 500 ERR INVALID COMMAND, never a crash, and the session survives (a
 // subsequent X-PING still works).
 func TestXUnknown_Text(t *testing.T) {
 	h := startHarness(t, nil, defaultsNull)
 	c := h.dialClient(t)
 
 	c.send(t, "X-FOO whatever")
-	if _, err := c.expectCode(t, 2*time.Second, ssip.CodeErrUnknownCommand); err != nil {
-		t.Fatalf("X-FOO should draw 420 ERR UNKNOWN COMMAND: %v", err)
+	if _, err := c.expectCode(t, 2*time.Second, ssip.CodeCanonicalInvalidCommand); err != nil {
+		t.Fatalf("X-FOO should draw 500 ERR INVALID COMMAND: %v", err)
 	}
 	// Session still alive: X-PING still works.
 	c.send(t, "X-PING")

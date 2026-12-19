@@ -1,69 +1,165 @@
 # voicego — SSIP Wire Protocol Divergences from speech-dispatcher
 
-voicego implements SSIP for drop-in speech-dispatcher
-compatibility. The implementation is faithful to upstream
-wire semantics with a small set of intentional and
-pre-existing divergences documented here.
+voicego implements SSIP for drop-in speech-dispatcher compatibility. This
+document records verified wire-visible behaviour that differs from (or makes
+explicit a choice relative to) upstream speech-dispatcher 0.12.0
+`src/server/msg.h` / `parse.c` and the stock libspeechd/Python `speechd`
+clients. The server-side SSIP conformance wave implemented the C-1, C-3, C-6,
+C-7 and G1/G8/G10/G11/G12/G14 host items; engine-side parameter/proto changes
+(G2–G6, G7, G9, G13) are follow-ups.
 
-Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h` and
-`src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-19 (Sprint 0).
+Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
+`src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
+Last reviewed: 2026-12-19 (SSIP conformance wave).
 
-## 1. Error code family — 4xx vs 3xx (pre-existing)
+## 1. Reply-code profiles (C-1)
 
-voicego uses 4xx codes for COULDNT_SET_* errors where
-upstream speech-dispatcher uses 3xx:
+`[ssip] reply_code_profile` selects the error-code numbering:
 
-| Error                       | upstream | voicego |
-|-----------------------------|----------|---------|
-| ERR_COULDNT_SET_PRIORITY    | 301      | 418     |
-| ERR_COULDNT_SET_LANGUAGE    | 302      | 423     |
-| ERR_COULDNT_SET_RATE        | 303      | 428     |
-| ERR_COULDNT_SET_PITCH       | 304      | 429     |
-| ERR_COULDNT_SET_PUNCT_MODE  | 305      | 424     |
-| ERR_COULDNT_SET_OUTPUT_MOD  | 312      | 422     |
-| ERR_COULDNT_SET_PAUSE       | 313      | 432     |
-| ERR_COULDNT_SET_VOLUME      | 314      | 430     |
-| ERR_COULDNT_SET_SSML        | 315      | 434     |
-| ERR_COULDNT_SET_NOTIFICATION| 316      | 435     |
+- `"upstream"` (default; also used when the key is omitted or empty): canonical
+  upstream speech-dispatcher codes/phrases.
+- `"legacy"`: the deprecated voicego 4xx family retained for existing
+  voicego-only clients.
+- Any other value fails config validation (`ssip.reply_code_profile`).
 
-Source: internal/ssip/codes.go (predates v2.0.1).
+Success (`2xx`) and event (`7xx`) codes are identical in both profiles.
+The mapping for error replies:
 
-Wire phrases match upstream verbatim. Only numeric codes
-differ.
+| Condition | upstream (default) | legacy |
+|---|---|---|
+| COULDNT_SET_PRIORITY (`SET <non-self> PRIORITY`) | `301 ERR COULDNT SET PRIORITY` | `418 ERR COULDNT SET PRIORITY` |
+| COULDNT_SET_LANGUAGE (unknown UID) | `302 ERR COULDNT SET LANGUAGE` | `423 ERR COULDNT SET LANGUAGE` |
+| COULDNT_SET_RATE (unknown UID) | `303 ERR COULDNT SET RATE` | `428 ERR COULDNT SET RATE` |
+| COULDNT_SET_PITCH / VOLUME / PITCH_RANGE | `304` / `314` / `340` | `429` / `430` / `437` |
+| COULDNT_SET_PUNCTUATION (unknown UID / invalid value) | `305 ERR COULDNT SET PUNCT MODE` | `424 ERR COULDNT SET PUNCT MODE` |
+| COULDNT_SET_CAP_LET | `306 ERR COULDNT SET CAP LET RECOGN` | `426` |
+| COULDNT_SET_SPELLING | `308 ERR COULDNT SET SPELLING` | `425` |
+| COULDNT_SET_VOICE / VOICE_TYPE | `309 ERR COULDNT SET VOICE` | `427` |
+| COULDNT_SET_CLIENT_NAME (empty name) | `311 ERR COULDNT SET CLIENT NAME` | `421` |
+| COULDNT_SET_OUTPUT_MODULE | `312 ERR COULDNT SET OUTPUT MODULE` | `422` |
+| COULDNT_SET_PAUSE_CONTEXT | `313 ERR COULDNT SET PAUSE CONTEXT` | `432` |
+| COULDNT_SET_SSML_MODE / NOTIFICATION / DEBUGGING | `315` / `316` / `317` | `434` / `435` / `436` |
+| Unknown priority token | `408 ERR UNKNOWN PRIORITY` | `418 ERR COULDNT SET PRIORITY` |
+| Invalid scope parameter, unknown GET param, invalid scope token, non-self scope for self-only params | `514 ERR PARAMETER INVALID` | `410 ERR INVALID PARAM` |
+| Invalid enum value for `PUNCTUATION` / `CAP_LET_RECOGN` | `514 ERR PARAMETER INVALID` | per-parameter COULDNT_SET (`424` / `426`) |
+| Numeric parameter not an integer | `511 ERR PARAMETER NOT A NUMBER` | per-parameter COULDNT_SET (`428`/`429`/`430`/`437`/`432`) |
+| Boolean parameter not on/off | `513 ERR PARAMETER NOT ON OR OFF` | per-parameter COULDNT_SET (`425`/`434`/`436`) |
+| Missing parameter | `510 ERR MISSING PARAMETER` | `413 ERR MISSING PARAMETER` |
+| Malformed command / bare SET / bare LIST / missing CHAR arg | `500 ERR INVALID COMMAND` or `510 ERR MISSING PARAMETER` | `411 ERR BAD SYNTAX` or `413 ERR MISSING PARAMETER` |
+| Unknown SET parameter | `500 ERR INVALID COMMAND` | `410 ERR INVALID PARAM` |
+| Unknown verb | `500 ERR INVALID COMMAND` | `420 ERR UNKNOWN COMMAND` |
+| Invalid UTF-8 in `SET LANGUAGE` | `501 ERR INVALID ENCODING` | `412 ERR INVALID ENCODING` |
+| Unsupported HISTORY form / `SET HISTORY` | `380 ERR NOT YET IMPLEMENTED` | `299 OK BUT NOT IMPLEMENTED` |
+| Scope numeric token `<= 0` | `406 ERR ID DOESNT EXIST` | `406 ERR ID DOESNT EXIST` |
 
-Impact: clients branching on 3-digit code class (2xx/4xx/5xx)
-are unaffected. Clients branching on specific numeric codes
-(e.g. `if code == 312`) will see different responses from
-voicego vs speech-dispatcher.
-
-Observed clients tested:
-- speechd Python library: class-based branching, unaffected
-- Orca: class-based branching via SSIPCommunicationError,
-  unaffected
-- spd-say: minimal branching, unaffected
-
-## 2. Intentional safety divergences (v2.0.2+)
+Deliberate exceptions that keep their existing codes in both profiles:
+pre-admission enqueue failures (`502 ERR QUEUE FULL` /
+`502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL`), binary-framing
+`503 ERR ENGINE_DEAD`, and the empty binary command frame `411 ERR NO COMMAND`
+(see sections 5 and 6). Text-session post-admission failures remain `703`
+events (section 4).
 
 ### SET OUTPUT_MODULE <unknown>: fail-fast at SET
-- upstream: 216 OK on any name, fails at SPEAK with 502
-- voicego v2.0.2+: 422 immediately on unknown name
-- Rationale: voicego is optimized for blind operators where
-  silent stalls are catastrophic. Fail-fast on SET surfaces
-  engine-name mismatches immediately.
-- Since: v2.0.2
-- Empty value preserved as deferred lookup (matches upstream)
+- upstream: `216 OK` on any name, fails at SPEAK with `502`
+- voicego: `312 ERR COULDN'T SET OUTPUT MODULE` (`312` canonical; `422`
+  legacy) immediately on an unknown name; the reply includes the known-engine
+  hint. Empty value clears the selection and remains a deferred lookup
+  (matches upstream). An excluded engine resolves as unknown here.
+- Rationale: blind-user safety — fail fast instead of a silent stall.
+- Since: v2.0.2; canonical numbering since the C-1 profile switch.
 
-### Post-admission failures on text sessions: terminal 703 CANCELED (Sprint 0)
+### Lenient numeric handling
+- `SET RATE`, `PITCH`, `VOLUME`, `PITCH_RANGE` accept any signed decimal
+  integer and clamp silently into `[-100, 100]` with a `2xx` ack. Non-integers
+  are rejected (`511` canonical; per-parameter COULDNT_SET in legacy).
+- `SET PAUSE_CONTEXT` accepts any signed integer (including negative); a
+  non-integer is `511`/`432`.
+- Rationale: preserves the existing lenient voicego behaviour (owner decision
+  Q3); clamps are documented rather than changed to upstream range errors.
 
-Stock text SSIP clients (Python `speechd` 0.12.0, `libspeechd`) treat
-every line whose code class is not `7xx` as the reply to their next
-command. An unsolicited bare `502`/`503` line therefore shifts every
-subsequent reply by one and silently desynchronises the connection.
+### Missing-scope leniency
+`STOP`, `CANCEL`, `PAUSE` and `RESUME` accept an omitted scope token as `self`
+(e.g. bare `CANCEL` answers `213 OK CANCELED`). Stock libspeechd/Orca always
+send a scope; the leniency keeps existing raw-socket tests and clients working.
+`SET` always requires an explicit scope token (`self`, `all` or a client UID).
 
-Once a message has been admitted (its `225 OK MESSAGE QUEUED` is on the
-wire), voicego therefore delivers a terminal failure for that message id
-as a critical 7xx event on **text** sessions:
+## 2. Notifications (C-6)
+
+- Notifications default **off** (mask 0), matching upstream
+  `GlobalFDSet.notification = 0`. Without `SET self NOTIFICATION ... on`, a
+  `SPEAK` produces only `230` and `225` (and any terminal failure, below);
+  no `701`/`700`/`702`.
+- `SET self NOTIFICATION <event> on|off` accepts `begin`, `end`,
+  `index_marks`, `pause`, `resume`, `cancel`, `all` (case-insensitive).
+  Unknown event -> `316` canonical (`435` legacy); bad state -> `514`;
+  non-self scope -> `514`; missing event/state -> `510`; success -> `220`.
+- The mask is snapshotted into each `SPEAK`/`CHAR`/`KEY`/`SOUND_ICON`
+  request at admission. Changing the mask after a message is queued does not
+  alter that message's events; it applies to later messages.
+- Gating: `701` requires `begin`, `700` requires `index_marks`, `702`
+  requires `end`, `703` from cancellation requires `cancel`. The `pause` and
+  `resume` bits are accepted and stored, but the current `PAUSE`/`RESUME`
+  verbs are ack-only, so `704`/`705` events are not emitted yet.
+- **Failure safety exception:** a post-admission terminal failure (`OnError`)
+  is always delivered, even when the message's mask is 0. It uses the same
+  transport-safe delivery as other terminal errors (text `703`; binary
+  id-carrying `502`/`503`).
+- No `GET NOTIFICATION` exists (upstream has none). Stock Python `speechd`
+  clients subscribe the six events in their handshake; the protocol sequence
+  `SET CLIENT_NAME` (208), `HISTORY GET CLIENT_ID` (245), six
+  `SET NOTIFICATION ... on` (220), `SPEAK` (230/225/701/702), `QUIT` (231) is
+  covered by a raw-frame protocol simulation in
+  `internal/server/conformance_test.go`. The stock Python `SSIPClient`
+  callback path is not asserted end-to-end; its client-side callback
+  registration race is noted in section 6.
+
+## 3. STOP vs CANCEL, scopes and ordering (G8, ADR-0002 amendment)
+
+`STOP`, `CANCEL`, `PAUSE`, `RESUME` and `SET` use the shared scope grammar:
+
+```
+self | all | <positive client UID>
+```
+
+A numeric token is a **client UID** (the `HISTORY GET CLIENT_ID` value), never
+a message id. An unrecognised token is `514 ERR PARAMETER INVALID` (legacy
+`410 ERR INVALID PARAM`); `0` or negative is `406 ERR ID DOESNT EXIST`. An
+unknown positive UID is a success no-op for `STOP`/`CANCEL`/`PAUSE`/`RESUME`
+and a parameter-specific `COULDNT_SET_*` error for `SET`.
+
+- **`STOP [scope]`** (`210 OK STOPPED`) cancels only the *currently active*
+  request of matching clients/triples. Pending/queued requests stay queued and
+  the worker stays alive; they run after the active request unwinds. Active
+  requests emit terminal `703 CANCELED` (never `701`/`702` afterwards if they
+  had not begun; a request already past `701` still emits its terminal event).
+  This matches upstream active-only STOP.
+- **`CANCEL [scope]`** (`213 OK CANCELED`) retires matching workers: every
+  queued request is drained with terminal `703 CANCELED` (no `701`), and any
+  active request is cancelled and emits its terminal event. A subsequent
+  `SPEAK` from an affected client runs on a fresh worker and is unaffected by
+  the earlier `CANCEL`. `CANCEL <msg_id>` is not an SSIP verb; message-id
+  cancellation remains an internal dispatcher capability (`CancelMessage`).
+- **`SET` scope** applies to live sessions only: `self` mutates the caller,
+  `all` mutates every live session including the caller (the reply still goes
+  only to the caller), and a numeric UID mutates exactly one live session.
+  Sessions created later start from `[defaults]` and are not affected by an
+  earlier `SET all`. `PRIORITY`, `CLIENT_NAME`, `NOTIFICATION` and `HISTORY`
+  accept only `self`.
+- **Events:** queued victims receive their `703` before the command reply is
+  queued. An active request's `703` is emitted asynchronously by its worker,
+  so on the issuing client the `703` may arrive before or after the `210`/`213`
+  reply; both orders are valid. Per message, `225` precedes any event, `701`
+  is emitted at most once, and exactly one terminal event is emitted.
+- **Engine-gate wait:** a queued request waiting behind another client's
+  engine gate aborts promptly on its own cancellation and emits `703`; it does
+  not disturb the healthy gate owner.
+
+## 4. Post-admission failure delivery and writer policy (Sprint 0, C-7/G14)
+
+### Text sessions: terminal 703 CANCELED
+Stock text SSIP clients treat every non-`7xx` line as the reply to their next
+command. Once a message is admitted (`225` on the wire), voicego delivers a
+terminal async failure as a critical `7xx` event on **text** sessions:
 
 ```
 703-<msg_id>
@@ -71,15 +167,9 @@ as a critical 7xx event on **text** sessions:
 703 CANCELED
 ```
 
-This applies to asynchronous synth/sink/engine failures (`OnError`) after
-admission. On text sessions the specific error code and cause are not
-sent on the wire (the server logs the failure where it has detail).
-`703 CANCELED` is also the code used for client-initiated cancellation,
-so a text client cannot distinguish a failure from a cancel on the wire.
-
-**Binary-framing sessions** (a voicego extension, see
-`BINARY_SSIP.md`) preserve the id-carrying multi-line 5xx reply for these
-post-admission failures:
+The specific error code/cause stays in the server log; text clients cannot
+distinguish failure from cancellation on the wire. Binary-framing sessions
+receive the id-carrying multi-line 5xx reply instead:
 
 ```
 502-<msg_id>
@@ -89,106 +179,161 @@ post-admission failures:
 503 ERR ENGINE_DEAD
 ```
 
-Rationale: blind-user safety — an error must reach the client without
-breaking the reply stream of a stock libspeechd client. Supersedes the
-earlier behaviour where text sessions received a bare `502`/`503` for
-asynchronous failures.
+`503` is emitted when the engine is DEAD before any gRPC call; other
+plugin-layer failures use `502`. Pre-admission enqueue failures are answered
+synchronously with a single-line `502` (`ERR QUEUE FULL`, `ERR SERVER SHUTTING
+DOWN`, `ERR INTERNAL`) and no `225`/events.
 
-### Pre-admission enqueue failures: synchronous single-line 502 (Sprint 0)
+### Writer queue and critical-drop close
+Each session writer has a bounded 512-slot strict-FIFO channel. Frame
+classification controls drop accounting and failure policy, not wire order:
 
-A dispatcher `Enqueue` failure is refused **before admission**: no `225`
-is queued and no 7xx event is emitted (the dispatcher never sees the
-request). The session replies synchronously to the `SPEAK`, `CHAR`,
-`KEY` or `SOUND_ICON` command with a single-line `502` reply in both
-text and binary framing:
+- **Critical:** every command reply (`reply`/`replyMulti`, including `225`
+  queued replies), terminal `702 END`, `703 CANCELED`, binary post-admission
+  5xx replies, and error replies. If a critical frame cannot be enqueued
+  because the channel is full, the session is poisoned: the writer gate is
+  closed, already queued frames get up to 100 ms to drain, then the session is
+  cancelled and the connection closed so the client observes EOF instead of a
+  silent stall. `CriticalWritesDropped` counts the event.
+- **Advisory:** `700 INDEX_MARK`, `701 BEGIN` (and non-terminal events). A
+  drop on a full channel is counted/logged (`WritesDropped`) and does not
+  close the session.
 
-```
-502 ERR QUEUE FULL
-502 ERR SERVER SHUTTING DOWN
-502 ERR INTERNAL
-```
+### Index-mark sanitization
+Engine-provided index-mark names in `700` events are capped at 256 runes and
+every CR, LF, TAB or C0 control (rune value < 0x20) is replaced with a
+space; invalid UTF-8 is replaced with U+FFFD before
+sanitization. This prevents a misbehaving engine from breaking line framing or
+injecting a forged SSIP frame.
 
-The specific message is not id-tagged (no message id was admitted). The
-bare synchronous `502 ERR QUEUE FULL` is the transient-pressure signal
-that stock clients and voicego-orca's bounded retry expect. This is the
-one case where a non-7xx error is still sent after `SPEAK` on a text
-session; it answers the pending command directly, so it does not shift
-the reply stream.
+### Empty SPEAK payload
+A zero-byte SPEAK data block (text `.`-terminated empty payload or binary
+empty data frame) is answered with `230 OK RECEIVING DATA` followed by a
+single-line `227 OK MESSAGE CANCELED`. No message id/`225` is sent and no
+lifecycle events are emitted.
 
-### STOP/CANCEL scope grammar and errors (ADR-0002)
+### Effective GET and HISTORY
+- `GET OUTPUT_MODULE` returns the *effective* engine: explicit `SET
+  OUTPUT_MODULE` selection, else `[defaults].engine`, else the first enabled
+  engine (never an empty continuation when an engine exists).
+- `GET LANGUAGE` returns the canonicalized tag (section 5).
+- `GET VOICE_TYPE` returns `NO_VOICE` when unset, otherwise the uppercase
+  symbolic name.
+- `HISTORY GET CLIENT_ID` returns `245-<client_id>` + `245 OK CLIENT ID SENT`.
+  A bare `HISTORY` or `HISTORY GET` without a sub-verb is `510` canonical /
+  `413` legacy. Every other HISTORY sub-form (`GET LAST`, `GET CLIENT_LIST`,
+  `SORT`, ...) is `380 ERR NOT YET IMPLEMENTED` canonical / `299 OK BUT NOT
+  IMPLEMENTED` legacy. `SET HISTORY` likewise replies not-implemented.
+- `GET <unknown>` is `514` canonical / `410` legacy. `GET` without a param is
+  `510` / `413`.
+- `LIST` without a sub-form is `510` canonical / `411` legacy; an unknown LIST
+  sub-form is `514` / `410`.
+- `HELLO` remains a stateless `200` ack; `QUIT`/`BYE` reply `231 HAPPY
+  HACKING` and close.
 
-`STOP` and `CANCEL` accept an optional leading scope token:
+## 5. Languages, catalogs, LIST and X- extension verbs (G11/G12)
 
-```
-STOP   [self | all | <client_uid>]
-CANCEL [self | all | <client_uid>]
-```
+### Language tag normalization
+Language tags are normalized at server, plugin-catalog and matching
+boundaries:
 
-- Absent or `self` targets the issuing client; `all` targets every connected
-  client; a numeric token targets the client with that **client UID** (the
-  `HISTORY GET CLIENT_ID` value, not a message id).
-- An unrecognised token returns `410 ERR INVALID PARAM`; a numeric token
-  `<= 0` returns `406 ERR ID DOESNT EXIST`. Success replies are `210 OK
-  STOPPED` / `213 OK CANCELED`.
-- Matching requests are cancelled: active requests receive terminal
-  `703 CANCELED`, and queued requests are drained with `703 CANCELED`
-  without a `701 BEGIN`. `STOP` currently has the same scope/cancel effect
-  as `CANCEL` (ADR-0002 §2.3); upstream `STOP` is active-only, and that
-  divergence is tracked for a future ADR amendment.
-- A SPEAK sent after `STOP`/`CANCEL` runs on a fresh worker and is not
-  affected by the earlier command.
+- trim whitespace; replace `_` with `-`; strip redundant empty handling;
+- lowercase the primary language subtag; Titlecase a 4-letter script subtag;
+  uppercase a 2-letter or 3-digit UN M.49 region subtag (`US`, `419`);
+  lowercase variants;
+- malformed tags fall back to ASCII-lowercased trimmed text;
+- matching is case-insensitive and allows primary-tag fallback when one side
+  has no region subtag (e.g. `en` matches `en-US` and `en-GB`; `ru-RU` matches
+  `ru`; numeric regions count as regions, so `es-419` does not match `es-ES`
+  or `es-MX`; `en-US` does not match `en-GB`).
 
-**Reply vs `703` ordering.** Queued victims receive their `703` before the
-command reply is queued, but an active request's `703` is emitted
-asynchronously by its worker: on the same client the `703` may be observed
-either before or after the `210`/`213` reply. Both orders are valid, as with
-upstream asynchronous events. Per message the `225` barrier still holds and a
-cancelled request never emits `701`/`702`.
+Catalog indexes (`hasLanguage`, `hasVoice`, `voicesForLanguage`,
+`defaultVoiceForLanguage`, `LIST`/`X-` output, and plugin-side catalog keys)
+use the normalized/canonical form. Emitted tags are canonical (`en-us` ->
+`en-US`, `zh-hans-cn` -> `zh-Hans-CN`). `SET self LANGUAGE` rejects invalid
+UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
 
-### Reply and event ordering guarantees (Sprint 0, extended by ADR-0002)
+### `LIST` forms
+- `LIST OUTPUT_MODULES` / `LIST MODULES`: `250-<name>` lines for enabled,
+  non-excluded engines (lazy/dead engines included), terminated by
+  `250 OK MODULE LIST SENT`.
+- `LIST VOICES`: fixed 8 symbolic voice types (`MALE1..FEMALE3`,
+  `CHILD_MALE`, `CHILD_FEMALE`), `249` framing, `249 OK VOICE LIST SENT`.
+- `LIST LANGUAGES`: current engine's languages as `247-<canonical-code>
+  <human-name>` lines (name defaults to code), terminated by `247 OK LANGUAGE
+  LIST SENT` (voicego uses the free 247 slot, not an upstream code).
+- `LIST SYNTHESIS_VOICES [language [variant]]`: current engine's voices as
+  `249-<name>\t<canonical-language>\t<variant>` TAB-separated lines, terminated
+  by `249 OK VOICE LIST SENT`. With no filter, all voices in catalog order. The
+  optional language filter uses the normalized/primary-tag rule; the optional
+  variant filter is case-insensitive exact, with literal `none` matching an
+  empty variant. Empty language/variant fields are emitted as `none`; nameless
+  voices are skipped. An empty match still emits the `249` terminator. More
+  than two filter arguments is `514`/`410`; no current catalog is a
+  `514`/`410` reply with a known-modules hint.
 
-- **225 barrier.** For `SPEAK`, `CHAR`, `KEY` and `SOUND_ICON`, a
-  successful `Dispatcher.Enqueue` invokes the session's admission callback
-  under the worker's queue state lock after the request is in its lane and
-  before the worker is woken; the callback queues `225 OK MESSAGE QUEUED`
-  (`225-<msg_id>` continuation line). The message's `225` is therefore on
-  the FIFO writer channel before its first event:
-  `700`/`701`/`702`/`703`/error frames cannot overtake it (for frames
-  that are actually enqueued; frames dropped under writer backlog are
-  covered by the accepted ADR-0002 limitation). EventSink callbacks are
-  never invoked under the queue lock.
-- **Cross-message preemption order.** A queued request preempted by a
-  newly admitted higher-priority request receives its `703` on the same
-  path as cancellation; per-message order is guaranteed, but the new
-  request's `701` is not ordered after the victim's `703` when the worker
-  is already active.
-- **Client callback race remains.** Stock Python `speechd` registers its
-  callback for a message only after parsing `225`; if an event arrives
-  immediately after `225`, the client can still discard it for an unknown
-  message id. The server barrier cannot close that client-side race.
-- **Normal utterance order.** After `225`: at most one `701 BEGIN`,
-  zero or more `700 INDEX_MARK` events in chunk order, then exactly
-  one terminal event (`702 END`, `703 CANCELED`, or a binary 5xx).
-- **Enqueue failure order.** No `225` and no terminal 7xx event; the
-  single-line synchronous `502` above answers the command.
-- **Empty frames.** An empty **binary** command frame (`L == 0`) is
-  answered with `411 ERR NO COMMAND` and the session remains usable.
-  An empty **text** line is ignored without a reply (historical
-  behaviour).
+### `X-LANGUAGES` / `X-VOICES` defaults
+- `X-LANGUAGES [engine]` (`283`): omitted engine uses the session's effective
+  current engine; lines are `283-<canonical-code> <human-name>`, then
+  `283 OK LANGUAGE LIST SENT`. Unknown or excluded engine is `514`/`410` with
+  a known-engines hint; extra args are invalid. A lazy engine with no
+  sub-catalog yet emits zero lines and `283 OK`.
+- `X-VOICES [engine [language]]` (`284`): omitted engine uses the effective
+  current engine; a single argument that is not a known engine is treated as a
+  language filter for the current engine when it matches a catalog language or
+  has BCP-47 shape. Without a language, all voices of the engine are listed;
+  with one, only matching voices (normalized/primary fallback). Lines are
+  `284-<name> <gender> lazy` (gender defaults to `unknown`; nameless voices
+  skipped), then `284 OK VOICE LIST SENT`. Unknown/excluded engine or unknown
+  language is `514`/`410` with a hint (available languages for the latter);
+  more than two args is invalid; a lazy empty catalog emits zero lines + `284
+  OK`.
+- Unknown/other `X-` verbs use the profile-aware unknown-command reply
+  (canonical `500`, legacy `420`).
 
-## 3. Resolution roadmap
+## 6. Reply-stream compatibility and framing
 
-- 4xx-vs-3xx canonicalization: candidate for v2.1.0 wire
-  release. Will be a breaking change for any voicego-only
-  clients depending on 4xx codes.
-- v2.1.0 may add a compatibility flag to emit canonical 3xx
-  codes (TBD architectural decision).
-- Intentional safety divergences (section 2) are permanent
-  by design — they prioritize blind-user safety over 1:1
-  upstream parity.
-- The bounded per-triple priority queue, preemption and scoped STOP/CANCEL
-  are implemented per `docs/adr/0002-bounded-priority-queue.md`; per-module
-  sink ownership is implemented per `docs/adr/0001-output-sink-ownership.md`.
-  Remaining follow-up: upstream `STOP` is active-only while voicego `STOP`
-  currently drains queued work like `CANCEL`; this needs an ADR amendment
-  before claiming full upstream conformance.
+- **225 barrier.** Admission invokes the session callback under the worker's
+  queue state lock after the request is in its lane and before the worker
+  wakes; the callback queues `225 OK MESSAGE QUEUED` (`225-<msg_id>`). Events
+  (`700`/`701`/`702`/`703`/binary error) therefore cannot overtake `225` on
+  the FIFO writer. EventSink callbacks never run under the queue lock.
+- **Normal utterance order:** after `225`, at most one `701 BEGIN`, zero or
+  more `700 INDEX_MARK` in chunk order, then exactly one terminal event
+  (`702 END`, `703 CANCELED`, or binary 5xx).
+- **Cross-message preemption:** a queued request preempted by a strictly
+  higher-priority admission receives `703` on the cancel path; per-message
+  ordering holds, but the new request's `701` is not ordered after the
+  victim's `703` when the worker is already active.
+- **Client callback race:** stock Python `speechd` registers its message
+  callback only after parsing `225`; an immediately following event can still
+  be discarded by the client for an unknown id. The server barrier cannot
+  close that client-side race.
+- **Framing:** text CRLF and binary `0xAA 'V' 'G' 0x01` framing carry the same
+  frames; continuation lines are length-prefixed only in binary. An empty
+  **binary** command frame (`L == 0`) is answered `411 ERR NO COMMAND` (both
+  profiles) and the session stays usable. An empty **text** line is ignored
+  without a reply (historical behaviour). A non-empty line with no verb uses
+  the profile-aware bad-syntax reply.
+
+## 7. Resolution roadmap / remaining divergences
+
+- The C-1 canonical reply-code profile is implemented and is the default;
+  `legacy` is a compatibility switch and may be removed in a later major
+  release.
+- Engine-side conformance remains next wave: proto/payload parameter plumbing
+  for G2–G6 (`pitch_range`, `cap_let_recogn`, punctuation/SSML variants,
+  `CHAR`/`KEY`/`SOUND_ICON` utterance kinds), `BLOCK` grouping/G7 (including
+  `332` in-block errors), and `PAUSE`/`RESUME` behavioural pause plus `704`/`705`
+  events. Engine catalogs (espeak, espeak-ng, piper, rhvoice) already
+  canonicalize language keys and resolve canonical BCP-47 wire tags;
+  `VOICE_TYPE` remains host-state-only until G5 proto negotiation.
+- Full `HISTORY` (`GET LAST`, client/message lists, sorting, cursors) remains
+  unimplemented (`380`/`299`).
+- Intentional safety divergences above (fail-fast OUTPUT_MODULE, text `703`
+  terminal failures, pre-admission `502`, critical-drop connection close)
+  remain by design.
+- The bounded per-triple priority queue, preemption, active-only `STOP`,
+  cancel-drains-queue `CANCEL` and per-module sink ownership follow
+  `docs/adr/0002-bounded-priority-queue.md` (amended) and
+  `docs/adr/0001-output-sink-ownership.md`.

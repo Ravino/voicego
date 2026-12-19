@@ -9,7 +9,10 @@ package main
 import "testing"
 
 func TestClassifyVoiceToken_BareBCP47(t *testing.T) {
-	for _, tag := range []string{"en", "en-gb", "en-us", "fr-fr", "ru", "de"} {
+	for _, tag := range []string{
+		"en", "en-gb", "en-us", "fr-fr", "ru", "de",
+		"es-419", "cmn", "en-us-nyc", "en-gb-x-gbclan", "chr-us-qaaa-x-west",
+	} {
 		tag := tag
 		t.Run(tag, func(t *testing.T) {
 			sel := classifyVoiceToken(tag)
@@ -77,7 +80,7 @@ func TestClassifyVoiceToken_LangVariantNoDialect(t *testing.T) {
 }
 
 func TestClassifyVoiceToken_DisplayName(t *testing.T) {
-	for _, name := range []string{"Russian", "English_(America)", "default", "russian"} {
+	for _, name := range []string{"Russian", "English_(America)", "default", "russian", "gmw/en", "EN-US"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
 			sel := classifyVoiceToken(name)

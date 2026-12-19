@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"voicego/internal/types"
 )
 
 // defaultBackend selects the stub at build time. The espeak_ng_real build
@@ -200,13 +202,14 @@ func (b *stubBackend) setVoice(name string) error {
 	if name == "" {
 		return nil
 	}
+	wantLang := types.NormalizeLanguageTag(name)
 	for _, v := range b.voices {
-		if v.Name == name || v.Language == name {
-			// Accept BOTH the engine-internal voice id ("russian") AND the
-			// wire language code ("ru"). On the real backend SetVoiceByName
-			// accepts BCP-47 codes directly; the stub mirrors that so the
-			// resolveVoice path (which prefers lang over display name) does
-			// not look like a "voice not found" miss in tests.
+		if v.Name == name || types.NormalizeLanguageTag(v.Language) == wantLang {
+			// Accept BOTH the engine-internal voice id ("russian"), the wire
+			// language code ("ru" / "ru-RU") AND the espeak-native lower-case
+			// token resolveVoice emits ("en-us" for canonical "en-US"). The
+			// stub mirrors the real backend so the resolveVoice path does not
+			// look like a "voice not found" miss in tests.
 			return nil
 		}
 	}

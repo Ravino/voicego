@@ -157,6 +157,9 @@ func TestBCP47Like(t *testing.T) {
 		{"en-us", true},
 		{"es-419", true},
 		{"en-gb", true},
+		{"en-us-nyc", true},
+		{"cmn", true},
+		{"cmn-latn-pinyin", true},
 		{"Russian", false}, // capitalised display name — MUST NOT match
 		{"russian", false}, // classic espeak lowercase display name
 		{"English", false},
@@ -169,6 +172,49 @@ func TestBCP47Like(t *testing.T) {
 		got := bcp47Like.MatchString(tc.in)
 		if got != tc.want {
 			t.Errorf("bcp47Like(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestResolveVoice_CanonicalWireTags_LowercaseFixture pins MF-1 for the classic
+// espeak plugin: the backend reports lower-case language keys ("en-us") while
+// voicegod forwards canonical BCP-47 tags ("en-US"). resolveVoice must resolve
+// the real voice and emit the lower-case espeak-native token (preserving the
+// "<lang>+<variant>" form for variants).
+func TestResolveVoice_CanonicalWireTags_LowercaseFixture(t *testing.T) {
+	infos := []voiceInfo{
+		{Name: "default", Language: "en"},
+		{Name: "English_(America)", Language: "en-us"},
+		{Name: "English_(America,_New_York_City)", Language: "en-us-nyc"},
+		{Name: "Spanish_(Latin_America)", Language: "es-419"},
+		{Name: "russian", Language: "ru"},
+		{Name: "f3", Language: "ru", Variant: "f3"},
+		{Name: "klatt", Language: "en-us", Variant: "klatt"},
+	}
+	cat := newCatalog(infos, 22050)
+	if !cat.hasLanguage("en-US") || !cat.hasLanguage("EN_us") {
+		t.Error("catalog does not accept canonical en-US")
+	}
+	if !cat.hasLanguage("es-419") || cat.hasLanguage("es-ES") {
+		t.Error("es-419 catalog matching wrong")
+	}
+	e := &espeakEngine{cfg: &parsedConfig{defaultVoice: "default"}, catalog: cat}
+	for _, tc := range []struct {
+		voice, lang, want string
+	}{
+		{"English_(America)", "en-US", "en-us"},
+		{"English_(America)", "en", "en-us"},
+		{"English_(America,_New_York_City)", "en-US-nyc", "en-us-nyc"},
+		{"Spanish_(Latin_America)", "es-419", "es-419"},
+		{"klatt", "en-US", "en-us+klatt"},
+		{"russian", "RU", "ru"},
+		{"f3", "ru", "ru+f3"},
+		{"", "en-US", "en-us"},
+		{"en-US", "", "en-us"},
+		{"en-US-nyc", "", "en-us-nyc"},
+	} {
+		if got := e.resolveVoice(tc.voice, tc.lang); got != tc.want {
+			t.Errorf("resolveVoice(%q,%q) = %q, want %q", tc.voice, tc.lang, got, tc.want)
 		}
 	}
 }

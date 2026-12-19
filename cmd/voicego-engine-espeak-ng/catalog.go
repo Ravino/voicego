@@ -3,6 +3,7 @@ package main
 import (
 	"sort"
 
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -17,7 +18,15 @@ import (
 // language tag (already stripped of espeak-ng's leading priority byte by
 // primaryLanguage) as the WIRE code clients speak. Voice.name stays the
 // engine-internal name so the serializer hands it straight to
-// espeak_ng_SetVoiceByName; Voice.language and Language.code carry the wire code.
+// espeak_ng_SetVoiceByName; Voice.language and Language.code carry the WIRE code.
+//
+// WIRE-CODE NORMALIZATION (2026-12-19): espeak-ng reports lower-case variant
+// tags ("en-us", "en-gb", "es-419", "en-us-nyc"), while the canonical SSIP wire
+// form emitted by voicegod is BCP-47-case ("en-US", "es-419", "en-US-nyc").
+// newCatalog canonicalizes every language key with types.NormalizeLanguageTag
+// (idempotent), and lookups normalize the query and fall back to
+// types.MatchLanguage so canonical wire tags and region-less primary tags
+// ("en") resolve the real voices safely.
 type catalog struct {
 	languages    []*enginev1.Language
 	voicesByLang map[string][]*enginev1.Voice
@@ -43,9 +52,10 @@ func newCatalog(infos []voiceInfo, sampleRate uint32) *catalog {
 	}
 	seenLang := make(map[string]struct{}, len(infos))
 	for _, in := range infos {
+		lang := types.NormalizeLanguageTag(in.Language)
 		v := &enginev1.Voice{
 			Name:       in.Name,
-			Language:   in.Language, // WIRE code (primaryLanguage already stripped)
+			Language:   lang, // canonical WIRE code
 			Variant:    in.Variant,
 			Gender:     in.Gender,
 			SampleRate: sampleRate,
@@ -54,13 +64,13 @@ func newCatalog(infos []voiceInfo, sampleRate uint32) *catalog {
 		if in.Name != "" {
 			c.nameSet[in.Name] = struct{}{}
 		}
-		if in.Language == "" {
+		if lang == "" {
 			continue
 		}
-		c.voicesByLang[in.Language] = append(c.voicesByLang[in.Language], v)
-		if _, dup := seenLang[in.Language]; !dup {
-			seenLang[in.Language] = struct{}{}
-			c.languages = append(c.languages, &enginev1.Language{Code: in.Language})
+		c.voicesByLang[lang] = append(c.voicesByLang[lang], v)
+		if _, dup := seenLang[lang]; !dup {
+			seenLang[lang] = struct{}{}
+			c.languages = append(c.languages, &enginev1.Language{Code: lang})
 		}
 	}
 	sort.Slice(c.languages, func(i, j int) bool {
@@ -77,6 +87,9 @@ func (c *catalog) listLanguages() []*enginev1.Language {
 }
 
 // listVoices returns the voices for the given wire code; "" = all voices.
+// The query is normalized and matched with types.MatchLanguage: an exact
+// canonical bucket wins, otherwise every matching bucket is concatenated in
+// deterministic language order (e.g. "en" matches "en-US" / "en-GB").
 func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if c == nil {
 		return nil
@@ -84,15 +97,78 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if language == "" {
 		return c.allVoices
 	}
-	return c.voicesByLang[language]
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return nil
+	}
+	if vs := c.voicesByLang[norm]; len(vs) > 0 {
+		return vs
+	}
+	var out []*enginev1.Voice
+	for _, l := range c.languages {
+		key := l.GetCode()
+		if key == norm || !types.MatchLanguage(key, norm) {
+			continue
+		}
+		out = append(out, c.voicesByLang[key]...)
+	}
+	return out
 }
 
+// hasLanguage reports whether the catalogue has any voice whose canonical
+// language matches the requested wire tag (exact normalized key first, then
+// types.MatchLanguage, mirroring the host snapshot).
 func (c *catalog) hasLanguage(language string) bool {
 	if c == nil {
 		return false
 	}
-	_, ok := c.voicesByLang[language]
-	return ok
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return false
+	}
+	if _, ok := c.voicesByLang[norm]; ok {
+		return true
+	}
+	for key := range c.voicesByLang {
+		if types.MatchLanguage(key, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// findVoice returns the catalogue entry named name under language, matching
+// language by canonical key first and then types.MatchLanguage. It lets
+// resolveVoice confirm a (voice, language) pair even when the requested tag is
+// canonical ("en-US") or region-less ("en") and the voice lives under a
+// region-tagged catalogue key.
+func (c *catalog) findVoice(language, name string) *enginev1.Voice {
+	if c == nil || name == "" {
+		return nil
+	}
+	norm := types.NormalizeLanguageTag(language)
+	if norm == "" {
+		return nil
+	}
+	if vs := c.voicesByLang[norm]; vs != nil {
+		for _, v := range vs {
+			if v.GetName() == name {
+				return v
+			}
+		}
+	}
+	for _, l := range c.languages {
+		key := l.GetCode()
+		if key == norm || !types.MatchLanguage(key, norm) {
+			continue
+		}
+		for _, v := range c.voicesByLang[key] {
+			if v.GetName() == name {
+				return v
+			}
+		}
+	}
+	return nil
 }
 
 // hasVoice reports whether the engine has the named (internal) voice. The voice

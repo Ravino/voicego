@@ -285,6 +285,7 @@ func run(cfgPath string, grace time.Duration) error {
 	// Serve so every session goroutine observes it (happens-before edge).
 	srv.SetEngineDirectory(engineDirAdapter{sup: supervisor})
 	srv.SetMetrics(metricsReg)
+	srv.SetReplyCodeProfile(loaded.Root.SSIP.ReplyCodeProfile)
 
 	// mTLS watchers + SIGHUP. Start the cert/revoked watchers now that the
 	// server is bound, and wire SIGHUP to the SAME reload path the watchers

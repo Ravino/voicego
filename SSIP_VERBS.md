@@ -1,268 +1,209 @@
-# SSIP Verb Inventory — voicego (Phase 2)
+# SSIP Verb Inventory — voicego
 
-Read-only audit snapshot. Source of truth: the code at tag
-`voicego-phase2-complete`. All `file:line` citations below point at the
-current tree under `internal/server/`, `internal/ssip/`, and
-`internal/types/`. Do not treat this as a spec — it is an inventory of
-what the server *actually* accepts today.
+Operator/developer inventory of the verbs, arguments, reply codes and verified
+wire behaviour accepted by `voicegod` after the server-side SSIP conformance
+wave (2026-12-19). Source of truth is the code under `internal/server/`,
+`internal/ssip/`, `internal/dispatch/`, `internal/types/`, `internal/plugin/`
+and `internal/config/`. Engine-side proto/parameter items (pitch_range
+plumbing, structural CHAR/KEY/SOUND_ICON kinds, BLOCK grouping, PAUSE/RESUME)
+remain follow-ups listed at the end.
 
-## 1. Current shape
+## 1. Shape
 
-- **Transport:** text SSIP over a single UNIX domain socket
-  (`net.Listen("unix", …)` in `cmd/voicegod/main.go:222`). No TCP, no
-  TLS, no binary framing.
-- **Framing:** CRLF-terminated command lines; SPEAK payloads are a
-  dot-terminated data block with SMTP/NNTP dot-stuffing. One reader per
-  session.
-  - Command read: `internal/ssip/parser.go:33` (`Reader.ReadCommand`).
-  - Data-block read: `internal/ssip/parser.go:60` (`Reader.ReadData`).
-  - Verb/arg split: `internal/ssip/parser.go:92` (`SplitCommand`) —
-    upper-cases the verb, splits args on whitespace via `strings.Fields`.
-- **Dispatch:** a single `switch` on the upper-cased verb in
-  `session.handle` (`internal/server/session.go:303`). There is exactly
-  one parser and one dispatch table; no per-transport or per-version
-  branching.
-- **Reply codes:** centralised in `internal/ssip/codes.go`, numbers and
-  text aligned to speech-dispatcher `src/server/msg.h` so libspeechd
-  clients (spd-say, Orca, gorca) work unchanged.
-- **Per-session state:** `types.WireSettings` + `Priority` + `engineName`
-  held on the `session` struct (`internal/server/session.go:50-63`),
-  seeded from the TOML `[defaults]` block
-  (`defaultsToWire`, `internal/server/session.go:121`).
+- **Transports:** UNIX socket, TCP, and mTLS-wrapped TCP/UNIX (see
+  `TRANSPORTS.md`, `MTLS_SETUP.md`); per-transport connection limits in
+  `[ssip.limits]`.
+- **Framing:** text CRLF, plus the optional auto-detected binary framing
+  `0xAA 'V' 'G' 0x01` (see `BINARY_SSIP.md`). The same reply/event frames are
+  produced for both; binary length-prefixes them. An empty text line is
+  ignored; an empty binary command frame (`L == 0`) replies `411 ERR NO
+  COMMAND` and keeps the session alive.
+- **Parsing:** `ssip.SplitCommand` uppercases the verb and splits arguments on
+  whitespace. SPEAK reads a dot-terminated (text) or length-framed (binary)
+  data block with dot-stuffing in text mode. Read buffer is sized to
+  `[ssip.limits] max_frame_size` (default 1 MiB).
+- **Dispatch:** one worker goroutine per `(client, engine, voice)` triple with
+  the bounded 5-lane priority queue from ADR-0002; independent triples run
+  concurrently. Events are `700 INDEX_MARK`, `701 BEGIN`, `702 END`,
+  `703 CANCELED` (plus defined-but-not-yet-emitted `704`/`705`).
+- **Reply-code profile:** `[ssip] reply_code_profile = "upstream"` (default) or
+  `"legacy"` (deprecated voicego 4xx family). Codes in the tables below are
+  canonical/upstream; legacy mappings and the full profile table are in
+  `docs/WIRE_DIVERGENCES.md` §1. Success (`2xx`) and event (`7xx`) codes are
+  identical in both profiles.
+- **Per-session state:** `types.WireSettings`, priority, selected engine,
+  display name, notification mask and active-message map, seeded from
+  `[defaults]`.
 
-## 2. Verb table
+## 2. Shared scope grammar
 
-Argument scopes: `SET`/`STOP`/`CANCEL`/`PAUSE`/`RESUME` take a leading
-scope token. `STOP`/`CANCEL` honour `SELF` (default), `ALL` and a numeric
-numeric **client UID** (`<client_uid>`, not a message id); `SET` is still
-`SELF`-only and `PAUSE`/`RESUME` ignore the scope. See the per-row notes
-and §3.
+`STOP`, `CANCEL`, `PAUSE`, `RESUME` and `SET` use the same scope parser:
+`self`, `all`, or a positive decimal **client UID** (`HISTORY GET CLIENT_ID`
+value, never a message id).
 
-| Verb / sub-form | Args + accepted range | Success code | Error code(s) | Behaviour | Status |
-|---|---|---|---|---|---|
-| `HELLO` | none | `200 OK HELLO` (`CodeOK`, codes.go:9) | — | No handshake state; just acks. | Implemented (stateless ack) — `session.go:308` |
-| `SPEAK` | data block follows (dot-terminated) | `230 OK RECEIVING DATA` (`CodeOKReceivingData`, codes.go:33) then `225-<id>` / `225 OK MESSAGE QUEUED` (`CodeOKMessageQueued`, codes.go:30) on successful enqueue | Pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (all `CodeErrInternal`=502, codes.go:95), no `225`. Post-admission failures: terminal `703 CANCELED` event on text sessions; id-carrying `502`/`503` on binary framing (see `docs/WIRE_DIVERGENCES.md`) | Acks, reads data block (`ReadData`), builds `dispatch.Request` from session settings; enqueues under the admission lock and queues `225` on success; a refusal is answered synchronously with `502` and no dispatcher events are emitted. | **Implemented** — `session.go:834,1167` (`cmdSpeak`); enqueue at `enqueueSpeakOpts` |
-| `CHAR` | one arg (the char/string) | `225-<id>` / `225 OK MESSAGE QUEUED` (`CodeOKMessageQueued`, codes.go:30) on successful enqueue | `411 ERR BAD SYNTAX` (`CodeErrInvalidCommand`, codes.go:67) if no arg; synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` on pre-admission enqueue failure (no `225`); post-admission failures follow the SPEAK delivery (`703 CANCELED` on text, id-carrying 5xx on binary) | **No distinct backend handling** — joins args and routes through the same `enqueueSpeakOpts` path as SPEAK. | **Partial / aliased to SPEAK** — `session.go:836-861` |
-| `KEY` | one arg (key name) | as `CHAR` | as `CHAR` | Same alias as `CHAR`; no key-name → phrase mapping. | **Partial / aliased to SPEAK** — `session.go:836-861` |
-| `SOUND_ICON` | one arg (icon name) | as `CHAR` (`225 OK MESSAGE QUEUED`) | as `CHAR` | Same alias; **does not** use `CodeOKSoundIconQueued`(226) or `CodeErrUnknownICON`(407); icon name is spoken verbatim as text. | **Partial / aliased to SPEAK** — `session.go:836-861` |
-| `STOP [self\|all\|<client_uid>]` | scope token (default `self`); numeric is client UID | `210 OK STOPPED` (`CodeOKStopped`, codes.go:19) | `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:109) for a non-numeric unknown token; `406 ERR ID DOESNT EXIST` (`CodeErrIDNotExist`, codes.go:107) for numeric `<= 0` | Cancels matching clients' active requests (`703`) and drains their queued requests (`703`). Currently same effect as `CANCEL` (ADR-0002 §2.3; upstream `STOP` is active-only). Reply may be observed before or after the issuing client's own `703`. | **Implemented** (ADR-0002) — `session.go` `parseCancelScope`/`cancelScope` |
-| `CANCEL [self\|all\|<client_uid>]` | scope token (default `self`); numeric is client UID | `213 OK CANCELED` (`CodeOKCancelled`, codes.go:22) | `410 ERR INVALID PARAM` (codes.go:109); `406 ERR ID DOESNT EXIST` (codes.go:107) for numeric `<= 0` | Cancels matching clients' active and queued requests (`703`). Numeric token is a **client UID** (`HISTORY GET CLIENT_ID`), not a message id. Reply may be observed before or after the issuing client's own `703`. | **Implemented** (ADR-0002) — `session.go` `parseCancelScope`/`cancelScope` |
-| `PAUSE [scope]` | scope token (parsed, ignored) | `211 OK PAUSED` (`CodeOKPaused`, codes.go:20) | — | Wire ack only; **no behavioural pause** at the dispatcher. | **Stub** (ack only) — `session.go:347-357` |
-| `RESUME [scope]` | scope token (parsed, ignored) | `212 OK RESUMED` (`CodeOKResumed`, codes.go:21) | — | Wire ack only; **no behavioural resume**. | **Stub** (ack only) — `session.go:347-357` |
-| `BLOCK BEGIN` | none | `260 OK INSIDE BLOCK` (`CodeOKInsideBlock`, codes.go:46) | `413 ERR MISSING PARAMETER` (`CodeErrMissingParameter`, codes.go:69); `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:66) on unknown sub-form | Ack only; block boundary **not** tracked — messages are not grouped atomically. | **Stub** (ack only) — `session.go:358,643` |
-| `BLOCK END` | none | `261 OK OUTSIDE BLOCK` (`CodeOKOutsideBlock`, codes.go:47) | as BLOCK BEGIN | Ack only; no grouping. | **Stub** (ack only) — `session.go:358,643` |
-| `HISTORY GET CLIENT_ID` | none | `245-<client_id>` / `245 OK CLIENT ID SENT` (`CodeOKClientIDSent`, codes.go:40) | — | **Implemented (v2.0.1)** — returns the session's stable `client_id` (the uint64 `s.id` minted by `srv.ids.NextClientID()` at session construction; same value across repeated GETs in the same session; strictly different between sessions). Required for `speechd.SSIPClient` (the speech-dispatcher Python library) — its `_initialize_connection` reads `int(data[0])` and faulted with `IndexError` before this verb landed, breaking every speechd-based client (Orca plugin, voicego-orca factory, custom SSIPClient users). Wire byte-stable with upstream `history_get_client_id` (`refs/speech-dispatcher/src/server/history.c:72`). | **Implemented (v2.0.1)** — `session.go` `cmdHistory` |
-| `HISTORY …` (any other sub-form) | any | `299 OK BUT NOT IMPLEMENTED` (`CodeOKNotImplemented`, codes.go:50) | — | Catch-all ack so libspeechd enumeration of `GET CLIENT_LIST`, `GET LAST`, `SORT …`, cursor ops, etc. doesn't break the connection. Pre-v2.0.1 this was the only HISTORY behaviour; `GET CLIENT_ID` is the one sub-form that does real work. | **Stub** — `session.go` `cmdHistory` |
-| `LIST <what>` | `OUTPUT_MODULES`/`MODULES`/`LANGUAGES`/`VOICES`/`SYNTHESIS_VOICES` | (none — see status) | `411 ERR BAD SYNTAX` (`CodeErrInvalidCommand`, codes.go:67) if no arg; for the known sub-forms returns `500 ERR NOT IMPLEMENTED` (`CodeErrNotImplemented`, codes.go:94); `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:66) for unknown sub-form | Recognises the catalogue sub-forms but **returns the error code** `500` for each — no catalogue is emitted. | **Stub** (returns `CodeErrNotImplemented`) — `session.go:364,661` |
-| `HELP` | none | `248` multi-line + `OK HELP SENT` (`CodeOKHelpSent`, codes.go:42) | — | Emits a static three-line verb summary. | **Implemented** — `session.go:367` |
-| `QUIT` / `BYE` | none | `231 HAPPY HACKING` (`CodeOKBye`, codes.go:34) | — | Acks, then returns `true` so `run` tears the session down. | **Implemented** — `session.go:372` |
-| `GET <param>` | see GET sub-table below | `251-<value>` / `251 OK GET RETURNED` (`CodeOKGet`, codes.go:45) | `413 ERR MISSING PARAMETER` (`CodeErrMissingParameter`, codes.go:69) if no arg; `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:66) for unknown param | Reads current per-session setting and returns it on a continuation line. | **Implemented** — `session.go:315,513` |
-| `SET <scope> <param> <value>` | see SET sub-table below | per-param `2xx` | `411 ERR BAD SYNTAX` (`CodeErrInvalidCommand`, codes.go:67) if `<3` args; per-param `4xx` on bad value; `410 ERR INVALID PARAM` (codes.go:66) for unknown param | Mutates per-session `WireSettings`/`priority`/`engineName`. Scope token parsed then **ignored** (`SELF`-only). | **Implemented** (most params) — `session.go:310,383` |
-| `(empty line)` | — | — | text: skipped, `run` `continue`s on `""` (`session.go:374`); binary framing: an empty command frame (`L == 0`) gets `411 ERR NO COMMAND` (`CodeErrInvalidCommand`, codes.go:67) at `session.go:376-380`. A non-empty line with no verb also returns `411 ERR NO COMMAND` (`session.go:826-827`) | — | n/a |
-| `(unknown verb)` | — | — | `420 ERR UNKNOWN COMMAND` (`CodeErrUnknownCommand`, codes.go:76) | default case. | n/a — `session.go:375` |
+| Input | Result |
+|---|---|
+| `self` or omitted (STOP/CANCEL/PAUSE/RESUME only) | caller |
+| `all` | every live session (SET: broadcast to live sessions including caller; reply only to caller) |
+| positive integer | session with that client UID (SET: unknown UID -> parameter COULDNT_SET code; STOP/CANCEL/PAUSE/RESUME: success no-op) |
+| `0` or negative integer | `406 ERR ID DOESNT EXIST` |
+| any other token | `514 ERR PARAMETER INVALID` (legacy `410`) |
 
-### 2a. `SET <scope> <param> <value>` sub-table (`cmdSet`, session.go:383-510)
+`SET` always requires an explicit scope token. Missing-scope leniency applies
+only to `STOP`/`CANCEL`/`PAUSE`/`RESUME` (documented in
+`docs/WIRE_DIVERGENCES.md`). `SET all` affects only sessions alive at the time
+of the command; sessions created later start from `[defaults]`.
+`PRIORITY`, `CLIENT_NAME`, `NOTIFICATION` and `HISTORY` accept only `self`.
 
-Numeric params clamp into range rather than reject (SPEC §7.5); `ok=false`
-from `parseClampedInt` (`client.go:30`) only when the value is not an
-integer at all.
+## 3. Standard verbs
 
-| Param | Value / range | Success code | Error code | Notes |
+| Verb | Args | Success | Error(s) | Behaviour |
 |---|---|---|---|---|
-| `CLIENT_NAME` | string | `208 OK CLIENT NAME SET` (`CodeOKClientNameSet`, codes.go:17) | — | **Ack only — value is discarded** (not stored). session.go:394 |
-| `PRIORITY` | `important\|message\|text\|notification\|progress` | `202 OK PRIORITY SET` (`CodeOKPrioritySet`, codes.go:11) | `418 ERR COULDNT SET PRIORITY` (`CodeErrCouldntSetPriority`, codes.go:74) | `ParsePriority`, types.go:65. session.go:396 |
-| `OUTPUT_MODULE` | string (lower-cased) | `216 OK OUTPUT MODULE SET` (`CodeOKOutputModuleSet`, codes.go:24) | — | Sets both `settings.OutputModule` **and** `engineName` in lockstep (no separate SET ENGINE verb). session.go:406 |
-| `LANGUAGE` | string | `201 OK LANGUAGE SET` (`CodeOKLanguageSet`, codes.go:10) | — | session.go:417 |
-| `VOICE` / `SYNTHESIS_VOICE` | string | `209 OK VOICE SET` (`CodeOKVoiceSet`, codes.go:18) | — | Both forms set `settings.Voice`. session.go:422 |
-| `VOICE_TYPE` | string (lower-cased) | `209 OK VOICE TYPE SET` (`CodeOKVoiceSet`, codes.go:18 — reuses 209) | — | session.go:427 |
-| `RATE` | int, clamp −100..100 | `203 OK RATE SET` (`CodeOKRateSet`, codes.go:12) | `428 ERR COULDNT SET RATE` (`CodeErrCouldntSetRate`, codes.go:84) on non-int | session.go:432 |
-| `PITCH` | int, clamp −100..100 | `204 OK PITCH SET` (`CodeOKPitchSet`, codes.go:13) | `429 ERR COULDNT SET PITCH` (`CodeErrCouldntSetPitch`, codes.go:85) | session.go:442 |
-| `PITCH_RANGE` | int, clamp −100..100 | `263 OK PITCH RANGE SET` (`CodeOKPitchRangeSet`, codes.go:49) | `437 ERR COULDNT SET PITCH RANGE` (`CodeErrCouldntSetPitchRange`, codes.go:93) | session.go:452 |
-| `VOLUME` | int, clamp −100..100 | `218 OK VOLUME SET` (`CodeOKVolumeSet`, codes.go:26) | `430 ERR COULDNT SET VOLUME` (`CodeErrCouldntSetVolume`, codes.go:86) | session.go:462 |
-| `PUNCTUATION` | `none\|some\|most\|all` | `205 OK PUNCTUATION SET` (`CodeOKPunctuationSet`, codes.go:14) | `424 ERR COULDNT SET PUNCTUATION` (`CodeErrCouldntSetPunctuation`, codes.go:80) | `ParsePunctuation`, types.go:104. session.go:472 |
-| `SPELLING` | `on`/anything-else | `207 OK SPELLING SET` (`CodeOKSpellingSet`, codes.go:16) | — | `on` (case-insensitive) → true, else false. session.go:482 |
-| `CAP_LET_RECOGN` | string (lower-cased) | `206 OK CAP LET RECOGNITION SET` (`CodeOKCapLetSet`, codes.go:15) | — | Stored verbatim; not validated against none/spell/icon. session.go:488 |
-| `SSML_MODE` | `on`/else | `219 OK SSML MODE SET` (`CodeOKSsmlModeSet`, codes.go:27) | — | session.go:493 |
-| `NOTIFICATION` | any | `220 OK NOTIFICATION SET` (`CodeOKNotificationSet`, codes.go:28) | — | **Ack only — value discarded** (no notification state). session.go:499 |
-| `DEBUG` | any | `262 OK DEBUGGING SET` (`CodeOKDebugging`, codes.go:48) | — | **Ack only — value discarded.** session.go:501 |
-| `PAUSE_CONTEXT` | any | `217 OK PAUSE CONTEXT SET` (`CodeOKPauseContextSet`, codes.go:25) | — | **Ack only — value discarded.** session.go:503 |
-| `HISTORY` | any | `299 OK BUT NOT IMPLEMENTED -- DOES NOTHING` (`CodeOKNotImplemented`, codes.go:50) | — | Ack only. session.go:505 |
-| *(unknown param)* | — | — | `410 ERR INVALID PARAM` (`CodeErrInvalidParameter`, codes.go:66) | session.go:507 |
+| `HELLO` | none | `200 OK HELLO` | — | Stateless ack. |
+| `SPEAK` | data block follows | `230 OK RECEIVING DATA`, then `225-<id>` / `225 OK MESSAGE QUEUED` on admission | Zero-byte payload: `230` then `227 OK MESSAGE CANCELED` (no `225`, no events). Missing/pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (no `225`). Post-admission failure: text `703 CANCELED` event; binary id-carrying `502`/`503` (see `WIRE_DIVERGENCES.md` §4) | Reads payload, captures session settings + notification mask snapshot, resolves engine/voice/language via the engine catalog, enqueues; `225` is queued under admission lock before any event. Empty payload is answered `227` after `230`. |
+| `CHAR` / `KEY` / `SOUND_ICON` | one or more args (raw token; joined with spaces) | `225-<id>` / `225 OK MESSAGE QUEUED` | Missing arg: `510 ERR MISSING PARAMETER` (legacy `411 ERR BAD SYNTAX`); pre-admission enqueue failure as SPEAK; post-admission failure as SPEAK | Aliased to plain-text SPEAK (`SSML` forced off so strict-SSML engines accept a raw token); no distinct symbolic handling yet (G13 follow-up). |
+| `STOP [scope]` | optional scope | `210 OK STOPPED` | `514`/`410` invalid token; `406` numeric `<=0` | Cancels only the currently active request(s) of matching clients/triples (`703`). Queued requests and workers remain; queued work runs after the active request unwinds. Active `703` may arrive before or after `210` on the issuing client. |
+| `CANCEL [scope]` | optional scope | `213 OK CANCELED` | `514`/`410` invalid token; `406` numeric `<=0` | Retires matching workers: drains queued requests with `703` (no `701`), cancels active requests (`703`). Next SPEAK gets a fresh worker. |
+| `PAUSE [scope]` / `RESUME [scope]` | optional scope (parsed) | `211 OK PAUSED` / `212 OK RESUMED` | `514`/`410` invalid token; `406` numeric `<=0` | Ack only; no behavioural pause/resume and no `704`/`705` events yet (G9 follow-up). Notification `pause`/`resume` bits are accepted and stored. |
+| `BLOCK BEGIN` / `BLOCK END` | none | `260 OK INSIDE BLOCK` / `261 OK OUTSIDE BLOCK` | Missing sub-form: `510`/`413`; unknown: `514`/`410` | Ack only; no block grouping or `332` in-block error gating yet (G7 follow-up). |
+| `HISTORY GET CLIENT_ID` | none | `245-<client_id>` / `245 OK CLIENT ID SENT` | — | Stable numeric client UID used by libspeechd/Python handshake and numeric scopes. |
+| `HISTORY` (bare or `GET` without sub-verb) | — | — | `510 ERR MISSING PARAMETER` (legacy `413`) | Malformed HISTORY. |
+| `HISTORY <other>` | any other sub-form (`GET LAST`, `GET CLIENT_LIST`, `SORT`, etc.) | — | `380 ERR NOT YET IMPLEMENTED` (legacy `299 OK BUT NOT IMPLEMENTED`) | Full history remains a follow-up. |
+| `LIST OUTPUT_MODULES` / `LIST MODULES` | none | `250-<name>` lines + `250 OK MODULE LIST SENT` | — | Enabled, non-excluded engines in sorted order (lazy/dead included). |
+| `LIST LANGUAGES` | none | `247-<canonical-code> <name>` lines + `247 OK LANGUAGE LIST SENT` | No current catalog: `514`/`410` with hint | Current engine's languages; name defaults to canonical code. 247 is voicego's free-slot code. |
+| `LIST VOICES` | none | 8 continuation lines + `249 OK VOICE LIST SENT` | — | Fixed symbolic types: `MALE1..FEMALE3`, `CHILD_MALE`, `CHILD_FEMALE`. |
+| `LIST SYNTHESIS_VOICES [language [variant]]` | optional filters | `249-<name>\t<language>\t<variant>` lines + `249 OK VOICE LIST SENT` | `>2` filter args or no current catalog: `514`/`410` | Current engine's voices in catalog order. Language filter is case-insensitive with primary-tag fallback; variant is case-insensitive exact, `none` matches empty variant. Empty fields emitted as `none`; nameless voices skipped; empty match still emits `249` terminator. Canonical language output. |
+| `LIST` (no sub-form) | — | — | `510 ERR MISSING PARAMETER` (legacy `411`) | — |
+| `LIST <unknown>` | — | — | `514 ERR PARAMETER INVALID` (legacy `410`) | — |
+| `HELP` | none | 3 continuation lines + `248 OK HELP SENT` | — | Static verb summary. |
+| `QUIT` / `BYE` | none | `231 HAPPY HACKING` | — | Acks and closes the session. |
+| `GET <param>` | see §4 | `251-<value>` / `251 OK GET RETURNED` | Missing: `510`/`413`; unknown: `514`/`410` | Returns current setting. |
+| `SET <scope> <param> <value>` | see §4 | per-param `2xx` | see §4 | Mutates caller or scoped live sessions. |
+| `(unknown verb)` | — | — | `500 ERR INVALID COMMAND` (legacy `420 ERR UNKNOWN COMMAND`) | — |
+| `(malformed command / bare SET)` | — | — | `500`/`510` canonical; `411`/`413` legacy | — |
 
-### 2b. `GET <param>` sub-table (`cmdGet`, session.go:513-563)
+## 4. SET and GET parameters
 
-Returns the current per-session value on a `251-<value>` continuation
-line. Supported params: `OUTPUT_MODULE`, `LANGUAGE`, `VOICE` /
-`SYNTHESIS_VOICE`, `VOICE_TYPE`, `RATE`, `PITCH`, `PITCH_RANGE`, `VOLUME`,
-`PUNCTUATION`, `SPELLING` (`on`/`off`), `CAP_LET_RECOGN`, `SSML_MODE`
-(`on`/`off`), `PRIORITY`. Any other param → `410 ERR INVALID PARAM`
-(`CodeErrInvalidParameter`, codes.go:66, at session.go:558).
+Out-of-range integers for `RATE`, `PITCH`, `VOLUME`, `PITCH_RANGE` are
+clamped silently into `[-100, 100]`; `PAUSE_CONTEXT` accepts any signed
+integer. Non-integers fail (`511` canonical; legacy per-parameter
+COULDNT_SET). `VOICE` and `VOICE_TYPE` clear each other.
 
-Note an **asymmetry vs SET**: GET does **not** expose `CLIENT_NAME`,
-`NOTIFICATION`, `DEBUG`, `PAUSE_CONTEXT`, or `HISTORY` (those SET forms
-are ack-only and store nothing, so there is nothing to GET).
+| Param | Scope | Value | Success | Canonical errors (legacy in `WIRE_DIVERGENCES.md`) |
+|---|---|---|---|---|
+| `CLIENT_NAME` | self | non-empty string | `208 OK CLIENT NAME SET` | empty: `311`; all/uid: `514`; missing: `510`. On mTLS sessions cert identity is immutable; display name changes only cosmetics. |
+| `PRIORITY` | self | `important`/`message`/`text`/`notification`/`progress` | `202 OK PRIORITY SET` | unknown token: `408`; all/uid: `301` |
+| `OUTPUT_MODULE` | self/all/uid | known enabled engine, or `""` (deferred lookup) | `216 OK OUTPUT MODULE SET` | unknown engine: `312` (fail-fast; includes known-engine hint) + KickSpawn; unknown UID: `312` |
+| `LANGUAGE` | self/all/uid | UTF-8 tag; stored canonical (`en_us` -> `en-US`, `zh-hans-cn` -> `zh-Hans-CN`) | `201 OK LANGUAGE SET` | invalid UTF-8: `501`; unknown UID: `302` |
+| `VOICE` / `SYNTHESIS_VOICE` | self/all/uid | any string; clears `VOICE_TYPE` | `209 OK VOICE SET` | unknown UID: `309` |
+| `VOICE_TYPE` | self/all/uid | one of the 8 symbolic names (case-insensitive); clears `VOICE`; **state-only** (validated/stored/GET-able on the host; no synth effect until G5 proto negotiation) | `209 OK VOICE SET` | invalid: `309`; unknown UID: `309` |
+| `RATE` | self/all/uid | int, clamp ±100 | `203 OK RATE SET` | non-int: `511`; unknown UID: `303` |
+| `PITCH` | self/all/uid | int, clamp ±100 | `204 OK PITCH SET` | non-int: `511`; unknown UID: `304` |
+| `PITCH_RANGE` | self/all/uid | int, clamp ±100 | `263 OK PITCH RANGE SET` | non-int: `511`; unknown UID: `340` |
+| `VOLUME` | self/all/uid | int, clamp ±100 | `218 OK VOLUME SET` | non-int: `511`; unknown UID: `314` |
+| `PUNCTUATION` | self/all/uid | `none`/`some`/`most`/`all` | `205 OK PUNCT MODE SET` | invalid: `514` (legacy `424`); unknown UID: `305` |
+| `SPELLING` | self/all/uid | `on`/`off` | `207 OK SPELLING SET` | invalid: `513`; unknown UID: `308` |
+| `CAP_LET_RECOGN` | self/all/uid | `none`/`spell`/`icon` | `206 OK CAP LET RECOGN SET` | invalid: `514`; unknown UID: `306` |
+| `SSML_MODE` | self/all/uid | `on`/`off` | `219 OK SSML MODE SET` | invalid: `513`; unknown UID: `315` |
+| `NOTIFICATION` | self | `<event> on|off`, events `begin`/`end`/`index_marks`/`pause`/`resume`/`cancel`/`all` | `220 OK NOTIFICATION SET` | unknown event: `316`; bad state: `514`; non-self: `514`; missing: `510`; extra args: `514` |
+| `DEBUG` | self/all/uid | `on`/`off` | `262 OK DEBUGGING SET` | invalid: `513`; unknown UID: `317` |
+| `PAUSE_CONTEXT` | self/all/uid | any integer | `217 OK PAUSE CONTEXT SET` | non-int: `511`; unknown UID: `313` |
+| `HISTORY` | self | any value (ack-only) | — | self with value: `380` (legacy `299`); missing value: `510`/`413`; all/uid: `514` |
+| *(unknown)* | — | — | — | `500 ERR INVALID COMMAND` (legacy `410`) |
 
-**HISTORY nuance (v2.0.1):** HISTORY as a top-level verb DOES now expose
-one sub-form — `HISTORY GET CLIENT_ID` returns the session's stable
-`client_id` (see the verb table above). It is the one HISTORY operation
-the speech-dispatcher Python library requires to initialise an
-`SSIPClient` against voicegod; every other HISTORY sub-form keeps the
-pre-v2.0.1 `299 OK BUT NOT IMPLEMENTED` catch-all. The asymmetry note
-above refers to `SET HISTORY <whatever>` (still ack-only via `cmdSet`
-case `"HISTORY"`), which is unrelated to the new HISTORY read path.
+Missing `SET` parameter/value: `510` canonical (legacy `411` for bare/short
+SET, `413` for missing value). Invalid scope follows §2.
 
-## 3. Stubs / not-yet-implemented
+### GET parameters
 
-Verbs/forms that are accepted on the wire but do **not** perform their
-real behaviour:
+Supported: `OUTPUT_MODULE`, `LANGUAGE`, `VOICE`, `SYNTHESIS_VOICE`,
+`VOICE_TYPE`, `RATE`, `PITCH`, `PITCH_RANGE`, `VOLUME`, `PUNCTUATION`,
+`SPELLING`, `CAP_LET_RECOGN`, `SSML_MODE`, `PRIORITY`.
 
-- **`LIST <what>`** — recognises `OUTPUT_MODULES`/`MODULES`/`LANGUAGES`/
-  `VOICES`/`SYNTHESIS_VOICES` but returns `500 ERR NOT IMPLEMENTED`
-  (`CodeErrNotImplemented`) for each. **Confirmed stubbed**
-  (`session.go:661-674`, `cmdList`). The comment cites DESIGN §14 / Phase 4
-  for the real catalogue wiring fed by the engine + sink registries.
-- **`HISTORY …`** — as of v2.0.1 one sub-form is real: `HISTORY GET
-  CLIENT_ID` returns the session's stable client id as `245-<id>` /
-  `245 OK CLIENT ID SENT` (the speechd Python lib's required init
-  handshake step — see the verb table above). Every other sub-form
-  (`GET LAST`, `GET CLIENT_LIST`, `GET CLIENT_MESSAGES`, `GET MESSAGE`,
-  `SORT`, `SET …`, cursor ops) keeps the catch-all `299 OK BUT NOT
-  IMPLEMENTED`. **Partially implemented** (`session.go` `cmdHistory`).
-  Note `types.Message` (types.go:183) exists as the intended history
-  record type but is unused by the server today.
-- **`PAUSE` / `RESUME`** — wire acks only; no dispatcher-level pause.
-  Events `704 PAUSED` / `705 RESUMED` (`CodeEventPaused`/`Resumed`,
-  codes.go:56-57) are defined and emittable by the writer
-  (`writer.go:eventTag`) but the session never emits them.
-- **`BLOCK BEGIN` / `BLOCK END`** — acks only; `WireSettings`/`Message`
-  have an `InBlock`/`Pause` flag plumbed in `types`, but the session does
-  not set or honour block grouping.
-- **`STOP` / `CANCEL`** — scoped cancellation (`self`/`all`/numeric client
-  UID) is implemented per ADR-0002. There is no per-message-id `CANCEL
-  <msg_id>`; `STOP` currently drains queued work like `CANCEL` (upstream
-  `STOP` is active-only; pending ADR amendment).
-- **`CHAR` / `KEY` / `SOUND_ICON`** — aliased to a plain SPEAK of the
-  argument string. No char/key/icon-specific backend behaviour, no use of
-  the dedicated `226`/`407`/`431`/`433` sound-icon codes.
-- **`SET CLIENT_NAME` / `NOTIFICATION` / `DEBUG` / `PAUSE_CONTEXT`** —
-  acked with their success codes but the value is **not stored**.
+- `OUTPUT_MODULE` returns the **effective** engine: explicit SET selection,
+  else `[defaults].engine`, else the first enabled engine.
+- `LANGUAGE` returns the canonicalized tag; `VOICE_TYPE` returns `NO_VOICE`
+  when unset, otherwise uppercase (`FEMALE2`).
+- `SPELLING`, `SSML_MODE`: `on`/`off`. `CAP_LET_RECOGN`: `none` when unset.
+- Unknown parameter: `514` canonical / `410` legacy; no arg: `510`/`413`.
 
-Unused-but-defined reply codes (present in `codes.go`, never emitted by
-the current dispatch) include the LIST/HISTORY success codes
-(`240`-`250`: client/msg/table/voice/module list sent, `CodeOKGet`'s
-neighbours), `CodeOKSoundIconQueued` (226), `CodeOKMsgCancelled` (227),
-`CodeOKTableSet` (215), and most of the `4xx` "couldn't set" codes whose
-SET path currently has no failure branch (e.g. `CodeErrCouldntSetOutputModule`
-422, `CodeErrCouldntSetLanguage` 423, `CodeErrCouldntSetVoice` 427,
-`CodeErrCouldntSetSpelling` 425, `CodeErrCouldntSetCapLet` 426,
-`CodeErrCouldntSetSsmlMode` 434, `CodeErrCouldntSetNotification` 435,
-`CodeErrCouldntSetDebugging` 436). These exist for protocol fidelity but
-are not yet wired.
+## 5. Notification mask and events
 
-## 4. Extension namespace (`X-…`)
+Notifications default **off** (upstream parity). `SET self NOTIFICATION`
+updates the session mask; the mask is snapshotted per message at admission so
+a later `off` does not suppress events for an already-queued message.
+Emission is gated per bit:
 
-voicego reserves the `X-` verb prefix for its own native extensions. The
-`X-` namespace is confirmed free upstream (speech-dispatcher has no `X-`
-verbs), so a stock libspeechd client never issues one and is wholly
-unaffected. Dispatch hooks the prefix at the **top** of `session.handle`
-(`cmdExtension`), before the standard speech-dispatcher `switch`, so
-extensions can never collide with the upstream verb space. Any `X-…` verb
-that is NOT one of the implemented verbs below falls through to the
-standard `420 ERR UNKNOWN COMMAND` path — never a crash, in either framing.
+- `701 BEGIN` (begin), `700 INDEX_MARK` (index_marks, text sanitized and capped
+  at 256 runes), `702 END` (end), `703 CANCELED` (cancel).
+- `pause`/`resume` bits are stored but `704`/`705` are not emitted while
+  PAUSE/RESUME are ack-only.
+- Terminal failures (`OnError`) bypass the mask: text sessions get
+  `703 CANCELED` (critical event), binary sessions get the id-carrying `502`/
+  `503` multi-line reply. Cancellation `703` from `STOP`/`CANCEL`/preemption
+  obeys the message's `cancel` bit.
 
-**Framing note (applies to every X- verb):** the verbs are written ONCE
-against the encoding-agnostic `ssip.ResponseWriter`, so they are identical
-over the text (CRLF) and binary (length-framed) wire formats — the binary
-layer simply length-prefixes the exact bytes the text writer produces
-(continuation-line CRLFs included). Phase 3.7 tests assert BOTH framings.
+Ordering on the wire: `225` precedes every event for that message; after
+`225`, at most one `701`, `700` marks in chunk order, and exactly one terminal
+(`702`, `703`, or binary 5xx). Cancelled inputs never emit `702`; a request
+cancelled before first audio never emits `701`. Queued victims' `703` is
+queued before the `210`/`213` reply; active requests' `703` is asynchronous
+and may appear before or after that reply. A normal `SPEAK` batch is
+pipelined per the ADR-0002 queue and 225 barrier.
 
-### 4a. Reply codes (Phase 3.7 additions to `codes.go`)
+## 6. X- extension verbs
 
-Two dedicated voicego extension success codes were added. The upstream 2xx
-OK block runs 200–263 then jumps to 299, so 264–298 is unassigned upstream;
-voicego reserves a slice of that gap so an extension reply can never collide
-with an upstream code:
+The `X-` prefix is reserved for voicego. Standard clients never issue one.
+Unknown `X-...` verbs get the profile-aware unknown-command reply (`500`
+canonical / `420` legacy). All X- replies are framing-agnostic and identical
+over text and binary.
 
-| Const | Code | Used by |
-|---|---|---|
-| `CodeOKPong` | `280` | `X-PING` single-line success reply |
-| `CodeOKCapabilities` | `281` | `X-CAPABILITIES` multi-line reply terminator |
+| Verb | Args | Success | Errors | Behaviour |
+|---|---|---|---|---|
+| `X-PING [token]` | optional opaque token (extra ignored) | `280 PONG[ <token>]` | — | Liveness probe; allowed pre-HELLO. |
+| `X-CAPABILITIES` | none | continuation lines + `281 OK CAPABILITIES` | — | Runtime snapshot: version, text/binary framing, each bound transport, mTLS flag, enabled engines, implemented extensions. |
+| `X-ENGINES` | none | `<name> enabled[ default]` lines + `282 OK ENGINE LIST SENT` | — | Enabled non-excluded engines sorted; `[defaults].engine` marked `default`. |
+| `X-LANGUAGES [engine]` | optional engine | `<canonical-code> <name>` lines + `283 OK LANGUAGE LIST SENT` | unknown/excluded engine or extra args: `514`/`410` (engine hint) | Omitted engine uses effective current engine. Lazy engine before spawn emits zero lines + `283 OK`. |
+| `X-VOICES [engine [language]]` | optional engine/language | `<name> <gender> lazy` lines + `284 OK VOICE LIST SENT` | unknown/excluded engine, unknown language, `>2` args: `514`/`410` (known-engines or available-languages hint) | Omitted engine uses effective current engine. A single non-engine arg of language shape (or matching a catalog language) filters the current engine. Language matching uses case-insensitive/primary-tag rules. Nameless voices skipped; empty gender -> `unknown`; lazy empty catalog -> zero lines + `284 OK`. |
 
-A package-level `server.Version` const (`internal/server/server.go`) is the
-single source of truth for the version advertised by `X-CAPABILITIES`.
+`X-CAPABILITIES` advertised keys include `version`, `framing: text`,
+`framing: binary; format=1; max_frame_size=<bytes>`, one `transport: <name>;
+tls=<bool>` per bound transport, `mtls: <bool>`, one `engine: <name>`, and one
+`extension: <verb>` for each implemented X- verb (`X-PING`, `X-CAPABILITIES`,
+`X-ENGINES`, `X-LANGUAGES`, `X-VOICES`).
 
-### 4b. Implemented X- verbs
+## 7. Reply-stream hardening and writer drops
 
-| Verb / sub-form | Args | Success code | Error code(s) | Behaviour | Status |
-|---|---|---|---|---|---|
-| `X-PING` | none | `280 PONG` (`CodeOKPong`) | — | Liveness probe; single-line PONG. Allowed PRE-HELLO (see note). | **Implemented** — `session.go` `cmdXPing` |
-| `X-PING <token>` | one opaque token (extra args ignored, parse-safe) | `280 PONG <token>` (`CodeOKPong`) | — | Echoes the token verbatim so a client can correlate the reply. | **Implemented** — `session.go` `cmdXPing` |
-| `X-CAPABILITIES` | none | `281` multi-line + `281 OK CAPABILITIES` (`CodeOKCapabilities`) | — | Multi-line capability advertisement (continuation lines + terminator). Reflects ACTUAL runtime state. | **Implemented** — `session.go` `cmdXCapabilities` |
-| `X-…` (any other) | — | — | `420 ERR UNKNOWN COMMAND` (`CodeErrUnknownCommand`) | Unknown extension; clean error, session survives. | n/a — `cmdExtension` default |
+- Replies (`reply`/`replyMulti`, including `225`) and terminal frames (`702`,
+  `703`, binary 5xx) are **critical**. `700`/`701` are advisory. A full
+  512-slot writer channel drops advisory frames with counters/logs; a dropped
+  critical frame poisons the session (writer gate closed, up to 100 ms drain,
+  then context cancel and connection close so the client observes EOF).
+- `WritesDropped()` / `CriticalWritesDropped()` expose the counters.
+- Index marks are sanitized (CR/LF/TAB/C0 -> space, invalid UTF-8 replaced,
+  max 256 runes) before the `700` event.
+- Pre-admission enqueue errors (`502`) answer the issuing command directly;
+  post-admission failures are transport-safe (`703` text, id-carrying 5xx
+  binary), so stock libspeechd/Python reply streams stay aligned.
+- Metrics: `RequestAccepted` on admission (per verb), `RequestCompleted` on
+  normal end (even if the `end` bit is off), `RequestCancelled` on cancel or
+  active teardown, `RequestFailed` with error class on terminal failure.
 
-**`X-PING` wire format:**
+## 8. Deferred / known stubs
 
-```
-C: X-PING                  S: 280 PONG
-C: X-PING corr-42          S: 280 PONG corr-42
-```
-
-The token is taken as a single argument (`args[0]`); any further tokens are
-ignored so a sloppy client never trips an error. There is no embedded CRLF
-risk: the token came from a tokenised command line.
-
-**`X-PING` state gating (pre-HELLO decision):** `X-PING` is accepted at any
-point in a session, **including before `HELLO`**. This is deliberate and
-safe — voicego's `HELLO` is a stateless ack that gates nothing (every other
-verb already works pre-HELLO), and a liveness check on a fresh connection is
-exactly the intended use: it touches no session state and enqueues no work.
-
-**`X-CAPABILITIES` wire format:** one capability per continuation line in a
-stable `key: value` shape, then the terminator. Keys (machine-parseable):
-
-```
-281-version: <server version>
-281-framing: text
-281-framing: binary; format=<n>; max_frame_size=<bytes>
-281-transport: <name>; tls=<true|false>     (one line per bound transport)
-281-mtls: <true|false>
-281-extension: X-PING
-281-extension: X-CAPABILITIES
-281 OK CAPABILITIES
-```
-
-Example over a plain UNIX boot (1 MiB default frame cap):
-
-```
-281-version: 0.3.7
-281-framing: text
-281-framing: binary; format=1; max_frame_size=1048576
-281-transport: unix; tls=false
-281-mtls: false
-281-extension: X-PING
-281-extension: X-CAPABILITIES
-281 OK CAPABILITIES
-```
-
-Over a `tcp+mtls` boot the transport/mtls lines reflect it:
-`281-transport: tcp+tls; tls=true` and `281-mtls: true`.
-
-Capability keys:
-
-- `version` — the `server.Version` const.
-- `framing: text` — text framing is always available.
-- `framing: binary; format=<n>; max_frame_size=<bytes>` — binary framing,
-  its wire format version (`ssip.FormatVersion1` = `1`), and the effective
-  max-frame-size cap in bytes.
-- `transport: <name>; tls=<bool>` — one line per bound transport, in binding
-  order; `<name>` is the transport kind (`unix`, `tcp`, `unix+tls`,
-  `tcp+tls`) and `tls` flags the `+tls` wrapper.
-- `mtls: <bool>` — true iff any bound transport is TLS-wrapped (TLS is the
-  peer-auth mechanism).
-- `extension: <verb>` — one line per implemented X- verb.
-
-The content is computed ONCE at server construction from the bound transports
-+ the binary frame cap (`Server.snapshotCapabilities`), held as an immutable
-`server.Capabilities` snapshot, and injected into each session by value
-(constructor injection — no globals, no reaching into package state from the
-handler). It reflects actual runtime state, never hardcoded claims.
+- Engine-side parameter plumbing for G2–G6 (`pitch_range`, `cap_let_recogn`,
+  punctuation/spelling/SSML mapping, `VOICE_TYPE` symbolic mapping) is the next
+  wave; server state and `SynthRequest` fields exist where already present.
+  Engine catalogs (espeak/espeak-ng/piper/rhvoice) now normalize language tags
+  and resolve canonical BCP-47 wire tags. `VOICE_TYPE` is state-only until the
+  G5 proto field is negotiated.
+- `CHAR`/`KEY`/`SOUND_ICON` distinct utterance kinds and wire codes (`226`/
+  `407`/`431`/`433`) are deferred (G13); currently aliased to plain SPEAK.
+- `BLOCK` grouping and `332` in-block error gating (G7) are deferred; BEGIN/END
+  are ack-only.
+- `PAUSE`/`RESUME` behavioural pause and `704`/`705` events (G9) are deferred;
+  scope parsing and acks are implemented.
+- Full `HISTORY` operations (`GET LAST`, client/message lists, sorting,
+  cursors) remain unimplemented (`380`/`299`).
+- Legacy reply-code profile is a compatibility switch; canonical upstream
+  numbering is the default.
