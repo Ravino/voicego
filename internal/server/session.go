@@ -24,13 +24,11 @@ import (
 	apitransport "voicego/pkg/api/transport"
 )
 
-// minReaderBufferSize is the floor for the per-session bufio.Reader buffer. We
-// always grow to at least srv.maxFrameSize so a text-mode SPEAK line up to the
-// configured cap fits without bufio.ErrBufferFull (the W6 release-blocker:
-// gorca's select-all generates >4 KiB single-line SPEAK bodies the default
-// 4 KiB bufio buffer rejected). The floor keeps the very-small-cap case (e.g.
-// tests that pass maxFrameSize=0 → normalised to the 1 MiB default in
-// server.New, but the constant is here for defence-in-depth) sane.
+// minReaderBufferSize caps the eager per-session bufio.Reader buffer at 64 KiB
+// (a session reader is sized min(srv.maxFrameSize, 64 KiB)). Lines longer than
+// the buffer are accumulated across fragments by ssip.ReaderLimited up to the
+// configured max_frame_size, so gorca's >4 KiB SPEAK bodies still fit while an
+// idle connection does not allocate ~1 MiB up front.
 const minReaderBufferSize = 64 << 10 // 64 KiB
 
 // session holds per-connection state and owns the connection's read loop.
@@ -234,15 +232,13 @@ type eventOp struct {
 
 func newSession(ctx context.Context, cancel context.CancelFunc, conn apitransport.Connection, srv *Server, idleTimeout time.Duration) *session {
 	id := srv.ids.NextClientID()
-	// Size the read buffer to the configured max-frame cap (floor
-	// minReaderBufferSize) so a text-mode SPEAK line up to the cap fits in a
-	// single bufio.ReadSlice('\n') without ErrBufferFull. The default
-	// bufio.NewReader buffer is 4 KiB which the daily gorca select-all flow
-	// exceeded (W6 release-blocker). srv.maxFrameSize is normalised to
-	// config.DefaultMaxFrameSize (1 MiB) by server.New for callers that pass
-	// 0, so this is always > 0.
+	// Cap the eager per-session read buffer at 64 KiB (min(maxFrameSize,
+	// minReaderBufferSize)) so an idle connection allocates ~64 KiB rather
+	// than the full 1 MiB max_frame_size. The text reader accumulates
+	// fragments up to maxFrameSize (ssip.NewReaderLimited), so long SPEAK
+	// lines/bodies still work under the same configured cap.
 	readBufSize := srv.maxFrameSize
-	if readBufSize < minReaderBufferSize {
+	if readBufSize > minReaderBufferSize {
 		readBufSize = minReaderBufferSize
 	}
 	br := bufio.NewReaderSize(conn, readBufSize)
@@ -370,6 +366,12 @@ func (s *session) run() {
 					"err", err)
 				return
 			}
+			if errors.Is(err, ssip.ErrLineTooLong) {
+				// Text line exceeded the configured max_frame_size cap.
+				s.logger.Warn("session: text line exceeds max_frame_size, closing",
+					"err", err)
+				return
+			}
 			if !errors.Is(err, ssip.ErrConnClosed) {
 				// Treat a cancel/closed-by-peer error path as
 				// informational. Anything else (genuinely broken I/O)
@@ -442,8 +444,8 @@ func (s *session) selectEncoding() bool {
 			slog.Int("max_frame_size", s.maxFrameSize))
 		return true
 	}
-	// Text mode: byte-for-byte the historical behaviour.
-	s.r = ssip.NewReader(s.br)
+	// Text mode: bounded line accumulation up to the max-frame cap.
+	s.r = ssip.NewReaderLimited(s.br, s.maxFrameSize)
 	s.w = ssip.NewWriter(s.bw)
 	return true
 }
@@ -1684,6 +1686,9 @@ func (s *session) cmdSpeak() bool {
 			// SPEAK count↔data-frame mismatch or an over-cap data frame on a
 			// binary connection: unrecoverable framing desync, close.
 			s.logger.Warn("session: binary framing violation during SPEAK data, closing",
+				"err", err)
+		} else if errors.Is(err, ssip.ErrLineTooLong) {
+			s.logger.Warn("session: SPEAK data line exceeds max_frame_size, closing",
 				"err", err)
 		} else if !errors.Is(err, ssip.ErrConnClosed) && !isExpectedReadErr(err) {
 			s.logger.Warn("session: SPEAK data read", "err", err)
