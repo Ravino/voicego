@@ -17,14 +17,29 @@
 # any violation exits 1. A binary that is simply missing without being listed
 # as prerequisite-skipped is a usage error (exit 2), not a silent skip.
 #
+# Two layouts are supported:
+#   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd and
+#                      voicego-engine-*-ldd (built by build_verify_ldd.sh).
+#   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod and
+#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}.
+#                      In this mode UPX-packed executables are transparently
+#                      decompressed to a scratch copy (UPX strips the ELF dynamic
+#                      section, so ldd cannot read the packed outer image) and
+#                      the piper shared-library paths must resolve to the staged
+#                      lib/ directory, never the Go module cache.
+#
 # Usage:
 #   VERIFY_BUILD=build/verify-ldd scripts/verify_ldd.sh
+#   VERIFY_STAGE_ROOT=build/release/voicego-<v>-linux-amd64 scripts/verify_ldd.sh
 #
 # Environment:
-#   VERIFY_BUILD         dir containing the *-ldd binaries (required)
+#   VERIFY_BUILD         legacy layout dir containing the *-ldd binaries
+#   VERIFY_STAGE_ROOT    release stage root for stage layout (takes precedence)
 #   VERIFY_SKIPPED_FILE  optional newline-separated list of binary basenames
-#                        skipped due to missing host prerequisites
+#                        skipped due to missing host prerequisites/not built
 #   LDD                  ldd command (default: ldd; overridable for self-tests)
+#   VERIFY_TMP_DIR       scratch parent for UPX decompression (default:
+#                        <repo>/build/verify-ldd-tmp)
 #
 # Exit codes:
 #   0  every binary built and all linkage assertions passed
@@ -35,9 +50,31 @@
 set -euo pipefail
 
 BUILD_DIR="${VERIFY_BUILD:-}"
-if [ -z "${BUILD_DIR}" ]; then
-    echo "FATAL: VERIFY_BUILD is required" >&2
-    exit 2
+STAGE_ROOT="${VERIFY_STAGE_ROOT:-}"
+if [ -n "${STAGE_ROOT}" ]; then
+    case "${STAGE_ROOT}" in
+        /*) ;;
+        *) STAGE_ROOT="${PWD}/${STAGE_ROOT}" ;;
+    esac
+    if [ ! -d "${STAGE_ROOT}" ]; then
+        echo "FATAL: VERIFY_STAGE_ROOT is not a directory: ${STAGE_ROOT}" >&2
+        exit 2
+    fi
+    voicegod="${STAGE_ROOT}/usr/bin/voicegod"
+    espeak="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak"
+    espeak_ng="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak-ng"
+    rhvoice="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-rhvoice"
+    piper="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-piper"
+else
+    if [ -z "${BUILD_DIR}" ]; then
+        echo "FATAL: VERIFY_BUILD or VERIFY_STAGE_ROOT is required" >&2
+        exit 2
+    fi
+    voicegod="${BUILD_DIR}/voicegod-ldd"
+    espeak="${BUILD_DIR}/voicego-engine-espeak-ldd"
+    espeak_ng="${BUILD_DIR}/voicego-engine-espeak-ng-ldd"
+    rhvoice="${BUILD_DIR}/voicego-engine-rhvoice-ldd"
+    piper="${BUILD_DIR}/voicego-engine-piper-ldd"
 fi
 LDD="${LDD:-ldd}"
 if ! command -v "${LDD}" >/dev/null 2>&1; then
@@ -45,13 +82,57 @@ if ! command -v "${LDD}" >/dev/null 2>&1; then
     exit 2
 fi
 
-voicegod="${BUILD_DIR}/voicegod-ldd"
-espeak="${BUILD_DIR}/voicego-engine-espeak-ldd"
-espeak_ng="${BUILD_DIR}/voicego-engine-espeak-ng-ldd"
-rhvoice="${BUILD_DIR}/voicego-engine-rhvoice-ldd"
-piper="${BUILD_DIR}/voicego-engine-piper-ldd"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${HERE}/.." && pwd)"
+TMP_ROOT="${VERIFY_TMP_DIR:-${REPO}/build/verify-ldd-tmp}"
+declare -a tmp_dirs=()
+cleanup_tmp() {
+    local d
+    for d in ${tmp_dirs[@]+"${tmp_dirs[@]}"}; do
+        rm -rf -- "${d}"
+    done
+}
+trap cleanup_tmp EXIT
+
+# ldd_output prints the ldd output for bin. A UPX-packed executable has no
+# readable ELF dynamic section on the outside; it is decompressed to a scratch
+# dir (with a sibling lib symlink so $ORIGIN/lib resolves) and ldd runs on the
+# restored copy. Results are cached per original path.
+declare -A ldd_cache=()
+LDD_OUT=""
+ldd_output() {
+    local bin=$1 key=$1
+    if [ -n "${ldd_cache[${key}]+x}" ]; then
+        LDD_OUT="${ldd_cache[${key}]}"
+        return 0
+    fi
+    local target="${bin}"
+    if command -v upx >/dev/null 2>&1 && env -u UPX upx -t "${bin}" >/dev/null 2>&1; then
+        mkdir -p "${TMP_ROOT}" || { echo "FATAL: cannot create ${TMP_ROOT}" >&2; exit 2; }
+        local w
+        w=$(mktemp -d "${TMP_ROOT}/upx-ldd-XXXXXX") || { echo "FATAL: mktemp under ${TMP_ROOT}" >&2; exit 2; }
+        tmp_dirs+=("${w}")
+        local base
+        base=$(basename "${bin}")
+        if [ -d "$(dirname "${bin}")/lib" ]; then
+            ln -s "$(dirname "${bin}")/lib" "${w}/lib"
+        fi
+        if ! env -u UPX upx -d -q -o "${w}/${base}" "${bin}" >/dev/null 2>&1; then
+            echo "FAIL: could not decompress UPX-packed ${bin}" >&2
+            failures=$(( failures + 1 ))
+            LDD_OUT=""
+            ldd_cache["${key}"]=""
+            return 0
+        fi
+        echo "note: ${base}: UPX-packed; ldd run on decompressed copy" >&2
+        target="${w}/${base}"
+    fi
+    LDD_OUT=$("${LDD}" "${target}" 2>&1 || true)
+    ldd_cache["${key}"]="${LDD_OUT}"
+}
 
 declare -A skipped=()
+declare -A counted_skips=()
 if [ -n "${VERIFY_SKIPPED_FILE:-}" ] && [ -r "${VERIFY_SKIPPED_FILE}" ]; then
     while IFS= read -r line; do
         [ -n "${line}" ] && skipped["${line}"]=1
@@ -70,7 +151,10 @@ require_bin() {
     fi
     if [ -n "${skipped[${path##*/}]:-}" ]; then
         echo "SKIP: ${label}: ${path##*/} not built (prerequisite missing on host; linkage unchecked)"
-        incomplete=$(( incomplete + 1 ))
+        if [ -z "${counted_skips[${path##*/}]:-}" ]; then
+            counted_skips["${path##*/}"]=1
+            incomplete=$(( incomplete + 1 ))
+        fi
         return 1
     fi
     echo "FATAL: missing binary ${path}" >&2
@@ -88,7 +172,7 @@ done
 check_absent() {
     local bin=$1 re=$2 label=$3
     local out
-    out=$("${LDD}" "${bin}" 2>&1 || true)
+    ldd_output "${bin}"; out="${LDD_OUT}"
     if printf '%s\n' "${out}" | grep -iE -- "${re}" >/dev/null; then
         echo "FAIL: ${label}: forbidden match /${re}/ in ${bin##*/}:"
         printf '%s\n' "${out}" | grep -iE -- "${re}" | sed 's/^/  /'
@@ -102,7 +186,7 @@ check_absent() {
 check_present() {
     local bin=$1 re=$2 label=$3
     local out
-    out=$("${LDD}" "${bin}" 2>&1 || true)
+    ldd_output "${bin}"; out="${LDD_OUT}"
     if printf '%s\n' "${out}" | grep -iE -- "${re}" >/dev/null; then
         echo "ok:   ${label}: found /${re}/"
     else
@@ -150,6 +234,49 @@ if require_bin "${piper}" "piper plugin"; then
     check_present "${piper}" 'libonnxruntime'           "piper plugin links libonnxruntime"
     check_absent  "${piper}" 'espeak'                   "piper plugin links no espeak/espeak-ng"
     check_absent  "${piper}" 'rhvoice'                  "piper plugin links no rhvoice"
+fi
+
+# check_resolved <binary> <label> — stage layout: every NEEDED library must
+# resolve on this host (no "not found" lines). Legacy make-gate builds keep the
+# historical checks only.
+check_resolved() {
+    local bin=$1 label=$2
+    local out
+    ldd_output "${bin}"; out="${LDD_OUT}"
+    if printf '%s\n' "${out}" | grep -q 'not found'; then
+        echo "FAIL: ${label}: unresolved shared library:"
+        printf '%s\n' "${out}" | grep 'not found' | sed 's/^/  /'
+        failures=$(( failures + 1 ))
+    else
+        echo "ok:   ${label}: all shared libraries resolved"
+    fi
+}
+
+if [ -n "${STAGE_ROOT}" ]; then
+    for pair in "${voicegod}:voicegod" "${espeak}:espeak plugin" \
+                "${espeak_ng}:espeak-ng plugin" "${rhvoice}:rhvoice plugin" \
+                "${piper}:piper plugin"; do
+        bin="${pair%%:*}"
+        label="${pair##*:}"
+        if require_bin "${bin}" "${label}"; then
+            check_resolved "${bin}" "${label}"
+        fi
+    done
+fi
+
+if [ -n "${STAGE_ROOT}" ] && require_bin "${piper}" "piper plugin"; then
+    ldd_output "${piper}"; piper_out="${LDD_OUT}"
+    if printf '%s\n' "${piper_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
+        echo "FAIL: piper plugin resolves sherpa/onnxruntime from the build module cache:"
+        printf '%s\n' "${piper_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' | sed 's/^/  /'
+        failures=$(( failures + 1 ))
+    elif printf '%s\n' "${piper_out}" | grep -iE 'libsherpa-onnx-c-api|libonnxruntime' | grep -q '=> /'; then
+        echo "ok:   piper plugin: bundled sherpa/onnxruntime libs resolve outside the module cache"
+    else
+        echo "FAIL: piper plugin: bundled sherpa/onnxruntime libraries did not resolve"
+        printf '%s\n' "${piper_out}" | sed 's/^/  /'
+        failures=$(( failures + 1 ))
+    fi
 fi
 
 if [ "${failures}" -ne 0 ]; then
