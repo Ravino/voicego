@@ -115,15 +115,53 @@ one case where a non-7xx error is still sent after `SPEAK` on a text
 session; it answers the pending command directly, so it does not shift
 the reply stream.
 
-### Reply and event ordering guarantees (Sprint 0)
+### STOP/CANCEL scope grammar and errors (ADR-0002)
+
+`STOP` and `CANCEL` accept an optional leading scope token:
+
+```
+STOP   [self | all | <client_uid>]
+CANCEL [self | all | <client_uid>]
+```
+
+- Absent or `self` targets the issuing client; `all` targets every connected
+  client; a numeric token targets the client with that **client UID** (the
+  `HISTORY GET CLIENT_ID` value, not a message id).
+- An unrecognised token returns `410 ERR INVALID PARAM`; a numeric token
+  `<= 0` returns `406 ERR ID DOESNT EXIST`. Success replies are `210 OK
+  STOPPED` / `213 OK CANCELED`.
+- Matching requests are cancelled: active requests receive terminal
+  `703 CANCELED`, and queued requests are drained with `703 CANCELED`
+  without a `701 BEGIN`. `STOP` currently has the same scope/cancel effect
+  as `CANCEL` (ADR-0002 §2.3); upstream `STOP` is active-only, and that
+  divergence is tracked for a future ADR amendment.
+- A SPEAK sent after `STOP`/`CANCEL` runs on a fresh worker and is not
+  affected by the earlier command.
+
+**Reply vs `703` ordering.** Queued victims receive their `703` before the
+command reply is queued, but an active request's `703` is emitted
+asynchronously by its worker: on the same client the `703` may be observed
+either before or after the `210`/`213` reply. Both orders are valid, as with
+upstream asynchronous events. Per message the `225` barrier still holds and a
+cancelled request never emits `701`/`702`.
+
+### Reply and event ordering guarantees (Sprint 0, extended by ADR-0002)
 
 - **225 barrier.** For `SPEAK`, `CHAR`, `KEY` and `SOUND_ICON`, a
-  successful `Dispatcher.Enqueue` is followed by the `225 OK MESSAGE
-  QUEUED` reply (`225-<msg_id>` continuation line) while the session
-  still holds `admissionMu`; the `EventSink` callbacks (`OnBegin`,
-  `OnEnd`, `OnCancel`, `OnIndexMark`, `OnError`) take the same lock. The
-  message's `225` is therefore on the FIFO writer channel before its
-  first event: `700`/`701`/`702`/`703`/error frames cannot overtake it.
+  successful `Dispatcher.Enqueue` invokes the session's admission callback
+  under the worker's queue state lock after the request is in its lane and
+  before the worker is woken; the callback queues `225 OK MESSAGE QUEUED`
+  (`225-<msg_id>` continuation line). The message's `225` is therefore on
+  the FIFO writer channel before its first event:
+  `700`/`701`/`702`/`703`/error frames cannot overtake it (for frames
+  that are actually enqueued; frames dropped under writer backlog are
+  covered by the accepted ADR-0002 limitation). EventSink callbacks are
+  never invoked under the queue lock.
+- **Cross-message preemption order.** A queued request preempted by a
+  newly admitted higher-priority request receives its `703` on the same
+  path as cancellation; per-message order is guaranteed, but the new
+  request's `701` is not ordered after the victim's `703` when the worker
+  is already active.
 - **Client callback race remains.** Stock Python `speechd` registers its
   callback for a message only after parsing `225`; if an event arrives
   immediately after `225`, the client can still discard it for an unknown
@@ -148,7 +186,9 @@ the reply stream.
 - Intentional safety divergences (section 2) are permanent
   by design — they prioritize blind-user safety over 1:1
   upstream parity.
-- Bounded per-triple queue, preemption and full STOP/CANCEL scopes are
-  tracked in `docs/adr/0002-bounded-priority-queue.md`; sink ownership
-  in `docs/adr/0001-output-sink-ownership.md`. Neither is implemented
-  yet beyond the Sprint 0 fixes above.
+- The bounded per-triple priority queue, preemption and scoped STOP/CANCEL
+  are implemented per `docs/adr/0002-bounded-priority-queue.md`; per-module
+  sink ownership is implemented per `docs/adr/0001-output-sink-ownership.md`.
+  Remaining follow-up: upstream `STOP` is active-only while voicego `STOP`
+  currently drains queued work like `CANCEL`; this needs an ADR amendment
+  before claiming full upstream conformance.
