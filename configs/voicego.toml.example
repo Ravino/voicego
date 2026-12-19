@@ -42,6 +42,14 @@ pprof_addr = ""
 # (and of the final snapshot logged at shutdown). "0s" disables both.
 # Default "60s"; a negative value is rejected at startup.
 metrics_interval = "60s"
+# sink_prewarm: asynchronously open and warm the [defaults].output_module sink
+# at startup so the cold device open is not on the first SPEAK's path. Default
+# true; explicit false restores pure lazy open. Non-stream-configurable modules
+# are skipped (logged) and other output modules stay lazy.
+sink_prewarm = true
+# sink_prewarm_rate_hz: requested device-open sample rate (mono S16LE) for
+# prewarm. 0/unset selects 22050; explicit values must be 8000..192000.
+sink_prewarm_rate_hz = 22050
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [transports.*] — listener configuration (Phase 3, FROZEN).
