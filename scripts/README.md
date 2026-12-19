@@ -36,6 +36,16 @@ touched; by default only those older than 30 minutes are removed so a
 concurrent test run is not disturbed. `make clean-test-tmp` wraps it;
 `CLEAN_ARGS="--all --dry-run"` passes flags through.
 
+## `check_systemd_units.sh`
+
+Static verification of `contrib/systemd/voicegod.service`,
+`voicegod.service.hardened`, `voicegod.socket`, `voicegod-socket.conf` and the
+documented paths/shutdown semantics in `contrib/systemd/README.md`,
+`docs/DEPLOYMENT.md` and `docs/CONFIG.md`. It never starts a daemon or a unit;
+when `systemd-analyze` is installed it also runs a syntax-only `verify`
+(tolerating the pre-install missing-ExecStart-binary warning). Wired into
+`make systemd-units` and `make gate`.
+
 ## `verify_ldd.sh` and `build_verify_ldd.sh`
 
 **Purpose.** Assert the hard linkage invariant: `voicegod` links no TTS
