@@ -3,6 +3,7 @@ package jack2
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +29,12 @@ type monitor struct {
 	handle jackHandle
 	logger *slog.Logger
 	name   string
+
+	// total accumulates every non-zero delta drained from
+	// readUnderruns (periodic ticks + final shutdown drain). It is the
+	// cumulative count exposed by jack2Sink/APIPlugin Underruns(); read
+	// concurrently by the diagnostics poller, so atomic.
+	total atomic.Uint64
 
 	done chan struct{}
 }
@@ -57,17 +64,23 @@ func (m *monitor) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Drain any final count so the operator sees what we missed
-			// just before shutdown.
-			if n := m.handle.readUnderruns(); n > 0 && m.logger != nil {
-				m.logger.Warn("jack underrun",
-					"module", m.name, "count", n, "phase", "shutdown")
+			// Drain any final count so both the operator and the
+			// cumulative counter see what we missed just before shutdown.
+			if n := m.handle.readUnderruns(); n > 0 {
+				m.total.Add(n)
+				if m.logger != nil {
+					m.logger.Warn("jack underrun",
+						"module", m.name, "count", n, "phase", "shutdown")
+				}
 			}
 			return
 		case <-t.C:
-			if n := m.handle.readUnderruns(); n > 0 && m.logger != nil {
-				m.logger.Warn("jack underrun",
-					"module", m.name, "count", n)
+			if n := m.handle.readUnderruns(); n > 0 {
+				m.total.Add(n)
+				if m.logger != nil {
+					m.logger.Warn("jack underrun",
+						"module", m.name, "count", n)
+				}
 			}
 		}
 	}
@@ -76,3 +89,13 @@ func (m *monitor) run(ctx context.Context) {
 // Done returns the channel closed when the monitor goroutine exits.
 // Sink.Close waits on it after cancelling the monitor ctx.
 func (m *monitor) Done() <-chan struct{} { return m.done }
+
+// Underruns returns the cumulative count of JACK RT underruns drained by
+// the monitor since Open (including the final shutdown drain once Done is
+// closed). Safe for concurrent calls and allocation-free.
+func (m *monitor) Underruns() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.total.Load()
+}
