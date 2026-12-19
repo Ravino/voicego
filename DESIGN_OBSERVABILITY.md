@@ -145,8 +145,15 @@ Prometheus names and log fields are emitted from the same `Snapshot()`.
 | `voicegod_requests_completed_total` | counter | `requests_completed_total` | Requests that reached `END` (`OnEnd`) |
 | `voicegod_requests_cancelled_total` | counter | `requests_cancelled_total` | Requests that ended cancelled, including active messages dropped at session teardown |
 | `voicegod_requests_failed_total{class="internal"\|"engine_dead"\|"engine_excluded"\|"engine_wedge"\|"synthesize"\|"sink"\|"format_mismatch"}` | counter | `requests_failed_total`, `requests_failed_<class>_total` | Requests that ended in `OnError`, classified by dispatch error class (unknown errors count as `internal`) |
-| `voicegod_engine_restarts_total` | counter | `engine_restarts_total` | Engine restarts triggered by the dispatcher on a stream `Recv` wedge (`RestartOnWedge`) |
+| `voicegod_engine_state{engine,state}` | gauge (one-hot) | `engine_states` | Current engine lifecycle state (`registered`, `discovered`, `handshaking`, `ready`, `busy`, `crashed`, `restarting`, `dead`, `excluded`); previous state series drop to 0 |
+| `voicegod_engine_crashes_total{engine,reason}` | counter | `engine_crashes_total` (sum) | Engine crashes by bounded cause: `exit`, `health`, `wedge`, `spawn` |
+| `voicegod_engine_restart_attempts_total{engine}` | counter | (not in snapshot) | Restarts scheduled (`CRASHED → RESTARTING`) by the supervisor |
+| `voicegod_engine_restarts_total[ engine="<name>"]` | counter | `engine_restarts_total` | Engine restarts reaching READY after a crash; the unlabeled `voicegod_engine_restarts_total` is derived as the exact sum of the per-engine series (keeps existing scrapes valid) |
+| `voicegod_engine_restart_triggers_total` | counter | `engine_restart_triggers_total` | Dispatcher wedge signals requesting an engine restart (may coalesce with an in-flight crash or target an already-dead engine; not a successful restart count) |
+| `voicegod_engine_dead{engine}` | gauge | `engine_dead_count` (count) | 1 when an engine is terminal `DEAD`; 0 on READY/RESTARTING/shutdown |
+| `voicegod_engine_kill_abandoned_total{engine}` | counter | (not in snapshot) | Bounded `Kill` wait timed out and a process-group SIGKILL was issued (the plugin runtime dir is left for the next startup reap) |
 | `voicegod_engine_exclusions_total` | counter | `engine_exclusions_total` | Engines observed in `StateExcluded` (boot or first-use), deduplicated per engine |
+| `voicegod_sink_device_loss_total{module,kind}` | counter | `sink_device_loss_total` (sum) | Asynchronous sink `EventSource` device events by module and fixed kind (`lost`, `reset`) |
 | `voicegod_sink_opens_total{result="ok"\|"fail"}` | counter | `sink_opens_ok_total`, `sink_opens_fail_total` | Sink open attempts by outcome (dispatch output arbiter, including prewarm attempts) |
 | `voicegod_sink_prewarm_total{result="ok"\|"fail"}` | counter | `sink_prewarm_ok_total`, `sink_prewarm_fail_total` | Startup/explicit prewarm outcomes (a prewarm reusing an already-open compatible handle counts `ok`; shutdown/cancellation-aborted prewarms are not counted) |
 | `voicegod_sink_underruns_total` | counter | `sink_underruns_total` | Cumulative device underruns/xruns from the active sink's optional `sink.Diagnostics` interface (global across modules; sampled on the 1 s tick, on release, and once after a handle's Close to include Close-time final drains) |
@@ -165,6 +172,7 @@ All histograms share the fixed bucket set described in §1 and emit log keys
 | `voicegod_request_queue_dwell_seconds` | `queue_dwell` | Enqueue (`t0`) to worker pickup, observed when a worker starts processing a request |
 | `voicegod_request_synth_start_seconds` | `synth_start` | `t0` to arrival of the first non-empty engine PCM chunk; at most once per request even with segmentation; recorded even if the sink later fails or the request is cancelled after PCM arrival; no sample for empty utterances or cancel-before-PCM |
 | `voicegod_request_synth_rpc_seconds` | `synth_rpc` | Just before the `Synthesize` call of the segment that produces the first PCM → that first PCM arrival; once per request alongside `synth_start` |
+| `voicegod_engine_restart_backoff_seconds` | `engine_restart_backoff` | Backoff duration observed before each scheduled restart attempt (supervisor `CRASHED → RESTARTING`) |
 | `voicegod_sink_open_seconds` | `sink_open` | One per `Open` attempt in the output arbiter (including prewarm): start of `Open` → result, error or timeout; timeout records the timeout duration; a late completion is not observed again |
 | `voicegod_request_sink_handoff_seconds` | `sink_handoff` | First non-empty PCM arrival → first successful `lease.Write` return (lease queue wait + lazy sink open + write handoff); at most once per request; no sample on open/write failure or cancel before write |
 | `voicegod_request_first_chunk_seconds` | `first_chunk` | `t0` to the first successful non-empty `lease.Write` return; at most once per request; sink-open/write failures and cancel before write record no sample. This is the real first-audio-handoff stop point; production `701 BEGIN` fires earlier on first engine PCM |
@@ -190,6 +198,15 @@ estimates (upper bound clamped to `[min,max]`), not exact quantile math.
 - **Engine adapter** (`cmd/voicegod/engineadapter.go`): excluded-engine
   observations from boot inspection and `EnsureReady` failures, deduplicated
   with an `exclusionTracker`.
+- **Engine supervisor** (`internal/plugin`): per-engine state gauge
+  (one-hot), crash causes, restart attempts, successful restarts (also the
+  global sum), `engine_dead` gauge, kill-abandoned counter and the restart
+  backoff histogram. Labels are bounded (configured engine names + fixed
+  cause/kind enums) and updated off the audio hot path.
+- **Output arbiter** (`internal/dispatch/arbiter*.go`): asynchronous sink
+  `EventSource` events (`DeviceLost` / `DeviceReset`) increment
+  `voicegod_sink_device_loss_total{module,kind}` and mark the handle broken so
+  the next lease reopens a fresh handle.
 - **Error classification** (`internal/dispatch/errors.go`): errors returned to
   `EventSink.OnError` carry an optional `metrics.ErrorClass`; `ErrorClassOf`
   defaults unclassified errors to `internal`.
@@ -275,10 +292,10 @@ tree.
   tick, on lease release and once after a handle's Close so a sink's final
   Close-time drain (JACK's monitor) is included. Host-side sink open outcomes,
   open durations, prewarm outcomes and audio bytes are global.
-- **Full engine lifecycle counters.** `voicegod_engine_restarts_total` counts
-  only dispatcher wedge-triggered restarts. Supervisor crash detection,
-  backoff respawn attempts, restart-budget exhaustion (`DEAD`) and per-engine
-  exclusion reasons are not separately counted or labelled.
+- **Engine lifecycle counters.** Supervisor crash detection, backoff attempts,
+  restart-budget exhaustion (`DEAD`), per-engine restarts and kill-abandoned
+  outcomes are now exported (see §3); per-reason exclusion labels and
+  per-engine subprocess-internal metrics remain out of scope.
 - **Queue and backpressure detail.** Only global queue depth and queue-full
   rejections exist. Per-lane/per-triple depth, preemption, per-lane
   cancellation and aging counters from `docs/adr/0002-bounded-priority-queue.md`
