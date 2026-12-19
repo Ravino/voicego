@@ -180,6 +180,13 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		root.MTLS.AutoReloadOnChange = true
 	}
 
+	// Default the SSIP reply-code profile to upstream speech-dispatcher
+	// numbering. Validate enforces membership; an explicit empty value also
+	// selects the default.
+	if root.SSIP.ReplyCodeProfile == "" {
+		root.SSIP.ReplyCodeProfile = ReplyCodeProfileUpstream
+	}
+
 	// Default the per-transport connection limits. Validate enforces > 0.
 	if root.SSIP.Limits.MaxConnections == 0 {
 		root.SSIP.Limits.MaxConnections = DefaultMaxConnections
