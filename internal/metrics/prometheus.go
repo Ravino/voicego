@@ -76,9 +76,57 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	fmt.Fprintf(b, "voicegod_requests_failed_total{class=%q} %d\n", ErrorSink.String(), s.RequestsFailed.Sink)
 	fmt.Fprintf(b, "voicegod_requests_failed_total{class=%q} %d\n", ErrorFormatMismatch.String(), s.RequestsFailed.FormatMismatch)
 
+	writeHelpType(b, "voicegod_engine_state", "gauge",
+		"Engine lifecycle state (one-hot per engine; previous states set to 0).")
+	for _, e := range s.EngineStates {
+		v := 0
+		if e.Active {
+			v = 1
+		}
+		fmt.Fprintf(b, "voicegod_engine_state{engine=%q,state=%q} %d\n", e.Engine, e.State, v)
+	}
+
+	writeHelpType(b, "voicegod_engine_crashes_total", "counter",
+		"Engine crashes by engine and bounded reason (exit|health|wedge|spawn).")
+	for _, c := range s.EngineCrashes {
+		fmt.Fprintf(b, "voicegod_engine_crashes_total{engine=%q,reason=%q} %d\n", c.Engine, c.Reason, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_restart_attempts_total", "counter",
+		"Engine restart attempts scheduled after a crash, by engine.")
+	for _, c := range s.EngineRestartAttempts {
+		fmt.Fprintf(b, "voicegod_engine_restart_attempts_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
 	writeHelpType(b, "voicegod_engine_restarts_total", "counter",
-		"Engine restarts triggered by the dispatcher or supervisor adapter.")
+		"Engine restarts reaching READY after a crash, by engine; the unlabeled series is the sum.")
 	writeUint(b, "voicegod_engine_restarts_total", s.EngineRestarts)
+	for _, c := range s.EngineRestartsOK {
+		fmt.Fprintf(b, "voicegod_engine_restarts_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+	writeHelpType(b, "voicegod_engine_restart_triggers_total", "counter",
+		"Dispatcher wedge signals requesting an engine restart (may coalesce; not a successful restart count).")
+	writeUint(b, "voicegod_engine_restart_triggers_total", s.EngineRestartTriggers)
+
+	writeHelpType(b, "voicegod_engine_dead", "gauge",
+		"1 when an engine's restart budget is exhausted (DEAD); 0 otherwise.")
+	for _, e := range s.EngineDead {
+		v := 0
+		if e.Dead {
+			v = 1
+		}
+		fmt.Fprintf(b, "voicegod_engine_dead{engine=%q} %d\n", e.Engine, v)
+	}
+
+	writeHelpType(b, "voicegod_engine_kill_abandoned_total", "counter",
+		"Engine kills that exceeded the bounded timeout and escalated to process-group SIGKILL.")
+	for _, c := range s.EngineKillAbandoned {
+		fmt.Fprintf(b, "voicegod_engine_kill_abandoned_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHistogram(b, "voicegod_engine_restart_backoff_seconds",
+		"Backoff duration observed before each engine respawn attempt in seconds.",
+		s.EngineRestartBackoff)
 
 	writeHelpType(b, "voicegod_engine_exclusions_total", "counter",
 		"Engine exclusions observed (boot or first-use validation failures).")
@@ -105,6 +153,12 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	writeHelpType(b, "voicegod_sink_stuck_events_total", "counter",
 		"Output modules marked stuck after a device op ignored cancellation.")
 	writeUint(b, "voicegod_sink_stuck_events_total", s.SinkStuckEvents)
+
+	writeHelpType(b, "voicegod_sink_device_loss_total", "counter",
+		"Asynchronous sink device-loss/reset events by module and kind (lost|reset).")
+	for _, c := range s.SinkDeviceLoss {
+		fmt.Fprintf(b, "voicegod_sink_device_loss_total{module=%q,kind=%q} %d\n", c.Module, c.Kind, c.Count)
+	}
 
 	writeHelpType(b, "voicegod_preemptions_queued_total", "counter",
 		"Queued requests removed by priority preemption.")
