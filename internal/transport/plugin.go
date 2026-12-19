@@ -241,6 +241,23 @@ func NewUnixPlugin(_ FactoryConfig) apitransport.Plugin {
 // keepalive run exactly as in Phase 3. Info reports "tcp", Caps{TLS:false,
 // Stream:true}. The policy is parsed per-Listen from Options (NewPlainPolicy);
 // an invalid policy/CIDR surfaces as a Listen error.
+// NewUnixActivatedPlugin returns a Plugin that, on Listen, adopts an already
+// bound systemd socket-activation *net.UnixListener instead of binding a new
+// socket. Info reports "unix" like NewUnixPlugin; the activated transport
+// takes the sidecar instance lock, validates path/inode, and never unlinks the
+// socket on Close.
+func NewUnixActivatedPlugin(_ FactoryConfig, ln *net.UnixListener) apitransport.Plugin {
+	return &plugin{
+		info: apitransport.Info{Name: "unix", Caps: apitransport.Caps{Stream: true}},
+		build: func(addr string, _ apitransport.Options) (Transport, error) {
+			if ln == nil {
+				return nil, errors.New("transport: unix activated plugin requires a listener")
+			}
+			return NewUnixFromListener(addr, ln), nil
+		},
+	}
+}
+
 func NewTCPPlugin(cfg FactoryConfig) apitransport.Plugin {
 	return &plugin{
 		info: apitransport.Info{Name: "tcp", Caps: apitransport.Caps{Stream: true}},
