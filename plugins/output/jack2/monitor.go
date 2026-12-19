@@ -2,6 +2,7 @@ package jack2
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -13,9 +14,16 @@ import (
 // hiccups, slow enough to avoid spinning the scheduler.
 const monitorInterval = 250 * time.Millisecond
 
-// monitor is the Sink's underrun-counter scraper goroutine. It reads
-// readUnderruns every monitorInterval; non-zero deltas log at WARN.
-// One per opened Sink.
+// devicePollInterval is the independent device-health cadence added by the
+// supervision contract §3.2: fast enough that a JACK server shutdown is
+// reported as EventDeviceLost within ~100 ms, independent of the underrun
+// log cadence.
+const devicePollInterval = 100 * time.Millisecond
+
+// monitor is the Sink's underrun-counter scraper and device-health poller.
+// It reads readUnderruns every monitorInterval (WARN on non-zero) and
+// deviceStatus every devicePollInterval (emits at most one EventDeviceLost
+// and one EventDeviceReset over the sink's lifetime). One per opened Sink.
 //
 // Lifecycle (DESIGN_PHASE2.md §6 row 6):
 //   - Spawned by Plugin.Open right after the writer.
@@ -23,12 +31,22 @@ const monitorInterval = 250 * time.Millisecond
 //   - Stop: Sink.Close cancels monitorCtx; the goroutine observes
 //     ctx.Done in its select and exits. The monitor's done chan is
 //     closed; Sink.Close waits on it before returning so we don't
-//     leak the goroutine past Close.
+//     leak the goroutine past Close. Closing is also the ordering barrier
+//     that guarantees no event send can race the events-channel close.
 //   - Observation point: monitor's for-select loop.
 type monitor struct {
 	handle jackHandle
 	logger *slog.Logger
 	name   string
+
+	// events is the sink's event channel (cap 1). The monitor is the only
+	// sender; it sends non-blocking and coalesces duplicates (contract §3.1).
+	events chan<- Event
+
+	// stalled is an optional fallback liveness probe (writer RT-consumption
+	// stall detector). Used only when the backend has not itself reported
+	// loss; nil disables the fallback.
+	stalled func() bool
 
 	// total accumulates every non-zero delta drained from
 	// readUnderruns (periodic ticks + final shutdown drain). It is the
@@ -39,12 +57,14 @@ type monitor struct {
 	done chan struct{}
 }
 
-func newMonitor(handle jackHandle, logger *slog.Logger, clientName string) *monitor {
+func newMonitor(handle jackHandle, logger *slog.Logger, clientName string, events chan<- Event, stalled func() bool) *monitor {
 	return &monitor{
-		handle: handle,
-		logger: logger,
-		name:   clientName,
-		done:   make(chan struct{}),
+		handle:  handle,
+		logger:  logger,
+		name:    clientName,
+		events:  events,
+		stalled: stalled,
+		done:    make(chan struct{}),
 	}
 }
 
@@ -57,10 +77,61 @@ func (m *monitor) start(ctx context.Context) {
 	go m.run(ctx)
 }
 
+// emitOnce delivers ev on the events channel without blocking. It is called
+// only by the monitor goroutine. The caller tracks per-kind dedupe state, so
+// duplicates are coalesced here.
+func (m *monitor) emit(ev Event) {
+	if m.events == nil {
+		return
+	}
+	select {
+	case m.events <- ev:
+	default:
+		// Buffered channel already holds an unread event; coalesce rather
+		// than blocking the monitor (or the sink's Close path).
+	}
+}
+
 func (m *monitor) run(ctx context.Context) {
 	defer close(m.done)
-	t := time.NewTicker(monitorInterval)
-	defer t.Stop()
+	underrunTick := time.NewTicker(monitorInterval)
+	defer underrunTick.Stop()
+	healthTick := time.NewTicker(devicePollInterval)
+	defer healthTick.Stop()
+
+	// Monitor-goroutine-local dedupe state: sticky backend flags stay set
+	// for the handle's lifetime, so emit each lifecycle transition once.
+	lostEmitted := false
+	resetEmitted := false
+
+	checkHealth := func() {
+		lost, resync, status := m.handle.deviceStatus()
+		if !lost && m.stalled != nil && m.stalled() {
+			// Fallback: the shutdown callback never fired (older libjack) and
+			// the RT consumer stopped draining a full ringbuffer. Report the
+			// same EventDeviceLost so the arbiter closes and reopens.
+			lost = true
+			status = 0
+		}
+		if lost && !lostEmitted {
+			lostEmitted = true
+			reason := fmt.Sprintf("jack status 0x%x", status)
+			if status == 0 {
+				reason = "jack device lost"
+			}
+			m.emit(Event{Kind: EventDeviceLost, Reason: reason})
+		}
+		if resync && !resetEmitted {
+			resetEmitted = true
+			rate := m.handle.resetSampleRate()
+			reason := "jack sample rate changed"
+			if rate > 0 {
+				reason = fmt.Sprintf("jack sample rate changed to %d", rate)
+			}
+			m.emit(Event{Kind: EventDeviceReset, Reason: reason, SampleRate: rate})
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -74,7 +145,9 @@ func (m *monitor) run(ctx context.Context) {
 				}
 			}
 			return
-		case <-t.C:
+		case <-healthTick.C:
+			checkHealth()
+		case <-underrunTick.C:
 			if n := m.handle.readUnderruns(); n > 0 {
 				m.total.Add(n)
 				if m.logger != nil {
