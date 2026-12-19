@@ -14,17 +14,19 @@ acceptance runs.
 
 **Purpose.** Run any command with `TMPDIR` pointing at a short, isolated
 scratch directory under `build/tmp/` and remove it on exit (including failed
-runs). The Go test harnesses build stub plugin binaries at runtime with
-`os.MkdirTemp("", "voicego*-bin-")` and never delete them; without this
-wrapper they leak ~200 MB per full suite in `/tmp`.
+runs). The Go test harnesses build stub plugin binaries at runtime in temp
+dirs; `cmd/voicegod` and `internal/plugin` now register those dirs with a
+per-package `TestMain` cleanup, and this wrapper is the outer safety net that
+also cleans up crashes or killed runs. The leaf is two hex chars so AF_UNIX
+test socket paths stay under the 107-byte limit.
 
 ```bash
 scripts/with_test_tmp.sh go test -shuffle=on ./...
 ```
 
-The Makefile's `test`, `race`, `fuzz-smoke` and `bench` targets use it
-automatically (`TEST_TMP_ROOT` overrides the parent dir). The leaf is two hex
-chars so AF_UNIX test socket paths stay under the 107-byte limit. Set
+The Makefile's `test`, `race`, `ctest`, `real-prereq-tests`,
+`real-headless-tests`, `client-conformance`, `fuzz-smoke` and `bench` targets
+use it automatically (`TEST_TMP_ROOT` overrides the parent dir). Set
 `VOICEGO_TEST_KEEP_TMP=1` to keep the directory for debugging.
 
 ## `clean_test_tmp.sh`
@@ -33,8 +35,19 @@ chars so AF_UNIX test socket paths stay under the 107-byte limit. Set
 (`/tmp/voicego*-bin-*`, `/tmp/voicego-guard-regress.*`, abandoned
 `with_test_tmp.sh` run dirs). Only directories owned by the current user are
 touched; by default only those older than 30 minutes are removed so a
-concurrent test run is not disturbed. `make clean-test-tmp` wraps it;
+concurrent test run is not disturbed, and only two-hex `with_test_tmp.sh` run
+dirs are considered under the run root. Legacy `voicego*-bin-*` /
+`voicego-guard-regress.*` dirs are swept under both the legacy `/tmp` root and
+the work-tree scratch root (`build/tmp`) with the same age guard. The legacy
+`/tmp` sweep is guarded by `VOICEGO_CLEAN_LEGACY_TMP_ROOT` (default `/tmp`; point
+it at a throwaway directory in tests). `make clean-test-tmp` wraps it;
 `CLEAN_ARGS="--all --dry-run"` passes flags through.
+
+`scripts/test_clean_tmp_regression.sh` is a self-contained regression for its
+defaults (keeps fresh dirs, removes old matching dirs, ignores unrelated and
+non-hex names, honors `--all` and rejects unknown arguments). Its scratch dir
+is created under the work-tree test root (`build/tmp`), and it never touches
+`/tmp` or real run dirs. Wired into `make clean-tmp-regression` and `make gate`.
 
 ## `check_systemd_units.sh`
 
@@ -102,21 +115,63 @@ build/linkage failure), `2` usage/tool error. Respects `GO`, `CC` and
 ## `run_ctest.sh`
 
 **Purpose.** Run the C callback/ringbuffer tests in
-`cmd/voicego-engine-espeak/callback_ctest_test.go` and
-`cmd/voicego-engine-espeak-ng/callback_ctest_test.go` (plus their
-`ctest_hooks.go` cgo wrappers) using tags
-`espeak_real,voicego_ctest` and `espeak_ng_real,voicego_ctest` and
-`-run '^TestC_'`.
+`cmd/voicego-engine-espeak/callback_ctest_test.go`,
+`cmd/voicego-engine-espeak-ng/callback_ctest_test.go` and
+`plugins/output/jack2/ctest_hooks_real_test.go` (plus their `ctest_hooks.go` /
+`ctest_hooks_real.go` cgo wrappers) using tags
+`espeak_real,voicego_ctest`, `espeak_ng_real,voicego_ctest` and
+`jack_real,voicego_ctest` and `-run '^TestC_'`.
 
 Each suite compiles the real backend and therefore needs its engine's dev
-header+lib (probed via `check_native_prereqs.sh`). If missing, the suite prints
+header+lib or, for the JACK suite, the sink prerequisites (`sinks` probe:
+pkg-config `alsa`, `jack`, `samplerate`). If missing, the suite prints
 `SKIP: ctest <name>: prerequisite missing on host` with the missing header/lib
 line and continues; when the prerequisite is present the suite runs and a
-failure fails the target. `CTEST_STRICT=1` turns a skipped prerequisite suite
-into exit `3` (use on CI/release hosts that expect native dev packages). Exit
-codes: `0` applicable suites passed (skips allowed unless strict), `1` test
-failure, `2` usage/tool error, `3` strict mode with a skipped suite. Wired into
-`make ctest`, which is a prerequisite of `make gate`.
+failure fails the target. The JACK suite drives the pure-C supervision
+callbacks directly and never connects to a live JACK server. `CTEST_STRICT=1`
+turns a skipped prerequisite suite into exit `3` (use on CI/release hosts that
+expect native dev packages). Exit codes: `0` applicable suites passed (skips
+allowed unless strict), `1` test failure, `2` usage/tool error, `3` strict
+mode with a skipped suite. Wired into `make ctest`, which is a prerequisite of
+`make gate`.
+
+### Real-tag sink unit tests (`make real-headless-tests`)
+
+`make test` / `make race` run the default stub builds only and stay portable
+even with `CGO_ENABLED=0` or no C compiler. The real-tag sink package tests
+need native pkg-config libs (`scripts/check_native_prereqs.sh sinks`); they are
+compiled and run hermetically by `make real-headless-tests`:
+
+```bash
+make real-headless-tests       # wired into `make gate`; skips if sinks prereq absent
+REAL_HEADLESS_STRICT=1 make real-headless-tests   # missing prereq exits 3
+```
+
+The target runs `-tags alsa_real ./plugins/output/alsa` and `-tags jack_real
+./plugins/output/jack2` via `scripts/run_real_headless_tests.sh`, which unsets
+the live opt-ins. Both suites avoid the live audio stack by default: ALSA tests
+use the `null` PCM unless `VOICEGO_ALSA_REAL_DEVICE` is set (`live_real_test.go`
+skips otherwise), and the live-JACK tests skip unless both
+`JACK_DEFAULT_SERVER` is non-default and `VOICEGO_JACK_DUMMY_SERVER=1`
+(`jack2_real_test.go`). Run them under `/live-test` rules only when setting
+those opt-in variables. `make gate` still compiles the real backends and checks
+linkage via `build_verify_ldd.sh`.
+
+### Native prerequisite tests (`make real-prereq-tests`)
+
+The host-dependent `TestRealPrereq_*` checks in
+`cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go` are gated
+behind the explicit `voicego_real_prereq` build tag. Default `make test` and
+`make race` never compile them, so the stub-only lane stays portable on
+`CGO_ENABLED=0` or compiler-less hosts. Run them explicitly:
+
+```bash
+make real-prereq-tests
+```
+
+Each test probes cgo/compiler/module/voice data and skips clearly when its
+prerequisite is missing; nested `go` builds run in their own process group and
+are killed as a group on timeout.
 
 ## `test_harness_guard.sh`
 
