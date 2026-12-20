@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -330,33 +331,33 @@ func validateMTLS(root Root, errs *ConfigError) {
 	}
 }
 
-// validateEnginesV2 enforces the [engines] schema (SPEC_V2 §5.1, 4.11 final
-// shape):
+// engineNameRE is the v2.2 accepted engine name set (ADR-0007 §2.2, mirrors
+// internal/plugin.ValidEngineName): names are exposed on SSIP
+// LIST OUTPUT_MODULES / SET OUTPUT_MODULE, so whitespace/control characters
+// are rejected at config load as well as at discovery.
+var engineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// validateEnginesV2 enforces the [engines] schema (SPEC_V2 §5.1, ADR-0007
+// §2.6–2.7):
 //
-//   - plugin_dir must be set when at least one [[engines.engine]] is declared
-//     (voicegod's main rejects an empty value at boot; we surface the same
-//     error here as a friendly field error).
-//   - Each entry: name non-empty + unique across the list; load token in
-//     {"" | "eager" | "lazy"}; validate token in {"" | "warn" | "strict"};
-//     config file present + readable (skipped for an enabled=false entry — a
-//     disabled entry is an inert reminder of what could be enabled later, and
-//     forcing its config to exist would be needless friction).
+//   - plugin_dir is OPTIONAL; when empty the default search path
+//     (per-user dir, /usr/local/libexec/voicego, /usr/libexec/voicego) is used.
+//   - Each entry: name non-empty, matching [A-Za-z0-9][A-Za-z0-9._-]* and
+//     unique across the list; load token in {"" | "eager" | "lazy"}; validate
+//     token in {"" | "warn" | "strict"}; config is OPTIONAL — when non-empty it
+//     must be a readable regular file (skipped for an enabled=false entry; a
+//     disabled entry is an inert reminder of what could be enabled later).
 //
 // Returns the set of enabled engine names so callers (defaults.engine
 // resolution) can reuse it without re-walking the list.
 //
-// We deliberately DO NOT check binary existence here — the supervisor's
-// Discover does that at boot with the FHS-fallback search order (SPEC §4.1),
-// and duplicating the search would risk diverging from the supervisor's
-// resolution. A missing binary surfaces as a clean enginehost.New error.
+// We deliberately DO NOT check binary existence here — discovery happens at
+// boot with the full search order, and lint/buildSupervisorSpecs surface
+// missing binaries per validate policy (warn vs strict).
 func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 	enabled := make(map[string]int, len(s.Engine))
 	if len(s.Engine) == 0 {
 		return enabled
-	}
-	if s.PluginDir == "" {
-		errs.add("engines.plugin_dir",
-			"must be set when [[engines.engine]] entries are declared")
 	}
 
 	seen := make(map[string]int, len(s.Engine))
@@ -364,6 +365,12 @@ func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 		prefix := "engines.engine[" + itoa(i) + "]"
 		if e.Name == "" {
 			errs.add(prefix+".name", "must be set")
+			continue
+		}
+		if !engineNameRE.MatchString(e.Name) {
+			errs.add(prefix+".name",
+				"invalid engine name "+strconv.Quote(e.Name)+
+					": must match [A-Za-z0-9][A-Za-z0-9._-]* (no whitespace/control characters)")
 			continue
 		}
 		if prev, dup := seen[e.Name]; dup {
@@ -397,13 +404,14 @@ func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 		}
 		enabled[e.Name] = i
 
-		// Config path: required + must exist and be readable. Empty path is a
-		// clear operator error (the plugin has no way to find its data).
-		if e.Config == "" {
-			errs.add(prefix+".config", "must be set for an enabled engine")
-		} else if err := configFileReadable(e.Config); err != nil {
-			errs.add(prefix+".config",
-				"plugin config "+strconv.Quote(e.Config)+" unreadable: "+err.Error())
+		// Config path: OPTIONAL (ADR-0007 §2.6). When non-empty it must be a
+		// readable regular file; when empty the host omits VOICEGO_PLUGIN_CONFIG
+		// and the plugin uses its built-in defaults (or fails its own Validate).
+		if e.Config != "" {
+			if err := configFileReadable(e.Config); err != nil {
+				errs.add(prefix+".config",
+					"plugin config "+strconv.Quote(e.Config)+" unreadable: "+err.Error())
+			}
 		}
 	}
 	return enabled
@@ -413,6 +421,13 @@ func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 // open for reading. It opens-and-closes once; the plugin will re-open at spawn
 // (the plugin owns the parse).
 func configFileReadable(path string) error {
+	fi, err := os.Stat(path) // follows symlinks: a symlink to a regular file is accepted
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("not a regular file")
+	}
 	f, err := os.Open(path) //nolint:gosec // operator-supplied plugin config path
 	if err != nil {
 		return err
