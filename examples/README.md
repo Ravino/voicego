@@ -5,6 +5,17 @@ that speak gRPC over hashicorp/go-plugin. The normative contract is
 [`docs/PLUGIN_CONTRACT.md`](../docs/PLUGIN_CONTRACT.md); the developer guide
 is [`docs/PLUGIN_DEV.md`](../docs/PLUGIN_DEV.md).
 
+Release artifacts ship these examples and the plugin docs under
+`/usr/share/doc/voicego/` (`examples/`, `PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`,
+`PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), install the
+`voicego-plugin` CLI as `/usr/bin/voicego-plugin` (tarball:
+`$PREFIX/bin/voicego-plugin`), and attach the source snapshot
+`voicego-<artifact_version>-src.tar.gz` for offline builds against the local
+`voicego` module. The snapshot contains no vendored Go modules, so
+`GOPROXY=off` builds still need a warm Go module cache (`go mod download`
+while online) for the plugin's pinned third-party dependencies. From a source
+checkout, `make build` builds the same CLI.
+
 - **`skeleton/`** — minimal in-tree engine emitting short mono S16LE silence
   chunks; part of the root Go module, builds with `go build ./examples/...`.
 - **`http_cloud/`** — in-tree example that POSTs text to an HTTP TTS API and
@@ -43,14 +54,21 @@ index-mark ordering, and the dev-only standalone mode via
 `VOICEGO_ENGINE_STANDALONE` or `enginesdk.WithStandalone(addr)` — the SDK does
 **not** parse a `--standalone` CLI flag. Your config file is optional and is
 passed via `VOICEGO_PLUGIN_CONFIG` (`enginesdk.ConfigPath()` /
-`ConfigBytes()`); voicegod never parses it.
+`ConfigBytes()`); voicegod never parses it. Build your logger with
+`enginesdk.LoggerFromEnv("<component>")` before `Serve` (and pass it via
+`WithLogger`); it honors the host-provided `VOICEGO_PLUGIN_LOG_LEVEL` /
+`VOICEGO_PLUGIN_LOG_FORMAT`, and the host relays plugin stderr into its own
+log with `engine=<name>` and the parsed level (no raw speech text; lines
+capped at 4096 bytes; rotation is host-side).
 
 ## Recipe for a new engine
 
-1. Scaffold an external module:
+1. Scaffold an external module (installed CLI from a package, or build from
+   a source checkout: `go build -o build/voicego-plugin ./cmd/voicego-plugin`;
+   from the release source snapshot extract `voicego-<version>/` and pass it
+   as `--voicego`):
    ```sh
-   go build -o build/voicego-plugin ./cmd/voicego-plugin
-   build/voicego-plugin init <name> --dir ./voicego-engine-<name> --voicego "$PWD"
+   voicego-plugin init <name> --dir ./voicego-engine-<name> --voicego /path/to/voicego
    ```
    or start from `examples/skeleton/` for an in-tree plugin under
    `cmd/voicego-engine-<name>/`. Binary name must end in `<name>`;
