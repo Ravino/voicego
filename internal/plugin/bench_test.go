@@ -84,26 +84,7 @@ func stubDirB(b *testing.B) string {
 	b.Helper()
 	src := buildStub(b) // buildStub takes testing.TB
 	dir := b.TempDir()
-	dst := filepath.Join(dir, "voicego-engine-stub")
-	if err := os.Link(src, dst); err != nil {
-		// fall back to a copy if hard-link is unavailable
-		in, oerr := os.Open(src) //nolint:gosec // test-built binary
-		if oerr != nil {
-			b.Fatal(oerr)
-		}
-		defer in.Close()
-		out, cerr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755) //nolint:gosec // test binary
-		if cerr != nil {
-			b.Fatal(cerr)
-		}
-		if _, werr := io.Copy(out, in); werr != nil {
-			_ = out.Close()
-			b.Fatal(werr)
-		}
-		if err := out.Close(); err != nil {
-			b.Fatal(err)
-		}
-	}
+	linkOrCopy(b, src, filepath.Join(dir, "voicego-engine-stub"))
 	return dir
 }
 
