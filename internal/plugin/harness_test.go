@@ -38,6 +38,12 @@ func buildStub(t testing.TB) string {
 			stubErr = &buildError{out: string(b), err: berr}
 			return
 		}
+		// Normalize so the test binary never trips discovery's insecure-
+		// permissions check regardless of the host umask.
+		if cerr := os.Chmod(out, 0o755); cerr != nil {
+			stubErr = cerr
+			return
+		}
 		stubPath = out
 	})
 	if stubErr != nil {
@@ -97,26 +103,34 @@ func stubDirNamed(t *testing.T, names ...string) string {
 	return dir
 }
 
-func linkOrCopy(t *testing.T, src, dst string) {
+func linkOrCopy(t testing.TB, src, dst string) {
 	t.Helper()
-	if err := os.Link(src, dst); err == nil {
-		return
+	// Keep the search directory and binary owner-only-writable so discovery's
+	// insecure-permissions check (mode&0o022) does not reject test fixtures
+	// under a permissive host umask.
+	if err := os.Chmod(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatalf("chmod plugin dir: %v", err)
 	}
-	in, err := os.Open(src) //nolint:gosec // test-built binary path
-	if err != nil {
-		t.Fatalf("open stub: %v", err)
+	if err := os.Link(src, dst); err != nil {
+		in, oerr := os.Open(src) //nolint:gosec // test-built binary path
+		if oerr != nil {
+			t.Fatalf("open stub: %v", oerr)
+		}
+		defer in.Close()
+		out, cerr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755) //nolint:gosec // test binary
+		if cerr != nil {
+			t.Fatalf("create stub copy: %v", cerr)
+		}
+		if _, werr := io.Copy(out, in); werr != nil {
+			_ = out.Close()
+			t.Fatalf("copy stub: %v", werr)
+		}
+		if cerr := out.Close(); cerr != nil {
+			t.Fatalf("close stub copy: %v", cerr)
+		}
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755) //nolint:gosec // test binary
-	if err != nil {
-		t.Fatalf("create stub copy: %v", err)
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		t.Fatalf("copy stub: %v", err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("close stub copy: %v", err)
+	if err := os.Chmod(dst, 0o755); err != nil {
+		t.Fatalf("chmod plugin binary: %v", err)
 	}
 }
 
