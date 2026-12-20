@@ -57,6 +57,11 @@ type APIPlugin struct {
 	// closedUnderruns retains the final cumulative underrun count after
 	// Close clears p.sink, so Diagnostics remains readable post-Close.
 	closedUnderruns atomic.Uint64
+
+	// convScratch is the reusable destination for F32LE→S16LE normalization
+	// (ADR-0007 §2.5). Guarded by mu: Write converts under mu before handing
+	// the normalized S16LE PCM to the internal writer synchronously.
+	convScratch []byte
 }
 
 // NewAPIPlugin constructs the pkg/api/sink adapter around an ALSA Plugin.
@@ -74,7 +79,7 @@ func (p *APIPlugin) Info() apisink.Info {
 	p.mu.Unlock()
 	return apisink.Info{
 		Name:     sinkName,
-		Caps:     apisink.Caps{StreamConfigurable: true},
+		Caps:     apisink.Caps{StreamConfigurable: true, Pausable: true},
 		Achieved: achieved,
 	}
 }
@@ -95,10 +100,16 @@ func (p *APIPlugin) Open(ctx context.Context, cfg apisink.Config) error {
 	if p.sink != nil {
 		return fmt.Errorf("alsa: Open called twice")
 	}
+	if err := validateAPIConfig(cfg.Format); err != nil {
+		return err
+	}
+	// The inner ALSA writer pipeline is S16LE; F32LE chunks are normalized by
+	// Write before they reach it. The device is opened at the requested rate/
+	// mono geometry exactly as before (achieved/headroom/resampler unchanged).
 	pcm := intsink.PCMFormat{
 		SampleRate:   cfg.Format.SampleRate,
-		Channels:     cfg.Format.Channels,
-		SampleFormat: toEngineFormat(cfg.Format.SampleFormat),
+		Channels:     1,
+		SampleFormat: engine.FormatS16LE,
 	}
 	// Carry the device string + ALSA tuning keys through to the internal Open.
 	extra := cfg.Extra
@@ -140,6 +151,19 @@ func (p *APIPlugin) Write(ctx context.Context, chunk apisink.AudioChunk) error {
 		}
 		return fmt.Errorf("alsa: Write before Open")
 	}
+	if len(chunk.PCM) == 0 {
+		// Event-only marker: accepted, no audio and no stream-state change.
+		p.mu.Unlock()
+		return nil
+	}
+	pcm, err := intsink.NormalizeMonoPCM(p.convScratch, chunk.PCM, chunk.Format)
+	if err != nil {
+		p.mu.Unlock()
+		return fmt.Errorf("%w: %w", ErrFormatMismatch, err)
+	}
+	if chunk.Format.SampleFormat == types.FormatF32LE {
+		p.convScratch = pcm
+	}
 	if !p.streamOpen {
 		if r := chunk.Format.SampleRate; r > 0 && r != p.armedRate {
 			if err := s.setNextInputRate(ctx, r); err != nil {
@@ -151,7 +175,7 @@ func (p *APIPlugin) Write(ctx context.Context, chunk apisink.AudioChunk) error {
 		p.streamOpen = true
 	}
 	p.mu.Unlock()
-	return s.Write(ctx, engine.AudioChunk{PCM: chunk.PCM})
+	return s.Write(ctx, engine.AudioChunk{PCM: pcm})
 }
 
 // Drain implements pkg/api/sink.Plugin. It ends the current utterance so the
@@ -195,6 +219,44 @@ func (p *APIPlugin) Cancel(ctx context.Context) error {
 	return s.Cancel(ctx)
 }
 
+// Pause implements the optional pkg/api/sink.PauseController extension: it
+// submits cmdKindPause to the pinned writer goroutine so the backend can pause
+// its clock (or drop and re-arm for continuation) without touching the open
+// stream state. Idempotent; a no-op when no stream is active.
+func (p *APIPlugin) Pause(ctx context.Context) error {
+	p.mu.Lock()
+	s := p.sink
+	if s == nil {
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return ErrSinkClosed
+		}
+		return fmt.Errorf("alsa: Pause before Open")
+	}
+	p.mu.Unlock()
+	return s.Pause(ctx)
+}
+
+// Resume implements the optional pkg/api/sink.PauseController extension: it
+// submits cmdKindResume to the pinned writer goroutine, continuing a paused
+// stream from its retained position (or cleanly after a fallback drop).
+// Idempotent; a no-op when not paused.
+func (p *APIPlugin) Resume(ctx context.Context) error {
+	p.mu.Lock()
+	s := p.sink
+	if s == nil {
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return ErrSinkClosed
+		}
+		return fmt.Errorf("alsa: Resume before Open")
+	}
+	p.mu.Unlock()
+	return s.Resume(ctx)
+}
+
 // Close implements pkg/api/sink.Plugin. Idempotent: the first caller stops the
 // writer and clears the sink reference; concurrent/later callers wait for that
 // teardown and return nil. Open after Close is rejected.
@@ -211,6 +273,7 @@ func (p *APIPlugin) Close() error {
 	p.closed = true
 	s := p.sink
 	p.sink = nil
+	p.convScratch = nil
 	p.mu.Unlock()
 
 	var err error
@@ -241,16 +304,36 @@ func (p *APIPlugin) Underruns() uint64 {
 	return s.Underruns()
 }
 
-// toEngineFormat maps the host-side types.SampleFormat to the FROZEN
-// engine.SampleFormat the internal sink contract uses (1:1; explicit switch).
-func toEngineFormat(f types.SampleFormat) engine.SampleFormat {
+// validateAPIConfig enforces the v1.2 PCM contract at Open: mono S16LE or
+// F32LE with a positive rate. Unknown encodings/channels/rates are rejected
+// with ErrFormatMismatch (never silently coerced to S16LE).
+func validateAPIConfig(f types.PCMFormat) error {
+	if _, err := toEngineFormat(f.SampleFormat); err != nil {
+		return err
+	}
+	if f.Channels != 1 {
+		return fmt.Errorf("%w: channels must be 1 (mono), got %d", ErrFormatMismatch, f.Channels)
+	}
+	if f.SampleRate <= 0 {
+		return fmt.Errorf("%w: invalid sample rate %d", ErrFormatMismatch, f.SampleRate)
+	}
+	return nil
+}
+
+// toEngineFormat maps a VALIDATED host-side types.SampleFormat to the FROZEN
+// engine.SampleFormat. Unknown values return ErrFormatMismatch rather than
+// defaulting to S16LE.
+func toEngineFormat(f types.SampleFormat) (engine.SampleFormat, error) {
 	switch f {
+	case types.FormatS16LE:
+		return engine.FormatS16LE, nil
 	case types.FormatF32LE:
-		return engine.FormatF32LE
+		return engine.FormatF32LE, nil
 	default:
-		return engine.FormatS16LE
+		return 0, fmt.Errorf("%w: unknown sample format %d", ErrFormatMismatch, uint8(f))
 	}
 }
 
 var _ apisink.Plugin = (*APIPlugin)(nil)
 var _ apisink.Diagnostics = (*APIPlugin)(nil)
+var _ apisink.PauseController = (*APIPlugin)(nil)
