@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"fmt"
+
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -10,30 +12,79 @@ import (
 const (
 	// targetChunkMillis is the nominal milliseconds of audio per emitted chunk.
 	targetChunkMillis = 20
-	// minChannels guards the byte-math when an engine reports 0 channels.
-	minChannels = 1
 )
 
-// chunkByteSize computes the target chunk size in bytes for the given stream
-// format (SPEC_V2 §2.2). Returns 0 if the format is degenerate (the chunker
-// then flushes whatever it has on every WritePCM, never buffering).
-func chunkByteSize(sampleRate, channels uint32, format enginev1.PCMFormat) int {
+// formatBytesPerSample returns the byte width of one sample in format and
+// whether format is a known v1.2 PCM encoding. Unknown formats are never
+// coerced to S16LE (ADR-0007 §2.5).
+func formatBytesPerSample(format enginev1.PCMFormat) (int, bool) {
+	switch format {
+	case enginev1.PCMFormat_PCM_S16LE:
+		return 2, true
+	case enginev1.PCMFormat_PCM_F32LE:
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+// validatePCMChunk enforces the frozen v1.2 PCM payload contract (ADR-0007
+// §2.5): known format, mono, positive sample rate, frame-aligned length.
+func validatePCMChunk(pcm []byte, sampleRate, channels uint32, format enginev1.PCMFormat) error {
+	bps, ok := formatBytesPerSample(format)
+	if !ok {
+		return fmt.Errorf("enginesdk: unsupported PCM format %v (v1.2 accepts PCM_S16LE or PCM_F32LE)", format)
+	}
+	if channels != 1 {
+		return fmt.Errorf("enginesdk: unsupported channel count %d (v1.2 requires mono channels=1)", channels)
+	}
 	if sampleRate == 0 {
+		return fmt.Errorf("enginesdk: sample rate must be > 0")
+	}
+	frameBytes := int(channels) * bps
+	if len(pcm)%frameBytes != 0 {
+		return fmt.Errorf("enginesdk: PCM length %d is not frame-aligned (frame size %d bytes for %dch %s)",
+			len(pcm), frameBytes, channels, format)
+	}
+	return nil
+}
+
+// chunkByteSize computes the target chunk size in bytes for the given stream
+// format (SPEC_V2 §2.2). Returns 0 if the format is degenerate (invalid format,
+// zero rate or channels) so callers can reject/normalise rather than defaulting
+// unknown formats to S16LE.
+func chunkByteSize(sampleRate, channels uint32, format enginev1.PCMFormat) int {
+	if sampleRate == 0 || channels == 0 {
 		return 0
 	}
-	ch := int(channels)
-	if ch < minChannels {
-		ch = minChannels
-	}
-	bytesPerSample := 2 // S16LE
-	if format == enginev1.PCMFormat_PCM_F32LE {
-		bytesPerSample = 4
+	bps, ok := formatBytesPerSample(format)
+	if !ok {
+		return 0
 	}
 	frames := int(sampleRate) * targetChunkMillis / 1000
 	if frames <= 0 {
 		return 0
 	}
-	return frames * ch * bytesPerSample
+	return frames * int(channels) * bps
+}
+
+// chunkTargetBytes returns the flush target for a validated stream format.
+// When the nominal 20 ms window rounds to zero frames (rates below 50 Hz for
+// integer frame counts), fall back to one frame so low-rate engines still emit
+// frame-aligned chunks (ADR-0007 §2.5) instead of a 1-byte misaligned target.
+// Returns 0 only for degenerate input.
+func chunkTargetBytes(sampleRate, channels uint32, format enginev1.PCMFormat) int {
+	if size := chunkByteSize(sampleRate, channels, format); size > 0 {
+		return size
+	}
+	if sampleRate == 0 || channels == 0 {
+		return 0
+	}
+	bps, ok := formatBytesPerSample(format)
+	if !ok {
+		return 0
+	}
+	return int(channels) * bps
 }
 
 // emitFunc sends one fully-formed AudioChunk downstream (onto the gRPC stream).
@@ -45,6 +96,12 @@ type emitFunc func(*enginev1.AudioChunk) error
 // IndexMark / Progress events in causal order (§2.4): any event flushes the
 // pending PCM first so the event arrives after the audio that precedes it.
 //
+// v1.2 strictness (ADR-0007 §2.5): every non-empty WritePCM is validated
+// (known format, mono, rate > 0, frame-aligned) and one constant
+// (sample_rate, channels, format) is required for the whole Synthesize call; a
+// mid-utterance change returns an error before anything invalid reaches the
+// stream.
+//
 // The chunker is NOT safe for concurrent use; the SDK drives it from a single
 // Synthesize goroutine. It allocates one reusable buffer per Synthesize call;
 // emitted chunks copy out of it (the gRPC codec takes ownership of the bytes it
@@ -52,48 +109,51 @@ type emitFunc func(*enginev1.AudioChunk) error
 type chunker struct {
 	emit emitFunc
 
-	// Stream format of the currently-buffered PCM. A format change flushes the
-	// pending buffer first (each chunk is single-format on the wire, §2.1).
-	rate     uint32
-	channels uint32
-	format   enginev1.PCMFormat
+	// Stream format of the current utterance, pinned by the first non-empty
+	// WritePCM. Any later mismatch is a synth failure (ADR-0007 §2.5).
+	rate       uint32
+	channels   uint32
+	format     enginev1.PCMFormat
+	haveFormat bool
 
-	buf     []byte // pending PCM not yet flushed
-	target  int    // target flush size in bytes for the current format (0 => flush-always)
-	flushed bool   // whether any chunk has been emitted yet (first-chunk rule)
+	buf        []byte // pending PCM not yet flushed
+	target     int    // target flush size in bytes for the current format
+	pcmFlushed bool   // whether any PCM chunk has been emitted yet (first-chunk rule)
 }
 
 func newChunker(emit emitFunc) *chunker {
 	return &chunker{emit: emit}
 }
 
-// writePCM appends pcm and emits whole target-sized chunks. The first call
-// with any samples emits ONE chunk immediately (the §2.2 first-chunk-as-early-
-// as-possible rule) capped at the target slice size, so first-chunk latency is
-// bounded by synth-start (not fill) AND every on-the-wire AudioChunk respects
-// the §2.2 target. The remainder of a huge first WritePCM is then sliced by
-// the steady-state loop, never sent as a single oversized chunk.
+// writePCM validates and appends pcm, then emits whole target-sized chunks.
+// The first PCM chunk after any leading events emits IMMEDIATELY (even if
+// smaller than target) — the §2.2 first-chunk-as-early-as-possible rule — and
+// is capped at the target slice size, so first-chunk latency is bounded by
+// synth-start (not fill) AND every on-the-wire AudioChunk respects the target.
+// Leading Mark/Progress events do not count as a flushed PCM chunk (P2-3).
 func (c *chunker) writePCM(pcm []byte, sampleRate, channels uint32, format enginev1.PCMFormat) error {
 	if len(pcm) == 0 {
 		return nil
 	}
-	// A format/rate/channel change ends the current chunk run: flush the
-	// pending buffer under the OLD format before switching (each AudioChunk is
-	// single-format on the wire, §2.1).
-	if len(c.buf) > 0 && (sampleRate != c.rate || channels != c.channels || format != c.format) {
-		if err := c.flush(); err != nil {
-			return err
-		}
+	if err := validatePCMChunk(pcm, sampleRate, channels, format); err != nil {
+		return err
 	}
-	c.rate, c.channels, c.format = sampleRate, channels, format
-	c.target = chunkByteSize(sampleRate, channels, format)
+	if !c.haveFormat {
+		c.haveFormat = true
+		c.rate, c.channels, c.format = sampleRate, channels, format
+		c.target = chunkTargetBytes(sampleRate, channels, format)
+	} else if sampleRate != c.rate || channels != c.channels || format != c.format {
+		return fmt.Errorf(
+			"enginesdk: PCM format changed mid-utterance: have %dHz/%dch/%s, got %dHz/%dch/%s",
+			c.rate, c.channels, c.format, sampleRate, channels, format)
+	}
+	if c.target <= 0 {
+		// Unreachable after validation (known format, mono, rate > 0); never
+		// fall back to an unaligned 1-byte target.
+		return fmt.Errorf("enginesdk: cannot compute chunk target for %dHz/%dch/%s", c.rate, c.channels, c.format)
+	}
 
 	c.buf = append(c.buf, pcm...)
-
-	if c.target == 0 {
-		// Degenerate format: never buffer, flush all.
-		return c.flush()
-	}
 
 	// First-chunk rule (SPEC_V2 §2.2): emit ONE target-sized slice as soon as
 	// we have target bytes (or, if the engine handed us a sub-target buffer in
@@ -102,10 +162,8 @@ func (c *chunker) writePCM(pcm []byte, sampleRate, channels uint32, format engin
 	// emit we drop into the steady-state slicing loop on the remainder, so a
 	// huge first WritePCM (piper VITS hands a whole sentence at once) never
 	// goes onto the wire as a single oversized AudioChunk — it is sliced just
-	// like a steady-state buffer. This is the §10 ≤30 ms first-chunk budget
-	// (the smaller-than-target sub-buffer path) reconciled with the §2.2
-	// target-chunk-size guarantee (the slice-the-rest path) at the source.
-	if !c.flushed {
+	// like a steady-state buffer.
+	if !c.pcmFlushed {
 		first := c.target
 		if first > len(c.buf) {
 			first = len(c.buf)
@@ -125,12 +183,10 @@ func (c *chunker) writePCM(pcm []byte, sampleRate, channels uint32, format engin
 	return nil
 }
 
-// flush emits all pending PCM as one chunk (used on a degenerate-format
-// fall-through, a format change, before an event, and at end-of-stream).
-// The pending buffer at these points is bounded by the target chunk size by
-// construction (the steady-state slicing loop and the first-chunk rule both
-// keep len(buf) < target on exit), so flush is not where the on-the-wire size
-// guarantee comes from — it is where end-of-stream tail bytes < target land.
+// flush emits all pending PCM as one chunk (used before an event, and at
+// end-of-stream). The pending buffer at these points is bounded by the target
+// chunk size by construction, so flush carries the end-of-stream tail bytes
+// (< target).
 func (c *chunker) flush() error {
 	if len(c.buf) == 0 {
 		return nil
@@ -144,11 +200,12 @@ func (c *chunker) flush() error {
 
 // emitChunk copies pcm into a fresh AudioChunk and sends it. The copy is
 // required: the gRPC codec marshals asynchronously relative to the chunker
-// reusing c.buf, so the bytes must not be aliased.
+// reusing c.buf, so the bytes must not be aliased. Emitting PCM marks the
+// first-chunk rule satisfied.
 func (c *chunker) emitChunk(pcm []byte) error {
 	out := make([]byte, len(pcm))
 	copy(out, pcm)
-	c.flushed = true
+	c.pcmFlushed = true
 	return c.emit(&enginev1.AudioChunk{
 		Pcm:        out,
 		SampleRate: c.rate,
@@ -159,12 +216,12 @@ func (c *chunker) emitChunk(pcm []byte) error {
 
 // mark flushes pending PCM then emits a pure-event IndexMark chunk at the
 // current stream position (SPEC_V2 §2.4 causal order; §2.2 events sent
-// immediately, not deferred).
+// immediately, not deferred). A leading mark does not disable the first-chunk
+// early-flush rule for the first PCM that follows it.
 func (c *chunker) mark(name string) error {
 	if err := c.flush(); err != nil {
 		return err
 	}
-	c.flushed = true
 	return c.emit(&enginev1.AudioChunk{
 		Event: &enginev1.AudioChunk_Mark{Mark: &enginev1.IndexMark{Name: name}},
 	})
@@ -175,7 +232,6 @@ func (c *chunker) progress(percent uint32) error {
 	if err := c.flush(); err != nil {
 		return err
 	}
-	c.flushed = true
 	return c.emit(&enginev1.AudioChunk{
 		Event: &enginev1.AudioChunk_Progress{Progress: &enginev1.Progress{Percent: percent}},
 	})
