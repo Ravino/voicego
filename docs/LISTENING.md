@@ -353,6 +353,85 @@ wait
 Expect: first cuts within ~100ms of the second's SPEAK landing; second
 plays cleanly.
 
+**G — Safe PAUSE/RESUME (real in v2.2, ADR-0008).** Run only against the
+listening `voicegod` from §3 (verify its recorded PID is `build/voicegod`
+before starting; never signal the production service, never stop anything by
+process name). This script subscribes `pause`/`resume`/`cancel`/`end` per
+message and drives a long utterance:
+
+```bash
+cat > ~/listen_pause.py <<'PY'
+#!/usr/bin/env python3
+import os, socket, sys, threading, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(os.path.join(os.environ['XDG_RUNTIME_DIR'], 'voicego', 'voicego.sock'))
+f = s.makefile('rwb', buffering=0)
+def reader():
+    for raw in iter(f.readline, b''):
+        print('<<', raw.decode('ascii', 'replace').rstrip(), flush=True)
+threading.Thread(target=reader, daemon=True).start()
+def send(cmd): f.write((cmd + '\r\n').encode())
+send('HELLO')
+send('SET self NOTIFICATION pause on');  send('SET self NOTIFICATION resume on')
+send('SET self NOTIFICATION cancel on'); send('SET self NOTIFICATION end on')
+send('SET self OUTPUT_MODULE ' + sys.argv[1])
+send('SPEAK')
+f.write(b'This is a long utterance for the pause and resume check. It keeps going. And going. And going.\r\n.\r\n')
+time.sleep(0.6); send('PAUSE self')
+time.sleep(0.8); send('RESUME self')
+time.sleep(2.5); send('QUIT')
+PY
+chmod +x ~/listen_pause.py
+~/listen_pause.py espeak-ng   # repeat for the other engines
+```
+
+Expect: after `211 OK PAUSED` audio goes silent promptly and `704 PAUSED`
+arrives (prefix lines carry the message/client ids); after `212 OK RESUMED`
+audio continues from the pause position (not from the beginning), `705
+RESUMED` arrives, and the utterance ends with `702 END`. No underrun counter
+delta while paused. Also check:
+- `STOP self` while paused: active utterance ends with `703 CANCELED`, no
+  `705`, and the next queued/sent SPEAK starts (STOP clears the pause gate).
+- `CANCEL self` while paused: active and queued end `703`, gate cleared, next
+  SPEAK starts on a fresh worker.
+- Lease-hold (known limitation): with **two terminals**, pause client A
+  mid-utterance and start a client B SPEAK on the same output module; B's audio
+  waits until A resumes, is stopped, or is preempted by a higher priority
+  (`IMPORTANT` may cancel A with `703` after `704`, no `705`). This differs
+  from upstream speech-dispatcher and is documented in
+  [`WIRE_DIVERGENCES.md`](WIRE_DIVERGENCES.md) §3.
+- Notifications default off: without `SET self NOTIFICATION pause on` /
+  `resume on`, no `704`/`705` is emitted (only the `211`/`212` replies and
+  audio pause/resume).
+
+**H — F32LE / prewarm format check (synthetic, no-audible).** All shipped
+engines currently advertise `default_format = PCM_S16LE`, so use the stub
+engine configured for F32LE in an **isolated test daemon** under
+`/tmp/user/1000/voicego-test/` (own socket/pid, `null` sink; never the
+production paths):
+
+```bash
+mkdir -p /tmp/user/1000/voicego-test/f32le
+go build -o /tmp/user/1000/voicego-test/f32le/voicego-engine-stub ./cmd/voicego-engine-stub
+cat > /tmp/user/1000/voicego-test/f32le/stub.toml <<'TOML'
+mode = "silence"
+format = "f32le"
+sample_rate = 22050
+TOML
+# Add an enabled engine "stub" with load="eager", config=.../stub.toml,
+# plugin_dir=/tmp/user/1000/voicego-test/f32le and output_module="null"
+# to a test root config; then start the test daemon and send one SPEAK.
+```
+
+Expect: startup sink prewarm opens at the default engine's F32LE format (mono)
+without an `ErrFormatMismatch`/PCM violation, the SPEAK emits normal `701`/
+`702` events and completes silently (stub is silence), and logs contain no
+post-admission `703`/`502` failure or validation error. A failed F32LE check
+surfaces as a post-admission failure (`703` on text, id-carrying `502` on
+binary framing) or a sink format error in the log. For an audible check you
+need an engine that actually advertises/emits F32LE; the shipped real engines
+do not, so their audible acceptance remains S16LE.
+
 ---
 
 ## 6. Crash simulation
@@ -487,6 +566,9 @@ framing; no audio, no hang. Stop the listening voicegod with
 | Long silence on piper before first audio | piper per-sentence streaming; warmup hides cold-load | Either warmup didn't run (check boot log) or streaming gating regressed. |
 | First SPEAK on rhvoice/piper takes ~200ms / ~1s | 4.14 warmup moves cold-load to boot | Warmup did NOT run. Check boot log for `engine warmed engine=<name>`. If absent: WARN log says why. |
 | JACK idle-tail underrun warnings | Active gate is cleared before the trailing-period wait (Sprint 0) | Should be 0 on a clean utterance; a non-zero count indicates a regression or a real glitch. |
+| Pause does not go silent, restarts from the beginning, or reports an underrun | `PauseController` pauses ALSA/JACK, JACK freezes its ring without underrun accounting, and resume continues from the retained position (ADR-0008) | Sink pause path or lease pause regression; check `PAUSE`/sink logs and the sink's paused state. Host fallback (no `PauseController`) drains buffered audio then goes silent and holds the lease. |
+| Other client's speech never starts while another client is paused | Known limitation: a paused active lease holds the output module until resume/stop/cancel/preemption/device loss/shutdown (ADR-0008 §2.8) | Expected in v2.2, not a bug; see `WIRE_DIVERGENCES.md` §3. |
+| F32LE stream fails with a format/validation error | Sink adapters accept mono S16LE/F32LE and normalise F32LE to S16LE internally (ADR-0007) | Check the plugin emitted mono, positive-rate, frame-aligned F32LE with constant format (or that a test config actually selected `format = "f32le"`). |
 | Audible interleave when two clients SPEAK concurrently | The per-module Output Arbiter serialises device access through per-utterance leases (ADR-0001) | Regression in the arbiter lease/priority path or a sink caller bypassing the arbiter; check preemption/lease logs. |
 | Sound from internal speakers while the desktop plays on headphones | `device = "pipewire"` follows the WirePlumber default sink | ALSA `default` is pinned by `~/.asoundrc` (e.g. `plug:internal_duplex`); switch the include to `configs/outputs/alsa-pipewire.toml` and check `alsa backend opened device=pipewire`. |
 | voicegod links ANY TTS lib | The invariant | Build broke. Run `make verify-ldd`. |
@@ -498,16 +580,16 @@ framing; no audio, no hang. Stop the listening voicegod with
 One row per (engine, sink). Per scenario, mark `pass` / `fail` / `n/a`.
 On `fail`, the notes column records what was heard.
 
-| Engine | Sink | A short | B long | C rate | C pitch | C vol | D 5-seq | E switch | F cancel | Crash 1 | Crash→DEAD | Notes |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| espeak-ng | alsa  |   |   |   |   |   |   |   |   |   |   |   |
-| espeak-ng | jack2 |   |   |   |   |   |   |   |   |   |   |   |
-| rhvoice  | alsa  |   |   |   |   |   |   |   |   |   |   |   |
-| rhvoice  | jack2 |   |   |   |   |   |   |   |   |   |   |   |
-| piper    | alsa  |   |   |   |   |   |   |   |   |   |   |   |
-| piper    | jack2 |   |   |   |   |   |   |   |   |   |   |   |
-| espeak   | alsa  |   |   |   |   |   |   |   |   |   |   |   |
-| espeak   | jack2 |   |   |   |   |   |   |   |   |   |   |   |
+| Engine | Sink | A short | B long | C rate | C pitch | C vol | D 5-seq | E switch | F cancel | G pause/resume | Crash 1 | Crash→DEAD | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| espeak-ng | alsa  |   |   |   |   |   |   |   |   |   |   |   |   |
+| espeak-ng | jack2 |   |   |   |   |   |   |   |   |   |   |   |   |
+| rhvoice  | alsa  |   |   |   |   |   |   |   |   |   |   |   |   |
+| rhvoice  | jack2 |   |   |   |   |   |   |   |   |   |   |   |   |
+| piper    | alsa  |   |   |   |   |   |   |   |   |   |   |   |   |
+| piper    | jack2 |   |   |   |   |   |   |   |   |   |   |   |   |
+| espeak   | alsa  |   |   |   |   |   |   |   |   |   |   |   |   |
+| espeak   | jack2 |   |   |   |   |   |   |   |   |   |   |   |   |
 
 Boot-log sanity (one row per engine, at startup, not per sink):
 
@@ -537,8 +619,11 @@ Sink stack at run:  jackd PID ____________  (-dalsa -dhw:1 -r48000 -p1024 -n3)
 | Configuration schema | `docs/CONFIG.md` |
 | Wire + lifecycle spec | `docs/SPEC_V2.md` |
 | Per-engine details | `docs/ENGINES.md` |
-| Audio rationale (jackd/ALSA/aloop) | `.claude/CLAUDE.md` + `cmd/voicego-engine-piper/doc.go` |
+| Audio rationale (jackd/ALSA/aloop) | `docs/DEPLOYMENT.md` §4 + `cmd/voicego-engine-piper/doc.go` |
 | SSIP verb inventory | `SSIP_VERBS.md` (repo root) |
+| Wire divergences | `docs/WIRE_DIVERGENCES.md` |
+| PAUSE/RESUME decision | `docs/adr/0008-pause-resume-semantics.md` |
+| Engine plugin contract (PCM/F32LE) | `docs/PLUGIN_CONTRACT.md` §4 |
 | Sample root voicego.toml | `configs/voicego.toml.example` |
 | Sample ALSA sink config | `configs/outputs/alsa.toml` |
 | Sample ALSA PipeWire sink config | `configs/outputs/alsa-pipewire.toml` |
