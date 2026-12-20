@@ -220,3 +220,17 @@ func (e *dropBeginAndEndSink) OnIndexMark(id types.MessageID, name string) {
 func (e *dropBeginAndEndSink) OnError(id types.MessageID, err error) {
 	e.inner.OnError(id, err)
 }
+
+// PauseEventSink pass-through: pause/resume episodes are already deduplicated
+// per message by the worker's requestPauseState, so forwarding is enough.
+func (e *dropBeginAndEndSink) OnPause(id types.MessageID) {
+	if ps, ok := e.inner.(PauseEventSink); ok {
+		ps.OnPause(id)
+	}
+}
+
+func (e *dropBeginAndEndSink) OnResume(id types.MessageID) {
+	if ps, ok := e.inner.(PauseEventSink); ok {
+		ps.OnResume(id)
+	}
+}
