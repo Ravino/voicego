@@ -44,10 +44,13 @@ type Engine interface {
 	// the stream cleanly (EOF = synthesis complete).
 	Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink Sink) error
 
-	// Cancel cooperatively cancels the named in-flight utterance (SPEC_V2 §2.3),
-	// for engines advertising Capabilities.SupportsCancel. Engines without
-	// native cancel may return accepted=false and rely on the SDK's
-	// context-cancel path (the SDK cancels the Synthesize ctx regardless).
+	// Cancel cooperatively cancels the named in-flight utterance (SPEC_V2 §2.3).
+	// The host may call Cancel for ANY engine (it is always callable; the RPC
+	// is best-effort fire-and-forget, 500 ms); Capabilities.SupportsCancel is
+	// advisory metadata, not a gate. Engines without native cancel should
+	// return accepted=false safely (never block, never panic) and rely on the
+	// SDK's context-cancel path, which stops Synthesize regardless. Unknown,
+	// finished or already-cancelled utterance IDs return accepted=false.
 	Cancel(ctx context.Context, utteranceID string) (accepted bool, err error)
 
 	// Shutdown releases engine-owned resources (SPEC_V2 §3 graceful shutdown
@@ -66,8 +69,14 @@ type Sink interface {
 	// WritePCM appends raw little-endian PCM at the given rate/channels/format.
 	// The SDK chunker accumulates and flushes at the §2.2 target size; the
 	// engine may call it with arbitrary buffer sizes (espeak's variable
-	// callback buffers are re-chunked here). format/rate/channels ride every
-	// emitted chunk (§2.1) — they are authoritative per call.
+	// callback buffers are re-chunked here).
+	//
+	// v1.2 strict payload rules (ADR-0007 §2.5): a non-empty write MUST carry a
+	// known format (PCM_S16LE or PCM_F32LE), channels == 1 (mono), sampleRate > 0
+	// and a length that is a multiple of channels*bytesPerSample (2 or 4). One
+	// constant (sampleRate, channels, format) must be used for the whole
+	// Synthesize call; a mid-utterance change returns an error before anything
+	// is emitted. Empty writes are no-ops.
 	WritePCM(pcm []byte, sampleRate, channels uint32, format enginev1.PCMFormat) error
 
 	// Mark emits an IndexMark event at the current stream position (SPEC_V2
