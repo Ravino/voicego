@@ -1,16 +1,22 @@
 #!/bin/bash
 # run_real_headless_tests.sh — compile and run the real-tag sink unit tests
-# (alsa_real / jack_real) under hermetic conditions: ALSA software "null" PCM
-# only, no JACK server connection, live-device opt-ins explicitly unset.
+# (alsa_real / jack_real / pipewire_real) under hermetic conditions: ALSA
+# software "null" PCM only, no JACK server connection, no PipeWire daemon
+# connection, and every live-device opt-in explicitly unset.
 #
-# The tests themselves guard live hardware/JACK access behind
-# VOICEGO_ALSA_REAL_DEVICE and (VOICEGO_JACK_DUMMY_SERVER=1 +
-# JACK_DEFAULT_SERVER), but this script also unsets those variables so a stray
-# shell export can never make the gate contact the live audio stack.
+# The tests themselves guard live hardware/JACK/PipeWire access behind
+# VOICEGO_ALSA_REAL_DEVICE, (VOICEGO_JACK_DUMMY_SERVER=1 + JACK_DEFAULT_SERVER)
+# and VOICEGO_PIPEWIRE_REAL_LIVE (plus a non-default XDG_RUNTIME_DIR), but this
+# script also unsets those variables (and VOICEGO_PIPEWIRE_LIBRARY, a dlopen
+# test override) so a stray shell export can never make the gate contact the
+# live audio stack.
 #
-# The sink packages need native pkg-config libs (alsa, jack, samplerate); when
-# absent the suites are SKIPPED with an explicit message (like run_ctest.sh).
-# Set REAL_HEADLESS_STRICT=1 to make a skipped prerequisite suite fail (exit 3).
+# Each suite needs its own native prerequisite (see
+# scripts/check_native_prereqs.sh): ALSA/JACK need pkg-config
+# alsa/jack/samplerate; the PipeWire suite needs pkg-config libpipewire-0.3
+# headers (the library is dlopened at runtime). When a prerequisite is absent
+# that suite is SKIPPED with an explicit message (like run_ctest.sh). Set
+# REAL_HEADLESS_STRICT=1 to make a skipped prerequisite suite fail (exit 3).
 #
 # Exit codes:
 #   0  suites ran and passed (skips allowed unless REAL_HEADLESS_STRICT=1)
@@ -35,39 +41,54 @@ fi
 
 cd "${REPO}" || exit 2
 
-probe_out="$("${HERE}/check_native_prereqs.sh" sinks 2>&1)"
-probe_rc=$?
-if [ "${probe_rc}" -eq 3 ]; then
-    echo "SKIP: real-headless-tests: sink prerequisites missing on host; suites not run"
-    printf '%s\n' "${probe_out}" | sed 's/^/      /'
-    if [ "${STRICT}" = "1" ]; then
-        echo "real-headless-tests: FAIL (REAL_HEADLESS_STRICT=1): prerequisites missing" >&2
-        exit 3
-    fi
-    exit 0
-fi
-if [ "${probe_rc}" -ne 0 ]; then
-    echo "FATAL: real-headless-tests: prerequisite probe failed (rc=${probe_rc})" >&2
-    printf '%s\n' "${probe_out}" >&2
-    exit 2
-fi
-
+ran=0
+skipped=0
 failed=0
+probe_failed=0
+
 run_suite() {
-    local label=$1 tags=$2 pkg=$3
+    local label=$1 prereq=$2 tags=$3 pkg=$4
+    local out rc
+    out="$("${HERE}/check_native_prereqs.sh" "${prereq}" 2>&1)"
+    rc=$?
+    if [ "${rc}" -eq 3 ]; then
+        echo "SKIP: real-headless ${label}: prerequisite missing on host; suite not run"
+        printf '%s\n' "${out}" | sed 's/^/      /'
+        skipped=$((skipped + 1))
+        return 0
+    fi
+    if [ "${rc}" -ne 0 ]; then
+        echo "FATAL: real-headless ${label}: prerequisite probe failed (rc=${rc})" >&2
+        printf '%s\n' "${out}" >&2
+        probe_failed=1
+        return 0
+    fi
+
     echo "RUN:  real-headless ${label}: go test -count=1 -tags ${tags} ${pkg}"
-    if ! env -u VOICEGO_ALSA_REAL_DEVICE -u VOICEGO_JACK_DUMMY_SERVER -u JACK_DEFAULT_SERVER \
+    if ! env -u VOICEGO_ALSA_REAL_DEVICE -u VOICEGO_JACK_DUMMY_SERVER \
+        -u JACK_DEFAULT_SERVER -u VOICEGO_PIPEWIRE_REAL_LIVE \
+        -u VOICEGO_PIPEWIRE_LIBRARY \
         "${GO_BIN}" test -count=1 -tags "${tags}" "${pkg}"; then
         echo "FAIL: real-headless ${label}: go test failed" >&2
         failed=1
+        return 0
     fi
+    ran=$((ran + 1))
 }
 
-run_suite alsa alsa_real ./plugins/output/alsa
-run_suite jack2 jack_real ./plugins/output/jack2
+run_suite alsa sinks alsa_real ./plugins/output/alsa
+run_suite jack2 sinks jack_real ./plugins/output/jack2
+run_suite pipewire pipewire pipewire_real ./plugins/output/pipewire
 
+if [ "${probe_failed}" -ne 0 ]; then
+    exit 2
+fi
 if [ "${failed}" -ne 0 ]; then
     exit 1
 fi
-echo "real-headless-tests: passed"
+if [ "${skipped}" -gt 0 ] && [ "${STRICT}" = "1" ]; then
+    echo "real-headless-tests: FAIL (REAL_HEADLESS_STRICT=1): ${skipped} suite(s) skipped for missing native prerequisites" >&2
+    exit 3
+fi
+echo "real-headless-tests: ${ran} suite(s) ran, ${skipped} skipped"
 exit 0
