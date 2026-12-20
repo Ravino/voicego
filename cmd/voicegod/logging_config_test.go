@@ -9,6 +9,24 @@ import (
 	"voicego/internal/config"
 )
 
+func TestNewConfiguredLoggerCaseInsensitiveLogLevel(t *testing.T) {
+	var buf strings.Builder
+	logger, closer, err := newConfiguredLogger(&buf, config.ServerSection{
+		LogLevel:  "Debug",
+		LogFormat: config.LogFormatText,
+	})
+	if err != nil {
+		t.Fatalf("newConfiguredLogger: %v", err)
+	}
+	if closer != nil {
+		t.Fatal("closer non-nil for stderr logger")
+	}
+	logger.Debug("mixed-case-debug-line")
+	if !strings.Contains(buf.String(), "level=DEBUG") || !strings.Contains(buf.String(), "mixed-case-debug-line") {
+		t.Errorf("stderr output = %q, want DEBUG line for LogLevel %q", buf.String(), "Debug")
+	}
+}
+
 func TestNewConfiguredLoggerStderr(t *testing.T) {
 	var buf strings.Builder
 	logger, closer, err := newConfiguredLogger(&buf, config.ServerSection{
