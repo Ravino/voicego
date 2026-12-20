@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -80,10 +79,7 @@ func startSymbolIsolationHarness(t *testing.T) *symbolIsolationHarness {
 		{espeakSrc, "voicego-engine-espeak"},
 		{ngSrc, "voicego-engine-espeak-ng"},
 	} {
-		dst := filepath.Join(dir, p.name)
-		if err := os.Link(p.src, dst); err != nil {
-			copyFile(t, p.src, dst)
-		}
+		installPluginBinary(t, dir, p.src, p.name)
 	}
 
 	espeakCfg := writeStubTOML(t, `default_voice = "default"
