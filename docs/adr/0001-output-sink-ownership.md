@@ -1,15 +1,16 @@
 # ADR-0001: Output sink ownership and per-module output arbiter
 
-- **Status:** Accepted (implemented; Sprint 1 Output Arbiter landed)
+- **Status:** Accepted (implemented; Sprint 1 Output Arbiter landed; amended by ADR-0008 for pause/resume — scheduled v2.2)
 - **Date:** 2026-12-19
 - **Deciders:** architect (proposal for orchestrator/owner approval)
 - **Supersedes:** None
-- **Related:** ADR-0002 (bounded priority queue and preemption); ADR-0006 (optional sink device events and diagnostics); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-01, F-03, F-12, F-17, F-18 in `docs/reports/2026-12-19-architect-anamnesis.md`.
+- **Related:** ADR-0002 (bounded priority queue and preemption); ADR-0006 (optional sink device events and diagnostics); ADR-0008 (PAUSE/RESUME lease and sink semantics); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-01, F-03, F-12, F-17, F-18 in `docs/reports/2026-12-19-architect-anamnesis.md`.
 
 ## 0. Changelog
 
 - 2026-12-19 — Proposed. Defines the Sprint 0 stop-gap (per-module claim, claim-scoped terminal sink op, safe invalidate/close) and the Sprint 1 target (one Output Arbiter per output module owning the single sink handle and executing all device operations from one goroutine).
 - 2026-12-20 — Accepted; implementation status recorded. The per-module Output Arbiter landed in `internal/dispatch/arbiter*.go` (single device-executor goroutine, per-utterance leases, priority/aging ordering, IMPORTANT preemption with residual Cancel, close fencing, device-loss reopen and wedge containment); see `docs/ARCHITECTURE_V2.md` "Sink lifecycle". Later deviations from the original Sprint 1 sketch are documented there (e.g. `ErrSinkStuck` wire mapping is terminal `703` on text / id-carrying `502` on binary, not retriable `502`).
+- 2026-12-20 — Amendment (ADR-0008, implementation scheduled v2.2): the arbiter `Lease` interface gains `Pause(ctx)`/`Resume(ctx)` and `sinkLease` gains `paused`/`pauseApplied`; a paused lease remains the single active lease and holds the module. The device side is an optional `sink.PauseController` interface plus `Caps.Pausable` (additive public API); when a sink lacks the interface the arbiter holds the lease and stops writes without calling the sink. `handleWrite`/`handleDrain` reject while paused; preemption, cancellation, terminal state, device loss and lease release retain their existing authority over a paused lease. Also records that the implemented `Lease` already includes the `Wrote() bool` progress method absent from the original §2.1 sketch. Details, transitions and failure table: ADR-0008 §2.3/§2.5.
 
 ## 1. Context
 
