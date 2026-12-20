@@ -6,10 +6,11 @@ import (
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
-// sanitizedEnv returns base with systemd/activation variables and host
-// go-plugin/engine handshake overrides stripped, then appends extra (the
-// plugin magic cookie + VOICEGO_PLUGIN_CONFIG). Everything else (HOME, PATH,
-// TMPDIR, locale, XDG_*, INVOCATION_ID, audio env) is kept.
+// sanitizedEnv returns base with systemd/activation variables, host
+// go-plugin handshake overrides and VOICEGO_ENGINE_* control variables stripped,
+// then appends extra (the plugin magic cookie and, when the engine config is
+// non-empty, VOICEGO_PLUGIN_CONFIG). Everything else (HOME, PATH, TMPDIR,
+// locale, XDG_*, audio env) is kept.
 func sanitizedEnv(base []string, extra ...string) []string {
 	out := make([]string, 0, len(base)+len(extra))
 	for _, kv := range base {
@@ -43,6 +44,15 @@ var strippedEnvKeys = map[string]bool{
 
 func isStrippedEnvKey(key string) bool {
 	if strippedEnvKeys[key] {
+		return true
+	}
+	// VOICEGO_ENGINE_* are host→plugin control variables. The magic cookie
+	// (VOICEGO_ENGINE_PLUGIN) is stripped here and re-added with the contract
+	// value by the caller; VOICEGO_ENGINE_STANDALONE (and any future control
+	// variable) must never leak from the daemon's environment, otherwise a
+	// child would skip the go-plugin handshake and bind 127.0.0.1:7700
+	// (ADR-0007 §2.9).
+	if strings.HasPrefix(key, "VOICEGO_ENGINE_") {
 		return true
 	}
 	// go-plugin handshake variables (PLUGIN_UNIX_SOCKET_DIR, PLUGIN_MIN_PORT,
