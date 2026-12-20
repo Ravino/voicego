@@ -4,6 +4,7 @@
 #
 # Input stage layout (built by scripts/build_release.sh):
 #   <stage>/usr/bin/voicegod
+#   <stage>/usr/bin/voicego-plugin           (optional here; required in release)
 #   <stage>/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}
 #   <stage>/usr/libexec/voicego/lib/libsherpa-onnx-c-api.so*
 #   <stage>/usr/libexec/voicego/lib/libonnxruntime.so*
@@ -15,6 +16,9 @@
 #   configs/release/*            -> <stage>/etc/voicego/
 #   packaging/rootfs/*           -> <stage>/
 #   docs/INSTALL.md, LICENSE     -> <stage>/usr/share/doc/voicego/
+#   docs/{PLUGIN_CONTRACT,PLUGIN_DEV,PLUGIN_SDK,ENGINE_CONTRACT,SPEC_V2}.md
+#                                -> <stage>/usr/share/doc/voicego/
+#   examples/*                   -> <stage>/usr/share/doc/voicego/examples/
 #   packaging/licenses/*         -> <stage>/usr/share/doc/voicego/third-party/
 #   contrib/orca/*               -> <stage>/usr/share/doc/voicego/orca/
 #   contrib/systemd drop-ins     -> <stage>/usr/share/voicego/examples/systemd/
@@ -224,6 +228,16 @@ install -D -m 0644 "${ROOT}/docs/INSTALL.md" "${STAGE}/usr/share/doc/voicego/INS
 install -D -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/voicego/LICENSE"
 install -D -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/voicego/copyright"
 
+# Plugin/developer contract docs and example sources (v2.3). The source
+# snapshot tarball attached to releases lets external developers build
+# against the local `voicego` module offline (see docs/PLUGIN_DEV.md).
+for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
+    [ -f "${ROOT}/docs/${doc}" ] || die "missing developer doc: ${ROOT}/docs/${doc}"
+    install -D -m 0644 "${ROOT}/docs/${doc}" "${STAGE}/usr/share/doc/voicego/${doc}"
+done
+[ -f "${ROOT}/examples/README.md" ] || die "missing examples README: ${ROOT}/examples/README.md"
+copy_tree "${ROOT}/examples" "${STAGE}/usr/share/doc/voicego/examples" 0644
+
 # License texts/copyright notices for the bundled piper shared libraries
 # (Apache-2.0 sherpa-onnx, MIT ONNX Runtime).
 for f in "${ROOT}"/packaging/licenses/*; do
@@ -255,6 +269,14 @@ find "${STAGE}/usr/share" -type f -exec chmod 0644 {} + 2>/dev/null || true
 find "${STAGE}/usr/lib/systemd/user" -type d -exec chmod 0755 {} + 2>/dev/null || true
 find "${STAGE}/usr/lib/systemd/user" -type f -exec chmod 0644 {} + 2>/dev/null || true
 chmod 0755 "${STAGE}/usr/bin/voicegod"
+if [ -f "${STAGE}/usr/bin/voicego-plugin" ]; then
+    if [ ! -x "${STAGE}/usr/bin/voicego-plugin" ]; then
+        die "staged voicego-plugin is not executable: ${STAGE}/usr/bin/voicego-plugin"
+    fi
+    chmod 0755 "${STAGE}/usr/bin/voicego-plugin"
+else
+    warn "voicego-plugin binary is not staged (scripts/build_release.sh stages usr/bin/voicego-plugin in release builds)"
+fi
 find "${STAGE}/usr/libexec/voicego" -maxdepth 1 -type f -name 'voicego-engine-*' -exec chmod 0755 {} +
 if [ -d "${STAGE}/usr/libexec/voicego/lib" ]; then
     find "${STAGE}/usr/libexec/voicego/lib" -type d -exec chmod 0755 {} +
