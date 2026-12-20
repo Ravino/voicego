@@ -79,6 +79,19 @@ type stubBackend struct {
 	// "prepare ALSO fails" fatal-fallback path.
 	prepareFailsFromEBADFD bool
 
+	// Pause modeling (ADR-0008 §2.4): paused freezes the simulated playback
+	// clock (drainer leaves pending untouched and counts no underrun). The
+	// error knobs let tests drive the hardware-pause and drop fallback paths.
+	paused    bool
+	pauseErr  error
+	resumeErr error
+	dropErr   error
+
+	// capture, when true, appends accepted PCM to captured so adapter tests
+	// can compare the S16LE pipeline output of S16LE and F32LE inputs.
+	capture  bool
+	captured []byte
+
 	// recoverCalls counts how many times recover() succeeded.
 	recoverCalls atomic.Uint64
 	drainCalls   atomic.Uint64
@@ -186,9 +199,10 @@ func (b *stubBackend) drainer() {
 		select {
 		case <-t.C:
 			b.mu.Lock()
-			if b.stall {
-				// Device wedged: no playback progress. Leave pending
-				// as-is so avail never reaches bufferFrames.
+			if b.stall || b.paused {
+				// Device wedged or paused: no playback progress. Leave
+				// pending as-is so avail never reaches bufferFrames and no
+				// underrun is fabricated while paused.
 				b.mu.Unlock()
 				continue
 			}
@@ -253,6 +267,9 @@ func (b *stubBackend) writeFrames(data []byte, nFrames int) (int, error) {
 	accept := min(avail, nFrames)
 	if accept*bytesPerFrame(b.ach.Channels) > len(data) {
 		accept = len(data) / bytesPerFrame(b.ach.Channels)
+	}
+	if b.capture && accept > 0 {
+		b.captured = append(b.captured, data[:accept*bytesPerFrame(b.ach.Channels)]...)
 	}
 	b.pending += accept
 	b.pcmState = stubStateRunning
@@ -402,10 +419,42 @@ func (b *stubBackend) prepare() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pending = 0
+	b.paused = false
 	// snd_pcm_prepare returns the PCM to PREPARED (writable). This is the
 	// transition the reuse fix relies on: after a drain leaves SETUP, a
 	// prepare makes the device accept the next utterance's writei again.
 	b.pcmState = stubStatePrepared
+	return nil
+}
+
+// pause models snd_pcm_pause(pcm, 1): freeze the playback clock while keeping
+// pending/position intact. pauseErr lets tests model an unsupported driver and
+// exercise the writer's drop/re-arm fallback.
+func (b *stubBackend) pause() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrSinkClosed
+	}
+	if b.pauseErr != nil {
+		return b.pauseErr
+	}
+	b.paused = true
+	return nil
+}
+
+// resume models snd_pcm_pause(pcm, 0): unfreeze the clock at the retained
+// position. resumeErr models a driver resume failure (writer drops/re-arms).
+func (b *stubBackend) resume() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrSinkClosed
+	}
+	if b.resumeErr != nil {
+		return b.resumeErr
+	}
+	b.paused = false
 	return nil
 }
 
@@ -417,8 +466,12 @@ func (b *stubBackend) prepare() error {
 func (b *stubBackend) drop() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.dropErr != nil {
+		return b.dropErr
+	}
 	b.pending = 0
 	b.pcmState = stubStateSetup
+	b.paused = false
 	return nil
 }
 
@@ -522,6 +575,57 @@ func (b *stubBackend) framesAcceptedSinceDrain() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.framesSinceDrain
+}
+
+// setStubPauseErr / setStubResumeErr / setStubDropErr inject deterministic
+// backend errors for the pause/fallback tests. Test-only knobs.
+func setStubPauseErr(b *stubBackend, err error) {
+	b.mu.Lock()
+	b.pauseErr = err
+	b.mu.Unlock()
+}
+
+func setStubResumeErr(b *stubBackend, err error) {
+	b.mu.Lock()
+	b.resumeErr = err
+	b.mu.Unlock()
+}
+
+func setStubDropErr(b *stubBackend, err error) {
+	b.mu.Lock()
+	b.dropErr = err
+	b.mu.Unlock()
+}
+
+// stubPaused reports the stub PCM's hardware pause flag. Test-only helper.
+func stubPaused(b *stubBackend) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.paused
+}
+
+// setStubCapture enables/disables accepted-PCM capture (test-only knob).
+func setStubCapture(b *stubBackend, on bool) {
+	b.mu.Lock()
+	b.capture = on
+	if on {
+		b.captured = b.captured[:0]
+	}
+	b.mu.Unlock()
+}
+
+// stubCaptured returns a copy of the PCM stream captured by writeFrames.
+func stubCaptured(b *stubBackend) []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.captured...)
+}
+
+// stubPending returns the frames currently held in the stub's hardware buffer.
+func stubPending(b *stubBackend) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pending
 }
 
 // Stub-specific simulated errors. They are sentinel values local to the
