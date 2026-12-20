@@ -35,6 +35,8 @@ func TestSanitizedEnv(t *testing.T) {
 		"PLUGIN_PROTOCOL_VERSIONS=1",
 		enginev1.MagicCookieKey + "=stale",
 		enginev1.PluginConfigEnv + "=/stale.toml",
+		"VOICEGO_ENGINE_STANDALONE=1",
+		"VOICEGO_ENGINE_FUTURE_FLAG=1",
 		"LANG=C.UTF-8",
 		"bare-key",
 	}
