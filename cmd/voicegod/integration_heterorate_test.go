@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
@@ -93,10 +92,7 @@ func startHeteroRateHarness(t *testing.T) *heteroRateHarness {
 		{ngSrc, "voicego-engine-espeak-ng"},
 		{rhSrc, "voicego-engine-rhvoice"},
 	} {
-		dst := filepath.Join(dir, p.name)
-		if err := os.Link(p.src, dst); err != nil {
-			copyFile(t, p.src, dst)
-		}
+		installPluginBinary(t, dir, p.src, p.name)
 	}
 
 	ngCfg := writeStubTOML(t, `default_voice = "default"
