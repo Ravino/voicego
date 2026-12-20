@@ -1,5 +1,156 @@
 # voicego — Changelog
 
+## v2.2.0 — 2026-12-20
+
+Engine plugin contract 1.2 and developer tooling, real SSIP `PAUSE`/`RESUME`,
+strict mono PCM / F32LE acceptance, wired `strict` validation, and
+documentation reconciliation across the plugin, protocol and audio docs.
+
+- **Engine plugin contract MAJOR 1 / MINOR 2 frozen (ADR-0007).**
+  New normative [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md) and
+  developer guide [`docs/PLUGIN_DEV.md`](docs/PLUGIN_DEV.md). Within MAJOR 1
+  changes are additive-only; the effective minor is `min(host, plugin)`; raw
+  plugins advertising version 0/minor 0 are treated as protocol 1.0/minor 0;
+  MAJOR != 1 is rejected per engine (other engines load). Handshake identity
+  requires go-plugin `ProtocolVersion=1`, `AllowedProtocols=[ProtocolGRPC]`,
+  dispense key `engine`, cookie key `VOICEGO_ENGINE_PLUGIN` and value
+  `voicego-engine-v1-9f3c7a21`; plugin `EngineInfo.Name` must match the
+  `voicego-engine-<name>` binary suffix and the name pattern
+  `[A-Za-z0-9][A-Za-z0-9._-]*`. SDK `Version = "1.2.0"`; `Adapt` stamps
+  `protocol_version`/`protocol_minor`/`sdk_version` only when zero. Public
+  Go boundary for third-party engines is `pkg/api/engine/v1`,
+  `pkg/sdk/engine`, `pkg/sdk/engine/enginetest`, `pkg/api/types` (no
+  `voicego/internal/...`); out-of-tree modules use `require voicego v0.0.0` +
+  `replace voicego => ../..` (or `go.work`).
+- **Strict PCM and F32LE (ADR-0007).** Non-empty `AudioChunk.pcm` must use
+  `PCM_S16LE` or `PCM_F32LE`, be mono (`channels == 1`), have
+  `sample_rate > 0`, be frame-aligned (2/4 bytes), and keep a constant
+  `(sample_rate, channels, format)` per `Synthesize`; unknown enum values are
+  never coerced; event-only chunks may carry zero format fields. The SDK
+  validates before the wire and the host validates before the sink; violations
+  are post-admission failures (text `703 CANCELED`, binary id-carrying `502`).
+  ALSA/JACK sink adapters accept F32LE input and normalise to S16LE internally
+  (little-endian float32, NaN/±Inf → 0, clamp `[-1,1]`, round-to-nearest S16,
+  `-1 → -32768`, `+1 → +32767`, no dithering); unknown encodings/channels/rates
+  return `ErrFormatMismatch`; sink `achieved` reporting remains S16LE. Startup
+  sink prewarm opens at `sink_prewarm_rate_hz` and the default engine's
+  advertised mono `default_format` (S16LE or F32LE); only unknown/non-mono
+  formats skip prewarm (the discard/reopen mismatch path is retained).
+- **SDK 1.2.0 hardening.** Panic recovery in `Adapt` and server interceptors
+  returns `codes.Internal` and logs the stack at ERROR; `context.Canceled` /
+  `DeadlineExceeded` and gRPC status codes are mapped/preserved; engine errors
+  are truncated to at most 1024 bytes before crossing the wire. The chunker
+  flushes the first PCM chunk immediately (no timer; leading marks do not
+  delay it), accumulates subsequent PCM to ~20 ms, and returns an error on
+  invalid PCM or a mid-utterance format change. `ConfigPath`/`ConfigBytes`
+  return `ErrNoConfig` when the host omits `VOICEGO_PLUGIN_CONFIG`.
+  Standalone debugging is enabled by `VOICEGO_ENGINE_STANDALONE` or
+  `enginesdk.WithStandalone(addr)` (default `127.0.0.1:7700`); the SDK does
+  **not** parse a `--standalone` CLI flag. `debug_grpc` build tag enables
+  reflection.
+- **Plugin tooling and conformance.** New `cmd/voicego-plugin` CLI:
+  `init <name> [--dir] [--voicego] [--force]` scaffolds a nested external
+  module; `check <binary> [--config] [--json]` runs the conformance checks
+  (exit 0/1/2; `--json` emits `{ok, binary, config, errors}`). New
+  `pkg/sdk/engine/enginetest` kit (`CheckServer`, `CheckEngine`,
+  `CheckBinary`) for in-process/raw/binary catalog, validation, synthesis/PCM,
+  cancel and lifecycle checks. New `examples/external-engine/` nested module
+  (`example.com/voicego-engine-hello` with `replace ../..`, optional config and
+  `enginetest.CheckEngine`). `make plugin-contract` checks the public import
+  boundary, builds/tests the external example offline (`GOPROXY=off`) and runs
+  the CLI contract smoke; `make gate` now includes it. The CLI and example are
+  source-only and are not staged into release artifacts.
+- **Discovery, config and validation.** `[engines].plugin_dir` and per-engine
+  `config` are now optional; the host omits `VOICEGO_PLUGIN_CONFIG` when
+  `config` is empty (plugins read defaults via `ErrNoConfig`) and when set
+  checks only that the config path is a readable regular file. Discovery order:
+  `plugin_dir` (prepended), per-user `$XDG_DATA_HOME/voicego/plugins`
+  (fallback `$HOME/.local/share/voicego/plugins`, skipped when no usable
+  `HOME`), `/usr/local/libexec/voicego`, `/usr/libexec/voicego`; the resolved
+  binary and parent directory must not be group/world writable
+  (`mode & 0o022 == 0`, symlinks resolved). Same-directory duplicate name is
+  fatal (`ErrDuplicateInDir`); cross-directory shadowing logs WARN; unconfigured
+  binaries are never executed. Child env strips `LISTEN_*`,
+  `NOTIFY_SOCKET`, `WATCHDOG_*`, `VOICEGO_DAEMONIZED`, all `VOICEGO_ENGINE_*`
+  (including `VOICEGO_ENGINE_STANDALONE`), `PLUGIN_*` and the cookie/config,
+  then re-adds the cookie and optional config path; HOME/PATH/TMPDIR/locale/
+  XDG/audio are preserved. `validate = "warn"|"strict"` is fully wired:
+  `warn` excludes failing engines; `strict` makes eager boot failures
+  (including missing binaries) fatal, while lazy first-spawn failures log
+  ERROR and fail that SPEAK without taking the daemon down. Lazy specs are
+  preflighted at boot for binary discovery/config readability; zero available
+  engines is always fatal. `voicegod -lint` validates config, discovery and
+  boot without transports, force-validates lazy engines, reports WARN/ERROR per
+  policy (unconfigured binaries, shadowing and catalog violations are WARN;
+  permission, duplicate and default-engine mismatch problems are ERROR), and
+  exits non-zero only on ERROR.
+- **Eager boot warmup.** After an eager engine reaches READY at boot, the
+  supervisor sends one `Synthesize(Text="warmup", Voice="", utterance ID
+  "warmup-<name>")` and discards its PCM; failure logs WARN and leaves the
+  engine READY. Respawned and lazy engines are not warmed. Plugin authors must
+  tolerate this call (documented in `PLUGIN_CONTRACT.md` / `ENGINES.md`).
+- **Trust model and sinks.** Engine plugins are trusted native code running as
+  the daemon's user with no sandbox; only explicitly enabled config entries are
+  spawned. Sinks remain in-process; there are no dynamic sink plugins. The
+  sink API adds the optional additive `PauseController` interface and
+  `Caps.Pausable` metadata.
+- **Behavioural SSIP `PAUSE`/`RESUME` (ADR-0008).** Shared scope grammar
+  (`self`/`all`/positive client UID; unknown UID success no-op; `<= 0` `406`;
+  invalid `514`/legacy `410`; omitted scope `self`); replies `211 OK PAUSED` /
+  `212 OK RESUMED`; level-triggered per-client dispatcher pause gate persisted
+  until `RESUME`/`STOP`/`CANCEL`/disconnect/shutdown (`PAUSE all` affects live
+  sessions only; idempotent). Notification-gated advisory `704 PAUSED` /
+  `705 RESUMED` events per observed pause episode on started active messages;
+  queued/not-yet-begun messages park silently; coalesced fast PAUSE→RESUME
+  emits neither; STOP/CANCEL/preemption/device loss emit `703` and no `705`.
+  Workers abort pre-first-Write attempts via an attempt-scoped context and
+  retry on resume with attempt-unique utterance IDs (`u-<client>-<msg>-<attempt>`),
+  send best-effort engine cancel on pre-begin abort, suspend/reset
+  inter-chunk watchdogs, and stash racing chunks/EOF while paused. `STOP`
+  cancels active then clears the pause gate; `CANCEL` drains/retires and
+  deletes the gate. Sink `PauseController` (called from the single arbiter
+  executor): `null` no-op with `Caps.Pausable=true`; ALSA hardware
+  `snd_pcm_pause` with prompt `snd_pcm_drop` fallback and no paused underrun
+  counting; JACK RT atomic paused gate zeroes ports and freezes the ring/read
+  pointer with no underrun; host fallback holds the lease for sinks without
+  the interface. **Known limitation:** a paused in-audio utterance keeps its
+  output-arbiter lease (and its priority does not age), so other clients'
+  speech on the same output module waits until resume/stop/cancel/preemption/
+  device loss/shutdown; upstream speech-dispatcher can speak on the same
+  output while one client is paused. Pre-begin preemption/stop, device loss
+  and wedged Pause/Resume failure paths are contained (`ErrSinkStuck`,
+  terminal failure, handle reopen).
+- **BLOCK still deferred to v2.3 (ADR-0009); HISTORY minimal.** `BLOCK
+  BEGIN`/`BLOCK END` remain ack-only (`260`/`261`) in v2.2: no `330`/`331`/`332`
+  gating, no `GroupID`, no group-aware equal-priority preemption. The
+  implementation-ready v2.3 target contract is in ADR-0009. `HISTORY` remains
+  minimal: `HISTORY GET CLIENT_ID` only; bare/`GET` is `510`/`413`; other
+  sub-forms and `SET HISTORY` return `380`/`299`.
+- **Known deferred hardening.** Open items from the 2026-12-20 post-release
+  audit (shutdown-grace exit classification, TLS revoked-session reload/402
+  writer safety, text SSIP DATA total cap and catalog-reply escaping, stale
+  health-watcher crash guard, SIGHUP without mTLS, capability gating, and
+  remaining SSIP/CGo executor nits) are not fixed in v2.2 and are listed with
+  status in `docs/ROADMAP.md`.
+- **Documentation and tests.** New `docs/PLUGIN_CONTRACT.md` and
+  `docs/PLUGIN_DEV.md`; updated `docs/ARCHITECTURE_V2.md`,
+  `docs/ENGINE_CONTRACT.md`, `docs/PLUGIN_SDK.md`, `docs/IPC_PROTOCOL.md`,
+  `docs/CONFIG.md`, `docs/ENGINES.md`, `docs/INSTALL.md`, `docs/SPEC_V2.md`,
+  `README.md`, `examples/README.md`, `SSIP_VERBS.md`,
+  `docs/WIRE_DIVERGENCES.md`, `contrib/orca/README.md`, `docs/LISTENING.md`
+  (pause/resume scenario G, synthetic F32LE check, PID-scoped safety),
+  `docs/ROADMAP.md`, `docs/DEPLOYMENT.md`, `docs/MIGRATION.md`. Tests added in
+  the working tree cover strict PCM across dispatch and sinks, pause/resume in
+  server/dispatch/arbiter and the ALSA/JACK/null sinks, attempt-unique IDs,
+  plugin discovery/strict validation/permissions, SDK chunker/hardening/adapt,
+  the conformance kit, CLI and `--lint`; `make gate` includes
+  `plugin-contract`.
+
+> **Later note (v2.2.0):** the v2.1.0 `.hardened` unit is no
+> longer byte-identical to `voicegod.service`: it has the same unit directives
+> with a header comment explaining the legacy compatibility filename. Install
+> `voicegod.service`.
+
 ## v2.1.0 — 2026-12-20
 
 Release and packaging wave: prebuilt Linux artifacts (`.deb` and tarball with
@@ -139,7 +290,13 @@ conformance and engine parameters follow after this one.
   environment (systemd `LISTEN_*`/`NOTIFY_SOCKET`/`WATCHDOG_*`,
   `VOICEGO_DAEMONIZED`, the magic-cookie key, `VOICEGO_PLUGIN_CONFIG` and host
   `PLUGIN_*` removed) with go-plugin `SkipHostEnv=true` and a runner merge so
-  synthetic handshake keys override host values. go-plugin sockets live under
+  synthetic handshake keys override host values.
+
+  > **Later note (v2.2.0):** the host now also strips all
+  > `VOICEGO_ENGINE_*` (including `VOICEGO_ENGINE_STANDALONE`) and re-adds the
+  > cookie plus `VOICEGO_PLUGIN_CONFIG` only when the optional per-engine
+  > `config` is non-empty; HOME/PATH/TMPDIR/locale/XDG/audio are preserved. See
+  > the top v2.2 section. go-plugin sockets live under
   a per-daemon 0700 runtime directory (`$XDG_RUNTIME_DIR/voicego/plugins`, else
   `<tempdir>/voicego-<uid>/plugins`); an ownership lock scopes stale
   `plugin-dir*` reaping, and non-holding supervisors use isolated per-owner
@@ -183,6 +340,10 @@ conformance and engine parameters follow after this one.
   systemd-units` statically verify unit keys/paths and run in `make gate`.
   Live systemd/sandbox/socket-activation verification remains a `/live-test`
   follow-up (docs mark it pending).
+
+  > **Later note (v2.2.0):** `.hardened` is still a compatibility
+  > filename with the same unit directives, but it is no longer byte-identical:
+  > its header comment explains the legacy name. Install `voicegod.service`.
 - **Restart / session handoff non-goal (ADR-0005).** Full zero-downtime
   restart, live SSIP connection migration, session-state transfer and engine
   handoff are explicitly non-goals. Supported upgrade is socket activation
@@ -230,6 +391,10 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   terminal failures bypass the mask (safety exception, text `703`/binary
   id-carrying error). `pause`/`resume` bits are stored but no `704`/`705`
   events are emitted while PAUSE/RESUME are ack-only.
+
+  > **Later note (v2.2.0):** behavioural `PAUSE`/`RESUME` landed
+  > (ADR-0008); `704`/`705` are now emitted when the message's admission-time
+  > `pause`/`resume` notification bits are set. See the top v2.2 section.
 - **STOP vs CANCEL and scope grammar (G8/C-3).** `STOP`, `CANCEL`, `PAUSE`,
   `RESUME` and `SET` share the `self` / `all` / positive numeric client-UID
   scope parser (numeric tokens are never message ids; omitted scope on
@@ -263,6 +428,10 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   `249-<name>\t<language>\t<variant>` with `none` for empty fields, and still
   sends the `249` terminator on an empty match. Single-argument `X-VOICES`
   underscore tags remain unnormalized (use `en-US` or the two-argument form).
+
+  > **Later note (v2.2.0):** single-argument `X-VOICES` underscore
+  > tags are now normalized via the public language helpers (`en_US` is
+  > accepted like `en-US`). See the top v2.2 section.
 - **Engine parameter wave — ProtocolMinor 2 (G2–G6, G13).** `SynthRequest`
   gains fields 11–14 (`pitch_range`, `cap_let_recogn`, `voice_type`,
   `kind: UtteranceKind` for SPEAK/CHAR/KEY/SOUND_ICON) and `Capabilities` gains
@@ -287,6 +456,11 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   remain ack-only; behavioural `PAUSE`/`RESUME` and `704`/`705` events (G9)
   remain ack-only; full `HISTORY` operations return `380`/`299`. Equal-priority
   `TEXT`/`NOTIFICATION` preemption stays gated on `BLOCK` grouping.
+
+  > **Later note (v2.2.0):** behavioural `PAUSE`/`RESUME` and
+  > `704`/`705` events are implemented (ADR-0008); `BLOCK` remains ack-only
+  > and is deferred to v2.3 (ADR-0009); `HISTORY` remains minimal
+  > (`HISTORY GET CLIENT_ID` only). See the top v2.2 section.
 
 ## v2.1.0 (2026-12-20) — testing, CI and final polish
 
@@ -348,6 +522,12 @@ parameter wave (G2–G6/G13). Detailed wire mapping in
   late-open cap like a lazy timeout. Shutdown/cancellation-aborted prewarms
   are not counted as failures. Automatic re-prewarm after device loss is
   deferred.
+
+  > **Later note (v2.2.0):** startup prewarm now opens at the
+  > default engine's advertised mono `default_format` (S16LE or F32LE); only
+  > unknown or non-mono formats skip prewarm. F32LE is accepted end-to-end by
+  > the ALSA/JACK sink adapters and normalised to S16LE internally. See the top
+  > v2.2 section.
 - **Split latency clocks and audio-health telemetry.** New histograms
   `voicegod_request_synth_start_seconds` (enqueue → first non-empty engine
   PCM), `voicegod_request_synth_rpc_seconds` (`Synthesize` call → first PCM),
