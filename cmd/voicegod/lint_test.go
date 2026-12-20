@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,7 @@ import (
 
 	"voicego/internal/config"
 	enginehost "voicego/internal/plugin"
+	enginev1 "voicego/pkg/api/engine/v1"
 )
 
 // TestLint_ValidConfig: voicegod.toml with one enabled stub engine + null
@@ -129,14 +133,20 @@ load = "eager"
 // --------------------------------------------------------------------
 
 type lintFixture struct {
-	rootPath string
+	rootPath  string
+	pluginDir string
 }
 
 type lintFixtureOpts struct {
 	engineName      string
-	engineTOMLBody  string // "" → no per-engine config file written
-	defEngine       string // [defaults].engine
-	defOutputModule string // [defaults].output_module
+	engineTOMLBody  string          // "" → no per-engine config file written
+	defEngine       string          // [defaults].engine
+	defOutputModule string          // [defaults].output_module
+	noPluginDir     bool            // omit [engines].plugin_dir
+	noConfig        bool            // omit [[engines.engine]].config
+	load            enginehost.Load // zero => LoadEager
+	validate        string          // optional validate token ("warn"/"strict")
+	extraEngineTOML string          // appended after the primary [[engines.engine]] block
 }
 
 // setupLintFixture lays a minimal stub-backed voicegod.toml + null sink
@@ -146,9 +156,10 @@ type lintFixtureOpts struct {
 func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 	t.Helper()
 
+	load := opts.load
 	pluginDir := pluginDirFor(t, stubEngineSpec{
 		name: opts.engineName,
-		load: enginehost.LoadEager,
+		load: load,
 	})
 
 	// Every enabled engine needs a readable config file under the strict
@@ -173,19 +184,33 @@ func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 	b.WriteString("queue_size = 8\n\n")
 	b.WriteString("[transports.unix]\n")
 	b.WriteString("enabled = true\n")
-	b.WriteString("path = \"" + filepath.Join(rootDir, "voicego.sock") + "\"\n\n")
+	b.WriteString("path = \"" + shortSocketPath(t, "lint") + "\"\n\n")
 	b.WriteString("[defaults]\n")
 	b.WriteString("engine = \"" + opts.defEngine + "\"\n")
 	b.WriteString("language = \"en\"\n")
 	b.WriteString("voice = \"default\"\n")
 	b.WriteString("output_module = \"" + opts.defOutputModule + "\"\n\n")
 	b.WriteString("[engines]\n")
-	b.WriteString("plugin_dir = \"" + pluginDir + "\"\n\n")
-	b.WriteString("[[engines.engine]]\n")
+	if !opts.noPluginDir {
+		b.WriteString("plugin_dir = \"" + pluginDir + "\"\n")
+	}
+	b.WriteString("\n[[engines.engine]]\n")
 	b.WriteString("name = \"" + opts.engineName + "\"\n")
 	b.WriteString("enabled = true\n")
-	b.WriteString("load = \"eager\"\n")
-	b.WriteString("config = \"" + engineCfgPath + "\"\n")
+	if load == enginehost.LoadLazy {
+		b.WriteString("load = \"lazy\"\n")
+	} else {
+		b.WriteString("load = \"eager\"\n")
+	}
+	if opts.validate != "" {
+		b.WriteString("validate = \"" + opts.validate + "\"\n")
+	}
+	if !opts.noConfig {
+		b.WriteString("config = \"" + engineCfgPath + "\"\n")
+	}
+	if opts.extraEngineTOML != "" {
+		b.WriteString(opts.extraEngineTOML)
+	}
 	b.WriteString("\n[[include.output]]\n")
 	b.WriteString("path = \"" + sinkPath + "\"\n")
 
@@ -193,7 +218,7 @@ func setupLintFixture(t *testing.T, opts lintFixtureOpts) lintFixture {
 	if err := os.WriteFile(rootPath, []byte(b.String()), 0o600); err != nil {
 		t.Fatalf("write root toml: %v", err)
 	}
-	return lintFixture{rootPath: rootPath}
+	return lintFixture{rootPath: rootPath, pluginDir: pluginDir}
 }
 
 // TestLint_ClaimsActivationBeforeBoot verifies --lint runs the same socket
@@ -236,7 +261,7 @@ queue_size = 8
 
 [transports.unix]
 enabled = true
-path = "` + filepath.Join(rootDir, "voicego.sock") + `"
+path = "` + shortSocketPath(t, "excluded") + `"
 
 [defaults]
 engine = "bad"
@@ -287,5 +312,247 @@ path = "` + sinkPath + `"
 	err := lintConfig(rootPath)
 	if err == nil || !strings.Contains(err.Error(), "validate config") {
 		t.Fatalf("lintConfig with unknown default engine = %v, want config validation error", err)
+	}
+}
+
+func captureLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return logger, &buf
+}
+
+// TestLint_OptionalPluginDirAndConfig: plugin_dir may be omitted (per-user
+// default search path is used) and per-engine config may be omitted
+// (VOICEGO_PLUGIN_CONFIG absent → plugin defaults).
+func TestLint_OptionalPluginDirAndConfig(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		noPluginDir:     true,
+		noConfig:        true,
+	})
+	// Put the engine binary in the per-user default search directory.
+	xdg, err := os.MkdirTemp("", "vg-xdg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(xdg) })
+	if err := os.Chmod(xdg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	voicegoDir := filepath.Join(xdg, "voicego")
+	userPlugins := filepath.Join(voicegoDir, "plugins")
+	if err := os.MkdirAll(userPlugins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(voicegoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installPluginBinary(t, userPlugins, filepath.Join(f.pluginDir, "voicego-engine-stubeng"), "voicego-engine-stubeng")
+	t.Setenv("XDG_DATA_HOME", xdg)
+
+	logger, buf := captureLogger()
+	if err := lintConfigWithLogger(f.rootPath, logger); err != nil {
+		t.Fatalf("lint with optional plugin_dir/config failed: %v\nlogs:\n%s", err, buf.String())
+	}
+}
+
+func TestLint_StrictEagerFailureIsError(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		engineTOMLBody:  "mode = \"validate_fail\"\n",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		validate:        "strict",
+	})
+	err := lintConfig(f.rootPath)
+	if err == nil || !strings.Contains(err.Error(), "validate=strict") {
+		t.Fatalf("lint err = %v, want validate=strict error", err)
+	}
+}
+
+func TestLint_StrictLazyFailureForcedAndError(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		engineTOMLBody:  "mode = \"validate_fail\"\n",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		load:            enginehost.LoadLazy,
+		validate:        "strict",
+	})
+	err := lintConfig(f.rootPath)
+	if err == nil || !strings.Contains(err.Error(), "validate=strict") {
+		t.Fatalf("lint err = %v, want forced lazy strict error", err)
+	}
+}
+
+func TestLint_WarnLazyFailureWarnsNotFails(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		engineTOMLBody:  "mode = \"validate_fail\"\n",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		load:            enginehost.LoadLazy,
+		validate:        "warn",
+	})
+	logger, buf := captureLogger()
+	if err := lintConfigWithLogger(f.rootPath, logger); err != nil {
+		t.Fatalf("warn-mode lazy failure should not fail lint: %v\nlogs:\n%s", err, buf.String())
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "warn-excluded") {
+		t.Errorf("lazy failure not reported as warn-excluded:\n%s", logs)
+	}
+}
+
+func TestLint_StrictMissingBinaryIsError(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		extraEngineTOML: "\n[[engines.engine]]\nname = \"ghost\"\nenabled = true\nvalidate = \"strict\"\n",
+	})
+	err := lintConfig(f.rootPath)
+	if err == nil || !strings.Contains(err.Error(), "validate=strict") || !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("lint err = %v, want strict missing-binary error naming ghost", err)
+	}
+}
+
+func TestLint_WarnMissingBinaryWarnsNotFails(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+		extraEngineTOML: "\n[[engines.engine]]\nname = \"ghost\"\nenabled = true\nvalidate = \"warn\"\n",
+	})
+	logger, buf := captureLogger()
+	if err := lintConfigWithLogger(f.rootPath, logger); err != nil {
+		t.Fatalf("warn-mode missing binary should not fail lint: %v\nlogs:\n%s", err, buf.String())
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "enabled engine binary not found") || !strings.Contains(logs, "ghost") {
+		t.Errorf("missing-binary warning not logged:\n%s", logs)
+	}
+}
+
+func TestLint_PermissionErrorFatal(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+	})
+	unsafe := filepath.Join(f.pluginDir, "voicego-engine-unsafe")
+	if err := os.WriteFile(unsafe, []byte("#!/bin/true\n"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafe, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	err := lintConfig(f.rootPath)
+	if err == nil || !strings.Contains(err.Error(), "group/world writable") || !strings.Contains(err.Error(), unsafe) {
+		t.Fatalf("lint err = %v, want permission ERROR naming %s", err, unsafe)
+	}
+}
+
+func TestLint_ShadowWarning(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+	})
+	xdg, err := os.MkdirTemp("", "vg-xdg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(xdg) })
+	if err := os.Chmod(xdg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	voicegoDir := filepath.Join(xdg, "voicego")
+	userPlugins := filepath.Join(voicegoDir, "plugins")
+	if err := os.MkdirAll(userPlugins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(voicegoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installPluginBinary(t, userPlugins, filepath.Join(f.pluginDir, "voicego-engine-stubeng"), "voicego-engine-stubeng")
+	t.Setenv("XDG_DATA_HOME", xdg)
+
+	logger, buf := captureLogger()
+	if err := lintConfigWithLogger(f.rootPath, logger); err != nil {
+		t.Fatalf("shadow warning should not fail lint: %v\nlogs:\n%s", err, buf.String())
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "shadowed by earlier search dir") ||
+		!strings.Contains(logs, filepath.Join(userPlugins, "voicego-engine-stubeng")) {
+		t.Errorf("shadow warning missing:\n%s", logs)
+	}
+}
+
+func TestLint_UnconfiguredBinaryWarnedAndNeverSpawned(t *testing.T) {
+	f := setupLintFixture(t, lintFixtureOpts{
+		engineName:      "stubeng",
+		defEngine:       "stubeng",
+		defOutputModule: "null",
+	})
+	marker := filepath.Join(t.TempDir(), "spawned.marker")
+	script := filepath.Join(f.pluginDir, "voicego-engine-unconf")
+	body := fmt.Sprintf("#!/bin/sh\necho spawned > %q\nexit 1\n", marker)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logger, buf := captureLogger()
+	if err := lintConfigWithLogger(f.rootPath, logger); err != nil {
+		t.Fatalf("unconfigured discovered binary should not fail lint: %v\nlogs:\n%s", err, buf.String())
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("unconfigured engine binary was executed by lint")
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "not configured/enabled") ||
+		!strings.Contains(logs, "engine=unconf") ||
+		!strings.Contains(logs, "[[engines.engine]]") {
+		t.Errorf("unconfigured warning/snippet missing:\n%s", logs)
+	}
+}
+
+func TestLintCatalogContractWarnings(t *testing.T) {
+	logger, buf := captureLogger()
+	cat := &enginehost.Catalog{
+		Languages: []*enginev1.Language{
+			{Code: ""},
+			{Code: "en-US"},
+			{Code: "en-us"},
+			{Code: "bad/tag"},
+		},
+		Voices: []*enginev1.Voice{
+			{Name: "", Language: "en-US"},
+			{Name: "v", Language: "en-US"},
+			{Name: "v", Language: "en-US"},
+			{Name: "v2", Language: ""},
+			{Name: "v3", Language: "fr-FR"},
+			{Name: "v4", Language: "bad/tag"},
+		},
+	}
+	lintCatalogContract("eng", cat, logger)
+	logs := buf.String()
+	for _, want := range []string{
+		"catalog language has empty code",
+		"catalog language tag is malformed",
+		"duplicate catalog language code after normalization",
+		"catalog voice has empty name",
+		"duplicate catalog voice name",
+		"catalog voice has empty language",
+		"catalog voice language is not present in ListLanguages",
+		"catalog voice language tag is malformed",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("catalog warning %q missing:\n%s", want, logs)
+		}
 	}
 }
