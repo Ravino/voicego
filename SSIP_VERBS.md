@@ -2,11 +2,12 @@
 
 Operator/developer inventory of the verbs, arguments, reply codes and verified
 wire behaviour accepted by `voicegod` after the server-side SSIP conformance
-wave (2026-12-19). Source of truth is the code under `internal/server/`,
-`internal/ssip/`, `internal/dispatch/`, `internal/types/`, `internal/plugin/`
-and `internal/config/`. Engine-side proto/parameter items (pitch_range
-plumbing, structural CHAR/KEY/SOUND_ICON kinds, BLOCK grouping, PAUSE/RESUME)
-remain follow-ups listed at the end.
+wave (2026-12-19) and the v2.2 release (2026-12-20). Source of truth is the
+code under `internal/server/`, `internal/ssip/`, `internal/dispatch/`,
+`internal/types/`, `internal/plugin/` and `internal/config/`. Behavioural
+`PAUSE`/`RESUME` landed in v2.2 (ADR-0008); `BLOCK` grouping is deferred to
+v2.3 (ADR-0009); `HISTORY` remains minimal. Remaining follow-ups are listed at
+the end.
 
 ## 1. Shape
 
@@ -25,7 +26,10 @@ remain follow-ups listed at the end.
 - **Dispatch:** one worker goroutine per `(client, engine, voice)` triple with
   the bounded 5-lane priority queue from ADR-0002; independent triples run
   concurrently. Events are `700 INDEX_MARK`, `701 BEGIN`, `702 END`,
-  `703 CANCELED` (plus defined-but-not-yet-emitted `704`/`705`).
+  `703 CANCELED`, `704 PAUSED` and `705 RESUMED` (the latter two are
+  notification-gated and emitted only for an observed pause episode on a
+  started active message; see §5). Engine session PCM is strictly mono S16LE
+  or F32LE (v2.2, ADR-0007); see `docs/PLUGIN_CONTRACT.md` §4.
 - **Reply-code profile:** `[ssip] reply_code_profile = "upstream"` (default) or
   `"legacy"` (deprecated voicego 4xx family). Codes in the tables below are
   canonical/upstream; legacy mappings and the full profile table are in
@@ -62,13 +66,13 @@ of the command; sessions created later start from `[defaults]`.
 | `HELLO` | none | `200 OK HELLO` | — | Stateless ack. |
 | `SPEAK` | data block follows | `230 OK RECEIVING DATA`, then `225-<id>` / `225 OK MESSAGE QUEUED` on admission | Zero-byte payload: `230` then `227 OK MESSAGE CANCELED` (no `225`, no events). Missing/pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (no `225`). Post-admission failure: text `703 CANCELED` event; binary id-carrying `502`/`503` (see `WIRE_DIVERGENCES.md` §4) | Reads payload, captures session settings + notification mask snapshot, resolves engine/voice/language via the engine catalog, enqueues; `225` is queued under admission lock before any event. Empty payload is answered `227` after `230`. |
 | `CHAR` / `KEY` / `SOUND_ICON` | first arg only (raw token) | `225-<id>` / `225 OK MESSAGE QUEUED` | Missing arg: `510 ERR MISSING PARAMETER` (legacy `411 ERR BAD SYNTAX`); invalid UTF-8: `501 ERR INVALID ENCODING`; pre-admission enqueue failure as SPEAK; post-admission failure as SPEAK | Plain-text lane (`SSML` forced off); `CHAR`/`KEY` map `space` → `" "`; carries `Request.Kind` (proto `UtteranceKind`) to the engine: espeak/espeak-ng emit upstream `tts:char`/`tts:key`/`<audio>` markup, RHVoice/piper speak the mapped token or icon name. |
-| `STOP [scope]` | optional scope | `210 OK STOPPED` | `514`/`410` invalid token; `406` numeric `<=0` | Cancels only the currently active request(s) of matching clients/triples (`703`). Queued requests and workers remain; queued work runs after the active request unwinds. Active `703` may arrive before or after `210` on the issuing client. |
-| `CANCEL [scope]` | optional scope | `213 OK CANCELED` | `514`/`410` invalid token; `406` numeric `<=0` | Retires matching workers: drains queued requests with `703` (no `701`), cancels active requests (`703`). Next SPEAK gets a fresh worker. |
-| `PAUSE [scope]` / `RESUME [scope]` | optional scope (parsed) | `211 OK PAUSED` / `212 OK RESUMED` | `514`/`410` invalid token; `406` numeric `<=0` | Ack only; no behavioural pause/resume and no `704`/`705` events yet (G9 follow-up). Notification `pause`/`resume` bits are accepted and stored. |
-| `BLOCK BEGIN` / `BLOCK END` | none | `260 OK INSIDE BLOCK` / `261 OK OUTSIDE BLOCK` | Missing sub-form: `510`/`413`; unknown: `514`/`410` | Ack only; no block grouping or `332` in-block error gating yet (G7 follow-up). |
-| `HISTORY GET CLIENT_ID` | none | `245-<client_id>` / `245 OK CLIENT ID SENT` | — | Stable numeric client UID used by libspeechd/Python handshake and numeric scopes. |
+| `STOP [scope]` | optional scope | `210 OK STOPPED` | `514`/`410` invalid token; `406` numeric `<=0` | Cancels only the currently active request(s) of matching clients/triples (`703`). Queued requests and workers remain; queued work runs after the active request unwinds. Active `703` may arrive before or after `210` on the issuing client. Also clears the target client(s)' pause gate after cancelling active requests (ADR-0008; a paused active message ends `703`, never `705`; queued messages survive and start after the gate clears). |
+| `CANCEL [scope]` | optional scope | `213 OK CANCELED` | `514`/`410` invalid token; `406` numeric `<=0` | Retires matching workers: drains queued requests with `703` (no `701`), cancels active requests (`703`), and clears/deletes the target client(s)' pause gate. Next SPEAK gets a fresh worker and (unless separately paused) runs unpaused. |
+| `PAUSE [scope]` / `RESUME [scope]` | optional scope | `211 OK PAUSED` / `212 OK RESUMED` | `514`/`410` invalid token; `406` numeric `<=0`; unknown positive UID is a success no-op | Real pause/resume (ADR-0008, implemented in v2.2): sets/clears a level-triggered per-client gate in the dispatcher. `PAUSE self` with no active message still holds that client's later SPEAKs until `RESUME`; `PAUSE all` affects live sessions only (sessions created later start unpaused); duplicate PAUSE/RESUME is idempotent. Pending requests stay queued without events; a started active message gets `704` on an observed pause and `705` on resume (notification-gated), while a not-yet-begun message parks silently and starts on resume. `704`/`705` are advisory; reply-vs-event order with `211`/`212` is unspecified. While paused in audio, the sink lease is paused via `PauseController` (host fallback holds the lease); a paused active lease continues to hold the output module until resume/stop/cancel/preemption/device loss/shutdown (documented limitation). `STOP`/`CANCEL` clear the gate; cancelling a paused message emits `703` (never `705`). |
+| `BLOCK BEGIN` / `BLOCK END` | none | `260 OK INSIDE BLOCK` / `261 OK OUTSIDE BLOCK` | Missing sub-form: `510`/`413`; unknown: `514`/`410` | Ack only in v2.2: no block grouping, no `330`/`331`/`332` gating, no `GroupID`, no group-aware equal-priority preemption. Deferred to v2.3 (ADR-0009; see `docs/WIRE_DIVERGENCES.md`). |
+| `HISTORY GET CLIENT_ID` | none | `245-<client_id>` / `245 OK CLIENT ID SENT` | — | Stable numeric client UID used by libspeechd/Python handshake and numeric scopes. Minimal history surface. |
 | `HISTORY` (bare or `GET` without sub-verb) | — | — | `510 ERR MISSING PARAMETER` (legacy `413`) | Malformed HISTORY. |
-| `HISTORY <other>` | any other sub-form (`GET LAST`, `GET CLIENT_LIST`, `SORT`, etc.) | — | `380 ERR NOT YET IMPLEMENTED` (legacy `299 OK BUT NOT IMPLEMENTED`) | Full history remains a follow-up. |
+| `HISTORY <other>` | any other sub-form (`GET LAST`, `GET CLIENT_LIST`, `SORT`, etc.) | — | `380 ERR NOT YET IMPLEMENTED` (legacy `299 OK BUT NOT IMPLEMENTED`) | Full history store/operations remain unimplemented. `SET self HISTORY <value>` also returns `380`/`299`. |
 | `LIST OUTPUT_MODULES` / `LIST MODULES` | none | `250-<name>` lines + `250 OK MODULE LIST SENT` | — | Enabled, non-excluded engines in sorted order (lazy/dead included). |
 | `LIST LANGUAGES` | none | `247-<canonical-code> <name>` lines + `247 OK LANGUAGE LIST SENT` | No current catalog: `514`/`410` with hint | Current engine's languages; name defaults to canonical code. 247 is voicego's free-slot code. |
 | `LIST VOICES` | none | 8 continuation lines + `249 OK VOICE LIST SENT` | — | Fixed symbolic types: `MALE1..FEMALE3`, `CHILD_MALE`, `CHILD_FEMALE`. |
@@ -135,20 +139,31 @@ a later `off` does not suppress events for an already-queued message.
 Emission is gated per bit:
 
 - `701 BEGIN` (begin), `700 INDEX_MARK` (index_marks, text sanitized and capped
-  at 256 runes), `702 END` (end), `703 CANCELED` (cancel).
-- `pause`/`resume` bits are stored but `704`/`705` are not emitted while
-  PAUSE/RESUME are ack-only.
+  at 256 runes), `702 END` (end), `703 CANCELED` (cancel), `704 PAUSED`
+  (pause), `705 RESUMED` (resume).
+- `704`/`705` are emitted only when the message's admission snapshot has the
+  matching `pause`/`resume` notification bit set (both default off). `704` is
+  emitted once per observed pause episode of a started active message (one
+  that crossed the BEGIN transition, even if `701` was suppressed by the mask);
+  a matching `705` is emitted on resume. A queued or active-but-not-yet-begun
+  message parks with no `704`/`705`. Fast PAUSE→RESUME coalescing before the
+  worker observes the pause emits neither. A message paused then cancelled/
+  stopped/preempted/terminated emits no `705` after its terminal. `704`/`705`
+  are advisory like `701`/`700`.
 - Terminal failures (`OnError`) bypass the mask: text sessions get
   `703 CANCELED` (critical event), binary sessions get the id-carrying `502`/
   `503` multi-line reply. Cancellation `703` from `STOP`/`CANCEL`/preemption
   obeys the message's `cancel` bit.
 
 Ordering on the wire: `225` precedes every event for that message; after
-`225`, at most one `701`, `700` marks in chunk order, and exactly one terminal
-(`702`, `703`, or binary 5xx). Cancelled inputs never emit `702`; a request
-cancelled before first audio never emits `701`. Queued victims' `703` is
-queued before the `210`/`213` reply; active requests' `703` is asynchronous
-and may appear before or after that reply. A normal `SPEAK` batch is
+`225`, at most one `701`, `700` marks in chunk order, optional `704`/`705`
+pause episodes, and exactly one terminal (`702`, `703`, or binary 5xx). Within
+an episode the order is `704` before `705` before the terminal; when paused
+then cancelled, `704` precedes `703`. No event follows a terminal. Cancelled
+inputs never emit `702`; a request cancelled before first audio never emits
+`701`. Queued victims' `703` is queued before the `210`/`213` reply; active
+requests' `703` is asynchronous and may appear before or after that reply.
+`211`/`212` vs `704`/`705` order is unspecified. A normal `SPEAK` batch is
 pipelined per the ADR-0002 queue and 225 barrier.
 
 ## 6. X- extension verbs
@@ -175,7 +190,7 @@ tls=<bool>` per bound transport, `mtls: <bool>`, one `engine: <name>`, and one
 ## 7. Reply-stream hardening and writer drops
 
 - Replies (`reply`/`replyMulti`, including `225`) and terminal frames (`702`,
-  `703`, binary 5xx) are **critical**. `700`/`701` are advisory. A full
+  `703`, binary 5xx) are **critical**. `700`/`701`/`704`/`705` are advisory. A full
   512-slot writer channel drops advisory frames with counters/logs; a dropped
   critical frame poisons the session (writer gate closed, up to 100 ms drain,
   then context cancel and connection close so the client observes EOF).
@@ -210,11 +225,20 @@ tls=<bool>` per bound transport, `mtls: <bool>`, one `engine: <name>`, and one
   once for pitch range; piper accepts them as no-ops with once-per-process
   WARNs except CHAR/KEY token mapping and language-default voice selection.
   See `docs/WIRE_DIVERGENCES.md` §7.1 for the support matrix.
-- `BLOCK` grouping and `332` in-block error gating (G7) are deferred; BEGIN/END
-  are ack-only.
-- `PAUSE`/`RESUME` behavioural pause and `704`/`705` events (G9) are deferred;
-  scope parsing and acks are implemented.
+- `PAUSE`/`RESUME` is implemented in v2.2 (ADR-0008) with the paused-lease
+  device-hold limitation documented in §3/§5 and
+  `docs/WIRE_DIVERGENCES.md`. A paused active utterance keeps the output-module
+  lease until resume, STOP, CANCEL, preemption, device loss or shutdown, so
+  other clients' speech on the same output module waits (subject to priority/
+  aging; `IMPORTANT` preemption can cancel it with `703` after `704`, no `705`).
+  Sinks without `PauseController` use the host fallback (stop writing, hold the
+  lease while buffered audio plays out). Pause does not cancel the engine
+  stream; HTTP/2 flow control paces it.
+- `BLOCK` grouping and `332` in-block error gating (G7) are deferred to v2.3
+  (ADR-0009); `BLOCK BEGIN`/`END` remain ack-only (`260`/`261`), with no
+  `330`/`331`/`332`, no `GroupID`, and no group-aware equal-priority preemption.
 - Full `HISTORY` operations (`GET LAST`, client/message lists, sorting,
-  cursors) remain unimplemented (`380`/`299`).
+  cursors) remain unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is
+  supported.
 - Legacy reply-code profile is a compatibility switch; canonical upstream
   numbering is the default.
