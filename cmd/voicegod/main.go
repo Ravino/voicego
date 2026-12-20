@@ -65,17 +65,18 @@ const (
 	prewarmSkipUnknownModule         = "unknown-module"
 	prewarmSkipNotStreamConfigurable = "not-stream-configurable"
 	prewarmSkipUnknownEngineFormat   = "unknown-engine-format"
-	prewarmSkipEngineFormat          = "engine-not-mono-s16le"
+	prewarmSkipEngineFormat          = "engine-not-mono"
 )
 
 // prewarmEngineFormat is what voicegod knows about the default engine's
-// output PCM format when deciding whether startup prewarm is safe. The
-// prewarmed device handle is opened at mono S16LE; formatCompatible pins
-// channel count and sample encoding, so opening it for an engine that emits a
-// different encoding (or channels) would turn a previously valid first SPEAK
-// into a format mismatch. Known=false means the default engine's handshake
-// catalog is unavailable (lazy never-spawned engine or excluded engine) and
-// prewarm is skipped.
+// output PCM format when deciding whether startup prewarm is safe. Both sinks
+// accept mono S16LE and mono F32LE (ADR-0007 §2.5), so the prewarmed device
+// handle is opened at the engine's advertised DefaultFormat when it is a
+// known format and mono; formatCompatible pins channel count and sample
+// encoding, and the arbiter's discard-and-reopen defense still covers an
+// actual chunk mismatch. Known=false means the default engine's handshake
+// catalog is unavailable (lazy never-spawned engine or excluded engine) or
+// its advertised format is unknown, so prewarm is skipped.
 type prewarmEngineFormat struct {
 	Name         string
 	Known        bool
@@ -94,12 +95,14 @@ func engineInfoPrewarmFormat(name string, info *enginev1.EngineInfo) prewarmEngi
 	if info == nil {
 		return f
 	}
-	f.Known = true
 	f.Channels = 1
-	f.SampleFormat = apitypes.FormatS16LE
-	if info.GetDefaultFormat() == enginev1.PCMFormat_PCM_F32LE {
-		f.SampleFormat = apitypes.FormatF32LE
+	sf, ok := apitypes.SampleFormatFromProto(info.GetDefaultFormat())
+	if !ok {
+		// Unknown wire enum: treat the format as unknown and skip prewarm.
+		return f
 	}
+	f.Known = true
+	f.SampleFormat = sf
 	return f
 }
 
@@ -119,9 +122,11 @@ func prewarmEngineFormatFor(sup *enginehost.Supervisor, engine string) prewarmEn
 }
 
 // sinkPrewarmPlan decides whether the default output module should be
-// prewarmed at startup and at which device-open PCM format (mono S16LE). It is
-// a pure decision helper so the wiring policy is unit-testable without a
-// daemon or audio device.
+// prewarmed at startup and at which device-open PCM format (mono S16LE or
+// mono F32LE, matching the default engine's DefaultFormat). It is a pure
+// decision helper so the wiring policy is unit-testable without a daemon or
+// audio device. Only an unknown engine format or a non-mono engine skips
+// prewarm.
 func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine prewarmEngineFormat) (module string, pcm apitypes.PCMFormat, ok bool, reason string) {
 	if !root.Server.SinkPrewarm {
 		return "", apitypes.PCMFormat{}, false, prewarmSkipDisabled
@@ -149,12 +154,13 @@ func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine p
 	if !plugin.SupportsStreamConfigurable() {
 		return module, pcm, false, prewarmSkipNotStreamConfigurable
 	}
-	if !engine.Known {
+	if !engine.Known || !engine.SampleFormat.Valid() {
 		return module, pcm, false, prewarmSkipUnknownEngineFormat
 	}
-	if engine.SampleFormat != apitypes.FormatS16LE || engine.Channels != 1 {
+	if engine.Channels != 1 {
 		return module, pcm, false, prewarmSkipEngineFormat
 	}
+	pcm.SampleFormat = engine.SampleFormat
 	return module, pcm, true, ""
 }
 
@@ -179,7 +185,7 @@ func maybeStartSinkPrewarm(ctx context.Context, d *dispatch.Dispatcher, logger *
 				slog.String("module", module),
 				slog.String("engine", engine.Name))
 		case prewarmSkipEngineFormat:
-			logger.Info("voicegod: sink prewarm skipped: default engine is not mono S16LE",
+			logger.Info("voicegod: sink prewarm skipped: default engine is not mono",
 				slog.String("module", module),
 				slog.String("engine", engine.Name),
 				slog.String("sample_format", engine.SampleFormat.String()),
@@ -580,7 +586,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	// and other output modules stay lazy. A SPEAK arriving during the
 	// prewarm open shares that single open through the output arbiter. Prewarm
 	// is skipped when the default engine's advertised format is unknown or not
-	// mono S16LE (the prewarmed handle format) so other formats keep lazy open.
+	// mono; a known mono S16LE/F32LE engine prewarms at its DefaultFormat.
 	engineFmt := prewarmEngineFormatFor(supervisor, loaded.Root.Defaults.Engine)
 	maybeStartSinkPrewarm(rootCtx, disp, logger, loaded.Root, sinks, engineFmt)
 
