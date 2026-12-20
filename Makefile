@@ -33,6 +33,8 @@ VOICEGOD_TAGS ?= alsa_real,jack_real
 # Scratch dir for verify-ldd's throwaway binaries. Inside the work tree (NOT
 # /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
 VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
+# Scratch dir for plugin-contract (external example binary + voicego-plugin CLI).
+PLUGIN_CONTRACT_OUT ?= $(CURDIR)/build/plugin-contract
 
 # Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
 # that is removed on exit. The runtime test harnesses build stub plugins with
@@ -95,7 +97,7 @@ RELEASE_ARTIFACT   ?=
 PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
 
 .PHONY: all build test race ctest real-headless-tests clean-tmp-regression \
-        client-conformance fuzz-smoke bench bench-micro bench-e2e \
+        plugin-contract client-conformance fuzz-smoke bench bench-micro bench-e2e \
         bench-gate bench-compare bench-baseline vet lint fmt-check \
         vuln sbom pgo pgo-profile release release-check gate \
         systemd-units \
@@ -335,11 +337,24 @@ release-check:
 systemd-units:
 	@bash "$(CURDIR)/scripts/check_systemd_units.sh"
 
+## plugin-contract: public plugin contract gate (ADR-0007 §5;
+## scripts/plugin_contract_check.sh). Checks the public import boundary test,
+## enginetest/voicego-plugin/lint tests, builds and tests the nested
+## examples/external-engine module offline (GOPROXY=off), and runs a black-box
+## `voicego-plugin check` smoke on the external example binary (defaults and
+## sample config). No daemon, audio device or production path; scratch binaries
+## and wrappers go to PLUGIN_CONTRACT_OUT and the hermetic per-run TMPDIR.
+plugin-contract:
+	@GO="$(GO)" PLUGIN_CONTRACT_OUT="$(PLUGIN_CONTRACT_OUT)" \
+	    $(HERMETIC_RUN) "$(CURDIR)/scripts/plugin_contract_check.sh"
+
 ## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
-## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt).
-## Prerequisites: build, test, vet, fmt-check, ctest, real-headless-tests and
-## clean-tmp-regression (ctest and real-headless-tests skip a suite with a clear
-## message when its host prerequisite is absent; CTEST_STRICT=1 /
+## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt +
+## plugin contract).
+## Prerequisites: build, test, vet, fmt-check, plugin-contract, ctest,
+## real-headless-tests and clean-tmp-regression (ctest and real-headless-tests
+## skip a suite with a clear message when its host prerequisite is absent;
+## CTEST_STRICT=1 /
 ## REAL_HEADLESS_STRICT=1 make a skip fail). The real-backend stage is
 ## scripts/build_verify_ldd.sh: it builds each real-tag binary whose native
 ## prerequisites are present and runs scripts/verify_ldd.sh, which ASSERTS the
@@ -352,7 +367,7 @@ systemd-units:
 ## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
 ## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, pkg-config and the
 ## sherpa-onnx Go module.
-gate: build test vet fmt-check ctest real-headless-tests clean-tmp-regression systemd-units
+gate: build test vet fmt-check plugin-contract ctest real-headless-tests clean-tmp-regression systemd-units
 	@set -u; \
 	echo "== real-backend builds + linkage invariant =="; \
 	GO="$(GO)" VERIFY_BUILD="$(VERIFY_BUILD)" VOICEGOD_TAGS="$(VOICEGOD_TAGS)" \
