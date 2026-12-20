@@ -16,22 +16,24 @@
 # working engine on espeak-ng's built-in data location.
 
 # espeak-ng voice data directory, passed to espeak_ng_InitializePath.
-# On Debian 13 (this host) espeak-ng-data lives under /usr/lib, NOT /usr/share.
-# Leave empty/unset to use libespeak-ng's compiled-in default location.
-voice_data_path = "/usr/lib/x86_64-linux-gnu/espeak-ng-data"
+# Empty uses libespeak-ng's compiled-in default location, which works on
+# Debian/Ubuntu multiarch layouts without hard-coding x86_64/aarch64 paths
+# (on Debian 13 espeak-ng-data lives under /usr/lib/x86_64-linux-gnu).
+voice_data_path = ""
 
 # espeak-ng voice name loaded when a SPEAK request carries no voice.
 # REAL-HW NOTE (espeak-ng 1.52, verified): espeak_ng_SetVoiceByName accepts BOTH
 # the catalog DISPLAY name (e.g. "Russian", "English (America)") AND the BCP-47
-# / identifier form (e.g. "ru", "en", "en-us", "gmw/en"). It does NOT accept
-# made-up names like "default" or "english-us" (→ ENS_VOICE_NOT_FOUND). Query
-# the plugin's ListVoices (or `espeak-ng --voices`) for the exact names; the
-# plugin's Voice.name is the value to use here. Empty keeps espeak-ng's built-in
-# default voice.
-default_voice = "en"
+# / identifier form (e.g. "ru", "en", "en-us", "gmw/en"). However `voicegod
+# -lint` requires plugin defaults to match the catalogue names exactly, and the
+# catalogue has display names and canonical BCP-47 tags, not bare "en". Use a
+# catalogue name (query ListVoices or `espeak-ng --voices`); empty skips the
+# check and keeps espeak-ng's built-in default voice.
+default_voice = "English (America)"
 
 # Fallback wire language (BCP-47) when a request omits both voice and language.
-default_language = "en"
+# Must match the catalogue exactly ("en-US"/"en-GB", not bare "en") or be empty.
+default_language = "en-US"
 
 # espeak-ng internal synth chunk size (ms) for espeak_ng_InitializeOutput.
 # 0 = espeak-ng's own default. Smaller values can lower first-chunk latency at
