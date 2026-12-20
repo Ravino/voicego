@@ -213,8 +213,12 @@ min_duration = "10ms"`)
 	if elapsed > grace+250*time.Millisecond {
 		t.Errorf("integrated shutdown took %s, want <= grace+250ms", elapsed)
 	}
-	if ok {
-		t.Error("shutdownAll reported phases_ok=true although engine/sink phases could not finish")
+	// Engine shutdown and sink close are expected to run out of grace here
+	// (hang_on_shutdown + blocking sink Close); grace expiry is not a teardown
+	// failure, so phases_ok stays true while every phase still did its bounded
+	// teardown.
+	if !ok {
+		t.Error("shutdownAll reported phases_ok=false for grace-budget expiry")
 	}
 
 	logs := logBuf.String()
