@@ -5,7 +5,7 @@ This directory ships the per-user systemd units and optional drop-in templates:
 | File | Purpose |
 |---|---|
 | `voicegod.service` | Canonical user service: `Type=notify`, watchdog, limits, strict sandbox, runtime/state dirs |
-| `voicegod.service.hardened` | Legacy compatibility filename, kept identical to `voicegod.service`; install `voicegod.service` instead |
+| `voicegod.service.hardened` | Legacy compatibility filename, body-identical to `voicegod.service` (only the header comment differs); install `voicegod.service` instead |
 | `voicegod.socket` | Optional socket-activation unit for the UNIX transport |
 | `voicegod-socket.conf` | Drop-in enabling socket activation with `voicegod.service` |
 | `voicegod-limits.conf` | Commented optional tuning drop-in (memory/CPU/nofile overrides) |
