@@ -57,6 +57,13 @@ const (
 	// Format under the pkg/api/sink contract), NOT exposed on the public sink
 	// interface. See serveSetRate.
 	cmdKindSetRate
+	// cmdKindPause / cmdKindResume implement the optional PauseController
+	// extension (ADR-0008 §2.4). Pause flips the RT callback's paused atomic;
+	// the callback freezes the ring read pointer (zero ports, no underrun)
+	// without any resampler/streaming/prefill/utterFrames reset. Resume clears
+	// the atomic and playback continues sample-exact from the same pointer.
+	cmdKindPause
+	cmdKindResume
 )
 
 // Drain bounded-deadline tuning (serveDrain.drainDeadline). The
@@ -162,6 +169,11 @@ type writer struct {
 	monoIn    []int16
 	monoOut   []float32
 	stereoOut []byte // interleaved stereo float32 (8 bytes/frame)
+
+	// paused is the writer-goroutine-local mirror of the RT paused gate.
+	// Set by servePause, cleared by serveResume/serveDrain/serveCancel/stop.
+	// It never resets the resampler or stream state.
+	paused bool
 
 	// streaming tracks whether a stream is currently in flight. It
 	// flips true on the first Write after idle (which triggers the
@@ -359,6 +371,10 @@ func (w *writer) serveCmd(cmd *writeCmd) {
 		cmd.done <- w.serveCancel(cmd.ctx)
 	case cmdKindSetRate:
 		cmd.done <- w.serveSetRate(cmd.rate)
+	case cmdKindPause:
+		cmd.done <- w.servePause()
+	case cmdKindResume:
+		cmd.done <- w.serveResume()
 	default:
 		cmd.done <- fmt.Errorf("jack2: unknown cmdKind %d", cmd.kind)
 	}
@@ -528,6 +544,46 @@ func (w *writer) serveSetRate(rate int) error {
 	return nil
 }
 
+// servePause implements PauseController.Pause on the writer goroutine
+// (ADR-0008 §2.4). Already paused or no streaming stream is a no-op nil.
+// Otherwise it sets the RT callback's paused atomic and returns; the callback
+// silences the ports at the next period without advancing the ring or counting
+// an underrun. No resampler/streaming/prefill/utterFrames state is reset.
+func (w *writer) servePause() error {
+	if err := w.checkDevice(); err != nil {
+		return err
+	}
+	if w.paused || !w.streaming.Load() {
+		return nil
+	}
+	w.handle.setPaused(true)
+	w.paused = true
+	return nil
+}
+
+// serveResume implements PauseController.Resume on the writer goroutine.
+// Idempotent; a no-op when not paused. Clears the RT paused atomic without
+// touching retained audio, resampler or stream state.
+func (w *writer) serveResume() error {
+	if err := w.checkDevice(); err != nil {
+		return err
+	}
+	if !w.paused {
+		return nil
+	}
+	w.handle.setPaused(false)
+	w.paused = false
+	return nil
+}
+
+// clearPaused mirrors the writer's paused state into the RT callback as
+// unpaused. Called on terminal paths (Drain/Cancel/Close) so no stale paused
+// atomic survives; always writes false for safety.
+func (w *writer) clearPaused() {
+	w.handle.setPaused(false)
+	w.paused = false
+}
+
 // deviceLostErr wraps ErrDeviceLost with the backend status code when known.
 func deviceLostErr(status int) error {
 	if status == 0 {
@@ -671,6 +727,9 @@ func (w *writer) serveDrain(ctx context.Context) error {
 		w.streaming.Store(false)
 		w.handle.setActive(false)
 	}()
+	// Drain must work while paused: resume output first so the ring-empty
+	// barrier and trailing-period wait are not waiting on a frozen RT thread.
+	w.clearPaused()
 	if err := w.checkDevice(); err != nil {
 		return err
 	}
@@ -923,7 +982,12 @@ func (w *writer) serveCancel(ctx context.Context) error {
 		w.streaming.Store(false)
 		w.pendingRate = 0
 		w.utterFrames = 0
+		w.clearPaused()
 	}
+	// Cancel always clears a paused state (active=false below discards the
+	// ring via the RT read-side discard branch; clearing paused ensures no
+	// stale gate survives into the next stream).
+	w.clearPaused()
 	if err := w.checkDevice(); err != nil {
 		w.handle.setActive(false)
 		resetState()
@@ -987,7 +1051,9 @@ func (w *writer) serveCancel(ctx context.Context) error {
 	w.resampler.reset()
 	// 4. Clear the streaming flag so the next serveWrite takes the
 	//    !streaming branch (re-arm: setActive(true), prefill silence,
-	//    pendingRate→ratio, utterance-frame tally fresh).
+	//    pendingRate→ratio, utterance-frame tally fresh). Paused is cleared
+	//    via resetState/clearPaused above and below.
+	w.clearPaused()
 	w.streaming.Store(false)
 	w.pendingRate = 0
 	w.utterFrames = 0
@@ -1009,6 +1075,10 @@ func (w *writer) stop() error {
 		w.closed.Store(true)
 		close(w.shutdownCh)
 		<-w.done
+		// Clear the RT paused gate before teardown; the handle close frees
+		// the atomic context after jack_client_close joins libjack's threads.
+		w.paused = false
+		w.handle.setPaused(false)
 		w.resampler.close()
 		closeErr = w.handle.close()
 	})
