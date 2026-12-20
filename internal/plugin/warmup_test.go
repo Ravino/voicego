@@ -176,7 +176,10 @@ error_code = "INTERNAL"`)
 // count returns to its baseline (within a small slack for runtime-owned
 // goroutines).
 func TestWarmup_NoGoroutineLeak(t *testing.T) {
-	t.Parallel()
+	// Deliberately NOT t.Parallel: runtime.NumGoroutine is process-wide and
+	// parallel plugin tests spawn supervisors/watchdogs, which made this
+	// comparison flaky under -race. Non-parallel tests never overlap with
+	// t.Parallel tests in the same package.
 	dir := stubDir(t)
 	cfgPath := writeStubConfig(t, `mode = "silence"
 duration_per_char = "1ms"
