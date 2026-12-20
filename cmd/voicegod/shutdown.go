@@ -44,8 +44,46 @@ type shutdownActions struct {
 	stopAux            func(ctx context.Context) error
 }
 
+// isShutdownBudgetError reports whether err consists only of context
+// cancellation/deadline errors from a shutdown phase whose budget ran out
+// (the intentional-stop grace window or an already-expired caller context).
+// Joined errors count as budget exhaustion only when every constituent is a
+// context deadline/cancel error; any concrete teardown error (a real sink
+// Close failure, a non-context engine shutdown failure, ...) makes the whole
+// error a genuine failure.
+func isShutdownBudgetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isShutdownBudgetError(sub) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return isShutdownBudgetError(e.Unwrap())
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 // shutdownAll drives the phased shutdown sequence with per-phase budgets
 // derived from grace while never waiting past the caller ctx deadline.
+//
+// Exit-code contract: shutdownAll returns true (phases_ok) when every phase
+// either completed or ended solely because its shutdown budget was exhausted
+// (context.DeadlineExceeded / context.Canceled). Budget exhaustion during an
+// intentional SIGTERM/SIGINT/stop is expected — every phase still initiates
+// its bounded teardown (cancellations, process-group SIGKILLs, best-effort
+// sink close) — so it is logged at WARN and does not fail the process. A
+// genuine teardown error (e.g. sink Close returned an I/O error) returns
+// false and makes voicegod exit 1.
 //
 // Phase budgets (fractions of grace, defaults in parentheses):
 //
@@ -81,6 +119,7 @@ func shutdownAll(ctx context.Context, grace time.Duration, logger *slog.Logger, 
 	}
 
 	ok := true
+	budgetExhausted := false
 	runPhase := func(name string, fn func() error) {
 		pStart := time.Now()
 		var err error
@@ -90,8 +129,20 @@ func shutdownAll(ctx context.Context, grace time.Duration, logger *slog.Logger, 
 		dur := time.Since(pStart)
 		errStr := ""
 		if err != nil {
-			ok = false
 			errStr = err.Error()
+			if isShutdownBudgetError(err) {
+				budgetExhausted = true
+				logger.Warn("voicegod: shutdown grace budget exhausted in phase",
+					slog.String("phase", name),
+					slog.Float64("duration_ms", float64(dur)/float64(time.Millisecond)),
+					slog.String("err", errStr))
+			} else {
+				ok = false
+				logger.Warn("voicegod: shutdown phase failed",
+					slog.String("phase", name),
+					slog.Float64("duration_ms", float64(dur)/float64(time.Millisecond)),
+					slog.String("err", errStr))
+			}
 		}
 		logger.Info("voicegod: shutdown phase",
 			slog.String("phase", name),
@@ -173,6 +224,7 @@ func shutdownAll(ctx context.Context, grace time.Duration, logger *slog.Logger, 
 	total := time.Since(start)
 	logger.Info("voicegod: stopped",
 		slog.Float64("total_ms", float64(total)/float64(time.Millisecond)),
-		slog.Bool("phases_ok", ok))
+		slog.Bool("phases_ok", ok),
+		slog.Bool("budget_exhausted", budgetExhausted))
 	return ok
 }
