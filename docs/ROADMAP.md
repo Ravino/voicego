@@ -47,10 +47,52 @@ user units, all-engine graceful exclusion with default-engine fallback,
   `docs/ENGINE_CONTRACT.md`, `docs/SPEC_V2.md`, `docs/LISTENING.md`,
   `docs/MIGRATION.md`, `docs/ROADMAP.md`, `CHANGELOG.md`.
 
+**Landed in v2.3 (2026-12-21):**
+
+- **Audio:** native in-process PipeWire sink (`plugins/output/pipewire`,
+  `pipewire_real` tag, dlopens `libpipewire-0.3.so.0`, stereo `f32le`/`s16le`
+  device stream, Variant-C resampling, pause/diagnostics/device events, optional
+  `target` node, stub build returns `ErrUnavailable`); per-engine
+  `[[engines.engine]].output_module` overrides wired with precedence request
+  pin > engine override > `[defaults].output_module`; `output_module = "auto"`
+  with fixed order `pipewire -> alsa -> jack2 -> null`, boot probing via
+  `pkg/api/sink.Prober`/`ErrUnavailable`, request-time fallback with sticky
+  selection, `voicegod_sink_fallbacks_total{from,to}`, route-aware prewarm and
+  `-lint` candidate reporting. Explicit sink names never fall back; SSIP
+  `SET OUTPUT_MODULE` remains engine-only (ADR-0010, ADR-0011).
+- **P0 hardening (post-release audit):** shutdown exit-code classification
+  (grace-budget/cancel-only phases WARN and exit 0; real teardown errors exit
+  1; `-shutdown-grace <= 0` with zero sessions exits 0); `SIGHUP` installed
+  unconditionally (logged/ignored without mTLS); text `SPEAK` total body cap
+  `[ssip.limits].max_data_bytes` (default 4 MiB, ceiling 16 MiB) closing
+  over-cap connections; engine/catalog reply metadata sanitized and capped at
+  256 runes with 64-byte engine names; mTLS revoked-session reload releases
+  its lock and aborts victims asynchronously with no in-band `402`; per-
+  generation health-watcher crash channels prevent stale crash injection.
+- **Packaging and developer artifacts:** Arch Linux binary package
+  (`packaging/arch/`, pinned `archlinux:base-devel` build + install/smoke test
+  in `release.yml`, `.pkg.tar.zst` + `.sha256` + merged `SHA256SUMS`, AUR
+  `voicego-bin` template); release artifacts stage `voicego-plugin` and ship
+  plugin docs/examples under `/usr/share/doc/voicego/`; releases attach the
+  deterministic source snapshot `voicego-<artifact_version>-src.tar.gz`
+  (ADR-0013).
+- **Observability/logging:** dedicated `[server].metrics_addr` (disabled
+  default; exact `GET`/`HEAD` `/metrics`; `metrics_cache_ms` default 1000 ms
+  single-flight cache, `0` disables time-based caching; no history) plus
+  hardened `[server].pprof_addr` — env-expanded, normalized and validated
+  addresses (loopback default; non-loopback WARN), synchronous pre-bind before
+  engine boot, fatal bind errors, actual address logged at INFO, legacy
+  `/metrics` alias sharing the cache, `-metrics-addr`/`-pprof-addr` CLI
+  overrides; `[server].log_format = "text"|"json"`; DEBUG command redaction
+  (verb/line_len/known `SET` setting only, never speech text) and per-key 60 s
+  rate limiting (`suppressed=<n>`, bounded key table); Prometheus additions
+  `voicegod_build_info`, Go runtime/RSS gauges, `voicegod_pause_active`/
+  `voicegod_pause_total` and `voicegod_sink_fallbacks_total` (ADR-0012).
+
 **Explicitly deferred:** `BLOCK` grouping and group-aware equal-priority
-preemption to v2.3 (ADR-0009); full `HISTORY`; paused-lease suspension
-(yielding the output module while paused, v2.3+). This file lists the
-remaining work.
+preemption (ADR-0009) — still open after v2.3; full `HISTORY`; paused-lease
+suspension (yielding the output module while paused, still open after v2.3);
+further audio device lifecycle work. This file lists the remaining work.
 
 ---
 
@@ -171,24 +213,21 @@ the legacy profile is a compatibility switch, not a separate wire mode.
 
 ---
 
-## Backlog — native PipeWire/Pulse sink and audio device lifecycle
+## Backlog — Pulse sink and audio device lifecycle
 
-ALSA `default` may be pinned by a user `~/.asoundrc` (for example to internal
-speakers) while WirePlumber's default sink is elsewhere; the shipped
-`configs/outputs/alsa-pipewire.toml` (`device = "pipewire"`) follows the
-WirePlumber default sink through `pipewire-alsa` (compatibility tier; verified
-live 2026-12-19 at 220/660-frame period/buffer on the owner's host). Direct
-JACK is the low-latency tier. There is no native PipeWire or Pulse sink.
-Planned phases (platform anamnesis A-01/A-02/A-03/A-05):
+Landed in v2.3: the native `plugins/output/pipewire` sink, `"auto"` fallback
+(`pipewire -> alsa -> jack2 -> null`), per-engine sink overrides, and
+route-aware prewarm. Remaining audio work:
 
-1. Measure remaining PipeWire default-device-change behavior and underrun/xrun
-   on the `device = "pipewire"` path; add a live PipeWire profile test.
-2. Add `plugins/output/pipewire` (libpipewire) if the ALSA path proves
-   unreliable or insufficient across distros; consider Pulse only with a
-   concrete demand case.
-3. Audio device lifecycle: node selection, default-sink follow, hotplug tests,
-   JACK server-restart/reconnect (partially covered by ADR-0006 device events),
-   fallback to ALSA, PipeWire-JACK validation.
+1. **Native Pulse sink** — only if a concrete non-PipeWire demand appears
+   (no libpulse sink exists; `alsa-pipewire.toml` remains the pipewire-alsa
+   compatibility path).
+2. **PipeWire follow-ups:** default-sink hot-switch, periodic/SIGHUP `auto`
+   re-probe, configurable auto candidate order, per-module underrun labels,
+   live private-PipeWire profile test in CI (optional/non-blocking first).
+3. **JACK/audio lifecycle:** live dummy-`jackd` stop/restart/reconnect
+   validation (partially covered by ADR-0006 device events), PipeWire-JACK
+   bridge validation, hotplug tests.
 
 ---
 
@@ -229,8 +268,8 @@ after profiling evidence**:
 
 ## Backlog — SSIP follow-ups and client compatibility
 
-- **`BLOCK` grouping (G7) — next, targeted for v2.3 (ADR-0009).** `BLOCK
-  BEGIN`/`END` remain ack-only (`260`/`261`) in v2.2; no `330`/`331`/`332`, no
+- **`BLOCK` grouping (G7) — still deferred after v2.3 (ADR-0009).** `BLOCK
+  BEGIN`/`END` remain ack-only (`260`/`261`); no `330`/`331`/`332`, no
   `GroupID`, no group-aware equal-priority preemption. The implementation-ready
   target contract (session gid, in-block gating table, GroupID snapshot,
   standalone/block-member same-priority eviction, acceptance criteria) is in
@@ -240,7 +279,7 @@ after profiling evidence**:
 - **Full `HISTORY` operations** (`GET LAST`, client/message lists, sorting,
   cursors) — unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is
   supported. No target release assigned.
-- **Paused-lease suspension (v2.3+)** — in v2.2 a paused in-audio utterance
+- **Paused-lease suspension (still open after v2.3)** — in v2.2/v2.3 a paused in-audio utterance
   keeps its output-arbiter lease, so other clients' speech on the same output
   module waits until resume/stop/cancel/preemption/device loss/shutdown
   (ADR-0008 §2.8). Suspending/requeuing a lease without cancellation needs
@@ -252,16 +291,30 @@ after profiling evidence**:
 - `speechd.conf` migration tooling for `DefaultLanguage`/`DefaultModule`/client
   rules.
 - `BLOCK`-dependent equal-priority `TEXT`/`NOTIFICATION` preemption (ADR-0002
-  deferral remains until v2.3 `GroupID` lands).
+  deferral remains in force; `BLOCK` grouping and `Request.GroupID` did not
+  land in v2.3 and remain open after v2.3).
 
 ---
 
-## Backlog — post-release audit items deferred past v2.2
+## Backlog — post-release audit items (status after v2.3)
 
 The 2026-12-20 post-release audit
-(`docs/reports/2026-12-20-reviewer-post-release-audit.md`) items below remain
-open after v2.2; none is claimed fixed by the v2.2 docs or changelog. P1-1
-(strict PCM/F32LE) and P2-3 (chunker leading-event flush) landed in v2.2.
+(`docs/reports/2026-12-20-reviewer-post-release-audit.md`).
+
+**Fixed in v2.2:** P1-1 (strict PCM/F32LE) and P2-3 (chunker leading-event
+flush; the chunker tracks PCM-flushed separately from events so a leading
+Mark/Progress no longer delays the first PCM chunk).
+
+**Fixed in v2.3:** P1-3 (shutdown grace-expiry exit classification: WARN and
+exit 0 for budget/context-only phase errors including `-shutdown-grace <= 0`
+with zero sessions; real teardown errors exit 1); P2-1 (revoked-session reload
+releases the lock and closes victims asynchronously with bounded wait; no raw
+`402`, no binary-frame corruption); P2-2 (text `SPEAK` `max_data_bytes` cap
+closes over-cap connections; engine/catalog reply metadata sanitized/capped;
+engine names capped at 64 bytes); P2-4 (per-generation health-watcher crash
+channel); P2-5 (SIGHUP handled unconditionally; logged/ignored without mTLS).
+
+**Still open after v2.3:**
 
 - **P1-2 — engine capabilities advertised but ignored by the host.** The host
   does not gate `Cancel` on `SupportsCancel`, does not strip/degrade SSML for
@@ -269,43 +322,20 @@ open after v2.2; none is claimed fixed by the v2.2 docs or changelog. P1-1
   `ReentrantSynthesis=true`, ignores `SupportsIndexMarks`/`SupportsProgress`/
   `SupportsSpelling`, and treats an uncached lazy engine as
   `supportsVoiceType=true` on its first SPEAK.
-- **P1-3 — expected shutdown grace expiry exits 1 (systemd failure state).**
-  `shutdownAll` marks phases failed on any error including
-  `context.DeadlineExceeded`; a bounded stop with an active utterance or
-  `-shutdown-grace <= 0` exits non-zero, which systemd records as a failed
-  unit under `Restart=on-failure`.
-- **P2-1 — TLS revoked-session reload blocks under `reloadMu` and writes a raw
-  `402`.** `reloadRevoked` closes victims synchronously while holding the
-  reload lock (a non-reading revoked client can stall reloads), and
-  `closeRevoked` writes directly to the TLS conn, bypassing the session writer
-  and risking binary-frame/text-reply interleaving. (Prior TLS-2 remains open.)
-- **P2-2 — unbounded text SSIP `SPEAK` body and unescaped catalog metadata.**
-  `ssip.Reader.ReadData` accumulates arbitrary lines despite the per-line
-  `max_frame_size` cap; voice/language/engine names from engine catalogs are
-  emitted unescaped/unbounded in `LIST SYNTHESIS_VOICES`, `X-*` replies and
-  hints (engine config names are now charset-validated at load, but catalog
-  strings are not sanitised in the writer or at ingestion).
-- **P2-4 — stale health-watcher crash after respawn.** An abandoned watcher
-  can still send on `crashCh` after `stopHealthWatcher`'s single drain and
-  inject a spurious crash into a healthy respawned engine; there is no
-  generation token guard.
-- **P2-5 — `SIGHUP` terminates voicegod when mTLS is disabled.** The SIGHUP
-  handler is installed only when `tlsMgr != nil`; without mTLS Go's default
-  disposition kills the daemon instead of logging and ignoring/reloading.
 - **P2-6 — remaining SDK/CGo executor footguns.** v2.2 fixed `GetInfo`
   cloning, strict PCM validation and `Adapt`/server panic recovery; still
   open: `CGoExecutor.Start` docs promise an error on a second call but the
   code returns nil, worker `fn` panics are not recovered, and `Stop` waits
   unbounded for an in-flight `fn`. Catalog strings from third-party engines
-  remain untrusted input (see P2-2).
+  are now sanitized/capped in SSIP replies, but SDK-side catalog validation
+  helpers remain absent.
 - **P2-7 — SSIP/config minor correctness and doc drift.** `GET PUNCTUATION`
   reports `none` when the client never set it even if a plugin TOML default is
   active; `SPEAK` bodies are not UTF-8 validated synchronously (unlike
-  `CHAR`/`KEY`/`SOUND_ICON`/`SET LANGUAGE`); minor stale comments remain in
-  `internal/server/session.go` (`X-` verb count, `preloaded|lazy` wording).
-- **`BLOCK` and `HISTORY` status unchanged:** `BLOCK` grouping stays deferred
-  to v2.3 (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains minimal
-  (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`).
+  `CHAR`/`KEY`/`SOUND_ICON`/`SET LANGUAGE`).
+- **`BLOCK` and `HISTORY` status unchanged:** `BLOCK` grouping remains
+  deferred after v2.3 (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains
+  minimal (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`).
 
 ---
 
@@ -314,7 +344,11 @@ open after v2.2; none is claimed fixed by the v2.2 docs or changelog. P1-1
 Landed in v2.2: public plugin contract 1.2 and developer guide, SDK 1.2.0
 hardening, `voicego-plugin init/check`, `enginetest` conformance kit,
 out-of-tree `examples/external-engine/`, strict/warn validation wiring, eager
-warmup, F32LE acceptance and format-driven prewarm. Remaining ideas:
+warmup, F32LE acceptance and format-driven prewarm. Landed in v2.3:
+`voicego-plugin`, plugin docs and `examples/` are staged in release packages,
+and releases attach the deterministic source snapshot
+`voicego-<artifact_version>-src.tar.gz` for offline external builds. Remaining
+ideas:
 
 - Plugin packaging/distribution helpers (e.g. install/uninstall wrappers,
   signed/checksummed third-party bundles) and a catalog of third-party engines;
@@ -338,14 +372,19 @@ Landed (v2.1.0/v2.2 waves): prebuilt `.deb` and tarball artifacts, tarball
 user units, UPX-packed executables, bundled piper libraries, all-engine
 graceful exclusion and default-engine fallback, `voicegod -version`,
 `docs/INSTALL.md`, `voicego-plugin` CLI (`init`/`check`), and the plugin
-contract check (`make plugin-contract`, included in `make gate`). Remaining:
+contract check (`make plugin-contract`, included in `make gate`). Landed in
+v2.3: Arch Linux binary package (`packaging/arch/`, built and smoke-tested in
+a pinned `archlinux:base-devel` container from the release stage, attached as
+`.pkg.tar.zst` + `.sha256` + merged `SHA256SUMS`), AUR `voicego-bin` template,
+`voicego-plugin` + plugin docs/examples + source snapshot in release
+artifacts. Remaining:
 
-- Packaging: man pages, shell completion, RPM/Arch packages, Flatpak,
-  SELinux/AppArmor notes, systemd user vs system units, upgrade tests;
-  arm64 release builds/UPX verification (release CI currently builds amd64
-  only), third-party license/notice staging for bundled piper libraries, and
-  `install.sh --system` custom-prefix handling (see
-  `docs/reports/2026-12-20-reviewer-release-packaging.md`).
+- Packaging: man pages, shell completion, RPM/Flatpak packages, SELinux/
+  AppArmor notes, upgrade tests; arm64 release builds/UPX verification
+  (release CI currently builds amd64 only); Arch source-build validation job
+  if binary ABI drift appears; AUR publication is manual.
+  `install.sh --system` custom-prefix handling remains tracked in
+  `docs/reports/2026-12-20-reviewer-release-packaging.md`.
 - CI hardening: run `.github/workflows/ci.yml` and
   `.github/workflows/release.yml` on hosted runners; drive `benchstat` in the
   regression runner (currently optional with a median fallback); schedule
