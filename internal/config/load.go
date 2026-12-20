@@ -81,6 +81,18 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 
 	// Env expansion on root fields. Done once, post-decode, pre-validation.
 	root.Server.Socket = os.ExpandEnv(root.Server.Socket)
+	root.Server.LogFile = os.ExpandEnv(root.Server.LogFile)
+	root.Server.PprofAddr = os.ExpandEnv(root.Server.PprofAddr)
+	if norm, _, nerr := NormalizeListenAddr(root.Server.PprofAddr); nerr == nil {
+		// Normalize valid addresses (trim whitespace, loopback default) once at
+		// load; malformed values stay raw for Validate to report with the field
+		// path (server.pprof_addr).
+		root.Server.PprofAddr = norm
+	}
+	root.Server.MetricsAddr = os.ExpandEnv(root.Server.MetricsAddr)
+	if norm, _, nerr := NormalizeListenAddr(root.Server.MetricsAddr); nerr == nil {
+		root.Server.MetricsAddr = norm
+	}
 	root.Transports.Unix.Path = os.ExpandEnv(root.Transports.Unix.Path)
 	root.MTLS.ServerCert = os.ExpandEnv(root.MTLS.ServerCert)
 	root.MTLS.ServerKey = os.ExpandEnv(root.MTLS.ServerKey)
@@ -149,6 +161,29 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		root.Server.MetricsIntervalDur = DefaultMetricsInterval
 	}
 
+	// [server].log_format defaults to "text"; Validate enforces membership.
+	if root.Server.LogFormat == "" {
+		root.Server.LogFormat = LogFormatText
+	}
+	// Log rotation defaults are presence-aware: unset log_rotate_mb defaults to
+	// 10 MiB (explicit 0 is rejected by Validate) and unset log_rotate_keep
+	// defaults to 5 files (explicit 0 is valid and keeps no old files).
+	root.Server.LogRotateMBSet = md.IsDefined("server", "log_rotate_mb")
+	if !root.Server.LogRotateMBSet {
+		root.Server.LogRotateMB = DefaultLogRotateMB
+	}
+	root.Server.LogRotateKeepSet = md.IsDefined("server", "log_rotate_keep")
+	if !root.Server.LogRotateKeepSet {
+		root.Server.LogRotateKeep = DefaultLogRotateKeep
+	}
+	// [server].metrics_cache_ms defaults to 1000 ms when unset; an explicit 0
+	// disables the exposition cache. Presence is detected via TOML metadata so
+	// an explicit 0 is distinguishable from an absent key.
+	root.Server.MetricsCacheMSSet = md.IsDefined("server", "metrics_cache_ms")
+	if !root.Server.MetricsCacheMSSet {
+		root.Server.MetricsCacheMS = DefaultMetricsCacheMS
+	}
+
 	// Sink prewarm defaults: presence-aware boolean defaulting to true, and a
 	// requested device-open rate defaulting to 22050 Hz when 0/unset.
 	root.Server.SinkPrewarmSet = md.IsDefined("server", "sink_prewarm")
@@ -210,6 +245,21 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 	if root.SSIP.Limits.MaxFrameSize == 0 {
 		root.SSIP.Limits.MaxFrameSize = DefaultMaxFrameSize
 	}
+	// Default the text-SSIP SPEAK data-body cap. Validate enforces
+	// max_frame_size <= max_data_bytes <= MaxDataBytesCeiling; an unset value
+	// gets 4 MiB or max_frame_size when that is larger, so a binary data frame
+	// (bounded by max_frame_size) is always within the data-body cap.
+	if root.SSIP.Limits.MaxDataBytes == 0 {
+		def := DefaultMaxDataBytes
+		if root.SSIP.Limits.MaxFrameSize > def {
+			def = root.SSIP.Limits.MaxFrameSize
+		}
+		root.SSIP.Limits.MaxDataBytes = def
+	}
+	// Carry the effective value to the server constructor via DefaultsSection
+	// (the package boundary between config and server does not otherwise pass
+	// [ssip.limits]); see DefaultsSection.MaxDataBytes.
+	root.Defaults.MaxDataBytes = root.SSIP.Limits.MaxDataBytes
 
 	// v2.0.2 BREAKING: legacy "espeakng" engine identifier is no longer
 	// recognised. Detect it BEFORE any include traversal so a legacy-named
