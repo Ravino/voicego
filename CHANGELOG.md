@@ -1,6 +1,166 @@
 # voicego — Changelog
 
+## Unreleased — v2.3
+
+Reliability hardening, native PipeWire output with `auto` sink selection,
+production observability and logging, and Arch Linux packaging with shipped
+developer tooling.
+
+- **Shutdown exit-code contract (P0).** Shutdown phases whose only errors are
+  deadline/cancel (budget exhaustion during an intentional stop, including an
+  active utterance still draining and `-shutdown-grace <= 0` with zero
+  sessions) log WARN `voicegod: shutdown grace budget exhausted in phase`, keep
+  `phases_ok=true` and exit 0; genuine teardown errors log WARN
+  `voicegod: shutdown phase failed` and exit 1. `DrainSessions` treats an
+  already-expired budget with zero sessions as complete. `voicegod: stopped`
+  carries `total_ms`, `phases_ok` and `budget_exhausted`.
+- **SSIP data and catalog hardening (P0).** New
+  `[ssip.limits].max_data_bytes` (default 4 MiB, raised to at least
+  `max_frame_size` when unset, ceiling 16 MiB, must be `>= max_frame_size`)
+  bounds the total decoded text `SPEAK` data body; over-cap connections log
+  WARN and close without unbounded buffering. Engine/catalog metadata in SSIP
+  replies (engine names, language/voice names, variants, genders, hints) is
+  sanitized: invalid UTF-8 becomes U+FFFD, CR/LF/C0 controls (including TAB in
+  catalogue fields) become spaces, and fields are capped at 256 runes; the
+  writer also sanitizes reply lines defensively. Engine identifiers are capped
+  at 64 bytes in config validation and discovery.
+- **mTLS and signal hardening (P0).** `SIGHUP` is installed unconditionally:
+  with mTLS it reloads cert/key and revoked set; without mTLS it logs INFO and
+  is ignored instead of terminating the daemon. Revocation reload snapshots
+  and removes victim sessions under the session lock without holding
+  `reloadMu`, then closes their connections asynchronously within a bounded
+  wait; no raw or guaranteed in-band `402` is written (TLS handshake failure
+  still returns `402 ERR TLS HANDSHAKE FAILED`) and normal deregistration runs.
+- **Engine supervision fix (P0).** Each health-watcher generation owns a fresh
+  `healthCrash` channel, so an abandoned watcher from a previous generation
+  cannot inject a stale crash into a respawned engine; stopping a watcher
+  drains the current channel and bounds its wait.
+- **Native PipeWire output sink (P1).** New in-process `pipewire` sink
+  (`plugins/output/pipewire`, `pipewire_real` build tag, sample
+  `configs/outputs/pipewire.toml`): PipeWire `pw_stream` client with stereo
+  `f32le` default or `s16le` device stream, configurable `target`, `rate`
+  (default 48000), `latency_ms`, `ring_periods`, `max_chunk_frames`,
+  `drain_fudge_ms`, `drain_timeout_ms` and `client_name`, mono S16LE/F32LE
+  input resampled with libsamplerate, pause/resume, underrun diagnostics and
+  device lost/reset events. Compiles against PipeWire 0.3 headers and
+  **dlopens** `libpipewire-0.3.so.0` at runtime (`RTLD_NOW|RTLD_LOCAL`), adding
+  no hard `libpipewire` `DT_NEEDED`; a missing library or symbol reports
+  `sink.ErrUnavailable`, and the default stub build always reports unavailable
+  so `"auto"` skips it. Packaged configs include the sink; Debian
+  Recommends and Arch optdepends cover `libpipewire`/`pipewire`/`wireplumber`.
+- **Sink routing, per-engine overrides and `auto` fallback (P1).** New optional
+  `[[engines.engine]].output_module` and `[defaults].output_module = "auto"`.
+  Configuration validation accepts loaded sink names or `"auto"` (including
+  disabled engine entries and `-lint` candidate reporting). Per-request sink
+  precedence is internal request pin > enabled engine override > defaults; SSIP
+  `SET OUTPUT_MODULE` remains engine selection only and sessions no longer seed
+  a sink pin. `"auto"` filters the fixed order
+  `pipewire -> alsa -> jack2 -> null` to loaded sinks, probes each auto source
+  once at boot through the additive optional `sink.Prober` interface, sticks
+  to the working sink until restart, and falls back on request-time
+  acquire/open failures (not cancellation/deadline, stuck-sink or format
+  mismatch), logging WARN `voicegod: output module fallback` and incrementing
+  `voicegod_sink_fallbacks_total{from,to}`. Explicit names never fall back;
+  there is no mid-utterance fallback. Startup prewarm follows the default
+  engine's resolved route.
+- **Dedicated metrics and hardened pprof endpoints (P2).** New
+  `[server].metrics_addr` (default disabled) serves only exact `/metrics`
+  (`GET`/`HEAD`; others `405` with `Allow`, other paths `404`; Prometheus text
+  0.0.4 content type, no gzip/healthz/pprof) with a single-flight exposition cache
+  configured by `[server].metrics_cache_ms` (default 1000 ms, explicit `0`
+  disables time-based caching, range `0..60000`, stale-while-revalidate, no
+  history or persistence). `[server].pprof_addr` now supports env expansion,
+  validation and normalization (`host:port`/`:port`; empty host and
+  `localhost` normalize to `127.0.0.1`; other hosts must be IP literals;
+  non-loopback IPs log one WARN), keeps `/debug/pprof/*` and `/debug/wedge`
+  (`503 not ready` until the dispatcher exists) plus the deprecated `/metrics`
+  alias sharing the same cache. Both endpoints bind synchronously before
+  engine boot; a bind error is fatal to startup, and the actual bound address
+  is logged at INFO. HTTP limits and bounded shutdown are applied; the
+  `-metrics-addr`/`-pprof-addr` CLI flags override non-empty config values.
+- **Metrics catalog additions (P2).** Prometheus exposition adds
+  `voicegod_build_info` (version/go_version/goos/goarch with optional VCS labels),
+  `voicegod_go_goroutines`, `voicegod_go_memstats_heap_alloc_bytes`,
+  `voicegod_go_gc_cycles_total`, `voicegod_process_resident_memory_bytes`
+  (Linux `/proc/self/statm`, 0 when unavailable), `voicegod_pause_active`,
+  `voicegod_pause_total{action="pause"|"resume"}` (successful dispatch pause
+  gate transitions), plus the `voicegod_sink_fallbacks_total{from,to}` series
+  above. Runtime samples use `runtime/metrics` at snapshot/cache-refresh time;
+  the periodic log snapshot is unchanged.
+- **Logging hygiene (P2).** New `[server].log_format = "text"|"json"`
+  (`"json"` emits one JSON object per line; the provisional pre-config logger
+  stays text; unknown values rejected). At DEBUG, per-command session
+  breadcrumbs are redacted to the verb (`OTHER` when unknown), line length and
+  for `SET` the known setting name (`OTHER` when unknown) — speech text,
+  client names and argument values are never logged, and the SPEAK resolved
+  breadcrumb logs only engine/voice/language metadata plus `text_len`.
+  Repeated noisy DEBUG sites use a bounded per-key limiter (60 s interval, 256
+  keys): first occurrence emitted, next allowed occurrence carries
+  `suppressed=<n>`, and no work happens when DEBUG is disabled. By default
+  logs remain stderr/journald; optional rotating file logging is described
+  below.
+- **Log file output and rotation (P2).** New `[server].log_file` (empty
+  default = stderr/journald, env-expanded) redirects all daemon logs to a
+  stdlib-only size-rotated regular file opened append-only with mode `0600`
+  (parent directory must exist; symlinks and non-regular active/rotation
+  targets are refused). New presence-aware `[server].log_rotate_mb` (default
+  10 MiB, range `1..1024`, explicit `0` rejected) and
+  `[server].log_rotate_keep` (default 5, range `0..100`, explicit `0` discards
+  old files) control rotation to `<log_file>.1` … `<log_file>.<keep>`; an open
+  or validation failure is fatal at boot. `log_level`/`log_format` apply
+  identically to both destinations.
+- **Engine logging contract and stderr relay (P2).** Every engine spawn now
+  receives explicit `VOICEGO_PLUGIN_LOG_LEVEL` (`debug|info|warn|error`,
+  default `info`) and `VOICEGO_PLUGIN_LOG_FORMAT` (`text|json`, default
+  `text`) derived from `[server].log_level`/`log_format`; ambient values are
+  stripped from the inherited environment first. New
+  `enginesdk.LoggerFromEnv(component)` builds a level/format-aware `slog`
+  logger on the real stderr captured before `Serve`; all shipped engines call
+  it pre-`Serve` (and pass it via `WithLogger`). The supervisor owns each
+  plugin's stderr pipe and relays lines into host `slog` with `engine=<name>`
+  and parsed severity (JSON, slog text or hclog text; free-form lines become
+  ERROR on error/fatal/panic, else INFO), emitting each line exactly once
+  (go-plugin sees an empty stderr). DEBUG records are suppressed above debug,
+  lines are bounded to 4096 bytes with `...(truncated)` while draining the
+  rest, and raw speech text/client names are not logged by the SDK
+  breadcrumbs (only `text_len`, IDs and metadata). Engine logs follow the
+  host destination and rotate host-side with `log_file`; engines do not open
+  or rotate log files themselves.
+- **Arch Linux packaging and release CI (P3).** New `packaging/arch/` builds
+  the `voicego` binary package (`voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`)
+  from the same release stage inside a pinned `archlinux:base-devel` container,
+  with dependency/optdepend metadata, `/etc/voicego` backup handling,
+  `/usr/share/licenses/voicego/` for Arch's `NoExtract` docs rule, package
+  metadata checks, linkage checks and an install/smoke test. The release
+  workflow adds the `arch-package` job uploading the package, `.sha256`
+  sidecar and merged `SHA256SUMS` to workflow artifacts and the GitHub Release.
+  An AUR `voicego-bin` template is provided (not auto-published). Debian
+  packages add PipeWire Recommends and build the daemon with `pipewire_real`.
+- **Release artifacts and developer tooling (P3).** Release builds stage
+  `voicego-plugin` (CGO-disabled developer CLI) into `/usr/bin`, ship plugin
+  contract/developer docs and examples under `/usr/share/doc/voicego/`, and
+  attach a deterministic source snapshot
+  `voicego-<artifact_version>-src.tar.gz` for building external engine plugins
+  offline. `install.sh` installs/uninstalls `voicego-plugin` when present, and
+  release verification checks the CLI linkage plus the no-hard-`libpipewire`
+  invariant for `voicegod`.
+- **Docs and tests.** Reconciled `README.md`, `CHANGELOG.md`, `docs/CONFIG.md`,
+  `docs/INSTALL.md`, `docs/DEPLOYMENT.md`, `docs/SPEC_V2.md`,
+  `docs/ARCHITECTURE_V2.md`, `DESIGN_OBSERVABILITY.md`, `SSIP_VERBS.md`,
+  `MTLS_SETUP.md`, `docs/WIRE_DIVERGENCES.md`, plugin docs, examples and
+  roadmap for v2.3; corrected stale sink-selection and release-default claims.
+  Added focused tests for shutdown exit classification and SIGHUP handling,
+  `max_data_bytes` limits and sanitization, revocation reload close, health
+  watcher generations, sink routing/fallback/prewarm, config validation and
+  address normalization, exposition cache and metrics expositions, logging
+  redaction/dedup, and Arch packaging scripts.
+
 ## v2.2.0 — 2026-12-20
+
+> **Later note (v2.3):** the `voicego-plugin` CLI, plugin docs and examples are
+> now staged into release artifacts (see "Unreleased — v2.3"), and `BLOCK`
+> grouping scheduled here for v2.3 did not land — it remains deferred after
+> v2.3 (ADR-0009).
 
 Engine plugin contract 1.2 and developer tooling, real SSIP `PAUSE`/`RESUME`,
 strict mono PCM / F32LE acceptance, wired `strict` validation, and
