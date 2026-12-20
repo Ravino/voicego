@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 	enginesdk "voicego/pkg/sdk/engine"
 )
 
@@ -723,9 +723,9 @@ func (e *rhvoiceEngine) serveCmd(cmd *synthCmd) {
 	// G5 precedence: explicit Voice > VOICE_TYPE (gender/ordinal match against
 	// the catalogue for this language) > language default > plugin default.
 	voice := cmd.req.GetVoice()
-	lang := types.NormalizeLanguageTag(cmd.req.GetLanguage())
+	lang := apitypes.NormalizeLanguageTag(cmd.req.GetLanguage())
 	if lang == "" {
-		lang = types.NormalizeLanguageTag(e.cfg.defaultLanguage)
+		lang = apitypes.NormalizeLanguageTag(e.cfg.defaultLanguage)
 	}
 	if voice == "" && cmd.req.GetVoiceType() != "" {
 		voice = e.selectVoiceForType(lang, strings.ToLower(strings.TrimSpace(cmd.req.GetVoiceType())))
