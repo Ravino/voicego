@@ -7,6 +7,15 @@ overview is `docs/ENGINE_CONTRACT.md`, and the wire proto is
 `pkg/api/engine/v1/engine.proto`. Operator view in `docs/ENGINES.md`. This
 doc covers the SDK surface and the worked example.
 
+Release packages (v2.3) install the `voicego-plugin` CLI
+(`/usr/bin/voicego-plugin`), ship these docs and `examples/` under
+`/usr/share/doc/voicego/`, and attach the source snapshot
+`voicego-<artifact_version>-src.tar.gz` for offline out-of-tree builds. The
+snapshot has no vendored modules: offline builds (`GOPROXY=off`) still require
+a warm Go module cache for the pinned third-party dependencies (for example
+run `go mod download` in the plugin module while online); see `PLUGIN_DEV.md`
+§2.1.
+
 The SDK is the boilerplate-killer: a plugin `main()` collapses to roughly
 
 ```go
@@ -164,10 +173,67 @@ bit is advisory to clients and the host never excludes an engine for an
 inconsistency, but `enginetest` treats a mismatched advertisement as a
 contract defect.
 
+**Catalog metadata is sanitized by the host.** Voice names, language
+codes/names, variants and genders are treated as untrusted when rendered in
+SSIP replies: each field is capped at 256 runes, invalid UTF-8 becomes U+FFFD,
+and CR/LF/C0 controls (including TAB) become spaces; the writer also sanitizes
+reply/event lines defensively. Keep catalog strings clean anyway (voice names
+without whitespace/control characters, as required by `PLUGIN_CONTRACT.md` §3.1).
+
 ### `Progress(percent uint32) error`
 
 Optional coarse progress 0..100. The host logs it; there is no FROZEN SSIP
 progress code, so this is host-side observability only (not on the wire).
+
+---
+
+## 4b. Engine logging (`LoggerFromEnv`)
+
+The host passes two logging variables to every engine spawn after stripping
+any ambient copies:
+
+| Variable | Values | Default |
+|---|---|---|
+| `VOICEGO_PLUGIN_LOG_LEVEL` | `debug` / `info` / `warn` / `error` (unknown falls back to `info`) | `info` |
+| `VOICEGO_PLUGIN_LOG_FORMAT` | `text` / `json` (unknown falls back to `text`) | `text` |
+
+They mirror the host `[server].log_level` and `[server].log_format`, so one
+daemon setting controls both host and engine verbosity.
+
+```go
+func main() {
+    // Call BEFORE Serve: go-plugin redirects os.Stderr while serving.
+    logger := enginesdk.LoggerFromEnv("hello")
+    cfg, err := loadConfig()
+    if err != nil {
+        logger.Error("config error", "err", err)
+        os.Exit(1)
+    }
+    eng := newEngine(cfg, logger)
+    enginesdk.Serve(enginesdk.Adapt(eng), enginesdk.WithLogger(logger))
+}
+```
+
+- `LoggerFromEnv(component string) *slog.Logger` builds a `slog` text or JSON
+  logger at the requested level, writing to the real stderr captured at call
+  time; a non-empty `component` becomes a `component` attribute. Invalid or
+  unset variables fall back to `info` / `text`. The constants
+  `PluginLogLevelEnv`, `PluginLogFormatEnv`, `PluginLogLevelDefault` and
+  `PluginLogFormatDefault` are exported for raw Route A plugins.
+- `Serve` defaults its own diagnostics logger to `LoggerFromEnv("")`. Passing
+  `WithLogger(logger)` shares your component-attributed logger with the SDK.
+  In standalone mode (`VOICEGO_ENGINE_STANDALONE=1`) no host sets the
+  variables, so set `VOICEGO_PLUGIN_LOG_LEVEL=debug` yourself when needed.
+- The host drains plugin stderr and relays each line into host `slog` with
+  `engine=<name>` and the parsed severity (JSON, `slog` text or hclog text);
+  DEBUG lines are suppressed whenever the host level is above debug, and
+  free-form lines with error/fatal/panic become ERROR, otherwise INFO. Lines
+  are bounded to 4096 bytes and truncated with `...(truncated)`.
+- Never log raw speech text, client names, secrets or full payloads; log
+  `text_len`, IDs and metadata. The `Adapt` debug breadcrumbs already do this.
+- Logs land in the host destination (stderr/journald or the rotating
+  `[server].log_file`) and are rotated host-side. Plugins must not open or
+  rotate log files.
 
 ---
 
@@ -270,8 +336,10 @@ for you.
   default). Release builds have no reflection surface.
 
 After the handshake, go-plugin prints the handshake line on stdout (the
-plugin's local-socket address) so voicegod can dial gRPC. The SDK forwards
-your stderr to voicegod (which logs it via slog).
+plugin's local-socket address) so voicegod can dial gRPC. Your plugin's stderr
+is drained by the host relay and emitted once into host `slog` with
+`engine=<name>` attribution and parsed severity, so it follows the host's
+`log_file`/rotation settings (see §4b).
 
 **Standalone dev mode (SPEC_V2 §9.2).** Setting
 `VOICEGO_ENGINE_STANDALONE=1` (or passing `enginesdk.WithStandalone(addr)`)
@@ -302,7 +370,6 @@ package main
 
 import (
     "context"
-    "log"
 
     enginev1 "voicego/pkg/api/engine/v1"
     enginesdk "voicego/pkg/sdk/engine"
@@ -356,11 +423,12 @@ func (h *hello) Cancel(ctx context.Context, utteranceID string) (bool, error) {
 func (h *hello) Shutdown(ctx context.Context) error { return nil }
 
 func main() {
+    logger := enginesdk.LoggerFromEnv("hello") // before Serve (§4b)
     // (Real plugins: read VOICEGO_PLUGIN_CONFIG, init the synth lib here.)
     if _, err := enginesdk.ConfigPath(); err != nil {
-        log.Println("hello: no config (using defaults)")
+        logger.Info("hello: no config (using defaults)")
     }
-    enginesdk.Serve(enginesdk.Adapt(&hello{}))
+    enginesdk.Serve(enginesdk.Adapt(&hello{}), enginesdk.WithLogger(logger))
 }
 ```
 
@@ -386,7 +454,11 @@ validate = "warn"                       # or "strict"
 `[engines].plugin_dir` is also optional; when unset the default search path
 is used (see `PLUGIN_CONTRACT.md` §2). Out-of-tree modules should follow
 `PLUGIN_DEV.md` §1-§2 (`voicego-plugin init`, `replace voicego => ...`,
-`enginetest.CheckEngine`/`CheckBinary`, `voicego-plugin check`).
+`enginetest.CheckEngine`/`CheckBinary`, `voicego-plugin check`); the CLI is
+installed by release packages, and the attached source snapshot provides the
+local `voicego` module for offline `replace`. The snapshot contains no
+vendored modules, so `GOPROXY=off` builds need a pre-warmed Go module cache
+with the plugin's pinned third-party dependencies.
 
 Standalone smoke test (no voicegod required):
 
