@@ -83,7 +83,7 @@ wrong.
 | **Engine crash isolation** | Engines are supervised subprocesses with process groups/`Pdeathsig`, bounded kills and a stability-window restart budget (ADR-0003). A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, marks it dead, so later SPEAKs to that engine fail with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text). |
 | **Transports** | UNIX socket, TCP, and **mutual TLS** wrapping (TLS 1.3, UNIX or TCP) — selectable per transport. Optional systemd socket activation for the UNIX transport (ADR-0004). |
 | **Wire framing** | Standard text SSIP, plus an optional **binary framing mode** auto-detected per connection (see [Features](#features)). |
-| **Audio output** | Pluggable in-process sinks: `null`, `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. One Output Arbiter per module serialises device access and recovers from device loss. |
+| **Audio output** | Pluggable in-process sinks: `null`, `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. Engine PCM may be mono S16LE or F32LE (F32LE is normalised to S16LE inside the sink adapters). One Output Arbiter per module serialises device access, supports real pause/resume through the optional `PauseController` contract, and recovers from device loss. |
 | **First-chunk latency** | Streaming PCM: the engine's first audio chunk is flushed to the sink as early as possible (design target ≤ 50 ms after request; synth-start target ≤ 30 ms p99 for short utterances), with startup sink prewarm and an E2E first-sink-write p99 test gate (≤ 5 ms steady-state host gate on the stub/null harness; no committed baseline yet). |
 
 For clients written against the libspeechd library (Orca, `spd-say`, the Python
@@ -119,11 +119,26 @@ the classic problems of an in-process model: no symbol collisions between
 engines that export the same C names (espeak vs espeak-ng), per-engine sample
 rates handled cleanly, and a crash in one engine cannot corrupt the server.
 Engines run with their own process group and `Pdeathsig`, a sanitized
-environment (no systemd activation/notify variables or host `PLUGIN_*`
-shadows), and go-plugin sockets under a per-daemon 0700 runtime directory with
-lock-scoped stale reaping. Restart backoff is 1/2/4/8/16 s (max 5 attempts)
-with a 60 s stability window before the budget resets; health checks and kills
-are bounded. See [`docs/adr/0003-plugin-process-lifecycle.md`](docs/adr/0003-plugin-process-lifecycle.md).
+environment (systemd activation/notify variables, `LISTEN_*`,
+`VOICEGO_ENGINE_*` and host `PLUGIN_*` variables stripped; HOME/PATH/TMPDIR/
+locale/XDG/audio preserved, then the plugin cookie and optional
+`VOICEGO_PLUGIN_CONFIG` re-added), and go-plugin sockets under a per-daemon
+0700 runtime directory with lock-scoped stale reaping. Restart backoff is
+1/2/4/8/16 s (max 5 attempts) with a 60 s stability window before the budget
+resets; health checks and kills are bounded. Plugins are discovered in
+`plugin_dir` (optional, prepended), per-user
+`$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`),
+`/usr/local/libexec/voicego`, then `/usr/libexec/voicego`; the resolved binary
+and parent directory must not be group/world writable. Engine plugins are
+trusted native code with no sandbox, and only explicitly enabled config
+entries are spawned. Protocol MAJOR 1 / MINOR 2 is frozen (additive-only,
+effective minor `min(host, plugin)`), and per-engine PCM is strictly mono S16LE
+or F32LE. Per-engine `config` is optional, `validate = "warn"|"strict"` is
+wired (eager boot failures are fatal under `strict`), and eager engines get one
+discarded boot warmup synthesis. See
+[`docs/adr/0003-plugin-process-lifecycle.md`](docs/adr/0003-plugin-process-lifecycle.md),
+[`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md) and
+[`docs/PLUGIN_DEV.md`](docs/PLUGIN_DEV.md).
 
 ### SSIP conformance and engine parameters
 The daemon implements the conformance wave for stock libspeechd/Orca clients:
@@ -135,12 +150,18 @@ the historical 4xx family for one release), canonical BCP-47 language tags,
 `GET OUTPUT_MODULE`, and `CHAR`/`KEY`/`SOUND_ICON` message kinds. Engine
 parameters `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`,
 `SPELLING` and utterance kinds travel over engine protocol minor 2 (plugins at
-minor < 2 keep legacy behaviour with one WARN per engine/feature). Still
-ack-only/deferred: `BLOCK` grouping (`332` gating), behavioural `PAUSE`/`RESUME`
-(`704`/`705` events), and full `HISTORY` (`380`). See
+minor < 2 keep legacy behaviour with one WARN per engine/feature). Behavioural
+`PAUSE`/`RESUME` is implemented (ADR-0008): shared scope grammar (`self`,
+`all`, numeric client UID), `211 OK PAUSED` / `212 OK RESUMED`, notification-
+gated `704`/`705` events, dispatch parking/preemption, `PauseController` in the
+sink (ALSA/JACK), and pause clearing on `STOP`/`CANCEL`; a paused active lease
+continues to hold the output module until it stops. Still deferred: `BLOCK`
+grouping (`260`/`261` ack-only, `332` gating deferred to v2.3, ADR-0009) and
+full `HISTORY` (only minimal `HISTORY GET CLIENT_ID`). See
 [`SSIP_VERBS.md`](SSIP_VERBS.md),
-[`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md), and
-[`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md).
+[`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md),
+[`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md), and
+[`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md).
 
 ### Pluggable audio sinks
 Pick the output path per deployment:
@@ -225,9 +246,13 @@ default 1 MiB). The mode is decided once and never re-sniffed. See
 
 ### Streaming, cancel-aware synthesis
 PCM streams chunk-by-chunk from engine to sink; the first chunk flushes as early
-as possible. Cancellation propagates from the client through the dispatcher to
-the engine's in-flight synthesis and the sink's residual buffer, so an
-interrupted utterance stops promptly and cleanly.
+as possible (the SDK chunker emits the first PCM chunk immediately; leading
+index marks do not delay it). Engine PCM must be mono S16LE or F32LE with a
+positive rate and constant format per utterance; sinks accept both (F32LE is
+normalised to S16LE internally). Cancellation propagates from the client
+through the dispatcher to the engine's in-flight synthesis and the sink's
+residual buffer, so an interrupted utterance stops promptly and cleanly; the
+host sends engine `Cancel` best-effort and always cancels the stream context.
 
 ---
 
@@ -408,8 +433,9 @@ socket-activation and limits details.
 
 Deployment details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). For
 development, `make gate` runs build, tests, vet, fmt-check, C callback tests,
-real-tag headless sink tests, clean-tmp regression, systemd-unit static checks
-and real-backend builds/linkage verification (`make verify-ldd`).
+real-tag headless sink tests, clean-tmp regression, systemd-unit static checks,
+the offline third-party plugin contract check (`make plugin-contract`) and
+real-backend builds/linkage verification (`make verify-ldd`).
 
 Supply-chain and CI tooling: `make sbom` writes a deterministic CycloneDX 1.5
 SBOM to `build/sbom/voicego.cdx.json`; `make vuln` runs pinned govulncheck
@@ -430,10 +456,14 @@ voicego reads one root TOML (`/etc/voicego/voicego.toml`, or
 `$XDG_CONFIG_HOME/voicego/voicego.toml` when present) that selects transports,
 the default sink and engine, and lists the engine plugins. Unknown root keys
 are rejected; `voicegod -lint -config <path>` validates the config (and engine
-catalogs) before starting. Each engine and sink has its own small config file;
-the daemon hands an engine its config path via the `VOICEGO_PLUGIN_CONFIG`
-environment variable and never parses it itself. Example configs ship next to
-each plugin (`*.example.toml`) and under `configs/`.
+catalogs) before starting, including lazy engines, and reports diagnostics per
+policy. `[engines].plugin_dir` and each engine `config` are optional; when
+`config` is unset the host omits `VOICEGO_PLUGIN_CONFIG`. Each engine and sink
+has its own small config file; the daemon hands an engine its config path via
+`VOICEGO_PLUGIN_CONFIG` and never parses it itself. Per-engine `validate` is
+`"warn"` (default: exclude a failing engine) or `"strict"` (fatal boot on eager
+failures). Example configs ship next to each plugin (`*.example.toml`) and
+under `configs/`.
 
 Full reference: [`docs/CONFIG.md`](docs/CONFIG.md).
 
@@ -495,9 +525,18 @@ version.
 ## Writing your own engine plugin
 
 A voicego engine is a standalone executable that implements the gRPC
-`EngineService` contract. The Go SDK (`pkg/sdk/engine`) reduces this to
-implementing one small interface — it handles the go-plugin handshake, gRPC
-registration, the default chunker, and index-mark/progress plumbing for you.
+`EngineService` contract (MAJOR 1, MINOR 2). The Go SDK (`pkg/sdk/engine`,
+version 1.2.0) reduces this to implementing one small interface — it handles
+the go-plugin handshake, gRPC registration, the default chunker, PCM validation,
+panic recovery/error normalisation, and index-mark/progress plumbing for you.
+Only public packages may be imported (`pkg/api/engine/v1`, `pkg/sdk/engine`,
+`pkg/sdk/engine/enginetest`, `pkg/api/types`); build third-party engines as an
+out-of-tree module with a `replace` (see `examples/external-engine/`), or
+scaffold one with `go run ./cmd/voicego-plugin init <name> --dir <dir> --voicego "$PWD"`.
+`voicego-plugin check <binary>` and `enginetest.CheckEngine`/`CheckBinary`
+(and `CheckServer` for raw gRPC implementations) run conformance checks. The
+developer CLI and `examples/external-engine/` are source-only; release
+artifacts stage only `voicegod`, the four engine plugins and their libraries.
 
 Implement the `enginesdk.Engine` interface and serve it:
 
@@ -534,35 +573,44 @@ func (e *myEngine) Voices(ctx context.Context, language string) ([]*enginev1.Voi
 func (e *myEngine) Validate(ctx context.Context, req *enginev1.ValidateRequest) (*enginev1.ValidationResult, error) { /* … */ }
 
 // Synthesize produces PCM and writes it to the SDK-provided sink, which
-// re-chunks to the target size and streams it to the host. Honour ctx
-// cancellation promptly. Rate/pitch/volume arrive on the SSIP −100..100
-// scale; map them to your engine's native range here.
+// validates, re-chunks to the target size and streams it to the host. PCM must
+// be mono S16LE or F32LE with a positive rate, frame-aligned length and one
+// constant format per call. Honour ctx cancellation promptly. Rate/pitch/volume
+// arrive on the SSIP −100..100 scale; map them to your engine's native range.
 func (e *myEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error {
 	pcm, sampleRate := e.render(req.Text /* , req.Voice, req.Rate, … */)
 	return sink.WritePCM(pcm, sampleRate, 1, enginev1.PCMFormat_PCM_S16LE)
 }
 
-// Engines without native cancel may return accepted=false; the SDK still
-// cancels the Synthesize context.
+// Cancel is always callable best-effort; return accepted=false for
+// unknown/finished IDs. The SDK still cancels the Synthesize context.
 func (e *myEngine) Cancel(ctx context.Context, utteranceID string) (bool, error) { return false, nil }
 
 func (e *myEngine) Shutdown(ctx context.Context) error { /* free engine resources */ return nil }
 
 func main() {
-	impl := &myEngine{ /* read VOICEGO_PLUGIN_CONFIG, init the synth library, build the catalog */ }
+	impl := &myEngine{ /* optional config via VOICEGO_PLUGIN_CONFIG, init synth, build catalog */ }
 	enginesdk.Serve(enginesdk.Adapt(impl))
 }
 ```
 
-Build it with CGO tags if it links a native library, drop the binary in
-`libexec/voicego/voicego-engine-myengine`, list it in `voicego.toml`, and
-voicego will launch and supervise it. The four shipped plugins under `cmd/` are
-working references; `cmd/voicego-engine-espeak-ng/main.go` is the canonical
-shape.
+Build it with CGO tags if it links a native library, install the binary as
+`voicego-engine-<name>` (`0755`, binary and parent directory not group/world
+writable) in a plugin search directory (per-user
+`$XDG_DATA_HOME/voicego/plugins`, `/usr/local/libexec/voicego`, or
+`/usr/libexec/voicego`, or set `[engines].plugin_dir`), add an enabled
+`[[engines.engine]]` entry in `voicego.toml`, and voicego will launch and
+supervise it. `config` is optional; `validate = "strict"` makes eager boot
+failures fatal. Unconfigured binaries are never executed. The four shipped
+plugins under `cmd/` are working references;
+`cmd/voicego-engine-espeak-ng/main.go` is the canonical shape.
 
-Full SDK guide and contract: [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md),
+Full docs: [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md) (normative),
+[`docs/PLUGIN_DEV.md`](docs/PLUGIN_DEV.md) (developer guide),
+[`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md),
 [`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md),
-[`pkg/api/engine/v1/engine.proto`](pkg/api/engine/v1/engine.proto).
+[`pkg/api/engine/v1/engine.proto`](pkg/api/engine/v1/engine.proto), and
+[`examples/README.md`](examples/README.md).
 
 ---
 
@@ -582,8 +630,9 @@ and the improvement plan in
   engine concurrency/process pool (`DESIGN_ENGINE_POOL.md`) and piper streaming
   off sherpa-onnx (`docs/ROADMAP.md` Path A), CPU features/SIMD after profiling
   evidence (`make pgo` workflow and ONNX ISA checks first), and SSIP follow-ups
-  (`BLOCK` grouping, behavioural `PAUSE`/`RESUME`, full `HISTORY`). None of
-  these are implemented today.
+  (`BLOCK` grouping/equal-priority preemption, deferred to v2.3 per ADR-0009;
+  full `HISTORY`). Behavioural `PAUSE`/`RESUME` and the v2.2 plugin contract
+  landed in v2.2 (ADR-0007/0008); see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## License
 
