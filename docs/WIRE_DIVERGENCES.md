@@ -5,16 +5,18 @@ document records verified wire-visible behaviour that differs from (or makes
 explicit a choice relative to) upstream speech-dispatcher 0.12.0
 `src/server/msg.h` / `parse.c` and the stock libspeechd/Python `speechd`
 clients. The server-side SSIP conformance wave implemented the C-1, C-3, C-6,
-C-7 and G1/G8/G10/G11/G12/G14 host items, and the engine-side parameter/proto
-changes G2–G6 and G13 are implemented over engine ProtocolMinor 2 (§7, §7.1).
-Remaining follow-ups are G7 (`BLOCK` grouping / `332` in-block error gating),
-G9 (behavioural `PAUSE`/`RESUME` and `704`/`705` events) and full `HISTORY`
-(`380`/`299`).
+C-7 and G1/G8/G10/G11/G12/G14 host items; G2–G6 and G13 are implemented over
+engine ProtocolMinor 2 (§7, §7.1); and the v2.2 release implements behavioural
+`PAUSE`/`RESUME` with `704`/`705` events (ADR-0008, §3) plus the plugin
+contract 1.2 / F32LE / prewarm changes (§7.2). Remaining follow-ups are G7
+(`BLOCK` grouping / `332` in-block error gating, deferred to v2.3 per
+ADR-0009) and full `HISTORY` (`380`/`299`; only `HISTORY GET CLIENT_ID` is
+implemented).
 
 Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
 `src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-20 (header synced with landed G2–G6/G13; body reviewed
-2026-12-19).
+Last reviewed: 2026-12-20 (v2.2 PAUSE/RESUME, BLOCK deferral, HISTORY minimal,
+plugin/F32LE/prewarm notes).
 
 ## 1. Reply-code profiles (C-1)
 
@@ -101,9 +103,13 @@ send a scope; the leniency keeps existing raw-socket tests and clients working.
   request at admission. Changing the mask after a message is queued does not
   alter that message's events; it applies to later messages.
 - Gating: `701` requires `begin`, `700` requires `index_marks`, `702`
-  requires `end`, `703` from cancellation requires `cancel`. The `pause` and
-  `resume` bits are accepted and stored, but the current `PAUSE`/`RESUME`
-  verbs are ack-only, so `704`/`705` events are not emitted yet.
+  requires `end`, `703` from cancellation requires `cancel`, and `704`/`705`
+  require `pause`/`resume` respectively (v2.2, ADR-0008). `704` is emitted
+  once per observed pause episode of a started active message; `705` is
+  emitted once on resume. Queued or not-yet-begun messages park silently;
+  coalesced fast PAUSE→RESUME emits neither; a paused message that is
+  stopped/cancelled/preempted/terminated emits no `705` after its terminal.
+  Events are advisory and not reordered relative to `211`/`212`.
 - **Failure safety exception:** a post-admission terminal failure (`OnError`)
   is always delivered, even when the message's mask is 0. It uses the same
   transport-safe delivery as other terminal errors (text `703`; binary
@@ -136,13 +142,50 @@ and a parameter-specific `COULDNT_SET_*` error for `SET`.
   the worker stays alive; they run after the active request unwinds. Active
   requests emit terminal `703 CANCELED` (never `701`/`702` afterwards if they
   had not begun; a request already past `701` still emits its terminal event).
-  This matches upstream active-only STOP.
+  This matches upstream active-only STOP. `STOP` also clears the target
+  client(s)' pause gate after cancelling active requests: a paused active
+  message ends `703` (no `705`), and surviving queued messages start.
 - **`CANCEL [scope]`** (`213 OK CANCELED`) retires matching workers: every
   queued request is drained with terminal `703 CANCELED` (no `701`), and any
   active request is cancelled and emits its terminal event. A subsequent
   `SPEAK` from an affected client runs on a fresh worker and is unaffected by
-  the earlier `CANCEL`. `CANCEL <msg_id>` is not an SSIP verb; message-id
-  cancellation remains an internal dispatcher capability (`CancelMessage`).
+  the earlier `CANCEL` (`CANCEL` also clears/deletes the client's pause gate).
+  `CANCEL <msg_id>` is not an SSIP verb; message-id cancellation remains an
+  internal dispatcher capability (`CancelMessage`).
+- **`PAUSE [scope]`** (`211 OK PAUSED`) and **`RESUME [scope]`**
+  (`212 OK RESUMED`) are real in v2.2 (ADR-0008). They set/clear a
+  level-triggered per-client dispatcher pause gate; state persists until
+  `RESUME`, `STOP`, `CANCEL`, disconnect or shutdown. `PAUSE self` with no
+  active message still holds that client's later SPEAKs; `PAUSE all` affects
+  only live sessions at command time (new sessions start unpaused); duplicate
+  PAUSE/RESUME is idempotent. Commands are acknowledged after the gate update
+  for all targets; an idle/unknown positive UID still replies success (`212`
+  on RESUME even if not paused). While paused:
+  - pending requests stay queued (aging/priority unchanged) and receive no
+    events; a not-yet-begun active message parks silently and starts on resume;
+  - a started active message in audio pauses the sink lease via
+    `PauseController` (ALSA hardware pause with drop fallback; JACK RT paused
+    gate; `null` no-op; host fallback stops writing and holds the lease for
+    sinks without `PauseController`), emits `704` when the pause is observed,
+    and on resume emits `705` (no second `701`) and continues from the
+    retained position where supported (ALSA hardware pause and JACK are
+    sample-exact; the ALSA drop fallback discards at most the queued hardware
+    buffer; the host fallback lets buffered audio play out then goes silent);
+    watchdog timers are suspended during pause and reset to the full
+    inter-chunk deadline on resume;
+  - a higher-priority waiter can preempt a paused lease (`703` after `704`, no
+    `705`, residual cancel clears the sink pause); device loss/shutdown
+    behaves likewise;
+  - a pre-begin attempt paused before first audio is cancelled via the engine
+    cancel path and retried on resume with a fresh attempt-unique utterance
+    ID, so a late `Cancel` cannot stop the resumed attempt.
+  - **Known limitation (divergence from upstream):** a paused in-audio
+    utterance keeps its output-arbiter lease until resume, STOP, CANCEL,
+    preemption, device loss or shutdown. Other clients' speech on the same
+    output module waits behind it (subject to priority/aging/`IMPORTANT`
+    preemption); upstream speech-dispatcher can let other clients speak on the
+    same output while one client is paused. The paused lease's priority does
+    not age; other waiters age normally.
 - **`SET` scope** applies to live sessions only: `self` mutates the caller,
   `all` mutates every live session including the caller (the reply still goes
   only to the caller), and a numeric UID mutates exactly one live session.
@@ -152,8 +195,11 @@ and a parameter-specific `COULDNT_SET_*` error for `SET`.
 - **Events:** queued victims receive their `703` before the command reply is
   queued. An active request's `703` is emitted asynchronously by its worker,
   so on the issuing client the `703` may arrive before or after the `210`/`213`
-  reply; both orders are valid. Per message, `225` precedes any event, `701`
-  is emitted at most once, and exactly one terminal event is emitted.
+  reply; both orders are valid. The same applies to `211`/`212` versus
+  `704`/`705`. Per message, `225` precedes any event; `701` is emitted at most
+  once; `704` precedes `705` precedes the terminal within an episode; `704`
+  precedes `703` when paused then cancelled; and exactly one terminal event is
+  emitted.
 - **Engine-gate wait:** a queued request waiting behind another client's
   engine gate aborts promptly on its own cancellation and emits `703`; it does
   not disturb the healthy gate owner.
@@ -199,9 +245,9 @@ classification controls drop accounting and failure policy, not wire order:
   closed, already queued frames get up to 100 ms to drain, then the session is
   cancelled and the connection closed so the client observes EOF instead of a
   silent stall. `CriticalWritesDropped` counts the event.
-- **Advisory:** `700 INDEX_MARK`, `701 BEGIN` (and non-terminal events). A
-  drop on a full channel is counted/logged (`WritesDropped`) and does not
-  close the session.
+- **Advisory:** `700 INDEX_MARK`, `701 BEGIN`, `704 PAUSED`, `705 RESUMED`
+  (and non-terminal events). A drop on a full channel is counted/logged
+  (`WritesDropped`) and does not close the session.
 
 ### Index-mark sanitization
 Engine-provided index-mark names in `700` events are capped at 256 runes and
@@ -303,8 +349,9 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   (`700`/`701`/`702`/`703`/binary error) therefore cannot overtake `225` on
   the FIFO writer. EventSink callbacks never run under the queue lock.
 - **Normal utterance order:** after `225`, at most one `701 BEGIN`, zero or
-  more `700 INDEX_MARK` in chunk order, then exactly one terminal event
-  (`702 END`, `703 CANCELED`, or binary 5xx).
+  more `700 INDEX_MARK` in chunk order, zero or more `704 PAUSED` followed by
+  `705 RESUMED` episodes, then exactly one terminal event (`702 END`,
+  `703 CANCELED`, or binary 5xx). No event follows the terminal.
 - **Cross-message preemption:** a queued request preempted by a strictly
   higher-priority admission receives `703` on the cancel path; per-message
   ordering holds, but the new request's `701` is not ordered after the
@@ -338,8 +385,14 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   host voice-name substitution only when the plugin advertises minor >= 2 and
   `Capabilities.supports_voice_type`; otherwise the host applies the
   language/default voice tier. Per-engine behaviour is in §7.1 below.
+- `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`) in v2.2: no
+  `330`/`331`/`332`, no `GroupID`, and no group-aware equal-priority
+  preemption. Full BLOCK grouping is deferred to v2.3 (ADR-0009; target
+  contract recorded there).
 - Full `HISTORY` (`GET LAST`, client/message lists, sorting, cursors) remains
-  unimplemented (`380`/`299`).
+  unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is supported.
+- Behavioural `PAUSE`/`RESUME` is implemented (see §3), including the documented
+  paused-lease output-device hold limitation; there is no ack-only pause mode.
 - Intentional safety divergences above (fail-fast OUTPUT_MODULE, text `703`
   terminal failures, pre-admission `502`, critical-drop connection close)
   remain by design.
@@ -374,3 +427,40 @@ failed call is retried on the next request.
 | `SPELLING` | plain text rewritten per rune to `<say-as interpret-as="tts:char">&#N;</say-as>`; SSML input left untouched | plain text rune-separated; SSML left untouched | unsupported; ignored with WARN once per process |
 | `CHAR`/`KEY` | upstream `tts:char` / `tts:key` markup (key table `space`/`tab`/`underscore`/`double-quote`); minor-1 plugins receive literal `space` for `"space"` | mapped token spoken as text | mapped token spoken as text |
 | `SOUND_ICON` | `<audio src>` only when `sound_icons_dir` holds `<name>.wav/.ogg`, else name as text | icon name spoken as text | icon name spoken as text |
+
+### 7.2 v2.2 engine protocol, F32LE and prewarm notes
+
+These are Layer-2/audio changes that do not alter SSIP reply codes but are
+visible to engine plugin authors and audio diagnostics:
+
+- **Engine plugin contract 1.2:** protocol MAJOR 1 / MINOR 2 is frozen with an
+  additive-only policy; effective minor is `min(host, plugin)`; raw plugins
+  advertising version 0/minor 0 are treated as protocol 1.0; MAJOR != 1 is
+  rejected per engine. Engine PCM is strictly mono (`channels == 1`), non-empty
+  chunks must be `PCM_S16LE` or `PCM_F32LE` with `sample_rate > 0` and
+  frame-aligned length, format/rate/channels stay constant per `Synthesize`,
+  and unknown enum values are never coerced. Violations are post-admission
+  failures (text `703 CANCELED`; binary id-carrying `502`). See
+  [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) §4.
+- **F32LE:** both PCM encodings are accepted end-to-end by the ALSA and JACK
+  sink adapters (the SDK also validates before sending). F32LE is little-endian
+  IEEE-754 float32; NaN/±Inf become 0, samples clamp to `[-1, 1]`, and
+  round-to-nearest S16 conversion maps `-1 → -32768`, `+1 → +32767` with no
+  dithering. Unknown encodings/channels/rates yield `ErrFormatMismatch`; sink
+  `achieved` reporting remains S16LE.
+- **Prewarm:** `[server].sink_prewarm` opens the sink at the default engine's
+  advertised `default_format` (S16LE or F32LE) when the format is mono; only an
+  unknown or non-mono format skips prewarm. Mismatch discard/reopen behaviour
+  from earlier releases is retained.
+- **Warmup:** after an eager engine reaches READY at boot, the supervisor sends
+  one discarded `Synthesize` with text `"warmup"`, empty voice and utterance
+  ID `warmup-<name>`; failure logs WARN and leaves the engine READY. Respawned
+  and lazy engines are not warmed. Plugins must tolerate this call.
+- **Discovery/config:** `plugin_dir` and per-engine `config` are optional;
+  discovery searches `plugin_dir` (prepended), per-user
+  `$XDG_DATA_HOME/voicego/plugins` (fallback
+  `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, then
+  `/usr/libexec/voicego`; resolved binary and parent directory must not be
+  group/world writable; unconfigured binaries are never executed. `validate =
+  "warn"|"strict"` is wired. See [`CONFIG.md`](CONFIG.md) and
+  [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) §2.
