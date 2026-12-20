@@ -132,7 +132,11 @@ reload keeps the last-good set.
 The cert/key and the revoked set reload **without a restart**:
 
 - **`SIGHUP`** reloads both the server cert/key and the revoked set immediately
-  (works regardless of `auto_reload_on_change`).
+  (works regardless of `auto_reload_on_change`). The signal is handled for the
+  whole daemon lifetime: when mTLS is disabled, `SIGHUP` is logged at INFO
+  (`voicegod: SIGHUP ignored (mTLS disabled)`) and ignored instead of
+  terminating `voicegod` (Go's default disposition). Root/engine config files
+  are not reloaded by `SIGHUP`.
 - **`auto_reload_on_change = true`** additionally watches the cert/key/revoked
   *directory* with fsnotify (a directory watch survives the editor/tooling
   `write-temp + rename` pattern that a plain file watch would miss).
@@ -142,8 +146,15 @@ The cert/key and the revoked set reload **without a restart**:
   **atomically as one unit** — never a half-swap. A failed reload (parse error,
   missing file) keeps the OLD cert and logs the error; the listener never breaks.
 - When a reload adds a serial that belongs to a **live** session, that session is
-  closed immediately (best-effort `402 ERR CERTIFICATE REVOKED` then close) rather
-  than waiting for the next reconnect.
+  closed asynchronously and immediately rather than waiting for the next
+  reconnect. **No in-band SSIP message is guaranteed:** the transport aborts the
+  underlying connection directly (no raw `402` text is written, so a binary-framed
+  mTLS session can never have text injected mid-frame and a text session cannot
+  race its writer). The client observes the connection close; server-side session
+  teardown runs the normal cleanup/deregister path. Revocation reload releases
+  its internal lock after swapping the revoked set and bounds its wait on the
+  asynchronous victim closes (500 ms), so a stalled revoked client cannot block
+  certificate reloads or subsequent revocations. The close is idempotent.
 
 To rotate the server certificate: write the new `server.crt`/`server.key` into
 the configured directory (atomically, e.g. write-temp + rename) and either send
