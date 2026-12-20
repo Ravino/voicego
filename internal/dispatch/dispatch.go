@@ -116,6 +116,45 @@ type EventSink interface {
 	OnError(types.MessageID, error)
 }
 
+// PauseEventSink is an optional additive extension of EventSink implemented by
+// sinks that want 704 PAUSED / 705 RESUMED notifications (ADR-0008 §2.2).
+// Existing EventSink implementations stay valid; workers type-assert on it.
+// Callbacks fire from the triple worker goroutine and MUST NOT block.
+type PauseEventSink interface {
+	OnPause(types.MessageID)
+	OnResume(types.MessageID)
+}
+
+// clientPause is the level-triggered per-client pause gate. changed is closed
+// and replaced on every state transition so waiters re-read state() and never
+// poll or miss a transition. mu is independent of Dispatcher.pauseMu (which
+// only guards the map and is a leaf lock).
+type clientPause struct {
+	mu      sync.Mutex
+	paused  bool
+	changed chan struct{}
+}
+
+func newClientPause() *clientPause {
+	return &clientPause{changed: make(chan struct{})}
+}
+
+func (p *clientPause) state() (bool, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.paused, p.changed
+}
+
+func (p *clientPause) set(paused bool) {
+	p.mu.Lock()
+	if p.paused != paused {
+		p.paused = paused
+		close(p.changed)
+		p.changed = make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
 // Config configures a Dispatcher. Zero values for QueueSize and IdleTTL
 // pick the documented defaults (64 and 30 s respectively).
 type Config struct {
@@ -182,6 +221,17 @@ type Dispatcher struct {
 	// mu guards workers. Writes only on spawn / deregister.
 	mu      sync.RWMutex
 	workers map[Triple]*tripleWorker
+
+	// pauseWatch is closed and replaced whenever a per-client pause entry is
+	// created, waking workers waiting for a client's gate to appear. Guarded
+	// by pauseMu.
+	pauseWatch chan struct{}
+
+	// pauseMu guards pauses, the per-client pause gate map. It is a leaf lock:
+	// it is never held while taking Dispatcher.mu, worker.stateMu, or calling
+	// an event sink. Per-entry state is guarded by clientPause.mu.
+	pauseMu sync.Mutex
+	pauses  map[types.ClientID]*clientPause
 
 	// wg tracks all live triple workers so Shutdown can join them.
 	wg sync.WaitGroup
@@ -334,6 +384,8 @@ func New(
 		rootCancel:     rootCancel,
 		shutdownCh:     make(chan struct{}),
 		workers:        make(map[Triple]*tripleWorker),
+		pauses:         make(map[types.ClientID]*clientPause),
+		pauseWatch:     make(chan struct{}),
 		engineGates:    make(map[string]*engineGate),
 		warnedFeatures: make(map[string]struct{}),
 		metrics:        cfg.Metrics,
@@ -526,19 +578,137 @@ func (d *Dispatcher) getOrSpawn(key Triple) *tripleWorker {
 	return w
 }
 
+// PauseClient sets the level-triggered pause gate for clientID, waking every
+// waiting worker for that client (ADR-0008 §2.2). It creates the client's pause
+// entry if absent, is idempotent, and never blocks on an engine, sink or
+// worker. When the dispatcher is shutting down it is a no-op.
+func (d *Dispatcher) PauseClient(clientID types.ClientID) {
+	select {
+	case <-d.shutdownCh:
+		return
+	default:
+	}
+	d.pauseFor(clientID).set(true)
+}
+
+// ResumeClient clears the level-triggered pause gate for clientID and wakes
+// waiting workers. It is idempotent; resuming an unpaused client is a no-op.
+func (d *Dispatcher) ResumeClient(clientID types.ClientID) {
+	select {
+	case <-d.shutdownCh:
+		return
+	default:
+	}
+	d.pauseFor(clientID).set(false)
+}
+
+// pauseFor returns the per-client pause gate, creating it lazily for the
+// explicit control-plane verbs (PauseClient / ResumeClient). Worker-side
+// observation must use pauseState so a retiring worker can never recreate an
+// entry after CancelClient removed it.
+func (d *Dispatcher) pauseFor(clientID types.ClientID) *clientPause {
+	d.pauseMu.Lock()
+	defer d.pauseMu.Unlock()
+	p, ok := d.pauses[clientID]
+	if !ok {
+		p = newClientPause()
+		d.pauses[clientID] = p
+		// Wake workers waiting on the absence of this client's gate.
+		close(d.pauseWatch)
+		d.pauseWatch = make(chan struct{})
+	}
+	return p
+}
+
+// pauseState returns the client's current pause flag and the transition channel
+// to wait on. It never creates an entry: a missing entry is unpaused, and the
+// returned channel is closed when a gate for this client appears, so a
+// retiring worker cannot leak a d.pauses entry after CancelClient/Shutdown.
+func (d *Dispatcher) pauseState(clientID types.ClientID) (bool, <-chan struct{}) {
+	d.pauseMu.Lock()
+	p := d.pauses[clientID]
+	if p != nil {
+		paused, ch := p.state()
+		d.pauseMu.Unlock()
+		return paused, ch
+	}
+	ch := d.pauseWatch
+	d.pauseMu.Unlock()
+	return false, ch
+}
+
+// clearPause clears (but does not delete) a client's pause gate so surviving
+// workers observe the unpaused level. Used by STOP, which keeps workers and
+// queued requests alive.
+func (d *Dispatcher) clearPause(clientID types.ClientID) {
+	d.pauseMu.Lock()
+	p := d.pauses[clientID]
+	d.pauseMu.Unlock()
+	if p != nil {
+		p.set(false)
+	}
+}
+
+func (d *Dispatcher) clearAllPauses() {
+	d.pauseMu.Lock()
+	list := make([]*clientPause, 0, len(d.pauses))
+	for _, p := range d.pauses {
+		list = append(list, p)
+	}
+	d.pauseMu.Unlock()
+	for _, p := range list {
+		p.set(false)
+	}
+}
+
+// removePause deletes a client's pause entry (after its workers were retired)
+// and wakes any lingering waiter on the old entry. A later request creates a
+// fresh unpaused entry.
+func (d *Dispatcher) removePause(clientID types.ClientID) {
+	d.pauseMu.Lock()
+	p := d.pauses[clientID]
+	if p != nil {
+		delete(d.pauses, clientID)
+	}
+	d.pauseMu.Unlock()
+	if p != nil {
+		p.set(false)
+	}
+}
+
+func (d *Dispatcher) removeAllPauses() {
+	d.pauseMu.Lock()
+	list := make([]*clientPause, 0, len(d.pauses))
+	for id, p := range d.pauses {
+		list = append(list, p)
+		delete(d.pauses, id)
+	}
+	d.pauseMu.Unlock()
+	for _, p := range list {
+		p.set(false)
+	}
+}
+
 // StopClient cancels only the currently active request of every triple worker
 // owned by clientID. Pending requests and the worker goroutines stay alive, so
 // the next queued message proceeds normally: upstream SSIP STOP semantics
 // (parse.c speaking_stop). Non-blocking; each cancelled active request emits
 // its normal terminal 703 CANCELED event from the worker.
+//
+// ADR-0008 §2.7: active contexts are cancelled FIRST, then the client's pause
+// gate is cleared, so a paused worker wakes to observe cancellation and emits
+// 703 (never 705/audio); queued requests survive and run once unpaused.
 func (d *Dispatcher) StopClient(clientID types.ClientID) {
 	d.stopMatching(func(k Triple) bool { return k.ClientID == clientID })
+	d.clearPause(clientID)
 }
 
 // StopAll cancels the currently active request of every triple worker across
-// all clients, leaving queues and workers intact (STOP ALL).
+// all clients, leaving queues and workers intact (STOP ALL). It clears every
+// client's pause gate after cancelling active requests.
 func (d *Dispatcher) StopAll() {
 	d.stopMatching(func(Triple) bool { return true })
+	d.clearAllPauses()
 }
 
 func (d *Dispatcher) stopMatching(match func(Triple) bool) {
@@ -576,6 +746,9 @@ func (d *Dispatcher) CancelClient(clientID types.ClientID) {
 	for _, w := range matching {
 		w.retire()
 	}
+	// Cancel clears the client's pause state and worker; a subsequent SPEAK
+	// creates a fresh unpaused worker and gate (ADR-0008 §2.1/§2.7).
+	d.removePause(clientID)
 }
 
 // CancelAll retires every triple worker across all clients (STOP/CANCEL ALL).
@@ -589,6 +762,7 @@ func (d *Dispatcher) CancelAll() {
 	for _, w := range all {
 		w.retire()
 	}
+	d.removeAllPauses()
 }
 
 // CancelMessage signals the worker owning clientID to drop msgID from
@@ -686,6 +860,8 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		// rootCtx.Done() (notably sink Open calls and lease waits)
 		// unblocks promptly.
 		d.rootCancel()
+		// Drop pause gates so no state outlives the dispatcher.
+		d.removeAllPauses()
 	})
 
 	done := make(chan struct{})
