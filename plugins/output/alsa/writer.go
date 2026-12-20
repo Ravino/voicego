@@ -39,6 +39,16 @@ const (
 	// stream-start applies it to the resampler. Driven by the pkg/api/sink
 	// adapter (apisink.go) off each utterance's first AudioChunk Format.
 	cmdKindSetRate
+	// cmdKindPause / cmdKindResume implement the optional PauseController
+	// extension (ADR-0008 §2.4). They run on the pinned writer goroutine so
+	// snd_pcm_pause / snd_pcm_drop / snd_pcm_prepare remain thread-affine.
+	// Pause prefers the hardware clock pause (exact position preserved) and
+	// falls back to snd_pcm_drop + resampler reset + needsPrepare for
+	// continuation. Resume reverses the hardware pause or clears the soft
+	// fallback state. Neither command changes streamOpen, armedRate or the
+	// resampler rate on the preserved path.
+	cmdKindPause
+	cmdKindResume
 )
 
 // Shutdown is signalled via the writer's dedicated shutdownCh, not as a
@@ -222,6 +232,16 @@ type writer struct {
 	// per-chunk hot path: the check happens once per utterance, not per
 	// writei.
 	needsPrepare bool
+
+	// paused reports whether the active stream is logically paused and
+	// hwPaused whether it was paused via the backend's hardware clock pause
+	// (snd_pcm_pause) rather than the drop/re-arm fallback. Writer-goroutine
+	// local; Pause/Resume/Drain/Cancel/Close all mutate them on the pinned
+	// writer goroutine (runShutdown runs there too). While paused, no write
+	// or wait is issued by the writer, so paused silence can never be counted
+	// as an underrun/xrun.
+	paused   bool
+	hwPaused bool
 
 	// cmdPool / donePool keep zero allocs on the hot path. Acquired
 	// in Sink.Write/Drain, released after the writer signals done.
@@ -407,6 +427,10 @@ func (w *writer) serveCmd(cmd *writeCmd) {
 		cmd.done <- w.serveDrain(cmd.done)
 	case cmdKindSetRate:
 		cmd.done <- w.serveSetRate(cmd.rate)
+	case cmdKindPause:
+		cmd.done <- w.servePause()
+	case cmdKindResume:
+		cmd.done <- w.serveResume()
 	default:
 		cmd.done <- fmt.Errorf("alsa: unknown cmdKind %d", cmd.kind)
 	}
@@ -421,6 +445,16 @@ func (w *writer) serveCmd(cmd *writeCmd) {
 // the close. Idempotent in practice because the closeOnce guard on the
 // pcmHandle's own close() protects against double-close.
 func (w *writer) runShutdown() {
+	// Clear a paused stream before teardown: best-effort hardware resume so
+	// the backend close's bounded drain is not waiting on a frozen device,
+	// then clear the logical flags. Runs on the pinned writer thread.
+	if w.paused {
+		if w.hwPaused && w.handle != nil {
+			_ = w.handle.resume()
+		}
+		w.paused = false
+		w.hwPaused = false
+	}
 	if w.resampler != nil {
 		w.resampler.close()
 	}
@@ -480,6 +514,85 @@ func (w *writer) serveWriteResampled(pcm []byte) error {
 		dev = out
 	}
 	return w.serveWrite(w.applyHeadroom(dev))
+}
+
+// servePause implements the PauseController.Pause command on the pinned writer
+// goroutine (ADR-0008 §2.4).
+//
+// Idempotent and safe for direct callers: already paused or no armed stream is
+// a no-op nil. Otherwise it tries the hardware clock pause first (exact buffer
+// position and resampler state preserved). If the backend/driver cannot pause,
+// it falls back to snd_pcm_drop (prompt silence, discards the queued hardware
+// buffer), resets the front-stage resampler, records needsPrepare so the next
+// Write after resume re-prepares, and keeps streamArmed/armedRate/uttFrames
+// intact for a clean continuation of the same utterance. If drop also fails,
+// the stream is left unpaused and the device error is returned.
+func (w *writer) servePause() error {
+	if w.paused || !w.streamArmed {
+		return nil
+	}
+	if err := w.handle.pause(); err == nil {
+		w.paused = true
+		w.hwPaused = true
+		w.handle.clearCancel()
+		return nil
+	} else {
+		// Hardware/driver pause unsupported or failed: fall back to drop.
+		if derr := w.handle.drop(); derr != nil {
+			return fmt.Errorf("alsa: pause failed (%v) and drop fallback failed: %w", err, derr)
+		}
+		if w.resampler != nil {
+			w.resampler.reset()
+		}
+		w.needsPrepare = true
+		w.paused = true
+		w.hwPaused = false
+		w.handle.clearCancel()
+		return nil
+	}
+}
+
+// serveResume implements the PauseController.Resume command on the pinned
+// writer goroutine. Idempotent; a no-op when not paused. A hardware-paused
+// stream resumes via snd_pcm_pause(0) with its retained audio/resampler state
+// untouched; a soft-fallback-paused stream simply clears paused (the next
+// Write's needsPrepare path re-prepares the PCM). If the hardware resume fails,
+// the drop/re-arm fallback is applied; if that drop also fails the stream
+// stays logically paused and the error is returned.
+func (w *writer) serveResume() error {
+	if !w.paused {
+		return nil
+	}
+	if !w.hwPaused {
+		w.paused = false
+		w.handle.clearCancel()
+		return nil
+	}
+	if err := w.handle.resume(); err == nil {
+		w.paused = false
+		w.hwPaused = false
+		w.handle.clearCancel()
+		return nil
+	} else {
+		if derr := w.handle.drop(); derr != nil {
+			return fmt.Errorf("alsa: resume failed (%v) and drop fallback failed: %w", err, derr)
+		}
+		if w.resampler != nil {
+			w.resampler.reset()
+		}
+		w.needsPrepare = true
+		w.paused = false
+		w.hwPaused = false
+		w.handle.clearCancel()
+		return nil
+	}
+}
+
+// resumeStream is the shared wake-up used by terminal operations (Drain).
+// It resumes a hardware-paused stream (falling back to drop/re-arm on error)
+// or clears a soft fallback pause. On failure the writer remains paused.
+func (w *writer) resumeStream() error {
+	return w.serveResume()
 }
 
 // serveSetRate stashes the per-utterance input rate (Variant C) for the next
@@ -626,6 +739,16 @@ func (w *writer) serveWrite(pcm []byte) error {
 // Sink.Drain (submit), observed inside the pad write and handle.drain's
 // bounded wait.
 func (w *writer) serveDrain(_ chan error) error {
+	// Drain must work while paused: resume the output path first so the
+	// backend is not frozen under the resampler-tail / silence-pad /
+	// snd_pcm_drain sequence (ADR-0008 §2.4). A failure here aborts the
+	// stream and is surfaced as a device error.
+	if w.paused {
+		if err := w.resumeStream(); err != nil {
+			w.abortStream()
+			return fmt.Errorf("alsa: drain resume: %w", err)
+		}
+	}
 	// Variant C front-stage flush (runs BEFORE the Phase 2 drain path, which is
 	// then unchanged): flush libsamplerate's internal filter tail (~10-20
 	// samples) into the writei path so the last few ms of the utterance are
@@ -707,6 +830,11 @@ func (w *writer) serveDrain(_ chan error) error {
 // goroutine, preserving alsa-lib's per-handle thread affinity.
 func (w *writer) abortStream() {
 	if w.handle != nil {
+		// Best-effort unpause before dropping so a failed resume cannot leave
+		// the backend frozen under teardown. The drop below still runs.
+		if w.paused && w.hwPaused {
+			_ = w.handle.resume()
+		}
 		if derr := w.handle.drop(); derr != nil {
 			if w.logger != nil {
 				w.logger.Debug("alsa: abortStream drop", "err", derr)
@@ -721,6 +849,8 @@ func (w *writer) abortStream() {
 	w.pendingRate = 0
 	w.uttFrames = 0
 	w.needsPrepare = true
+	w.paused = false
+	w.hwPaused = false
 }
 
 // serveCancel implements the writer-side teardown for sink.Plugin.Cancel
@@ -732,6 +862,15 @@ func (w *writer) abortStream() {
 // path exercises (state() sees SETUP → prepare() before first writei),
 // so the next utterance is guaranteed a clean writable PCM.
 func (w *writer) serveCancel() error {
+	// Cancel always clears a paused state (best-effort hardware resume first
+	// so the PCM is not left frozen, then the existing drop teardown below).
+	if w.paused {
+		if w.hwPaused {
+			_ = w.handle.resume()
+		}
+		w.paused = false
+		w.hwPaused = false
+	}
 	// Idle: nothing to discard but still no-op cheaply.
 	if !w.streamArmed {
 		// Even on the idle path, drain any stale cancel signal — the prior
