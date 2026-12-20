@@ -34,6 +34,11 @@ var errFormatMismatchInternal = errors.New("dispatch: sink cache format pinned")
 
 var errLeaseInvalid = errors.New("dispatch: sink lease is no longer active")
 
+// errLeasePaused is returned by Write/Drain when called on a lease that is
+// currently paused at the sink. The worker contract never does this (it
+// resumes before writing/draining); direct callers get an explicit error.
+var errLeasePaused = errors.New("dispatch: sink lease is paused")
+
 // LeaseRequest describes one utterance's request for the shared output device.
 type LeaseRequest struct {
 	Module    string
@@ -54,10 +59,22 @@ type LeaseRequest struct {
 // Lease is held by one triple worker for one utterance. Exactly one terminal
 // call (Drain or Cancel) is made for a lease that performed a Write; Release is
 // idempotent and returns the device to the arbiter.
+//
+// Pause/Resume are valid only on the active lease after at least one Write has
+// been issued and before Drain/Cancel, and are called synchronously with the
+// worker's streaming loop (no Write/Drain between them). Pause returns nil
+// once the sink has paused or the host fallback holds the lease; a context
+// cancellation returns the context error and does not mark the device broken;
+// any other error is a device error (the handle is marked broken). Pause is
+// idempotent and Resume when not paused returns nil. Terminal operations are
+// never blocked by a paused lease; Cancel is accepted while paused and clears
+// the pause state.
 type Lease interface {
 	Write(ctx context.Context, chunk apisink.AudioChunk) error
 	Drain(ctx context.Context) error
 	Cancel(ctx context.Context) error
+	Pause(ctx context.Context) error
+	Resume(ctx context.Context) error
 	Release()
 	Preempted() <-chan struct{}
 	Wrote() bool
@@ -104,6 +121,8 @@ const (
 	arbReqWrite
 	arbReqDrain
 	arbReqCancel
+	arbReqPause
+	arbReqResume
 	arbReqRelease
 	arbReqClose
 	arbReqWaiters        // internal inspection: reply carries the current lease-waiter count
@@ -166,6 +185,8 @@ type sinkLease struct {
 	cancelQueued   bool
 	revoked        bool
 	released       bool
+	paused         bool
+	pauseApplied   bool
 	releaseOnce    sync.Once
 }
 
@@ -190,6 +211,20 @@ func (l *sinkLease) Cancel(ctx context.Context) error {
 		defer cancel()
 	}
 	return l.arb.leaseOp(l, arbReqCancel, apisink.AudioChunk{}, ctx)
+}
+
+func (l *sinkLease) Pause(ctx context.Context) error {
+	if ctx == nil {
+		ctx = l.ctx
+	}
+	return l.arb.leaseOp(l, arbReqPause, apisink.AudioChunk{}, ctx)
+}
+
+func (l *sinkLease) Resume(ctx context.Context) error {
+	if ctx == nil {
+		ctx = l.ctx
+	}
+	return l.arb.leaseOp(l, arbReqResume, apisink.AudioChunk{}, ctx)
 }
 
 func (l *sinkLease) Release() {
@@ -217,6 +252,8 @@ const (
 	execWrite execKind = iota
 	execDrain
 	execCancel
+	execPause
+	execResume
 	execClose
 )
 
@@ -419,6 +456,14 @@ func (a *outputArbiter) execLoop() {
 				err = cmd.handle.Drain(cmd.ctx)
 			case execCancel:
 				err = cmd.handle.Cancel(cmd.ctx)
+			case execPause:
+				if pc, ok := cmd.handle.(apisink.PauseController); ok {
+					err = pc.Pause(cmd.ctx)
+				}
+			case execResume:
+				if pc, ok := cmd.handle.(apisink.PauseController); ok {
+					err = pc.Resume(cmd.ctx)
+				}
 			case execClose:
 				err = cmd.handle.Close()
 			}
@@ -427,7 +472,11 @@ func (a *outputArbiter) execLoop() {
 		// the worker wakes without waiting for a control-goroutine handoff.
 		// The atomic replied flag guarantees exactly one reply even if a wedge
 		// timeout already answered the caller; errors stay on the control path.
-		if cmd.op != nil && err == nil && cmd.op.reply != nil {
+		// Pause/Resume replies are deferred to the control goroutine so the
+		// lease's paused/pauseApplied state is updated before the caller wakes
+		// (a worker may immediately issue Resume after Pause returns).
+		if cmd.op != nil && err == nil && cmd.op.reply != nil &&
+			cmd.kind != execPause && cmd.kind != execResume {
 			if atomic.CompareAndSwapInt32(&cmd.op.replied, 0, 1) {
 				sendReply(cmd.op.reply, arbReply{})
 			}
