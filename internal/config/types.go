@@ -440,7 +440,9 @@ type ServerSection struct {
 	// Socket is the absolute path to the UNIX domain socket. Env-expanded
 	// during Load (e.g. "$XDG_RUNTIME_DIR/voicego.sock").
 	Socket string `toml:"socket"`
-	// LogLevel is one of "debug" | "info" | "warn" | "error".
+	// LogLevel is one of "debug" | "info" | "warn" | "error" (case-insensitive,
+	// surrounding whitespace trimmed by Load; "warning" is accepted as "warn";
+	// unrecognised values fall back to "info" at parse time).
 	LogLevel string `toml:"log_level"`
 	// LogFormat selects the slog output format: "text" (default) or "json".
 	// The provisional pre-config logger is always text.
