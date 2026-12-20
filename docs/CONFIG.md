@@ -56,25 +56,37 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 
 ## 2. `voicego.toml` schema
 
-### `[server]` — process settings (FROZEN since Phase 1)
+### `[server]` — process settings (FROZEN since Phase 1; observability keys added in v2.3)
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` |
+| `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` (`warning` accepted as `warn`; unrecognised names fall back to `info`) |
+| `log_format` | string | `"text"` | `"text"` (human-readable `slog` text) or `"json"` (one JSON object per line, `slog.JSONHandler`). Invalid values are rejected by `Validate`. The provisional pre-config logger is always text |
+| `log_file` | string | `""` | Env-expanded path of a rotating daemon log file. Empty (default) logs to stderr (journald under systemd). Non-empty redirects all daemon logs, including relayed engine stderr, to that regular file (mode `0600`); the parent directory must already exist. Opening/validating the file is a fatal boot error. See "Logging (v2.3)" below |
+| `log_rotate_mb` | int | `10` | Size threshold in MiB at which `log_file` rotates to `<log_file>.1`; default `10` when unset, valid range `1..1024`. Presence-aware: an explicit `0` is rejected by `Validate`, not treated as unset. Validated even when `log_file` is empty; only used when `log_file` is set |
+| `log_rotate_keep` | int | `5` | Number of rotated files retained (`<log_file>.1` … `<log_file>.<keep>`); default `5` when unset, valid range `0..100`. Presence-aware: explicit `0` keeps no old files (the previous active file is discarded on rotation). Validated even when `log_file` is empty; only used when `log_file` is set |
 | `queue_size` | int | `64` | Per-triple pending-queue capacity (hard bound on admitted-but-not-yet-active requests; the active request is extra); `0` selects the default `64`; an explicit value must be in `1..1024` |
 | `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; `0` selects the default `1500`; must be `>= 0`. A SPEAK fails after at most this long while the device is down |
-| `pprof_addr` | string | `""` | Non-empty starts the HTTP server on that address serving `/debug/pprof/*`, `/debug/wedge` and `/metrics` (Prometheus text exposition). Empty disables it |
+| `pprof_addr` | string | `""` | Non-empty enables the debug HTTP server (env-expanded and validated; loopback by default — see "Observability HTTP endpoints" below). Serves `/debug/pprof/*`, `/debug/wedge` and the deprecated `/metrics` alias (same cached handler as `metrics_addr`). Bound synchronously before engine boot; a bind failure is fatal to startup. Empty disables it |
+| `metrics_addr` | string | `""` | Non-empty enables the dedicated Prometheus metrics HTTP server (env-expanded and validated; loopback by default). Serves only exact `/metrics` (`GET`/`HEAD`). Bound synchronously before engine boot; a bind failure is fatal to startup. Empty (default) disables it |
+| `metrics_cache_ms` | int | `1000` | Prometheus exposition cache TTL in milliseconds; absent/unset uses `1000`, explicit `0` disables caching (render per scrape, still single-flight), valid range `0..60000`. Only the current rendered body is cached (no history, persistence or background timer) |
 | `metrics_interval` | string | `"60s"` | Go duration (`30s`, `5m`) between structured INFO `msg="metrics snapshot"` log lines; `"0s"` disables the periodic summary and the final shutdown snapshot. Must parse and be `>= 0`; negative is a validation error and a malformed duration is a load error |
-| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the `[defaults].output_module` sink at startup (before `Serve`) so the cold device open is not on the first SPEAK path. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine), advertises an unknown format, or is not mono; otherwise it opens at the engine's advertised `default_format` (`S16LE` or `F32LE`). If an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
+| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the default engine's resolved sink route at startup (before `Serve`) so the cold device open is not on the first SPEAK path. An `"auto"` route tries its candidate chain in order and sticks to the first sink that opens; an explicit route opens the engine override or `[defaults].output_module`. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine), advertises an unknown format, or is not mono; otherwise it opens at the engine's advertised `default_format` (`S16LE` or `F32LE`). If an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
 | `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono, at the default engine's `S16LE` or `F32LE` format). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
 The numeric limits and duration fields are checked by `config.Validate` at
 startup: a negative value is a configuration error, not a fallback to the
-default. `metrics_interval` and `sink_prewarm` are presence-aware: omitting
-them selects their defaults (`"60s"` and `true`), while an explicit `"0s"`
-disables periodic metrics logging and an explicit `sink_prewarm = false`
-disables startup prewarm. Each snapshot line includes session counters,
+default. `metrics_interval`, `metrics_cache_ms` and `sink_prewarm` are
+presence-aware: omitting them selects their defaults (`"60s"`, `1000` and
+`true`), while an explicit `"0s"` disables periodic metrics logging, an
+explicit `metrics_cache_ms = 0` disables time-based exposition caching, and an
+explicit `sink_prewarm = false` disables startup prewarm. The same
+presence-awareness applies to `log_rotate_mb` / `log_rotate_keep`: omitting
+them selects `10` MiB and `5` files, an explicit `log_rotate_mb = 0` is a
+validation error, and an explicit `log_rotate_keep = 0` discards old files on
+rotation instead of keeping them. Each snapshot line
+includes session counters,
 per-verb accepted requests, completed/cancelled/failed requests by error class,
 engine restarts/exclusions, sink opens, sink prewarms, sink underruns, audio
 bytes, queue depth/rejections, residual sink cancels, stuck-output events,
@@ -83,14 +95,140 @@ overflow count and sample count in milliseconds for queue dwell, synth start
 (enqueue to first non-empty engine PCM), synth RPC (Synthesize call to first
 PCM), sink open (per Open attempt), sink handoff (first PCM to first successful
 sink write), first chunk (enqueue to first successful sink write) and total.
-When `pprof_addr` is non-empty, `/metrics` exposes the same counters and gauges
-plus fixed-bucket histograms in Prometheus text format. Queue aging uses a
-fixed 5 s-per-lane step and preemption follows ADR-0002; neither adds a config
-knob in this schema.
+When `metrics_addr` or `pprof_addr` is enabled, `/metrics` exposes the same
+counters and gauges plus fixed-bucket histograms in Prometheus text format. It
+also adds Prometheus-only series for build identity
+(`voicegod_build_info`), Go runtime/process gauges
+(`voicegod_go_goroutines`, `voicegod_go_memstats_heap_alloc_bytes`,
+`voicegod_go_gc_cycles_total`, `voicegod_process_resident_memory_bytes`),
+dispatch pause state (`voicegod_pause_active`, `voicegod_pause_total`) and
+`"auto"` sink fallbacks (`voicegod_sink_fallbacks_total`); these are not part
+of the periodic log snapshot (see `DESIGN_OBSERVABILITY.md` §3). Queue aging
+uses a fixed 5 s-per-lane step and preemption follows ADR-0002; neither adds a
+config knob in this schema.
 
-Startup prewarm operates only on `[defaults].output_module`, and only when the
-default engine is known to be mono with a known format (`S16LE` or `F32LE`; see
-`sink_prewarm` above). If the
+#### Observability HTTP endpoints (v2.3)
+
+Recorded in ADR-0012 (`docs/adr/0012-observability-http-and-logging.md`).
+
+Both `[server].pprof_addr` and `[server].metrics_addr` are disabled when empty
+or whitespace-only and are otherwise normalized by the same rules:
+
+- Values are env-expanded (`$VAR` / `${VAR}`) during config load and trimmed.
+  They must be `host:port` or `:port`; URLs, schemes, paths, queries, whitespace
+  and missing/empty ports are rejected. The port must be decimal `0..65535`
+  (`0` binds an ephemeral port; the actual bound port is logged at INFO).
+- An empty host and `localhost` both normalize to `127.0.0.1` (loopback by
+  default, never a wildcard). Any other host must be an IP literal; IPv6 must
+  be bracketed (`[::1]:6060`) and zones are rejected. Other hostnames are
+  rejected so DNS resolution cannot pick an unexpected address.
+- Non-loopback IP literals (for example `0.0.0.0:9090`, `[::]:9090`, a LAN IP)
+  are allowed and log one WARN `voicegod: endpoint exposed beyond loopback`
+  (`endpoint`, `addr`). Malformed values are `Validate` errors on
+  `server.pprof_addr` / `server.metrics_addr`.
+- `voicegod -lint` checks address syntax but never binds. The CLI flags
+  `-metrics-addr` and `-pprof-addr` override the corresponding config key when
+  non-empty (applied before `Validate`; an empty flag keeps the config value).
+
+Startup and access behavior:
+
+- After config validation and socket-activation claim, both endpoints are
+  **bound synchronously before engine boot** (so probes work during a slow
+  eager boot). A successful bind logs INFO `voicegod: metrics listening` or
+  `voicegod: pprof listening` with the actual `addr`. A bind failure is fatal
+  to startup (the process exits non-zero naming the field and address) and any
+  endpoint already started in that call is shut down first.
+- `metrics_addr` serves exactly `/metrics`: `GET` returns the Prometheus text
+  body (`Content-Type: text/plain; version=0.0.4; charset=utf-8`), `HEAD`
+  returns headers only and does not refresh the cache, any other path returns
+  `404`, and any other method returns `405` with `Allow: GET, HEAD`. It serves
+  no pprof, wedge, healthz or gzip. The cache is refreshed at most once per
+  `metrics_cache_ms` (single-flight); a concurrent scrape with an older body
+  returns that body immediately (stale-while-revalidate), while a first scrape
+  with no body waits for the in-flight render (honoring request cancellation).
+  Choose a TTL shorter than your scrape interval.
+- `pprof_addr` serves `/debug/pprof/*`, `/debug/wedge` (returns `503 not ready`
+  until the dispatcher exists, then `streams_in_flight=<n>` /
+  `active_triples=<n>`), and the deprecated `/metrics` alias using the same
+  cached handler (so `metrics_cache_ms` also applies there; a future release
+  will remove the alias). `pprof_addr` stays bound for the daemon lifetime.
+- Both HTTP servers use fixed limits: `ReadHeaderTimeout` 5 s, `ReadTimeout`
+  5 s, `IdleTimeout` 30 s, `MaxHeaderBytes` 16 KiB; metrics uses a 10 s write
+  timeout, while pprof disables `WriteTimeout` because CPU/trace profiles can
+  run for seconds. On shutdown the auxiliary phase stops both endpoints with a
+  2 s per-endpoint bound; a shutdown error is logged
+  `voicegod: observability shutdown`. A non-context error is a genuine teardown
+  error (exit 1); a context deadline/cancel follows the grace-budget exit-0
+  rule above.
+
+#### Logging (v2.3)
+
+Recorded in ADR-0012 (`docs/adr/0012-observability-http-and-logging.md`).
+
+By default (`log_file = ""`) `voicegod` logs to stderr (journald under the
+systemd user unit). The provisional pre-config logger is text at INFO; once
+the config parses, `log_level` selects the slog level and `log_format` selects
+text or one-JSON-object-per-line output. Set `log_format = "json"` for journald
+JSON capture or a log shipper.
+
+Setting `[server].log_file` redirects the same structured daemon log to a
+size-rotated regular file instead of stderr; `log_level` and `log_format`
+apply identically to either destination. The path is env-expanded during
+`Load`. The parent directory is **not** created (the operator or packaging
+owns the directory and its permissions), and an open/validation failure is
+fatal at startup. The active file is opened append-only as a regular file and
+forced to mode `0600`; symlinks are never followed (`O_NOFOLLOW`) and any
+non-regular file (FIFO, device, directory) at the active path or a rotation
+target is refused. Rotation is size-based and performed by the daemon itself
+on each write: before a write would take the active file past
+`log_rotate_mb` MiB, the active file becomes `<log_file>.1`, older generations
+shift up to `<log_file>.<log_rotate_keep>`, and the oldest is removed; a
+`log_rotate_keep` of `0` discards the previous active file instead of keeping
+copies (an empty active file accepts one oversized write before the next write
+rotates). A pre-existing active file that is already at or over the limit is
+rotated on the next write. Rotated files stay mode `0600`.
+
+Engine plugin stderr is relayed into the host logger (attributed with
+`engine=<name>`) and therefore lands in the same destination: when `log_file`
+is set, engine logs are written to it and rotated host-side with the daemon
+logs. Engine plugins must not open or rotate log files themselves. See
+`docs/PLUGIN_CONTRACT.md` §2.3 for the engine logging environment contract
+(`VOICEGO_PLUGIN_LOG_LEVEL` / `VOICEGO_PLUGIN_LOG_FORMAT`).
+
+```toml
+[server]
+log_level       = "info"
+log_format      = "json"
+log_file        = "$XDG_STATE_HOME/voicego/voicegod.log"  # parent dir must exist
+log_rotate_mb   = 10    # 1..1024 MiB, default 10
+log_rotate_keep = 5     # 0..100 files, default 5; 0 keeps no old files
+```
+
+For journald-only operation, omit `log_file` (or set it to `""`). To install a
+file-logged user service, ensure the directory exists first and is writable by
+the service (under the hardened systemd user unit, use the state directory
+`$XDG_STATE_HOME/voicego` or add the path to `ReadWritePaths`):
+
+```sh
+install -d -m 0700 ~/.local/state/voicego
+# then set log_file = "$XDG_STATE_HOME/voicego/voicegod.log" (or an absolute path)
+```
+
+At `log_level = "debug"`, per-command session breadcrumbs are redacted: each
+`session: cmd` DEBUG record carries only the SSIP verb (`OTHER` for unknown
+verbs), `line_len`, and for `SET` the known setting name (`OTHER` if unknown).
+Speech text, client names and other argument values are never logged; the
+SPEAK `voicegod: SPEAK resolved` breadcrumb logs engine/voice/language metadata
+and `text_len`, never the utterance text. Repeated noisy DEBUG sites use a
+per-key limiter (60 s interval, bounded 256-key table): the first occurrence is
+emitted and the next allowed occurrence carries `suppressed=<n>`; when DEBUG is
+disabled the limiter does no work. Catalog fallback DEBUG lines are keyed per
+engine and fallback kind, and command breadcrumbs per verb.
+
+Startup prewarm operates only on the default engine's resolved sink route (an
+`"auto"` chain, engine override or `[defaults].output_module`) and only when
+the default engine is known to be mono with a known format (`S16LE` or `F32LE`;
+see `sink_prewarm` above). If the
 device is down at boot, prewarm fails within `sink_open_timeout_ms` with a WARN
 log and `voicegod_sink_prewarm_total{result="fail"}`, plus
 `sink_opens_fail_total` and a `sink_open` sample; the daemon stays ready and the
@@ -141,12 +279,25 @@ Related runtime behaviour with no configuration knob (verified in
   disconnect cleanup clear the gate. A paused active utterance holds its
   output-module lease until resume, STOP/CANCEL/preemption/device loss/shutdown
   (`SSIP_VERBS.md` §3, `docs/WIRE_DIVERGENCES.md` §3). `BLOCK` remains
-  ack-only and `HISTORY` minimal (`GET CLIENT_ID` only) in v2.2.
+  ack-only and `HISTORY` minimal (`GET CLIENT_ID` only) in v2.3 (still
+  deferred per ADR-0009).
 - Numeric `SET` values clamp into `[-100, 100]`; language tags are normalized
   to canonical BCP-47 case for storage, matching and catalog output.
 - `SET OUTPUT_MODULE <unknown>` fails fast (`312` upstream / `422` legacy);
   empty clears the selection for deferred lookup. `GET OUTPUT_MODULE` returns
-  the effective engine.
+  the effective engine. `SET OUTPUT_MODULE` selects only the **engine** (frozen
+  D1); it never selects an audio sink and there is no SSIP verb for sink
+  selection in v2.3. The sink is resolved per request from engine/default
+  configuration (see "Sink selection and `auto`" under `[defaults]`).
+- Text-mode `SPEAK` data blocks are capped in total decoded size by
+  `[ssip.limits].max_data_bytes` (default 4 MiB); an over-cap block logs a WARN
+  and closes the connection (no unbounded buffering). See `[ssip.limits]`.
+- Engine and catalog metadata rendered into SSIP replies (`LIST`/`X-*` names,
+  languages, variants, genders, hints) is sanitized: invalid UTF-8 becomes
+  U+FFFD, CR/LF/C0 controls (including TAB) become spaces, and each field is
+  capped at 256 runes. The SSIP writer also sanitizes every reply/event line as
+  defence in depth (preserving TAB as the `LIST SYNTHESIS_VOICES` field
+  separator). Engine names in config/discovery are capped at 64 bytes.
 
 ### `[ssip.limits]` — connection + frame caps (Phase 3, FROZEN)
 
@@ -155,6 +306,7 @@ Related runtime behaviour with no configuration knob (verified in
 | `max_connections` | 1000 | Per-transport session ceiling |
 | `max_connections_per_client` | 10 | Per-peer-identity session ceiling |
 | `max_frame_size` | `1048576` (1 MiB) | Binary-SSIP frame cap and text-line length cap (ceiling 16 MiB). Each session's eager bufio reader is capped at 64 KiB; longer text lines/bodies are accumulated in fragments up to `max_frame_size`, and an over-cap line closes the connection |
+| `max_data_bytes` | `4194304` (4 MiB); when unset, `max(max_frame_size, 4 MiB)` | Total decoded size cap (bytes) for one text-mode `SPEAK` data block: dot-stuffing removed and embedded newlines counted. Must be `> 0`, `<= 16 MiB` (`MaxDataBytesCeiling`), and `>= max_frame_size`. An over-cap block returns `ssip.ErrDataTooLarge`; the session logs `session: SPEAK data exceeds max_data_bytes, closing` and closes the connection (the stream position is inside a data block, so it cannot resynchronize). Binary-framed data is bounded by `max_frame_size` instead |
 
 ### `[mtls]` — process-wide mutual-TLS (Phase 3, FROZEN)
 
@@ -168,7 +320,73 @@ sets `mtls_enabled = true`.
 | `engine` | Must resolve to an enabled `[[engines.engine]]` entry. |
 | `language` | BCP-47 fallback applied when a request omits voice + language. |
 | `voice` | Engine-local voice id within the default engine. |
-| `output_module` | Must match an `[[include.output]]` entry (or a registered sink). |
+| `output_module` | Loaded `[[include.output]]` sink name or the pseudo-name `"auto"`. Must resolve to a loaded sink (or a registered sink in the legacy in-process harness); `"auto"` requires at least one loaded output. Empty is invalid. |
+
+#### Sink selection and `auto` (v2.3)
+
+Recorded in ADR-0010 (`docs/adr/0010-output-sink-routing.md`).
+
+For each `SPEAK` the effective sink is resolved with this precedence:
+
+1. `dispatch.Request.OutputMod` — an internal/session explicit pin (no SSIP
+   verb sets it in v2.3; normally empty).
+2. `[[engines.engine]].output_module` for the request's effective engine (the
+   session `SET OUTPUT_MODULE` engine, else `[defaults].engine` after post-boot
+   fallback).
+3. `[defaults].output_module`.
+
+The resolved value is either a loaded sink name or `"auto"`. **Explicit sink
+names never fall back**: if the selected device fails to open, the SPEAK fails
+with the normal sink error. The SSIP `SET OUTPUT_MODULE <engine>` command
+changes the engine only; the sink may change for the next SPEAK only because
+the newly selected engine has a different `output_module` override.
+
+`"auto"` selects from a fixed candidate order:
+
+```
+pipewire -> alsa -> jack2 -> null
+```
+
+filtered to the sinks present in the loaded `[[include.output]]` entries (and
+deduplicated). Semantics:
+
+- **Boot probe:** once at startup, before sink prewarm, every auto-configured
+  source (`defaults`, plus each enabled engine whose override is `"auto"`) is
+  probed with the optional `pkg/api/sink.Prober` contract (cheap,
+  side-effect-free; per-probe timeout 500 ms). The first candidate that probes
+  available becomes that source's initial sticky choice and logs one INFO
+  `voicegod: output module auto resolved` with `source`, `selected` and
+  `skipped`. Sinks without `Prober` are treated as available. If every
+  candidate fails the probe (or a probe panics), the first loaded candidate is
+  kept as the initial choice and a WARN is logged; boot never fails on a
+  transient audio outage. The default-build `pipewire` stub returns
+  `sink.ErrUnavailable` from `Probe`, so `auto` skips it and chooses `alsa`
+  (or the next loaded sink).
+- **Request-time chain:** an auto route starts at the source's sticky choice
+  followed by the remaining candidates in order; an explicit route has exactly
+  one candidate.
+- **Fallback trigger:** only for `"auto"` chains, when sink acquisition/open
+  fails with an error that is not `context.Canceled`/`context.DeadlineExceeded`,
+  not `ErrSinkStuck`, and not `ErrFormatMismatch`. Each transition logs one
+  WARN `voicegod: output module fallback` (`from`, `to`, `err`), increments
+  `voicegod_sink_fallbacks_total{from,to}`, and tries the next candidate. On
+  success the sticky choice for that source (`defaults` or `engine:<name>`) is
+  updated so later requests start at the working sink. If all candidates fail,
+  the SPEAK receives the normal sink error (joined candidate errors are logged).
+- **No mid-utterance fallback:** once a lease is granted, a `Write`/`Drain`
+  failure ends that utterance; the next request re-resolves starting at the
+  sticky candidate. Sticky choices do not auto-revert to a higher-priority
+  sink until restart (no periodic or SIGHUP re-probe in v2.3).
+- **Prewarm:** startup prewarm resolves the default engine's route chain via
+  the dispatcher, tries candidates in order, and records per-attempt
+  `sink_open`/`sink_opens_*` metrics; it sets sticky on the first success and
+  never blocks readiness. Explicit named sinks prewarm exactly as before.
+- **Config validation:** every non-empty `[[engines.engine]].output_module`
+  (including disabled entries), `[defaults].output_module`, and any legacy
+  `[[include.speech]].output_module` must name a loaded sink or `"auto"`;
+  `"auto"` requires at least one loaded output. `voicegod -lint` reports the
+  filtered auto candidate order for each auto source at INFO (it never probes
+  audio).
 
 ### `[engines]` — engine-plugin orchestration (SPEC_V2 §5.1, Phase 4.11 final shape)
 
@@ -182,6 +400,7 @@ enabled  = true                         # optional; default true
 load     = "eager"                      # "eager" (default) | "lazy"
 config   = "/etc/voicego/engines/espeak-ng.toml"  # optional
 validate = "warn"                       # "warn" (default) | "strict"
+output_module = "auto"                  # optional sink override; loaded sink or "auto"
 ```
 
 #### `[engines].plugin_dir`
@@ -201,7 +420,7 @@ with the same `<name>` in one directory are a fatal discovery error.
 
 Discovery rules: only executable regular files named
 `voicego-engine-<name>` with `<name>` matching `[A-Za-z0-9][A-Za-z0-9._-]*`
-are candidates; symlinks are resolved; the resolved binary **and** its resolved
+and at most 64 bytes are candidates; symlinks are resolved; the resolved binary **and** its resolved
 parent directory must not be group- or world-writable (`mode & 0o022 == 0`)
 or the candidate is excluded at boot and an ERROR in `--lint`. Only explicitly
 enabled `[[engines.engine]]` entries are spawned — a discovered but
@@ -213,11 +432,12 @@ v2.2 has no plugin sandbox (see `docs/PLUGIN_CONTRACT.md` §5).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | (required) | The `<name>` suffix in `voicego-engine-<name>`. Must be unique across entries and match `[A-Za-z0-9][A-Za-z0-9._-]*`. |
+| `name` | string | (required) | The `<name>` suffix in `voicego-engine-<name>`. Must be unique across entries, match `[A-Za-z0-9][A-Za-z0-9._-]*`, and be at most 64 bytes. |
 | `enabled` | bool | `true` | A `false` entry is NOT forwarded to the supervisor; its binary + config file existence are NOT enforced. Use to drop an engine without removing its block. |
 | `load` | string | `"eager"` | `"eager"` spawn + cascade-validate at boot. `"lazy"` REGISTER at boot, spawn on first SPEAK / `SET OUTPUT_MODULE` (SPEC_V2 §3.1). |
 | `config` | string | (optional) | Path to the plugin's OWN config file. When non-empty it must be a readable regular file for an enabled entry; voicegod passes it via `VOICEGO_PLUGIN_CONFIG` and **never parses it**. When empty the host omits `VOICEGO_PLUGIN_CONFIG` and the plugin uses built-in defaults (or fails its own init/`Validate`). A plugin parse failure surfaces via the handshake (unparseable file → handshake fail → EXCLUDED under `warn`, boot-fatal under `strict` for eager). |
 | `validate` | string | `"warn"` | Cascade policy. `"warn"`: an enabled engine failing spawn/handshake/negotiate/`Validate`, or missing its binary, is excluded with a WARN and the rest serve. `"strict"`: any such failure for an eager engine (or a missing binary) is fatal at boot; a lazy engine's first-spawn failure logs ERROR and fails that SPEAK while the daemon stays up (lazy specs are still checked for binary discovery at boot; `--lint` force-validates lazy engines). An enabled entry's non-empty `config` must be a readable regular file at `Validate` time regardless of policy. **Boot is fatal if ZERO engines end up available regardless.** |
+| `output_module` | string | `""` (inherits `[defaults]`) | Optional per-engine sink override: a loaded `[[include.output]]` sink name or `"auto"`. Validated for all entries (including disabled ones). It lives in the root config because `voicegod` never opens the plugin's own TOML. Resolution precedence is request pin > this override > `[defaults].output_module`. |
 
 #### Engine-name to binary-suffix mapping
 
@@ -233,13 +453,62 @@ The four engines that exist today and their `name` values:
 ### `[[include.output]]` — in-process sinks (FROZEN)
 
 Sinks stay in-process (RT timing; no subprocess jitter) and are loaded from
-operator-supplied config files. `[defaults].output_module` must name one of
-the included outputs (or a registered sink in legacy mode).
+operator-supplied config files. `[defaults].output_module` and any per-engine
+override must name one of the included outputs (or a registered sink in legacy
+mode), or `"auto"` (see "Sink selection and `auto`" above).
 
 The legacy in-process model (no `[engines]`) still requires an `alsa` sink
 (SPEC §9.1 always-loaded compatibility fallback). A v2 configuration with
 `[[engines.engine]]` entries chooses its own sink set (`alsa`, `jack2`,
-`null`, ...); the ALSA-required rule is not applied there.
+`pipewire`, `null`, ...); the ALSA-required rule is not applied there.
+Built-in sink names are `alsa`, `jack2`, `null` and `pipewire`; each has its
+own config file under `configs/outputs/` and `configs/release/outputs/`
+(`alsa.toml`, `alsa-pipewire.toml`, `jack2.toml`, `pipewire.toml`).
+Per-output config files are opaque to root-config strict decoding; unknown
+keys in a sink config are ignored (matching ALSA/JACK), and invalid typed or
+out-of-range values fail the sink's `Open` (the root `-lint` does not open
+audio devices, so sink config errors surface on prewarm/first SPEAK).
+
+#### `pipewire` — native PipeWire output sink (v2.3)
+
+Recorded in ADR-0011 (`docs/adr/0011-native-pipewire-sink-dlopen.md`).
+
+`plugins/output/pipewire` is an in-process `pw_stream` client (stereo device
+stream, mono engine input resampled to the device rate with libsamplerate).
+The default build compiles a pure-Go stub whose `Probe` returns
+`sink.ErrUnavailable` (so `auto` never selects a stub). The real backend is
+selected by the `pipewire_real` build tag; it compiles against the PipeWire
+0.3 headers (`pkg-config libpipewire-0.3`) and **dlopens**
+`libpipewire-0.3.so.0` at runtime (`RTLD_NOW|RTLD_LOCAL`), adding no hard
+`libpipewire` `DT_NEEDED`. If the library is missing or a required symbol is
+absent, `Probe`/`Open` fail with an error wrapping `sink.ErrUnavailable`, so
+`"auto"` falls back to the next candidate (typically `alsa`) and `voicegod`
+still starts. The sink implements `Diagnostics` (underruns), `EventSource`
+(device lost/reset) and `PauseController`.
+
+Config (`name = "pipewire"` required; every other key optional):
+
+| Key | Type / default | Validation | Meaning |
+|---|---|---|---|
+| `name` | string `"pipewire"` | must be `"pipewire"` | sink id |
+| `target` | string `""` | trimmed; empty = WirePlumber/PipeWire default sink | output node selector (node name or id/serial string) passed via `target.object` (also `node.target` for older servers) |
+| `rate` | int `48000` | `0` = default; explicit `8000..192000` | device stream rate; engine per-utterance rates are resampled to it |
+| `format` | string `"f32le"` | `"f32le"` or `"s16le"` (case-insensitive) | stereo device sample format (interleaved) |
+| `latency_ms` | int `20` | `1..1000` | requested graph latency (`node.latency` frames = `rate*latency_ms/1000`; PipeWire may snap to the graph quantum) |
+| `ring_periods` | int `8` | `>= 2` | ringbuffer size in latency periods (backpressure/cancel-tail trade-off) |
+| `max_chunk_frames` | int `65536` | `> 0` | pre-sized SRC/interleave scratch cap (mono input frames) |
+| `drain_fudge_ms` | int `20` | `>= 0` | extra tail wait after ring read-space reaches 0 |
+| `drain_timeout_ms` | int `0` | `>= 0`; `0` derives `utteranceDur*2 + 2s` | Drain deadline override |
+| `client_name` | string `"voicego"` | non-empty | node/media name base |
+
+Engine input is mono S16LE or F32LE (F32LE is normalised to S16LE internally);
+the device stream output is stereo (`f32le` default or `s16le`). `Pause`
+freezes ring consumption without counting paused silence as underruns (same
+sample-exact resume contract as JACK, ADR-0008); `Cancel` discards residual
+audio; `Drain` waits for the ring plus `drain_fudge_ms`; `Close` is idempotent.
+The sample file is `configs/outputs/pipewire.toml` (packaged copy under
+`configs/release/outputs/`). Without `auto`, a missing library or unreachable
+PipeWire daemon makes a SPEAK fail with a normal sink error (no fallback).
 
 ---
 
@@ -250,7 +519,9 @@ spawn, socket bind, device open) and is also run by `voicegod -lint`. It
 aggregates every failure into a single `*ConfigError` (operators see all
 issues at once) and returns it via `errors.Is(err, ErrConfigInvalid)`. It
 covers transports, `[server]` limits (`queue_size`, `sink_open_timeout_ms`,
-`sink_prewarm_rate_hz`),
+`sink_prewarm_rate_hz`), observability fields (`log_format` must be
+`text`/`json`; `metrics_cache_ms` must be `0..60000`; `pprof_addr` and
+`metrics_addr` must pass the address normalization above),
 `[ssip]` (`reply_code_profile`), `[ssip.limits]`, `[mtls]`, `[defaults]`,
 `[[include.output]]` names and the
 `[engines]` entries below. Unknown root keys are rejected earlier, by
@@ -262,11 +533,14 @@ The checks `Validate` runs that are specific to `[engines]`:
 |---|---|---|
 | Entry `name` non-empty | `engines.engine[<i>].name` | "must be set" |
 | `name` charset `[A-Za-z0-9][A-Za-z0-9._-]*` | `engines.engine[<i>].name` | `invalid engine name "<name>": must match ... (no whitespace/control characters)` |
+| `name` length `<= 64` bytes | `engines.engine[<i>].name` | `invalid engine name "<name>": exceeds max length 64 characters` |
 | `name` unique | `engines.engine[<i>].name` | `duplicate engine name "<name>" (first at engines.engine[<j>])` |
 | `load` token in `{"", "eager", "lazy"}` | `engines.engine[<i>].load` | `must be "eager" or "lazy", got "<bad>"` |
 | `validate` token in `{"", "warn", "strict"}` | `engines.engine[<i>].validate` | `must be "warn" or "strict", got "<bad>"` |
+| Entry `output_module`, when non-empty, names a loaded sink or `"auto"` (validated for disabled entries too) | `engines.engine[<i>].output_module` | `sink "<name>" not in registry (loaded: ...)` / `"auto" requires at least one loaded output` |
 | Enabled entry `config`, when non-empty, is a readable regular file | `engines.engine[<i>].config` | `plugin config "<path>" unreadable: <os err>` |
 | `defaults.engine` resolves to an **enabled** entry | `defaults.engine` | `engine "<name>" is not an enabled [[engines.engine]] entry` |
+| `defaults.output_module` names a loaded sink or `"auto"` | `defaults.output_module` | `sink "<name>" not in registry (loaded: ...)` / `"auto" requires at least one loaded output` |
 
 `plugin_dir` is optional and is not schema-checked for existence at
 `Validate` time. A disabled (`enabled = false`) entry is **inert**: its
@@ -513,9 +787,49 @@ cancelled and the client sees `703`/EOF; it is not guaranteed the full grace.
 
 Every phase logs one INFO line `voicegod: shutdown phase` with `phase`,
 `duration_ms`, `err`, and the run ends with `voicegod: stopped` carrying
-`total_ms` and `phases_ok`. Startup error paths after the supervisor was
-booted use a fresh bounded context derived from the same grace, never a
-possibly-cancelled root context.
+`total_ms`, `phases_ok` and `budget_exhausted`. Startup error paths after the
+supervisor was booted use a fresh bounded context derived from the same grace,
+never a possibly-cancelled root context.
+
+#### Shutdown exit-code contract
+
+- **Grace budget exhausted / intentional stop => exit 0.** A phase whose only
+  errors are `context.DeadlineExceeded` or `context.Canceled` (including a
+  joined error whose constituents are all context errors) means the shutdown
+  budget ran out during an intentional `SIGTERM`/`SIGINT`/`systemctl stop`.
+  Every phase still initiated its bounded teardown (cancellations,
+  process-group SIGKILLs, best-effort sink close), so the daemon logs one WARN
+  `voicegod: shutdown grace budget exhausted in phase` (`phase`, `duration_ms`,
+  `err`), keeps `phases_ok=true`, and `voicegod` **exits 0**. This includes an
+  active utterance still draining when the phase budget expires, and
+  `-shutdown-grace <= 0` with zero sessions (already-expired phase deadlines
+  whose phases return only context errors; `Server.DrainSessions` returns nil
+  when no sessions remain). Under `Restart=on-failure` an intentional stop is
+  therefore not recorded as a failed unit.
+- **Genuine teardown error => exit 1.** Any non-context error from a phase
+  (for example a sink `Close` returning an I/O error, a non-context engine
+  shutdown failure, or an auxiliary endpoint shutdown error) logs one WARN
+  `voicegod: shutdown phase failed`, clears `phases_ok`, and makes `run`
+  return `voicegod: shutdown phases failed` (non-zero exit). A serve panic or
+  unexpected `Server.Serve` exit without shutdown still returns a non-zero
+  error.
+- `-shutdown-grace <= 0` still selects zero budgets (normal shutdown phases
+  only initiate non-blocking cancellation/process-group kills); the exit code
+  follows the same rule: budget/context errors are not failures, real teardown
+  errors are. Startup-error cleanup after supervisor boot uses the fresh 5 s
+  default context as described above.
+
+### SIGHUP handling
+
+`SIGHUP` is installed unconditionally for the daemon lifetime:
+
+- With mTLS enabled it reloads the server cert/key and the revoked set
+  immediately (same path as the file watcher; see `MTLS_SETUP.md`), logging
+  `voicegod: SIGHUP, reloading mTLS cert + revoked set`.
+- With mTLS disabled it logs `voicegod: SIGHUP ignored (mTLS disabled)` at INFO
+  and keeps running. It does **not** fall through to Go's default SIGHUP
+  disposition (which would terminate the daemon). Root config and engine config
+  files are not reloaded by SIGHUP; restart the service for config changes.
 
 ---
 
@@ -533,3 +847,6 @@ possibly-cancelled root context.
 | Crash + restart policy | `docs/SPEC_V2.md` §6 |
 | Per-engine empirical perf numbers | the engine plugin's `<engine>.example.toml` header + this doc §4 |
 | Planner bounds / preemption ADRs | `docs/adr/0001-output-sink-ownership.md`, `docs/adr/0002-bounded-priority-queue.md` |
+| Output sink routing (`auto`, per-engine override) | `docs/adr/0010-output-sink-routing.md` |
+| Native PipeWire sink (dlopen) | `docs/adr/0011-native-pipewire-sink-dlopen.md` |
+| Observability HTTP endpoints and logging | `docs/adr/0012-observability-http-and-logging.md` |
