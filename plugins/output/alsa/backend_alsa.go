@@ -602,6 +602,25 @@ func (b *realBackend) prepare() error {
 	return nil
 }
 
+// pause implements pcmHandle.pause via snd_pcm_pause(pcm, 1). On drivers that
+// do not support hardware pause this returns a negative libasound error; the
+// writer then uses its snd_pcm_drop fallback. No underrun is counted.
+func (b *realBackend) pause() error {
+	if rc := C.snd_pcm_pause(b.pcm, 1); rc < 0 {
+		return fmt.Errorf("snd_pcm_pause(1): %s", C.GoString(C.snd_strerror(rc)))
+	}
+	return nil
+}
+
+// resume implements pcmHandle.resume via snd_pcm_pause(pcm, 0), preserving
+// the paused buffer position. On error the writer drops/re-arms.
+func (b *realBackend) resume() error {
+	if rc := C.snd_pcm_pause(b.pcm, 0); rc < 0 {
+		return fmt.Errorf("snd_pcm_pause(0): %s", C.GoString(C.snd_strerror(rc)))
+	}
+	return nil
+}
+
 // drop implements pcmHandle.drop — snd_pcm_drop discards any
 // hardware-buffered PCM and leaves the PCM in SND_PCM_STATE_SETUP.
 // Used by the writer's serveCancel path (BUG 1 fix). Best-effort:
