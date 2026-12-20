@@ -3,7 +3,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"runtime"
@@ -139,7 +138,7 @@ func main() {
 	dumpStacksOnSIGUSR1()
 	dumpPprofOnSIGUSR2()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := enginesdk.LoggerFromEnv("rhvoice")
 
 	// Read + parse OUR OWN config from VOICEGO_PLUGIN_CONFIG (§4.6) and init the
 	// backend BEFORE Serve, so any init failure exits non-zero and the host's
