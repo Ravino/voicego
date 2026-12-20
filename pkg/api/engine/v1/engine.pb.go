@@ -366,14 +366,17 @@ func (x *EngineInfo) GetDefaultLanguage() string {
 }
 
 // Capabilities mirrors engine.EngineCaps' behavioural bits (SPEC_V2 §1.3).
+// Capability bits are advisory unless documented otherwise; unknown bits are
+// ignored (ADR-0007 §1 item 7).
 type Capabilities struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	SupportsCancel     bool                   `protobuf:"varint,1,opt,name=supports_cancel,json=supportsCancel,proto3" json:"supports_cancel,omitempty"`                           // honours Cancel(utterance_id) mid-stream
-	SupportsIndexMarks bool                   `protobuf:"varint,2,opt,name=supports_index_marks,json=supportsIndexMarks,proto3" json:"supports_index_marks,omitempty"`             // emits IndexMark events (espeak-ng: true)
-	SupportsSsml       bool                   `protobuf:"varint,3,opt,name=supports_ssml,json=supportsSsml,proto3" json:"supports_ssml,omitempty"`                                 // accepts SynthRequest.ssml = true
-	SupportsProgress   bool                   `protobuf:"varint,4,opt,name=supports_progress,json=supportsProgress,proto3" json:"supports_progress,omitempty"`                     // emits Progress events
-	ReentrantSynthesis bool                   `protobuf:"varint,5,opt,name=reentrant_synthesis,json=reentrantSynthesis,proto3" json:"reentrant_synthesis,omitempty"`               // safe to run >1 Synthesize stream concurrently
-	SharingMode        SharingMode            `protobuf:"varint,6,opt,name=sharing_mode,json=sharingMode,proto3,enum=voicego.engine.v1.SharingMode" json:"sharing_mode,omitempty"` // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SupportsCancel bool                   `protobuf:"varint,1,opt,name=supports_cancel,json=supportsCancel,proto3" json:"supports_cancel,omitempty"` // advisory: advertises native cooperative Cancel;
+	// Cancel RPC is always callable (ADR-0007 §1 item 5)
+	SupportsIndexMarks bool        `protobuf:"varint,2,opt,name=supports_index_marks,json=supportsIndexMarks,proto3" json:"supports_index_marks,omitempty"`             // emits IndexMark events (espeak-ng: true)
+	SupportsSsml       bool        `protobuf:"varint,3,opt,name=supports_ssml,json=supportsSsml,proto3" json:"supports_ssml,omitempty"`                                 // accepts SynthRequest.ssml = true
+	SupportsProgress   bool        `protobuf:"varint,4,opt,name=supports_progress,json=supportsProgress,proto3" json:"supports_progress,omitempty"`                     // emits Progress events
+	ReentrantSynthesis bool        `protobuf:"varint,5,opt,name=reentrant_synthesis,json=reentrantSynthesis,proto3" json:"reentrant_synthesis,omitempty"`               // safe to run >1 Synthesize stream concurrently
+	SharingMode        SharingMode `protobuf:"varint,6,opt,name=sharing_mode,json=sharingMode,proto3,enum=voicego.engine.v1.SharingMode" json:"sharing_mode,omitempty"` // SHARED | PER_CLIENT (mirrors engine.SharingMode)
 	// v1.2 (SSIP conformance params, additive minor): ADVISORY capability bits
 	// for the per-request parameters added to SynthRequest fields 11..14. The
 	// host never gates a SET on these (SET is a session snapshot, not an engine
@@ -890,7 +893,8 @@ type SynthRequest struct {
 	Pitch       int32                  `protobuf:"varint,5,opt,name=pitch,proto3" json:"pitch,omitempty"`                               // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
 	Volume      int32                  `protobuf:"varint,6,opt,name=volume,proto3" json:"volume,omitempty"`                             // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
 	Ssml        bool                   `protobuf:"varint,7,opt,name=ssml,proto3" json:"ssml,omitempty"`                                 // text is SSML (SET SSML_MODE on)
-	UtteranceId string                 `protobuf:"bytes,8,opt,name=utterance_id,json=utteranceId,proto3" json:"utterance_id,omitempty"` // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
+	UtteranceId string                 `protobuf:"bytes,8,opt,name=utterance_id,json=utteranceId,proto3" json:"utterance_id,omitempty"` // host-assigned attempt-unique id ("u-<client>-<msg>-<attempt>"),
+	// opaque; backs Cancel (§2.3). Do not parse (ADR-0007 §1 item 6).
 	// "" = plugin config default; otherwise "none"|"some"|"most"|"all"
 	// (SSIP SET PUNCTUATION snapshot). Added with field 9 in v1.0; the ""
 	// fallback semantics were formalised in ProtocolMinor 2.
@@ -1259,7 +1263,12 @@ func (x *Progress) GetPercent() uint32 {
 }
 
 // CancelRequest names the in-flight utterance to cooperatively cancel
-// (SPEC_V2 §2.3). Capability-gated by Capabilities.supports_cancel.
+// (SPEC_V2 §2.3). Cancel is always callable (ADR-0007 §1 item 5): the host may
+// call it best-effort for any engine regardless of
+// Capabilities.supports_cancel, which is advisory and only advertises native
+// cooperative cancellation. Plugins must answer safely: accepted=false for an
+// unknown, already finished or already cancelled utterance, and never
+// interrupt a subsequent utterance.
 type CancelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	UtteranceId   string                 `protobuf:"bytes,1,opt,name=utterance_id,json=utteranceId,proto3" json:"utterance_id,omitempty"`
@@ -1307,7 +1316,7 @@ func (x *CancelRequest) GetUtteranceId() string {
 // CancelResult reports whether the engine accepted the cancel (SPEC_V2 §2.3).
 type CancelResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"` // false if utterance_id unknown/already done
+	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"` // false if utterance_id unknown, already finished or already cancelled
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
