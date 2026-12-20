@@ -82,17 +82,22 @@ selects the 60 s default, while an explicit `"0s"` disables reporting.
 | `sink_prewarm_rate_hz` default | `22050` when absent or 0 |
 | Validation | explicit rate must be in `8000..192000` |
 
-Startup prewarm opens `[defaults].output_module` at mono S16LE with the
-configured rate in a rootCtx-owned, panic-recovered goroutine before `Serve`;
-readiness and `Serve` never wait for it. Only stream-configurable plugins are
-prewarmed (the plugin's `SupportsStreamConfigurable()` method is authoritative;
-disagreeing `Info().Caps` metadata is ignored), and only when the default
-engine's cached handshake catalog is known and advertises mono S16LE; lazy or
-unbooted engines and `default_format = f32le` engines log one INFO skip and
-stay lazy. Because `formatCompatible` pins channel count and sample encoding,
-an unused prewarmed handle whose channel count/encoding cannot serve the first
-live SPEAK is discarded and reopened lazily at the chunk format, preserving
-lazy-open behavior for stereo/F32LE engines. A prewarm-only Open failure logs
+Startup prewarm opens `[defaults].output_module` at the default engine's
+advertised `default_format` (mono S16LE or mono F32LE; both sinks accept both,
+ADR-0007 §2.5) with the configured rate in a rootCtx-owned, panic-recovered
+goroutine before `Serve`; readiness and `Serve` never wait for it. Only
+stream-configurable plugins are prewarmed (the plugin's
+`SupportsStreamConfigurable()` method is authoritative; disagreeing
+`Info().Caps` metadata is ignored), and only when the default engine's cached
+handshake catalog is known and advertises a valid format (`S16LE` or `F32LE`);
+lazy or unbooted engines, unknown formats, and non-mono engines skip prewarm
+with one INFO log (unknown output module logs WARN; no default module logs
+DEBUG) and stay lazy. `EngineInfo` advertises no channel count, so the
+contract's mono layout is assumed; because `formatCompatible` pins channel
+count and sample encoding, an unused prewarmed handle whose channel
+count/encoding cannot serve the first live SPEAK is discarded and reopened
+lazily at the chunk format, preserving lazy-open behavior for incompatible
+engines. A prewarm-only Open failure logs
 WARN, counts `sink_open`/`sink_opens_fail_total` and
 `voicegod_sink_prewarm_total{result="fail"}` and does **not** arm the
 lazy-open backoff; a prewarm Open that times out consumes the late-open cap
