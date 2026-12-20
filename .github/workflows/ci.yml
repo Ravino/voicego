@@ -9,6 +9,9 @@
 #                       module download + checksum verify, systemd-unit and
 #                       tmp-cleanup static regressions
 #   test                make test + make race (stub backends, no native deps)
+#   plugin-contract     make plugin-contract: public import boundary, enginetest/
+#                       CLI/lint tests, nested examples/external-engine module
+#                       offline (GOPROXY=off), voicego-plugin check smoke
 #   ctest               native prerequisites via apt, strict C callback tests,
 #                       plus `make verify-ldd` linkage-invariant proof (downloads
 #                       the sherpa-onnx module explicitly for piper_real)
@@ -113,6 +116,25 @@ jobs:
         run: make test
       - name: Race tests (stub backends)
         run: make race
+
+  plugin-contract:
+    name: plugin contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      # Warm the shared module cache for the root module and the nested
+      # examples/external-engine module (voicego is replaced by ../.., so both
+      # resolve the same dependency versions). plugin-contract then builds and
+      # tests the external module with GOPROXY=off.
+      - name: Download Go modules
+        run: go mod download
+      - name: Plugin contract (boundary, enginetest, external module, CLI)
+        run: make plugin-contract
 
   ctest:
     name: ctest (native)
