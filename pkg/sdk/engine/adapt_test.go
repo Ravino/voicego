@@ -298,7 +298,7 @@ func TestAdapt_Synthesize_ChunkOrderingAndFormat(t *testing.T) {
 			if err := sink.Progress(25); err != nil {
 				return err
 			}
-			if err := sink.WritePCM([]byte{1, 2, 3}, 1000, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+			if err := sink.WritePCM([]byte{1, 2, 3, 4}, 1000, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 				return err
 			}
 			return sink.Mark("mark-1")
@@ -336,9 +336,9 @@ func TestAdapt_Synthesize_ChunkOrderingAndFormat(t *testing.T) {
 	if len(chunks[2].GetPcm()) != 0 {
 		t.Fatalf("chunk[2] carries pcm %v with event", chunks[2].GetPcm())
 	}
-	// 4: Mark flushes the trailing 3 bytes.
-	if got := chunks[3].GetPcm(); len(got) != 3 || got[0] != 1 || got[2] != 3 {
-		t.Fatalf("chunk[3] pcm = %v, want [1 2 3]", got)
+	// 4: Mark flushes the trailing 4 bytes.
+	if got := chunks[3].GetPcm(); len(got) != 4 || got[0] != 1 || got[3] != 4 {
+		t.Fatalf("chunk[3] pcm = %v, want [1 2 3 4]", got)
 	}
 	// 5: IndexMark event.
 	if chunks[4].GetMark() == nil || chunks[4].GetMark().GetName() != "mark-1" {
