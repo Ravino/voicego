@@ -73,6 +73,7 @@ type stubBackend struct {
 	writtenFr atomic.Uint64
 	underruns atomic.Uint64 // simulated underrun counter
 	active    atomic.Bool   // streaming gate: simRT counts underruns only while true
+	paused    atomic.Bool   // paused gate: simRT freezes ring, no underrun while true
 
 	// idleDiscards counts how many simRT ticks took the active==0
 	// discard-and-silence branch (the SPSC-legal cancel path). Tests use
@@ -194,6 +195,12 @@ func (b *stubBackend) simRT() {
 			}
 			have := b.pending
 			active := b.active.Load()
+			// Real-C gate priority: active==0 discard first, then paused==1
+			// freeze (no ring advance, no underrun), then normal streaming.
+			if active && b.paused.Load() {
+				b.mu.Unlock()
+				continue
+			}
 			// drainBudget (test knob): cap what this tick MAY consume before
 			// the active/underrun accounting runs, so an exhausted budget
 			// models a wedged RT thread (consumes nothing, counts no
@@ -305,6 +312,8 @@ func (b *stubBackend) writtenFrames() uint64 { return b.writtenFr.Load() }
 
 func (b *stubBackend) setActive(active bool) { b.active.Store(active) }
 
+func (b *stubBackend) setPaused(paused bool) { b.paused.Store(paused) }
+
 // prefillSilence writes frames of stereo float32 zero samples into the
 // simulated ringbuffer. Mirrors the real backend: zero bytes ARE
 // float32 0.0, so a plain zero-fill is correct silence. Returns the
@@ -408,6 +417,11 @@ func setStubUnderrunCount(b *stubBackend, n uint64) {
 // indirectly via the underrun-gating behaviour.
 func getStubActive(b *stubBackend) bool {
 	return b.active.Load()
+}
+
+// getStubPaused reports the stub's paused gate (test-only knob).
+func getStubPaused(b *stubBackend) bool {
+	return b.paused.Load()
 }
 
 // setStubPinned freezes (or unfreezes) the simulated RT thread so
