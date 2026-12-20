@@ -242,6 +242,40 @@ func (s *jack2Sink) Drain(ctx context.Context) error {
 	}
 }
 
+// Pause implements PauseController on the internal sink: submits cmdKindPause
+// to the writer goroutine, which sets the RT paused atomic without touching the
+// resampler or stream state. Idempotent; a no-op when not streaming.
+func (s *jack2Sink) Pause(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("jack2: Pause: nil ctx")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := s.w.acquireCmd()
+	defer s.w.releaseCmd(cmd)
+	cmd.kind = cmdKindPause
+	cmd.ctx = ctx
+	return s.w.submit(ctx, cmd)
+}
+
+// Resume implements PauseController on the internal sink: submits
+// cmdKindResume to clear the RT paused atomic. Idempotent; a no-op when not
+// paused.
+func (s *jack2Sink) Resume(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("jack2: Resume: nil ctx")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := s.w.acquireCmd()
+	defer s.w.releaseCmd(cmd)
+	cmd.kind = cmdKindResume
+	cmd.ctx = ctx
+	return s.w.submit(ctx, cmd)
+}
+
 // Cancel implements sink.Sink. Submits cmdKindCancel to the writer
 // goroutine for the SPSC-safe teardown documented at cmdKindCancel.
 // Non-blocking from the dispatcher's perspective (the writer's
