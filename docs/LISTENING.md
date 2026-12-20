@@ -6,6 +6,13 @@ client, listen through each (engine × sink × scenario), sign off.
 Not a replacement for `docs/DEPLOYMENT.md` (production install) — this
 is the acceptance runbook.
 
+> **v2.3 note:** the native in-process `pipewire` sink now exists
+> (`configs/outputs/pipewire.toml`, `pipewire_real` build tag). This runbook's
+> `alsa-pipewire.toml` path remains valid; for the native sink add
+> `pipewire_real` to the daemon build (PipeWire 0.3 headers required at build
+> time; `libpipewire-0.3.so.0` is dlopened) and configure `output_module =
+> "pipewire"` or `"auto"` as described in `docs/CONFIG.md`.
+
 ---
 
 ## 0. Pre-flight
@@ -54,7 +61,7 @@ go build -tags espeak_real     -o build/voicego-engine-espeak    ./cmd/voicego-e
 go build -tags espeak_ng_real  -o build/voicego-engine-espeak-ng  ./cmd/voicego-engine-espeak-ng
 go build -tags rhvoice_real    -o build/voicego-engine-rhvoice   ./cmd/voicego-engine-rhvoice
 go build -tags piper_real      -o build/voicego-engine-piper     ./cmd/voicego-engine-piper
-go build -tags alsa_real,jack_real -o build/voicegod              ./cmd/voicegod
+go build -tags alsa_real,jack_real,pipewire_real -o build/voicegod ./cmd/voicegod
 
 # FHS path supervisor discovery scans (SPEC_V2 §4.1).
 sudo install -d /usr/libexec/voicego
@@ -170,10 +177,11 @@ sink registers as `jack2` — see `plugins/output/jack2/jack2.go`).
 - If `snd_pcm_open(pipewire)` fails, check `dpkg -l pipewire-alsa`,
   `/etc/alsa/conf.d/50-pipewire.conf`, and that the daemon sees the session's
   `$XDG_RUNTIME_DIR`.
-- There is no native Pulse/PipeWire sink yet (only `alsa`, `jack2`, `null`);
-  speech-dispatcher's `AudioOutputMethod pulse` is ignored. JACK under
-  PipeWire (`pipewire-jack`) is absent/untested on this host; direct JACK2 on
-  `jackd` is the legacy path. See `docs/DEPLOYMENT.md` §4.
+- v2.3 adds the native in-process `pipewire` sink (`configs/outputs/pipewire.toml`,
+  `pipewire_real` build tag) alongside `alsa`, `jack2` and `null`; there is
+  still no native Pulse sink, and speech-dispatcher's `AudioOutputMethod pulse`
+  is ignored. JACK under PipeWire (`pipewire-jack`) is absent/untested on this
+  host; direct JACK2 on `jackd` is the legacy path. See `docs/DEPLOYMENT.md` §4.
 
 Full schema: `docs/CONFIG.md`.
 
