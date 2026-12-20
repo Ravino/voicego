@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"voicego/internal/safego"
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 )
 
 // Crash-cause sentinels classify why an engine crashed (bounded metric label
@@ -136,6 +138,14 @@ type enginePlugin struct {
 	load Load
 	cfg  Config
 	log  *slog.Logger
+
+	// strict is true when [[engines.engine]].validate = "strict" (ADR-0007
+	// §2.7). It changes only diagnostics/log severity here (Boot itself turns an
+	// eager strict failure into a fatal error; a lazy strict failure logs ERROR
+	// and leaves the daemon running).
+	strict bool
+	// sdkWarned avoids repeating the invalid-sdk_version warning on respawn.
+	sdkWarned bool
 
 	// configPath is the [engines.<name>].config value handed to the plugin via
 	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6). The supervisor never opens it.
@@ -520,7 +530,12 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 
 	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
 		p.killClientBounded(gpClient, fence)
-		p.log.Warn("engine spawn failed; excluding", "phase", spawnPhase(err), "err", err)
+		if p.strict {
+			p.log.Error("engine spawn failed under validate=strict; excluding",
+				"phase", spawnPhase(err), "err", err)
+		} else {
+			p.log.Warn("engine spawn failed; excluding", "phase", spawnPhase(err), "err", err)
+		}
 		p.setState(StateExcluded, err)
 		return
 	}
@@ -630,21 +645,67 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 	return nil
 }
 
-// negotiateVersion enforces the §4.4 MAJOR rule: EngineInfo.protocol_version
-// MUST equal the host's expected MAJOR (a mismatch that slipped past go-plugin's
-// transport-level guard → EXCLUDED). The MINOR is graceful (effective minor =
-// min(host, plugin)).
+// semverRE matches the semver shape accepted for EngineInfo.sdk_version
+// diagnostics (major.minor.patch with optional prerelease/build). Empty is
+// valid (raw Route A plugins); non-semver is warned once, never rejected
+// (ADR-0007 §2.3).
+var semverRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+// negotiateVersion enforces the v1.2 handshake rules (ADR-0007 §2.2, §2.11):
+//
+//   - EngineInfo.name must equal the binary <name>;
+//   - protocol MAJOR must equal the host's (1), except that a raw Route A
+//     plugin that omits BOTH version fields (0/0) is accepted as minor 0
+//     (degraded, not rejected); a partial/other-zero major (0/N or 2/N) is
+//     rejected fail-loud;
+//   - protocol MINOR is graceful: effective = min(host_minor, plugin_minor),
+//     older minors degrade, newer minors are accepted under the additive rule;
+//   - EngineInfo.default_format must be a known PCM encoding (S16LE/F32LE);
+//   - sdk_version is diagnostic only; non-semver warns once.
 func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
-	if info.GetProtocolVersion() != enginev1.ProtocolVersion {
-		return fmt.Errorf("protocol MAJOR mismatch: host=%d plugin=%d",
-			enginev1.ProtocolVersion, info.GetProtocolVersion())
-	}
 	if got := info.GetName(); got != p.disc.Name {
 		return fmt.Errorf("engine name mismatch: binary=%q EngineInfo.name=%q", p.disc.Name, got)
 	}
-	if info.GetProtocolMinor() < enginev1.ProtocolMinor {
+	if _, ok := apitypes.SampleFormatFromProto(info.GetDefaultFormat()); !ok {
+		return fmt.Errorf("unsupported EngineInfo.default_format %d (want PCM_S16LE or PCM_F32LE)",
+			info.GetDefaultFormat())
+	}
+
+	major, minor := info.GetProtocolVersion(), info.GetProtocolMinor()
+	rawOmitted := major == 0 && minor == 0
+	switch {
+	case rawOmitted:
+		// Raw Route A plugin omitted both fields: treat as protocol 1.0.
+		p.log.Info("engine omitted protocol version fields; treating as protocol 1.0 (minor 0)",
+			"host_minor", enginev1.ProtocolMinor, "plugin_minor", 0, "effective_minor", 0)
+	case major != enginev1.ProtocolVersion:
+		return fmt.Errorf("protocol MAJOR mismatch: host=%d plugin=%d",
+			enginev1.ProtocolVersion, major)
+	}
+
+	effective := minor
+	if effective > enginev1.ProtocolMinor {
+		effective = enginev1.ProtocolMinor
+	}
+	sdkVersion := info.GetSdkVersion()
+	if sdkVersion != "" && !semverRE.MatchString(sdkVersion) && !p.sdkWarned {
+		p.sdkWarned = true
+		p.log.Warn("engine sdk_version is not valid semver (diagnostic only, continuing)",
+			"sdk_version", sdkVersion)
+	}
+	p.log.Info("engine version negotiated",
+		"host_major", enginev1.ProtocolVersion,
+		"host_minor", enginev1.ProtocolMinor,
+		"plugin_major", major,
+		"plugin_minor", minor,
+		"effective_minor", effective,
+		"sdk_version", sdkVersion)
+	if minor < enginev1.ProtocolMinor {
 		p.log.Info("engine speaks older protocol minor; degrading features above its level",
-			"host_minor", enginev1.ProtocolMinor, "plugin_minor", info.GetProtocolMinor())
+			"host_minor", enginev1.ProtocolMinor, "plugin_minor", minor, "effective_minor", effective)
+	} else if minor > enginev1.ProtocolMinor {
+		p.log.Info("engine speaks newer protocol minor; host ignores fields above its own level",
+			"host_minor", enginev1.ProtocolMinor, "plugin_minor", minor, "effective_minor", effective)
 	}
 	return nil
 }
