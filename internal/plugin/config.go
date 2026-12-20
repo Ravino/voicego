@@ -13,6 +13,13 @@ import (
 
 // Config configures a Supervisor (SPEC_V2 §3, §6). Zero values get sane
 // defaults via withDefaults so tests and callers can set only what they need.
+// Engine validate policy tokens (ADR-0007 §2.7). An empty EngineSpec.Validate
+// is treated as "warn".
+const (
+	ValidatePolicyWarn   = "warn"
+	ValidatePolicyStrict = "strict"
+)
+
 type Config struct {
 	// Logger is the structured logger for supervisor lifecycle lines. nil =>
 	// a discard logger.
@@ -168,13 +175,16 @@ func (c Config) clientConfigFor(
 	// Layer the host-supplied env on top of whatever the runner set. cmd.Environ
 	// returns the fully-resolved env (the runner's cmd.Env if set, else the
 	// host's os.Environ); sanitizedEnv strips systemd activation/notify vars and
-	// appends the cookie + config path so they always win. The magic cookie
-	// gates the handshake (§4.2); VOICEGO_PLUGIN_CONFIG hands the plugin its own
-	// config path out of band (§4.6). voicegod never opens that file.
-	cmd.Env = sanitizedEnv(cmd.Environ(),
-		enginev1.MagicCookieKey+"="+enginev1.MagicCookieValue,
-		enginev1.PluginConfigEnv+"="+configPath,
-	)
+	// VOICEGO_ENGINE_* control vars, then appends the magic cookie and (only
+	// when the engine config is non-empty, ADR-0007 §2.6) VOICEGO_PLUGIN_CONFIG
+	// so they always win. The magic cookie gates the handshake (§4.2);
+	// VOICEGO_PLUGIN_CONFIG hands the plugin its own config path out of band
+	// (§4.6). voicegod never opens that file.
+	extraEnv := []string{enginev1.MagicCookieKey + "=" + enginev1.MagicCookieValue}
+	if configPath != "" {
+		extraEnv = append(extraEnv, enginev1.PluginConfigEnv+"="+configPath)
+	}
+	cmd.Env = sanitizedEnv(cmd.Environ(), extraEnv...)
 
 	var usc *plugin.UnixSocketConfig
 	if runtimePluginDir != "" {
