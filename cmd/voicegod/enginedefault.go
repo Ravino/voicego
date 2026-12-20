@@ -4,11 +4,30 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"voicego/internal/config"
 	enginehost "voicego/internal/plugin"
 )
+
+// missingEngine records an enabled [[engines.engine]] entry whose binary was
+// not found on the search path, with its validate policy.
+type missingEngine struct {
+	Name   string
+	Strict bool
+	Detail string
+}
+
+// engineSpecBuildReport carries the side information from one discovery/spec
+// build pass so both boot diagnostics and --lint can report the full
+// ADR-0007 §2.6 diagnostic set without discovering twice.
+type engineSpecBuildReport struct {
+	Specs        []enginehost.EngineSpec
+	Discovery    enginehost.Discovery
+	Missing      []missingEngine
+	Unconfigured []enginehost.Discovered
+}
 
 // buildSupervisorSpecs translates the enabled [[engines.engine]] entries in
 // loaded into the supervisor's EngineSpec list. It DISCOVERS the plugin
@@ -17,26 +36,52 @@ import (
 // or partially installed plugin still starts on the available engines. Startup
 // stays fatal when NO enabled engine has a discoverable binary (the zero-engine
 // rule, SPEC_V2 §5.3 / D-V2-3). Duplicate-in-dir discovery errors propagate.
+//
+// Under validate="strict" an enabled engine whose binary is missing is fatal
+// at boot (ADR-0007 §2.7). Discovered binaries that match no enabled entry are
+// logged at INFO with a copy-paste config snippet and are never executed
+// automatically (ADR-0007 §2.6).
 func buildSupervisorSpecs(loaded *config.Loaded, logger *slog.Logger) ([]enginehost.EngineSpec, error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	specs, report, err := buildSupervisorSpecsWithReport(loaded, logger)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range report.Unconfigured {
+		logger.Info("voicegod: engine binary discovered but not configured/enabled; not executed automatically",
+			slog.String("engine", d.Name),
+			slog.String("path", d.Path),
+			slog.String("snippet", engineConfigSnippet(d.Name)))
+	}
+	return specs, nil
+}
+
+// buildSupervisorSpecsWithReport is buildSupervisorSpecs without the boot-only
+// unconfigured INFO logging; it returns the discovery details for --lint.
+func buildSupervisorSpecsWithReport(loaded *config.Loaded, logger *slog.Logger) ([]enginehost.EngineSpec, *engineSpecBuildReport, error) {
 	if loaded == nil {
-		return nil, errors.New("voicegod: nil config")
+		return nil, nil, errors.New("voicegod: nil config")
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	if loaded.Root.Engines.PluginDir == "" || len(loaded.Root.Engines.Engine) == 0 {
-		return nil, errors.New("voicegod: no [engines] configured: set [engines].plugin_dir and at least one [[engines.engine]] (v2 routes SPEAK to engine plugins)")
+	if len(loaded.Root.Engines.Engine) == 0 {
+		return nil, nil, errors.New("voicegod: no [engines] configured: declare at least one [[engines.engine]] entry (v2 routes SPEAK to engine plugins)")
 	}
-	discovered, err := enginehost.Discover(loaded.Root.Engines.PluginDir, logger)
+	discReport, err := enginehost.DiscoverWithReport(loaded.Root.Engines.PluginDir, logger)
 	if err != nil {
-		return nil, fmt.Errorf("voicegod: engine discovery: %w", err)
+		return nil, nil, fmt.Errorf("voicegod: engine discovery: %w", err)
 	}
+	report := &engineSpecBuildReport{Discovery: discReport}
+
 	specs := make([]enginehost.EngineSpec, 0, len(loaded.Root.Engines.Engine))
 	enabled := 0
-	var missing []string
+	enabledNames := make(map[string]struct{}, len(loaded.Root.Engines.Engine))
 	for _, ec := range loaded.Root.Engines.Engine {
 		if ec.Name == "" {
-			return nil, errors.New("voicegod: [[engines.engine]] entry with empty name")
+			return nil, nil, errors.New("voicegod: [[engines.engine]] entry with empty name")
 		}
 		if !ec.Enabled {
 			logger.Info("voicegod: engine disabled by config; skipping",
@@ -44,28 +89,98 @@ func buildSupervisorSpecs(loaded *config.Loaded, logger *slog.Logger) ([]engineh
 			continue
 		}
 		enabled++
-		if _, ok := discovered[ec.Name]; !ok {
-			missing = append(missing, ec.Name)
-			logger.Warn("voicegod: engine binary not found on search path; excluding engine",
-				slog.String("engine", ec.Name),
-				slog.String("binary", "voicego-engine-"+ec.Name),
-				slog.String("plugin_dir", loaded.Root.Engines.PluginDir))
+		enabledNames[ec.Name] = struct{}{}
+		strict := ec.Validate == config.EngineValidateStrict
+		if _, ok := discReport.Engines[ec.Name]; !ok {
+			detail := missingBinaryDetail(discReport, ec.Name)
+			report.Missing = append(report.Missing, missingEngine{Name: ec.Name, Strict: strict, Detail: detail})
+			if strict {
+				logger.Error("voicegod: engine binary not found on search path under validate=strict",
+					slog.String("engine", ec.Name),
+					slog.String("binary", "voicego-engine-"+ec.Name),
+					slog.String("detail", detail))
+			} else {
+				logger.Warn("voicegod: engine binary not found on search path; excluding engine",
+					slog.String("engine", ec.Name),
+					slog.String("binary", "voicego-engine-"+ec.Name),
+					slog.String("plugin_dir", loaded.Root.Engines.PluginDir),
+					slog.String("detail", detail))
+			}
 			continue
 		}
 		specs = append(specs, enginehost.EngineSpec{
 			Name:       ec.Name,
 			Load:       enginehost.ParseLoad(ec.Load),
 			ConfigPath: ec.Config,
+			Validate:   ec.Validate,
 		})
 	}
 	if enabled == 0 {
-		return nil, errors.New("voicegod: [engines] configured but every [[engines.engine]] is enabled=false; voicegod cannot start with zero engines")
+		return nil, nil, errors.New("voicegod: [engines] configured but every [[engines.engine]] is disabled; voicegod cannot start with zero engines")
 	}
+
+	// Strict missing-binary failures are fatal at boot (ADR-0007 §2.7).
+	var strictMissing []string
+	for _, m := range report.Missing {
+		if m.Strict {
+			strictMissing = append(strictMissing, m.Name)
+		}
+	}
+	if len(strictMissing) > 0 {
+		sort.Strings(strictMissing)
+		return nil, report, fmt.Errorf("voicegod: validate=strict: enabled engine(s) missing binary: %s",
+			strings.Join(strictMissing, ", "))
+	}
+
 	if len(specs) == 0 {
-		return nil, fmt.Errorf("voicegod: no engine binary found for any enabled [[engines.engine]] (plugin_dir=%q; missing: %s)",
+		missing := make([]string, 0, len(report.Missing))
+		missingDetail := make([]string, 0, len(report.Missing))
+		for _, m := range report.Missing {
+			missing = append(missing, m.Name)
+			if m.Detail != "" {
+				missingDetail = append(missingDetail, m.Detail)
+			}
+		}
+		msg := fmt.Sprintf("voicegod: no engine binary found for any enabled [[engines.engine]] (plugin_dir=%q; missing: %s)",
 			loaded.Root.Engines.PluginDir, strings.Join(missing, ", "))
+		if len(missingDetail) > 0 {
+			msg += " [" + strings.Join(missingDetail, "; ") + "]"
+		}
+		return nil, report, errors.New(msg)
 	}
-	return specs, nil
+
+	// Discovered binaries that match no enabled entry: lint suggests a config
+	// entry; boot logs one INFO line (see buildSupervisorSpecs). Never executed.
+	names := make([]string, 0, len(discReport.Engines))
+	for name := range discReport.Engines {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := enabledNames[name]; ok {
+			continue
+		}
+		report.Unconfigured = append(report.Unconfigured, discReport.Engines[name])
+	}
+
+	return specs, report, nil
+}
+
+// missingBinaryDetail explains why an engine candidate was not usable, using
+// the discovery report's permission diagnostics when present.
+func missingBinaryDetail(report enginehost.Discovery, name string) string {
+	for _, pe := range report.PermissionErrors {
+		if pe.Name == name {
+			return pe.Detail
+		}
+	}
+	return ""
+}
+
+// engineConfigSnippet returns a copy-paste [[engines.engine]] snippet for a
+// discovered-but-unconfigured binary.
+func engineConfigSnippet(name string) string {
+	return fmt.Sprintf("[[engines.engine]]\nname = %q\nenabled = true", name)
 }
 
 // engineAvailableForDefault reports whether an engine can serve requests now
