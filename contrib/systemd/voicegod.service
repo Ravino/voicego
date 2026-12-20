@@ -89,8 +89,12 @@ RestrictRealtime=false
 # OOM-kill the whole speech stack. Add limits after measuring your engine set;
 # see contrib/systemd/voicegod-limits.conf.
 
-# Logging goes to stderr -> journald (`journalctl --user -u voicegod`).
-# There is no -log flag and no file log.
+# Logging defaults to stderr -> journald (`journalctl --user -u voicegod`).
+# [server].log_file (empty by default) opts into a rotating file; voicegod
+# does not create parent directories. Under ProtectSystem=strict only
+# %S/voicego and %t/voicego are writable; StateDirectory already creates
+# ~/.local/state/voicego (0700), so use
+# log_file = "$HOME/.local/state/voicego/voicegod.log". No package log dir.
 
 [Install]
 WantedBy=default.target
