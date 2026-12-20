@@ -1,0 +1,8 @@
+# Sample plugin configuration for voicego-engine-hello.
+#
+# The file is OPTIONAL: when [[engines.engine]].config is omitted (or empty) the
+# host does not set VOICEGO_PLUGIN_CONFIG and the engine uses its built-in
+# defaults (sample_rate = 22050, duration_ms = 120). When set, voicegod passes
+# this path in VOICEGO_PLUGIN_CONFIG and the plugin parses it itself.
+sample_rate = 22050
+duration_ms = 120
