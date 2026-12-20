@@ -161,6 +161,10 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		root.Server.MetricsIntervalDur = DefaultMetricsInterval
 	}
 
+	// [server].log_level is case-insensitive and trimmed once at load so the
+	// host logger and the plugin env contract (VOICEGO_PLUGIN_LOG_LEVEL) agree.
+	// Unrecognised values are kept as-is and fall back to info at parse time.
+	root.Server.LogLevel = strings.ToLower(strings.TrimSpace(root.Server.LogLevel))
 	// [server].log_format defaults to "text"; Validate enforces membership.
 	if root.Server.LogFormat == "" {
 		root.Server.LogFormat = LogFormatText
