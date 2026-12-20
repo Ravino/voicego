@@ -3,7 +3,9 @@ package ssip
 import (
 	"bufio"
 	"strconv"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Writer wraps a buffered writer with SSIP framing. All responses are CRLF
@@ -16,8 +18,61 @@ type Writer struct {
 
 func NewWriter(bw *bufio.Writer) *Writer { return &Writer{bw: bw} }
 
-// writeCodeLine writes "CCC<sep>text\r\n" without allocating.
+// SanitizeLine returns s safe to embed in one SSIP reply or event line:
+// invalid UTF-8 is replaced with U+FFFD, CR/LF and C0 control characters
+// (including TAB, and DEL) are replaced with spaces, and if maxRunes > 0 the
+// result is truncated to at most maxRunes runes. An already-safe string is
+// returned unchanged without allocating.
+func SanitizeLine(s string, maxRunes int) string { return sanitizeLine(s, maxRunes, false) }
+
+// sanitizeWireLine is the writer's defensive form: it drops CR/LF/C0 (and
+// DEL) and repairs invalid UTF-8 but preserves TAB, which is a legitimate
+// field separator in LIST SYNTHESIS_VOICES continuation lines. It does not
+// truncate (static replies such as HELP must not be shortened).
+func sanitizeWireLine(s string) string { return sanitizeLine(s, 0, true) }
+
+func sanitizeLine(s string, maxRunes int, allowTab bool) string {
+	if s == "" {
+		return s
+	}
+	validUTF8 := utf8.ValidString(s)
+	needsRewrite := !validUTF8
+	if !needsRewrite {
+		for i := 0; i < len(s); i++ {
+			b := s[i]
+			if b == 0x7f || (b < 0x20 && !(allowTab && b == '\t')) {
+				needsRewrite = true
+				break
+			}
+		}
+	}
+	if !needsRewrite && (maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes) {
+		return s
+	}
+	if !validUTF8 {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	count := 0
+	for _, r := range s {
+		if maxRunes > 0 && count >= maxRunes {
+			break
+		}
+		if r == 0x7f || (r < 0x20 && !(allowTab && r == '\t')) {
+			r = ' '
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+// writeCodeLine writes "CCC<sep>text\r\n" without allocating for safe text.
+// text is defensively sanitized so untrusted engine/catalog metadata can never
+// break SSIP line framing or inject a forged reply line.
 func writeCodeLine(bw *bufio.Writer, code int, sep byte, text string) error {
+	text = sanitizeWireLine(text)
 	var buf [16]byte
 	p := strconv.AppendInt(buf[:0], int64(code), 10)
 	p = append(p, sep)
@@ -102,6 +157,7 @@ func (w *Writer) Event(code int, msgID, clientID uint64, indexMark string) error
 		return err
 	}
 	if indexMark != "" {
+		indexMark = sanitizeLine(indexMark, 0, false)
 		var buf [16]byte
 		p := strconv.AppendInt(buf[:0], int64(code), 10)
 		p = append(p, '-')
