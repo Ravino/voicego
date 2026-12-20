@@ -57,6 +57,18 @@ type Router interface {
 	RestartOnWedge(engine string)
 }
 
+// StreamHealth is an optional extension of Router implemented by supervisors
+// that can tell whether a SynthClient is still backed by a live engine
+// process. The triple worker consults it when resuming an in-audio pause
+// (ADR-0008 §2.4): an engine crash while paused must terminate with a failure
+// terminal and no 705, even when buffered gRPC chunks still hide the stream
+// error. Routers that do not implement it are treated as alive.
+type StreamHealth interface {
+	// ClientAlive reports whether client is still the current live client of
+	// the named engine (same engine generation, not crashed/restarting/dead).
+	ClientAlive(engine string, client SynthClient) bool
+}
+
 // RouterCatalog is the dispatcher's read-only view of a plugin's cached catalog
 // (SPEC_V2 §7.6). Only the fields the dispatcher needs on the synth path are
 // projected; the SSIP X-/LIST verbs read the richer enginehost.Catalog directly
