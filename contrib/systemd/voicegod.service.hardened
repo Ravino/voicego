@@ -1,9 +1,10 @@
 # voicegod.service.hardened — legacy compatibility filename.
 #
 # The strict-sandbox profile and the restart-reliability profile are now the
-# same unit: install contrib/systemd/voicegod.service. This file is kept
-# identical to voicegod.service so existing copy/install instructions cannot
-# diverge; new installations should use voicegod.service directly.
+# same unit: install contrib/systemd/voicegod.service. This file's unit body
+# is kept identical to voicegod.service (only this header comment differs) so
+# existing copy/install instructions cannot diverge; new installations should
+# use voicegod.service directly.
 #
 # Install (user prefix, same layout as voicegod.service):
 #
