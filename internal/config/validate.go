@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -71,12 +72,28 @@ func Validate(
 	// main; Validate enforces the schema-level presence + version here.
 	validateMTLS(loaded.Root, errs)
 
+	// The sink namespace a config may reference: every loaded
+	// [[include.output]] name plus the legacy in-process registry names (tests
+	// and the pre-v2 harness pass a sinks map; v2 main passes nil registries).
+	availableSinks := make(map[string]struct{}, len(loaded.Outputs)+len(sinks))
+	for _, out := range loaded.Outputs {
+		if out.Name != "" {
+			availableSinks[out.Name] = struct{}{}
+		}
+	}
+	for name := range sinks {
+		if name != "" {
+			availableSinks[name] = struct{}{}
+		}
+	}
+
 	// [engines] section (SPEC_V2 §5.1). Validated unconditionally — voicegod's
 	// main rejects an empty section at boot, and operator-friendly errors here
 	// catch the common mistakes (missing config file, duplicate name, unknown
-	// load / validate token) BEFORE the supervisor tries to spawn anything.
+	// load / validate token, unknown output_module) BEFORE the supervisor
+	// tries to spawn anything.
 	enginesV2Configured := len(loaded.Root.Engines.Engine) > 0
-	enabledEnginesV2 := validateEnginesV2(loaded.Root.Engines, errs)
+	enabledEnginesV2 := validateEnginesV2(loaded.Root.Engines, availableSinks, errs)
 
 	// Defaults.Engine must resolve. v2 path (when [engines] is configured):
 	// against the ENABLED [[engines.engine]] list — a default that resolves to a
@@ -109,20 +126,13 @@ func Validate(
 
 	// Defaults.OutputModule must resolve in the sink registry (legacy
 	// in-process path) or among the loaded [[include.output]] files (v2 main
-	// passes nil registries and resolves sink names from loaded.Outputs).
-	loadedOutputNames := make(map[string]struct{}, len(loaded.Outputs))
-	for _, out := range loaded.Outputs {
-		if out.Name != "" {
-			loadedOutputNames[out.Name] = struct{}{}
-		}
-	}
+	// passes nil registries and resolves sink names from loaded.Outputs), or
+	// be the "auto" pseudo-sink (requires at least one loaded/known output).
 	defaultSinkName := loaded.Root.Defaults.OutputModule
 	if defaultSinkName == "" {
 		errs.add("defaults.output_module", "must be set")
-	} else if _, ok := sinks[defaultSinkName]; !ok {
-		if _, inOutputs := loadedOutputNames[defaultSinkName]; !inOutputs {
-			errs.add("defaults.output_module", "sink "+strconv.Quote(defaultSinkName)+" not in registry")
-		}
+	} else if err := ValidateSinkRef(defaultSinkName, availableSinks); err != nil {
+		errs.add("defaults.output_module", err.Error())
 	}
 
 	// Defaults.Voice / Defaults.Language must exist in the default engine.
@@ -147,6 +157,11 @@ func Validate(
 			continue
 		}
 		seenEngine[eng.Name] = i
+		if eng.OutputModule != "" {
+			if err := ValidateSinkRef(eng.OutputModule, availableSinks); err != nil {
+				errs.add("include.speech["+itoa(i)+"].output_module", err.Error())
+			}
+		}
 	}
 
 	seenOutput := make(map[string]int, len(loaded.Outputs))
@@ -337,6 +352,32 @@ func validateMTLS(root Root, errs *ConfigError) {
 // are rejected at config load as well as at discovery.
 var engineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// ValidateSinkRef reports whether name is a valid sink reference for the
+// loaded/available sink set: either a loaded sink name or the "auto"
+// pseudo-sink (which requires at least one available sink). The error text is
+// operator-facing and lists the loaded names so a typo is immediately fixable.
+func ValidateSinkRef(name string, loaded map[string]struct{}) error {
+	if name == OutputModuleAuto {
+		if len(loaded) == 0 {
+			return errors.New("\"auto\" requires at least one loaded output")
+		}
+		return nil
+	}
+	if _, ok := loaded[name]; ok {
+		return nil
+	}
+	names := make([]string, 0, len(loaded))
+	for n := range loaded {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	list := strings.Join(names, ", ")
+	if list == "" {
+		list = "none"
+	}
+	return errors.New("sink " + strconv.Quote(name) + " not in registry (loaded: " + list + ")")
+}
+
 // validateEnginesV2 enforces the [engines] schema (SPEC_V2 §5.1, ADR-0007
 // §2.6–2.7):
 //
@@ -352,9 +393,9 @@ var engineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // resolution) can reuse it without re-walking the list.
 //
 // We deliberately DO NOT check binary existence here — discovery happens at
-// boot with the full search order, and lint/buildSupervisorSpecs surface
-// missing binaries per validate policy (warn vs strict).
-func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
+// boot with the full search order; a missing binary is logged and the engine
+// EXCLUDED per validate policy (warn) or reported loudly (strict).
+func validateEnginesV2(s EnginesSection, availableSinks map[string]struct{}, errs *ConfigError) map[string]int {
 	enabled := make(map[string]int, len(s.Engine))
 	if len(s.Engine) == 0 {
 		return enabled
@@ -371,6 +412,12 @@ func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 			errs.add(prefix+".name",
 				"invalid engine name "+strconv.Quote(e.Name)+
 					": must match [A-Za-z0-9][A-Za-z0-9._-]* (no whitespace/control characters)")
+			continue
+		}
+		if len(e.Name) > MaxEngineNameLen {
+			errs.add(prefix+".name",
+				"invalid engine name "+strconv.Quote(e.Name)+
+					": exceeds max length "+strconv.Itoa(MaxEngineNameLen)+" characters")
 			continue
 		}
 		if prev, dup := seen[e.Name]; dup {
@@ -394,6 +441,15 @@ func validateEnginesV2(s EnginesSection, errs *ConfigError) map[string]int {
 		default:
 			errs.add(prefix+".validate",
 				"must be \""+EngineValidateWarn+"\" or \""+EngineValidateStrict+"\", got "+strconv.Quote(e.Validate))
+		}
+
+		// Per-engine sink override. Validate every non-empty value (including
+		// disabled entries, matching the name checks above) against the loaded
+		// sink names or the "auto" pseudo-sink.
+		if e.OutputModule != "" {
+			if err := ValidateSinkRef(e.OutputModule, availableSinks); err != nil {
+				errs.add(prefix+".output_module", err.Error())
+			}
 		}
 
 		if !e.Enabled {
@@ -449,6 +505,37 @@ func validateServerSettings(s ServerSection, errs *ConfigError) {
 	if s.MetricsIntervalDur < 0 {
 		errs.add("server.metrics_interval", "must be >= 0 (0s disables periodic metrics logging)")
 	}
+	switch s.LogFormat {
+	case "", LogFormatText, LogFormatJSON:
+		// ok ("" is defaulted to text by Load and accepted from direct
+		// ServerSection construction for backward compatibility)
+	default:
+		errs.add("server.log_format",
+			"must be "+strconv.Quote(LogFormatText)+" or "+strconv.Quote(LogFormatJSON)+", got "+strconv.Quote(s.LogFormat))
+	}
+	if s.MetricsCacheMS < 0 || s.MetricsCacheMS > MaxMetricsCacheMS {
+		errs.add("server.metrics_cache_ms",
+			"must be between 0 and "+strconv.Itoa(MaxMetricsCacheMS)+" (0 disables caching)")
+	}
+	if (s.LogRotateMBSet && s.LogRotateMB < MinLogRotateMB) ||
+		s.LogRotateMB > MaxLogRotateMB || s.LogRotateMB < 0 {
+		errs.add("server.log_rotate_mb",
+			"must be between "+strconv.Itoa(MinLogRotateMB)+" and "+strconv.Itoa(MaxLogRotateMB)+" MiB")
+	}
+	if s.LogRotateKeep < 0 || s.LogRotateKeep > MaxLogRotateKeep {
+		errs.add("server.log_rotate_keep",
+			"must be between 0 and "+strconv.Itoa(MaxLogRotateKeep)+" (0 keeps no old files)")
+	}
+	if s.PprofAddr != "" {
+		if _, _, err := NormalizeListenAddr(s.PprofAddr); err != nil {
+			errs.add("server.pprof_addr", err.Error())
+		}
+	}
+	if s.MetricsAddr != "" {
+		if _, _, err := NormalizeListenAddr(s.MetricsAddr); err != nil {
+			errs.add("server.metrics_addr", err.Error())
+		}
+	}
 	if s.SinkPrewarmRateHz != 0 &&
 		(s.SinkPrewarmRateHz < MinSinkPrewarmRateHz || s.SinkPrewarmRateHz > MaxSinkPrewarmRateHz) {
 		errs.add("server.sink_prewarm_rate_hz",
@@ -484,6 +571,18 @@ func validateSSIPLimits(lim SSIPLimitsSection, errs *ConfigError) {
 	} else if lim.MaxFrameSize > MaxFrameSizeCeiling {
 		errs.add("ssip.limits.max_frame_size",
 			"must be <= "+strconv.Itoa(MaxFrameSizeCeiling)+" (16 MiB ceiling), got "+strconv.Itoa(lim.MaxFrameSize))
+	}
+	// Text-SSIP SPEAK data-body cap. Must be > 0, <= the 16 MiB ceiling, and
+	// at least max_frame_size (a binary data frame is bounded by
+	// max_frame_size, so this keeps one data-body contract across framings).
+	if lim.MaxDataBytes <= 0 {
+		errs.add("ssip.limits.max_data_bytes", "must be > 0")
+	} else if lim.MaxDataBytes > MaxDataBytesCeiling {
+		errs.add("ssip.limits.max_data_bytes",
+			"must be <= "+strconv.Itoa(MaxDataBytesCeiling)+" (16 MiB ceiling), got "+strconv.Itoa(lim.MaxDataBytes))
+	} else if lim.MaxFrameSize > 0 && lim.MaxDataBytes < lim.MaxFrameSize {
+		errs.add("ssip.limits.max_data_bytes",
+			"must be >= max_frame_size ("+strconv.Itoa(lim.MaxFrameSize)+"), got "+strconv.Itoa(lim.MaxDataBytes))
 	}
 }
 
