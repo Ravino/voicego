@@ -60,7 +60,7 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` (`warning` accepted as `warn`; unrecognised names fall back to `info`) |
+| `log_level` | string | `"info"` | `debug` / `info` / `warn` / `error` (case-insensitive, surrounding whitespace trimmed; `warning` accepted as `warn`; unrecognised names are not rejected by `Validate` and fall back to `info` for both the host logger and `VOICEGO_PLUGIN_LOG_LEVEL`) |
 | `log_format` | string | `"text"` | `"text"` (human-readable `slog` text) or `"json"` (one JSON object per line, `slog.JSONHandler`). Invalid values are rejected by `Validate`. The provisional pre-config logger is always text |
 | `log_file` | string | `""` | Env-expanded path of a rotating daemon log file. Empty (default) logs to stderr (journald under systemd). Non-empty redirects all daemon logs, including relayed engine stderr, to that regular file (mode `0600`); the parent directory must already exist. Opening/validating the file is a fatal boot error. See "Logging (v2.3)" below |
 | `log_rotate_mb` | int | `10` | Size threshold in MiB at which `log_file` rotates to `<log_file>.1`; default `10` when unset, valid range `1..1024`. Presence-aware: an explicit `0` is rejected by `Validate`, not treated as unset. Validated even when `log_file` is empty; only used when `log_file` is set |
