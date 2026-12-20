@@ -416,9 +416,8 @@ func (c *tlsConn) certBoundIdentity() (CertBoundIdentity, bool) { return c.sess.
 // tlsSession is the active-session record the TLSManager keeps keyed by serial
 // so a revoked-set reload can close it (point 2). It holds the underlying
 // *tls.Conn, the cert-bound identity (3.3.5), and the serial/peer for logging.
-// closeRevoked emits a best-effort SSIP 4xx line then closes the conn; closing
-// the conn makes the session's read loop unblock with net.ErrClosed and tear
-// down normally.
+// closeRevoked aborts the underlying connection; the server session's read
+// loop unblocks and tears down normally.
 type tlsSession struct {
 	conn      *tls.Conn
 	identity  CertBoundIdentity // cert_id + display_name + audit_serial (3.3.5)
@@ -442,14 +441,24 @@ func newTLSSession(conn *tls.Conn, id CertBoundIdentity, serial *big.Int, peer s
 	}
 }
 
-// closeRevoked is the revoked-set close hook (point 2): graceful best-effort
-// SSIP 4xx line, then conn Close. Idempotent. We set a short write deadline so
-// a stuck client cannot block the revoked-reload's victim loop; the conn is
-// closed immediately after regardless.
+// closeRevoked is the revoked-set close hook (point 2): abort the transport
+// connection immediately, with NO in-band wire message. Idempotent.
+//
+// Why no raw "402 ERR CERTIFICATE REVOKED\r\n" write here: the transport layer
+// does not know whether the session negotiated text or binary framing, and it
+// is not the owner of the session's writer. Writing raw text onto a binary
+// mTLS stream corrupts frames, and even on text framing it can interleave with
+// a concurrent session writer. Closing the underlying net.Conn (rather than
+// tls.Conn.Close, whose close_notify write uses a 5 s deadline) also makes the
+// close non-blocking for a revoked client that stalls reads. The client
+// observes the connection close; an in-band notification is NOT guaranteed
+// (the server-side session teardown runs the normal cleanup/deregister path).
 func (s *tlsSession) closeRevoked() {
 	s.closeOnce.Do(func() {
-		_ = s.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, _ = io.WriteString(s.conn, "402 ERR CERTIFICATE REVOKED\r\n")
+		if nc := s.conn.NetConn(); nc != nil {
+			_ = nc.Close()
+			return
+		}
 		_ = s.conn.Close()
 	})
 }
