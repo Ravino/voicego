@@ -2,7 +2,11 @@
 
 package jack2
 
-import "testing"
+import (
+	"encoding/binary"
+	"math"
+	"testing"
+)
 
 // TestC_JackInfoShutdownCallbackState pins the pure-C info-shutdown callback
 // (the primary loss signal on libjack-jackd2 1.9.22): sticky lost flag, status
@@ -119,5 +123,134 @@ func TestC_JackShutdownAndRateIndependent(t *testing.T) {
 	pending, status := ctx.takeShutdown()
 	if !pending || status != 0x10 {
 		t.Fatalf("takeShutdown=(%v,0x%x), want (true,0x10)", pending, status)
+	}
+}
+
+func ctStereoBytes(frames [][2]float32) []byte {
+	out := make([]byte, len(frames)*stereoBytesPerFrame)
+	for i, f := range frames {
+		binary.LittleEndian.PutUint32(out[i*8:], math.Float32bits(f[0]))
+		binary.LittleEndian.PutUint32(out[i*8+4:], math.Float32bits(f[1]))
+	}
+	return out
+}
+
+func ctAllZero(v []float32) bool {
+	for _, x := range v {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// TestC_JackPausedGateFreezesRing pins the RT process callback's paused gate:
+// while paused==1 the callback zeros both ports and returns without advancing
+// the ring read pointer or counting an underrun; clearing paused resumes from
+// the exact same read position with sample-identical output.
+func TestC_JackPausedGateFreezesRing(t *testing.T) {
+	ctx := ctNewJackCtx()
+	defer ctx.free()
+	if !ctx.initRing(4096) {
+		t.Fatal("initRing failed")
+	}
+	frames := [][2]float32{
+		{0.25, -0.25},
+		{0.5, -0.5},
+		{1.0, -1.0},
+		{0.125, -0.125},
+	}
+	raw := ctStereoBytes(frames)
+	if n := ctx.ringWrite(raw); n != len(raw) {
+		t.Fatalf("ringWrite=%d want %d", n, len(raw))
+	}
+	ctx.setActive(true)
+	ctx.setPaused(true)
+	if !ctx.isPaused() {
+		t.Fatal("isPaused=false after setPaused(true)")
+	}
+
+	// Ask for twice the queued frames while paused: ports must be silent, no
+	// short-read underrun, ring untouched.
+	for iter := 0; iter < 2; iter++ {
+		l, r := ctx.render(8)
+		if !ctAllZero(l) || !ctAllZero(r) {
+			t.Fatalf("iter %d: paused render not silent", iter)
+		}
+		if got := ctx.readSpace(); got != len(raw) {
+			t.Fatalf("iter %d: readSpace=%d want %d (ring advanced while paused)", iter, got, len(raw))
+		}
+		if got := ctx.readUnderruns(); got != 0 {
+			t.Fatalf("iter %d: underruns=%d want 0 while paused", iter, got)
+		}
+	}
+
+	// Resume: the same 4 frames come out in order, no underrun, ring empties.
+	ctx.setPaused(false)
+	if ctx.isPaused() {
+		t.Fatal("isPaused=true after setPaused(false)")
+	}
+	l, r := ctx.render(len(frames))
+	for i, f := range frames {
+		if l[i] != f[0] || r[i] != f[1] {
+			t.Fatalf("resume frame %d = (%v,%v), want (%v,%v)", i, l[i], r[i], f[0], f[1])
+		}
+	}
+	if got := ctx.readSpace(); got != 0 {
+		t.Fatalf("readSpace after resume=%d want 0", got)
+	}
+	if got := ctx.readUnderruns(); got != 0 {
+		t.Fatalf("underruns after exact resume=%d want 0", got)
+	}
+}
+
+// TestC_JackActiveZeroBeatsPaused pins the gate priority: active==0 discard
+// runs before paused==1, so a Cancel that sets active=false while paused still
+// discards residual audio (and counts no underrun).
+func TestC_JackActiveZeroBeatsPaused(t *testing.T) {
+	ctx := ctNewJackCtx()
+	defer ctx.free()
+	if !ctx.initRing(4096) {
+		t.Fatal("initRing failed")
+	}
+	raw := ctStereoBytes([][2]float32{{0.3, -0.3}, {0.6, -0.6}})
+	if n := ctx.ringWrite(raw); n != len(raw) {
+		t.Fatalf("ringWrite=%d want %d", n, len(raw))
+	}
+	ctx.setPaused(true)
+	ctx.setActive(false)
+	l, r := ctx.render(4)
+	if !ctAllZero(l) || !ctAllZero(r) {
+		t.Fatal("active=0/paused=1 render not silent")
+	}
+	if got := ctx.readSpace(); got != 0 {
+		t.Fatalf("active=0 discard did not drain ring: readSpace=%d", got)
+	}
+	if got := ctx.readUnderruns(); got != 0 {
+		t.Fatalf("active=0 discard counted %d underruns", got)
+	}
+}
+
+// TestC_JackActiveShortReadCountsUnderrun is the unpaused control: with
+// active==1 and paused==0 a short read still counts exactly one underrun.
+func TestC_JackActiveShortReadCountsUnderrun(t *testing.T) {
+	ctx := ctNewJackCtx()
+	defer ctx.free()
+	if !ctx.initRing(4096) {
+		t.Fatal("initRing failed")
+	}
+	frames := [][2]float32{{0.75, -0.75}}
+	raw := ctStereoBytes(frames)
+	if n := ctx.ringWrite(raw); n != len(raw) {
+		t.Fatalf("ringWrite=%d want %d", n, len(raw))
+	}
+	ctx.setActive(true)
+	ctx.setPaused(false)
+	l, r := ctx.render(4)
+	if l[0] != frames[0][0] || r[0] != frames[0][1] {
+		t.Fatalf("frame 0 = (%v,%v), want %v", l[0], r[0], frames[0])
+	}
+	if got := ctx.readUnderruns(); got != 1 {
+		t.Fatalf("short read underruns=%d want 1", got)
 	}
 }
