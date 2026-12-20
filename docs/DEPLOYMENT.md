@@ -140,7 +140,7 @@ not a system service. The shipped units and drop-ins live in
 | File | Purpose |
 |---|---|
 | `voicegod.service` | Canonical user service (`Type=notify`, watchdog, limits, strict sandbox) |
-| `voicegod.service.hardened` | Legacy compatibility filename, identical to `voicegod.service`; install `voicegod.service` |
+| `voicegod.service.hardened` | Legacy compatibility filename with the same unit directives as `voicegod.service`; its header comment explains the legacy name. Install `voicegod.service` |
 | `voicegod.socket` | Optional socket-activation unit for the plain UNIX transport |
 | `voicegod-socket.conf` | Drop-in adding socket activation (`Requires=/After=voicegod.socket`, `RuntimeDirectoryPreserve=yes`) |
 | `voicegod-limits.conf` | Commented optional tuning drop-in (memory/CPU/nofile) |
@@ -598,7 +598,7 @@ Checklist when speech comes out of the wrong device:
 ### Sink `max_chunk_frames` default (4.14.2)
 
 Both the ALSA and the JACK sink ship with `max_chunk_frames = 65536`
-(frames; mono S16LE engine input). The cap sizes a per-stream working
+(frames; strict mono S16LE/F32LE engine input). The cap sizes a per-stream working
 buffer ONCE at sink Open — the SRC's float input/output + the writer's
 S16/float scratch — and is NOT a per-call cost. The per-chunk hot path
 checks the cap and returns an error rather than reallocating, so the
@@ -784,5 +784,5 @@ engine binary must show ONLY its own TTS lib.
 | Packaging scripts and templates | `packaging/build_packages.sh`, `packaging/install.sh`, `packaging/rootfs/`, `packaging/deb/` |
 | Sample voicego.toml | `configs/voicego.toml.example` |
 | Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/alsa-pipewire.toml`, `configs/outputs/jack2.toml` |
-| Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.socket`, `contrib/systemd/voicegod-socket.conf`, `contrib/systemd/voicegod-limits.conf` (`voicegod.service.hardened` is a legacy alias identical to `voicegod.service`) |
+| Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.socket`, `contrib/systemd/voicegod-socket.conf`, `contrib/systemd/voicegod-limits.conf` (`voicegod.service.hardened` is a legacy alias with the same unit directives as `voicegod.service`; its header comment explains the legacy filename) |
 | systemd install, watchdog, limits, socket activation | `contrib/systemd/README.md` |
