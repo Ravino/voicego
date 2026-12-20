@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"voicego/internal/types"
+	apitypes "voicego/pkg/api/types"
 )
 
 // defaultBackend selects the stub at build time. The espeak_ng_real build
@@ -217,9 +217,9 @@ func (b *stubBackend) setVoice(name string) error {
 	if name == "" {
 		return nil
 	}
-	wantLang := types.NormalizeLanguageTag(name)
+	wantLang := apitypes.NormalizeLanguageTag(name)
 	for _, v := range b.voices {
-		if v.Name == name || types.NormalizeLanguageTag(v.Language) == wantLang {
+		if v.Name == name || apitypes.NormalizeLanguageTag(v.Language) == wantLang {
 			// Accept BOTH the engine-internal voice id ("russian"), the wire
 			// language code ("ru" / "ru-RU") AND the espeak-native lower-case
 			// token resolveVoice emits ("en-us" for canonical "en-US"). The
