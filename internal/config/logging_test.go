@@ -32,6 +32,33 @@ socket = "/tmp/voicego-obs.sock"
 	}
 }
 
+func TestLoad_LogLevelNormalized(t *testing.T) {
+	cases := map[string]string{
+		"Debug":    "debug",
+		"  DEBUG ": "debug",
+		"Warning":  "warning",
+		"Error\t":  "error",
+		"":         "",
+		"bogus":    "bogus",
+	}
+	for in, want := range cases {
+		t.Run(in, func(t *testing.T) {
+			root := writeRootText(t, `
+[server]
+socket    = "/tmp/voicego-obs.sock"
+log_level = "`+in+`"
+`+obsDefaults)
+			loaded, err := Load(t.Context(), root)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if got := loaded.Root.Server.LogLevel; got != want {
+				t.Errorf("Server.LogLevel = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestLoad_LogFileExplicitAndEnvExpanded(t *testing.T) {
 	t.Setenv("VOICEGO_TEST_LOGDIR", "/var/log/voicego-test")
 	root := writeRootText(t, `
