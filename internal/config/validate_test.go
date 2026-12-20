@@ -398,14 +398,6 @@ func TestValidate_EnginesV2_FailureModes(t *testing.T) {
 		wantSub  string
 	}{
 		{
-			name: "plugin_dir empty with entries",
-			mutate: func(t *testing.T, loaded *Loaded) {
-				loaded.Root.Engines.PluginDir = ""
-			},
-			wantPath: "engines.plugin_dir",
-			wantSub:  "must be set when",
-		},
-		{
 			name: "entry with empty name",
 			mutate: func(t *testing.T, loaded *Loaded) {
 				loaded.Root.Engines.Engine[0].Name = ""
@@ -437,12 +429,28 @@ func TestValidate_EnginesV2_FailureModes(t *testing.T) {
 			wantSub:  "pedantic",
 		},
 		{
-			name: "enabled entry missing config path",
+			name: "invalid engine name characters",
 			mutate: func(t *testing.T, loaded *Loaded) {
-				loaded.Root.Engines.Engine[0].Config = ""
+				loaded.Root.Engines.Engine[0].Name = "bad name"
+			},
+			wantPath: "engines.engine[0].name",
+			wantSub:  "invalid engine name",
+		},
+		{
+			name: "invalid engine name leading dash",
+			mutate: func(t *testing.T, loaded *Loaded) {
+				loaded.Root.Engines.Engine[0].Name = "-bad"
+			},
+			wantPath: "engines.engine[0].name",
+			wantSub:  "invalid engine name",
+		},
+		{
+			name: "enabled entry config path is a directory",
+			mutate: func(t *testing.T, loaded *Loaded) {
+				loaded.Root.Engines.Engine[0].Config = t.TempDir()
 			},
 			wantPath: "engines.engine[0].config",
-			wantSub:  "must be set",
+			wantSub:  "not a regular file",
 		},
 		{
 			name: "enabled entry config file unreadable",
@@ -501,6 +509,19 @@ func TestValidate_EnginesV2_FailureModes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestValidate_EnginesV2_OptionalPluginDirAndConfig: ADR-0007 §2.6 makes
+// plugin_dir and per-engine config optional (backward compatible).
+func TestValidate_EnginesV2_OptionalPluginDirAndConfig(t *testing.T) {
+	loaded := loadFixtureWithEnginesV2(t)
+	loaded.Root.Engines.PluginDir = ""
+	loaded.Root.Engines.Engine[0].Config = ""
+	engines, sinks := makeRegistries(t)
+	sinks["alsa"] = &nullsink.Plugin{}
+	if err := Validate(t.Context(), loaded, engines, sinks, nil); err != nil {
+		t.Errorf("optional plugin_dir/config should validate: %v", err)
 	}
 }
 
