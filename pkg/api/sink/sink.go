@@ -20,9 +20,10 @@
 // backend-negotiated (achieved) params. See the type docs below for how each
 // Phase 2 concept maps.
 //
-// Additive extension note (2026-12): the optional Diagnostics and EventSource
-// interfaces and the Caps.EventSource field were added without changing the
-// required Plugin method set, so existing and test implementations stay valid.
+// Additive extension note (2026-12): the optional Diagnostics, EventSource and
+// PauseController interfaces and the Caps.EventSource / Caps.Pausable fields
+// were added without changing the required Plugin method set, so existing and
+// test implementations stay valid.
 package sink
 
 import (
@@ -179,6 +180,11 @@ type Caps struct {
 	// EventSource is true when the sink implements the optional EventSource
 	// interface (asynchronous device loss/reset events). Additive field.
 	EventSource bool
+	// Pausable is true when the sink implements the optional PauseController
+	// interface (Pause/Resume an active stream without discarding queued
+	// audio). Additive field; it is advertised metadata for Info()/diagnostics
+	// before Open, while the runtime type assertion on Plugin is authoritative.
+	Pausable bool
 }
 
 // Config is the per-sink open-time configuration. It carries the device
