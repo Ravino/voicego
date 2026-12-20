@@ -32,10 +32,14 @@ setting that has no effect. Per-engine and per-output config files are
 deliberately opaque to voicegod, so strict decoding applies to the root file
 only.
 
-`voicegod` **never opens, parses, or validates** an engine's own config. It
+`voicegod` **never parses or validates an engine's own config contents**. It
 hands the path to the plugin via the `VOICEGO_PLUGIN_CONFIG` environment
 variable at spawn (SPEC_V2 §4.6); the plugin reads it itself with a standard
-TOML parser before completing the go-plugin handshake.
+TOML parser before completing the go-plugin handshake. `config` is optional:
+when the entry omits it, the host omits `VOICEGO_PLUGIN_CONFIG` entirely and
+the plugin uses built-in defaults (or fails its own init/`Validate` cleanly).
+When non-empty, `config.Validate` only checks that it is a readable regular
+file; a plugin parse failure surfaces via the handshake.
 
 This is the configuration face of the v2 separation: voicegod is dumb about
 engine internals, the plugin owns full engine knowledge — including its own
@@ -61,8 +65,8 @@ VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
 | `sink_open_timeout_ms` | int | `1500` | Bound on one audio-device open attempt; `0` selects the default `1500`; must be `>= 0`. A SPEAK fails after at most this long while the device is down |
 | `pprof_addr` | string | `""` | Non-empty starts the HTTP server on that address serving `/debug/pprof/*`, `/debug/wedge` and `/metrics` (Prometheus text exposition). Empty disables it |
 | `metrics_interval` | string | `"60s"` | Go duration (`30s`, `5m`) between structured INFO `msg="metrics snapshot"` log lines; `"0s"` disables the periodic summary and the final shutdown snapshot. Must parse and be `>= 0`; negative is a validation error and a malformed duration is a load error |
-| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the `[defaults].output_module` sink at startup (before `Serve`) so the cold device open is not on the first SPEAK path. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine) or advertises a non-mono-S16LE format (`default_format = f32le`), preserving lazy open for other formats; if an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
-| `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono S16LE). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
+| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the `[defaults].output_module` sink at startup (before `Serve`) so the cold device open is not on the first SPEAK path. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine), advertises an unknown format, or is not mono; otherwise it opens at the engine's advertised `default_format` (`S16LE` or `F32LE`). If an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
+| `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono, at the default engine's `S16LE` or `F32LE` format). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
 The numeric limits and duration fields are checked by `config.Validate` at
@@ -85,7 +89,8 @@ fixed 5 s-per-lane step and preemption follows ADR-0002; neither adds a config
 knob in this schema.
 
 Startup prewarm operates only on `[defaults].output_module`, and only when the
-default engine is known to be mono S16LE (see `sink_prewarm` above). If the
+default engine is known to be mono with a known format (`S16LE` or `F32LE`; see
+`sink_prewarm` above). If the
 device is down at boot, prewarm fails within `sink_open_timeout_ms` with a WARN
 log and `voicegod_sink_prewarm_total{result="fail"}`, plus
 `sink_opens_fail_total` and a `sink_open` sample; the daemon stays ready and the
@@ -130,6 +135,13 @@ Related runtime behaviour with no configuration knob (verified in
   and a numeric client UID (`HISTORY GET CLIENT_ID`). `SET` accepts the same
   scopes for live sessions; `PRIORITY`, `CLIENT_NAME`, `NOTIFICATION` and
   `HISTORY` are self-only.
+- `PAUSE`/`RESUME` are real (ADR-0008): `211 OK PAUSED`/`212 OK RESUMED`, a
+  level-triggered per-client pause gate, and `704 PAUSED`/`705 RESUMED` events
+  gated by the message's admission notification snapshot. `STOP`/`CANCEL` and
+  disconnect cleanup clear the gate. A paused active utterance holds its
+  output-module lease until resume, STOP/CANCEL/preemption/device loss/shutdown
+  (`SSIP_VERBS.md` §3, `docs/WIRE_DIVERGENCES.md` §3). `BLOCK` remains
+  ack-only and `HISTORY` minimal (`GET CLIENT_ID` only) in v2.2.
 - Numeric `SET` values clamp into `[-100, 100]`; language tags are normalized
   to canonical BCP-47 case for storage, matching and catalog output.
 - `SET OUTPUT_MODULE <unknown>` fails fast (`312` upstream / `422` legacy);
@@ -162,33 +174,50 @@ sets `mtls_enabled = true`.
 
 ```toml
 [engines]
-plugin_dir = "/usr/libexec/voicego"     # PREPENDED to the FHS search order
+# plugin_dir = "/opt/voicego/plugins"    # OPTIONAL; prepended to the search path
 
 [[engines.engine]]
 name     = "espeak-ng"                   # binary suffix: voicego-engine-espeak-ng
 enabled  = true                         # optional; default true
 load     = "eager"                      # "eager" (default) | "lazy"
-config   = "/etc/voicego/engines/espeak-ng.toml"
+config   = "/etc/voicego/engines/espeak-ng.toml"  # optional
 validate = "warn"                       # "warn" (default) | "strict"
 ```
 
 #### `[engines].plugin_dir`
 
-The directory `voicegod`'s supervisor scans for `voicego-engine-<name>`
-binaries (SPEC_V2 §4.1). It is **PREPENDED** to the FHS default search order
-(`/usr/libexec/voicego`, then `/usr/local/libexec/voicego`); a binary in
-`plugin_dir` shadows a same-named binary in the FHS dirs (D-V2-2). Required
-non-empty when at least one `[[engines.engine]]` is declared.
+An optional explicit operator override prepended to the search path. The full
+search order (first match by `<name>` wins) is:
+
+1. `[engines].plugin_dir` if set;
+2. per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
+   `$HOME/.local/share/voicego/plugins`, skipped when no usable `HOME`);
+3. `/usr/local/libexec/voicego` (local admin override);
+4. `/usr/libexec/voicego` (distro packages).
+
+A binary in an earlier directory shadows a same-named one later (`--lint`
+reports the winner and each shadowed path; boot logs one WARN). Two binaries
+with the same `<name>` in one directory are a fatal discovery error.
+
+Discovery rules: only executable regular files named
+`voicego-engine-<name>` with `<name>` matching `[A-Za-z0-9][A-Za-z0-9._-]*`
+are candidates; symlinks are resolved; the resolved binary **and** its resolved
+parent directory must not be group- or world-writable (`mode & 0o022 == 0`)
+or the candidate is excluded at boot and an ERROR in `--lint`. Only explicitly
+enabled `[[engines.engine]]` entries are spawned — a discovered but
+unconfigured binary is never executed automatically (`--lint` suggests a config
+snippet). Engine plugins are trusted native code running as the daemon's user;
+v2.2 has no plugin sandbox (see `docs/PLUGIN_CONTRACT.md` §5).
 
 #### `[[engines.engine]]` per-entry keys
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | (required) | The `<name>` suffix in `voicego-engine-<name>`. Must be unique across entries. |
+| `name` | string | (required) | The `<name>` suffix in `voicego-engine-<name>`. Must be unique across entries and match `[A-Za-z0-9][A-Za-z0-9._-]*`. |
 | `enabled` | bool | `true` | A `false` entry is NOT forwarded to the supervisor; its binary + config file existence are NOT enforced. Use to drop an engine without removing its block. |
 | `load` | string | `"eager"` | `"eager"` spawn + cascade-validate at boot. `"lazy"` REGISTER at boot, spawn on first SPEAK / `SET OUTPUT_MODULE` (SPEC_V2 §3.1). |
-| `config` | string | (required when enabled) | Path to the plugin's OWN config file. voicegod passes this via `VOICEGO_PLUGIN_CONFIG` and **never opens it**. The file must exist + be readable for an enabled entry; the plugin's own parse failure surfaces via the handshake (an unparseable file → handshake fail → EXCLUDED, D-V2-3). |
-| `validate` | string | `"warn"` | Cascade policy on Validate/handshake failure: `"warn"` exclude-and-warn (current default; the only behaviour wired today). The `"strict"` token is accepted and schema-validated, but strict boot semantics are **not wired yet**. **Boot is fatal if ZERO engines end up available regardless.** |
+| `config` | string | (optional) | Path to the plugin's OWN config file. When non-empty it must be a readable regular file for an enabled entry; voicegod passes it via `VOICEGO_PLUGIN_CONFIG` and **never parses it**. When empty the host omits `VOICEGO_PLUGIN_CONFIG` and the plugin uses built-in defaults (or fails its own init/`Validate`). A plugin parse failure surfaces via the handshake (unparseable file → handshake fail → EXCLUDED under `warn`, boot-fatal under `strict` for eager). |
+| `validate` | string | `"warn"` | Cascade policy. `"warn"`: an enabled engine failing spawn/handshake/negotiate/`Validate`, or missing its binary, is excluded with a WARN and the rest serve. `"strict"`: any such failure for an eager engine (or a missing binary) is fatal at boot; a lazy engine's first-spawn failure logs ERROR and fails that SPEAK while the daemon stays up (lazy specs are still checked for binary discovery at boot; `--lint` force-validates lazy engines). An enabled entry's non-empty `config` must be a readable regular file at `Validate` time regardless of policy. **Boot is fatal if ZERO engines end up available regardless.** |
 
 #### Engine-name to binary-suffix mapping
 
@@ -231,22 +260,39 @@ The checks `Validate` runs that are specific to `[engines]`:
 
 | Check | Field path | Failure message form |
 |---|---|---|
-| `plugin_dir` non-empty when entries exist | `engines.plugin_dir` | "must be set when [[engines.engine]] entries are declared" |
 | Entry `name` non-empty | `engines.engine[<i>].name` | "must be set" |
+| `name` charset `[A-Za-z0-9][A-Za-z0-9._-]*` | `engines.engine[<i>].name` | `invalid engine name "<name>": must match ... (no whitespace/control characters)` |
 | `name` unique | `engines.engine[<i>].name` | `duplicate engine name "<name>" (first at engines.engine[<j>])` |
 | `load` token in `{"", "eager", "lazy"}` | `engines.engine[<i>].load` | `must be "eager" or "lazy", got "<bad>"` |
 | `validate` token in `{"", "warn", "strict"}` | `engines.engine[<i>].validate` | `must be "warn" or "strict", got "<bad>"` |
-| Enabled entry `config` non-empty | `engines.engine[<i>].config` | "must be set for an enabled engine" |
-| Enabled entry `config` file readable | `engines.engine[<i>].config` | `plugin config "<path>" unreadable: <os err>` |
+| Enabled entry `config`, when non-empty, is a readable regular file | `engines.engine[<i>].config` | `plugin config "<path>" unreadable: <os err>` |
 | `defaults.engine` resolves to an **enabled** entry | `defaults.engine` | `engine "<name>" is not an enabled [[engines.engine]] entry` |
 
-A disabled (`enabled = false`) entry is **inert**: its `config` may point at a
-non-existent file, and its `name` need not match any installed binary.
-Disabling is the operator's "remember this for later" reminder.
+`plugin_dir` is optional and is not schema-checked for existence at
+`Validate` time. A disabled (`enabled = false`) entry is **inert**: its
+`config` may point at a non-existent file, and its `name` need not match any
+installed binary. Disabling is the operator's "remember this for later"
+reminder.
 
-**Binary existence is NOT checked at `Validate` time.** The supervisor's
-`Discover` does that at boot with the FHS-fallback search order (SPEC §4.1);
-a missing binary surfaces as a clean `enginehost.New` error from main.
+**Binary existence is NOT checked at `Validate` time.** Discovery and binary
+resolution happen at boot with the full search order (SPEC §4.1). An enabled
+engine whose binary is missing is warn-excluded when other enabled engines are
+available; under `validate = "strict"` a missing binary is fatal at boot; if
+no enabled engine has a discoverable binary, boot is fatal (zero-engine rule).
+
+`voicegod --lint` runs `Validate`, discovery and boot of the supervisor
+without binding transports, then force-validates every enabled engine
+(including lazy ones) and reports:
+- config/schema, duplicate-in-dir, permission, missing plugin catalog default
+  (`default_voice`/`default_language`) and global-default issues as **ERROR**;
+- missing binary or spawn/handshake/version/`Validate` failure as **ERROR**
+  under strict and **WARN** under warn;
+- discovered-but-unconfigured binary (with config snippet), cross-directory
+  shadowing, and catalog contract violations (empty/duplicate voice names,
+  malformed/duplicate language tags, voice language not in `ListLanguages`) as
+  **WARN**.
+It exits non-zero on any ERROR; a portable release config with optional
+warn-excluded engines still exits 0.
 
 **Voice + language are NOT validated against the default engine at `Validate`
 time in v2 mode.** The default engine is a subprocess plugin whose catalogue
@@ -259,14 +305,18 @@ both surface failures via the supervisor.
 ## 4. The four engines — install + config
 
 The shipped per-engine TOML files in `configs/engines/` are the operator
-templates. Each one is a verbatim copy of the matching plugin's
-`<engine>.example.toml` (the source of truth — the plugin's own `config.go`).
+templates. They are based on the matching plugin's `<engine>.example.toml`
+(the plugin's own `config.go` is the source of truth for keys and defaults).
 
 ### `configs/engines/espeak-ng.toml` — espeak-ng (latency-tier default)
 
 Install: `apt install libespeak-ng-dev libespeak-ng-data` (Debian 13). The
 data path on the owner's host is `/usr/lib/x86_64-linux-gnu/espeak-ng-data`
-(NOT `/usr/share`). Recommended defaults: `default_voice = "en"`. Optional
+(NOT `/usr/share`). Recommended defaults: `default_voice = "English (America)"`
+and `default_language = "en-US"` (catalogue display name and canonical BCP-47
+tag; espeak-ng 1.52 accepts both display names and BCP-47 identifiers, but
+`voicegod --lint` requires plugin defaults to match the catalogue exactly, and
+bare `"en"` is not a catalogue name). Optional
 rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450 wpm)
 override the SSIP rate mapping; set 375/500/1500 to match a speech-dispatcher
 `modules/espeak-ng.conf` (`EspeakMinRate`/`EspeakNormalRate`/`EspeakMaxRate`).
@@ -410,14 +460,20 @@ Activated-mode rules:
 
 Engine plugin children receive a sanitized host environment: `LISTEN_FDS`,
 `LISTEN_PID`, `LISTEN_FDNAMES`, `NOTIFY_SOCKET`, `WATCHDOG_USEC`,
-`WATCHDOG_PID`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` handshake variables and
-stale magic-cookie / `VOICEGO_PLUGIN_CONFIG` entries are stripped; go-plugin's
-synthetic handshake environment overrides any host value, and the supervisor
-sets `SkipHostEnv` so go-plugin does not re-append the raw host environment.
-The rest of the environment (HOME, PATH, TMPDIR, locale, `XDG_*`, model paths)
-is preserved. Under socket activation the daemon claims the selected listener
-and closes unselected descriptors before starting any eager engine, so child
-processes never inherit the listening socket or activation descriptors.
+`WATCHDOG_PID`, `VOICEGO_DAEMONIZED`, every `VOICEGO_ENGINE_*` control
+variable (including `VOICEGO_ENGINE_STANDALONE`), host `PLUGIN_*` handshake
+variables and stale magic-cookie / `VOICEGO_PLUGIN_CONFIG` entries are
+stripped; the supervisor then adds the contract magic cookie and — only when
+the entry's `config` is non-empty — `VOICEGO_PLUGIN_CONFIG=<path>`.
+go-plugin's synthetic handshake environment overrides any host value, and the
+supervisor sets `SkipHostEnv` so go-plugin does not re-append the raw host
+environment. The rest of the environment (HOME, PATH, TMPDIR, locale, `XDG_*`,
+model paths, audio env) is preserved. Under socket activation the daemon
+claims the selected listener and closes unselected descriptors before starting
+any eager engine, so child processes never inherit the listening socket or
+activation descriptors. Engine plugins are trusted native code running as the
+daemon's user; v2.2 enforces safe binary/directory permissions and environment
+hygiene but provides no sandbox (`docs/PLUGIN_CONTRACT.md` §5).
 
 ### UNIX socket path validation
 
@@ -468,6 +524,8 @@ possibly-cancelled root context.
 | Topic | File |
 |---|---|
 | Architecture overview | `docs/ARCHITECTURE_V2.md` |
+| Engine plugin contract (normative) | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) |
+| Plugin developer guide | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
 | Engine gRPC contract + lifecycle | `docs/SPEC_V2.md` §1–§7 |
 | Plugin discovery + handshake | `docs/SPEC_V2.md` §4 |
 | Transports (UNIX / TCP, idle, limits) | `TRANSPORTS.md` (repo root) |
