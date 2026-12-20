@@ -83,10 +83,7 @@ func startPiperHarness(t *testing.T) *integrationHarness {
 	t.Helper()
 	src := buildPiperBinary(t)
 	dir := t.TempDir()
-	dst := filepath.Join(dir, "voicego-engine-piper")
-	if err := os.Link(src, dst); err != nil {
-		copyFile(t, src, dst)
-	}
+	installPluginBinary(t, dir, src, "voicego-engine-piper")
 	models := piperE2EBundleHere(t, "en_US-amy-low")
 	cfgBody := fmt.Sprintf(`models_path = %q
 default_voice = "en_US-amy-low"
