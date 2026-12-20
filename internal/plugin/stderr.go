@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -119,11 +121,13 @@ func relayStderr(r io.Reader, logger *slog.Logger) {
 // parseStderrLine recognises the three line formats engine plugins emit:
 //
 //  1. JSON slog/hclog objects (level/@level, msg/message/@message);
-//  2. slog text handler lines (level=DEBUG|INFO|WARN|ERROR);
+//  2. slog text handler lines (level=DEBUG|INFO|WARN|ERROR with key=value
+//     pairs, msg extracted and the remaining attrs forwarded);
 //  3. hclog text lines ([DEBUG] / [INFO] / [WARN] / [ERROR]).
 //
 // Anything else is treated as an ambiguous free-form line: Error when it
-// contains error/fatal/panic, otherwise Info.
+// contains error/fatal/panic, otherwise Info. A malformed slog text line
+// still gets its level recognised via textLevelRE and is forwarded verbatim.
 func parseStderrLine(line string) (slog.Level, string, []any) {
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "{") {
@@ -133,6 +137,12 @@ func parseStderrLine(line string) (slog.Level, string, []any) {
 			}
 			return level, msg, attrs
 		}
+	}
+	if level, msg, attrs, ok := parseSlogTextLine(line); ok {
+		if msg == "" {
+			msg = line
+		}
+		return level, msg, attrs
 	}
 	if m := textLevelRE.FindStringSubmatch(line); m != nil {
 		if level, ok := parseLevelToken(m[1]); ok {
@@ -149,6 +159,204 @@ func parseStderrLine(line string) (slog.Level, string, []any) {
 		return slog.LevelError, line, nil
 	}
 	return slog.LevelInfo, line, nil
+}
+
+// parseSlogTextLine parses a log/slog TextHandler line:
+//
+//	time=... level=DEBUG msg="engine synthesize start" component=espeak-ng n=42
+//
+// A line is accepted as slog text when it starts with a well-formed key=value
+// pair and carries both a valid "level" and a "msg" token. "time", "level" and
+// "msg" are consumed; all other well-formed pairs become attrs in line order
+// (stable). Keys and values may be strconv.Quote-quoted (with Go escapes);
+// bare values parse as bool/int64/uint64/float64 when unambiguous and remain
+// strings otherwise. Malformed tokens are skipped so one bad fragment does not
+// discard the rest of the line; an unterminated quote ends parsing.
+func parseSlogTextLine(line string) (slog.Level, string, []any, bool) {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return 0, "", nil, false
+	}
+	var (
+		level     slog.Level
+		haveLevel bool
+		msg       string
+		haveMsg   bool
+		attrs     []any
+	)
+	i := 0
+	first := true
+	for i < len(s) {
+		for i < len(s) && isTextSpace(s[i]) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		tokenStart := i
+		key, next, ok := parseTextKey(s, i)
+		if !ok {
+			if first {
+				return 0, "", nil, false
+			}
+			i = skipTextToken(s, tokenStart)
+			continue
+		}
+		first = false
+		i = next
+		val, next, vok := parseTextValue(s, i)
+		if !vok {
+			i = next
+			continue
+		}
+		i = next
+		switch key {
+		case "level":
+			if lv, ok := parseLevelToken(textValueString(val)); ok {
+				level = lv
+				haveLevel = true
+			}
+		case "msg":
+			msg = textValueString(val)
+			haveMsg = true
+		case "time":
+			// Timestamp is dropped; the host log record carries its own time.
+		default:
+			attrs = append(attrs, key, val)
+		}
+	}
+	if !haveLevel || !haveMsg {
+		return 0, "", nil, false
+	}
+	return level, msg, attrs, true
+}
+
+func isTextSpace(b byte) bool {
+	return b == ' ' || b == '\t'
+}
+
+// scanTextQuoted returns the index just past the closing quote of a
+// Go-quoted string starting at start, or -1 if it is unterminated.
+func scanTextQuoted(s string, start int) int {
+	if start >= len(s) || s[start] != '"' {
+		return -1
+	}
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++ // skip the escaped byte; encoded digits never contain a quote
+		case '"':
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// parseTextKey parses a bare or quoted key followed by "=".
+func parseTextKey(s string, i int) (string, int, bool) {
+	if i >= len(s) {
+		return "", i, false
+	}
+	if s[i] == '"' {
+		end := scanTextQuoted(s, i)
+		if end < 0 || end >= len(s) || s[end] != '=' {
+			return "", i, false
+		}
+		key, err := strconv.Unquote(s[i:end])
+		if err != nil || key == "" {
+			return "", i, false
+		}
+		return key, end + 1, true
+	}
+	start := i
+	for i < len(s) && !isTextSpace(s[i]) && s[i] != '=' && s[i] != '"' {
+		i++
+	}
+	if i == start || i >= len(s) || s[i] != '=' {
+		return "", start, false
+	}
+	return s[start:i], i + 1, true
+}
+
+// parseTextValue parses a quoted string (Go escapes) or a bare token value.
+func parseTextValue(s string, i int) (any, int, bool) {
+	if i >= len(s) || isTextSpace(s[i]) {
+		return nil, i, false
+	}
+	if s[i] == '"' {
+		end := scanTextQuoted(s, i)
+		if end < 0 {
+			return nil, len(s), false
+		}
+		val, err := strconv.Unquote(s[i:end])
+		if err != nil {
+			return nil, end, false
+		}
+		return val, end, true
+	}
+	start := i
+	for i < len(s) && !isTextSpace(s[i]) {
+		i++
+	}
+	tok := s[start:i]
+	if strings.ContainsRune(tok, '"') {
+		return nil, i, false
+	}
+	return parseBareTextValue(tok), i, true
+}
+
+// parseBareTextValue converts an unquoted slog text value to its typed form.
+// Unambiguous numbers and booleans are typed; everything else (durations,
+// timestamps, versions, free text) stays a string.
+func parseBareTextValue(tok string) any {
+	switch tok {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	if n, err := strconv.ParseInt(tok, 10, 64); err == nil {
+		return n
+	}
+	if n, err := strconv.ParseUint(tok, 10, 64); err == nil {
+		return n
+	}
+	if strings.ContainsAny(tok, ".eE") || tok == "NaN" || tok == "+Inf" || tok == "-Inf" {
+		if f, err := strconv.ParseFloat(tok, 64); err == nil {
+			return f
+		}
+	}
+	return tok
+}
+
+func textValueString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+// skipTextToken advances past a malformed token without crossing a quoted
+// string; an unterminated quote consumes the rest of the line.
+func skipTextToken(s string, i int) int {
+	if i >= len(s) {
+		return i
+	}
+	if s[i] == '"' {
+		end := scanTextQuoted(s, i)
+		if end < 0 {
+			return len(s)
+		}
+		i = end
+		for i < len(s) && !isTextSpace(s[i]) {
+			i++
+		}
+		return i
+	}
+	for i < len(s) && !isTextSpace(s[i]) {
+		i++
+	}
+	return i
 }
 
 func parseJSONStderrLine(line string) (slog.Level, string, []any, bool) {
