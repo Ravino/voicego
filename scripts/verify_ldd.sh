@@ -4,7 +4,9 @@
 # HARD INVARIANT (CLAUDE.md): only engine plugin binaries link a TTS library;
 # voicegod links NONE. Each plugin must link only its own TTS library and never
 # another engine's (classic libespeak vs libespeak-ng are the 22-colliding-
-# symbol pair and must never meet).
+# symbol pair and must never meet). The native PipeWire sink is dlopened at
+# runtime: voicegod (and in stage mode voicego-plugin) must acquire NO hard
+# libpipewire DT_NEEDED.
 #
 # The Makefile's verify-ldd target builds the binaries under build/verify-ldd
 # (via build_verify_ldd.sh) and invokes this script. Unlike the former
@@ -21,7 +23,8 @@
 #   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd and
 #                      voicego-engine-*-ldd (built by build_verify_ldd.sh).
 #   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod and
-#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}.
+#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper};
+#                      usr/bin/voicego-plugin is also checked when present.
 #                      In this mode UPX-packed executables are transparently
 #                      decompressed to a scratch copy (UPX strips the ELF dynamic
 #                      section, so ldd cannot read the packed outer image) and
@@ -65,7 +68,9 @@ if [ -n "${STAGE_ROOT}" ]; then
     espeak_ng="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak-ng"
     rhvoice="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-rhvoice"
     piper="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-piper"
+    plugin="${STAGE_ROOT}/usr/bin/voicego-plugin"
 else
+    plugin=""
     if [ -z "${BUILD_DIR}" ]; then
         echo "FATAL: VERIFY_BUILD or VERIFY_STAGE_ROOT is required" >&2
         exit 2
@@ -195,11 +200,12 @@ check_present() {
     fi
 }
 
-echo "== voicegod: no TTS libs, audio CGO present =="
+echo "== voicegod: no TTS libs, no hard libpipewire, audio CGO present =="
 if require_bin "${voicegod}" "voicegod"; then
     check_absent  "${voicegod}" 'espeak'                "voicegod links no espeak/espeak-ng"
     check_absent  "${voicegod}" 'rhvoice'               "voicegod links no rhvoice"
     check_absent  "${voicegod}" 'sherpa|onnxruntime'    "voicegod links no sherpa/onnxruntime"
+    check_absent  "${voicegod}" 'libpipewire'           "voicegod links no hard libpipewire (dlopen)"
     check_present "${voicegod}" 'libasound'             "voicegod links libasound"
     check_present "${voicegod}" 'libjack'               "voicegod links libjack"
     check_present "${voicegod}" 'libsamplerate'         "voicegod links libsamplerate"
@@ -262,6 +268,13 @@ if [ -n "${STAGE_ROOT}" ]; then
             check_resolved "${bin}" "${label}"
         fi
     done
+fi
+
+if [ -n "${STAGE_ROOT}" ] && [ -n "${plugin}" ] && [ -r "${plugin}" ]; then
+    echo "== voicego-plugin: developer CLI, no TTS/audio/pipewire libs =="
+    check_absent "${plugin}" 'espeak|rhvoice|sherpa|onnxruntime|libpipewire|libasound|libjack|libsamplerate' \
+        "voicego-plugin links no TTS/audio/pipewire libs"
+    check_resolved "${plugin}" "voicego-plugin"
 fi
 
 if [ -n "${STAGE_ROOT}" ] && require_bin "${piper}" "piper plugin"; then
