@@ -15,6 +15,7 @@ import (
 	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
+	apitypes "voicego/pkg/api/types"
 )
 
 // laneCount is the number of priority lanes a worker maintains.
@@ -69,6 +70,27 @@ type tripleWorker struct {
 	// wrappedEvents is the reused segmentation event wrapper (only used when
 	// a request is split into multiple segments).
 	wrappedEvents dropBeginAndEndSink
+	// attemptSeq is the monotonic Synthesize-attempt counter used for
+	// attempt-unique utterance IDs (owner: run goroutine only).
+	attemptSeq uint64
+}
+
+// requestPauseState carries per-request pause bookkeeping across pause/retry
+// attempts and segments (ADR-0008 §2.2). Only the owning triple worker
+// goroutine touches it; it is independent of the notification mask (begun
+// tracks the 701 transition even when the client did not subscribe).
+type requestPauseState struct {
+	begun   bool // the message crossed the BEGIN transition
+	episode bool // 704 was emitted for the current pause episode
+}
+
+func (w *tripleWorker) nextAttemptSeq() uint64 {
+	w.attemptSeq++
+	return w.attemptSeq
+}
+
+func (w *tripleWorker) pauseState() (bool, <-chan struct{}) {
+	return w.d.pauseState(w.key.ClientID)
 }
 
 // spawnLocked constructs and starts a new tripleWorker for key.
@@ -376,6 +398,23 @@ func (w *tripleWorker) run() {
 			return
 		default:
 		}
+		// Pause gate (ADR-0008 §2.2): while the client is paused, do not pop
+		// pending requests; wait on the pause transition channel, quit, or the
+		// idle timer (an idle worker with no pending work may still exit).
+		if paused, ch := w.d.pauseState(w.key.ClientID); paused {
+			select {
+			case <-w.quit:
+				w.d.deregister(w.key, w)
+				return
+			case <-ch:
+			case <-idle.C:
+				if w.tryIdleExit() {
+					return
+				}
+				resetIdleTimer(idle, w.d.cfg.IdleTTL)
+			}
+			continue
+		}
 		if req, reqCtx, cancel, ok := w.popNextActive(); ok {
 			resetIdleTimer(idle, w.d.cfg.IdleTTL)
 			w.processProtected(req, reqCtx, cancel)
@@ -523,6 +562,7 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 		wrappedEvents.ended = false
 		wrappedEvents.emitEnd = false
 	}
+	ps := &requestPauseState{}
 	for segIdx, segText := range segments {
 		segReq := req
 		if segmented {
@@ -530,8 +570,25 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 			segReq.Events = wrappedEvents
 		}
 		segReq.Text = segText
-		if w.processSegment(reqCtx, cancel, segmented, outMod, segReq, timing) {
-			return // cancelled / failed — pending segments dropped
+		for {
+			// Pause between segments (and the race after popping before the
+			// first segment starts): once BEGIN crossed, run one 704/705
+			// episode around the wait; before BEGIN, park silently.
+			if !w.parkIfPaused(reqCtx, segReq.Events, req.MessageID, ps) {
+				safeOnCancel(segReq.Events, req.MessageID, w.log)
+				return
+			}
+			outcome := w.processSegment(reqCtx, cancel, segmented, outMod, segReq, timing, ps)
+			if outcome == segPaused {
+				if orderingOn() {
+					traceOrdering(w.log, "worker.segment_paused_retry", req.MessageID, w.key.Engine)
+				}
+				continue
+			}
+			if outcome == segAbort {
+				return // cancelled / failed — pending segments dropped
+			}
+			break
 		}
 	}
 	w.d.metrics.ObserveTotal(time.Since(enqueuedAt))
@@ -655,7 +712,111 @@ func utteranceKind(k types.MessageKind) enginev1.UtteranceKind {
 	}
 }
 
-func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.CancelFunc, ownCtx bool, outMod string, req Request, timing *requestTiming) bool {
+type segOutcome int
+
+const (
+	segContinue segOutcome = iota // segment completed; continue to the next
+	segAbort                      // terminal event already emitted; abort request
+	segPaused                     // paused before any audio; retry after resume
+)
+
+// attemptPause watches the client pause gate for one pre-Write attempt
+// (ADR-0008 §2.2). Before the first Write it cancels attemptCtx when paused;
+// enterAudio transitions the attempt to in-audio atomically with respect to
+// the watcher and joins the watcher goroutine.
+type attemptPause struct {
+	mu       sync.Mutex
+	inAudio  bool
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func (w *tripleWorker) startAttemptPause(ctx context.Context, cancel context.CancelFunc) *attemptPause {
+	ap := &attemptPause{stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(ap.done)
+		defer safego.Recover(w.log, "dispatch.pause_watcher", nil)
+		for {
+			paused, ch := w.d.pauseState(w.key.ClientID)
+			if paused {
+				ap.mu.Lock()
+				if !ap.inAudio {
+					cancel()
+				}
+				ap.mu.Unlock()
+				return
+			}
+			select {
+			case <-ap.stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ch:
+			}
+		}
+	}()
+	return ap
+}
+
+// enterAudio disables pause-abort cancellation and joins the watcher. It
+// reports false when the watcher already cancelled the attempt because of a
+// pause (ctx is done while the outer request context is live).
+func (ap *attemptPause) enterAudio(ctx context.Context) bool {
+	ap.mu.Lock()
+	ok := ctx.Err() == nil
+	ap.inAudio = true
+	ap.mu.Unlock()
+	ap.stopWatcher()
+	return ok
+}
+
+func (ap *attemptPause) stopWatcher() {
+	ap.stopOnce.Do(func() { close(ap.stop) })
+	<-ap.done
+}
+
+// parkIfPaused waits while the client's pause gate is set (ADR-0008 §2.2).
+// When the message already crossed BEGIN (ps.begun), the wait is wrapped in
+// one 704/705 episode; before BEGIN it parks silently. Returns false if the
+// request was cancelled while parked (caller emits the single 703).
+func (w *tripleWorker) parkIfPaused(reqCtx context.Context, es EventSink, msgID types.MessageID, ps *requestPauseState) bool {
+	if reqCtx.Err() != nil {
+		return false
+	}
+	paused := false
+	for {
+		p, ch := w.d.pauseState(w.key.ClientID)
+		if !p {
+			break
+		}
+		paused = true
+		if reqCtx.Err() != nil {
+			return false
+		}
+		if ps.begun && !ps.episode {
+			ps.episode = true
+			safeOnPause(es, msgID, w.log)
+		}
+		select {
+		case <-reqCtx.Done():
+			return false
+		case <-w.quit:
+			return false
+		case <-ch:
+		}
+	}
+	if reqCtx.Err() != nil {
+		return false
+	}
+	if paused && ps.episode {
+		ps.episode = false
+		safeOnResume(es, msgID, w.log)
+	}
+	return true
+}
+
+func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.CancelFunc, ownCtx bool, outMod string, req Request, timing *requestTiming, ps *requestPauseState) segOutcome {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx))
@@ -668,7 +829,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			traceOrdering(w.log, "worker.cancelled_before_gate", req.MessageID, w.key.Engine)
 		}
 		safeOnCancel(req.Events, req.MessageID, w.log)
-		return true
+		return segAbort
 	}
 	synthReq := &enginev1.SynthRequest{
 		Text:        req.Text,
@@ -678,7 +839,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		Pitch:       int32(req.Params.Pitch),
 		Volume:      int32(req.Params.Volume),
 		Ssml:        req.SSML,
-		UtteranceId: utteranceID(req.ClientID, req.MessageID),
+		UtteranceId: utteranceID(req.ClientID, req.MessageID, w.nextAttemptSeq()),
 		Punctuation: req.Punctuation,
 		Spelling:    req.Spelling,
 	}
@@ -694,6 +855,17 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		streamCtx, streamCancel = context.WithCancel(reqCtx)
 		defer streamCancel()
 	}
+	outerCtx := streamCtx
+
+	// Attempt context (ADR-0008 §2.2): derived from the request/segment ctx;
+	// the pause watcher cancels it only while pre-Write. Every blocking step
+	// before the first successful Write observes it. Cancellation of outerCtx
+	// (STOP/CANCEL/preemption/quit) is always treated as cancellation, never
+	// as a pause abort.
+	attemptCtx, attemptCancel := context.WithCancel(outerCtx)
+	defer attemptCancel()
+	ap := w.startAttemptPause(attemptCtx, attemptCancel)
+	defer ap.stopWatcher()
 
 	if orderingOn() {
 		traceOrdering(w.log, "worker.gate_acquire_start", req.MessageID, w.key.Engine)
@@ -707,7 +879,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	// it as the gate's activeCancel) and AFTER reqCtx.Err() has been
 	// checked above so a cancelled request doesn't take the gate just to
 	// drop it.
-	gateRelease := w.d.acquireEngineGate(req.Engine, streamCtx, streamCancel)
+	gateRelease := w.d.acquireEngineGate(req.Engine, attemptCtx, attemptCancel)
 	defer gateRelease()
 
 	if orderingOn() {
@@ -717,9 +889,14 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	}
 	// Cancellation delivered while waiting on the gate: emit terminal 703
 	// without resolving or opening a Synthesize stream.
-	if reqCtx.Err() != nil {
+	if outerCtx.Err() != nil || reqCtx.Err() != nil {
 		safeOnCancel(req.Events, req.MessageID, w.log)
-		return true
+		return segAbort
+	}
+	// Pause delivered while waiting on the gate: abort the attempt silently;
+	// the caller parks and retries with a fresh attempt after resume.
+	if attemptCtx.Err() != nil {
+		return segPaused
 	}
 
 	// Stale-client micro-fix (2026-06-07): resolve the SynthClient AFTER
@@ -733,11 +910,23 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	// release defer above fires on every return path below — gateRelease
 	// was acquired before this call, so its unlock cannot be skipped on
 	// the EnsureReady error path.
-	client, err := w.d.router.EnsureReady(streamCtx, req.Engine)
+	client, err := w.d.router.EnsureReady(attemptCtx, req.Engine)
 	if err != nil {
-		switch {
-		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		// Outer cancellation always wins. A pre-Write pause cancels attemptCtx
+		// and commonly surfaces as context.Canceled from EnsureReady; classify
+		// that as a silent pause abort, not a terminal 703.
+		if outerCtx.Err() != nil || reqCtx.Err() != nil {
 			safeOnCancel(req.Events, req.MessageID, w.log)
+			return segAbort
+		}
+		if attemptCtx.Err() != nil {
+			return segPaused
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return segAbort
+		}
+		switch {
 		case IsEngineDead(err):
 			w.log.Warn("dispatch: SPEAK to dead engine", "engine", req.Engine, "msg_id", uint64(req.MessageID), "err", err)
 			safeOnError(req.Events, req.MessageID,
@@ -751,7 +940,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			safeOnError(req.Events, req.MessageID,
 				withErrorClass(fmt.Errorf("dispatch: ensure ready: %w", err), metrics.ErrorSynthesize), w.log)
 		}
-		return true
+		return segAbort
 	}
 
 	// ProtocolMinor 2 gating: the new per-request fields (pitch_range,
@@ -767,7 +956,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	if timing != nil {
 		timing.segmentSynthSentAt = time.Now()
 	}
-	stream, err := client.Synthesize(streamCtx, synthReq)
+	stream, err := client.Synthesize(attemptCtx, synthReq)
 	if orderingOn() {
 		errStr := ""
 		if err != nil {
@@ -775,14 +964,20 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		}
 		traceOrdering(w.log, "worker.synthesize_return", req.MessageID, w.key.Engine,
 			"err", errStr,
-			"stream_ctx_err", ctxErrString(streamCtx))
+			"stream_ctx_err", ctxErrString(attemptCtx))
 	}
 	if err != nil {
-		// A STOP that lands while the Synthesize RPC is starting surfaces as a
-		// gRPC status error (code Canceled), which does not wrap
-		// context.Canceled; classify it by the stream context and the status.
-		if st, ok := grpcStatus(err); streamCtx.Err() != nil || (ok && st == grpcCodeCancelled) ||
-			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Cancellation (outer/req ctx, cancelled status) always wins over a
+		// concurrent pause.
+		st, isGRPC := grpcStatus(err)
+		outerCancelled := outerCtx.Err() != nil || reqCtx.Err() != nil
+		if outerCancelled || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			(isGRPC && st == grpcCodeCancelled) {
+			if !outerCancelled && attemptCtx.Err() != nil {
+				// Pause cancellation surfaces as a gRPC CANCELLED status.
+				w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+				return segPaused
+			}
 			// 2026-06-07 plugin Cancel RPC fix: streamCtx is done, but the
 			// plugin may have started its backend (CGo backend.synth) before
 			// returning the stream. Issue Cancel so its serializer can
@@ -790,19 +985,38 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			// for the dispatcher↔plugin Cancel contract.
 			w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
 			safeOnCancel(req.Events, req.MessageID, w.log)
-			return true
+			return segAbort
+		}
+		if attemptCtx.Err() != nil {
+			w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+			return segPaused
 		}
 		wrapped := fmt.Errorf("dispatch: synthesize: %w", err)
 		w.log.Error("dispatch: synthesize", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSynthesize), w.log)
-		return true
+		return segAbort
 	}
 
-	res, lease := w.streamChunks(streamCtx, streamCancel, stream, outMod, req, timing)
+	res, lease := w.streamChunks(attemptCtx, outerCtx, streamCancel, stream, client, outMod, req, timing, ps, ap, attemptCancel)
 	if lease != nil {
 		defer lease.Release()
 	}
 	switch res {
+	case streamPaused:
+		// Pre-Write pause abort (ADR-0008 §2.2 case 1): no terminal event was
+		// emitted. Cancel the plugin utterance (old attempt ID), cancel and
+		// release any acquired-but-unwritten lease, and let the process loop
+		// park/retry after resume. Cancellation racing the abort wins.
+		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+		if lease != nil && !leasePreempted(lease) {
+			w.cancelLease(lease, req.MessageID)
+		}
+		ap.stopWatcher()
+		if outerCtx.Err() != nil || reqCtx.Err() != nil || leasePreempted(lease) {
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return segAbort
+		}
+		return segPaused
 	case streamCancelled:
 		// 2026-06-07 plugin Cancel RPC fix: the host consumer stopped
 		// reading chunks. For CGo plugins (espeak-ng, rhvoice) the
@@ -822,7 +1036,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		if lease != nil && !leasePreempted(lease) {
 			w.cancelLease(lease, req.MessageID)
 		}
-		return true // OnCancel already emitted; abort segment loop.
+		return segAbort // OnCancel already emitted; abort segment loop.
 	case streamFailed:
 		// 2026-06-07 plugin Cancel RPC fix: best-effort cancel on the
 		// failure path too. The bounded-Recv wedge branch in
@@ -839,7 +1053,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		if lease != nil && !leasePreempted(lease) {
 			w.cancelLease(lease, req.MessageID)
 		}
-		return true // OnError/format-mismatch already emitted; abort.
+		return segAbort // OnError/format-mismatch already emitted; abort.
 	}
 	// streamDone for THIS segment. Drain the sink so the segment audio fully
 	// plays out before we issue the next Synthesize — keeps the inter-segment
@@ -848,8 +1062,11 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	if lease != nil {
 		if leasePreempted(lease) {
 			safeOnCancel(req.Events, req.MessageID, w.log)
-			return true
+			return segAbort
 		}
+		// Once Drain starts, terminal wins: a PAUSE arriving during Drain does
+		// not emit 704/705 and does not defer END (the pause gate remains set
+		// for the client's future messages).
 		if err := lease.Drain(reqCtx); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 				leasePreempted(lease) || reqCtx.Err() != nil {
@@ -857,13 +1074,13 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 					w.cancelLease(lease, req.MessageID)
 				}
 				safeOnCancel(req.Events, req.MessageID, w.log)
-				return true
+				return segAbort
 			}
 			wrapped := fmt.Errorf("dispatch: drain: %w", err)
 			w.log.Error("dispatch: drain", "err", err, "msg_id", uint64(req.MessageID))
 			w.cancelLease(lease, req.MessageID)
 			safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
-			return true
+			return segAbort
 		}
 	}
 	// Re-check cancellation after a nil Drain (or a no-PCM streamDone): a
@@ -876,13 +1093,13 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			traceOrdering(w.log, "worker.cancelled_before_end", req.MessageID, w.key.Engine)
 		}
 		safeOnCancel(req.Events, req.MessageID, w.log)
-		return true
+		return segAbort
 	}
 	// Emit END through req.Events — if it's a dropBeginAndEndSink, the
 	// final-segment flag (emitEnd) decides whether to forward to the inner
 	// EventSink, so a non-final segment is silent here.
 	safeOnEnd(req.Events, req.MessageID, w.log)
-	return false
+	return segContinue
 }
 
 func leasePreempted(l Lease) bool {
@@ -982,6 +1199,7 @@ const (
 	streamDone      streamResult = iota // clean EOF; caller drains + emits END.
 	streamCancelled                     // ctx cancelled / CANCELLED status; OnCancel emitted.
 	streamFailed                        // stream/sink error; OnError emitted.
+	streamPaused                        // pre-Write pause abort; no terminal emitted.
 )
 
 // streamChunks pumps the gRPC Synthesize stream into the sink (SPEC_V2 §2.1,
@@ -1029,7 +1247,25 @@ func (w *tripleWorker) recvPump(ctx context.Context, stream SynthStream, recvCh 
 	}
 }
 
-func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.CancelFunc, stream SynthStream, outMod string, req Request, timing *requestTiming) (streamResult, Lease) {
+// streamChunks pumps the gRPC Synthesize stream into the sink. attemptCtx is
+// cancelled by the pre-Write pause watcher; outerCtx is the request/segment
+// context whose cancellation means STOP/CANCEL/preemption. Pause before the
+// first successful Write aborts the attempt (streamPaused); pause once audio
+// has been written is handled inside this loop via the lease Pause/Resume API
+// (ADR-0008 §2.2 case 3).
+func (w *tripleWorker) streamChunks(
+	attemptCtx context.Context,
+	outerCtx context.Context,
+	streamCancel context.CancelFunc,
+	stream SynthStream,
+	client SynthClient,
+	outMod string,
+	req Request,
+	timing *requestTiming,
+	ps *requestPauseState,
+	ap *attemptPause,
+	attemptCancel context.CancelFunc,
+) (streamResult, Lease) {
 	// BUG 2 wedge instrumentation (2026-06-05): bounded-resource counter
 	// for in-flight streamChunks. atomic.AddInt64 +1 on entry, -1 via
 	// defer on every exit path. If post-wedge probe sees this counter
@@ -1077,8 +1313,11 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 		resetIdleTimer(recvTimer, firstChunkDeadline)
 	}
 	defer stopTimer(recvTimer)
-	begun := false
+	begun := ps.begun
 	var lease Lease // acquired lazily on the first PCM chunk
+	wrote := false
+	var pinned apitypes.PCMFormat
+	var hasPinned bool
 	defer func() {
 		if r := recover(); r != nil {
 			if lease != nil {
@@ -1098,167 +1337,279 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 	// next Recv after we consume the previous result, so at most one Recv is
 	// outstanding and the pump cannot leak (ctx cancel unblocks the in-flight
 	// Recv).
-	go w.recvPump(ctx, stream, recvCh)
+	go w.recvPump(attemptCtx, stream, recvCh)
 
+	var stashed *recvResult
 	for {
-		var preemptCh <-chan struct{}
-		if lease != nil {
-			preemptCh = lease.Preempted()
+		// Pause check at the top of every iteration (before selecting on the
+		// next Recv). While paused with a lease the worker does not read
+		// recvCh; HTTP/2 flow control stalls the engine and watchdogs are
+		// suspended (ADR-0008 §2.2/§2.6).
+		if paused, _ := w.pauseState(); paused {
+			if !wrote {
+				// Pre-Write pause observed before the watcher cancelled the
+				// attempt: abort silently with no audio/events.
+				if outerCtx.Err() != nil || leasePreempted(lease) {
+					if orderingOn() {
+						traceOrdering(w.log, "stream.ctx_done", req.MessageID, req.Engine,
+							"begun", begun,
+							"stream_ctx_err", ctxErrString(outerCtx))
+					}
+					safeOnCancel(req.Events, req.MessageID, w.log)
+					return streamCancelled, lease
+				}
+				if attemptCancel != nil {
+					attemptCancel()
+				}
+				return streamPaused, lease
+			}
+			res, done, pending := w.pauseInAudio(outerCtx, attemptCtx, streamCancel, lease, req, ps, recvTimer, interChunkDeadline, recvCh, stashed, client)
+			if pending != nil {
+				stashed = pending
+			}
+			if done {
+				return res, lease
+			}
+			continue
 		}
-		select {
-		case <-ctx.Done():
-			if orderingOn() {
-				traceOrdering(w.log, "stream.ctx_done", req.MessageID, req.Engine,
-					"begun", begun,
-					"stream_ctx_err", ctxErrString(ctx))
+		var rr recvResult
+		if stashed != nil {
+			rr = *stashed
+			stashed = nil
+		} else {
+			var preemptCh <-chan struct{}
+			if lease != nil {
+				preemptCh = lease.Preempted()
 			}
-			safeOnCancel(req.Events, req.MessageID, w.log)
-			// BUG 1 fix (2026-06-04): return the opened sink (may be nil
-			// if PCM never arrived) so the dispatcher's streamCancelled
-			// arm can tear it down with sink.Cancel — without this the
-			// next utterance would play residual + new-data interleaved.
-			return streamCancelled, lease
-		case <-preemptCh:
-			streamCancel()
-			safeOnCancel(req.Events, req.MessageID, w.log)
-			return streamCancelled, lease
-		case <-recvTimer.C:
-			// BUG 2 bounded-Recv fix (2026-06-05): the engine plugin has
-			// stopped delivering chunks within recvDeadline. Cancel the
-			// stream ctx so the helper Recv unblocks; emit ErrEngineWedge
-			// as a SPEAK-time failure (mapped to 503 by the session). The
-			// worker exits → dispatcher keeps responding on other
-			// (engine, voice) triples + next SPEAK on this triple gets a
-			// FRESH stream (the cached SynthClient stays — gRPC plugin
-			// supervisor will restart the subprocess only on a hard
-			// failure, NOT on per-request ctx cancel).
-			w.log.Error("dispatch: stream.Recv timeout — engine wedge suspected",
-				"msg_id", uint64(req.MessageID),
-				"first_chunk_deadline", firstChunkDeadline,
-				"inter_chunk_deadline", interChunkDeadline,
-				"engine", req.Engine,
-				"voice", req.Voice)
-			streamCancel()
-			// BLOCK 3 self-heal (2026-06-05): kill+respawn the engine
-			// subprocess and invalidate the cached SynthClient so the
-			// NEXT SPEAK on this engine gets a fresh subprocess (kill
-			// recovery verified manually 2026-06-05). Non-blocking;
-			// the supervisor's manager handles the synthetic crash on
-			// its next iteration.
-			w.d.metrics.EngineRestart()
-			w.d.router.RestartOnWedge(req.Engine)
-			safeOnError(req.Events, req.MessageID,
-				withErrorClass(fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline), metrics.ErrorEngineWedge),
-				w.log)
-			return streamFailed, lease
-		case rr := <-recvCh:
-			// BUG 2 bounded-Recv: progress observed → re-arm with the
-			// TIGHTER inter-chunk deadline (the first-chunk-grace-period
-			// is consumed; subsequent gaps signal wedge much sooner).
-			if !recvTimer.Stop() {
-				select {
-				case <-recvTimer.C:
-				default:
+			select {
+			case <-attemptCtx.Done():
+				if outerCtx.Err() != nil || leasePreempted(lease) {
+					if orderingOn() {
+						traceOrdering(w.log, "stream.ctx_done", req.MessageID, req.Engine,
+							"begun", begun,
+							"stream_ctx_err", ctxErrString(outerCtx))
+					}
+					streamCancel()
+					safeOnCancel(req.Events, req.MessageID, w.log)
+					return streamCancelled, lease
 				}
-			}
-			recvTimer.Reset(interChunkDeadline)
-			// Both channels can be ready in the same select (a concurrently
-			// cancelled request plus a ready Recv result, including io.EOF).
-			// Cancellation/preemption wins: emit 703 and never emit 701 or
-			// return streamDone for a cancelled request (ADR-0002 §2.4.4).
-			if ctx.Err() != nil || leasePreempted(lease) {
-				if orderingOn() {
-					traceOrdering(w.log, "stream.cancelled_on_recv", req.MessageID, req.Engine,
-						"begun", begun,
-						"stream_ctx_err", ctxErrString(ctx),
-						"preempted", leasePreempted(lease))
+				if !wrote {
+					// Pause watcher cancelled the attempt pre-Write.
+					return streamPaused, lease
 				}
+				// Unexpected cancellation after audio started: cancel path.
 				streamCancel()
 				safeOnCancel(req.Events, req.MessageID, w.log)
 				return streamCancelled, lease
-			}
-			if rr.err != nil {
-				if errors.Is(rr.err, io.EOF) {
-					if !begun {
-						// Empty utterance: emit BEGIN so the BEGIN/END pair is
-						// always well-formed for the client.
-						if orderingOn() {
-							traceOrdering(w.log, "stream.eof_empty_begin", req.MessageID, req.Engine)
-						}
-						safeOnBegin(req.Events, req.MessageID, w.log)
+			case <-preemptCh:
+				streamCancel()
+				safeOnCancel(req.Events, req.MessageID, w.log)
+				return streamCancelled, lease
+			case <-recvTimer.C:
+				// A timer firing concurrently with a pause is discarded, not
+				// treated as an engine wedge (ADR-0008 §2.2 case 3).
+				if paused, _ := w.pauseState(); paused {
+					if wrote {
+						// Loop top runs the in-audio pause path; the timer
+						// channel was just drained and pauseInAudio resets it
+						// to the full inter-chunk deadline on resume.
+						continue
 					}
+					if outerCtx.Err() == nil && !leasePreempted(lease) {
+						if attemptCancel != nil {
+							attemptCancel()
+						}
+						continue
+					}
+				}
+				// BUG 2 bounded-Recv fix (2026-06-05): the engine plugin has
+				// stopped delivering chunks within recvDeadline. Cancel the
+				// stream ctx so the helper Recv unblocks; emit ErrEngineWedge
+				// as a SPEAK-time failure (mapped to 503 by the session). The
+				// worker exits → dispatcher keeps responding on other
+				// (engine, voice) triples + next SPEAK on this triple gets a
+				// FRESH stream (the cached SynthClient stays — gRPC plugin
+				// supervisor will restart the subprocess only on a hard
+				// failure, NOT on per-request ctx cancel).
+				w.log.Error("dispatch: stream.Recv timeout — engine wedge suspected",
+					"msg_id", uint64(req.MessageID),
+					"first_chunk_deadline", firstChunkDeadline,
+					"inter_chunk_deadline", interChunkDeadline,
+					"engine", req.Engine,
+					"voice", req.Voice)
+				streamCancel()
+				// BLOCK 3 self-heal (2026-06-05): kill+respawn the engine
+				// subprocess and invalidate the cached SynthClient so the
+				// NEXT SPEAK on this engine gets a fresh subprocess (kill
+				// recovery verified manually 2026-06-05). Non-blocking;
+				// the supervisor's manager handles the synthetic crash on
+				// its next iteration.
+				w.d.metrics.EngineRestart()
+				w.d.router.RestartOnWedge(req.Engine)
+				safeOnError(req.Events, req.MessageID,
+					withErrorClass(fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline), metrics.ErrorEngineWedge),
+					w.log)
+				return streamFailed, lease
+			case rr = <-recvCh:
+				// A chunk/EOF arriving concurrently with a pause is stashed
+				// unprocessed until resume (ADR-0008 §2.2 case 3).
+				if paused, _ := w.pauseState(); paused {
+					st := rr
+					stashed = &st
+					continue
+				}
+			}
+		}
+
+		// Both channels can be ready in the same select (a concurrently
+		// cancelled request plus a ready Recv result, including io.EOF).
+		// Cancellation/preemption wins: emit 703 and never emit 701 or
+		// return streamDone for a cancelled request (ADR-0002 §2.4.4).
+		if outerCtx.Err() != nil || leasePreempted(lease) {
+			if orderingOn() {
+				traceOrdering(w.log, "stream.cancelled_on_recv", req.MessageID, req.Engine,
+					"begun", begun,
+					"stream_ctx_err", ctxErrString(outerCtx),
+					"preempted", leasePreempted(lease))
+			}
+			streamCancel()
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return streamCancelled, lease
+		}
+		if attemptCtx.Err() != nil && !wrote {
+			// Pause cancelled the attempt pre-Write; discard any racing result.
+			return streamPaused, lease
+		}
+
+		// BUG 2 bounded-Recv: progress observed → re-arm with the
+		// TIGHTER inter-chunk deadline (the first-chunk-grace-period
+		// is consumed; subsequent gaps signal wedge much sooner).
+		if !recvTimer.Stop() {
+			select {
+			case <-recvTimer.C:
+			default:
+			}
+		}
+		recvTimer.Reset(interChunkDeadline)
+
+		if rr.err != nil {
+			if errors.Is(rr.err, io.EOF) {
+				if !begun {
+					// Empty utterance: emit BEGIN so the BEGIN/END pair is
+					// always well-formed for the client.
 					if orderingOn() {
-						traceOrdering(w.log, "stream.eof", req.MessageID, req.Engine, "begun", begun)
+						traceOrdering(w.log, "stream.eof_empty_begin", req.MessageID, req.Engine)
 					}
-					return streamDone, lease
+					safeOnBegin(req.Events, req.MessageID, w.log)
+					begun = true
+					ps.begun = true
 				}
 				if orderingOn() {
-					traceOrdering(w.log, "stream.recv_err", req.MessageID, req.Engine,
-						"err", rr.err.Error(), "begun", begun)
+					traceOrdering(w.log, "stream.eof", req.MessageID, req.Engine, "begun", begun)
 				}
-				// Return the opened sink on BOTH outcomes so processSegment can
-				// cancel any residual audio (streamFailed) or reset the handle
-				// (streamCancelled).
-				return w.classifyStreamErr(ctx, rr.err, req), lease
+				return streamDone, lease
 			}
-			pcm := rr.chunk.GetPcm()
-			if len(pcm) > 0 {
-				// First non-empty engine PCM: synth clocks stop at PCM arrival,
-				// before 701 BEGIN delivery, lease acquisition and sink write,
-				// so a slow event sink does not inflate synth_start and the
-				// samples are still recorded if the sink later fails or the
-				// request is cancelled after PCM arrival. Empty utterances and
-				// cancels before PCM record no sample.
-				if timing != nil && !timing.firstPCMObserved {
-					now := time.Now()
-					timing.firstPCMObserved = true
-					timing.firstPCMAt = now
-					w.d.metrics.ObserveSynthStart(now.Sub(timing.enqueuedAt))
-					if !timing.segmentSynthSentAt.IsZero() {
-						w.d.metrics.ObserveSynthRPC(now.Sub(timing.segmentSynthSentAt))
+			if orderingOn() {
+				traceOrdering(w.log, "stream.recv_err", req.MessageID, req.Engine,
+					"err", rr.err.Error(), "begun", begun)
+			}
+			// Return the opened sink on BOTH outcomes so processSegment can
+			// cancel any residual audio (streamFailed) or reset the handle
+			// (streamCancelled).
+			return w.classifyStreamErr(outerCtx, rr.err, req), lease
+		}
+		pcm := rr.chunk.GetPcm()
+		var format apitypes.PCMFormat
+		if len(pcm) > 0 {
+			// Strict PCM contract (ADR-0007 §2.5): validate before touching
+			// the sink or emitting BEGIN; no zero/unknown defaults and one
+			// constant format per Synthesize call.
+			var verr error
+			format, verr = validateChunkFormat(rr.chunk, &pinned, &hasPinned)
+			if verr != nil {
+				w.log.Error("dispatch: invalid PCM chunk",
+					"err", verr, "msg_id", uint64(req.MessageID), "engine", req.Engine)
+				safeOnError(req.Events, req.MessageID, withErrorClass(verr, metrics.ErrorFormatMismatch), w.log)
+				return streamFailed, lease
+			}
+			// First non-empty engine PCM: synth clocks stop at PCM arrival,
+			// before 701 BEGIN delivery, lease acquisition and sink write,
+			// so a slow event sink does not inflate synth_start and the
+			// samples are still recorded if the sink later fails or the
+			// request is cancelled after PCM arrival. Empty utterances and
+			// cancels before PCM record no sample.
+			if timing != nil && !timing.firstPCMObserved {
+				now := time.Now()
+				timing.firstPCMObserved = true
+				timing.firstPCMAt = now
+				w.d.metrics.ObserveSynthStart(now.Sub(timing.enqueuedAt))
+				if !timing.segmentSynthSentAt.IsZero() {
+					w.d.metrics.ObserveSynthRPC(now.Sub(timing.segmentSynthSentAt))
+				}
+			}
+		}
+		if !begun {
+			// First chunk → 701 BEGIN (host-synthesised, §2.4).
+			if orderingOn() {
+				traceOrdering(w.log, "stream.first_chunk_begin", req.MessageID, req.Engine,
+					"pcm_bytes", len(pcm))
+			}
+			safeOnBegin(req.Events, req.MessageID, w.log)
+			begun = true
+			ps.begun = true
+		}
+		if len(pcm) > 0 {
+			if lease == nil {
+				// Acquire the output lease on the first PCM chunk, deriving
+				// the format from the chunk itself (sample_rate is
+				// authoritative per §2.1). Acquire blocks cancellably until
+				// the output arbiter grants this utterance the device.
+				opened, ok := w.acquireLease(attemptCtx, outerCtx, streamCancel, outMod, req, format)
+				if !ok {
+					if outerCtx.Err() != nil || leasePreempted(lease) {
+						safeOnCancel(req.Events, req.MessageID, w.log)
+						return streamCancelled, nil
 					}
-				}
-			}
-			if !begun {
-				// First chunk → 701 BEGIN (host-synthesised, §2.4).
-				if orderingOn() {
-					traceOrdering(w.log, "stream.first_chunk_begin", req.MessageID, req.Engine,
-						"pcm_bytes", len(pcm))
-				}
-				safeOnBegin(req.Events, req.MessageID, w.log)
-				begun = true
-			}
-			if len(pcm) > 0 {
-				if lease == nil {
-					// Acquire the output lease on the first PCM chunk, deriving
-					// the format from the chunk itself (sample_rate is
-					// authoritative per §2.1). Acquire blocks cancellably until
-					// the output arbiter grants this utterance the device.
-					opened, ok := w.acquireLease(ctx, streamCancel, outMod, req, rr.chunk)
-					if !ok {
-						if ctx.Err() != nil {
-							safeOnCancel(req.Events, req.MessageID, w.log)
-							return streamCancelled, nil
-						}
-						return streamFailed, nil // acquireLease emitted OnError.
+					if attemptCtx.Err() != nil {
+						return streamPaused, nil
 					}
-					lease = opened
+					return streamFailed, nil // acquireLease emitted OnError.
 				}
-				// Each chunk carries its OWN format (Variant C, §2.1). A
-				// StreamConfigurable sink reads the per-stream input rate off
-				// AudioChunk.Format and resamples to the device rate. Pass the
-				// chunk's authoritative rate/channels/format through.
-				if err := lease.Write(ctx, apisink.AudioChunk{PCM: pcm, Format: chunkFormat(rr.chunk)}); err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-						leasePreempted(lease) || ctx.Err() != nil {
+				lease = opened
+			}
+			if !wrote {
+				// Pause during the in-flight first Write is allowed to complete
+				// (ADR-0008 §2.2 case 2): transition to in-audio atomically
+				// against the pause watcher before touching the sink.
+				if !ap.enterAudio(attemptCtx) {
+					if outerCtx.Err() != nil || leasePreempted(lease) {
 						safeOnCancel(req.Events, req.MessageID, w.log)
 						return streamCancelled, lease
 					}
-					wrapped := fmt.Errorf("dispatch: write: %w", err)
-					w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
-					safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
-					return streamFailed, lease
+					return streamPaused, lease // lease acquired, no audio written.
 				}
+				if outerCtx.Err() != nil || leasePreempted(lease) {
+					safeOnCancel(req.Events, req.MessageID, w.log)
+					return streamCancelled, lease
+				}
+			}
+			// Each chunk carries its OWN format (Variant C, §2.1); strict
+			// validation has already compared it with the utterance-pinned
+			// format. A StreamConfigurable sink reads the per-stream input
+			// rate off AudioChunk.Format and resamples to the device rate.
+			if err := lease.Write(attemptCtx, apisink.AudioChunk{PCM: pcm, Format: format}); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+					leasePreempted(lease) || outerCtx.Err() != nil {
+					safeOnCancel(req.Events, req.MessageID, w.log)
+					return streamCancelled, lease
+				}
+				wrapped := fmt.Errorf("dispatch: write: %w", err)
+				w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
+				safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+				return streamFailed, lease
+			}
+			if !wrote {
+				wrote = true
 				// First-chunk latency is measured to the first successful
 				// sink Write, so lazy sink-open time is included and sink
 				// open/cancel/write failures record no sample. 701 BEGIN was
@@ -1274,29 +1625,216 @@ func (w *tripleWorker) streamChunks(ctx context.Context, streamCancel context.Ca
 						w.d.metrics.ObserveSinkHandoff(now.Sub(timing.firstPCMAt))
 					}
 				}
-				w.d.metrics.AudioBytesWritten(len(pcm))
 			}
-			// Interleaved IndexMark → 700 INDEX_MARK, AFTER the chunk's PCM was
-			// handed to the sink (§2.4 ordering). Progress is host-side only (no
-			// FROZEN SSIP progress code, §2.4) — logged, not emitted.
-			if m := rr.chunk.GetMark(); m != nil {
-				safeOnIndexMark(req.Events, req.MessageID, m.GetName(), w.log)
-			}
+			w.d.metrics.AudioBytesWritten(len(pcm))
+		}
+		// Interleaved IndexMark → 700 INDEX_MARK, AFTER the chunk's PCM was
+		// handed to the sink (§2.4 ordering). Progress is host-side only (no
+		// FROZEN SSIP progress code, §2.4) — logged, not emitted.
+		if m := rr.chunk.GetMark(); m != nil {
+			safeOnIndexMark(req.Events, req.MessageID, m.GetName(), w.log)
 		}
 	}
+}
+
+// pauseInAudio runs one in-audio pause episode on the lease (ADR-0008 §2.2
+// case 3). It returns (result, done, pending); done=false means the pause
+// resolved and the streaming loop continues without emitting events (coalesced
+// pause) or after emitting 704 then 705 (observed episode); pending, when
+// non-nil, is a stream result received while paused that the caller must
+// process on its next loop iteration.
+//
+// On the resume transition the worker checks whether the engine stream already
+// failed or the engine client died while paused. ADR-0008 §2.4 requires an
+// engine crash while paused to end in a failure terminal with NO 705; skipping
+// Resume/705 also avoids waiting behind buffered chunks that hide the stream
+// error (the sink pause is cleared by the failure-path lease cancel).
+func (w *tripleWorker) pauseInAudio(
+	outerCtx context.Context,
+	ctx context.Context,
+	streamCancel context.CancelFunc,
+	lease Lease,
+	req Request,
+	ps *requestPauseState,
+	recvTimer *time.Timer,
+	interChunkDeadline time.Duration,
+	recvCh <-chan recvResult,
+	stashed *recvResult,
+	client SynthClient,
+) (streamResult, bool, *recvResult) {
+	cancelOut := func() (streamResult, bool, *recvResult) {
+		streamCancel()
+		safeOnCancel(req.Events, req.MessageID, w.log)
+		return streamCancelled, true, nil
+	}
+	sinkErr := func(op string, err error) (streamResult, bool, *recvResult) {
+		wrapped := fmt.Errorf("dispatch: sink %s: %w", op, err)
+		w.log.Error("dispatch: sink "+op, "err", err, "msg_id", uint64(req.MessageID))
+		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+		return streamFailed, true, nil
+	}
+	pending := stashed
+	// drainPending inspects at most the single result already ready on recvCh
+	// (the worker does not read recvCh while parked, preserving HTTP/2
+	// backpressure); more results, if any, stay buffered until the normal loop.
+	drainPending := func() {
+		if pending != nil {
+			return
+		}
+		select {
+		case rr := <-recvCh:
+			st := rr
+			pending = &st
+		default:
+		}
+	}
+	// failPending consumes a pending non-EOF stream error: the stream failed
+	// while paused, so emit the failure/cancel terminal and never 705.
+	failPending := func() (streamResult, bool) {
+		if pending == nil || pending.err == nil || errors.Is(pending.err, io.EOF) {
+			return 0, false
+		}
+		if outerCtx.Err() != nil || leasePreempted(lease) {
+			streamCancel()
+			safeOnCancel(req.Events, req.MessageID, w.log)
+			return streamCancelled, true
+		}
+		return w.classifyStreamErr(outerCtx, pending.err, req), true
+	}
+	// engineGone reports a crash detected by the supervisor: the stream is
+	// dead even if buffered chunks still mask its RPC error. No 705.
+	engineGone := func() (streamResult, bool) {
+		if w.clientAlive(req.Engine, client) {
+			return 0, false
+		}
+		wrapped := fmt.Errorf("dispatch: synth stream: engine %s is no longer alive while paused: %w", req.Engine, ErrEngineDead)
+		w.log.Error("dispatch: engine died while paused", "engine", req.Engine, "msg_id", uint64(req.MessageID))
+		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorEngineDead), w.log)
+		return streamFailed, true
+	}
+	if err := lease.Pause(ctx); err != nil {
+		if isLeaseCancel(outerCtx, lease, err) {
+			return cancelOut()
+		}
+		return sinkErr("pause", err)
+	}
+	// Cancellation/preemption can race the Pause call.
+	if outerCtx.Err() != nil || leasePreempted(lease) {
+		return cancelOut()
+	}
+	// Coalesced PAUSE->RESUME: the gate is already unpaused when Pause
+	// returns; resume the sink and continue without emitting 704/705.
+	if paused, _ := w.pauseState(); !paused {
+		drainPending()
+		if res, failed := failPending(); failed {
+			return res, true, nil
+		}
+		if res, gone := engineGone(); gone {
+			return res, true, nil
+		}
+		if err := lease.Resume(ctx); err != nil {
+			if isLeaseCancel(outerCtx, lease, err) {
+				return cancelOut()
+			}
+			return sinkErr("resume", err)
+		}
+		if outerCtx.Err() != nil || leasePreempted(lease) {
+			return cancelOut()
+		}
+		if res, gone := engineGone(); gone {
+			return res, true, nil
+		}
+		resetIdleTimer(recvTimer, interChunkDeadline)
+		return streamDone, false, pending
+	}
+	if !ps.episode {
+		ps.episode = true
+		safeOnPause(req.Events, req.MessageID, w.log)
+	}
+	// Suspend the inter-chunk watchdog while paused; a firing that raced the
+	// pause is discarded by stopTimer's drain.
+	stopTimer(recvTimer)
+	for {
+		if outerCtx.Err() != nil || leasePreempted(lease) {
+			return cancelOut()
+		}
+		paused, ch := w.pauseState()
+		if !paused {
+			break
+		}
+		select {
+		case <-outerCtx.Done():
+			return cancelOut()
+		case <-lease.Preempted():
+			return cancelOut()
+		case <-ch:
+		}
+	}
+	if outerCtx.Err() != nil || leasePreempted(lease) {
+		return cancelOut()
+	}
+	drainPending()
+	if res, failed := failPending(); failed {
+		return res, true, nil
+	}
+	if res, gone := engineGone(); gone {
+		return res, true, nil
+	}
+	if err := lease.Resume(ctx); err != nil {
+		if isLeaseCancel(outerCtx, lease, err) {
+			return cancelOut()
+		}
+		return sinkErr("resume", err)
+	}
+	if outerCtx.Err() != nil || leasePreempted(lease) {
+		// Cancellation raced the Resume: no 705 (ADR-0008 §2.2 case 3).
+		return cancelOut()
+	}
+	// A stream failure or engine crash may have landed while Resume was in
+	// flight: still no 705 on the error path.
+	drainPending()
+	if res, failed := failPending(); failed {
+		return res, true, nil
+	}
+	if res, gone := engineGone(); gone {
+		return res, true, nil
+	}
+	if ps.episode {
+		ps.episode = false
+		safeOnResume(req.Events, req.MessageID, w.log)
+	}
+	// Reset the watchdog to the FULL inter-chunk deadline (not the remaining
+	// pre-pause budget).
+	resetIdleTimer(recvTimer, interChunkDeadline)
+	return streamDone, false, pending
+}
+
+// clientAlive consults the optional Router extension that tracks whether a
+// SynthClient is still backed by a live engine. Routers without it (test
+// fakes, minimal adapters) are treated as alive.
+func (w *tripleWorker) clientAlive(engine string, client SynthClient) bool {
+	sh, ok := w.d.router.(StreamHealth)
+	if !ok {
+		return true
+	}
+	return sh.ClientAlive(engine, client)
+}
+
+func isLeaseCancel(outerCtx context.Context, lease Lease, err error) bool {
+	return outerCtx.Err() != nil || leasePreempted(lease) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // acquireLease asks the output arbiter for the module lease on the first PCM
 // chunk. A cancellation while waiting returns ok=false and the caller emits
 // 703 without touching the sink; open/format errors emit OnError here.
-func (w *tripleWorker) acquireLease(ctx context.Context, streamCancel context.CancelFunc, outMod string, req Request, chunk *enginev1.AudioChunk) (Lease, bool) {
+func (w *tripleWorker) acquireLease(ctx context.Context, outerCtx context.Context, streamCancel context.CancelFunc, outMod string, req Request, pcm apitypes.PCMFormat) (Lease, bool) {
 	a, err := w.d.arbiter(outMod)
 	if err != nil {
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
 		return nil, false
 	}
-	pcm := chunkFormat(chunk)
 	lease, err := a.Acquire(ctx, LeaseRequest{
 		Module:    outMod,
 		ClientID:  req.ClientID,
@@ -1306,8 +1844,8 @@ func (w *tripleWorker) acquireLease(ctx context.Context, streamCancel context.Ca
 		cancel:    streamCancel,
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, false // request cancelled while waiting: caller reports 703.
+		if ctx.Err() != nil || outerCtx.Err() != nil {
+			return nil, false // cancelled/paused while waiting: caller classifies.
 		}
 		if errors.Is(err, errFormatMismatchInternal) {
 			w.log.Error("dispatch: engine/sink PCM format mismatch",
@@ -1378,6 +1916,33 @@ func safeOnCancel(es EventSink, id types.MessageID, log *slog.Logger) {
 func safeOnIndexMark(es EventSink, id types.MessageID, name string, log *slog.Logger) {
 	defer recoverEventSink(log, "OnIndexMark")
 	es.OnIndexMark(id, name)
+}
+
+// safeOnPause/safeOnResume deliver 704/705 to sinks implementing the optional
+// PauseEventSink extension; EventSink implementations that do not implement it
+// are silently unaffected. Panics are contained like the other safeOn* helpers.
+func safeOnPause(es EventSink, id types.MessageID, log *slog.Logger) {
+	if es == nil {
+		return
+	}
+	pes, ok := es.(PauseEventSink)
+	if !ok {
+		return
+	}
+	defer recoverEventSink(log, "OnPause")
+	pes.OnPause(id)
+}
+
+func safeOnResume(es EventSink, id types.MessageID, log *slog.Logger) {
+	if es == nil {
+		return
+	}
+	pes, ok := es.(PauseEventSink)
+	if !ok {
+		return
+	}
+	defer recoverEventSink(log, "OnResume")
+	pes.OnResume(id)
 }
 
 func safeOnError(es EventSink, id types.MessageID, err error, log *slog.Logger) {
