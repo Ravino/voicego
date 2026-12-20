@@ -78,6 +78,7 @@ func TestRelayStderrParsesLevelsAndAttribution(t *testing.T) {
 		`{"level":"WARN","msg":"json-warn"}`,
 		`level=INFO msg="text-info"`,
 		`level=ERROR msg="text-error"`,
+		`time=2026-01-01T00:00:00.000Z level=DEBUG msg="engine synthesize start" component=espeak-ng utterance_id=u1 text_len=42`,
 		`2026-01-01T00:00:00Z [DEBUG] hclog-debug`,
 		`2026-01-01T00:00:00Z [WARN] hclog-warn`,
 		`plain ambiguous line`,
@@ -109,8 +110,9 @@ func TestRelayStderrParsesLevelsAndAttribution(t *testing.T) {
 	}
 	check("json-debug", slog.LevelDebug)
 	check("json-warn", slog.LevelWarn)
-	check(`level=INFO msg="text-info"`, slog.LevelInfo)
-	check(`level=ERROR msg="text-error"`, slog.LevelError)
+	check("text-info", slog.LevelInfo)
+	check("text-error", slog.LevelError)
+	check("engine synthesize start", slog.LevelDebug)
 	check("2026-01-01T00:00:00Z [DEBUG] hclog-debug", slog.LevelDebug)
 	check("2026-01-01T00:00:00Z [WARN] hclog-warn", slog.LevelWarn)
 	check("plain ambiguous line", slog.LevelInfo)
@@ -120,8 +122,18 @@ func TestRelayStderrParsesLevelsAndAttribution(t *testing.T) {
 	if r := byMsg["json-debug"]; r.attrs["utterance_id"] != "u1" || r.attrs["err"] != "x" {
 		t.Errorf("JSON attrs not preserved: %v", r.attrs)
 	}
-	if len(records) != 10 {
-		t.Errorf("records = %d, want 10 (blank line skipped): %v", len(records), msgList(records))
+	if r, ok := byMsg["engine synthesize start"]; !ok {
+		t.Errorf("missing parsed slog text line; got %v", msgList(records))
+	} else {
+		if r.attrs["component"] != "espeak-ng" || r.attrs["utterance_id"] != "u1" || r.attrs["text_len"] != int64(42) {
+			t.Errorf("slog text attrs = %v", r.attrs)
+		}
+		if _, hasTime := r.attrs["time"]; hasTime {
+			t.Errorf("time leaked into attrs: %v", r.attrs)
+		}
+	}
+	if len(records) != 11 {
+		t.Errorf("records = %d, want 11 (blank line skipped): %v", len(records), msgList(records))
 	}
 }
 
@@ -338,6 +350,7 @@ func runWrapperPlugin(t *testing.T, hostLevel slog.Level, envLevel string, wrapp
 func TestSupervisorRelaysEngineStderrWithAttributionDebug(t *testing.T) {
 	body := `printf '%s\n' '{"level":"DEBUG","msg":"fake-json-debug","utterance_id":"u1"}' >&2
 printf '%s\n' 'level=INFO msg="fake-text-info"' >&2
+printf '%s\n' 'time=2026-01-01T00:00:00.000Z level=DEBUG msg="engine synthesize start fake" component=stub utterance_id=u1 text_len=12' >&2
 printf '%s\n' '2026-01-01T00:00:00Z [WARN] fake-hclog-warn' >&2
 printf '%s\n' '2026-01-01T00:00:00Z [DEBUG] fake-hclog-debug' >&2
 printf '%s\n' 'fake fallback error line' >&2
@@ -349,14 +362,15 @@ true`
 	out := runWrapperPlugin(t, slog.LevelDebug, "debug", body)
 
 	markers := map[string]string{
-		"fake-json-debug":          "level=DEBUG",
-		"fake-text-info":           "level=INFO",
-		"fake-hclog-warn":          "level=WARN",
-		"fake-hclog-debug":         "level=DEBUG",
-		"fake fallback error line": "level=ERROR",
-		"fake malformed":           "level=INFO",
-		"fake-text-error":          "level=ERROR",
-		"after-long-line":          "level=INFO",
+		"fake-json-debug":              "level=DEBUG",
+		"fake-text-info":               "level=INFO",
+		"engine synthesize start fake": "level=DEBUG",
+		"fake-hclog-warn":              "level=WARN",
+		"fake-hclog-debug":             "level=DEBUG",
+		"fake fallback error line":     "level=ERROR",
+		"fake malformed":               "level=INFO",
+		"fake-text-error":              "level=ERROR",
+		"after-long-line":              "level=INFO",
 	}
 	lines := strings.Split(out, "\n")
 	for marker, wantLevel := range markers {
@@ -384,8 +398,14 @@ true`
 			t.Errorf("marker %q line missing engine=stub", marker)
 		}
 	}
-	if !strings.Contains(out, "engine synthesize start") {
-		t.Errorf("debug engine SDK log missing from host output")
+	if !strings.Contains(out, `msg="engine synthesize start"`) {
+		t.Errorf("debug engine SDK log missing clean msg from host output")
+	}
+	if strings.Contains(out, `msg="time=`) {
+		t.Errorf("relayed slog text line nested raw time/level into msg")
+	}
+	if !strings.Contains(out, "component=stub") || !strings.Contains(out, "text_len=12") {
+		t.Errorf("relayed slog text attrs missing from host output")
 	}
 	if strings.Contains(out, "json-debug") && !strings.Contains(out, "fake-json-debug") {
 		t.Errorf("unexpected debug leak")
