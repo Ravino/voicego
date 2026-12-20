@@ -106,8 +106,9 @@ talk to VoiceGo over `SPEECHD_ADDRESS` once autospawn is disabled
 (`DisableAutoSpawn` or `SPEECHD_CMD=/bin/false`). That path works for basic
 speech and SSML marks; the remaining wire differences are listed in
 [`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md) (for example,
-notifications default off, `BLOCK` and `PAUSE`/`RESUME` are ack-only, and full
-`HISTORY` is deferred).
+notifications default off, `BLOCK` is ack-only/deferred to v2.3, and full
+`HISTORY` is unimplemented; behavioural `PAUSE`/`RESUME` is implemented in
+v2.2).
 
 ## Known limitations
 
@@ -120,17 +121,22 @@ notifications default off, `BLOCK` and `PAUSE`/`RESUME` are ack-only, and full
 - **No live Orca session in the automated gate.** The add-on is checked
   structurally against Debian 13's Orca 48.1 API, and the SSIP paths are
   covered by the raw-frame and libspeechd conformance tests.
-- **Deferred SSIP features** (not required for basic Orca speech, and shared
-  with stock clients): `BLOCK` grouping (`332` gating) and behavioural
-  `PAUSE`/`RESUME` (`704`/`705` events) are accepted but ack-only; full
-  `HISTORY` is unimplemented. Language-tag normalization, notification
-  subscriptions (default off), `STOP`/`CANCEL` scopes (`self`/`all`/client
-  UID), `PUNCTUATION`/`CAP_LET_RECOGN`/`PITCH_RANGE`/`VOICE_TYPE` (forwarded
-  via engine protocol minor 2), `225`-before-event ordering and the `X-*`
-  extension verbs are implemented. See
+- **Deferred SSIP feature** (not required for basic Orca speech, and shared
+  with stock clients): `BLOCK` grouping (`332` gating) remains ack-only
+  (`260`/`261`) in v2.2 and is deferred to v2.3 (ADR-0009); full `HISTORY` is
+  unimplemented (only `HISTORY GET CLIENT_ID`). Behavioural `PAUSE`/`RESUME`
+  (`211`/`212`, notification-gated `704`/`705`, scoped) is implemented in v2.2
+  (ADR-0008); a paused active utterance keeps the output lease until it
+  resumes or is stopped/cancelled (documented limitation). Language-tag
+  normalization, notification subscriptions (default off), `STOP`/`CANCEL`
+  scopes (`self`/`all`/client UID), `PUNCTUATION`/`CAP_LET_RECOGN`/`PITCH_RANGE`/
+  `VOICE_TYPE` (forwarded via engine protocol minor 2), `225`-before-event
+  ordering and the `X-*` extension verbs are implemented. See
   [`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md),
-  [`SSIP_VERBS.md`](../../SSIP_VERBS.md), and
-  [ADR-0002](../../docs/adr/0002-bounded-priority-queue.md).
+  [`SSIP_VERBS.md`](../../SSIP_VERBS.md),
+  [ADR-0002](../../docs/adr/0002-bounded-priority-queue.md),
+  [ADR-0008](../../docs/adr/0008-pause-resume-semantics.md), and
+  [ADR-0009](../../docs/adr/0009-block-grouping-deferred.md).
 - **JACK recovery** from server loss or sample-rate changes is implemented by
   the output arbiter ([ADR-0006](../../docs/adr/0006-sink-device-events.md));
   ALSA detects unplug through `Write`/`Drain` errors only (no hotplug events).
