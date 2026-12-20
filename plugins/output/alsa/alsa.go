@@ -181,6 +181,37 @@ func (s *alsaSink) Cancel(ctx context.Context) error {
 	return s.w.submit(ctx, cmd)
 }
 
+// Pause implements PauseController on the internal sink: submits
+// cmdKindPause to the writer goroutine so every libasound call stays on the
+// pinned writer thread. Idempotent; a no-op when no stream is armed.
+func (s *alsaSink) Pause(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("alsa: Pause: nil ctx")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := s.w.acquireCmd()
+	defer s.w.releaseCmd(cmd)
+	cmd.kind = cmdKindPause
+	return s.w.submit(ctx, cmd)
+}
+
+// Resume implements PauseController on the internal sink: submits
+// cmdKindResume to the writer goroutine. Idempotent; a no-op when not paused.
+func (s *alsaSink) Resume(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("alsa: Resume: nil ctx")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := s.w.acquireCmd()
+	defer s.w.releaseCmd(cmd)
+	cmd.kind = cmdKindResume
+	return s.w.submit(ctx, cmd)
+}
+
 // Close implements sink.Sink. Idempotent.
 func (s *alsaSink) Close() error {
 	return s.w.stop()
