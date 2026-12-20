@@ -361,6 +361,9 @@ type Snapshot struct {
 	// SinkDeviceLoss counts asynchronous device-loss/reset events reported by
 	// EventSource sinks by module and kind (lost|reset).
 	SinkDeviceLoss []SinkDeviceLossCount
+	// SinkFallbacks counts "auto" output-module fallback transitions by
+	// from->to module pair.
+	SinkFallbacks []SinkFallbackCount
 
 	// PreemptionsQueued counts queued requests removed by admission-time
 	// preemption; PreemptionsActive counts active requests cancelled by
@@ -380,6 +383,21 @@ type Snapshot struct {
 	SinkHandoff HistogramSnapshot
 	FirstChunk  HistogramSnapshot
 	Total       HistogramSnapshot
+
+	// PauseActive is the number of clients whose dispatch pause gate is set;
+	// PauseTotal counts successful pause-gate transitions by action.
+	PauseActive int64
+	PauseTotal  PauseCounts
+
+	// Build is the static build/runtime identity (voicegod_build_info).
+	Build BuildInfo
+	// GoGoroutines, GoHeapAllocBytes, GoGCCyclesTotal and
+	// ProcessResidentMemoryBytes are sampled from Go runtime/metrics (and
+	// /proc/self/statm on Linux) at Snapshot time, i.e. on cache refresh.
+	GoGoroutines               int64
+	GoHeapAllocBytes           uint64
+	GoGCCyclesTotal            uint64
+	ProcessResidentMemoryBytes uint64
 }
 
 // EngineStateSample is one voicegod_engine_state{engine,state} series.
@@ -415,8 +433,16 @@ type SinkDeviceLossCount struct {
 	Count  uint64
 }
 
+// SinkFallbackCount is one from->to auto sink fallback counter series.
+type SinkFallbackCount struct {
+	From  string
+	To    string
+	Count uint64
+}
+
 type engineReasonKey struct{ engine, reason string }
 type moduleKindKey struct{ module, kind string }
+type sinkFallbackKey struct{ from, to string }
 
 // Registry is the process-local metrics collector. Construct with New and
 // inject the pointer into servers, dispatchers and adapters. All methods are
@@ -447,6 +473,9 @@ type Registry struct {
 	sinkDeviceLossMu sync.Mutex
 	sinkDeviceLoss   map[moduleKindKey]uint64
 
+	sinkFallbackMu sync.Mutex
+	sinkFallbacks  map[sinkFallbackKey]uint64
+
 	sinkOpensOK      Counter
 	sinkOpensFail    Counter
 	sinkPrewarmsOK   Counter
@@ -470,12 +499,19 @@ type Registry struct {
 	sinkHandoff Histogram
 	firstChunk  Histogram
 	total       Histogram
+
+	pauseActive Gauge
+	pauseTotal  [2]Counter // action: 0=pause, 1=resume
+
+	buildInfo atomic.Pointer[BuildInfo]
 }
 
 // New constructs an empty Registry. It allocates all counters and histograms
 // up front; subsequent hot-path updates allocate nothing.
 func New() *Registry {
 	r := &Registry{}
+	bi := readBuildInfoStatic()
+	r.buildInfo.Store(&bi)
 	r.queueDwell.initSeconds()
 	r.synthStart.initSeconds()
 	r.synthRPC.initSeconds()
@@ -712,6 +748,20 @@ func (r *Registry) SinkDeviceLoss(module, kind string) {
 		r.sinkDeviceLoss = make(map[moduleKindKey]uint64)
 	}
 	r.sinkDeviceLoss[moduleKindKey{module: module, kind: kind}]++
+}
+
+// SinkFallback records one "auto" output-module fallback transition from one
+// module to the next candidate after an open/acquire failure.
+func (r *Registry) SinkFallback(from, to string) {
+	if r == nil || from == "" || to == "" {
+		return
+	}
+	r.sinkFallbackMu.Lock()
+	defer r.sinkFallbackMu.Unlock()
+	if r.sinkFallbacks == nil {
+		r.sinkFallbacks = make(map[sinkFallbackKey]uint64)
+	}
+	r.sinkFallbacks[sinkFallbackKey{from: from, to: to}]++
 }
 
 // SinkOpenOK records a successful sink open.
@@ -1013,6 +1063,34 @@ func (r *Registry) Snapshot() Snapshot {
 		})
 	}
 	r.sinkDeviceLossMu.Unlock()
+
+	r.sinkFallbackMu.Lock()
+	fbKeys := make([]sinkFallbackKey, 0, len(r.sinkFallbacks))
+	for k := range r.sinkFallbacks {
+		fbKeys = append(fbKeys, k)
+	}
+	sort.Slice(fbKeys, func(i, j int) bool {
+		if fbKeys[i].from != fbKeys[j].from {
+			return fbKeys[i].from < fbKeys[j].from
+		}
+		return fbKeys[i].to < fbKeys[j].to
+	})
+	for _, k := range fbKeys {
+		s.SinkFallbacks = append(s.SinkFallbacks, SinkFallbackCount{
+			From: k.from, To: k.to, Count: r.sinkFallbacks[k],
+		})
+	}
+	r.sinkFallbackMu.Unlock()
+
+	s.PauseActive = r.pauseActive.Load()
+	s.PauseTotal = PauseCounts{
+		Pause:  r.pauseTotal[0].Load(),
+		Resume: r.pauseTotal[1].Load(),
+	}
+	if bi := r.buildInfo.Load(); bi != nil {
+		s.Build = *bi
+	}
+	s.GoGoroutines, s.GoHeapAllocBytes, s.GoGCCyclesTotal, s.ProcessResidentMemoryBytes = sampleRuntimeMetrics()
 	return s
 }
 
