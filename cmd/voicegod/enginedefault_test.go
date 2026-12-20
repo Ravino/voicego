@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -156,6 +157,25 @@ func TestBuildSupervisorSpecs_MissingBinaryExcluded(t *testing.T) {
 	if _, err := buildSupervisorSpecs(allMissing, logger); err == nil ||
 		!strings.Contains(err.Error(), "no engine binary found") {
 		t.Fatalf("all-missing err = %v, want no engine binary found", err)
+	}
+}
+
+// TestBuildSupervisorSpecs_ZeroEngineFatal pins the unchanged zero-engine
+// rule: no [[engines.engine]] entries, or entries that are all disabled, are
+// startup errors (ADR-0007 §2.6, §2.7).
+func TestBuildSupervisorSpecs_ZeroEngineFatal(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	if _, err := buildSupervisorSpecs(&config.Loaded{}, logger); err == nil ||
+		!strings.Contains(err.Error(), "no [engines] configured") {
+		t.Fatalf("empty engines err = %v, want no [engines] configured", err)
+	}
+	allDisabled := &config.Loaded{Root: config.Root{Engines: config.EnginesSection{
+		Engine: []config.EngineV2Spec{{Name: "off", Enabled: false, Load: "eager"}},
+	}}}
+	if _, err := buildSupervisorSpecs(allDisabled, logger); err == nil ||
+		!strings.Contains(err.Error(), "every [[engines.engine]] is disabled") {
+		t.Fatalf("all-disabled err = %v, want every engine disabled", err)
 	}
 }
 
@@ -383,4 +403,92 @@ path = ` + quoteTOML(sinkCfg) + `
 // quoteTOML quotes a string for a TOML basic string literal.
 func quoteTOML(s string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
+
+// TestBuildSupervisorSpecs_OptionalPluginDirUsesUserDir: plugin_dir may be
+// empty; discovery falls back to $XDG_DATA_HOME/voicego/plugins and maps the
+// per-engine validate policy into EngineSpec.
+func TestBuildSupervisorSpecs_OptionalPluginDirUsesUserDir(t *testing.T) {
+	xdg, err := os.MkdirTemp("", "vg-xdg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(xdg) })
+	if err := os.Chmod(xdg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	voicegoDir := filepath.Join(xdg, "voicego")
+	userPlugins := filepath.Join(voicegoDir, "plugins")
+	if err := os.MkdirAll(userPlugins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(voicegoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installPluginBinary(t, userPlugins, buildStubBinary(t), "voicego-engine-good")
+	t.Setenv("XDG_DATA_HOME", xdg)
+
+	loaded := &config.Loaded{Root: config.Root{Engines: config.EnginesSection{
+		PluginDir: "", // optional: default search path
+		Engine: []config.EngineV2Spec{
+			{Name: "good", Enabled: true, Load: "eager", Validate: "strict"}, // config optional
+		},
+	}}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	specs, err := buildSupervisorSpecs(loaded, logger)
+	if err != nil {
+		t.Fatalf("buildSupervisorSpecs with empty plugin_dir/config: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Name != "good" || specs[0].ConfigPath != "" || specs[0].Validate != "strict" {
+		t.Fatalf("specs = %+v, want good with empty config and strict policy", specs)
+	}
+}
+
+// TestBuildSupervisorSpecs_StrictMissingBinaryFatal: under validate="strict"
+// a missing binary is a boot error (ADR-0007 §2.7).
+func TestBuildSupervisorSpecs_StrictMissingBinaryFatal(t *testing.T) {
+	dir := pluginDirFor(t, stubEngineSpec{name: "good", load: enginehost.LoadEager})
+	loaded := &config.Loaded{Root: config.Root{Engines: config.EnginesSection{
+		PluginDir: dir,
+		Engine: []config.EngineV2Spec{
+			{Name: "good", Enabled: true, Load: "eager"},
+			{Name: "ghost", Enabled: true, Load: "lazy", Validate: "strict"},
+		},
+	}}}
+	_, err := buildSupervisorSpecs(loaded, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "validate=strict") || !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("buildSupervisorSpecs err = %v, want strict missing ghost", err)
+	}
+}
+
+// TestBuildSupervisorSpecs_UnconfiguredDiscoveredInfo: a discovered binary
+// with no enabled config entry is logged once at INFO with a snippet and is
+// never placed in the supervisor spec list.
+func TestBuildSupervisorSpecs_UnconfiguredDiscoveredInfo(t *testing.T) {
+	dir := pluginDirFor(t, stubEngineSpec{name: "good", load: enginehost.LoadEager})
+	extra := filepath.Join(dir, "voicego-engine-extra")
+	if err := os.WriteFile(extra, []byte("#!/bin/true\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loaded := &config.Loaded{Root: config.Root{Engines: config.EnginesSection{
+		PluginDir: dir,
+		Engine:    []config.EngineV2Spec{{Name: "good", Enabled: true, Load: "eager"}},
+	}}}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	specs, err := buildSupervisorSpecs(loaded, logger)
+	if err != nil {
+		t.Fatalf("buildSupervisorSpecs: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Name != "good" {
+		t.Fatalf("specs = %+v, want only good (extra never auto-enabled)", specs)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "not configured/enabled") || !strings.Contains(logs, "engine=extra") ||
+		!strings.Contains(logs, "[[engines.engine]]") {
+		t.Errorf("unconfigured INFO log missing snippet:\n%s", logs)
+	}
 }
