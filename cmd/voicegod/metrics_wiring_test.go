@@ -35,7 +35,8 @@ func (l *lineBuffer) String() string {
 func TestNewDebugMuxServesMetrics(t *testing.T) {
 	reg := metrics.New()
 	reg.RequestCompleted()
-	mux := newDebugMux(reg, nil)
+	cache := metrics.NewExpositionCache(reg, 0)
+	mux := newDebugMux(metrics.NewMetricsHandler(cache), nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -71,7 +72,7 @@ func TestNewDebugMuxServesMetrics(t *testing.T) {
 	}
 
 	var called bool
-	mux = newDebugMux(reg, func(w http.ResponseWriter, r *http.Request) {
+	mux = newDebugMux(metrics.NewMetricsHandler(cache), func(w http.ResponseWriter, r *http.Request) {
 		called = true
 		w.WriteHeader(http.StatusNoContent)
 	})
