@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"voicego/internal/types"
+	apitypes "voicego/pkg/api/types"
 )
 
 // defaultBackend selects the stub at build time. The espeak_real build replaces
@@ -171,7 +171,7 @@ func (b *stubBackend) setVoice(name string) error {
 		// over display name after Fix #1 in eadd39b — ported from the
 		// espeak-ng sibling) does not synthesise no-ops in stub-backed tests.
 		// Matches the espeak-ng stub's setVoice contract verbatim.
-		if v.Name == name || types.NormalizeLanguageTag(v.Language) == types.NormalizeLanguageTag(name) {
+		if v.Name == name || apitypes.NormalizeLanguageTag(v.Language) == apitypes.NormalizeLanguageTag(name) {
 			return nil
 		}
 	}
