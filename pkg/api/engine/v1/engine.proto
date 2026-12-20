@@ -97,8 +97,11 @@ message EngineInfo {
 }
 
 // Capabilities mirrors engine.EngineCaps' behavioural bits (SPEC_V2 §1.3).
+// Capability bits are advisory unless documented otherwise; unknown bits are
+// ignored (ADR-0007 §1 item 7).
 message Capabilities {
-  bool supports_cancel = 1;      // honours Cancel(utterance_id) mid-stream
+  bool supports_cancel = 1;      // advisory: advertises native cooperative Cancel;
+                                 // Cancel RPC is always callable (ADR-0007 §1 item 5)
   bool supports_index_marks = 2; // emits IndexMark events (espeak-ng: true)
   bool supports_ssml = 3;        // accepts SynthRequest.ssml = true
   bool supports_progress = 4;    // emits Progress events
@@ -184,7 +187,8 @@ message SynthRequest {
   int32 pitch = 5;        // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
   int32 volume = 6;       // SSIP WIRE scale -100..100 (verbatim); plugin maps to native (§1.7)
   bool ssml = 7;          // text is SSML (SET SSML_MODE on)
-  string utterance_id = 8; // host-assigned; backs Cancel (§2.3). Unique per in-flight synth.
+  string utterance_id = 8; // host-assigned attempt-unique id ("u-<client>-<msg>-<attempt>"),
+                           // opaque; backs Cancel (§2.3). Do not parse (ADR-0007 §1 item 6).
   // "" = plugin config default; otherwise "none"|"some"|"most"|"all"
   // (SSIP SET PUNCTUATION snapshot). Added with field 9 in v1.0; the ""
   // fallback semantics were formalised in ProtocolMinor 2.
@@ -228,12 +232,17 @@ message Progress {
 }
 
 // CancelRequest names the in-flight utterance to cooperatively cancel
-// (SPEC_V2 §2.3). Capability-gated by Capabilities.supports_cancel.
+// (SPEC_V2 §2.3). Cancel is always callable (ADR-0007 §1 item 5): the host may
+// call it best-effort for any engine regardless of
+// Capabilities.supports_cancel, which is advisory and only advertises native
+// cooperative cancellation. Plugins must answer safely: accepted=false for an
+// unknown, already finished or already cancelled utterance, and never
+// interrupt a subsequent utterance.
 message CancelRequest {
   string utterance_id = 1;
 }
 
 // CancelResult reports whether the engine accepted the cancel (SPEC_V2 §2.3).
 message CancelResult {
-  bool accepted = 1; // false if utterance_id unknown/already done
+  bool accepted = 1; // false if utterance_id unknown, already finished or already cancelled
 }
