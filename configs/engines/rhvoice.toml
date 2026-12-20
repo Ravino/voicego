@@ -5,8 +5,10 @@
 # first-chunk: ~5 ms steady-state, ~192 ms cold (first SPEAK after spawn — the
 # voice catalogue + the per-voice glue load on first use); measured 4.8 on the
 # owner's Debian 13 / i7-1355U with the non-free rhvoice-* voice packages
-# installed. Watchlist 4.14: a small warmup synth at boot would hide the cold-
-# load 192 ms behind the supervisor's eager handshake, but is NOT wired today.
+# installed. For eager-loaded engines the supervisor runs a warmup synth at
+# boot (internal/plugin/supervisor.go), so with load = "eager" the ~192 ms
+# cold load is paid during startup and the first client SPEAK is at steady
+# state (~5 ms). Lazy engines are deliberately not warmed.
 #
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
 # its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
