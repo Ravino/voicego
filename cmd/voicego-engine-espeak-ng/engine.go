@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 	enginesdk "voicego/pkg/sdk/engine"
 )
 
@@ -1067,7 +1067,7 @@ var bcp47Like = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{1,8})*$`)
 // the whole tag ("en-US" -> "en-us", "es-419" -> "es-419", "en-US-nyc" ->
 // "en-us-nyc"). Idempotent over callers that already pass internal tokens.
 func espeakLangToken(tag string) string {
-	return strings.ToLower(types.NormalizeLanguageTag(tag))
+	return strings.ToLower(apitypes.NormalizeLanguageTag(tag))
 }
 
 // fallbackVoiceSelections returns the G5 language-default and plugin-default
