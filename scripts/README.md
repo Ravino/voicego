@@ -198,6 +198,46 @@ Focused `-count=1 -v` run under `scripts/with_test_tmp.sh`. Install the
 clients on Debian/Ubuntu with `speech-dispatcher python3-speechd
 libspeechd-dev`.
 
+## Public plugin contract (`make plugin-contract`)
+
+**Purpose.** Verify the public plugin contract (ADR-0007 §5) without touching
+audio devices, daemons or production paths. `scripts/plugin_contract_check.sh`
+runs, in order:
+
+1. the public import boundary test (`TestPublicImportBoundary` in
+   `pkg/api/types`: `pkg/api/**`, `pkg/sdk/**`, `examples/**` and
+   `cmd/voicego-engine-*` must not import `voicego/internal/...`);
+2. focused plugin tooling tests: `pkg/sdk/engine/enginetest`,
+   `cmd/voicego-plugin` (CLI `init`/`check`/exit codes) and `cmd/voicegod`'s
+   `TestLint*` diagnostics tests (the full suites also run under `make test`);
+3. the nested external module `examples/external-engine` built and tested
+   offline (`GOPROXY=off GOSUMDB=off go build/test -mod=readonly ./...`), with
+   `replace voicego => ../..`; the binary is written to
+   `$(PLUGIN_CONTRACT_OUT)/voicego-engine-hello` (default
+   `build/plugin-contract`);
+4. `voicego-plugin check` (black-box go-plugin conformance) against that
+   binary, both with built-in defaults and with `--config
+   examples/external-engine/hello.toml`, after building the CLI into the same
+   scratch dir.
+
+The root module cache must already be warm (`go mod download`; CI does this in
+the `plugin-contract` job). The target is wired into `make gate` and wraps
+TMPDIR with `scripts/with_test_tmp.sh` so go-plugin temp dirs stay short and
+are cleaned on exit. Scratch binaries go under `build/plugin-contract/`
+(work-tree `build/`, ignored by git). Exit codes: `0` all checks passed, `1` a
+check failed, `2` usage/tool error. `make build` / `go build ./...` already
+includes `cmd/voicego-plugin`; it is not staged by `scripts/build_release.sh`
+or the release workflow (source-only in v2.2; release packaging unchanged).
+
+```bash
+make plugin-contract
+# manual equivalents:
+go test -count=1 -run '^TestPublicImportBoundary$' ./pkg/api/types
+(cd examples/external-engine && GOPROXY=off go build -o ../../build/plugin-contract/voicego-engine-hello . && GOPROXY=off go test -count=1 ./...)
+go run ./cmd/voicego-plugin check build/plugin-contract/voicego-engine-hello \
+    --config examples/external-engine/hello.toml
+```
+
 ## `check_vuln.sh` (`make vuln`)
 
 **Purpose.** Run `govulncheck` against the module build with a pinned tool
@@ -280,7 +320,10 @@ level so GitHub runner work-tree paths never push AF_UNIX test sockets over
 the 107-byte limit. Jobs: `build-vet-fmt` (`go mod download` before
 `go mod verify`, stub build, `CGO_ENABLED=0` build, vet, fmt-check,
 `make systemd-units`, `make clean-tmp-regression`), `test` (`make test` +
-`make race`, `GOMAXPROCS=6`), `ctest` (apt installs `pkg-config
+`make race`, `GOMAXPROCS=6`), `plugin-contract` (`go mod download`, then
+`make plugin-contract`: boundary scan, enginetest/CLI/lint tests, offline
+external nested module build/test, `voicego-plugin check` smoke), `ctest`
+(apt installs `pkg-config
 libespeak-dev libespeak-ng-dev librhvoice-dev libasound2-dev
 libjack-jackd2-dev libsamplerate0-dev`; `librhvoice-dev` is in Ubuntu
 multiverse, enabled by default on `ubuntu-latest` and present in jammy/noble/
