@@ -1,16 +1,17 @@
 # ADR-0002: Bounded per-triple priority queue, overflow and preemption semantics
 
-- **Status:** Accepted (implemented with Amendment 1)
+- **Status:** Accepted (implemented with Amendment 1; equal-priority preemption remains deferred per ADR-0009)
 - **Date:** 2026-12-19
 - **Deciders:** architect (proposal for orchestrator/owner approval)
 - **Supersedes:** None
-- **Related:** ADR-0001 (output sink ownership and arbiter); ADR-0006 (optional sink device events); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
+- **Related:** ADR-0001 (output sink ownership and arbiter); ADR-0006 (optional sink device events); ADR-0008 (PAUSE/RESUME worker/queue integration); ADR-0009 (BLOCK grouping and equal-priority preemption deferred to v2.3); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
 
 ## 0. Changelog
 
 - 2026-12-19 — Proposed. Fixes the effective queue bound, defines lane priority with aging, overflow behavior, per-triple preemption, STOP/CANCEL interaction, and the 225/701/702/703 ordering contract; records upstream speech-dispatcher `resolve_priorities` evidence and the intentional differences.
 - 2026-12-19 — Amendment 1 (§6): `STOP` is active-only and leaves queues intact; `CANCEL` is active + queued and retires the worker. Supersedes the old "STOP/CANCEL effect on queues" bullets and related rows; original text kept below for history.
 - 2026-12-20 — Accepted; implementation status recorded. The single bounded queue, aging, per-triple preemption, 225 barrier and scoped STOP/CANCEL (with Amendment 1) landed in `internal/dispatch`; see `docs/ARCHITECTURE_V2.md` "Dispatch queue and ordering status" and `docs/WIRE_DIVERGENCES.md` §3. Equal-priority `TEXT`/`NOTIFICATION` preemption remains gated on `BLOCK` grouping (G7, deferred). File/line anchors in §1 and §6 record the pre-implementation tree when those sections were written; the current implementation is in `internal/dispatch/{arbiter,arbiter_control,triple,dispatch}.go`.
+- 2026-12-20 — Amendment note (ADR-0009 / ADR-0008): §2.2's deferral of equal-priority `TEXT`/`NOTIFICATION` preemption stays in force for v2.2; ADR-0009 records the exact target contract for v2.3 (`Request.GroupID`, `BLOCK` gating, group-aware equal-priority preemption) and the required Amendment 2 to lift it. PAUSE/RESUME integration (ADR-0008, scheduled v2.2) adds a per-client pause gate in the worker and `PauseClient`/`ResumeClient`, but does not change the queue bound, lanes, aging, admission/225 ordering, strict-higher preemption, or Amendment 1 STOP/CANCEL semantics; paused active requests still occupy the active slot and remain subject to preemption/cancellation.
 
 ## 1. Context
 
