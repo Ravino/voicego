@@ -22,6 +22,10 @@ func TestParseLogLevel(t *testing.T) {
 	}{
 		{"debug", slog.LevelDebug},
 		{"DEBUG", slog.LevelDebug},
+		{"Debug", slog.LevelDebug},
+		{"  DeBuG  ", slog.LevelDebug},
+		{" warn ", slog.LevelWarn},
+		{"Warning", slog.LevelWarn},
 		{"warn", slog.LevelWarn},
 		{"WARN", slog.LevelWarn},
 		{"warning", slog.LevelWarn},
@@ -31,6 +35,7 @@ func TestParseLogLevel(t *testing.T) {
 		{"info", slog.LevelInfo},
 		{"INFO", slog.LevelInfo},
 		{"", slog.LevelInfo},
+		{"bogus", slog.LevelInfo},
 		{"trace", slog.LevelInfo},
 	}
 	for _, tc := range cases {
