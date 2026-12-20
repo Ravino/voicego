@@ -112,6 +112,10 @@ func (a *outputArbiter) handleRequest(req arbRequest) {
 		a.handleDrain(req)
 	case arbReqCancel:
 		a.handleCancel(req)
+	case arbReqPause:
+		a.handlePause(req)
+	case arbReqResume:
+		a.handleResume(req)
 	case arbReqRelease:
 		a.handleRelease(req)
 	case arbReqClose:
@@ -169,6 +173,8 @@ func (a *outputArbiter) handleDeviceEvent(ev apisink.Event) {
 	if a.active != nil && !a.active.terminalDone && !a.active.released {
 		l := a.active
 		l.revoked = true
+		l.paused = false
+		l.pauseApplied = false
 		l.closePreempted()
 		if l.cancel != nil {
 			l.cancel()
@@ -317,6 +323,10 @@ func (a *outputArbiter) handleWrite(req arbRequest) {
 		sendReply(req.reply, arbReply{err: context.Canceled})
 		return
 	}
+	if l.paused {
+		sendReply(req.reply, arbReply{err: errLeasePaused})
+		return
+	}
 	if a.stuck {
 		sendReply(req.reply, arbReply{err: ErrSinkStuck})
 		return
@@ -353,6 +363,10 @@ func (a *outputArbiter) handleDrain(req arbRequest) {
 		sendReply(req.reply, arbReply{err: errLeaseInvalid})
 		return
 	}
+	if l.paused {
+		sendReply(req.reply, arbReply{err: errLeasePaused})
+		return
+	}
 	if a.stuck {
 		sendReply(req.reply, arbReply{err: ErrSinkStuck})
 		return
@@ -382,6 +396,139 @@ func (a *outputArbiter) handleDrain(req arbRequest) {
 	a.opQueue = append(a.opQueue, op)
 }
 
+// handlePause implements Lease.Pause on the control goroutine (ADR-0008 §2.5).
+// A sink implementing PauseController gets an executor operation; any other
+// sink takes the host fallback (lease held, no sink call, reply nil). The
+// lease's paused flag is set immediately so a racing Write/Drain is rejected;
+// on context cancellation/revocation it is cleared without marking the handle
+// broken, while a genuine device error marks the handle broken.
+func (a *outputArbiter) handlePause(req arbRequest) {
+	l := req.lease
+	if l == nil || l.released || l.revoked || l != a.active || l.terminalDone || l.cancelled {
+		sendReply(req.reply, arbReply{err: errLeaseInvalid})
+		return
+	}
+	if l.paused {
+		sendReply(req.reply, arbReply{err: nil})
+		return
+	}
+	if a.stuck {
+		sendReply(req.reply, arbReply{err: ErrSinkStuck})
+		return
+	}
+	if err := l.ctx.Err(); err != nil {
+		sendReply(req.reply, arbReply{err: err})
+		return
+	}
+	if a.broken {
+		err := a.brokenCause
+		if err == nil {
+			err = errors.New("dispatch: sink handle broken")
+		}
+		sendReply(req.reply, arbReply{err: err})
+		return
+	}
+	if a.handle == nil {
+		sendReply(req.reply, arbReply{err: errLeaseInvalid})
+		return
+	}
+	if _, ok := a.handle.(apisink.PauseController); !ok {
+		// Host fallback: hold the lease, stop writing, no sink call.
+		l.paused = true
+		l.pauseApplied = false
+		sendReply(req.reply, arbReply{err: nil})
+		return
+	}
+	l.paused = true
+	l.pauseApplied = false
+	op := a.allocDeviceOp()
+	op.kind = execPause
+	op.handle = a.handle
+	op.lease = l
+	op.reply = req.reply
+	setLeaseOpCtx(op, req.ctx, l)
+	a.opQueue = append(a.opQueue, op)
+}
+
+// handleResume implements Lease.Resume (ADR-0008 §2.5). It validates the
+// active lease, clears l.paused, and only reaches the sink when a sink-level
+// pause was actually applied (host fallback resumes by clearing the flag).
+func (a *outputArbiter) handleResume(req arbRequest) {
+	l := req.lease
+	if l == nil || l.released || l.revoked || l != a.active || l.terminalDone || l.cancelled {
+		sendReply(req.reply, arbReply{err: errLeaseInvalid})
+		return
+	}
+	if !l.paused {
+		sendReply(req.reply, arbReply{err: nil})
+		return
+	}
+	if a.stuck {
+		sendReply(req.reply, arbReply{err: ErrSinkStuck})
+		return
+	}
+	if err := l.ctx.Err(); err != nil {
+		l.paused = false
+		sendReply(req.reply, arbReply{err: err})
+		return
+	}
+	if !l.pauseApplied {
+		l.paused = false
+		l.pauseApplied = false
+		sendReply(req.reply, arbReply{err: nil})
+		return
+	}
+	if a.broken {
+		l.paused = false
+		l.pauseApplied = false
+		err := a.brokenCause
+		if err == nil {
+			err = errors.New("dispatch: sink handle broken")
+		}
+		sendReply(req.reply, arbReply{err: err})
+		return
+	}
+	if a.handle == nil {
+		l.paused = false
+		l.pauseApplied = false
+		sendReply(req.reply, arbReply{err: errLeaseInvalid})
+		return
+	}
+	l.paused = false
+	op := a.allocDeviceOp()
+	op.kind = execResume
+	op.handle = a.handle
+	op.lease = l
+	op.reply = req.reply
+	setLeaseOpCtx(op, req.ctx, l)
+	a.opQueue = append(a.opQueue, op)
+}
+
+// setLeaseOpCtx builds the executor context for a Pause/Resume op: it honours
+// the caller context (fallback lease ctx) and also cancels when the lease ctx
+// itself is cancelled (preemption/STOP/shutdown), so the device-op wedge timer
+// observes both edges. Both are the same context on the worker path, in which
+// case no child context is allocated.
+func setLeaseOpCtx(op *deviceOp, caller context.Context, l *sinkLease) {
+	base := caller
+	if base == nil {
+		base = l.ctx
+	}
+	if l.ctx == nil || base == l.ctx {
+		op.ctx = base
+		return
+	}
+	ctx, cancel := context.WithCancel(base)
+	stopAfter := context.AfterFunc(l.ctx, cancel)
+	op.ctx = ctx
+	op.ctxCancel = func() {
+		if stopAfter != nil {
+			stopAfter()
+		}
+		cancel()
+	}
+}
+
 func (a *outputArbiter) handleCancel(req arbRequest) {
 	l := req.lease
 	if l == nil {
@@ -389,6 +536,8 @@ func (a *outputArbiter) handleCancel(req arbRequest) {
 		return
 	}
 	if l.cancelled || l.revoked {
+		l.paused = false
+		l.pauseApplied = false
 		sendReply(req.reply, arbReply{err: nil})
 		return
 	}
@@ -400,6 +549,11 @@ func (a *outputArbiter) handleCancel(req arbRequest) {
 		sendReply(req.reply, arbReply{err: errLeaseInvalid})
 		return
 	}
+	// Cancel is always accepted while paused and clears the lease's pause
+	// state; the execCancel op is queued in FIFO order after any in-flight
+	// Pause, so the sink's Cancel clears its paused state too.
+	l.paused = false
+	l.pauseApplied = false
 	if a.handle == nil {
 		sendReply(req.reply, arbReply{err: nil})
 		return
@@ -428,6 +582,8 @@ func (a *outputArbiter) handleRelease(req arbRequest) {
 	// Sample optional device health off the hot Write path on lease release.
 	a.sampleUnderrunsLocked()
 	l.released = true
+	l.paused = false
+	l.pauseApplied = false
 	if l.revoked {
 		return
 	}
@@ -475,6 +631,11 @@ func (a *outputArbiter) handleWedgeTimeout() {
 		return
 	}
 	a.wedgeArmed = false
+	if a.curOp != nil && a.curOp.lease != nil &&
+		(a.curOp.kind == execPause || a.curOp.kind == execResume) {
+		a.curOp.lease.paused = false
+		a.curOp.lease.pauseApplied = false
+	}
 	if !a.stuck {
 		a.stuck = true
 		a.opStuck = true
@@ -494,6 +655,10 @@ func (a *outputArbiter) handleWedgeTimeout() {
 	for _, op := range a.opQueue {
 		if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
 			sendReply(op.reply, arbReply{err: ErrSinkStuck})
+		}
+		if op.lease != nil && (op.kind == execPause || op.kind == execResume) {
+			op.lease.paused = false
+			op.lease.pauseApplied = false
 		}
 		if op.kind == execClose && op.onClose != nil {
 			// The executor is wedged; this queued discarded-close can no
@@ -585,11 +750,38 @@ func (a *outputArbiter) completeDeviceOp(op *deviceOp, err error) {
 		if l := op.lease; l != nil {
 			l.terminalDone = true
 			l.cancelled = true
+			l.paused = false
+			l.pauseApplied = false
 			if op.internal {
 				l.cancelQueued = false
 				a.metrics.SinkResidualCancel()
 			}
 			if err != nil {
+				a.markHandleBrokenLocked(err)
+			}
+		}
+		replyIfUnanswered()
+	case execPause:
+		if l := op.lease; l != nil {
+			if err == nil && !l.revoked && !l.cancelled {
+				l.paused = true
+				l.pauseApplied = true
+			} else {
+				l.paused = false
+				l.pauseApplied = false
+				if err == nil {
+					err = context.Canceled
+				}
+				if !isCtxCancel(err) && !l.revoked && !l.cancelled {
+					a.markHandleBrokenLocked(err)
+				}
+			}
+		}
+		replyIfUnanswered()
+	case execResume:
+		if l := op.lease; l != nil {
+			l.pauseApplied = false
+			if err != nil && !isCtxCancel(err) && !l.revoked && !l.cancelled {
 				a.markHandleBrokenLocked(err)
 			}
 		}
@@ -616,6 +808,10 @@ func (a *outputArbiter) pumpDeviceOps() {
 				if !op.lease.revoked {
 					err = errLeaseInvalid
 				}
+				if op.lease.paused && (op.kind == execPause || op.kind == execResume) {
+					op.lease.paused = false
+					op.lease.pauseApplied = false
+				}
 				if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
 					sendReply(op.reply, arbReply{err: err})
 				}
@@ -625,7 +821,12 @@ func (a *outputArbiter) pumpDeviceOps() {
 				a.releaseDeviceOp(op)
 				continue
 			}
-			if (op.kind == execWrite || op.kind == execDrain) && op.ctx != nil && op.ctx.Err() != nil {
+			if (op.kind == execWrite || op.kind == execDrain || op.kind == execPause || op.kind == execResume) &&
+				op.ctx != nil && op.ctx.Err() != nil {
+				if op.kind == execPause || op.kind == execResume {
+					op.lease.paused = false
+					op.lease.pauseApplied = false
+				}
 				if op.reply != nil && atomic.CompareAndSwapInt32(&op.replied, 0, 1) {
 					sendReply(op.reply, arbReply{err: op.ctx.Err()})
 				}
@@ -694,6 +895,8 @@ func (a *outputArbiter) advanceBarrier() bool {
 }
 
 func (a *outputArbiter) queueResidualCancel(l *sinkLease) {
+	l.paused = false
+	l.pauseApplied = false
 	h := a.handle
 	if h == nil || a.broken {
 		// Device already gone/broken: never call into the dead backend; let
@@ -720,7 +923,8 @@ func (a *outputArbiter) rejectQueuedLeaseOps(l *sinkLease) {
 	}
 	kept := a.opQueue[:0]
 	for _, op := range a.opQueue {
-		if op.lease == l && !op.internal && (op.kind == execWrite || op.kind == execDrain) {
+		if op.lease == l && !op.internal &&
+			(op.kind == execWrite || op.kind == execDrain || op.kind == execPause || op.kind == execResume) {
 			if op.ctxCancel != nil {
 				op.ctxCancel()
 			}
@@ -743,6 +947,8 @@ func (a *outputArbiter) initiatePreempt(l *sinkLease) {
 		return
 	}
 	l.revoked = true
+	l.paused = false
+	l.pauseApplied = false
 	l.closePreempted()
 	l.cancel()
 	a.metrics.PreemptionActive()
