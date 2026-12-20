@@ -598,8 +598,9 @@ func TestSession_BlockBeginEnd(t *testing.T) {
 	waitClosed(t, done, time.Second)
 }
 
-// TestSession_PauseResumeStubs: PAUSE/RESUME ack but are wire-level no-ops.
-func TestSession_PauseResumeStubs(t *testing.T) {
+// TestSession_PauseResumeAcks: PAUSE/RESUME acknowledge 211/212 immediately
+// (the real pause-state, events and ordering tests live in pause_test.go).
+func TestSession_PauseResumeAcks(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
 	done := f.startSessionLoop()
 	frames := f.readFrames(t.Context())
