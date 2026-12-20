@@ -82,8 +82,13 @@ volume = 0
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [engines] — engine-plugin orchestration.
-# plugin_dir is prepended to the FHS search order (/usr/libexec/voicego,
-# /usr/local/libexec/voicego). All four plugins ship enabled.
+# plugin_dir is OPTIONAL; when set it is prepended to the search path. The
+# full discovery order (first match by <name> wins) is: plugin_dir (if set),
+# per-user $XDG_DATA_HOME/voicego/plugins (fallback
+# $HOME/.local/share/voicego/plugins, skipped if unresolvable),
+# /usr/local/libexec/voicego, then /usr/libexec/voicego. Each entry's `config`
+# path is also OPTIONAL (empty = omit VOICEGO_PLUGIN_CONFIG, plugin uses its
+# built-in defaults). All four plugins ship enabled.
 # ─────────────────────────────────────────────────────────────────────────────
 [engines]
 plugin_dir = "/usr/libexec/voicego"
@@ -97,8 +102,9 @@ config = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"
 
 # rhvoice — Russian-native + extended voice variety (~5 ms steady, ~192 ms
-# cold after spawn). Requires librhvoice5 (which pulls the distro's matching
-# librhvoice-core4/-core7/-core10) and at least one rhvoice-* voice package;
+# cold load paid at boot via the eager-engine warmup). Requires librhvoice5
+# (which pulls the distro's matching librhvoice-core4/-core7/-core10) and at
+# least one rhvoice-* voice package;
 # unavailable installs are excluded.
 [[engines.engine]]
 name = "rhvoice"
