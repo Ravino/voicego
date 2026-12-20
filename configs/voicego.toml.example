@@ -132,9 +132,17 @@ volume = 0
 # ─────────────────────────────────────────────────────────────────────────────
 # [engines] — engine-plugin orchestration (SPEC_V2 §5.1, Phase 4.11 final shape).
 #
-# plugin_dir is PREPENDED to the FHS search order (/usr/libexec/voicego,
-# /usr/local/libexec/voicego). The supervisor (internal/plugin) discovers each
-# entry by finding "voicego-engine-<name>" on the resolved search path.
+# plugin_dir is OPTIONAL; when set it is PREPENDED to the search path. The
+# full discovery order (first match by <name> wins) is:
+#   1. plugin_dir (if set)
+#   2. per-user dir: $XDG_DATA_HOME/voicego/plugins
+#      (fallback $HOME/.local/share/voicego/plugins; skipped if unresolvable)
+#   3. /usr/local/libexec/voicego
+#   4. /usr/libexec/voicego
+# The supervisor (internal/plugin) discovers each entry by finding
+# "voicego-engine-<name>" on the resolved search path. An entry's `config`
+# path is also OPTIONAL: when empty the host omits VOICEGO_PLUGIN_CONFIG and
+# the plugin uses its built-in defaults.
 # ─────────────────────────────────────────────────────────────────────────────
 [engines]
 plugin_dir = "/usr/libexec/voicego"
