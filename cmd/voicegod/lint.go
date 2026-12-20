@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"regexp"
@@ -43,10 +44,17 @@ var catalogLanguageRE = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$`
 //
 // Caller exits 0 on nil error, 1 on any returned error.
 func lintConfig(cfgPath string) error {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelWarn,
+	return lintConfigWithLogger(cfgPath, newLintLogger(os.Stderr))
+}
+
+// newLintLogger builds the CLI lint logger. INFO is required because lint
+// reports the filtered "auto" output sink candidate order per auto source at
+// INFO (docs/CONFIG.md, docs/PLUGIN_CONTRACT.md); WARN and above stay as
+// diagnostics.
+func newLintLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
 	}))
-	return lintConfigWithLogger(cfgPath, logger)
 }
 
 // lintConfigWithLogger is the testable lint entry point with an injectable
@@ -139,6 +147,7 @@ func lintConfigWithLogger(cfgPath string, logger *slog.Logger) error {
 	// configured name to be an enabled [[engines.engine]] entry).
 	_ = resolveEffectiveDefaultEngine(loaded.Root.Defaults.Engine, supervisor, logger)
 
+	lintReportAutoOutputModules(loaded, logger)
 	issues = append(issues, lintCheckCatalogs(supervisor, logger)...)
 	issues = append(issues, lintCheckGlobalDefaults(loaded)...)
 
@@ -357,19 +366,60 @@ func lintCheckGlobalDefaults(loaded *config.Loaded) []string {
 	}
 
 	if want := loaded.Root.Defaults.OutputModule; want != "" {
-		found := false
-		for _, oc := range loaded.Outputs {
-			if oc.Name == want {
-				found = true
-				break
+		if want == config.OutputModuleAuto {
+			if len(loaded.Outputs) == 0 {
+				issues = append(issues, "[defaults].output_module=\"auto\" requires at least one loaded [[include.output]] sink")
 			}
-		}
-		if !found {
-			issues = append(issues, fmt.Sprintf(
-				"[defaults].output_module=%q does not match any loaded [[include.output]] sink",
-				want))
+		} else {
+			found := false
+			for _, oc := range loaded.Outputs {
+				if oc.Name == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				issues = append(issues, fmt.Sprintf(
+					"[defaults].output_module=%q does not match any loaded [[include.output]] sink",
+					want))
+			}
 		}
 	}
 
 	return issues
+}
+
+// lintReportAutoOutputModules logs the filtered auto candidate order for
+// [defaults].output_module = "auto" and every enabled engine override "auto".
+// Lint never probes audio (schema/name checks only).
+func lintReportAutoOutputModules(loaded *config.Loaded, logger *slog.Logger) {
+	if loaded == nil {
+		return
+	}
+	loadedNames := make(map[string]struct{}, len(loaded.Outputs))
+	for _, oc := range loaded.Outputs {
+		if oc.Name != "" {
+			loadedNames[oc.Name] = struct{}{}
+		}
+	}
+	candidates := make([]string, 0, 4)
+	for _, name := range []string{"pipewire", "alsa", "jack2", "null"} {
+		if _, ok := loadedNames[name]; ok {
+			candidates = append(candidates, name)
+		}
+	}
+	logAuto := func(source, spec string) {
+		if spec != config.OutputModuleAuto {
+			return
+		}
+		logger.Info("voicegod --lint: output_module auto candidates",
+			slog.String("source", source),
+			slog.Any("candidates", candidates))
+	}
+	logAuto("defaults", loaded.Root.Defaults.OutputModule)
+	for _, ec := range loaded.Root.Engines.Engine {
+		if ec.Enabled {
+			logAuto("engine:"+ec.Name, ec.OutputModule)
+		}
+	}
 }
