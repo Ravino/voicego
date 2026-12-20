@@ -21,7 +21,10 @@ package pipewire
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/raw.h>
-#include <spa/param/audio/raw-utils.h>
+// format-utils.h provides spa_format_audio_raw_build/parse in both SPA 0.2
+// (PipeWire 0.3.x, where raw-utils.h does not exist) and 1.x (where it
+// includes raw-utils.h). Do not include raw-utils.h directly.
+#include <spa/param/audio/format-utils.h>
 #include <spa/buffer/buffer.h>
 #include <spa/utils/dict.h>
 #include <spa/utils/hook.h>
