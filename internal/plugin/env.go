@@ -6,6 +6,17 @@ import (
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
+// Logging environment contract passed by the host to every engine plugin
+// alongside VOICEGO_PLUGIN_CONFIG. The names are mirrored in
+// pkg/sdk/engine (LoggerFromEnv) and must stay identical.
+const (
+	PluginLogLevelEnv  = "VOICEGO_PLUGIN_LOG_LEVEL"
+	PluginLogFormatEnv = "VOICEGO_PLUGIN_LOG_FORMAT"
+
+	PluginLogLevelDefault  = "info"
+	PluginLogFormatDefault = "text"
+)
+
 // sanitizedEnv returns base with systemd/activation variables, host
 // go-plugin handshake overrides and VOICEGO_ENGINE_* control variables stripped,
 // then appends extra (the plugin magic cookie and, when the engine config is
@@ -40,6 +51,8 @@ var strippedEnvKeys = map[string]bool{
 	"VOICEGO_DAEMONIZED":     true,
 	enginev1.MagicCookieKey:  true,
 	enginev1.PluginConfigEnv: true,
+	PluginLogLevelEnv:        true,
+	PluginLogFormatEnv:       true,
 }
 
 func isStrippedEnvKey(key string) bool {
