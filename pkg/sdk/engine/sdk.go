@@ -8,9 +8,10 @@
 // The SDK owns: the magic-cookie + ProtocolVersion handshake config (single-
 // sourced from pkg/api/engine/v1 so it can never drift from the host), reading
 // and delivering the VOICEGO_PLUGIN_CONFIG path/bytes to the impl before serve
-// (SPEC_V2 §4.6), serving the gRPC EngineService, signal handling + clean
-// shutdown, the dev-only --standalone mode (§9.2), and the debug-build gRPC
-// reflection (§9.1, build tag debug_grpc).
+// (SPEC_V2 §4.6), serving the gRPC EngineService with panic-recovery and
+// error-normalisation interceptors, signal handling + clean shutdown, the
+// dev-only standalone mode (VOICEGO_ENGINE_STANDALONE env or WithStandalone,
+// §9.2), and the debug-build gRPC reflection (§9.1, build tag debug_grpc).
 //
 // Two ways to author a plugin:
 //
@@ -42,16 +43,19 @@ import (
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
-// Version is the SDK semver (SPEC_V2 §4.5). It tracks the engine contract this
-// SDK targets and is reported to the host as EngineInfo.sdk_version for
-// diagnostics. It is NOT used in version negotiation.
-const Version = "1.0.0"
+// Version is the SDK semver (ADR-0007 §2.3). SDK MAJOR matches protocol MAJOR
+// (1); SDK MINOR tracks the protocol minor targeted plus additive Go API; SDK
+// PATCH is bug fixes. It is reported to the host as EngineInfo.sdk_version for
+// diagnostics only and is NOT used in version negotiation.
+const Version = "1.2.0"
 
 // StandaloneEnv, when set to a non-empty value in the plugin's env, puts Serve
 // into the dev-only standalone mode (SPEC_V2 §9.2): the magic-cookie gate is
 // skipped and the server binds a known local address so a developer can drive
-// it with grpcurl. Equivalent to the --standalone flag. Standalone mode logs a
-// loud warning and is never used in the packaged service path.
+// it with grpcurl. Equivalent to WithStandalone. The SDK does NOT parse a
+// --standalone CLI flag; a plugin that wants one must pass WithStandalone(addr)
+// itself (the in-tree stub does). Standalone mode logs a loud warning and is
+// never used in the packaged service path.
 const StandaloneEnv = "VOICEGO_ENGINE_STANDALONE"
 
 // configEnv is the env var by which the host hands a plugin its own config path
@@ -95,15 +99,18 @@ func WithStandalone(addr string) Option {
 const defaultStandaloneAddr = "127.0.0.1:7700"
 
 // ErrNoConfig is returned by ConfigPath when VOICEGO_PLUGIN_CONFIG is unset.
-// The SDK does NOT treat an unset/missing config as fatal on its own (some
-// engines have sane defaults); surfacing init failure is the impl's job, via a
+// The host omits VOICEGO_PLUGIN_CONFIG when [[engines.engine]].config is empty
+// (ADR-0007 §2.6), so a plugin with optional config should treat ErrNoConfig as
+// "use built-in defaults". The SDK does NOT treat an unset/missing config as
+// fatal on its own; surfacing init failure is the impl's job, via a
 // handshake/GetInfo/Validate failure (SPEC_V2 §4.6 step 4).
 var ErrNoConfig = errors.New("enginesdk: VOICEGO_PLUGIN_CONFIG is not set")
 
 // ConfigPath returns the path the host handed this plugin via
 // VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6). It does NOT read or parse the file —
 // voicegod never opens it and the SDK keeps that property; the plugin owns its
-// config schema entirely (§5.2). Returns ErrNoConfig if unset.
+// config schema entirely (§5.2). Returns ErrNoConfig if unset (including when
+// the host omits the variable for a config-less [[engines.engine]] entry).
 //
 // A plugin's init (load data files, init the TTS lib) should run BEFORE Serve so
 // an init failure prevents the handshake from ever completing (the process
@@ -162,6 +169,12 @@ func Serve(impl enginev1.EngineServiceServer, opts ...Option) {
 		fn(o)
 	}
 
+	// Inject the Serve logger into an Adapt wrapper so recovered RPC panics are
+	// logged through the configured logger.
+	if a, ok := impl.(*adapter); ok {
+		a.logger = o.logger
+	}
+
 	if o.standalone {
 		serveStandalone(impl, o)
 		return
@@ -176,7 +189,7 @@ func Serve(impl enginev1.EngineServiceServer, opts ...Option) {
 			enginev1.PluginName: &enginev1.GRPCPlugin{Impl: impl},
 		},
 		GRPCServer: func(serverOpts []grpc.ServerOption) *grpc.Server {
-			s := grpc.NewServer(serverOpts...)
+			s := grpc.NewServer(serverOptions(serverOpts, o.logger)...)
 			registerReflection(s) // no-op unless built with -tags debug_grpc (§9.1)
 			return s
 		},
@@ -198,7 +211,7 @@ func serveStandalone(impl enginev1.EngineServiceServer, o *options) {
 		os.Exit(1)
 	}
 
-	s := grpc.NewServer()
+	s := grpc.NewServer(serverOptions(nil, o.logger)...)
 	enginev1.RegisterEngineServiceServer(s, impl)
 	registerReflection(s)
 
