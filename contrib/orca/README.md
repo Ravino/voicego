@@ -106,14 +106,15 @@ talk to VoiceGo over `SPEECHD_ADDRESS` once autospawn is disabled
 (`DisableAutoSpawn` or `SPEECHD_CMD=/bin/false`). That path works for basic
 speech and SSML marks; the remaining wire differences are listed in
 [`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md) (for example,
-notifications default off, `BLOCK` is ack-only/deferred to v2.3, and full
+notifications default off, `BLOCK` is ack-only/deferred after v2.3, and full
 `HISTORY` is unimplemented; behavioural `PAUSE`/`RESUME` is implemented in
 v2.2).
 
 ## Known limitations
 
-- **No native PipeWire/Pulse sink.** The available sinks are `alsa`, `jack2`
-  and `null`. On a PipeWire desktop use
+- **No native Pulse sink.** v2.3 adds the in-process native `pipewire` sink;
+  the available sinks are `pipewire`, `alsa`, `jack2` and `null`. On a PipeWire
+  desktop use the native `pipewire` sink or
   [`configs/outputs/alsa-pipewire.toml`](../../configs/outputs/alsa-pipewire.toml)
   (`device = "pipewire"` through `pipewire-alsa`) to follow the WirePlumber
   default sink; see [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md) §4 for
@@ -123,7 +124,7 @@ v2.2).
   covered by the raw-frame and libspeechd conformance tests.
 - **Deferred SSIP feature** (not required for basic Orca speech, and shared
   with stock clients): `BLOCK` grouping (`332` gating) remains ack-only
-  (`260`/`261`) in v2.2 and is deferred to v2.3 (ADR-0009); full `HISTORY` is
+  (`260`/`261`) and is deferred after v2.3 (ADR-0009); full `HISTORY` is
   unimplemented (only `HISTORY GET CLIENT_ID`). Behavioural `PAUSE`/`RESUME`
   (`211`/`212`, notification-gated `704`/`705`, scoped) is implemented in v2.2
   (ADR-0008); a paused active utterance keeps the output lease until it

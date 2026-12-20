@@ -48,6 +48,10 @@ authentication. See `PLUGIN_CONTRACT.md` §5.
 links the synthesis lib. `make verify-ldd` enforces this — adding a new engine
 adds one more row to the ldd matrix; voicegod's row stays zero.
 
+The host also appends the engine logging environment contract
+(`VOICEGO_PLUGIN_LOG_LEVEL` / `VOICEGO_PLUGIN_LOG_FORMAT`) after stripping any
+ambient values; see §8c.
+
 ---
 
 ## 2. The seven RPCs
@@ -353,6 +357,50 @@ New optional plugin TOML keys (espeak-ng and classic espeak):
 (0..100, default 50), `sound_icons_dir` (default empty; `<dir>/<name>.wav|.ogg`
 enables `<audio>` for SOUND_ICON, otherwise the name is spoken). Existing
 `punctuation`/`capitals` remain the defaults when the client does not SET.
+
+---
+
+## 8c. Logging — host-owned sink, engine-owned lines
+
+Engine logging is part of the spawn environment contract (normative text in
+`PLUGIN_CONTRACT.md` §2.3). The host strips ambient
+`VOICEGO_PLUGIN_LOG_LEVEL` / `VOICEGO_PLUGIN_LOG_FORMAT` from the child
+environment and appends explicit values derived from `[server].log_level` and
+`[server].log_format`:
+
+| Variable | Accepted values | Default | Mirrors |
+|---|---|---|---|
+| `VOICEGO_PLUGIN_LOG_LEVEL` | `debug` / `info` / `warn` / `error` (`warning` as `warn`; unknown → `info`) | `info` | `[server].log_level` |
+| `VOICEGO_PLUGIN_LOG_FORMAT` | `text` / `json` (unknown → `text`) | `text` | `[server].log_format` |
+
+- **Build the logger before `Serve`.** In `main`, call
+  `logger := enginesdk.LoggerFromEnv("<component>")` before
+  `enginesdk.Serve` (go-plugin redirects `os.Stderr` while serving), use it
+  for config/init diagnostics, pass it into the engine, and pass
+  `enginesdk.WithLogger(logger)` to `Serve` so SDK diagnostics share the
+  level, format and `component` attribute. Raw Route A plugins may read the
+  env vars directly. `LoggerFromEnv` writes to the real stderr captured at
+  call time and falls back safely to `info` / `text`.
+- **Respect the level.** Engines should honour `VOICEGO_PLUGIN_LOG_LEVEL` and
+  keep debug logging for diagnosis (the shipped plugins do this via the logger
+  they receive). The host relay also drops DEBUG records whenever the host
+  level is above debug, so a noisy engine cannot flood normal logs.
+- **The host owns stderr.** Each plugin's stderr is drained by the host relay
+  and emitted once into host `slog` with `engine=<name>` attribution and the
+  parsed level: JSON log records, `slog` text (`level=INFO` …) and hclog text
+  (`[INFO]` …) are recognised; free-form lines become ERROR if they contain
+  error/fatal/panic, otherwise INFO. There is no duplicate path through
+  go-plugin. Each line is bounded to 4096 bytes and truncated with
+  `...(truncated)` while the rest is drained, so an engine cannot wedge on a
+  full pipe.
+- **Do not log speech or secrets.** Never log raw utterance text, client names
+  or credentials; log `text_len`, IDs, voice/language and error summaries. The
+  SDK's `Adapt` debug breadcrumbs already follow this rule (`text_len` only).
+- **Host-side destination and rotation.** Engine logs land wherever the host
+  logger writes: stderr/journald by default, or the rotating
+  `[server].log_file` when configured (`log_rotate_mb` / `log_rotate_keep`).
+  Engines must write to stderr/the SDK logger and must never open or rotate
+  the daemon's log file.
 
 ---
 

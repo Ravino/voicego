@@ -37,12 +37,16 @@ written:
     (documented limitation). See `SSIP_VERBS.md` and
     `docs/WIRE_DIVERGENCES.md`.
   - **Still deferred:** `BLOCK` grouping and `332` in-block errors (G7;
-    ack-only `260`/`261` replies, deferred to v2.3 per ADR-0009) and full
+    ack-only `260`/`261` replies, still deferred after v2.3 per ADR-0009) and full
     `HISTORY` (only minimal `HISTORY GET CLIENT_ID` is implemented). See
     `SSIP_VERBS.md` and `docs/WIRE_DIVERGENCES.md`.
-  - **Audio:** F32LE accepted end-to-end by the ALSA/JACK sink adapters
-    (normalised to S16LE internally; `achieved` remains S16LE); startup sink
-    prewarm opens at the default engine's advertised default format when mono.
+  - **Audio:** F32LE accepted end-to-end by the ALSA/JACK/PipeWire sink
+    adapters (normalised to S16LE internally; `achieved` remains S16LE);
+    startup sink prewarm opens at the default engine's advertised default
+    format when mono over its resolved sink route. v2.3 adds the in-process
+    native `pipewire` sink and config-only sink selection (`output_module`
+    override/`"auto"`); SSIP `SET OUTPUT_MODULE` remains engine-only (ADR-0010,
+    ADR-0011).
 - **Dispatch/sink/supervision:** bounded per-triple queue with aging and
   preemption (ADR-0002); per-module Output Arbiter, sink diagnostics and
   optional device events (ADR-0001, ADR-0006); plugin process lifecycle and
@@ -974,12 +978,16 @@ config schema.
 semantics:
 
 - `[defaults].engine` selects the default **engine plugin** (the synthesizer).
-- `[defaults].output_module` selects the default **sink** (ALSA/JACK, in-process).
+- `[defaults].output_module` selects the default **sink** (in-process
+  `pipewire`/`alsa`/`jack2`/`null`, or `"auto"`; v2.3).
 - `SET OUTPUT_MODULE` on the wire selects the **engine plugin** for a session
   (D1: `OUTPUT_MODULE` == sd module == synthesizer == our engine plugin) — this
-  is FROZEN and unchanged. The sink is chosen separately (per D1, the sink is a
-  single global sink; engines may carry an `output_module` override field as
-  Phase 1/2 allowed, but D6 single-global-sink governs at runtime).
+  is FROZEN and unchanged. The sink is chosen separately by configuration only
+  (internal request pin > enabled per-engine `[[engines.engine]].output_module`
+  override > `[defaults].output_module`; `"auto"` tries loaded sinks in the
+  fixed order `pipewire -> alsa -> jack2 -> null` with sticky fallback). D6's
+  single-handle-per-loaded-module rule still holds, while multiple sink modules
+  may be loaded; no SSIP verb selects a sink.
 
 The Phase 1/2 `[[include.speech]]` mechanism (which pointed at in-process engine
 config files) is **replaced** by `[engines]` + `[[engines.engine]]` entries,
@@ -997,9 +1005,12 @@ The current root schema (see `docs/CONFIG.md` for the full reference and
 [server]
 # socket is legacy; [transports.*] is authoritative when present
 log_level = "info"
+log_format = "text"                     # "text" (default) | "json"
 queue_size = 64
 sink_open_timeout_ms = 1500
-pprof_addr = ""
+pprof_addr = ""                         # debug HTTP server (disabled when empty)
+metrics_addr = ""                       # dedicated Prometheus /metrics (disabled when empty)
+metrics_cache_ms = 1000                 # /metrics cache TTL ms; 0 disables caching (0..60000)
 metrics_interval = "60s"
 sink_prewarm = true
 sink_prewarm_rate_hz = 22050
@@ -1022,6 +1033,7 @@ reply_code_profile = "upstream"        # "legacy" keeps the historical 4xx famil
 max_connections = 1000
 max_connections_per_client = 10
 max_frame_size = 1048576
+max_data_bytes = 4194304          # text SPEAK body cap; >= max_frame_size, <= 16 MiB
 
 [defaults]
 engine = "espeak-ng"
@@ -1039,6 +1051,7 @@ enabled  = true
 load     = "eager"                      # default
 config   = "/etc/voicego/engines/espeak-ng.toml"  # optional; readability checked when set
 validate = "warn"                       # "warn" (exclude failing engine) | "strict" (boot-fatal eager failures)
+output_module = "auto"                  # optional sink override: loaded sink or "auto" (v2.3)
 
 [[engines.engine]]
 name    = "rhvoice"
@@ -1066,6 +1079,7 @@ set voicegod understands per engine):
 | `load` | `"eager"` (default) — spawn + validate at boot; `"lazy"` — register at boot, spawn on first use (§3, R4). |
 | `config` | optional path to the plugin's OWN config file. voicegod passes a non-empty path to the plugin via `VOICEGO_PLUGIN_CONFIG` (§4.6), **never parses it**, and when set checks only that it is a readable regular file. Omitted/empty means no config env and the plugin supplies its defaults. |
 | `validate` | `"warn"` (default) or `"strict"`. **v2.2 update:** both are wired. `warn` excludes a failing engine and continues; `strict` makes eager boot failures (including missing binaries) fatal at boot, while a lazy first-spawn failure logs ERROR and fails that SPEAK without taking the daemon down. Lazy specs are checked for binary discovery at boot (missing binary is fatal under strict); enabled entries' non-empty `config` paths are checked for readability by root-config validation regardless of policy. Zero available engines is always fatal. |
+| `output_module` | optional sink override (v2.3): a loaded `[[include.output]]` sink name or `"auto"` (fixed order `pipewire -> alsa -> jack2 -> null` among loaded sinks). Empty inherits `[defaults].output_module`. Validated for all entries (including disabled ones); the value lives in the root config because voicegod never opens the plugin's own TOML. Per-request sink precedence is internal request pin > this engine override > `[defaults].output_module`. |
 
 The cascade policy defaults to **warn-and-exclude** (D-V2-3, §12): a plugin
 that fails `Validate`/handshake is excluded + logged, the rest serve —
@@ -1077,8 +1091,16 @@ ZERO engines end up available** (voicegod cannot start with no engine).
 > semantics (`TRANSPORTS.md`, `MTLS_SETUP.md`, `docs/CONFIG.md`). The legacy
 > `[server].socket` synthesises an enabled `transports.unix` only when no
 > `[transports.*]` section is loaded. Sinks are selected by
-> `[defaults].output_module` + `[[include.output]]` (there is no `[sink]`
-> table in the current schema). Unknown root keys are rejected at load.
+> `[defaults].output_module` and per-engine `[[engines.engine]].output_module`
+> (loaded sink name or `"auto"`) + `[[include.output]]` (there is no `[sink]`
+> table in the current schema). **v2.3 update:** the per-engine override is now
+> wired; D6's single-handle-per-module rule still holds (one arbiter/handle per
+> loaded module), while multiple loaded sink modules are allowed and `"auto"`
+> falls back across them (`pipewire -> alsa -> jack2 -> null`) on boot-probe or
+> open/acquire failure. SSIP `SET OUTPUT_MODULE` still selects the engine only
+> (frozen D1); no SSIP verb selects a sink. `[ssip.limits].max_data_bytes` caps
+> the total decoded size of one text `SPEAK` data block (default 4 MiB, ceiling
+> 16 MiB, `>= max_frame_size`). Unknown root keys are rejected at load.
 
 ### 5.2 Responsibility split (who parses what)
 
@@ -1122,8 +1144,11 @@ Preserves SPEC §7.4 intent over the plugin boundary:
   FATAL (D-V2-3). If `[defaults].engine` is **lazy**, it is validated on first
   use (§3), so boot cannot pre-confirm it — voicegod logs that the default engine
   is lazy and will be validated on first SPEAK.
-- `[defaults].output_module` must resolve to a loaded in-process sink → else
-  fatal (unchanged).
+- `[defaults].output_module` must resolve to a loaded in-process sink or
+  `"auto"` (which requires at least one loaded output) → else fatal. Every
+  non-empty `[[engines.engine]].output_module` (enabled or disabled) and legacy
+  `[[include.speech]].output_module` is validated against the same loaded sink
+  set (v2.3).
 - `[defaults].voice`/`language`: validated against the default engine's cascaded
   catalog **only when that engine is eager** (its catalog exists at boot). For a
   **lazy** default engine the catalog is not yet known, so this check defers to
@@ -1401,9 +1426,9 @@ defaults via `[ssip] reply_code_profile`, notifications default off, scoped
 `STOP`/`CANCEL`, and minor-2 engine parameters). **v2.2:** behavioural
 `PAUSE`/`RESUME` (`211`/`212`, `704`/`705`, notification-gated) is implemented
 (ADR-0008); a paused active lease continues to hold the output module until
-stop/cancel/completion. `BLOCK` remains ack-only (`260`/`261`) deferred to
-v2.3 (ADR-0009), and `HISTORY` is minimal (`HISTORY GET CLIENT_ID` only).
-F32LE is accepted end-to-end by the ALSA/JACK sink adapters. A per-engine crash
+stop/cancel/completion. `BLOCK` remains ack-only (`260`/`261`), still deferred
+after v2.3 (ADR-0009), and `HISTORY` is minimal (`HISTORY GET CLIENT_ID` only).
+F32LE is accepted end-to-end by the ALSA/JACK/PipeWire sink adapters. A per-engine crash
 now degrades to "that engine unavailable" instead of taking down the server
 (improvement, §6). Restarts do not migrate live connections or in-flight speech
 (ADR-0005).

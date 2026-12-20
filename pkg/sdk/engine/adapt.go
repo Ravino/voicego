@@ -2,8 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	enginev1 "voicego/pkg/api/engine/v1"
@@ -130,23 +134,79 @@ func (a *adapter) Synthesize(req *enginev1.SynthRequest, stream enginev1.EngineS
 		err = normalizeRPCError(err)
 	}()
 	ctx := stream.Context()
+	log := a.log()
+	utteranceID := req.GetUtteranceId()
+	// Diagnostic breadcrumbs at DEBUG only; never log raw speech text (only
+	// its length) and keep fields bounded. At info/warn/error the engine logger
+	// filters these out (LoggerFromEnv matches the host level).
+	log.Debug("engine synthesize start",
+		"utterance_id", utteranceID,
+		"voice", req.GetVoice(),
+		"language", req.GetLanguage(),
+		"text_len", len(req.GetText()))
+	start := time.Now()
+	var seq int64
+	var chunks int
+	var pcmBytes int64
 	// The chunker forwards each formed chunk onto the gRPC stream. SendMsg
 	// surfaces the host's stream-context cancel as an error, which stops the
 	// engine's synth loop promptly (SPEC_V2 §2.3 guaranteed stop).
-	var seq int64
 	ck := newChunker(func(c *enginev1.AudioChunk) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		seq++
+		chunks++
+		pcmBytes += int64(len(c.GetPcm()))
 		streamDebugSend(seq, len(c.GetPcm()))
 		return stream.Send(c)
 	})
 	s := &sdkSink{ctx: ctx, ck: ck}
-	if err := a.eng.Synthesize(ctx, req, s); err != nil {
-		return err
+	synthErr := a.eng.Synthesize(ctx, req, s)
+	if synthErr == nil {
+		synthErr = ck.close()
 	}
-	return ck.close()
+	durMS := time.Since(start).Milliseconds()
+	switch {
+	case synthErr == nil:
+		log.Debug("engine synthesize complete",
+			"utterance_id", utteranceID,
+			"chunks", chunks,
+			"bytes", pcmBytes,
+			"duration_ms", durMS)
+	case isSynthCanceled(synthErr, ctx):
+		log.Debug("engine synthesize canceled",
+			"utterance_id", utteranceID,
+			"chunks", chunks,
+			"duration_ms", durMS,
+			"err", truncateErrorMessage(synthErr.Error()))
+	default:
+		log.Error("engine synthesize failed",
+			"utterance_id", utteranceID,
+			"voice", req.GetVoice(),
+			"language", req.GetLanguage(),
+			"duration_ms", durMS,
+			"err", truncateErrorMessage(synthErr.Error()))
+	}
+	return synthErr
+}
+
+// isSynthCanceled reports whether err reflects host cancellation rather than
+// an engine synthesis failure.
+func isSynthCanceled(err error, ctx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Code() == codes.Canceled || st.Code() == codes.DeadlineExceeded
+	}
+	return false
 }
 
 func (a *adapter) Cancel(ctx context.Context, req *enginev1.CancelRequest) (resp *enginev1.CancelResult, err error) {
@@ -162,10 +222,16 @@ func (a *adapter) Cancel(ctx context.Context, req *enginev1.CancelRequest) (resp
 	if req != nil {
 		id = req.GetUtteranceId()
 	}
+	log := a.log()
+	log.Debug("engine cancel request", "utterance_id", id)
 	accepted, err := a.eng.Cancel(ctx, id)
 	if err != nil {
+		log.Warn("engine cancel failed",
+			"utterance_id", id,
+			"err", truncateErrorMessage(err.Error()))
 		return nil, err
 	}
+	log.Debug("engine cancel handled", "utterance_id", id, "accepted", accepted)
 	return &enginev1.CancelResult{Accepted: accepted}, nil
 }
 

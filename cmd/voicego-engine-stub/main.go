@@ -47,7 +47,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log/slog"
 	"os"
 	"time"
 
@@ -69,7 +68,7 @@ func main() {
 		"dev-only: serve on a local TCP port without the magic-cookie gate (SPEC_V2 §9.2)")
 	flag.Parse()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := enginesdk.LoggerFromEnv("stub")
 
 	// Read + parse OUR OWN config from VOICEGO_PLUGIN_CONFIG before serving
 	// (§4.6). An unset env var is tolerated (defaults → silence) so the stub is
@@ -109,12 +108,12 @@ func main() {
 		// (this is the crash being simulated).
 		go func() {
 			time.Sleep(cfg.crashAfter)
-			fmt.Fprintln(os.Stderr, "stub: crash_after elapsed -> aborting (first crash)")
+			logger.Error("stub: crash_after elapsed -> aborting (first crash)")
 			os.Exit(6)
 		}()
 	}
 
-	impl := enginesdk.Adapt(newStubEngine(cfg))
+	impl := enginesdk.Adapt(newStubEngine(cfg, logger))
 
 	opts := []enginesdk.Option{enginesdk.WithLogger(logger)}
 	if *standalone {

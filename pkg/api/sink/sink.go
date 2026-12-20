@@ -20,10 +20,10 @@
 // backend-negotiated (achieved) params. See the type docs below for how each
 // Phase 2 concept maps.
 //
-// Additive extension note (2026-12): the optional Diagnostics, EventSource and
-// PauseController interfaces and the Caps.EventSource / Caps.Pausable fields
-// were added without changing the required Plugin method set, so existing and
-// test implementations stay valid.
+// Additive extension note (2026-12): the optional Diagnostics, EventSource,
+// PauseController and Prober interfaces, the Caps.EventSource / Caps.Pausable
+// fields and the ErrUnavailable sentinel were added without changing the
+// required Plugin method set, so existing and test implementations stay valid.
 package sink
 
 import (

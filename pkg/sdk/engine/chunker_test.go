@@ -381,3 +381,92 @@ func TestChunkerRejectsZeroRate(t *testing.T) {
 		t.Fatalf("zero-rate write emitted %d chunks, want 0", len(out))
 	}
 }
+
+// TestChunkerLeadingEventDoesNotDelayFirstPCM is the P2-3 regression: a
+// leading Mark or Progress event is emitted immediately but must not count as
+// a flushed PCM chunk. The first sub-target PCM write after it must still
+// flush immediately (≤5 ms marked utterance) instead of waiting for target
+// fill or close, and chunk framing stays frame-aligned.
+func TestChunkerLeadingEventDoesNotDelayFirstPCM(t *testing.T) {
+	t.Parallel()
+	const rate uint32 = 22050
+	// ~5 ms @ 22050 Hz mono S16LE = 110 frames = 220 bytes (frame-aligned).
+	const fiveMillis = 110 * 2
+
+	for _, tc := range []struct {
+		name  string
+		event func(*chunker) error
+		is    func(*enginev1.AudioChunk) bool
+	}{
+		{
+			name:  "mark",
+			event: func(c *chunker) error { return c.mark("start") },
+			is: func(ch *enginev1.AudioChunk) bool {
+				return ch.GetMark() != nil && ch.GetMark().GetName() == "start"
+			},
+		},
+		{
+			name:  "progress",
+			event: func(c *chunker) error { return c.progress(10) },
+			is: func(ch *enginev1.AudioChunk) bool {
+				return ch.GetProgress() != nil && ch.GetProgress().GetPercent() == 10
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// No close(): the PCM chunk must already have been emitted by
+			// writePCM itself, not deferred to end-of-stream.
+			out, err := collect(func(c *chunker) error {
+				if err := tc.event(c); err != nil {
+					return err
+				}
+				return c.writePCM(make([]byte, fiveMillis), rate, 1, enginev1.PCMFormat_PCM_S16LE)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out) != 2 {
+				t.Fatalf("chunks before close = %d, want [event, immediate first PCM]", len(out))
+			}
+			if !tc.is(out[0]) {
+				t.Fatalf("chunk[0] = %v, want leading event", out[0])
+			}
+			if got := len(out[1].GetPcm()); got != fiveMillis {
+				t.Fatalf("first PCM chunk = %d bytes, want %d emitted immediately", got, fiveMillis)
+			}
+			if got := len(out[1].GetPcm()); got%2 != 0 {
+				t.Fatalf("first PCM chunk length %d is not S16LE frame-aligned", got)
+			}
+			// A second sub-target write stays buffered until close; closing
+			// preserves alignment and byte conservation.
+			var total int
+			out2, err := collect(func(c *chunker) error {
+				if err := tc.event(c); err != nil {
+					return err
+				}
+				if err := c.writePCM(make([]byte, fiveMillis), rate, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+					return err
+				}
+				if err := c.writePCM(make([]byte, fiveMillis), rate, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+					return err
+				}
+				return c.close()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, ch := range out2 {
+				if pcm := ch.GetPcm(); len(pcm) > 0 {
+					if len(pcm)%2 != 0 {
+						t.Errorf("chunk %d PCM length %d is not frame-aligned", i, len(pcm))
+					}
+					total += len(pcm)
+				}
+			}
+			if total != 2*fiveMillis {
+				t.Errorf("emitted PCM bytes = %d, want %d", total, 2*fiveMillis)
+			}
+		})
+	}
+}

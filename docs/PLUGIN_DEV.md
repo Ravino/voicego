@@ -4,9 +4,17 @@ How to build, test, install and debug a third-party VoiceGo engine plugin.
 The normative rules are in [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md); this
 guide is the practical path from an empty directory to a validated plugin.
 
-Requirements: Go 1.26+ and a checkout of the `voicego` repository (its module
-path is the local name `voicego`; out-of-tree modules resolve it with a local
-`replace` or a `go.work` file). All plugin code uses only public packages:
+Requirements: Go 1.26+ and a checkout (or the release source snapshot
+`voicego-<artifact_version>-src.tar.gz`) of the `voicego` repository (its
+module path is the local name `voicego`; out-of-tree modules resolve it with a
+local `replace` or a `go.work` file). Release packages install the
+`voicego-plugin` CLI (`/usr/bin/voicego-plugin`, tarball
+`$PREFIX/bin/voicego-plugin`) and ship these docs and `examples/` under
+`/usr/share/doc/voicego/`. The source snapshot contains no vendored Go
+modules: offline builds (`GOPROXY=off`) still need a warm Go module cache for
+the plugin's pinned third-party dependencies (for example after `go mod
+download` while online; run it for both the checkout and
+`examples/external-engine`). All plugin code uses only public packages:
 
 - `voicego/pkg/api/engine/v1` — the gRPC contract and handshake constants;
 - `voicego/pkg/sdk/engine` — `Engine`, `Sink`, `Adapt`, `Serve`, config helpers;
@@ -20,18 +28,21 @@ packages, examples or shipped engines do.
 
 ## 1. Quick start (scaffold)
 
-Build the developer CLI from the repository root (or use `go run`):
+Use the installed CLI (`voicego-plugin` from a release package) or build it
+from the repository root:
 
 ```sh
 make build            # compiles the whole tree, including cmd/voicego-plugin
 go build -o build/voicego-plugin ./cmd/voicego-plugin
 ```
 
-Scaffold a nested external module for engine `hello` (use `./build/voicego-plugin`
-from the repository root, or put `build/` on your `PATH`):
+Scaffold a nested external module for engine `hello` (use the installed
+`voicego-plugin`, or `./build/voicego-plugin` from the repository root / put
+`build/` on your `PATH`). `--voicego` points at a checkout or an extracted
+release source snapshot:
 
 ```sh
-./build/voicego-plugin init hello --dir ./voicego-engine-hello --voicego /path/to/voicego
+voicego-plugin init hello --dir ./voicego-engine-hello --voicego /path/to/voicego
 ```
 
 - `init <name> [--dir PATH] [--voicego PATH] [--force]`
@@ -50,7 +61,7 @@ Build, test and validate:
 cd voicego-engine-hello
 go build -o voicego-engine-hello .
 go test ./...
-/path/to/voicego/build/voicego-plugin check ./voicego-engine-hello --config hello.toml
+voicego-plugin check ./voicego-engine-hello --config hello.toml
 ```
 
 `check <binary> [--config PATH] [--json]` runs the black-box go-plugin
@@ -93,7 +104,16 @@ voicegod --lint --config /path/to/voicego.toml
 
 `examples/external-engine/` is a committed working module
 (`module example.com/voicego-engine-hello`) that uses only public packages and
-emits mono S16LE silence. A minimal `go.mod`:
+emits mono S16LE silence; release packages copy the examples to
+`/usr/share/doc/voicego/examples/`. Offline, extract
+`voicego-<artifact_version>-src.tar.gz` and point `replace` at the extracted
+`voicego-<version>/` directory (or use `go.work`). **Warm Go module cache
+caveat:** the snapshot vendors no modules, so a genuinely offline build
+(`GOPROXY=off`) succeeds only when the Go module cache already contains the
+public transitive dependencies pinned in the plugin's `go.sum` (run
+`go mod download` for the plugin module once while online, or populate
+`GOMODCACHE` from another machine); the snapshot alone is not sufficient.
+A minimal `go.mod`:
 
 ```mod
 module example.com/voicego-engine-hello
@@ -126,7 +146,8 @@ go test ./...
 
 The root module's `go build ./...` ignores nested modules; `make gate` (via
 `make plugin-contract`) builds and conformance-tests the example offline with
-`GOPROXY=off`.
+`GOPROXY=off`, which requires the module cache to already be warm (see the
+caveat above).
 
 ### 2.2 In-tree plugin
 
@@ -144,12 +165,16 @@ Implement the thin `enginesdk.Engine` interface and serve it through
 
 ```go
 func main() {
+    // Build the logger BEFORE Serve: go-plugin redirects os.Stderr while serving.
+    logger := enginesdk.LoggerFromEnv("hello")
+
     cfg, err := loadConfig() // enginesdk.ConfigBytes(); ErrNoConfig => defaults
     if err != nil {
-        fmt.Fprintf(os.Stderr, "voicego-engine-hello: config error: %v\n", err)
+        logger.Error("config error", "err", err)
         os.Exit(1)
     }
-    enginesdk.Serve(enginesdk.Adapt(&myEngine{cfg: cfg}))
+    eng := &myEngine{cfg: cfg, log: logger}
+    enginesdk.Serve(enginesdk.Adapt(eng), enginesdk.WithLogger(logger))
 }
 ```
 
@@ -181,6 +206,18 @@ Key rules to get right:
   `Text="warmup"`, empty `Voice`, `UtteranceId="warmup-<name>"` whose PCM is
   discarded. Avoid side effects that must not happen twice, and do not fail on
   an empty voice if you have a default voice.
+- Log through `enginesdk.LoggerFromEnv("<component>")` (built before `Serve`,
+  then passed to `WithLogger`) or stderr. The host provides
+  `VOICEGO_PLUGIN_LOG_LEVEL` (`debug|info|warn|error`, default `info`) and
+  `VOICEGO_PLUGIN_LOG_FORMAT` (`text|json`, default `text`) and strips ambient
+  values before appending its own. Respect the level (debug is for diagnosis,
+  not normal operation; host-side relay also suppresses debug when the host
+  level is above debug). Never log raw speech text, client names or secrets —
+  log lengths/IDs/metadata; keep lines under 4096 bytes (longer lines are
+  truncated). The host relays stderr to its own `slog` with `engine=<name>`
+  and the parsed level, applies its configured destination/rotation
+  host-side, and emits each line once. Do not open or rotate log files from a
+  plugin.
 
 ### 2.4 SDK 1.2.0 hardening (what the SDK enforces for you)
 
@@ -199,8 +236,10 @@ Key rules to get right:
   gRPC status errors and truncates messages to ≤ 1024 bytes. Do not put secrets
   in errors.
 - `Serve` selects gRPC mode, installs the magic-cookie handshake from
-  `pkg/api/engine/v1`, forwards stderr to `voicegod` and registers reflection
-  only under the `debug_grpc` build tag.
+  `pkg/api/engine/v1`, leaves stderr for the host relay (`voicegod` parses and
+  forwards plugin stderr to its own `slog` with `engine=<name>`), and registers
+  reflection only under the `debug_grpc` build tag. Use
+  `enginesdk.LoggerFromEnv` for level/format-aware plugin logging.
 
 ### 2.5 Standalone debugging
 
@@ -214,11 +253,17 @@ in the daemon's environment never leaks into a plugin.
 
 ```sh
 VOICEGO_PLUGIN_CONFIG=./hello.toml VOICEGO_ENGINE_STANDALONE=1 \
+VOICEGO_PLUGIN_LOG_LEVEL=debug \
     ./voicego-engine-hello &
 grpcurl -plaintext -d '{}' 127.0.0.1:7700 voicego.engine.v1.EngineService/GetInfo
 # build with -tags debug_grpc to enable server reflection:
 # grpcurl -plaintext 127.0.0.1:7700 list voicego.engine.v1.EngineService
 ```
+
+Under `voicegod`, set `[server].log_level = "debug"` to receive engine DEBUG
+lines (the host forwards them as `VOICEGO_PLUGIN_LOG_LEVEL=debug`); at
+`info` or above, engine debug lines are suppressed both by the SDK logger and
+the host relay.
 
 ---
 
@@ -299,19 +344,30 @@ engines still exits 0.
   `VOICEGO_PLUGIN_CONFIG` is not a secret. Only explicitly enabled config
   entries are ever executed.
 - Debian packaging needs no new `Depends` for third-party plugins; ship the
-  binary (and optionally its config) yourself. The developer CLI
-  `cmd/voicego-plugin` and `examples/external-engine/` are **source-only**:
-  build them from the checkout (`make build`, `make plugin-contract`) — release
-  artifacts stage only `voicegod`, the four shipped engine plugins and their
-  libraries.
-- `pkg/api/sink` sinks are in-process/compile-time in v2.2; there are no
-  dynamically installable sink plugins (`PLUGIN_CONTRACT.md` §6).
+  binary (and optionally its config) yourself.
+- **Release artifacts (v2.3):** packages stage `/usr/bin/voicego-plugin`
+  (tarball: `$PREFIX/bin/voicego-plugin`) and ship the plugin docs plus
+  `examples/` under `/usr/share/doc/voicego/`; each release also attaches the
+  deterministic source snapshot `voicego-<artifact_version>-src.tar.gz`
+  (tracked files only) and lists its checksum in `SHA256SUMS`. With the
+  installed CLI and the source snapshot, an external plugin can be scaffolded,
+  built and conformance-checked offline **provided the Go module cache is
+  warm** (the snapshot has no vendored modules; the pinned third-party
+  dependencies must already be in `GOMODCACHE` — see §2.1). From a checkout
+  use `make build` / `make plugin-contract`. `voicego-plugin` is not an engine plugin and is not
+  discovered as `voicego-engine-*`. Release packaging and developer artifacts
+  are recorded in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
+- `pkg/api/sink` sinks are in-process/compile-time; there are no dynamically
+  installable sink plugins (`PLUGIN_CONTRACT.md` §6). v2.3 adds the in-process
+  native `pipewire` sink and the additive `sink.Prober`/`ErrUnavailable`
+  optional contract used by `output_module = "auto"` (ADR-0010, ADR-0011:
+  `docs/adr/0010-output-sink-routing.md`, `docs/adr/0011-native-pipewire-sink-dlopen.md`).
 
 ---
 
 ## 5. Compatibility matrix
 
-| Plugin protocol | Host `voicegod` v2.2 (host minor 2) | Notes |
+| Plugin protocol | Host `voicegod` v2.2/v2.3 (host minor 2) | Notes |
 |---|---|---|
 | MAJOR 1, minor 0 (incl. raw plugins omitting both fields) | Supported, degraded | Minor-2 request fields 11–14 withheld; one WARN per (engine, explicitly requested feature); `CHAR`/`KEY "space"` restored to literal `space`. |
 | MAJOR 1, minor 1 | Supported | Minor-2 request fields withheld; defaults/capability bits as above. |
@@ -332,7 +388,8 @@ package and cookie.
 
 | Symptom | Cause / fix |
 |---|---|
-| Engine EXCLUDED with "engine name mismatch" | `EngineInfo.Name` differs from the binary suffix `voicego-engine-<name>` (exact, case-sensitive) or the `[[engines.engine]].name` entry. |
+| Engine EXCLUDED with "engine name mismatch" | `EngineInfo.Name` differs from the binary suffix `voicego-engine-<name>` (exact, case-sensitive) or the `[[engines.engine]].name` entry. Names are `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes. |
+| Voice/language shows break characters in SSIP replies | The host sanitizes untrusted catalog metadata (invalid UTF-8 → U+FFFD, CR/LF/C0/TAB → spaces, max 256 runes) before replying; fix the engine's catalog strings (no control characters/whitespace in voice names). |
 | Engine EXCLUDED with "protocol MAJOR mismatch" | `EngineInfo.protocol_version` is not 1 (or a raw server set only one of version/minor). Leave both zero under `Adapt` or set 1/2. |
 | Handshake failed / plugin exited during start | Init failure before `Serve` (bad config, missing library/model); stderr is logged by the host. Test standalone with `VOICEGO_PLUGIN_CONFIG=...` and `voicego-plugin check`. |
 | `Validate reported invalid` | `Validate` returned `valid=false`; inspect `detail`/`missing` in the log and test with the engine's own config. |
@@ -343,6 +400,8 @@ package and cookie.
 | Plugin ignores config / uses defaults | `config` was omitted or empty, so the host did not set `VOICEGO_PLUGIN_CONFIG`; `ConfigPath`/`ConfigBytes` returns `ErrNoConfig`. |
 | Synth fails with format/alignment error | `WritePCM` must use mono (`channels=1`), known format (`S16LE`/`F32LE`), `sampleRate > 0`, frame-aligned length and one constant format per `Synthesize`. |
 | Stream fails mid-utterance | A panic was recovered (`codes.Internal`), or the engine changed rate/format mid-utterance; check the engine log for the recovered stack/error. |
+| No engine DEBUG lines in `voicegod` logs | The host level is `info` or higher, so engine debug lines are suppressed by the host relay; set `[server].log_level = "debug"` (the host then passes `VOICEGO_PLUGIN_LOG_LEVEL=debug`). For standalone runs set `VOICEGO_PLUGIN_LOG_LEVEL=debug` yourself. |
+| Engine log lines appear in the wrong format / not at all | Build the logger with `enginesdk.LoggerFromEnv` before `Serve` (or write to stderr); do not open your own log file. The host sets `VOICEGO_PLUGIN_LOG_FORMAT` from `[server].log_format` and relays stderr with `engine=<name>`. |
 | `--standalone` does nothing | The SDK does not parse CLI flags; use `VOICEGO_ENGINE_STANDALONE=1` or `enginesdk.WithStandalone(addr)`. |
 | Engine works but first utterance triggers a duplicate "warmup" request | Expected once per eager boot for warmed engines; special-case `Text="warmup"`/`Voice=""` if it is billed or must be side-effect-free. |
 
@@ -361,3 +420,5 @@ package and cookie.
 | External example | `examples/external-engine/README.md` |
 | Conformance kit | `pkg/sdk/engine/enginetest/` |
 | Developer CLI | `cmd/voicego-plugin/` |
+| Release packaging and developer artifacts (ADR-0013) | `docs/adr/0013-arch-package-and-developer-artifacts.md` |
+| Output sink routing / native PipeWire sink (ADR-0010, ADR-0011) | `docs/adr/0010-output-sink-routing.md`, `docs/adr/0011-native-pipewire-sink-dlopen.md` |

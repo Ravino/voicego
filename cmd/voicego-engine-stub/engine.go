@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"os"
 	"sync/atomic"
 	"time"
@@ -18,14 +18,20 @@ import (
 // no TTS library and emits silence PCM, with behaviour driven entirely by its
 // parsed config. It is the integration-test + manual-debug workhorse (§9.4).
 type stubEngine struct {
-	cfg *parsed
+	cfg    *parsed
+	logger *slog.Logger
 
 	// synthCount counts Synthesize calls (for crash_on_synth_n). Atomic: the
 	// host may run concurrent streams against a reentrant stub.
 	synthCount atomic.Int64
 }
 
-func newStubEngine(cfg *parsed) *stubEngine { return &stubEngine{cfg: cfg} }
+func newStubEngine(cfg *parsed, logger *slog.Logger) *stubEngine {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &stubEngine{cfg: cfg, logger: logger}
+}
 
 var _ enginesdk.Engine = (*stubEngine)(nil)
 
@@ -98,7 +104,7 @@ func (e *stubEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest,
 	if e.cfg.startMarker != "" {
 		// Best-effort test synchronization marker (see Config.StartMarker).
 		if werr := os.WriteFile(e.cfg.startMarker, []byte(req.GetUtteranceId()), 0o600); werr != nil {
-			fmt.Fprintf(os.Stderr, "stub: start_marker: %v\n", werr)
+			e.logger.Warn("stub: start_marker write failed", "err", werr)
 		}
 	}
 
@@ -107,8 +113,10 @@ func (e *stubEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest,
 		if int(n) >= e.cfg.crashOnSynthN {
 			// Hard process abort → the supervisor's go-plugin client observes
 			// the exit and drives CRASHED → restart/backoff (§3, §6). os.Exit so
-			// there is no chance of a deferred recover.
-			fmt.Fprintln(os.Stderr, "stub: crash_on_synth aborting process")
+			// there is no chance of a deferred recover. Log through the
+			// pre-Serve env-configured logger (go-plugin redirects os.Stderr
+			// during Serve) so the host stderr relay captures the crash cause.
+			e.logger.Error("stub: crash_on_synth aborting process")
 			os.Exit(2)
 		}
 	case modeErrorSynth:

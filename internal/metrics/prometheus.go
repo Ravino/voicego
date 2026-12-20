@@ -43,6 +43,29 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 func (r *Registry) writePrometheus(b *strings.Builder) {
 	s := r.Snapshot()
 
+	writeHelpType(b, "voicegod_build_info", "gauge",
+		"Build information for the running voicegod process.")
+	if s.Build.VCSRevision != "" {
+		fmt.Fprintf(b, "voicegod_build_info{version=%q,go_version=%q,goos=%q,goarch=%q,vcs_revision=%q,vcs_modified=%q} 1\n",
+			s.Build.Version, s.Build.GoVersion, s.Build.GoOS, s.Build.GoArch, s.Build.VCSRevision, s.Build.VCSModified)
+	} else {
+		fmt.Fprintf(b, "voicegod_build_info{version=%q,go_version=%q,goos=%q,goarch=%q} 1\n",
+			s.Build.Version, s.Build.GoVersion, s.Build.GoOS, s.Build.GoArch)
+	}
+
+	writeHelpType(b, "voicegod_go_goroutines", "gauge",
+		"Current number of goroutines.")
+	writeInt(b, "voicegod_go_goroutines", s.GoGoroutines)
+	writeHelpType(b, "voicegod_go_memstats_heap_alloc_bytes", "gauge",
+		"Bytes of allocated heap objects.")
+	writeUint(b, "voicegod_go_memstats_heap_alloc_bytes", s.GoHeapAllocBytes)
+	writeHelpType(b, "voicegod_go_gc_cycles_total", "counter",
+		"Total completed garbage-collection cycles.")
+	writeUint(b, "voicegod_go_gc_cycles_total", s.GoGCCyclesTotal)
+	writeHelpType(b, "voicegod_process_resident_memory_bytes", "gauge",
+		"Resident set size in bytes (Linux /proc/self/statm; 0 when unavailable).")
+	writeUint(b, "voicegod_process_resident_memory_bytes", s.ProcessResidentMemoryBytes)
+
 	writeHelpType(b, "voicegod_sessions_connected_total", "counter",
 		"Total client sessions admitted since start.")
 	writeUint(b, "voicegod_sessions_connected_total", s.SessionsConnected)
@@ -160,6 +183,12 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 		fmt.Fprintf(b, "voicegod_sink_device_loss_total{module=%q,kind=%q} %d\n", c.Module, c.Kind, c.Count)
 	}
 
+	writeHelpType(b, "voicegod_sink_fallbacks_total", "counter",
+		"Auto output-module fallback transitions by from/to module.")
+	for _, c := range s.SinkFallbacks {
+		fmt.Fprintf(b, "voicegod_sink_fallbacks_total{from=%q,to=%q} %d\n", c.From, c.To, c.Count)
+	}
+
 	writeHelpType(b, "voicegod_preemptions_queued_total", "counter",
 		"Queued requests removed by priority preemption.")
 	writeUint(b, "voicegod_preemptions_queued_total", s.PreemptionsQueued)
@@ -179,6 +208,14 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	writeHelpType(b, "voicegod_queue_rejections_total", "counter",
 		"Requests rejected because the target triple queue was full.")
 	writeUint(b, "voicegod_queue_rejections_total", s.QueueRejections)
+
+	writeHelpType(b, "voicegod_pause_active", "gauge",
+		"Number of clients whose dispatch pause gate is currently set.")
+	writeInt(b, "voicegod_pause_active", s.PauseActive)
+	writeHelpType(b, "voicegod_pause_total", "counter",
+		"Successful client pause-gate transitions by action (pause|resume).")
+	fmt.Fprintf(b, "voicegod_pause_total{action=\"pause\"} %d\n", s.PauseTotal.Pause)
+	fmt.Fprintf(b, "voicegod_pause_total{action=\"resume\"} %d\n", s.PauseTotal.Resume)
 
 	writeHistogram(b, "voicegod_request_queue_dwell_seconds",
 		"Request enqueue to worker pickup latency in seconds.", s.QueueDwell)

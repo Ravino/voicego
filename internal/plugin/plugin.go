@@ -132,7 +132,8 @@ func (s *shutdownState) getDeadline() (time.Time, bool) {
 //	  2. health    — ping watcher, alive only while READY/BUSY. Owner: manager
 //	                 (started after a successful spawn, stopped before any
 //	                 restart/shutdown via healthStop). Reports crashes back to
-//	                 the manager on crashCh. Observed via healthDone.
+//	                 the manager on its per-generation healthCrash channel.
+//	                 Observed via healthDone.
 type enginePlugin struct {
 	disc Discovered
 	load Load
@@ -185,7 +186,15 @@ type enginePlugin struct {
 	healthStop   chan struct{}      // closed by the manager to stop the health watcher
 	healthDone   chan struct{}      // closed by the health watcher when it returns
 	healthCancel context.CancelFunc // cancels an in-flight health Ping
-	crashCh      chan error         // health watcher → manager: a crash was observed
+	// healthCrash is owned by the current health-watcher generation. Each
+	// startHealthWatcher allocates a fresh channel and old (possibly
+	// abandoned) watchers keep only their own captured channel, so a late
+	// crash from a previous generation can never reach the manager after a
+	// respawn (P2-4). Manager-owned; nil when no watcher is active.
+	healthCrash chan error
+	// crashCh carries non-watcher crash sources (dispatcher wedge,
+	// manager-panic protect path) and is stable for the plugin lifetime.
+	crashCh chan error
 
 	// --- request channels into the manager ---
 	spawnReq  chan spawnRequest // EnsureReady / KickSpawn → manager
@@ -368,6 +377,11 @@ func (p *enginePlugin) manage(ctx context.Context) {
 				continue // DEAD is terminal; ignore a late crash report
 			}
 			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
+		case err := <-p.healthCrash:
+			if p.getState() == StateDead {
+				continue // DEAD is terminal; ignore a late crash report
+			}
+			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
 		case <-stableC:
 			p.stableTimer = nil
 			if p.getState() == StateReady {
@@ -525,7 +539,7 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	p.pid.Store(0)
 	fence := &spawnFence{}
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
-	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.log, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
 	gpClient := plugin.NewClient(plan.cfg)
 
 	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
@@ -712,8 +726,10 @@ func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
 
 // startHealthWatcher launches goroutine #2 (manager-only). It pings the plugin
 // on a ticker; a failed ping (process crashed/wedged) sends one crash to the
-// manager on crashCh. The manager stops it (via healthStop) before any restart
-// or shutdown.
+// manager on a fresh per-generation healthCrash channel. Replacing the channel
+// on each start detaches any previous (possibly abandoned) watcher so its late
+// crash report can never be delivered to a respawned engine (P2-4). The
+// manager stops it (via healthStop) before any restart or shutdown.
 func (p *enginePlugin) startHealthWatcher() {
 	p.healthStop = make(chan struct{})
 	p.healthDone = make(chan struct{})
@@ -727,7 +743,8 @@ func (p *enginePlugin) startHealthWatcher() {
 	pingTimeout := p.cfg.healthPingTimeout()
 	stop := p.healthStop
 	done := p.healthDone
-	crashCh := p.crashCh
+	crashCh := make(chan error, 1)
+	p.healthCrash = crashCh // per-generation channel; old watchers keep theirs
 	log := p.log
 
 	go func() {
@@ -764,7 +781,10 @@ func (p *enginePlugin) startHealthWatcher() {
 					// bounded moment so a real process exit is classified as
 					// reason=exit instead of reason=health.
 					reason, detail := errCrashHealth, fmt.Sprintf("health ping failed: %v", err)
-					exitWait := time.Now().Add(20 * time.Millisecond)
+					// Bounded grace for go-plugin's Wait observer to publish
+					// Exited after the process died; generous enough that a
+					// real exit is classified as reason=exit even under load.
+					exitWait := time.Now().Add(100 * time.Millisecond)
 					for !gpClient.Exited() && time.Now().Before(exitWait) {
 						select {
 						case <-stop:
@@ -853,13 +873,19 @@ func (p *enginePlugin) stopHealthWatcher() {
 				"timeout", wait)
 		}
 	}
+	oldCrash := p.healthCrash
 	p.healthStop = nil
 	p.healthDone = nil
-	// Drain any crash the watcher raced in just before stopping so a stale
-	// crash does not trigger a spurious restart after a clean shutdown.
-	select {
-	case <-p.crashCh:
-	default:
+	p.healthCrash = nil
+	// Drain any crash the current-generation watcher raced in just before
+	// stopping so it does not linger after a clean stop. An abandoned older
+	// watcher can only write to its own detached channel, which the manager
+	// never selects on again (P2-4).
+	if oldCrash != nil {
+		select {
+		case <-oldCrash:
+		default:
+		}
 	}
 }
 
@@ -1012,7 +1038,7 @@ func (p *enginePlugin) respawn(ctx context.Context) error {
 	p.pid.Store(0)
 	fence := &spawnFence{}
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
-	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.log, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
 	gpClient := plugin.NewClient(plan.cfg)
 	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
 		p.killClientBounded(gpClient, fence)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -220,8 +221,10 @@ func TestShutdownAllBoundedByGrace(t *testing.T) {
 	if elapsed < grace/2 {
 		t.Errorf("shutdownAll returned too early at %s (phases should have waited on ctx)", elapsed)
 	}
-	if ok {
-		t.Error("shutdownAll reported ok=true although phases timed out")
+	// Deadline exhaustion during an intentional stop is expected (WARN, exit 0):
+	// every phase still attempted its bounded teardown.
+	if !ok {
+		t.Error("shutdownAll reported ok=false for deadline-only phase expiry")
 	}
 	select {
 	case <-sinkStarted:
@@ -235,6 +238,67 @@ func TestShutdownAllBoundedByGrace(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("phase %s was not attempted", name)
 		}
+	}
+}
+
+func TestShutdownAllDistinguishesDeadlineFromRealError(t *testing.T) {
+	t.Run("sink close error fails", func(t *testing.T) {
+		sinkErr := errors.New("sink close: I/O error")
+		act := shutdownActions{
+			closeSinks: func(context.Context) error { return sinkErr },
+		}
+		ok := shutdownAll(context.Background(), 200*time.Millisecond, slog.New(slog.DiscardHandler), act)
+		if ok {
+			t.Fatal("shutdownAll reported ok=true for a real sink close error")
+		}
+	})
+
+	t.Run("joined deadline and real error fails", func(t *testing.T) {
+		sinkErr := errors.New("engine shutdown: protocol failure")
+		act := shutdownActions{
+			drainSessions: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			shutdownEngines: func(context.Context) error {
+				return errors.Join(fmt.Errorf("wrap: %w", context.DeadlineExceeded), sinkErr)
+			},
+		}
+		ok := shutdownAll(context.Background(), 100*time.Millisecond, slog.New(slog.DiscardHandler), act)
+		if ok {
+			t.Fatal("shutdownAll reported ok=true for a joined deadline+real error")
+		}
+	})
+
+	t.Run("context canceled is budget exhaustion", func(t *testing.T) {
+		act := shutdownActions{
+			drainDispatcher: func(ctx context.Context) error { return ctx.Err() },
+		}
+		ok := shutdownAll(context.Background(), 0, slog.New(slog.DiscardHandler), act)
+		if !ok {
+			t.Fatal("shutdownAll reported ok=false for zero-grace deadline exhaustion")
+		}
+	})
+}
+
+func TestShutdownAllGraceZeroNoSessionsExitsClean(t *testing.T) {
+	// Mirrors the real phases with zero sessions: DrainSessions returns nil
+	// with no sessions, dispatcher/supervisor return already-expired context
+	// errors. Everything is synchronous initiation; no real teardown error.
+	act := shutdownActions{
+		drainSessions:   func(ctx context.Context) error { return ctx.Err() },
+		drainDispatcher: func(ctx context.Context) error { return ctx.Err() },
+		shutdownEngines: func(ctx context.Context) error { return ctx.Err() },
+		closeSinks:      func(context.Context) error { return nil },
+		stopAux:         func(ctx context.Context) error { return ctx.Err() },
+	}
+	start := time.Now()
+	ok := shutdownAll(context.Background(), 0, slog.New(slog.DiscardHandler), act)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Errorf("zero-grace shutdown took %s, want immediate", elapsed)
+	}
+	if !ok {
+		t.Fatal("shutdownAll reported ok=false for zero-grace intentional stop")
 	}
 }
 

@@ -18,9 +18,42 @@
 
 [server]
 log_level = "info"
+# log_format: "text" (default) or "json" (one JSON object per line).
+log_format = "text"
+# log_file: empty (default) logs to stderr -> journald. Non-empty redirects
+# the daemon log to this rotating file, env-expanded at load time (e.g.
+# "$HOME/.local/state/voicego/voicegod.log"). The parent directory must
+# already exist and be writable (voicegod does not create it); the path must
+# be a regular file (symlinks refused) and is created/kept mode 0600. Open
+# failure is fatal at startup. Under the packaged systemd unit's
+# ProtectSystem=strict only %S/voicego and %t/voicego are writable, so use the
+# StateDirectory path $HOME/.local/state/voicego/voicegod.log (or
+# $XDG_STATE_HOME/voicego/voicegod.log when XDG_STATE_HOME is set).
+log_file = ""
+# log_rotate_mb: rotate log_file to <log_file>.1 at this size in MiB
+# (1..1024, default 10; explicit 0 rejected). Ignored when log_file is empty.
+log_rotate_mb = 10
+# log_rotate_keep: rotated files retained (0..100, default 5; 0 discards old
+# files on rotation).
+log_rotate_keep = 5
+# Engine plugins inherit log_level/log_format via the contract env
+# (VOICEGO_PLUGIN_LOG_LEVEL / VOICEGO_PLUGIN_LOG_FORMAT) and their stderr is
+# relayed into the host logger; no per-engine logging keys exist.
 queue_size = 64
 sink_open_timeout_ms = 1500
+# pprof_addr: non-empty enables the debug HTTP server (/debug/pprof/*,
+# /debug/wedge, deprecated /metrics alias). Same address syntax as
+# metrics_addr; loopback by default; bound synchronously before engine boot,
+# and a bind failure is fatal to startup.
 pprof_addr = ""
+# metrics_addr: non-empty enables the separate Prometheus /metrics endpoint
+# (GET/HEAD only). Env-expanded; host:port or :port, empty host / "localhost"
+# normalize to 127.0.0.1, other hosts must be IP literals; port 0 logs the
+# actual bound port. Bind failure is fatal at startup. Empty disables it.
+metrics_addr = ""
+# metrics_cache_ms: /metrics cache TTL in ms (0..60000; unset = 1000,
+# explicit 0 disables caching while staying single-flight).
+metrics_cache_ms = 1000
 metrics_interval = "60s"
 sink_prewarm = true
 sink_prewarm_rate_hz = 22050
@@ -73,7 +106,15 @@ engine = "espeak-ng"
 # engine = "rhvoice").
 language = "en"
 voice = "en"
-output_module = "alsa"
+# output_module: in-process sink. Either a loaded [[include.output]] name or
+# "auto". "auto" tries the loaded sinks in the fixed order pipewire -> alsa ->
+# jack2 -> null (first available via Probe wins); if the chosen sink fails to
+# open at request time it falls back to the next candidate and sticks to the
+# working sink until restart. Explicit sink names never silently fall back.
+# Per-engine overrides: set output_module in [[engines.engine]] to override
+# the global default for utterances on that engine. SSIP SET OUTPUT_MODULE
+# selects the ENGINE, never the sink.
+output_module = "auto"
 
 [defaults.params]
 rate = 0
@@ -135,19 +176,27 @@ validate = "warn"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [[include.output]] — in-process sinks.
-# Include EITHER alsa.toml or alsa-pipewire.toml (both name the sink "alsa").
+# With output_module = "auto" the loaded set below is tried in the order
+# pipewire -> alsa -> jack2 -> null. The native PipeWire sink is first when
+# its runtime library (libpipewire-0.3.so.0, dlopened) and PipeWire daemon
+# are available; otherwise auto probes/falls back to ALSA. Include EITHER
+# alsa.toml or alsa-pipewire.toml (both name the sink "alsa").
 # ─────────────────────────────────────────────────────────────────────────────
+[[include.output]]
+path = "/etc/voicego/outputs/pipewire.toml"
+
 [[include.output]]
 path = "/etc/voicego/outputs/alsa.toml"
 
 # PipeWire desktops whose ALSA "default" is pinned by ~/.asoundrc: install
 # uses the "pipewire" PCM (follows the WirePlumber default sink). Replace the
-# include above with:
+# alsa include above with:
 #   [[include.output]]
 #   path = "/etc/voicego/outputs/alsa-pipewire.toml"
 #
 # Optional direct JACK2 sink (requires a running jackd; see docs/DEPLOYMENT.md):
 #   [[include.output]]
 #   path = "/etc/voicego/outputs/jack2.toml"
-#   # and set [defaults].output_module = "jack2" (or select it per client
-#   # with SSIP SET OUTPUT_MODULE jack2).
+#   # and set [defaults].output_module = "auto" (or "jack2"), or override for
+#   # one engine with output_module = "jack2" in its [[engines.engine]] block.
+#   # Note: SSIP SET OUTPUT_MODULE selects the engine, not the sink.

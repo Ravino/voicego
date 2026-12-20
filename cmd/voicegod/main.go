@@ -26,14 +26,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
-	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	runtimepprof "runtime/pprof"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -67,6 +66,23 @@ const (
 	prewarmSkipUnknownEngineFormat   = "unknown-engine-format"
 	prewarmSkipEngineFormat          = "engine-not-mono"
 )
+
+// engineOutputOverrides collects the enabled [[engines.engine]].output_module
+// overrides for the dispatcher route table. Disabled entries are inert and not
+// forwarded (config.Validate still checks their values).
+func engineOutputOverrides(root config.Root) map[string]string {
+	var out map[string]string
+	for _, e := range root.Engines.Engine {
+		if !e.Enabled || e.OutputModule == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[e.Name] = e.OutputModule
+	}
+	return out
+}
 
 // prewarmEngineFormat is what voicegod knows about the default engine's
 // output PCM format when deciding whether startup prewarm is safe. Both sinks
@@ -135,6 +151,17 @@ func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine p
 	if module == "" {
 		return "", apitypes.PCMFormat{}, false, prewarmSkipNoModule
 	}
+	// "auto" resolves through the dispatcher route (maybeStartSinkPrewarm with
+	// a live dispatcher); the standalone helper has no candidate list.
+	if module == config.OutputModuleAuto {
+		return module, apitypes.PCMFormat{}, false, prewarmSkipUnknownModule
+	}
+	return sinkPrewarmPlanModule(root, sinks, engine, module)
+}
+
+// sinkPrewarmPlanModule applies the format/stream-configurable checks for one
+// concrete module name (shared by the explicit and route-aware planners).
+func sinkPrewarmPlanModule(root config.Root, sinks map[string]apisink.Plugin, engine prewarmEngineFormat, module string) (string, apitypes.PCMFormat, bool, string) {
 	plugin, exists := sinks[module]
 	if !exists || plugin == nil {
 		return module, apitypes.PCMFormat{}, false, prewarmSkipUnknownModule
@@ -143,7 +170,7 @@ func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine p
 	if rate == 0 {
 		rate = config.DefaultSinkPrewarmRateHz
 	}
-	pcm = apitypes.PCMFormat{
+	pcm := apitypes.PCMFormat{
 		SampleRate:   rate,
 		Channels:     1,
 		SampleFormat: apitypes.FormatS16LE,
@@ -164,6 +191,19 @@ func sinkPrewarmPlan(root config.Root, sinks map[string]apisink.Plugin, engine p
 	return module, pcm, true, ""
 }
 
+// sinkPrewarmPlanForCandidates picks the first candidate of the route chain
+// (sticky/auto or the engine override/default) and applies the same prewarm
+// format checks as sinkPrewarmPlan.
+func sinkPrewarmPlanForCandidates(root config.Root, sinks map[string]apisink.Plugin, engine prewarmEngineFormat, candidates []string) (module string, pcm apitypes.PCMFormat, ok bool, reason string) {
+	if !root.Server.SinkPrewarm {
+		return "", apitypes.PCMFormat{}, false, prewarmSkipDisabled
+	}
+	if len(candidates) == 0 {
+		return "", apitypes.PCMFormat{}, false, prewarmSkipNoModule
+	}
+	return sinkPrewarmPlanModule(root, sinks, engine, candidates[0])
+}
+
 // maybeStartSinkPrewarm applies sinkPrewarmPlan and, when allowed, starts one
 // panic-recovered prewarm goroutine owned by ctx. It never blocks and reports
 // whether a goroutine was started.
@@ -171,7 +211,24 @@ func maybeStartSinkPrewarm(ctx context.Context, d *dispatch.Dispatcher, logger *
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	module, pcm, ok, reason := sinkPrewarmPlan(root, sinks, engine)
+	var module string
+	var pcm apitypes.PCMFormat
+	var ok bool
+	var reason string
+	if d == nil {
+		module, pcm, ok, reason = sinkPrewarmPlan(root, sinks, engine)
+	} else if !root.Server.SinkPrewarm {
+		reason = prewarmSkipDisabled
+	} else if candidates, err := d.OutputCandidates(engine.Name, ""); err != nil {
+		module = root.Defaults.OutputModule
+		if module == "" {
+			reason = prewarmSkipNoModule
+		} else {
+			reason = prewarmSkipUnknownModule
+		}
+	} else {
+		module, pcm, ok, reason = sinkPrewarmPlanForCandidates(root, sinks, engine, candidates)
+	}
 	if !ok {
 		switch reason {
 		case prewarmSkipNotStreamConfigurable:
@@ -198,8 +255,40 @@ func maybeStartSinkPrewarm(ctx context.Context, d *dispatch.Dispatcher, logger *
 	if d == nil {
 		return false
 	}
-	go prewarmSink(ctx, d, logger, module, pcm)
+	go prewarmSinkForEngine(ctx, d, logger, engine.Name, module, pcm)
 	return true
+}
+
+// prewarmSinkForEngine resolves the default engine's effective sink chain
+// (auto fallback / engine override / defaults) and prewarms the first sink
+// that opens. Each candidate attempt records sink_open/sink_opens metrics in
+// the arbiter; fallback transitions log a WARN and update sticky on success.
+func prewarmSinkForEngine(ctx context.Context, d *dispatch.Dispatcher, logger *slog.Logger, engine, fallbackModule string, pcm apitypes.PCMFormat) {
+	defer safego.Recover(logger, "voicegod.sink_prewarm", nil)
+	start := time.Now()
+	selected, err := d.PrewarmSinkForEngine(ctx, engine, "", pcm)
+	dur := float64(time.Since(start)) / float64(time.Millisecond)
+	module := selected
+	if module == "" {
+		module = fallbackModule
+	}
+	if err != nil {
+		if errors.Is(err, dispatch.ErrShutdown) || errors.Is(err, context.Canceled) {
+			logger.Info("voicegod: sink prewarm stopped",
+				slog.String("module", module),
+				slog.Float64("duration_ms", dur),
+				slog.String("err", err.Error()))
+			return
+		}
+		logger.Warn("voicegod: sink prewarm failed",
+			slog.String("module", module),
+			slog.Float64("duration_ms", dur),
+			slog.String("err", err.Error()))
+		return
+	}
+	logger.Info("voicegod: sink prewarm complete",
+		slog.String("module", module),
+		slog.Float64("duration_ms", dur))
 }
 
 // prewarmSink opens and warms the configured default output module. Metrics
@@ -229,12 +318,24 @@ func prewarmSink(ctx context.Context, d *dispatch.Dispatcher, logger *slog.Logge
 		slog.Float64("duration_ms", dur))
 }
 
+// CLI observability overrides populated from flags in main and applied inside
+// run (non-empty overrides the corresponding [server] config key; "" keeps the
+// config value). Package variables keep run's test-called signature stable.
+var (
+	cliMetricsAddr string
+	cliPprofAddr   string
+)
+
 func main() {
 	cfgPath := flag.String("config", defaultConfigPath(), "path to root TOML config file")
 	graceFlag := flag.Duration("shutdown-grace", shutdownGrace, "maximum time for graceful shutdown before forcing exit")
 	lintMode := flag.Bool("lint", false, "validate config + plugin catalogs and exit (0=valid, 1=errors). Boots the same supervisor as a normal start but does not bind any transport.")
 	versionMode := flag.Bool("version", false, "print version and build information and exit")
+	metricsAddrFlag := flag.String("metrics-addr", "", "override [server].metrics_addr (non-empty enables the dedicated /metrics listener)")
+	pprofAddrFlag := flag.String("pprof-addr", "", "override [server].pprof_addr (non-empty enables the pprof listener)")
 	flag.Parse()
+	cliMetricsAddr = *metricsAddrFlag
+	cliPprofAddr = *pprofAddrFlag
 
 	if *versionMode {
 		if err := printVersion(os.Stdout); err != nil {
@@ -254,12 +355,24 @@ func main() {
 	}
 
 	if err := run(context.Background(), *cfgPath, *graceFlag); err != nil {
-		// run prints structured errors via slog; this last-resort
-		// stderr write covers the pre-logger failure window.
-		fmt.Fprintln(os.Stderr, err)
+		// run logs errors through the configured slog logger once it exists
+		// and wraps them in loggedError; raw stderr output is only the
+		// pre-config/pre-logger failure window.
+		var le *loggedError
+		if !errors.As(err, &le) {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
+
+// loggedError marks an error that run already emitted through the configured
+// logger, so main must not print it to stderr a second time. Error/Unwrap keep
+// the original text and errors.Is/As behavior for callers and tests.
+type loggedError struct{ err error }
+
+func (e *loggedError) Error() string { return e.err.Error() }
+func (e *loggedError) Unwrap() error { return e.err }
 
 // runSignalContext is the SIGINT/SIGTERM root-context factory. Overridden in
 // tests so run's real startup/shutdown wiring can be exercised without sending
@@ -268,11 +381,55 @@ var runSignalContext = func(ctx context.Context) (context.Context, context.Cance
 	return signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 }
 
+// newSinkPlugin constructs an output sink plugin by module name. Overridden
+// in tests to inject sink teardown failures through the real run() path.
+var newSinkPlugin = sinkfactory.New
+
+// startSIGHUPHandler installs the SIGHUP handler for the daemon lifetime.
+// SIGHUP is always caught: with reload non-nil (mTLS enabled) it triggers
+// reload (cert + revoked set); with reload nil (mTLS disabled) it logs and
+// ignores the signal instead of falling through to Go's default disposition,
+// which terminates the process. Owner: started goroutine. Stop: the returned
+// func cancels the goroutine's context and synchronously unregisters SIGHUP
+// (signal.Stop); it does not block on an in-flight reload, so a stuck reload
+// can never stretch shutdown past its grace.
+func startSIGHUPHandler(ctx context.Context, logger *slog.Logger, reload func()) func() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hupCtx, cancel := context.WithCancel(ctx)
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(hupCh)
+		for {
+			select {
+			case <-hupCtx.Done():
+				return
+			case <-hupCh:
+				if reload == nil {
+					logger.Info("voicegod: SIGHUP ignored (mTLS disabled)")
+					continue
+				}
+				logger.Info("voicegod: SIGHUP, reloading mTLS cert + revoked set")
+				func() {
+					defer safego.Recover(logger, "voicegod.sighup_reload", nil)
+					reload()
+				}()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		signal.Stop(hupCh)
+	}
+}
+
 // run is the actual main body. Split out so we can return errors instead of
 // calling os.Exit and lose the deferred cleanup chain. ctx is the caller's
 // hard upper bound for shutdown (tests pass a short/deadline context); the
 // signal-wired rootCtx cancels on SIGINT/SIGTERM.
-func run(ctx context.Context, cfgPath string, grace time.Duration) error {
+func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -302,21 +459,52 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 		return fmt.Errorf("voicegod: load config %s: %w", cfgPath, err)
 	}
 
-	// Replace the provisional logger with one keyed to the operator's
-	// chosen level. Format stays text in foreground; daemonised mode is
-	// a Phase 2 concern (internal/daemon currently has no exposed
-	// "are we daemonised" sentinel suitable for log-format switching).
-	// TODO Phase 2: switch to slog.NewJSONHandler when daemon.IsChild.
-	logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: parseLogLevel(loaded.Root.Server.LogLevel),
-	}))
+	// CLI overrides for the optional observability endpoints ([server].
+	// pprof_addr / metrics_addr); empty flag keeps the config value. Applied
+	// before Validate so the effective addresses are validated with the rest of
+	// the config.
+	if cliPprofAddr != "" {
+		loaded.Root.Server.PprofAddr = cliPprofAddr
+	}
+	if cliMetricsAddr != "" {
+		loaded.Root.Server.MetricsAddr = cliMetricsAddr
+	}
 
-	// Validate the loaded configuration before any side effect (spawning a
-	// plugin, binding a socket, opening a device). Load rejects unknown root
-	// keys; Validate aggregates the schema/semantic failures (transports,
-	// limits, mTLS, [engines], defaults) into one ConfigError. v2 configs
-	// resolve defaults against the loaded [[include.output]] names and the
-	// enabled [[engines.engine]] entries (nil legacy registries).
+	// Replace the provisional logger with one keyed to the operator's chosen
+	// level and format ([server].log_format = "text"|"json") and destination
+	// ([server].log_file, rotated by size; empty => stderr/journald). Opening
+	// the log file is a boot-side effect, so a failure is fatal and clear.
+	logger, logCloser, err := newConfiguredLogger(os.Stderr, loaded.Root.Server)
+	if err != nil {
+		return fmt.Errorf("voicegod: open log file %q: %w", loaded.Root.Server.LogFile, err)
+	}
+	if logCloser != nil {
+		defer func() {
+			if cerr := logCloser.Close(); cerr != nil {
+				fmt.Fprintf(os.Stderr, "voicegod: close log file: %v\n", cerr)
+			}
+		}()
+	}
+	// From here on the configured logger exists: emit every fatal startup or
+	// runtime error through it (honouring level, format, log_file and
+	// rotation) before returning it. Deferred after the closer so the fatal
+	// line is written while the log file is still open.
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		logger.Error("voicegod: fatal error", slog.String("err", retErr.Error()))
+		retErr = &loggedError{err: retErr}
+	}()
+
+	// Validate the loaded configuration before any further side effect
+	// (spawning a plugin, binding a socket, opening a device); the log file
+	// above is the only boot-time side effect allowed ahead of validation.
+	// Load rejects unknown root keys; Validate aggregates the schema/semantic
+	// failures (transports, limits, mTLS, [engines], defaults) into one
+	// ConfigError. v2 configs resolve defaults against the loaded
+	// [[include.output]] names and the enabled [[engines.engine]] entries (nil
+	// legacy registries).
 	if err := config.Validate(rootCtx, loaded, nil, nil, logger); err != nil {
 		return fmt.Errorf("voicegod: validate config %s: %w", cfgPath, err)
 	}
@@ -341,6 +529,29 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	// Constructed here and injected into the router adapter, dispatcher, server
 	// and /metrics endpoint; nil-safe everywhere so tests can omit it.
 	metricsReg := metrics.New()
+	metricsReg.SetBuildInfo(server.Version)
+
+	// Observability HTTP endpoints (optional, disabled by default). Bind them
+	// NOW, synchronously, before supervisor.New/Boot can spend seconds spawning
+	// engines: a bind failure is fatal to startup (an explicitly enabled
+	// endpoint is either listening or the daemon exits loudly), the actual
+	// bound address is logged before engine boot, and pprof/metrics probes work
+	// during a slow boot. The /debug/wedge handler stays 503 not ready until
+	// the dispatcher is published below.
+	metricsCache := metrics.NewExpositionCache(metricsReg, time.Duration(loaded.Root.Server.MetricsCacheMS)*time.Millisecond)
+	metricsHandler := metrics.NewMetricsHandler(metricsCache)
+	var wedgeCell atomic.Pointer[wedgeProvider]
+	obs, err := startObservabilityEndpoints(rootCtx, loaded.Root.Server, logger, metricsHandler, wedgeHandler(&wedgeCell))
+	if err != nil {
+		return fmt.Errorf("voicegod: %w", err)
+	}
+	defer func() {
+		// Early-exit safety net (also idempotent after the normal shutdown path
+		// stops the endpoints in stopAux): release the listeners/log goroutines.
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = obs.Shutdown(sctx)
+	}()
 
 	// v2 (Phase 4.4): construct the engine-plugin supervisor from [engines] and
 	// route SPEAK to gRPC engine plugins. The in-process engine.Engine path
@@ -358,7 +569,12 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	if err != nil {
 		return err
 	}
-	supervisor, err := enginehost.New(enginehost.Config{Logger: logger, Metrics: metricsReg}, loaded.Root.Engines.PluginDir, specs)
+	supervisor, err := enginehost.New(enginehost.Config{
+		Logger:          logger,
+		Metrics:         metricsReg,
+		PluginLogLevel:  loaded.Root.Server.LogLevel,
+		PluginLogFormat: loaded.Root.Server.LogFormat,
+	}, loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
 		return fmt.Errorf("voicegod: build engine supervisor: %w", err)
 	}
@@ -401,7 +617,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	sinks := make(map[string]apisink.Plugin, len(loaded.Outputs))
 	outputs := make(map[string]apisink.Config, len(loaded.Outputs))
 	for _, oc := range loaded.Outputs {
-		plugin, err := sinkfactory.New(oc.Name, logger)
+		plugin, err := newSinkPlugin(oc.Name, logger)
 		if err != nil {
 			cleanupSupervisorBounded(grace, supervisor, logger)
 			return fmt.Errorf("voicegod: build sink %q: %w (available: %v)",
@@ -421,10 +637,11 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	// forwards the SSIP wire params verbatim to the plugin, so Defaults carries
 	// no Params.
 	dispatchDefaults := dispatch.Defaults{
-		Engine:       loaded.Root.Defaults.Engine,
-		Language:     loaded.Root.Defaults.Language,
-		Voice:        loaded.Root.Defaults.Voice,
-		OutputModule: loaded.Root.Defaults.OutputModule,
+		Engine:              loaded.Root.Defaults.Engine,
+		Language:            loaded.Root.Defaults.Language,
+		Voice:               loaded.Root.Defaults.Voice,
+		OutputModule:        loaded.Root.Defaults.OutputModule,
+		EngineOutputModules: engineOutputOverrides(loaded.Root),
 	}
 
 	disp, err := dispatch.New(router, sinks, outputs, dispatchDefaults, dispatch.Config{
@@ -433,7 +650,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 		// A sink handle is single-use; reopening after a device loss needs a
 		// fresh instance from the same factory that built the first one.
 		SinkFactory: func(module string) (apisink.Plugin, error) {
-			return sinkfactory.New(module, logger)
+			return newSinkPlugin(module, logger)
 		},
 		Metrics: metricsReg,
 	}, logger)
@@ -441,6 +658,14 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 		cleanupSupervisorBounded(grace, supervisor, logger)
 		return fmt.Errorf("voicegod: build dispatcher: %w", err)
 	}
+	// Boot-probe every auto-configured sink source (defaults and enabled engine
+	// overrides) once, side-effect-free, choosing each source's initial sticky
+	// candidate without failing boot on a transient outage. Must run before
+	// startup sink prewarm so prewarm starts at the selected sink.
+	disp.ProbeAutoSinks(rootCtx)
+	// Publish the dispatcher to /debug/wedge now that it exists; the endpoint
+	// has been serving (503 not ready) since before engine boot.
+	wedgeCell.Store(newWedgeProvider(disp))
 
 	// Build the transports from config. The UNIX transport owns its own
 	// socket-file housekeeping (mkdir / stale-socket removal / chmod /
@@ -503,8 +728,11 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 
 	// mTLS watchers + SIGHUP. Start the cert/revoked watchers now that the
 	// server is bound, and wire SIGHUP to the SAME reload path the watchers
-	// use (owner point 4: SIGHUP reloads cert + revoked). Both are stopped in
-	// the drain phase below.
+	// use (owner point 4: SIGHUP reloads cert + revoked). SIGHUP is installed
+	// unconditionally: when mTLS is disabled it is a logged no-op instead of
+	// Go's default terminate disposition (P2-5). Both are stopped before
+	// shutdownAll's auxiliary phase returns (deferred tlsMgr.Stop; stopHUP).
+	var sighupReload func()
 	if tlsMgr != nil {
 		if err := tlsMgr.Start(rootCtx); err != nil {
 			errCtx, errCancel := startupShutdownContext(grace)
@@ -516,30 +744,13 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 			return fmt.Errorf("voicegod: start TLS watchers: %w", err)
 		}
 		defer tlsMgr.Stop()
-
-		// SIGHUP handler. Owner: main. Stop: stopHUP cancels the relay context
-		// (deferred) so the goroutine returns. Observation point: the select
-		// over the signal channel / ctx.Done.
-		hupCtx, stopHUP := context.WithCancel(context.Background())
-		defer stopHUP()
-		hupCh := make(chan os.Signal, 1)
-		signal.Notify(hupCh, syscall.SIGHUP)
-		go func() {
-			defer signal.Stop(hupCh)
-			for {
-				select {
-				case <-hupCtx.Done():
-					return
-				case <-hupCh:
-					logger.Info("voicegod: SIGHUP, reloading mTLS cert + revoked set")
-					func() {
-						defer safego.Recover(logger, "voicegod.sighup_reload", nil)
-						tlsMgr.Reload()
-					}()
-				}
-			}
-		}()
+		sighupReload = tlsMgr.Reload
 	}
+	// Owner: main. Stop: stopHUP cancels the relay context (deferred) so the
+	// goroutine returns and unregisters SIGHUP. Observation point: the select
+	// over the signal channel / ctx.Done.
+	stopHUP := startSIGHUPHandler(context.Background(), logger, sighupReload)
+	defer stopHUP()
 
 	// SIGUSR2 → on-disk pprof bundle. Owner-instructed file-based pprof for
 	// the production daemon, where the HTTP pprof endpoint may be off or
@@ -553,29 +764,6 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 	usr2Ctx, usr2Stop := context.WithCancel(context.Background())
 	defer usr2Stop()
 	installPprofOnSIGUSR2(usr2Ctx, logger, disp, supervisor)
-
-	// pprof server (optional). Owner: main. Stop: pprofShutdown is
-	// called from the shutdown sequence below. Observation point: the
-	// anonymous goroutine returns when http.Server.Serve exits.
-	var pprofShutdown func(context.Context) error
-	if addr := loaded.Root.Server.PprofAddr; addr != "" {
-		// BUG 2 wedge diagnostic endpoint (2026-06-05): one-shot snapshot
-		// of dispatcher counters the probe needs to localise the wedge
-		// MECHANISM (vs SLOT-leak vs stream-Recv-stuck vs handoff).
-		mux := newDebugMux(metricsReg, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			fmt.Fprintf(w, "streams_in_flight=%d\n", disp.StreamsInFlight())
-			fmt.Fprintf(w, "active_triples=%d\n", disp.ActiveTriplesPublic())
-		})
-		httpSrv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go func() {
-			logger.Info("voicegod: pprof listening", "addr", addr)
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Warn("voicegod: pprof server", "err", err)
-			}
-		}()
-		pprofShutdown = httpSrv.Shutdown
-	}
 
 	// Sink prewarm (default-on unless [server].sink_prewarm = false): open
 	// and warm the configured [defaults].output_module sink asynchronously
@@ -702,10 +890,15 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) error {
 		stopAux: func(c context.Context) error {
 			reporter.stop(c)
 			var errs []error
-			if pprofShutdown != nil {
-				logger.Info("voicegod: stopping pprof")
-				if err := pprofShutdown(c); err != nil {
-					logger.Warn("voicegod: pprof shutdown", "err", err)
+			if obs != nil {
+				if obs.pprof != nil {
+					logger.Info("voicegod: stopping pprof")
+				}
+				if obs.metrics != nil {
+					logger.Info("voicegod: stopping metrics")
+				}
+				if err := obs.Shutdown(c); err != nil {
+					logger.Warn("voicegod: observability shutdown", "err", err)
 					errs = append(errs, err)
 				}
 			}
@@ -745,22 +938,6 @@ func startServe(logger *slog.Logger, ctx context.Context, serve func(context.Con
 		ch <- serve(ctx)
 	}()
 	return ch
-}
-
-// newDebugMux builds the optional HTTP debug mux served on [server].pprof_addr:
-// Prometheus /metrics, /debug/pprof/* and an optional /debug/wedge handler.
-func newDebugMux(reg *metrics.Registry, wedge http.HandlerFunc) *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", reg)
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	if wedge != nil {
-		mux.HandleFunc("/debug/wedge", wedge)
-	}
-	return mux
 }
 
 // metricsReporterStopTimeout bounds the early-exit wait for the metrics

@@ -31,13 +31,52 @@
 [server]
 # log_level: debug | info | warn | error. Default info.
 log_level  = "info"
+# log_format: "text" (human-readable slog text, default) or "json" (one JSON
+# object per line, for journald JSON capture or a log shipper). Invalid values
+# are rejected at startup; the pre-config logger is always text.
+log_format = "text"
+# log_file: empty (default) logs to stderr (journald under systemd). Non-empty
+# redirects the daemon log to this rotating file, env-expanded at load time
+# (e.g. "$HOME/.local/state/voicego/voicegod.log"). The parent directory must
+# already exist and be writable (voicegod does not create it); the path must
+# be a regular file (symlinks are refused) and is created/kept mode 0600. An
+# open failure is fatal at startup.
+log_file = ""
+# log_rotate_mb: size threshold in MiB at which log_file rotates to
+# <log_file>.1 and older generations shift up (1..1024, default 10; explicit
+# 0 is rejected). Ignored when log_file is empty.
+log_rotate_mb = 10
+# log_rotate_keep: number of rotated files retained (0..100, default 5).
+# Explicit 0 keeps no old files (the previous active file is discarded on
+# rotation) and is distinct from unset.
+log_rotate_keep = 5
+# Engine plugins follow these log_level/log_format values through the engine
+# contract env (VOICEGO_PLUGIN_LOG_LEVEL / VOICEGO_PLUGIN_LOG_FORMAT), and
+# their stderr is relayed into the host logger, so they need no logging keys
+# in their own config files.
 # queue_size: bounded per-triple dispatch queue depth. Default 64.
 queue_size = 64
 # sink_open_timeout_ms: how long one attempt to open the audio device may take.
 # While the device is down a SPEAK fails after at most this long. Default 1500.
 sink_open_timeout_ms = 1500
-# pprof_addr: empty disables the pprof HTTP server.
+# pprof_addr: non-empty enables the debug HTTP server. Env-expanded, then
+# normalized/validated as host:port or :port; empty host and "localhost"
+# normalize to 127.0.0.1 (loopback by default, never wildcard); other hosts
+# must be IP literals (IPv6 bracketed, e.g. [::1]:6060); port 0 = ephemeral
+# (actual port logged). Non-loopback IPs are allowed with one WARN. Bound
+# early (synchronously before engine boot); a bind failure is fatal and the
+# daemon exits non-zero. Serves /debug/pprof/*, /debug/wedge and the
+# deprecated /metrics alias (same cached handler as metrics_addr). Empty
+# (default) disables it.
 pprof_addr = ""
+# metrics_addr: non-empty enables a separate lightweight Prometheus HTTP
+# server (same env expansion, normalization and early fatal-bind rules as
+# pprof_addr). Serves only /metrics (GET/HEAD); empty (default) disables it.
+metrics_addr = ""
+# metrics_cache_ms: Prometheus exposition cache TTL in ms (valid 0..60000).
+# Unset defaults to 1000; explicit 0 disables the cache (render per scrape,
+# still single-flight). Keep it shorter than your scrape interval.
+metrics_cache_ms = 1000
 # metrics_interval: cadence of the structured INFO "metrics snapshot" log line
 # (and of the final snapshot logged at shutdown). "0s" disables both.
 # Default "60s"; a negative value is rejected at startup.
@@ -119,8 +158,12 @@ language      = "en"
 # voice: engine-local voice id within the default engine (espeak-ng accepts
 # "en" / "en-us" / etc — see configs/engines/espeak-ng.toml).
 voice         = "en"
-# output_module: in-process sink. Must match an [[include.output]] below. The
-# "alsa" sink is the SPEC §9.1 always-loaded compatibility tier.
+# output_module: in-process sink. Must match a loaded [[include.output]] name
+# or be "auto". "auto" tries the loaded sinks in the fixed order pipewire ->
+# alsa -> jack2 -> null (probe at boot; falls back to the next candidate on
+# open failure and sticks to the working sink until restart). Explicit names
+# never silently fall back. The "alsa" sink is the SPEC §9.1 always-loaded
+# compatibility tier; switch to "auto" after also including pipewire.toml.
 output_module = "alsa"
 
 [defaults.params]
@@ -190,16 +233,29 @@ config  = "/etc/voicego/engines/espeak.toml"
 # [[include.output]] — in-process sink plugins. Sinks stay in-process (RT
 # timing; no subprocess jitter) and are loaded from the operator-supplied
 # config files. In this v2 [engines] configuration sinks are chosen by the
-# includes and [defaults].output_module must name one of them; ALSA is the
-# always-loaded compatibility tier in the legacy in-process model, while JACK2
+# includes; [defaults].output_module must name one of them or "auto" (which
+# tries loaded sinks in the order pipewire -> alsa -> jack2 -> null). ALSA is
+# the always-loaded compatibility tier in the legacy in-process model, the
+# native PipeWire sink is the preferred low-latency desktop path when built
+# with `-tags pipewire_real` (libpipewire is dlopened at runtime), and JACK2
 # is the latency tier on a JACK-managed stack (see configs/outputs/jack2.toml).
 # ─────────────────────────────────────────────────────────────────────────────
+
+# Optional native PipeWire sink (configs/outputs/pipewire.toml; target, rate,
+# format, latency_ms, ring_periods, max_chunk_frames, drain_fudge_ms,
+# drain_timeout_ms, client_name). Include it together with alsa.toml and set
+# [defaults].output_module = "auto" to prefer PipeWire and fall back to ALSA,
+# or set output_module = "pipewire" explicitly.
+# [[include.output]]
+# path = "/etc/voicego/outputs/pipewire.toml"
+
 [[include.output]]
 path = "/etc/voicego/outputs/alsa.toml"
 
 # Optional: JACK2 sink config (configs/outputs/jack2.toml; client_name,
 # ports, drain_fudge_ms, drain_timeout_ms, ring_periods, max_chunk_frames).
-# Include it and set [defaults].output_module = "jack2" (or select it per
-# client with SSIP SET OUTPUT_MODULE jack2).
+# Include it and set [defaults].output_module = "jack2" or "auto" (or
+# override per engine with output_module in [[engines.engine]]). Note: SSIP
+# SET OUTPUT_MODULE selects the engine, not the sink.
 # [[include.output]]
 # path = "/etc/voicego/outputs/jack2.toml"

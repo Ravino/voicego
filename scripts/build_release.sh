@@ -6,24 +6,39 @@
 # Stage contract:
 #   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
 #     usr/bin/voicegod
+#     usr/bin/voicego-plugin
 #     usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}
 #     usr/libexec/voicego/lib/{libsherpa-onnx-c-api.so,libonnxruntime.so,libsherpa-onnx-cxx-api.so}
+#     usr/share/doc/voicego/{INSTALL.md,PLUGIN_CONTRACT.md,PLUGIN_DEV.md,PLUGIN_SDK.md,ENGINE_CONTRACT.md,SPEC_V2.md}
+#     usr/share/doc/voicego/examples/...
 #     usr/share/voicego/build-info.txt
 #   plus (when packaging/build_packages.sh exists) its overlays:
 #     etc/voicego/..., usr/lib/systemd/user/..., usr/share/doc/voicego/...
 #   Artifacts land in <repo>/build/release/:
 #     voicego-<artifact-version>-linux-<arch>.tar.gz
 #     voicego_<deb-version>_<arch>.deb
+#     voicego-<artifact-version>-src.tar.gz   (tracked git source snapshot)
 #     SHA256SUMS
 #
 # Builds:
-#   - voicegod with -tags alsa_real,jack_real (links NO TTS library; invariant
-#     checked by scripts/verify_ldd.sh stage mode before UPX);
+#   - voicegod with -tags alsa_real,jack_real,pipewire_real (links NO TTS
+#     library and NO hard libpipewire — the PipeWire sink dlopens
+#     libpipewire-0.3.so.0 at runtime; invariant checked by
+#     scripts/verify_ldd.sh stage mode before UPX);
 #   - all four engine plugins with their *_real tags;
+#   - cmd/voicego-plugin (developer CLI; CGO disabled, -trimpath, no TTS/audio
+#     libraries) staged as usr/bin/voicego-plugin;
 #   - piper real + bundled sherpa-onnx/onnxruntime shared libraries copied from
 #     the Go module cache into usr/libexec/voicego/lib (the piper plugin's
 #     rpath is $ORIGIN/lib) and verified to resolve there, never to the module
-#     cache path.
+#     cache path;
+#   - developer docs + examples source from the checkout (also re-overlaid by
+#     packaging/build_packages.sh with licenses/Orca/systemd examples);
+#   - a deterministic tracked-source snapshot voicego-<artifact-version>-src.tar.gz
+#     (git archive HEAD on a clean tree; a dirty local dry-run snapshots the
+#     working tree and records source_snapshot_dirty=1) for building
+#     third-party plugins. The snapshot has no vendored modules: offline
+#     builds need a warm Go module cache.
 #
 # Flags: -trimpath, -ldflags "-s -w -X voicego/internal/server.versionOverride=<VERSION>".
 # UPX (default on) packs every staged executable with `upx --best --lzma` and
@@ -51,6 +66,15 @@
 #   ALLOW_MISSING_ENGINES      1 = local dry-run: warn-skip engines whose
 #                              prerequisites or build are unavailable (never
 #                              for release/CI, which require all four)
+#   ALLOW_DIRTY_SOURCE         1 = allow a dirty/untracked working tree for a
+#                              local dry-run (implied by
+#                              ALLOW_MISSING_ENGINES=1). The source snapshot
+#                              is then built from the working tree so it
+#                              matches the staged files, and build-info
+#                              records source_snapshot_dirty=1. A release
+#                              build (ALLOW_MISSING_ENGINES=0) requires a
+#                              clean tree and uses deterministic
+#                              `git archive HEAD`.
 #   RELEASE_ROOT               output/stage parent (default build/release)
 #   GO                         go command (default go)
 #   SKIP_PACKAGING             1 = build stage only (no tarball/.deb)
@@ -153,8 +177,32 @@ fi
 UPX="${UPX:-1}"
 ALLOW_MISSING_ENGINES="${ALLOW_MISSING_ENGINES:-0}"
 case "${ALLOW_MISSING_ENGINES}" in 0|1) ;; *) echo "FATAL: ALLOW_MISSING_ENGINES must be 0 or 1" >&2; exit 2 ;; esac
+ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-}"
+case "${ALLOW_DIRTY_SOURCE}" in ""|0|1) ;; *) echo "FATAL: ALLOW_DIRTY_SOURCE must be 0 or 1" >&2; exit 2 ;; esac
+if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ] && [ -z "${ALLOW_DIRTY_SOURCE}" ]; then
+    ALLOW_DIRTY_SOURCE=1
+fi
+ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-0}"
 case "${UPX}" in 0|1) ;; *) echo "FATAL: UPX must be 0 or 1" >&2; exit 2 ;; esac
 SKIP_PACKAGING="${SKIP_PACKAGING:-0}"
+
+# Source snapshot provenance: a release build must come from a clean tree so
+# the HEAD-only snapshot matches the staged binaries/docs. A dirty local
+# dry-run may snapshot the working tree (flagged in build-info).
+SOURCE_COMMIT=""
+SOURCE_SNAPSHOT_DIRTY=0
+if git -C "${REPO}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    SOURCE_COMMIT="$(git -C "${REPO}" rev-parse HEAD)"
+    if [ -n "$(git -C "${REPO}" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]; then
+        SOURCE_SNAPSHOT_DIRTY=1
+        if [ "${ALLOW_DIRTY_SOURCE}" -eq 1 ]; then
+            echo "WARN: working tree has uncommitted/untracked changes; source snapshot will be built from the working tree (dirty local dry-run, source_snapshot_dirty=1; release/CI requires a clean tree)" >&2
+        else
+            echo "FATAL: working tree has uncommitted/untracked changes; commit/stash them for a release build, or set ALLOW_DIRTY_SOURCE=1 (or ALLOW_MISSING_ENGINES=1) for a local dry-run" >&2
+            exit 2
+        fi
+    fi
+fi
 
 if [ -z "${RELEASE_ROOT:-}" ]; then
     RELEASE_ROOT="${REPO}/build/release"
@@ -220,6 +268,9 @@ echo "pgo:       ${pgo_state}"
 
 LDFLAGS_STR="-s -w -X voicego/internal/server.versionOverride=${VERSION}"
 GO_BUILD_COMMON=(-trimpath -ldflags "${LDFLAGS_STR}")
+# voicego-plugin has no version symbol; CGO is disabled (pure Go CLI).
+PLUGIN_LDFLAGS_STR="-s -w"
+GO_BUILD_PLUGIN=(-trimpath -ldflags "${PLUGIN_LDFLAGS_STR}")
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/usr/bin" "${STAGE_DIR}/usr/libexec/voicego" "${STAGE_DIR}/usr/share/voicego"
@@ -251,7 +302,11 @@ probe_prereq() {
 }
 
 # --- voicegod (audio-sink real tags, NO TTS library) ------------------------
-echo "BUILD: voicegod (-tags alsa_real,jack_real)"
+# pipewire_real needs libpipewire-0.3 headers at build time only; the runtime
+# library is dlopened (no libpipewire DT_NEEDED). A local ALLOW_MISSING_ENGINES=1
+# dry-run may omit pipewire_real if the headers are missing; release/CI requires
+# it.
+VOICEGOD_TAGS="alsa_real,jack_real,pipewire_real"
 set +e
 prc=0
 probe_prereq sinks || prc=$?
@@ -260,11 +315,34 @@ if [ "${prc}" -ne 0 ]; then
     echo "FATAL: voicegod sink prerequisites are missing (pkg-config alsa jack samplerate)" >&2
     exit 3
 fi
-if ! (cd "${REPO}" && "${GO_BIN}" build "${GO_BUILD_COMMON[@]}" "${pgo_arg}" -tags alsa_real,jack_real -o "${STAGE_DIR}/usr/bin/voicegod" ./cmd/voicegod); then
+set +e
+prc=0
+probe_prereq pipewire || prc=$?
+set -e
+if [ "${prc}" -ne 0 ]; then
+    if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+        echo "WARN:    building voicegod without pipewire_real (libpipewire-0.3 headers missing; allowed by ALLOW_MISSING_ENGINES=1)" >&2
+        VOICEGOD_TAGS="alsa_real,jack_real"
+    else
+        echo "FATAL: voicegod pipewire prerequisite is missing (libpipewire-0.3-dev headers; the runtime library is dlopened)" >&2
+        exit 3
+    fi
+fi
+echo "BUILD: voicegod (-tags ${VOICEGOD_TAGS})"
+if ! (cd "${REPO}" && "${GO_BIN}" build "${GO_BUILD_COMMON[@]}" "${pgo_arg}" -tags "${VOICEGOD_TAGS}" -o "${STAGE_DIR}/usr/bin/voicegod" ./cmd/voicegod); then
     echo "FATAL: voicegod build failed" >&2
     exit 1
 fi
 chmod 0755 "${STAGE_DIR}/usr/bin/voicegod"
+
+# --- developer CLI (voicego-plugin) -----------------------------------------
+# Pure-Go developer tool: build with CGO disabled, no TTS/audio/pipewire libs.
+echo "BUILD: voicego-plugin (CGO_ENABLED=0 -trimpath)"
+if ! (cd "${REPO}" && CGO_ENABLED=0 "${GO_BIN}" build "${GO_BUILD_PLUGIN[@]}" -pgo=off -o "${STAGE_DIR}/usr/bin/voicego-plugin" ./cmd/voicego-plugin); then
+    echo "FATAL: voicego-plugin build failed" >&2
+    exit 1
+fi
+chmod 0755 "${STAGE_DIR}/usr/bin/voicego-plugin"
 
 # --- engine plugins ---------------------------------------------------------
 build_engine() {
@@ -393,6 +471,35 @@ if [ -x "${piper_bin}" ]; then
     echo "ok:      piper libs resolve from ${libdst} (not the module cache)"
 fi
 
+# --- developer docs + example sources ---------------------------------------
+# Staged here so even SKIP_PACKAGING=1 builds carry the developer contract
+# artifacts; packaging/build_packages.sh re-overlays the same files (plus
+# licenses, Orca add-on and systemd examples) into the final artifacts.
+mkdir -p "${STAGE_DIR}/usr/share/doc/voicego"
+if [ -f "${REPO}/docs/INSTALL.md" ]; then
+    install -m 0644 "${REPO}/docs/INSTALL.md" "${STAGE_DIR}/usr/share/doc/voicego/INSTALL.md"
+fi
+if [ -f "${REPO}/LICENSE" ]; then
+    install -m 0644 "${REPO}/LICENSE" "${STAGE_DIR}/usr/share/doc/voicego/LICENSE"
+fi
+for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
+    if [ -f "${REPO}/docs/${doc}" ]; then
+        install -m 0644 "${REPO}/docs/${doc}" "${STAGE_DIR}/usr/share/doc/voicego/${doc}"
+    else
+        echo "WARN:    developer doc missing: docs/${doc}" >&2
+    fi
+done
+if [ -d "${REPO}/examples" ]; then
+    while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        install -D -m 0644 "${REPO}/examples/${rel}" \
+            "${STAGE_DIR}/usr/share/doc/voicego/examples/${rel}"
+    done < <(cd "${REPO}/examples" && find . -type f -print0 | sort -z)
+    echo "DOCS:    staged docs + examples under usr/share/doc/voicego/"
+else
+    echo "WARN:    examples/ directory missing; developer examples not staged" >&2
+fi
+
 # --- build-info metadata ----------------------------------------------------
 {
     echo "format=1"
@@ -402,9 +509,13 @@ fi
     echo "goamd64=${GOAMD64_VALUE}"
     echo "pgo=${pgo_state}"
     echo "upx=${UPX}"
+    echo "voicegod_tags=${VOICEGOD_TAGS}"
+    echo "voicego_plugin=1"
     echo "engines_built=${engines_built[*]:-}"
     echo "engines_skipped=${engines_skipped[*]:-}"
     echo "piper_libs=${piper_libs_ok}"
+    echo "source_snapshot_commit=${SOURCE_COMMIT:-unknown}"
+    echo "source_snapshot_dirty=${SOURCE_SNAPSHOT_DIRTY}"
 } > "${STAGE_DIR}/usr/share/voicego/build-info.txt"
 
 # --- linkage invariant on the pre-UPX stage --------------------------------
@@ -428,6 +539,64 @@ fi
 rm -f "${skip_manifest}"
 trap - EXIT
 
+# --- source snapshot tarball ------------------------------------------------
+# External plugin developers need the local `voicego` module source (module
+# path `voicego` is not on a Go proxy): voicego-plugin init / go.mod replace
+# directives can point at this snapshot. On a clean tree this is a
+# deterministic `git archive HEAD` (tracked files only). On a dirty local
+# dry-run it snapshots the working tree (tracked + untracked non-ignored
+# files) so it matches the staged binaries/docs; build-info records
+# source_snapshot_dirty=1. Release builds reject dirty trees above.
+src_name="voicego-${ARTIFACT_VERSION}-src.tar.gz"
+src_path="${RELEASE_ROOT}/${src_name}"
+if [ -n "${SOURCE_COMMIT}" ]; then
+    src_tmp="${src_path}.tmp.$$"
+    src_ok=0
+    if [ "${SOURCE_SNAPSHOT_DIRTY}" -eq 1 ]; then
+        src_epoch="$(git -C "${REPO}" show -s --format=%ct HEAD 2>/dev/null || date +%s)"
+        src_list="${RELEASE_ROOT}/.src-files.$$"
+        git -C "${REPO}" ls-files -z --cached --others --exclude-standard | \
+            while IFS= read -r -d '' rel; do
+                if [ -e "${REPO}/${rel}" ] || [ -L "${REPO}/${rel}" ]; then
+                    printf '%s\0' "${rel}"
+                fi
+            done > "${src_list}"
+        if tar -C "${REPO}" --null --no-recursion --sort=name \
+                --mtime="@${src_epoch}" --owner=0 --group=0 --numeric-owner \
+                --transform="s,^,voicego-${VERSION}/," \
+                --files-from="${src_list}" -cf - | gzip -n -9 > "${src_tmp}"; then
+            src_ok=1
+        fi
+        rm -f "${src_list}"
+    else
+        if git -C "${REPO}" archive --format=tar --prefix="voicego-${VERSION}/" HEAD | gzip -n -9 > "${src_tmp}"; then
+            src_ok=1
+        fi
+    fi
+    if [ "${src_ok}" -eq 1 ] && [ -s "${src_tmp}" ]; then
+        mv -f "${src_tmp}" "${src_path}"
+        (cd "${RELEASE_ROOT}" && sha256sum "${src_name}" > "${src_name}.sha256")
+        sums_tmp="${RELEASE_ROOT}/.SHA256SUMS.tmp.$$"
+        if [ -f "${RELEASE_ROOT}/SHA256SUMS" ]; then
+            grep -vE "[[:space:]]${src_name}$" "${RELEASE_ROOT}/SHA256SUMS" > "${sums_tmp}" || true
+        else
+            : > "${sums_tmp}"
+        fi
+        (cd "${RELEASE_ROOT}" && sha256sum "${src_name}") >> "${sums_tmp}"
+        LC_ALL=C sort -k2 "${sums_tmp}" > "${RELEASE_ROOT}/SHA256SUMS"
+        rm -f "${sums_tmp}"
+        echo "SRC:     ${src_path}"
+        if [ "${SOURCE_SNAPSHOT_DIRTY}" -eq 1 ]; then
+            echo "NOTE:    source snapshot built from dirty working tree (matches staged files; NOT a reproducible release input)" >&2
+        fi
+    else
+        rm -f "${src_tmp}"
+        echo "WARN:    source snapshot creation failed; source snapshot not created" >&2
+    fi
+else
+    echo "WARN:    no git HEAD available; source snapshot not created" >&2
+fi
+
 # --- UPX pack ---------------------------------------------------------------
 if [ "${UPX}" -eq 1 ]; then
     if ! command -v upx >/dev/null 2>&1; then
@@ -435,7 +604,7 @@ if [ "${UPX}" -eq 1 ]; then
         exit 2
     fi
     shopt -s nullglob
-    for bin in "${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
+    for bin in "${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}/usr/bin/voicego-plugin" "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
         [ -f "${bin}" ] || continue
         before="$(stat -c '%s' "${bin}")"
         # UPX also reads an environment variable named UPX as command-line

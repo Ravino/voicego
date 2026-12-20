@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	enginehost "voicego/internal/plugin"
+	apisink "voicego/pkg/api/sink"
 )
 
 // ---- MF-3: SIGUSR2 pprof bundles go to the durable state profile dir ----
@@ -416,7 +418,7 @@ func TestRunStartupOrderingReadyThenAcceptAndStopping(t *testing.T) {
 	}
 }
 
-func TestRunReturnsErrorWhenShutdownPhaseFails(t *testing.T) {
+func TestRunExitsCleanWhenShutdownGraceExhausted(t *testing.T) {
 	dir := shortActDir(t)
 	rootPath := writeRunConfigWithEngine(t, dir, "mode = \"silence\"\nhang_on_shutdown = true\nmin_duration = \"10ms\"\n")
 	for _, k := range []string{"LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES", "WATCHDOG_USEC", "WATCHDOG_PID"} {
@@ -449,14 +451,99 @@ func TestRunReturnsErrorWhenShutdownPhaseFails(t *testing.T) {
 	sigCh <- syscall.SIGTERM
 	select {
 	case err := <-done:
+		if err != nil {
+			t.Fatalf("run returned error on bounded shutdown grace expiry: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("run did not return after cancel with hanging engine")
+	}
+}
+
+// closeErrSinkPlugin is a minimal output plugin whose Close returns an error,
+// injected through newSinkPlugin to prove a genuine teardown failure still
+// exits non-zero through run().
+type closeErrSinkPlugin struct{ err error }
+
+func (p *closeErrSinkPlugin) Info() apisink.Info {
+	return apisink.Info{Name: "null", Caps: apisink.Caps{StreamConfigurable: true}}
+}
+func (p *closeErrSinkPlugin) SupportsStreamConfigurable() bool                { return true }
+func (p *closeErrSinkPlugin) Open(context.Context, apisink.Config) error      { return nil }
+func (p *closeErrSinkPlugin) Write(context.Context, apisink.AudioChunk) error { return nil }
+func (p *closeErrSinkPlugin) Drain(context.Context) error                     { return nil }
+func (p *closeErrSinkPlugin) Cancel(context.Context) error                    { return nil }
+func (p *closeErrSinkPlugin) Close() error                                    { return p.err }
+
+func TestRunReturnsErrorOnRealSinkCloseFailure(t *testing.T) {
+	dir := shortActDir(t)
+	rootPath := writeRunConfigWithEngine(t, dir, "mode = \"silence\"\nmin_duration = \"10ms\"\n")
+	for _, k := range []string{"LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES", "WATCHDOG_USEC", "WATCHDOG_PID"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("NOTIFY_SOCKET", "")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+
+	closeErr := errors.New("injected sink close failure")
+	oldNewSink := newSinkPlugin
+	newSinkPlugin = func(name string, logger *slog.Logger) (apisink.Plugin, error) {
+		return &closeErrSinkPlugin{err: closeErr}, nil
+	}
+	defer func() { newSinkPlugin = oldNewSink }()
+
+	sigCh := make(chan os.Signal, 1)
+	restore := stubRunSignalContext(t, sigCh)
+	defer restore()
+	done := make(chan error, 1)
+	go func() { done <- run(context.Background(), rootPath, 2*time.Second) }()
+
+	sockPath := filepath.Join(dir, "v.sock")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond)
 		if err == nil {
-			t.Fatal("run returned nil although shutdown phases failed")
+			_ = c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon never accepted connections: %v", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("run exited before ready: %v", err)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client := dialUnixClient(t, sockPath)
+	client.send(t, "HELLO")
+	if _, err := client.expectCode(t, 2*time.Second, 200); err != nil {
+		t.Fatalf("HELLO: %v", err)
+	}
+	// Drive one SPEAK to completion so the sink handle is opened and later
+	// closed by the sink-close shutdown phase.
+	client.sendSpeak(t, "hello")
+	if _, err := client.expectCode(t, 2*time.Second, 225); err != nil {
+		t.Fatalf("SPEAK ack 225: %v", err)
+	}
+	if _, err := client.expectCode(t, 3*time.Second, 701); err != nil {
+		t.Fatalf("synth start 701: %v", err)
+	}
+	if _, err := client.expectCode(t, 3*time.Second, 702); err != nil {
+		t.Fatalf("SPEAK end 702: %v", err)
+	}
+
+	sigCh <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("run returned nil despite injected sink Close error")
 		}
 		if !strings.Contains(err.Error(), "shutdown phases failed") {
 			t.Errorf("run err = %v, want shutdown phases failure", err)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatal("run did not return after cancel with hanging engine")
+		t.Fatal("run did not return after injected sink close failure")
 	}
 }
 

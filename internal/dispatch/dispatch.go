@@ -53,10 +53,16 @@ type Triple struct {
 // consults Engine/OutputModule when a Request omits them; request
 // resolution otherwise happens in the session.
 type Defaults struct {
-	Engine       string
-	Language     string
-	Voice        string
+	Engine   string
+	Language string
+	Voice    string
+	// OutputModule is the global default sink name (or "auto").
 	OutputModule string
+	// EngineOutputModules maps an engine name to its per-engine sink override
+	// ([[engines.engine]].output_module). Used when a Request has no explicit
+	// OutputMod. Empty/absent means inherit OutputModule. Values may be a
+	// loaded sink name or "auto".
+	EngineOutputModules map[string]string
 }
 
 // WireParams carries the SSIP wire-scale synthesis parameters verbatim
@@ -145,14 +151,20 @@ func (p *clientPause) state() (bool, <-chan struct{}) {
 	return p.paused, p.changed
 }
 
-func (p *clientPause) set(paused bool) {
+// set flips the pause gate and reports whether an actual state transition
+// occurred (used to count pause_gate transitions in metrics without inflating
+// duplicate PAUSE/RESUME calls).
+func (p *clientPause) set(paused bool) bool {
 	p.mu.Lock()
+	changed := false
 	if p.paused != paused {
 		p.paused = paused
+		changed = true
 		close(p.changed)
 		p.changed = make(chan struct{})
 	}
 	p.mu.Unlock()
+	return changed
 }
 
 // Config configures a Dispatcher. Zero values for QueueSize and IdleTTL
@@ -205,6 +217,15 @@ type Dispatcher struct {
 	defaults Defaults
 	cfg      Config
 	logger   *slog.Logger
+
+	// engineOutputs is a copy of Defaults.EngineOutputModules (non-empty
+	// values only); autoCandidates is the fixed auto order filtered to loaded
+	// sinks. stickyMu guards sticky, the per-source (defaults / engine:<name> /
+	// request) working sink chosen by boot probing or a successful fallback.
+	engineOutputs  map[string]string
+	autoCandidates []string
+	stickyMu       sync.Mutex
+	sticky         map[string]string
 
 	// rootCtx is the dispatcher-wide parent. Cancelled by Shutdown.
 	rootCtx    context.Context
@@ -360,11 +381,33 @@ func New(
 	if cfg.SinkOpenTimeout < 0 {
 		return nil, fmt.Errorf("dispatch: New: invalid SinkOpenTimeout=%s", cfg.SinkOpenTimeout)
 	}
+	autoCandidates := buildAutoCandidates(sinks)
 	if defaults.OutputModule != "" {
-		if _, ok := sinks[defaults.OutputModule]; !ok {
+		if defaults.OutputModule == AutoOutputModule {
+			if len(autoCandidates) == 0 {
+				return nil, errors.New("dispatch: New: defaults.OutputModule=\"auto\" but no auto candidate sink is loaded")
+			}
+		} else if _, ok := sinks[defaults.OutputModule]; !ok {
 			return nil, fmt.Errorf("dispatch: New: defaults.OutputModule=%q not in sinks map", defaults.OutputModule)
 		}
 	}
+	engineOutputs := make(map[string]string, len(defaults.EngineOutputModules))
+	for engine, mod := range defaults.EngineOutputModules {
+		if mod == "" {
+			continue
+		}
+		if mod == AutoOutputModule {
+			if len(autoCandidates) == 0 {
+				return nil, fmt.Errorf("dispatch: New: engine %q output_module=\"auto\" but no auto candidate sink is loaded", engine)
+			}
+		} else if _, ok := sinks[mod]; !ok {
+			return nil, fmt.Errorf("dispatch: New: engine %q output_module=%q not in sinks map", engine, mod)
+		}
+		engineOutputs[engine] = mod
+	}
+	// The defaults passed into Defaults carry maps; keep an owned copy of
+	// EngineOutputModules via engineOutputs so caller mutation cannot race.
+	defaults.EngineOutputModules = nil
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -389,6 +432,9 @@ func New(
 		engineGates:    make(map[string]*engineGate),
 		warnedFeatures: make(map[string]struct{}),
 		metrics:        cfg.Metrics,
+		engineOutputs:  engineOutputs,
+		autoCandidates: autoCandidates,
+		sticky:         make(map[string]string),
 	}
 	d.arbiters = make(map[string]*outputArbiter, len(sinks))
 	for name, plugin := range sinks {
@@ -477,10 +523,13 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request, onAdmitted ...fun
 	if req.Events == nil {
 		return errors.New("dispatch: Enqueue: nil EventSink")
 	}
-	if req.OutputMod != "" {
+	if req.OutputMod != "" && req.OutputMod != AutoOutputModule {
 		if _, ok := d.sinks[req.OutputMod]; !ok {
 			return fmt.Errorf("dispatch: Enqueue: unknown output module %q", req.OutputMod)
 		}
+	}
+	if req.OutputMod == AutoOutputModule && len(d.autoCandidates) == 0 {
+		return errors.New("dispatch: Enqueue: output module \"auto\" has no loaded candidate sinks")
 	}
 
 	select {
@@ -588,7 +637,18 @@ func (d *Dispatcher) PauseClient(clientID types.ClientID) {
 		return
 	default:
 	}
-	d.pauseFor(clientID).set(true)
+	d.setPause(d.pauseFor(clientID), true)
+}
+
+// setPause applies a pause-gate state and records the metric only on an actual
+// transition. Nil-safe on both the gate and the metrics registry.
+func (d *Dispatcher) setPause(p *clientPause, paused bool) {
+	if p == nil {
+		return
+	}
+	if p.set(paused) {
+		d.metrics.PauseTransition(paused)
+	}
 }
 
 // ResumeClient clears the level-triggered pause gate for clientID and wakes
@@ -599,7 +659,7 @@ func (d *Dispatcher) ResumeClient(clientID types.ClientID) {
 		return
 	default:
 	}
-	d.pauseFor(clientID).set(false)
+	d.setPause(d.pauseFor(clientID), false)
 }
 
 // pauseFor returns the per-client pause gate, creating it lazily for the
@@ -645,7 +705,7 @@ func (d *Dispatcher) clearPause(clientID types.ClientID) {
 	p := d.pauses[clientID]
 	d.pauseMu.Unlock()
 	if p != nil {
-		p.set(false)
+		d.setPause(p, false)
 	}
 }
 
@@ -657,7 +717,7 @@ func (d *Dispatcher) clearAllPauses() {
 	}
 	d.pauseMu.Unlock()
 	for _, p := range list {
-		p.set(false)
+		d.setPause(p, false)
 	}
 }
 
@@ -672,7 +732,7 @@ func (d *Dispatcher) removePause(clientID types.ClientID) {
 	}
 	d.pauseMu.Unlock()
 	if p != nil {
-		p.set(false)
+		d.setPause(p, false)
 	}
 }
 
@@ -685,7 +745,7 @@ func (d *Dispatcher) removeAllPauses() {
 	}
 	d.pauseMu.Unlock()
 	for _, p := range list {
-		p.set(false)
+		d.setPause(p, false)
 	}
 }
 

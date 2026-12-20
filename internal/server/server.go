@@ -43,6 +43,7 @@ import (
 
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
+	"voicego/internal/loglimit"
 	"voicego/internal/metrics"
 	"voicego/internal/safego"
 	"voicego/internal/types"
@@ -114,6 +115,10 @@ type Server struct {
 	ids        types.IDSource
 	logger     *slog.Logger
 	defaults   config.DefaultsSection
+	// logLimiter bounds repeated DEBUG lines shared across sessions (noisy
+	// per-SPEAK catalog fallbacks, per-command breadcrumbs). Immutable after
+	// New (the Limiter is internally synchronised).
+	logLimiter *loglimit.Limiter
 
 	// maxFrameSize is the binary-SSIP max-frame-size cap (bytes) handed to each
 	// session for the optional binary wire format (Phase 3.4). > 0 (validated
@@ -276,6 +281,7 @@ func New(
 		ids:           ids,
 		logger:        logger,
 		defaults:      defaults,
+		logLimiter:    loglimit.New(loglimit.DefaultInterval),
 		maxFrameSize:  maxFrameSize,
 		shutdownCh:    make(chan struct{}),
 		shutdownDone:  make(chan struct{}),
@@ -588,6 +594,14 @@ func (s *Server) DrainSessions(ctx context.Context) error {
 
 	if ctx.Err() != nil {
 		triggerIdle()
+		s.mu.Lock()
+		n := len(s.sessions)
+		s.mu.Unlock()
+		if n == 0 {
+			// Nothing to drain; the synchronous initiation above completed the
+			// drain phase despite the already-expired budget.
+			return nil
+		}
 		return ctx.Err()
 	}
 	ticker := time.NewTicker(5 * time.Millisecond)

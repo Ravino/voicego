@@ -179,8 +179,9 @@ Socket activation makes restarts restart-resilient, not zero-downtime:
 
 ## Logs and durable state
 
-The daemon logs only to stderr, which systemd captures in the user journal;
-there is no `-log` flag and no log file:
+By default the daemon logs to stderr, which systemd captures in the user
+journal; `[server].log_file` is empty by default, so there is no log file
+unless you opt in:
 
 ```bash
 journalctl --user -u voicegod -f
@@ -189,7 +190,24 @@ journalctl --user -u voicegod -b
 
 The user journal is volatile on systems without `/var/log/journal`; if logs
 must survive reboot, enable persistent journal storage in
-`/etc/systemd/journald.conf` (`Storage=persistent`) as root.
+`/etc/systemd/journald.conf` (`Storage=persistent`) as root, or set
+`[server].log_file` to a rotating file (mode 0600, symlinks refused, env
+expanded; see the rotation keys `log_rotate_mb` 1..1024 default 10 and
+`log_rotate_keep` 0..100 default 5 in `configs/release/voicego.toml`).
+`voicegod` does not create the parent directory. Under the unit's
+`ProtectSystem=strict`, only `%S/voicego` and `%t/voicego` are writable;
+`StateDirectory=voicego` already creates `~/.local/state/voicego` (0700), so
+the packaged configuration recommends:
+
+```toml
+[server]
+log_file = "$HOME/.local/state/voicego/voicegod.log"
+```
+
+No package creates a separate log directory or adds it to `ReadWritePaths`.
+Engine plugin log level/format follow `[server].log_level`/`log_format` via
+the engine contract environment, and their stderr is relayed into the host
+logger (so it follows `log_file` too); there are no per-engine logging keys.
 
 `StateDirectory=voicego` creates the durable state directory
 `~/.local/state/voicego` (mode 0700; `%S/voicego`), listed in

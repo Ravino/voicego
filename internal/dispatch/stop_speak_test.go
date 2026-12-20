@@ -67,9 +67,13 @@ func TestCancelThenSpeakNotLost(t *testing.T) {
 	for _, tc := range cases {
 		gap := tc.gap
 		t.Run(fmt.Sprintf("gap=%s/sinkcancel=%s", gap, tc.sinkCancel), func(t *testing.T) {
+			// m1 holds after its first chunk until CancelClient cancels its
+			// stream, so it is still active when STOP lands regardless of
+			// scheduler pacing under -race (deterministic; no lost-count
+			// repair loop). m2 ("hello") streams to a normal END.
 			client := &FakeSynthClient{
-				Chunks:        dispatchtest.SilenceChunks(30, 2),
-				PerChunkDelay: time.Millisecond,
+				Chunks:   dispatchtest.SilenceChunks(4, 2),
+				HoldText: "hold",
 			}
 			f := newFixtureWithClient(t, client, Config{})
 			if tc.sinkCancel > 0 {
@@ -86,14 +90,15 @@ func TestCancelThenSpeakNotLost(t *testing.T) {
 			defer f.shutdown(t)
 
 			const iterations = 40
-			lost := 0
 			for i := 0; i < iterations; i++ {
 				m1 := types.MessageID(2*i + 1)
 				m2 := types.MessageID(2*i + 2)
-				if err := f.d.Enqueue(t.Context(), makeReq(1, m1, types.PriorityText, f.events)); err != nil {
+				req1 := makeReq(1, m1, types.PriorityText, f.events)
+				req1.Text = "hold"
+				if err := f.d.Enqueue(t.Context(), req1); err != nil {
 					t.Fatalf("Enqueue m1: %v", err)
 				}
-				waitFor(t, time.Second, func() bool { return client.SynthCount() >= 2*i+1-lost })
+				waitFor(t, time.Second, func() bool { return client.SynthCount() >= 2*i+1 })
 
 				f.d.CancelClient(1) // STOP
 				if gap > 0 {
@@ -107,13 +112,10 @@ func TestCancelThenSpeakNotLost(t *testing.T) {
 					t.Fatalf("iteration %d: m1 terminal=%q want cancel", i, term[m1])
 				}
 				if term[m2] != "end" {
-					lost++
+					t.Fatalf("iteration %d: SPEAK after STOP lost: m2 terminal=%q want end", i, term[m2])
 				}
 				// Let the engine gate settle before the next round.
 				waitFor(t, time.Second, func() bool { return f.d.activeTriples() <= 1 })
-			}
-			if lost != 0 {
-				t.Fatalf("SPEAK after STOP lost in %d/%d iterations", lost, iterations)
 			}
 		})
 	}
@@ -182,9 +184,12 @@ func TestStopDuringSynthesizeStartIsCancelled(t *testing.T) {
 // cannot reach it, and an escaped request would play to the end and hold the
 // engine gate.
 func TestCancelRacingWithPickupNeverEscapes(t *testing.T) {
+	// Hold the stream after its first chunk until cancelled so an escaped
+	// request cannot finish naturally within the race window (deterministic
+	// under -race scheduling).
 	client := &FakeSynthClient{
-		Chunks:        dispatchtest.SilenceChunks(40, 2),
-		PerChunkDelay: time.Millisecond,
+		Chunks:   dispatchtest.SilenceChunks(4, 2),
+		HoldText: "hold",
 	}
 	f := newFixtureWithClient(t, client, Config{})
 	defer f.shutdown(t)
@@ -193,7 +198,9 @@ func TestCancelRacingWithPickupNeverEscapes(t *testing.T) {
 	escaped := 0
 	for i := 0; i < rounds; i++ {
 		id := types.MessageID(i + 1)
-		if err := f.d.Enqueue(t.Context(), makeReq(1, id, types.PriorityText, f.events)); err != nil {
+		req := makeReq(1, id, types.PriorityText, f.events)
+		req.Text = "hold"
+		if err := f.d.Enqueue(t.Context(), req); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
 		spin := time.Now().Add(time.Duration(i%61) * time.Microsecond)
@@ -222,9 +229,13 @@ func TestStopThenSpeakNotLost(t *testing.T) {
 	for _, tc := range cases {
 		gap := tc.gap
 		t.Run(fmt.Sprintf("gap=%s/sinkcancel=%s", gap, tc.sinkCancel), func(t *testing.T) {
+			// m1 holds after its first chunk until STOP cancels its stream, so
+			// it is still active when STOP lands regardless of scheduler pacing
+			// under -race (deterministic; no lost-count repair loop). m2
+			// ("hello") streams to a normal END on the surviving worker.
 			client := &FakeSynthClient{
-				Chunks:        dispatchtest.SilenceChunks(30, 2),
-				PerChunkDelay: time.Millisecond,
+				Chunks:   dispatchtest.SilenceChunks(4, 2),
+				HoldText: "hold",
 			}
 			f := newFixtureWithClient(t, client, Config{})
 			if tc.sinkCancel > 0 {
@@ -241,14 +252,15 @@ func TestStopThenSpeakNotLost(t *testing.T) {
 			defer f.shutdown(t)
 
 			const iterations = 20
-			lost := 0
 			for i := 0; i < iterations; i++ {
 				m1 := types.MessageID(2*i + 1)
 				m2 := types.MessageID(2*i + 2)
-				if err := f.d.Enqueue(t.Context(), makeReq(1, m1, types.PriorityText, f.events)); err != nil {
+				req1 := makeReq(1, m1, types.PriorityText, f.events)
+				req1.Text = "hold"
+				if err := f.d.Enqueue(t.Context(), req1); err != nil {
 					t.Fatalf("Enqueue m1: %v", err)
 				}
-				waitFor(t, time.Second, func() bool { return client.SynthCount() >= 2*i+1-lost })
+				waitFor(t, time.Second, func() bool { return client.SynthCount() >= 2*i+1 })
 
 				f.d.StopClient(1) // active-only STOP
 				if gap > 0 {
@@ -262,12 +274,9 @@ func TestStopThenSpeakNotLost(t *testing.T) {
 					t.Fatalf("iteration %d: m1 terminal=%q want cancel", i, term[m1])
 				}
 				if term[m2] != "end" {
-					lost++
+					t.Fatalf("iteration %d: SPEAK after STOP lost: m2 terminal=%q want end", i, term[m2])
 				}
 				waitFor(t, time.Second, func() bool { return f.d.activeTriples() <= 1 })
-			}
-			if lost != 0 {
-				t.Fatalf("SPEAK after STOP lost in %d/%d iterations", lost, iterations)
 			}
 		})
 	}

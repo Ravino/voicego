@@ -3,14 +3,17 @@
 #
 # The tests live in cmd/voicego-engine-{espeak,espeak-ng}/callback_ctest_test.go,
 # cmd/voicego-engine-espeak-ng/params_real_test.go and
-# plugins/output/jack2/ctest_hooks_real_test.go (TestC_* names, with cgo
-# wrappers in ctest_hooks.go / params_real_test.go / ctest_hooks_real.go)
+# plugins/output/{jack2,pipewire}/ctest_hooks_real_test.go (TestC_* names, with
+# cgo wrappers in ctest_hooks.go / params_real_test.go / ctest_hooks_real.go)
 # behind the extra `voicego_ctest` tag:
 #   espeak_real,voicego_ctest      -> cmd/voicego-engine-espeak
 #   espeak_ng_real,voicego_ctest   -> cmd/voicego-engine-espeak-ng
 #   jack_real,voicego_ctest        -> plugins/output/jack2
+#   pipewire_real,voicego_ctest    -> plugins/output/pipewire
 # They compile the real backend, so each suite needs its engine's or sink's dev
-# headers + libraries (see scripts/check_native_prereqs.sh).
+# headers + libraries (see scripts/check_native_prereqs.sh). The PipeWire C
+# ring/render hooks are driven in-process with synthetic buffers only; no
+# PipeWire daemon or audio device is contacted.
 #
 # Missing prerequisite -> the suite is SKIPPED with an explicit message and the
 # prerequisite details; it is never skipped silently when the prerequisite is
@@ -75,6 +78,7 @@ run_suite() {
 run_suite espeak espeak espeak_real,voicego_ctest ./cmd/voicego-engine-espeak
 run_suite espeak-ng espeak-ng espeak_ng_real,voicego_ctest ./cmd/voicego-engine-espeak-ng
 run_suite jack sinks jack_real,voicego_ctest ./plugins/output/jack2
+run_suite pipewire pipewire pipewire_real,voicego_ctest ./plugins/output/pipewire
 
 if [ "${probe_failed}" -ne 0 ]; then
     exit 2

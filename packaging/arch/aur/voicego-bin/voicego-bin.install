@@ -1,0 +1,42 @@
+# voicego-bin.install — pacman maintainer script for the AUR voicego-bin
+# package. Same policy as packaging/arch/voicego.install: print instructions
+# only, never call systemctl or touch the user's session.
+
+post_install() {
+  cat <<'EOF'
+==> VoiceGo installed (no service was started or enabled).
+    Enable and start the systemd user service as your desktop user:
+
+      systemctl --user daemon-reload
+      systemctl --user enable --now voicegod.service
+
+    Check status/logs and read /usr/share/doc/voicego/INSTALL.md (Arch's
+    stock pacman.conf skips extracting /usr/share/doc/*; license texts are
+    also under /usr/share/licenses/voicego/):
+
+      systemctl --user status voicegod.service
+      journalctl --user -u voicegod -b
+
+    Install engine/output runtime packages from optdepends as needed
+    (for example espeak-ng, rhvoice, libpipewire, pipewire, wireplumber).
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> VoiceGo upgraded. Review any /etc/voicego/*.pacnew files, then restart
+    the user service if it is running:
+
+      systemctl --user daemon-reload
+      systemctl --user restart voicegod.service
+EOF
+}
+
+pre_remove() {
+  cat <<'EOF'
+==> VoiceGo is being removed. If the user service is running, stop and
+    disable it first as your desktop user:
+
+      systemctl --user disable --now voicegod.service
+EOF
+}

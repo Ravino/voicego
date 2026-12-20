@@ -1,0 +1,105 @@
+# Maintainer: VoiceGo Maintainers <maintainers@voicego.invalid>
+#
+# Generated from packaging/arch/PKGBUILD.in by packaging/arch/build_arch_pkg.sh.
+# This is a binary package: it packages the prebuilt release stage (the
+# Ubuntu 22.04 / glibc 2.35 CGO build) with the same FHS layout as the .deb
+# and tarball. It does not compile sources.
+#
+# The release binaries are UPX-packed, so strip/debug options are disabled
+# and the payload modes/bytes are copied verbatim.
+#
+# libpipewire is NOT a hard dependency: the native PipeWire sink dlopens
+# libpipewire-0.3.so.0 at runtime and falls back to ALSA when it is absent
+# (optdepends below).
+
+pkgname=voicego
+pkgver=@PKGVER@
+pkgrel=@PKGREL@
+pkgdesc="Parallel SSIP-compatible speech server (speech-dispatcher protocol)"
+arch=('@ARCH@')
+url="https://github.com/Ravino/voicego"
+license=('AGPL-3.0-or-later')
+depends=(
+  'glibc'
+  'alsa-lib'
+  'libsamplerate'
+  'libjack.so=0-64'
+  'libgcc'
+  'libstdc++'
+)
+optdepends=(
+  'libpipewire: native PipeWire output sink (dlopened at runtime)'
+  'pipewire: PipeWire daemon for the native PipeWire sink'
+  'wireplumber: default-sink policy for PipeWire'
+  'pipewire-alsa: ALSA-to-PipeWire bridge for the ALSA sink'
+  'pipewire-jack: PipeWire JACK bridge (alternative to jack2)'
+  'espeak-ng: espeak-ng engine plugin runtime (default engine)'
+  'espeak: classic espeak engine plugin runtime (AUR; conflicts with espeak-ng)'
+  'rhvoice: RHVoice engine plugin runtime'
+  'rhvoice-language-russian: RHVoice Russian language data'
+  'rhvoice-voice-irina: RHVoice default Irina voice'
+  'rhvoice-voice-alan: RHVoice English voice'
+  'rhvoice-voice-slt: RHVoice English voice'
+  'speech-dispatcher: spd-say client for testing'
+  'orca: screen reader using the SSIP socket'
+)
+# Every packaged file under /etc/voicego is a config file preserved across
+# upgrades (pacman saves user edits and writes .pacnew for new defaults).
+backup=(@BACKUP@)
+options=('!strip' '!debug')
+# The payload is staged in ${startdir}/payload by build_arch_pkg.sh; there are
+# no downloaded sources or checksums.
+source=()
+sha256sums=()
+install=voicego.install
+
+package() {
+  local payload="${startdir}/payload"
+
+  if [ ! -f "${payload}/usr/bin/voicegod" ]; then
+    echo "PKGBUILD: missing payload binary: ${payload}/usr/bin/voicegod" >&2
+    exit 1
+  fi
+
+  install -d "${pkgdir}/usr" "${pkgdir}/etc"
+  cp -a --no-preserve=ownership "${payload}/usr/." "${pkgdir}/usr/"
+  cp -a --no-preserve=ownership "${payload}/etc/." "${pkgdir}/etc/"
+
+  # Defensive mode normalization (the release stage already has sane modes;
+  # UPX-packed executables and bundled piper libraries are kept verbatim).
+  chmod 0755 "${pkgdir}/usr/bin/voicegod"
+  if [ -f "${pkgdir}/usr/bin/voicego-plugin" ]; then
+    chmod 0755 "${pkgdir}/usr/bin/voicego-plugin"
+  fi
+  if [ -d "${pkgdir}/usr/libexec/voicego" ]; then
+    find "${pkgdir}/usr/libexec/voicego" -maxdepth 1 -type f -name 'voicego-engine-*' \
+      -exec chmod 0755 {} +
+  fi
+  if [ -d "${pkgdir}/usr/libexec/voicego/lib" ]; then
+    find "${pkgdir}/usr/libexec/voicego/lib" -type f -exec chmod 0644 {} +
+  fi
+  find "${pkgdir}/etc/voicego" -type f -exec chmod 0644 {} + 2>/dev/null || true
+  find "${pkgdir}/usr/share/doc/voicego" -type f -exec chmod 0644 {} + 2>/dev/null || true
+  find "${pkgdir}/usr/share/voicego" -type f -exec chmod 0644 {} + 2>/dev/null || true
+  if [ -d "${pkgdir}/usr/lib/systemd/user" ]; then
+    find "${pkgdir}/usr/lib/systemd/user" -type f -exec chmod 0644 {} +
+  fi
+
+  # Arch's stock pacman.conf has `NoExtract = usr/share/doc/*`, so license
+  # texts in /usr/share/doc/voicego are not extracted for users by default.
+  # Also install them under the Arch-standard /usr/share/licenses/voicego/.
+  if [ -f "${pkgdir}/usr/share/doc/voicego/LICENSE" ]; then
+    install -d "${pkgdir}/usr/share/licenses/voicego"
+    install -m 0644 "${pkgdir}/usr/share/doc/voicego/LICENSE" \
+      "${pkgdir}/usr/share/licenses/voicego/LICENSE"
+    if [ -f "${pkgdir}/usr/share/doc/voicego/copyright" ]; then
+      install -m 0644 "${pkgdir}/usr/share/doc/voicego/copyright" \
+        "${pkgdir}/usr/share/licenses/voicego/copyright"
+    fi
+    if [ -d "${pkgdir}/usr/share/doc/voicego/third-party" ]; then
+      cp -a "${pkgdir}/usr/share/doc/voicego/third-party/." \
+        "${pkgdir}/usr/share/licenses/voicego/"
+      find "${pkgdir}/usr/share/licenses/voicego" -type f -exec chmod 0644 {} +
+    fi
+  fi
+}

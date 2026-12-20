@@ -83,7 +83,7 @@ wrong.
 | **Engine crash isolation** | Engines are supervised subprocesses with process groups/`Pdeathsig`, bounded kills and a stability-window restart budget (ADR-0003). A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, marks it dead, so later SPEAKs to that engine fail with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text). |
 | **Transports** | UNIX socket, TCP, and **mutual TLS** wrapping (TLS 1.3, UNIX or TCP) — selectable per transport. Optional systemd socket activation for the UNIX transport (ADR-0004). |
 | **Wire framing** | Standard text SSIP, plus an optional **binary framing mode** auto-detected per connection (see [Features](#features)). |
-| **Audio output** | Pluggable in-process sinks: `null`, `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. Engine PCM may be mono S16LE or F32LE (F32LE is normalised to S16LE inside the sink adapters). One Output Arbiter per module serialises device access, supports real pause/resume through the optional `PauseController` contract, and recovers from device loss. |
+| **Audio output** | Pluggable in-process sinks: `null`, native **PipeWire** (`pipewire`, dlopens `libpipewire-0.3.so.0`), `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. Engine PCM may be mono S16LE or F32LE (F32LE is normalised to S16LE inside the sink adapters). Sink selection is per engine override or `[defaults].output_module`, with `"auto"` (`pipewire -> alsa -> jack2 -> null`) boot-probed and falling back on open failure. One Output Arbiter per module serialises device access, supports real pause/resume through the optional `PauseController` contract, and recovers from device loss. |
 | **First-chunk latency** | Streaming PCM: the engine's first audio chunk is flushed to the sink as early as possible (design target ≤ 50 ms after request; synth-start target ≤ 30 ms p99 for short utterances), with startup sink prewarm and an E2E first-sink-write p99 test gate (≤ 5 ms steady-state host gate on the stub/null harness; no committed baseline yet). |
 
 For clients written against the libspeechd library (Orca, `spd-say`, the Python
@@ -154,18 +154,29 @@ minor < 2 keep legacy behaviour with one WARN per engine/feature). Behavioural
 `PAUSE`/`RESUME` is implemented (ADR-0008): shared scope grammar (`self`,
 `all`, numeric client UID), `211 OK PAUSED` / `212 OK RESUMED`, notification-
 gated `704`/`705` events, dispatch parking/preemption, `PauseController` in the
-sink (ALSA/JACK), and pause clearing on `STOP`/`CANCEL`; a paused active lease
-continues to hold the output module until it stops. Still deferred: `BLOCK`
-grouping (`260`/`261` ack-only, `332` gating deferred to v2.3, ADR-0009) and
-full `HISTORY` (only minimal `HISTORY GET CLIENT_ID`). See
+sinks (ALSA/JACK/PipeWire), and pause clearing on `STOP`/`CANCEL`; a paused
+active lease continues to hold the output module until it stops. Still
+deferred after v2.3: `BLOCK` grouping (`260`/`261` ack-only, `332` gating
+open, ADR-0009) and full `HISTORY` (only minimal `HISTORY GET CLIENT_ID`). See
 [`SSIP_VERBS.md`](SSIP_VERBS.md),
 [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md),
 [`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md), and
 [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md).
 
 ### Pluggable audio sinks
-Pick the output path per deployment:
+Pick the output path per deployment; `output_module` is a loaded sink name or
+`"auto"`, resolved per request as internal request pin > engine's
+`[[engines.engine]].output_module` > `[defaults].output_module` (SSIP `SET
+OUTPUT_MODULE` selects the **engine**, never the sink):
 - **`null`** — discards audio (testing, CI, headless bring-up).
+- **`pipewire`** — native in-process PipeWire `pw_stream` client (v2.3,
+  `pipewire_real` build tag): stereo `f32le` default or `s16le` device stream,
+  mono engine input resampled to the configured device rate, optional `target`
+  node (empty follows the WirePlumber default sink), pause/diagnostics/device
+  events. Compiles against PipeWire 0.3 headers and **dlopens**
+  `libpipewire-0.3.so.0` at runtime, so a missing library degrades to
+  `auto -> alsa` instead of preventing startup and adds no hard
+  `libpipewire` `DT_NEEDED`.
 - **`alsa`** — writes to the ALSA `default` device (compatibility tier);
   resamples each stream from the engine's native rate to the device rate with
   [libsamplerate](http://libsndfile.github.io/libsamplerate/) (on Debian 13,
@@ -178,13 +189,24 @@ Pick the output path per deployment:
   [libsamplerate](http://libsndfile.github.io/libsamplerate/) (`SRC_SINC_FASTEST`).
   This is the low-latency tier.
 
+The packaged release config includes both `pipewire.toml` and `alsa.toml` and
+sets `[defaults].output_module = "auto"`; the source-tree example starts with
+`alsa`. `"auto"` uses the fixed candidate order `pipewire -> alsa -> jack2 ->
+null` filtered to loaded `[[include.output]]` sinks. A boot probe (optional
+`pkg/api/sink.Prober`) picks each auto source's initial sticky sink; at
+request time an acquire/open failure falls back to the next candidate (not on
+cancellation, `ErrSinkStuck` or `ErrFormatMismatch`), logs one WARN and counts
+`voicegod_sink_fallbacks_total{from,to}`. Explicit sink names never fall back;
+sticky choices persist until restart. See
+[`docs/CONFIG.md`](docs/CONFIG.md) "Sink selection and `auto`".
+
 Each output module has one Output Arbiter: a single device-executor goroutine
 owns the sink handle, serialises cross-engine speech through per-utterance
 leases (priority + aging), guarantees residual `Cancel` before the next lease
-and recovers from device loss by reopening a fresh handle. JACK reports
-asynchronous device loss/sample-rate reset through the optional
-`pkg/api/sink.EventSource` interface; ALSA and JACK expose underrun counts via
-optional `Diagnostics` for metrics. See
+and recovers from device loss by reopening a fresh handle. JACK and PipeWire
+report asynchronous device loss/sample-rate reset through the optional
+`pkg/api/sink.EventSource` interface; ALSA, JACK and PipeWire expose underrun
+counts via optional `Diagnostics` for metrics. See
 [`docs/adr/0001-output-sink-ownership.md`](docs/adr/0001-output-sink-ownership.md)
 and [`docs/adr/0006-sink-device-events.md`](docs/adr/0006-sink-device-events.md).
 
@@ -195,7 +217,11 @@ only (mTLS + activation is rejected at startup). Configured via an
 `mtls_enabled = true` flag on the transport plus a process-wide `[mtls]` table:
 `server_cert`, `server_key`, `ca_path` (a single client-authentication CA), an
 optional `revoked_serials_path` CRL-style list with a periodic re-check, and
-`auto_reload_on_change` for hot certificate rotation (SIGHUP / file-watch). Each
+`auto_reload_on_change` for hot certificate rotation (SIGHUP / file-watch).
+`SIGHUP` is handled even without mTLS (logged and ignored instead of
+terminating the daemon). Revoking a live session aborts its connection
+asynchronously with no guaranteed in-band SSIP message (no raw `402` is
+written). Each
 client is identified by a stable `cert_id = hex(sha256(cert)[:16])`. TLS 1.3
 handshakes negotiate Go's default hybrid post-quantum key exchange
 (`X25519MLKEM768`; Go 1.26 also enables `SecP256r1MLKEM768` /
@@ -216,19 +242,41 @@ accept loops start, health-gated `WATCHDOG=1` keepalives, `STOPPING=1` on
 signal, `RuntimeDirectory`/`StateDirectory`, limits and a strict sandbox; an
 optional `voicegod.socket` provides UNIX socket activation across restarts
 (mTLS + activation is explicitly rejected in this release). Shutdown drains in
-bounded phases within `-shutdown-grace` (default 5 s); full zero-downtime
-session/engine handoff is a non-goal (ADR-0005). See
+bounded phases within `-shutdown-grace` (default 5 s); a phase whose budget is
+exhausted by an intentional stop logs a WARN and exits **0**, while a genuine
+teardown error exits **1**; full zero-downtime session/engine handoff is a
+non-goal (ADR-0005). See
 [`contrib/systemd/README.md`](contrib/systemd/README.md) and
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
-Process-local metrics are logged as periodic snapshots and served at `/metrics`
-on `pprof_addr` (counters, gauges and latency histograms for sessions, engine
-lifecycle, queue, sink open/prewarm/underruns/device-loss and request stages).
-Startup sink prewarm (`[server].sink_prewarm`, default `true`) moves the cold
-device open off the first SPEAK path. Benchmark baselines and regression gates
+Process-local metrics are logged as periodic snapshots (`metrics_interval`)
+and served by an optional dedicated Prometheus endpoint (`[server].metrics_addr`,
+disabled by default; exact `/metrics` `GET`/`HEAD`, short exposition cache
+`metrics_cache_ms` default 1000 ms / `0` disables it, no history or
+persistence). `[server].pprof_addr` keeps `/debug/pprof/*`, `/debug/wedge` and
+the deprecated `/metrics` alias sharing the same cache. Both addresses are
+env-expanded, validated and loopback (`127.0.0.1`) by default (non-loopback
+bindings log a WARN), bound synchronously before engine boot with the actual
+address logged at INFO (`voicegod: metrics listening` / `voicegod: pprof
+listening`), and a bind failure is fatal to startup; `-metrics-addr` and
+`-pprof-addr` override the config. The catalog covers sessions, engine
+lifecycle, queue, sink open/prewarm/underruns/device-loss/auto-fallbacks,
+build info, Go runtime/RSS gauges, dispatch pause state and request latency
+histograms. `[server].log_format = "text"|"json"` selects text or one JSON
+object per line; logs go to stderr → journald by default, or to the optional
+rotating regular file `[server].log_file` (`log_rotate_mb` default 10 MiB,
+`log_rotate_keep` default 5 files, mode `0600`). Engine stderr is relayed into
+the host logger with `engine=<name>` and the host `log_level`/`log_format`
+controls engine verbosity via `VOICEGO_PLUGIN_LOG_LEVEL` /
+`VOICEGO_PLUGIN_LOG_FORMAT`; engine logs follow the host destination and
+rotate host-side. At `log_level = "debug"` command breadcrumbs are redacted
+(verb/line length and known `SET` setting only — never speech text or client
+names) with repeated noisy debug lines rate-limited. Startup sink prewarm (`[server].sink_prewarm`,
+default `true`) moves the cold device open off the first SPEAK path over the
+default engine's resolved sink route. Benchmark baselines and regression gates
 (`make bench`, `make bench-gate`) live under
 [`docs/reports/bench-baselines/`](docs/reports/bench-baselines/README.md); full
-metric details are in
+metric and logging details are in
 [`DESIGN_OBSERVABILITY.md`](DESIGN_OBSERVABILITY.md).
 
 ### Text **and** binary SSIP framing
@@ -268,7 +316,7 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
   │   • dispatcher: per-(client,engine,voice)      │
   │     triple workers, priority queues            │
   │   • engine supervisor (go-plugin / gRPC)       │
-  │   • audio sink (null | alsa | jack2)           │
+  │   • audio sink (null | pipewire | alsa | jack2)│
   └───────┬───────────────────────┬────────────────┘
           │ gRPC                   │ gRPC
           ▼                        ▼
@@ -301,14 +349,23 @@ architecture decisions in [`docs/adr/`](docs/adr/) (index in
 Prebuilt Linux release artifacts are attached to each
 [GitHub Release](https://github.com/Ravino/voicego/releases):
 
-- `voicego_<version>_<arch>.deb` — Debian/Ubuntu package with `voicegod`, all
-  four engine plugins and bundled piper libraries under `/usr/libexec/voicego`,
-  configs in `/etc/voicego` (dpkg conffiles), systemd **user** units in
-  `/usr/lib/systemd/user/voicegod.{service,socket}`, docs and the Orca add-on.
-  The package does not start or enable the service.
+- `voicego_<version>_<arch>.deb` — Debian/Ubuntu package with `voicegod`,
+  `voicego-plugin`, all four engine plugins and bundled piper libraries under
+  `/usr/libexec/voicego`, configs in `/etc/voicego` (dpkg conffiles), systemd
+  **user** units in `/usr/lib/systemd/user/voicegod.{service,socket}`, docs,
+  plugin contract docs/examples and the Orca add-on. The package does not start
+  or enable the service.
 - `voicego-<version>-linux-<arch>.tar.gz` — relocatable tarball with
   `install.sh` (per-user into `~/.local` by default, `--system` for the
   `/usr` + `/etc/voicego` layout; supports `--uninstall`/`--purge-config`).
+- `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` — Arch Linux binary package
+  built and smoke-tested from the same release stage in a pinned
+  `archlinux:base-devel` container (plus `.sha256` sidecar).
+- `voicego-<artifact_version>-src.tar.gz` — deterministic tracked source
+  snapshot for building external engine plugins offline. The snapshot vendors
+  no Go modules, so `GOPROXY=off` builds still need a warm Go module cache
+  (`go mod download` while online) for the plugin's pinned third-party
+  dependencies.
 - `SHA256SUMS` and a CycloneDX SBOM.
 
 Step-by-step install, first-run verification, engine and audio setup and
@@ -357,7 +414,7 @@ reads the embedded build info.
 ### Requirements (Debian 13 / Ubuntu)
 
 - Go 1.26+ (the module pins `toolchain go1.26.12`; CI uses Go 1.26.12)
-- Daemon (audio): `pkg-config`, `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`
+- Daemon (audio): `pkg-config`, `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`; `libpipewire-0.3-dev` headers for the native `pipewire` sink (`pipewire_real` tag; the runtime library `libpipewire-0.3.so.0` is dlopened, not linked)
 - Engines (only the ones you build):
   - espeak: `libespeak-dev`
   - espeak-ng: `libespeak-ng-dev`
@@ -385,7 +442,7 @@ This installs:
 ### Building pieces individually
 
 ```sh
-make voicegod-real            # the daemon (alsa_real,jack_real tags)
+make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
 make engine-espeak-ng-real    # one engine plugin (espeak_ng_real tag)
 make engine-piper-real        # piper (sherpa-onnx)
 make engine-rhvoice-real      # RHVoice
@@ -396,7 +453,7 @@ Each `*-real` target sets the correct CGO build tags. The equivalent manual
 command for the daemon is:
 
 ```sh
-go build -tags alsa_real,jack_real -o voicegod ./cmd/voicegod
+go build -tags alsa_real,jack_real,pipewire_real -o voicegod ./cmd/voicegod
 ```
 
 (Note: the daemon links the audio libraries only — never a TTS library; engines
@@ -419,9 +476,12 @@ CLI flags are `-config <path>`, `-shutdown-grace <duration>` (default 5 s; a
 non-positive value forces immediate cancellation/process-group kills on normal
 shutdown, while startup-error cleanup after supervisor boot falls back to a
 fresh bounded context with the 5 s default — see
-[`docs/CONFIG.md`](docs/CONFIG.md) "Shutdown grace and phases") and `-lint`
-(validate config and engine catalogs, then exit without binding transports;
-the service runs `voicegod -config ...`).
+[`docs/CONFIG.md`](docs/CONFIG.md) "Shutdown grace and phases"),
+`-metrics-addr <addr>` and `-pprof-addr <addr>` (non-empty override
+`[server].metrics_addr` / `[server].pprof_addr`; the empty default keeps the
+config value), `-lint` (validate config and engine catalogs, then exit without
+binding transports; endpoint address syntax is checked but not bound) and
+`-version`. The service runs `voicegod -config ...`.
 
 The sample config sets the socket to `$XDG_RUNTIME_DIR/voicego/voicego.sock`
 (`[transports.unix].path`; there is no built-in default). Point any SSIP client
@@ -434,7 +494,8 @@ socket-activation and limits details.
 Deployment details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). For
 development, `make gate` runs build, tests, vet, fmt-check, C callback tests,
 real-tag headless sink tests, clean-tmp regression, systemd-unit static checks,
-the offline third-party plugin contract check (`make plugin-contract`) and
+the offline third-party plugin contract check (`make plugin-contract`; needs a
+warm Go module cache for the external example's pinned dependencies) and
 real-backend builds/linkage verification (`make verify-ldd`).
 
 Supply-chain and CI tooling: `make sbom` writes a deterministic CycloneDX 1.5
@@ -490,9 +551,11 @@ hello world
 QUIT
 ```
 
-**Switch the audio sink or engine** — change `output_module` (sink) and the
-default `engine` in `voicego.toml`, or per-client over the wire with
-`SET self OUTPUT_MODULE <engine>`.
+**Switch the audio sink or engine** — set `[defaults].output_module` (sink)
+and `[defaults].engine` in `voicego.toml`, or override the sink per engine with
+`[[engines.engine]].output_module = "pipewire"|"alsa"|"jack2"|"null"|"auto"`.
+Per-client over the wire, `SET self OUTPUT_MODULE <engine>` selects the
+**engine** only (frozen D1); there is no SSIP sink-selection verb.
 
 ---
 
@@ -534,9 +597,16 @@ Only public packages may be imported (`pkg/api/engine/v1`, `pkg/sdk/engine`,
 out-of-tree module with a `replace` (see `examples/external-engine/`), or
 scaffold one with `go run ./cmd/voicego-plugin init <name> --dir <dir> --voicego "$PWD"`.
 `voicego-plugin check <binary>` and `enginetest.CheckEngine`/`CheckBinary`
-(and `CheckServer` for raw gRPC implementations) run conformance checks. The
-developer CLI and `examples/external-engine/` are source-only; release
-artifacts stage only `voicegod`, the four engine plugins and their libraries.
+(and `CheckServer` for raw gRPC implementations) run conformance checks.
+Release packages install `/usr/bin/voicego-plugin`, ship the plugin docs and
+`examples/` under `/usr/share/doc/voicego/`, and releases attach the
+`voicego-<artifact_version>-src.tar.gz` source snapshot, so third-party
+plugins can be built offline against the local `voicego` module — provided
+the Go module cache is already warm for the pinned third-party dependencies
+(the snapshot contains no vendored modules). Build your logger with
+`enginesdk.LoggerFromEnv` before `Serve` so engine diagnostics honor
+`VOICEGO_PLUGIN_LOG_LEVEL` / `VOICEGO_PLUGIN_LOG_FORMAT` and reach the host
+relay; never log raw speech text.
 
 Implement the `enginesdk.Engine` interface and serve it:
 
@@ -626,13 +696,22 @@ and the improvement plan in
 - **Zero-downtime restart / live session handoff is a non-goal** (ADR-0005).
   Restart-resilient behaviour comes from socket activation plus bounded drain;
   clients reconnect and in-flight speech is not migrated.
-- **Backlog:** a native PipeWire/Pulse sink and audio device lifecycle, the
-  engine concurrency/process pool (`DESIGN_ENGINE_POOL.md`) and piper streaming
-  off sherpa-onnx (`docs/ROADMAP.md` Path A), CPU features/SIMD after profiling
-  evidence (`make pgo` workflow and ONNX ISA checks first), and SSIP follow-ups
-  (`BLOCK` grouping/equal-priority preemption, deferred to v2.3 per ADR-0009;
-  full `HISTORY`). Behavioural `PAUSE`/`RESUME` and the v2.2 plugin contract
-  landed in v2.2 (ADR-0007/0008); see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+- **Landed in v2.3:** native PipeWire sink with `auto` fallback and per-engine
+  sink overrides; P0 hardening (shutdown exit-code classification, safe SIGHUP
+  without mTLS, `max_data_bytes`, catalog/reply sanitization, asynchronous
+  revoked-session close, health-watcher generation guard); observability
+  (dedicated cached `/metrics` endpoint and hardened early-bound
+  `pprof_addr`, build/runtime/pause/fallback metrics, JSON log format,
+  redacted/rate-limited debug logs); Arch Linux package and release artifacts
+  including `voicego-plugin`, plugin docs/examples and a source snapshot.
+- **Backlog:** a native Pulse sink and further audio device lifecycle
+  (`docs/ROADMAP.md`), JACK/Piper follow-ups (JACK server-reconnect validation,
+  PipeWire-JACK, piper streaming off sherpa-onnx), the engine
+  concurrency/process pool (`DESIGN_ENGINE_POOL.md`), CPU features/SIMD after
+  profiling evidence (`make pgo` workflow and ONNX ISA checks first), and SSIP
+  follow-ups (`BLOCK` grouping/equal-priority preemption remains deferred per
+  ADR-0009; full `HISTORY`). Behavioural `PAUSE`/`RESUME` and the v2.2 plugin
+  contract landed in v2.2 (ADR-0007/0008); see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## License
 

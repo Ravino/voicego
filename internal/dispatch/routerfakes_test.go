@@ -153,6 +153,11 @@ type FakeSynthClient struct {
 	PerChunkDelay time.Duration
 	StreamErr     error // returned AFTER the chunks (→ 502 unless CANCELLED)
 	SynthErr      error // Synthesize itself fails immediately
+	// HoldText, when non-empty, holds a Synthesize whose request text equals it
+	// after emitting its first chunk until ctx is cancelled (never a natural
+	// EOF). Tests use it to keep a request active across CancelClient
+	// regardless of scheduler timing.
+	HoldText string
 
 	mu          sync.Mutex
 	synthCount  int
@@ -180,6 +185,7 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 	gate := c.GateChan
 	delay := c.PerChunkDelay
 	streamErr := c.StreamErr
+	hold := c.HoldText != "" && req.GetText() == c.HoldText
 	c.mu.Unlock()
 
 	out := make(chan recvItem)
@@ -207,6 +213,14 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 			case <-ctx.Done():
 				return
 			}
+			if hold {
+				<-ctx.Done()
+				return
+			}
+		}
+		if hold {
+			<-ctx.Done()
+			return
 		}
 		if streamErr != nil {
 			select {

@@ -69,18 +69,23 @@ other output still fails the check. Wired into `make systemd-units` and
 ## `verify_ldd.sh` and `build_verify_ldd.sh`
 
 **Purpose.** Assert the hard linkage invariant: `voicegod` links no TTS
-library and only audio CGO (`asound`/`jack`/`samplerate`); the classic `espeak`
-plugin links `libespeak.so*` and never `libespeak-ng`; `espeak-ng` links
-`libespeak-ng` and never classic `libespeak.so*`; `rhvoice` links `librhvoice`;
-`piper` links `libsherpa-onnx-c-api` and `libonnxruntime`; no plugin links
-another engine's TTS library.
+library and only audio CGO (`asound`/`jack`/`samplerate`); its native PipeWire
+sink is dlopened, so it must also acquire NO hard `libpipewire` DT_NEEDED. The
+classic `espeak` plugin links `libespeak.so*` and never `libespeak-ng`;
+`espeak-ng` links `libespeak-ng` and never classic `libespeak.so*`; `rhvoice`
+links `librhvoice`; `piper` links `libsherpa-onnx-c-api` and `libonnxruntime`;
+no plugin links another engine's TTS library. In release-stage mode a staged
+`usr/bin/voicego-plugin` is also checked for no TTS/audio/pipewire libraries.
 
 `build_verify_ldd.sh` builds the five `*-ldd` binaries under
 `$(VERIFY_BUILD)` (default `build/verify-ldd`) only when the target's native
-prerequisites pass `check_native_prereqs.sh`. Binaries whose prerequisites are
-missing are reported as `SKIP ... prerequisite missing`, removed if stale, and
-listed in `$VERIFY_BUILD/skipped.txt`; they are **not** treated as linkage
-failures. A build failure after prerequisites passed is a hard failure.
+prerequisites pass `check_native_prereqs.sh`. `voicegod` is built with
+`VOICEGOD_TAGS` (default `alsa_real,jack_real,pipewire_real`) and therefore
+requires the combined `voicegod` prerequisite (`sinks` + `pipewire`). Binaries
+whose prerequisites are missing are reported as `SKIP ... prerequisite
+missing`, removed if stale, and listed in `$VERIFY_BUILD/skipped.txt`; they are
+**not** treated as linkage failures. A build failure after prerequisites
+passed is a hard failure.
 
 `verify_ldd.sh` asserts every binary that was built. Exit codes:
 - `0` — all five binaries built and every assertion passed.
@@ -97,20 +102,26 @@ the host lacks the native dev packages rather than claiming full verification;
 when all prerequisite packages are present it also runs the whole-tree
 `REAL_TAGS` build. Missing prerequisites on Debian 13: `libespeak-dev`,
 `libespeak-ng-dev`, `librhvoice-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
-`libsamplerate0-dev`, `pkg-config`, and the
+`libsamplerate0-dev`, `libpipewire-0.3-dev` (headers only; dlopened at
+runtime), `pkg-config`, and the
 `github.com/k2-fsa/sherpa-onnx-go-linux` Go module.
 
 ## `check_native_prereqs.sh`
 
 **Purpose.** Probe and report host prerequisites for the real-tag builds
-without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for
-`voicegod` audio tags; header + link probe for classic `espeak`
-(`espeak/speak_lib.h`, `-lespeak`), `espeak-ng` (`espeak-ng/speak_lib.h`,
-`-lespeak-ng`) and `rhvoice` (`RHVoice.h`, `-lRHVoice`); presence of the
-sherpa-onnx Go module in the module cache for `piper`.
+without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for the
+`alsa_real`/`jack_real` sink tags; pkg-config `libpipewire-0.3` plus a
+`<pipewire/pipewire.h>` preprocess probe for `pipewire_real` (headers only —
+`libpipewire-0.3.so.0` is dlopened at runtime, so no `-lpipewire` link library
+is required at build); the combined `voicegod` target (`sinks` + `pipewire`);
+header + link probe for classic `espeak` (`espeak/speak_lib.h`, `-lespeak`),
+`espeak-ng` (`espeak-ng/speak_lib.h`, `-lespeak-ng`) and `rhvoice`
+(`RHVoice.h`, `-lRHVoice`); presence of the sherpa-onnx Go module in the
+module cache for `piper`.
 
 ```bash
 scripts/check_native_prereqs.sh              # all targets
+scripts/check_native_prereqs.sh pipewire     # one target
 scripts/check_native_prereqs.sh espeak-ng    # one target
 make real-prereqs                            # same via Make
 ```
@@ -124,43 +135,55 @@ build/linkage failure), `2` usage/tool error. Respects `GO`, `CC` and
 **Purpose.** Run the C callback/ringbuffer tests in
 `cmd/voicego-engine-espeak/callback_ctest_test.go`,
 `cmd/voicego-engine-espeak-ng/callback_ctest_test.go` and
-`plugins/output/jack2/ctest_hooks_real_test.go` (plus their `ctest_hooks.go` /
-`ctest_hooks_real.go` cgo wrappers) using tags
-`espeak_real,voicego_ctest`, `espeak_ng_real,voicego_ctest` and
-`jack_real,voicego_ctest` and `-run '^TestC_'`.
+`plugins/output/{jack2,pipewire}/ctest_hooks_real_test.go` (plus their
+`ctest_hooks.go` / `ctest_hooks_real.go` cgo wrappers) using tags
+`espeak_real,voicego_ctest`, `espeak_ng_real,voicego_ctest`,
+`jack_real,voicego_ctest` and `pipewire_real,voicego_ctest` and
+`-run '^TestC_'`.
 
 Each suite compiles the real backend and therefore needs its engine's dev
-header+lib or, for the JACK suite, the sink prerequisites (`sinks` probe:
-pkg-config `alsa`, `jack`, `samplerate`). If missing, the suite prints
-`SKIP: ctest <name>: prerequisite missing on host` with the missing header/lib
-line and continues; when the prerequisite is present the suite runs and a
-failure fails the target. The JACK suite drives the pure-C supervision
-callbacks directly and never connects to a live JACK server. `CTEST_STRICT=1`
-turns a skipped prerequisite suite into exit `3` (use on CI/release hosts that
-expect native dev packages). Exit codes: `0` applicable suites passed (skips
-allowed unless strict), `1` test failure, `2` usage/tool error, `3` strict
-mode with a skipped suite. Wired into `make ctest`, which is a prerequisite of
-`make gate`.
+header+lib or, for the JACK/PipeWire suites, the sink prerequisites (`sinks`
+pkg-config `alsa`, `jack`, `samplerate`; `pipewire` pkg-config
+`libpipewire-0.3` + headers). If missing, the suite prints `SKIP: ctest
+<name>: prerequisite missing on host` with the missing header/lib line and
+continues; when the prerequisite is present the suite runs and a failure fails
+the target. The JACK suite drives the pure-C supervision callbacks directly
+and never connects to a live JACK server; the PipeWire suite drives the C SPSC
+ring/render hooks with synthetic buffers only and never contacts a PipeWire
+daemon or audio device. `CTEST_STRICT=1` turns a skipped prerequisite suite
+into exit `3` (use on CI/release hosts that expect native dev packages). Exit
+codes: `0` applicable suites passed (skips allowed unless strict), `1` test
+failure, `2` usage/tool error, `3` strict mode with a skipped suite. Wired
+into `make ctest`, which is a prerequisite of `make gate`.
 
 ### Real-tag sink unit tests (`make real-headless-tests`)
 
 `make test` / `make race` run the default stub builds only and stay portable
 even with `CGO_ENABLED=0` or no C compiler. The real-tag sink package tests
-need native pkg-config libs (`scripts/check_native_prereqs.sh sinks`); they are
-compiled and run hermetically by `make real-headless-tests`:
+need their native pkg-config prerequisites (`sinks` for ALSA/JACK, `pipewire`
+headers for the PipeWire suite); each suite is compiled and run hermetically by
+`make real-headless-tests` and skips independently when its prerequisite is
+missing:
 
 ```bash
-make real-headless-tests       # wired into `make gate`; skips if sinks prereq absent
+make real-headless-tests       # wired into `make gate`; skips suites with missing prereqs
 REAL_HEADLESS_STRICT=1 make real-headless-tests   # missing prereq exits 3
+make pipewire-tests            # focused stub + real-tag PipeWire sink tests
 ```
 
-The target runs `-tags alsa_real ./plugins/output/alsa` and `-tags jack_real
-./plugins/output/jack2` via `scripts/run_real_headless_tests.sh`, which unsets
-the live opt-ins. Both suites avoid the live audio stack by default: ALSA tests
-use the `null` PCM unless `VOICEGO_ALSA_REAL_DEVICE` is set (`live_real_test.go`
-skips otherwise), and the live-JACK tests skip unless both
+The target runs `-tags alsa_real ./plugins/output/alsa`, `-tags jack_real
+./plugins/output/jack2` and `-tags pipewire_real ./plugins/output/pipewire` via
+`scripts/run_real_headless_tests.sh`, which unsets the live opt-ins
+(`VOICEGO_ALSA_REAL_DEVICE`, `VOICEGO_JACK_DUMMY_SERVER`,
+`JACK_DEFAULT_SERVER`, `VOICEGO_PIPEWIRE_REAL_LIVE`,
+`VOICEGO_PIPEWIRE_LIBRARY`). All suites avoid the live audio stack by default:
+ALSA tests use the `null` PCM unless `VOICEGO_ALSA_REAL_DEVICE` is set
+(`live_real_test.go` skips otherwise); the live-JACK tests skip unless both
 `JACK_DEFAULT_SERVER` is non-default and `VOICEGO_JACK_DUMMY_SERVER=1`
-(`jack2_real_test.go`). Run them under `/live-test` rules only when setting
+(`jack2_real_test.go`); the PipeWire real-tag tests use injected fake handles or
+the dlopen-missing-library path, and the live test skips unless
+`VOICEGO_PIPEWIRE_REAL_LIVE=1` AND `XDG_RUNTIME_DIR` is non-default
+(`live_real_test.go`). Run them under `/live-test` rules only when setting
 those opt-in variables. `make gate` still compiles the real backends and checks
 linkage via `build_verify_ldd.sh`.
 
@@ -226,8 +249,10 @@ TMPDIR with `scripts/with_test_tmp.sh` so go-plugin temp dirs stay short and
 are cleaned on exit. Scratch binaries go under `build/plugin-contract/`
 (work-tree `build/`, ignored by git). Exit codes: `0` all checks passed, `1` a
 check failed, `2` usage/tool error. `make build` / `go build ./...` already
-includes `cmd/voicego-plugin`; it is not staged by `scripts/build_release.sh`
-or the release workflow (source-only in v2.2; release packaging unchanged).
+includes `cmd/voicego-plugin`; `scripts/build_release.sh` also builds it
+(CGO disabled, `-trimpath`, no TTS/audio/pipewire libs) and stages it as
+`usr/bin/voicego-plugin` in the release artifacts (deb/tarball/Arch), and
+`release_check.sh` exercises the packaged CLI.
 
 ```bash
 make plugin-contract
@@ -325,14 +350,15 @@ the 107-byte limit. Jobs: `build-vet-fmt` (`go mod download` before
 external nested module build/test, `voicego-plugin check` smoke), `ctest`
 (apt installs `pkg-config
 libespeak-dev libespeak-ng-dev librhvoice-dev libasound2-dev
-libjack-jackd2-dev libsamplerate0-dev`; `librhvoice-dev` is in Ubuntu
-multiverse, enabled by default on `ubuntu-latest` and present in jammy/noble/
-resolute; `CTEST_STRICT=1 make ctest`; `go mod download
+libjack-jackd2-dev libsamplerate0-dev libpipewire-0.3-dev`; `librhvoice-dev`
+is in Ubuntu multiverse, enabled by default on `ubuntu-latest` and present in
+jammy/noble/resolute; `CTEST_STRICT=1 make ctest`; `go mod download
 github.com/k2-fsa/sherpa-onnx-go-linux` before `make verify-ldd` so the
 offline piper probe sees the extracted module on a cold runner),
 `real-headless-tests` (apt installs only the sink prerequisites `pkg-config
-libasound2-dev libjack-jackd2-dev libsamplerate0-dev`; `REAL_HEADLESS_STRICT=1
-make real-headless-tests`), `security` (SBOM artifact + blocking `make vuln`),
+libasound2-dev libjack-jackd2-dev libsamplerate0-dev libpipewire-0.3-dev`;
+`REAL_HEADLESS_STRICT=1 make real-headless-tests`), `security` (SBOM artifact
++ blocking `make vuln`),
 and `workflow_dispatch`-only optional jobs `bench-gate` and
 `client-conformance` (installs `speech-dispatcher python3-speechd
 libspeechd-dev`). The workflow pins Go 1.26.12 — keep it in sync with
@@ -730,16 +756,28 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   `ALLOW_MISSING_ENGINES` (`0` default; `1` is a local dry-run only),
   `RELEASE_ROOT` (default `build/release`), `SKIP_PACKAGING=1`.
 - **Stage layout:** `build/release/voicego-<artifact-version>-linux-<arch>/`
-  with `usr/bin/voicegod` (`-tags alsa_real,jack_real`, no TTS libraries),
+  with `usr/bin/voicegod` (`-tags alsa_real,jack_real,pipewire_real`; no TTS
+  libraries and no hard `libpipewire` DT_NEEDED — `libpipewire-0.3.so.0` is
+  dlopened at runtime), `usr/bin/voicego-plugin` (pure-Go developer CLI,
+  `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`),
   `usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}` (real
   tags), `usr/libexec/voicego/lib/` (piper's `libsherpa-onnx-c-api.so`,
   `libonnxruntime.so`, `libsherpa-onnx-cxx-api.so` copied from the Go module
-  cache), and `usr/share/voicego/build-info.txt`. Packaging then overlays
-  `configs/release/` → `etc/voicego/`, `packaging/rootfs/`, docs/contrib from
+  cache), `usr/share/doc/voicego/` (INSTALL/LICENSE/PLUGIN_*.md/
+  ENGINE_CONTRACT.md/SPEC_V2.md + `examples/` source tree), and
+  `usr/share/voicego/build-info.txt` (includes `voicegod_tags` and
+  `voicego_plugin=1`). Packaging then overlays `configs/release/` →
+  `etc/voicego/` (including `outputs/pipewire.toml` and `output_module =
+  "auto"`), `packaging/rootfs/`, licenses/Orca/systemd examples from
   `packaging/build_packages.sh` (when present) or a built-in fallback.
 - **Build flags:** `-trimpath -ldflags "-s -w -X
-  voicego/internal/server.versionOverride=<VERSION>"`; engines always build
-  with `-pgo=off`.
+  voicego/internal/server.versionOverride=<VERSION>"`; engines and
+  `voicego-plugin` always build with `-pgo=off` (`voicego-plugin` uses
+  `-s -w` and `CGO_ENABLED=0`). `voicegod` requires the `sinks` and `pipewire`
+  prerequisites (`libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`,
+  `libpipewire-0.3-dev`); a local `ALLOW_MISSING_ENGINES=1` dry-run may omit
+  `pipewire_real` when its headers are absent (warned, recorded in
+  `voicegod_tags`), while release/CI requires it.
 - **Piper libraries:** the piper plugin's real build sets an `$ORIGIN/lib`
   rpath, but the linker also merges the sherpa-onnx-go-linux module's
   `-Wl,-rpath,<GOMODCACHE>/...` into `DT_RUNPATH`. `build_release.sh` copies
@@ -758,7 +796,22 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   output path. After packaging, existing `<artifact>.sha256` sidecars are
   refreshed so a same-version rebuild cannot leave stale checksums next to an
   updated `SHA256SUMS`.
-- **UPX (default on):** every staged executable is packed with
+- **Source snapshot:** creates `voicego-<artifact-version>-src.tar.gz` with a
+  `.sha256` sidecar and a `SHA256SUMS` entry, so external plugin developers
+  can build against the local `voicego` module source. On a clean tree it is
+  deterministic `git archive HEAD` (tracked files only); release builds
+  (`ALLOW_MISSING_ENGINES=0`) reject a dirty/untracked tree so the snapshot
+  matches the staged binaries/docs. A dirty local dry-run
+  (`ALLOW_MISSING_ENGINES=1` or `ALLOW_DIRTY_SOURCE=1`) snapshots the working
+  tree (tracked + untracked non-ignored files) and records
+  `source_snapshot_dirty=1` in `build-info.txt`; `release_check.sh` warns for
+  that in dry-run mode and fails it as a release artifact. The snapshot has no
+  vendored Go modules: offline builds (`GOPROXY=off`) against it need a warm
+  module cache (`go mod download` while online, including
+  `examples/external-engine`). The release workflow checksums and
+  extracts/builds it via `release_check.sh` rather than recreating it.
+- **UPX (default on):** every staged executable (including
+  `voicego-plugin`) is packed with
   `upx --best --lzma` and verified with `upx -t`; UPX 4.2.4 shrinks these Go
   binaries to ~29% of their size. The tool parses an environment variable
   literally named `UPX` as options, so the script invokes upx with
@@ -808,23 +861,48 @@ Default `PGO=auto` therefore uses `cmd/voicegod/default.pgo` (or
 
 ### `release_check.sh`
 
-Unpacks one or more artifacts (`.tar.gz`, `.deb`, or a stage directory) into an
-isolated prefix under `build/rc/` (short path for AF_UNIX sockets) and checks,
-without touching live paths or audio devices:
+Unpacks one or more artifacts (`.tar.gz`, `.deb`, a stage directory, or a
+`voicego-*-src.tar.gz` source snapshot passed explicitly) into an isolated
+prefix under `build/rc/` (short path for AF_UNIX sockets) and checks, without
+touching live paths or audio devices:
 
-- artifact safety/file list (voicegod, engine plugins, bundled piper libs,
-  packaged configs, systemd units, docs/Orca add-on, examples, piper-models
-  README, `build-info.txt`); tarballs must carry executable `install.sh`,
-  `INSTALL.md` and `LICENSE`; `.deb` control must have Maintainer/Description/
-  Depends and a conffiles list matching the `etc/voicego` payload;
+- source snapshot verification (required next to `.tar.gz`/`.deb` artifacts;
+  `RELEASE_CHECK_SOURCE=0` disables it for ad-hoc binary-only inspection):
+  `.sha256`/`SHA256SUMS` verification, safe single-prefix archive paths and
+  regular files only, extraction into an isolated temp dir, required source
+  files (`go.mod`, `cmd/*`, `packaging/` incl. `arch/PKGBUILD.in`,
+  `voicego.install`, `build_arch_pkg.sh`, AUR `PKGBUILD`/`.install` with
+  `bash -n` + placeholder/backup-list consistency against
+  `configs/release`, plugin docs, `examples/external-engine`), and when Go is
+  available an offline build (`GOPROXY=off`, warm module cache required) of
+  `go build ./...`, `voicegod`, `voicego-plugin`, the external example module
+  against the extracted snapshot, and `voicego-plugin check` defaults +
+  `hello.toml` on that binary;
+- artifact safety/file list (voicegod, `voicego-plugin` developer CLI, engine
+  plugins, bundled piper libs, packaged configs including
+  `outputs/pipewire.toml`, systemd units, docs/Orca add-on, plugin docs
+  (`PLUGIN_*.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`) and `examples/` source
+  tree, piper-models README, `build-info.txt`); tarballs must carry executable
+  `install.sh`, `INSTALL.md` and `LICENSE`; `.deb` control must have
+  Maintainer/Description/Depends and a conffiles list matching the
+  `etc/voicego` payload; a `source_snapshot_dirty=1` build-info fails release
+  checks and warns in dry-run mode;
 - `voicegod -version` (runtime version + embedded `debug.ReadBuildInfo` on a
-  packed binary) against `build-info.txt`;
+  packed binary) against `build-info.txt`, and `voicego-plugin --help`;
+- when a Go toolchain is available, the packaged `examples/external-engine`
+  source must match the source snapshot and is built offline with its
+  `replace voicego` pointed at the extracted snapshot (or this checkout for a
+  stage dir/`RELEASE_CHECK_SOURCE=0`), and the packaged `voicego-plugin
+  check` passes on the resulting binary (defaults and `hello.toml`);
 - for tarballs, a per-user `install.sh` smoke test in a scratch prefix
-  (path/config/unit rewrites, idempotent reinstall, installed `-lint`,
-  uninstall keeps config, `--purge-config` removes it);
-- UPX packing (`upx -t`) when the artifact was built with `UPX=1`;
+  (path/config/unit rewrites, plugin/docs/examples install, idempotent
+  reinstall, installed `-lint`, uninstall keeps config/removes plugin,
+  `--purge-config` removes config);
+- UPX packing (`upx -t` for voicegod, `voicego-plugin` and engine binaries)
+  when the artifact was built with `UPX=1`;
 - the linkage invariant via `verify_ldd.sh` stage mode, decompressing UPX
-  copies and verifying piper libs resolve outside the Go module cache;
+  copies, asserting no hard `libpipewire` in voicegod/voicego-plugin, and
+  verifying piper libs resolve outside the Go module cache;
 - `voicegod -lint` with the packaged config rewritten into the scratch prefix;
 - an isolated daemon start with the packaged config switched to the `null`
   sink and a private socket, followed by an SSIP probe (`HELLO`,
@@ -837,15 +915,20 @@ without touching live paths or audio devices:
 - SHA-256 verification/generation for `<artifact>.sha256` and `SHA256SUMS`.
 
 Usage: `scripts/release_check.sh [artifact ...]` or `make release-check
-RELEASE_ARTIFACT="build/release/...tar.gz build/release/...deb"`. Set
-`ALLOW_MISSING_ENGINES=1` only for local dry-run artifacts; release/CI keeps
-`0` so all four engines are required. The daemon is started under `setsid`
+RELEASE_ARTIFACT="build/release/...tar.gz build/release/...deb
+build/release/...-src.tar.gz"`. Set `ALLOW_MISSING_ENGINES=1` only for local
+dry-run artifacts; release/CI keeps `0` so all four engines are required. The
+source snapshot is also found automatically as the version-matched sibling of
+a tarball/.deb; pass it explicitly to verify it standalone. Offline
+snapshot/example builds need a warm Go module cache (`GOPROXY=off` is
+enforced). The daemon is started under `setsid`
 (its `launch_pid` is recorded immediately, so cleanup kills and reaps the
 process group even if startup hangs before the READY line); it is verified by
 `/proc/<pid>/exe` to be the extracted binary, and only its own process group
 is terminated; any verified stray `${root}/...` process is terminated before
-failure. `KEEP=1` keeps the prefix on success and failure; `LD_LIBRARY_PATH`,
-`LD_PRELOAD` and `LD_AUDIT` are unset for isolation. All three scripts support
+failure. `KEEP=1` keeps the prefix (and source-snapshot temp tree) on success
+and failure; `LD_LIBRARY_PATH`, `LD_PRELOAD` and `LD_AUDIT` are unset for
+isolation. All three scripts support
 `--help` (header comment printed without leaking code) and reject unknown
 options.
 
@@ -853,13 +936,14 @@ options.
 
 Besides the legacy `VERIFY_BUILD` layout, `VERIFY_STAGE_ROOT=<stage>` checks
 `usr/bin/voicegod` and the four `usr/libexec/voicego/voicego-engine-*`
-binaries in a release stage. In stage mode every `NEEDED` library must resolve
-(no `not found`), and piper's sherpa/onnxruntime lines must resolve from the
-staged `lib/` directory, never the Go module cache. If a binary is UPX-packed,
-`verify_ldd.sh` decompresses a temporary copy (symlinking `$ORIGIN/lib`) and
-runs `ldd` on that copy. `VERIFY_SKIPPED_FILE` lists basenames missing for a
-prerequisite-limited local build; those produce `SKIP` and exit 3 only when all
-present binaries pass.
+binaries in a release stage, plus `usr/bin/voicego-plugin` when present
+(no TTS/audio/pipewire libraries). In stage mode every `NEEDED` library must
+resolve (no `not found`), and piper's sherpa/onnxruntime lines must resolve
+from the staged `lib/` directory, never the Go module cache. If a binary is
+UPX-packed, `verify_ldd.sh` decompresses a temporary copy (symlinking
+`$ORIGIN/lib`) and runs `ldd` on that copy. `VERIFY_SKIPPED_FILE` lists
+basenames missing for a prerequisite-limited local build; those produce `SKIP`
+and exit 3 only when all present binaries pass.
 
 ### `.github/workflows/release.yml`
 
@@ -875,19 +959,34 @@ the plugin API) and must be confirmed by the first workflow run. Installs
 `librhvoice5`, `rhvoice-russian` (multiverse enabled; `librhvoice5` pulls
 jammy's `librhvoice-core4` — never hardcode `librhvoice-core10`, which is
 Debian 13 only; per-release runtime package notes live in packaging/docs),
-`libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`, `patchelf` and
-`bzip2`. UPX 4.2.4 is downloaded from the official release tarball and
+`libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`,
+`libpipewire-0.3-dev` (headers only for the dlopened `pipewire_real` sink;
+no hard `libpipewire` DT_NEEDED), `patchelf` and `bzip2`. UPX 4.2.4 is downloaded from the official release tarball and
 verified by SHA-256; the workflow also checks `upx --version` case-insensitively
 for the exact `4.2.4` token (`upx 4.2.4` is lowercase on UPX 4.x), invoked
 with `env -u UPX`. This pinned binary is the release build tool (jammy's
 distro `upx-ucl` 3.96-3 may work for ad-hoc packing, but CI does not use it).
 The workflow sets `TEST_TMP_ROOT`/`VOICEGO_TEST_TMP_ROOT` to `/tmp/vg` and
 `RELEASE_CHECK_ROOT` to `/tmp/vg/rc` for short AF_UNIX socket paths.
-`scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) builds all four
-real engines, normalizes piper's RUNPATH via `patchelf`, generates a CycloneDX
-SBOM via `scripts/gen_sbom.sh`, verifies the tarball and .deb with
-`scripts/release_check.sh`, uploads workflow artifacts, and publishes a GitHub
-Release with `gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
+`scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) requires a
+clean working tree, builds voicegod with
+`alsa_real,jack_real,pipewire_real`, all four real engines and
+`voicego-plugin`, stages developer docs/examples, normalizes piper's RUNPATH
+via `patchelf`, generates the tracked source snapshot
+`voicego-<artifact_version>-src.tar.gz`, and generates a CycloneDX SBOM via
+`scripts/gen_sbom.sh`; the workflow verifies the source snapshot checksum,
+verifies the release stage carries `voicego-plugin`/plugin docs/examples and
+`pipewire.toml`, verifies the tarball, .deb and source snapshot with
+`scripts/release_check.sh` (extract + offline build against the warm Go module
+cache), uploads workflow artifacts, and publishes a GitHub Release with
+`gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
+The separate `arch-package` job (`needs: release`) runs
+`packaging/arch/build_arch_pkg.sh` inside a pinned `archlinux:base-devel`
+container on the release tarball, performs the Arch install/smoke test
+(null-sink daemon only; no host audio/systemd), uploads
+`voicego-arch-<artifact_version>`, and (when publishing) attaches the
+`.pkg.tar.zst` + `.sha256` + merged `SHA256SUMS` to the release; see
+`packaging/arch/README.md`.
 `workflow_dispatch` takes optional `version`, `publish`, `pgo` and
 `piper_smoke` inputs; `piper_smoke=true` downloads the small official
 `vits-piper-en_US-amy-low` model and exports `PIPER_MODEL_DIR` so

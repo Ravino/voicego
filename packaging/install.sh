@@ -8,6 +8,7 @@
 #   ./install.sh [--prefix ~/.local]
 # Installs:
 #   $PREFIX/bin/voicegod
+#   $PREFIX/bin/voicego-plugin                 (when present in the payload)
 #   $PREFIX/libexec/voicego/voicego-engine-*   (+ bundled lib/ shared libs)
 #   ${XDG_CONFIG_HOME:-~/.config}/voicego/{voicego.toml,engines/,outputs/}
 #       with plugin_dir and config paths rewritten to the install prefix
@@ -224,6 +225,9 @@ do_install() {
 
     echo "Installing VoiceGo (${PREFIX})..."
     install_replace "${SELF_DIR}/usr/bin/voicegod" "${PREFIX}/bin/voicegod" 0755
+    if [ -f "${SELF_DIR}/usr/bin/voicego-plugin" ]; then
+        install_replace "${SELF_DIR}/usr/bin/voicego-plugin" "${PREFIX}/bin/voicego-plugin" 0755
+    fi
 
     # Engine plugins + bundled shared libs.
     local rel
@@ -295,7 +299,7 @@ do_uninstall() {
         echo "  systemctl --user disable --now voicegod.service"
     fi
 
-    rm -f "${PREFIX}/bin/voicegod"
+    rm -f "${PREFIX}/bin/voicegod" "${PREFIX}/bin/voicego-plugin"
     local e
     for e in espeak-ng espeak rhvoice piper; do
         rm -f "${PREFIX}/libexec/voicego/voicego-engine-${e}"

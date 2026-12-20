@@ -26,6 +26,8 @@ func TestClientConfigEnvironment(t *testing.T) {
 			"VOICEGO_ENGINE_FUTURE_CONTROL=1",
 			enginev1.MagicCookieKey + "=host-stale",
 			"PLUGIN_MIN_PORT=1",
+			PluginLogLevelEnv + "=debug",
+			PluginLogFormatEnv + "=json",
 		}
 		return cmd
 	}
@@ -39,6 +41,16 @@ func TestClientConfigEnvironment(t *testing.T) {
 			}
 		}
 		return "", false
+	}
+	count := func(env []string, key string) int {
+		prefix := key + "="
+		n := 0
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				n++
+			}
+		}
+		return n
 	}
 
 	plan := cfg.clientConfigFor(d, "", nil, nil, "", nil, nil)
@@ -61,10 +73,48 @@ func TestClientConfigEnvironment(t *testing.T) {
 	if got, ok := find(env, "HOME"); !ok || got != "HOME=/home/u" {
 		t.Errorf("HOME not preserved: %q ok=%v", got, ok)
 	}
+	if got, ok := find(env, PluginLogLevelEnv); !ok || got != PluginLogLevelEnv+"=info" {
+		t.Errorf("default %s = %q (ok=%v), want info", PluginLogLevelEnv, got, ok)
+	}
+	if got, ok := find(env, PluginLogFormatEnv); !ok || got != PluginLogFormatEnv+"=text" {
+		t.Errorf("default %s = %q (ok=%v), want text", PluginLogFormatEnv, got, ok)
+	}
+	if got := count(env, PluginLogLevelEnv); got != 1 {
+		t.Errorf("%s appears %d times, want 1 (ambient value stripped)", PluginLogLevelEnv, got)
+	}
+	if got := count(env, PluginLogFormatEnv); got != 1 {
+		t.Errorf("%s appears %d times, want 1 (ambient value stripped)", PluginLogFormatEnv, got)
+	}
 
+	cfg.PluginLogLevel = "WARNING"
+	cfg.PluginLogFormat = "JSON"
 	plan = cfg.clientConfigFor(d, "/etc/voicego/engines/x.toml", nil, nil, "", nil, nil)
 	env = plan.cmd.Env
 	if got, ok := find(env, enginev1.PluginConfigEnv); !ok || got != enginev1.PluginConfigEnv+"=/etc/voicego/engines/x.toml" {
 		t.Errorf("VOICEGO_PLUGIN_CONFIG = %q (ok=%v), want path", got, ok)
+	}
+	if got, _ := find(env, PluginLogLevelEnv); got != PluginLogLevelEnv+"=warn" {
+		t.Errorf("explicit %s = %q, want warn", PluginLogLevelEnv, got)
+	}
+	if got, _ := find(env, PluginLogFormatEnv); got != PluginLogFormatEnv+"=json" {
+		t.Errorf("explicit %s = %q, want json", PluginLogFormatEnv, got)
+	}
+}
+
+func TestNormalizePluginLogEnv(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "info", "debug": "debug", "INFO": "info", "warning": "warn",
+		"warn": "warn", "error": "error", "trace": "info", "bogus": "info",
+	} {
+		if got := normalizePluginLogLevel(in); got != want {
+			t.Errorf("normalizePluginLogLevel(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		"": "text", "text": "text", "JSON": "json", "json": "json", "xml": "text",
+	} {
+		if got := normalizePluginLogFormat(in); got != want {
+			t.Errorf("normalizePluginLogFormat(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

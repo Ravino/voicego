@@ -2,9 +2,10 @@
 
 VoiceGo is an SSIP-compatible speech server (a drop-in replacement for
 speech-dispatcher's SSIP socket for Orca, Gorca, `spd-say` and other
-libspeechd clients). This guide covers installing the `.deb` package or the
-release tarball, enabling the systemd user service, choosing audio output,
-selecting or disabling engines, and connecting screen readers.
+libspeechd clients). This guide covers installing the `.deb` package, the Arch
+Linux package (or tarball), or the release tarball, enabling the systemd user
+service, choosing audio output, selecting or disabling engines, and connecting
+screen readers.
 
 For the configuration schema see [`docs/CONFIG.md`](CONFIG.md); for the source
 build and operator deployment details see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md)
@@ -19,24 +20,27 @@ Release artifacts (one per architecture, e.g. `amd64`):
 
 | Artifact | Contents |
 |---|---|
-| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod`, four engine plugins in `/usr/libexec/voicego`, bundled piper libs in `/usr/libexec/voicego/lib`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs and Orca add-on in `/usr/share/doc/voicego` |
+| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod` and `voicego-plugin`, four engine plugins in `/usr/libexec/voicego`, bundled piper libs in `/usr/libexec/voicego/lib`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples and Orca add-on in `/usr/share/doc/voicego` |
 | `voicego-<version>-linux-<arch>.tar.gz` | Same payload tree (`usr/`, `etc/`) plus `install.sh`, `INSTALL.md`, `LICENSE` |
+| `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | Arch Linux binary package built from the same release stage (see §2 Arch Linux); also a `.sha256` sidecar |
+| `voicego-<artifact_version>-src.tar.gz` | Deterministic tracked source snapshot (for building external engine plugins offline against the local `voicego` module; it contains no vendored modules, so offline builds need a warm Go module cache) |
 | `SHA256SUMS` | Checksums for the artifacts |
 
 Installed system layout (`.deb`, or tarball `--system`):
 
 | Path | Purpose |
 |---|---|
-| `/usr/bin/voicegod` | Daemon (links no TTS library; ALSA/JACK/libsamplerate only) |
+| `/usr/bin/voicegod` | Daemon (links no TTS library; ALSA/JACK/libsamplerate only; native PipeWire sink dlopens `libpipewire-0.3.so.0`) |
+| `/usr/bin/voicego-plugin` | Developer CLI for scaffolding/conformance-checking third-party engine plugins (`init`/`check`); not an engine binary |
 | `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}` | Engine plugins (separate subprocesses) |
 | `/usr/libexec/voicego/lib/` | Bundled `libsherpa-onnx-c-api.so` / `libonnxruntime.so` used by piper (`$ORIGIN/lib` rpath) |
 | `/etc/voicego/voicego.toml` | Root config (dpkg conffile) |
 | `/etc/voicego/engines/*.toml` | Per-engine plugin configs |
-| `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2}.toml` | In-process sink configs |
+| `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` | In-process sink configs |
 | `/usr/lib/systemd/user/voicegod.service` (+ `voicegod.socket`) | systemd **user** units (not enabled by the package) |
 | `/usr/share/voicego/piper-models/README` | Where to place Piper voice bundles |
 | `/usr/share/voicego/examples/systemd/` | Optional socket-activation/limits drop-ins and notes |
-| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, Orca add-on (`orca/`), bundled-library licenses (`third-party/`: sherpa-onnx Apache-2.0, ONNX Runtime MIT) |
+| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, plugin docs (`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), `examples/` (engine plugin examples), Orca add-on (`orca/`), bundled-library licenses (`third-party/`: sherpa-onnx Apache-2.0, ONNX Runtime MIT) |
 
 The per-user tarball install writes only under your prefix and
 `~/.config/voicego` / `~/.config/systemd/user`; see §3.
@@ -54,7 +58,9 @@ native code running as your user; there is no plugin sandbox. See §5 and
 
 ---
 
-## 2. Install from the `.deb` (Debian 13 / Ubuntu 22.04+)
+## 2. Install from a system package
+
+### Debian / Ubuntu (`.deb`, Debian 13 / Ubuntu 22.04+)
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
@@ -64,7 +70,10 @@ sudo apt install ./voicego_<version>_<arch>.deb
 `apt` resolves the hard runtime dependencies (`libasound2t64 | libasound2`,
 `libjack-jackd2-0`, `libsamplerate0`) and its **Recommends** (the espeak-ng
 and classic espeak runtime libraries/data: `libespeak-ng1`, `espeak-ng-data`,
-`libespeak1`, `espeak-data`, all in Debian main). RHVoice packages are in
+`libespeak1`, `espeak-data`, all in Debian main; plus `libpipewire-0.3-0t64 |
+libpipewire-0.3-0`, `pipewire` and `wireplumber` for the native PipeWire
+sink — `libpipewire` is dlopened, not a hard `Depends`, so the daemon starts
+without it and `auto` falls back to ALSA). RHVoice packages are in
 Debian **non-free** and are listed under **Suggests** together with
 `pipewire-alsa`, `python3-speechd` and `orca`; install them explicitly if you
 want RHVoice (§5) or enable the non-free component first. Any engine whose
@@ -91,6 +100,41 @@ is `$XDG_RUNTIME_DIR/voicego/voicego.sock` (dir mode 0700, socket 0600).
 To remove: `sudo apt remove voicego` (keeps `/etc/voicego` edits as conffiles;
 `sudo apt purge voicego` removes them).
 
+### Arch Linux (`voicego` package / AUR `voicego-bin`)
+
+The release attaches `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
+(`pkgver` has hyphens replaced by dots, e.g. `2.0.5-local.1` →
+`2.0.5.local.1`) plus a `.sha256` sidecar and the merged `SHA256SUMS`. Install
+it with:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo pacman -U voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
+```
+
+Hard dependencies are `glibc`, `alsa-lib`, `libsamplerate`, `libjack.so=0-64`
+(`jack2` or `pipewire-jack`), `libgcc` and `libstdc++`. Optional packages
+(`pacman -Qi voicego` / `optdepends`) provide engine and output runtimes:
+`libpipewire` + `pipewire` + `wireplumber` (native PipeWire sink; dlopened at
+runtime, not required), `pipewire-alsa`, `espeak-ng` (default engine),
+`rhvoice` + voice packages, classic AUR `espeak`, `speech-dispatcher` and
+`orca`.
+
+The package uses the same FHS layout as the `.deb`
+(`/usr/bin/voicegod`, `/usr/bin/voicego-plugin`, `/usr/libexec/voicego/`,
+`/etc/voicego/`, `/usr/lib/systemd/user/voicegod.{service,socket}`) and never
+starts or enables the service; enable it as your user with `systemctl --user
+daemon-reload && systemctl --user enable --now voicegod.service`. Files under
+`/etc/voicego` are pacman backup files (`*.pacnew` on upgrades). Arch's stock
+`/etc/pacman.conf` sets `NoExtract = usr/share/doc/*`, so
+`/usr/share/doc/voicego/` is owned by the package but not extracted unless
+you remove that line and reinstall; license texts are always available under
+`/usr/share/licenses/voicego/`. An AUR `voicego-bin` template lives in
+`packaging/arch/aur/voicego-bin/` (not published by CI). Details of the
+package build, smoke test and AUR template update are in
+`packaging/arch/README.md`; the packaging/developer-artifact decision is
+recorded in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
+
 ---
 
 ## 3. Install from the tarball
@@ -106,10 +150,10 @@ Per-user defaults (override with `--prefix`, `--config-dir`, `--systemd-dir`):
 
 | Item | Default location |
 |---|---|
-| Daemon / engines / libs | `~/.local/bin/voicegod`, `~/.local/libexec/voicego/` |
+| Daemon / engines / libs | `~/.local/bin/voicegod` (and `voicego-plugin` when staged), `~/.local/libexec/voicego/` |
 | Config | `${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml` + `engines/` + `outputs/` |
 | systemd user units | `${XDG_CONFIG_HOME:-~/.config}/systemd/user/voicegod.{service,socket}` |
-| Docs / Orca add-on | `~/.local/share/doc/voicego/` |
+| Docs / Orca add-on | `~/.local/share/doc/voicego/` (including plugin docs and `examples/`) |
 | Examples / piper README | `~/.local/share/voicego/` |
 
 `install.sh` rewrites `plugin_dir`, engine config paths, output-config paths
@@ -187,8 +231,15 @@ any enabled engine, lazy included. Fix engine warnings by installing the
 runtime data or setting `enabled = false` (§5).
 
 Third-party plugins can be built, scaffolded and conformance-checked with the
-`voicego-plugin` CLI and `pkg/sdk/engine/enginetest` (built from source; see
-[`PLUGIN_DEV.md`](PLUGIN_DEV.md)).
+`voicego-plugin` CLI and `pkg/sdk/engine/enginetest`. Release packages install
+`/usr/bin/voicego-plugin` (tarball: `$PREFIX/bin/voicego-plugin`) and ship the
+plugin docs and `examples/` under `/usr/share/doc/voicego/`; attach the
+`voicego-<artifact_version>-src.tar.gz` source snapshot to build an
+out-of-tree module offline against the local `voicego` module. The snapshot
+has no vendored Go modules: `GOPROXY=off` builds still require a warm module
+cache (`go mod download` while online) holding the plugin's pinned third-party
+dependencies. From a source checkout, `make build` builds the same CLI. See
+[`PLUGIN_DEV.md`](PLUGIN_DEV.md).
 
 If `spd-say`/libspeechd cannot connect, they may try to autospawn upstream
 speech-dispatcher on the same socket path. Prevent that (see §7):
@@ -294,7 +345,7 @@ file:
 engine = "espeak-ng"
 language = "en"
 voice = "en"
-output_module = "alsa"
+output_module = "auto"     # packaged default; source example starts with "alsa"
 ```
 
 For Russian, for example `language = "ru"`, `voice = "ru"` with espeak-ng, or
@@ -365,18 +416,48 @@ never executed automatically. Engine plugins are trusted native code running
 as your user — there is no sandbox, so only install plugins you trust.
 Scaffolding, local conformance testing and lint are covered in
 [`PLUGIN_DEV.md`](PLUGIN_DEV.md); the normative contract is
-[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md).
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md). Installed release artifacts
+provide `/usr/bin/voicego-plugin`, the plugin docs under
+`/usr/share/doc/voicego/`, the example sources under
+`/usr/share/doc/voicego/examples/`, and the attached
+`voicego-<artifact_version>-src.tar.gz` source snapshot.
 
 ---
 
-## 6. Audio output (ALSA, PipeWire desktops, JACK2)
+## 6. Audio output (native PipeWire, ALSA, PipeWire desktops, JACK2)
 
-The packaged config includes `/etc/voicego/outputs/alsa.toml`:
+VoiceGo ships in-process sinks `pipewire`, `alsa`, `jack2` and `null`. The
+sink is chosen by `[defaults].output_module` or a per-engine
+`[[engines.engine]].output_module` override (precedence: internal request pin
+> engine override > defaults). `"auto"` tries loaded sinks in the fixed order
+`pipewire -> alsa -> jack2 -> null` and falls back on open failures, sticking
+to the working sink until restart; explicit sink names never fall back. SSIP
+`SET OUTPUT_MODULE` selects the **engine** only, never the sink. Routing is
+recorded in ADR-0010 (`docs/adr/0010-output-sink-routing.md`) and the native
+PipeWire dlopen sink in ADR-0011
+(`docs/adr/0011-native-pipewire-sink-dlopen.md`).
+
+**Native PipeWire (recommended on PipeWire desktops).** The packaged config
+already includes `/etc/voicego/outputs/pipewire.toml` (sink `name =
+"pipewire"`) and sets `[defaults].output_module = "auto"`, so PipeWire is
+preferred when available and ALSA is the fallback. For a source-tree setup, add
+the include and set `[defaults].output_module = "pipewire"` or `"auto"` (the
+source example starts with `"alsa"`). The release build dlopens
+`libpipewire-0.3.so.0`; on Debian install
+the `pipewire`/`wireplumber` packages (Recommends) and on Arch `libpipewire`,
+`pipewire`, `wireplumber` (optdepends). If the library is missing or the
+daemon cannot connect, the sink reports unavailable: with `auto` the daemon
+falls back to ALSA, and an explicit `"pipewire"` SPEAK fails with a sink
+error. Config keys and defaults are in `docs/CONFIG.md` (`target` pins an
+output node; empty follows the WirePlumber default sink; `format` is stereo
+`f32le` default or `s16le` at `rate`, default 48000).
+
+The packaged config also includes `/etc/voicego/outputs/alsa.toml`:
 
 - `device = "default"` — the ALSA `default` PCM (on stock PipeWire desktops
   mapped to `pipewire` by `pipewire-alsa`, unless `~/.asoundrc` overrides it;
-  on jackd stacks mapped to `dmix`). Sink `name = "alsa"` is the default
-  `[defaults].output_module`.
+  on jackd stacks mapped to `dmix`). Sink `name = "alsa"` is the ALSA
+  fallback in the packaged `output_module = "auto"` chain.
 - Do not target raw `hw:N,M` unless the device is exclusively yours.
 
 **PipeWire/GNOME/KDE with headphones, HDMI or Bluetooth.** If
@@ -399,8 +480,9 @@ an already-open stream; move it in `pavucontrol` or restart
 
 **JACK2 (latency tier).** Only if you run `jackd`: add
 `/etc/voicego/outputs/jack2.toml` to `[[include.output]]` and set
-`[defaults].output_module = "jack2"` (or `SET OUTPUT_MODULE jack2` per
-client). VoiceGo never starts jackd; if it is down, opening the sink fails.
+`[defaults].output_module = "jack2"` (or a per-engine `output_module =
+"jack2"`; `SET OUTPUT_MODULE jack2` selects an *engine* and is not a sink
+selector). VoiceGo never starts jackd; if it is down, opening the sink fails.
 See `docs/DEPLOYMENT.md` §4 for JACK setup, ports and limits.
 
 PipeWire/ALSA underruns under desktop load can be absorbed by raising
@@ -487,8 +569,39 @@ tree) and `docs/DEPLOYMENT.md` §2.3. It is off by default.
   PipeWire/ALSA device still requires the audio session to be available.
 - User units cannot raise `LimitNOFILE`/`LimitMEMLOCK`/`LimitRTPRIO` above the
   inherited hard limits; see `contrib/systemd/README.md` for PAM limits.
-- Logs go to stderr → journald (`journalctl --user -u voicegod`); there is no
-  log file option.
+- By default logs go to stderr → journald (`journalctl --user -u voicegod`).
+  Optionally set `[server].log_file` (env-expanded; parent directory must
+  exist) to write the same structured logs, including relayed engine stderr,
+  to a regular file opened mode `0600` with built-in size rotation
+  (`[server].log_rotate_mb` default 10 MiB, range `1..1024`;
+  `[server].log_rotate_keep` default 5, range `0..100`; `0` discards the
+  active file on rotation and creates no rotated copies, but pre-existing
+  `<log_file>.N` files left behind (for example after lowering `keep`) are
+  left untouched for the operator to remove). Symlinks and non-regular files
+  are refused and an open failure is
+  fatal at boot. Without `log_file`, journald owns rotation and persistence
+  (set `Storage=persistent` in `/etc/systemd/journald.conf` if you need logs
+  across reboots). `[server].log_format = "text"|"json"` selects
+  human-readable text (default) or one JSON object per line; startup errors
+  before the config is parsed stay text. At `log_level = "debug"`, per-command
+  breadcrumbs are redacted (verb, line length and known `SET` setting name only
+  — never speech text or client names) and repeated noisy debug lines are
+  rate-limited (first line, then at most one per 60 s with `suppressed=<n>`).
+  Engine plugins receive the host level/format via `VOICEGO_PLUGIN_LOG_LEVEL` /
+  `VOICEGO_PLUGIN_LOG_FORMAT`, and their stderr is relayed with `engine=<name>`;
+  engine logs rotate host-side with `log_file`.
+- Optional observability endpoints are disabled by default:
+  `[server].metrics_addr` (e.g. `"127.0.0.1:9090"`) serves only exact
+  `/metrics` (`GET`/`HEAD`, cached for `[server].metrics_cache_ms`, default
+  1000 ms, `0` disables caching; no history/persistence);
+  `[server].pprof_addr` (e.g. `"127.0.0.1:6060"`) serves `/debug/pprof/*`,
+  `/debug/wedge` and the deprecated `/metrics` alias. Addresses are
+  env-expanded, validated and loopback (`127.0.0.1`) by default (non-loopback
+  IPs log a WARN); both bind synchronously before engine boot, log their actual
+  address at INFO, and **fail startup** on a bind error. `-metrics-addr` /
+  `-pprof-addr` override non-empty config values. Example:
+  `curl -fsS http://127.0.0.1:9090/metrics | head`. Recording:
+  ADR-0012 (`docs/adr/0012-observability-http-and-logging.md`).
 - State (SIGUSR2 profile bundles) lives under
   `~/.local/state/voicego/profiles`.
 
@@ -537,7 +650,9 @@ shrink the download. The bundled shared libraries in
 | Journal WARN "configured default engine unavailable; using fallback engine" | `[defaults].engine` is excluded; set it to an installed engine to silence the warning |
 | Socket missing after start | Unit must run as a **user** service (`systemctl --user`); check journal for bind errors; verify `transports.unix.path` and `RuntimeDirectory=voicego` |
 | `spd-say`/Orca spawns upstream `speech-dispatcher` instead | Set `SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock` and disable autospawn (`DisableAutoSpawn` or `SPEECHD_CMD=/bin/false`) |
-| No sound, no errors | Default sink mismatch (PipeWire): switch to `alsa-pipewire.toml`; check `journalctl` for the opened device; verify volume/`pactl`/`wpctl`; `voicegod -lint` checks engines, not the audio device |
+| No sound, no errors | Default sink mismatch (PipeWire): switch to `alsa-pipewire.toml` or the native `pipewire` sink; check `journalctl` for the opened device; verify volume/`pactl`/`wpctl`; `voicegod -lint` checks engines, not the audio device |
+| Journal WARN `output module fallback` / pipewire unavailable | `libpipewire-0.3.so.0` missing, PipeWire daemon not reachable, or the `pipewire` sink was compiled as a stub (non-release build); `auto` falls back to ALSA. Install the library/daemon or set `output_module = "alsa"` explicitly |
+| Startup fails with `bind server.metrics_addr` / `bind server.pprof_addr` | The configured observability address is invalid or the port is in use; fix the address/port, use `-metrics-addr`/`-pprof-addr` to override for testing, or clear the key to disable the endpoint |
 | Orca does not show VoiceGo | Ensure the add-on files are in `~/.local/share/orca/` (not a `.py` syntax error), restart Orca with `orca --replace`; Orca 48.x is required by the add-on; stock-factory fallback works with `SPEECHD_ADDRESS` |
 | First piper speech is slow or fails | Expected cold load (~1 s+); ensure models are under `~/.local/share/voicego/models` or `/usr/share/voicego/piper-models` and restart; check `journalctl` for `piper: ...` init errors |
 | Config edited but no effect | Restart `voicegod.service` (root config and engine configs are read at start; there is no hot reload of them) |

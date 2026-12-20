@@ -20,27 +20,49 @@
 #   - native prerequisites: pkg-config, libespeak-dev (classic),
 #     libespeak-ng-dev, librhvoice-dev + librhvoice5 (multiverse), rhvoice-russian
 #     voice data (so rhvoice is exercised instead of warn-excluded),
-#     libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, patchelf, bzip2;
+#     libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
+#     libpipewire-0.3-dev (headers for the pipewire_real sink; dlopened, not
+#     linked), patchelf, bzip2;
 #     librhvoice5 pulls the release-correct core package (librhvoice-core4 on
 #     jammy; noble/trixie pull core7/core10) — never hardcode a core package
 #     name here (packaging/docs carry the per-release runtime note);
 #   - pinned UPX 4.2.4 from the official release tarball with a SHA-256 check
 #     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4);
-#   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real) +
-#     all four real engine plugins, bundles piper's sherpa/onnxruntime libs,
+#   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real,
+#     pipewire_real; libpipewire is dlopened, no hard DT_NEEDED) + all four
+#     real engine plugins + the pure-Go voicego-plugin developer CLI, stages
+#     developer docs/examples, bundles piper's sherpa/onnxruntime libs,
 #     normalizes the piper RUNPATH with patchelf (drops the module-cache
-#     fallback), verifies the linkage invariant, UPX-packs every executable,
-#     and calls packaging/build_packages.sh for the .deb + .tar.gz + SHA256SUMS;
+#     fallback), verifies the linkage invariant, creates the tracked source
+#     snapshot voicego-<artifact_version>-src.tar.gz, UPX-packs every
+#     executable, and calls packaging/build_packages.sh for the .deb +
+#     .tar.gz + SHA256SUMS;
 #   - scripts/gen_sbom.sh writes a deterministic CycloneDX SBOM;
-#   - scripts/release_check.sh verifies both artifacts in an isolated prefix
-#     (package layout/units/docs, tarball install.sh smoke, lint, linkage, UPX,
-#     debug.ReadBuildInfo version, isolated null-sink daemon + SSIP probe,
-#     checksums). A piper SPEAK smoke runs only for workflow_dispatch with
-#     inputs.piper_smoke=true (downloads the small official amy-low model;
-#     unset on tag pushes so release builds stay deterministic and offline);
+#   - scripts/release_check.sh verifies all artifacts (tarball, .deb and the
+#     source snapshot) in an isolated prefix (package layout/units/docs,
+#     tarball install.sh smoke, lint, linkage, UPX, debug.ReadBuildInfo
+#     version, isolated null-sink daemon + SSIP probe, checksums, and source
+#     snapshot extraction/offline build against a warm module cache). A piper
+#     SPEAK smoke runs only for workflow_dispatch with inputs.piper_smoke=true
+#     (downloads the small official amy-low model; unset on tag pushes so
+#     release builds stay deterministic and offline);
+#   - the deterministic source snapshot voicego-<artifact_version>-src.tar.gz
+#     (git archive of a clean tracked tree, built by scripts/build_release.sh)
+#     is checksum-verified, extracted and built offline by release_check.sh,
+#     and attached for building external plugins against the local voicego
+#     module; the working tree must be clean so the snapshot matches the
+#     staged binaries/docs;
 #   - artifacts are uploaded and a GitHub Release is created with gh CLI
 #     (push on voicego-v* always publishes; workflow_dispatch publishes only
-#     when inputs.publish is true and inputs.version is supplied).
+#     when inputs.publish is true and inputs.version is supplied);
+#   - the `arch-package` job (needs: release) downloads the release stage
+#     tarball, builds the Arch Linux binary package with packaging/arch/
+#     inside a pinned archlinux:base-devel container (makepkg as a non-root
+#     builder), runs the install/smoke test (voicegod -version, ldd linkage,
+#     -lint, isolated null-sink daemon + SSIP probe) in the same container,
+#     uploads the .pkg.tar.zst + sha256 as a workflow artifact, and (when
+#     publishing) attaches them plus the merged SHA256SUMS to the release.
+#     No host audio, systemd session or live service is touched.
 name: release
 
 on:
@@ -89,6 +111,11 @@ jobs:
     name: build / verify / publish
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      artifact_version: ${{ steps.rel.outputs.artifact_version }}
+      version: ${{ steps.rel.outputs.version }}
+      tag: ${{ steps.rel.outputs.tag }}
+      publish: ${{ steps.rel.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -167,6 +194,7 @@ jobs:
             libespeak-dev libespeak-ng-dev librhvoice-dev librhvoice5 \
             rhvoice-russian \
             libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            libpipewire-0.3-dev \
             patchelf bzip2
           command -v patchelf
           patchelf --version
@@ -228,7 +256,41 @@ jobs:
           (cd build/release && sha256sum "$(basename "${sbom}")" >> SHA256SUMS)
           (cd build/release && LC_ALL=C sort -k2 SHA256SUMS -o SHA256SUMS)
 
+      - name: Verify source snapshot tarball
+        env:
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          src="build/release/voicego-${ARTIFACT_VERSION}-src.tar.gz"
+          test -s "${src}"
+          (cd build/release && sha256sum -c "$(basename "${src}").sha256")
+          grep -qE "[[:space:]]$(basename "${src}")$" build/release/SHA256SUMS
+          ls -lh "${src}"
+
+      - name: Verify developer contract artifacts in release stage
+        env:
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          stage="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64"
+          missing=()
+          [ -x "${stage}/usr/bin/voicego-plugin" ] || missing+=("usr/bin/voicego-plugin")
+          for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
+            [ -f "${stage}/usr/share/doc/voicego/${doc}" ] || missing+=("usr/share/doc/voicego/${doc}")
+          done
+          [ -f "${stage}/usr/share/doc/voicego/examples/README.md" ] || missing+=("usr/share/doc/voicego/examples/README.md")
+          [ -f "${stage}/usr/share/doc/voicego/examples/external-engine/go.mod" ] || missing+=("usr/share/doc/voicego/examples/external-engine/go.mod")
+          [ -f "${stage}/etc/voicego/outputs/pipewire.toml" ] || missing+=("etc/voicego/outputs/pipewire.toml")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "release stage is missing developer/pipewire artifacts: ${missing[*]}" >&2
+            echo "scripts/build_release.sh must build/stage cmd/voicego-plugin as usr/bin/voicego-plugin" >&2
+            exit 1
+          fi
+          echo "ok: release stage carries voicego-plugin, plugin docs and example sources"
+
       - name: Verify release artifacts in isolated prefix
+        env:
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
         run: |
           set -euo pipefail
           mapfile -t artifacts < <(find build/release -maxdepth 1 -type f \( -name 'voicego-*-linux-amd64.tar.gz' -o -name 'voicego_*_amd64.deb' \) | sort)
@@ -236,7 +298,9 @@ jobs:
             echo "expected one tarball and one .deb, found: ${artifacts[*]}" >&2
             exit 1
           fi
-          ALLOW_MISSING_ENGINES=0 scripts/release_check.sh "${artifacts[@]}"
+          src="build/release/voicego-${ARTIFACT_VERSION}-src.tar.gz"
+          test -s "${src}"
+          ALLOW_MISSING_ENGINES=0 scripts/release_check.sh "${artifacts[@]}" "${src}"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -244,6 +308,7 @@ jobs:
           name: voicego-release-${{ steps.rel.outputs.artifact_version }}
           path: |
             build/release/voicego-*-linux-amd64.tar.gz
+            build/release/voicego-*-src.tar.gz
             build/release/voicego_*_amd64.deb
             build/release/*.sha256
             build/release/SHA256SUMS
@@ -270,6 +335,7 @@ jobs:
             echo
             echo "- \`voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz\` — relocatable tarball (per-user \`install.sh\` or \`--system\`)"
             echo "- \`voicego_*_amd64.deb\` — Debian/Ubuntu package"
+            echo "- \`voicego-${ARTIFACT_VERSION}-src.tar.gz\` — tracked source snapshot for building external plugins"
             echo "- \`voicego-${ARTIFACT_VERSION}.sbom.cdx.json\` — CycloneDX 1.5 SBOM"
             echo "- \`SHA256SUMS\` / \`*.sha256\` — checksums"
             echo
@@ -280,6 +346,7 @@ jobs:
           assets=()
           for f in \
             build/release/voicego-*-linux-amd64.tar.gz \
+            build/release/voicego-*-src.tar.gz \
             build/release/voicego_*_amd64.deb \
             build/release/voicego-*.tar.gz.sha256 \
             build/release/voicego_*.deb.sha256 \
@@ -295,4 +362,107 @@ jobs:
               --title "VoiceGo ${VERSION}" \
               --notes-file "${notes}" \
               --target "${GITHUB_SHA}"
+          fi
+
+  arch-package:
+    name: Arch Linux package / smoke
+    needs: release
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: voicego-release-${{ needs.release.outputs.artifact_version }}
+          path: build/release
+
+      - name: Build Arch package and install/smoke test in archlinux:base-devel
+        env:
+          ARTIFACT_VERSION: ${{ needs.release.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          tarball="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz"
+          if [ ! -f "${tarball}" ]; then
+            # download-artifact flattens to path build/release; fall back to a
+            # nested search just in case a future action version changes that.
+            found="$(find build/release -type f -name "voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz" -print -quit)"
+            if [ -n "${found}" ]; then
+              cp -a "$(dirname "${found}")/." build/release/
+            fi
+          fi
+          [ -f "${tarball}" ] || {
+            echo "release tarball not found at ${tarball}; artifact contents:" >&2
+            find build/release -maxdepth 3 -type f >&2 || true
+            exit 1
+          }
+          [ -f build/release/SHA256SUMS ] || { echo "release artifact missing SHA256SUMS" >&2; exit 1; }
+          mkdir -p build/arch-out build/arch-work
+          src_epoch="$(git show -s --format=%ct HEAD)"
+          # Pinned archlinux:base-devel image digest (recorded 2026-12-20).
+          img="archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a"
+          docker run --rm --network=host \
+            -v "${PWD}/build/release:/release:ro" \
+            -v "${PWD}/build/arch-out:/out" \
+            -v "${PWD}/build/arch-work:/work" \
+            -v "${PWD}/packaging/arch:/arch:ro" \
+            -e SOURCE_DATE_EPOCH="${src_epoch}" \
+            "${img}" bash /arch/build_arch_pkg.sh \
+              --tarball "/release/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz" \
+              --version "${ARTIFACT_VERSION}" \
+              --arch x86_64 \
+              --out /out \
+              --work /work \
+              --checksum-base /release/SHA256SUMS \
+              --require-plugin
+          mapfile -t pkgs < <(find build/arch-out -maxdepth 1 -type f -name 'voicego-*.pkg.tar.zst' -print | sort)
+          if [ "${#pkgs[@]}" -ne 1 ]; then
+            echo "expected one Arch package, found: ${pkgs[*]:-none}" >&2
+            exit 1
+          fi
+          pkg="${pkgs[0]}"
+          test -f "${pkg}.sha256"
+          test -f build/arch-out/SHA256SUMS
+          cp "${pkg}" "${pkg}.sha256" build/arch-out/SHA256SUMS build/release/
+          ls -lh "${pkg}" "${pkg}.sha256" build/release/SHA256SUMS
+
+      - name: Upload Arch package workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-arch-${{ needs.release.outputs.artifact_version }}
+          path: |
+            build/release/voicego-*.pkg.tar.zst
+            build/release/voicego-*.pkg.tar.zst.sha256
+            build/release/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish Arch package to GitHub Release
+        if: needs.release.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(find build/release -maxdepth 1 -type f -name 'voicego-*.pkg.tar.zst' -print | sort)
+          if [ "${#pkgs[@]}" -ne 1 ]; then
+            echo "expected one Arch package in build/release, found: ${pkgs[*]:-none}" >&2
+            exit 1
+          fi
+          pkg="${pkgs[0]}"
+          pkg_base="$(basename "${pkg}")"
+          gh release upload "${TAG}" "${pkg}" "${pkg}.sha256" build/release/SHA256SUMS --clobber
+          notes="$(mktemp)"
+          gh release view "${TAG}" --json body -q .body > "${notes}"
+          if ! grep -qF 'pkg.tar.zst' "${notes}"; then
+            bullet="- \`${pkg_base}\` — Arch Linux package (x86_64, built and smoke-tested in archlinux:base-devel)"
+            awk -v line="${bullet}" '
+              { print }
+              /^- `voicego_.*\.deb`/ && !done { print line; done=1 }
+              END { if (!done) print line }
+            ' "${notes}" > "${notes}.new"
+            gh release edit "${TAG}" --notes-file "${notes}.new"
           fi

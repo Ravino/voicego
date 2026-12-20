@@ -79,6 +79,13 @@ type session struct {
 	// consulted on a binary connection. Inherited from the server.
 	maxFrameSize int
 
+	// maxDataBytes is the total decoded SPEAK data-body cap (bytes) for a
+	// text-mode data block, > 0. Carried from [ssip.limits].max_data_bytes
+	// via config.DefaultsSection.MaxDataBytes; defaults to
+	// config.DefaultMaxDataBytes when unset. Binary data frames are bounded by
+	// maxFrameSize (and config validation keeps maxDataBytes >= maxFrameSize).
+	maxDataBytes int
+
 	// idleTimeout is the per-read idle deadline. Before each ReadCommand
 	// (and each ReadData line inside a SPEAK block) the session arms
 	// conn.SetReadDeadline(now+idleTimeout); a successful read resets it on
@@ -190,10 +197,11 @@ type session struct {
 	// non-mTLS session it is the self-asserted CLIENT_NAME (legacy behaviour).
 	displayName string
 	priority    types.Priority
-	// engineName is the dispatcher.Request.Engine selector. SSIP does
-	// not expose a SET ENGINE verb; SET OUTPUT_MODULE updates both this
-	// and settings.OutputModule in lockstep, matching speech-dispatcher
-	// semantics (output_module == engine in the SSIP wire model).
+	// engineName is the dispatcher.Request.Engine selector. SSIP does not
+	// expose a SET ENGINE verb; SET OUTPUT_MODULE updates ONLY this field
+	// (frozen D1: OUTPUT_MODULE == engine in the SSIP wire model). The sink is
+	// never selected by SSIP; the dispatcher resolves it per request as
+	// Request.OutputMod > engine output_module override > [defaults].
 	engineName string
 
 	// activeMu guards activeMsgs which tracks in-flight message IDs and the
@@ -245,6 +253,10 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 	}
 	br := bufio.NewReaderSize(conn, readBufSize)
 	bw := bufio.NewWriter(conn)
+	maxDataBytes := srv.defaults.MaxDataBytes
+	if maxDataBytes <= 0 {
+		maxDataBytes = config.DefaultMaxDataBytes
+	}
 
 	s := &session{
 		id:           id,
@@ -258,6 +270,7 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 		br:           br,
 		bw:           bw,
 		maxFrameSize: srv.maxFrameSize,
+		maxDataBytes: maxDataBytes,
 		// r/w are assigned ONCE in run after the encoding is decided (see
 		// selectEncoding), before the writer goroutine starts. Leaving them
 		// nil here is intentional: run is the first and only writer.
@@ -311,12 +324,14 @@ func netConnOf(conn apitransport.Connection) net.Conn {
 // settings every new session starts from.
 func defaultsToWire(d config.DefaultsSection) types.WireSettings {
 	return types.WireSettings{
-		OutputModule: d.OutputModule,
-		Language:     types.NormalizeLanguageTag(d.Language),
-		Voice:        d.Voice,
-		Rate:         d.Params.Rate,
-		Pitch:        d.Params.Pitch,
-		Volume:       d.Params.Volume,
+		// OutputModule is a reserved explicit session sink pin (no SSIP verb
+		// sets it in v2.3). Leave it empty so the dispatcher resolves the
+		// effective engine's override or [defaults].output_module per request.
+		Language: types.NormalizeLanguageTag(d.Language),
+		Voice:    d.Voice,
+		Rate:     d.Params.Rate,
+		Pitch:    d.Params.Pitch,
+		Volume:   d.Params.Volume,
 	}
 }
 
@@ -396,7 +411,7 @@ func (s *session) run() {
 			}
 			continue
 		}
-		s.logger.Debug("session: cmd", "line", line)
+		s.logDebugCommand(line)
 		if s.handleProtected(line) {
 			return
 		}
@@ -446,8 +461,9 @@ func (s *session) selectEncoding() bool {
 			slog.Int("max_frame_size", s.maxFrameSize))
 		return true
 	}
-	// Text mode: bounded line accumulation up to the max-frame cap.
-	s.r = ssip.NewReaderLimited(s.br, s.maxFrameSize)
+	// Text mode: bounded line accumulation up to the max-frame cap and a
+	// bounded total SPEAK data body (max_data_bytes).
+	s.r = ssip.NewReaderLimitedWithMaxData(s.br, s.maxFrameSize, s.maxDataBytes)
 	s.w = ssip.NewWriter(s.bw)
 	return true
 }
@@ -1660,7 +1676,7 @@ func (s *session) cmdGet(args []string) {
 		// sink. GET returns the EFFECTIVE engine: engineName if set, else
 		// defaults.Engine, else the first enabled engine — never an empty
 		// continuation (Orca's cycle_synthesizer skips empty current modules).
-		value = s.effectiveEngineName()
+		value = sanitizeMetadata(s.effectiveEngineName())
 	case "LANGUAGE":
 		value = types.NormalizeLanguageTag(settings.Language)
 	case "VOICE", "SYNTHESIS_VOICE":
@@ -1735,6 +1751,9 @@ func (s *session) cmdSpeak() bool {
 				"err", err)
 		} else if errors.Is(err, ssip.ErrLineTooLong) {
 			s.logger.Warn("session: SPEAK data line exceeds max_frame_size, closing",
+				"err", err)
+		} else if errors.Is(err, ssip.ErrDataTooLarge) {
+			s.logger.Warn("session: SPEAK data exceeds max_data_bytes, closing",
 				"err", err)
 		} else if !errors.Is(err, ssip.ErrConnClosed) && !isExpectedReadErr(err) {
 			s.logger.Warn("session: SPEAK data read", "err", err)
@@ -1852,10 +1871,10 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			voiceTypeDelegated = true
 		}
 	}
+	// OutputMod is only an explicit session-level pin (none exists on the
+	// SSIP wire in v2.3). Empty lets the dispatcher apply the precedence
+	// engine override > [defaults].output_module for the effective engine.
 	outputMod := settings.OutputModule
-	if outputMod == "" {
-		outputMod = s.srv.defaults.OutputModule
-	}
 	lang := types.NormalizeLanguageTag(settings.Language)
 	if lang == "" {
 		lang = types.NormalizeLanguageTag(s.srv.defaults.Language)
@@ -1893,7 +1912,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 			// default; if that's empty, keep the client's value (the plugin may
 			// still handle it — don't lie about availability).
 			if lang != "" && !cat.hasLanguage(lang) && cat.DefaultLanguage != "" {
-				s.logger.Debug("voicegod: lang not in engine catalog; falling back to plugin default",
+				s.debugLimit("catalog:lang:"+engineName,
+					"voicegod: lang not in engine catalog; falling back to plugin default",
 					"engine", engineName,
 					"requested", lang,
 					"fallback", cat.DefaultLanguage)
@@ -1933,7 +1953,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 					// global default above; restoring it here is strictly an
 					// improvement).
 					adoptedLang := cat.voiceLanguage(voice)
-					s.logger.Debug("voicegod: voice valid under different lang; aligning lang to catalog",
+					s.debugLimit("catalog:voice-lang:"+engineName,
+						"voicegod: voice valid under different lang; aligning lang to catalog",
 						"engine", engineName,
 						"voice", voice,
 						"prev_lang", lang,
@@ -1943,7 +1964,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 					}
 				case requestedLangPreSub != "" && cat.defaultVoiceForLanguage(requestedLangPreSub) != "":
 					perLangDefault := cat.defaultVoiceForLanguage(requestedLangPreSub)
-					s.logger.Debug("voicegod: voice not in engine catalog; using per-language default",
+					s.debugLimit("catalog:voice-langdefault:"+engineName,
+						"voicegod: voice not in engine catalog; using per-language default",
 						"engine", engineName,
 						"requested", voice,
 						"requested_lang", requestedLangPreSub,
@@ -1956,7 +1978,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 						lang = types.NormalizeLanguageTag(newLang)
 					}
 				case cat.DefaultVoice != "":
-					s.logger.Debug("voicegod: voice not in engine catalog; falling back to plugin default",
+					s.debugLimit("catalog:voice-default:"+engineName,
+						"voicegod: voice not in engine catalog; falling back to plugin default",
 						"engine", engineName,
 						"requested", voice,
 						"fallback", cat.DefaultVoice)
@@ -1971,7 +1994,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 				// it — falls back to the existing global default chain when it
 				// doesn't.
 				if perLangDefault := cat.defaultVoiceForLanguage(requestedLangPreSub); perLangDefault != "" {
-					s.logger.Debug("voicegod: empty voice + requested lang; using per-language default",
+					s.debugLimit("catalog:empty-voice:"+engineName,
+						"voicegod: empty voice + requested lang; using per-language default",
 						"engine", engineName,
 						"requested_lang", requestedLangPreSub,
 						"fallback", perLangDefault)
@@ -2009,8 +2033,9 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 
 	// v2: the dispatcher forwards Text + the SSIP WIRE-scale params VERBATIM to
 	// the engine plugin (SPEC_V2 §1.7 — the plugin owns all clamping/native
-	// mapping; voicegod does NOT clamp or scale here). OutputMod resolves to the
-	// GLOBAL sink (the D1 fix keeps the sink out of SET OUTPUT_MODULE).
+	// mapping; voicegod does NOT clamp or scale here). OutputMod is normally
+	// empty; the dispatcher resolves the sink per request (engine override >
+	// [defaults].output_module). SET OUTPUT_MODULE changes only the engine (D1).
 	// SSML lane resolution. SPEAK honours the session SSML_MODE; CHAR/KEY/
 	// SOUND_ICON force plain text (see enqueueOpts.forcePlainText and the
 	// rationale at the cmdRun CHAR/KEY/SOUND_ICON case for the live silence bug
@@ -2159,7 +2184,7 @@ func (s *session) cmdList(args []string) {
 		// the terminator — wire-identical to sd's "250-<name>" / "250 OK MODULE
 		// LIST SENT". DEAD + lazy engines are listed (§7.2, §7.7); EXCLUDED are
 		// absent.
-		lines := s.engineNames()
+		lines := sanitizeNames(s.engineNames())
 		s.replyMulti(ssip.CodeOKModulesListSent, lines, "OK MODULE LIST SENT")
 	case "SYNTHESIS_VOICES":
 		s.cmdListSynthesisVoices(args[1:])
@@ -2266,8 +2291,8 @@ func (s *session) cmdListSynthesisVoices(filterArgs []string) {
 	}
 	lines := make([]string, 0, len(cat.Voices))
 	for _, v := range cat.Voices {
-		name := v.GetName()
-		if name == "" {
+		rawName := v.GetName()
+		if rawName == "" {
 			continue // upstream skips a nameless voice
 		}
 		if langFilter != "" && !types.MatchLanguage(v.GetLanguage(), langFilter) {
@@ -2276,13 +2301,14 @@ func (s *session) cmdListSynthesisVoices(filterArgs []string) {
 		if !variantMatches(variantFilter, v.GetVariant()) {
 			continue
 		}
+		name := sanitizeMetadata(rawName)
 		lang := v.GetLanguage()
 		if lang == "" {
 			lang = "none"
 		} else {
-			lang = types.NormalizeLanguageTag(lang)
+			lang = sanitizeMetadata(types.NormalizeLanguageTag(lang))
 		}
-		variant := v.GetVariant()
+		variant := sanitizeMetadata(v.GetVariant())
 		if variant == "" {
 			variant = "none"
 		}
@@ -2368,13 +2394,13 @@ func (s *session) resolveCurrentCatalog() (EngineCatalogSnapshot, bool) {
 // ---- voicego X- extension verbs (Phase 3.7) ----
 
 // cmdExtension dispatches the reserved X- namespace. verb is the upper-cased
-// verb (already known to start with "X-"). Only the two implemented verbs are
-// recognised; any other X-... verb falls through to the standard
-// 420 ERR UNKNOWN COMMAND path — identical to an unknown standard verb, so a
-// client probing extensions gets a clean error, never a crash, in either
-// framing. The handlers emit replies via the encoding-agnostic ResponseWriter,
-// so each verb is written ONCE and is automatically correct over both text and
-// binary framing (framing is orthogonal to dispatch, per Phase 3.4).
+// verb (already known to start with "X-"). The five implemented extension
+// verbs are recognised; any other X-... verb falls through to the standard
+// unknown-command path — identical to an unknown standard verb, so a client
+// probing extensions gets a clean error, never a crash, in either framing. The
+// handlers emit replies via the encoding-agnostic ResponseWriter, so each verb
+// is written ONCE and is automatically correct over both text and binary
+// framing (framing is orthogonal to dispatch, per Phase 3.4).
 func (s *session) cmdExtension(verb string, args []string) {
 	switch verb {
 	case "X-PING":
@@ -2429,8 +2455,12 @@ func (s *session) cmdXPing(args []string) {
 //	framing: binary; format=<n>; max_frame_size=<bytes>
 //	transport: <name>; tls=<true|false>   (one line per bound transport)
 //	mtls: <true|false>
+//	engine: <name>                        (one line per enabled engine)
 //	extension: X-PING
 //	extension: X-CAPABILITIES
+//	extension: X-ENGINES
+//	extension: X-LANGUAGES
+//	extension: X-VOICES
 //
 // Every value is a single token shape with no CRLF, so it is safe in both text
 // (CRLF-delimited) and binary (length-framed) modes. Allocation here is on the
@@ -2450,7 +2480,7 @@ func (s *session) cmdXCapabilities() {
 	// One engine line per enabled, non-EXCLUDED engine (sorted). Mirrors LIST
 	// OUTPUT_MODULES / X-ENGINES (engines are modules under D1).
 	for _, e := range engines {
-		lines = append(lines, "engine: "+e)
+		lines = append(lines, "engine: "+sanitizeMetadata(e))
 	}
 	lines = append(lines, "extension: X-PING")
 	lines = append(lines, "extension: X-CAPABILITIES")
@@ -2477,7 +2507,7 @@ func (s *session) cmdXEngines() {
 	names := s.engineNames()
 	lines := make([]string, 0, len(names))
 	for _, n := range names {
-		line := n + " enabled"
+		line := sanitizeMetadata(n) + " enabled"
 		if n == s.srv.defaultEngine {
 			line += " default"
 		}
@@ -2529,7 +2559,8 @@ func languageLines(langs []*enginev1.Language) []string {
 			continue
 		}
 		seen[code] = struct{}{}
-		name := l.GetName()
+		code = sanitizeMetadata(code)
+		name := sanitizeMetadata(l.GetName())
 		if name == "" {
 			name = code
 		}
@@ -2548,7 +2579,7 @@ func languageLines(langs []*enginev1.Language) []string {
 // explicit error with the available-languages hint. A lazy engine before its
 // first spawn emits 284 with zero lines (§7.7).
 //
-//	284-<name> <gender> <preloaded|lazy>[ quality=N]
+//	284-<name> <gender> lazy
 //	...
 //	284 OK VOICE LIST SENT
 func (s *session) cmdXVoices(args []string) {
@@ -2589,7 +2620,7 @@ func (s *session) cmdXVoices(args []string) {
 	var voices []*enginev1.Voice
 	if lang != "" {
 		if !cat.hasLanguage(lang) {
-			s.replyInvalidParamHint("engine " + engine + " has no language " + lang + "; available: " + languagesHint(cat))
+			s.replyInvalidParamHint("engine " + sanitizeMetadata(engine) + " has no language " + sanitizeMetadata(lang) + "; available: " + languagesHint(cat))
 			return
 		}
 		voices = cat.voicesForLanguage(lang)
@@ -2598,11 +2629,12 @@ func (s *session) cmdXVoices(args []string) {
 	}
 	lines := make([]string, 0, len(voices))
 	for _, v := range voices {
-		name := v.GetName()
-		if name == "" {
+		rawName := v.GetName()
+		if rawName == "" {
 			continue
 		}
-		gender := v.GetGender()
+		name := sanitizeMetadata(rawName)
+		gender := sanitizeMetadata(v.GetGender())
 		if gender == "" {
 			gender = "unknown"
 		}
@@ -2655,7 +2687,26 @@ func (s *session) lookupEngineCatalog(name string) (EngineCatalogSnapshot, bool)
 // knownEnginesHint renders the enabled engine names as a comma-separated hint
 // for an unknown-engine 4xx (order matches X-ENGINES / LIST OUTPUT_MODULES).
 func (s *session) knownEnginesHint() string {
-	return strings.Join(s.engineNames(), ", ")
+	return strings.Join(sanitizeNames(s.engineNames()), ", ")
+}
+
+// sanitizeMetadata bounds and sanitises an untrusted engine/catalog metadata
+// string before it is placed in an SSIP reply: invalid UTF-8 becomes U+FFFD,
+// CR/LF and C0 controls (including TAB, which is a field separator in the
+// catalogue replies) become spaces, and the result is capped to
+// maxMetadataRunes runes. The SSIP Writer also sanitises every reply line as
+// defence in depth.
+func sanitizeMetadata(s string) string {
+	return ssip.SanitizeLine(s, maxMetadataRunes)
+}
+
+// sanitizeNames returns a copy of names with each element sanitised.
+func sanitizeNames(names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = sanitizeMetadata(n)
+	}
+	return out
 }
 
 // isKnownEngineName reports whether name resolves to a managed engine in the
@@ -2682,7 +2733,7 @@ func (s *session) isKnownEngineName(name string) bool {
 // languagesHint renders an engine's wire-code languages as a comma-separated
 // hint for an unsupported-language 4xx, in catalogue order.
 func languagesHint(cat EngineCatalogSnapshot) string {
-	return strings.Join(cat.languageCodes(), ", ")
+	return strings.Join(sanitizeNames(cat.languageCodes()), ", ")
 }
 
 // boolStr renders a bool as the stable lower-case token used in capability
@@ -2784,29 +2835,15 @@ func (s *session) OnIndexMark(msgID types.MessageID, name string) {
 // misbehaving engine cannot inject an unbounded line into the client stream.
 const maxIndexMarkRunes = 256
 
+// maxMetadataRunes caps every engine/catalog metadata field rendered into an
+// SSIP reply (engine, language, voice name/language/variant/gender) so a
+// third-party engine cannot emit unbounded reply lines.
+const maxMetadataRunes = 256
+
 // sanitizeIndexMark replaces CR and LF (and other C0 control characters) with
 // spaces and truncates to maxIndexMarkRunes runes, preserving valid UTF-8.
 func sanitizeIndexMark(name string) string {
-	if name == "" {
-		return ""
-	}
-	if !utf8.ValidString(name) {
-		name = strings.ToValidUTF8(name, "�")
-	}
-	var b strings.Builder
-	b.Grow(len(name))
-	count := 0
-	for _, r := range name {
-		if count >= maxIndexMarkRunes {
-			break
-		}
-		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 {
-			r = ' '
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
+	return ssip.SanitizeLine(name, maxIndexMarkRunes)
 }
 
 // OnError surfaces a SPEAK-time synthesis failure (SPEC_V2 §1.6). The SPEAK

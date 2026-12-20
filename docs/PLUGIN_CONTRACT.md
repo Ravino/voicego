@@ -2,8 +2,10 @@
 
 This is the **normative public contract** for third-party VoiceGo engine
 plugins (`voicego-engine-<name>` binaries). It freezes engine protocol
-**MAJOR 1, MINOR 2** for the v2.2 line and defines what a plugin may rely on
-and what the host guarantees.
+**MAJOR 1, MINOR 2** for the v2.2 line; v2.3 keeps the same protocol/SDK
+contract (no engine RPC or field changes) and ships the developer CLI, plugin
+docs, example sources and a source snapshot in release artifacts. The contract
+defines what a plugin may rely on and what the host guarantees.
 
 Normative sources, in precedence order:
 
@@ -73,8 +75,9 @@ Rules for both sides:
    major 2) or any major != 1 is rejected.
 4. **`EngineInfo.name` must equal the `<name>` suffix of the binary
    `voicego-engine-<name>`** (exact, case-sensitive). Names are exposed on SSIP
-   `LIST OUTPUT_MODULES`/`SET OUTPUT_MODULE`; v2.2 accepts only
-   `[A-Za-z0-9][A-Za-z0-9._-]*` (no whitespace or control characters).
+   `LIST OUTPUT_MODULES`/`SET OUTPUT_MODULE`; the host accepts only
+   `[A-Za-z0-9][A-Za-z0-9._-]*` (no whitespace or control characters) and at
+   most 64 bytes (config validation and discovery enforce the same limit).
    `plugin_version` is the plugin binary's semver string; `library_version` is
    free-form; `sdk_version` is diagnostic only (empty is valid for raw
    plugins; a non-semver value logs one WARN and is never rejected).
@@ -141,8 +144,9 @@ The host scans these directories in order (first match by `<name>` wins):
 Rules:
 
 - Only executable regular files named `voicego-engine-<name>` with a valid
-  name are candidates. Symlinks are resolved; the resolved target and its
-  resolved parent directory must be **not group- or world-writable**
+  name (`[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes) are candidates.
+  Symlinks are resolved; the resolved target and its resolved parent directory
+  must be **not group- or world-writable**
   (`mode & 0o022 == 0`). An unsafe candidate is never executed: EXCLUDED at
   boot with a clear diagnostic, ERROR in `--lint`.
 - Two candidates with the same `<name>` in the **same** directory are a fatal
@@ -197,14 +201,62 @@ validate = "warn"                     # "warn" (default) | "strict"
 The child inherits the host environment **except**: `LISTEN_FDS`, `LISTEN_PID`,
 `LISTEN_FDNAMES`, `NOTIFY_SOCKET`, `WATCHDOG_USEC`, `WATCHDOG_PID`,
 `VOICEGO_DAEMONIZED`, host `PLUGIN_*`, every `VOICEGO_ENGINE_*` variable
-(including `VOICEGO_ENGINE_STANDALONE`), the magic cookie and
-`VOICEGO_PLUGIN_CONFIG`. The host then adds the contract magic cookie and —
-only when `[[engines.engine]].config` is non-empty — `VOICEGO_PLUGIN_CONFIG`.
+(including `VOICEGO_ENGINE_STANDALONE`), the magic cookie,
+`VOICEGO_PLUGIN_CONFIG`, and any ambient `VOICEGO_PLUGIN_LOG_LEVEL` /
+`VOICEGO_PLUGIN_LOG_FORMAT`. The host then adds the contract magic cookie,
+the explicit logging variables below, and — only when
+`[[engines.engine]].config` is non-empty — `VOICEGO_PLUGIN_CONFIG`.
 `HOME`, `PATH`, `TMPDIR`, locale, `XDG_*`, model/data paths and audio
 environment are preserved. `SkipHostEnv=true` prevents go-plugin from
 re-appending the raw host environment. Under socket activation the daemon
 claims its listener (CLOEXEC duplicate) before spawning any engine, so plugins
 never inherit the SSIP listener.
+
+#### Engine logging environment contract
+
+Every engine spawn receives these two variables appended by the host (ambient
+values from the daemon's environment are stripped first, so a launcher cannot
+inject or shadow them):
+
+| Variable | Values | Default | Meaning |
+|---|---|---|---|
+| `VOICEGO_PLUGIN_LOG_LEVEL` | `debug` / `info` / `warn` / `error` (`warning` accepted as `warn`; other values fall back to `info`) | `info` | Engine log level derived from the host `[server].log_level` |
+| `VOICEGO_PLUGIN_LOG_FORMAT` | `text` / `json` (other values fall back to `text`) | `text` | Engine log line format derived from the host `[server].log_format` |
+
+- **SDK helper.** Plugins should call
+  `logger := enginesdk.LoggerFromEnv("<component>")` **before** `Serve` and
+  use that `*slog.Logger` for their own diagnostics (and pass it to
+  `enginesdk.WithLogger(logger)` so SDK diagnostics share the level, format
+  and component attribute). `LoggerFromEnv` reads the two variables, writes to
+  the real `os.Stderr` captured at call time (go-plugin redirects `os.Stderr`
+  while serving), attaches the component as a `component` attribute, and falls
+  back to `info` / `text` for unset or invalid values. Raw Route A plugins may
+  read the same variables directly.
+- **Stderr relay.** The host drains each plugin's stderr itself and relays
+  every line into host `slog` with `engine=<name>` attribution and the parsed
+  severity: JSON log objects (`level`/`msg` and hclog `@level`/`@message`),
+  `slog` text lines (`level=DEBUG|INFO|WARN|ERROR`) and hclog text lines
+  (`[DEBUG]` … `[ERROR]`) are parsed; free-form lines are ERROR when they
+  contain error/fatal/panic, otherwise INFO. The relay is the only owner of
+  the child stderr pipe (go-plugin sees an empty reader), so lines are emitted
+  exactly once and never duplicated.
+- **Level and suppression.** The host logger applies its own level to relayed
+  records, so DEBUG engine lines are suppressed whenever the host is above
+  debug. Engines must still honour `VOICEGO_PLUGIN_LOG_LEVEL` (do not emit
+  debug logs unconditionally) — debug logging is for diagnosis, not normal
+  operation. The host sets the engine level/format from the same
+  `[server].log_level` / `[server].log_format` values, so changing the daemon
+  level changes both host and engine verbosity.
+- **Redaction and bounds.** Engines must never log raw speech text, client
+  names, secrets or full request payloads; log lengths, IDs and metadata
+  instead (the SDK's `Adapt` debug breadcrumbs log `text_len` only). Each
+  relayed line is bounded to 4096 bytes; longer lines are truncated with a
+  `...(truncated)` suffix while the remainder is drained so a chatty engine
+  cannot block on a full pipe.
+- **Rotation is host-side.** Engine logs flow through the host logger and its
+  destination (`stderr`/journald, or the rotating `[server].log_file`). An
+  engine plugin must not open, append to or rotate the daemon's log file; use
+  stderr (or the SDK logger) only.
 
 Spawn sequence:
 
@@ -287,6 +339,17 @@ ERROR-level findings:
   unknown voice (may return an error → post-admission synth failure).
 - The host tolerates duplicate/empty catalog entries at runtime (first-wins
   indexes) but `--lint` and `enginetest` report them as contract violations.
+- **Catalog strings are untrusted host input.** Before rendering engine or
+  catalog metadata in SSIP replies (`LIST`/`X-*` names, language codes/names,
+  voices, variants, genders, hints), the host caps each field at 256 runes,
+  replaces invalid UTF-8 with U+FFFD, and replaces CR/LF/C0 controls (including
+  TAB) with spaces; the SSIP writer also sanitizes every reply/event line as
+  defence in depth. Plugins should still emit clean metadata: voice names must
+  be non-empty, unique, stable and free of whitespace/control characters.
+- Each health-watcher generation owns its own crash-report channel: an
+  abandoned watcher from a previous process generation cannot deliver a stale
+  crash into a healthy respawned engine. This is host-internal hardening with
+  no plugin-visible change.
 
 ### 3.2 `Synthesize`
 
@@ -447,14 +510,21 @@ Enforcement:
 
 ## 6. No dynamic sink plugins
 
-Sinks remain **in-process** in v2.2 (compiled into `voicegod` via
-`internal/sink/factory`); there is no dynamic/subprocess sink loading. The
-public `pkg/api/sink` contract is additive: the required six-method `Plugin`
-interface is unchanged; optional extensions (`Diagnostics`, `EventSource`, and
-`PauseController` with `Caps.Pausable` from ADR-0008) are type-asserted; new
-`Caps` fields are additive. A third party can implement a sink against
-`pkg/api/sink` today only by building a custom `voicegod` or upstreaming the
-sink; dynamic sink plugins are a v3 question.
+Sinks remain **in-process** (compiled into `voicegod` via
+`internal/sink/factory`); there is no dynamic/subprocess sink loading. v2.3
+adds the native in-process `pipewire` sink alongside `alsa`, `jack2` and
+`null` (ADR-0011). The public `pkg/api/sink` contract is additive: the required
+six-method `Plugin` interface is unchanged; optional extensions
+(`Diagnostics`, `EventSource`, `PauseController` with `Caps.Pausable` from
+ADR-0008, and `Prober` with the `ErrUnavailable` sentinel added in v2.3 per
+ADR-0010) are
+type-asserted; new `Caps` fields and sentinels are additive. `Prober.Probe`
+is cheap (design target <= 250 ms), side-effect-free (no stream/device open),
+context-cancellable, and non-committal; a sink without `Prober` is treated as
+available, and a backend missing from the build/host returns an error wrapping
+`ErrUnavailable` so `"auto"` skips it. A third party can implement a sink
+against `pkg/api/sink` today only by building a custom `voicegod` or
+upstreaming the sink; dynamic sink plugins are a later-major question.
 
 ---
 
@@ -465,10 +535,14 @@ sink; dynamic sink plugins are a v3 question.
   shipped engines and the external example). `SampleFormatFromProto` returns
   `ok=false` for unknown enum values; callers must validate before converting
   back with `ToProto`.
+- `pkg/api/sink`: additive `Prober` interface and `ErrUnavailable` sentinel
+  (v2.3) used by the `"auto"` sink selection; `Diagnostics`, `EventSource`
+  and `PauseController` remain optional extensions.
 - `pkg/sdk/engine`: `Engine`, `Sink`, `Adapt`, `Serve`, `Version`,
   `ConfigPath`, `ConfigBytes`, `ErrNoConfig`, `WithLogger`,
-  `WithStandalone`, `StandaloneEnv`, and optional interfaces. See
-  `docs/PLUGIN_SDK.md`.
+  `WithStandalone`, `StandaloneEnv`, `LoggerFromEnv` (plus the
+  `PluginLogLevelEnv` / `PluginLogFormatEnv` constants and defaults), and
+  optional interfaces. See `docs/PLUGIN_SDK.md`.
 - `pkg/sdk/engine/enginetest`: conformance checks (`CheckServer`,
   `CheckEngine`, `CheckBinary`); see `docs/PLUGIN_DEV.md`.
 
@@ -478,12 +552,23 @@ sink; dynamic sink plugins are a v3 question.
 
 - `pkg/sdk/engine/enginetest`: in-process (`CheckServer`, `CheckEngine`) and
   black-box (`CheckBinary`) conformance checks.
-- `cmd/voicego-plugin`: `init` scaffold and `check` black-box verifier. Both
-  the CLI and `examples/external-engine/` are source-only (built from the
-  checkout; not staged into release artifacts).
+- `cmd/voicego-plugin`: `init` scaffold and `check` black-box verifier. v2.3
+  release packages stage `/usr/bin/voicego-plugin` (the tarball installer puts
+  it in `$PREFIX/bin/`); it is not an engine binary and is not discovered as
+  `voicego-engine-*`.
 - `examples/external-engine/`: nested external module using only public
-  packages.
-- `voicegod --lint`: operator-facing config/catalog/live-spawn diagnostics.
+  packages; release packages ship `examples/` under
+  `/usr/share/doc/voicego/examples/`.
+- Release artifacts also ship the plugin docs (`PLUGIN_CONTRACT.md`,
+  `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`) under
+  `/usr/share/doc/voicego/` and attach the deterministic source snapshot
+  `voicego-<artifact_version>-src.tar.gz` so external plugins can build
+  offline against the local `voicego` module. The snapshot vendors no Go
+  modules, so `GOPROXY=off` builds need a warm Go module cache (`go mod
+  download` while online) for the plugin's pinned third-party dependencies.
+- `voicegod --lint`: operator-facing config/catalog/live-spawn diagnostics,
+  including the filtered `"auto"` sinks candidate order per auto source
+  (schema/name checks only; no audio probe).
 - `make gate` builds and conformance-tests the external example.
 
 Full instructions and compatibility matrix are in `docs/PLUGIN_DEV.md`.
@@ -504,3 +589,6 @@ Full instructions and compatibility matrix are in `docs/PLUGIN_DEV.md`.
 | ADR-0007 (this contract) | `docs/adr/0007-engine-plugin-contract-v1-external-extensibility.md` |
 | ADR-0008 (pause/resume) | `docs/adr/0008-pause-resume-semantics.md` |
 | ADR-0009 (BLOCK deferred) | `docs/adr/0009-block-grouping-deferred.md` |
+| ADR-0010 (output sink routing) | `docs/adr/0010-output-sink-routing.md` |
+| ADR-0011 (native PipeWire sink) | `docs/adr/0011-native-pipewire-sink-dlopen.md` |
+| ADR-0013 (Arch package and developer artifacts) | `docs/adr/0013-arch-package-and-developer-artifacts.md` |

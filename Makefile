@@ -22,13 +22,18 @@ BIN       ?= $(DESTDIR)$(PREFIX)/bin
 # espeak_* symbols never meet in one address space (the v2 resolution of
 # monolithic flaw #1). piper_real adds libsherpa-onnx-c-api.so + libonnxruntime.so
 # into the piper plugin alone — disjoint from every other engine's libs.
-REAL_TAGS ?= espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real
+REAL_TAGS ?= espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real,pipewire_real
 
-# voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real). It links
-# NO TTS library by design — engines are separate plugin processes. Passing TTS
-# tags here is harmless (voicegod imports no engine internals) but noisy; keep
-# them out so a wrong target wiring (e.g. forgetting jack_real) fails loudly.
-VOICEGOD_TAGS ?= alsa_real,jack_real
+# voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real,
+# pipewire_real). It links NO TTS library by design — engines are separate
+# plugin processes. Passing TTS tags here is harmless (voicegod imports no
+# engine internals) but noisy; keep them out so a wrong target wiring (e.g.
+# forgetting jack_real or pipewire_real) fails loudly.
+# pipewire_real compiles against libpipewire-0.3 headers (pkg-config
+# libpipewire-0.3 / libpipewire-0.3-dev) but dlopens libpipewire-0.3.so.0 at
+# runtime: voicegod must acquire NO libpipewire DT_NEEDED (verified by
+# verify-ldd); a missing runtime library degrades Probe/Open to ErrUnavailable.
+VOICEGOD_TAGS ?= alsa_real,jack_real,pipewire_real
 
 # Scratch dir for verify-ldd's throwaway binaries. Inside the work tree (NOT
 # /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
@@ -100,7 +105,7 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         plugin-contract client-conformance fuzz-smoke bench bench-micro bench-e2e \
         bench-gate bench-compare bench-baseline vet lint fmt-check \
         vuln sbom pgo pgo-profile release release-check gate \
-        systemd-units \
+        systemd-units pipewire-tests \
         real-prereqs real-prereq-tests \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
@@ -152,12 +157,27 @@ ctest:
 	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
 
 ## real-headless-tests: compile + run the real-tag sink unit tests
-## (`-tags alsa_real ./plugins/output/alsa` and `-tags jack_real
-## ./plugins/output/jack2`) hermetically: ALSA software `null` PCM and injected
-## fake JACK handles only; live-device/dummy-server opt-ins are unset by the
-## script. Skips with a clear message when sink native prerequisites are absent.
+## (`-tags alsa_real ./plugins/output/alsa`, `-tags jack_real
+## ./plugins/output/jack2` and `-tags pipewire_real ./plugins/output/pipewire`)
+## hermetically: ALSA software `null` PCM, injected fake JACK/PipeWire handles
+## and the dlopen-missing-library path only; live-device/dummy-server/PipeWire
+## opt-ins are unset by the script. Each suite skips with a clear message when
+## its own native prerequisite is absent.
 real-headless-tests:
 	@REAL_HEADLESS_STRICT="$(REAL_HEADLESS_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_real_headless_tests.sh"
+
+## pipewire-tests: focused PipeWire sink tests (stub build always; real-tag
+## headless build when libpipewire-0.3 headers are present). Never connects to
+## a live PipeWire daemon: live tests stay skipped unless the /live-test-only
+## VOICEGO_PIPEWIRE_REAL_LIVE opt-in is set (unset here).
+pipewire-tests:
+	$(HERMETIC_RUN) $(GO) test -count=1 ./plugins/output/pipewire
+	@if "$(CURDIR)/scripts/check_native_prereqs.sh" pipewire >/dev/null 2>&1; then \
+		env -u VOICEGO_PIPEWIRE_REAL_LIVE -u VOICEGO_PIPEWIRE_LIBRARY \
+			$(HERMETIC_RUN) $(GO) test -count=1 -tags pipewire_real ./plugins/output/pipewire; \
+	else \
+		echo "SKIP: pipewire_real tests (libpipewire-0.3 headers missing; run make real-prereqs)"; \
+	fi
 
 ## clean-tmp-regression: self-contained regression for scripts/clean_test_tmp.sh
 ## (age guard, shape filter, legacy roots) using a scratch dir under the work
@@ -365,7 +385,8 @@ plugin-contract:
 ## all prerequisites are present, the whole-tree REAL_TAGS build also proves
 ## all FOUR engines + sinks coexist (separate processes, so no symbol clash).
 ## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
-## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev, pkg-config and the
+## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
+## libpipewire-0.3-dev (headers only; dlopened at runtime), pkg-config and the
 ## sherpa-onnx Go module.
 gate: build test vet fmt-check plugin-contract ctest real-headless-tests clean-tmp-regression systemd-units
 	@set -u; \
@@ -467,9 +488,11 @@ install-engine-piper: engine-piper-real
 	install -m0644 cmd/voicego-engine-piper/piper.example.toml $(BINDIR)/piper.example.toml
 
 ## voicegod-real: build the voicegod daemon with the REAL audio-sink tags
-## (alsa_real,jack_real). voicegod links NO TTS library — engines are separate
-## plugin processes — so it gets only the sink tags. CGO deps: libasound,
-## libjack, libsamplerate (verified by verify-ldd).
+## (alsa_real,jack_real,pipewire_real). voicegod links NO TTS library — engines
+## are separate plugin processes — so it gets only the sink tags. CGO deps:
+## libasound, libjack, libsamplerate; pipewire_real uses libpipewire-0.3
+## headers at build time and dlopens libpipewire-0.3.so.0 at runtime, so there
+## is no libpipewire DT_NEEDED (verified by verify-ldd).
 voicegod-real:
 	$(GO) build -tags $(VOICEGOD_TAGS) -o voicegod ./cmd/voicegod
 

@@ -217,6 +217,12 @@ func TestBlackboxPluginEnvConfigAndReadiness(t *testing.T) {
 		if got := env["HOME"]; len(got) != 1 || got[0] != customHome {
 			t.Errorf("HOME in child = %v, want [%s]", got, customHome)
 		}
+		if got := env["VOICEGO_PLUGIN_LOG_LEVEL"]; len(got) != 1 || got[0] != "info" {
+			t.Errorf("VOICEGO_PLUGIN_LOG_LEVEL in child = %v, want [info]", got)
+		}
+		if got := env["VOICEGO_PLUGIN_LOG_FORMAT"]; len(got) != 1 || got[0] != "text" {
+			t.Errorf("VOICEGO_PLUGIN_LOG_FORMAT in child = %v, want [text]", got)
+		}
 		if got := env["PATH"]; len(got) != 1 || got[0] != wantPath {
 			t.Errorf("PATH in child = %v, want host PATH preserved", got)
 		}

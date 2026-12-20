@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin/runner"
@@ -29,12 +31,14 @@ type launcherRunner struct {
 	launcher   *procLauncher
 	start      func(*exec.Cmd) error
 	onStarted  func(pid int)
+	relayLog   *slog.Logger
+	relayDone  chan struct{}
 	pipesClose bool
 }
 
 var _ runner.Runner = (*launcherRunner)(nil)
 
-func newLauncherRunner(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid int), startCmd func(*exec.Cmd) error) (*launcherRunner, error) {
+func newLauncherRunner(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid int), startCmd func(*exec.Cmd) error, relayLog *slog.Logger) (*launcherRunner, error) {
 	if cmd == nil {
 		return nil, errors.New("enginehost: nil command")
 	}
@@ -65,6 +69,7 @@ func newLauncherRunner(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid
 		launcher:  launcher,
 		start:     startCmd,
 		onStarted: onStarted,
+		relayLog:  relayLog,
 	}, nil
 }
 
@@ -107,10 +112,37 @@ func (r *launcherRunner) Start(ctx context.Context) error {
 		return startErr
 	}
 	r.closeWriteEnds()
+
+	// Drain the child's stderr ourselves into host slog (attributed by the
+	// caller's logger) so go-plugin's own logStderr sees an empty stream and
+	// cannot duplicate lines. The relay always drains to EOF and flushes on
+	// exit; closing the read end releases the descriptor after the child exits.
+	if r.stderr != nil {
+		stderr := r.stderr
+		done := make(chan struct{})
+		r.relayDone = done
+		go func() {
+			defer close(done)
+			defer func() { _ = stderr.Close() }()
+			relayStderr(stderr, r.relayLog)
+		}()
+	}
 	return nil
 }
 
-func (r *launcherRunner) Wait(_ context.Context) error { return r.cmd.Wait() }
+func (r *launcherRunner) Wait(_ context.Context) error {
+	err := r.cmd.Wait()
+	// Give the stderr relay a bounded moment to consume EOF and flush the
+	// final partial line before the caller observes process exit. Bounded so
+	// a descendant that inherited the stderr pipe can never wedge Wait.
+	if r.relayDone != nil {
+		select {
+		case <-r.relayDone:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return err
+}
 
 func (r *launcherRunner) Kill(_ context.Context) error {
 	if r.cmd == nil || r.cmd.Process == nil {
@@ -124,8 +156,19 @@ func (r *launcherRunner) Kill(_ context.Context) error {
 }
 
 func (r *launcherRunner) Stdout() io.ReadCloser { return r.stdout }
-func (r *launcherRunner) Stderr() io.ReadCloser { return r.stderr }
-func (r *launcherRunner) Name() string          { return r.cmd.Path }
+
+// Stderr returns an empty EOF reader: the supervisor's relay owns the real
+// stderr pipe from Start onward. go-plugin's logStderr still runs to completion
+// (it simply sees EOF) while engine stderr is parsed and emitted exactly once
+// into host slog by relayStderr.
+func (r *launcherRunner) Stderr() io.ReadCloser { return eofReadCloser{} }
+
+type eofReadCloser struct{}
+
+func (eofReadCloser) Read([]byte) (int, error) { return 0, io.EOF }
+func (eofReadCloser) Close() error             { return nil }
+
+func (r *launcherRunner) Name() string { return r.cmd.Path }
 
 func (r *launcherRunner) ID() string {
 	if r.cmd != nil && r.cmd.Process != nil {
@@ -152,7 +195,7 @@ func (r *launcherRunner) HostToPlugin(pluginNet, pluginAddr string) (string, str
 // PLUGIN_UNIX_SOCKET_DIR); we merge those into our real sanitized cmd so the
 // child gets the go-plugin handshake env without the host environment being
 // re-appended raw. Synthetic go-plugin keys override any host value.
-func runnerFuncFor(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid int), onSocketDir func(string), startCmd func(*exec.Cmd) error) func(hclog.Logger, *exec.Cmd, string) (runner.Runner, error) {
+func runnerFuncFor(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid int), onSocketDir func(string), startCmd func(*exec.Cmd) error, relayLog *slog.Logger) func(hclog.Logger, *exec.Cmd, string) (runner.Runner, error) {
 	return func(_ hclog.Logger, pluginEnvCmd *exec.Cmd, socketDir string) (runner.Runner, error) {
 		if pluginEnvCmd != nil && len(pluginEnvCmd.Env) > 0 {
 			cmd.Env = mergeEnv(cmd.Environ(), pluginEnvCmd.Env)
@@ -160,7 +203,7 @@ func runnerFuncFor(cmd *exec.Cmd, launcher *procLauncher, onStarted func(pid int
 		if socketDir != "" && onSocketDir != nil {
 			onSocketDir(socketDir)
 		}
-		return newLauncherRunner(cmd, launcher, onStarted, startCmd)
+		return newLauncherRunner(cmd, launcher, onStarted, startCmd, relayLog)
 	}
 }
 

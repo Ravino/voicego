@@ -28,12 +28,15 @@
 # Native prerequisite packages (Debian/Ubuntu names) installed via apt below:
 #   ctest:               pkg-config libespeak-dev libespeak-ng-dev
 #                        librhvoice-dev libasound2-dev libjack-jackd2-dev
-#                        libsamplerate0-dev
+#                        libsamplerate0-dev libpipewire-0.3-dev
 #                        (librhvoice-dev is in Ubuntu multiverse, enabled by
 #                        default on ubuntu-latest; verified present in jammy,
-#                        noble and resolute)
+#                        noble and resolute). libpipewire-0.3-dev supplies
+#                        headers only for the pipewire_real sink (dlopened at
+#                        runtime; no -lpipewire link).
 #   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
-#                        libsamplerate0-dev (sink tests only; no TTS headers)
+#                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
+#                        only; no TTS headers)
 name: ci
 
 on:
@@ -151,7 +154,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libespeak-dev libespeak-ng-dev librhvoice-dev \
-            libasound2-dev libjack-jackd2-dev libsamplerate0-dev
+            libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            libpipewire-0.3-dev
       - name: C callback/ringbuffer tests (strict)
         run: CTEST_STRICT=1 make ctest
       # `make ctest` does not import piper_real, so the sherpa-onnx module zip
@@ -178,7 +182,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libjack-jackd2-dev libsamplerate0-dev
+            pkg-config libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            libpipewire-0.3-dev
       - name: Real-tag sink unit tests (strict, hermetic)
         run: REAL_HEADLESS_STRICT=1 make real-headless-tests
 

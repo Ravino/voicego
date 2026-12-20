@@ -3,6 +3,7 @@ package enginehost
 import (
 	"log/slog"
 	"os/exec"
+	"strings"
 	"time"
 
 	plugin "github.com/hashicorp/go-plugin"
@@ -24,6 +25,13 @@ type Config struct {
 	// Logger is the structured logger for supervisor lifecycle lines. nil =>
 	// a discard logger.
 	Logger *slog.Logger
+
+	// PluginLogLevel and PluginLogFormat are the host [server].log_level /
+	// [server].log_format values handed to every engine plugin via
+	// VOICEGO_PLUGIN_LOG_LEVEL and VOICEGO_PLUGIN_LOG_FORMAT. Empty values
+	// default to "info" / "text".
+	PluginLogLevel  string
+	PluginLogFormat string
 
 	// HealthInterval is how often the supervisor pings a READY/BUSY plugin to
 	// detect a crashed/wedged process (SPEC_V2 §6 detection). Default 1s.
@@ -132,6 +140,36 @@ func (c Config) withDefaults() Config {
 // before the restart-attempt budget is reset (crash-loop guard, contract §1.4).
 const defaultStableResetAfter = 60 * time.Second
 
+// normalizePluginLogLevel canonicalises the configured host log level for the
+// plugin env contract: debug|info|warn|error, falling back to info.
+func normalizePluginLogLevel(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
+		return "debug"
+	case "info":
+		return "info"
+	case "warn", "warning":
+		return "warn"
+	case "error":
+		return "error"
+	default:
+		return PluginLogLevelDefault
+	}
+}
+
+// normalizePluginLogFormat canonicalises the configured host log format for
+// the plugin env contract: text|json, falling back to text.
+func normalizePluginLogFormat(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "json":
+		return "json"
+	case "text":
+		return "text"
+	default:
+		return PluginLogFormatDefault
+	}
+}
+
 // spawnPlan pairs the go-plugin ClientConfig with the *exec.Cmd it will
 // start. The manager reads the child PID from the command (via the launcher
 // runner's start callback) so bounded group kill can SIGKILL the whole engine
@@ -180,11 +218,28 @@ func (c Config) clientConfigFor(
 	// so they always win. The magic cookie gates the handshake (§4.2);
 	// VOICEGO_PLUGIN_CONFIG hands the plugin its own config path out of band
 	// (§4.6). voicegod never opens that file.
-	extraEnv := []string{enginev1.MagicCookieKey + "=" + enginev1.MagicCookieValue}
+	extraEnv := []string{
+		enginev1.MagicCookieKey + "=" + enginev1.MagicCookieValue,
+		PluginLogLevelEnv + "=" + normalizePluginLogLevel(c.PluginLogLevel),
+		PluginLogFormatEnv + "=" + normalizePluginLogFormat(c.PluginLogFormat),
+	}
 	if configPath != "" {
 		extraEnv = append(extraEnv, enginev1.PluginConfigEnv+"="+configPath)
 	}
 	cmd.Env = sanitizedEnv(cmd.Environ(), extraEnv...)
+
+	// Engine stderr is drained by the supervisor-owned relay with engine=<name>
+	// attribution. The runner gives go-plugin an empty stderr reader, so
+	// go-plugin's logStderr cannot duplicate lines. go-plugin's own client-side
+	// diagnostics are routed through relayLog (host slog level/format/log_file
+	// + engine attribution) by hclogFromSlog below.
+	relayLog := logger
+	if relayLog == nil {
+		relayLog = slog.New(slog.DiscardHandler)
+	}
+	if d.Name != "" {
+		relayLog = relayLog.With("engine", d.Name)
+	}
 
 	var usc *plugin.UnixSocketConfig
 	if runtimePluginDir != "" {
@@ -195,12 +250,12 @@ func (c Config) clientConfigFor(
 		HandshakeConfig:  enginev1.Handshake(),
 		Plugins:          plugin.PluginSet{enginev1.PluginName: &enginev1.GRPCPlugin{}},
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
-		Logger:           hclogFromSlog(logger),
+		Logger:           hclogFromSlog(relayLog),
 		StartTimeout:     c.HandshakeTimeout,
 		Managed:          false, // the supervisor owns Kill() explicitly (§3 step 4)
 		SkipHostEnv:      true,  // cmd.Env already carries the sanitized host env
 		UnixSocketConfig: usc,
-		RunnerFunc:       runnerFuncFor(cmd, launcher, onStarted, onSocketDir, c.startCmd),
+		RunnerFunc:       runnerFuncFor(cmd, launcher, onStarted, onSocketDir, c.startCmd, relayLog),
 	}
 	return spawnPlan{cfg: cc, cmd: cmd}
 }

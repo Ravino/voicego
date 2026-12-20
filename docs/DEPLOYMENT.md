@@ -16,7 +16,8 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 
 | Path | Purpose |
 |---|---|
-| `/usr/bin/voicegod` (system) or `~/.local/bin/voicegod` (per-user) | The orchestrator. Links no TTS library; only the in-process sink CGO (`libasound`, `libjack`, `libsamplerate`). |
+| `/usr/bin/voicegod` (system) or `~/.local/bin/voicegod` (per-user) | The orchestrator. Links no TTS library; only the in-process sink CGO (`libasound`, `libjack`, `libsamplerate`). The native PipeWire sink is built with `pipewire_real` and dlopens `libpipewire-0.3.so.0` at runtime, so `voicegod` has no hard `libpipewire` `DT_NEEDED` and still starts without the library. |
+| `/usr/bin/voicego-plugin` (or `$PREFIX/bin/voicego-plugin`) | Developer CLI for scaffolding and conformance-checking third-party engine plugins (`init`/`check`). Not an engine binary (not discovered as `voicego-engine-*`); shipped by release packages and used with the attached source snapshot (no vendored Go modules — offline builds need a warm Go module cache). |
 | `/usr/libexec/voicego/voicego-engine-espeak-ng` | espeak-ng plugin (`-tags espeak_ng_real`) |
 | `/usr/libexec/voicego/voicego-engine-rhvoice` | RHVoice plugin (`-tags rhvoice_real`) |
 | `/usr/libexec/voicego/voicego-engine-piper` | piper / VITS plugin (`-tags piper_real`) |
@@ -24,17 +25,22 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 | `/usr/local/libexec/voicego/voicego-engine-*` | Fallback search path for locally-built engines (SPEC_V2 §4.1) |
 | `/usr/libexec/voicego/lib/` | Bundled `libsherpa-onnx-c-api.so*` / `libonnxruntime.so*` for the piper plugin (`$ORIGIN/lib` rpath); copied from the sherpa-onnx module lib dir by the release build |
 
-Release packages (`.deb`, tarball via `packaging/build_packages.sh`) install
-`voicegod` to `/usr/bin`, the four engine plugins and piper libs to
-`/usr/libexec/voicego`, configs to `/etc/voicego`, and systemd user units to
-`/usr/lib/systemd/user`. End-user install instructions are in
-[`docs/INSTALL.md`](INSTALL.md).
+Release packages (`.deb`, tarball via `packaging/build_packages.sh`, and the
+Arch package built from the same stage under `packaging/arch/`) install
+`voicegod` and (when staged by the release build) `voicego-plugin` to
+`/usr/bin`, the four engine plugins and piper libs to `/usr/libexec/voicego`,
+configs to `/etc/voicego`, systemd user units to `/usr/lib/systemd/user`, and
+plugin docs/examples under `/usr/share/doc/voicego/`. End-user install
+instructions are in [`docs/INSTALL.md`](INSTALL.md).
 
 Install everything with the one-shot real targets (`make install` builds
-`voicegod` with `alsa_real,jack_real` and every engine plugin with its own real
-tag, then installs the binaries and engine example configs). Builds require Go
-1.26+ (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`); real-backend builds
-need the native dev packages listed in `README.md` and `make real-prereqs`:
+`voicegod` with `alsa_real,jack_real,pipewire_real` and every engine plugin
+with its own real tag, then installs the binaries and engine example configs).
+Builds require Go 1.26+ (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`);
+real-backend builds need the native dev packages listed in `README.md` and
+`make real-prereqs` (the `pipewire_real` daemon build additionally needs the
+PipeWire 0.3 headers, `pkg-config libpipewire-0.3`; `libpipewire-0.3.so.0` is
+dlopened at runtime, never hard-linked):
 
 ```bash
 make install PREFIX=$HOME/.local     # per-user install
@@ -57,7 +63,7 @@ every build.
 |---|---|
 | `/etc/voicego/voicego.toml` or `$XDG_CONFIG_HOME/voicego/voicego.toml` | Root config voicegod parses (the user path is probed first when present, otherwise `/etc/voicego/voicego.toml`; pass `-config` to override). `[server]` / `[transports.*]` / `[ssip.*]` / `[mtls.*]` / `[defaults]` / `[engines]` / `[[include.output]]`. Unknown root keys are rejected. Schema in `docs/CONFIG.md`. |
 | `/etc/voicego/engines/<name>.toml` | Per-plugin config. **voicegod NEVER opens these.** The path is handed to the plugin via `VOICEGO_PLUGIN_CONFIG` at spawn (SPEC_V2 §4.6). The plugin parses it itself. |
-| `/etc/voicego/outputs/alsa.toml`, `alsa-pipewire.toml`, `jack2.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships `alsa.toml`, the desktop PipeWire variant `alsa-pipewire.toml` (same sink name `alsa`; include one or the other), and `jack2.toml`. |
+| `/etc/voicego/outputs/alsa.toml`, `alsa-pipewire.toml`, `jack2.toml`, `pipewire.toml` (etc.) | In-process sink config (FROZEN — `[[include.output]]`). `configs/outputs/` ships `alsa.toml`, the desktop PipeWire variant `alsa-pipewire.toml` (same sink name `alsa`; include one or the other), `jack2.toml`, and the native PipeWire sink `pipewire.toml`. |
 | `/etc/voicego/mtls/` | mTLS material (server cert/key, CA bundle, revoked-serials). Only consulted when a transport sets `mtls_enabled = true`. See `MTLS_SETUP.md` (repo root). |
 
 The sample `configs/voicego.toml.example` is the source-tree operator starting
@@ -65,9 +71,13 @@ point. **Packaged releases use `configs/release/`** instead, installed by
 `packaging/build_packages.sh` into `usr/share`/`etc`:
 `configs/release/voicego.toml` (all four engines enabled with
 `validate = "warn"`, canonical nested UNIX socket, `[defaults]` engine
-`espeak-ng`/language `en`/voice `en`, ALSA sink included), the four
+`espeak-ng`/language `en`/voice `en` and `output_module = "auto"`, with the
+native `pipewire.toml` and `alsa.toml` outputs included), the four
 `configs/release/engines/*.toml`, and copies of `alsa.toml`,
-`alsa-pipewire.toml` and `jack2.toml` under `configs/release/outputs/`.
+`alsa-pipewire.toml`, `jack2.toml` and `pipewire.toml` under
+`configs/release/outputs/`. The source-tree sample
+`configs/voicego.toml.example` keeps `output_module = "alsa"` (include
+`pipewire.toml` and switch to `"auto"` or `"pipewire"` explicitly).
 Notable differences from the hand-copied source layout:
 
 - `engines/espeak-ng.toml` leaves `voice_data_path = ""` (libespeak-ng's
@@ -111,6 +121,8 @@ sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
 # Desktop PipeWire variant instead of alsa.toml (same sink name "alsa" —
 # point [[include.output]] at this file and remove the alsa.toml include):
 # sudo install -m0644 configs/outputs/alsa-pipewire.toml /etc/voicego/outputs/alsa-pipewire.toml
+# optional native PipeWire sink: configs/outputs/pipewire.toml
+# sudo install -m0644 configs/outputs/pipewire.toml /etc/voicego/outputs/pipewire.toml
 # optional JACK sink: configs/outputs/jack2.toml
 ```
 
@@ -148,7 +160,8 @@ not a system service. The shipped units and drop-ins live in
 ### 2.1 Unit profile
 
 `voicegod.service` runs the per-user layout with only the v2 flags (`-config`,
-`-shutdown-grace`, `-lint`), reports readiness over sd_notify, exposes a
+`-shutdown-grace`, `-lint`, `-version`, plus optional `-metrics-addr` /
+`-pprof-addr` overrides), reports readiness over sd_notify, exposes a
 watchdog, and relies on `KillMode=mixed` to reap engine children without any
 kill-by-name pre-step:
 
@@ -206,7 +219,7 @@ Paths used by the unit:
 | UNIX socket (activated) | `%t/voicego/voicego.sock` | `voicegod.socket`, `SocketMode=0600`, dir `DirectoryMode=0700` |
 | Durable state | `%S/voicego` = `~/.local/state/voicego` | daemon, 0700 |
 | SIGUSR2 pprof bundles | `~/.local/state/voicego/profiles/` (`$XDG_STATE_HOME/voicego/profiles`, `/tmp` fallback) | daemon, dir 0700, files 0600 |
-| Logs | systemd user journal (stderr); no `-log` flag or log file | journald |
+| Logs | systemd user journal (stderr, default) or the optional rotating `[server].log_file` (`log_rotate_mb`/`log_rotate_keep`, mode `0600`); `[server].log_format` `text` or `json` | journald owns persistence/rotation for journald (`Storage=persistent` if needed); `log_file` rotates in-daemon and its parent dir must exist |
 
 ### 2.2 Readiness, watchdog and shutdown
 
@@ -226,8 +239,47 @@ Paths used by the unit:
   that window before its session is cancelled; a `-shutdown-grace <= 0` forces
   immediate cancellation/process-group kills on normal shutdown (startup-error
   cleanup after supervisor boot falls back to a fresh 5 s bounded context; see
-  `docs/CONFIG.md` "Shutdown grace and phases"). `TimeoutStopSec=15s` leaves room
-  for teardown before `KillMode=mixed` sends SIGKILL to the whole cgroup.
+  `docs/CONFIG.md` "Shutdown grace and phases"). **Exit-code contract:** a
+  phase that ends only because its budget expired (`context.DeadlineExceeded` /
+  `context.Canceled`, including the zero-budget `-shutdown-grace <= 0` case)
+  logs a WARN `voicegod: shutdown grace budget exhausted in phase` and exits
+  **0**; any genuine teardown error (for example a sink close I/O error) logs
+  WARN `voicegod: shutdown phase failed` and exits **1**. Under
+  `Restart=on-failure`, an intentional stop is therefore not a failed unit.
+  `TimeoutStopSec=15s` leaves room for teardown before `KillMode=mixed` sends
+  SIGKILL to the whole cgroup.
+- `SIGHUP` is always handled: with mTLS enabled it reloads the cert/key and
+  revoked set; without mTLS it logs `voicegod: SIGHUP ignored (mTLS disabled)`
+  and keeps serving (never terminates the daemon). There is no `ExecReload`
+  and no config-file hot reload; restart the unit for config changes
+  (`docs/CONFIG.md` "SIGHUP handling", `MTLS_SETUP.md`).
+- **Observability endpoints:** `[server].metrics_addr` and `[server].pprof_addr`
+  are disabled when empty (default) and otherwise env-expanded, validated and
+  loopback (`127.0.0.1:port`) by default; non-loopback IP literals log a WARN.
+  Both are bound synchronously after config validation/socket activation and
+  before engine boot, log their actual bound address at INFO (`voicegod: metrics
+  listening` / `voicegod: pprof listening`) and fail startup on a bind error
+  (fix the port or clear the key). `metrics_addr` serves only exact `/metrics`
+  (`GET`/`HEAD`, short cache `metrics_cache_ms`, default 1000 ms, `0` disables;
+  no history/persistence); `pprof_addr` serves `/debug/pprof/*`, `/debug/wedge`
+  and the deprecated `/metrics` alias sharing the same cache. The
+  `-metrics-addr` / `-pprof-addr` flags override non-empty config values.
+  Recorded in ADR-0012 (`docs/adr/0012-observability-http-and-logging.md`).
+- **Logging:** stderr/journald by default. `[server].log_format = "text"|"json"`
+  selects text or one JSON object per line (default text; pre-config startup
+  errors stay text). Optional `[server].log_file` (env-expanded; parent dir
+  must exist) writes the same structured logs to a regular file mode `0600`
+  with in-daemon size rotation (`log_rotate_mb` default 10 MiB, range
+  `1..1024`; `log_rotate_keep` default 5, range `0..100`, `0` keeps no old
+  files); symlinks/non-regular files are refused and an open failure is fatal
+  at boot. Engine plugin stderr is relayed into the host logger with
+  `engine=<name>` and the parsed level, so engine logs land in the configured
+  destination and rotate host-side; engines receive `VOICEGO_PLUGIN_LOG_LEVEL`
+  / `VOICEGO_PLUGIN_LOG_FORMAT` from `[server].log_level`/`log_format` (debug
+  engine lines are suppressed above debug). At `log_level = "debug"`
+  per-command breadcrumbs are redacted (verb, line length, known `SET` setting
+  only — never speech text or client names) and repeated noisy debug lines are
+  rate-limited with a `suppressed=<n>` summary on the next allowed line.
 - `Restart=on-failure`, `RestartSec=1s`; `StartLimitIntervalSec=120` /
   `StartLimitBurst=10` cap crash loops. Clear an exhausted limit with
   `systemctl --user reset-failed voicegod.service`.
@@ -335,7 +387,13 @@ differ — see `docs/INSTALL.md` §9), and hands the stage to
 `packaging/build_packages.sh`, which produces `voicego_<ver>_<arch>.deb` and
 `voicego-<ver>-linux-<arch>.tar.gz` (plus `SHA256SUMS`). Release CI verifies
 the artifacts in an isolated prefix with `scripts/release_check.sh` (null
-sink, private socket; no live paths). The packages ship a package-layout unit
+sink, private socket; no live paths). Release packaging — including the Arch
+Linux binary package, staged `voicego-plugin`, shipped plugin docs/examples
+and the source snapshot — is recorded in ADR-0013
+(`docs/adr/0013-arch-package-and-developer-artifacts.md`). The source snapshot
+contains no vendored Go modules; building external plugins offline
+(`GOPROXY=off`) against it requires a warm Go module cache (`go mod download`
+while online) for the pinned third-party dependencies. The packages ship a package-layout unit
 at `/usr/lib/systemd/user/voicegod.service`
 (`ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml`) and the
 `configs/release/` config tree under `/etc/voicego/`. The `.deb` does **not**
@@ -371,7 +429,17 @@ systemctl --user enable --now voicegod.service
 See `contrib/systemd/README.md` for copying the engine/sink configs, optional
 socket activation, limits/ulimits profiles and log/state details.
 
-Logs go to stderr → systemd user journal (there is no `-log` flag or log file):
+Logs go to stderr → systemd user journal by default.
+`[server].log_format = "text"|"json"` selects text or one JSON object per line;
+at `log_level = "debug"` command breadcrumbs are redacted and repeated noisy
+lines are rate-limited (see §2.2 above). To log to a rotating file instead,
+set `[server].log_file` (e.g. `$XDG_STATE_HOME/voicego/voicegod.log`, which
+lives under the unit's `StateDirectory` and writable `%S/voicego` path), with
+`log_rotate_mb` (default 10) and `log_rotate_keep` (default 5). The sandboxed
+unit only allows writes under `%S/voicego` and `%t/voicego`, so the parent
+directory must exist and the path must be writable by the unit (or add it to
+`ReadWritePaths`). Engine logs are relayed into the same destination with
+`engine=<name>` and rotated host-side.
 
 ```bash
 journalctl --user -u voicegod -f
@@ -438,7 +506,10 @@ hybrid groups).
 
 Workflow (cert generation, CA bundle, revoked serials, hot reload) is
 documented in **`MTLS_SETUP.md`** (repo root). This deployment doc does
-not duplicate it.
+not duplicate it. Note that evicting a revoked live session aborts the
+connection asynchronously with **no guaranteed in-band SSIP message** (no raw
+`402` is written); clients treat the close as rejection. `SIGHUP` reloads
+cert/key/revoked set only; without mTLS it is logged and ignored.
 
 Typical material layout:
 
@@ -454,10 +525,42 @@ mTLS is opt-in; the default config does not enable it.
 
 ---
 
-## 4. Sink choice — ALSA vs JACK
+## 4. Sink choice — native PipeWire, ALSA vs JACK
 
-voicegod ships two in-process sinks. The choice depends on the host's
-audio stack.
+voicegod ships three in-process audio sinks (`pipewire`, `alsa`, `jack2`) plus
+`null` for tests/headless bring-up. Each `[[include.output]]` loads one sink
+or sink config under its registered name; `[defaults].output_module` (or a
+per-engine `[[engines.engine]].output_module` override) selects the sink. The
+special value `"auto"` tries loaded sinks in the fixed order
+`pipewire -> alsa -> jack2 -> null`, probing at boot and falling back on
+open/acquire failures (not on cancellation, stuck-sink or format mismatch),
+sticking to the working sink until restart; explicit sink names never fall
+back. Sink precedence is request pin (internal only) > engine override >
+`[defaults].output_module`. SSIP `SET OUTPUT_MODULE` selects the **engine**,
+never the sink — there is no SSIP sink-selection verb in v2.3. See
+`docs/CONFIG.md` "Sink selection and `auto`" for the exact rules; routing is
+recorded in ADR-0010 (`docs/adr/0010-output-sink-routing.md`) and the native
+PipeWire sink in ADR-0011 (`docs/adr/0011-native-pipewire-sink-dlopen.md`).
+
+### Native PipeWire (`pipewire`) — desktop default sink
+
+`plugins/output/pipewire` is an in-process PipeWire `pw_stream` client (stereo
+`f32le` default or `s16le` device stream; mono engine input is resampled to
+the configured device rate with libsamplerate). The release build compiles it
+with `-tags pipewire_real`: it uses the PipeWire 0.3 headers at build time and
+**dlopens `libpipewire-0.3.so.0`** at runtime. If the library is absent (or
+PipeWire is unreachable), `Probe`/`Open` return `ErrUnavailable`; with
+`output_module = "auto"` the daemon falls back to `alsa` (or the next loaded
+sink) and still starts. Configure it via `/etc/voicego/outputs/pipewire.toml`
+(`name = "pipewire"`; keys `target`, `rate`, `format`, `latency_ms`,
+`ring_periods`, `max_chunk_frames`, `drain_fudge_ms`, `drain_timeout_ms`,
+`client_name`; full table in `docs/CONFIG.md`). An empty `target` follows the
+WirePlumber/PipeWire default sink; set `target` to a node name or id/serial to
+pin a specific output. Debian packages list `libpipewire-0.3-0t64 |
+libpipewire-0.3-0`, `pipewire` and `wireplumber` as Recommends (not hard
+dependencies); the Arch package lists `libpipewire`, `pipewire` and
+`wireplumber` as optdepends. The sink supports pause/resume (sample-exact RT
+gate), underrun diagnostics and device lost/reset events.
 
 ### ALSA (`alsa`) — the compatibility tier
 
@@ -511,9 +614,11 @@ cp configs/outputs/alsa-pipewire.toml ~/.config/voicego/outputs/
 
 #### Selecting the sink and device
 
-Voicego has no PipeWire node knob and no SSIP verb to pick an audio device;
-it opens the ALSA PCM named by `device` and follows the WirePlumber default
-sink at Open time. Select the sink with the desktop/WirePlumber tools:
+For the **ALSA** sink there is no PipeWire node knob and no SSIP verb to pick
+an audio device; it opens the ALSA PCM named by `device` and follows the
+WirePlumber default sink at Open time (the native `pipewire` sink has a
+`target` key for pinning a node). Select the ALSA sink's device with the
+desktop/WirePlumber tools:
 
 ```bash
 wpctl status                 # '*' marks the default sink; note its node ID
@@ -571,8 +676,11 @@ Checklist when speech comes out of the wrong device:
 
 - **Optional**: include `configs/outputs/jack2.toml` via
   `[[include.output]] path = "/etc/voicego/outputs/jack2.toml"` and set
-  `[defaults].output_module = "jack2"` (or select it per client with
-  `SET OUTPUT_MODULE jack2`).
+  `[defaults].output_module = "jack2"` (or a per-engine
+  `[[engines.engine]].output_module = "jack2"`). `SET OUTPUT_MODULE jack2` is
+  **not** a sink selector: on the SSIP wire `OUTPUT_MODULE` always means the
+  engine and would fail with unknown engine unless an engine named `jack2`
+  exists.
 - Direct `libjack` → `system:playback_*` (the client resolves the actual
   libjack-assigned name with `jack_get_client_name` for port auto-connect).
   The only sink path that hits SPEC §13 ≤30 ms p99.
@@ -652,15 +760,17 @@ matters.
 sinks did NOT move out of process in v2 — exactly to preserve this RT
 timing.
 
-### Native Pulse/PipeWire sink (future work)
+### Native Pulse sink (future work)
 
-There is no native libpipewire or libpulse sink in voicego yet
-(`internal/sink/factory` registers only `alsa`, `jack2`, `null`). On a
-standard Debian 13 desktop the ALSA sink reaches PipeWire through
-`pipewire-alsa` (`device = "pipewire"` or `default` on a stock setup).
-Voicego does not read `speechd.conf`, so speech-dispatcher's
-`AudioOutputMethod pulse` has no effect; a native PipeWire/Pulse sink remains
-future work. Avoid PortAudio / SDL.
+The native PipeWire sink landed in v2.3 (`internal/sink/factory` registers
+`alsa`, `jack2`, `null`, `pipewire`). There is still no native libpulse sink;
+on a stock PipeWire desktop the `alsa` sink continues to reach PipeWire
+through `pipewire-alsa` (`device = "pipewire"` or `default`), or use the
+native `pipewire` sink. Voicego does not read `speechd.conf`, so
+speech-dispatcher's `AudioOutputMethod pulse` has no effect; a native Pulse
+sink remains future work. Avoid PortAudio / SDL. Deferred PipeWire follow-ups
+(default-sink hot-switch, periodic/SIGHUP auto re-probe, configurable auto
+order) are tracked in `docs/ROADMAP.md`.
 
 ### D-Bus Spiel — explicit non-goal
 
@@ -741,6 +851,16 @@ ls -la "$XDG_RUNTIME_DIR/voicego/" ~/.local/state/voicego/
 # Optional: SIGUSR2 writes a pprof bundle to ~/.local/state/voicego/profiles/
 # (no /tmp bundle in the supervision build).
 
+# If [server].metrics_addr is enabled (e.g. 127.0.0.1:9090), scrape it:
+curl -fsS http://127.0.0.1:9090/metrics | head
+# If pprof_addr is enabled (e.g. 127.0.0.1:6060):
+curl -fsS http://127.0.0.1:6060/debug/pprof/ >/dev/null
+# Both listeners log their actual bound address right after startup:
+journalctl --user -u voicegod -b | grep -E 'voicegod: (metrics|pprof) listening'
+
+# JSON logs (when [server].log_format = "json") are one object per line:
+# journalctl --user -u voicegod -o cat -n 5 | jq .
+
 # Confirm which ALSA/PipeWire path the sink opened (device=pipewire on a
 # PipeWire desktop; see §4 troubleshooting).
 journalctl --user -u voicegod -b | grep 'alsa backend opened'
@@ -761,7 +881,10 @@ unit or audio stack.
 the real tags) and each engine plugin and **fails** on any violation. voicegod
 must show no `libespeak*`, `librhvoice`, `sherpa`, or `onnxruntime`, and its
 audio CGO libs (`libasound`, `libjack`, `libsamplerate`) must be present; each
-engine binary must show ONLY its own TTS lib.
+engine binary must show ONLY its own TTS lib. The native PipeWire sink is
+dlopened, so `voicegod` must **not** acquire a hard `libpipewire`
+`DT_NEEDED` (the Arch package smoke test checks this; the release build compiles
+with `pipewire_real`).
 
 ---
 
@@ -781,8 +904,11 @@ engine binary must show ONLY its own TTS lib.
 | Binary SSIP framing | `BINARY_SSIP.md` (repo root) |
 | End-user install guide (`.deb`, tarball, engines, audio, clients) | `docs/INSTALL.md` |
 | Packaged config tree | `configs/release/voicego.toml`, `configs/release/engines/*.toml`, `configs/release/outputs/*.toml` |
-| Packaging scripts and templates | `packaging/build_packages.sh`, `packaging/install.sh`, `packaging/rootfs/`, `packaging/deb/` |
+| Packaging scripts and templates | `packaging/build_packages.sh`, `packaging/install.sh`, `packaging/rootfs/`, `packaging/deb/`, `packaging/arch/` (see `packaging/arch/README.md`) |
 | Sample voicego.toml | `configs/voicego.toml.example` |
-| Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/alsa-pipewire.toml`, `configs/outputs/jack2.toml` |
+| Sample sink configs | `configs/outputs/alsa.toml`, `configs/outputs/alsa-pipewire.toml`, `configs/outputs/jack2.toml`, `configs/outputs/pipewire.toml` |
 | Shipped systemd units | `contrib/systemd/voicegod.service`, `contrib/systemd/voicegod.socket`, `contrib/systemd/voicegod-socket.conf`, `contrib/systemd/voicegod-limits.conf` (`voicegod.service.hardened` is a legacy alias with the same unit directives as `voicegod.service`; its header comment explains the legacy filename) |
 | systemd install, watchdog, limits, socket activation | `contrib/systemd/README.md` |
+| Output sink routing / native PipeWire ADRs | `docs/adr/0010-output-sink-routing.md`, `docs/adr/0011-native-pipewire-sink-dlopen.md` |
+| Observability HTTP + logging ADR | `docs/adr/0012-observability-http-and-logging.md` |
+| Arch package and developer artifacts ADR | `docs/adr/0013-arch-package-and-developer-artifacts.md` |

@@ -139,7 +139,7 @@ We do **not** write our own RPC, handshake, or lifecycle. The gRPC contract
 | Layer | Placement | Rationale |
 |-------|-----------|-----------|
 | **Engines** | **out of process** (go-plugin gRPC) | symbol isolation, crash isolation, heterogeneous rates, polyglot-ready. Synthesis tolerates a gRPC hop (≈ hundreds of µs vs the ≤30 ms first-chunk budget). |
-| **Sinks** (ALSA/JACK) | **in-process**, plugin-ready interface | real-time audio timing is unforgiving — the JACK process callback and ALSA xrun avoidance cannot absorb subprocess scheduling jitter. Kept in main, behind a clean `sink.Plugin` interface so a future extraction is mechanical. |
+| **Sinks** (ALSA/JACK; native PipeWire added v2.3, dlopened) | **in-process**, plugin-ready interface | real-time audio timing is unforgiving — the JACK process callback and ALSA xrun avoidance cannot absorb subprocess scheduling jitter. Kept in main, behind a clean `sink.Plugin` interface so a future extraction is mechanical. |
 | **Transports** (UNIX/TCP/mTLS) | **in-process**, plugin-ready interface | Phase 3 works and is frozen; no reason to move it. Behind a clean `transport.Plugin` interface for future bin-SSIP / gRPC-transport / custom protocols. |
 
 The architectural principle: **all three boundaries get the same symmetric
@@ -238,12 +238,17 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   `docs/WIRE_DIVERGENCES.md` (canonical reply-code default, notifications
   default off, scoped STOP/CANCEL, additive `503 ERR ENGINE_DEAD`, etc.).
 - **D1–D6** — engine selection via `SET OUTPUT_MODULE` (sd module == synthesizer
-  == our engine plugin), cascade validation, scan-authoritative voices,
-  single global sink. They move into the gRPC contract + supervisor.
+  == our engine plugin), cascade validation, scan-authoritative voices. v2.3
+  keeps `SET OUTPUT_MODULE` engine-only and resolves the sink per request from
+  internal request pin > enabled `[[engines.engine]].output_module` >
+  `[defaults].output_module` (which may be `"auto"`); there is no SSIP verb
+  that selects a sink.
 - **Phase 2 audio** — JACK process-callback timing, libsamplerate, src_reset,
   ringbuffer drain barrier; ALSA xrun avoidance, drain, silence-pad, −3 dB
   headroom, prepare-on-reuse. Preserved inside the `sink.Plugin` implementations.
-  The **sink build tags stay** (`alsa_real`, `jack_real`).
+  The **sink build tags stay** (`alsa_real`, `jack_real`); v2.3 adds
+  `pipewire_real` for the native in-process PipeWire `pw_stream` sink, which
+  dlopens `libpipewire-0.3.so.0` and adds no hard `libpipewire` `DT_NEEDED`.
 - **Engine semantics** — streaming synthesis, INDEX MARK, Validate, cascade —
   preserved as gRPC RPCs.
 
@@ -293,7 +298,11 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   engine and the unlabeled restarts total is derived as their sum, while the
   dispatcher's wedge request has its own trigger counter. The restart budget
   resets only after the engine stays READY for `StableResetAfter` (default
-  60 s), so a crash-looping engine still reaches terminal `DEAD`. Bounded Kill
+  60 s), so a crash-looping engine still reaches terminal `DEAD`. Each
+  health-watcher generation owns a fresh `healthCrash` channel, so an abandoned
+  watcher from a prior generation can never inject a stale crash after respawn;
+  stopping a watcher drains the current-generation channel and bounds the wait
+  (killing the plugin if it does not return). Bounded Kill
   times out into a process-group SIGKILL; a `Kill` goroutine that cannot be
   joined is abandoned with a counter and its runtime dir is left for startup
   reap. A launcher task already submitted always completes; shutdown fences new
@@ -307,8 +316,12 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   cancellations and process-group kills. Sink handles are closed only after
   workers and engines have stopped. Startup error paths after supervisor boot
   use a fresh bounded shutdown context, never a possibly-cancelled root ctx.
-  Server `Serve` returning without shutdown and serve panics surface as a
-  non-nil `run` error (non-zero exit) instead of a silent exit 0.
+  A phase whose only errors are context deadline/cancel (budget exhaustion
+  during an intentional stop, including zero-session `-shutdown-grace <= 0`)
+  logs a WARN and leaves `phases_ok` true — exit 0; a genuine teardown error
+  logs a WARN and makes `run` return an error — exit 1. Server `Serve`
+  returning without shutdown and serve panics surface as a non-nil `run` error
+  (non-zero exit) instead of a silent exit 0.
 - **systemd integration.** When `NOTIFY_SOCKET` is set, voicegod sends
   `READY=1` after all accept loops are running, keeps `WATCHDOG=1` alive only
   while the accept loops and at least one engine are healthy, and sends
@@ -321,6 +334,24 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   mark the handle broken, revoke the active lease without calling into the
   dead backend, and let the next lease reopen a fresh handle, with
   `voicegod_sink_device_loss_total{module,kind}` recorded.
+- **mTLS reload and revocation.** `SIGHUP` is installed for the whole daemon
+  lifetime: with mTLS enabled it reloads the server cert/key and revoked set;
+  without mTLS it logs INFO `voicegod: SIGHUP ignored (mTLS disabled)` and
+  keeps running instead of taking Go's default terminate disposition. A reload
+  that revokes live sessions snapshots and removes them under the session lock
+  without holding `reloadMu`, then closes their connections asynchronously
+  within a bounded wait; it writes no in-band `402` and the normal session
+  deregistration path runs. (TLS handshake rejection still replies
+  `402 ERR TLS HANDSHAKE FAILED`.)
+- **Observability and logging.** Optional `[server].metrics_addr` and
+  `[server].pprof_addr` are env-expanded/validated (loopback by default) and
+  bound synchronously after config validation and before engine boot; a bind
+  failure is fatal and the actual bound address is logged at INFO. The metrics
+  endpoint serves only cached `/metrics`; `pprof_addr` keeps
+  `/debug/pprof/*`, `/debug/wedge` and the deprecated `/metrics` alias.
+  `log_format` selects text or JSON on stderr; DEBUG command breadcrumbs are
+  redacted and repeated debug lines are rate-limited (see
+  `DESIGN_OBSERVABILITY.md`).
 
 ## Crash isolation + restart policy
 
@@ -372,10 +403,18 @@ the worker stops reading; sinks without it use the host fallback (stop writing,
 hold the lease). Startup sink prewarm (`[server].sink_prewarm`, default true)
 runs asynchronously before `Serve` at `sink_prewarm_rate_hz` (default 22050) and
 the default engine's advertised `DefaultFormat` when it is mono (S16LE or
-F32LE); it shares the single in-flight `Open` with an early SPEAK and is skipped
-when the module is not stream-configurable or the engine format is unknown or
-non-mono (see `DESIGN_OBSERVABILITY.md` §2 for the prewarm metrics/degradation
-model).
+F32LE); it follows the default engine's resolved sink route (for `"auto"` it
+tries the candidate chain and sticks to the first sink that opens) via
+`PrewarmSinkForEngine`, shares the single in-flight `Open` with an early SPEAK
+and is skipped when the module is not stream-configurable or the engine format
+is unknown or non-mono (see `DESIGN_OBSERVABILITY.md` §2 for the prewarm
+metrics/degradation model). An `"auto"` route is fixed to loaded sinks in the
+order `pipewire -> alsa -> jack2 -> null`: a one-shot boot probe picks each
+source's initial sticky sink; request-time acquisition/open failures fall back
+to the next candidate (never on cancellation/deadline, `ErrSinkStuck` or
+`ErrFormatMismatch`), log WARN `voicegod: output module fallback` and count
+`voicegod_sink_fallbacks_total{from,to}`; explicit sink names never fall back
+and there is no mid-utterance fallback after a lease is acquired.
 The `Open` runs under the dispatcher's lifetime
 context and never under a request context, so a STOP during the first open
 cannot poison it. The attempt is bounded by the arbiter itself
@@ -463,6 +502,12 @@ arguments are never interpreted as message ids.
 
 ## Audio path under v2
 
+- **Sinks:** in-process `null`, native `pipewire` (v2.3, stereo `f32le`/`s16le`
+  device stream, optional target node, resampling, pause/diagnostics/device
+  events, `libpipewire-0.3.so.0` dlopened), `alsa` and direct `jack2`. Sink
+  selection is config-only: request pin > per-engine override > `[defaults]`
+  with optional `"auto"` chain and sticky fallback; SSIP `SET OUTPUT_MODULE`
+  selects only the engine.
 - **Sample-rate:** each engine plugin tags every `AudioChunk` with its native
   rate; the sink resamples per-stream to the device rate (Variant C, natural).
 - **ALSA heterogeneous rate** — solved properly now that it is an implementation
@@ -512,7 +557,8 @@ plugins; the go-plugin supervisor; the engine SDK; the sink/transport interface
 refactor (in-process); plugin discovery + config.
 Out (deferred): new engines (kokoro/matcha); sinks/transports as *real* plugins
 (interfaces only in v2); polyglot engines (the contract is language-agnostic, but
-v2 ships Go-only); GPU execution providers; PipeWire.
+v2 ships Go-only); GPU execution providers. (A native in-process PipeWire
+`pipewire` sink landed in v2.3; see "Audio path under v2".)
 
 ## Decisions recorded (owner)
 
@@ -574,11 +620,12 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
   contract (ALSA hardware pause with drop fallback, JACK RT paused gate, null
   no-op, host fallback). A paused in-audio lease holds its output module until
   resume/STOP/CANCEL/preemption/device loss/shutdown (documented limitation).
-- **ADR-0009 — `BLOCK` grouping deferred to v2.3:** `BLOCK BEGIN`/`END` remain
-  ack-only (`260`/`261`); no `330`/`331`/`332`, no `GroupID`, no group-aware
-  equal-priority preemption. Full `HISTORY` also remains minimal (only
-  `HISTORY GET CLIENT_ID`). See `SSIP_VERBS.md`, `docs/WIRE_DIVERGENCES.md`,
-  and `docs/ENGINE_CONTRACT.md` §8b.
+- **ADR-0009 — `BLOCK` grouping deferred after v2.3:** ADR-0009 set the target
+  contract for v2.3, but `BLOCK` grouping did not land in v2.3. `BLOCK
+  BEGIN`/`END` remain ack-only (`260`/`261`); no `330`/`331`/`332`, no
+  `GroupID`, no group-aware equal-priority preemption. Full `HISTORY` also
+  remains minimal (only `HISTORY GET CLIENT_ID`). See `SSIP_VERBS.md`,
+  `docs/WIRE_DIVERGENCES.md`, and `docs/ENGINE_CONTRACT.md` §8b.
 - **Explicit non-goals** (see `docs/ROADMAP.md`): D-Bus Spiel, subprocess sinks
   and transports, GPU execution providers, live session/engine handoff.
 
