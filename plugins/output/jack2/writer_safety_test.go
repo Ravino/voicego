@@ -53,6 +53,7 @@ type safetyFakeHandle struct {
 	closeOne sync.Once
 
 	active    atomic.Bool
+	paused    atomic.Bool
 	underruns atomic.Uint64
 }
 
@@ -97,6 +98,10 @@ func (h *safetyFakeHandle) rtLoop() {
 			active := h.active.Load()
 			if !active {
 				h.ring = h.ring[:0]
+				h.mu.Unlock()
+				continue
+			}
+			if h.paused.Load() {
 				h.mu.Unlock()
 				continue
 			}
@@ -146,6 +151,10 @@ func (h *safetyFakeHandle) setActive(active bool) {
 	h.mu.Lock()
 	h.events = append(h.events, safetyActiveEvent{active: active, at: time.Now()})
 	h.mu.Unlock()
+}
+
+func (h *safetyFakeHandle) setPaused(paused bool) {
+	h.paused.Store(paused)
 }
 
 func (h *safetyFakeHandle) prefillSilence(frames int) int {
