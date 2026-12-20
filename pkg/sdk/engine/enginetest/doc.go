@@ -1,0 +1,36 @@
+// Package enginetest is the public conformance kit for voicego engine plugins
+// (ADR-0007 §2.8.2, docs/PLUGIN_CONTRACT.md). It verifies an engine against the
+// frozen v1.2 contract using only public packages and constants: no
+// voicego/internal import, no running voicegod, no audio device and no daemon.
+//
+// Three entry points:
+//
+//	CheckServer(t, impl)       in-process gRPC server over bufconn; checks a raw
+//	                           enginev1.EngineServiceServer.
+//	CheckEngine(t, impl)       wraps a thin enginesdk.Engine with enginesdk.Adapt
+//	                           and runs CheckServer.
+//	CheckBinary(t, path, cfg)  black-box go-plugin client for a built
+//	                           voicego-engine-<name> binary at path; cfg is the
+//	                           optional VOICEGO_PLUGIN_CONFIG path ("" = omit).
+//
+// Checks performed (ADR-0007 §2.8.2 and §2.11): GetInfo identity, versions,
+// capabilities and default format; ListLanguages canonical/unique BCP-47;
+// ListVoices uniqueness, naming, language membership, metadata and filter
+// consistency; default_voice/default_language membership; Validate; Synthesize
+// PCM chunk contract (known format, mono, rate > 0, frame alignment, constant
+// format per utterance, mark/progress sanity, clean EOF, at least one PCM
+// chunk); Cancel safety for unknown/finished IDs and bounded context
+// cancellation; Shutdown; and panic containment (a panic in an RPC handler is
+// recovered and reported as a failure with the RPC name instead of crashing the
+// test process).
+//
+// The kit is intended for use inside Go tests:
+//
+//	func TestConformance(t *testing.T) {
+//		enginetest.CheckEngine(t, &myEngine{})
+//	}
+//
+// Timeouts are generous enough for slow native engines while still bounding a
+// hung RPC; the check fails with an actionable message naming the RPC, chunk
+// number and offending value.
+package enginetest
