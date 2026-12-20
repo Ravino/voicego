@@ -6,8 +6,25 @@ lib it links, the measured first-chunk distribution, the tier positioning,
 the voice catalog with known surprises, and the named limitations.
 
 For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
-`doc.go`. For the wire spec see `docs/SPEC_V2.md`. For config schema see
-`docs/CONFIG.md`.
+`doc.go`; the normative third-party contract is
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) and the build/tooling guide is
+[`PLUGIN_DEV.md`](PLUGIN_DEV.md). For the wire spec see `docs/SPEC_V2.md`. For
+config schema see `docs/CONFIG.md`.
+
+**Install and discovery.** Packaged builds install the plugins under
+`/usr/libexec/voicego`; the per-user tarball puts them under
+`~/.local/libexec/voicego`. `voicegod` also searches the per-user directory
+`$XDG_DATA_HOME/voicego/plugins` (fallback
+`$HOME/.local/share/voicego/plugins`) and `/usr/local/libexec/voicego`, in
+that order after an optional `[engines].plugin_dir` override (first match by
+`name` wins). The resolved binary and its parent directory must not be
+group/world-writable (`mode & 0o022 == 0`). `[[engines.engine]].config` is
+optional; `validate = "warn"` excludes a failing engine, `validate = "strict"`
+makes an eager failure or missing binary fatal at boot (a lazy engine's
+first-spawn failure logs ERROR and fails that SPEAK). Plugins are trusted
+native code with no sandbox. Third-party engines can be scaffolded with
+`voicego-plugin init`, checked with `voicego-plugin check`, or tested with
+`pkg/sdk/engine/enginetest`; see `PLUGIN_DEV.md`.
 
 All numbers are per-run measurements from
 `TestReal_FirstChunkTiming_PerRun` on the owner's Debian 13 / i7-1355U
@@ -40,22 +57,27 @@ trivially met. Use it for the screenreader keypress path. The
 
 ### Voice catalog — known surprises
 
-- The wire codes are the per-voice language tags espeak-ng reports
-  (stripped of the leading priority byte). On Debian 13 (espeak-ng
-  1.52) those are `en-us`, `en-gb`, `en-029`, `ru`, etc.
-  **There is no bare `en`.** The real-catalog test
-  (`backend_real_test.go::TestReal_Catalogue`) explicitly asserts
-  `en-us` exists and warns if `en` does.
-- Voice names are espeak-ng's catalog display names (e.g. `english-us`,
-  `english`, `russian`). The plugin's `Voice.name` is what
-  `espeak_ng_SetVoiceByName` accepts.
+- The wire language codes are canonical BCP-47 tags (`en-US`, `en-GB`,
+  `en-029`, `ru`, etc.). espeak-ng 1.52 reports per-voice language tags in
+  lowercase (`en-us`, `en-gb`, `es-419`, `en-us-nyc`); the plugin canonicalizes
+  every catalogue key with the shared `pkg/api/types.NormalizeLanguageTag`
+  helper, so `Language.code` and `Voice.language` are canonical BCP-47.
+  **There is no bare `en` catalogue key.** The real-catalog test
+  (`backend_real_test.go::TestReal_Catalogue`) asserts `en-us` exists and
+  warns if bare `en` does.
+- Voice names are espeak-ng 1.52's catalog display names (e.g.
+  `English (America)`, `Russian`) and variant names (`Alex`, `klatt`, ...).
+  The plugin's `Voice.name` is what `espeak_ng_SetVoiceByName` accepts; `en`
+  is a language selector, not a voice name. `voicegod --lint` requires plugin
+  `default_voice` values to match these catalogue names exactly.
 
-**4.14 watchlist:** if Orca sends `SET LANGUAGE en` (bare), libespeak-ng's
-`espeak_ng_SetVoiceByName` is known to prefix-resolve internally — but the
-plugin's `hasLanguage("en")` lookup against the cached catalog returns
-false. A runtime fallback (resolve bare `en` to the catalog's first
-`en-*` entry at synth time) is the documented fix if this surfaces in
-real-hw acceptance. Status: NOT wired today; pending 4.14.
+**4.14 watchlist — resolved:** if Orca sends `SET LANGUAGE en` (bare),
+libespeak-ng resolves it internally. The plugin catalog canonicalizes every
+language key with `pkg/api/types.NormalizeLanguageTag` and resolves lookups
+with `MatchLanguage` (exact match, then region-less primary-tag fallback), so
+bare `en` resolves the real `en-US`/`en-GB` voices safely. The catalog itself
+still has no bare `en` key (`en-US`/`en-GB` remain the canonical wire language
+tags).
 
 ### Known limitations
 
@@ -113,10 +135,11 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 - **Cold-load 192 ms on first SPEAK after spawn.** Intrinsic to RHVoice's
   voice/glue load. The plugin's catalog is enumerable immediately, but
   the first synth against a given voice is the moment that voice's data
-  is paged in. **4.14 watchlist:** a small warmup synth at plugin init
-  (short silent text, discarded) would hide this behind the eager
-  handshake. Same recipe applies to piper. Not wired today; pending
-  4.14 real-hw acceptance.
+  is paged in. The supervisor now runs a warmup `Synthesize(Text="warmup")`
+  after an **eager** engine reaches READY during boot (`engine warmed` log)
+  and discards the PCM, moving this cost into the boot window. Respawned
+  engines and `load = "lazy"` engines are not warmed; the first user SPEAK
+  after a lazy spawn or respawn still pays the load.
 
 ---
 
@@ -194,9 +217,10 @@ stamps every `AudioChunk` with the currently-loaded handle's
   are unaffected by the larger ceiling. Operators usually do NOT need to
   override the default.
 - **Cold-load 1.1 s on first SPEAK after spawn.** Intrinsic to onnxruntime
-  model open + warmup. Same 4.14 watchlist as rhvoice: an eager warmup
-  synth at plugin init would hide the 1.1 s behind the lazy-spawn
-  background slot. Not wired today.
+  model open + warmup. When piper is configured `load = "eager"`, the
+  supervisor's boot warmup hides this in the boot window (`engine warmed`).
+  In the release config piper is `load = "lazy"`, so it is spawned on first
+  use and not pre-warmed; the first piper SPEAK pays the cold load.
 
 ---
 
@@ -280,26 +304,23 @@ owner's Debian 13 / i7-1355U, NOT best-of-N.)
 
 ---
 
-## 6. 4.14 watchlist — warmup-synth recipe
+## 6. Warmup behaviour
 
 Both rhvoice (~192 ms) and piper (~1.1 s) pay a cold-load on the FIRST
-SPEAK after spawn that is intrinsic to the engine. The supervisor's
-`LoadEager` establishes the plugin connection and runs the cascade
-(`GetInfo` / `ListLanguages` / `ListVoices` / `Validate`) but does NOT
-trigger a warmup synth. So the first user keypress on a voice that
-hasn't synthed yet pays the load.
+SPEAK after spawn that is intrinsic to the engine. In the current tree the
+**supervisor** handles eager engines: after an eager plugin reaches READY at
+boot, it drives one `Synthesize(Text="warmup", Voice="", UtteranceId=
+"warmup-<name>")` over the normal gRPC path and discards the PCM, logging
+`engine warmed` (or a WARN if the warmup fails; the engine stays READY).
 
-The recommended fix is the same for both:
+Consequences:
 
-> At plugin init, AFTER reading `VOICEGO_PLUGIN_CONFIG` and BEFORE
-> completing the go-plugin handshake, run a single silent synth of a short
-> text ("warmup") against the default voice. Discard the PCM. The
-> handshake then surfaces a warm engine.
-
-This deliberately moves the cold-load INSIDE the handshake window (where
-boot can absorb it) and out of the keypress path. Both plugins have
-been told where to add it; neither does today. **Status: pending 4.14
-real-hw acceptance** — gated behind owner listening, not landed blind.
+- Eager rhvoice/piper/other engines are warm before the first user SPEAK.
+- `load = "lazy"` engines are not warmed at boot and respawned engines are
+  not re-warmed; their first SPEAK still pays the cold load.
+- Third-party plugins must tolerate the warmup request (empty voice, short
+  synthetic text) without harmful side effects — see `PLUGIN_CONTRACT.md`
+  §2.3.
 
 ---
 
@@ -311,6 +332,8 @@ real-hw acceptance** — gated behind owner listening, not landed blind.
 | Architecture | `docs/ARCHITECTURE_V2.md` |
 | Wire spec | `docs/SPEC_V2.md` |
 | Engine implementer view | `docs/ENGINE_CONTRACT.md` |
+| Normative plugin contract | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) |
+| Developer guide and tooling | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
 | SDK view | `docs/PLUGIN_SDK.md` |
 | Deployment (install, systemd, paths) | `docs/DEPLOYMENT.md` |
 | Migration from Phase-1/2/3 | `docs/MIGRATION.md` |
