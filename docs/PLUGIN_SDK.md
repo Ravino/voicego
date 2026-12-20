@@ -1,9 +1,11 @@
 # Plugin SDK (`pkg/sdk/engine`)
 
-The Go SDK for writing a voicego engine plugin. Operator view in
-`docs/ENGINES.md`; wire contract in `docs/ENGINE_CONTRACT.md` and
-`pkg/api/engine/v1/engine.proto`. This doc covers the SDK surface and the
-worked example.
+The Go SDK for writing a voicego engine plugin (`Version = "1.2.0"`). The
+normative contract is [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md), the build
+and tooling guide is [`PLUGIN_DEV.md`](PLUGIN_DEV.md), the implementer
+overview is `docs/ENGINE_CONTRACT.md`, and the wire proto is
+`pkg/api/engine/v1/engine.proto`. Operator view in `docs/ENGINES.md`. This
+doc covers the SDK surface and the worked example.
 
 The SDK is the boilerplate-killer: a plugin `main()` collapses to roughly
 
@@ -12,8 +14,11 @@ func main() { enginesdk.Serve(enginesdk.Adapt(myImpl)) }
 ```
 
 and the SDK handles the go-plugin handshake, the magic-cookie gate, the
-gRPC server registration, the default chunker, IndexMark plumbing, the
-debug-build gRPC reflection, and the dev-only standalone serve mode.
+gRPC server registration, panic recovery and error normalisation, PCM
+validation, the default chunker, IndexMark plumbing, the debug-build gRPC
+reflection, and the dev-only standalone serve mode. Out-of-tree modules use
+the public packages with a local `replace voicego => ...` (see
+`examples/external-engine/` and `PLUGIN_DEV.md` §2).
 
 ---
 
@@ -88,19 +93,29 @@ All four shipped plugins use Route B. Look at
 | `Languages(ctx) ([]*Language, error)` | On `ListLanguages` (once, cached) | BCP-47 list |
 | `Voices(ctx, lang) ([]*Voice, error)` | On `ListVoices` (`lang=""` means all) | Voice list — scan-authoritative |
 | `Validate(ctx, req) (*ValidationResult, error)` | On boot cascade / first lazy spawn | `valid=bool`, optional `detail`, optional `missing[]` for human ops |
-| `Synthesize(ctx, req, sink) error` | On every SPEAK | Push PCM and events to `sink`; return when done, or when `ctx.Err() != nil` |
-| `Cancel(ctx, utteranceID) (bool, error)` | On STOP for `supports_cancel=true` plugins | `accepted=true` if the named utterance was in flight |
-| `Shutdown(ctx) error` | Once at voicegod shutdown | Release the native lib (`espeak_Terminate`, free onnx) |
+| `Synthesize(ctx, req, sink) error` | On every SPEAK, plus one eager-boot warmup (`Text="warmup"`, `Voice=""`) whose PCM is discarded | Push PCM and events to `sink`; return when done, or when `ctx.Err() != nil` |
+| `Cancel(ctx, utteranceID) (bool, error)` | Best-effort (500 ms, fire-and-forget) for every engine on STOP/CANCEL and aborts, regardless of `SupportsCancel` | `accepted=true` only if the named utterance was in flight; `false` for unknown/finished/already cancelled; never disturb a later utterance |
+| `Shutdown(ctx) error` | Once at voicegod shutdown (3 s bounded) | Release the native lib (`espeak_Terminate`, free onnx) |
 
 **Concurrency contract (verbatim from `pkg/sdk/engine/engine.go`):** the SDK
 may invoke any of `Info / Languages / Voices / Validate / Synthesize` from
 different goroutines. An engine that advertises
 `Capabilities.ReentrantSynthesis=false` MUST still be safe for concurrent
 control-plane calls. The HOST is responsible for serialising `Synthesize`
-across triples for a non-reentrant engine — **the SDK does NOT serialise on
-the engine's behalf**. If your engine has process-global state (libespeak,
-libespeak-ng), use the single-serializer-goroutine pattern from the
-shipped plugins.
+for a non-reentrant engine (today it may serialize per engine regardless of
+the bit) — **the SDK does NOT serialise on the engine's behalf**. If your
+engine has process-global state (libespeak, libespeak-ng), use the
+single-serializer-goroutine pattern from the shipped plugins.
+
+**Error contract.** Returning `nil` ends `Synthesize` cleanly (EOF). The
+host treats a `codes.Canceled` status or local request cancellation as
+terminal `703`; any other non-OK status is a post-admission failure (text
+`703 CANCELED`, binary id-carrying `502 ERR INTERNAL`). `Adapt` internally
+recovers panics and returns `codes.Internal`, maps `context.Canceled` /
+`context.DeadlineExceeded` to the matching gRPC codes, preserves existing
+status errors and truncates error messages to ≤ 1024 bytes. `Serve` installs
+the same protection as gRPC interceptors for raw Route A servers. Log the
+stack at ERROR on panic; never put secrets in errors.
 
 ---
 
@@ -118,14 +133,17 @@ type Sink interface {
 
 - `pcm` may be ANY size — the SDK chunker re-frames it to the §2.2 target
   (≈20 ms of audio per chunk, computed from `sampleRate*0.020 *
-  channels * bytesPerSample`).
-- **Per-call rate stamping (the Variant-C hinge):** `sampleRate`,
-  `channels`, `format` ride EVERY emitted chunk on the wire. They are
-  authoritative per call — if your engine switches voices (and rates)
-  mid-synth, the next `WritePCM` call carries the new rate; the chunker
-  flushes the pending buffer first so each emitted chunk is single-format.
-  But: a well-behaved engine emits a CONSTANT rate per utterance. Switch
-  rates between utterances, not within one.
+  channels * bytesPerSample`). The first PCM chunk flushes immediately
+  (even if smaller than the target); leading `Mark`/`Progress` events do not
+  delay it.
+- **Strict v1.2 payload validation (ADR-0007 §2.5).** Every non-empty write
+  must carry a known `format` (`PCM_S16LE` or `PCM_F32LE`), `channels == 1`
+  (mono), `sampleRate > 0` and a length that is a multiple of
+  `channels * bytesPerSample` (2 bytes for S16LE, 4 for F32LE). One constant
+  `(sampleRate, channels, format)` must be used for the whole `Synthesize`
+  call. A mid-utterance change or invalid chunk returns an error **before
+  anything invalid reaches the wire** — it is not flushed or coerced.
+  Empty writes are no-ops.
 - **Backpressure:** returns an error if the downstream gRPC stream has
   failed (peer cancelled). When the host's sink back-pressures, `WritePCM`
   may BLOCK inside the gRPC `Send` waiting for HTTP/2 flow control credit.
@@ -138,11 +156,13 @@ type Sink interface {
 Emits an `IndexMark` event at the current stream position. The chunker
 FLUSHES any buffered PCM first so the mark arrives AFTER the audio that
 precedes it (causal order, SPEC_V2 §2.4). The host maps each mark to SSIP
-`700 INDEX_MARK <name>`.
+`700 INDEX_MARK <name>` when the message's notification snapshot subscribes
+to `index_marks`.
 
-Capability-gated: only emit marks if your `Info()` advertises
-`SupportsIndexMarks=true`. Otherwise the cascade may exclude you for
-inconsistency.
+Only emit marks if your `Info()` advertises `SupportsIndexMarks=true`; the
+bit is advisory to clients and the host never excludes an engine for an
+inconsistency, but `enginetest` treats a mismatched advertisement as a
+contract defect.
 
 ### `Progress(percent uint32) error`
 
@@ -174,8 +194,11 @@ func main() {
 Two helpers:
 
 - `ConfigPath() (string, error)` — returns the env var value, or
-  `ErrNoConfig` if unset. The SDK does NOT treat "unset" as fatal; some
-  engines have sane defaults.
+  `ErrNoConfig` if unset. The host omits `VOICEGO_PLUGIN_CONFIG` when the
+  `[[engines.engine]].config` entry is empty, so a plugin with optional
+  config should treat `ErrNoConfig` as "use built-in defaults" (or fail
+  cleanly if it requires configuration). The SDK does NOT treat "unset" as
+  fatal.
 - `ConfigBytes() ([]byte, error)` — convenience that reads the file.
   Returns `ErrNoConfig` or a wrapped `os` error.
 
@@ -184,8 +207,9 @@ config, then INITIALISE your synth library (load data files, init onnx
 session, build the catalog), then call `enginesdk.Serve`. An init failure
 that exits the process BEFORE `Serve` returns a failed handshake to voicegod,
 which is what you want — the host's cascade then either excludes you
-(`validate = "warn"`, the default) or fails boot (`strict`). All four
-shipped plugins follow this ordering in their `main.go`.
+(`validate = "warn"`, the default) or fails boot (`validate = "strict"` for
+an eager engine). All four shipped plugins follow this ordering in their
+`main.go`.
 
 ---
 
@@ -199,16 +223,22 @@ The chunker:
    `sampleRate*0.020 * channels * bytesPerSample`. Small enough that the
    first chunk satisfies the SPEC_V2 §10 ≤30 ms first-chunk budget; large
    enough that per-chunk gRPC framing overhead amortises.
-2. **First chunk flushes early.** The chunker emits whatever it has on the
-   first `WritePCM` even if it's smaller than the target — first-chunk
-   latency is dominated by your synth-start, NOT by chunk fill.
-3. **Format change → flush.** A `WritePCM` with a different
-   `sampleRate/channels/format` flushes the pending buffer first (each
-   emitted chunk is single-format on the wire).
-4. **Mark / Progress → flush.** Any event flushes pending PCM so causal
+2. **First PCM chunk flushes immediately.** The first non-empty `WritePCM`
+   emits a target-sized slice right away (or the smaller first buffer as-is
+   if shorter than target) — first-chunk latency is dominated by your
+   synth-start, not by chunk fill. Leading `Mark`/`Progress` events do not
+   count as flushed PCM and do not delay the first PCM chunk.
+3. **Unknown format / invalid payload → error.** Unknown enum values are
+   never defaulted to S16LE; validation runs before any bytes are buffered
+   or emitted.
+4. **Format change mid-utterance → error.** The first non-empty `WritePCM`
+   pins `(sampleRate, channels, format)` for the whole `Synthesize` call; a
+   later change returns an error instead of flushing or reinterpreting bytes.
+   Switch formats/rates between utterances, not within one.
+5. **Mark / Progress → flush.** Any event flushes pending PCM so causal
    order is preserved (the event arrives AFTER the audio that precedes
    it).
-5. **Single-goroutine drive.** The chunker is NOT safe for concurrent use.
+6. **Single-goroutine drive.** The chunker is NOT safe for concurrent use.
    The SDK drives it from the single `Synthesize` goroutine; you do the
    same — don't call `sink.WritePCM` from multiple goroutines.
 
@@ -247,8 +277,17 @@ your stderr to voicegod (which logs it via slog).
 `VOICEGO_ENGINE_STANDALONE=1` (or passing `enginesdk.WithStandalone(addr)`)
 makes Serve bind a plain gRPC server on a known local address (default
 `127.0.0.1:7700`) WITHOUT the magic-cookie gate, so you can drive your
-plugin with `grpcurl` directly. Dev-only — logs a loud warning, never used
-in a packaged service path.
+plugin with `grpcurl` directly. The SDK does **not** parse a `--standalone`
+CLI flag; a plugin that wants one must parse it and pass `WithStandalone`
+itself. Dev-only — logs a loud warning, never used in a packaged service
+path. The host strips `VOICEGO_ENGINE_*` from spawned plugin environments, so
+a standalone variable set in the daemon's shell cannot leak into a child.
+
+**Warmup.** After an eager engine reaches READY at boot, `voicegod` sends one
+`Synthesize(Text="warmup", Voice="", UtteranceId="warmup-<name>")` and
+discards the PCM; a failure logs WARN and leaves the engine READY. Plugins
+should tolerate an empty voice and avoid non-idempotent side effects for this
+call. Respawned engines are not re-warmed.
 
 ---
 
@@ -339,11 +378,15 @@ Enable in `voicego.toml`:
 name    = "hello"
 enabled = true
 load    = "eager"
-config  = "/etc/voicego/engines/hello.toml"
+# config is optional; omit it to use built-in defaults:
+# config = "/etc/voicego/engines/hello.toml"
+validate = "warn"                       # or "strict"
 ```
 
-(Even a no-config plugin needs a `config` path because the field is
-required for an enabled entry — `CONFIG.md` §2; the file can be empty.)
+`[engines].plugin_dir` is also optional; when unset the default search path
+is used (see `PLUGIN_CONTRACT.md` §2). Out-of-tree modules should follow
+`PLUGIN_DEV.md` §1-§2 (`voicego-plugin init`, `replace voicego => ...`,
+`enginetest.CheckEngine`/`CheckBinary`, `voicego-plugin check`).
 
 Standalone smoke test (no voicegod required):
 
@@ -378,9 +421,13 @@ when you write your own.
 | Topic | File |
 |---|---|
 | Wire contract proto | `pkg/api/engine/v1/engine.proto` |
+| Normative plugin contract | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) |
+| Developer guide and tooling | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
 | Wire+lifecycle spec | `docs/SPEC_V2.md` |
 | Engine contract (implementer view) | `docs/ENGINE_CONTRACT.md` |
 | Operator engines reference | `docs/ENGINES.md` |
 | gRPC + go-plugin + error mapping | `docs/IPC_PROTOCOL.md` |
-| SDK source | `pkg/sdk/engine/{engine,sdk,adapt,chunker}.go` |
+| SDK source | `pkg/sdk/engine/{engine,sdk,adapt,chunker,hardening}.go` |
+| Conformance kit | `pkg/sdk/engine/enginetest/` |
+| Developer CLI | `cmd/voicego-plugin/` |
 | Reference plugins | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/` |
