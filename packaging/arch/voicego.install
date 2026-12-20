@@ -1,0 +1,54 @@
+# voicego.install — pacman maintainer script for the voicego Arch package.
+#
+# Deliberately does NOT enable or start anything and never calls systemctl:
+# pacman runs as root and must not touch any user's systemd manager or audio
+# stack. It prints the per-user commands instead. Config files under
+# /etc/voicego are listed in PKGBUILD backup=() and handled by pacman.
+
+print_post_install() {
+  cat <<'EOF'
+==> VoiceGo installed (no service was started or enabled).
+    Enable and start the systemd user service as your desktop user:
+
+      systemctl --user daemon-reload
+      systemctl --user enable --now voicegod.service
+
+    Check status/logs and read /usr/share/doc/voicego/INSTALL.md (note that
+    Arch's stock pacman.conf skips extracting /usr/share/doc/*; the license
+    texts are also installed under /usr/share/licenses/voicego/):
+
+      systemctl --user status voicegod.service
+      journalctl --user -u voicegod -b
+
+    Install engine/output runtime packages from optdepends as needed
+    (for example espeak-ng, rhvoice, libpipewire, pipewire, wireplumber).
+    Packages are not needed to run `voicegod -lint`; missing engine runtime
+    libraries are warn-excluded at startup.
+EOF
+}
+
+post_install() {
+  print_post_install
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> VoiceGo upgraded. Review any /etc/voicego/*.pacnew files, then restart
+    the user service if it is running:
+
+      systemctl --user daemon-reload
+      systemctl --user restart voicegod.service
+EOF
+}
+
+pre_remove() {
+  cat <<'EOF'
+==> VoiceGo is being removed. If the user service is running,
+    stop and disable it first as your desktop user:
+
+      systemctl --user disable --now voicegod.service
+
+    User edits in /etc/voicego are kept as *.pacsave by pacman unless
+    removed explicitly.
+EOF
+}
