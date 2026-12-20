@@ -27,9 +27,10 @@ var (
 	// device per DESIGN_PHASE2.md §3.7.
 	ErrDeviceMissing = errors.New("alsa: device missing from OutputConfig.Extra")
 
-	// ErrFormatMismatch is returned by Plugin.Open when the requested
-	// PCMFormat.SampleFormat is not S16LE — the only format the Phase 2
-	// engines emit and the only format this sink handles.
+	// ErrFormatMismatch is returned when a format is outside the contract:
+	// Plugin.Open accepts only mono S16LE for the internal Phase 2 writer,
+	// while the pkg/api/sink adapter accepts mono S16LE or F32LE and rejects
+	// unknown encodings/channels/rates or a misaligned chunk on Write.
 	ErrFormatMismatch = errors.New("alsa: sample format not supported")
 
 	// ErrUnderrun reports a snd_pcm_writei -EPIPE that recovery could
