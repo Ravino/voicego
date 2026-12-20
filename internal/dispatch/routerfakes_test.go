@@ -24,6 +24,7 @@ type FakeRouter struct {
 	errs    map[string]error
 	gate    map[string]chan struct{}
 	ensured map[string]int
+	down    map[string]bool
 }
 
 func NewFakeRouter() *FakeRouter {
@@ -34,6 +35,7 @@ func NewFakeRouter() *FakeRouter {
 		errs:    map[string]error{},
 		gate:    map[string]chan struct{}{},
 		ensured: map[string]int{},
+		down:    map[string]bool{},
 	}
 }
 
@@ -77,6 +79,22 @@ func (r *FakeRouter) SetGate(name string, gate chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.gate[name] = gate
+}
+
+// SetClientDown simulates an engine crash/restart detected by the supervisor:
+// ClientAlive reports false for the named engine while the stream itself may
+// still have buffered results.
+func (r *FakeRouter) SetClientDown(name string, down bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.down[name] = down
+}
+
+// ClientAlive implements StreamHealth.
+func (r *FakeRouter) ClientAlive(name string, _ SynthClient) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.down[name]
 }
 
 func (r *FakeRouter) EnsuredCount(name string) int {
@@ -139,7 +157,9 @@ type FakeSynthClient struct {
 	mu          sync.Mutex
 	synthCount  int
 	lastSynth   *enginev1.SynthRequest
+	synthIDs    []string
 	cancelCount int
+	cancelIDs   []string
 	active      sync.WaitGroup
 }
 
@@ -148,6 +168,7 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 	c.mu.Lock()
 	c.synthCount++
 	c.lastSynth = req
+	c.synthIDs = append(c.synthIDs, req.GetUtteranceId())
 	if c.SynthErr != nil {
 		err := c.SynthErr
 		c.mu.Unlock()
@@ -208,8 +229,27 @@ func (c *FakeSynthClient) SynthCount() int {
 func (c *FakeSynthClient) Cancel(_ context.Context, utteranceID string) error {
 	c.mu.Lock()
 	c.cancelCount++
+	c.cancelIDs = append(c.cancelIDs, utteranceID)
 	c.mu.Unlock()
 	return nil
+}
+
+// SynthIDs returns the utterance IDs of every Synthesize call in order.
+func (c *FakeSynthClient) SynthIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.synthIDs))
+	copy(out, c.synthIDs)
+	return out
+}
+
+// CancelIDs returns the utterance IDs of every Cancel call in order.
+func (c *FakeSynthClient) CancelIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.cancelIDs))
+	copy(out, c.cancelIDs)
+	return out
 }
 
 // CancelCount returns how many Cancel calls the fake has observed.
