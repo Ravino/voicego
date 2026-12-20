@@ -11,7 +11,12 @@
 #   scripts/check_native_prereqs.sh [target ...]
 #
 # Targets (default: all):
-#   sinks      voicegod audio tags (alsa_real,jack_real): pkg-config alsa jack samplerate
+#   sinks      ALSA/JACK sink tags (alsa_real,jack_real): pkg-config alsa jack samplerate
+#   pipewire   pipewire_real sink headers: pkg-config libpipewire-0.3 +
+#              <pipewire/pipewire.h> (headers only: libpipewire-0.3.so.0 is
+#              dlopened at runtime, so no -lpipewire link library is required)
+#   voicegod   combined voicegod audio tags (alsa_real,jack_real,pipewire_real):
+#              sinks + pipewire
 #   espeak     classic libespeak: <espeak/speak_lib.h> + -lespeak
 #   espeak-ng  libespeak-ng: <espeak-ng/speak_lib.h> + -lespeak-ng
 #   rhvoice    RHVoice: <RHVoice.h> + -lRHVoice
@@ -92,6 +97,48 @@ check_sinks() {
     return 3
 }
 
+check_pipewire() {
+    if ! command -v pkg-config >/dev/null 2>&1; then
+        echo "MISSING: pipewire_real: pkg-config not found (install pkg-config + libpipewire-0.3-dev)"
+        return 3
+    fi
+    local missing=()
+    if ! pkg-config --exists libpipewire-0.3 2>/dev/null; then
+        missing+=("pkg-config libpipewire-0.3")
+    fi
+    if [ "${#missing[@]}" -eq 0 ]; then
+        # The real backend includes pipewire/pipewire.h (headers only; the
+        # library is dlopened at runtime, no -lpipewire link). Verify the
+        # header actually preprocesses with the pkg-config include flags.
+        if ! have_cc; then
+            missing+=("C compiler (set CC)")
+        else
+            local pc_cflags=()
+            read -r -a pc_cflags <<< "$(pkg-config --cflags libpipewire-0.3 2>/dev/null || true)"
+            if ! printf '#include <pipewire/pipewire.h>\n' | \
+                "${CC_BIN}" ${CGO_FLAGS[@]+"${CGO_FLAGS[@]}"} \
+                ${pc_cflags[@]+"${pc_cflags[@]}"} -E -x c - >/dev/null 2>&1; then
+                missing+=("header <pipewire/pipewire.h>")
+            fi
+        fi
+    fi
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      pipewire_real: pkg-config libpipewire-0.3 + header <pipewire/pipewire.h> present (runtime libpipewire dlopened)"
+        return 0
+    fi
+    echo "MISSING: pipewire_real: $(join_semi "${missing[@]}") not found (install libpipewire-0.3-dev; the runtime libpipewire-0.3.so.0 is dlopened, not link-required)"
+    return 3
+}
+
+# check_voicegod: the daemon binary is built with sinks + pipewire_real tags;
+# both prerequisites must be present to build and verify the full tag set.
+check_voicegod() {
+    local rc=0
+    check_sinks || rc=3
+    check_pipewire || rc=3
+    return "${rc}"
+}
+
 check_espeak() {
     if ! have_cc; then
         echo "MISSING: espeak_real: C compiler not found (set CC) (install libespeak-dev)"
@@ -153,24 +200,26 @@ check_piper() {
 
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
-    targets=(sinks espeak espeak-ng rhvoice piper)
+    targets=(sinks pipewire espeak espeak-ng rhvoice piper)
 fi
 
 overall=0
 for raw in "${targets[@]}"; do
     case "${raw}" in
-        voicegod) target=sinks ;;
+        voicegod) target=voicegod ;;
         espeak_ng) target=espeak-ng ;;
         *) target="${raw}" ;;
     esac
     case "${target}" in
         sinks) check_sinks ;;
+        pipewire) check_pipewire ;;
+        voicegod) check_voicegod ;;
         espeak) check_espeak ;;
         espeak-ng) check_espeak_ng ;;
         rhvoice) check_rhvoice ;;
         piper) check_piper ;;
         *)
-            echo "usage: $0 [sinks|espeak|espeak-ng|rhvoice|piper ...]" >&2
+            echo "usage: $0 [sinks|pipewire|voicegod|espeak|espeak-ng|rhvoice|piper ...]" >&2
             exit 2
             ;;
     esac
