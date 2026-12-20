@@ -41,6 +41,17 @@ Installed system layout (`.deb`, or tarball `--system`):
 The per-user tarball install writes only under your prefix and
 `~/.config/voicego` / `~/.config/systemd/user`; see §3.
 
+`voicegod` discovers engine binaries on an ordered search path (first match by
+name wins): optional `[engines].plugin_dir`, per-user
+`$XDG_DATA_HOME/voicego/plugins` (fallback
+`$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, then
+`/usr/libexec/voicego`. Packaged plugins live in `/usr/libexec/voicego`
+(`~/.local/libexec/voicego` for per-user tarballs); a third-party plugin can
+be installed in any of those directories. The resolved binary and its parent
+directory must not be group- or world-writable. Engine plugins are trusted
+native code running as your user; there is no plugin sandbox. See §5 and
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md).
+
 ---
 
 ## 2. Install from the `.deb` (Debian 13 / Ubuntu 22.04+)
@@ -157,17 +168,27 @@ SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock \
   spd-say 'hello voicego'
 ```
 
-`voicegod -lint` logs a WARN for each enabled engine that is absent or
-`EXCLUDED` (missing binary, runtime library, voice data or model directory)
-and still exits 0 when at least one enabled engine remains and the rest of the
-configuration is valid: excluded engines are the expected degradation path,
-not a config error. `-lint` exits non-zero on schema/validation errors, a
-missing enabled engine config TOML (each enabled engine's `config` file must
-exist and be readable even when its binary is missing), missing
-sinks/transports, zero available engines after boot (`no engine available
+`voicegod -lint` spawns and validates every enabled engine — including
+`load = "lazy"` ones — without binding transports. It logs a WARN and still
+exits 0 for each enabled engine that is warn-excluded (missing binary,
+runtime library, voice data or model directory, handshake/`Validate` failure)
+when at least one enabled engine remains and the rest of the configuration is
+valid: warn-excluded engines are the expected degradation path, not a config
+error. `-lint` exits non-zero on schema/validation errors, an unreadable
+non-empty engine `config` file, missing sinks/transports, insecure
+binary/directory permissions (group/world-writable), duplicate engine names in
+one search directory, zero available engines after boot (`no engine available
 after boot` / `no engine binary found for any enabled engine`), or a plugin
-default voice/language that is absent from that engine's catalogue. Fix engine
-warnings by installing the runtime data or setting `enabled = false` (§5).
+default voice/language that is absent from that engine's catalogue. Discovered
+but unconfigured binaries and cross-directory shadowing are WARNs with
+diagnostics/snippets, not errors. Under `validate = "strict"`, a missing
+binary or spawn/handshake/`Validate` failure is an ERROR (non-zero exit) for
+any enabled engine, lazy included. Fix engine warnings by installing the
+runtime data or setting `enabled = false` (§5).
+
+Third-party plugins can be built, scaffolded and conformance-checked with the
+`voicego-plugin` CLI and `pkg/sdk/engine/enginetest` (built from source; see
+[`PLUGIN_DEV.md`](PLUGIN_DEV.md)).
 
 If `spd-say`/libspeechd cannot connect, they may try to autospawn upstream
 speech-dispatcher on the same socket path. Prevent that (see §7):
@@ -216,7 +237,11 @@ The supervisor starts every eager engine independently:
   partially copied install or a build that skipped an engine): also logged at
   WARN and excluded before spawning (`engine binary not found on search path;
   excluding engine`); the daemon continues with the engines whose binaries
-  exist.
+  exist. Under `validate = "strict"` a missing binary is fatal at boot for
+  that enabled engine.
+- **Insecure binary/directory permissions** (resolved binary or parent
+  directory group/world-writable): the candidate is excluded with a
+  diagnostic and never executed (`--lint` reports an ERROR).
 - **Zero available engines** is fatal at boot (`voicegod: no engine available
   after boot`, or "no engine binary found for any enabled engine"). At least
   one working engine (usually espeak-ng) is required.
@@ -227,10 +252,17 @@ The supervisor starts every eager engine independently:
   `[defaults].engine` to an installed engine to avoid the warning.
 - **piper is lazy**: it is registered at boot and spawned on first use, so
   missing piper libs/models show up on the first piper request (which fails
-  and marks the engine excluded) rather than at boot, and `-lint` does not
-  spawn lazy engines. If you want boot-time validation/exclusion of piper,
-  set `load = "eager"` in its block (costs ~1–3 s and ~50–100 MiB at startup
-  when models are present).
+  and marks the engine excluded) rather than at boot. `voicegod -lint` forces
+  validation of lazy engines, so it spawns piper and reports its failure
+  (WARN under `warn`, ERROR under `strict`). If you want boot-time
+  validation/exclusion of piper without lint, set `load = "eager"` in its
+  block (costs ~1–3 s and ~50–100 MiB at startup when models are present;
+  eager engines are warmed at boot).
+- **`validate` policy**: `warn` (default) warn-excludes failures as above;
+  `strict` fails boot if any enabled engine cannot load/validate or is
+  missing, and makes `-lint` exit non-zero for those. A lazy strict engine
+  that fails at first use logs ERROR and fails that SPEAK without stopping the
+  running daemon.
 
 ### Disabling an engine
 
@@ -319,6 +351,21 @@ Each bundle contains `<voice>.onnx`, optional `<voice>.onnx.json`,
 `tokens.txt` and `espeak-ng-data/`. Piper latency is higher than espeak-ng
 (~68 ms steady at 4 threads, ~1 s cold load per voice); it is a quality
 option, not the latency default.
+
+### Installing a third-party engine
+
+A third-party plugin is a `voicego-engine-<name>` binary using only VoiceGo's
+public packages. Install it mode `0755` into any search directory — e.g.
+`~/.local/share/voicego/plugins/` (no root) or
+`/usr/local/libexec/voicego/` — and ensure the binary and its parent directory
+are not group/world-writable. Add an enabled `[[engines.engine]]` entry; its
+`config` file is optional (omitting it makes the plugin use built-in
+defaults). `[engines].plugin_dir` is also optional; unconfigured binaries are
+never executed automatically. Engine plugins are trusted native code running
+as your user — there is no sandbox, so only install plugins you trust.
+Scaffolding, local conformance testing and lint are covered in
+[`PLUGIN_DEV.md`](PLUGIN_DEV.md); the normative contract is
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md).
 
 ---
 
@@ -484,7 +531,8 @@ shrink the download. The bundled shared libraries in
 | Symptom | Check / fix |
 |---|---|
 | `voicegod.service` fails with "no engine available after boot" | `journalctl --user -u voicegod -b`; install at least one engine runtime (`libespeak-ng1` + `espeak-ng-data` are the usual minimal set) or enable one that is installed |
-| `voicegod -lint` or journal logs `engine "..." excluded` | That engine's binary/library/data/model is missing; install it or set `enabled = false` for that block and restart |
+| `voicegod -lint` or journal logs `engine "..." excluded` | That engine's binary/library/data/model is missing; install it or set `enabled = false` for that block and restart. Check permissions too: a group/world-writable binary or directory is refused. |
+| Third-party plugin never starts though the binary exists | Ensure an enabled `[[engines.engine]]` entry names it (unconfigured binaries are never executed), the binary name and `EngineInfo.name` match, and permissions are safe; `voicegod -lint` prints a snippet/config diagnostics. |
 | Boot error "no engine available after boot" / "no engine binary found" | No enabled engine could start (e.g. no engine binaries in `plugin_dir`, or all enabled engines failed); reinstall or enable an engine whose runtime is installed |
 | Journal WARN "configured default engine unavailable; using fallback engine" | `[defaults].engine` is excluded; set it to an installed engine to silence the warning |
 | Socket missing after start | Unit must run as a **user** service (`systemctl --user`); check journal for bind errors; verify `transports.unix.path` and `RuntimeDirectory=voicego` |
