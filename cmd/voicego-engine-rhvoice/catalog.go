@@ -3,8 +3,8 @@ package main
 import (
 	"sort"
 
-	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 )
 
 // catalog is the engine's cached, WIRE-code-keyed view of the RHVoice voice
@@ -41,7 +41,7 @@ func newCatalog(infos []voiceInfo, defaultSampleRate uint32) *catalog {
 	}
 	seenLang := make(map[string]struct{}, len(infos))
 	for _, in := range infos {
-		lang := types.NormalizeLanguageTag(in.Language)
+		lang := apitypes.NormalizeLanguageTag(in.Language)
 		v := &enginev1.Voice{
 			Name:       in.Name,
 			Language:   lang,       // canonical WIRE code
@@ -73,7 +73,7 @@ func (c *catalog) listLanguages() []*enginev1.Language {
 }
 
 // listVoices returns the voices for the given wire code; "" = all voices.
-// Exact canonical bucket wins; otherwise every types.MatchLanguage bucket is
+// Exact canonical bucket wins; otherwise every apitypes.MatchLanguage bucket is
 // concatenated in deterministic language order.
 func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if c == nil {
@@ -82,7 +82,7 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if language == "" {
 		return c.allVoices
 	}
-	norm := types.NormalizeLanguageTag(language)
+	norm := apitypes.NormalizeLanguageTag(language)
 	if norm == "" {
 		return nil
 	}
@@ -92,7 +92,7 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	var out []*enginev1.Voice
 	for _, l := range c.languages {
 		key := l.GetCode()
-		if key == norm || !types.MatchLanguage(key, norm) {
+		if key == norm || !apitypes.MatchLanguage(key, norm) {
 			continue
 		}
 		out = append(out, c.voicesByLang[key]...)
@@ -104,7 +104,7 @@ func (c *catalog) hasLanguage(language string) bool {
 	if c == nil {
 		return false
 	}
-	norm := types.NormalizeLanguageTag(language)
+	norm := apitypes.NormalizeLanguageTag(language)
 	if norm == "" {
 		return false
 	}
@@ -112,7 +112,7 @@ func (c *catalog) hasLanguage(language string) bool {
 		return true
 	}
 	for key := range c.voicesByLang {
-		if types.MatchLanguage(key, norm) {
+		if apitypes.MatchLanguage(key, norm) {
 			return true
 		}
 	}
