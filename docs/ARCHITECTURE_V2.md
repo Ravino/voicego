@@ -152,7 +152,7 @@ magic in the core dispatcher** — wrapping them in gRPC later is drop-in.
 ## Shared contracts — `/pkg/api/`
 
 ```
-pkg/api/engine/      EngineService gRPC interface (engine.proto + generated)  — REAL plugin
+pkg/api/engine/v1/   EngineService gRPC interface (engine.proto + generated)  — REAL plugin
 pkg/api/sink/        sink.Plugin   Go interface (in-process impl in v2)        — plugin-ready
 pkg/api/transport/   transport.Plugin Go interface (in-process impl in v2)     — plugin-ready
 pkg/api/types/       shared types: PCMFormat, Language, Voice, Capabilities…
@@ -198,17 +198,20 @@ full proto, error model, and streaming/backpressure rules are SPEC_V2.
 package sink
 type Plugin interface {
     Info() Info
-    Open(cfg Config) error
+    Open(ctx context.Context, cfg Config) error
     SupportsStreamConfigurable() bool   // per-chunk input rate?
-    Write(chunk AudioChunk) error
-    Drain() error
+    Write(ctx context.Context, chunk AudioChunk) error
+    Drain(ctx context.Context) error
+    Cancel(ctx context.Context) error
     Close() error
 }
 ```
 `AudioChunk` carries `sample_rate`/`channels`/`format`; a `StreamConfigurable`
 sink resamples each utterance from the engine's native rate to the device rate —
 this is Variant C, now *natural*: the engine plugin is upstream and tags each
-chunk. The interface must preserve **all** Phase 2 behaviour (JACK libsamplerate +
+chunk. Optional additive extensions (`Diagnostics`, `EventSource`,
+`PauseController` with `Caps.Pausable`; ADR-0006/ADR-0008) are type-asserted and
+do not change the required method set. The interface must preserve **all** Phase 2 behaviour (JACK libsamplerate +
 src_reset + ringbuffer drain barrier; ALSA snd_pcm_wait + drain + 3×buffer
 silence-pad + −3 dB headroom + prepare-on-reuse). ALSA's heterogeneous-rate
 handling becomes an *implementation detail behind the interface* and is solved
@@ -363,11 +366,16 @@ executor goroutine is the only caller of `Write`, `Drain`, `Cancel` and
 Triple workers acquire a per-utterance lease when their first PCM chunk
 arrives, so cross-engine speech to one module is serialised (priority + aging
 ordered), and `IMPORTANT` can preempt an active non-`IMPORTANT` lease after
-running residual `Cancel`. Startup sink prewarm (`[server].sink_prewarm`, default true, at
-`sink_prewarm_rate_hz` default 22050 as mono S16LE) runs asynchronously before
-`Serve` and shares the single in-flight `Open` with an early SPEAK; it is
-skipped when the module is not stream-configurable or the default engine's
-cached format is unknown/non-mono-S16LE (see `DESIGN_OBSERVABILITY.md` §2).
+running residual `Cancel`. Leases also support `Pause`/`Resume` (ADR-0008): the
+arbiter calls the optional `sink.PauseController` on its device executor while
+the worker stops reading; sinks without it use the host fallback (stop writing,
+hold the lease). Startup sink prewarm (`[server].sink_prewarm`, default true)
+runs asynchronously before `Serve` at `sink_prewarm_rate_hz` (default 22050) and
+the default engine's advertised `DefaultFormat` when it is mono (S16LE or
+F32LE); it shares the single in-flight `Open` with an early SPEAK and is skipped
+when the module is not stream-configurable or the engine format is unknown or
+non-mono (see `DESIGN_OBSERVABILITY.md` §2 for the prewarm metrics/degradation
+model).
 The `Open` runs under the dispatcher's lifetime
 context and never under a request context, so a STOP during the first open
 cannot poison it. The attempt is bounded by the arbiter itself
@@ -437,17 +445,21 @@ after the lock is released. On an enqueue failure no `225` is queued and the
 session sends a synchronous single-line `502` with no dispatcher events. This
 does not close the stock Python client's own callback registration race.
 
-### STOP followed by SPEAK
+### STOP vs CANCEL and the following SPEAK
 
-`STOP`/`CANCEL` with `self` or a client UID retire the matching client's
-workers (they leave the workers map under the dispatcher lock, drain pending
-lanes with one `703` each, and cancel the active request); `all` retires every
-worker. A SPEAK sent right after, pipelined or after the `210`/`213`, therefore
-starts a fresh worker instead of being queued on a worker that is about to
-drain its queue as `703`. Messages accepted before the STOP are cancelled,
-including a request the worker picked up just as the STOP arrived; messages
-accepted after it never are. Clients stop or cancel by `self`, `all`, or
-numeric client UID; numeric arguments are never interpreted as message ids.
+Per the ADR-0002 Amendment 1 semantics, `STOP` is **active-only**:
+`StopClient`/`StopAll` cancel the current active request(s) of matching triples
+under each worker's state lock and clear the matching pause gate(s); queued
+requests and workers stay intact. A queued request admitted before `STOP`
+therefore still runs later (`701`/`702`), and a `SPEAK` after `STOP` joins the
+same worker behind surviving queued work. `CANCEL` retires matching workers
+(`CancelClient`/`CancelAll`): the worker leaves the workers map, pending lanes
+are drained with one `703` each, the active request is cancelled, and the pause
+gate is deleted — a subsequent `SPEAK` spawns a fresh worker. A request that is
+already active (popped, even before `701`) is cancelled by either verb and emits
+exactly one terminal `703`; messages accepted after `CANCEL` never see it.
+Clients stop or cancel by `self`, `all`, or numeric client UID; numeric
+arguments are never interpreted as message ids.
 
 ## Audio path under v2
 
@@ -510,9 +522,14 @@ v2 ships Go-only); GPU execution providers; PipeWire.
   plugin-ready** behind symmetric interfaces.
 - `voicegod` main links **no engine CGO** — sinks (ALSA/JACK) are the only CGO.
 - Plugin discovery = directory scan + config override; handshake = go-plugin
-  magic cookie. **Default plugin dir = `/usr/libexec/voicego/`** (FHS for helper
-  executables), fallback `/usr/local/libexec/voicego/` for locally-built builds,
-  override via `voicego.toml` `[engines].plugin_dir`.
+  magic cookie. **v2.2 search order** (first match by `<name>` wins):
+  `[engines].plugin_dir` if set (optional, prepended), per-user
+  `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`),
+  `/usr/local/libexec/voicego/` (local admin override), then
+  `/usr/libexec/voicego/` (distro packages, the packaged default). Resolved
+  binaries and their parent dirs must not be group/world writable, unconfigured
+  binaries are never executed, and each `[[engines.engine]]` entry has
+  `validate = "warn"` (default) or `"strict"`; see `docs/PLUGIN_CONTRACT.md` §2.
 - **Plugin binary naming = `voicego-engine-<name>`** (`voicego-engine-espeak-ng`,
   `voicego-engine-rhvoice`, `voicego-engine-piper`, `voicego-engine-espeak`).
 - Crash policy = exponential backoff (1/2/4/8/16 s), max 5, then mark dead.
@@ -542,17 +559,35 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
 - **ADR-0006 — optional sink device events/diagnostics:** `EventSource`
   (`DeviceLost`/`DeviceReset`), `Diagnostics` (`Underruns`), and arbiter
   reopen/metrics behaviour.
-- **SSIP conformance and engine parameters:** see `SSIP_VERBS.md`,
-  `docs/WIRE_DIVERGENCES.md`, and `docs/ENGINE_CONTRACT.md` §8b; notifications
-  default off, canonical reply-code profile, ProtocolMinor 2 parameter wave,
-  `BLOCK` and behavioural `PAUSE`/`RESUME` deferred.
+- **ADR-0007 — engine plugin contract v1.2 (frozen MAJOR 1 / MINOR 2):**
+  additive-only minor policy, effective minor `min(host, plugin)`, strict mono
+  S16LE/F32LE PCM (ADR-0007 §2.5), discovery/permissions/env isolation,
+  optional `plugin_dir`/`config`, wired `validate = "warn"|"strict"`, eager
+  warmup, and the public developer surface (`PLUGIN_CONTRACT.md`,
+  `PLUGIN_DEV.md`, SDK 1.2.0, `voicego-plugin` CLI, `enginetest`,
+  `examples/external-engine/`). Capability bits are advisory: `Cancel` is
+  always callable, and SSML/parameter/reentrancy bits never gate the host.
+- **ADR-0008 — behavioural `PAUSE`/`RESUME` landed:** scoped `211`/`212`,
+  per-client level-triggered dispatcher gate, notification-gated `704`/`705`
+  events, attempt-scoped pre-Write abort and attempt-unique utterance IDs
+  (`u-<client>-<msg>-<attempt>`), and the optional `PauseController` sink
+  contract (ALSA hardware pause with drop fallback, JACK RT paused gate, null
+  no-op, host fallback). A paused in-audio lease holds its output module until
+  resume/STOP/CANCEL/preemption/device loss/shutdown (documented limitation).
+- **ADR-0009 — `BLOCK` grouping deferred to v2.3:** `BLOCK BEGIN`/`END` remain
+  ack-only (`260`/`261`); no `330`/`331`/`332`, no `GroupID`, no group-aware
+  equal-priority preemption. Full `HISTORY` also remains minimal (only
+  `HISTORY GET CLIENT_ID`). See `SSIP_VERBS.md`, `docs/WIRE_DIVERGENCES.md`,
+  and `docs/ENGINE_CONTRACT.md` §8b.
 - **Explicit non-goals** (see `docs/ROADMAP.md`): D-Bus Spiel, subprocess sinks
   and transports, GPU execution providers, live session/engine handoff.
 
 ## Open questions → SPEC_V2
 
-Most of the items below were resolved by `SPEC_V2.md` (§4.4–§4.6, §7, §11) and
-the implementation; the original list is kept as the pivot record.
+Most of the items below were resolved by `SPEC_V2.md` (§4.4–§4.6, §7, §11),
+`docs/PLUGIN_CONTRACT.md`/ADR-0007 (plugin contract 1.2, external
+extensibility and developer tooling), and the implementation; the original list
+is kept as the pivot record.
 
 - The full `engine.proto`: messages, error model, and the **streaming +
   backpressure** rules for `Synthesize` (chunk sizing, flow control, mid-stream
