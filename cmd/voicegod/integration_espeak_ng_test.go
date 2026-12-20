@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
@@ -60,10 +59,7 @@ func startEspeakNGHarness(t *testing.T, cfgBody string) *integrationHarness {
 	t.Helper()
 	src := buildEspeakNGBinary(t)
 	dir := t.TempDir()
-	dst := filepath.Join(dir, "voicego-engine-espeak-ng")
-	if err := os.Link(src, dst); err != nil {
-		copyFile(t, src, dst)
-	}
+	installPluginBinary(t, dir, src, "voicego-engine-espeak-ng")
 	cfgPath := writeStubTOML(t, cfgBody)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
