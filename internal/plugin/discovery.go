@@ -28,9 +28,15 @@ const (
 // control characters are rejected at discovery and in config validation.
 var engineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// maxEngineNameLen mirrors config.MaxEngineNameLen (64 bytes; the accepted
+// charset is ASCII). Names longer than this are rejected by config validation
+// and must also be skipped at discovery so an over-long binary suffix can
+// never enter the supervisor under a name the config layer would refuse.
+const maxEngineNameLen = 64
+
 // ValidEngineName reports whether name is an accepted v2.2 engine identifier.
 func ValidEngineName(name string) bool {
-	return engineNameRE.MatchString(name)
+	return len(name) <= maxEngineNameLen && engineNameRE.MatchString(name)
 }
 
 // Discovered is one engine binary found on the search path (SPEC_V2 §4.1).
