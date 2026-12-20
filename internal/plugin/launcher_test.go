@@ -118,7 +118,7 @@ func TestRunnerStartFailureClosesPipes(t *testing.T) {
 	cmd := exec.Command("/bin/true")
 	r, err := newLauncherRunner(cmd, nil, nil, func(*exec.Cmd) error {
 		return errors.New("injected start failure")
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("newLauncherRunner: %v", err)
 	}
