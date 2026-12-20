@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,11 +19,18 @@ import (
 // EngineSpec is one engine the supervisor should manage, derived from
 // voicegod.toml [engines.<name>] (SPEC_V2 §5.1). The supervisor matches Name
 // against discovery; ConfigPath is forwarded to the plugin via
-// VOICEGO_PLUGIN_CONFIG (§4.6) and never opened by the host.
+// VOICEGO_PLUGIN_CONFIG (§4.6) when non-empty and never opened by the host.
+//
+// Validate is the per-engine cascade policy (ADR-0007 §2.7): "" or "warn"
+// (exclude-and-warn on failure, default) or "strict" (eager boot failure is
+// fatal; a lazy engine's first-spawn failure logs ERROR but leaves the daemon
+// running and fails that SPEAK). buildSupervisorSpecs populates it from the
+// config entry.
 type EngineSpec struct {
 	Name       string
 	Load       Load
 	ConfigPath string
+	Validate   string
 }
 
 // Supervisor manages the set of engine plugins: discovery, the per-plugin
@@ -60,9 +68,24 @@ type Supervisor struct {
 // discovery errors (§5.3) surface here. New does NOT spawn anything; call Boot.
 func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) {
 	cfg = cfg.withDefaults()
-	discovered, err := Discover(pluginDir, cfg.Logger)
+	report, err := DiscoverWithReport(pluginDir, cfg.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("engine discovery: %w", err)
+	}
+	discovered := report.Engines
+	if len(report.Shadowed) > 0 {
+		names := make([]string, 0, len(report.Shadowed))
+		for name := range report.Shadowed {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			winner := discovered[name]
+			for _, shadowed := range report.Shadowed[name] {
+				cfg.Logger.Warn("engine binary shadowed by earlier search dir",
+					"engine", name, "winner", winner.Path, "winner_dir", winner.Dir, "shadowed", shadowed)
+			}
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -122,6 +145,7 @@ func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) 
 				spec.Name, binaryPrefix, spec.Name)
 		}
 		p := newEnginePlugin(d, spec.Load, spec.ConfigPath, cfg, &s.wg)
+		p.strict = spec.Validate == ValidatePolicyStrict
 		p.launcher = launcher
 		p.runtimePluginDir = runtimeDir
 		p.socketDirs = socketDirs
@@ -154,8 +178,12 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 		go p.manage(s.ctx)
 	}
 
-	// Eager spawn in parallel; collect outcomes.
+	// Eager spawn in parallel; collect outcomes. Under validate=strict any
+	// enabled engine that fails spawn/handshake/negotiate/Validate is fatal at
+	// boot (ADR-0007 §2.7); under warn it is exclude-and-warn (D-V2-3).
 	var bootWG sync.WaitGroup
+	var strictMu sync.Mutex
+	var strictFailures []string
 	for _, p := range plugins {
 		if p.load != LoadEager {
 			p.log.Info("engine registered (lazy); will spawn on first use")
@@ -167,6 +195,13 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 			defer safego.Recover(p.log, "plugin.eager_boot", nil)
 			client, err := s.ensureReadyOn(ctx, p)
 			if err != nil {
+				if p.strict {
+					p.log.Error("eager engine failed boot under validate=strict", "err", err)
+					strictMu.Lock()
+					strictFailures = append(strictFailures, fmt.Sprintf("engine %q: %v", p.disc.Name, err))
+					strictMu.Unlock()
+					return
+				}
 				// Eager failure is warn-and-exclude (D-V2-3); the manager has
 				// already set EXCLUDED. Logged there; nothing fatal yet.
 				p.log.Warn("eager engine failed boot; excluded", "err", err)
@@ -189,41 +224,52 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 	}
 	bootWG.Wait()
 
+	if len(strictFailures) > 0 {
+		s.teardownAfterBootFailure(ctx)
+		sort.Strings(strictFailures)
+		return fmt.Errorf("validate=strict: %d engine(s) failed boot: %s",
+			len(strictFailures), strings.Join(strictFailures, "; "))
+	}
+
 	if !s.anyAvailable() {
 		// No engine can ever serve → boot FATAL (D-V2-3, §5.3). Tear down.
-		// Fence late starts and bound the launcher join: a failed spawn may
-		// still have a blocked cmd.Start on the pinned thread, and Boot must
-		// not hang on it.
-		s.shutdownInfo.markStopping()
-		s.cancel()
-		s.wg.Wait()
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		closeCtx, cancelClose := context.WithTimeout(ctx, s.cfg.KillTimeout)
-		closeErr := s.launcher.closeContext(closeCtx)
-		cancelClose()
-		if closeErr != nil {
-			s.killAllProcessGroups()
-			s.log.Warn("supervisor boot cleanup: launcher did not stop within timeout", "err", closeErr)
-			go func() {
-				<-s.launcher.done
-				if !s.anyKillAbandoned() {
-					s.socketDirs.cleanup()
-					s.cleanupIsolatedRuntimeDir()
-				}
-				s.releaseRuntimeResources()
-			}()
-		} else {
+		s.teardownAfterBootFailure(ctx)
+		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
+	}
+	return nil
+}
+
+// teardownAfterBootFailure fences new child starts, cancels every manager,
+// waits for them, and closes the launcher/reaps runtime resources so a failed
+// Boot does not leak plugin processes or the runtime-dir lock.
+func (s *Supervisor) teardownAfterBootFailure(ctx context.Context) {
+	s.shutdownInfo.markStopping()
+	s.cancel()
+	s.wg.Wait()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	closeCtx, cancelClose := context.WithTimeout(ctx, s.cfg.KillTimeout)
+	closeErr := s.launcher.closeContext(closeCtx)
+	cancelClose()
+	if closeErr != nil {
+		s.killAllProcessGroups()
+		s.log.Warn("supervisor boot cleanup: launcher did not stop within timeout", "err", closeErr)
+		go func() {
+			<-s.launcher.done
 			if !s.anyKillAbandoned() {
 				s.socketDirs.cleanup()
 				s.cleanupIsolatedRuntimeDir()
 			}
 			s.releaseRuntimeResources()
-		}
-		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
+		}()
+		return
 	}
-	return nil
+	if !s.anyKillAbandoned() {
+		s.socketDirs.cleanup()
+		s.cleanupIsolatedRuntimeDir()
+	}
+	s.releaseRuntimeResources()
 }
 
 // warmupTimeout bounds an individual engine warmup. Piper's onnxruntime cold-
@@ -413,6 +459,26 @@ func (s *Supervisor) State(name string) (State, bool) {
 		return 0, false
 	}
 	return p.getState(), true
+}
+
+// ClientAlive reports whether client is still the live client of the named
+// engine and the engine has not crashed/restarted/terminated. Used by the
+// dispatcher when resuming a paused stream to detect an engine crash whose
+// gRPC stream error is still hidden behind buffered chunks (ADR-0008 §2.4).
+func (s *Supervisor) ClientAlive(name string, client *Client) bool {
+	if s == nil || client == nil {
+		return false
+	}
+	p, err := s.lookup(name)
+	if err != nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.client != client {
+		return false
+	}
+	return p.state == StateReady || p.state == StateBusy
 }
 
 // Catalog returns the cached catalog snapshot for the named engine (SPEC_V2
