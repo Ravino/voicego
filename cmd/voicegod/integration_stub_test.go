@@ -107,6 +107,26 @@ type stubEngineSpec struct {
 	tomlBody string // per-engine stub config; "" = defaults
 }
 
+// installPluginBinary places src into dir under name (hard-link or copy) and
+// normalises the directory and binary permissions to 0755 so discovery's
+// insecure-permissions check (mode&0o022) never rejects test fixtures under a
+// permissive host umask.
+func installPluginBinary(t testing.TB, dir, src, name string) string {
+	t.Helper()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("chmod plugin dir: %v", err)
+	}
+	dst := filepath.Join(dir, name)
+	if err := os.Link(src, dst); err != nil {
+		// Fall back to copy across filesystems.
+		copyFile(t, src, dst)
+	}
+	if err := os.Chmod(dst, 0o755); err != nil {
+		t.Fatalf("chmod plugin binary: %v", err)
+	}
+	return dst
+}
+
 // pluginDirFor lays the stub binary into a fresh temp dir under
 // "voicego-engine-<name>" for each spec, so Discover picks each up by name.
 func pluginDirFor(t testing.TB, specs ...stubEngineSpec) string {
@@ -114,11 +134,7 @@ func pluginDirFor(t testing.TB, specs ...stubEngineSpec) string {
 	src := buildStubBinary(t)
 	dir := t.TempDir()
 	for _, s := range specs {
-		dst := filepath.Join(dir, "voicego-engine-"+s.name)
-		if err := os.Link(src, dst); err != nil {
-			// Fall back to copy across filesystems.
-			copyFile(t, src, dst)
-		}
+		installPluginBinary(t, dir, src, "voicego-engine-"+s.name)
 	}
 	return dir
 }
