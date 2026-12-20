@@ -86,6 +86,14 @@ func TestClientConfigEnvironment(t *testing.T) {
 		t.Errorf("%s appears %d times, want 1 (ambient value stripped)", PluginLogFormatEnv, got)
 	}
 
+	cfg.PluginLogLevel = " Debug "
+	cfg.PluginLogFormat = "JSON"
+	plan = cfg.clientConfigFor(d, "/etc/voicego/engines/x.toml", nil, nil, "", nil, nil)
+	env = plan.cmd.Env
+	if got, _ := find(env, PluginLogLevelEnv); got != PluginLogLevelEnv+"=debug" {
+		t.Errorf("mixed-case %s = %q, want debug", PluginLogLevelEnv, got)
+	}
+
 	cfg.PluginLogLevel = "WARNING"
 	cfg.PluginLogFormat = "JSON"
 	plan = cfg.clientConfigFor(d, "/etc/voicego/engines/x.toml", nil, nil, "", nil, nil)
@@ -103,7 +111,7 @@ func TestClientConfigEnvironment(t *testing.T) {
 
 func TestNormalizePluginLogEnv(t *testing.T) {
 	for in, want := range map[string]string{
-		"": "info", "debug": "debug", "INFO": "info", "warning": "warn",
+		"": "info", "debug": "debug", "Debug": "debug", "  debug  ": "debug", "INFO": "info", "warning": "warn",
 		"warn": "warn", "error": "error", "trace": "info", "bogus": "info",
 	} {
 		if got := normalizePluginLogLevel(in); got != want {
