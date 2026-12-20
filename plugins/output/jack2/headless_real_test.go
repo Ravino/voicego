@@ -411,7 +411,7 @@ func TestRealWriterTimeoutBackpressureAndLoss(t *testing.T) {
 func TestRealAPIPluginFormatValidationNoServer(t *testing.T) {
 	p := NewAPIPlugin(headlessLogger())
 	bad := []apisink.Config{
-		{Name: "jack2", Format: types.PCMFormat{SampleRate: 22050, Channels: 1, SampleFormat: types.FormatF32LE}},
+		{Name: "jack2", Format: types.PCMFormat{SampleRate: 22050, Channels: 1, SampleFormat: types.SampleFormat(99)}},
 		{Name: "jack2", Format: types.PCMFormat{SampleRate: 22050, Channels: 2, SampleFormat: types.FormatS16LE}},
 		{Name: "jack2", Format: types.PCMFormat{SampleRate: 0, Channels: 1, SampleFormat: types.FormatS16LE}},
 		{Name: "jack2", Format: types.PCMFormat{SampleRate: 22050, Channels: 1, SampleFormat: types.FormatS16LE}, Extra: map[string]any{"ports": []any{"only_one"}}},
