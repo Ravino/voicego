@@ -124,6 +124,13 @@ type TLSManagerConfig struct {
 // defaultRevokedCheckInterval is used when CheckInterval is unset.
 const defaultRevokedCheckInterval = 5 * time.Minute
 
+// revokedCloseWaitBound bounds how long reloadRevoked waits for the
+// asynchronous victim-close goroutine before returning. The victim close
+// itself aborts the underlying transport connection (never blocks on a client
+// write), so the wait is normally instantaneous; the bound guarantees a
+// pathological Conn.Close implementation cannot stall a reload or shutdown.
+const revokedCloseWaitBound = 500 * time.Millisecond
+
 // handshakeTimeout bounds a single TLS handshake so a peer that opens a
 // connection and then stalls mid-handshake cannot pin a handshake worker for
 // long. Lowered 10s → 3s (HIGH-1): TLS 1.3 over a local a11y socket completes
@@ -408,21 +415,27 @@ func (m *TLSManager) reloadCert() {
 // logs the error (point 5). No configured path → no-op. Safe to call from
 // SIGHUP and the interval goroutine concurrently.
 func (m *TLSManager) reloadRevoked() {
-	m.reloadMu.Lock()
-	defer m.reloadMu.Unlock()
-
 	if m.revokedPath == "" {
 		return
 	}
+
+	// Hold reloadMu only for the file load + atomic swap. Closing victims is
+	// deliberately done AFTER releasing the lock so a slow/blocked connection
+	// close can never block a concurrent SIGHUP/fsnotify cert reload or the
+	// next revocation reload.
+	m.reloadMu.Lock()
 	set, skipped, err := loadRevokedFile(m.revokedPath)
 	if err != nil {
+		m.reloadMu.Unlock()
 		m.logger.Error("mtls: revoked reload failed, keeping last-good set",
 			slog.String("path", m.revokedPath),
 			slog.String("err", err.Error()))
 		return
 	}
-	logRevokedSkips(m.logger, m.revokedPath, skipped)
 	m.revoked.Store(set)
+	m.reloadMu.Unlock()
+
+	logRevokedSkips(m.logger, m.revokedPath, skipped)
 	m.logger.Info("mtls: revoked set reloaded",
 		slog.String("path", m.revokedPath),
 		slog.Int("count", set.len()))
@@ -434,10 +447,12 @@ func (m *TLSManager) reloadRevoked() {
 }
 
 // closeRevokedSessions walks the active-session registry and closes every
-// session whose serial is present in the freshly-loaded revoked set. The
-// session's closeRevoked hook emits a best-effort SSIP 4xx line and closes the
-// conn (point 2). We snapshot the victims under the lock, then close OUTSIDE
-// the lock so a slow Close (a stuck write) cannot block other registrations.
+// session whose serial is present in the freshly-loaded revoked set. We
+// snapshot the victims and remove them from the registry under sessMu, then
+// close them OUTSIDE the lock asynchronously with a bounded wait so a slow
+// close can never block the reload path. Each session's closeRevoked hook is
+// idempotent; tlsConn.Close's deregisterSession call remains a harmless no-op
+// for a victim already removed here.
 func (m *TLSManager) closeRevokedSessions(set *revokedSet) {
 	m.sessMu.Lock()
 	var victims []*tlsSession
@@ -448,14 +463,36 @@ func (m *TLSManager) closeRevokedSessions(set *revokedSet) {
 		for s := range sessSet {
 			victims = append(victims, s)
 		}
+		delete(m.sessions, key)
 	}
 	m.sessMu.Unlock()
+	if len(victims) == 0 {
+		return
+	}
 
-	for _, s := range victims {
-		m.logger.Warn("mtls: revoked cert in active session, closing",
-			slog.String("peer", s.peer),
-			slog.String("serial", s.serial))
-		s.closeRevoked()
+	done := make(chan struct{})
+	// Goroutine: one-shot revoked-victim closer.
+	//   owner: reloadRevoked / recheck path's caller
+	//   stop: runs to completion after closing the snapshot (each close is a
+	//         non-blocking transport abort, bounded even if a Conn.Close stalls)
+	//   observed: done channel below, waited up to revokedCloseWaitBound
+	go func() {
+		defer close(done)
+		for _, s := range victims {
+			m.logger.Warn("mtls: revoked cert in active session, closing",
+				slog.String("peer", s.peer),
+				slog.String("serial", s.serial))
+			s.closeRevoked()
+		}
+	}()
+
+	timer := time.NewTimer(revokedCloseWaitBound)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		m.logger.Warn("mtls: revoked session close still running after bound; continuing",
+			slog.Int("victims", len(victims)))
 	}
 }
 
