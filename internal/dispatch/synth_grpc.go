@@ -1,6 +1,8 @@
 package dispatch
 
 import (
+	"errors"
+	"fmt"
 	"strconv"
 
 	"google.golang.org/grpc/codes"
@@ -15,6 +17,13 @@ import (
 // CANCELLED status without importing google.golang.org/grpc/codes directly.
 const grpcCodeCancelled = codes.Canceled
 
+// ErrInvalidPCM reports a Synthesize data-chunk contract violation (ADR-0007
+// §2.5): unknown sample format enum, non-mono channel count, zero sample rate,
+// misaligned PCM length, or a mid-utterance (rate, channels, format) change.
+// The host rejects the chunk before touching the sink and surfaces a terminal
+// post-admission failure (text 703 CANCELED; binary id-carrying 502).
+var ErrInvalidPCM = errors.New("dispatch: invalid PCM chunk")
+
 // grpcStatus extracts the gRPC status code from a stream error (SPEC_V2 §1.6).
 // ok=false when err carries no gRPC status (a non-RPC error). A nil err yields
 // codes.OK.
@@ -26,43 +35,61 @@ func grpcStatus(err error) (codes.Code, bool) {
 	return st.Code(), true
 }
 
-// pcmFormatToSink maps the engine wire PCMFormat enum (SPEC_V2 §1.4) to the
-// host-side SampleFormat the sink consumes. Only S16LE and F32LE exist on both
-// sides; an unknown value defaults to S16LE (every current engine emits S16LE).
-func pcmFormatToSink(f enginev1.PCMFormat) apitypes.SampleFormat {
-	switch f {
-	case enginev1.PCMFormat_PCM_F32LE:
-		return apitypes.FormatF32LE
-	default:
-		return apitypes.FormatS16LE
-	}
-}
-
-// chunkFormat derives the host-side PCMFormat from a wire AudioChunk. Under
-// Variant C each chunk carries its OWN sample_rate/channels/format (SPEC_V2
-// §2.1), so this is the authoritative per-stream input format the sink
-// resamples from. Defaults mirror Phase 2: a missing/zero rate falls back to
-// 22050 (the espeak-ng default) and a missing/zero channel count to mono.
-func chunkFormat(chunk *enginev1.AudioChunk) apitypes.PCMFormat {
-	rate := int(chunk.GetSampleRate())
-	if rate <= 0 {
-		rate = 22050
+// parseChunkFormat strictly validates a non-empty PCM chunk's wire format
+// against the v1.2 contract (ADR-0007 §2.5): format enum in {S16LE, F32LE},
+// channels == 1, sample_rate > 0, and a frame-aligned PCM payload. There are
+// no silent defaults: unknown enum values and zero fields are errors.
+func parseChunkFormat(chunk *enginev1.AudioChunk) (apitypes.PCMFormat, error) {
+	f, ok := apitypes.SampleFormatFromProto(chunk.GetFormat())
+	if !ok {
+		return apitypes.PCMFormat{}, fmt.Errorf("%w: unknown format enum %d", ErrInvalidPCM, int32(chunk.GetFormat()))
 	}
 	ch := int(chunk.GetChannels())
-	if ch <= 0 {
-		ch = 1
+	if ch != 1 {
+		return apitypes.PCMFormat{}, fmt.Errorf("%w: channels=%d (mono required)", ErrInvalidPCM, ch)
+	}
+	rate := chunk.GetSampleRate()
+	if rate == 0 {
+		return apitypes.PCMFormat{}, fmt.Errorf("%w: sample_rate must be > 0", ErrInvalidPCM)
+	}
+	bytesPerFrame := ch * f.BytesPerSample()
+	if n := len(chunk.GetPcm()); n%bytesPerFrame != 0 {
+		return apitypes.PCMFormat{}, fmt.Errorf("%w: pcm length %d not aligned to %d-byte frames", ErrInvalidPCM, n, bytesPerFrame)
 	}
 	return apitypes.PCMFormat{
-		SampleRate:   rate,
+		SampleRate:   int(rate),
 		Channels:     ch,
-		SampleFormat: pcmFormatToSink(chunk.GetFormat()),
-	}
+		SampleFormat: f,
+	}, nil
 }
 
-// utteranceID builds the host-assigned, per-in-flight-synth utterance id that
-// backs the engine-side Cancel RPC (SPEC_V2 §2.3). It is unique while the synth
-// is in flight: (clientID, messageID) is unique per outstanding SPEAK. No
-// allocation beyond the two-int format.
-func utteranceID(clientID types.ClientID, msgID types.MessageID) string {
-	return "u-" + strconv.FormatUint(uint64(clientID), 10) + "-" + strconv.FormatUint(uint64(msgID), 10)
+// validateChunkFormat checks a non-empty chunk against the utterance-pinned
+// format. The first PCM chunk pins (rate, channels, format); every later chunk
+// in the same Synthesize call must match exactly (ADR-0007 §2.5).
+func validateChunkFormat(chunk *enginev1.AudioChunk, pinned *apitypes.PCMFormat, hasPinned *bool) (apitypes.PCMFormat, error) {
+	f, err := parseChunkFormat(chunk)
+	if err != nil {
+		return apitypes.PCMFormat{}, err
+	}
+	if !*hasPinned {
+		*pinned = f
+		*hasPinned = true
+		return f, nil
+	}
+	if f != *pinned {
+		return apitypes.PCMFormat{}, fmt.Errorf("%w: format changed within utterance from %s to %s", ErrInvalidPCM, pinned.String(), f.String())
+	}
+	return f, nil
+}
+
+// utteranceID builds the host-assigned, per-attempt synth utterance id that
+// backs the engine-side Cancel RPC (SPEC_V2 §2.3, ADR-0007 §2.2 rule 6). The
+// attempt suffix is unique per Synthesize call and is shared by that call and
+// its matching Cancel, so a late fire-and-forget Cancel for an abandoned
+// attempt can never match a resumed retry or a later segment of the same
+// message.
+func utteranceID(clientID types.ClientID, msgID types.MessageID, attempt uint64) string {
+	return "u-" + strconv.FormatUint(uint64(clientID), 10) +
+		"-" + strconv.FormatUint(uint64(msgID), 10) +
+		"-" + strconv.FormatUint(attempt, 10)
 }
