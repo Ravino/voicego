@@ -1,15 +1,25 @@
 # Engine plugin examples
 
 VoiceGo v2 engines are separate plugin binaries (`voicego-engine-<name>`)
-that speak gRPC over hashicorp/go-plugin. Each example here is a small,
-compilable plugin using the SDK in `pkg/sdk/engine` (thin `Engine` interface
-adapted with `enginesdk.Adapt` + `enginesdk.Serve`). They are part of the Go
-module and build with `go build ./examples/...`.
+that speak gRPC over hashicorp/go-plugin. The normative contract is
+[`docs/PLUGIN_CONTRACT.md`](../docs/PLUGIN_CONTRACT.md); the developer guide
+is [`docs/PLUGIN_DEV.md`](../docs/PLUGIN_DEV.md).
 
-- **`skeleton/`** — minimal engine emitting short silence PCM chunks; start
-  from this for a new engine.
-- **`http_cloud/`** — POSTs text to an HTTP TTS API and streams raw S16LE PCM
-  back into the SDK sink; pattern for cloud/remote inference servers.
+- **`skeleton/`** — minimal in-tree engine emitting short mono S16LE silence
+  chunks; part of the root Go module, builds with `go build ./examples/...`.
+- **`http_cloud/`** — in-tree example that POSTs text to an HTTP TTS API and
+  streams raw mono S16LE PCM back into the SDK sink; pattern for
+  cloud/remote inference servers.
+- **`external-engine/`** — a **nested external Go module**
+  (`example.com/voicego-engine-hello`) that proves a third-party engine builds
+  using only public packages (`pkg/api/engine/v1`, `pkg/sdk/engine`,
+  `pkg/api/types`) with `require voicego v0.0.0` + `replace voicego => ../..`.
+  It emits mono S16LE silence, reads an optional config
+  (`VOICEGO_PLUGIN_CONFIG` / `enginesdk.ErrNoConfig`), runs
+  `enginetest.CheckEngine` in `go test ./...`, and includes a sample
+  `hello.toml` and README with build/install/lint/check instructions. The root
+  `go build ./...` ignores this nested module; `make gate` builds and tests it
+  offline (`make plugin-contract`).
 
 ## How an engine plugin works
 
@@ -17,40 +27,67 @@ The thin interface (`pkg/sdk/engine/engine.go`) is:
 
 | Method | Purpose |
 |---|---|
-| `Info(ctx)` | Identity, capabilities, default PCM format/voice/language. `EngineInfo.Name` must match the `voicego-engine-<name>` binary suffix. |
-| `Languages(ctx)` | BCP-47 language list for `LIST LANGUAGES`. |
-| `Voices(ctx, lang)` | Voice catalogue (`lang=""` = all) for `LIST SYNTHESIS_VOICES`. |
-| `Validate(ctx, req)` | Cascade check at boot/first lazy spawn (`valid=false` excludes the engine). |
-| `Synthesize(ctx, req, sink)` | Produce audio: push raw little-endian PCM via `sink.WritePCM`, events via `sink.Mark`/`sink.Progress`. Honour `ctx` cancellation and return `ctx.Err()`. |
-| `Cancel(ctx, utteranceID)` | Cooperative cancel if `SupportsCancel=true`; otherwise return `false` and rely on context cancellation. |
+| `Info(ctx)` | Identity, capabilities, default PCM format/voice/language. `EngineInfo.Name` must match the `voicego-engine-<name>` binary suffix; `Adapt` stamps `protocol_version`/`protocol_minor`/`sdk_version` when left zero. |
+| `Languages(ctx)` | Canonical BCP-47 language list for `LIST LANGUAGES`. |
+| `Voices(ctx, lang)` | Voice catalogue (`lang=""` = all) for `LIST SYNTHESIS_VOICES`; unique names without whitespace/control characters. |
+| `Validate(ctx, req)` | Cascade check at spawn (`valid=false` excludes the engine under `warn`; boot-fatal under `strict` for eager engines). Must pass for the overall (empty) request. |
+| `Synthesize(ctx, req, sink)` | Produce mono PCM via `sink.WritePCM` (S16LE or F32LE, positive rate, frame-aligned, one constant format per call), events via `sink.Mark`/`sink.Progress`. Honour `ctx` cancellation and return `ctx.Err()`. Also called once for the eager-boot warmup (`Text="warmup"`, empty voice), discarded. |
+| `Cancel(ctx, utteranceID)` | Always callable best-effort (500 ms); return `accepted=false` for unknown/finished/already-cancelled IDs and never disturb a later utterance. `SupportsCancel` is advisory. |
 | `Shutdown(ctx)` | Release native/library resources once at shutdown. |
 
-The SDK handles the go-plugin magic-cookie handshake, gRPC server setup,
-the default ~20 ms PCM chunker, index-mark ordering, and the dev-only
-`--standalone` mode. Your config file is passed via the
-`VOICEGO_PLUGIN_CONFIG` environment variable (`enginesdk.ConfigPath()` /
+The SDK (`Version = "1.2.0"`) handles the go-plugin magic-cookie handshake,
+gRPC server setup, panic recovery (returns `codes.Internal` and logs the stack),
+error normalisation/truncation, the ~20 ms PCM chunker (first PCM chunk
+flushes immediately; invalid PCM and mid-utterance format changes are errors),
+index-mark ordering, and the dev-only standalone mode via
+`VOICEGO_ENGINE_STANDALONE` or `enginesdk.WithStandalone(addr)` — the SDK does
+**not** parse a `--standalone` CLI flag. Your config file is optional and is
+passed via `VOICEGO_PLUGIN_CONFIG` (`enginesdk.ConfigPath()` /
 `ConfigBytes()`); voicegod never parses it.
 
 ## Recipe for a new engine
 
-1. Copy `examples/skeleton/` to `cmd/voicego-engine-<name>/` (the binary name
-   must end in `<name>`; `EngineInfo.Name` must be `<name>`).
+1. Scaffold an external module:
+   ```sh
+   go build -o build/voicego-plugin ./cmd/voicego-plugin
+   build/voicego-plugin init <name> --dir ./voicego-engine-<name> --voicego "$PWD"
+   ```
+   or start from `examples/skeleton/` for an in-tree plugin under
+   `cmd/voicego-engine-<name>/`. Binary name must end in `<name>`;
+   `EngineInfo.Name` must be `<name>`.
 2. Replace the silence loop in `Synthesize` with your synth; keep pushing PCM
-   through `sink.WritePCM` (any buffer size is fine; the SDK re-frames).
-   Engine plugins that call a native TTS library must be the only binary
-   linking it (HARD INVARIANT: `voicegod` links no TTS library).
-3. Add your plugin config under `configs/engines/<name>.toml` (see the
-   shipped espeak/espeak-ng/rhvoice/piper examples) and reference the binary
-   from `voicego.toml`:
+   through `sink.WritePCM` (any buffer size is fine; the SDK re-frames). Engine
+   plugins that call a native TTS library must be the only binary linking it
+   (HARD INVARIANT: `voicegod` links no TTS library; only public packages may
+   be imported — no `voicego/internal/...`).
+3. Test the implementation and/or built binary:
+   ```go
+   enginetest.CheckEngine(t, &myEngine{})            // in a Go test
+   enginetest.CheckBinary(t, "./voicego-engine-name", "./name.toml")
+   ```
+   and/or run `voicego-plugin check ./voicego-engine-<name> [--config <toml>]`.
+4. Install the binary (`0755`, binary and parent directory not group/world
+   writable) into a search directory — per-user
+   `$XDG_DATA_HOME/voicego/plugins` (fallback
+   `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, or
+   `/usr/libexec/voicego` — or set `[engines].plugin_dir`. Add an enabled
+   entry to `voicego.toml` (`config` is optional; `validate = "warn"` or
+   `"strict"`):
    ```toml
    [[engines.engine]]
-   name   = "<name>"
-   load   = "eager"   # or "lazy"
-   config = "/etc/voicego/engines/<name>.toml"
+   name     = "<name>"
+   enabled  = true
+   load     = "eager"    # or "lazy"
+   validate = "warn"     # "strict" fails boot on a broken eager engine
+   # config = "/etc/voicego/engines/<name>.toml"
    ```
-4. Build and install with the real-backend Makefile target/procedure, run
-   `voicegod -lint -config ...`, restart voicegod, and verify with
+5. Run `voicegod --lint -config ...`, restart voicegod, and verify with
    `LIST OUTPUT_MODULES` / `spd-say` or the test harness.
 
-See `docs/PLUGIN_SDK.md` and `docs/ENGINE_CONTRACT.md` for the full contract
-(SDK routes, PCM/format rules, backpressure, cancellation and validation).
+Trust model: engine plugins are trusted native code running as the daemon's
+user with no sandbox; only explicitly enabled config entries are spawned
+(unconfigured binaries are never executed automatically). See
+[`docs/PLUGIN_CONTRACT.md`](../docs/PLUGIN_CONTRACT.md),
+[`docs/PLUGIN_DEV.md`](../docs/PLUGIN_DEV.md),
+[`docs/PLUGIN_SDK.md`](../docs/PLUGIN_SDK.md) and
+[`docs/ENGINE_CONTRACT.md`](../docs/ENGINE_CONTRACT.md) for the full contract.
