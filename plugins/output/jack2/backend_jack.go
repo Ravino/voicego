@@ -39,6 +39,7 @@ package jack2
 //     jack_port_t       *port_r;
 //     _Atomic uint64_t   underruns;      // periods that had to silence-pad
 //     _Atomic int        active;         // 1 while the Go writer is streaming
+//     _Atomic int        paused;         // 1 while the Go writer has paused
 //     // Supervision contract §3.2: server shutdown / sample-rate change.
 //     // Only pure-C callbacks write these atomics (no allocation, no Go,
 //     // async-signal-safe); the Go monitor/writer goroutines only read them.
@@ -53,39 +54,22 @@ package jack2
 //     _Atomic int        rate_new;         // latest reported rate (Hz)
 // } voicego_jack_ctx;
 //
-// // voicego_jack_process is the pure-C process callback. Invoked by
-// // jackd's SCHED_FIFO RT thread every period (~21 ms at p=1024@48k).
+// // voicego_jack_render de-interleaves / silences one JACK period. It is
+// // split from voicego_jack_process so the pure-C RT gate can be exercised by
+// // the voicego_ctest hooks without a live JACK server. RT-safe: lock-free,
+// // allocation-free, no syscall, no Go.
 // //
-// // SPSC contract (JACK_RT_BUG.md fix, 2026-05-24): this thread is the
-// // SOLE reader of ctx->rb. It mutates ONLY the ringbuffer READ pointer
-// // (via jack_ringbuffer_read / jack_ringbuffer_read_advance). The Go
-// // writer goroutine is the SOLE producer and mutates ONLY the WRITE
-// // pointer (jack_ringbuffer_write). NOTHING — not this callback, not the
-// // writer — ever calls jack_ringbuffer_reset while the client is
-// // activated: reset rewrites BOTH pointers with no barrier and racing it
-// // against this live reader corrupts the glibc malloc arena. Discard of a
-// // cancelled utterance's tail happens HERE, on the read side, under the
-// // active gate (see the active==0 branch below).
-// //
-// // Contract:
-// //   - active==1 (streaming): read up to nframes*8 bytes (stereo float32)
-// //     from rb, de-interleave into the two ports, memset-silence + count
-// //     an underrun on a short read.
-// //   - active==0 (idle / cancelled): the writer has stopped producing and
-// //     logically abandoned whatever is still queued. Drain & DISCARD the
-// //     residual by advancing the read pointer over everything available
-// //     (jack_ringbuffer_read_advance — read-pointer-only, SPSC-legal),
-// //     memset-silence both ports, and DO NOT count an underrun (idle
-// //     silence is expected, not a glitch — the active-gating that removed
-// //     the post-speech WARN spam). The discard advances ONLY the read
-// //     pointer; it bumps no counter (JACK_RT_BUG.md redesign: there is no
-// //     longer a drained_frames counter to bump — the bump was the dead
-// //     cross-utterance accumulator that broke multi-utterance Drain).
-// //   - Returns 0 always; non-zero would tell jackd to deactivate us.
-// static int voicego_jack_process(jack_nframes_t nframes, void *arg) {
-//     voicego_jack_ctx *ctx = (voicego_jack_ctx *)arg;
-//     float *out_l = (float *)jack_port_get_buffer(ctx->port_l, nframes);
-//     float *out_r = (float *)jack_port_get_buffer(ctx->port_r, nframes);
+// // Gate priority (ADR-0008 §2.4):
+// //   1. active==0 (idle / cancelled): discard residual on the read side
+// //      (read-pointer-only advance, SPSC-legal), zero both ports, count no
+// //      underrun.
+// //   2. paused==1: zero both ports and return 0. Do NOT read or advance the
+// //      ringbuffer and do NOT increment underruns. Ring contents and read
+// //      pointer are frozen, so resume is sample-exact.
+// //   3. active==1 && !paused: read/play/de-interleave; a short read is a
+// //      genuine underrun.
+// static int voicego_jack_render(voicego_jack_ctx *ctx, jack_nframes_t nframes,
+//                                float *out_l, float *out_r) {
 //     size_t want_bytes = (size_t)nframes * 8u; // stereo float32
 //     // Acquire-load the active gate once. Paired with the writer's
 //     // release-store in voicego_jack_set_active: an acquire here that
@@ -106,6 +90,15 @@ package jack2
 //             // redesign); Drain reads read_space directly instead.
 //             jack_ringbuffer_read_advance(ctx->rb, avail);
 //         }
+//         memset(out_l, 0, (size_t)nframes * sizeof(float));
+//         memset(out_r, 0, (size_t)nframes * sizeof(float));
+//         return 0;
+//     }
+//
+//     // Paused: silence both ports and freeze the ring/underrun accounting.
+//     // Acquire-load pairs with voicego_jack_set_paused's release-store.
+//     int paused = atomic_load_explicit(&ctx->paused, memory_order_acquire);
+//     if (paused) {
 //         memset(out_l, 0, (size_t)nframes * sizeof(float));
 //         memset(out_r, 0, (size_t)nframes * sizeof(float));
 //         return 0;
@@ -140,9 +133,9 @@ package jack2
 //         size_t pad = (size_t)nframes - got_frames;
 //         memset(&out_l[got_frames], 0, pad * sizeof(float));
 //         memset(&out_r[got_frames], 0, pad * sizeof(float));
-//         // active==1 here: a short read while streaming is a genuine
-//         // underrun. The idle case (active==0) was handled above and
-//         // never reaches this branch, so no gating check is needed.
+//         // active==1 && !paused here: a short read while streaming is a
+//         // genuine underrun. The idle (active==0) and paused cases were
+//         // handled above and never reach this branch.
 //         atomic_fetch_add_explicit(&ctx->underruns, 1, memory_order_relaxed);
 //     }
 //     // No drained_frames bump (JACK_RT_BUG.md redesign): the RT thread's
@@ -150,6 +143,17 @@ package jack2
 //     // what jack_ringbuffer_read_space() (Drain's barrier) observes. The
 //     // old cumulative consumed-frame counter is gone.
 //     return 0;
+// }
+//
+// // voicego_jack_process is the pure-C process callback. Invoked by
+// // jackd's SCHED_FIFO RT thread every period (~21 ms at p=1024@48k).
+// // It fetches the port buffers and delegates the gate/render logic to
+// // voicego_jack_render; no Go, no allocation, no locks, no logging.
+// static int voicego_jack_process(jack_nframes_t nframes, void *arg) {
+//     voicego_jack_ctx *ctx = (voicego_jack_ctx *)arg;
+//     float *out_l = (float *)jack_port_get_buffer(ctx->port_l, nframes);
+//     float *out_r = (float *)jack_port_get_buffer(ctx->port_r, nframes);
+//     return voicego_jack_render(ctx, nframes, out_l, out_r);
 // }
 //
 // // Supervision callbacks (contract §3.2). Pure C, atomic-only: executed on
@@ -291,6 +295,14 @@ package jack2
 //     atomic_store_explicit(&ctx->active, active, memory_order_release);
 // }
 //
+// // voicego_jack_set_paused toggles the RT paused gate. Called from the Go
+// // writer goroutine; only the atomic is touched. The release-store pairs
+// // with voicego_jack_render's acquire-load so a paused callback never
+// // observes a stale active transition.
+// static void voicego_jack_set_paused(voicego_jack_ctx *ctx, int paused) {
+//     atomic_store_explicit(&ctx->paused, paused, memory_order_release);
+// }
+//
 // // Test hooks used only by ctest_hooks_real.go under the explicit
 // // jack_real,voicego_ctest tags. They shim the static pure-C supervision
 // // callbacks and one-shot helpers to plain void*/int signatures so the C
@@ -305,7 +317,56 @@ package jack2
 // }
 //
 // void voicego_jack_test_free_ctx(void *ctx) {
-//     voicego_jack_free_ctx((voicego_jack_ctx *)ctx);
+//     voicego_jack_ctx *c = (voicego_jack_ctx *)ctx;
+//     if (c) {
+//         if (c->rb) {
+//             jack_ringbuffer_free(c->rb);
+//             c->rb = NULL;
+//         }
+//         voicego_jack_free_ctx(c);
+//     }
+// }
+//
+// int voicego_jack_test_init_ring(void *ctx, size_t bytes) {
+//     voicego_jack_ctx *c = (voicego_jack_ctx *)ctx;
+//     if (!c || c->rb) {
+//         return -1;
+//     }
+//     c->rb = jack_ringbuffer_create(bytes);
+//     return c->rb ? 0 : -1;
+// }
+//
+// size_t voicego_jack_test_ring_write(void *ctx, const void *data, size_t n) {
+//     voicego_jack_ctx *c = (voicego_jack_ctx *)ctx;
+//     return jack_ringbuffer_write(c->rb, (const char *)data, n);
+// }
+//
+// size_t voicego_jack_test_read_space(void *ctx) {
+//     return voicego_jack_read_space((voicego_jack_ctx *)ctx);
+// }
+//
+// void voicego_jack_test_set_active(void *ctx, int active) {
+//     voicego_jack_set_active((voicego_jack_ctx *)ctx, active);
+// }
+//
+// void voicego_jack_test_set_paused(void *ctx, int paused) {
+//     voicego_jack_set_paused((voicego_jack_ctx *)ctx, paused);
+// }
+//
+// int voicego_jack_test_is_paused(void *ctx) {
+//     voicego_jack_ctx *c = (voicego_jack_ctx *)ctx;
+//     return atomic_load_explicit(&c->paused, memory_order_acquire);
+// }
+//
+// void voicego_jack_test_render(void *ctx, void *out_l, void *out_r,
+//                               int nframes) {
+//     (void)voicego_jack_render((voicego_jack_ctx *)ctx,
+//                               (jack_nframes_t)nframes,
+//                               (float *)out_l, (float *)out_r);
+// }
+//
+// uint64_t voicego_jack_test_read_underruns(void *ctx) {
+//     return voicego_jack_read_underruns((voicego_jack_ctx *)ctx);
 // }
 //
 // void voicego_jack_test_fire_info_shutdown(void *ctx, int status) {
@@ -573,6 +634,16 @@ func (b *realBackend) setActive(active bool) {
 		v = 1
 	}
 	C.voicego_jack_set_active(b.cctx, v)
+}
+
+// setPaused toggles the RT paused gate atomic. The process callback zeros the
+// ports and returns without touching the ring or underrun counter while set.
+func (b *realBackend) setPaused(paused bool) {
+	v := C.int(0)
+	if paused {
+		v = 1
+	}
+	C.voicego_jack_set_paused(b.cctx, v)
 }
 
 // prefillSilence writes up to frames of stereo silence from the
