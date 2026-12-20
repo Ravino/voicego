@@ -57,6 +57,7 @@ func (f *fakeEventHandle) writeSpace() int               { return 1 << 20 }
 func (f *fakeEventHandle) readSpace() int                { return 0 }
 func (f *fakeEventHandle) periodSleep() int64            { return int64(time.Millisecond) }
 func (f *fakeEventHandle) setActive(bool)                {}
+func (f *fakeEventHandle) setPaused(bool)                {}
 func (f *fakeEventHandle) prefillSilence(frames int) int { return frames }
 func (f *fakeEventHandle) readUnderruns() uint64         { return 0 }
 func (f *fakeEventHandle) achieved() sink.AchievedParams { return f.ach }
