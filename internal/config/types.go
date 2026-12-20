@@ -130,27 +130,26 @@ type Root struct {
 // translates into enginehost.EngineSpec values:
 //
 //	[engines]
-//	plugin_dir = "/usr/libexec/voicego"     # PREPENDED to the FHS search order
-//	# (SPEC_V2 §4.1, D-V2-2): /usr/libexec/voicego, /usr/local/libexec/voicego.
+//	plugin_dir = "/usr/libexec/voicego"     # OPTIONAL override, prepended
+//	# Default search order (ADR-0007 §2.6): plugin_dir (if set), per-user
+//	# $XDG_DATA_HOME/voicego/plugins (or ~/.local/share/voicego/plugins),
+//	# /usr/local/libexec/voicego, /usr/libexec/voicego.
 //
 //	[[engines.engine]]
 //	name     = "espeak-ng"                   # binary suffix: voicego-engine-espeak-ng
 //	enabled  = true                         # optional; default true (omit the
 //	                                        #   whole entry to drop an engine)
 //	load     = "eager"                      # "eager" (default) | "lazy"
-//	config   = "/etc/voicego/engines/espeak-ng.toml"
+//	config   = "/etc/voicego/engines/espeak-ng.toml"  # OPTIONAL
 //	validate = "warn"                       # "warn" (default) | "strict"
 //
 // PluginDir is the directory the supervisor scans for "voicego-engine-<name>"
-// binaries. It is an OVERRIDE that is PREPENDED to the FHS dirs (SPEC §4.1,
-// D-V2-2): an empty PluginDir means "FHS only" at the supervisor level, but
-// voicegod's main currently requires it non-empty for clarity (a deployed-from-
-// source binary always knows where the engines landed). The `[[engines.engine]]`
-// array form lets the engine list grow at the operator's pace.
+// binaries. It is an OVERRIDE that is PREPENDED to the default search dirs: an
+// empty PluginDir uses the default search path unchanged.
 type EnginesSection struct {
-	// PluginDir is the directory the supervisor scans for "voicego-engine-<name>"
-	// binaries (SPEC_V2 §4.1). PREPENDED to the FHS dirs (D-V2-2). voicegod's main
-	// currently rejects an empty value at boot.
+	// PluginDir is an optional operator override directory scanned for
+	// "voicego-engine-<name>" binaries, prepended to the default search path
+	// (ADR-0007 §2.6). Empty selects the default search order.
 	PluginDir string `toml:"plugin_dir"`
 	// Engine is the per-engine plugin spec list.
 	Engine []EngineV2Spec `toml:"engine"`
@@ -158,13 +157,14 @@ type EnginesSection struct {
 
 // EngineV2Spec is one [[engines.engine]] entry.
 //
-// The supervisor consumes Name, Load, Config (as enginehost.EngineSpec). The
-// other fields are consumed by voicegod's main and Validate:
+// The supervisor consumes Name, Load, Config and Validate (as
+// enginehost.EngineSpec). Enabled gates whether main forwards this spec to the
+// supervisor at all.
 //
-//   - Enabled gates whether main forwards this spec to the supervisor at all.
-//   - Validate is the cascade policy (SPEC §7.1) — not yet wired to the
-//     supervisor at 4.11, but parsed + validated so the operator's intent is
-//     captured; behaviour today is always warn-and-exclude (D-V2-3).
+// Validate is the cascade policy (SPEC §7.1, ADR-0007 §2.7): "warn" (default)
+// excludes a failing engine and continues; "strict" makes any enabled engine
+// failing spawn/handshake/negotiate/Validate (or missing its binary) fatal at
+// boot.
 type EngineV2Spec struct {
 	// Name is the engine id; the supervisor matches it against the discovered
 	// "voicego-engine-<name>" binary (SPEC_V2 §4.1). The four engines that exist
@@ -182,14 +182,17 @@ type EngineV2Spec struct {
 	// Load is "eager" (default — spawn + validate at boot) or "lazy" (register;
 	// spawn on first use) (SPEC_V2 §3, §3.1).
 	Load string `toml:"load"`
-	// Config is the per-engine config path forwarded to the plugin via
-	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6); voicegod never opens it. Validate
-	// enforces that the file exists + is readable so misconfiguration surfaces at
-	// boot rather than at first SPEAK.
+	// Config is an OPTIONAL per-engine config path forwarded to the plugin via
+	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6); voicegod never opens it. When
+	// non-empty Validate checks that it is a readable regular file so
+	// misconfiguration surfaces at boot; when empty the host omits
+	// VOICEGO_PLUGIN_CONFIG from the child environment.
 	Config string `toml:"config"`
 	// Validate is "warn" (DEFAULT — exclude-and-warn on cascade failure) or
-	// "strict" (fatal at boot) (SPEC_V2 §7.1). Boot is fatal if ZERO engines end
-	// up available regardless (D-V2-3). Not yet wired to the supervisor at 4.11.
+	// "strict" (fatal at boot for enabled engines; lazy failure at first spawn
+	// logs ERROR and fails that SPEAK while the daemon stays up) (SPEC_V2 §7.1,
+	// ADR-0007 §2.7). Boot is fatal if ZERO engines end up available regardless
+	// (D-V2-3).
 	Validate string `toml:"validate"`
 }
 
