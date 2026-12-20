@@ -19,7 +19,9 @@
 # Environment:
 #   VERIFY_BUILD           required; scratch dir for the built binaries
 #   GO                     go command (default: go)
-#   VOICEGOD_TAGS          audio tags for voicegod (default: alsa_real,jack_real)
+#   VOICEGOD_TAGS          audio tags for voicegod (default:
+#                          alsa_real,jack_real,pipewire_real); built only when
+#                          both sinks and pipewire headers prerequisites pass
 #   VERIFY_SKIPPED_FILE    output manifest of skipped binaries (default:
 #                          $VERIFY_BUILD/skipped.txt)
 set -uo pipefail
@@ -46,7 +48,7 @@ mkdir -p "${BUILD_DIR}" || exit 2
 SKIPPED_FILE="${VERIFY_SKIPPED_FILE:-${BUILD_DIR}/skipped.txt}"
 : > "${SKIPPED_FILE}" || exit 2
 
-VOICEGOD_TAGS="${VOICEGOD_TAGS:-alsa_real,jack_real}"
+VOICEGOD_TAGS="${VOICEGOD_TAGS:-alsa_real,jack_real,pipewire_real}"
 build_failed=0
 
 build_one() {
@@ -77,7 +79,7 @@ build_one() {
     fi
 }
 
-build_one voicegod   voicegod-ldd               sinks     "${VOICEGOD_TAGS}" ./cmd/voicegod
+build_one voicegod   voicegod-ldd               voicegod  "${VOICEGOD_TAGS}" ./cmd/voicegod
 build_one espeak     voicego-engine-espeak-ldd  espeak    espeak_real       ./cmd/voicego-engine-espeak
 build_one espeak-ng  voicego-engine-espeak-ng-ldd espeak-ng espeak_ng_real  ./cmd/voicego-engine-espeak-ng
 build_one rhvoice    voicego-engine-rhvoice-ldd rhvoice   rhvoice_real      ./cmd/voicego-engine-rhvoice
