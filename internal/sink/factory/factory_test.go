@@ -9,7 +9,7 @@ import (
 
 func TestNames(t *testing.T) {
 	got := Names()
-	want := []string{"alsa", "jack2", "null"}
+	want := []string{"alsa", "jack2", "null", "pipewire"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Names() = %v, want %v", got, want)
 	}
@@ -22,7 +22,7 @@ func TestNames(t *testing.T) {
 
 func TestNew_KnownSinksAreFreshInstances(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	for _, name := range []string{"alsa", "jack2", "null"} {
+	for _, name := range []string{"alsa", "jack2", "null", "pipewire"} {
 		t.Run(name, func(t *testing.T) {
 			p1, err := New(name, logger)
 			if err != nil {
@@ -61,7 +61,7 @@ func TestNew_UnknownSinkNamesError(t *testing.T) {
 			if !strings.Contains(msg, name) {
 				t.Errorf("error %q does not name the unknown sink %q", msg, name)
 			}
-			for _, known := range []string{"alsa", "jack2", "null"} {
+			for _, known := range []string{"alsa", "jack2", "null", "pipewire"} {
 				if !strings.Contains(msg, known) {
 					t.Errorf("error %q does not list known sink %q", msg, known)
 				}
