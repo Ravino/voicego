@@ -7,8 +7,9 @@
 // main obtain their sink here rather than via gRPC.
 //
 // Build-tag gating is PRESERVED exactly as in Phase 2: each plugin package
-// (plugins/output/{alsa,jack2,null}) selects its real-CGO vs pure-Go-stub
-// backend at compile time via its OWN build tags (alsa_real / jack_real). The
+// (plugins/output/{alsa,jack2,null,pipewire}) selects its real-CGO vs
+// pure-Go-stub backend at compile time via its OWN build tags
+// (alsa_real / jack_real / pipewire_real). The
 // factory is tag-agnostic — it always references the same constructor; which
 // backend that constructor opens is decided inside the plugin package. So a
 // default build links the stubs and a `-tags alsa_real,jack_real` build links
@@ -30,11 +31,12 @@ import (
 	"voicego/plugins/output/alsa"
 	"voicego/plugins/output/jack2"
 	"voicego/plugins/output/null"
+	"voicego/plugins/output/pipewire"
 )
 
 // New returns a fresh, unopened pkg/api/sink.Plugin for the named sink
-// ("alsa", "jack2", "null"). logger is injected into the sink for its
-// open-time / drain diagnostics; a nil logger falls back to slog.Default
+// ("alsa", "jack2", "null", "pipewire"). logger is injected into the sink for
+// its open-time / drain diagnostics; a nil logger falls back to slog.Default
 // inside the plugin. An unknown name returns an error listing the known names.
 func New(name string, logger *slog.Logger) (apisink.Plugin, error) {
 	switch name {
@@ -44,6 +46,8 @@ func New(name string, logger *slog.Logger) (apisink.Plugin, error) {
 		return jack2.NewAPIPlugin(logger), nil
 	case "null":
 		return null.NewAPIPlugin(), nil
+	case "pipewire":
+		return pipewire.NewAPIPlugin(logger), nil
 	default:
 		return nil, fmt.Errorf("sink/factory: unknown sink %q (known: %v)", name, Names())
 	}
@@ -52,7 +56,7 @@ func New(name string, logger *slog.Logger) (apisink.Plugin, error) {
 // Names returns the sink names the factory can construct, sorted for stable
 // logs and error messages.
 func Names() []string {
-	out := []string{"alsa", "jack2", "null"}
+	out := []string{"alsa", "jack2", "null", "pipewire"}
 	sort.Strings(out)
 	return out
 }
