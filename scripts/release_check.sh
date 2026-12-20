@@ -7,19 +7,37 @@
 # UNIX socket.
 #
 # Checks per artifact (.tar.gz, .deb, or a stage directory):
-#   - unpack and verify the staged file list (voicegod + engine plugins +
-#     bundled piper libs + packaged config + systemd units + docs/orca +
-#     build-info.txt); tarballs must also carry install.sh/INSTALL.md/LICENSE
-#     and .debs must have a consistent control/conffiles set;
+#   - unpack and verify the staged file list (voicegod + voicego-plugin
+#     developer CLI + engine plugins + bundled piper libs + packaged configs
+#     incl. outputs/pipewire.toml + systemd units + docs/orca + plugin docs
+#     and example sources + build-info.txt); tarballs must also carry
+#     install.sh/INSTALL.md/LICENSE and .debs must have a consistent
+#     control/conffiles set;
+#   - source snapshot voicego-<version>-src.tar.gz: required next to release
+#     tarballs/.debs (or passed explicitly), extracted into an isolated temp
+#     dir, checked for safe single-prefix archive paths and required source
+#     files (go.mod, packaging/arch PKGBUILD.in + AUR template + install
+#     scripts with bash -n and placeholder/backup consistency, configs/release,
+#     examples/external-engine, plugin docs), and (when Go is available) built
+#     offline with GOPROXY=off: voicegod + voicego-plugin, the external
+#     example module against the extracted snapshot, and `voicego-plugin
+#     check` on it. Offline builds need a warm Go module cache (the snapshot
+#     has no vendored modules);
 #   - `voicegod -version` (runtime version + embedded debug.ReadBuildInfo on
-#     the possibly UPX-packed binary);
-#   - UPX check (`upx -t` for every staged executable when built with UPX=1);
+#     the possibly UPX-packed binary), `voicego-plugin --help`, and (when Go is
+#     available) an offline build of the packaged examples/external-engine
+#     source against the extracted source snapshot (or this checkout when no
+#     snapshot is available for a stage dir / RELEASE_CHECK_SOURCE=0) +
+#     packaged `voicego-plugin check` (defaults and hello.toml); packaged
+#     examples must match the source snapshot;
+#   - UPX check (`upx -t` for voicegod, voicego-plugin and every engine
+#     executable when built with UPX=1);
 #   - linkage invariant via scripts/verify_ldd.sh stage mode (UPX binaries are
-#     decompressed to a scratch copy for ldd; piper libs must resolve outside
-#     the Go module cache);
+#     decompressed to a scratch copy for ldd; no hard libpipewire in voicegod
+#     or voicego-plugin; piper libs must resolve outside the Go module cache);
 #   - for tarballs: a per-user install.sh smoke test into a scratch prefix
-#     (path rewrite, units, idempotent reinstall, installed -lint, uninstall,
-#     --purge-config);
+#     (path rewrite, units, plugin/docs/config install, idempotent reinstall,
+#     installed -lint, uninstall, --purge-config);
 #   - packaged config copied/rewritten into the isolated prefix and run through
 #     `voicegod -lint` (no audio, no socket bind);
 #   - isolated daemon start with the packaged config switched to the null sink
@@ -34,6 +52,10 @@
 #   scripts/release_check.sh [artifact-or-stage ...]
 #   scripts/release_check.sh            # newest build/release/*.tar.gz
 #   scripts/release_check.sh --help
+#
+# Artifacts: .tar.gz, .deb, stage directory, or voicego-*-src.tar.gz (explicit
+# source-snapshot verification). Release tarballs/.debs also look for the
+# sibling voicego-<version>-src.tar.gz next to the artifact.
 #
 # Environment:
 #   ALLOW_MISSING_ENGINES  1 = accept artifacts built with
@@ -52,6 +74,12 @@
 #                          (on success and on failure)
 #   UPX_CHECK              1 force the UPX check even if build-info lacks a
 #                          flag; 0 skip it (offline/no-upx inspection)
+#   RELEASE_CHECK_SOURCE   1 (default) require and verify the source snapshot
+#                          next to .tar.gz/.deb artifacts (and use its extracted
+#                          tree for the packaged example build); 0 skip the
+#                          snapshot requirement/check for ad-hoc binary-only
+#                          inspection (uses this checkout for the example).
+#   GO                     go command for snapshot/example builds (default go)
 #
 # Exit codes: 0 all checks passed, 1 check failure, 2 usage/tool error.
 set -euo pipefail
@@ -81,6 +109,9 @@ case "${KEEP}" in 0|1) ;; *) echo "FATAL: KEEP must be 0 or 1" >&2; exit 2 ;; es
 if [ -n "${UPX_CHECK:-}" ]; then
     case "${UPX_CHECK}" in 0|1) ;; *) echo "FATAL: UPX_CHECK must be 0 or 1" >&2; exit 2 ;; esac
 fi
+RELEASE_CHECK_SOURCE="${RELEASE_CHECK_SOURCE:-1}"
+case "${RELEASE_CHECK_SOURCE}" in 0|1) ;; *) echo "FATAL: RELEASE_CHECK_SOURCE must be 0 or 1" >&2; exit 2 ;; esac
+GO_BIN="${GO:-go}"
 PIPER_MODEL_DIR="${PIPER_MODEL_DIR:-}"
 if [ -n "${PIPER_MODEL_DIR}" ]; then
     case "${PIPER_MODEL_DIR}" in
@@ -129,6 +160,29 @@ ENGINES=(espeak-ng espeak rhvoice piper)
 daemon_pid=""
 launch_pid=""
 work=""
+src_cache=""
+SRC_LAST_ROOT=""
+declare -A SRC_ROOT_BY_PATH=()
+declare -A SRC_BY_VERSION=()
+declare -A CHECKSUM_DONE=()
+
+# Remember explicitly passed source snapshots by version so a binary artifact
+# can verify against a snapshot located outside its own directory.
+for _arg in "$@"; do
+    case "${_arg}" in
+        /*) _abs="${_arg}" ;;
+        *) _abs="${CALLER_PWD}/${_arg}" ;;
+    esac
+    _base="$(basename -- "${_abs}")"
+    case "${_base}" in
+        voicego-*-src.tar.gz)
+            _ver="${_base#voicego-}"
+            _ver="${_ver%-src.tar.gz}"
+            SRC_BY_VERSION["${_ver}"]="${_abs}"
+            ;;
+    esac
+done
+unset _arg _abs _base _ver
 
 # run_pgid <pid>: process group id of pid, or <pid> for the setsid session
 # leader (covers the case where the leader exited but plugin children remain
@@ -223,6 +277,13 @@ cleanup() {
             rm -rf -- "${work}"
         fi
     fi
+    if [ -n "${src_cache}" ] && [ -d "${src_cache}" ]; then
+        if [ "${KEEP}" = "1" ]; then
+            echo "note: kept source-snapshot prefix: ${src_cache}" >&2
+        else
+            rm -rf -- "${src_cache}"
+        fi
+    fi
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -234,8 +295,298 @@ die() {
     exit 1
 }
 
+# check_checksums FILE — verify an existing <file>.sha256 sidecar and
+# SHA256SUMS entry, creating them when absent (shared by binary artifacts and
+# source snapshots; each path is checked once per invocation).
+check_checksums() {
+    local artifact="$1"
+    [ -f "${artifact}" ] || return 0
+    local key artifact_dir base hash sha_file sums existing tmp
+    key="$(readlink -f "${artifact}" 2>/dev/null || printf '%s' "${artifact}")"
+    if [ -n "${CHECKSUM_DONE[${key}]:-}" ]; then
+        return 0
+    fi
+    artifact_dir="$(cd "$(dirname "${artifact}")" && pwd)"
+    base="$(basename "${artifact}")"
+    hash="$(sha256sum "${artifact}" | awk '{print $1}')"
+    sha_file="${artifact}.sha256"
+    if [ -f "${sha_file}" ]; then
+        existing="$(awk '{print $1}' "${sha_file}" | head -n 1)"
+        [ "${existing}" = "${hash}" ] || die "checksum mismatch in ${sha_file}: ${existing} != ${hash}"
+    else
+        tmp="${sha_file}.tmp.$$"
+        printf '%s  %s\n' "${hash}" "${base}" > "${tmp}"
+        mv -- "${tmp}" "${sha_file}"
+    fi
+    sums="${artifact_dir}/SHA256SUMS"
+    if [ -f "${sums}" ]; then
+        existing="$(awk -v f="${base}" '$2==f {print $1}' "${sums}" | head -n 1)"
+        if [ -n "${existing}" ]; then
+            [ "${existing}" = "${hash}" ] || die "checksum mismatch in ${sums} for ${base}: ${existing} != ${hash}"
+        else
+            tmp="${sums}.tmp.$$"
+            (grep -vE "[[:space:]]${base}$" "${sums}" || true; printf '%s  %s\n' "${hash}" "${base}") | LC_ALL=C sort -k2 > "${tmp}"
+            mv -- "${tmp}" "${sums}"
+        fi
+    else
+        printf '%s  %s\n' "${hash}" "${base}" > "${sums}"
+    fi
+    CHECKSUM_DONE["${key}"]=1
+    echo "ok:   sha256 ${hash}  ${base}"
+}
+
+# find_source_snapshot ARTIFACT [BUILD_INFO_VERSION] — print the matching
+# sibling (or explicitly passed) voicego-<version>-src.tar.gz path.
+find_source_snapshot() {
+    local artifact="$1" info_version="${2:-}"
+    local dir base ver cand
+    dir="$(cd "$(dirname "${artifact}")" && pwd)"
+    base="$(basename "${artifact}")"
+    ver="${info_version#voicego-}"
+    ver="${ver#v}"
+    if [ -z "${ver}" ]; then
+        case "${base}" in
+            voicego-*-src.tar.gz)
+                ver="${base#voicego-}"
+                ver="${ver%-src.tar.gz}"
+                ;;
+            voicego-*-linux-*.tar.gz)
+                ver="${base#voicego-}"
+                ver="${ver%-linux-*}"
+                ;;
+        esac
+    fi
+    if [ -n "${ver}" ]; then
+        cand="${dir}/voicego-${ver}-src.tar.gz"
+        if [ -f "${cand}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+        if [ -n "${SRC_BY_VERSION[${ver}]:-}" ] && [ -f "${SRC_BY_VERSION[${ver}]}" ]; then
+            printf '%s' "${SRC_BY_VERSION[${ver}]}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# ensure_source_snapshot SRC_TARBALL — verify a source snapshot artifact once,
+# extract it into an isolated temp dir, check contents/PKGBUILD/example, and
+# build it offline when Go is available. Sets SRC_LAST_ROOT to the extracted
+# snapshot root.
+ensure_source_snapshot() {
+    local src="$1"
+    local key
+    key="$(readlink -f "${src}" 2>/dev/null || printf '%s' "${src}")"
+    if [ -n "${SRC_ROOT_BY_PATH[${key}]:-}" ]; then
+        SRC_LAST_ROOT="${SRC_ROOT_BY_PATH[${key}]}"
+        return 0
+    fi
+    [ -s "${src}" ] || die "source snapshot is missing or empty: ${src}"
+    if [ -z "${src_cache}" ] || [ ! -d "${src_cache}" ]; then
+        src_cache="$(mktemp -d "${RC_ROOT}/src.XXXXXX")"
+    fi
+    local dest
+    dest="$(mktemp -d "${src_cache}/s.XXXXXX")"
+    echo "== source snapshot: ${src} =="
+    check_checksums "${src}"
+
+    # --- safe extraction -----------------------------------------------------
+    local tar_list="${dest}/tar-list.txt" first rootname
+    tar -tzf "${src}" > "${tar_list}" || die "source snapshot tar -tzf failed: ${src}"
+    [ -s "${tar_list}" ] || die "source snapshot archive is empty: ${src}"
+    if grep -Eq '(^/|(^|/)\.\.(/|$))' "${tar_list}"; then
+        die "source snapshot contains unsafe paths: ${src}"
+    fi
+    if tar -tvzf "${src}" | grep -Eq '^[lhcbp]'; then
+        die "source snapshot contains non-regular file entries (symlink/hardlink/device): ${src}"
+    fi
+    first="$(sed -n '1p' "${tar_list}")"
+    rootname="${first%%/*}"
+    if [ -z "${rootname}" ] || [ "${rootname}" = "${first}" ]; then
+        die "source snapshot must have a single top-level prefix directory (first entry: ${first})"
+    fi
+    if grep -Evq "^${rootname}(/|$)" "${tar_list}"; then
+        die "source snapshot has entries outside top-level directory ${rootname}"
+    fi
+    case "${rootname}" in
+        voicego-*) ;;
+        *) die "source snapshot top-level directory is not voicego-<version>: ${rootname}" ;;
+    esac
+    local xroot="${dest}/root"
+    mkdir -p "${xroot}"
+    tar -xzf "${src}" -C "${xroot}" --no-same-owner --no-same-permissions || \
+        die "source snapshot extraction failed: ${src}"
+    local snap_root="${xroot}/${rootname}"
+    [ -d "${snap_root}" ] || die "source snapshot missing extracted root ${rootname}"
+
+    # --- required source tree content ---------------------------------------
+    local rel missing=()
+    for rel in \
+        go.mod go.sum LICENSE \
+        cmd/voicegod/main.go cmd/voicego-plugin/main.go \
+        cmd/voicego-engine-espeak/main.go \
+        cmd/voicego-engine-espeak-ng/main.go \
+        cmd/voicego-engine-rhvoice/main.go \
+        cmd/voicego-engine-piper/main.go \
+        examples/README.md \
+        examples/external-engine/go.mod \
+        examples/external-engine/go.sum \
+        examples/external-engine/main.go \
+        examples/external-engine/hello.toml \
+        examples/skeleton/main.go \
+        examples/http_cloud/main.go \
+        packaging/README.md \
+        packaging/build_packages.sh \
+        packaging/install.sh \
+        packaging/deb/DEBIAN/control.in \
+        packaging/deb/DEBIAN/postinst \
+        packaging/rootfs/usr/lib/systemd/user/voicegod.service \
+        packaging/rootfs/usr/lib/systemd/user/voicegod.socket \
+        packaging/arch/PKGBUILD.in \
+        packaging/arch/voicego.install \
+        packaging/arch/build_arch_pkg.sh \
+        packaging/arch/README.md \
+        packaging/arch/aur/voicego-bin/PKGBUILD \
+        packaging/arch/aur/voicego-bin/voicego-bin.install \
+        configs/release/voicego.toml \
+        configs/release/engines/espeak-ng.toml \
+        configs/release/engines/espeak.toml \
+        configs/release/engines/rhvoice.toml \
+        configs/release/engines/piper.toml \
+        configs/release/outputs/alsa.toml \
+        configs/release/outputs/alsa-pipewire.toml \
+        configs/release/outputs/jack2.toml \
+        configs/release/outputs/pipewire.toml \
+        docs/INSTALL.md docs/PLUGIN_CONTRACT.md docs/PLUGIN_DEV.md \
+        docs/PLUGIN_SDK.md docs/ENGINE_CONTRACT.md docs/SPEC_V2.md \
+        scripts/release_check.sh scripts/build_release.sh \
+        scripts/verify_ldd.sh scripts/plugin_contract_check.sh \
+        contrib/orca/README.md; do
+        [ -f "${snap_root}/${rel}" ] || missing+=("${rel}")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        die "source snapshot missing required files: ${missing[*]}"
+    fi
+    local exe
+    for exe in scripts/release_check.sh scripts/build_release.sh \
+        scripts/verify_ldd.sh packaging/arch/build_arch_pkg.sh \
+        packaging/build_packages.sh packaging/install.sh; do
+        [ -x "${snap_root}/${exe}" ] || die "source snapshot file is not executable: ${exe}"
+    done
+    grep -Eq '^module[[:space:]]+voicego[[:space:]]*$' "${snap_root}/go.mod" || \
+        die "source snapshot go.mod does not declare module voicego"
+    grep -Eq '^replace[[:space:]]+voicego[[:space:]]+=>' \
+        "${snap_root}/examples/external-engine/go.mod" || \
+        die "source snapshot examples/external-engine/go.mod has no replace voicego directive"
+
+    # --- PKGBUILD / AUR template / config consistency -----------------------
+    local pkgbuild_in="${snap_root}/packaging/arch/PKGBUILD.in"
+    local aur_pkgbuild="${snap_root}/packaging/arch/aur/voicego-bin/PKGBUILD"
+    local ph
+    for ph in '@PKGVER@' '@PKGREL@' '@ARCH@' '@BACKUP@'; do
+        grep -qF "${ph}" "${pkgbuild_in}" || \
+            die "source snapshot PKGBUILD.in missing placeholder ${ph}"
+    done
+    grep -qx 'pkgname=voicego' "${pkgbuild_in}" || \
+        die "source snapshot PKGBUILD.in does not declare pkgname=voicego"
+    grep -qx 'pkgname=voicego-bin' "${aur_pkgbuild}" || \
+        die "source snapshot AUR PKGBUILD does not declare pkgname=voicego-bin"
+    grep -qx "provides=('voicego')" "${aur_pkgbuild}" || \
+        die "source snapshot AUR PKGBUILD does not provide voicego"
+    grep -qx "conflicts=('voicego')" "${aur_pkgbuild}" || \
+        die "source snapshot AUR PKGBUILD does not conflict with voicego"
+    grep -qF 'voicego-v${_artifactver}/voicego-${_artifactver}-linux-amd64.tar.gz' "${aur_pkgbuild}" || \
+        die "source snapshot AUR PKGBUILD source URL does not reference the release tarball"
+    local sh_file
+    for sh_file in \
+        packaging/arch/PKGBUILD.in \
+        packaging/arch/voicego.install \
+        packaging/arch/build_arch_pkg.sh \
+        packaging/arch/aur/voicego-bin/PKGBUILD \
+        packaging/arch/aur/voicego-bin/voicego-bin.install \
+        packaging/build_packages.sh \
+        packaging/install.sh \
+        scripts/release_check.sh \
+        scripts/build_release.sh; do
+        bash -n "${snap_root}/${sh_file}" || \
+            die "source snapshot shell syntax error: ${sh_file}"
+    done
+    local aur_backup release_conf
+    aur_backup="$(sed -n '/^backup=(/,/^)/p' "${aur_pkgbuild}" | \
+        sed -n "s/^[[:space:]]*'\(etc\/voicego\/[^']*\)'.*/\1/p" | LC_ALL=C sort)"
+    release_conf="$(cd "${snap_root}/configs/release" && find . -type f | \
+        sed 's|^\./|etc/voicego/|' | LC_ALL=C sort)"
+    if [ -z "${aur_backup}" ] || [ "${aur_backup}" != "${release_conf}" ]; then
+        die "source snapshot AUR PKGBUILD backup list does not match configs/release files"
+    fi
+    echo "ok:   source snapshot layout: PKGBUILD.in/AUR/install syntax, configs, plugin docs, examples"
+
+    # --- offline build in isolated temp dir ---------------------------------
+    local go_cmd="${GO_BIN}"
+    if command -v "${go_cmd}" >/dev/null 2>&1; then
+        local build_tmp="${dest}/tmp" build_home="${dest}/home" build_bin="${dest}/bin"
+        mkdir -p "${build_tmp}" "${build_home}" "${build_bin}"
+        local go_env=(env -u GOFLAGS -u GO111MODULE -u NOTIFY_SOCKET -u LISTEN_FDS
+            -u LISTEN_PID -u LISTEN_FDNAMES -u WATCHDOG_USEC -u WATCHDOG_PID
+            GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly CGO_ENABLED=0
+            TMPDIR="${build_tmp}")
+        if ! (cd "${snap_root}" && timeout 420 "${go_env[@]}" "${go_cmd}" \
+                build -pgo=off ./...); then
+            die "source snapshot failed to build offline (GOPROXY=off); ensure the Go module cache is warm (go mod download)"
+        fi
+        if ! (cd "${snap_root}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
+                build -pgo=off -o "${build_bin}/voicegod" ./cmd/voicegod); then
+            die "source snapshot voicegod build failed"
+        fi
+        if ! (cd "${snap_root}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
+                build -pgo=off -o "${build_bin}/voicego-plugin" ./cmd/voicego-plugin); then
+            die "source snapshot voicego-plugin build failed"
+        fi
+        local ex_src="${snap_root}/examples/external-engine"
+        if ! (cd "${ex_src}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
+                build -pgo=off -mod=readonly -o "${build_bin}/voicego-engine-hello" .); then
+            die "source snapshot external-engine example failed to build offline against the extracted snapshot (warm module cache required for indirect deps)"
+        fi
+        if ! (cd "${ex_src}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
+                test -count=1 -mod=readonly ./... >/dev/null); then
+            die "source snapshot external-engine example tests failed"
+        fi
+        local check_env=(env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID
+            -u LISTEN_FDNAMES -u WATCHDOG_USEC -u WATCHDOG_PID
+            HOME="${build_home}" TMPDIR="${build_tmp}")
+        if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego-plugin" --help >/dev/null 2>&1; then
+            die "source snapshot voicego-plugin --help failed"
+        fi
+        if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego-plugin" \
+                check "${build_bin}/voicego-engine-hello" >/dev/null 2>&1; then
+            die "source snapshot voicego-plugin check failed on the external example"
+        fi
+        if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego-plugin" \
+                check "${build_bin}/voicego-engine-hello" \
+                --config "${ex_src}/hello.toml" >/dev/null 2>&1; then
+            die "source snapshot voicego-plugin check --config hello.toml failed"
+        fi
+        echo "ok:   source snapshot builds offline in isolated dir (go build ./..., voicegod, voicego-plugin, external example + check)"
+    else
+        echo "SKIP: source snapshot offline build (go toolchain unavailable)"
+    fi
+    SRC_ROOT_BY_PATH["${key}"]="${snap_root}"
+    SRC_LAST_ROOT="${snap_root}"
+}
+
 check_one() {
     local artifact="$1"
+    local artifact_base
+    artifact_base="$(basename -- "${artifact}")"
+    if [ -f "${artifact}" ] && [[ "${artifact_base}" == *-src.tar.gz ]]; then
+        echo "== release_check: ${artifact} =="
+        work=""
+        ensure_source_snapshot "${artifact}"
+        check_checksums "${artifact}"
+        echo "PASS: ${artifact}"
+        return 0
+    fi
     work="$(mktemp -d "${RC_ROOT}/XXXXXX")"
     daemon_pid=""
     launch_pid=""
@@ -301,20 +652,48 @@ check_one() {
     local voicegod="${root}/usr/bin/voicegod"
     [ -f "${voicegod}" ] || die "missing usr/bin/voicegod"
     [ -x "${voicegod}" ] || die "usr/bin/voicegod is not executable"
+    local voicego_plugin="${root}/usr/bin/voicego-plugin"
+    [ -f "${voicego_plugin}" ] || die "missing usr/bin/voicego-plugin (developer CLI)"
+    [ -x "${voicego_plugin}" ] || die "usr/bin/voicego-plugin is not executable"
 
     # --- build-info / versions ----------------------------------------------
     local info_file="${root}/usr/share/voicego/build-info.txt"
     [ -f "${info_file}" ] || die "missing usr/share/voicego/build-info.txt"
-    local info_version="" info_upx="" info_built="" info_skipped=""
+    local info_version="" info_upx="" info_built="" info_skipped="" info_src_dirty=""
     while IFS='=' read -r k v; do
         case "${k}" in
             version) info_version="${v}" ;;
             upx) info_upx="${v}" ;;
             engines_built) info_built="${v}" ;;
             engines_skipped) info_skipped="${v}" ;;
+            source_snapshot_dirty) info_src_dirty="${v}" ;;
         esac
     done < "${info_file}"
     echo "ok:   build-info: version=${info_version:-<empty>} upx=${info_upx:-<empty>} built=${info_built:-<empty>} skipped=${info_skipped:-<none>}"
+    if [ "${info_src_dirty:-0}" = "1" ]; then
+        if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
+            echo "WARN: artifact was built from a dirty working tree (source_snapshot_dirty=1; local dry-run snapshot, not a release commit)"
+        else
+            die "artifact was built from a dirty working tree (build-info source_snapshot_dirty=1); release artifacts require a clean tree"
+        fi
+    fi
+
+    # --- source snapshot (sibling of release artifacts) ---------------------
+    local snap_root="" src_snapshot="" artifact_version=""
+    artifact_version="${info_version#voicego-}"
+    artifact_version="${artifact_version#v}"
+    if [ "${RELEASE_CHECK_SOURCE}" = "1" ]; then
+        if src_snapshot="$(find_source_snapshot "${artifact}" "${info_version}")"; then
+            ensure_source_snapshot "${src_snapshot}"
+            snap_root="${SRC_LAST_ROOT}"
+        elif [ "${kind}" = "stage" ]; then
+            echo "SKIP: source snapshot (no sibling voicego-${artifact_version:-<version>}-src.tar.gz for stage directory)"
+        else
+            die "missing source snapshot voicego-${artifact_version:-<version>}-src.tar.gz next to ${artifact}; build_release.sh must produce it with the release (set RELEASE_CHECK_SOURCE=0 to check a binary group without a snapshot)"
+        fi
+    else
+        echo "WARN: source snapshot verification disabled (RELEASE_CHECK_SOURCE=0)"
+    fi
 
     local ver_out ver_line actual_version
     if ! ver_out="$(env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES \
@@ -335,6 +714,17 @@ check_one() {
         die "voicegod -version missing mod= line (debug.ReadBuildInfo): ${ver_out}"
     fi
     echo "ok:   version: ${actual_version} (Go build info readable on the release binary)"
+
+    # --- developer CLI smoke --------------------------------------------------
+    local plugin_out
+    if ! plugin_out="$(env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES \
+        -u WATCHDOG_USEC -u WATCHDOG_PID HOME="${work}/home" TMPDIR="${work}/tmp" \
+        "${voicego_plugin}" --help 2>&1)"; then
+        die "voicego-plugin --help failed: ${plugin_out}"
+    fi
+    printf '%s\n' "${plugin_out}" | grep -q 'voicego-plugin' || \
+        die "voicego-plugin --help output missing usage text"
+    echo "ok:   voicego-plugin --help works"
 
     # --- file list / engines / piper libs ------------------------------------
     local e bin missing=() present=()
@@ -374,10 +764,22 @@ check_one() {
         etc/voicego/engines/rhvoice.toml \
         etc/voicego/engines/piper.toml \
         etc/voicego/outputs/alsa.toml \
+        etc/voicego/outputs/pipewire.toml \
         usr/lib/systemd/user/voicegod.service \
         usr/lib/systemd/user/voicegod.socket \
         usr/share/doc/voicego/INSTALL.md \
         usr/share/doc/voicego/LICENSE \
+        usr/share/doc/voicego/PLUGIN_CONTRACT.md \
+        usr/share/doc/voicego/PLUGIN_DEV.md \
+        usr/share/doc/voicego/PLUGIN_SDK.md \
+        usr/share/doc/voicego/ENGINE_CONTRACT.md \
+        usr/share/doc/voicego/SPEC_V2.md \
+        usr/share/doc/voicego/examples/README.md \
+        usr/share/doc/voicego/examples/external-engine/go.mod \
+        usr/share/doc/voicego/examples/external-engine/main.go \
+        usr/share/doc/voicego/examples/external-engine/hello.toml \
+        usr/share/doc/voicego/examples/skeleton/main.go \
+        usr/share/doc/voicego/examples/http_cloud/main.go \
         usr/share/voicego/piper-models/README \
         usr/share/voicego/examples/systemd/voicegod-socket.conf; do
         [ -f "${root}/${rel}" ] || die "missing packaged file: ${rel}"
@@ -393,7 +795,50 @@ check_one() {
         [ -f "${root}/INSTALL.md" ] || die "tarball missing INSTALL.md"
         [ -f "${root}/LICENSE" ] || die "tarball missing LICENSE"
     fi
-    echo "ok:   packaged layout: configs, systemd units, docs/orca, examples, piper-models README"
+    echo "ok:   packaged layout: configs (incl. pipewire.toml), systemd units, docs/plugin docs/examples/orca, piper-models README"
+
+    # --- packaged developer example + installed voicego-plugin check ---------
+    # Build the packaged external-engine example offline against the extracted
+    # source snapshot (when verified) or this checkout (stage/opt-out) and
+    # verify the packaged developer CLI passes its black-box conformance kit on
+    # the resulting binary (no daemon, no audio, scratch TMPDIR only).
+    local go_bin="${GO_BIN}"
+    if command -v "${go_bin}" >/dev/null 2>&1 && \
+       [ -f "${root}/usr/share/doc/voicego/examples/external-engine/go.mod" ]; then
+        local ex_dir="${work}/example-ext"
+        local replace_target="${REPO}"
+        cp -a "${root}/usr/share/doc/voicego/examples/external-engine" "${ex_dir}"
+        if [ -n "${snap_root}" ]; then
+            if ! diff -r -- "${snap_root}/examples/external-engine" "${ex_dir}" >/dev/null 2>&1; then
+                die "packaged examples/external-engine differs from the source snapshot (binary artifact and source snapshot are from different trees)"
+            fi
+            replace_target="${snap_root}"
+        fi
+        sed -E -i "s|^replace voicego => .*|replace voicego => ${replace_target}|" "${ex_dir}/go.mod"
+        if ! (cd "${ex_dir}" && env -u GOFLAGS -u GO111MODULE \
+                GOPROXY=off GOSUMDB=off TMPDIR="${work}/tmp" \
+                "${go_bin}" build -mod=readonly -o "${work}/voicego-engine-hello" .); then
+            die "packaged external-engine example failed to build offline"
+        fi
+        if ! timeout 60 env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES \
+            -u WATCHDOG_USEC -u WATCHDOG_PID HOME="${work}/home" TMPDIR="${work}/tmp" \
+            "${voicego_plugin}" check "${work}/voicego-engine-hello" >/dev/null 2>&1; then
+            die "packaged voicego-plugin check failed on the external example binary"
+        fi
+        if ! timeout 60 env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES \
+            -u WATCHDOG_USEC -u WATCHDOG_PID HOME="${work}/home" TMPDIR="${work}/tmp" \
+            "${voicego_plugin}" check "${work}/voicego-engine-hello" \
+            --config "${ex_dir}/hello.toml" >/dev/null 2>&1; then
+            die "packaged voicego-plugin check --config hello.toml failed"
+        fi
+        if [ -n "${snap_root}" ]; then
+            echo "ok:   packaged example builds offline against extracted source snapshot and voicego-plugin check passes (defaults + hello.toml)"
+        else
+            echo "ok:   packaged example builds offline against this checkout and voicego-plugin check passes (defaults + hello.toml)"
+        fi
+    else
+        echo "SKIP: packaged example build/voicego-plugin check (go toolchain unavailable)"
+    fi
 
     # --- optional piper SPEAK model setup ------------------------------------
     local piper_smoke=0
@@ -429,6 +874,11 @@ check_one() {
             die "tarball install.sh per-user install failed"
         fi
         [ -x "${inst_prefix}/bin/voicegod" ] || die "install.sh did not install bin/voicegod"
+        [ -x "${inst_prefix}/bin/voicego-plugin" ] || die "install.sh did not install bin/voicego-plugin"
+        [ -f "${inst_prefix}/share/doc/voicego/PLUGIN_CONTRACT.md" ] || \
+            die "install.sh did not install plugin docs under share/doc/voicego"
+        [ -f "${inst_prefix}/share/doc/voicego/examples/README.md" ] || \
+            die "install.sh did not install example sources under share/doc/voicego/examples"
         for e in "${present[@]}"; do
             [ -x "${inst_prefix}/libexec/voicego/voicego-engine-${e}" ] || \
                 die "install.sh did not install engine ${e} under ${inst_prefix}/libexec/voicego"
@@ -468,6 +918,7 @@ check_one() {
             die "tarball install.sh --uninstall failed"
         fi
         [ ! -e "${inst_prefix}/bin/voicegod" ] || die "install.sh --uninstall left bin/voicegod"
+        [ ! -e "${inst_prefix}/bin/voicego-plugin" ] || die "install.sh --uninstall left bin/voicego-plugin"
         [ ! -e "${inst_units}/voicegod.service" ] || die "install.sh --uninstall left voicegod.service"
         [ -f "${inst_config}/voicego.toml" ] || die "install.sh --uninstall removed config without --purge-config"
         if ! timeout 120 "${inst_env[@]}" "${root}/install.sh" --uninstall --purge-config \
@@ -499,7 +950,8 @@ check_one() {
                 die "engine ${e} is not UPX-packed (upx -t failed)"
         done
         env -u UPX upx -t "${voicegod}" >/dev/null 2>&1 || die "voicegod is not UPX-packed (upx -t failed)"
-        echo "ok:   UPX packed: voicegod + ${#present[@]} engine binaries pass upx -t"
+        env -u UPX upx -t "${voicego_plugin}" >/dev/null 2>&1 || die "voicego-plugin is not UPX-packed (upx -t failed)"
+        echo "ok:   UPX packed: voicegod + voicego-plugin + ${#present[@]} engine binaries pass upx -t"
     else
         if [ "${upx_forced}" = "1" ] && [ "${info_upx:-}" = "1" ]; then
             echo "SKIP: UPX check (UPX_CHECK=0 forced off; artifact says upx=1)"
@@ -787,35 +1239,7 @@ PY
     echo "ok:   isolated daemon shut down cleanly (no lingering plugin processes)"
 
     # --- checksums -----------------------------------------------------------
-    if [ -f "${artifact}" ]; then
-        local artifact_dir base hash sha_file sums existing tmp
-        artifact_dir="$(cd "$(dirname "${artifact}")" && pwd)"
-        base="$(basename "${artifact}")"
-        hash="$(sha256sum "${artifact}" | awk '{print $1}')"
-        sha_file="${artifact}.sha256"
-        if [ -f "${sha_file}" ]; then
-            existing="$(awk '{print $1}' "${sha_file}" | head -n 1)"
-            [ "${existing}" = "${hash}" ] || die "checksum mismatch in ${sha_file}: ${existing} != ${hash}"
-        else
-            tmp="${sha_file}.tmp.$$"
-            printf '%s  %s\n' "${hash}" "${base}" > "${tmp}"
-            mv -- "${tmp}" "${sha_file}"
-        fi
-        sums="${artifact_dir}/SHA256SUMS"
-        if [ -f "${sums}" ]; then
-            existing="$(awk -v f="${base}" '$2==f {print $1}' "${sums}" | head -n 1)"
-            if [ -n "${existing}" ]; then
-                [ "${existing}" = "${hash}" ] || die "checksum mismatch in ${sums} for ${base}: ${existing} != ${hash}"
-            else
-                tmp="${sums}.tmp.$$"
-                (grep -vE "[[:space:]]${base}$" "${sums}" || true; printf '%s  %s\n' "${hash}" "${base}") | LC_ALL=C sort -k2 > "${tmp}"
-                mv -- "${tmp}" "${sums}"
-            fi
-        else
-            printf '%s  %s\n' "${hash}" "${base}" > "${sums}"
-        fi
-        echo "ok:   sha256 ${hash}  ${base}"
-    fi
+    check_checksums "${artifact}"
     if [ "${KEEP}" = "1" ]; then
         echo "note: kept release-check prefix: ${work}" >&2
     else
