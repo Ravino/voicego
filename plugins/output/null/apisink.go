@@ -13,7 +13,9 @@ import (
 	apisink "voicego/pkg/api/sink"
 )
 
-// APIPlugin is the pkg/api/sink.Plugin form of the null sink.
+// APIPlugin is the pkg/api/sink.Plugin form of the null sink. It also
+// implements the optional PauseController extension as a no-op so the host
+// pause/resume path is exercised without audio hardware.
 type APIPlugin struct {
 	achieved apisink.AchievedParams
 }
@@ -25,7 +27,7 @@ func NewAPIPlugin() *APIPlugin { return &APIPlugin{} }
 func (p *APIPlugin) Info() apisink.Info {
 	return apisink.Info{
 		Name:     sinkName,
-		Caps:     apisink.Caps{StreamConfigurable: true},
+		Caps:     apisink.Caps{StreamConfigurable: true, Pausable: true},
 		Achieved: p.achieved,
 	}
 }
@@ -34,8 +36,10 @@ func (p *APIPlugin) Info() apisink.Info {
 // discards PCM, so it trivially accepts any per-chunk rate.
 func (p *APIPlugin) SupportsStreamConfigurable() bool { return true }
 
-// Open implements pkg/api/sink.Plugin. It accepts any format and records the
-// requested geometry verbatim as the achieved geometry.
+// Open implements pkg/api/sink.Plugin. It accepts both v1.2 formats (S16LE and
+// F32LE, discarding the bytes without conversion) as well as any other
+// geometry, and records the requested geometry verbatim as the achieved
+// geometry.
 func (p *APIPlugin) Open(_ context.Context, cfg apisink.Config) error {
 	p.achieved = apisink.AchievedParams{
 		SampleRate: cfg.Format.SampleRate,
@@ -54,7 +58,16 @@ func (p *APIPlugin) Drain(context.Context) error { return nil }
 // no in-flight buffer to discard.
 func (p *APIPlugin) Cancel(context.Context) error { return nil }
 
+// Pause implements the optional pkg/api/sink.PauseController extension as a
+// no-op: the null sink has no playback clock or queued audio to freeze.
+func (p *APIPlugin) Pause(context.Context) error { return nil }
+
+// Resume implements the optional pkg/api/sink.PauseController extension as a
+// no-op, matching Pause.
+func (p *APIPlugin) Resume(context.Context) error { return nil }
+
 // Close implements pkg/api/sink.Plugin (idempotent no-op).
 func (p *APIPlugin) Close() error { return nil }
 
 var _ apisink.Plugin = (*APIPlugin)(nil)
+var _ apisink.PauseController = (*APIPlugin)(nil)
