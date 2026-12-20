@@ -1,9 +1,13 @@
 # Engine Contract (voicego v2)
 
 How to write a new voicego engine plugin. This is the implementer-facing
-companion to `SPEC_V2.md` §1–§4 (the wire spec) and `PLUGIN_SDK.md` (the Go
-SDK that does the boilerplate for you). The four shipped plugins are the
-reference implementations; this doc names the pattern each one demonstrates.
+overview; the **normative** public contract for third-party engines is
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) (protocol MAJOR 1 / MINOR 2 frozen,
+compatibility, error taxonomy, trust model) and the practical build guide is
+[`PLUGIN_DEV.md`](PLUGIN_DEV.md). This document is the companion to
+`SPEC_V2.md` §1–§4 (the wire spec) and `PLUGIN_SDK.md` (the Go SDK that does
+the boilerplate for you). The four shipped plugins are the reference
+implementations; this doc names the pattern each one demonstrates.
 
 The contract is `pkg/api/engine/v1/engine.proto`. Read it. This document does
 NOT restate every field — it says how to USE them.
@@ -20,10 +24,25 @@ A `voicego-engine-<name>` binary that:
    `pkg/api/engine/v1/version.go`: `MagicCookieKey=VOICEGO_ENGINE_PLUGIN`,
    `MagicCookieValue=voicego-engine-v1-9f3c7a21`).
 3. Reads its OWN config from the path in env var `VOICEGO_PLUGIN_CONFIG`
-   BEFORE completing the handshake (SPEC_V2 §4.6, D-V2-4). `voicegod` never
-   parses this file.
-4. Lives in `/usr/libexec/voicego/voicego-engine-<name>` (FHS), or in a
-   directory `voicegod` is configured to search (CONFIG.md `[engines].plugin_dir`).
+   BEFORE completing the handshake (SPEC_V2 §4.6, D-V2-4) when the operator
+   set `[[engines.engine]].config`. The config entry is optional: when it is
+   empty the host omits `VOICEGO_PLUGIN_CONFIG` and the plugin uses built-in
+   defaults. `voicegod` never parses this file.
+4. Is discovered on the ordered search path: optional `[engines].plugin_dir`
+   (prepended), per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
+   `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, then
+   `/usr/libexec/voicego`. `EngineInfo.Name` must equal the binary suffix
+   `voicego-engine-<name>` (charset `[A-Za-z0-9][A-Za-z0-9._-]*`).
+
+The binary and its resolved parent directory must not be group- or
+world-writable (`mode & 0o022 == 0`); unsafe candidates are excluded at boot
+and are an ERROR in `voicegod --lint`. Only explicitly enabled
+`[[engines.engine]]` entries are spawned; discovered unconfigured binaries are
+never executed automatically.
+
+Trust model: engine plugins are trusted native code running as the daemon's
+user. There is no sandbox in v2.2; the magic cookie is a handshake guard, not
+authentication. See `PLUGIN_CONTRACT.md` §5.
 
 `voicegod` links no TTS library. The plugin binary is the only thing that
 links the synthesis lib. `make verify-ldd` enforces this — adding a new engine
@@ -41,15 +60,18 @@ client; the plugin is the server.
 | `GetInfo` | Once, at handshake (cached) | `EngineInfo` — identity, versions, capabilities, default PCM format |
 | `ListLanguages` | Once, at boot cascade (cached) | BCP-47 language codes the engine supports |
 | `ListVoices` | Once per language at boot cascade (cached) | Per-language voice list (scan-authoritative) |
-| `Validate` | Once at boot cascade (eager) or first spawn (lazy) | `valid=true/false` + reason — confirms the engine can actually synthesize |
-| `Synthesize` | Per SPEAK (the hot-path server-stream) | Stream of `AudioChunk` until EOF or non-OK status |
-| `Cancel` | Best-effort on STOP for engines advertising `supports_cancel` | `accepted=true/false` |
-| `Shutdown` | Once at voicegod shutdown | Empty; release the synth lib (`espeak_Terminate`, free onnx session, etc.) |
+| `Validate` | Once at spawn cascade (eager boot or first lazy spawn) | `valid=true/false` + reason — confirms the engine can actually synthesize |
+| `Synthesize` | Per SPEAK plus one eager-boot warmup (discarded) | Stream of `AudioChunk` until EOF or non-OK status |
+| `Cancel` | Best-effort (500 ms fire-and-forget) on STOP/CANCEL, pre-begin pause-abort, and stream failure — **always callable** | `accepted=true/false` (advisory) |
+| `Shutdown` | Once at voicegod shutdown (3 s bounded) | Empty; release the synth lib (`espeak_Terminate`, free onnx session, etc.) |
 
 The catalog RPCs (`GetInfo`, `ListLanguages`, `ListVoices`, `Validate`) are
-called ONCE at boot and cached for the plugin's process lifetime
+called ONCE at spawn and cached for the plugin's process lifetime
 (SPEC_V2 §7.6). Don't make them expensive — they run before the engine serves
-any synth.
+any synth. An eager engine then receives one warmup `Synthesize(Text="warmup",
+Voice="")` whose PCM is discarded; a warmup failure logs WARN and leaves the
+engine READY, so the plugin must tolerate it. Respawned engines are not
+re-warmed.
 
 ---
 
@@ -110,8 +132,20 @@ emits SSIP `700 INDEX_MARK <name>` for each `IndexMark` in stream order,
 AFTER the chunk's PCM was handed to the sink (`internal/dispatch/triple.go`
 `streamChunks`).
 
-A well-behaved engine emits a CONSTANT rate per utterance. Mid-utterance
-rate change is treated by the host as a synth failure (SPEC_V2 §1.5).
+**Strict v1.2 PCM rules (ADR-0007 §2.5).** A non-empty PCM chunk MUST carry
+`format` in `{PCM_S16LE, PCM_F32LE}`, `channels == 1` (mono only; stereo is out
+of contract), `sample_rate > 0`, and a frame-aligned length (a multiple of 2
+bytes for S16LE or 4 for F32LE). One `Synthesize` call emits one constant
+`(sample_rate, channels, format)`; a mid-utterance change is a synth failure.
+Event-only chunks (`len(pcm) == 0`) may carry zero format fields. Unknown enum
+values are never coerced to S16LE. The host validates every chunk before the
+sink (post-admission failure: text `703`, binary id-carrying `502`), and the
+SDK rejects invalid writes and mid-utterance changes before the wire. ALSA and
+JACK accept mono S16LE and mono F32LE; in v1.2 they normalise F32LE to their
+internal S16LE pipeline (NaN/Inf → 0, clamp, round, no dithering), so `achieved`
+remains the device S16LE format. Host prewarm opens at the default engine's
+advertised `DefaultFormat` (S16LE or F32LE) when mono; only unknown/non-mono
+formats skip prewarm.
 
 ---
 
@@ -153,12 +187,20 @@ mechanism is identical — HTTP/2 windows are the throttle.
    `Synthesize` promptly when `ctx.Err() != nil`. This is the host's
    guaranteed stop; it does not require `Capabilities.SupportsCancel`.
 
-2. **`Cancel(utterance_id)` RPC (capability-gated).** For engines that have
-   a native cancel (`espeak_Cancel`, `RHVoice_cancel`), advertise
-   `Capabilities.SupportsCancel = true` and implement `Cancel`. The host
-   sends `Cancel(utterance_id)` FIRST, then cancels the stream context.
-   This lets the native lib flush quickly; the context cancel is the
-   fallback that always works.
+2. **`Cancel(utterance_id)` RPC (always callable, best-effort).** The host
+   issues `Cancel(utterance_id)` fire-and-forget with a 500 ms timeout on
+   STOP/CANCEL, on a pre-begin pause-abort, and best-effort on stream
+   failure/wedge — for **every** engine, regardless of
+   `Capabilities.SupportsCancel`. `Cancel` is not gated; a plugin must always
+   answer safely, returning `accepted=false` for an unknown, finished or
+   already-cancelled utterance. For engines with a native cancel
+   (`espeak_Cancel`, `RHVoice_cancel`), `supports_cancel = true` advertises
+   that the native path can flush quickly; otherwise `accepted=false` and the
+   stream-context cancel stops the synth.
+
+Utterance IDs are opaque, attempt-unique host strings
+(`u-<client>-<msg>-<attempt>`); the same ID is used for a `Synthesize` call
+and its matching `Cancel`. Do not parse them or assume reuse.
 
 **Generation guard.** Every shipped plugin guards `Cancel` against a stale
 utterance: a Cancel arriving AFTER the synth has already completed for that
@@ -167,9 +209,11 @@ Cancel can interrupt a SUBSEQUENT synth on the same engine. Read the
 serializer + `genCount` pattern in `cmd/voicego-engine-rhvoice/engine.go`
 or `cmd/voicego-engine-piper/engine.go`.
 
-If your engine has no native cancel, advertise `SupportsCancel = false` and
-omit `Cancel`. The SDK + host fall back to stream-context cancel only —
-which is enough.
+The SDK's `Adapt` maps `context.Canceled` → gRPC `Canceled` and
+`context.DeadlineExceeded` → `DeadlineExceeded`, preserves existing status
+errors and truncates error messages to ≤ 1024 bytes. The host maps a
+`Canceled` status (or local cancellation) to terminal `703`; any other status
+is a post-admission failure (text `703`, binary id-carrying `502`).
 
 ---
 
@@ -178,10 +222,11 @@ which is enough.
 `Capabilities.ReentrantSynthesis`:
 
 - `true` — your engine is safe under concurrent `Synthesize` streams. The
-  host may run >1 stream concurrently against this plugin.
+  host may run >1 stream concurrently against this plugin, but today it may
+  also serialize per engine; do not assume concurrency.
 - `false` — your engine is process-shared (typical for a library with
-  global state: `libespeak`, `libespeak-ng`). The HOST serialises
-  Synthesize across triples for this plugin.
+  global state: `libespeak`, `libespeak-ng`). The host serializes
+  `Synthesize` per engine; a non-reentrant plugin is always safe.
 
 But: even when `ReentrantSynthesis=false`, **the SDK does NOT serialise
 inside the plugin process**. Adapt() simply forwards each gRPC call to your
@@ -217,11 +262,35 @@ plugin's process lifetime. Therefore:
   the `.onnx` filename stem (the wire voice id).
 
 **Wire voice code = engine-local id.** It is what voicegod forwards in
-`SynthRequest.voice`. Pick something stable: espeak-ng uses its native voice
-names (`en-us`, `en-gb`, `ru`); piper uses the `.onnx` filename stem
-(`en_US-amy-low`); rhvoice uses the per-voice display name (`Aleksandr`,
-`Irina`); classic espeak uses ITS native names (`default` for English,
-`russian` for Russian — NOT espeak-ng's `en`/`Russian`).
+`SynthRequest.voice`. Pick something stable: espeak-ng uses its 1.52 catalogue
+display names (`English (America)`, `Russian`) and variant names (`Alex`),
+with canonical BCP-47 language tags (`en-US`, `en-GB`, `ru`); piper uses the
+`.onnx` filename stem (`en_US-amy-low`); rhvoice uses the per-voice display
+name (`Aleksandr`, `Irina`); classic espeak uses ITS native names (`default`
+for English, `russian` for Russian — NOT espeak-ng's display names).
+
+**Catalog rules (v1.2, enforced by `--lint` and `enginetest`).**
+`ListLanguages` returns canonical non-empty BCP-47 tags, unique after
+normalization (`pkg/api/types.NormalizeLanguageTag`). `ListVoices` names are
+non-empty, unique per engine and contain no whitespace or control characters;
+voice `language` matches a declared language (`MatchLanguage`); `variant` has
+no tabs/newlines; `gender` is `male`, `female` or empty; `sample_rate` is
+advisory. `EngineInfo.default_voice` / `default_language` must exist in the
+plugin's own catalog when non-empty. Public BCP-47 helpers live in
+`voicego/pkg/api/types`; plugins outside the repository must not import
+`voicego/internal/types`. The host tolerates malformed catalog entries at
+runtime (first-wins) but lint/`enginetest` report them as contract violations.
+
+**Error and trust summary.** Handshake/control-plane failures, a `Validate`
+error or `valid=false`, a name mismatch or a protocol MAJOR mismatch exclude
+the engine (boot-fatal under `validate = "strict"`). `Synthesize` errors and
+PCM/data violations are post-admission failures: text sessions receive a
+terminal `703 CANCELED` event, binary sessions an id-carrying `502 ERR
+INTERNAL`; a SPEAK to a DEAD engine gets `503 ERR ENGINE_DEAD` on binary
+framing. First-chunk (12 s) and inter-chunk (3 s) host watchdogs cancel and
+restart a wedged engine; they are suspended while the host has paused playback
+(ADR-0008). The full tables are in `PLUGIN_CONTRACT.md` §3.6. Plugins are
+trusted native code with no sandbox; never put secrets in errors.
 
 ---
 
@@ -257,6 +326,17 @@ the client explicitly requested a value: non-empty `punctuation` (including
 `""` until the client issues `SET PUNCTUATION` so plugin TOML `punctuation` and
 `capitals` remain operator defaults; an explicit SET including `none` overrides
 them. Engine mode caches advance only after a successful setter call.
+
+**Capability bits are advisory (ADR-0007 §1.2 rule 7).** The host ignores
+unknown bits and never gates a request on them: `Cancel` is called best-effort
+for every engine regardless of `supports_cancel` (stream-context cancel is the
+guaranteed stop); `SynthRequest.ssml` and the requested parameter fields are
+forwarded even when `supports_ssml`/the `supports_*` bits are false (the plugin
+must tolerate them by treating SSML as plain text or ignoring unsupported
+parameters); and `reentrant_synthesis`/`sharing_mode` are future-scheduling
+declarations — the host may serialise `Synthesize` per engine either way. The
+only host-side use of a capability bit is `supports_voice_type` (with minor
+≥ 2) to skip host voice-name substitution for `VOICE_TYPE`.
 
 Reference engine behaviour:
 
@@ -327,6 +407,8 @@ numbers it produces are the honest first-chunk latencies in `ENGINES.md`.
 | Topic | File |
 |---|---|
 | The wire proto (canonical) | `pkg/api/engine/v1/engine.proto` |
+| Normative plugin contract | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) |
+| Developer guide and tooling | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
 | Wire+lifecycle spec | `docs/SPEC_V2.md` |
 | Architecture rationale | `docs/ARCHITECTURE_V2.md` |
 | Go SDK surface | `docs/PLUGIN_SDK.md` |
