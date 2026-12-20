@@ -103,6 +103,18 @@ func (a routerAdapter) RestartOnWedge(engine string) {
 	}
 }
 
+// ClientAlive implements dispatch.StreamHealth: reports whether the wrapped
+// enginehost client is still the supervisor's current live client for engine.
+// A crashed/restarted engine has nil or a different client pointer (ADR-0008
+// §2.4 crash-while-paused path).
+func (a routerAdapter) ClientAlive(engine string, client dispatch.SynthClient) bool {
+	ca, ok := client.(clientAdapter)
+	if !ok {
+		return true
+	}
+	return a.sup.ClientAlive(engine, ca.c)
+}
+
 // clientAdapter wraps *enginehost.Client so its Synthesize returns a
 // dispatch.SynthStream.
 type clientAdapter struct{ c *enginehost.Client }
