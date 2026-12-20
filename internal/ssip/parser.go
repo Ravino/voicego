@@ -18,6 +18,12 @@ var ErrConnClosed = errors.New("ssip: connection closed")
 // rejection).
 var ErrLineTooLong = errors.New("ssip: line exceeds max frame size")
 
+// ErrDataTooLarge is returned by ReadData when a text-mode SPEAK data block's
+// total decoded size exceeds the configured max data bytes. Like
+// ErrLineTooLong the stream position is inside a data block, so the caller
+// logs and closes the connection rather than resynchronising.
+var ErrDataTooLarge = errors.New("ssip: data block exceeds max data bytes")
+
 // Reader reads SSIP commands. Command lines are terminated by CRLF. SPEAK data
 // blocks are terminated by a line containing a single ".". Lines inside the
 // data block whose first byte is "." have one leading "." stripped (dot-stuff
@@ -32,6 +38,11 @@ type Reader struct {
 	// 0 preserves the legacy single-ReadSlice behaviour: a line longer than
 	// the bufio buffer surfaces bufio.ErrBufferFull.
 	maxLine int
+	// maxData is the maximum total decoded size (bytes) of one SPEAK data
+	// block returned by ReadData, including embedded newlines inserted between
+	// lines and after dot-unstuffing. <=0 disables the separate total cap (the
+	// per-line maxLine bound still applies).
+	maxData int
 }
 
 // NewReader wraps a bufio.Reader with SSIP framing. A line longer than the
@@ -45,6 +56,15 @@ func NewReader(br *bufio.Reader) *Reader { return &Reader{br: br} }
 // NewReader behaviour.
 func NewReaderLimited(br *bufio.Reader, maxLine int) *Reader {
 	return &Reader{br: br, maxLine: maxLine}
+}
+
+// NewReaderLimitedWithMaxData is NewReaderLimited plus a total bound (in
+// bytes) on a decoded SPEAK data block read by ReadData. maxData <= 0 leaves
+// the total unbounded (only the per-line maxLine cap applies). The session
+// uses this with [ssip.limits].max_data_bytes so a multi-line text SPEAK body
+// cannot grow the daemon's memory without bound.
+func NewReaderLimitedWithMaxData(br *bufio.Reader, maxLine, maxData int) *Reader {
+	return &Reader{br: br, maxLine: maxLine, maxData: maxData}
 }
 
 // trimLineEnd returns the length of b after trimming trailing CR/LF bytes.
@@ -129,10 +149,13 @@ func (r *Reader) ReadCommand() (string, error) {
 
 // ReadData reads a SPEAK data block (lines until a single "."). Returns the
 // decoded UTF-8 text (dot-stuffing removed). Returns ErrConnClosed on a clean
-// EOF boundary before the terminating ".".
+// EOF boundary before the terminating ".". When the Reader has a total
+// maxData bound and the decoded block would exceed it, returns
+// ErrDataTooLarge before appending the over-cap line.
 func (r *Reader) ReadData() (string, error) {
 	var sb strings.Builder
 	first := true
+	total := 0
 	for {
 		line, err := r.readRawLine()
 		if err != nil {
@@ -149,10 +172,18 @@ func (r *Reader) ReadData() (string, error) {
 		if len(trimmed) > 0 && trimmed[0] == '.' {
 			trimmed = trimmed[1:]
 		}
+		add := len(trimmed)
+		if !first {
+			add++ // the '\n' separator inserted between lines
+		}
+		if r.maxData > 0 && total+add > r.maxData {
+			return "", ErrDataTooLarge
+		}
 		if !first {
 			sb.WriteByte('\n')
 		}
 		sb.Write(trimmed)
+		total += add
 		first = false
 	}
 }
