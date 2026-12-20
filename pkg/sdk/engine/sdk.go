@@ -75,8 +75,11 @@ type options struct {
 type Option func(*options)
 
 // WithLogger sets the slog.Logger the SDK uses for its own diagnostics. If
-// unset, the SDK logs to stderr via a default text handler (go-plugin captures
-// the plugin's stderr and forwards it to the host, SPEC_V2 §4.2).
+// unset, the SDK uses LoggerFromEnv("") (honouring VOICEGO_PLUGIN_LOG_LEVEL /
+// VOICEGO_PLUGIN_LOG_FORMAT, defaulting to info/text on stderr captured at call
+// time — before Serve, because go-plugin's server redirects os.Stderr). The
+// host supervisor owns the child's stderr pipe and relays those lines into
+// host slog (SPEC_V2 §4.2).
 func WithLogger(l *slog.Logger) Option {
 	return func(o *options) {
 		if l != nil {
@@ -140,7 +143,7 @@ func ConfigBytes() ([]byte, error) {
 }
 
 func defaultLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return LoggerFromEnv("")
 }
 
 // Serve runs the engine plugin server (SPEC_V2 §4.5). It blocks until the
@@ -168,6 +171,10 @@ func Serve(impl enginev1.EngineServiceServer, opts ...Option) {
 	for _, fn := range opts {
 		fn(o)
 	}
+
+	o.logger.Debug("engine plugin serving",
+		"standalone", o.standalone,
+		"sdk_version", Version)
 
 	// Inject the Serve logger into an Adapt wrapper so recovered RPC panics are
 	// logged through the configured logger.
