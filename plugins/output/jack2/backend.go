@@ -55,6 +55,14 @@ type jackHandle interface {
 	// sees a consistent view.
 	setActive(active bool)
 
+	// setPaused toggles the RT callback's paused gate (ADR-0008 §2.4).
+	// true: the next process callback zeros both output ports and returns 0
+	// without reading/advancing the ringbuffer or counting an underrun, so
+	// queued audio and the read pointer are frozen for sample-exact resume.
+	// false: the callback resumes reading from the same read pointer. Called
+	// only from the writer goroutine; the real backend stores an atomic.
+	setPaused(paused bool)
+
 	// prefillSilence writes frames of interleaved stereo float32 zero
 	// samples into the ringbuffer and returns the number of stereo
 	// frames actually written (may be < frames if the ring is near
