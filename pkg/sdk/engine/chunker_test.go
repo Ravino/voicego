@@ -3,6 +3,7 @@ package engine
 import (
 	"crypto/sha512"
 	"encoding/hex"
+	"strings"
 	"testing"
 
 	enginev1 "voicego/pkg/api/engine/v1"
@@ -252,40 +253,39 @@ func TestChunkerMarkOrdering(t *testing.T) {
 	}
 }
 
-func TestChunkerFormatChangeFlushes(t *testing.T) {
+func TestChunkerFormatChangeRejected(t *testing.T) {
 	t.Parallel()
-	// A format change flushes the pending buffer under the OLD format first
-	// (each wire chunk is single-format, §2.1).
-	out, err := collect(func(c *chunker) error {
-		if err := c.writePCM(make([]byte, 4), 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
-			return err
-		}
-		// switch to f32le at a new rate
-		if err := c.writePCM(make([]byte, 4), 16000, 1, enginev1.PCMFormat_PCM_F32LE); err != nil {
-			return err
-		}
-		return c.close()
+	// ADR-0007 §2.5: one Synthesize call emits one constant
+	// (sample_rate, channels, format); a change is a synth failure and must be
+	// rejected before any chunk under the new format reaches the wire.
+	target := chunkByteSize(22050, 1, enginev1.PCMFormat_PCM_S16LE)
+	var out []*enginev1.AudioChunk
+	c := newChunker(func(ch *enginev1.AudioChunk) error {
+		out = append(out, ch)
+		return nil
 	})
-	if err != nil {
+	if err := c.writePCM(make([]byte, 2), 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 		t.Fatal(err)
 	}
-	var sawS16, sawF32 bool
-	for _, ch := range out {
-		switch ch.GetFormat() {
-		case enginev1.PCMFormat_PCM_S16LE:
-			sawS16 = true
-			if ch.GetSampleRate() != 22050 {
-				t.Errorf("s16 chunk rate = %d, want 22050", ch.GetSampleRate())
-			}
-		case enginev1.PCMFormat_PCM_F32LE:
-			sawF32 = true
-			if ch.GetSampleRate() != 16000 {
-				t.Errorf("f32 chunk rate = %d, want 16000", ch.GetSampleRate())
-			}
-		}
+	// Leave a pending remainder under the old format, then switch.
+	if err := c.writePCM(make([]byte, target+2), 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+		t.Fatal(err)
 	}
-	if !sawS16 || !sawF32 {
-		t.Errorf("want both formats emitted, sawS16=%v sawF32=%v", sawS16, sawF32)
+	err := c.writePCM(make([]byte, 4), 16000, 1, enginev1.PCMFormat_PCM_F32LE)
+	if err == nil || !strings.Contains(err.Error(), "changed mid-utterance") {
+		t.Fatalf("format change err = %v, want mid-utterance rejection", err)
+	}
+	// Subsequent writes with the new format are rejected too.
+	if err := c.writePCM(make([]byte, 4), 22050, 1, enginev1.PCMFormat_PCM_F32LE); err == nil {
+		t.Fatal("format-only change should be rejected")
+	}
+	if err := c.close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range out {
+		if ch.GetFormat() != enginev1.PCMFormat_PCM_S16LE || ch.GetSampleRate() != 22050 {
+			t.Fatalf("chunk escaped with format %d rate %d", ch.GetFormat(), ch.GetSampleRate())
+		}
 	}
 }
 
@@ -304,7 +304,7 @@ func TestChunkerContiguityAcrossSlices(t *testing.T) {
 	if target <= 0 {
 		t.Fatalf("bad target %d", target)
 	}
-	const total = 7*882 + 113 // 7 full target slices + small tail
+	const total = 7*882 + 114 // 7 full target slices + even small tail
 	src := make([]byte, total)
 	for i := range src {
 		src[i] = byte(i * 31)
@@ -321,8 +321,8 @@ func TestChunkerContiguityAcrossSlices(t *testing.T) {
 	}
 	// Many small writes (engine-style trickle).
 	slicedOut, err := collect(func(c *chunker) error {
-		for off := 0; off < len(src); off += 37 {
-			end := off + 37
+		for off := 0; off < len(src); off += 36 {
+			end := off + 36
 			if end > len(src) {
 				end = len(src)
 			}
@@ -364,29 +364,20 @@ func TestChunkByteSizeDegenerate(t *testing.T) {
 	}
 }
 
-// TestChunkerDegenerateFormatFlushesAll: when the target is 0 (e.g. zero
-// sample rate), the chunker falls back to flushing every WritePCM whole.
-// This existing path must keep working after the first-chunk fix.
-func TestChunkerDegenerateFormatFlushesAll(t *testing.T) {
+// TestChunkerRejectsZeroRate: strict v1.2 validation rejects sample_rate=0
+// (ADR-0007 §2.5) instead of falling back to a flush-all degenerate mode.
+func TestChunkerRejectsZeroRate(t *testing.T) {
 	t.Parallel()
 	out, err := collect(func(c *chunker) error {
 		if err := c.writePCM(make([]byte, 16), 0, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 			return err
 		}
-		if err := c.writePCM(make([]byte, 16), 0, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
-			return err
-		}
-		return c.close()
+		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "sample rate") {
+		t.Fatalf("zero-rate write err = %v, want sample-rate rejection", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("degenerate format: want 2 flush-all chunks, got %d", len(out))
-	}
-	for i, ch := range out {
-		if got := len(ch.GetPcm()); got != 16 {
-			t.Errorf("chunk %d pcm = %d bytes, want 16 (flush-all)", i, got)
-		}
+	if len(out) != 0 {
+		t.Fatalf("zero-rate write emitted %d chunks, want 0", len(out))
 	}
 }
