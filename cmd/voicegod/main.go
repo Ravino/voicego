@@ -32,6 +32,7 @@ import (
 	"runtime"
 	runtimepprof "runtime/pprof"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -1493,15 +1494,16 @@ func writeMetricsDump(w io.Writer, disp *dispatch.Dispatcher, sup *enginehost.Su
 }
 
 // parseLogLevel maps the [server].log_level string to a slog.Level.
-// Unknown values default to Info — operators who typo a level still get
-// a working server with reasonable verbosity.
+// Matching is case-insensitive and trims surrounding whitespace. Unknown
+// values default to Info — operators who typo a level still get a working
+// server with reasonable verbosity (the same fallback the plugin env uses).
 func parseLogLevel(s string) slog.Level {
-	switch s {
-	case "debug", "DEBUG":
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
 		return slog.LevelDebug
-	case "warn", "WARN", "warning", "WARNING":
+	case "warn", "warning":
 		return slog.LevelWarn
-	case "error", "ERROR":
+	case "error":
 		return slog.LevelError
 	}
 	return slog.LevelInfo
