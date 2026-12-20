@@ -8,15 +8,18 @@ clients. The server-side SSIP conformance wave implemented the C-1, C-3, C-6,
 C-7 and G1/G8/G10/G11/G12/G14 host items; G2–G6 and G13 are implemented over
 engine ProtocolMinor 2 (§7, §7.1); and the v2.2 release implements behavioural
 `PAUSE`/`RESUME` with `704`/`705` events (ADR-0008, §3) plus the plugin
-contract 1.2 / F32LE / prewarm changes (§7.2). Remaining follow-ups are G7
-(`BLOCK` grouping / `332` in-block error gating, deferred to v2.3 per
+contract 1.2 / F32LE / prewarm changes (§7.2); and the v2.3 wave adds the
+text `SPEAK` body cap, catalog/reply metadata sanitization and mTLS revocation
+close semantics without changing SSIP reply codes. Remaining follow-ups are
+G7 (`BLOCK` grouping / `332` in-block error gating, deferred after v2.3 per
 ADR-0009) and full `HISTORY` (`380`/`299`; only `HISTORY GET CLIENT_ID` is
 implemented).
 
 Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
 `src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-20 (v2.2 PAUSE/RESUME, BLOCK deferral, HISTORY minimal,
-plugin/F32LE/prewarm notes).
+Last reviewed: 2026-12-21 (v2.3 text-SPEAK `max_data_bytes` cap,
+catalog/reply metadata sanitization, mTLS revocation close without in-band
+`402`, sink routing/`auto` not on the wire).
 
 ## 1. Reply-code profiles (C-1)
 
@@ -249,12 +252,33 @@ classification controls drop accounting and failure policy, not wire order:
   (and non-terminal events). A drop on a full channel is counted/logged
   (`WritesDropped`) and does not close the session.
 
-### Index-mark sanitization
+### Index-mark and catalog-metadata sanitization
 Engine-provided index-mark names in `700` events are capped at 256 runes and
 every CR, LF, TAB or C0 control (rune value < 0x20) is replaced with a
 space; invalid UTF-8 is replaced with U+FFFD before
-sanitization. This prevents a misbehaving engine from breaking line framing or
+sanitization. Since v2.3 the same bounds apply to every engine/catalog
+metadata field rendered into replies (`LIST OUTPUT_MODULES`,
+`LIST SYNTHESIS_VOICES`, `LIST LANGUAGES`, `X-ENGINES`,
+`X-CAPABILITIES`, `X-LANGUAGES`, `X-VOICES`, and known-engine/language hints):
+each field is capped at 256 runes with invalid UTF-8 replaced by U+FFFD and
+CR/LF/C0 controls (including TAB) replaced by spaces. The SSIP writer also
+sanitizes every reply and event line as defence in depth, preserving TAB as
+the `LIST SYNTHESIS_VOICES` field separator and not truncating static replies
+(such as `HELP`). Engine names in root config and discovery are stricter:
+ASCII `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes. This prevents a
+misbehaving engine or third-party catalog from breaking line framing or
 injecting a forged SSIP frame.
+
+### Text SPEAK data-body cap (`max_data_bytes`, v2.3)
+A text-framed `SPEAK` data block is capped in total decoded size by
+`[ssip.limits].max_data_bytes` (default 4 MiB; when unset, at least
+`max_frame_size`; ceiling 16 MiB). The decoded size counts dot-unstuffed bytes
+plus the newline inserted between lines. When a block would exceed the cap,
+the server does not buffer further, logs a WARN (`SPEAK data exceeds
+max_data_bytes, closing`), and closes the connection; it does not reply with a
+new code or resynchronize, because the session is mid-data-block. Binary-framed
+data is bounded by `max_frame_size` (validation enforces
+`max_data_bytes >= max_frame_size`).
 
 ### Empty SPEAK payload
 A zero-byte SPEAK data block (text `.`-terminated empty payload or binary
@@ -385,10 +409,10 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   host voice-name substitution only when the plugin advertises minor >= 2 and
   `Capabilities.supports_voice_type`; otherwise the host applies the
   language/default voice tier. Per-engine behaviour is in §7.1 below.
-- `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`) in v2.2: no
+- `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`): no
   `330`/`331`/`332`, no `GroupID`, and no group-aware equal-priority
-  preemption. Full BLOCK grouping is deferred to v2.3 (ADR-0009; target
-  contract recorded there).
+  preemption. Full BLOCK grouping remains deferred after v2.3 (ADR-0009;
+  target contract recorded there, tracked in `docs/ROADMAP.md`).
 - Full `HISTORY` (`GET LAST`, client/message lists, sorting, cursors) remains
   unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is supported.
 - Behavioural `PAUSE`/`RESUME` is implemented (see §3), including the documented
@@ -400,6 +424,17 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   cancel-drains-queue `CANCEL` and per-module sink ownership follow
   `docs/adr/0002-bounded-priority-queue.md` (amended) and
   `docs/adr/0001-output-sink-ownership.md`.
+- **mTLS revocation close (v2.3):** evicting a revoked live session aborts the
+  transport connection asynchronously and writes no in-band SSIP message (no
+  raw `402 ERR CERTIFICATE REVOKED` line). Clients must treat connection close
+  as revocation/rejection; a binary-framed session never receives injected
+  text. The pre-session TLS handshake rejection path keeps its best-effort
+  `402 ERR TLS HANDSHAKE FAILED` line.
+- **Sink routing (v2.3):** SSIP `SET OUTPUT_MODULE` still selects the engine
+  only. Per-engine `output_module` overrides and `"auto"` fallback
+  (`pipewire -> alsa -> jack2 -> null`) are host configuration/runtime
+  behaviour with no new wire verb or reply code; see `docs/CONFIG.md` and
+  `docs/DEPLOYMENT.md`.
 
 ### 7.1 Per-engine parameter support (ProtocolMinor 2)
 
