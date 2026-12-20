@@ -1,0 +1,74 @@
+# voicego native PipeWire sink config (included from voicego.toml's
+# [[include.output]] list). This is an in-process pw_stream playback client
+# (no subprocess, direct RT process callback + C SPSC ringbuffer + libsamplerate
+# Variant-C resample), built with `-tags pipewire_real` (part of make gate /
+# release builds). It is stereo output (duplicated mono engines) at the
+# configured device rate/format.
+#
+# Runtime library: libpipewire-0.3.so.0 is dlopen()ed at Probe/Open (no hard
+# DT_NEEDED on voicegod). Build-time headers are needed only for `pipewire_real`
+# (Debian/Ubuntu: libpipewire-0.3-dev; Arch: libpipewire). Probe takes no
+# config: it only checks dlopen of the library and PipeWire daemon
+# reachability. A configured target node is resolved/validated only at Open
+# (a missing target node fails Open, not Probe). If the library is absent or
+# no PipeWire daemon is reachable, Probe/Open return ErrUnavailable: with
+# [defaults].output_module = "auto" the dispatcher skips this sink and falls
+# back to the next loaded candidate (alsa -> jack2 -> null); its Open failure
+# (including an unresolved target) also falls back. An explicit
+# [defaults].output_module = "pipewire" fails the SPEAK / sink open instead
+# (never silently falls back).
+#
+# The default build (no `pipewire_real` tag) uses the pure-Go stub backend,
+# which simulates the stream for tests and always reports ErrUnavailable to
+# auto-probing, so a stub build never gets selected by "auto".
+#
+# Schema: plugins/output/pipewire/config.go. Every key is optional; unknown
+# keys are ignored. Invalid typed values or out-of-range numbers fail Open
+# (not -lint; -lint does not open sinks).
+
+name = "pipewire"
+
+# target: PipeWire output node to connect to. Default "" = WirePlumber/PipeWire
+# default sink (PW_STREAM_FLAG_AUTOCONNECT). Non-empty is passed as the stream
+# target.object property (a node name or id/serial string, e.g.
+# "alsa_output.pci-0000_00_1f.3.analog-stereo") and legacy node.target. A
+# missing target is detected at Open only (Probe has no config).
+target = ""
+
+# rate: device/open sample rate in Hz. Default 48000; 0 selects the default.
+# Valid explicit range 8000..192000. Engine per-utterance rates (espeak-ng
+# 22050, rhvoice 24000, piper 16000) are resampled to this rate (Variant C).
+rate = 48000
+
+# format: device stream sample format, stereo interleaved. Default "f32le"
+# (float32 little-endian); alternative "s16le" (int16 little-endian).
+# Case-insensitive.
+format = "f32le"
+
+# latency_ms: requested PipeWire graph latency in milliseconds (1..1000,
+# default 20). Converted to node.latency frames = rate * latency_ms / 1000;
+# PipeWire may snap the quantum to a supported value.
+latency_ms = 20
+
+# ring_periods: ringbuffer size in latency periods (>= 2, default 8). Larger
+# values give the writer more slack against underruns but discard more audio
+# on Cancel; they do not add first-chunk latency.
+ring_periods = 8
+
+# max_chunk_frames: pre-sizes the writer's SRC/interleave scratch buffers for
+# the worst-case mono engine chunk (> 0, default 65536). Normally do not
+# override.
+max_chunk_frames = 65536
+
+# drain_fudge_ms: extra tail wait after the ring read-space reaches 0 (>= 0,
+# default 20 ms) to absorb graph scheduling jitter before Drain returns.
+drain_fudge_ms = 20
+
+# drain_timeout_ms: Drain deadline override in ms (>= 0; 0 = derive from the
+# utterance duration as utteranceDur * 2 + 2 s). Set only while diagnosing a
+# wedged PipeWire server.
+drain_timeout_ms = 0
+
+# client_name: media/node name base for the pw_stream (non-empty, default
+# "voicego").
+client_name = "voicego"
