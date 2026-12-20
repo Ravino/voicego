@@ -25,10 +25,10 @@ or the deprecated legacy voicego 4xx family.
 | **Transports** — UNIX, TCP, mTLS | UNCHANGED — `TRANSPORTS.md`, `MTLS_SETUP.md` (repo root); optional systemd socket activation for the UNIX transport (ADR-0004) |
 | **X-verbs** — `X-ENGINES` (282), `X-LANGUAGES` (283), `X-VOICES` (284) | IMPLEMENTED — re-implemented on v2 against the Phase-3-monolith reference (D-V2-6) |
 | **LIST verbs** — `LIST OUTPUT_MODULES` (250), `LIST SYNTHESIS_VOICES` (249), `LIST VOICES` (247) | IMPLEMENTED — sourced from the cascaded engine-plugin catalog; `LIST SYNTHESIS_VOICES` supports language/variant filters |
-| **SSIP conformance wave** | SET NOTIFICATION (default off, safety exception on failure), shared `self`/`all`/client-UID scopes for `SET`/`STOP`/`CANCEL`/`PAUSE`/`RESUME`, canonical reply codes, language-tag normalization, `CHAR`/`KEY`/`SOUND_ICON` kinds, empty-text SPEAK `227`, GET OUTPUT_MODULE. Deferred: `BLOCK` grouping/`332` gating (G7), behavioural `PAUSE`/`RESUME` + `704`/`705` (G9, ack-only), full `HISTORY` (`380`). See `SSIP_VERBS.md` §8 and `docs/WIRE_DIVERGENCES.md`. |
-| **Engine parameter wave** | `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`, `SPELLING` and `CHAR`/`KEY`/`SOUND_ICON` forwarded over engine ProtocolMinor 2 (fields 11–14 + `UtteranceKind`); plugins at minor < 2 keep legacy behaviour with one WARN per engine/feature. See `docs/ENGINE_CONTRACT.md` §8b. |
-| **D1–D6 decisions** | UNCHANGED — `SET OUTPUT_MODULE` selects the engine plugin; cascade validation runs against the plugin RPCs; `[[engines.engine]] validate = "strict"` is accepted by config validation but only warn-and-exclude is wired today |
-| **Phase 2 sink behaviour** | DSP/timing preserved — JACK process callback, libsamplerate, src_reset, ringbuffer drain barrier; ALSA xrun avoidance, snd_pcm_wait, 3×buffer silence pad, -3 dB headroom, prepare-on-reuse. Ownership is now a per-module Output Arbiter with per-utterance leases and device-loss reopen (ADR-0001, ADR-0006). Startup sink prewarm (`[server].sink_prewarm`, default `true`) opens the default module asynchronously before `Serve`. |
+| **SSIP conformance wave + v2.2** | SET NOTIFICATION (default off, safety exception on failure), shared `self`/`all`/client-UID scopes for `SET`/`STOP`/`CANCEL`/`PAUSE`/`RESUME`, canonical reply codes, language-tag normalization, `CHAR`/`KEY`/`SOUND_ICON` kinds, empty-text SPEAK `227`, GET OUTPUT_MODULE. Behavioural `PAUSE`/`RESUME` landed in v2.2 (`211`/`212`, notification-gated `704`/`705`, `PauseController`, STOP/CANCEL clearing; a paused active lease holds the output module — documented limitation). `BLOCK` grouping/`332` gating (G7) remains ack-only (`260`/`261`), deferred to v2.3 (ADR-0009); `HISTORY` is minimal (`HISTORY GET CLIENT_ID` only). See `SSIP_VERBS.md` §8 and `docs/WIRE_DIVERGENCES.md`. |
+| **Engine parameter wave + plugin contract 1.2** | `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`, `SPELLING` and `CHAR`/`KEY`/`SOUND_ICON` forwarded over engine ProtocolMinor 2 (fields 11–14 + `UtteranceKind`); plugins at minor < 2 keep legacy behaviour with one WARN per engine/feature. v2.2 freezes protocol MAJOR 1 / MINOR 2 (additive-only, effective minor `min(host, plugin)`), requires mono S16LE/F32LE PCM, and adds SDK 1.2.0, `voicego-plugin` CLI, `enginetest`, `examples/external-engine/` and the public contract in `docs/PLUGIN_CONTRACT.md` / `docs/PLUGIN_DEV.md`. |
+| **D1–D6 decisions** | UNCHANGED — `SET OUTPUT_MODULE` selects the engine plugin; cascade validation runs against the plugin RPCs; `[[engines.engine]] validate = "warn"|"strict"` is wired in v2.2 (`warn` excludes failing engines; `strict` makes eager boot failures fatal; lazy first-spawn failures log ERROR and fail that SPEAK while the daemon stays up) |
+| **Phase 2 sink behaviour** | DSP/timing preserved — JACK process callback, libsamplerate, src_reset, ringbuffer drain barrier; ALSA xrun avoidance, snd_pcm_wait, 3×buffer silence pad, -3 dB headroom, prepare-on-reuse. Ownership is now a per-module Output Arbiter with per-utterance leases, pause support via optional `PauseController`, and device-loss reopen (ADR-0001, ADR-0006, ADR-0008). Sinks accept mono S16LE and F32LE input (F32LE normalised to S16LE internally; `achieved` remains S16LE). Startup sink prewarm (`[server].sink_prewarm`, default `true`) opens the default module asynchronously before `Serve`, at the default engine's advertised mono `default_format` (S16LE or F32LE). |
 | **Sink build tags** | UNCHANGED — `alsa_real`, `jack_real`; sinks stay in-process |
 | **Queue/dispatch semantics** | Per-triple pending queue is bounded by `[server].queue_size` with lane aging, per-triple preemption and scoped STOP/CANCEL (ADR-0002 and Amendment 1) |
 | **`[server].socket` legacy compat-alias** | PRESERVED — when no `[transports.*]` section is loaded, `[server].socket` synthesises an enabled `transports.unix` (Phase-3 admission). Detail in `internal/config/load.go`. |
@@ -66,20 +66,22 @@ Engines are now standalone binaries (`voicego-engine-<name>`) spawned by
 voicegod over `hashicorp/go-plugin`. The engine config lives under
 `[engines]` + `[[engines.engine]]` entries in `voicego.toml`; voicegod hands
 each plugin the path to its own config file via the
-`VOICEGO_PLUGIN_CONFIG` env var at spawn (SPEC_V2 §4.6, D-V2-4). voicegod
-NEVER opens that file.
+`VOICEGO_PLUGIN_CONFIG` env var at spawn when a config is set (SPEC_V2 §4.6,
+D-V2-4). voicegod NEVER parses that file; when `config` is set it checks only
+that it is a readable regular file. `config` and `[engines].plugin_dir` are
+optional in v2.2.
 
 ```toml
-# v2
+# v2 (config/plugin_dir optional; omit them to use discovery + no config)
 [engines]
-plugin_dir = "/usr/libexec/voicego"
+plugin_dir = "/usr/libexec/voicego"          # optional; prepends discovery
 
 [[engines.engine]]
 name     = "espeak-ng"
 enabled  = true
 load     = "eager"
 config   = "/etc/voicego/engines/espeak-ng.toml"
-validate = "warn"
+validate = "warn"                            # or "strict" (fatal boot on eager failure)
 
 [[engines.engine]]
 name    = "rhvoice"
@@ -104,23 +106,33 @@ config  = "/etc/voicego/engines/espeak.toml"
 
 1. **Remove the `[[include.speech]]` entries.** They no longer apply.
    `voicegod` will warn if it sees them in a v2 config.
-2. **Add the `[engines]` block** with `plugin_dir` pointing at the
-   directory holding `voicego-engine-*` binaries. The default is
-   `/usr/libexec/voicego/` (FHS); a build tree (e.g.
-   `~/voicego/cmd/voicego-engine-espeak-ng`) can be PREPENDED via
-   `plugin_dir = "/path/to/build/tree"` (`D-V2-2`: prepend, not replace
-   — a binary in `plugin_dir` shadows a same-named binary in the FHS
-   dirs).
+2. **Optionally add the `[engines]` block** with `plugin_dir` pointing at a
+   directory holding `voicego-engine-*` binaries. Without `plugin_dir`,
+   discovery searches the per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
+   `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, then
+   `/usr/libexec/voicego` (FHS packaged default). A build tree can be
+   PREPENDED via `plugin_dir = "/path/to/build/tree"` (`D-V2-2`: prepend, not
+   replace — a binary in `plugin_dir` shadows a same-named binary in later
+   dirs; cross-dir shadowing logs WARN; same-dir duplicate `<name>` is fatal).
+   The resolved binary and its parent directory must not be group/world
+   writable (`mode & 0o022 == 0`; symlinks resolved). Unconfigured binaries
+   are never executed, and engines are trusted native code with no sandbox.
 3. **Add one `[[engines.engine]]` per engine** with `name` matching the
-   `<name>` suffix in `voicego-engine-<name>`, plus `enabled`, `load`
-   (`"eager"` default; `"lazy"` for piper), and `config` pointing at the
-   plugin's own TOML file.
+   `<name>` suffix in `voicego-engine-<name>` (`[A-Za-z0-9][A-Za-z0-9._-]*`),
+   plus `enabled`, `load` (`"eager"` default; `"lazy"` for piper), optional
+   `config` pointing at the plugin's own TOML file, and `validate`
+   (`"warn"` default or `"strict"`).
 4. **Move engine-specific keys** out of `voicegod.toml` (where they
    previously sat under the in-process config) into the per-plugin TOML
    files. Each plugin's `<name>.example.toml` (under
    `cmd/voicego-engine-<name>/`) documents that plugin's schema.
-5. **Verify `[defaults].engine`** names an enabled `<name>`. The
-   `Validate` cascade checks this at boot.
+5. **Verify `[defaults].engine`** names an enabled `<name>` and run
+   `voicegod -lint -config <path>`. The `Validate` cascade checks eager
+   engines at boot; lazy engines are checked for binary discovery at boot
+   (enabled entries' non-empty `config` paths are checked for readability by
+   config validation regardless of policy) and fully validated at first spawn.
+   `--lint` forces validation of lazy engines too and reports diagnostics per
+   `validate` policy (ERROR vs WARN; exits non-zero only on ERROR).
 
 `[[include.output]]` for sinks is **retained unchanged** — sinks stay
 in-process. Operators with an existing `alsa.toml` / `jack2.toml` config
@@ -140,9 +152,9 @@ binaries on disk".
 | Binaries on disk | One `voicegod` | `voicegod` + N `voicego-engine-<name>` (one per enabled engine) |
 | `voicegod` ldd | Linked TTS libs (under build tags) | **NO TTS libs** — only the sink CGO (libasound/libjack/libsamplerate) |
 | Build-tag mutex `espeak_real` vs `espeak_ng_real` | REQUIRED — both libs in one process → 22 colliding `espeak_*` symbols | **GONE** — each engine is its own process, both plugins coexist |
-| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; engine plugins go to `/usr/libexec/voicego/voicego-engine-*` (FHS) or `/usr/local/libexec/voicego/` |
+| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; engine plugins go to `/usr/libexec/voicego/voicego-engine-*` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; binary and parent dir must not be group/world writable |
 | systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children (no per-engine units). It is now `Type=notify` with readiness/watchdog, optional `voicegod.socket` activation, `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004; `contrib/systemd/README.md`). |
-| Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (ADR-0003). |
+| Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (systemd activation/notify, `LISTEN_*`, `VOICEGO_ENGINE_*` incl. `VOICEGO_ENGINE_STANDALONE`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` stripped; HOME/PATH/TMPDIR/locale/XDG/audio preserved; cookie and optional config appended) (ADR-0003, ADR-0007). |
 
 `make verify-ldd` enforces that voicegod links zero TTS libs even when
 built with `-tags espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real`.
@@ -186,8 +198,15 @@ these operator-visible differences:
 - Notifications default **off**; clients subscribe with
   `SET self NOTIFICATION <event> on` (stock Python/libspeechd clients do this
   in their handshake). `STOP` cancels only the active request; `CANCEL` also
-  drains queued requests. `BLOCK` and `PAUSE`/`RESUME` are acknowledged but
-  not yet behavioural (G7/G9 deferred).
+  drains queued requests. Behavioural `PAUSE`/`RESUME` is implemented in v2.2
+  (`211`/`212`, notification-gated `704`/`705`, shared scopes, STOP/CANCEL
+  clear the pause gate; a paused active utterance holds the output-module
+  lease until resume/stop/cancel/preemption/device loss/shutdown). `BLOCK`
+  remains ack-only (`260`/`261`), deferred to v2.3 (ADR-0009), and `HISTORY`
+  is minimal (`HISTORY GET CLIENT_ID` only). Engine plugins use protocol
+  MAJOR 1 / MINOR 2 with mono S16LE/F32LE PCM; F32LE is accepted end-to-end
+  and normalised to S16LE inside the sink adapters. See
+  `docs/WIRE_DIVERGENCES.md` §3 and §7.2, and `docs/PLUGIN_CONTRACT.md`.
 - On shutdown/restart, existing connections and in-flight speech are not
   migrated (ADR-0005); socket activation keeps the listening socket up across
   a service restart so clients reconnect cleanly. The unit is `Type=notify`
@@ -210,5 +229,8 @@ these operator-visible differences:
 | Operator config schema | `docs/CONFIG.md` |
 | Deployment guide | `docs/DEPLOYMENT.md` |
 | Engine reference (per-engine view) | `docs/ENGINES.md` |
+| Engine plugin contract | `docs/PLUGIN_CONTRACT.md` |
+| Engine plugin developer guide | `docs/PLUGIN_DEV.md` |
+| Wire divergences | `docs/WIRE_DIVERGENCES.md` |
 | Sample config | `configs/voicego.toml.example` |
 | systemd unit | `contrib/systemd/voicegod.service` |
