@@ -61,6 +61,17 @@ type pcmHandle interface {
 	// so a sink that is already RUNNING is left untouched.
 	state() pcmState
 
+	// pause asks the backend to stop the playback clock while preserving the
+	// hardware buffer/position (snd_pcm_pause(pcm, 1)). A non-nil error means
+	// the driver/hardware cannot pause; the writer then falls back to drop().
+	// Called only from the writer goroutine.
+	pause() error
+
+	// resume reverses pause() (snd_pcm_pause(pcm, 0)), continuing from the
+	// preserved position. A non-nil error lets the writer apply the
+	// drop/re-arm fallback. Called only from the writer goroutine.
+	resume() error
+
 	// drop discards any hardware-buffered PCM via snd_pcm_drop. Used by
 	// the writer's serveCancel path (BUG 1 fix, 2026-06-04) to abandon
 	// an in-flight utterance WITHOUT playing the queued tail. Leaves the
