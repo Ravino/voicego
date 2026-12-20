@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 )
 
 // catalog is the engine's cached, WIRE-code-keyed view of the piper voice
@@ -186,14 +186,14 @@ func readModelCard(path string) (piperModelCard, bool) {
 }
 
 // wireLanguage normalises the Piper language card onto the canonical SSIP wire
-// convention (types.NormalizeLanguageTag: "_" → "-", region upper-case). Returns
+// convention (apitypes.NormalizeLanguageTag: "_" → "-", region upper-case). Returns
 // (wireCode, country). When card.Language.Code is empty, falls back to family.
 func wireLanguage(card piperModelCard) (string, string) {
 	code := card.Language.Code
 	if code == "" {
 		code = card.Language.Family
 	}
-	return types.NormalizeLanguageTag(code), card.Language.Region
+	return apitypes.NormalizeLanguageTag(code), card.Language.Region
 }
 
 // langFromVoiceName extracts a best-effort wire language from a Piper voice id
@@ -212,7 +212,7 @@ func langFromVoiceName(name string) string {
 	if !strings.ContainsAny(prefix, "_") && len(prefix) > 3 {
 		return ""
 	}
-	return types.NormalizeLanguageTag(prefix)
+	return apitypes.NormalizeLanguageTag(prefix)
 }
 
 // newCatalog builds a catalog from the scanned bundles. Built once; never
@@ -231,7 +231,7 @@ func newCatalog(bundles []voiceBundle, defaultRate uint32) *catalog {
 		if rate == 0 {
 			rate = defaultRate
 		}
-		lang := types.NormalizeLanguageTag(bundle.Language)
+		lang := apitypes.NormalizeLanguageTag(bundle.Language)
 		bundle.Language = lang
 		v := &enginev1.Voice{
 			Name:       bundle.Name,
@@ -264,7 +264,7 @@ func (c *catalog) listLanguages() []*enginev1.Language {
 }
 
 // listVoices returns the voices for the given wire code; "" = all voices.
-// Exact canonical bucket wins; otherwise every types.MatchLanguage bucket is
+// Exact canonical bucket wins; otherwise every apitypes.MatchLanguage bucket is
 // concatenated in deterministic language order.
 func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if c == nil {
@@ -273,7 +273,7 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	if language == "" {
 		return c.allVoices
 	}
-	norm := types.NormalizeLanguageTag(language)
+	norm := apitypes.NormalizeLanguageTag(language)
 	if norm == "" {
 		return nil
 	}
@@ -283,7 +283,7 @@ func (c *catalog) listVoices(language string) []*enginev1.Voice {
 	var out []*enginev1.Voice
 	for _, l := range c.languages {
 		key := l.GetCode()
-		if key == norm || !types.MatchLanguage(key, norm) {
+		if key == norm || !apitypes.MatchLanguage(key, norm) {
 			continue
 		}
 		out = append(out, c.voicesByLang[key]...)
@@ -295,7 +295,7 @@ func (c *catalog) hasLanguage(language string) bool {
 	if c == nil {
 		return false
 	}
-	norm := types.NormalizeLanguageTag(language)
+	norm := apitypes.NormalizeLanguageTag(language)
 	if norm == "" {
 		return false
 	}
@@ -303,7 +303,7 @@ func (c *catalog) hasLanguage(language string) bool {
 		return true
 	}
 	for key := range c.voicesByLang {
-		if types.MatchLanguage(key, norm) {
+		if apitypes.MatchLanguage(key, norm) {
 			return true
 		}
 	}
