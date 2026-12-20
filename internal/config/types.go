@@ -51,9 +51,48 @@ const DefaultTCPIdleTimeout = time.Hour
 // logging.
 const DefaultMetricsInterval = 60 * time.Second
 
+// DefaultMetricsCacheMS is the Prometheus exposition cache TTL (milliseconds)
+// applied when [server].metrics_cache_ms is unset. An explicit 0 disables the
+// cache (render per scrape).
+const DefaultMetricsCacheMS = 1000
+
+// MaxMetricsCacheMS is the upper bound accepted for [server].metrics_cache_ms.
+const MaxMetricsCacheMS = 60000
+
+// Log output formats accepted in [server].log_format.
+const (
+	// LogFormatText is the human-readable slog text format (default).
+	LogFormatText = "text"
+	// LogFormatJSON is one JSON object per log line (slog JSONHandler).
+	LogFormatJSON = "json"
+)
+
+// Log rotation defaults and bounds for [server].log_file rotation.
+const (
+	// DefaultLogRotateMB is the rotation threshold applied when
+	// [server].log_rotate_mb is unset (10 MiB).
+	DefaultLogRotateMB = 10
+	// MinLogRotateMB is the minimum accepted rotation threshold in MiB.
+	MinLogRotateMB = 1
+	// MaxLogRotateMB is the maximum accepted rotation threshold in MiB.
+	MaxLogRotateMB = 1024
+	// DefaultLogRotateKeep is the number of rotated files retained when
+	// [server].log_rotate_keep is unset (5).
+	DefaultLogRotateKeep = 5
+	// MaxLogRotateKeep is the maximum accepted retained rotated file count.
+	MaxLogRotateKeep = 100
+)
+
 // DefaultSinkPrewarmRateHz is the requested device-open sample rate for
 // startup sink prewarm when [server].sink_prewarm_rate_hz is unset or 0.
 const DefaultSinkPrewarmRateHz = 22050
+
+// OutputModuleAuto is the pseudo-sink accepted in [defaults].output_module and
+// per-engine output_module overrides. It resolves to the first available loaded
+// sink in the fixed order pipewire -> alsa -> jack2 -> null and falls back to
+// the next candidate on sink open failure, sticking to the working sink until
+// restart. Explicit sink names never fall back.
+const OutputModuleAuto = "auto"
 
 // Allowed range for [server].sink_prewarm_rate_hz.
 const (
@@ -79,7 +118,23 @@ const (
 	// MaxFrameSizeCeiling is the hard upper bound on max_frame_size. A config
 	// value above it is rejected by Validate. 16 MiB.
 	MaxFrameSizeCeiling = 16 << 20
+
+	// DefaultMaxDataBytes is the total decoded SPEAK body cap (bytes) applied
+	// to text-mode SSIP data blocks when [ssip.limits].max_data_bytes is
+	// unset. 4 MiB: comfortably above any real screen-reader utterance while
+	// bounding the memory a single text client can make the daemon buffer.
+	DefaultMaxDataBytes = 4 << 20
+	// MaxDataBytesCeiling is the hard upper bound on max_data_bytes. A config
+	// value above it is rejected by Validate. It matches the 16 MiB
+	// max_frame_size ceiling so binary framing (whose data frame is bounded by
+	// max_frame_size) never exceeds the data-body cap.
+	MaxDataBytesCeiling = 16 << 20
 )
+
+// MaxEngineNameLen is the maximum accepted engine identifier length (bytes;
+// the accepted charset is ASCII). Keeps engine names safe to echo on SSIP
+// LIST OUTPUT_MODULES / X-ENGINES replies and bounds config/discovery names.
+const MaxEngineNameLen = 64
 
 // DefaultMinTLSVersion is the minimum TLS version token applied when
 // [mtls].min_tls_version is unset. Only "1.3" is accepted (TLS 1.3 only).
@@ -194,6 +249,14 @@ type EngineV2Spec struct {
 	// ADR-0007 §2.7). Boot is fatal if ZERO engines end up available regardless
 	// (D-V2-3).
 	Validate string `toml:"validate"`
+	// OutputModule optionally overrides [defaults].output_module as the sink
+	// for this engine's utterances (v2.3 sink precedence: Request.OutputMod >
+	// effective engine override > [defaults].output_module). Empty inherits
+	// [defaults].output_module. It must name a loaded [[include.output]] sink
+	// or the pseudo-name "auto" (pipewire -> alsa -> jack2 -> null among loaded
+	// sinks). It lives on the root config because voicegod never opens the
+	// plugin's own TOML config.
+	OutputModule string `toml:"output_module"`
 }
 
 // LoadEager / LoadLazy are the [[engines.engine]].load enum values.
@@ -311,6 +374,14 @@ type SSIPLimitsSection struct {
 	// be > 0 and <= the ceiling (Validate rejects an over-ceiling value).
 	// Only consulted on a binary connection; text SSIP ignores it.
 	MaxFrameSize int `toml:"max_frame_size"`
+	// MaxDataBytes is the total decoded SPEAK data-body cap (bytes) for a
+	// text-mode SSIP SPEAK block (dot-stuffing removed, embedded newlines
+	// counted). Default 4 MiB (DefaultMaxDataBytes), raised to at least
+	// MaxFrameSize when unset; hard ceiling 16 MiB (MaxDataBytesCeiling).
+	// Must be > 0, <= MaxDataBytesCeiling, and >= MaxFrameSize (so the binary
+	// data-frame cap can never exceed it). An over-cap text block closes the
+	// connection with no unbounded buffering.
+	MaxDataBytes int `toml:"max_data_bytes"`
 }
 
 // MTLSSection mirrors the [mtls] table of the root config. It is the
@@ -371,8 +442,44 @@ type ServerSection struct {
 	Socket string `toml:"socket"`
 	// LogLevel is one of "debug" | "info" | "warn" | "error".
 	LogLevel string `toml:"log_level"`
-	// PprofAddr enables the pprof HTTP server when non-empty.
+	// LogFormat selects the slog output format: "text" (default) or "json".
+	// The provisional pre-config logger is always text.
+	LogFormat string `toml:"log_format"`
+	// LogFile, when non-empty, redirects the daemon's structured log output to
+	// a rotating regular file (mode 0600) instead of stderr/journald. Env-expanded
+	// during Load. Empty keeps stderr.
+	LogFile string `toml:"log_file"`
+	// LogRotateMB is the size threshold in MiB at which LogFile is rotated to
+	// <log_file>.1 (default 10; valid range 1..1024). Presence-aware so an
+	// explicit 0 is rejected rather than treated as unset.
+	LogRotateMB int `toml:"log_rotate_mb"`
+	// LogRotateMBSet records whether LogRotateMB was present in the TOML.
+	LogRotateMBSet bool `toml:"-"`
+	// LogRotateKeep is the number of rotated files retained (default 5; valid
+	// range 0..100). Explicit 0 means keep no old files.
+	LogRotateKeep int `toml:"log_rotate_keep"`
+	// LogRotateKeepSet records whether LogRotateKeep was present in the TOML,
+	// so an explicit 0 is distinguishable from unset.
+	LogRotateKeepSet bool `toml:"-"`
+	// PprofAddr enables the pprof/debug HTTP server when non-empty. The value
+	// is env-expanded during Load and normalized/validated by Validate:
+	// host:port (or :port) with empty host and "localhost" normalizing to
+	// 127.0.0.1 (loopback by default); port 0 is accepted (the actual bound
+	// port is logged). A bind failure is fatal at startup.
 	PprofAddr string `toml:"pprof_addr"`
+	// MetricsAddr enables the dedicated Prometheus metrics HTTP server when
+	// non-empty (empty = disabled, the default). Same address syntax and
+	// normalization rules as PprofAddr. The endpoint serves exactly /metrics
+	// (GET/HEAD) and nothing else. A bind failure is fatal at startup.
+	MetricsAddr string `toml:"metrics_addr"`
+	// MetricsCacheMS is the exposition cache TTL in milliseconds for the
+	// metrics endpoint: 0 disables caching (render per scrape); absent defaults
+	// to DefaultMetricsCacheMS (1000); valid range 0..MaxMetricsCacheMS.
+	MetricsCacheMS int `toml:"metrics_cache_ms"`
+	// MetricsCacheMSSet records whether MetricsCacheMS was present in the TOML,
+	// so Load can apply the 1000 ms default only when the key was absent while
+	// preserving an explicit 0 (cache disabled).
+	MetricsCacheMSSet bool `toml:"-"`
 	// QueueSize is the bounded per-triple queue depth (DESIGN_PHASE1 §5.1,
 	// OPEN-AUDIT-H default 64).
 	QueueSize int `toml:"queue_size"`
@@ -412,10 +519,18 @@ type DefaultsSection struct {
 	Language string `toml:"language"`
 	// Voice is the default voice name within the default engine.
 	Voice string `toml:"voice"`
-	// OutputModule is the default sink name. Must match a loaded sink.
+	// OutputModule is the default sink name. Must match a loaded sink or be
+	// "auto" (OutputModuleAuto).
 	OutputModule string `toml:"output_module"`
 	// Params are the default wire-shape (0..100 SSIP scale) params.
 	Params DefaultsParams `toml:"params"`
+
+	// MaxDataBytes carries [ssip.limits].max_data_bytes from Load to the
+	// server constructor, which receives DefaultsSection as its config carrier.
+	// It is NOT a TOML key (toml:"-"): operators set the value under
+	// [ssip.limits]. Zero means "use the built-in default" for callers that
+	// construct DefaultsSection directly (tests).
+	MaxDataBytes int `toml:"-"`
 }
 
 // DefaultsParams mirrors [defaults.params] — wire-shape (SSIP 0..100) values
