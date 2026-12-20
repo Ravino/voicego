@@ -498,13 +498,9 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 		}
 	}()
 
-	outMod := req.OutputMod
-	if outMod == "" {
-		outMod = w.d.defaults.OutputModule
-	}
-	if outMod == "" {
-		err := errors.New("dispatch: no output module configured")
-		w.log.Error("dispatch: process: no output module", "msg_id", uint64(req.MessageID))
+	route, err := w.d.resolveSinkRoute(req.Engine, req.OutputMod)
+	if err != nil {
+		w.log.Error("dispatch: process: no output module", "msg_id", uint64(req.MessageID), "err", err)
 		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorInternal), w.log)
 		return
 	}
@@ -578,7 +574,7 @@ func (w *tripleWorker) process(reqCtx context.Context, cancel context.CancelFunc
 				safeOnCancel(segReq.Events, req.MessageID, w.log)
 				return
 			}
-			outcome := w.processSegment(reqCtx, cancel, segmented, outMod, segReq, timing, ps)
+			outcome := w.processSegment(reqCtx, cancel, segmented, route, segReq, timing, ps)
 			if outcome == segPaused {
 				if orderingOn() {
 					traceOrdering(w.log, "worker.segment_paused_retry", req.MessageID, w.key.Engine)
@@ -816,7 +812,7 @@ func (w *tripleWorker) parkIfPaused(reqCtx context.Context, es EventSink, msgID 
 	return true
 }
 
-func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.CancelFunc, ownCtx bool, outMod string, req Request, timing *requestTiming, ps *requestPauseState) segOutcome {
+func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.CancelFunc, ownCtx bool, route sinkRoute, req Request, timing *requestTiming, ps *requestPauseState) segOutcome {
 	if orderingOn() {
 		traceOrdering(w.log, "worker.segment_enter", req.MessageID, w.key.Engine,
 			"req_ctx_err", ctxErrString(reqCtx))
@@ -997,7 +993,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		return segAbort
 	}
 
-	res, lease := w.streamChunks(attemptCtx, outerCtx, streamCancel, stream, client, outMod, req, timing, ps, ap, attemptCancel)
+	res, lease := w.streamChunks(attemptCtx, outerCtx, streamCancel, stream, client, route, req, timing, ps, ap, attemptCancel)
 	if lease != nil {
 		defer lease.Release()
 	}
@@ -1259,7 +1255,7 @@ func (w *tripleWorker) streamChunks(
 	streamCancel context.CancelFunc,
 	stream SynthStream,
 	client SynthClient,
-	outMod string,
+	route sinkRoute,
 	req Request,
 	timing *requestTiming,
 	ps *requestPauseState,
@@ -1564,7 +1560,7 @@ func (w *tripleWorker) streamChunks(
 				// the format from the chunk itself (sample_rate is
 				// authoritative per §2.1). Acquire blocks cancellably until
 				// the output arbiter grants this utterance the device.
-				opened, ok := w.acquireLease(attemptCtx, outerCtx, streamCancel, outMod, req, format)
+				opened, ok := w.acquireLease(attemptCtx, outerCtx, streamCancel, route, req, format)
 				if !ok {
 					if outerCtx.Err() != nil || leasePreempted(lease) {
 						safeOnCancel(req.Events, req.MessageID, w.log)
@@ -1828,22 +1824,44 @@ func isLeaseCancel(outerCtx context.Context, lease Lease, err error) bool {
 // acquireLease asks the output arbiter for the module lease on the first PCM
 // chunk. A cancellation while waiting returns ok=false and the caller emits
 // 703 without touching the sink; open/format errors emit OnError here.
-func (w *tripleWorker) acquireLease(ctx context.Context, outerCtx context.Context, streamCancel context.CancelFunc, outMod string, req Request, pcm apitypes.PCMFormat) (Lease, bool) {
-	a, err := w.d.arbiter(outMod)
+//
+// For an "auto" route the candidate chain is tried in order on eligible
+// acquisition/open failures (not cancellation/deadline, not ErrSinkStuck, not
+// ErrFormatMismatch): each transition logs one fallback WARN and increments
+// voicegod_sink_fallbacks_total{from,to}, and the first success updates the
+// source key's sticky choice. Explicit routes have a single candidate and
+// never fall back. All candidates failing emits one sink error joining their
+// errors.
+func (w *tripleWorker) acquireLease(ctx context.Context, outerCtx context.Context, streamCancel context.CancelFunc, route sinkRoute, req Request, pcm apitypes.PCMFormat) (Lease, bool) {
+	chain, err := w.d.routeChain(route)
 	if err != nil {
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
 		return nil, false
 	}
-	lease, err := a.Acquire(ctx, LeaseRequest{
-		Module:    outMod,
-		ClientID:  req.ClientID,
-		MessageID: req.MessageID,
-		Priority:  req.Priority,
-		Format:    pcm,
-		cancel:    streamCancel,
-	})
-	if err != nil {
+	var candErrs []error
+	for i, module := range chain {
+		a, aerr := w.d.arbiter(module)
+		var lease Lease
+		var err error
+		if aerr != nil {
+			err = aerr
+		} else {
+			lease, err = a.Acquire(ctx, LeaseRequest{
+				Module:    module,
+				ClientID:  req.ClientID,
+				MessageID: req.MessageID,
+				Priority:  req.Priority,
+				Format:    pcm,
+				cancel:    streamCancel,
+			})
+		}
+		if err == nil {
+			if route.auto {
+				w.d.setSticky(route.source, module)
+			}
+			return lease, true
+		}
 		if ctx.Err() != nil || outerCtx.Err() != nil {
 			return nil, false // cancelled/paused while waiting: caller classifies.
 		}
@@ -1860,11 +1878,29 @@ func (w *tripleWorker) acquireLease(ctx context.Context, outerCtx context.Contex
 			safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorInternal), w.log)
 			return nil, false
 		}
+		eligibleFallback := route.auto && i+1 < len(chain) &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		if eligibleFallback {
+			w.d.recordFallback(w.log, module, chain[i+1], err)
+			candErrs = append(candErrs, fmt.Errorf("%s: %w", module, err))
+			continue
+		}
+		if route.auto && len(candErrs) > 0 {
+			candErrs = append(candErrs, fmt.Errorf("%s: %w", module, err))
+			finalErr := errors.Join(candErrs...)
+			w.log.Error("dispatch: open sink", "err", finalErr, "msg_id", uint64(req.MessageID))
+			safeOnError(req.Events, req.MessageID, withErrorClass(finalErr, metrics.ErrorSink), w.log)
+			return nil, false
+		}
 		w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
 		return nil, false
 	}
-	return lease, true
+	// Defensive: routeChain is never empty, but treat it as an open failure.
+	err = errors.New("dispatch: no output candidate available")
+	w.log.Error("dispatch: open sink", "err", err, "msg_id", uint64(req.MessageID))
+	safeOnError(req.Events, req.MessageID, withErrorClass(err, metrics.ErrorSink), w.log)
+	return nil, false
 }
 
 // classifyStreamErr maps a non-EOF Synthesize stream error to a streamResult and
