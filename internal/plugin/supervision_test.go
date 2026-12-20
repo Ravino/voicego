@@ -209,7 +209,7 @@ func TestSupervisorMetricsCrashLoopToDead(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "crash.marker")
 	cfgPath := writeStubConfig(t, `mode = "silence"
 crash_marker = "`+marker+`"
-crash_after = "40ms"`)
+crash_after = "400ms"`)
 	reg := metrics.New()
 	s := newSupervisionSupervisor(t, dir, cfgPath, []EngineSpec{
 		{Name: "stub", Load: LoadEager, ConfigPath: cfgPath},
