@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	enginev1 "voicego/pkg/api/engine/v1"
@@ -15,8 +16,11 @@ func TestChunkByteSizeEdgeCases(t *testing.T) {
 	if got := chunkByteSize(1, 1, enginev1.PCMFormat_PCM_S16LE); got != 0 {
 		t.Errorf("rate 1 (sub-frame) -> %d, want 0", got)
 	}
-	if got := chunkByteSize(1000, 0, enginev1.PCMFormat_PCM_S16LE); got != 40 {
-		t.Errorf("channels 0 (guarded to 1) -> %d, want 40", got)
+	if got := chunkByteSize(1000, 0, enginev1.PCMFormat_PCM_S16LE); got != 0 {
+		t.Errorf("channels 0 -> %d, want 0", got)
+	}
+	if got := chunkByteSize(1000, 1, enginev1.PCMFormat(99)); got != 0 {
+		t.Errorf("unknown format -> %d, want 0 (never coerced to S16LE)", got)
 	}
 	if got := chunkByteSize(1000, 2, enginev1.PCMFormat_PCM_S16LE); got != 80 {
 		t.Errorf("1000Hz stereo S16LE -> %d, want 80", got)
@@ -29,15 +33,12 @@ func TestChunkByteSizeEdgeCases(t *testing.T) {
 	}
 }
 
-func TestChunkerEmptyAndDegenerateFormat(t *testing.T) {
+func TestChunkerEmptyAndValidationErrors(t *testing.T) {
 	out, err := collect(func(c *chunker) error {
 		if err := c.writePCM(nil, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 			return err
 		}
-		if err := c.writePCM([]byte{}, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
-			return err
-		}
-		return c.close()
+		return c.writePCM([]byte{}, 0, 0, enginev1.PCMFormat(99))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,59 +47,57 @@ func TestChunkerEmptyAndDegenerateFormat(t *testing.T) {
 		t.Fatalf("empty writes emitted %d chunks, want 0", len(out))
 	}
 
-	// rate=0 is degenerate: target=0, so every write flushes immediately.
-	out, err = collect(func(c *chunker) error {
-		if err := c.writePCM([]byte{1, 2}, 0, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
-			return err
-		}
-		return c.writePCM([]byte{3, 4, 5}, 0, 1, enginev1.PCMFormat_PCM_S16LE)
-	})
-	if err != nil {
-		t.Fatal(err)
+	// Strict v1.2 validation rejects each invalid chunk class before emitting.
+	cases := []struct {
+		name     string
+		pcm      []byte
+		rate     uint32
+		channels uint32
+		format   enginev1.PCMFormat
+		wantSub  string
+	}{
+		{"rate zero", []byte{1, 2}, 0, 1, enginev1.PCMFormat_PCM_S16LE, "sample rate"},
+		{"channels zero", []byte{1, 2}, 22050, 0, enginev1.PCMFormat_PCM_S16LE, "channel"},
+		{"stereo", []byte{1, 2, 3, 4}, 22050, 2, enginev1.PCMFormat_PCM_S16LE, "channel"},
+		{"unknown format", []byte{1, 2}, 22050, 1, enginev1.PCMFormat(99), "unsupported PCM format"},
+		{"s16le misaligned", []byte{1, 2, 3}, 22050, 1, enginev1.PCMFormat_PCM_S16LE, "frame-aligned"},
+		{"f32le misaligned", []byte{1, 2, 3}, 22050, 1, enginev1.PCMFormat_PCM_F32LE, "frame-aligned"},
 	}
-	if len(out) != 2 || len(out[0].GetPcm()) != 2 || len(out[1].GetPcm()) != 3 {
-		t.Fatalf("degenerate format chunks = %d, want two flush-always chunks", len(out))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := collect(func(c *chunker) error {
+				return c.writePCM(tc.pcm, tc.rate, tc.channels, tc.format)
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("write err = %v, want containing %q", err, tc.wantSub)
+			}
+			if len(out) != 0 {
+				t.Fatalf("invalid write emitted %d chunks, want 0", len(out))
+			}
+		})
 	}
 }
 
-func TestChunkerFormatChangeFlushesOldBuffer(t *testing.T) {
+func TestChunkerFormatChangeMidUtteranceRejected(t *testing.T) {
+	target := chunkByteSize(22050, 1, enginev1.PCMFormat_PCM_S16LE)
 	out, err := collect(func(c *chunker) error {
-		if err := c.writePCM([]byte{1, 2, 3}, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+		if err := c.writePCM([]byte{1, 2}, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 			return err
 		}
-		// First chunk already emitted; queue a 2-byte remainder under the old
-		// format, then switch formats: the old remainder must flush first.
-		target := chunkByteSize(22050, 1, enginev1.PCMFormat_PCM_S16LE)
+		// First chunk emitted; queue a remainder under the old format, then
+		// attempt a rate/format switch: must be rejected, not flushed.
 		if err := c.writePCM(make([]byte, target+2), 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 			return err
 		}
-		if err := c.writePCM([]byte{9, 8, 7}, 48000, 2, enginev1.PCMFormat_PCM_F32LE); err != nil {
-			return err
-		}
-		if err := c.writePCM([]byte{6, 5, 4}, 48000, 2, enginev1.PCMFormat_PCM_F32LE); err != nil {
-			return err
-		}
-		return c.close()
+		return c.writePCM([]byte{9, 8, 7, 6, 5, 4, 3, 2}, 48000, 1, enginev1.PCMFormat_PCM_F32LE)
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "changed mid-utterance") {
+		t.Fatalf("format switch err = %v, want mid-utterance rejection", err)
 	}
-	seenF32 := false
-	oldRemainder := 0
 	for _, ch := range out {
-		if ch.GetFormat() == enginev1.PCMFormat_PCM_F32LE {
-			seenF32 = true
-			continue
+		if ch.GetFormat() != enginev1.PCMFormat_PCM_S16LE || ch.GetSampleRate() != 22050 {
+			t.Fatalf("chunk emitted with switched format/rate: %+v", ch)
 		}
-		if seenF32 {
-			t.Errorf("S16LE chunk appeared after F32LE format switch")
-		}
-		if ch.GetSampleRate() == 22050 && len(ch.GetPcm()) == 2 {
-			oldRemainder++
-		}
-	}
-	if oldRemainder != 1 {
-		t.Errorf("old-format remainder (2 bytes) flushed %d times, want 1 on format change", oldRemainder)
 	}
 }
 
@@ -116,18 +115,10 @@ func TestChunkerPropagatesEmitErrors(t *testing.T) {
 			target := chunkByteSize(22050, 1, enginev1.PCMFormat_PCM_S16LE)
 			// First write succeeds (first-chunk emit), next steady emit fails.
 			c.emit = failAfter(c, 1, boom)
-			if err := c.writePCM([]byte{1}, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
+			if err := c.writePCM([]byte{1, 2}, 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
 				return err
 			}
 			return c.writePCM(make([]byte, target), 22050, 1, enginev1.PCMFormat_PCM_S16LE)
-		}},
-		{"format switch flush", func(c *chunker) error {
-			c.emit = failAfter(c, 1, boom)
-			if err := c.writePCM(make([]byte, 4), 22050, 1, enginev1.PCMFormat_PCM_S16LE); err != nil {
-				return err
-			}
-			c.buf = []byte{1, 2}
-			return c.writePCM([]byte{3}, 48000, 1, enginev1.PCMFormat_PCM_S16LE)
 		}},
 		{"mark flush", func(c *chunker) error {
 			c.emit = failAfter(c, 1, boom)
@@ -237,4 +228,48 @@ func (s *failNthSendStream) Send(c *enginev1.AudioChunk) error {
 		return s.err
 	}
 	return s.fakeSynthStream.Send(c)
+}
+
+// TestChunkerLowRatesEmitFrameAlignedChunks guards against the sub-50-Hz
+// target underflow: the nominal 20 ms window rounds to zero frames, which used
+// to force a 1-byte target and emit misaligned chunks the host rejects
+// (ADR-0007 §2.5). Low rates must fall back to a one-frame aligned target.
+func TestChunkerLowRatesEmitFrameAlignedChunks(t *testing.T) {
+	formats := []struct {
+		name  string
+		value enginev1.PCMFormat
+		frame int
+	}{
+		{"s16le", enginev1.PCMFormat_PCM_S16LE, 2},
+		{"f32le", enginev1.PCMFormat_PCM_F32LE, 4},
+	}
+	for _, f := range formats {
+		for rate := uint32(1); rate <= 51; rate++ {
+			pcm := make([]byte, 3*f.frame)
+			out, err := collect(func(c *chunker) error {
+				if err := c.writePCM(pcm, rate, 1, f.value); err != nil {
+					return err
+				}
+				return c.close()
+			})
+			if err != nil {
+				t.Fatalf("%s rate %d: %v", f.name, rate, err)
+			}
+			total := 0
+			for i, ch := range out {
+				n := len(ch.GetPcm())
+				if n == 0 || n%f.frame != 0 {
+					t.Fatalf("%s rate %d: chunk %d has %d bytes, want a positive multiple of %d", f.name, rate, i, n, f.frame)
+				}
+				if ch.GetSampleRate() != rate || ch.GetChannels() != 1 || ch.GetFormat() != f.value {
+					t.Fatalf("%s rate %d: chunk %d format = %dHz/%dch/%v", f.name, rate, i,
+						ch.GetSampleRate(), ch.GetChannels(), ch.GetFormat())
+				}
+				total += n
+			}
+			if total != len(pcm) {
+				t.Fatalf("%s rate %d: emitted %d bytes, want %d", f.name, rate, total, len(pcm))
+			}
+		}
+	}
 }
