@@ -1,14 +1,15 @@
-# ADR-0009: BLOCK grouping and group-aware equal-priority preemption — deferred to v2.3
+# ADR-0009: BLOCK grouping and group-aware equal-priority preemption — deferred after v2.3
 
-- **Status:** Accepted (deferral decision); target contract defined for v2.3 — **not implemented in v2.2**
+- **Status:** Accepted (deferral decision; amended 2026-12-21: still deferred **after v2.3** — not landed in v2.3)
 - **Date:** 2026-12-20
-- **Deciders:** architect (v2.2 architecture wave)
-- **Supersedes:** None (reaffirms ADR-0002 §2.2's deferral of equal-priority `TEXT`/`NOTIFICATION` preemption for v2.2; defines its v2.3 target)
-- **Related:** ADR-0002 (bounded priority queue; Amendment 1 STOP/CANCEL); ADR-0008 (PAUSE/RESUME); `docs/reports/2026-12-19-architect-ssip-conformance-contract.md:579-645` (G7), `:1104-1120` (§4 conflicts), `:1276-1289` (Q4/Q5); upstream speech-dispatcher `src/server/{parse.c,speaking.c}` (`687292c`); `internal/server/session.go:2101-2111`; `internal/dispatch/{dispatch,triple}.go`.
+- **Deciders:** architect (v2.2 architecture wave; v2.3 deferral amendment)
+- **Supersedes:** None (reaffirms ADR-0002 §2.2's deferral of equal-priority `TEXT`/`NOTIFICATION` preemption for v2.2 and v2.3; defines the target contract for a future release, originally drafted for v2.3)
+- **Related:** ADR-0002 (bounded priority queue; Amendment 1 STOP/CANCEL); ADR-0008 (PAUSE/RESUME); `docs/reports/2026-12-19-architect-ssip-conformance-contract.md:579-645` (G7), `:1104-1120` (§4 conflicts), `:1276-1289` (Q4/Q5); upstream speech-dispatcher `src/server/{parse.c,speaking.c}` (`687292c`; `parse.c:1091-1110`, `speaking.c:1013-1061`); `internal/server/session.go:2150-2162`; `internal/dispatch/{dispatch,triple}.go`; `docs/ROADMAP.md` "Backlog — SSIP follow-ups and client compatibility".
 
 ## 0. Changelog
 
 - 2026-12-20 — Accepted. Decides that full `BLOCK` grouping, `332` in-block error gating and group-aware equal-priority preemption are **not** in v2.2; records the exact target contract and acceptance criteria for v2.3. `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`) in v2.2, explicitly documented as a divergence.
+- 2026-12-21 — Amendment 1 (§6): v2.3 shipped **without** `BLOCK` grouping; it remains deferred **after v2.3** (not landed in v2.3). All v2.2 behaviour is unchanged: `BLOCK BEGIN`/`END` are ack-only (`260`/`261`), no `330`/`331`/`332`, no `Request.GroupID`, no group-aware equal-priority preemption, and ADR-0002 §2.2's deferral remains in force (no Amendment 2). The §4 contract remains implementation-ready design with no release assignment; the v2.3 scheduling wording in §2/§4/§5 is superseded by §6.
 
 ## 1. Context
 
@@ -25,22 +26,24 @@ Implementing all of G7 is M-sized across server and dispatch and changes user-vi
 
 ## 2. Decision
 
-**v2.2 defers BLOCK.** No server, dispatcher, queue or doc behaviour changes for `BLOCK` beyond keeping `260`/`261` ack-only and updating docs/roadmap/release notes to state the deferral plainly (G7 remains open; no `330`/`331`/`332`, no `GroupID`, no equal-priority preemption). Work is scheduled for v2.3 using the target contract in §4.
+**v2.2 deferred BLOCK; v2.3 did not land it (Amendment 1).** No server, dispatcher, queue or doc behaviour changes for `BLOCK` beyond keeping `260`/`261` ack-only and updating docs/roadmap/release notes to state the deferral plainly (G7 remains open; no `330`/`331`/`332`, no `GroupID`, no equal-priority preemption). Work was tentatively scheduled for v2.3 using the target contract in §4; v2.3 shipped without it, so it remains deferred after v2.3 (§6).
 
 Rationale:
 1. **One-sprint capacity and shared-file sequencing.** v2.2 already carries the engine plugin contract (public helpers, SDK/tooling, external example), full PAUSE/RESUME across session/dispatch/arbiter/sinks, F32LE/format contract enforcement, release/packaging blockers and docs. Loading BLOCK's session gating and queue preemption into the same files risks regressions in the stability-focused release.
 2. **User-visible semantic change with an open prior-art question (Q4).** Upstream standalone `TEXT` self-preemption changes how pipelined `SPEAK`s behave; adopting it requires confirming against stock speech-dispatcher/libspeechd, deciding notification-gating details for preemption `703`s, and updating ADR-0002 §2.2 and many queue tests. Doing that without a dedicated test budget would destabilize ADR-0002's bounded-queue invariants.
 3. **No dependent v2.2 feature.** PAUSE/RESUME (ADR-0008) and the plugin contract do not require `GroupID`; STOP/CANCEL (ADR-0002 Amendment 1) already conform for the common scopes. Orca and `spd-say` do not depend on BLOCK for their core flows (Orca uses `MESSAGE` priority and no BLOCK grouping for ordinary speech).
-4. **Documented divergence is acceptable for one more release.** `SSIP_VERBS.md`, `WIRE_DIVERGENCES.md` and `ROADMAP.md` already record G7 as deferred; v2.2 keeps that honest and adds the decisive v2.3 contract so implementers can start immediately afterward.
+4. **Documented divergence was acceptable for another release.** `SSIP_VERBS.md`, `WIRE_DIVERGENCES.md` and `ROADMAP.md` already record G7 as deferred; v2.2 kept that honest and recorded the decisive target contract so implementers can start once it is scheduled (v2.3 did not schedule it; §6).
 
 ## 3. Alternatives considered
 
 - **Implement full G7 in v2.2.** Rejected: M effort competing with PAUSE/plugin contract for the same engineer/files and requiring Q4 confirmation; risk to stability goal. Could be split across sprints only with careful file sequencing, which the owner's "one sprint implementable" scope does not support.
-- **Implement partial BLOCK now (state + `330`/`331`/`332` + `GroupID`, no equal-priority preemption).** Rejected for v2.2: it makes `BLOCK` partially conformant (clients would see group state/errors but scheduling would still differ), adds gating regressions for clients that issue SET/RATE etc. inside blocks (the parser contract is the compatibility surface), and still touches the shared session/dispatch files. A later v2.3 landing should ship state, gating, GroupID and preemption together (or gate preemption behind a config if a bake-off/probe demands a staged rollout).
+- **Implement partial BLOCK now (state + `330`/`331`/`332` + `GroupID`, no equal-priority preemption).** Rejected for v2.2: it makes `BLOCK` partially conformant (clients would see group state/errors but scheduling would still differ), adds gating regressions for clients that issue SET/RATE etc. inside blocks (the parser contract is the compatibility surface), and still touches the shared session/dispatch files. A later landing should ship state, gating, GroupID and preemption together (or gate preemption behind a config if a bake-off/probe demands a staged rollout).
 - **Implement `GroupID` only without gating.** Rejected: no observable benefit without preemption; dead field.
-- **Defer indefinitely / declare BLOCK out of scope.** Rejected: G7 is a listed remaining protocol feature and the upstream contract is clear enough to schedule; v2.3 should implement it after PAUSE stabilizes.
+- **Defer indefinitely / declare BLOCK out of scope.** Rejected: G7 is a listed remaining protocol feature and the upstream contract is clear enough to schedule; it should be implemented after PAUSE stabilizes.
 
-## 4. Target contract for v2.3 (implementation-ready design)
+## 4. Target contract (implementation-ready design; deferred after v2.3)
+
+> **Status:** designed but not implemented in v2.3 (Amendment 1). This section remains the target contract for a future release; the "v2.3" headings and acceptance wording below retain the original draft labels.
 
 ### 4.1 Session state and replies
 
@@ -80,7 +83,7 @@ Add to `tripleWorker.admitLocked` and active preemption a predicate replacing/ex
 - **PAUSE interaction:** admission-time equal-priority preemption is evaluated on admission regardless of the client's pause gate (a paused client's new request may still evict its own older active/queued same-priority request), but the new request itself still waits for resume; document and test this edge. Preempting a paused active request follows ADR-0008 §2.7 (703 after 704, no 705, residual Cancel clears sink pause).
 - **ADR-0002 amendment:** implement only together with an Amendment 2 to ADR-0002 lifting the §2.2 deferral for `TEXT`/`NOTIFICATION` and documenting standalone TEXT replacement; keep strict-higher rules, queue bound, aging, admission ordering and STOP/CANCEL Amendment 1 intact. If a conformance probe against stock speech-dispatcher shows a different desired standalone behavior (Q4), an alternative implementation may preserve block immunity without standalone eviction; such a choice must be recorded in ADR-0002 Amendment 2 and covered by conformance tests before coding.
 
-### 4.5 Acceptance criteria / metrics to validate (v2.3)
+### 4.5 Acceptance criteria / metrics to validate (when implemented; originally drafted for v2.3)
 
 1. State/code tests: BEGIN outside `260`, nested `330`; END inside `261`, outside `331`; invalid `514`/`410`; missing `510`/`413`; gid nonzero/server-unique across two clients; END/BEGIN cycles assign new gids.
 2. Gating matrix tests: every disallowed verb inside block → `332` (including malformed args); `SET` gated/unallowed matrix (each disallowed param `332` even with bad scope/value; allowed params still work); `BLOCK`, `QUIT`, `BYE`, unknown verb behavior; outside block unchanged.
@@ -91,7 +94,26 @@ Add to `tripleWorker.admitLocked` and active preemption a predicate replacing/ex
 
 ## 5. Consequences
 
-- v2.2 ships without BLOCK grouping; clients that rely on `BLOCK` for equal-priority pipelining still get ack-only behaviour (no 330/331/332, no group preemption). This is an explicit, documented remaining divergence, not a regression.
-- ADR-0002 §2.2's deferral remains in force through v2.2; PAUSE/RESUME must not depend on `GroupID`. No `Request.GroupID` field is added in v2.2 to avoid dead state.
-- v2.3 has a precise, implementation-ready contract; the main open semantic input is Q4 (standalone TEXT self-preemption) which can be confirmed by a small client-conformance probe before implementation, with the block-immunity rule as the fallback.
-- Shared-file sequencing for v2.3: land after ADR-0008 PAUSE/RESUME is merged and tested; assign `session.go`, `dispatch.go`, `triple.go` to one engineer per change to avoid concurrent edits.
+- v2.2 and v2.3 ship without BLOCK grouping; clients that rely on `BLOCK` for equal-priority pipelining still get ack-only behaviour (no 330/331/332, no group preemption). This is an explicit, documented remaining divergence, not a regression.
+- ADR-0002 §2.2's deferral remains in force through v2.3; PAUSE/RESUME does not depend on `GroupID`. No `Request.GroupID` field is added in v2.2 or v2.3 to avoid dead state.
+- Implementation remains deferred after v2.3 with a precise, implementation-ready contract (§4); the main open semantic input is Q4 (standalone TEXT self-preemption), which can be confirmed by a small client-conformance probe before implementation, with the block-immunity rule as the fallback.
+- Shared-file sequencing when scheduled: land after ADR-0008 PAUSE/RESUME is merged and tested; assign `session.go`, `dispatch.go`, `triple.go` to one engineer per change to avoid concurrent edits.
+
+## 6. Amendment 1 (2026-12-21): deferred after v2.3 — not landed in v2.3
+
+**Status:** amends the v2.3 scheduling statements in §2, §4 and §5; the target contract in §4 is retained unchanged as implementation-ready design.
+
+### 6.1 What v2.3 shipped
+
+v2.3 did **not** implement `BLOCK` grouping, `332` in-block error gating, `Request.GroupID` or group-aware equal-priority preemption. The wire and dispatcher behaviour is the same as v2.2:
+
+- `cmdBlock` (`internal/server/session.go:2150-2162`) still replies only `260 OK INSIDE BLOCK` / `261 OK OUTSIDE BLOCK`; missing/unknown sub-forms keep `510`/`413` and `514`/`410`; there is no session `blockGID`, no nested/outside `330`/`331`, no `332` gate, and no server-wide gid source. `internal/ssip/codes.go` defines only `CodeOKInsideBlock = 260` and `CodeOKOutsideBlock = 261` for BLOCK (no `330`/`331`/`332` constants).
+- `dispatch.Request` (`internal/dispatch/dispatch.go:84-111`) has no `GroupID` field; preemption remains strict-higher only per ADR-0002 §2.2. No Amendment 2 to ADR-0002 was made.
+- No Q4 conformance probe against stock speech-dispatcher was run in v2.3; Q4 remains open.
+- The deferral is documented across `docs/ROADMAP.md`, `docs/WIRE_DIVERGENCES.md`, `SSIP_VERBS.md`, `docs/SPEC_V2.md`, `docs/ARCHITECTURE_V2.md`, `docs/MIGRATION.md` and `README.md` as "deferred after v2.3" (ADR-0009).
+
+### 6.2 What remains
+
+- The §4 target contract remains the agreed implementation-ready design (per-connection `blockGID`, `330`/`331`/`332` codes and in-block gating table, `Request.GroupID` snapshot, group-aware equal-priority `TEXT`/`NOTIFICATION` preemption, and its acceptance criteria) for a future release with no assigned version.
+- ADR-0002 §2.2's deferral stays in force. Implementing BLOCK still requires Amendment 2 to ADR-0002 (standalone `TEXT` replacement semantics, notification-gated `703`s, queue-bound preservation), preceded by the Q4 conformance probe; the per-triple scope limitation (`(client, engine, voice)`) remains.
+- Release planning should schedule BLOCK as a standalone item (M-sized across `session.go`, `dispatch.go`, `triple.go`) rather than treating it as a v2.3 leftover.
