@@ -175,15 +175,30 @@ func TestSinkPrewarmPlan(t *testing.T) {
 		}
 	})
 
-	t.Run("F32LE engine skipped", func(t *testing.T) {
+	t.Run("F32LE engine allowed at default format", func(t *testing.T) {
 		f32 := prewarmEngineFormat{Name: "f32", Known: true, Channels: 1, SampleFormat: apitypes.FormatF32LE}
-		_, _, ok, reason := sinkPrewarmPlan(
+		_, pcm, ok, reason := sinkPrewarmPlan(
 			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
 			map[string]apisink.Plugin{"null": streamable},
 			f32,
 		)
-		if ok || reason != prewarmSkipEngineFormat {
-			t.Fatalf("ok=%t reason=%q, want engine-not-mono-s16le", ok, reason)
+		if !ok || reason != "" {
+			t.Fatalf("ok=%t reason=%q, want F32LE prewarm allowed", ok, reason)
+		}
+		if pcm.SampleFormat != apitypes.FormatF32LE || pcm.Channels != 1 {
+			t.Fatalf("pcm = %+v, want mono F32LE", pcm)
+		}
+	})
+
+	t.Run("unknown sample format skipped", func(t *testing.T) {
+		bad := prewarmEngineFormat{Name: "bad", Known: true, Channels: 1, SampleFormat: apitypes.SampleFormat(9)}
+		_, _, ok, reason := sinkPrewarmPlan(
+			prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+			map[string]apisink.Plugin{"null": streamable},
+			bad,
+		)
+		if ok || reason != prewarmSkipUnknownEngineFormat {
+			t.Fatalf("ok=%t reason=%q, want unknown-engine-format", ok, reason)
 		}
 	})
 
@@ -195,7 +210,7 @@ func TestSinkPrewarmPlan(t *testing.T) {
 			stereo,
 		)
 		if ok || reason != prewarmSkipEngineFormat {
-			t.Fatalf("ok=%t reason=%q, want engine-not-mono-s16le", ok, reason)
+			t.Fatalf("ok=%t reason=%q, want engine-not-mono", ok, reason)
 		}
 	})
 }
@@ -211,6 +226,10 @@ func TestEngineInfoPrewarmFormat(t *testing.T) {
 	f32 := engineInfoPrewarmFormat("f32", &enginev1.EngineInfo{Name: "f32", DefaultFormat: enginev1.PCMFormat_PCM_F32LE})
 	if !f32.Known || f32.SampleFormat != apitypes.FormatF32LE {
 		t.Fatalf("F32LE info = %+v, want known F32LE", f32)
+	}
+	unknown := engineInfoPrewarmFormat("bad", &enginev1.EngineInfo{Name: "bad", DefaultFormat: enginev1.PCMFormat(99)})
+	if unknown.Known {
+		t.Fatalf("unknown format info = %+v, want unknown", unknown)
 	}
 }
 
@@ -232,7 +251,7 @@ func TestMaybeStartSinkPrewarmSkipsNonConfigurableAndLogs(t *testing.T) {
 	}
 }
 
-func TestMaybeStartSinkPrewarmSkipsF32LEEngineAndLogs(t *testing.T) {
+func TestMaybeStartSinkPrewarmSkipsStereoEngineAndLogs(t *testing.T) {
 	var b strings.Builder
 	logger := slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	streamable := &wiringSinkPlugin{name: "null", methodSC: true, capsSC: true}
@@ -240,12 +259,12 @@ func TestMaybeStartSinkPrewarmSkipsF32LEEngineAndLogs(t *testing.T) {
 		t.Context(), nil, logger,
 		prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
 		map[string]apisink.Plugin{"null": streamable},
-		prewarmEngineFormat{Name: "f32", Known: true, Channels: 1, SampleFormat: apitypes.FormatF32LE},
+		prewarmEngineFormat{Name: "stereo", Known: true, Channels: 2, SampleFormat: apitypes.FormatS16LE},
 	)
 	if started {
-		t.Fatal("maybeStartSinkPrewarm started for an F32LE engine")
+		t.Fatal("maybeStartSinkPrewarm started for a stereo engine")
 	}
-	if got := b.String(); !strings.Contains(got, "sink prewarm skipped: default engine is not mono S16LE") {
+	if got := b.String(); !strings.Contains(got, "sink prewarm skipped: default engine is not mono") {
 		t.Fatalf("missing skip log: %s", got)
 	}
 }
