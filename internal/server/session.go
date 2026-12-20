@@ -984,17 +984,24 @@ func (s *session) handle(line string) bool {
 		s.cancelScope(scope)
 		s.reply(ssip.CodeOKCancelled, "OK CANCELED")
 	case "PAUSE", "RESUME":
-		// Phase 1D treats PAUSE/RESUME as no-ops at the dispatcher level.
-		// The wire-protocol surface (including the shared scope grammar)
-		// stays so libspeechd doesn't trip on the verb during compat
-		// testing; behavioural pause is tracked separately.
-		if _, serr := s.parseScopeArgs(args); serr != nil {
+		// Real PAUSE/RESUME (ADR-0008 §2.1): shared scope grammar with
+		// STOP/CANCEL; update the dispatcher pause gate for every live target
+		// session, then acknowledge. Replies acknowledge the gate and never
+		// wait for audio/engine work.
+		scope, serr := s.parseScopeArgs(args)
+		if serr != nil {
 			s.reply(serr.code, serr.msg)
 			break
 		}
+		if dispatch.OrderingOn() {
+			dispatch.TraceOrdering(s.logger, "session.pause_verb", 0, "",
+				"client_id", uint64(s.id), "target", uint64(scope.UID), "scope", int(scope.Kind), "verb", verb)
+		}
 		if verb == "PAUSE" {
+			s.pauseScope(scope)
 			s.reply(ssip.CodeOKPaused, "OK PAUSED")
 		} else {
+			s.resumeScope(scope)
 			s.reply(ssip.CodeOKResumed, "OK RESUMED")
 		}
 	case "BLOCK":
@@ -1172,6 +1179,23 @@ func (s *session) cancelScope(scope Scope) {
 		s.srv.dispatcher.CancelClient(scope.UID)
 	default:
 		s.srv.dispatcher.CancelClient(s.id)
+	}
+}
+
+// pauseScope applies PAUSE to every live session target (self, all, or one
+// numeric client UID). Unknown positive UIDs resolve to no targets and are a
+// successful no-op (ADR-0008 §2.1). No lock is held across dispatcher calls.
+func (s *session) pauseScope(scope Scope) {
+	for _, t := range s.scopeTargets(scope) {
+		s.srv.dispatcher.PauseClient(t.id)
+	}
+}
+
+// resumeScope applies RESUME to every live session target; unknown positive
+// UIDs are a successful no-op.
+func (s *session) resumeScope(scope Scope) {
+	for _, t := range s.scopeTargets(scope) {
+		s.srv.dispatcher.ResumeClient(t.id)
 	}
 }
 
@@ -2670,6 +2694,10 @@ func boolStr(b bool) string {
 	return "false"
 }
 
+// Compile-time assertion: session implements the optional pause event sink
+// (ADR-0008 §2.2). EventSink itself is unchanged.
+var _ dispatch.PauseEventSink = (*session)(nil)
+
 // ---- dispatch.EventSink implementation ----
 //
 // Callbacks fire from the triple worker goroutine. They MUST NOT block
@@ -2719,6 +2747,27 @@ func (s *session) OnCancel(msgID types.MessageID) {
 		return
 	}
 	s.eventCritical(ssip.CodeEventCancelled, uint64(msgID), uint64(s.id), "")
+}
+
+// OnPause emits a 704 PAUSED event for msgID when the message's admission
+// snapshot subscribes to PAUSE. A late callback for an already-terminal
+// message is dropped (no events after terminal, ADR-0008 §2.2).
+func (s *session) OnPause(msgID types.MessageID) {
+	mask, ok := s.activeMaskFor(msgID)
+	if !ok || mask&types.NotifyPause == 0 {
+		return
+	}
+	s.event(ssip.CodeEventPaused, uint64(msgID), uint64(s.id), "")
+}
+
+// OnResume emits a 705 RESUMED event for msgID when the message's admission
+// snapshot subscribes to RESUME. Dropped if the message is no longer active.
+func (s *session) OnResume(msgID types.MessageID) {
+	mask, ok := s.activeMaskFor(msgID)
+	if !ok || mask&types.NotifyResume == 0 {
+		return
+	}
+	s.event(ssip.CodeEventResumed, uint64(msgID), uint64(s.id), "")
 }
 
 // OnIndexMark emits a 700 INDEX_MARK event when the message's snapshot
@@ -2857,6 +2906,19 @@ func (s *session) takeActiveMask(msgID types.MessageID) (types.NotifyMask, bool)
 	}
 	delete(s.activeMsgs, msgID)
 	return mask, true
+}
+
+// activeMaskFor returns the notification mask snapshotted for an active
+// message without deleting the entry. ok=false when the message is not active
+// (already terminal or unknown), so late pause/resume callbacks are dropped.
+func (s *session) activeMaskFor(msgID types.MessageID) (types.NotifyMask, bool) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.activeMsgs == nil {
+		return 0, false
+	}
+	mask, ok := s.activeMsgs[msgID]
+	return mask, ok
 }
 
 // notifyMaskFor returns the notification mask snapshotted for an active
