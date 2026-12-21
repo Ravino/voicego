@@ -1,6 +1,7 @@
 package enginetest
 
 import (
+	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -35,47 +36,125 @@ import (
 //     VOICEGO_PLUGIN_CONFIG are removed before go-plugin adds the cookie.
 //
 // It never touches audio devices, a running daemon, or production paths. The
-// spawned process is always terminated by the cleanup (only that child).
+// spawned process is always terminated by the cleanup (only that child and its
+// process group).
 func CheckBinary(t testing.TB, path string, cfgPath string) {
 	t.Helper()
+	_ = CheckBinaryContext(context.Background(), CheckOptions{
+		BinaryPath: path,
+		ConfigPath: cfgPath,
+	}, t)
+}
+
+// CheckBinaryContext is the test-independent form of CheckBinary. It runs the
+// same black-box conformance suite with a caller-supplied context and Reporter
+// and returns a joined error containing every diagnostic instead of requiring
+// testing.TB. See CheckOptions for ExpectedEngine, Timeout, Env and the
+// file-preflight-only SkipExecution mode used by CLI --no-check.
+//
+// All RPC and stream deadlines derive from ctx. The spawned plugin runs in its
+// own process group; cleanup and context cancellation kill only that group.
+func CheckBinaryContext(ctx context.Context, opts CheckOptions, r Reporter) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil {
+		r = &ErrorCollector{}
+	}
+	r.Helper()
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+	return checkBinary(newCheckRun(ctx, r), opts)
+}
+
+func checkBinary(run *checkRun, opts CheckOptions) error {
+	path := opts.BinaryPath
+	cfgPath := opts.ConfigPath
 
 	base := filepath.Base(path)
 	const prefix = "voicego-engine-"
 	if !strings.HasPrefix(base, prefix) {
-		t.Fatalf("CheckBinary: binary %q must be named voicego-engine-<name>; EngineInfo.name must equal the suffix", path)
+		return run.fatalf("CheckBinary: binary %q must be named voicego-engine-<name>; EngineInfo.name must equal the suffix", path)
 	}
 	expectedName := strings.TrimPrefix(base, prefix)
 	if !isValidEngineName(expectedName) {
-		t.Fatalf("CheckBinary: binary name %q yields invalid engine name %q (must match %s)", base, expectedName, engineNamePattern)
+		return run.fatalf("CheckBinary: binary name %q yields invalid engine name %q (must match %s)", base, expectedName, engineNamePattern)
+	}
+	if opts.ExpectedEngine != "" {
+		if !isValidEngineName(opts.ExpectedEngine) {
+			return run.fatalf("CheckBinary: ExpectedEngine %q is invalid (must match %s)", opts.ExpectedEngine, engineNamePattern)
+		}
+		if expectedName != opts.ExpectedEngine {
+			return run.fatalf("CheckBinary: binary %q has engine name %q, want ExpectedEngine %q", base, expectedName, opts.ExpectedEngine)
+		}
 	}
 
 	fi, err := os.Stat(path)
 	if err != nil {
-		t.Fatalf("CheckBinary: stat binary %q: %v", path, err)
+		return run.fatalf("CheckBinary: stat binary %q: %v", path, err)
 	}
 	if !fi.Mode().IsRegular() {
-		t.Fatalf("CheckBinary: %q is not a regular file", path)
+		return run.fatalf("CheckBinary: %q is not a regular file", path)
 	}
 	if fi.Mode()&0o111 == 0 {
-		t.Fatalf("CheckBinary: %q is not executable (mode %v)", path, fi.Mode())
+		return run.fatalf("CheckBinary: %q is not executable (mode %v)", path, fi.Mode())
 	}
 	if cfgPath != "" {
 		ci, err := os.Stat(cfgPath)
 		if err != nil {
-			t.Fatalf("CheckBinary: stat config %q: %v", cfgPath, err)
+			return run.fatalf("CheckBinary: stat config %q: %v", cfgPath, err)
 		}
 		if !ci.Mode().IsRegular() {
-			t.Fatalf("CheckBinary: config %q is not a regular file", cfgPath)
+			return run.fatalf("CheckBinary: config %q is not a regular file", cfgPath)
 		}
 		f, err := os.Open(cfgPath)
 		if err != nil {
-			t.Fatalf("CheckBinary: config %q is not readable: %v", cfgPath, err)
+			return run.fatalf("CheckBinary: config %q is not readable: %v", cfgPath, err)
 		}
 		_ = f.Close()
 	}
 
+	if err := run.ctx.Err(); err != nil {
+		return run.fatalf("CheckBinary: %v before plugin start", err)
+	}
+	if opts.SkipExecution {
+		return run.err()
+	}
+
 	cmd := exec.Command(path) //nolint:gosec // path is the developer-supplied plugin binary under test
-	cmd.Env = sanitizedPluginEnv(os.Environ(), cfgPath)
+	configureProcessGroup(cmd)
+	extraEnv := make([]string, 0, len(opts.Env))
+	for _, kv := range opts.Env {
+		key, _, _ := strings.Cut(kv, "=")
+		if key == enginev1.PluginConfigEnv {
+			continue
+		}
+		extraEnv = append(extraEnv, kv)
+	}
+	env := sanitizedPluginEnv(os.Environ(), "")
+	env = mergeEnv(env, extraEnv)
+	if cfgPath != "" {
+		env = mergeEnv(env, []string{enginev1.PluginConfigEnv + "=" + cfgPath})
+	}
+	cmd.Env = env
+
+	startTimeout := binaryStartTimeout
+	if deadline, ok := run.ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			err := run.ctx.Err()
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+			return run.fatalf("CheckBinary: %v before plugin start", err)
+		}
+		if remaining < startTimeout {
+			startTimeout = remaining
+		}
+	}
 
 	stderr := &lockedBuffer{}
 	client := plugin.NewClient(&plugin.ClientConfig{
@@ -83,7 +162,7 @@ func CheckBinary(t testing.TB, path string, cfgPath string) {
 		Plugins:          plugin.PluginSet{enginev1.PluginName: &enginev1.GRPCPlugin{}},
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
 		Cmd:              cmd,
-		StartTimeout:     binaryStartTimeout,
+		StartTimeout:     startTimeout,
 		Managed:          false,
 		SkipHostEnv:      true,
 		Logger:           hclog.NewNullLogger(),
@@ -91,43 +170,80 @@ func CheckBinary(t testing.TB, path string, cfgPath string) {
 		SyncStdout:       io.Discard,
 		SyncStderr:       io.Discard,
 	})
-	defer client.Kill()
+	defer func() {
+		killProcessGroup(cmd)
+		client.Kill()
+	}()
 
 	proto, err := client.Client()
 	if err != nil {
-		t.Fatalf("CheckBinary: start/handshake %q failed: %v%s", path, err, stderrSuffix(stderr))
+		return run.fatalf("CheckBinary: start/handshake %q failed: %v%s", path, err, stderrSuffix(stderr))
 	}
+	if err := run.ctx.Err(); err != nil {
+		return run.fatalf("CheckBinary: %v after plugin start", err)
+	}
+
+	stopWatch := make(chan struct{})
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		select {
+		case <-run.ctx.Done():
+			killProcessGroup(cmd)
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		watchWG.Wait()
+	}()
+
 	dispensed, err := proto.Dispense(enginev1.PluginName)
 	if err != nil {
-		t.Fatalf("CheckBinary: dispense plugin %q failed: %v%s", enginev1.PluginName, err, stderrSuffix(stderr))
+		return run.fatalf("CheckBinary: dispense plugin %q failed: %v%s", enginev1.PluginName, err, stderrSuffix(stderr))
 	}
 	c, ok := dispensed.(enginev1.EngineServiceClient)
 	if !ok {
-		t.Fatalf("CheckBinary: dispensed %T, want enginev1.EngineServiceClient", dispensed)
+		return run.fatalf("CheckBinary: dispensed %T, want enginev1.EngineServiceClient", dispensed)
 	}
 
-	checkClient(t, c, nil, expectedName)
+	checkClient(run, c, nil, expectedName)
 
 	// Shutdown (inside checkClient) has returned. Closing the go-plugin client
 	// protocol asks the plugin server to stop; then the process must exit.
 	if cerr := proto.Close(); cerr != nil {
-		t.Logf("CheckBinary: closing plugin client protocol: %v", cerr)
+		run.logf("CheckBinary: closing plugin client protocol: %v", cerr)
 	}
-	if !waitProcessExit(client, binaryExitTimeout) {
-		t.Errorf("CheckBinary: plugin process did not exit within %s after Shutdown and closing the client connection", binaryExitTimeout)
+	if !waitProcessExit(run.ctx, client, binaryExitTimeout) {
+		if ctxErr := run.ctx.Err(); ctxErr != nil {
+			run.errorf("CheckBinary: plugin process did not exit before context ended: %v", ctxErr)
+		} else {
+			run.errorf("CheckBinary: plugin process did not exit within %s after Shutdown and closing the client connection", binaryExitTimeout)
+		}
 	}
+	return run.err()
 }
 
-func waitProcessExit(client *plugin.Client, bound time.Duration) bool {
+func waitProcessExit(ctx context.Context, client *plugin.Client, bound time.Duration) bool {
 	deadline := time.Now().Add(bound)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	for {
 		if client.Exited() {
 			return true
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return false
 		}
-		time.Sleep(10 * time.Millisecond)
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
 }
 

@@ -51,8 +51,8 @@ func CheckServer(t testing.TB, impl enginev1.EngineServiceServer) {
 	}
 
 	lis := bufconn.Listen(1024 * 1024)
-	rec := &panicRecorder{t: t}
-	obs := &observeState{t: t, dones: make(map[string]chan struct{})}
+	rec := &panicRecorder{rep: t}
+	obs := &observeState{dones: make(map[string]chan struct{})}
 
 	srv := grpc.NewServer(
 		grpc.UnaryInterceptor(rec.unary),
@@ -89,7 +89,7 @@ func CheckServer(t testing.TB, impl enginev1.EngineServiceServer) {
 	})
 
 	c := enginev1.NewEngineServiceClient(conn)
-	checkClient(t, c, obs, "")
+	checkClient(newCheckRun(context.Background(), t), c, obs, "")
 }
 
 // observingServer delegates every RPC to impl while recording Synthesize
@@ -134,7 +134,6 @@ func (s *observingServer) Shutdown(ctx context.Context, _ *enginev1.Empty) (*eng
 
 // observeState tracks Synthesize handler completion per utterance ID.
 type observeState struct {
-	t     testing.TB
 	mu    sync.Mutex
 	dones map[string]chan struct{}
 }
@@ -175,9 +174,12 @@ func (o *observeState) end(id string) {
 	}
 }
 
-func (o *observeState) waitDone(id string, bound time.Duration) bool {
+func (o *observeState) waitDone(ctx context.Context, id string, bound time.Duration) bool {
 	if o == nil {
 		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	o.mu.Lock()
 	ch, ok := o.dones[id]
@@ -193,6 +195,8 @@ func (o *observeState) waitDone(id string, bound time.Duration) bool {
 		return true
 	case <-timer.C:
 		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -200,13 +204,15 @@ func (o *observeState) waitDone(id string, bound time.Duration) bool {
 // codes.Internal error naming the RPC, so a panicking engine fails the check
 // with an actionable diagnostic instead of crashing the test process.
 type panicRecorder struct {
-	t testing.TB
+	rep Reporter
 }
 
 func (p *panicRecorder) recover(method string, r any) error {
-	p.t.Helper()
-	if p.t != nil {
-		p.t.Logf("enginetest: recovered panic in %s: %v\n%s", method, r, debug.Stack())
+	if p.rep != nil {
+		p.rep.Helper()
+		if lr, ok := p.rep.(interface{ Logf(string, ...any) }); ok {
+			lr.Logf("enginetest: recovered panic in %s: %v\n%s", method, r, debug.Stack())
+		}
 	}
 	return status.Errorf(codes.Internal, "enginetest: panic in %s: %v", method, r)
 }

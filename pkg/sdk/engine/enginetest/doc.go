@@ -3,7 +3,7 @@
 // frozen v1.3 contract using only public packages and constants: no
 // voicego/internal import, no running voicegod, no audio device and no daemon.
 //
-// Three entry points:
+// Four entry points:
 //
 //	CheckServer(t, impl)       in-process gRPC server over bufconn; checks a raw
 //	                           enginev1.EngineServiceServer.
@@ -12,6 +12,11 @@
 //	CheckBinary(t, path, cfg)  black-box go-plugin client for a built
 //	                           voicego-engine-<name> binary at path; cfg is the
 //	                           optional VOICEGO_PLUGIN_CONFIG path ("" = omit).
+//	CheckBinaryContext(ctx, opts, r)
+//	                           test-independent form of CheckBinary with a
+//	                           Reporter, CheckOptions (ExpectedEngine, Timeout,
+//	                           Env, SkipExecution) and a returned error; used by
+//	                           CLI conformance runners outside go test.
 //
 // Checks performed (ADR-0007 §2.8.2, §2.11; ADR-0014): GetInfo identity,
 // versions, capabilities, default format and default_punctuation canonicality;
@@ -26,7 +31,9 @@
 // panic in an RPC handler is recovered and reported as a failure with the RPC
 // name instead of crashing the test process).
 //
-// The kit is intended for use inside Go tests:
+// CheckServer and CheckEngine are used inside Go tests; CheckBinaryContext can
+// be called from non-test tooling as well (ErrorCollector implements Reporter
+// and returns the diagnostics as an error). In a Go test:
 //
 //	func TestConformance(t *testing.T) {
 //		enginetest.CheckEngine(t, &myEngine{})

@@ -6,7 +6,6 @@ import (
 	"io"
 	"strings"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unicode"
 
@@ -57,24 +56,24 @@ func nextUtteranceID(kind string) string {
 // client. obs may be nil for black-box (binary) clients; when non-nil it
 // observes server-side Synthesize handler completion to verify bounded
 // cancellation.
-func checkClient(t testing.TB, c enginev1.EngineServiceClient, obs *observeState, expectedBinaryName string) {
-	t.Helper()
+func checkClient(run *checkRun, c enginev1.EngineServiceClient, obs *observeState, expectedBinaryName string) {
+	run.rep.Helper()
 
 	var info *enginev1.EngineInfo
 	var langs []*enginev1.Language
 	var voices []*enginev1.Voice
 
 	// --- GetInfo ---
-	info = checkGetInfo(t, c, expectedBinaryName)
+	info = checkGetInfo(run, c, expectedBinaryName)
 
 	// --- ListLanguages ---
-	langs = checkLanguages(t, c)
+	langs = checkLanguages(run, c)
 
 	// --- ListVoices (+ default/catalog membership) ---
-	voices = checkVoices(t, c, info, langs)
+	voices = checkVoices(run, c, info, langs)
 
 	// --- Validate ---
-	checkValidate(t, c, voices)
+	checkValidate(run, c, voices)
 
 	// --- Synthesize: normal utterance ---
 	voice, lang := pickSynthVoice(info, voices, langs)
@@ -86,128 +85,128 @@ func checkClient(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 		UtteranceId: nextUtteranceID("synth"),
 		Kind:        enginev1.UtteranceKind_UTTERANCE_KIND_TEXT,
 	}
-	if _, ok := checkSynthesize(t, c, "Synthesize", req); ok {
+	if _, ok := checkSynthesize(run, c, "Synthesize", req); ok {
 		finishedID = req.UtteranceId
 	}
 
 	// --- Cancel ---
-	checkCancel(t, c, obs, info.GetCaps().GetSupportsCancel(), voice, lang, finishedID)
+	checkCancel(run, c, obs, info.GetCaps().GetSupportsCancel(), voice, lang, finishedID)
 
 	// --- Shutdown (must be last: no RPC runs after it by contract) ---
-	checkShutdown(t, c)
+	checkShutdown(run, c)
 }
 
 // --- GetInfo ---------------------------------------------------------------
 
-func checkGetInfo(t testing.TB, c enginev1.EngineServiceClient, expectedBinaryName string) *enginev1.EngineInfo {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+func checkGetInfo(run *checkRun, c enginev1.EngineServiceClient, expectedBinaryName string) *enginev1.EngineInfo {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, rpcTimeout)
 	defer cancel()
 	info, err := c.GetInfo(ctx, &enginev1.Empty{})
 	if err != nil {
-		t.Errorf("GetInfo: RPC failed: %v", err)
+		run.errorf("GetInfo: RPC failed: %v", err)
 		return nil
 	}
 	if info == nil {
-		t.Errorf("GetInfo: returned nil EngineInfo")
+		run.errorf("GetInfo: returned nil EngineInfo")
 		return nil
 	}
 
 	name := info.GetName()
 	switch {
 	case name == "":
-		t.Errorf("GetInfo: EngineInfo.name is empty; it must equal the voicego-engine-<name> binary suffix")
+		run.errorf("GetInfo: EngineInfo.name is empty; it must equal the voicego-engine-<name> binary suffix")
 	case !isValidEngineName(name):
-		t.Errorf("GetInfo: EngineInfo.name = %q is invalid; names must match %s", name, engineNamePattern)
+		run.errorf("GetInfo: EngineInfo.name = %q is invalid; names must match %s", name, engineNamePattern)
 	case expectedBinaryName != "" && name != expectedBinaryName:
-		t.Errorf("GetInfo: EngineInfo.name = %q, but the binary suffix is %q; they must match exactly (case-sensitive)", name, expectedBinaryName)
+		run.errorf("GetInfo: EngineInfo.name = %q, but the binary suffix is %q; they must match exactly (case-sensitive)", name, expectedBinaryName)
 	}
 
 	if got := info.GetProtocolVersion(); got != enginev1.ProtocolVersion {
-		t.Errorf("GetInfo: protocol_version = %d, want %d (protocol MAJOR mismatch; go-plugin handshake uses the same value)", got, enginev1.ProtocolVersion)
+		run.errorf("GetInfo: protocol_version = %d, want %d (protocol MAJOR mismatch; go-plugin handshake uses the same value)", got, enginev1.ProtocolVersion)
 	}
 	switch minor := info.GetProtocolMinor(); {
 	case minor == 0:
-		t.Errorf("GetInfo: protocol_minor = 0 (not reported); plugins must report a truthful nonzero minor (SDK 1.3 reports %d)", enginev1.ProtocolMinor)
+		run.errorf("GetInfo: protocol_minor = 0 (not reported); plugins must report a truthful nonzero minor (SDK 1.3 reports %d)", enginev1.ProtocolMinor)
 	case minor > enginev1.ProtocolMinor:
-		t.Logf("GetInfo: plugin protocol_minor %d is newer than this kit's %d; additive compatibility is assumed and the host withholds newer fields", minor, enginev1.ProtocolMinor)
+		run.logf("GetInfo: plugin protocol_minor %d is newer than this kit's %d; additive compatibility is assumed and the host withholds newer fields", minor, enginev1.ProtocolMinor)
 	}
 
 	if pv := info.GetPluginVersion(); pv == "" {
-		t.Errorf("GetInfo: plugin_version is empty; set the plugin binary's semver string")
+		run.errorf("GetInfo: plugin_version is empty; set the plugin binary's semver string")
 	} else if !isSemver(pv) {
-		t.Errorf("GetInfo: plugin_version = %q is not a valid semver string (e.g. 1.0.0)", pv)
+		run.errorf("GetInfo: plugin_version = %q is not a valid semver string (e.g. 1.0.0)", pv)
 	}
 	// library_version is free-form and may be empty for pure-Go engines.
 	if sv := info.GetSdkVersion(); sv != "" && !isSemver(sv) {
-		t.Errorf("GetInfo: sdk_version = %q is not a valid semver string (use the SDK or leave it empty for raw gRPC plugins)", sv)
+		run.errorf("GetInfo: sdk_version = %q is not a valid semver string (use the SDK or leave it empty for raw gRPC plugins)", sv)
 	}
 	// Empty sdk_version is valid for raw gRPC (Route A) plugins (ADR-0007 §2.3).
 
 	caps := info.GetCaps()
 	if caps == nil {
-		t.Errorf("GetInfo: caps is nil; set Capabilities (SharingMode and capability bits)")
+		run.errorf("GetInfo: caps is nil; set Capabilities (SharingMode and capability bits)")
 	} else {
 		switch caps.GetSharingMode() {
 		case enginev1.SharingMode_SHARING_SHARED, enginev1.SharingMode_SHARING_PER_CLIENT:
 		default:
-			t.Errorf("GetInfo: caps.sharing_mode = %d is not a known SharingMode (want SHARING_SHARED or SHARING_PER_CLIENT)", caps.GetSharingMode())
+			run.errorf("GetInfo: caps.sharing_mode = %d is not a known SharingMode (want SHARING_SHARED or SHARING_PER_CLIENT)", caps.GetSharingMode())
 		}
 	}
 
 	switch info.GetDefaultFormat() {
 	case enginev1.PCMFormat_PCM_S16LE, enginev1.PCMFormat_PCM_F32LE:
 	default:
-		t.Errorf("GetInfo: default_format = %d is not a known PCMFormat (want PCM_S16LE or PCM_F32LE)", info.GetDefaultFormat())
+		run.errorf("GetInfo: default_format = %d is not a known PCMFormat (want PCM_S16LE or PCM_F32LE)", info.GetDefaultFormat())
 	}
 
 	// v1.3 (ProtocolMinor 3): default_punctuation is empty (unspecified) or a
 	// canonical SSIP punctuation token.
 	if dp := info.GetDefaultPunctuation(); dp != "" && !isCanonicalPunctuation(dp) {
-		t.Errorf("GetInfo: default_punctuation = %q; want \"\" or one of none|some|most|all", dp)
+		run.errorf("GetInfo: default_punctuation = %q; want \"\" or one of none|some|most|all", dp)
 	}
 	return info
 }
 
 // --- ListLanguages ---------------------------------------------------------
 
-func checkLanguages(t testing.TB, c enginev1.EngineServiceClient) []*enginev1.Language {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+func checkLanguages(run *checkRun, c enginev1.EngineServiceClient) []*enginev1.Language {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, rpcTimeout)
 	defer cancel()
 	resp, err := c.ListLanguages(ctx, &enginev1.Empty{})
 	if err != nil {
-		t.Errorf("ListLanguages: RPC failed: %v", err)
+		run.errorf("ListLanguages: RPC failed: %v", err)
 		return nil
 	}
 	if resp == nil {
-		t.Errorf("ListLanguages: returned nil LanguageList")
+		run.errorf("ListLanguages: returned nil LanguageList")
 		return nil
 	}
 	langs := resp.GetLanguages()
 	if len(langs) == 0 {
-		t.Errorf("ListLanguages: empty language catalog; at least one BCP-47 language is required")
+		run.errorf("ListLanguages: empty language catalog; at least one BCP-47 language is required")
 		return nil
 	}
 	seen := make(map[string]string, len(langs))
 	out := make([]*enginev1.Language, 0, len(langs))
 	for i, l := range langs {
 		if l == nil {
-			t.Errorf("ListLanguages: entry %d is nil", i)
+			run.errorf("ListLanguages: entry %d is nil", i)
 			continue
 		}
 		code := l.GetCode()
 		if code == "" {
-			t.Errorf("ListLanguages: entry %d has an empty code", i)
+			run.errorf("ListLanguages: entry %d has an empty code", i)
 			continue
 		}
 		canonical := apitypes.NormalizeLanguageTag(code)
 		if !isCanonicalLanguageTag(code) {
-			t.Errorf("ListLanguages: entry %d code %q is not a canonical BCP-47 tag (canonical form: %q)", i, code, canonical)
+			run.errorf("ListLanguages: entry %d code %q is not a canonical BCP-47 tag (canonical form: %q)", i, code, canonical)
 			continue
 		}
 		if prev, dup := seen[code]; dup {
-			t.Errorf("ListLanguages: duplicate language code %q (already declared as %q)", code, prev)
+			run.errorf("ListLanguages: duplicate language code %q (already declared as %q)", code, prev)
 			continue
 		}
 		seen[code] = code
@@ -218,22 +217,22 @@ func checkLanguages(t testing.TB, c enginev1.EngineServiceClient) []*enginev1.La
 
 // --- ListVoices ------------------------------------------------------------
 
-func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.EngineInfo, langs []*enginev1.Language) []*enginev1.Voice {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+func checkVoices(run *checkRun, c enginev1.EngineServiceClient, info *enginev1.EngineInfo, langs []*enginev1.Language) []*enginev1.Voice {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, rpcTimeout)
 	resp, err := c.ListVoices(ctx, &enginev1.ListVoicesRequest{})
 	cancel()
 	if err != nil {
-		t.Errorf("ListVoices: RPC failed: %v", err)
+		run.errorf("ListVoices: RPC failed: %v", err)
 		return nil
 	}
 	if resp == nil {
-		t.Errorf("ListVoices: returned nil VoiceList")
+		run.errorf("ListVoices: returned nil VoiceList")
 		return nil
 	}
 	voices := resp.GetVoices()
 	if len(voices) == 0 {
-		t.Errorf("ListVoices: empty voice catalog; at least one voice is required")
+		run.errorf("ListVoices: empty voice catalog; at least one voice is required")
 		return nil
 	}
 
@@ -241,20 +240,20 @@ func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.En
 	out := make([]*enginev1.Voice, 0, len(voices))
 	for i, v := range voices {
 		if v == nil {
-			t.Errorf("ListVoices: entry %d is nil", i)
+			run.errorf("ListVoices: entry %d is nil", i)
 			continue
 		}
 		name := v.GetName()
 		if name == "" {
-			t.Errorf("ListVoices: entry %d has an empty name", i)
+			run.errorf("ListVoices: entry %d has an empty name", i)
 			continue
 		}
 		if hasSpaceOrControl(name) {
-			t.Errorf("ListVoices: voice %q contains whitespace or control characters (SSIP LIST SYNTHESIS_VOICES is tab-delimited)", name)
+			run.errorf("ListVoices: voice %q contains whitespace or control characters (SSIP LIST SYNTHESIS_VOICES is tab-delimited)", name)
 			continue
 		}
 		if prev, dup := seenNames[name]; dup {
-			t.Errorf("ListVoices: duplicate voice name %q (entries %d and %d); voice names must be unique per engine", name, prev, i)
+			run.errorf("ListVoices: duplicate voice name %q (entries %d and %d); voice names must be unique per engine", name, prev, i)
 			continue
 		}
 		seenNames[name] = i
@@ -262,19 +261,19 @@ func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.En
 		vl := v.GetLanguage()
 		switch {
 		case vl == "":
-			t.Errorf("ListVoices: voice %q has an empty language; it must be a declared BCP-47 language", name)
+			run.errorf("ListVoices: voice %q has an empty language; it must be a declared BCP-47 language", name)
 		case !isCanonicalLanguageTag(vl):
-			t.Errorf("ListVoices: voice %q language %q is not a canonical BCP-47 tag (canonical form: %q)", name, vl, apitypes.NormalizeLanguageTag(vl))
+			run.errorf("ListVoices: voice %q language %q is not a canonical BCP-47 tag (canonical form: %q)", name, vl, apitypes.NormalizeLanguageTag(vl))
 		case !languageDeclared(langs, vl):
-			t.Errorf("ListVoices: voice %q language %q is not present in ListLanguages", name, vl)
+			run.errorf("ListVoices: voice %q language %q is not present in ListLanguages", name, vl)
 		}
 		if hasControl(v.GetVariant()) {
-			t.Errorf("ListVoices: voice %q variant %q contains tab/newline/control characters", name, v.GetVariant())
+			run.errorf("ListVoices: voice %q variant %q contains tab/newline/control characters", name, v.GetVariant())
 		}
 		switch g := v.GetGender(); g {
 		case "", "male", "female":
 		default:
-			t.Errorf("ListVoices: voice %q gender = %q; want \"male\", \"female\" or \"\"", name, g)
+			run.errorf("ListVoices: voice %q gender = %q; want \"male\", \"female\" or \"\"", name, g)
 		}
 		out = append(out, v)
 	}
@@ -283,12 +282,12 @@ func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.En
 	if info != nil {
 		if dv := info.GetDefaultVoice(); dv != "" {
 			if _, ok := seenNames[dv]; !ok {
-				t.Errorf("GetInfo: default_voice = %q is not in the voice catalog (ListVoices)", dv)
+				run.errorf("GetInfo: default_voice = %q is not in the voice catalog (ListVoices)", dv)
 			}
 		}
 		if dl := info.GetDefaultLanguage(); dl != "" {
 			if !languageDeclared(langs, dl) {
-				t.Errorf("GetInfo: default_language = %q is not in the language catalog (ListLanguages)", dl)
+				run.errorf("GetInfo: default_language = %q is not in the language catalog (ListLanguages)", dl)
 			}
 		}
 	}
@@ -301,24 +300,24 @@ func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.En
 			continue
 		}
 		code := l.GetCode()
-		fctx, fcancel := context.WithTimeout(context.Background(), rpcTimeout)
+		fctx, fcancel := context.WithTimeout(run.ctx, rpcTimeout)
 		fresp, ferr := c.ListVoices(fctx, &enginev1.ListVoicesRequest{Language: code})
 		fcancel()
 		if ferr != nil {
-			t.Errorf("ListVoices(%q): RPC failed: %v", code, ferr)
+			run.errorf("ListVoices(%q): RPC failed: %v", code, ferr)
 			continue
 		}
 		if fresp == nil {
-			t.Errorf("ListVoices(%q): returned nil VoiceList", code)
+			run.errorf("ListVoices(%q): returned nil VoiceList", code)
 			continue
 		}
 		for _, v := range fresp.GetVoices() {
 			if v == nil {
-				t.Errorf("ListVoices(%q): returned a nil voice", code)
+				run.errorf("ListVoices(%q): returned a nil voice", code)
 				continue
 			}
 			if !apitypes.MatchLanguage(v.GetLanguage(), code) {
-				t.Errorf("ListVoices(%q): returned voice %q with language %q, which does not match the requested language", code, v.GetName(), v.GetLanguage())
+				run.errorf("ListVoices(%q): returned voice %q with language %q, which does not match the requested language", code, v.GetName(), v.GetLanguage())
 			}
 		}
 	}
@@ -327,18 +326,18 @@ func checkVoices(t testing.TB, c enginev1.EngineServiceClient, info *enginev1.En
 
 // --- Validate --------------------------------------------------------------
 
-func checkValidate(t testing.TB, c enginev1.EngineServiceClient, voices []*enginev1.Voice) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+func checkValidate(run *checkRun, c enginev1.EngineServiceClient, voices []*enginev1.Voice) {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, rpcTimeout)
 	res, err := c.Validate(ctx, &enginev1.ValidateRequest{})
 	cancel()
 	switch {
 	case err != nil:
-		t.Errorf("Validate: overall (empty) request failed: %v", err)
+		run.errorf("Validate: overall (empty) request failed: %v", err)
 	case res == nil:
-		t.Errorf("Validate: overall (empty) request returned nil ValidationResult")
+		run.errorf("Validate: overall (empty) request returned nil ValidationResult")
 	case !res.GetValid():
-		t.Errorf("Validate: overall (empty) request returned valid=false (detail=%q missing=%v); the engine must pass its own overall check", res.GetDetail(), res.GetMissing())
+		run.errorf("Validate: overall (empty) request returned valid=false (detail=%q missing=%v); the engine must pass its own overall check", res.GetDetail(), res.GetMissing())
 	}
 
 	// A catalog voice/language pair must validate for tools calling Validate.
@@ -346,16 +345,16 @@ func checkValidate(t testing.TB, c enginev1.EngineServiceClient, voices []*engin
 		if v == nil {
 			continue
 		}
-		vctx, vcancel := context.WithTimeout(context.Background(), rpcTimeout)
+		vctx, vcancel := context.WithTimeout(run.ctx, rpcTimeout)
 		vres, verr := c.Validate(vctx, &enginev1.ValidateRequest{Voice: v.GetName(), Language: v.GetLanguage()})
 		vcancel()
 		switch {
 		case verr != nil:
-			t.Errorf("Validate(voice=%q, language=%q): RPC failed: %v", v.GetName(), v.GetLanguage(), verr)
+			run.errorf("Validate(voice=%q, language=%q): RPC failed: %v", v.GetName(), v.GetLanguage(), verr)
 		case vres == nil:
-			t.Errorf("Validate(voice=%q, language=%q): returned nil ValidationResult", v.GetName(), v.GetLanguage())
+			run.errorf("Validate(voice=%q, language=%q): returned nil ValidationResult", v.GetName(), v.GetLanguage())
 		case !vres.GetValid():
-			t.Errorf("Validate(voice=%q, language=%q): catalog voice returned valid=false (detail=%q missing=%v)", v.GetName(), v.GetLanguage(), vres.GetDetail(), vres.GetMissing())
+			run.errorf("Validate(voice=%q, language=%q): catalog voice returned valid=false (detail=%q missing=%v)", v.GetName(), v.GetLanguage(), vres.GetDetail(), vres.GetMissing())
 		}
 		break // one representative catalog pair is enough for conformance
 	}
@@ -410,7 +409,7 @@ func newStreamPump(stream grpc.ServerStreamingClient[enginev1.AudioChunk]) *stre
 	return p
 }
 
-func (p *streamPump) next(timeout time.Duration) (recvResult, bool) {
+func (p *streamPump) next(ctx context.Context, timeout time.Duration) (recvResult, bool) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -418,6 +417,8 @@ func (p *streamPump) next(timeout time.Duration) (recvResult, bool) {
 		return r, true
 	case <-timer.C:
 		return recvResult{}, false
+	case <-ctx.Done():
+		return recvResult{err: ctx.Err()}, true
 	}
 }
 
@@ -435,14 +436,14 @@ func (p *streamPump) close() {
 	}
 }
 
-func checkSynthesize(t testing.TB, c enginev1.EngineServiceClient, label string, req *enginev1.SynthRequest) (synthSummary, bool) {
-	t.Helper()
+func checkSynthesize(run *checkRun, c enginev1.EngineServiceClient, label string, req *enginev1.SynthRequest) (synthSummary, bool) {
+	run.rep.Helper()
 	var sum synthSummary
-	ctx, cancel := context.WithTimeout(context.Background(), synthTimeout)
+	ctx, cancel := context.WithTimeout(run.ctx, synthTimeout)
 	stream, err := c.Synthesize(ctx, req)
 	if err != nil {
 		cancel()
-		t.Errorf("%s: Synthesize RPC failed to start: %v", label, err)
+		run.errorf("%s: Synthesize RPC failed to start: %v", label, err)
 		return sum, false
 	}
 	pump := newStreamPump(stream)
@@ -459,73 +460,73 @@ func checkSynthesize(t testing.TB, c enginev1.EngineServiceClient, label string,
 		if first {
 			wait = firstChunkTimeout
 		}
-		r, got := pump.next(wait)
+		r, got := pump.next(run.ctx, wait)
 		if !got {
 			if first {
-				t.Errorf("%s: timed out after %s waiting for the first AudioChunk", label, firstChunkTimeout)
+				run.errorf("%s: timed out after %s waiting for the first AudioChunk", label, firstChunkTimeout)
 			} else {
-				t.Errorf("%s: timed out after %s waiting for the next AudioChunk (after %d chunk(s))", label, streamIdleTimeout, sum.chunks)
+				run.errorf("%s: timed out after %s waiting for the next AudioChunk (after %d chunk(s))", label, streamIdleTimeout, sum.chunks)
 			}
 			return sum, false
 		}
 		if r.err != nil {
 			if r.err == io.EOF {
 				if first {
-					t.Errorf("%s: stream ended with EOF before emitting any AudioChunk", label)
+					run.errorf("%s: stream ended with EOF before emitting any AudioChunk", label)
 					return sum, false
 				}
 				break
 			}
 			if first {
-				t.Errorf("%s: first Recv failed before any AudioChunk: %v", label, r.err)
+				run.errorf("%s: first Recv failed before any AudioChunk: %v", label, r.err)
 			} else {
-				t.Errorf("%s: Synthesize stream ended with error after %d chunk(s): %v (want clean EOF)", label, sum.chunks, r.err)
+				run.errorf("%s: Synthesize stream ended with error after %d chunk(s): %v (want clean EOF)", label, sum.chunks, r.err)
 			}
 			return sum, false
 		}
 		first = false
 		if r.chunk == nil {
-			t.Errorf("%s: chunk %d is nil", label, sum.chunks+1)
+			run.errorf("%s: chunk %d is nil", label, sum.chunks+1)
 			return sum, false
 		}
-		if !validateAudioChunk(t, label, sum.chunks+1, r.chunk, &sum) {
+		if !validateAudioChunk(run, label, sum.chunks+1, r.chunk, &sum) {
 			ok = false
 			break
 		}
 		sum.chunks++
 	}
 	if ok && sum.chunks == 0 {
-		t.Errorf("%s: stream ended without any chunk", label)
+		run.errorf("%s: stream ended without any chunk", label)
 		ok = false
 	}
 	if ok && !sum.formatSeen {
-		t.Errorf("%s: emitted no PCM chunks for a non-empty text request (got %d event-only chunk(s))", label, sum.chunks)
+		run.errorf("%s: emitted no PCM chunks for a non-empty text request (got %d event-only chunk(s))", label, sum.chunks)
 		ok = false
 	}
 	return sum, ok
 }
 
-func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioChunk, sum *synthSummary) bool {
-	t.Helper()
+func validateAudioChunk(run *checkRun, label string, idx int, ch *enginev1.AudioChunk, sum *synthSummary) bool {
+	run.rep.Helper()
 	pcm := ch.GetPcm()
 
 	// Event sanity applies to PCM-carrying and event-only chunks alike.
 	if m := ch.GetMark(); m != nil {
 		if m.GetName() == "" {
-			t.Errorf("%s: chunk %d: IndexMark has an empty name", label, idx)
+			run.errorf("%s: chunk %d: IndexMark has an empty name", label, idx)
 			return false
 		}
 		if len(pcm) == 0 && m.GetPcmOffset() != 0 {
-			t.Errorf("%s: chunk %d: IndexMark pcm_offset = %d with empty pcm (want 0)", label, idx, m.GetPcmOffset())
+			run.errorf("%s: chunk %d: IndexMark pcm_offset = %d with empty pcm (want 0)", label, idx, m.GetPcmOffset())
 			return false
 		}
 		if uint64(m.GetPcmOffset()) > uint64(len(pcm)) {
-			t.Errorf("%s: chunk %d: IndexMark pcm_offset = %d exceeds chunk pcm length %d", label, idx, m.GetPcmOffset(), len(pcm))
+			run.errorf("%s: chunk %d: IndexMark pcm_offset = %d exceeds chunk pcm length %d", label, idx, m.GetPcmOffset(), len(pcm))
 			return false
 		}
 	}
 	if p := ch.GetProgress(); p != nil && p.GetPercent() > 100 {
-		t.Errorf("%s: chunk %d: Progress percent = %d (want 0..100)", label, idx, p.GetPercent())
+		run.errorf("%s: chunk %d: Progress percent = %d (want 0..100)", label, idx, p.GetPercent())
 		return false
 	}
 
@@ -533,7 +534,7 @@ func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioC
 		// Event-only chunks may carry zero format fields and are not validated
 		// against the PCM contract (ADR-0007 §2.5).
 		if ch.GetMark() == nil && ch.GetProgress() == nil {
-			t.Errorf("%s: chunk %d: empty AudioChunk (no pcm and no event); a chunk must carry PCM, an event, or both", label, idx)
+			run.errorf("%s: chunk %d: empty AudioChunk (no pcm and no event); a chunk must carry PCM, an event, or both", label, idx)
 			return false
 		}
 		return true
@@ -546,21 +547,21 @@ func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioC
 	case enginev1.PCMFormat_PCM_F32LE:
 		bps = 4
 	default:
-		t.Errorf("%s: chunk %d: unknown PCM format %d (want PCM_S16LE=0 or PCM_F32LE=1)", label, idx, ch.GetFormat())
+		run.errorf("%s: chunk %d: unknown PCM format %d (want PCM_S16LE=0 or PCM_F32LE=1)", label, idx, ch.GetFormat())
 		return false
 	}
 	rate := ch.GetSampleRate()
 	channels := ch.GetChannels()
 	if channels != 1 {
-		t.Errorf("%s: chunk %d: channels = %d, want 1 (mono is the only v1.2 channel layout)", label, idx, channels)
+		run.errorf("%s: chunk %d: channels = %d, want 1 (mono is the only v1.2 channel layout)", label, idx, channels)
 		return false
 	}
 	if rate == 0 {
-		t.Errorf("%s: chunk %d: sample_rate = 0, want > 0", label, idx)
+		run.errorf("%s: chunk %d: sample_rate = 0, want > 0", label, idx)
 		return false
 	}
 	if len(pcm)%bps != 0 {
-		t.Errorf("%s: chunk %d: pcm length %d is not a multiple of %d bytes (%s mono frame size)", label, idx, len(pcm), bps, formatName(ch.GetFormat()))
+		run.errorf("%s: chunk %d: pcm length %d is not a multiple of %d bytes (%s mono frame size)", label, idx, len(pcm), bps, formatName(ch.GetFormat()))
 		return false
 	}
 
@@ -568,7 +569,7 @@ func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioC
 		sum.formatSeen = true
 		sum.rate, sum.channels, sum.format = rate, channels, ch.GetFormat()
 	} else if rate != sum.rate || channels != sum.channels || ch.GetFormat() != sum.format {
-		t.Errorf("%s: chunk %d: stream format changed mid-utterance from %s to %s; one Synthesize call must use a constant (sample_rate, channels, format)",
+		run.errorf("%s: chunk %d: stream format changed mid-utterance from %s to %s; one Synthesize call must use a constant (sample_rate, channels, format)",
 			label, idx, formatDesc(sum.rate, sum.channels, sum.format), formatDesc(rate, channels, ch.GetFormat()))
 		return false
 	}
@@ -583,20 +584,20 @@ func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioC
 // Cancel RPC assertions run only for engines advertising supports_cancel=true;
 // stream-context cancellation, bounded termination and subsequent synthesis
 // are checked for every engine.
-func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState, supportsCancel bool, voice, lang, finishedID string) {
-	t.Helper()
+func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeState, supportsCancel bool, voice, lang, finishedID string) {
+	run.rep.Helper()
 
 	if supportsCancel {
 		// Unknown ID: must answer accepted=false without error.
 		unknownID := "voicego-enginetest-unknown-utterance"
-		cancelExpectFalse(t, c, unknownID, "unknown utterance id")
+		cancelExpectFalse(run, c, unknownID, "unknown utterance id")
 
 		// Empty ID is also unknown.
-		cancelExpectFalse(t, c, "", "empty utterance id")
+		cancelExpectFalse(run, c, "", "empty utterance id")
 
 		// A completed utterance reused as a Cancel target must return false.
 		if finishedID != "" {
-			cancelExpectFalse(t, c, finishedID, "already finished utterance id")
+			cancelExpectFalse(run, c, finishedID, "already finished utterance id")
 		}
 	}
 
@@ -609,19 +610,19 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 		UtteranceId: longID,
 		Kind:        enginev1.UtteranceKind_UTTERANCE_KIND_TEXT,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(run.ctx)
 	stream, err := c.Synthesize(ctx, req)
 	if err != nil {
 		cancel()
-		t.Errorf("Cancel: long Synthesize failed to start: %v", err)
+		run.errorf("Cancel: long Synthesize failed to start: %v", err)
 		return
 	}
 	pump := newStreamPump(stream)
-	r, got := pump.next(firstChunkTimeout)
+	r, got := pump.next(run.ctx, firstChunkTimeout)
 	if !got {
 		cancel()
 		pump.close()
-		t.Errorf("Cancel: long Synthesize emitted no chunk within %s, so cancellation could not be exercised", firstChunkTimeout)
+		run.errorf("Cancel: long Synthesize emitted no chunk within %s, so cancellation could not be exercised", firstChunkTimeout)
 		return
 	}
 	if r.err != nil {
@@ -632,25 +633,25 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 			// ID is rejected when Cancel is supported, and that a subsequent
 			// utterance still works.
 			if supportsCancel {
-				cancelExpectFalse(t, c, longID, "finished utterance id (fast engine)")
+				cancelExpectFalse(run, c, longID, "finished utterance id (fast engine)")
 			}
-			checkSynthesizeAfterCancel(t, c, voice, lang)
+			checkSynthesizeAfterCancel(run, c, voice, lang)
 			return
 		}
-		t.Errorf("Cancel: long Synthesize failed before cancellation: %v", r.err)
+		run.errorf("Cancel: long Synthesize failed before cancellation: %v", r.err)
 		return
 	}
 
 	if supportsCancel {
 		// Cooperative Cancel RPC on the in-flight utterance: must return a
 		// result without error; accepted is advisory.
-		cctx, ccancel := context.WithTimeout(context.Background(), rpcTimeout)
+		cctx, ccancel := context.WithTimeout(run.ctx, rpcTimeout)
 		res, cerr := c.Cancel(cctx, &enginev1.CancelRequest{UtteranceId: longID})
 		ccancel()
 		if cerr != nil {
-			t.Errorf("Cancel: in-flight Cancel(%q) returned error: %v", longID, cerr)
+			run.errorf("Cancel: in-flight Cancel(%q) returned error: %v", longID, cerr)
 		} else if res == nil {
-			t.Errorf("Cancel: in-flight Cancel(%q) returned nil CancelResult", longID)
+			run.errorf("Cancel: in-flight Cancel(%q) returned nil CancelResult", longID)
 		}
 	}
 
@@ -660,9 +661,9 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 	cancel()
 	handlerDone := true
 	if obs != nil {
-		if !obs.waitDone(longID, cancelBound) {
+		if !obs.waitDone(run.ctx, longID, cancelBound) {
 			handlerDone = false
-			t.Errorf("Cancel: Synthesize handler did not return within %s after its stream context was cancelled", cancelBound)
+			run.errorf("Cancel: Synthesize handler did not return within %s after its stream context was cancelled", cancelBound)
 		}
 	}
 	deadline := cancelAt.Add(cancelBound)
@@ -672,7 +673,7 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 		if rem <= 0 {
 			break
 		}
-		rr, ok := pump.next(rem)
+		rr, ok := pump.next(run.ctx, rem)
 		if !ok {
 			break
 		}
@@ -683,23 +684,23 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 	}
 	pump.close()
 	if !terminated {
-		t.Errorf("Cancel: Synthesize stream did not terminate within %s after its context was cancelled", cancelBound)
+		run.errorf("Cancel: Synthesize stream did not terminate within %s after its context was cancelled", cancelBound)
 	}
 
 	// Reusing the cancelled/finished ID must not be accepted. For black-box
 	// clients the server may still be unwinding; assert only when we observed
 	// handler completion (in-process).
 	if supportsCancel && (obs == nil || handlerDone) {
-		cancelExpectFalse(t, c, longID, "already cancelled utterance id")
+		cancelExpectFalse(run, c, longID, "already cancelled utterance id")
 	}
 
-	checkSynthesizeAfterCancel(t, c, voice, lang)
+	checkSynthesizeAfterCancel(run, c, voice, lang)
 }
 
 // checkSynthesizeAfterCancel verifies a Cancel (or stream cancellation) never
 // disturbs a subsequent utterance.
-func checkSynthesizeAfterCancel(t testing.TB, c enginev1.EngineServiceClient, voice, lang string) {
-	t.Helper()
+func checkSynthesizeAfterCancel(run *checkRun, c enginev1.EngineServiceClient, voice, lang string) {
+	run.rep.Helper()
 	afterReq := &enginev1.SynthRequest{
 		Text:        "voicego enginetest after cancel",
 		Voice:       voice,
@@ -707,34 +708,34 @@ func checkSynthesizeAfterCancel(t testing.TB, c enginev1.EngineServiceClient, vo
 		UtteranceId: nextUtteranceID("after-cancel"),
 		Kind:        enginev1.UtteranceKind_UTTERANCE_KIND_TEXT,
 	}
-	if _, ok := checkSynthesize(t, c, "Synthesize (after Cancel)", afterReq); !ok {
-		t.Errorf("Cancel: a subsequent Synthesize failed after cancellation (Cancel must never interrupt later utterances)")
+	if _, ok := checkSynthesize(run, c, "Synthesize (after Cancel)", afterReq); !ok {
+		run.errorf("Cancel: a subsequent Synthesize failed after cancellation (Cancel must never interrupt later utterances)")
 	}
 }
 
-func cancelExpectFalse(t testing.TB, c enginev1.EngineServiceClient, id, what string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+func cancelExpectFalse(run *checkRun, c enginev1.EngineServiceClient, id, what string) {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, rpcTimeout)
 	defer cancel()
 	res, err := c.Cancel(ctx, &enginev1.CancelRequest{UtteranceId: id})
 	switch {
 	case err != nil:
-		t.Errorf("Cancel(%s, id=%q): RPC failed: %v", what, id, err)
+		run.errorf("Cancel(%s, id=%q): RPC failed: %v", what, id, err)
 	case res == nil:
-		t.Errorf("Cancel(%s, id=%q): returned nil CancelResult", what, id)
+		run.errorf("Cancel(%s, id=%q): returned nil CancelResult", what, id)
 	case res.GetAccepted():
-		t.Errorf("Cancel(%s, id=%q): accepted = true, want false (only an in-flight utterance may be accepted)", what, id)
+		run.errorf("Cancel(%s, id=%q): accepted = true, want false (only an in-flight utterance may be accepted)", what, id)
 	}
 }
 
 // --- Shutdown --------------------------------------------------------------
 
-func checkShutdown(t testing.TB, c enginev1.EngineServiceClient) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+func checkShutdown(run *checkRun, c enginev1.EngineServiceClient) {
+	run.rep.Helper()
+	ctx, cancel := context.WithTimeout(run.ctx, shutdownTimeout)
 	defer cancel()
 	if _, err := c.Shutdown(ctx, &enginev1.Empty{}); err != nil {
-		t.Errorf("Shutdown: RPC failed: %v", err)
+		run.errorf("Shutdown: RPC failed: %v", err)
 	}
 }
 
