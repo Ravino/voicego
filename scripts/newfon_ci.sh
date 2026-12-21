@@ -9,22 +9,26 @@
 # Steps:
 #   1. shellcheck (installer, this script, plugin contract script) when present;
 #      set NEWFON_CI_REQUIRE_SHELLCHECK=1 to make a missing shellcheck fatal;
-#   2. build.py unit tests (python3 -m unittest discover -s cmd/voicego-engine-newfon
+#   2. isolated locale preflight: generate a probe locale with localedef using
+#      a clean locale environment and verify its charmap through LOCPATH with
+#      diagnostics (a locally generated probe name prevents the system locale
+#      from masking a broken localedef output);
+#   3. build.py unit tests (python3 -m unittest discover -s cmd/voicego-engine-newfon
 #      -p build_test.py; a path to unittest would treat the hyphenated directory
 #      name as a module and fail);
-#   3. installer contract tests (cmd/voicego-engine-newfon/install_contract_test.sh);
-#   4. native bundle build via build.py --out NEWFON_OUT --race --require-locale
+#   4. installer contract tests (cmd/voicego-engine-newfon/install_contract_test.sh);
+#   5. native bundle build via build.py --out NEWFON_OUT --race --require-locale
 #      (auto-clones the pinned upstream sources unless NEWFON_SRC is given) and
 #      asserts the compiled bundled locale exists;
-#   5. Rulex ASan/UBSan harness (cmd/voicego-engine-newfon/rulex_ctest.sh);
-#   6. black-box voicego-plugin checks on the native plugin:
+#   6. Rulex ASan/UBSan harness (cmd/voicego-engine-newfon/rulex_ctest.sh);
+#   7. black-box voicego-plugin checks on the native plugin:
 #        - with the bundled rulex.db and bundled locale resolution (LOCPATH unset),
 #        - negative copy without locale/db: must pass with graceful warning;
-#   7. ldd/readelf assertions: librulexdb-newfon.so.2 resolves inside the bundle,
+#   8. ldd/readelf assertions: librulexdb-newfon.so.2 resolves inside the bundle,
 #      no TTS libraries, no unexpected system DT_NEEDED entries, $ORIGIN RPATH;
-#   8. voicegod invariant: `go list -deps ./cmd/voicegod` has no newfon package,
+#   9. voicegod invariant: `go list -deps ./cmd/voicegod` has no newfon package,
 #      and the built voicegod links no TTS library;
-#   9. real installer end-to-end in a scratch HOME/XDG with real voicegod -lint
+#  10. real installer end-to-end in a scratch HOME/XDG with real voicegod -lint
 #      and voicego-plugin check, then plugin check + lint on the installed files.
 #
 # Environment:
@@ -120,6 +124,8 @@ require_tool ar
 require_tool git
 require_tool ldd
 require_tool readelf
+require_tool localedef
+require_tool locale
 
 if [ -e "${OUT_DIR}" ]; then
     if [ ! -d "${OUT_DIR}" ]; then
@@ -170,16 +176,95 @@ print(f"OK: manifest.json parsed ({len(data)} top-level keys)")
 PY
 }
 
+locale_tool_diagnostics() {
+    printf 'localedef: %s\n' "$(command -v localedef || true)"
+    printf 'locale: %s\n' "$(command -v locale || true)"
+    localedef --version 2>&1 | sed -n '1p' || true
+    locale --version 2>&1 | sed -n '1p' || true
+    if command -v dpkg-query >/dev/null 2>&1; then
+        dpkg-query -W -f='  ${Package} ${Version} ${Architecture}\n' \
+            libc6 libc-bin libc6-dev locales 2>/dev/null || true
+    fi
+    printf 'locale env: LC_ALL=%s LANG=%s LANGUAGE=%s LOCPATH=%s GCONV_PATH=%s\n' \
+        "${LC_ALL-<unset>}" "${LANG-<unset>}" "${LANGUAGE-<unset>}" \
+        "${LOCPATH-<unset>}" "${GCONV_PATH-<unset>}"
+    printf 'ru_RU locales from locale -a:\n'
+    env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL=C LANG=C locale -a 2>/dev/null | grep -i '^ru_RU' | \
+        sed 's/^/  /' || true
+}
+
+locale_preflight() {
+    local preflight_root="${WORK_DIR}/locale-preflight"
+    # Use a distinctive territory so a broken LOCPATH result cannot fall back
+    # to a system ru_RU.KOI8-R locale (glibc strips @modifier on fallback).
+    local probe_name="ru_XX.KOI8-R"
+    local probe_dir="${preflight_root}/parent/${probe_name}"
+    local localedef_log="${preflight_root}/localedef.log"
+    local charmap_err="${preflight_root}/charmap.err"
+    local localedef_rc=0
+    local charmap_rc=0
+    local charmap=""
+
+    rm -rf -- "${preflight_root}"
+    mkdir -p -- "${preflight_root}/parent" "${preflight_root}/tmp"
+    locale_tool_diagnostics
+    env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL=C LANG=C TZ=UTC TMPDIR="${preflight_root}/tmp" \
+        localedef --no-archive -i ru_RU -f KOI8-R "${probe_dir}" \
+        >"${localedef_log}" 2>&1 || localedef_rc=$?
+    if [ -s "${localedef_log}" ]; then
+        sed -n '1,80p' "${localedef_log}"
+    fi
+    if [ "${localedef_rc}" -ne 0 ] || [ ! -s "${probe_dir}/LC_CTYPE" ]; then
+        echo "FAIL: localedef could not generate the isolated probe locale (rc=${localedef_rc})" >&2
+        locale_tool_diagnostics >&2
+        return 1
+    fi
+    charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${preflight_root}/parent" \
+        locale charmap 2>"${charmap_err}")" || charmap_rc=$?
+    printf 'isolated preflight locale charmap: %s (rc=%s)\n' "${charmap}" "${charmap_rc}"
+    if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
+       [ -s "${charmap_err}" ]; then
+        if [ -s "${charmap_err}" ]; then
+            echo "locale stderr:" >&2
+            sed -n '1,80p' "${charmap_err}" >&2
+        fi
+        echo "FAIL: localedef output cannot be loaded through LOCPATH (expected KOI8-R)" >&2
+        locale_tool_diagnostics >&2
+        return 1
+    fi
+    echo "OK: isolated localedef generation and charmap verification passed"
+}
+
 locale_check() {
     local locale_dir="$1"
-    local charmap
-    charmap="$(LC_ALL=ru_RU.KOI8-R LOCPATH="${locale_dir}" locale charmap)"
-    printf 'bundled locale charmap: %s\n' "${charmap}"
-    if [ "${charmap}" != "KOI8-R" ]; then
+    local verify_root="${WORK_DIR}/locale-check"
+    # Request a nonexistent-system territory name that points at the bundle
+    # tree, so a broken bundle cannot silently fall back to a system locale.
+    local probe_name="ru_XX.KOI8-R"
+    local charmap_err="${verify_root}/charmap.err"
+    local charmap_rc=0
+    local charmap=""
+
+    rm -rf -- "${verify_root}"
+    mkdir -p -- "${verify_root}"
+    ln -s -- "${locale_dir}/ru_RU.KOI8-R" "${verify_root}/${probe_name}"
+    charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${verify_root}" \
+        locale charmap 2>"${charmap_err}")" || charmap_rc=$?
+    printf 'bundled locale charmap: %s (rc=%s)\n' "${charmap}" "${charmap_rc}"
+    if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
+       [ -s "${charmap_err}" ]; then
+        if [ -s "${charmap_err}" ]; then
+            echo "locale stderr:" >&2
+            sed -n '1,80p' "${charmap_err}" >&2
+        fi
         echo "FAIL: bundled locale charmap is not KOI8-R" >&2
         return 1
     fi
-    echo "OK: bundled ru_RU.KOI8-R locale loads through LOCPATH"
+    echo "OK: bundled ru_RU.KOI8-R locale loads through isolated LOCPATH"
 }
 
 make_plugin_configs() {
@@ -324,6 +409,7 @@ bundle_linkage_check() {
 }
 
 run_step shellcheck shellcheck_step
+run_step locale-preflight locale_preflight
 run_step build-unittest "${PYTHON_BIN}" -m unittest discover -v \
     -s cmd/voicego-engine-newfon -p build_test.py
 run_step install-contract bash cmd/voicego-engine-newfon/install_contract_test.sh

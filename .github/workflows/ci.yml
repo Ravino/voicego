@@ -42,9 +42,13 @@
 #   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
-#   newfon-native:       gcc binutils python3 git locales libc6-dev shellcheck
-#                        (build.py clones the pinned Newfon/Rulex sources and
-#                        builds them; logs are uploaded as build/newfon-ci-logs)
+#   newfon-native:       gcc binutils python3 git locales libc6 libc-bin
+#                        libc6-dev shellcheck (build.py clones the pinned
+#                        Newfon/Rulex sources and builds them; the job also
+#                        generates and verifies the system ru_RU.KOI8-R locale
+#                        because the hosted image ships locale sources but no
+#                        pre-generated Russian KOI8-R locale; logs are uploaded
+#                        as build/newfon-ci-logs)
 name: ci
 
 on:
@@ -162,9 +166,49 @@ jobs:
           cache: true
       - name: Install native build prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc binutils python3 git locales libc6-dev shellcheck
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-install-recommends \
+            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck
+      # The hosted image has the locales package (ru_RU and KOI8-R sources)
+      # but no generated ru_RU.KOI8-R locale. Generate it explicitly with a
+      # sanitized environment and verify through glibc's charmap lookup
+      # instead of trusting localedef's exit status alone (locale(1) also
+      # exits 0 after falling back to the C locale).
+      - name: Provision and verify ru_RU.KOI8-R system locale
+        run: |
+          set -euo pipefail
+          locale_tmp="${RUNNER_TEMP:-/tmp}/newfon-locale"
+          rm -rf -- "${locale_tmp}"
+          mkdir -p -- "${locale_tmp}"
+          sudo rm -rf -- /usr/lib/locale/ru_RU.KOI8-R
+          sudo env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+            LC_ALL=C LANG=C TZ=UTC TMPDIR="${locale_tmp}" \
+            localedef --no-archive -i ru_RU -f KOI8-R \
+              /usr/lib/locale/ru_RU.KOI8-R
+          test -s /usr/lib/locale/ru_RU.KOI8-R/LC_CTYPE
+          available_locales="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE \
+            -u LOCALE_ALIAS_PATH LC_ALL=C LANG=C locale -a)"
+          if ! grep -qx 'ru_RU.KOI8-R' <<<"${available_locales}"; then
+            echo "FAIL: locale -a does not list ru_RU.KOI8-R" >&2
+            printf '%s\n' "${available_locales}" >&2
+            exit 1
+          fi
+          charmap_rc=0
+          charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE \
+            -u LOCALE_ALIAS_PATH LC_ALL=ru_RU.KOI8-R LANG=C TZ=UTC \
+            locale charmap 2>"${locale_tmp}/charmap.err")" || charmap_rc=$?
+          cat "${locale_tmp}/charmap.err" >&2
+          if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
+             [ -s "${locale_tmp}/charmap.err" ]; then
+            echo "FAIL: system ru_RU.KOI8-R locale verification failed (rc=${charmap_rc}, charmap=${charmap})" >&2
+            localedef --version 2>&1 | sed -n '1p' >&2 || true
+            locale --version 2>&1 | sed -n '1p' >&2 || true
+            dpkg-query -W -f='  ${Package} ${Version} ${Architecture}\n' \
+              libc6 libc-bin libc6-dev locales >&2 || true
+            exit 1
+          fi
+          echo "OK: system ru_RU.KOI8-R locale charmap=${charmap}"
       - name: Download Go modules
         run: go mod download
       - name: Native Newfon/Rulex lane

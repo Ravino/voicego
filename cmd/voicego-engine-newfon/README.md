@@ -131,7 +131,9 @@ calls observe the stored result.
 Prerequisites: Go matching `go.mod` (1.26.0, toolchain go1.26.12), Git,
 Python 3, a Linux C compiler and archiver (`gcc`, `ar`/binutils), and
 `localedef` with the `ru_RU`/KOI8-R sources (Debian: package `locales`). The
-`newfon-native` CI job also installs `shellcheck`.
+`newfon-native` CI job also installs `shellcheck` (and the matching `libc6`/
+`libc-bin`), generates and verifies the system `ru_RU.KOI8-R` locale, and runs
+an isolated locale preflight in `scripts/newfon_ci.sh`.
 
 From the VoiceGo checkout, either point `build.py` at a local pinned source
 tree or let it clone the pinned upstream revisions (network required):
@@ -200,10 +202,11 @@ make newfon-ci              # runs scripts/newfon_ci.sh
 `NEWFON_OUT` defaults to `build/newfon-bundle` and `NEWFON_TEST_OUT` to
 `build/newfon-test-bundle`; both must be absent or empty before the build.
 The optional GitHub job `newfon-native` runs `scripts/newfon_ci.sh`
-(shellcheck, `build.py` unit tests, installer contract test, native bundle
-with race tests and bundled locale, Rulex C harness, bundle/manifest/locale
-and linkage checks, bundled and negative `voicego-plugin check`, `voicegod`
-dependency/linkage invariants and an end-to-end scratch-HOME install).
+(shellcheck, isolated locale preflight, `build.py` unit tests, installer
+contract test, native bundle with race tests and bundled locale, Rulex C
+harness, bundle/manifest/locale and linkage checks, bundled and negative
+`voicego-plugin check`, `voicegod` dependency/linkage invariants and an
+end-to-end scratch-HOME install).
 
 ## Plugin contract check
 
