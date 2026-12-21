@@ -24,6 +24,20 @@ type monitor struct {
 	events  chan<- Event
 	stalled func() bool
 
+	// Stall-fallback confirmation state (monitor goroutine only). The writer's
+	// rtStalled latch is advisory: a poll only arms a candidate, and emitting
+	// requires a second consecutive health poll with the same RT progress and
+	// queued ring bytes, then a final re-check right before emitting. This
+	// prevents a stale latch or a clearRTStalled racing the poll from producing
+	// a false device-lost event, while a genuinely wedged RT consumer still
+	// emits within two polls (~200 ms) after the writer's grace window.
+	stallCandidate bool
+	stallProgress  uint64
+	stallReadSpace int
+
+	lostEmitted  bool
+	resetEmitted bool
+
 	total atomic.Uint64
 	done  chan struct{}
 }
@@ -60,34 +74,6 @@ func (m *monitor) run(ctx context.Context) {
 	healthTick := time.NewTicker(devicePollInterval)
 	defer healthTick.Stop()
 
-	lostEmitted := false
-	resetEmitted := false
-
-	checkHealth := func() {
-		lost, resync, status := m.handle.deviceStatus()
-		if !lost && m.stalled != nil && m.stalled() {
-			lost = true
-			status = 0
-		}
-		if lost && !lostEmitted {
-			lostEmitted = true
-			reason := "pipewire device lost"
-			if status != 0 {
-				reason = fmt.Sprintf("pipewire status 0x%x", status)
-			}
-			m.emit(Event{Kind: EventDeviceLost, Reason: reason})
-		}
-		if resync && !resetEmitted {
-			resetEmitted = true
-			rate := m.handle.resetSampleRate()
-			reason := "pipewire sample rate changed"
-			if rate > 0 {
-				reason = fmt.Sprintf("pipewire sample rate changed to %d", rate)
-			}
-			m.emit(Event{Kind: EventDeviceReset, Reason: reason, SampleRate: rate})
-		}
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -100,7 +86,7 @@ func (m *monitor) run(ctx context.Context) {
 			}
 			return
 		case <-healthTick.C:
-			checkHealth()
+			m.checkHealth()
 		case <-underrunTick.C:
 			if n := m.handle.readUnderruns(); n > 0 {
 				m.total.Add(n)
@@ -110,6 +96,65 @@ func (m *monitor) run(ctx context.Context) {
 				}
 			}
 		}
+	}
+}
+
+// checkHealth runs one device-health poll. It is called only by the monitor
+// goroutine in production; tests may call it synchronously to exercise the
+// stall-fallback confirmation state machine deterministically.
+func (m *monitor) checkHealth() {
+	lost, resync, status := m.handle.deviceStatus()
+	rtStalled := false
+	if !lost && m.stalled != nil && m.stalled() {
+		prog := m.handle.rtProgress()
+		rs := m.handle.readSpace()
+		switch {
+		case rs <= 0:
+			m.stallCandidate = false
+		case m.stallCandidate && prog == m.stallProgress && rs == m.stallReadSpace:
+			// Final re-check immediately before classification so a recovery
+			// or clearRTStalled racing this poll suppresses the event.
+			if m.stalled() && m.handle.rtProgress() == prog && m.handle.readSpace() == rs {
+				lost = true
+				rtStalled = true
+				status = 0
+			} else {
+				m.stallCandidate = false
+			}
+		default:
+			m.stallCandidate = true
+			m.stallProgress = prog
+			m.stallReadSpace = rs
+		}
+	} else {
+		m.stallCandidate = false
+	}
+	if lost && !m.lostEmitted {
+		m.lostEmitted = true
+		reason := "pipewire device lost"
+		if rtStalled {
+			reason = "pipewire RT consumer stalled"
+		} else if status != 0 {
+			reason = fmt.Sprintf("pipewire status 0x%x", status)
+		}
+		if m.logger != nil {
+			m.logger.Debug("pipewire: device event",
+				"module", m.name,
+				"kind", "lost",
+				"reason", reason,
+				"status", status,
+				"rt_stalled", rtStalled)
+		}
+		m.emit(Event{Kind: EventDeviceLost, Reason: reason})
+	}
+	if resync && !m.resetEmitted {
+		m.resetEmitted = true
+		rate := m.handle.resetSampleRate()
+		reason := "pipewire sample rate changed"
+		if rate > 0 {
+			reason = fmt.Sprintf("pipewire sample rate changed to %d", rate)
+		}
+		m.emit(Event{Kind: EventDeviceReset, Reason: reason, SampleRate: rate})
 	}
 }
 
