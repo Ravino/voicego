@@ -48,8 +48,11 @@
 #                        generates and verifies the system ru_RU.KOI8-R locale
 #                        because the hosted image ships locale sources but no
 #                        pre-generated Russian KOI8-R locale; newfon_ci.sh
-#                        verifies that system locale without LOCPATH and probes
-#                        LOCPATH support before enforcing the isolated preflight;
+#                        verifies that system locale without LOCPATH, chooses a
+#                        unique probe locale name that cannot fall back to an
+#                        installed locale, and checks LOCPATH loading; platforms
+#                        that ignore LOCPATH skip the isolated load and validate
+#                        the bundled tree against a fresh localedef reference;
 #                        logs are uploaded as build/newfon-ci-logs)
 name: ci
 
