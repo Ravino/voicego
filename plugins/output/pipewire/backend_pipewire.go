@@ -244,6 +244,7 @@ struct voicego_pw_handle {
     //   2 = active streaming
     _Atomic int gate;
     _Atomic int paused;
+    _Atomic int draining;
     _Atomic int closing;
     _Atomic uint64_t underruns;
 
@@ -257,6 +258,11 @@ struct voicego_pw_handle {
     _Atomic int negotiated_channels;
     _Atomic int negotiated_once;
     _Atomic int format_ok;
+    // process_seq counts RT render calls that actually consumed queued ring
+    // bytes while active and unpaused (idle/priming/paused/empty callbacks do
+    // not count). The writer compares it across a full-ring backpressure wait
+    // to tell a wedged RT consumer from normal graph-quantum pacing.
+    _Atomic uint64_t process_seq;
     char error[160];
 
     int req_rate;
@@ -288,6 +294,7 @@ static void vg_pw_init_handle(voicego_pw_handle *h) {
     atomic_init(&h->ring_tail, 0);
     atomic_init(&h->gate, 0);
     atomic_init(&h->paused, 0);
+    atomic_init(&h->draining, 0);
     atomic_init(&h->closing, 0);
     atomic_init(&h->underruns, 0);
     atomic_init(&h->state, PW_STREAM_STATE_UNCONNECTED);
@@ -300,6 +307,7 @@ static void vg_pw_init_handle(voicego_pw_handle *h) {
     atomic_init(&h->negotiated_channels, 0);
     atomic_init(&h->negotiated_once, 0);
     atomic_init(&h->format_ok, 1);
+    atomic_init(&h->process_seq, 0);
 }
 
 static size_t vg_pw_ring_write(voicego_pw_handle *h, const uint8_t *src, size_t n) {
@@ -405,9 +413,16 @@ static void vg_pw_render(voicego_pw_handle *h, uint8_t *dst, size_t want) {
         return;
     }
     size_t got = vg_pw_ring_read(h, dst, want);
+    if (got > 0) {
+        atomic_fetch_add_explicit(&h->process_seq, 1, memory_order_relaxed);
+    }
     if (got < want) {
         memset(dst + got, 0, want - got);
-        atomic_fetch_add_explicit(&h->underruns, 1, memory_order_relaxed);
+        // During Drain the final partial quantum is intentional
+        // end-of-utterance silence, not a playback glitch.
+        if (!atomic_load_explicit(&h->draining, memory_order_acquire)) {
+            atomic_fetch_add_explicit(&h->underruns, 1, memory_order_relaxed);
+        }
     }
 }
 
@@ -797,6 +812,11 @@ void voicego_pw_set_paused(void *handle, int paused) {
     if (h) atomic_store_explicit(&h->paused, paused ? 1 : 0, memory_order_release);
 }
 
+void voicego_pw_set_draining(void *handle, int draining) {
+    voicego_pw_handle *h = (voicego_pw_handle *)handle;
+    if (h) atomic_store_explicit(&h->draining, draining ? 1 : 0, memory_order_release);
+}
+
 uint64_t voicego_pw_take_underruns(void *handle) {
     voicego_pw_handle *h = (voicego_pw_handle *)handle;
     if (!h) return 0;
@@ -816,6 +836,12 @@ void voicego_pw_error_string(void *handle, char *buf, size_t len) {
     if (!h) return;
     strncpy(buf, h->error, len - 1);
     buf[len - 1] = '\0';
+}
+
+uint64_t voicego_pw_rt_progress(void *handle) {
+    voicego_pw_handle *h = (voicego_pw_handle *)handle;
+    if (!h) return 0;
+    return atomic_load_explicit(&h->process_seq, memory_order_acquire);
 }
 
 void voicego_pw_device_status(void *handle, int *lost, int *resync, int *status) {
@@ -1083,6 +1109,16 @@ int voicego_pw_test_start_stream(void *handle, int frames) {
 void voicego_pw_test_set_paused(void *handle, int paused) {
     voicego_pw_handle *h = (voicego_pw_handle *)handle;
     if (h) atomic_store(&h->paused, paused ? 1 : 0);
+}
+
+void voicego_pw_test_set_draining(void *handle, int draining) {
+    if (handle) voicego_pw_set_draining(handle, draining);
+}
+
+uint64_t voicego_pw_test_rt_progress(void *handle) {
+    voicego_pw_handle *h = (voicego_pw_handle *)handle;
+    if (!h) return 0;
+    return atomic_load_explicit(&h->process_seq, memory_order_acquire);
 }
 
 void voicego_pw_test_set_closing(void *handle, int closing) {
@@ -1371,6 +1407,17 @@ func (h *realHandle) setPaused(paused bool) {
 	C.voicego_pw_set_paused(h.ptr, v)
 }
 
+func (h *realHandle) setDraining(draining bool) {
+	if h == nil || h.ptr == nil {
+		return
+	}
+	v := C.int(0)
+	if draining {
+		v = 1
+	}
+	C.voicego_pw_set_draining(h.ptr, v)
+}
+
 func (h *realHandle) prefillSilence(frames int) int {
 	if h == nil || h.ptr == nil || frames <= 0 {
 		return 0
@@ -1398,6 +1445,13 @@ func (h *realHandle) achieved() intsink.AchievedParams {
 		Channels:        int(channels),
 		BackendResample: false,
 	}
+}
+
+func (h *realHandle) rtProgress() uint64 {
+	if h == nil || h.ptr == nil {
+		return 0
+	}
+	return uint64(C.voicego_pw_rt_progress(h.ptr))
 }
 
 func (h *realHandle) deviceStatus() (lost bool, resync bool, status int) {
