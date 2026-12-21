@@ -6,14 +6,14 @@ Arch-specific details live in [`arch/README.md`](arch/README.md).
 
 | Path | Purpose |
 |---|---|
-| `build_packages.sh` | Validates a staged rootfs, overlays packaging assets (configs, units, docs, plugin docs/examples, licenses, Orca, systemd examples), builds `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` + `SHA256SUMS` |
+| `build_packages.sh` | Validates a staged rootfs, overlays packaging assets (configs, units, docs, plugin docs/examples, Orca, systemd examples), builds `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` + `SHA256SUMS` |
 | `install.sh` | Tarball installer: per-user (`--prefix`, default `~/.local`), `--system`, `--uninstall`, `--purge-config`; installs `voicego-plugin` when present, rewrites config/unit paths, backs up differing files, never starts/stops services |
-| `rootfs/` | Files overlaid into the staged rootfs: package-layout systemd user units (`/usr/lib/systemd/user/voicegod.{service,socket}`) and the piper model placement README |
-| `licenses/` | License texts/notices for the bundled piper libraries (sherpa-onnx Apache-2.0, ONNX Runtime MIT), installed to `/usr/share/doc/voicego/third-party/` |
+| `rootfs/` | Files overlaid into the staged rootfs: package-layout systemd user units (`/usr/lib/systemd/user/voicegod.{service,socket}`) |
+| `licenses/` | Reference license texts/notices for the optional out-of-core piper plugin's libraries (sherpa-onnx Apache-2.0, ONNX Runtime MIT). Not staged by the core release build; the optional piper plugin bundle carries its own notices |
 | `deb/DEBIAN/control.in` | Debian control template (`@VERSION@`, `@ARCH@`, `@MAINTAINER@`, `@INSTALLED_SIZE@`); Recommends include `libpipewire-0.3-0t64 \| libpipewire-0.3-0`, `pipewire`, `wireplumber` (optional; the PipeWire sink is dlopened, not a hard dependency) |
 | `deb/DEBIAN/postinst` | Prints enable instructions only; never starts/enables a user unit |
 | `arch/` | Arch Linux binary package: `PKGBUILD.in`, `voicego.install`, `build_arch_pkg.sh` (container build + install/smoke test), `aur/voicego-bin/` template, `README.md` |
-| `../configs/release/` | Packaged configs overlaid as `/etc/voicego` (root `voicego.toml` with `output_module = "auto"`, four engine configs, output configs including `pipewire.toml` + `alsa.toml`) |
+| `../configs/release/` | Packaged configs overlaid as `/etc/voicego` (root `voicego.toml` with `output_module = "auto"`, the two core engine configs `espeak-ng` and `espeak`, output configs including `pipewire.toml` + `alsa.toml`) |
 
 ## Integration contract for the release build
 
@@ -33,17 +33,14 @@ Required in `<stage-dir>` **before** the call:
   optional here only for hand-made local stages — `build_packages.sh`
   normalizes its mode to 0755 and warns when absent; `release_check.sh` and
   the Arch job's `--require-plugin` fail if it is missing)
-- `usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}`
-  (executables; each with its own `*_real` tag, **all four** — strict by
-  default; `--allow-missing-engines` exists for local tests only)
-- `usr/libexec/voicego/lib/libsherpa-onnx-c-api.so*` and
-  `usr/libexec/voicego/lib/libonnxruntime.so*` (copy from the sherpa-onnx
-  Go module's `lib/x86_64-unknown-linux-gnu/`; piper's rpath is
-  `$ORIGIN/lib` and `$ORIGIN`; strict by default, `--allow-missing-piper-libs`
-  for local tests only). Add any other shared libs the binaries need bundled.
+- `usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}`
+  (executables; each with its own `*_real` tag, **both core engines** — strict
+  by default; `--allow-missing-engines` exists for local tests only).
+  RHVoice and piper are optional out-of-core per-user plugins built
+  separately, not part of the core release stage.
 
 `scripts/build_release.sh` builds the stage (voicegod with
-`alsa_real,jack_real,pipewire_real`, all four real engines, and the pure-Go
+`alsa_real,jack_real,pipewire_real`, both core real engines, and the pure-Go
 `voicego-plugin` developer CLI), stages developer docs/examples and the
 `voicego-<artifact-version>-src.tar.gz` source snapshot, verifies
 linkage (including no hard `libpipewire` DT_NEEDED), optionally UPX-packs the
@@ -68,8 +65,7 @@ preserved as deb conffiles / pacman `.pacnew`).
 `build_packages.sh` then overlays, into the stage/output:
 `configs/release` → `etc/voicego`, `packaging/rootfs` → stage root,
 `docs/INSTALL.md` + `LICENSE` + `docs/{PLUGIN_CONTRACT,PLUGIN_DEV,PLUGIN_SDK,ENGINE_CONTRACT,SPEC_V2}.md`
-+ `packaging/licenses` + `contrib/orca` → `usr/share/doc/voicego/`
-(`licenses/` lands in `third-party/`), `examples/*` →
++ `contrib/orca` → `usr/share/doc/voicego/`, `examples/*` →
 `usr/share/doc/voicego/examples/`,
 `contrib/systemd/{voicegod-socket.conf,voicegod-limits.conf,README.md}` →
 `usr/share/voicego/examples/systemd/`.
@@ -87,9 +83,10 @@ user edits across upgrades.
 ```bash
 stage=build/tmp/stage; mkdir -p "$stage/usr/bin" "$stage/usr/libexec/voicego"
 install -m0755 build/prod/voicegod "$stage/usr/bin/"
-install -m0755 build/prod/voicego-engine-* "$stage/usr/libexec/voicego/"
+install -m0755 build/prod/voicego-engine-espeak build/prod/voicego-engine-espeak-ng \
+  "$stage/usr/libexec/voicego/"
 packaging/build_packages.sh --stage "$stage" --version 2.0.0-test --arch amd64 \
-  --out build/tmp/pkg-out --allow-missing-engines --allow-missing-piper-libs
+  --out build/tmp/pkg-out --allow-missing-engines
 
 dpkg-deb -I build/tmp/pkg-out/voicego_2.0.0-test_amd64.deb
 dpkg-deb -c build/tmp/pkg-out/voicego_2.0.0-test_amd64.deb

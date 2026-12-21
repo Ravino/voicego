@@ -91,22 +91,13 @@ load    = "eager"
 config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak-ng.toml"
 
 [[engines.engine]]
-name    = "rhvoice"
-enabled = true
-load    = "eager"
-config  = "/home/evgeniynekrasov/.config/voicego/engines/rhvoice.toml"
-
-[[engines.engine]]
-name    = "piper"
-enabled = true
-load    = "eager"
-config  = "/home/evgeniynekrasov/.config/voicego/engines/piper.toml"
-
-[[engines.engine]]
 name    = "espeak"
 enabled = true
 load    = "eager"
 config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak.toml"
+
+# Optional out-of-core plugins (for example rhvoice or piper) may be added as
+# extra [[engines.engine]] blocks after installing them as per-user plugins.
 
 # ALSA sink sidecar — the ONLY supported form is `path`. Write the sidecar
 # documented above to this path BEFORE starting the daemon. jack2 is

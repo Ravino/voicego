@@ -1,10 +1,12 @@
 # voicego-engine-piper plugin config (SPEC_V2 §4.6, §5.2).
 #
-# Positioning: quality-tier, opt-in. Piper-VITS produces dramatically nicer
-# voices than espeak-ng / RHVoice at the cost of higher first-chunk latency
-# and a noticeable cold-load on first SPEAK after spawn. The voicego.toml.example
-# ships piper with load = "lazy" so the cold-load is paid only when an operator
-# actually selects a Piper voice (and overlapped, on the SET OUTPUT_MODULE
+# Positioning: quality-tier, opt-in, optional out-of-core plugin. Piper-VITS
+# produces dramatically nicer voices than espeak-ng / RHVoice at the cost of
+# higher first-chunk latency and a noticeable cold-load on first SPEAK after
+# spawn. The release distribution does not include piper; the per-user
+# installer appends an enabled stanza with load = "eager" (the plugin's own
+# config can set load = "lazy" so the cold-load is paid only when an operator
+# actually selects a Piper voice, overlapped on the SET OUTPUT_MODULE
 # 216-instant path per SPEC_V2 §3.1). Empirical numbers (4.10, owner's Debian
 # 13 / i7-1355U, num_threads = 4):
 #   - first-chunk:   ~68 ms steady-state (warm tts handle, single sentence)
@@ -16,12 +18,15 @@
 # hands its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn;
 # the plugin reads + parses it before completing the go-plugin handshake. Point
 # your voicegod.toml [[engines.engine]].config at a copy of this file (the
-# matching engine name is "piper" — see voicego.toml.example).
+# matching engine name is "piper"); the optional installer generates
+# ~/.config/voicego/engines/piper.toml and adds the matching stanza.
 #
 # Every key is optional with a documented default; an empty/absent file yields
-# a working engine PROVIDED one of the candidate models_path locations exists
-# (the plugin probes /tmp/sherpapiper → /usr/share/voicego/piper-models →
-# /usr/local/share/voicego/piper-models).
+# a working engine PROVIDED a candidate models_path directory exists (probe
+# order: ~/.local/share/voicego/models → /tmp/sherpapiper →
+# /usr/share/voicego/piper-models → /usr/local/share/voicego/piper-models).
+# The optional per-user installer writes an explicit models_path into
+# ~/.config/voicego/engines/piper.toml (default ~/.local/share/voicego/models).
 #
 # Sink-side interaction (4.14.2): piper is a PER-SENTENCE streaming engine —
 # OfflineTts.GenerateWithCallback fires the segment callback ONCE per sentence,

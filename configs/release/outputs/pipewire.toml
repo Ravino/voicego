@@ -36,8 +36,9 @@ name = "pipewire"
 target = ""
 
 # rate: device/open sample rate in Hz. Default 48000; 0 selects the default.
-# Valid explicit range 8000..192000. Engine per-utterance rates (espeak-ng
-# 22050, rhvoice 24000, piper 16000) are resampled to this rate (Variant C).
+# Valid explicit range 8000..192000. Engine per-utterance rates (for example
+# espeak-ng 22050 Hz; optional out-of-core engines may use 24000 or 16000 Hz)
+# are resampled to this rate (Variant C).
 rate = 48000
 
 # format: device stream sample format, stereo interleaved. Default "f32le"

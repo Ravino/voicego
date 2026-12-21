@@ -1,7 +1,7 @@
 # voicego-engine-rhvoice plugin config (SPEC_V2 §4.6, §5.2).
 #
 # Positioning: RHVoice is the Russian-native + extended voice-variety engine
-# (Aleksandr, Anna, Elena, Irina for ru; Alan, BDL, CLB, SLT for en). Empirical
+# (Aleksandr, Anna, Elena, Irina for ru; Alan, Bdl, Clb, Slt for en). Empirical
 # first-chunk: ~5 ms steady-state, ~192 ms cold (first SPEAK after spawn — the
 # voice catalogue + the per-voice glue load on first use); measured 4.8 on the
 # owner's Debian 13 / i7-1355U with the non-free rhvoice-* voice packages
@@ -27,10 +27,13 @@ data_path = "/usr/share/RHVoice"
 
 # RHVoice voice-profile name loaded when a SPEAK request carries no voice.
 # This must be one of the voice-profile names RHVoice enumerates (query the
-# plugin's ListVoices, or `ls /usr/share/RHVoice/voices`). On this host the
-# Russian voices include Aleksandr, Anna, Elena, Irina; the English voices
-# include Alan, BDL, CLB, SLT. The owner's preferred default is the Russian
-# voice Irina. Empty leaves RHVoice to pick its own default voice.
+# plugin's ListVoices, or the voice.info files under
+# /usr/share/RHVoice/voices/*/voice.info). Profile names are case-sensitive
+# ("Bdl", not "BDL"). Russian voices include Aleksandr, Anna, Elena, Irina;
+# English voices include Alan, Bdl, Clb, Slt. English-only installations
+# (rhvoice-english without a Russian voice package) must set default_voice to
+# an installed English profile (e.g. "Alan") and default_language = "en".
+# Empty leaves RHVoice to pick its own default voice.
 default_voice = "Irina"
 
 # Fallback wire language (BCP-47) when a request omits both voice and language.

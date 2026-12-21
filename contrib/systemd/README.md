@@ -40,8 +40,11 @@ Orca/Gorca) are in `docs/INSTALL.md`.
 
 VoiceGo v2 installs under a private prefix (`$HOME/.local`) with `voicegod` in
 `~/.local/bin` and engine plugins in `~/.local/libexec/voicego` (source-tree
-layout; the release tarball and `.deb` add `configs/release/` configs, piper
-libs and the Orca add-on — see `docs/INSTALL.md`):
+layout; the release tarball and `.deb` ship the core engines and configs plus
+the Orca add-on — see `docs/INSTALL.md`). RHVoice and Piper are optional
+per-user plugins installed separately; their installers generate engine configs
+under `~/.config/voicego/engines/` and append enabled stanzas to the user
+`voicego.toml`:
 
 ```bash
 make install PREFIX=$HOME/.local
@@ -52,8 +55,6 @@ make install PREFIX=$HOME/.local
 mkdir -p ~/.config/voicego/{engines,outputs}
 cp configs/release/voicego.toml ~/.config/voicego/voicego.toml   # or configs/voicego.toml.example
 cp configs/release/engines/espeak-ng.toml ~/.config/voicego/engines/
-cp configs/release/engines/rhvoice.toml   ~/.config/voicego/engines/
-cp configs/release/engines/piper.toml    ~/.config/voicego/engines/
 cp configs/release/engines/espeak.toml   ~/.config/voicego/engines/
 cp configs/release/outputs/alsa.toml     ~/.config/voicego/outputs/
 cp configs/release/outputs/alsa-pipewire.toml ~/.config/voicego/outputs/
@@ -287,8 +288,9 @@ manager/session.
   entering `SCHED_FIFO`.
 - CPU pinning (`AllowedCPUs=2-3`) is optional and kiosk-only; leave unset on a
   desktop. JACK/PipeWire threads run outside this unit and are not pinned.
-- `MemoryMax`/`MemoryHigh` are unset by default because engines (piper voice
-  models ~50 MiB each) share the cgroup; add only after measuring.
+- `MemoryMax`/`MemoryHigh` are unset by default because engines (including
+  optional Piper voice models, ~50 MiB each) share the cgroup; add only after
+  measuring.
 
 ## Security notes
 
@@ -310,9 +312,10 @@ manager/session.
 - go-plugin sockets live under `%t/voicego/plugins` (writable via
   `ReadWritePaths`), not `/tmp`.
 - `ProtectSystem=strict` makes `/tmp` read-only too. `PrivateTmp=false` is kept
-  only while piper's legacy `models_path = "/tmp/sherpapiper"` is in use; the
-  path still works read-only, but move models to `~/.local/share/voicego/piper`
-  and then enable `PrivateTmp=true`.
+  only while a legacy piper config with `models_path = "/tmp/sherpapiper"` is
+  in use; the path still works read-only, but move models to the installer's
+  default `${XDG_DATA_HOME:-~/.local/share}/voicego/models` (or pass
+  `--models-dir` to `install-linux.sh`) and then enable `PrivateTmp=true`.
 - Never stop or restart the service by killing processes by name (`pkill`,
   `killall`); use `systemctl --user` and let `KillMode=mixed` reap the cgroup.
 

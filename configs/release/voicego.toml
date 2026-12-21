@@ -5,10 +5,12 @@
 # ${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml with plugin_dir and the
 # include/engine config paths rewritten to that prefix.
 #
-# All four engine plugins are enabled here. An engine whose plugin binary,
-# runtime library, voice data or model directory is unavailable is excluded
-# with a WARN at startup (validate = "warn"); the daemon keeps serving the
-# remaining engines. Boot is fatal only if ZERO engines are available. If
+# The core engine plugins (espeak-ng and classic espeak) are enabled here.
+# Optional engines (RHVoice, piper) are installed separately as per-user
+# plugins and, when present, can be enabled in a user config. An engine whose
+# plugin binary, runtime library, voice data or model directory is unavailable
+# is excluded with a WARN at startup (validate = "warn"); the daemon keeps
+# serving the remaining engines. Boot is fatal only if ZERO engines are available. If
 # [defaults].engine is unavailable, the daemon logs a WARN and falls back to
 # the first available enabled engine. To turn an engine off explicitly, set
 # `enabled = false` in its [[engines.engine]] block and restart
@@ -102,8 +104,7 @@ max_frame_size = 1048576
 # espeak-ng is the latency-tier default and is present on nearly every system.
 engine = "espeak-ng"
 # General default is English. For Russian, set language = "ru" and
-# voice = "ru" (or choose an RHVoice voice such as "Irina" on
-# engine = "rhvoice").
+# voice = "ru".
 language = "en"
 voice = "en"
 # output_module: in-process sink. Either a loaded [[include.output]] name or
@@ -129,7 +130,7 @@ volume = 0
 # $HOME/.local/share/voicego/plugins, skipped if unresolvable),
 # /usr/local/libexec/voicego, then /usr/libexec/voicego. Each entry's `config`
 # path is also OPTIONAL (empty = omit VOICEGO_PLUGIN_CONFIG, plugin uses its
-# built-in defaults). All four plugins ship enabled.
+# built-in defaults). Both core plugins ship enabled.
 # ─────────────────────────────────────────────────────────────────────────────
 [engines]
 plugin_dir = "/usr/libexec/voicego"
@@ -148,18 +149,6 @@ load = "eager"
 config = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"
 
-# rhvoice — Russian-native + extended voice variety (~5 ms steady, ~192 ms
-# cold load paid at boot via the eager-engine warmup). Requires librhvoice5
-# (which pulls the distro's matching librhvoice-core4/-core7/-core10) and at
-# least one rhvoice-* voice package;
-# unavailable installs are excluded.
-[[engines.engine]]
-name = "rhvoice"
-enabled = true
-load = "eager"
-config = "/etc/voicego/engines/rhvoice.toml"
-validate = "warn"
-
 # classic espeak — legacy compatibility (~30 ms intrinsic first-chunk).
 # Requires libespeak1 + espeak-data; unavailable installs are excluded.
 [[engines.engine]]
@@ -167,17 +156,6 @@ name = "espeak"
 enabled = true
 load = "eager"
 config = "/etc/voicego/engines/espeak.toml"
-validate = "warn"
-
-# piper — quality tier (sherpa-onnx VITS). Lazy: registered at boot, spawned
-# on first use, so its cold-load is not paid until piper is selected. If its
-# bundled libs or voice models are missing, the first piper use fails and the
-# engine is excluded; set load = "eager" to validate/exclude it at boot.
-[[engines.engine]]
-name = "piper"
-enabled = true
-load = "lazy"
-config = "/etc/voicego/engines/piper.toml"
 validate = "warn"
 
 # ─────────────────────────────────────────────────────────────────────────────

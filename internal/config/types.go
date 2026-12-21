@@ -670,11 +670,25 @@ type EngineVoice struct {
 // Output is the typed shape of a per-output-module config.toml file
 // (DESIGN_PHASE1 §5.3). Extra is engine-/sink-specific.
 type Output struct {
-	// Name is the unique sink identifier matching sink.Register's key.
+	// Name is the backend-kind identifier matching the sink plugin name
+	// ("alsa", "jack2", "pipewire", "null"). Several output entries may share
+	// one backend kind when each has a distinct Endpoint.
 	Name string `toml:"name"`
+	// Endpoint is the optional host-side output endpoint ID (ADR-0016). When
+	// empty the endpoint ID defaults to Name, preserving legacy behaviour.
+	Endpoint string `toml:"endpoint"`
 	// Extra holds sink-specific opaque options (alsa device name, jack
 	// server name, ...). The root loader does not populate this; the sink
 	// factory rebuilds it from the output config's raw bytes
 	// (Loaded.OutputBytes).
 	Extra map[string]any `toml:"-"`
+}
+
+// EndpointID returns the configured endpoint identity: Endpoint when set,
+// otherwise the backend kind Name (legacy configs).
+func (o Output) EndpointID() string {
+	if o.Endpoint != "" {
+		return o.Endpoint
+	}
+	return o.Name
 }

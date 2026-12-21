@@ -29,19 +29,17 @@ package; CI does not publish it.
   scripts if a matching stage is built; CI publishes x86_64).
 - **Payload (same FHS layout as `.deb`/tarball):**
   - `/usr/bin/voicegod` (+ `/usr/bin/voicego-plugin` when staged by the release build)
-  - `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}`
-  - `/usr/libexec/voicego/lib/` bundled sherpa-onnx / onnxruntime libraries
+  - `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}` (core engines;
+    optional RHVoice/piper per-user plugins are installed separately)
   - `/etc/voicego/{voicego.toml,engines/*.toml,outputs/*.toml}` (including
     `outputs/pipewire.toml`; the packaged root config uses
     `output_module = "auto"` with pipewire → alsa fallback)
   - `/usr/lib/systemd/user/voicegod.{service,socket}`
   - `/usr/share/doc/voicego/` (`INSTALL.md`, `LICENSE`, `copyright`,
-    `PLUGIN_*.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`, `examples/`, `orca/`,
-    `third-party/`)
-  - `/usr/share/voicego/` (`examples/systemd/`, `piper-models/README`,
-    `build-info.txt`)
-  - `/usr/share/licenses/voicego/` (Arch-specific copy of `LICENSE`,
-    `copyright` and third-party license texts; see the `NoExtract` note below)
+    `PLUGIN_*.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`, `examples/`, `orca/`)
+  - `/usr/share/voicego/` (`examples/systemd/`, `build-info.txt`)
+  - `/usr/share/licenses/voicego/` (Arch-specific copy of `LICENSE` and
+    `copyright`; see the `NoExtract` note below)
   - Top-level tarball files (`install.sh`, `INSTALL.md`, `LICENSE`) are not
     packaged.
 - **Backup:** every file under `/etc/voicego` is generated deterministically
@@ -58,8 +56,8 @@ package; CI does not publish it.
   sink dlopens `libpipewire-0.3.so.0` at runtime and falls back to ALSA when
   absent. `optdepends` cover `libpipewire`, `pipewire`, `wireplumber`,
   `pipewire-alsa`, `pipewire-jack`, `espeak-ng`, AUR classic `espeak`,
-  `rhvoice` (+ Russian/Irina and English voice packages),
-  `speech-dispatcher` and `orca`. All dependency/provide names were verified
+  `speech-dispatcher` and `orca`; optional RHVoice/piper engines are per-user
+  plugins installed separately. All dependency/provide names were verified
   against the Arch package database (2026-12-20/21).
 
 ## Arch-specific packaging note: `/usr/share/doc` and `NoExtract`
@@ -96,8 +94,8 @@ docker run --rm --network=host \
     --checksum-base /release/SHA256SUMS
 ```
 
-For a local dry-run with incomplete engines (for example only espeak-ng and
-piper staged), add `--allow-missing-engines`; release CI omits it. The script
+For a local dry-run with incomplete engines (for example only espeak-ng
+staged), add `--allow-missing-engines`; release CI omits it. The script
 refuses to run the destructive `pacman -U` smoke outside a container unless
 `VOICEGO_ARCH_ALLOW_HOST_SMOKE=1` is set. `--skip-smoke` builds the package
 only (usable on an Arch host with `base-devel`).
@@ -105,15 +103,13 @@ only (usable on an Arch host with `base-devel`).
 What the smoke test does inside the container:
 
 1. `pacman -Sy` and installs runtime/test packages: `alsa-lib`, `libsamplerate`,
-   `jack2`, `espeak-ng`, `libpipewire`, `openbsd-netcat`, `upx`, and (best
-   effort, `VOICEGO_ARCH_SMOKE_RHVOICE=1` default) `rhvoice`,
-   `rhvoice-language-russian`, `rhvoice-voice-irina`.
+   `jack2`, `espeak-ng`, `libpipewire`, `openbsd-netcat` and `upx`.
 2. `pacman -U --noconfirm` of the built package plus `pacman -Q voicego`.
-3. Asserts layout (binaries, engines, configs, units, docs/examples, piper
-   libs, licenses), `voicegod -version` against `build-info.txt`, linkage via
+3. Asserts layout (binaries, core engines, configs, units, docs/examples,
+   licenses), `voicegod -version` against `build-info.txt`, linkage via
    `ldd` on UPX-decompressed copies (no TTS libs in `voicegod`, no hard
-   `libpipewire` dependency, per-engine TTS lib separation, piper libs resolve
-   locally), and `voicegod -lint -config /etc/voicego/voicego.toml`.
+   `libpipewire` dependency, per-engine TTS lib separation), and
+   `voicegod -lint -config /etc/voicego/voicego.toml`.
 4. Starts an isolated `voicegod` daemon with a private socket and a generated
    `null` output config, waits for `"voicegod: ready"`, probes SSIP
    `HELLO`/`X-CAPABILITIES` over `nc -U`, and terminates only its own process
@@ -178,8 +174,8 @@ Suggested Arch subsection for `docs/INSTALL.md` §2 (adapt heading/numbering):
 > Optional packages (`pacman -Qi voicego` / `optdepends`) provide engine and
 > output runtimes: `libpipewire` + `pipewire` + `wireplumber` (native PipeWire
 > sink; dlopened at runtime, not required), `pipewire-alsa`, `espeak-ng`
-> (default engine), `rhvoice` + voice packages, classic AUR `espeak`,
-> `speech-dispatcher` and `orca`.
+> (default engine), classic AUR `espeak`, `speech-dispatcher` and `orca`.
+> Optional RHVoice/piper engines are installed separately as per-user plugins.
 >
 > The package uses the same FHS layout as the `.deb`
 > (`/usr/bin/voicegod`, `/usr/libexec/voicego/`, `/etc/voicego/`,
@@ -206,9 +202,10 @@ the `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` and
   UPX decompression/linkage, `-lint`, isolated null-sink daemon and SSIP
   probe) in `archlinux:base-devel` pinned at digest
   `sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a`
-  on 2026-12-21. The local dry-run used a stage with espeak-ng + piper (the
-  host lacks classic espeak/RHVoice dev headers), so espeak/rhvoice engine
-  plugin binaries were not built locally; the release CI stage requires all
-  four and exercises all four linkage checks.
+  on 2026-12-21. That earlier local dry-run used a stage with espeak-ng +
+  piper (the host lacks classic espeak dev headers), so the classic espeak
+  engine plugin binary was not built locally; the core release CI stage
+  requires both core engines (espeak-ng and espeak) and its linkage checks
+  cover both. RHVoice/piper are now optional out-of-core plugins.
 - Package metadata (`pacman -Qip`/`-Qlp`, `.PKGINFO` backup list) and file
   list verified; checksum sidecar and merged `SHA256SUMS` verified.

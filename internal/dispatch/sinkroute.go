@@ -55,6 +55,63 @@ func buildAutoCandidates(sinks map[string]apisink.Plugin) []string {
 	return out
 }
 
+// buildAutoCandidatesWithEndpoints expands "auto" by fixed backend-kind order
+// (pipewire, alsa, jack2, null), then declaration order of configured endpoints
+// within each kind (ADR-0016 §2.7). Legacy configs without endpoint metadata
+// keep the old name-based order, which is identical when endpoint ID == kind.
+func buildAutoCandidatesWithEndpoints(
+	sinks map[string]apisink.Plugin,
+	outputs map[string]apisink.Config,
+	kinds map[string]string,
+	order []string,
+) []string {
+	if len(kinds) == 0 && len(order) == 0 {
+		return buildAutoCandidates(sinks)
+	}
+	kindOf := func(id string) string {
+		if k, ok := kinds[id]; ok && k != "" {
+			return k
+		}
+		if cfg, ok := outputs[id]; ok && cfg.Name != "" {
+			return cfg.Name
+		}
+		return id
+	}
+	ordered := make([]string, 0, len(sinks))
+	seen := make(map[string]struct{}, len(sinks))
+	for _, id := range order {
+		if _, ok := sinks[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ordered = append(ordered, id)
+	}
+	// Any loaded endpoint absent from EndpointOrder (e.g. direct New callers)
+	// is appended deterministically so it still participates in "auto".
+	var rest []string
+	for id := range sinks {
+		if _, ok := seen[id]; !ok {
+			rest = append(rest, id)
+		}
+	}
+	sort.Strings(rest)
+	ordered = append(ordered, rest...)
+	out := make([]string, 0, len(ordered))
+	for _, kind := range autoSinkOrder {
+		for _, id := range ordered {
+			if kindOf(id) == kind {
+				out = append(out, id)
+			}
+		}
+	}
+	// Unknown backend kinds (not in the fixed order) are omitted, matching the
+	// legacy filter-to-loaded-candidates behavior.
+	return out
+}
+
 // resolveSinkRoute applies the normative precedence:
 //
 //	Request.OutputMod > engine override for the effective engine > [defaults]
@@ -293,7 +350,7 @@ func (d *Dispatcher) PrewarmSinkForEngine(ctx context.Context, engine, requestOv
 	}
 	var candErrs []error
 	for i, module := range chain {
-		a, aerr := d.arbiter(module)
+		a, aerr := d.outputOwner(module)
 		if aerr != nil {
 			if !route.auto {
 				return "", aerr

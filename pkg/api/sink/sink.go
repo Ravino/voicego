@@ -184,7 +184,18 @@ type Caps struct {
 	// interface (Pause/Resume an active stream without discarding queued
 	// audio). Additive field; it is advertised metadata for Info()/diagnostics
 	// before Open, while the runtime type assertion on Plugin is authoritative.
+	// For Endpoint implementations it advertises per-stream PausableStream
+	// support.
 	Pausable bool
+	// Concurrency declares whether the endpoint accepts simultaneous streams
+	// (ADR-0016). The zero value is ConcurrencyExclusive (today's behaviour);
+	// ConcurrencyShared is honoured only when the plugin also implements
+	// Endpoint, otherwise the host treats it as exclusive and logs one WARN.
+	Concurrency ConcurrencyMode
+	// MaxStreams caps active streams on a ConcurrencyShared endpoint: 0 means
+	// unbounded, a positive value caps admission, and a negative value is
+	// invalid and treated as 1 (exclusive).
+	MaxStreams int
 }
 
 // Config is the per-sink open-time configuration. It carries the device
@@ -192,8 +203,14 @@ type Caps struct {
 // backend-specific options — everything the FROZEN Phase 2
 // internal/sink.OutputConfig + open-time PCMFormat carried, in one struct.
 type Config struct {
-	// Name is the sink identifier (must match the chosen plugin's Info().Name).
+	// Name is the backend kind identifier (must match the chosen plugin's
+	// Info().Name, e.g. "pipewire" or "alsa").
 	Name string
+	// EndpointID is the host-side identity of the configured endpoint when
+	// several endpoints share one backend kind (ADR-0016). Optional metadata
+	// for plugins (logging/distinguishing instances); Name remains the backend
+	// kind and keeps its plugin-side validation.
+	EndpointID string
 	// Device is the backend device target. For ALSA this is the device string
 	// ("default"; per CLAUDE.md never raw hw:0); for JACK it is the server /
 	// client name. Empty selects the backend default.

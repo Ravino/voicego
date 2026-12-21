@@ -35,7 +35,9 @@
 #     --libexec /tmp/user/1000/voicego-test/libexec \
 #     --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
 #     [--skip-plugin-copy]    # skip if disk build not present
-#     [--engines piper,espeak-ng]   # only check matching plugin pids
+#     [--engines espeak-ng,espeak]  # only copy/check matching plugin pids
+#                                   # (default: core espeak-ng,espeak; add
+#                                   # optional out-of-core names explicitly)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,7 +50,7 @@ install_bin=""
 src_libexec=""
 libexec=""
 launcher=""
-engines="piper,espeak-ng,rhvoice,espeak"
+engines="espeak-ng,espeak"
 skip_plugin_copy=0
 
 while [ $# -gt 0 ]; do

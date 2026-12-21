@@ -18,29 +18,34 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 |---|---|
 | `/usr/bin/voicegod` (system) or `~/.local/bin/voicegod` (per-user) | The orchestrator. Links no TTS library; only the in-process sink CGO (`libasound`, `libjack`, `libsamplerate`). The native PipeWire sink is built with `pipewire_real` and dlopens `libpipewire-0.3.so.0` at runtime, so `voicegod` has no hard `libpipewire` `DT_NEEDED` and still starts without the library. |
 | `/usr/bin/voicego-plugin` (or `$PREFIX/bin/voicego-plugin`) | Developer CLI for scaffolding and conformance-checking third-party engine plugins (`init`/`check`). Not an engine binary (not discovered as `voicego-engine-*`); shipped by release packages and used with the attached source snapshot (no vendored Go modules — offline builds need a warm Go module cache). |
-| `/usr/libexec/voicego/voicego-engine-espeak-ng` | espeak-ng plugin (`-tags espeak_ng_real`) |
-| `/usr/libexec/voicego/voicego-engine-rhvoice` | RHVoice plugin (`-tags rhvoice_real`) |
-| `/usr/libexec/voicego/voicego-engine-piper` | piper / VITS plugin (`-tags piper_real`) |
-| `/usr/libexec/voicego/voicego-engine-espeak` | classic libespeak plugin (`-tags espeak_real`) |
+| `/usr/libexec/voicego/voicego-engine-espeak-ng` | Core espeak-ng plugin (`-tags espeak_ng_real`) |
+| `/usr/libexec/voicego/voicego-engine-espeak` | Core classic libespeak plugin (`-tags espeak_real`) |
 | `/usr/local/libexec/voicego/voicego-engine-*` | Fallback search path for locally-built engines (SPEC_V2 §4.1) |
-| `/usr/libexec/voicego/lib/` | Bundled `libsherpa-onnx-c-api.so*` / `libonnxruntime.so*` for the piper plugin (`$ORIGIN/lib` rpath); copied from the sherpa-onnx module lib dir by the release build |
+| `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/` | Per-user optional out-of-core plugin directory (RHVoice, piper, Newfon), searched before system paths; piper's shared libraries live in its `lib/` subdirectory |
 
 Release packages (`.deb`, tarball via `packaging/build_packages.sh`, and the
 Arch package built from the same stage under `packaging/arch/`) install
 `voicegod` and (when staged by the release build) `voicego-plugin` to
-`/usr/bin`, the four engine plugins and piper libs to `/usr/libexec/voicego`,
-configs to `/etc/voicego`, systemd user units to `/usr/lib/systemd/user`, and
-plugin docs/examples under `/usr/share/doc/voicego/`. End-user install
+`/usr/bin`, the two core engine plugins (espeak-ng and classic espeak) to
+`/usr/libexec/voicego`, configs to `/etc/voicego`, systemd user units to
+`/usr/lib/systemd/user`, and plugin docs/examples under
+`/usr/share/doc/voicego/`. RHVoice and piper are optional out-of-core plugins
+not included in release packages; each has its own per-user bundle builder and
+installer (see [`docs/INSTALL.md`](INSTALL.md) §5). End-user install
 instructions are in [`docs/INSTALL.md`](INSTALL.md).
 
-Install everything with the one-shot real targets (`make install` builds
-`voicegod` with `alsa_real,jack_real,pipewire_real` and every engine plugin
-with its own real tag, then installs the binaries and engine example configs).
-Builds require Go 1.26+ (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`);
-real-backend builds need the native dev packages listed in `README.md` and
-`make real-prereqs` (the `pipewire_real` daemon build additionally needs the
-PipeWire 0.3 headers, `pkg-config libpipewire-0.3`; `libpipewire-0.3.so.0` is
-dlopened at runtime, never hard-linked):
+`make install` is the one-shot **core** real install: it builds `voicegod` with
+`alsa_real,jack_real,pipewire_real` and the two core engine plugins (espeak,
+espeak-ng) with their own real tags, then installs the binaries and engine
+example configs. Optional RHVoice and piper plugins are not installed by
+`make install`; build their bundles with `make rhvoice-bundle` /
+`make piper-bundle` and install them per user. Builds require Go 1.26+
+(`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`); core real-backend builds
+need the native dev packages listed in `README.md` and `make real-prereqs`
+(which also reports optional out-of-core RHVoice/piper prerequisites; the
+`pipewire_real` daemon build additionally needs the PipeWire 0.3 headers,
+`pkg-config libpipewire-0.3`; `libpipewire-0.3.so.0` is dlopened at runtime,
+never hard-linked):
 
 ```bash
 make install PREFIX=$HOME/.local     # per-user install
@@ -51,11 +56,13 @@ Individual targets (`install-engine-<name>`, `install-voicegod`) exist for
 partial installs. `PREFIX` defaults to `/usr`; `DESTDIR` is supported for
 staged packaging.
 
-`make verify-ldd` asserts the hard invariant: voicegod links zero TTS libs and
-only the audio CGO libraries; each engine plugin links only its own TTS
-library. The check fails non-zero on a violation and is a prerequisite of
-`make gate` (it needs the native dev packages for all engines). Run it after
-every build.
+`make verify-ldd` asserts the hard invariant over `voicegod` and the two core
+engine plugins: voicegod links zero TTS libs and only the audio CGO libraries;
+each core engine plugin links only its own TTS library. The check fails
+non-zero on a violation and is used by the release checks (it needs the native
+dev packages for the core engines). Optional RHVoice and piper bundles perform
+their own runtime/linkage checks in the bundle builders and installers. Run it
+after every core build.
 
 ### Configuration
 
@@ -69,15 +76,20 @@ every build.
 The sample `configs/voicego.toml.example` is the source-tree operator starting
 point. **Packaged releases use `configs/release/`** instead, installed by
 `packaging/build_packages.sh` into `usr/share`/`etc`:
-`configs/release/voicego.toml` (all four engines enabled with
-`validate = "warn"`, canonical nested UNIX socket, `[defaults]` engine
-`espeak-ng`/language `en`/voice `en` and `output_module = "auto"`, with the
-native `pipewire.toml` and `alsa.toml` outputs included), the four
-`configs/release/engines/*.toml`, and copies of `alsa.toml`,
-`alsa-pipewire.toml`, `jack2.toml` and `pipewire.toml` under
-`configs/release/outputs/`. The source-tree sample
+`configs/release/voicego.toml` (the two core engines espeak-ng and classic
+espeak enabled with `validate = "warn"`, canonical nested UNIX socket,
+`[defaults]` engine `espeak-ng`/language `en`/voice `en` and
+`output_module = "auto"`, with the native `pipewire.toml` and `alsa.toml`
+outputs included), `configs/release/engines/{espeak-ng,espeak}.toml`, and
+copies of `alsa.toml`, `alsa-pipewire.toml`, `jack2.toml` and `pipewire.toml`
+under `configs/release/outputs/`. The source-tree sample
 `configs/voicego.toml.example` keeps `output_module = "alsa"` (include
-`pipewire.toml` and switch to `"auto"` or `"pipewire"` explicitly).
+`pipewire.toml` and switch to `"auto"` or `"pipewire"` explicitly) and
+contains only the core engine blocks (espeak-ng; classic espeak disabled).
+Optional out-of-core RHVoice and piper configs are generated per user by
+their installers (`~/.config/voicego/engines/{rhvoice,piper}.toml`) with
+stanzas appended to the user `voicego.toml`; release packages carry no such
+configs.
 Notable differences from the hand-copied source layout:
 
 - `engines/espeak-ng.toml` leaves `voice_data_path = ""` (libespeak-ng's
@@ -86,21 +98,15 @@ Notable differences from the hand-copied source layout:
   plugin defaults match espeak-ng 1.52's real catalogue (bare `en` is not a
   catalogue voice/language name; `-lint` checks exact membership).
 - `engines/espeak.toml` leaves `voice_data_path = ""` and keeps classic names
-  `default`/`en`; `engines/rhvoice.toml` uses
-  `data_path = "/usr/share/RHVoice"`, `default_voice = "Irina"`,
-  `default_language = "ru"`.
-- `engines/piper.toml` omits `models_path` so the plugin probes
-  `~/.local/share/voicego/models`, `/tmp/sherpapiper`,
-  `/usr/share/voicego/piper-models`, `/usr/local/share/voicego/piper-models`
-  (the plugin does not expand `~`/environment variables), and sets
-  `default_voice = ""` / `default_language = ""` so partial model sets load.
-- An unavailable engine (missing plugin binary, `libespeak*`/`librhvoice*`,
-  voice data, or piper model/libs) is excluded with a WARN and the daemon
-  serves the remaining engines; boot is fatal only with zero available
-  engines. If `[defaults].engine` is excluded, the daemon warns and falls back
-  to the first available enabled engine. Piper is lazy (excluded on first use
-  unless `load = "eager"`). `voicegod -lint` logs excluded engines as WARNs
-  (not errors). See `docs/INSTALL.md` §5 for toggle instructions.
+  `default`/`en`.
+- An unavailable enabled engine (missing plugin binary, `libespeak*` or, for
+  optional RHVoice, `librhvoice*`, voice data, or piper model/libs) is
+  excluded with a WARN and the daemon serves the remaining engines; boot is
+  fatal only with zero available engines. If `[defaults].engine` is excluded,
+  the daemon warns and falls back to the first available enabled engine. A
+  lazy engine is excluded on first use unless `load = "eager"` (the piper
+  installer writes `load = "eager"`); `voicegod -lint` logs excluded engines
+  as WARNs (not errors). See `docs/INSTALL.md` §5 for toggle instructions.
 
 For a manual system install from the source tree, copy
 `configs/voicego.toml.example` to `/etc/voicego/voicego.toml`; for the
@@ -114,9 +120,9 @@ automatically.
 sudo install -m0755 -d /etc/voicego/engines /etc/voicego/outputs
 sudo install -m0644 configs/voicego.toml.example /etc/voicego/voicego.toml
 sudo install -m0644 configs/engines/espeak-ng.toml /etc/voicego/engines/espeak-ng.toml
-sudo install -m0644 configs/engines/rhvoice.toml /etc/voicego/engines/rhvoice.toml
-sudo install -m0644 configs/engines/piper.toml /etc/voicego/engines/piper.toml
 sudo install -m0644 configs/engines/espeak.toml /etc/voicego/engines/espeak.toml
+# Optional out-of-core RHVoice/piper configs are generated per user by their
+# bundle installers (docs/INSTALL.md §5), not copied from configs/engines/.
 sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
 # Desktop PipeWire variant instead of alsa.toml (same sink name "alsa" —
 # point [[include.output]] at this file and remove the alsa.toml include):
@@ -128,10 +134,12 @@ sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
 
 Edit each `<name>.toml` to match the host's reality — espeak-ng's data
 path on Debian 13 is `/usr/lib/x86_64-linux-gnu/espeak-ng-data` (NOT
-`/usr/share/espeak-ng-data`); piper's `models_path` defaults to
-`/tmp/sherpapiper` (research location); RHVoice data lives at
-`/usr/share/RHVoice` on the non-free packages. See `docs/ENGINES.md` and
-`configs/engines/*.toml` for per-host specifics.
+`/usr/share/espeak-ng-data`). For optional plugins, the piper installer writes
+an absolute `models_path` (default
+`${XDG_DATA_HOME:-~/.local/share}/voicego/models`; the source template's
+`/tmp/sherpapiper` is a legacy research default), and RHVoice data lives at
+`/usr/share/RHVoice` or the installer's `--data-path`. See `docs/ENGINES.md`,
+`configs/engines/*.toml` and `docs/INSTALL.md` §5 for per-host specifics.
 
 Validate before starting (does not bind transports; runs the same schema and
 catalog checks as boot):
@@ -377,14 +385,16 @@ removal, and closes only its duped listener without unlinking the path.
   `ReadWritePaths=%S/voicego %t/voicego`: binaries, engine plugins, configs and
   model files stay readable/executable; writes are limited to the runtime and
   state directories. go-plugin sockets live under `%t/voicego/plugins`, not
-  `/tmp`. `PrivateTmp=false` is kept only while piper's legacy
-  `models_path = "/tmp/sherpapiper"` is in use; `/tmp` is read-only under
+  `/tmp`. The sample units keep `PrivateTmp=false` for legacy piper configs
+  whose `models_path` is under `/tmp`; `/tmp` is read-only under
   `ProtectSystem=strict`, so engine stack/pprof dumps under `/tmp` are
   best-effort—use the daemon's SIGUSR2 profiles in
-  `~/.local/state/voicego/profiles/`. Move piper models to
-  `~/.local/share/voicego/piper` and then enable `PrivateTmp=true`.
+  `~/.local/state/voicego/profiles/`. The optional piper installer defaults
+  models to `~/.local/share/voicego/models` (not `/tmp`), so with that layout
+  you can enable `PrivateTmp=true`.
 - No `MemoryMax`/`MemoryHigh` by default: engine plugins share the cgroup
-  (piper holds roughly 50 MiB per resident voice model), so a tight cap can
+  (the optional piper plugin holds roughly 50 MiB per resident voice model),
+  so a tight cap can
   OOM-kill the whole speech stack; add limits after measuring with
   `contrib/systemd/voicegod-limits.conf`.
 - **Verification status:** static `systemd-analyze --user verify` passes for
@@ -399,11 +409,11 @@ removal, and closes only its duped listener without unlinking the path.
 ### 2.5 Install and client setup
 
 **Packaged install (release artifacts).** `scripts/build_release.sh` builds
-all four real engines plus `voicegod`, copies the piper shared libraries into
-`usr/libexec/voicego/lib`, verifies the linkage invariant, UPX-packs the
-executables by default (`UPX=0` disables; tested with UPX 4.2.4, and release
-CI uses pinned UPX 4.2.4 verified by SHA-256; distro packer versions may
-differ — see `docs/INSTALL.md` §9), and hands the stage to
+`voicegod`, the two core real engines (espeak-ng and classic espeak) and
+`voicego-plugin`, verifies the linkage invariant, UPX-packs the executables by
+default (`UPX=0` disables; tested with UPX 4.2.4, and release CI uses pinned
+UPX 4.2.4 verified by SHA-256; distro packer versions may differ — see
+`docs/INSTALL.md` §9), and hands the stage to
 `packaging/build_packages.sh`, which produces `voicego_<ver>_<arch>.deb` and
 `voicego-<ver>-linux-<arch>.tar.gz` (plus `SHA256SUMS`). Release CI verifies
 the artifacts in an isolated prefix with `scripts/release_check.sh` (null
@@ -432,8 +442,9 @@ commands; `./install.sh --system` (root) installs the `/usr` + `/etc/voicego`
 layout (custom `--prefix`/`--config-dir` are also rewritten in the config and
 unit `ExecStart=`). See [`docs/INSTALL.md`](INSTALL.md) for `.deb`/tarball installation,
 engine toggling (`enabled = false`), graceful exclusion of engines missing
-libraries/voice data/models, Piper model placement, PipeWire/ALSA selection,
-Orca/Gorca socket setup, UPX notes and uninstall.
+libraries/voice data/models, optional per-user RHVoice/piper/Newfon plugin
+installation, PipeWire/ALSA selection, Orca/Gorca socket setup, UPX notes and
+uninstall.
 
 Install + enable from source (per-user, standalone):
 
@@ -898,13 +909,16 @@ temp socket); it is not part of `make gate` and must never touch the production
 unit or audio stack.
 
 `make verify-ldd` runs `scripts/verify_ldd.sh` over `voicegod` (built with
-the real tags) and each engine plugin and **fails** on any violation. voicegod
-must show no `libespeak*`, `librhvoice`, `sherpa`, or `onnxruntime`, and its
-audio CGO libs (`libasound`, `libjack`, `libsamplerate`) must be present; each
-engine binary must show ONLY its own TTS lib. The native PipeWire sink is
-dlopened, so `voicegod` must **not** acquire a hard `libpipewire`
-`DT_NEEDED` (the Arch package smoke test checks this; the release build compiles
-with `pipewire_real`).
+the real tags) and each core engine plugin (espeak-ng and classic espeak) and
+**fails** on any violation. voicegod must show no `libespeak*`, `librhvoice`,
+`sherpa`, or `onnxruntime`, and its audio CGO libs (`libasound`, `libjack`,
+`libsamplerate`) must be present; each engine binary must show ONLY its own
+TTS lib. Optional out-of-core RHVoice and piper plugins are not part of this
+core check; their bundle builders and installers verify the plugin's own
+linkage and runtime library resolution. The native PipeWire sink is dlopened,
+so `voicegod` must **not** acquire a hard `libpipewire` `DT_NEEDED` (the Arch
+package smoke test checks this; the release build compiles with
+`pipewire_real`).
 
 ---
 

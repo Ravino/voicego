@@ -835,10 +835,11 @@ interval/timeout). See ADR-0003 for the exact contract.
 
 ### 4.1 Discovery
 
-- **Naming:** `voicego-engine-<name>` (FROZEN by ARCHITECTURE_V2.md). The four
-  v2 engines: `voicego-engine-espeak-ng`, `voicego-engine-rhvoice`,
-  `voicego-engine-piper`, `voicego-engine-espeak`. Plus the test plugin
-  `voicego-engine-stub` (§9, §11).
+- **Naming:** `voicego-engine-<name>` (FROZEN by ARCHITECTURE_V2.md). Core
+  release engines: `voicego-engine-espeak-ng` and `voicego-engine-espeak`;
+  optional out-of-core plugins: `voicego-engine-rhvoice` and
+  `voicego-engine-piper` (plus out-of-tree engines such as `newfon`). Plus
+  the test plugin `voicego-engine-stub` (§9, §11).
 - **Search path (in order; D-V2-2 RESOLVED — override PREPENDS):**
   1. `voicegod.toml [engines].plugin_dir` if set (searched FIRST).
   2. Per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
@@ -996,7 +997,8 @@ makes a plugin **independently runnable** for debugging without voicegod
 brokering an Init call:
 
 ```bash
-VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+# Optional per-user piper plugin config; core plugins use /etc/voicego/engines/<name>.toml
+VOICEGO_PLUGIN_CONFIG=~/.config/voicego/engines/piper.toml ./voicego-engine-piper
 ```
 
 > **Future note (not v2):** a runtime-override `Init` RPC (to push a changed
@@ -1105,17 +1107,21 @@ config   = "/etc/voicego/engines/espeak-ng.toml"  # optional; readability checke
 validate = "warn"                       # "warn" (exclude failing engine) | "strict" (boot-fatal eager failures)
 output_module = "auto"                  # optional sink override: loaded sink or "auto" (v2.3)
 
-[[engines.engine]]
-name    = "rhvoice"
-enabled = true
-load    = "eager"
-config  = "/etc/voicego/engines/rhvoice.toml"
-
-[[engines.engine]]
-name    = "piper"
-enabled = true
-load    = "lazy"
-config  = "/etc/voicego/engines/piper.toml"
+# Optional out-of-core plugins: the per-user RHVoice/piper installers generate
+# ~/.config/voicego/engines/<name>.toml and append stanzas like these to the
+# user voicego.toml (core release ships only espeak-ng/classic espeak):
+#
+# [[engines.engine]]
+# name    = "rhvoice"
+# enabled = true
+# load    = "eager"
+# config  = "$HOME/.config/voicego/engines/rhvoice.toml"
+#
+# [[engines.engine]]
+# name    = "piper"
+# enabled = true
+# load    = "eager"
+# config  = "$HOME/.config/voicego/engines/piper.toml"
 
 [[include.output]]
 path = "/etc/voicego/outputs/alsa.toml"
@@ -1183,9 +1189,11 @@ This is the load-bearing rule of the v2 config model:
   validation only checks that it is a readable regular file (no TOML parsing).
   When omitted, `VOICEGO_PLUGIN_CONFIG` is absent from the child env. The plugin
   still owns its schema and init.
-- **The plugin owns its config schema entirely.** `/etc/voicego/engines/<name>.toml`
-  can contain whatever the plugin author needs (espeak-ng `data_path`, rhvoice
-  data dir, piper `voices_dir`/`provider`/voice models, default voice, …). The
+- **The plugin owns its config schema entirely.** The plugin's config file
+  (core `/etc/voicego/engines/<name>.toml`; optional per-user RHVoice/piper
+  `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<name>.toml`) can contain
+  whatever the plugin author needs (espeak-ng `data_path`, rhvoice data dir,
+  piper `models_path`/default voice, …). The
   plugin reads it via `VOICEGO_PLUGIN_CONFIG` with a standard TOML parser,
   validates it itself, and surfaces failures through the handshake error or a
   failing `Validate` (§7) so the cascade excludes it under `warn` or fails boot
@@ -1195,7 +1203,8 @@ Because the plugin reads its own config from an env var, it is also independentl
 runnable for debugging (§4.6, §9.2):
 
 ```bash
-VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+# Optional per-user piper plugin config; core plugins use /etc/voicego/engines/<name>.toml
+VOICEGO_PLUGIN_CONFIG=~/.config/voicego/engines/piper.toml ./voicego-engine-piper
 ```
 
 ### 5.3 Startup validation (config layer)
@@ -1496,15 +1505,18 @@ There are no real v1 operators yet, so this is light — a checklist, not a tool
 
 **Deployment changes:**
 
-- Install **N additional binaries** — `voicego-engine-espeak-ng`,
-  `voicego-engine-rhvoice`, `voicego-engine-piper`, `voicego-engine-espeak` — into
+- Install **N additional binaries** — core release engines
+  `voicego-engine-espeak-ng` and `voicego-engine-espeak` — into
   `/usr/libexec/voicego/` (packaged), `/usr/local/libexec/voicego/` (local
   build), or the per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
   `$HOME/.local/share/voicego/plugins`), or point `[engines].plugin_dir` at a
-  build tree. **v2.2:** the binary and its parent dir must not be group/world
-  writable; install `0755` and strict permissions on directories. Engine
-  plugins are trusted native code with no sandbox; unconfigured binaries are
-  never executed; sinks remain in-process (no dynamic sink plugins).
+  build tree. Optional out-of-core plugins (`rhvoice`, `piper`) are installed
+  per user under `$XDG_DATA_HOME/voicego/plugins` with generated configs under
+  `$XDG_CONFIG_HOME/voicego/engines/`. **v2.2:** the binary and its parent
+  dir must not be group/world writable; install `0755` and strict permissions
+  on directories. Engine plugins are trusted native code with no sandbox;
+  unconfigured binaries are never executed; sinks remain in-process (no
+  dynamic sink plugins).
 - `voicegod` itself **no longer links any TTS library** (the espeak/espeak-ng
   build-tag mutex is GONE; sink build tags `alsa_real`/`jack_real` REMAIN —
   sinks are still in-process CGO).
@@ -1558,7 +1570,7 @@ parse a `--standalone` CLI flag. The plugin reads its own config from
 reproduction of spawned behaviour:
 
 ```bash
-VOICEGO_ENGINE_STANDALONE=1 VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+VOICEGO_ENGINE_STANDALONE=1 VOICEGO_PLUGIN_CONFIG=~/.config/voicego/engines/piper.toml ./voicego-engine-piper
 ```
 
 The host strips `VOICEGO_ENGINE_STANDALONE` and all `VOICEGO_ENGINE_*` variables

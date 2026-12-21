@@ -49,7 +49,9 @@ keys without ever touching voicegod.
 For independent debugging:
 
 ```bash
-VOICEGO_PLUGIN_CONFIG=/etc/voicego/engines/piper.toml ./voicego-engine-piper
+# after installing the optional piper plugin for the current user
+VOICEGO_PLUGIN_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/voicego/engines/piper.toml" \
+  ~/.local/share/voicego/plugins/voicego-engine-piper
 ```
 
 ---
@@ -320,7 +322,7 @@ sets `mtls_enabled = true`.
 | `engine` | Must resolve to an enabled `[[engines.engine]]` entry. |
 | `language` | BCP-47 fallback applied when a request omits voice + language. |
 | `voice` | Engine-local voice id within the default engine. |
-| `output_module` | Loaded `[[include.output]]` sink name or the pseudo-name `"auto"`. Must resolve to a loaded sink (or a registered sink in the legacy in-process harness); `"auto"` requires at least one loaded output. Empty is invalid. |
+| `output_module` | Loaded `[[include.output]]` endpoint ID (the optional `endpoint` key, or the backend `name` when omitted) or the pseudo-name `"auto"`. Must resolve to a loaded endpoint (or a registered sink in the legacy in-process harness); `"auto"` requires at least one loaded output. Empty is invalid. |
 
 #### Sink selection and `auto` (v2.3)
 
@@ -335,20 +337,23 @@ For each `SPEAK` the effective sink is resolved with this precedence:
    fallback).
 3. `[defaults].output_module`.
 
-The resolved value is either a loaded sink name or `"auto"`. **Explicit sink
-names never fall back**: if the selected device fails to open, the SPEAK fails
-with the normal sink error. The SSIP `SET OUTPUT_MODULE <engine>` command
-changes the engine only; the sink may change for the next SPEAK only because
-the newly selected engine has a different `output_module` override.
+The resolved value is either a loaded endpoint ID or `"auto"`. **Explicit
+endpoint IDs never fall back**: if the selected endpoint fails to open, the
+SPEAK fails with the normal sink error. The SSIP `SET OUTPUT_MODULE <engine>`
+command changes the engine only; the endpoint may change for the next SPEAK
+only because the newly selected engine has a different `output_module`
+override.
 
-`"auto"` selects from a fixed candidate order:
+`"auto"` selects from a fixed backend-kind candidate order:
 
 ```
 pipewire -> alsa -> jack2 -> null
 ```
 
-filtered to the sinks present in the loaded `[[include.output]]` entries (and
-deduplicated). Semantics:
+expanded over the endpoints present in the loaded `[[include.output]]`
+entries: endpoints are grouped by backend kind in that order, keeping
+declaration order among endpoints of the same kind; unknown kinds are omitted
+(and all endpoints are deduplicated). Semantics:
 
 - **Boot probe:** once at startup, before sink prewarm, every auto-configured
   source (`defaults`, plus each enabled engine whose override is `"auto"`) is
@@ -474,21 +479,32 @@ v2.2 has no plugin sandbox (see `docs/PLUGIN_CONTRACT.md` §5).
 
 #### Engine-name to binary-suffix mapping
 
-The four engines that exist today and their `name` values:
+The engine plugin implementations in the source tree and their `name` values.
+Core release artifacts ship and enable only `espeak-ng` and classic `espeak`;
+`rhvoice` and `piper` are optional out-of-core plugins installed per user with
+their bundle/installer flow (see [`docs/INSTALL.md`](INSTALL.md) §5). The
+source example `configs/voicego.toml.example` leaves classic `espeak` disabled.
 
 | `name` | Binary | Positioning |
 |---|---|---|
-| `espeak-ng` | `voicego-engine-espeak-ng` | Latency-tier default — ~1.6 ms first-chunk, no cold-load. |
-| `rhvoice` | `voicego-engine-rhvoice` | Russian-native + extended voice variety — ~5 ms steady, ~192 ms cold. |
-| `piper` | `voicego-engine-piper` | Quality tier (opt-in, lazy load) — ~68 ms first-chunk at `num_threads=4`, ~1.1 s cold. SPEC §13 carve-out from the ≤30 ms p99 budget. |
-| `espeak` | `voicego-engine-espeak` | Classic libespeak (legacy compat, off by default) — ~30 ms intrinsic. |
+| `espeak-ng` | `voicego-engine-espeak-ng` | Core, latency-tier default — ~1.6 ms first-chunk, no cold-load. |
+| `rhvoice` | `voicego-engine-rhvoice` | Optional out-of-core plugin — Russian-native + extended voice variety, ~5 ms steady, ~192 ms cold. |
+| `piper` | `voicego-engine-piper` | Optional out-of-core plugin, quality tier — ~68 ms first-chunk at `num_threads=4`, ~1.1 s cold. SPEC §13 carve-out from the ≤30 ms p99 budget. |
+| `espeak` | `voicego-engine-espeak` | Core, classic libespeak (legacy compat; disabled in the source example, enabled in release) — ~30 ms intrinsic. |
 
-### `[[include.output]]` — in-process sinks (FROZEN)
+### `[[include.output]]` — in-process output endpoints
 
-Sinks stay in-process (RT timing; no subprocess jitter) and are loaded from
-operator-supplied config files. `[defaults].output_module` and any per-engine
-override must name one of the included outputs (or a registered sink in legacy
-mode), or `"auto"` (see "Sink selection and `auto`" above).
+Output endpoints (ADR-0016) stay in-process (RT timing; no subprocess jitter)
+and are loaded from operator-supplied config files. Each included output file
+declares a backend `name` (`"pipewire"`, `"alsa"`, `"jack2"`, `"null"`) and
+may declare an optional `endpoint` ID; the endpoint ID defaults to `name` for
+legacy configs. Endpoint IDs must match `[A-Za-z0-9][A-Za-z0-9._-]*`, must not
+be `"auto"`, and must be unique across `[[include.output]]` entries, so several
+endpoints of one backend kind (e.g. two ALSA cards) can coexist. Plugins
+receive `name` as the backend kind and `endpoint` as host-side identity
+metadata. `[defaults].output_module` and any per-engine override must name one
+of the included endpoint IDs (or a registered sink in legacy mode), or
+`"auto"` (see "Sink selection and `auto`" above).
 
 The legacy in-process model (no `[engines]`) still requires an `alsa` sink
 (SPEC §9.1 always-loaded compatibility fallback). A v2 configuration with
@@ -623,11 +639,17 @@ both surface failures via the supervisor.
 
 ---
 
-## 4. The four engines — install + config
+## 4. The engine plugins — install + config
 
-The shipped per-engine TOML files in `configs/engines/` are the operator
-templates. They are based on the matching plugin's `<engine>.example.toml`
-(the plugin's own `config.go` is the source of truth for keys and defaults).
+The per-engine TOML files in `configs/engines/` are source-tree operator
+templates for all four plugin implementations. They are based on the matching
+plugin's `<engine>.example.toml` (the plugin's own `config.go` is the source of
+truth for keys and defaults). Core release packages ship only the
+`configs/release/engines/{espeak-ng,espeak}.toml` configs. For the optional
+out-of-core RHVoice and piper plugins, their per-user installers generate
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/{rhvoice,piper}.toml` and
+append an enabled engine stanza to the user `voicego.toml`; the template notes
+below describe the plugin schemas and source-tree templates.
 
 ### `configs/engines/espeak-ng.toml` — espeak-ng (latency-tier default)
 
@@ -644,19 +666,35 @@ override the SSIP rate mapping; set 375/500/1500 to match a speech-dispatcher
 
 ### `configs/engines/rhvoice.toml` — RHVoice (ru + extra variety)
 
-Install: the non-free `rhvoice-*` voice packages (Debian non-free). Data path
-`/usr/share/RHVoice`. The owner's preferred default is the Russian voice
-`Irina`. **Cold-load watchlist:** ~192 ms on first SPEAK after spawn (catalogue
-+ glue load); eager engines are warmed at boot by the supervisor's warmup
-synthesis (`engine warmed` log), which moves that cost out of the first user
-SPEAK.
+Optional out-of-core plugin; install per user with the RHVoice bundle
+installer ([`docs/INSTALL.md`](INSTALL.md) §5). Runtime prerequisites:
+`librhvoice5` plus at least one `rhvoice-*` voice package (for example
+`rhvoice-russian` or `rhvoice-english`, or an individual voice package;
+Debian non-free / Ubuntu multiverse). `librhvoice-audio2` is not needed. Voice
+data lives under `/usr/share/RHVoice` (or the installer's `--data-path`). The
+preferred default is the Russian voice `Irina`. Voice names are
+**case-sensitive**: English voices are `Alan`, `Bdl`, `Clb`, `Slt`, plus
+`Evgeniy-Eng`, `Lyubov`; Russian voices include `Irina`, `Evgeniy-Rus`,
+`Vitaliy-ng`. If only English voices are installed, configure e.g.
+`default_voice = "Alan"` and `default_language = "en"`. An unknown default
+voice produces an actionable error listing the available voices (and the
+exact-case spelling when only case differs). **Cold-load watchlist:** ~192 ms
+on first SPEAK after spawn (catalogue + glue load); eager engines are warmed at
+boot by the supervisor's warmup synthesis (`engine warmed` log), which moves
+that cost out of the first user SPEAK.
 
-### `configs/engines/piper.toml` — Piper-VITS (quality tier, lazy)
+### `configs/engines/piper.toml` — Piper-VITS (quality tier; template lazy)
 
-Install: drop voice bundles into the `models_path` directory. Each bundle is
-a subdir with `<voice>.onnx`, `tokens.txt`, `espeak-ng-data/`. The shipped
-default `models_path = /tmp/sherpapiper` is the owner's research location;
-production should point at `/usr/share/voicego/piper-models` or similar.
+Optional out-of-core plugin; install per user with the piper bundle installer
+([`docs/INSTALL.md`](INSTALL.md) §5). VITS voice models are user-supplied and
+are not shipped or downloaded: each bundle is a subdirectory with
+`<voice>.onnx`, optional `<voice>.onnx.json`, `tokens.txt` and
+`espeak-ng-data/`; the voice name is the `.onnx` stem. The installer's
+`--models-dir` defaults to `${XDG_DATA_HOME:-~/.local/share}/voicego/models`
+and is written as an absolute `models_path` into the generated config (the
+plugin does not expand `~` or environment variables). The source template's
+`models_path = /tmp/sherpapiper` is a legacy research default, not what the
+installer uses.
 
 **Cold-load watchlist:** ~1.1 s on first SPEAK after spawn (onnxruntime model
 open + warmup). `load = "lazy"` overlaps this with the SET OUTPUT_MODULE
@@ -697,7 +735,8 @@ as empty), piper reports empty, and the stub plugin accepts
 minor below 3 yields `none`. See `configs/engines/espeak-ng.toml` and
 `espeak.toml`.
 
-Off by default in `configs/voicego.toml.example`. Enable only when the
+Disabled in `configs/voicego.toml.example` and enabled in
+`configs/release/voicego.toml`. Enable it in a source config only when the
 operator needs the classic-vs-ng behaviour differences (different voice
 catalogue, different punctuation semantics).
 

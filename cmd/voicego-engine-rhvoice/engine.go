@@ -199,7 +199,7 @@ func (e *rhvoiceEngine) init() error {
 	// the plugin TOML fails the handshake (actionable) rather than ENS-style
 	// failing the first SPEAK.
 	if e.cfg.defaultVoice != "" && !e.catalog.hasVoice(e.cfg.defaultVoice) {
-		return fmt.Errorf("%w: default_voice %q not in catalogue", ErrRHVoiceInit, e.cfg.defaultVoice)
+		return e.defaultVoiceError(e.cfg.defaultVoice)
 	}
 
 	// Spawn serializer. Owner: this engine. Stop: Shutdown closes quitCh; the
@@ -208,6 +208,37 @@ func (e *rhvoiceEngine) init() error {
 	go e.serializerLoop()
 	e.started.Store(true)
 	return nil
+}
+
+// defaultVoiceError explains an unknown default_voice with the voices that are
+// actually installed. RHVoice profile names are case-sensitive ("Bdl", not
+// "BDL"), and English-only installations (rhvoice-english without a Russian
+// voice package) cannot use the sample config's "Irina" default.
+func (e *rhvoiceEngine) defaultVoiceError(configured string) error {
+	voices := e.catalog.listVoices("")
+	names := make([]string, 0, len(voices))
+	suggestion := ""
+	onlyEnglish := len(voices) > 0
+	for _, v := range voices {
+		name := v.GetName()
+		names = append(names, name)
+		if suggestion == "" && strings.EqualFold(name, configured) {
+			suggestion = name
+		}
+		lang := strings.ToLower(v.GetLanguage())
+		if lang != "en" && !strings.HasPrefix(lang, "en-") && !strings.HasPrefix(lang, "en_") {
+			onlyEnglish = false
+		}
+	}
+	suffix := ""
+	if suggestion != "" {
+		suffix += fmt.Sprintf(" (voice names are case-sensitive; did you mean %q?)", suggestion)
+	}
+	if onlyEnglish {
+		suffix += " (only English voices are installed; install an RHVoice language package or set default_language = \"en\")"
+	}
+	return fmt.Errorf("%w: default_voice %q not in catalogue; available voices: %s%s",
+		ErrRHVoiceInit, configured, strings.Join(names, ", "), suffix)
 }
 
 // Info implements enginesdk.Engine. The SDK stamps protocol/sdk versions; we

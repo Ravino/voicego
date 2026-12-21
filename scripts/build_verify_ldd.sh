@@ -82,8 +82,6 @@ build_one() {
 build_one voicegod   voicegod-ldd               voicegod  "${VOICEGOD_TAGS}" ./cmd/voicegod
 build_one espeak     voicego-engine-espeak-ldd  espeak    espeak_real       ./cmd/voicego-engine-espeak
 build_one espeak-ng  voicego-engine-espeak-ng-ldd espeak-ng espeak_ng_real  ./cmd/voicego-engine-espeak-ng
-build_one rhvoice    voicego-engine-rhvoice-ldd rhvoice   rhvoice_real      ./cmd/voicego-engine-rhvoice
-build_one piper      voicego-engine-piper-ldd   piper     piper_real        ./cmd/voicego-engine-piper
 
 if [ "${build_failed}" -ne 0 ]; then
     echo "build_verify_ldd: build failure (not a prerequisite skip; see FAIL above)" >&2

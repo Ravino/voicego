@@ -1,5 +1,34 @@
 # voicego — Changelog
 
+## v2.6.0 — 2026-12-22
+
+- **RHVoice and piper moved out of the core release (optional per-user
+  plugins).** Core release artifacts and configs now ship only the espeak-ng
+  and classic espeak engines; RHVoice and piper are built from native bundles
+  (`build_bundle.py`, optional `make rhvoice-bundle`/`piper-bundle`, outside
+  `make gate`) and installed per user with `install-linux.sh`. The installers
+  place plugins under `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`,
+  generate `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<name>.toml`,
+  append an enabled stanza to the user `voicego.toml`, back up changes under
+  `${XDG_STATE_HOME:-~/.local/state}/voicego/backups/` with rollback on
+  failure, and never control services or play audio. Piper shared libraries
+  are installed under `.../voicego/plugins/lib` and models remain
+  user-supplied (installer default `~/.local/share/voicego/models`). RHVoice
+  uses `librhvoice5` plus `rhvoice-*` voice packages, accepts exact-case voice
+  names, and reports unknown voices with available-name hints. Optional
+  installer contract targets `rhvoice-install-test`/`piper-install-test` stay
+  outside `make gate`; see `docs/INSTALL.md` and `docs/ENGINES.md`.
+- **ADR-0016 phase 1 — output endpoints and concurrent streams.** Adds the
+  additive `pkg/api/sink` `Endpoint`/`Stream` contract and concurrency
+  capabilities (`ConcurrencyExclusive`/`ConcurrencyShared`, `MaxStreams`),
+  optional `[[include.output]].endpoint` IDs so multiple endpoints of one
+  backend kind can coexist, and `"auto"` endpoint expansion by backend kind
+  (`pipewire → alsa → jack2 → null`) then declaration order. The dispatch
+  endpoint runtime owns per-stream leases, worker-terminal cancellation,
+  pause isolation and endpoint recovery; legacy sinks are wrapped as exclusive
+  while the null sink is unbounded shared. The SSIP wire is unchanged. See
+  `docs/CONFIG.md` and `docs/adr/0016-multi-stream-output.md`.
+
 ## v2.5.0 — 2026-12-21
 
 Optional Newfon engine plugin release: an opt-in Linux engine for Russian

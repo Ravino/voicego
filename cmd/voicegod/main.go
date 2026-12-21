@@ -638,20 +638,28 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// sink.Config the dispatcher's cache passes into Plugin.Open on first use.
 	sinks := make(map[string]apisink.Plugin, len(loaded.Outputs))
 	outputs := make(map[string]apisink.Config, len(loaded.Outputs))
+	endpointKinds := make(map[string]string, len(loaded.Outputs))
+	endpointOrder := make([]string, 0, len(loaded.Outputs))
 	for _, oc := range loaded.Outputs {
+		endpointID := oc.EndpointID()
 		plugin, err := newSinkPlugin(oc.Name, logger)
 		if err != nil {
 			cleanupSupervisorBounded(grace, supervisor, logger)
 			return fmt.Errorf("voicegod: build sink %q: %w (available: %v)",
 				oc.Name, err, sinkfactory.Names())
 		}
-		sinks[oc.Name] = plugin
-		// Carry the operator's per-module Extra (ALSA device string, JACK
-		// client name, …). The device-open FORMAT is left zero here: the
-		// dispatcher opens the sink at the first chunk's rate (the prewarm
-		// decision below documents the rate handling) and a StreamConfigurable
-		// sink resamples later utterances to that device rate (Variant C).
-		outputs[oc.Name] = apisink.Config{Name: oc.Name, Extra: oc.Extra}
+		sinks[endpointID] = plugin
+		// Config.Name is the backend kind; Config.EndpointID is host metadata
+		// naming this configured destination (ADR-0016). Extra carries the
+		// operator's per-endpoint device settings (ALSA device string, JACK
+		// client name, …). The open FORMAT is left zero here: the dispatcher
+		// opens at the first stream's rate and StreamConfigurable endpoints
+		// resample later streams.
+		outputs[endpointID] = apisink.Config{Name: oc.Name, EndpointID: endpointID, Extra: oc.Extra}
+		endpointKinds[endpointID] = oc.Name
+		endpointOrder = append(endpointOrder, endpointID)
+		logger.Debug("voicegod: configured output endpoint",
+			slog.String("endpoint", endpointID), slog.String("backend", oc.Name))
 	}
 
 	// Defaults from the root config feed both the dispatcher (for engine/output
@@ -669,12 +677,18 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	disp, err := dispatch.New(router, sinks, outputs, dispatchDefaults, dispatch.Config{
 		QueueSize:       loaded.Root.Server.QueueSize, // 0 → dispatch picks 64
 		SinkOpenTimeout: time.Duration(loaded.Root.Server.SinkOpenTimeoutMS) * time.Millisecond,
-		// A sink handle is single-use; reopening after a device loss needs a
-		// fresh instance from the same factory that built the first one.
+		// An endpoint instance is single-use; reopening after a device loss
+		// asks the factory for a fresh plugin of the endpoint's backend kind.
 		SinkFactory: func(module string) (apisink.Plugin, error) {
-			return newSinkPlugin(module, logger)
+			backend := endpointKinds[module]
+			if backend == "" {
+				backend = module
+			}
+			return newSinkPlugin(backend, logger)
 		},
-		Metrics: metricsReg,
+		EndpointKinds: endpointKinds,
+		EndpointOrder: endpointOrder,
+		Metrics:       metricsReg,
 	}, logger)
 	if err != nil {
 		cleanupSupervisorBounded(grace, supervisor, logger)

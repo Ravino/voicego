@@ -8,7 +8,7 @@
 #
 # Checks per artifact (.tar.gz, .deb, or a stage directory):
 #   - unpack and verify the staged file list (voicegod + voicego-plugin
-#     developer CLI + engine plugins + bundled piper libs + packaged configs
+#     developer CLI + core engine plugins espeak-ng/espeak + packaged configs
 #     incl. outputs/pipewire.toml + systemd units + docs/orca + plugin docs
 #     and example sources + build-info.txt); tarballs must also carry
 #     install.sh/INSTALL.md/LICENSE and .debs must have a consistent
@@ -34,7 +34,7 @@
 #     executable when built with UPX=1);
 #   - linkage invariant via scripts/verify_ldd.sh stage mode (UPX binaries are
 #     decompressed to a scratch copy for ldd; no hard libpipewire in voicegod
-#     or voicego-plugin; piper libs must resolve outside the Go module cache);
+#     or voicego-plugin; core engines link only their own TTS library);
 #   - for tarballs: a per-user install.sh smoke test into a scratch prefix
 #     (path rewrite, units, plugin/docs/config install, idempotent reinstall,
 #     installed -lint, uninstall, --purge-config);
@@ -43,8 +43,7 @@
 #   - isolated daemon start with the packaged config switched to the null sink
 #     and a private socket; verify X-CAPABILITIES version, X-ENGINES default
 #     marker, GET OUTPUT_MODULE, and a SPEAK completion (unless
-#     RELEASE_CHECK_SPEAK=0), optionally a second SPEAK on piper when
-#     PIPER_MODEL_DIR is set, then shut the daemon down cleanly;
+#     RELEASE_CHECK_SPEAK=0), then shut the daemon down cleanly;
 #   - SHA-256 checksum generation/verification (<artifact>.sha256 and
 #     SHA256SUMS).
 #
@@ -61,13 +60,11 @@
 #   ALLOW_MISSING_ENGINES  1 = accept artifacts built with
 #                          ALLOW_MISSING_ENGINES=1 (local dry-run; missing
 #                          engines are reported as SKIP); release/CI leaves 0
-#                          so all four engines are required.
+#                          so both core engines (espeak-ng and espeak) are
+#                          required. Optional RHVoice/piper per-user plugins
+#                          are not part of the core artifact.
 #   RELEASE_CHECK_SPEAK    1 (default) require the isolated SPEAK to complete;
 #                          0 only probes control verbs.
-#   PIPER_MODEL_DIR        optional piper/sherpa voice model root (a bundle
-#                          dir or a dir of bundles); when set and piper is in
-#                          the artifact, exercise SET OUTPUT_MODULE piper +
-#                          SPEAK 230/225/702. Unset = SKIP.
 #   RELEASE_CHECK_ROOT     scratch parent (default <repo>/build/rc; kept short
 #                          for AF_UNIX socket path limits)
 #   KEEP                   1 = keep the extracted prefix/logs for inspection
@@ -112,18 +109,6 @@ fi
 RELEASE_CHECK_SOURCE="${RELEASE_CHECK_SOURCE:-1}"
 case "${RELEASE_CHECK_SOURCE}" in 0|1) ;; *) echo "FATAL: RELEASE_CHECK_SOURCE must be 0 or 1" >&2; exit 2 ;; esac
 GO_BIN="${GO:-go}"
-PIPER_MODEL_DIR="${PIPER_MODEL_DIR:-}"
-if [ -n "${PIPER_MODEL_DIR}" ]; then
-    case "${PIPER_MODEL_DIR}" in
-        /*) ;;
-        *) PIPER_MODEL_DIR="${CALLER_PWD}/${PIPER_MODEL_DIR}" ;;
-    esac
-    if [ ! -d "${PIPER_MODEL_DIR}" ]; then
-        echo "FATAL: PIPER_MODEL_DIR is not a directory: ${PIPER_MODEL_DIR}" >&2
-        exit 2
-    fi
-    PIPER_MODEL_DIR="$(cd "${PIPER_MODEL_DIR}" && pwd)"
-fi
 RC_ROOT="${RELEASE_CHECK_ROOT:-${REPO}/build/rc}"
 case "${RC_ROOT}" in
     /*) ;;
@@ -156,7 +141,7 @@ for arg in "$@"; do
     fi
 done
 
-ENGINES=(espeak-ng espeak rhvoice piper)
+ENGINES=(espeak-ng espeak)
 daemon_pid=""
 launch_pid=""
 work=""
@@ -452,8 +437,6 @@ ensure_source_snapshot() {
         configs/release/voicego.toml \
         configs/release/engines/espeak-ng.toml \
         configs/release/engines/espeak.toml \
-        configs/release/engines/rhvoice.toml \
-        configs/release/engines/piper.toml \
         configs/release/outputs/alsa.toml \
         configs/release/outputs/alsa-pipewire.toml \
         configs/release/outputs/jack2.toml \
@@ -726,7 +709,7 @@ check_one() {
         die "voicego-plugin --help output missing usage text"
     echo "ok:   voicego-plugin --help works"
 
-    # --- file list / engines / piper libs ------------------------------------
+    # --- file list / core engines --------------------------------------------
     local e bin missing=() present=()
     for e in "${ENGINES[@]}"; do
         bin="${root}/usr/libexec/voicego/voicego-engine-${e}"
@@ -743,17 +726,11 @@ check_one() {
         if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
             echo "SKIP: engines not built (ALLOW_MISSING_ENGINES=1): ${missing[*]}"
         else
-            die "missing engine plugin binaries: ${missing[*]} (release artifacts require all four; set ALLOW_MISSING_ENGINES=1 only for local dry-runs)"
+            die "missing engine plugin binaries: ${missing[*]} (release artifacts require both core engines espeak-ng and espeak; set ALLOW_MISSING_ENGINES=1 only for local dry-runs)"
         fi
     fi
-    echo "ok:   engines present: ${present[*]}"
+    echo "ok:   core engines present: ${present[*]}"
 
-    if [ -f "${root}/usr/libexec/voicego/voicego-engine-piper" ]; then
-        local libdir="${root}/usr/libexec/voicego/lib"
-        compgen -G "${libdir}/libsherpa-onnx-c-api.so*" >/dev/null 2>&1 || die "missing bundled libsherpa-onnx-c-api.so under usr/libexec/voicego/lib"
-        compgen -G "${libdir}/libonnxruntime.so*" >/dev/null 2>&1 || die "missing bundled libonnxruntime.so under usr/libexec/voicego/lib"
-        echo "ok:   piper bundled libs present under usr/libexec/voicego/lib"
-    fi
     [ -f "${root}/etc/voicego/voicego.toml" ] || die "missing packaged config etc/voicego/voicego.toml"
 
     # --- packaged layout assertions ------------------------------------------
@@ -761,8 +738,6 @@ check_one() {
     for rel in \
         etc/voicego/engines/espeak-ng.toml \
         etc/voicego/engines/espeak.toml \
-        etc/voicego/engines/rhvoice.toml \
-        etc/voicego/engines/piper.toml \
         etc/voicego/outputs/alsa.toml \
         etc/voicego/outputs/pipewire.toml \
         usr/lib/systemd/user/voicegod.service \
@@ -780,7 +755,6 @@ check_one() {
         usr/share/doc/voicego/examples/external-engine/hello.toml \
         usr/share/doc/voicego/examples/skeleton/main.go \
         usr/share/doc/voicego/examples/http_cloud/main.go \
-        usr/share/voicego/piper-models/README \
         usr/share/voicego/examples/systemd/voicegod-socket.conf; do
         [ -f "${root}/${rel}" ] || die "missing packaged file: ${rel}"
     done
@@ -795,7 +769,7 @@ check_one() {
         [ -f "${root}/INSTALL.md" ] || die "tarball missing INSTALL.md"
         [ -f "${root}/LICENSE" ] || die "tarball missing LICENSE"
     fi
-    echo "ok:   packaged layout: configs (incl. pipewire.toml), systemd units, docs/plugin docs/examples/orca, piper-models README"
+    echo "ok:   packaged layout: configs (incl. pipewire.toml), systemd units, docs/plugin docs/examples/orca, build-info"
 
     # --- packaged developer example + installed voicego-plugin check ---------
     # Build the packaged external-engine example offline against the extracted
@@ -838,21 +812,6 @@ check_one() {
         fi
     else
         echo "SKIP: packaged example build/voicego-plugin check (go toolchain unavailable)"
-    fi
-
-    # --- optional piper SPEAK model setup ------------------------------------
-    local piper_smoke=0
-    if [ -n "${PIPER_MODEL_DIR}" ]; then
-        if [ -x "${root}/usr/libexec/voicego/voicego-engine-piper" ]; then
-            mkdir -p "${work}/home/.local/share/voicego"
-            ln -s "${PIPER_MODEL_DIR}" "${work}/home/.local/share/voicego/models"
-            piper_smoke=1
-            echo "ok:   piper SPEAK smoke enabled with models: ${PIPER_MODEL_DIR}"
-        else
-            echo "SKIP: piper SPEAK smoke (PIPER_MODEL_DIR set but piper engine absent from artifact)"
-        fi
-    else
-        echo "SKIP: piper SPEAK smoke (set PIPER_MODEL_DIR to a piper voice bundle dir to enable)"
     fi
 
     # --- tarball install.sh smoke --------------------------------------------
@@ -1053,10 +1012,10 @@ check_one() {
         die "isolated daemon startup log does not report version=${actual_version}"
     fi
     command -v python3 >/dev/null 2>&1 || die "python3 not found (needed for the SSIP probe)"
-    if ! python3 - "${sock}" "${actual_version}" "${RELEASE_CHECK_SPEAK}" "${piper_smoke}" <<'PY'
+    if ! python3 - "${sock}" "${actual_version}" "${RELEASE_CHECK_SPEAK}" <<'PY'
 import socket, sys, time
 sock, expected_version = sys.argv[1], sys.argv[2]
-want_speak, want_piper = sys.argv[3] == "1", sys.argv[4] == "1"
+want_speak = sys.argv[3] == "1"
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(30.0)
 deadline = time.time() + 10
@@ -1158,34 +1117,6 @@ if want_speak:
     enable_notifications()
     speak_and_wait("release check", default_engine, 15)
     print(f"ok:   isolated SPEAK completed on {default_engine} via null sink")
-
-if want_piper:
-    if "piper" not in engines:
-        raise SystemExit(f"PIPER_MODEL_DIR set but piper is not an enabled engine: {engines}")
-    enable_notifications()
-    code, lines = command("SET self OUTPUT_MODULE piper")
-    if code != 216:
-        raise SystemExit(f"SET OUTPUT_MODULE piper -> {code}: {lines}")
-    # piper is lazy: SET OUTPUT_MODULE kicks its spawn; wait until its model
-    # catalogue appears before SPEAK so voicegod can resolve the voice.
-    piper_voices = []
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        code, lines = command("X-VOICES piper")
-        if code != 284:
-            raise SystemExit(f"X-VOICES piper -> {code}: {lines}")
-        piper_voices = [ln[4:].split(" ", 1)[0] for ln in lines
-                        if ln.startswith("284-") and ln[4:].strip()]
-        if piper_voices:
-            break
-        time.sleep(0.2)
-    if not piper_voices:
-        raise SystemExit("piper engine did not publish a voice catalogue within 60s")
-    code, lines = command(f"SET self VOICE {piper_voices[0]}")
-    if code != 209:
-        raise SystemExit(f"SET VOICE {piper_voices[0]} -> {code}: {lines}")
-    speak_and_wait("piper release check", "piper", 60)
-    print(f"ok:   isolated SPEAK completed on piper via null sink (voice={piper_voices[0]})")
 
 code, lines = command("QUIT")
 if code != 231:

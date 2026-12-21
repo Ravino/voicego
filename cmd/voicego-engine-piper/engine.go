@@ -522,18 +522,31 @@ func (e *piperEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest
 // separate backend.cancel() call (sherpa has no async cancel surface);
 // generation-guarded Cancel here is therefore an acknowledgement and a hook
 // for future surfaces.
+//
+// Contract v1.3: only an in-flight utterance may be accepted; empty/unknown
+// ids and already finished or cancelled utterances (including one whose
+// stream ctx is cancelled while the backend is still unwinding its generate
+// callback) return false.
 func (e *piperEngine) Cancel(_ context.Context, utteranceID string) (bool, error) {
+	if utteranceID == "" {
+		return false, nil
+	}
 	e.cancelMu.Lock()
 	defer e.cancelMu.Unlock()
-	if e.activeCmd == nil {
+	cmd := e.activeCmd
+	if cmd == nil || cmd.req.GetUtteranceId() != utteranceID {
 		return false, nil
 	}
-	if utteranceID != "" && e.activeCmd.req.GetUtteranceId() != "" &&
-		e.activeCmd.req.GetUtteranceId() != utteranceID {
+	if cmd.ctx.Err() != nil {
+		// The Synthesize RPC already returned on ctx cancellation; the
+		// serializer may still be draining the backend callback, but the
+		// utterance is no longer in flight from the caller's perspective.
+		e.activeCmd = nil
 		return false, nil
 	}
-	// The SDK cancels the Synthesize ctx in production; the emit closure picks
-	// that up. Nothing further to do in-process.
+	// Consume the cancel window: a second Cancel for the same id while the
+	// backend unwinds must see "already cancelled" and return false.
+	e.activeCmd = nil
 	return true, nil
 }
 

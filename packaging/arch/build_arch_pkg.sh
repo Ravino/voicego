@@ -10,7 +10,7 @@
 #
 # What it does:
 #   1. Extracts/reads the release payload (usr/, etc/) and validates its
-#      layout (voicegod, engine plugins, piper libs, configs, units, docs).
+#      layout (voicegod, core engine plugins, configs, units, docs).
 #   2. Generates PKGBUILD from PKGBUILD.in (sanitized Arch pkgver, backup=()
 #      from every file under etc/voicego).
 #   3. Builds voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst with makepkg as a
@@ -34,15 +34,11 @@
 #   --pkgrel N               Arch pkgrel (default 1)
 #   --checksum-base FILE     existing SHA256SUMS to merge into out/SHA256SUMS
 #   --allow-missing-engines  local dry-run only: tolerate missing engine binaries
-#   --allow-missing-piper-libs
-#                            local dry-run only: tolerate missing piper libs
 #   --require-plugin         fail if /usr/bin/voicego-plugin is absent
 #   --skip-smoke             build the package only (no pacman install smoke)
 #   -h, --help               show this help
 #
 # Environment:
-#   VOICEGO_ARCH_SMOKE_RHVOICE  1 (default): try installing rhvoice + Russian
-#                               Irina voice for the ABI/-lint smoke; 0 skip.
 #   VOICEGO_ARCH_ALLOW_HOST_SMOKE
 #                               1 allows the destructive pacman smoke on a
 #                               non-container host (never use casually).
@@ -79,7 +75,6 @@ WORK=""
 PKGREL="1"
 CHECKSUM_BASE=""
 ALLOW_MISSING_ENGINES=0
-ALLOW_MISSING_PIPER_LIBS=0
 REQUIRE_PLUGIN=0
 SKIP_SMOKE=0
 
@@ -94,7 +89,6 @@ while [ "$#" -gt 0 ]; do
         --pkgrel) PKGREL="${2:?--pkgrel needs a value}"; shift 2 ;;
         --checksum-base) CHECKSUM_BASE="${2:?--checksum-base needs a value}"; shift 2 ;;
         --allow-missing-engines) ALLOW_MISSING_ENGINES=1; shift ;;
-        --allow-missing-piper-libs) ALLOW_MISSING_PIPER_LIBS=1; shift ;;
         --require-plugin) REQUIRE_PLUGIN=1; shift ;;
         --skip-smoke) SKIP_SMOKE=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -196,7 +190,7 @@ fi
 
 present_engines=()
 missing_engines=()
-for e in espeak-ng espeak rhvoice piper; do
+for e in espeak-ng espeak; do
     b="${STAGE}/usr/libexec/voicego/voicego-engine-${e}"
     if [ -f "${b}" ]; then
         [ -x "${b}" ] || die "staged engine is not executable: ${b}"
@@ -209,23 +203,7 @@ if [ "${#missing_engines[@]}" -gt 0 ]; then
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         warn "missing engine plugin(s): ${missing_engines[*]} [allowed by --allow-missing-engines]"
     else
-        die "missing engine plugin(s): ${missing_engines[*]} (release requires all four; pass --allow-missing-engines for a local dry-run)"
-    fi
-fi
-
-if [ -f "${STAGE}/usr/libexec/voicego/voicego-engine-piper" ]; then
-    have_sherpa=0
-    have_ort=0
-    for d in "${STAGE}/usr/libexec/voicego/lib" "${STAGE}/usr/libexec/voicego"; do
-        compgen -G "${d}/libsherpa-onnx-c-api.so*" >/dev/null 2>&1 && have_sherpa=1
-        compgen -G "${d}/libonnxruntime.so*" >/dev/null 2>&1 && have_ort=1
-    done
-    if [ "${have_sherpa}" -eq 0 ] || [ "${have_ort}" -eq 0 ]; then
-        if [ "${ALLOW_MISSING_PIPER_LIBS}" -eq 1 ]; then
-            warn "piper shared libraries missing [allowed by --allow-missing-piper-libs]"
-        else
-            die "piper shared libraries missing (need libsherpa-onnx-c-api.so* and libonnxruntime.so* under usr/libexec/voicego/lib/)"
-        fi
+        die "missing engine plugin(s): ${missing_engines[*]} (release requires both core engines espeak-ng and espeak; pass --allow-missing-engines for a local dry-run)"
     fi
 fi
 
@@ -252,7 +230,6 @@ if [ "${REQUIRE_PLUGIN}" -eq 1 ]; then
 fi
 [ -d "${STAGE}/usr/share/voicego/examples/systemd" ] || warn "payload missing usr/share/voicego/examples/systemd"
 [ -d "${STAGE}/usr/share/doc/voicego/orca" ] || warn "payload missing usr/share/doc/voicego/orca"
-[ -f "${STAGE}/usr/share/voicego/piper-models/README" ] || warn "payload missing usr/share/voicego/piper-models/README"
 
 # Copy only the FHS payload (usr/ and etc/) into the PKGBUILD build directory.
 pkgwork="${WORK}/pkgbuild"
@@ -425,18 +402,6 @@ pacman -S --noconfirm --needed "${smoke_pkgs[@]}"
 for p in "${smoke_pkgs[@]}"; do
     pacman -Q "${p}" >/dev/null 2>&1 || die "smoke dependency not installed: ${p}"
 done
-if [ "${VOICEGO_ARCH_SMOKE_RHVOICE:-1}" = "1" ]; then
-    # Optional ABI smoke for the RHVoice plugin (Debian-built binary against
-    # the Arch rhvoice package). Never fatal if the package set changes.
-    if pacman -S --noconfirm --needed rhvoice rhvoice-language-russian rhvoice-voice-irina \
-            >"${WORK}/rhvoice-install.log" 2>&1; then
-        note "installed rhvoice + Russian Irina voice for the ABI/-lint smoke"
-    else
-        warn "optional rhvoice smoke dependencies unavailable; continuing without RHVoice"
-        tail -n 3 "${WORK}/rhvoice-install.log" 2>/dev/null | sed 's/^/arch:   /' >&2 || true
-    fi
-fi
-
 note "== smoke: pacman -U =="
 # Arch's stock pacman.conf skips extracting usr/share/doc/* (NoExtract). Use a
 # copy without that line for the smoke install so packaged docs/examples are
@@ -456,7 +421,7 @@ for p in /usr/bin/voicegod /etc/voicego/voicego.toml \
          /usr/lib/systemd/user/voicegod.service /usr/lib/systemd/user/voicegod.socket \
          /usr/share/doc/voicego/INSTALL.md /usr/share/doc/voicego/LICENSE \
          /usr/share/licenses/voicego/LICENSE \
-         /usr/share/voicego/build-info.txt /usr/share/voicego/piper-models/README \
+         /usr/share/voicego/build-info.txt \
          /usr/share/voicego/examples/systemd/README.md; do
     [ -e "${p}" ] || die "installed layout missing ${p}"
 done
@@ -497,9 +462,6 @@ note "== smoke: linkage invariant (no TTS / no hard libpipewire) =="
 vldd_dir="${WORK}/vldd"
 rm -rf "${vldd_dir}"
 mkdir -p "${vldd_dir}"
-if [ -d /usr/libexec/voicego/lib ]; then
-    ln -s /usr/libexec/voicego/lib "${vldd_dir}/lib"
-fi
 decompress_bin() {
     local src=$1 base dst
     base="$(basename "${src}")"
@@ -561,23 +523,6 @@ check_engine() {
         espeak)
             printf '%s\n' "${out}" | grep -Eq 'libespeak\.so' || die "${label}: missing libespeak.so link"
             assert_forbidden_absent "${label}" "${out}" 'espeak-ng|rhvoice|sherpa|onnxruntime'
-            ;;
-        rhvoice)
-            printf '%s\n' "${out}" | grep -Eiq 'rhvoice' || die "${label}: missing librhvoice link"
-            assert_forbidden_absent "${label}" "${out}" 'espeak|sherpa|onnxruntime'
-            ;;
-        piper)
-            printf '%s\n' "${out}" | grep -Eq 'libsherpa-onnx-c-api' || die "${label}: missing libsherpa-onnx-c-api link"
-            printf '%s\n' "${out}" | grep -Eq 'libonnxruntime' || die "${label}: missing libonnxruntime link"
-            assert_forbidden_absent "${label}" "${out}" 'espeak|rhvoice'
-            if printf '%s\n' "${out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@'; then
-                printf '%s\n' "${out}" | sed 's/^/arch:   /' >&2
-                die "${label}: piper resolved libs from the build module cache"
-            fi
-            if ! printf '%s\n' "${out}" | grep -iE 'libsherpa-onnx-c-api|libonnxruntime' | grep -q '=> /'; then
-                printf '%s\n' "${out}" | sed 's/^/arch:   /' >&2
-                die "${label}: bundled piper libs did not resolve"
-            fi
             ;;
     esac
     note "ok: ${label} linkage"

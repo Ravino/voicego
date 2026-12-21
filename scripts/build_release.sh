@@ -7,8 +7,7 @@
 #   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
 #     usr/bin/voicegod
 #     usr/bin/voicego-plugin
-#     usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper}
-#     usr/libexec/voicego/lib/{libsherpa-onnx-c-api.so,libonnxruntime.so,libsherpa-onnx-cxx-api.so}
+#     usr/libexec/voicego/voicego-engine-{espeak,espeak-ng}
 #     usr/share/doc/voicego/{INSTALL.md,PLUGIN_CONTRACT.md,PLUGIN_DEV.md,PLUGIN_SDK.md,ENGINE_CONTRACT.md,SPEC_V2.md}
 #     usr/share/doc/voicego/examples/...
 #     usr/share/voicego/build-info.txt
@@ -25,15 +24,13 @@
 #     library and NO hard libpipewire — the PipeWire sink dlopens
 #     libpipewire-0.3.so.0 at runtime; invariant checked by
 #     scripts/verify_ldd.sh stage mode before UPX);
-#   - all four engine plugins with their *_real tags;
+#   - the core engine plugins espeak-ng and classic espeak with their *_real
+#     tags (RHVoice and piper are optional out-of-core per-user plugins built
+#     separately and are not part of the core release);
 #   - cmd/voicego-plugin (developer CLI; CGO disabled, -trimpath, no TTS/audio
 #     libraries) staged as usr/bin/voicego-plugin;
-#   - piper real + bundled sherpa-onnx/onnxruntime shared libraries copied from
-#     the Go module cache into usr/libexec/voicego/lib (the piper plugin's
-#     rpath is $ORIGIN/lib) and verified to resolve there, never to the module
-#     cache path;
 #   - developer docs + examples source from the checkout (also re-overlaid by
-#     packaging/build_packages.sh with licenses/Orca/systemd examples);
+#     packaging/build_packages.sh with docs/Orca/systemd examples);
 #   - a deterministic tracked-source snapshot voicego-<artifact-version>-src.tar.gz
 #     (git archive HEAD on a clean tree; a dirty local dry-run snapshots the
 #     working tree and records source_snapshot_dirty=1) for building
@@ -65,7 +62,8 @@
 #   PGO_PROFILE                explicit profile path (implies PGO on)
 #   ALLOW_MISSING_ENGINES      1 = local dry-run: warn-skip engines whose
 #                              prerequisites or build are unavailable (never
-#                              for release/CI, which require all four)
+#                              for release/CI, which require both core engines
+#                              espeak-ng and espeak)
 #   ALLOW_DIRTY_SOURCE         1 = allow a dirty/untracked working tree for a
 #                              local dry-run (implied by
 #                              ALLOW_MISSING_ENGINES=1). The source snapshot
@@ -278,7 +276,6 @@ STAGE_DIR="$(cd "${STAGE_DIR}" && pwd)"
 
 engines_built=()
 engines_skipped=()
-piper_libs_ok=0
 
 # probe_prereq <label> <outvar> — returns 0 present, 3 missing, else fatal.
 probe_prereq() {
@@ -356,7 +353,7 @@ build_engine() {
             engines_skipped+=("${name}")
             return 0
         fi
-        echo "FATAL: prerequisite missing for engine ${name}; install native dev packages or set ALLOW_MISSING_ENGINES=1 for a local dry-run (release/CI requires all four engines)" >&2
+        echo "FATAL: prerequisite missing for engine ${name}; install native dev packages or set ALLOW_MISSING_ENGINES=1 for a local dry-run (release/CI requires both core engines espeak-ng and espeak)" >&2
         exit 3
     fi
     echo "BUILD:   voicego-engine-${name} (-tags ${tags})"
@@ -376,105 +373,11 @@ build_engine() {
 
 build_engine espeak-ng espeak_ng_real espeak-ng ./cmd/voicego-engine-espeak-ng
 build_engine espeak espeak_real espeak ./cmd/voicego-engine-espeak
-build_engine rhvoice rhvoice_real rhvoice ./cmd/voicego-engine-rhvoice
-build_engine piper piper_real piper ./cmd/voicego-engine-piper
-
-# --- bundle piper shared libraries -----------------------------------------
-piper_bin="${STAGE_DIR}/usr/libexec/voicego/voicego-engine-piper"
-if [ -x "${piper_bin}" ]; then
-    moddir="$(cd "${REPO}" && GOPROXY=off "${GO_BIN}" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux 2>/dev/null || true)"
-    if [ -z "${moddir}" ] || [ ! -d "${moddir}" ]; then
-        echo "FATAL: sherpa-onnx Go module directory not found in module cache; run 'go mod download github.com/k2-fsa/sherpa-onnx-go-linux'" >&2
-        exit 1
-    fi
-    case "${ARCH}" in
-        amd64) sherpa_arch="x86_64-unknown-linux-gnu" ;;
-        arm64) sherpa_arch="aarch64-unknown-linux-gnu" ;;
-    esac
-    libsrc="${moddir}/lib/${sherpa_arch}"
-    if [ ! -d "${libsrc}" ]; then
-        echo "FATAL: sherpa-onnx lib dir missing: ${libsrc}" >&2
-        exit 1
-    fi
-    libdst="${STAGE_DIR}/usr/libexec/voicego/lib"
-    mkdir -p "${libdst}"
-    copied_libs=()
-    while IFS= read -r -d '' lib; do
-        install -m 0644 "${lib}" "${libdst}/${lib##*/}"
-        copied_libs+=("${lib##*/}")
-    done < <(find "${libsrc}" -maxdepth 1 -type f -name '*.so*' -print0 | sort -z)
-    if [ ! -f "${libdst}/libsherpa-onnx-c-api.so" ] || [ ! -f "${libdst}/libonnxruntime.so" ]; then
-        echo "FATAL: required piper libs (libsherpa-onnx-c-api.so, libonnxruntime.so) not found under ${libsrc}" >&2
-        exit 1
-    fi
-    piper_libs_ok=1
-    echo "LIBS:    staged piper libs: ${copied_libs[*]}"
-
-    # Best-effort: strip the build-host Go module-cache fallback from the
-    # piper engine's DT_RUNPATH. The linker merges sherpa-onnx-go-linux's
-    # -Wl,-rpath,<GOMODCACHE>/... with our $ORIGIN/lib:$ORIGIN, which leaks a
-    # build path into the ELF. $ORIGIN/lib stays first, so the fallback is
-    # harmless when patchelf is unavailable; warn, don't fail.
-    find_patchelf() {
-        local cand
-        for cand in "${PATCHELF:-}" "$(command -v patchelf 2>/dev/null || true)" \
-            "${REPO}/.toolchain/gopath/bin/patchelf" \
-            "${REPO}/.toolchain/bin/patchelf"; do
-            if [ -n "${cand}" ] && [ -x "${cand}" ]; then
-                printf '%s' "${cand}"
-                return 0
-            fi
-        done
-        return 1
-    }
-    patchelf_bin="$(find_patchelf || true)"
-    if [ -n "${patchelf_bin}" ]; then
-        if "${patchelf_bin}" --set-rpath '$ORIGIN/lib:$ORIGIN' "${piper_bin}"; then
-            echo "ok:      piper RUNPATH normalized to \$ORIGIN/lib:\$ORIGIN (patchelf ${patchelf_bin})"
-        else
-            echo "WARN:    patchelf failed to normalize piper RUNPATH; keeping builder rpath fallback" >&2
-            patchelf_bin=""
-        fi
-    else
-        echo "WARN:    patchelf not found; piper DT_RUNPATH keeps the build-host module-cache fallback after \$ORIGIN/lib:\$ORIGIN (harmless: bundled libs take precedence; install patchelf to strip it)" >&2
-    fi
-    rpath_line="$(readelf -d "${piper_bin}" 2>/dev/null | grep -E '\((RPATH|RUNPATH)\)' || true)"
-    if [ -n "${rpath_line}" ] && printf '%s\n' "${rpath_line}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
-        if [ -n "${patchelf_bin}" ]; then
-            echo "FATAL: piper DT_RUNPATH still contains a build-host path after patchelf:" >&2
-            printf '%s\n' "${rpath_line}" | sed 's/^/      /' >&2
-            exit 1
-        fi
-    elif [ -n "${rpath_line}" ]; then
-        echo "ok:      piper DT_RUNPATH: ${rpath_line#"${rpath_line%%[*}"}"
-    fi
-
-    # Verify the staged plugin resolves sherpa/onnxruntime from its sibling lib/
-    # (rpath $ORIGIN/lib), NOT the build host module cache path.
-    ldd_out="$(ldd "${piper_bin}" 2>&1 || true)"
-    if printf '%s\n' "${ldd_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
-        echo "FATAL: piper plugin still resolves libraries from the Go module cache (missing/ineffective \$ORIGIN/lib rpath):" >&2
-        printf '%s\n' "${ldd_out}" | sed 's/^/      /' >&2
-        exit 1
-    fi
-    for lib in libsherpa-onnx-c-api.so libonnxruntime.so; do
-        line="$(printf '%s\n' "${ldd_out}" | grep -E "${lib} => " || true)"
-        case "${line}" in
-            *"${libdst}/"*) ;;
-            *)
-                echo "FATAL: piper ${lib} did not resolve under ${libdst}:" >&2
-                printf '%s\n' "${ldd_out}" | sed 's/^/      /' >&2
-                exit 1
-                ;;
-        esac
-    done
-    echo "ok:      piper libs resolve from ${libdst} (not the module cache)"
-fi
 
 # --- developer docs + example sources ---------------------------------------
 # Staged here so even SKIP_PACKAGING=1 builds carry the developer contract
 # artifacts; packaging/build_packages.sh re-overlays the same files (plus
-# licenses, Orca add-on and systemd examples) into the final artifacts.
+# docs, Orca add-on and systemd examples) into the final artifacts.
 mkdir -p "${STAGE_DIR}/usr/share/doc/voicego"
 if [ -f "${REPO}/docs/INSTALL.md" ]; then
     install -m 0644 "${REPO}/docs/INSTALL.md" "${STAGE_DIR}/usr/share/doc/voicego/INSTALL.md"
@@ -513,7 +416,6 @@ fi
     echo "voicego_plugin=1"
     echo "engines_built=${engines_built[*]:-}"
     echo "engines_skipped=${engines_skipped[*]:-}"
-    echo "piper_libs=${piper_libs_ok}"
     echo "source_snapshot_commit=${SOURCE_COMMIT:-unknown}"
     echo "source_snapshot_dirty=${SOURCE_SNAPSHOT_DIRTY}"
 } > "${STAGE_DIR}/usr/share/voicego/build-info.txt"
@@ -636,9 +538,6 @@ if [ -x "${REPO}/packaging/build_packages.sh" ] || [ -f "${REPO}/packaging/build
     pack_args=(--stage "${STAGE_DIR}" --version "${ARTIFACT_VERSION}" --arch "${ARCH}" --out "${RELEASE_ROOT}")
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         pack_args+=(--allow-missing-engines)
-        if [ "${piper_libs_ok}" -ne 1 ]; then
-            pack_args+=(--allow-missing-piper-libs)
-        fi
     fi
     echo "PACK:    packaging/build_packages.sh ${pack_args[*]}"
     if ! bash "${REPO}/packaging/build_packages.sh" "${pack_args[@]}"; then

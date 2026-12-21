@@ -23,13 +23,14 @@
 #   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd and
 #                      voicego-engine-*-ldd (built by build_verify_ldd.sh).
 #   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod and
-#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng,rhvoice,piper};
+#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng};
 #                      usr/bin/voicego-plugin is also checked when present.
+#                      Optional out-of-core engines (RHVoice, piper) are not
+#                      part of the core stage and are covered by their own
+#                      plugin tests.
 #                      In this mode UPX-packed executables are transparently
 #                      decompressed to a scratch copy (UPX strips the ELF dynamic
-#                      section, so ldd cannot read the packed outer image) and
-#                      the piper shared-library paths must resolve to the staged
-#                      lib/ directory, never the Go module cache.
+#                      section, so ldd cannot read the packed outer image).
 #
 # Usage:
 #   VERIFY_BUILD=build/verify-ldd scripts/verify_ldd.sh
@@ -66,8 +67,6 @@ if [ -n "${STAGE_ROOT}" ]; then
     voicegod="${STAGE_ROOT}/usr/bin/voicegod"
     espeak="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak"
     espeak_ng="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak-ng"
-    rhvoice="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-rhvoice"
-    piper="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-piper"
     plugin="${STAGE_ROOT}/usr/bin/voicego-plugin"
 else
     plugin=""
@@ -78,8 +77,6 @@ else
     voicegod="${BUILD_DIR}/voicegod-ldd"
     espeak="${BUILD_DIR}/voicego-engine-espeak-ldd"
     espeak_ng="${BUILD_DIR}/voicego-engine-espeak-ng-ldd"
-    rhvoice="${BUILD_DIR}/voicego-engine-rhvoice-ldd"
-    piper="${BUILD_DIR}/voicego-engine-piper-ldd"
 fi
 LDD="${LDD:-ldd}"
 if ! command -v "${LDD}" >/dev/null 2>&1; then
@@ -166,7 +163,7 @@ require_bin() {
     exit 2
 }
 
-for b in "${voicegod}" "${espeak}" "${espeak_ng}" "${rhvoice}" "${piper}"; do
+for b in "${voicegod}" "${espeak}" "${espeak_ng}"; do
     if [ ! -r "${b}" ] && [ -z "${skipped[${b##*/}]:-}" ]; then
         echo "FATAL: missing binary ${b}" >&2
         exit 2
@@ -227,21 +224,6 @@ if require_bin "${espeak_ng}" "espeak-ng plugin"; then
     check_absent  "${espeak_ng}" 'sherpa|onnxruntime'   "espeak-ng plugin links no sherpa/onnxruntime"
 fi
 
-echo "== rhvoice plugin: librhvoice, no other TTS =="
-if require_bin "${rhvoice}" "rhvoice plugin"; then
-    check_present "${rhvoice}" 'rhvoice'                "rhvoice plugin links librhvoice"
-    check_absent  "${rhvoice}" 'espeak'                 "rhvoice plugin links no espeak/espeak-ng"
-    check_absent  "${rhvoice}" 'sherpa|onnxruntime'     "rhvoice plugin links no sherpa/onnxruntime"
-fi
-
-echo "== piper plugin: sherpa-onnx + onnxruntime, no other TTS =="
-if require_bin "${piper}" "piper plugin"; then
-    check_present "${piper}" 'libsherpa-onnx-c-api'     "piper plugin links libsherpa-onnx-c-api"
-    check_present "${piper}" 'libonnxruntime'           "piper plugin links libonnxruntime"
-    check_absent  "${piper}" 'espeak'                   "piper plugin links no espeak/espeak-ng"
-    check_absent  "${piper}" 'rhvoice'                  "piper plugin links no rhvoice"
-fi
-
 # check_resolved <binary> <label> — stage layout: every NEEDED library must
 # resolve on this host (no "not found" lines). Legacy make-gate builds keep the
 # historical checks only.
@@ -260,8 +242,7 @@ check_resolved() {
 
 if [ -n "${STAGE_ROOT}" ]; then
     for pair in "${voicegod}:voicegod" "${espeak}:espeak plugin" \
-                "${espeak_ng}:espeak-ng plugin" "${rhvoice}:rhvoice plugin" \
-                "${piper}:piper plugin"; do
+                "${espeak_ng}:espeak-ng plugin"; do
         bin="${pair%%:*}"
         label="${pair##*:}"
         if require_bin "${bin}" "${label}"; then
@@ -275,21 +256,6 @@ if [ -n "${STAGE_ROOT}" ] && [ -n "${plugin}" ] && [ -r "${plugin}" ]; then
     check_absent "${plugin}" 'espeak|rhvoice|sherpa|onnxruntime|libpipewire|libasound|libjack|libsamplerate' \
         "voicego-plugin links no TTS/audio/pipewire libs"
     check_resolved "${plugin}" "voicego-plugin"
-fi
-
-if [ -n "${STAGE_ROOT}" ] && require_bin "${piper}" "piper plugin"; then
-    ldd_output "${piper}"; piper_out="${LDD_OUT}"
-    if printf '%s\n' "${piper_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' >/dev/null; then
-        echo "FAIL: piper plugin resolves sherpa/onnxruntime from the build module cache:"
-        printf '%s\n' "${piper_out}" | grep -E 'pkg/mod|\.toolchain|sherpa-onnx-go-linux@' | sed 's/^/  /'
-        failures=$(( failures + 1 ))
-    elif printf '%s\n' "${piper_out}" | grep -iE 'libsherpa-onnx-c-api|libonnxruntime' | grep -q '=> /'; then
-        echo "ok:   piper plugin: bundled sherpa/onnxruntime libs resolve outside the module cache"
-    else
-        echo "FAIL: piper plugin: bundled sherpa/onnxruntime libraries did not resolve"
-        printf '%s\n' "${piper_out}" | sed 's/^/  /'
-        failures=$(( failures + 1 ))
-    fi
 fi
 
 if [ "${failures}" -ne 0 ]; then

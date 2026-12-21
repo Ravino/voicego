@@ -77,8 +77,8 @@ func Validate(
 	// and the pre-v2 harness pass a sinks map; v2 main passes nil registries).
 	availableSinks := make(map[string]struct{}, len(loaded.Outputs)+len(sinks))
 	for _, out := range loaded.Outputs {
-		if out.Name != "" {
-			availableSinks[out.Name] = struct{}{}
+		if id := out.EndpointID(); id != "" {
+			availableSinks[id] = struct{}{}
 		}
 	}
 	for name := range sinks {
@@ -165,27 +165,55 @@ func Validate(
 	}
 
 	seenOutput := make(map[string]int, len(loaded.Outputs))
+	alsaLoaded := false
 	for i, out := range loaded.Outputs {
 		if out.Name == "" {
 			errs.add("include.output["+itoa(i)+"].name", "must be set")
 			continue
 		}
-		if prev, dup := seenOutput[out.Name]; dup {
-			errs.add(
-				"include.output["+itoa(i)+"].name",
-				"duplicate sink name "+strconv.Quote(out.Name)+" (first at include.output["+itoa(prev)+"])",
-			)
+		id := out.EndpointID()
+		idField := "endpoint"
+		if out.Endpoint == "" {
+			idField = "name"
+		}
+		if id == OutputModuleAuto {
+			errs.add("include.output["+itoa(i)+"]."+idField,
+				"endpoint ID must not be \"auto\"")
 			continue
 		}
-		seenOutput[out.Name] = i
+		if !endpointIDRE.MatchString(id) {
+			errs.add("include.output["+itoa(i)+"]."+idField,
+				"invalid endpoint ID "+strconv.Quote(id)+
+					": must match [A-Za-z0-9][A-Za-z0-9._-]*")
+			continue
+		}
+		if prev, dup := seenOutput[id]; dup {
+			if out.Endpoint == "" && loaded.Outputs[prev].Endpoint == "" {
+				errs.add(
+					"include.output["+itoa(i)+"].name",
+					"duplicate sink name "+strconv.Quote(out.Name)+" (first at include.output["+itoa(prev)+"])",
+				)
+			} else {
+				errs.add(
+					"include.output["+itoa(i)+"].endpoint",
+					"duplicate endpoint ID "+strconv.Quote(id)+" (first at include.output["+itoa(prev)+"])",
+				)
+			}
+			continue
+		}
+		seenOutput[id] = i
+		if out.Name == "alsa" {
+			alsaLoaded = true
+		}
 	}
 
 	// ALSA always-loaded (SPEC §9.1) is a legacy in-process rule. v2
 	// configurations choose their own sink set (null/jack2/other); enforcing
 	// ALSA there would reject valid v2 configs. Legacy mode (no [engines])
-	// keeps the historical requirement.
+	// keeps the historical requirement. An endpoint whose backend kind is alsa
+	// (even with a custom endpoint ID) satisfies it.
 	if !enginesV2Configured {
-		if _, inOutputs := seenOutput["alsa"]; !inOutputs {
+		if !alsaLoaded {
 			if _, inRegistry := sinks["alsa"]; !inRegistry {
 				errs.add("include.output", "alsa sink required (SPEC §9.1)")
 			}
@@ -351,6 +379,9 @@ func validateMTLS(root Root, errs *ConfigError) {
 // LIST OUTPUT_MODULES / SET OUTPUT_MODULE, so whitespace/control characters
 // are rejected at config load as well as at discovery.
 var engineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// endpointIDRE is the accepted output endpoint ID grammar (ADR-0016 §2.7).
+var endpointIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // ValidateSinkRef reports whether name is a valid sink reference for the
 // loaded/available sink set: either a loaded sink name or the "auto"

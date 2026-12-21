@@ -1,8 +1,11 @@
-# Third-party license texts for bundled piper libraries
+# Third-party license texts for optional piper libraries
 
-The release packages ship prebuilt shared libraries beside the piper engine
-plugin (`<libexec>/voicego/lib/`). Their license texts are installed into
-`<prefix>/share/doc/voicego/third-party/` by `packaging/build_packages.sh`.
+These are reference license texts for the prebuilt shared libraries the
+**optional out-of-core** piper engine plugin bundles beside itself
+(`<plugin dir>/lib/`): sherpa-onnx / ONNX Runtime. The core release no longer
+ships piper or these libraries and `packaging/build_packages.sh` does not
+stage this directory; the piper plugin's own per-user bundle/installer must
+carry the matching license notices with the libraries it distributes.
 
 | Bundled file(s) | Component | Version / source | License | Text |
 |---|---|---|---|---|

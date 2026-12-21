@@ -200,6 +200,15 @@ type Config struct {
 	// InterChunkDeadline bounds the gap between two subsequent chunks after
 	// the first arrived. Zero uses the 3 s production default.
 	InterChunkDeadline time.Duration
+	// EndpointKinds maps an endpoint ID (the sinks map key) to its configured
+	// backend kind (Output.Name). Used for auto expansion and endpoint reopen
+	// via SinkFactory. When empty, outputs[id].Name (or id for legacy configs)
+	// is used.
+	EndpointKinds map[string]string
+	// EndpointOrder lists endpoint IDs in [[include.output]] declaration order;
+	// auto expands each backend kind in this order. Empty keeps legacy
+	// name-based auto ordering.
+	EndpointOrder []string
 }
 
 const (
@@ -262,6 +271,9 @@ type Dispatcher struct {
 	// device operation across triples/engines.
 	arbitersMu sync.Mutex
 	arbiters   map[string]*outputArbiter
+	// endpoints holds the ADR-0016 endpoint controller for every plugin that
+	// implements pkg/api/sink.Endpoint. Legacy Plugin sinks stay in arbiters.
+	endpoints map[string]*endpointRuntime
 
 	// clock and agingStep are injectable for deterministic queue/lease aging
 	// tests. Zero clock means time.Now; zero agingStep means the 5 s default.
@@ -388,7 +400,7 @@ func New(
 	if cfg.SinkOpenTimeout < 0 {
 		return nil, fmt.Errorf("dispatch: New: invalid SinkOpenTimeout=%s", cfg.SinkOpenTimeout)
 	}
-	autoCandidates := buildAutoCandidates(sinks)
+	autoCandidates := buildAutoCandidatesWithEndpoints(sinks, outputs, cfg.EndpointKinds, cfg.EndpointOrder)
 	if defaults.OutputModule != "" {
 		if defaults.OutputModule == AutoOutputModule {
 			if len(autoCandidates) == 0 {
@@ -445,8 +457,30 @@ func New(
 		sticky:         make(map[string]string),
 	}
 	d.arbiters = make(map[string]*outputArbiter, len(sinks))
+	d.endpoints = make(map[string]*endpointRuntime, len(sinks))
 	for name, plugin := range sinks {
-		d.arbiters[name] = newOutputArbiter(d, name, outputs[name], plugin, logger, rootCtx)
+		cfg := outputs[name]
+		if cfg.EndpointID == "" {
+			cfg.EndpointID = name
+		}
+		kind := cfg.Name
+		if k, ok := cfgEndpointKind(d.cfg.EndpointKinds, name); ok && k != "" {
+			kind = k
+		}
+		if _, ok := plugin.(apisink.Endpoint); ok {
+			if kind == "" {
+				kind = name
+			}
+			d.endpoints[name] = newEndpointRuntime(d, name, kind, cfg, plugin, logger, rootCtx)
+			continue
+		}
+		if plugin != nil {
+			if caps := plugin.Info().Caps; caps.Concurrency == apisink.ConcurrencyShared {
+				logger.Warn("sink plugin declares ConcurrencyShared but does not implement sink.Endpoint; using exclusive legacy wrapper",
+					slog.String("endpoint", name), slog.String("backend", outputBackendKind(name, cfg)))
+			}
+		}
+		d.arbiters[name] = newOutputArbiter(d, name, cfg, plugin, logger, rootCtx)
 	}
 	return d, nil
 }
@@ -484,7 +518,7 @@ func (d *Dispatcher) PrewarmSink(ctx context.Context, module string, pcm apitype
 		return ErrShutdown
 	default:
 	}
-	a, err := d.arbiter(module)
+	a, err := d.outputOwner(module)
 	if err != nil {
 		return err
 	}
@@ -499,6 +533,31 @@ func (d *Dispatcher) arbiter(module string) (*outputArbiter, error) {
 		return nil, fmt.Errorf("dispatch: unknown output module %q", module)
 	}
 	return a, nil
+}
+
+// outputOwner returns the process-wide output owner (endpoint runtime or
+// legacy arbiter) for module. Callers must not hold arbiter locks across the
+// call.
+func (d *Dispatcher) outputOwner(module string) (OutputArbiter, error) {
+	d.arbitersMu.Lock()
+	if e, ok := d.endpoints[module]; ok {
+		d.arbitersMu.Unlock()
+		return e, nil
+	}
+	if a, ok := d.arbiters[module]; ok {
+		d.arbitersMu.Unlock()
+		return a, nil
+	}
+	d.arbitersMu.Unlock()
+	return nil, fmt.Errorf("dispatch: unknown output module %q", module)
+}
+
+// endpointRuntimeFor returns the endpoint controller for module (tests).
+func (d *Dispatcher) endpointRuntimeFor(module string) (*endpointRuntime, bool) {
+	d.arbitersMu.Lock()
+	defer d.arbitersMu.Unlock()
+	e, ok := d.endpoints[module]
+	return e, ok
 }
 
 func (d *Dispatcher) allArbiters() []*outputArbiter {
@@ -977,20 +1036,41 @@ const shutdownCloseBudget = 5 * time.Second
 // closeArbiters stops every per-module output arbiter concurrently and closes
 // its handle within the shared ctx deadline.
 func (d *Dispatcher) closeArbiters(ctx context.Context) error {
-	arbs := d.allArbiters()
-	errs := make([]error, len(arbs))
+	type owner struct {
+		name string
+		arb  OutputArbiter
+	}
+	d.arbitersMu.Lock()
+	owners := make([]owner, 0, len(d.arbiters)+len(d.endpoints))
+	for name, a := range d.arbiters {
+		owners = append(owners, owner{name: name, arb: a})
+	}
+	for name, e := range d.endpoints {
+		owners = append(owners, owner{name: name, arb: e})
+	}
+	d.arbitersMu.Unlock()
+	if len(owners) == 0 {
+		return nil
+	}
+	errs := make([]error, len(owners))
 	var wg sync.WaitGroup
-	for i, a := range arbs {
+	for i, o := range owners {
 		wg.Add(1)
-		go func() {
+		go func(i int, o owner) {
 			defer wg.Done()
-			if err := a.Close(ctx); err != nil {
-				errs[i] = fmt.Errorf("dispatch: close sink %q: %w", a.module, err)
+			if err := o.arb.Close(ctx); err != nil {
+				errs[i] = fmt.Errorf("dispatch: close sink %q: %w", o.name, err)
 			}
-		}()
+		}(i, o)
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	var all []error
+	for _, err := range errs {
+		if err != nil {
+			all = append(all, err)
+		}
+	}
+	return errors.Join(all...)
 }
 
 // deregister removes the triple from the workers map and marks the
@@ -1123,4 +1203,19 @@ func (d *Dispatcher) acquireEngineGate(engine string, myCtx context.Context, myC
 			traceOrdering(d.logger, "gate.released", 0, engine)
 		}
 	}
+}
+
+func cfgEndpointKind(kinds map[string]string, id string) (string, bool) {
+	if kinds == nil {
+		return "", false
+	}
+	k, ok := kinds[id]
+	return k, ok
+}
+
+func outputBackendKind(id string, cfg apisink.Config) string {
+	if cfg.Name != "" {
+		return cfg.Name
+	}
+	return id
 }

@@ -58,9 +58,9 @@ LimitRTPRIO=95
 # (plus read/execute for the binary, engine plugins, model files and config).
 # ProtectHome=read-only keeps home configs/models readable/executable;
 # StateDirectory/ReadWritePaths make the state dir writable. PrivateTmp stays
-# false while piper's legacy /tmp/sherpapiper candidate can be used; move
-# models to ~/.local/share/voicego/models or /usr/share/voicego/piper-models
-# and then set PrivateTmp=true. Engine stack/pprof dumps under /tmp are
+# false while an optional out-of-core piper plugin's legacy /tmp/sherpapiper
+# candidate can be used; move its models to ~/.local/share/voicego/models or
+# a user-selected models path and then set PrivateTmp=true. Engine stack/pprof dumps under /tmp are
 # best-effort only under this profile (use SIGUSR2 daemon profiles in
 # ~/.local/state/voicego/profiles instead).
 NoNewPrivileges=true
@@ -75,7 +75,7 @@ ProtectKernelTunables=true
 RestrictRealtime=false
 
 # No MemoryMax/MemoryHigh here by default: engine plugin processes share this
-# cgroup (piper holds ~50 MiB per resident voice model), so a 512 MiB cap can
+# cgroup (an optional piper voice model holds ~50 MiB), so a 512 MiB cap can
 # OOM-kill the whole speech stack. Add limits after measuring your engine set.
 
 # Logging defaults to stderr -> journald (`journalctl --user -u voicegod`).

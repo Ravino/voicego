@@ -20,7 +20,7 @@ Release artifacts (one per architecture, e.g. `amd64`):
 
 | Artifact | Contents |
 |---|---|
-| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod` and `voicego-plugin`, four engine plugins in `/usr/libexec/voicego`, bundled piper libs in `/usr/libexec/voicego/lib`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples and Orca add-on in `/usr/share/doc/voicego` |
+| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod` and `voicego-plugin`, the core engine plugins (espeak-ng and classic espeak) in `/usr/libexec/voicego`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples and Orca add-on in `/usr/share/doc/voicego` |
 | `voicego-<version>-linux-<arch>.tar.gz` | Same payload tree (`usr/`, `etc/`) plus `install.sh`, `INSTALL.md`, `LICENSE` |
 | `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | Arch Linux binary package built from the same release stage (see §2 Arch Linux); also a `.sha256` sidecar |
 | `voicego-<artifact_version>-src.tar.gz` | Deterministic tracked source snapshot (for building external engine plugins offline against the local `voicego` module; it contains no vendored modules, so offline builds need a warm Go module cache) |
@@ -32,15 +32,18 @@ Installed system layout (`.deb`, or tarball `--system`):
 |---|---|
 | `/usr/bin/voicegod` | Daemon (links no TTS library; ALSA/JACK/libsamplerate only; native PipeWire sink dlopens `libpipewire-0.3.so.0`) |
 | `/usr/bin/voicego-plugin` | Developer CLI for scaffolding/conformance-checking third-party engine plugins (`init`/`check`); not an engine binary |
-| `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}` | Engine plugins (separate subprocesses) |
-| `/usr/libexec/voicego/lib/` | Bundled `libsherpa-onnx-c-api.so` / `libonnxruntime.so` used by piper (`$ORIGIN/lib` rpath) |
+| `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}` | Core engine plugins (separate subprocesses) |
 | `/etc/voicego/voicego.toml` | Root config (dpkg conffile) |
 | `/etc/voicego/engines/*.toml` | Per-engine plugin configs |
 | `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` | In-process sink configs |
 | `/usr/lib/systemd/user/voicegod.service` (+ `voicegod.socket`) | systemd **user** units (not enabled by the package) |
-| `/usr/share/voicego/piper-models/README` | Where to place Piper voice bundles |
 | `/usr/share/voicego/examples/systemd/` | Optional socket-activation/limits drop-ins and notes |
-| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, plugin docs (`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), `examples/` (engine plugin examples), Orca add-on (`orca/`), bundled-library licenses (`third-party/`: sherpa-onnx Apache-2.0, ONNX Runtime MIT) |
+| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, plugin docs (`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), `examples/` (engine plugin examples), Orca add-on (`orca/`) |
+
+RHVoice and piper are optional out-of-core plugins: release packages do not
+include their binaries, configs or libraries. Install them per user as
+described in §5. The tarball's `install.sh` does not install optional plugin
+libraries either.
 
 The per-user tarball install writes only under your prefix and
 `~/.config/voicego` / `~/.config/systemd/user`; see §3.
@@ -75,11 +78,12 @@ libpipewire-0.3-0`, `pipewire` and `wireplumber` for the native PipeWire
 sink — `libpipewire` is dlopened, not a hard `Depends`, so the daemon starts
 without it and `auto` falls back to ALSA). RHVoice packages are in
 Debian **non-free** and are listed under **Suggests** together with
-`pipewire-alsa`, `python3-speechd` and `orca`; install them explicitly if you
-want RHVoice (§5) or enable the non-free component first. Any engine whose
+`pipewire-alsa`, `python3-speechd` and `orca`. RHVoice is not an apt
+dependency of the package; RHVoice and piper are optional out-of-core plugins
+installed separately for the current user (§5). Any core engine whose
 library/data is not installed is excluded cleanly at startup; voicego still
-works with whichever engine libraries you do have (typically espeak-ng). If
-you install with `--no-install-recommends`, missing engines are likewise
+works with whichever core engine libraries you do have (typically espeak-ng).
+If you install with `--no-install-recommends`, missing engines are likewise
 excluded.
 
 The package does **not** start or enable any service and does not run
@@ -116,9 +120,10 @@ Hard dependencies are `glibc`, `alsa-lib`, `libsamplerate`, `libjack.so=0-64`
 (`jack2` or `pipewire-jack`), `libgcc` and `libstdc++`. Optional packages
 (`pacman -Qi voicego` / `optdepends`) provide engine and output runtimes:
 `libpipewire` + `pipewire` + `wireplumber` (native PipeWire sink; dlopened at
-runtime, not required), `pipewire-alsa`, `espeak-ng` (default engine),
-`rhvoice` + voice packages, classic AUR `espeak`, `speech-dispatcher` and
-`orca`.
+runtime, not required), `pipewire-alsa`, `espeak-ng` (default engine), classic
+AUR `espeak`, `speech-dispatcher` and `orca`. RHVoice and piper are optional
+out-of-core plugins, not Arch package dependencies; install them separately
+per user (§5).
 
 The package uses the same FHS layout as the `.deb`
 (`/usr/bin/voicegod`, `/usr/bin/voicego-plugin`, `/usr/libexec/voicego/`,
@@ -150,11 +155,11 @@ Per-user defaults (override with `--prefix`, `--config-dir`, `--systemd-dir`):
 
 | Item | Default location |
 |---|---|
-| Daemon / engines / libs | `~/.local/bin/voicegod` (and `voicego-plugin` when staged), `~/.local/libexec/voicego/` |
+| Daemon / engines | `~/.local/bin/voicegod` (and `voicego-plugin` when staged), `~/.local/libexec/voicego/` |
 | Config | `${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml` + `engines/` + `outputs/` |
 | systemd user units | `${XDG_CONFIG_HOME:-~/.config}/systemd/user/voicegod.{service,socket}` |
 | Docs / Orca add-on | `~/.local/share/doc/voicego/` (including plugin docs and `examples/`) |
-| Examples / piper README | `~/.local/share/voicego/` |
+| Examples / build info | `~/.local/share/voicego/` |
 
 `install.sh` rewrites `plugin_dir`, engine config paths, output-config paths
 and the unit's `ExecStart=` to the chosen prefix/config directory. It never
@@ -187,8 +192,9 @@ systemctl --user disable --now voicegod.service
 # add --purge-config to also delete the config directory
 ```
 
-Uninstall removes binaries, bundled libs, units, docs and examples; it keeps
+Uninstall removes the core binaries, units, docs and examples; it keeps
 `voicego.toml` and engine/output configs unless `--purge-config` is given.
+Optional per-user plugins installed in XDG directories are not touched.
 
 ---
 
@@ -250,28 +256,34 @@ speech-dispatcher on the same socket path. Prevent that (see §7):
 
 ## 5. Engines: enabling, disabling and graceful degradation
 
-All four engines ship **enabled** in `configs/release/voicego.toml`
-(`/etc/voicego/voicego.toml`, or `~/.config/voicego/voicego.toml` for a
-per-user install). The optional `newfon` engine is not shipped by default; see
-[Newfon (optional)](#newfon-optional) below.
+Release packages ship and enable only the two core engines — espeak-ng and
+classic espeak — in `configs/release/voicego.toml` (`/etc/voicego/voicego.toml`,
+or `~/.config/voicego/voicego.toml` for a per-user install). RHVoice and piper
+are **optional out-of-core plugins**: their binaries, configs and libraries
+are not in release artifacts. Install them per user with the bundle
+installers in [RHVoice (optional)](#rhvoice-optional) and
+[Piper (optional)](#piper-optional); `newfon` is source-only, see
+[Newfon (optional)](#newfon-optional).
+
+Core engines:
 
 | Engine | Load | Default config | Runtime needs (Debian/Ubuntu packages) | Notes |
 |---|---|---|---|---|
 | `espeak-ng` | eager | `engines/espeak-ng.toml` | `libespeak-ng1`, `espeak-ng-data` | Default engine; ~1.6 ms first-chunk; no models |
-| `rhvoice` | eager | `engines/rhvoice.toml` | `librhvoice5` (pulls the distro's matching core: `librhvoice-core4` on Ubuntu 22.04, `librhvoice-core7` on Ubuntu 24.04, `librhvoice-core10` on Debian 13), `librhvoice-audio2`, voice data `rhvoice-russian` / `rhvoice-english` (Debian non-free / Ubuntu multiverse) | Data under `/usr/share/RHVoice`; default voice `Irina` (ru) |
 | `espeak` (classic) | eager | `engines/espeak.toml` | `libespeak1`, `espeak-data` | Legacy timbre/behaviour; ~30 ms |
-| `piper` | lazy | `engines/piper.toml` | bundled libs in `/usr/libexec/voicego/lib`; voice bundles under models dir | Voice models are downloaded separately; first use pays cold load |
 
-Install engine dependencies explicitly if you skipped Recommends:
+Optional engines (installed per user; runtime packages are still system-wide):
+
+| Engine | Load | Default config | Runtime needs | Notes |
+|---|---|---|---|---|
+| `rhvoice` | eager (installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/rhvoice.toml` (generated) | `librhvoice5` + at least one `rhvoice-*` voice package (Debian non-free / Ubuntu multiverse), data `/usr/share/RHVoice` | See [RHVoice (optional)](#rhvoice-optional) |
+| `piper` | eager (installer stanza; plugin config supports lazy) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (generated) | plugin-bundled sherpa-onnx/ONNX Runtime libs; user-supplied VITS models | Models are not shipped or downloaded; see [Piper (optional)](#piper-optional) |
+
+Install core engine dependencies explicitly if you skipped Recommends:
 
 ```bash
 sudo apt install libespeak-ng1 espeak-ng-data                    # espeak-ng (main)
 sudo apt install libespeak1 espeak-data                          # classic espeak (main)
-# RHVoice lives in Debian non-free / Ubuntu multiverse (enable the component
-# if needed). librhvoice5 pulls the release-matching librhvoice-core package
-# (core4 on Ubuntu 22.04, core7 on Ubuntu 24.04, core10 on Debian 13):
-sudo apt install librhvoice5 librhvoice-audio2 \
-                 rhvoice-russian rhvoice-english
 ```
 
 ### Degradation by exclusion
@@ -279,8 +291,9 @@ sudo apt install librhvoice5 librhvoice-audio2 \
 The supervisor starts every eager engine independently:
 
 - **Missing runtime library / voice data / model directory** (loading its
-  `libespeak*`/`librhvoice*` library fails, or initialisation cannot build a
-  catalogue): that engine is logged at WARN ("engine spawn failed; excluding"
+  `libespeak*` or, for the optional RHVoice plugin, `librhvoice*` library
+  fails, or initialisation cannot build a catalogue): that engine is logged at
+  WARN ("engine spawn failed; excluding"
   / "eager engine failed boot; excluded"), transitions to `EXCLUDED`, and the
   daemon continues with the remaining engines. A request naming an excluded
   engine returns an SSIP error (excluded engines are omitted from
@@ -302,14 +315,15 @@ The supervisor starts every eager engine independently:
   and uses the first available enabled engine (preferring a ready eager engine
   over a lazy one) for `GET OUTPUT_MODULE`, prewarm and requests. Set
   `[defaults].engine` to an installed engine to avoid the warning.
-- **piper is lazy**: it is registered at boot and spawned on first use, so
-  missing piper libs/models show up on the first piper request (which fails
-  and marks the engine excluded) rather than at boot. `voicegod -lint` forces
-  validation of lazy engines, so it spawns piper and reports its failure
-  (WARN under `warn`, ERROR under `strict`). If you want boot-time
-  validation/exclusion of piper without lint, set `load = "eager"` in its
-  block (costs ~1–3 s and ~50–100 MiB at startup when models are present;
-  eager engines are warmed at boot).
+- **Lazy engines** (e.g. piper when its config sets `load = "lazy"`): a lazy
+  engine is registered at boot and spawned on first use, so missing libs or
+  models show up on the first request for it (which fails and marks the
+  engine excluded) rather than at boot. `voicegod -lint` forces validation of
+  lazy engines, so it spawns them and reports failure (WARN under `warn`,
+  ERROR under `strict`). To get boot-time validation/exclusion, set
+  `load = "eager"` in its block (the piper installer does this; it costs ~1–3
+  s and ~50–100 MiB at startup when models are present, since eager engines
+  are warmed at boot).
 - **`validate` policy**: `warn` (default) warn-excludes failures as above;
   `strict` fails boot if any enabled engine cannot load/validate or is
   missing, and makes `-lint` exit non-zero for those. A lazy strict engine
@@ -324,16 +338,16 @@ restart the user service:
 
 ```toml
 [[engines.engine]]
-name = "rhvoice"
+name = "espeak"
 enabled = false          # was true
 load = "eager"
-config = "/etc/voicego/engines/rhvoice.toml"
+config = "/etc/voicego/engines/espeak.toml"
 validate = "warn"
 ```
 
 ```bash
 systemctl --user restart voicegod.service
-voicegod -lint -config /etc/voicego/voicego.toml   # now clean without RHVoice libs
+voicegod -lint -config /etc/voicego/voicego.toml   # now clean without classic espeak libs
 ```
 
 A disabled engine is not spawned and its config file/binary is not checked
@@ -350,9 +364,12 @@ output_module = "auto"     # packaged default; source example starts with "alsa"
 ```
 
 For Russian, for example `language = "ru"`, `voice = "ru"` with espeak-ng, or
-`engine = "rhvoice"`, `language = "ru"`, `voice = "Irina"`. Clients can also
-pick an engine per session with SSIP `SET OUTPUT_MODULE <engine>`; per-engine
-voices/rates/punctuation live in `/etc/voicego/engines/<engine>.toml`.
+`engine = "rhvoice"`, `language = "ru"`, `voice = "Irina"` after installing
+the optional RHVoice plugin. Clients can also pick an engine per session with
+SSIP `SET OUTPUT_MODULE <engine>`; per-engine voices/rates/punctuation live in
+`/etc/voicego/engines/<engine>.toml` (or
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<engine>.toml` for optional
+per-user plugins).
 
 ### Engine configuration notes
 
@@ -364,27 +381,88 @@ voices/rates/punctuation live in `/etc/voicego/engines/<engine>.toml`.
   Set `voice_set = "curated"` to trim Orca's Voice-Family list.
 - **classic espeak** — `voice_data_path = ""` uses libespeak's compiled-in
   location; catalogue names are `default` (en), `russian` (ru), etc.
-- **RHVoice** — `data_path = "/usr/share/RHVoice"`, default `Irina`/`ru`.
-  If only `rhvoice-english` is installed, set `default_voice` to an English
-  profile (`Alan`, `BDL`, `CLB`, `SLT`) or `""`; otherwise the engine is
-  excluded for missing `Irina`.
-- **piper** — `models_path` is intentionally unset in the release config: the
-  plugin probes `~/.local/share/voicego/models`, then `/tmp/sherpapiper`, then
-  `/usr/share/voicego/piper-models`, then
-  `/usr/local/share/voicego/piper-models`. The plugin does **not** expand `~`
-  or environment variables: if you set `models_path`, use an absolute path.
+- **RHVoice (optional)** — `data_path = "/usr/share/RHVoice"` (or the
+  installer's `--data-path`). Voice names are **case-sensitive** and must
+  exist in the installed voice package: English voices are `Alan`, `Bdl`,
+  `Clb`, `Slt`, `Evgeniy-Eng`, `Lyubov`; the Russian package provides `Irina`,
+  `Evgeniy-Rus`, `Vitaliy-ng` and others. If only English voices are
+  installed, set e.g. `default_voice = "Alan"` and `default_language = "en"`;
+  otherwise the engine is excluded for missing `Irina`. An unknown default
+  voice produces an error that lists the available voices (and suggests the
+  exact-case name when only case differs).
+- **piper (optional)** — the installer writes an absolute `models_path` into
+  the generated config. The plugin does **not** expand `~` or environment
+  variables: if you set `models_path`, use an absolute path. The generated
+  config sets `default_voice`/`default_language` to an installed voice;
   `default_voice = ""` selects the alphabetically-first installed voice so
-  partial model sets still work; set a `.onnx` stem (e.g. `en_US-amy-low`) if
-  you prefer, but a value not present in the catalogue excludes the engine.
-  `default_language = ""` defers to `[defaults].language`.
+  partial model sets still work. A default voice not present in the catalogue
+  excludes the engine.
 
-### Piper voice models
+### RHVoice (optional)
 
-Models are not shipped (large, separately fetched from sherpa-onnx). Extract
-each bundle as a subdirectory; the voice name is the `.onnx` stem:
+RHVoice is an optional out-of-core engine, installed for the current user
+from a native plugin bundle built from the source tree (or source snapshot):
 
 ```bash
-# per-user (preferred; picked up first by the plugin)
+# 1. Build a native bundle (Go, C compiler/cgo, readelf,
+#    RHVoice headers/libs such as RHVoice.h and libRHVoice.so):
+python3 cmd/voicego-engine-rhvoice/build_bundle.py \
+  --out build/rhvoice-bundle --force
+#    Extracted packages in a non-standard prefix: add --rhvoice-root <prefix>.
+#    (librhvoice-dev on Debian/Ubuntu, or --include-dir/--lib-dir.)
+
+# 2. Install for the current user (no root, XDG paths only):
+bash cmd/voicego-engine-rhvoice/install-linux.sh \
+  --bundle build/rhvoice-bundle --data-path /usr/share/RHVoice
+#    Source mode builds and installs in one step:
+#    bash cmd/voicego-engine-rhvoice/install-linux.sh \
+#      --voicego-repo /www/voicego --data-path /usr/share/RHVoice
+#    Add --dry-run to preview the plan without writing or validating.
+```
+
+Runtime prerequisites: `librhvoice5` (the `libRHVoice.so.5` runtime library)
+and at least one RHVoice voice package — `rhvoice-russian` or `rhvoice-english`
+(e.g. `sudo apt install librhvoice5 rhvoice-russian rhvoice-english` on
+Debian non-free / Ubuntu multiverse; on Arch `rhvoice` plus the voice
+packages). Voice data lives under `/usr/share/RHVoice` (`voices/*/voice.info`
+and `languages/`); pass `--data-path` if it is elsewhere. `librhvoice-audio2`
+is not needed. The installer preflights both the runtime library and the voice
+data; if either is missing it prints distro-specific commands and rootless
+extraction instructions (extract `.deb` packages into a user-owned prefix and
+export `LD_LIBRARY_PATH`), then exits without changes. Python 3.11+ is
+required.
+
+The installer writes the plugin to
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-rhvoice`, the
+RHVoice license to `.../voicego/rhvoice`, generates
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/rhvoice.toml` (`data_path`,
+`default_voice`, `default_language`; default voice `Irina` when installed,
+otherwise the first Russian or available voice), and appends an
+`enabled = true`, `load = "eager"`, `validate = "strict"` stanza to your user
+`voicego.toml`. Existing engine configs and engine stanzas are left
+untouched; changes are backed up under
+`${XDG_STATE_HOME:-~/.local/state}/voicego/backups/rhvoice-<UTC>-<pid>` and
+rolled back on failure. It validates the config with `voicegod -lint` and the
+plugin with `voicego-plugin check`, never starts, stops or reloads services or
+plays audio — restart your voicego user service yourself. There is no
+uninstall command; roll back manually from the printed backup manifest. From
+the repository, `make rhvoice-bundle` builds the bundle and
+`make rhvoice-install-test` runs the installer contract test against a scratch
+home (both optional, outside `make gate`).
+
+### Piper (optional)
+
+Piper is an optional out-of-core engine. Its VITS models are user-supplied;
+neither the builder nor the installer downloads models or uses the network:
+
+```bash
+# 1. Build a bundle containing the plugin and its sherpa-onnx/ONNX Runtime
+#    shared libraries (Go, C compiler, readelf, ldd; sherpa-onnx Go module in
+#    the module cache or --sherpa-lib-dir; patchelf recommended):
+python3 cmd/voicego-engine-piper/build_bundle.py \
+  --out build/piper-bundle --force
+
+# 2. Prepare VITS models (one subdirectory per voice), for example:
 mkdir -p ~/.local/share/voicego/models
 cd ~/.local/share/voicego/models
 wget https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
@@ -392,17 +470,43 @@ wget https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-pip
 tar -xjf vits-piper-en_US-amy-low.tar.bz2
 tar -xjf vits-piper-ru_RU-denis-medium.tar.bz2
 
-# or system-wide
-sudo mkdir -p /usr/share/voicego/piper-models
-sudo tar -C /usr/share/voicego/piper-models -xjf vits-piper-en_US-amy-low.tar.bz2
-
-systemctl --user restart voicegod.service
+# 3. Install for the current user (no root, XDG paths only):
+bash cmd/voicego-engine-piper/install-linux.sh \
+  --bundle build/piper-bundle --models-dir ~/.local/share/voicego/models
+#    Source mode builds and installs in one step:
+#    bash cmd/voicego-engine-piper/install-linux.sh --voicego-repo /www/voicego
+#    Add --dry-run to preview the plan without writing or validating.
 ```
 
-Each bundle contains `<voice>.onnx`, optional `<voice>.onnx.json`,
-`tokens.txt` and `espeak-ng-data/`. Piper latency is higher than espeak-ng
-(~68 ms steady at 4 threads, ~1 s cold load per voice); it is a quality
-option, not the latency default.
+Each model bundle contains `<voice>.onnx`, optional `<voice>.onnx.json`,
+`tokens.txt` and `espeak-ng-data/`; the voice name is the `.onnx` stem.
+`--models-dir` defaults to
+`${XDG_DATA_HOME:-~/.local/share}/voicego/models` (and may also point at a
+single VITS bundle directory). The installer requires at least one usable
+bundle and prints download commands if the directory is missing or empty; it
+also requires Python 3.11+ and checks the bundled libraries with `ldd`.
+
+The installer writes the plugin to
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-piper`, its
+`sherpa-onnx`/`onnxruntime` `.so` files to
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/lib/`,
+licenses to `.../voicego/piper`, generates
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (`models_path`,
+`default_voice`, `default_language`; default voice `en_US-amy-low` when
+present, otherwise the first available), and appends an `enabled = true`,
+`load = "eager"`, `validate = "strict"` stanza to your user `voicego.toml`.
+Existing engine configs and stanzas are left untouched; changes are backed up
+under `${XDG_STATE_HOME:-~/.local/state}/voicego/backups/piper-<UTC>-<pid>`
+and rolled back on failure. It validates with `voicegod -lint` and
+`voicego-plugin check`, and never starts, stops or reloads services or plays
+audio — restart your voicego user service yourself. There is no uninstall
+command; roll back manually from the printed backup manifest. From the
+repository, `make piper-bundle` builds the bundle and
+`make piper-install-test` runs the installer contract test against a scratch
+home (both optional, outside `make gate`).
+
+Piper latency is higher than espeak-ng (~68 ms steady at 4 threads, ~1 s cold
+load per voice); it is a quality option, not the latency default.
 
 ### Installing a third-party engine
 
@@ -649,17 +753,20 @@ tree) and `docs/DEPLOYMENT.md` §2.3. It is off by default.
 
 Official release artifacts are built by `scripts/build_release.sh` with
 `-trimpath -ldflags "-s -w"` and, by default (`UPX=1`), pack every staged
-executable (`voicegod` and `voicego-engine-*`) with `upx --best --lzma` to
-shrink the download. The bundled shared libraries in
-`/usr/libexec/voicego/lib/` are **not** UPX-packed.
+executable (`voicegod`, `voicego-plugin` and the core `voicego-engine-*`
+plugins) with `upx --best --lzma` to shrink the download. Core release
+artifacts contain no bundled shared libraries; the optional piper plugin's
+`.so` files are installed separately by its installer and are **not**
+UPX-packed.
 
-- UPX decompression happens at every spawn. Engine processes are spawned by
-  the supervisor (eager engines at boot, piper on first use), so packed
-  binaries trade disk size for slightly slower startup and extra RAM at
-  exec time. The unit's `TimeoutStartSec=120s` covers normal eager startup;
-  piper's first-use spawn may take somewhat longer. If startup latency
-  matters, build with `UPX=0 scripts/build_release.sh` or unpack the binaries
-  on your system (`upx -d -o <out> <binary>`, then install the unpacked file).
+- UPX decompression happens at every spawn. Core engine processes are spawned
+  by the supervisor (eager engines at boot), so packed binaries trade disk
+  size for slightly slower startup and extra RAM at exec time. If you set a
+  core engine to lazy or install an optional plugin, first use may take
+  longer. The unit's `TimeoutStartSec=120s` covers normal eager startup. If
+  startup latency matters, build with `UPX=0 scripts/build_release.sh` or
+  unpack the binaries on your system (`upx -d -o <out> <binary>`, then install
+  the unpacked file).
 - Never UPX-pack the `.so` libraries or system libraries: unpacked `.so`
   files are required by the dynamic loader. Compress only executables.
 - `ldd` does not work on UPX-packed executables (UPX strips the outer ELF
@@ -692,5 +799,7 @@ shrink the download. The bundled shared libraries in
 | Journal WARN `output module fallback` / pipewire unavailable | `libpipewire-0.3.so.0` missing, PipeWire daemon not reachable, or the `pipewire` sink was compiled as a stub (non-release build); `auto` falls back to ALSA. Install the library/daemon or set `output_module = "alsa"` explicitly |
 | Startup fails with `bind server.metrics_addr` / `bind server.pprof_addr` | The configured observability address is invalid or the port is in use; fix the address/port, use `-metrics-addr`/`-pprof-addr` to override for testing, or clear the key to disable the endpoint |
 | Orca does not show VoiceGo | Ensure the add-on files are in `~/.local/share/orca/` (not a `.py` syntax error), restart Orca with `orca --replace`; Orca 48.x is required by the add-on; stock-factory fallback works with `SPEECHD_ADDRESS` |
-| First piper speech is slow or fails | Expected cold load (~1 s+); ensure models are under `~/.local/share/voicego/models` or `/usr/share/voicego/piper-models` and restart; check `journalctl` for `piper: ...` init errors |
+| First piper speech is slow or fails | Expected cold load (~1 s+); ensure VITS models are under the configured `models_path` (installer default `~/.local/share/voicego/models`) and restart; check `journalctl` for `piper: ...` init errors |
+| Optional RHVoice engine is excluded | Install `librhvoice5` plus at least one `rhvoice-*` voice package, and ensure voice data exists under `/usr/share/RHVoice` or the installer's `--data-path`; check `journalctl` for the available-voices error |
+| `default_voice ... not in catalogue` or `not installed` for RHVoice | Voice names are case-sensitive (`Alan`, `Bdl`, `Clb`, `Slt`, `Irina`, `Evgeniy-Rus`, ...). The error lists available voices; with only English voices installed use e.g. `default_voice = "Alan"` and `default_language = "en"`, or re-run the installer with `--default-voice` |
 | Config edited but no effect | Restart `voicegod.service` (root config and engine configs are read at start; there is no hot reload of them) |

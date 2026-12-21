@@ -18,7 +18,8 @@ post_install() {
       journalctl --user -u voicegod -b
 
     Install engine/output runtime packages from optdepends as needed
-    (for example espeak-ng, rhvoice, libpipewire, pipewire, wireplumber).
+    (for example espeak-ng, libpipewire, pipewire, wireplumber). Optional
+    engines (RHVoice, piper) are installed separately as per-user plugins.
 EOF
 }
 

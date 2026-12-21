@@ -302,16 +302,24 @@ func lintReportAutoOutputModules(loaded *config.Loaded, logger *slog.Logger) {
 	if loaded == nil {
 		return
 	}
-	loadedNames := make(map[string]struct{}, len(loaded.Outputs))
-	for _, oc := range loaded.Outputs {
-		if oc.Name != "" {
-			loadedNames[oc.Name] = struct{}{}
-		}
-	}
-	candidates := make([]string, 0, 4)
-	for _, name := range []string{"pipewire", "alsa", "jack2", "null"} {
-		if _, ok := loadedNames[name]; ok {
-			candidates = append(candidates, name)
+	// ADR-0016: "auto" expands by fixed backend-kind order, then
+	// [[include.output]] declaration order within each kind, using endpoint IDs.
+	candidates := make([]string, 0, len(loaded.Outputs))
+	for _, kind := range []string{"pipewire", "alsa", "jack2", "null"} {
+		seen := make(map[string]struct{})
+		for _, oc := range loaded.Outputs {
+			if oc.Name != kind {
+				continue
+			}
+			id := oc.EndpointID()
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			candidates = append(candidates, id)
 		}
 	}
 	logAuto := func(source, spec string) {

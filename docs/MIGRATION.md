@@ -84,17 +84,17 @@ load     = "eager"
 config   = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"                            # or "strict" (fatal boot on eager failure)
 
-[[engines.engine]]
-name    = "rhvoice"
-enabled = true
-load    = "eager"
-config  = "/etc/voicego/engines/rhvoice.toml"
-
-[[engines.engine]]
-name    = "piper"
-enabled = true
-load    = "lazy"             # quality tier — cold-load on first SPEAK
-config  = "/etc/voicego/engines/piper.toml"
+# Core release ships only espeak-ng and classic espeak. The optional
+# out-of-core RHVoice and piper plugins are installed per user by their
+# bundle installers, which generate ~/.config/voicego/engines/<name>.toml
+# and append an enabled stanza like this to the user voicego.toml:
+#
+# [[engines.engine]]
+# name     = "rhvoice"     # or "piper"
+# enabled  = true
+# load     = "eager"
+# config   = "$HOME/.config/voicego/engines/rhvoice.toml"
+# validate = "strict"
 
 [[engines.engine]]
 name    = "espeak"           # classic libespeak (legacy compat)
@@ -120,9 +120,11 @@ config  = "/etc/voicego/engines/espeak.toml"
    are never executed, and engines are trusted native code with no sandbox.
 3. **Add one `[[engines.engine]]` per engine** with `name` matching the
    `<name>` suffix in `voicego-engine-<name>` (`[A-Za-z0-9][A-Za-z0-9._-]*`),
-   plus `enabled`, `load` (`"eager"` default; `"lazy"` for piper), optional
-   `config` pointing at the plugin's own TOML file, and `validate`
-   (`"warn"` default or `"strict"`).
+   plus `enabled`, `load` (`"eager"` default; `"lazy"` for manual piper
+   cold-load setups), optional `config` pointing at the plugin's own TOML
+   file, and `validate` (`"warn"` default or `"strict"`). Core installs use
+   espeak-ng/classic espeak; optional per-user RHVoice/piper plugins are
+   normally configured by their bundle installers under `~/.config/voicego/`.
 4. **Move engine-specific keys** out of `voicegod.toml` (where they
    previously sat under the in-process config) into the per-plugin TOML
    files. Each plugin's `<name>.example.toml` (under
@@ -164,7 +166,7 @@ binaries on disk".
 | Binaries on disk | One `voicegod` | `voicegod` + N `voicego-engine-<name>` (one per enabled engine) |
 | `voicegod` ldd | Linked TTS libs (under build tags) | **NO TTS libs** — only the sink CGO (libasound/libjack/libsamplerate) |
 | Build-tag mutex `espeak_real` vs `espeak_ng_real` | REQUIRED — both libs in one process → 22 colliding `espeak_*` symbols | **GONE** — each engine is its own process, both plugins coexist |
-| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; engine plugins go to `/usr/libexec/voicego/voicego-engine-*` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; binary and parent dir must not be group/world writable |
+| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; core release engine plugins (`espeak-ng`, classic `espeak`) go to `/usr/libexec/voicego/voicego-engine-*` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; optional out-of-core RHVoice/piper plugins install per user under `$XDG_DATA_HOME/voicego/plugins` with configs under `$XDG_CONFIG_HOME/voicego/engines/`; binary and parent dir must not be group/world writable |
 | systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children (no per-engine units). It is now `Type=notify` with readiness/watchdog, optional `voicegod.socket` activation, `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004; `contrib/systemd/README.md`). |
 | Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (systemd activation/notify, `LISTEN_*`, `VOICEGO_ENGINE_*` incl. `VOICEGO_ENGINE_STANDALONE`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` stripped; HOME/PATH/TMPDIR/locale/XDG/audio preserved; cookie and optional config appended) (ADR-0003, ADR-0007). |
 

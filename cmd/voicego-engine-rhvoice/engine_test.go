@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -334,6 +335,47 @@ func TestInitRejectsUnknownDefaultVoice(t *testing.T) {
 	}
 	if !errors.Is(err, ErrRHVoiceInit) {
 		t.Errorf("err = %v, want ErrRHVoiceInit", err)
+	}
+	for _, want := range []string{"available voices:", "Irina", "Aleksandr", "Alan"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
+func TestInitUnknownDefaultVoiceSuggestsCaseAndEnglishOnly(t *testing.T) {
+	cfg, _ := loadConfig("")
+	cfg.defaultVoice = "irina"
+	e := newEngine(cfg, slog.New(slog.DiscardHandler))
+	err := e.init()
+	if err == nil {
+		t.Fatal("expected init error for wrong-case default_voice")
+	}
+	if !strings.Contains(err.Error(), `did you mean "Irina"`) {
+		t.Errorf("err = %q, want a case-sensitivity hint", err)
+	}
+
+	onlyEnglish := newCatalog([]voiceInfo{{Name: "Alan", Language: "en"}}, defaultSampleRate)
+	cfg.defaultVoice = "Irina"
+	e = newEngine(cfg, slog.New(slog.DiscardHandler))
+	e.catalog = onlyEnglish
+	err = e.defaultVoiceError("Irina")
+	for _, want := range []string{"Alan", "only English voices are installed", `default_language = "en"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
+func TestDefaultVoiceErrorUppercaseHint(t *testing.T) {
+	onlyEnglish := newCatalog([]voiceInfo{{Name: "Bdl", Language: "en"}}, defaultSampleRate)
+	cfg, _ := loadConfig("")
+	cfg.defaultVoice = "BDL"
+	e := newEngine(cfg, slog.New(slog.DiscardHandler))
+	e.catalog = onlyEnglish
+	err := e.defaultVoiceError("BDL")
+	if !strings.Contains(err.Error(), `did you mean "Bdl"`) {
+		t.Errorf("err = %q, want case hint for Bdl", err)
 	}
 }
 

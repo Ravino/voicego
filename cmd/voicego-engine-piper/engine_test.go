@@ -442,6 +442,109 @@ func TestCancelNoActiveUtterance(t *testing.T) {
 	}
 }
 
+// waitActiveCmd polls until the serializer has armed e.activeCmd, or fails.
+func waitActiveCmd(t *testing.T, e *piperEngine) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		e.cancelMu.Lock()
+		armed := e.activeCmd != nil
+		e.cancelMu.Unlock()
+		if armed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("serializer did not arm an active cmd")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestCancelInFlightAcceptedOnce verifies v1.3 Cancel semantics for empty and
+// repeated ids while an utterance is genuinely in flight.
+func TestCancelInFlightAcceptedOnce(t *testing.T) {
+	e := newTestEngine(t, fakeBundleHere(t, "en_US-amy-low"))
+	sb := e.backend.(*stubBackend)
+	sb.setSegments(4, 2000)
+
+	gate := make(chan struct{})
+	sink := &fakeSink{gate: gate}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	const id = "u-cancel-once"
+	go func() {
+		done <- e.Synthesize(ctx, &enginev1.SynthRequest{
+			Text: "long", Voice: "en_US-amy-low", UtteranceId: id,
+		}, sink)
+	}()
+	waitActiveCmd(t, e)
+
+	// Empty ids are never accepted, even while an utterance is active.
+	if accepted, err := e.Cancel(context.Background(), ""); err != nil || accepted {
+		t.Fatalf("Cancel(\"\") = (%v, %v), want (false, nil)", accepted, err)
+	}
+	// First cooperative Cancel of the live in-flight id is accepted once.
+	if accepted, err := e.Cancel(context.Background(), id); err != nil || !accepted {
+		t.Fatalf("in-flight Cancel = (%v, %v), want (true, nil)", accepted, err)
+	}
+	// Repeating it is already-cancelled => false.
+	if accepted, err := e.Cancel(context.Background(), id); err != nil || accepted {
+		t.Fatalf("second in-flight Cancel = (%v, %v), want (false, nil)", accepted, err)
+	}
+
+	close(gate)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Synthesize: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Synthesize did not finish")
+	}
+	cancel()
+}
+
+// TestCancelRejectsAlreadyCancelledWhileUnwinding guards v1.3 conformance:
+// after the Synthesize RPC returns on stream-context cancellation, Cancel for
+// that utterance id must return false even if the serializer is still parked
+// inside the backend callback (the real sherpa backend takes time to unwind at
+// the next segment boundary, unlike the fast stub).
+func TestCancelRejectsAlreadyCancelledWhileUnwinding(t *testing.T) {
+	e := newTestEngine(t, fakeBundleHere(t, "en_US-amy-low"))
+	sb := e.backend.(*stubBackend)
+	sb.setSegments(4, 2000)
+
+	gate := make(chan struct{})
+	sink := &fakeSink{gate: gate}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	const id = "u-ctx-cancel-unwind"
+	go func() {
+		done <- e.Synthesize(ctx, &enginev1.SynthRequest{
+			Text: "long", Voice: "en_US-amy-low", UtteranceId: id,
+		}, sink)
+	}()
+	waitActiveCmd(t, e)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Synthesize after cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Synthesize did not return after ctx cancel")
+	}
+	// serveCmd is still blocked at the gated sink, so activeCmd is still
+	// armed; the utterance is already cancelled and must not be accepted.
+	if accepted, err := e.Cancel(context.Background(), id); err != nil || accepted {
+		t.Fatalf("Cancel(already cancelled) = (%v, %v), want (false, nil)", accepted, err)
+	}
+
+	close(gate)
+}
+
 // TestSynthesizeBackpressure — the sink blocks, so generate's emit blocks, so
 // Synthesize cannot finish. Releasing the gate lets it drain fully.
 func TestSynthesizeBackpressure(t *testing.T) {

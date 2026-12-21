@@ -258,8 +258,9 @@ func TestLoad_CancelledContext(t *testing.T) {
 // using a copy whose [[include.output]] path is rewritten to a local fixture
 // (the operator-target path /etc/voicego/outputs/alsa.toml is fine on a deployed
 // system but doesn't exist in CI). The point of the test is to confirm the
-// Phase-4.11 schema (root, [engines], [[engines.engine]]) round-trips through
-// Load — the include path is incidental.
+// shipped core-only sample (espeak-ng + classic espeak; rhvoice/piper only as
+// commented optional examples) round-trips through Load, and that appending
+// the optional out-of-core stanzas still parses.
 func TestLoad_ShippedFullFleetSample(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	src, err := os.ReadFile("../../configs/voicego.toml.example")
@@ -267,44 +268,87 @@ func TestLoad_ShippedFullFleetSample(t *testing.T) {
 		t.Fatalf("read sample: %v", err)
 	}
 	outputPath := fixture(t, "output-null.toml")
-	text := strings.ReplaceAll(string(src), "/etc/voicego/outputs/alsa.toml", outputPath)
-	dst := filepath.Join(t.TempDir(), "voicego.toml")
-	if err := os.WriteFile(dst, []byte(text), 0o600); err != nil {
-		t.Fatalf("write rewritten sample: %v", err)
-	}
-	loaded, err := Load(t.Context(), dst)
-	if err != nil {
-		t.Fatalf("Load sample: %v", err)
-	}
-	if got, want := len(loaded.Root.Engines.Engine), 4; got != want {
-		t.Fatalf("engines = %d, want %d", got, want)
-	}
-	wantNames := []string{"espeak-ng", "rhvoice", "piper", "espeak"}
-	for i, e := range loaded.Root.Engines.Engine {
-		if e.Name != wantNames[i] {
-			t.Errorf("engine[%d].name = %q, want %q", i, e.Name, wantNames[i])
+	baseText := strings.ReplaceAll(string(src), "/etc/voicego/outputs/alsa.toml", outputPath)
+
+	writeSample := func(t *testing.T, text string) string {
+		t.Helper()
+		dst := filepath.Join(t.TempDir(), "voicego.toml")
+		if err := os.WriteFile(dst, []byte(text), 0o600); err != nil {
+			t.Fatalf("write sample: %v", err)
 		}
+		return dst
 	}
-	if loaded.Root.Defaults.Engine != "espeak-ng" {
-		t.Errorf("defaults.engine = %q, want \"espeak-ng\"", loaded.Root.Defaults.Engine)
-	}
-	if loaded.Root.Defaults.OutputModule != "alsa" {
-		t.Errorf("defaults.output_module = %q, want \"alsa\"", loaded.Root.Defaults.OutputModule)
-	}
-	// The classic-espeak entry is the only one with enabled=false.
-	if loaded.Root.Engines.Engine[3].Enabled {
-		t.Errorf("classic-espeak should be enabled=false; got true")
-	}
-	if !loaded.Root.Engines.Engine[3].EnabledSet {
-		t.Errorf("classic-espeak EnabledSet must be true (explicit value)")
-	}
-	// Lazy/eager defaults landed.
-	if loaded.Root.Engines.Engine[2].Load != "lazy" {
-		t.Errorf("piper load = %q, want \"lazy\"", loaded.Root.Engines.Engine[2].Load)
-	}
-	if loaded.Root.Engines.Engine[0].Load != "eager" {
-		t.Errorf("espeak-ng load = %q, want \"eager\"", loaded.Root.Engines.Engine[0].Load)
-	}
+
+	t.Run("shipped core-only sample", func(t *testing.T) {
+		loaded, err := Load(t.Context(), writeSample(t, baseText))
+		if err != nil {
+			t.Fatalf("Load sample: %v", err)
+		}
+		if got, want := len(loaded.Root.Engines.Engine), 2; got != want {
+			t.Fatalf("engines = %d, want %d", got, want)
+		}
+		wantNames := []string{"espeak-ng", "espeak"}
+		for i, e := range loaded.Root.Engines.Engine {
+			if e.Name != wantNames[i] {
+				t.Errorf("engine[%d].name = %q, want %q", i, e.Name, wantNames[i])
+			}
+		}
+		if loaded.Root.Defaults.Engine != "espeak-ng" {
+			t.Errorf("defaults.engine = %q, want \"espeak-ng\"", loaded.Root.Defaults.Engine)
+		}
+		if loaded.Root.Defaults.OutputModule != "alsa" {
+			t.Errorf("defaults.output_module = %q, want \"alsa\"", loaded.Root.Defaults.OutputModule)
+		}
+		// The classic-espeak entry is the only one with enabled=false; the
+		// commented optional rhvoice/piper examples must not be loaded.
+		if loaded.Root.Engines.Engine[1].Enabled {
+			t.Errorf("classic-espeak should be enabled=false; got true")
+		}
+		if !loaded.Root.Engines.Engine[1].EnabledSet {
+			t.Errorf("classic-espeak EnabledSet must be true (explicit value)")
+		}
+		if loaded.Root.Engines.Engine[0].Load != "eager" {
+			t.Errorf("espeak-ng load = %q, want \"eager\"", loaded.Root.Engines.Engine[0].Load)
+		}
+	})
+
+	t.Run("optional plugin stanzas parse when appended", func(t *testing.T) {
+		text := baseText + `
+[[engines.engine]]
+name     = "rhvoice"
+enabled  = true
+load     = "eager"
+config   = "$HOME/.config/voicego/engines/rhvoice.toml"
+validate = "strict"
+
+[[engines.engine]]
+name     = "piper"
+enabled  = true
+load     = "lazy"
+config   = "$HOME/.config/voicego/engines/piper.toml"
+`
+		loaded, err := Load(t.Context(), writeSample(t, text))
+		if err != nil {
+			t.Fatalf("Load sample with optional stanzas: %v", err)
+		}
+		if got, want := len(loaded.Root.Engines.Engine), 4; got != want {
+			t.Fatalf("engines = %d, want %d", got, want)
+		}
+		wantNames := []string{"espeak-ng", "espeak", "rhvoice", "piper"}
+		for i, e := range loaded.Root.Engines.Engine {
+			if e.Name != wantNames[i] {
+				t.Errorf("engine[%d].name = %q, want %q", i, e.Name, wantNames[i])
+			}
+		}
+		rhvoice := loaded.Root.Engines.Engine[2]
+		if !rhvoice.Enabled || !rhvoice.EnabledSet || rhvoice.Validate != "strict" {
+			t.Errorf("rhvoice = %+v, want enabled strict", rhvoice)
+		}
+		piper := loaded.Root.Engines.Engine[3]
+		if piper.Load != "lazy" || !piper.Enabled {
+			t.Errorf("piper = %+v, want enabled lazy", piper)
+		}
+	})
 }
 
 // TestLoad_RejectsUnknownRootKey asserts strict root-schema decoding: an

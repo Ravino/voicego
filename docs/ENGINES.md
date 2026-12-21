@@ -1,10 +1,11 @@
 # Engines (voicego v2)
 
-The four engines shipped with voicego v2 plus the optional out-of-tree
-`newfon` engine, from the operator + Orca-user perspective. Each section
-names the install path, the build tag, the C/C++ lib it links, the measured
-first-chunk distribution, the tier positioning, the voice catalog with known
-surprises, and the named limitations.
+The engines available to voicego v2 from the operator + Orca-user
+perspective: the two core release engines (`espeak-ng`, classic `espeak`) and
+the optional out-of-core plugins (`rhvoice`, `piper`, and out-of-tree
+`newfon`). Each section names the install path, the build tag, the C/C++ lib
+it links, the measured first-chunk distribution, the tier positioning, the
+voice catalog with known surprises, and the named limitations.
 
 For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
 `doc.go`; the normative third-party contract is
@@ -12,18 +13,24 @@ For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
 [`PLUGIN_DEV.md`](PLUGIN_DEV.md). For the wire spec see `docs/SPEC_V2.md`. For
 config schema see `docs/CONFIG.md`.
 
-**Install and discovery.** Packaged builds install the plugins under
-`/usr/libexec/voicego`; the per-user tarball puts them under
-`~/.local/libexec/voicego`. `voicegod` also searches the per-user directory
+**Install and discovery.** Core release packages ship only `espeak-ng` and
+classic `espeak`: packaged builds install them under `/usr/libexec/voicego`,
+and the per-user tarball puts them under `~/.local/libexec/voicego`. The
+optional out-of-core RHVoice and piper plugins are built and installed per
+user by their bundle installers into `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`
+(with generated configs under `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/`
+and enabled stanzas appended to the user `voicego.toml`); the same per-user
+plugin directory holds `newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
-`$HOME/.local/share/voicego/plugins`) and `/usr/local/libexec/voicego`, in
-that order after an optional `[engines].plugin_dir` override (first match by
-`name` wins). The resolved binary and its parent directory must not be
-group/world-writable (`mode & 0o022 == 0`). `[[engines.engine]].config` is
-optional; `validate = "warn"` excludes a failing engine, `validate = "strict"`
-makes an eager failure or missing binary fatal at boot (a lazy engine's
-first-spawn failure logs ERROR and fails that SPEAK). Plugins are trusted
-native code with no sandbox. Third-party engines can be scaffolded with
+`$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
+`/usr/libexec/voicego`, in that order after an optional
+`[engines].plugin_dir` override (first match by `name` wins). The resolved
+binary and its parent directory must not be group/world-writable
+(`mode & 0o022 == 0`). `[[engines.engine]].config` is optional;
+`validate = "warn"` excludes a failing engine, `validate = "strict"` makes an
+eager failure or missing binary fatal at boot (a lazy engine's first-spawn
+failure logs ERROR and fails that SPEAK). Plugins are trusted native code
+with no sandbox. Third-party engines can be scaffolded with
 `voicego-plugin init`, checked with `voicego-plugin check`, or tested with
 `pkg/sdk/engine/enginetest`; see `PLUGIN_DEV.md`.
 
@@ -92,13 +99,17 @@ tags).
 
 ---
 
-## 2. `rhvoice` — Russian-native + extended voice variety
+## 2. `rhvoice` — optional out-of-core Russian-native engine
 
-- **Binary:** `/usr/libexec/voicego/voicego-engine-rhvoice`
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-rhvoice`
+  (per-user bundle installer; not in core release packages)
 - **Build tag:** `rhvoice_real` (default build links a stub for CI)
-- **Links:** `libRHVoice.so.*` (Debian non-free `rhvoice-*` voice packages)
+- **Links:** `libRHVoice.so.5` — runtime package `librhvoice5` plus at least
+  one `rhvoice-*` voice package (Debian non-free / Ubuntu multiverse); data
+  under `/usr/share/RHVoice`
 - **Source:** `cmd/voicego-engine-rhvoice/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-rhvoice/rhvoice.example.toml`
+  (installer generates `~/.config/voicego/engines/rhvoice.toml`)
 
 ### Latency
 
@@ -109,9 +120,10 @@ tags).
 
 ### Tier positioning
 
-Russian-native + extended voice variety. Use for languages and voices
-espeak-ng does not cover well (the Russian voices in particular). Steady-
-state still inside the ≤30 ms p99 budget after the first SPEAK.
+Optional out-of-core plugin (installed per user). Russian-native + extended
+voice variety. Use for languages and voices espeak-ng does not cover well
+(the Russian voices in particular). Steady-state still inside the ≤30 ms p99
+budget after the first SPEAK.
 
 ### Voice catalog — known surprises
 
@@ -119,10 +131,15 @@ The catalog is built once from `RHVoice_get_voices` at init
 (`cmd/voicego-engine-rhvoice/catalog.go`). On Debian 13 with the
 non-free packages installed, the named voices include:
 
-- **Russian (`ru`)** — Aleksandr, Anna, Elena, Irina (display names; the
-  RHVoice voice-profile names accepted by `RHVoice_synth_params.voice_profile`)
-- **English (`en`)** — Alan, BDL, CLB, SLT
+- **Russian (`ru`)** — Aleksandr, Anna, Elena, Irina, Evgeniy-Rus,
+  Vitaliy-ng (display names; the RHVoice voice-profile names accepted by
+  `RHVoice_synth_params.voice_profile`)
+- **English (`en`)** — Alan, Bdl, Clb, Slt, Evgeniy-Eng, Lyubov
 
+Names are exact-case (`Bdl`, not `BDL`); an unknown default voice produces
+an actionable error listing the available voices (and the exact-case name
+when only case differs). If only English voices are installed, configure
+`default_voice = "Alan"` and `default_language = "en"`.
 (`cmd/voicego-engine-rhvoice/rhvoice.example.toml` confirms the named
 voices on the owner's install. The total count depends on which `rhvoice-*`
 voice packages the operator has installed.)
@@ -144,15 +161,18 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 
 ---
 
-## 3. `piper` — QUALITY TIER (carved out of SPEC §13 by design)
+## 3. `piper` — optional out-of-core QUALITY TIER (carved out of SPEC §13 by design)
 
-- **Binary:** `/usr/libexec/voicego/voicego-engine-piper`
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-piper`
+  (per-user bundle installer; not in core release packages)
 - **Build tag:** `piper_real` (default build links a stub for CI)
-- **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (both bundled
-  inside the `sherpa-onnx-go-linux` Go module's lib dir; no system install
-  needed)
+- **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (bundled with
+  the plugin under `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/lib/`;
+  no system install needed)
 - **Source:** `cmd/voicego-engine-piper/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
+  (installer generates `~/.config/voicego/engines/piper.toml` with an
+  absolute `models_path`, default `~/.local/share/voicego/models`)
 
 ### Latency
 
@@ -166,9 +186,9 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 **piper is OUTSIDE the SPEC §13 ≤30 ms p99 first-chunk budget by design.**
 VITS inference is not a 1.6 ms problem. piper exists for the "I want it
 to sound human" case (document loaded, listen-to-an-article,
-announcements) — not the "Orca is racing the keypress" case. The
-configured `configs/voicego.toml.example` ships piper with
-`load = "lazy"` so the cold-load lands during the gap between `SET
+announcements) — not the "Orca is racing the keypress" case. The optional
+piper installer appends its stanza with `load = "eager"`; a manual setup may
+use `load = "lazy"` so the cold-load lands during the gap between `SET
 OUTPUT_MODULE piper` (instant `216 OK`, FROZEN) and the first SPEAK,
 rather than blocking voicegod boot. SPEC_V2 §3.1 spells this out.
 
@@ -177,9 +197,9 @@ rather than blocking voicegod boot. SPEC_V2 §3.1 spells this out.
 Voice names are the `.onnx` filename **stem** (e.g. `en_US-amy-low` from
 the bundle `vits-piper-en_US-amy-low/en_US-amy-low.onnx`). Each voice is
 a separate `OfflineTts` handle (model ≈ 79 MB) lazy-loaded on first SPEAK
-against it. `voice_lru_cap = 1` (default) keeps only the most-recently-used
-voice resident — switching voices evicts the LRU tail and pays the
-~1–2 s model-load on the new voice's first SPEAK.
+against it. `voice_lru_cap = 4` (default) keeps up to four handles resident;
+switching beyond the cap evicts the LRU tail and pays the ~1–2 s model-load
+on the new voice's first SPEAK.
 
 Per-voice native rate: each VITS model carries its own (e.g.
 `en_US-amy-low` = 16000 Hz, `en_US-amy-medium` = 22050 Hz). The plugin
@@ -220,8 +240,9 @@ stamps every `AudioChunk` with the currently-loaded handle's
 - **Cold-load 1.1 s on first SPEAK after spawn.** Intrinsic to onnxruntime
   model open + warmup. When piper is configured `load = "eager"`, the
   supervisor's boot warmup hides this in the boot window (`engine warmed`).
-  In the release config piper is `load = "lazy"`, so it is spawned on first
-  use and not pre-warmed; the first piper SPEAK pays the cold load.
+  The per-user installer writes `load = "eager"`; a manual `load = "lazy"`
+  config spawns on first use and is not pre-warmed, so the first piper SPEAK
+  pays the cold load.
 
 ---
 
@@ -377,8 +398,8 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 | Engine | Tier | Steady-state first-chunk | Cold-load on 1st SPEAK | Native rate | INDEX MARK | Pitch/Vol |
 |---|---|---|---|---|---|---|
 | `espeak-ng` | Latency (Orca default) | ~1.6 ms | none | 22050 Hz | yes | yes |
-| `rhvoice` | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
-| `piper` | Quality (§13 carve-out, lazy) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
+| `rhvoice` (optional out-of-core) | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
+| `piper` (optional out-of-core) | Quality (§13 carve-out) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
 | `espeak` (classic) | Legacy compat (off by default) | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional, source-only) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 

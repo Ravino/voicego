@@ -47,7 +47,8 @@ buffer_us = 30000
 # The SDK chunker (pkg/sdk/engine/chunker.go) guarantees that every AudioChunk
 # the sink sees is ≤ ~441 frames at 22050 Hz (the §2.2 ~20 ms target slice
 # size), regardless of how large the engine's internal callback buffer is —
-# piper-VITS hands a whole sentence (21000–27000 samples at 16 kHz) to the SDK
+# a sentence-producing engine (for example the optional out-of-core piper
+# plugin) may hand a whole sentence (21000–27000 samples at 16 kHz) to the SDK
 # in one WritePCM, but the chunker re-frames it before any chunk hits the
 # gRPC stream. So this ceiling is DEFENSE-IN-DEPTH — a backstop for a
 # hypothetical non-conforming engine that bypasses the SDK chunker — NOT the

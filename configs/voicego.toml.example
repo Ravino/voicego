@@ -9,12 +9,18 @@
 #   /usr/libexec/voicego   -> $HOME/.local/libexec/voicego
 # The systemd user unit (contrib/systemd/voicegod.service) runs
 # `voicegod -config %h/.config/voicego/voicego.toml`. It orchestrates the
-# four-engine fleet:
+# core release engines:
 #
 #   - espeak-ng → latency-tier default (≤30 ms p99 budget per SPEC §1).
-#   - rhvoice   → Russian-native + extended voice variety.
-#   - piper     → quality-tier (opt-in, lazy load — first SPEAK pays ~1.1 s).
 #   - espeak    → legacy compatibility (classic libespeak; disabled by default).
+#
+# RHVoice (Russian-native + extended voice variety) and piper (quality-tier,
+# higher cold-load) are optional out-of-core plugins: release packages do not
+# ship their binaries or configs. Install them per user with the bundle
+# installers (docs/INSTALL.md §5), which generate a config under
+# ~/.config/voicego/engines/ and append an enabled stanza to the user
+# voicego.toml. Do not add /etc/voicego/engines/{rhvoice,piper}.toml stanzas
+# to a core-only install.
 #
 # Two-file model (SPEC_V2 §5):
 #   voicego.toml   — voicegod orchestrates which engines to spawn.
@@ -204,26 +210,6 @@ load     = "eager"   # spawn at boot + validate cascade
 config   = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"    # warn-and-exclude on cascade failure (D-V2-3 default)
 
-# rhvoice — ru-native + extra voice variety. ~5 ms steady, ~192 ms cold on
-# first SPEAK after spawn. Eager so the catalogue + a representative voice
-# load is paid at boot, not at first user-visible keypress.
-[[engines.engine]]
-name     = "rhvoice"
-enabled  = true
-load     = "eager"
-config   = "/etc/voicego/engines/rhvoice.toml"
-
-# piper — quality tier, opt-in. Lazy load: the supervisor REGISTERS piper at
-# boot but does NOT spawn until first SPEAK (or a SET OUTPUT_MODULE on the
-# 216-instant path, SPEC §3.1). First SPEAK pays the ~1.1 s onnxruntime cold
-# load; subsequent SPEAKs are ~68 ms first-chunk at num_threads=4. SPEC §13
-# carve-out: piper is exempt from the ≤30 ms p99 latency budget.
-[[engines.engine]]
-name    = "piper"
-enabled = true
-load    = "lazy"
-config  = "/etc/voicego/engines/piper.toml"
-
 # classic espeak — legacy compatibility. OFF by default. Enable when an
 # operator needs libespeak.so.1's voice catalogue / behaviours (different
 # voice names + different punctuation semantics than espeak-ng — see the
@@ -234,6 +220,21 @@ name    = "espeak"
 enabled = false
 load    = "eager"
 config  = "/etc/voicego/engines/espeak.toml"
+
+# Optional out-of-core engines: rhvoice (~5 ms steady, ~192 ms cold) and piper
+# (~68 ms steady at num_threads=4, ~1.1 s cold; plugin config supports lazy
+# load, installer writes eager). The core release ships neither; their bundle
+# installers append e.g.:
+#
+#   [[engines.engine]]
+#   name     = "rhvoice"
+#   enabled  = true
+#   load     = "eager"
+#   config   = "$HOME/.config/voicego/engines/rhvoice.toml"
+#   validate = "strict"
+#
+# Do not point these at /etc/voicego/engines/ unless you installed the plugin
+# system-wide yourself.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [[include.output]] — in-process sink plugins. Sinks stay in-process (RT

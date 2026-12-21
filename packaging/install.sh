@@ -9,13 +9,13 @@
 # Installs:
 #   $PREFIX/bin/voicegod
 #   $PREFIX/bin/voicego-plugin                 (when present in the payload)
-#   $PREFIX/libexec/voicego/voicego-engine-*   (+ bundled lib/ shared libs)
+#   $PREFIX/libexec/voicego/voicego-engine-*   (core engine plugins)
 #   ${XDG_CONFIG_HOME:-~/.config}/voicego/{voicego.toml,engines/,outputs/}
 #       with plugin_dir and config paths rewritten to the install prefix
 #   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/voicegod.service (+ .socket)
 #       with ExecStart rewritten to the install prefix/config
 #   $PREFIX/share/doc/voicego/  (INSTALL.md, LICENSE, orca add-on)
-#   $PREFIX/share/voicego/      (systemd examples, piper-models README)
+#   $PREFIX/share/voicego/      (systemd examples, build-info.txt)
 #
 # System-wide (root):
 #   sudo ./install.sh --system
@@ -44,8 +44,19 @@
 #     no-op (idempotent).
 #   - Per-user mode needs no root and touches only the chosen prefix and
 #     config/systemd directories.
+#   - Upgrades and uninstall remove legacy core RHVoice/piper binaries,
+#     bundled piper libraries and byte-identical shipped engine configs/docs
+#     left by older core releases. Per-user plugin directories and modified or
+#     custom configs are never touched.
 set -euo pipefail
 umask 022
+
+# SHA-256 digests of engine configs and the piper models README shipped in
+# releases that bundled RHVoice/piper as core engines. Only files whose
+# contents still match these exact digests are removed by legacy cleanup.
+LEGACY_RHVOICE_CONFIG_SHA256=75733fbcacbdd354fafb604962b8ebaa31a6e1953c58292bd310bd2ea3033ca9
+LEGACY_PIPER_CONFIG_SHA256=3b415e3034c83243b00656202d1982a09d8455527a32f028c191535394e0c6ed
+LEGACY_PIPER_README_SHA256=27cb1c9425c264339ea644c2f49c431d44e07de4d5d50b48d8bba59fde2f2797
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -158,6 +169,66 @@ install_replace() {
     mv -f "${tmp}" "${dst}"
 }
 
+remove_legacy_regular() {
+    local path=$1 label=$2
+    if [ -f "${path}" ] || [ -L "${path}" ]; then
+        rm -f -- "${path}"
+        echo "  removed legacy core ${label}: ${path}"
+    fi
+}
+
+remove_legacy_hash_match() {
+    local path=$1 expected=$2 label=$3 actual
+    [ -e "${path}" ] || [ -L "${path}" ] || return 0
+    if [ -L "${path}" ] || [ ! -f "${path}" ]; then
+        echo "  kept ${label} (not a regular file): ${path}"
+        return 0
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        warn "sha256sum not available; keeping ${label}: ${path}"
+        return 0
+    fi
+    if ! actual="$(sha256sum -- "${path}" 2>/dev/null)"; then
+        warn "cannot hash ${label}; keeping it: ${path}"
+        return 0
+    fi
+    actual="${actual%% *}"
+    if [ "${actual}" = "${expected}" ]; then
+        rm -f -- "${path}"
+        echo "  removed legacy core ${label}: ${path}"
+    else
+        echo "  kept modified or custom ${label}: ${path}"
+    fi
+}
+
+# cleanup_legacy_core_artifacts — remove files left by older releases that
+# bundled RHVoice/piper as core engine plugins. Exact legacy binary/library
+# paths and byte-identical legacy configs/docs are removed; optional out-of-core
+# plugins under ${XDG_DATA_HOME:-~/.local/share}/voicego/plugins and modified or
+# custom configs are untouched.
+cleanup_legacy_core_artifacts() {
+    local path lib
+    for path in \
+        "${PREFIX}/libexec/voicego/voicego-engine-rhvoice" \
+        "${PREFIX}/libexec/voicego/voicego-engine-piper"; do
+        remove_legacy_regular "${path}" "engine plugin"
+    done
+    for lib in \
+        libsherpa-onnx-c-api.so \
+        libsherpa-onnx-cxx-api.so \
+        libonnxruntime.so; do
+        remove_legacy_regular "${PREFIX}/libexec/voicego/lib/${lib}" "piper library"
+    done
+    rmdir "${PREFIX}/libexec/voicego/lib" 2>/dev/null || true
+    remove_legacy_hash_match "${CONFIG_DIR}/engines/rhvoice.toml" \
+        "${LEGACY_RHVOICE_CONFIG_SHA256}" "RHVoice engine config"
+    remove_legacy_hash_match "${CONFIG_DIR}/engines/piper.toml" \
+        "${LEGACY_PIPER_CONFIG_SHA256}" "piper engine config"
+    remove_legacy_hash_match "${SHARE_DIR}/piper-models/README" \
+        "${LEGACY_PIPER_README_SHA256}" "piper models README"
+    rmdir "${SHARE_DIR}/piper-models" 2>/dev/null || true
+}
+
 sed_repl_escape() {
     printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
 }
@@ -229,17 +300,13 @@ do_install() {
         install_replace "${SELF_DIR}/usr/bin/voicego-plugin" "${PREFIX}/bin/voicego-plugin" 0755
     fi
 
-    # Engine plugins + bundled shared libs.
+    # Core engine plugins.
     local rel
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
         local src="${SELF_DIR}/usr/libexec/voicego/${rel}"
         local dst="${PREFIX}/libexec/voicego/${rel}"
-        local mode=0755
-        case "${rel}" in
-            lib/*) mode=0644 ;;
-        esac
-        install_replace "${src}" "${dst}" "${mode}"
+        install_replace "${src}" "${dst}" 0755
     done < <(cd "${SELF_DIR}/usr/libexec/voicego" && find . -type f -print0 | sort -z)
 
     # Configuration (back up differing existing files; rewrite /usr/libexec and
@@ -247,9 +314,11 @@ do_install() {
     # both per-user and system installs).
     copy_payload_tree "${SELF_DIR}/etc/voicego" "${CONFIG_DIR}" 1
 
-    # Documentation + examples + piper-models README.
+    # Documentation, examples and build-info.
     copy_payload_tree "${SELF_DIR}/usr/share/doc/voicego" "${DOC_DIR}" 0
     copy_payload_tree "${SELF_DIR}/usr/share/voicego" "${SHARE_DIR}" 0
+
+    cleanup_legacy_core_artifacts
 
     # systemd user units.
     if [ "${NO_UNITS}" -eq 0 ]; then
@@ -301,11 +370,13 @@ do_uninstall() {
 
     rm -f "${PREFIX}/bin/voicegod" "${PREFIX}/bin/voicego-plugin"
     local e
-    for e in espeak-ng espeak rhvoice piper; do
+    for e in espeak-ng espeak; do
         rm -f "${PREFIX}/libexec/voicego/voicego-engine-${e}"
     done
-    # Bundled piper shared libraries live under libexec/voicego/lib.
-    rm -rf "${PREFIX}/libexec/voicego/lib"
+    # Clean up legacy core RHVoice/piper files without touching optional
+    # out-of-core plugins under the per-user plugin directory.
+    cleanup_legacy_core_artifacts
+    rmdir "${PREFIX}/libexec/voicego/lib" 2>/dev/null || true
     rmdir "${PREFIX}/libexec/voicego" 2>/dev/null || true
     rmdir "${PREFIX}/bin" 2>/dev/null || true
 
@@ -317,16 +388,14 @@ do_uninstall() {
     if [ -d "${DOC_DIR}" ]; then
         rm -rf "${DOC_DIR}"
     fi
-    # Remove only the files we install under share/voicego; keep any user
-    # piper models placed there.
+    # Remove only the files we install under share/voicego; keep user files
+    # (for example optional model directories).
     rm -f "${SHARE_DIR}/examples/systemd/voicegod-socket.conf" \
           "${SHARE_DIR}/examples/systemd/voicegod-limits.conf" \
           "${SHARE_DIR}/examples/systemd/README.md" \
-          "${SHARE_DIR}/piper-models/README" \
           "${SHARE_DIR}/build-info.txt"
     rmdir "${SHARE_DIR}/examples/systemd" 2>/dev/null || true
     rmdir "${SHARE_DIR}/examples" 2>/dev/null || true
-    rmdir "${SHARE_DIR}/piper-models" 2>/dev/null || true
     rmdir "${SHARE_DIR}" 2>/dev/null || true
     rmdir "${PREFIX}/share/doc" 2>/dev/null || true
     rmdir "${PREFIX}/share" 2>/dev/null || true

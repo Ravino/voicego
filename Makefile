@@ -16,13 +16,14 @@ BINDIR    ?= $(DESTDIR)$(LIBEXEC)
 # `make install PREFIX=$$HOME/.local`.
 BIN       ?= $(DESTDIR)$(PREFIX)/bin
 
-# Real-backend build tags for the whole-tree real build. espeak_real (classic
-# libespeak) + espeak_ng_real (libespeak-ng) coexist because each only affects
-# its OWN plugin binary — they are separate processes, so the 22 colliding
-# espeak_* symbols never meet in one address space (the v2 resolution of
-# monolithic flaw #1). piper_real adds libsherpa-onnx-c-api.so + libonnxruntime.so
-# into the piper plugin alone — disjoint from every other engine's libs.
-REAL_TAGS ?= espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real,pipewire_real
+# Real-backend build tags for the whole-tree real build of the CORE engines.
+# espeak_real (classic libespeak) + espeak_ng_real (libespeak-ng) coexist
+# because each only affects its OWN plugin binary — they are separate
+# processes, so the 22 colliding espeak_* symbols never meet in one address
+# space (the v2 resolution of monolithic flaw #1). RHVoice and piper are
+# optional out-of-core plugins built through their own bundle targets
+# (rhvoice-bundle, piper-bundle), not through REAL_TAGS or gate.
+REAL_TAGS ?= espeak_real,espeak_ng_real,alsa_real,jack_real,pipewire_real
 
 # voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real,
 # pipewire_real). It links NO TTS library by design — engines are separate
@@ -53,6 +54,17 @@ NEWFON_WORK_DIR    ?=
 NEWFON_FLAGS       ?=
 NEWFON_TEST_FLAGS  ?= --race
 NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
+
+# Optional out-of-core RHVoice and piper per-user plugin bundles (NOT part of
+# `make build`, `make test` or `make gate`; require their native prerequisites
+# and Linux). cmd/voicego-engine-<name>/ owns the bundle layout, manifest and
+# installer; these variables only select local paths/flags. RHVOICE_OUT and
+# PIPER_OUT must be absent or empty when the builder starts unless --force is
+# passed through RHVOICE_FLAGS / PIPER_FLAGS.
+RHVOICE_OUT      ?= $(CURDIR)/build/rhvoice-bundle
+RHVOICE_FLAGS    ?=
+PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
+PIPER_FLAGS      ?=
 
 # Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
 # that is removed on exit. The runtime test harnesses build stub plugins with
@@ -103,8 +115,9 @@ SBOM_OUT           ?= $(CURDIR)/build/sbom/voicego.cdx.json
 # Release packaging (scripts/build_release.sh, scripts/release_check.sh,
 # scripts/gen_pgo.sh). Defaults: VERSION from `git describe --tags --always
 # --dirty`; ARCH=amd64; GOAMD64=v1 for broad Linux compatibility; UPX=1;
-# all four real engines required unless ALLOW_MISSING_ENGINES=1 (local
-# dry-run only). See scripts/README.md.
+# both core real engines (espeak-ng and classic espeak) required unless
+# ALLOW_MISSING_ENGINES=1 (local dry-run only); optional out-of-core plugins
+# (RHVoice, piper) are not part of the core release. See scripts/README.md.
 RELEASE_VERSION    ?=
 RELEASE_ARCH       ?= amd64
 RELEASE_GOAMD64    ?= v1
@@ -122,11 +135,11 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         real-prereqs real-prereq-tests \
         engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
-        engine-rhvoice engine-rhvoice-real install-engine-rhvoice \
-        engine-piper engine-piper-real install-engine-piper \
         voicegod-real install-voicegod install \
         verify-ldd clean-test-tmp clean \
-        newfon-bundle newfon-test newfon-install-test newfon-ci
+        newfon-bundle newfon-test newfon-install-test newfon-ci \
+        rhvoice-bundle rhvoice-install-test \
+        piper-bundle piper-install-test
 
 all: build
 
@@ -145,18 +158,23 @@ test:
 race:
 	$(HERMETIC_RUN) $(GO) test -race -shuffle=on ./...
 
-## real-prereqs: report host prerequisites for the real-tag builds (native dev
-## headers/libraries + sherpa module). Exit 0 when all are present, 3 when any
-## is missing (prerequisite-limited host, not a build/linkage failure), 2 on
-## usage/tool error. See scripts/check_native_prereqs.sh.
+## real-prereqs: report host prerequisites for the core release real-tag
+## builds (native dev headers/libraries for the sinks, PipeWire headers and
+## the espeak/espeak-ng engines). Optional out-of-core RHVoice/piper probes
+## run only when named explicitly via scripts/check_native_prereqs.sh.
+## Exit 0 when all requested prerequisites are present, 3 when any is missing
+## (prerequisite-limited host, not a build/linkage failure), 2 on usage/tool
+## error. See scripts/check_native_prereqs.sh.
 real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
-## espeak/rhvoice/piper real backends (cmd/voicego-engine-*/native_prereq_test.go,
-## gated behind the voicego_real_prereq build tag). Never part of default
-## `make test`/`make race`; each test skips clearly when cgo/cc, headers/libs,
-## the sherpa module, voice data or the piper model is absent.
+## in-tree espeak/rhvoice/piper real backends
+## (cmd/voicego-engine-*/native_prereq_test.go, gated behind the
+## voicego_real_prereq build tag; rhvoice/piper are optional out-of-core
+## engines). Never part of default `make test`/`make race` or `make gate`;
+## each test skips clearly when cgo/cc, headers/libs, the sherpa module, voice
+## data or the piper model is absent.
 real-prereq-tests:
 	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
 		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
@@ -351,8 +369,9 @@ pgo-profile:
 	GO="$(GO)" "$(CURDIR)/scripts/gen_pgo.sh" "$(PGO_OUT)"
 
 ## release: build the release stage + tarball/.deb (scripts/build_release.sh).
-## Requires all four real engine prerequisites unless ALLOW_MISSING_ENGINES=1
-## for a local dry-run. Applies UPX (RELEASE_UPX=1 default).
+## Requires both core real engine prerequisites (espeak-ng, espeak) unless
+## ALLOW_MISSING_ENGINES=1 for a local dry-run. Applies UPX (RELEASE_UPX=1
+## default). Optional out-of-core plugins are not part of the core release.
 release:
 	GO="$(GO)" VERSION="$(RELEASE_VERSION)" ARCH="$(RELEASE_ARCH)" \
 	    GOAMD64="$(RELEASE_GOAMD64)" UPX="$(RELEASE_UPX)" PGO="$(RELEASE_PGO)" \
@@ -428,6 +447,98 @@ newfon-ci:
 		NEWFON_WORK_DIR="$(NEWFON_WORK_DIR)" \
 		bash "$(CURDIR)/scripts/newfon_ci.sh"
 
+## rhvoice-bundle: optional out-of-core RHVoice plugin bundle (NOT in gate).
+## Runs cmd/voicego-engine-rhvoice/build_bundle.py: builds the plugin with the
+## rhvoice_real tag against the host (or user-supplied) RHVoice headers/libs
+## and writes a manifest-verified bundle to RHVOICE_OUT (must be absent/empty;
+## pass RHVOICE_FLAGS=--force to replace). Extra builder flags go in
+## RHVOICE_FLAGS. Requires RHVoice development headers/libs and readelf.
+rhvoice-bundle:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" ]; then \
+		echo "FATAL: cmd/voicego-engine-rhvoice/build_bundle.py is missing" >&2; \
+		exit 2; \
+	fi
+	python3 "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" \
+		--out "$(RHVOICE_OUT)" \
+		$(RHVOICE_FLAGS)
+
+## rhvoice-install-test: optional RHVoice per-user installer tests (scratch
+## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
+## Prefers install_contract_test.sh when present, otherwise exercises
+## install-linux.sh --dry-run in a scratch work-tree HOME/XDG tree.
+rhvoice-install-test:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-rhvoice/install-linux.sh" ]; then \
+		echo "FATAL: cmd/voicego-engine-rhvoice/install-linux.sh is missing" >&2; \
+		exit 2; \
+	fi
+	@if [ -f "$(CURDIR)/cmd/voicego-engine-rhvoice/install_contract_test.sh" ]; then \
+		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
+			bash "$(CURDIR)/cmd/voicego-engine-rhvoice/install_contract_test.sh"; \
+	else \
+		echo "note: cmd/voicego-engine-rhvoice/install_contract_test.sh is missing; running install-linux.sh --dry-run in scratch HOME/XDG"; \
+		mkdir -p "$(CURDIR)/build" || exit 1; \
+		scratch=$$(mktemp -d "$(CURDIR)/build/rhvoice-install-test.XXXXXX") || exit 1; \
+		cleanup() { rm -rf -- "$$scratch"; }; \
+		trap 'cleanup' EXIT; \
+		trap 'cleanup; exit 130' INT; \
+		trap 'cleanup; exit 143' TERM; \
+		trap 'cleanup; exit 129' HUP; \
+		mkdir -p "$$scratch/home" "$$scratch/config" "$$scratch/data" "$$scratch/cache" "$$scratch/state"; \
+		env HOME="$$scratch/home" \
+			XDG_CONFIG_HOME="$$scratch/config" \
+			XDG_DATA_HOME="$$scratch/data" \
+			XDG_CACHE_HOME="$$scratch/cache" \
+			XDG_STATE_HOME="$$scratch/state" \
+			bash "$(CURDIR)/cmd/voicego-engine-rhvoice/install-linux.sh" --dry-run; \
+	fi
+
+## piper-bundle: optional out-of-core piper/ONNX plugin bundle (NOT in gate).
+## Runs cmd/voicego-engine-piper/build_bundle.py (or build.py): builds the
+## plugin with the piper_real tag, bundles its sherpa-onnx/onnxruntime libs
+## and writes a manifest-verified bundle to PIPER_OUT (must be absent/empty;
+## pass PIPER_FLAGS=--force to replace). Extra flags go in PIPER_FLAGS.
+piper-bundle:
+	@builder=""; \
+	for candidate in "$(CURDIR)/cmd/voicego-engine-piper/build_bundle.py" \
+	                 "$(CURDIR)/cmd/voicego-engine-piper/build.py"; do \
+		if [ -f "$$candidate" ]; then builder="$$candidate"; break; fi; \
+	done; \
+	if [ -z "$$builder" ]; then \
+		echo "FATAL: cmd/voicego-engine-piper/build_bundle.py (or build.py) is missing" >&2; \
+		exit 2; \
+	fi; \
+	python3 "$$builder" --out "$(PIPER_OUT)" $(PIPER_FLAGS)
+
+## piper-install-test: optional piper per-user installer tests (scratch
+## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
+## Prefers install_contract_test.sh when present, otherwise exercises
+## install-linux.sh --dry-run in a scratch work-tree HOME/XDG tree.
+piper-install-test:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" ]; then \
+		echo "FATAL: cmd/voicego-engine-piper/install-linux.sh is missing" >&2; \
+		exit 2; \
+	fi
+	@if [ -f "$(CURDIR)/cmd/voicego-engine-piper/install_contract_test.sh" ]; then \
+		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
+			bash "$(CURDIR)/cmd/voicego-engine-piper/install_contract_test.sh"; \
+	else \
+		echo "note: cmd/voicego-engine-piper/install_contract_test.sh is missing; running install-linux.sh --dry-run in scratch HOME/XDG"; \
+		mkdir -p "$(CURDIR)/build" || exit 1; \
+		scratch=$$(mktemp -d "$(CURDIR)/build/piper-install-test.XXXXXX") || exit 1; \
+		cleanup() { rm -rf -- "$$scratch"; }; \
+		trap 'cleanup' EXIT; \
+		trap 'cleanup; exit 130' INT; \
+		trap 'cleanup; exit 143' TERM; \
+		trap 'cleanup; exit 129' HUP; \
+		mkdir -p "$$scratch/home" "$$scratch/config" "$$scratch/data" "$$scratch/cache" "$$scratch/state"; \
+		env HOME="$$scratch/home" \
+			XDG_CONFIG_HOME="$$scratch/config" \
+			XDG_DATA_HOME="$$scratch/data" \
+			XDG_CACHE_HOME="$$scratch/cache" \
+			XDG_STATE_HOME="$$scratch/state" \
+			bash "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" --dry-run; \
+	fi
+
 ## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
 ## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt +
 ## plugin contract).
@@ -443,11 +554,12 @@ newfon-ci:
 ## linkage violation: that stage exits 3 and gate stops with a clear
 ## "PREREQUISITE-LIMITED" message (run `make real-prereqs` for details). When
 ## all prerequisites are present, the whole-tree REAL_TAGS build also proves
-## all FOUR engines + sinks coexist (separate processes, so no symbol clash).
-## Prerequisite packages: libespeak-dev, libespeak-ng-dev, librhvoice-dev,
+## both core engines + sinks coexist (separate processes, so no symbol clash).
+## Optional out-of-core engines (RHVoice, piper) are built separately via
+## rhvoice-bundle/piper-bundle and are not part of gate.
+## Prerequisite packages: libespeak-dev, libespeak-ng-dev,
 ## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
-## libpipewire-0.3-dev (headers only; dlopened at runtime), pkg-config and the
-## sherpa-onnx Go module.
+## libpipewire-0.3-dev (headers only; dlopened at runtime) and pkg-config.
 gate: build test vet fmt-check plugin-contract ctest real-headless-tests clean-tmp-regression systemd-units
 	@set -u; \
 	echo "== real-backend builds + linkage invariant =="; \
@@ -506,46 +618,10 @@ install-engine-espeak-ng: engine-espeak-ng-real
 	install -m0755 voicego-engine-espeak-ng $(BINDIR)/voicego-engine-espeak-ng
 	install -m0644 cmd/voicego-engine-espeak-ng/espeak-ng.example.toml $(BINDIR)/espeak-ng.example.toml
 
-## engine-rhvoice: build the rhvoice plugin with the STUB backend (CI / no librhvoice).
-## The stub emits at 24000 Hz so CI exercises the heterogeneous-rate path.
-engine-rhvoice:
-	$(GO) build -o voicego-engine-rhvoice ./cmd/voicego-engine-rhvoice
-
-## engine-rhvoice-real: build the rhvoice plugin with the REAL librhvoice backend.
-## Requires librhvoice-dev (Debian 13: librhvoice-dev + librhvoice-core10 +
-## librhvoice-audio2 + librhvoice5) + the rhvoice-* voice data under /usr/share/RHVoice.
-engine-rhvoice-real:
-	$(GO) build -tags rhvoice_real -o voicego-engine-rhvoice ./cmd/voicego-engine-rhvoice
-
-## install-engine-rhvoice: install the REAL plugin into the primary search path
-## ($(LIBEXEC); /usr/local/libexec/voicego is the local override). Also installs
-## the example config alongside it.
-install-engine-rhvoice: engine-rhvoice-real
-	install -d $(BINDIR)
-	install -m0755 voicego-engine-rhvoice $(BINDIR)/voicego-engine-rhvoice
-	install -m0644 cmd/voicego-engine-rhvoice/rhvoice.example.toml $(BINDIR)/rhvoice.example.toml
-
-## engine-piper: build the piper (Piper/VITS) plugin with the STUB backend (CI /
-## no sherpa-onnx). The stub emits at 16000 Hz so CI exercises the
-## heterogeneous-rate Variant-C path alongside espeak-ng 22050 + rhvoice 24000.
-engine-piper:
-	$(GO) build -o voicego-engine-piper ./cmd/voicego-engine-piper
-
-## engine-piper-real: build the piper plugin with the REAL sherpa-onnx backend.
-## sherpa-onnx-go-linux v1.13.2 bundles libsherpa-onnx-c-api.so + libonnxruntime.so
-## inside the module and sets an rpath into them — no system install needed.
-## A voice bundle (e.g. /tmp/sherpapiper/vits-piper-en_US-amy-low) is required
-## at runtime.
-engine-piper-real:
-	$(GO) build -tags piper_real -o voicego-engine-piper ./cmd/voicego-engine-piper
-
-## install-engine-piper: install the REAL piper plugin into the primary search
-## path ($(LIBEXEC); /usr/local/libexec/voicego is the local override). Also
-## installs the example config alongside it.
-install-engine-piper: engine-piper-real
-	install -d $(BINDIR)
-	install -m0755 voicego-engine-piper $(BINDIR)/voicego-engine-piper
-	install -m0644 cmd/voicego-engine-piper/piper.example.toml $(BINDIR)/piper.example.toml
+## Optional out-of-core engines (RHVoice, piper): their sources remain in-tree
+## and buildable as stubs via `make build`/`go build ./...` and as real plugins
+## through rhvoice-bundle/piper-bundle above; they are not installed by `make
+## install` and are not part of the core release/gate.
 
 ## voicegod-real: build the voicegod daemon with the REAL audio-sink tags
 ## (alsa_real,jack_real,pipewire_real). voicegod links NO TTS library — engines
@@ -561,15 +637,18 @@ install-voicegod: voicegod-real
 	install -d $(BIN)
 	install -m0755 voicegod $(BIN)/voicegod
 
-## install: install voicegod + ALL FOUR engine plugins with their REAL tags.
-## This is the one-shot release-install target: a single `make install
-## PREFIX=$$HOME/.local` produces a working set under ~/.local/bin and
-## ~/.local/libexec/voicego with NO stub backends — the stub-bug that produced
-## 220 Hz sine instead of speech (v2.0.4 RC build mistake, 2026-06-03) cannot
-## happen via this target because each install-engine-* depends on its -real
-## sub-target. Use this for owner installs and for release artefacts.
-install: install-voicegod install-engine-espeak install-engine-espeak-ng \
-         install-engine-rhvoice install-engine-piper
+## install: install voicegod + the two CORE engine plugins (espeak,
+## espeak-ng) with their REAL tags. This is the one-shot core release-install
+## target: a single `make install PREFIX=$$HOME/.local` produces a working set
+## under ~/.local/bin and ~/.local/libexec/voicego with NO stub backends — the
+## stub-bug that produced 220 Hz sine instead of speech (v2.0.4 RC build
+## mistake, 2026-06-03) cannot happen via this target because each
+## install-engine-* depends on its -real sub-target. Optional out-of-core
+## plugins (RHVoice, piper, Newfon) are installed per-user from their own
+## bundle plus installer (rhvoice-bundle then
+## cmd/voicego-engine-rhvoice/install-linux.sh, piper-bundle then
+## cmd/voicego-engine-piper/install-linux.sh, newfon-*), not by this target.
+install: install-voicegod install-engine-espeak install-engine-espeak-ng
 	@echo ""
 	@echo "voicego installed:"
 	@echo "  voicegod        → $(BIN)/voicegod"
@@ -578,18 +657,18 @@ install: install-voicegod install-engine-espeak install-engine-espeak-ng \
 	@echo ""
 	@echo "Verify all plugins linked their real TTS libs: make verify-ldd"
 
-## verify-ldd: prove the hard 4-engine invariant — voicegod (all real tags) links
-## NO TTS library (NOT libespeak, NOT libespeak-ng, NOT librhvoice, NOT sherpa /
-## onnxruntime); each engine plugin (its own real tag) links ONLY its own TTS
-## libs. The CRITICAL classic-vs-ng check: the classic-espeak plugin must link
+## verify-ldd: prove the hard linkage invariant for the core release —
+## voicegod (all real tags) links NO TTS library (NOT libespeak, NOT
+## libespeak-ng, NOT librhvoice, NOT sherpa/onnxruntime); each CORE engine
+## plugin (its own real tag) links ONLY its own TTS libs and no other engine's.
+## The CRITICAL classic-vs-ng check: the classic-espeak plugin must link
 ## libespeak.so.1 and NOT libespeak-ng.so.1 (a mislink would be the 22-symbol
-## collision sneaking back). The piper plugin must link libsherpa-onnx-c-api +
-## libonnxruntime — but NOT libespeak / libespeak-ng / librhvoice (disjointness
-## across all four engines). voicegod's only CGO is the audio stack
-## (asound/jack/samplerate).
-## verify-ldd asserts that voicegod links NO TTS library and each engine plugin
-## links only its own TTS library. scripts/build_verify_ldd.sh builds each
-## binary when its native prerequisites are present and calls
+## collision sneaking back). voicegod's only CGO is the audio stack
+## (asound/jack/samplerate). Optional out-of-core engines (RHVoice, piper) are
+## covered by their own plugin/bundle tests, not this target.
+## verify-ldd asserts that voicegod links NO TTS library and each core engine
+## plugin links only its own TTS library. scripts/build_verify_ldd.sh builds
+## each binary when its native prerequisites are present and calls
 ## scripts/verify_ldd.sh, which exits 0 (all verified), 1 (linkage violation or
 ## build failure), 2 (usage/tool) or 3 (prerequisite-limited: some binaries
 ## could not be built; every built binary passed). Combined gate handling of

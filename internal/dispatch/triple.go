@@ -1030,7 +1030,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// release any acquired-but-unwritten lease, and let the process loop
 		// park/retry after resume. Cancellation racing the abort wins.
 		w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
-		if lease != nil && !leasePreempted(lease) {
+		if lease != nil && (!leasePreempted(lease) || leaseWorkerTerminalCancel(lease)) {
 			w.cancelLease(lease, req.MessageID)
 		}
 		ap.stopWatcher()
@@ -1055,7 +1055,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// by the arbiter (which runs it before granting the next lease);
 		// every other cancellation runs the terminal Cancel here, while
 		// still holding the lease, with a fresh bounded background ctx.
-		if lease != nil && !leasePreempted(lease) {
+		if lease != nil && (!leasePreempted(lease) || leaseWorkerTerminalCancel(lease)) {
 			w.cancelLease(lease, req.MessageID)
 		}
 		return segAbort // OnCancel already emitted; abort segment loop.
@@ -1074,7 +1074,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// Teardown the sink on failure too: PCM already handed to the device
 		// (ALSA hardware buffer / JACK ring) must not keep playing under the
 		// next utterance after the engine failed mid-stream.
-		if lease != nil && !leasePreempted(lease) {
+		if lease != nil && (!leasePreempted(lease) || leaseWorkerTerminalCancel(lease)) {
 			w.cancelLease(lease, req.MessageID)
 		}
 		return segAbort // OnError/format-mismatch already emitted; abort.
@@ -1085,6 +1085,9 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	// safeOnEnd via the wrapped sink fires for the FINAL segment only.
 	if lease != nil {
 		if leasePreempted(lease) {
+			if leaseWorkerTerminalCancel(lease) {
+				w.cancelLease(lease, req.MessageID)
+			}
 			safeOnCancel(req.Events, req.MessageID, w.log)
 			return segAbort
 		}
@@ -1094,7 +1097,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		if err := lease.Drain(reqCtx); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 				leasePreempted(lease) || reqCtx.Err() != nil {
-				if !leasePreempted(lease) {
+				if !leasePreempted(lease) || leaseWorkerTerminalCancel(lease) {
 					w.cancelLease(lease, req.MessageID)
 				}
 				safeOnCancel(req.Events, req.MessageID, w.log)
@@ -1103,7 +1106,11 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			wrapped := fmt.Errorf("dispatch: drain: %w", err)
 			w.log.Error("dispatch: drain", "err", err, "msg_id", uint64(req.MessageID))
 			w.cancelLease(lease, req.MessageID)
-			safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+			if errors.Is(err, ErrSinkStuck) {
+				safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorInternal), w.log)
+			} else {
+				safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+			}
 			return segAbort
 		}
 	}
@@ -1136,6 +1143,23 @@ func leasePreempted(l Lease) bool {
 	default:
 		return false
 	}
+}
+
+// leaseWorkerTerminalCancel reports whether a preempted lease expects the
+// owning worker to issue the terminal Stream.Cancel/Close itself (ADR-0016
+// per-stream ownership). Legacy arbiter leases keep the arbiter-owned residual
+// Cancel barrier and return false.
+func leaseWorkerTerminalCancel(l Lease) bool {
+	if l == nil {
+		return false
+	}
+	type terminalCanceller interface {
+		WorkerTerminalCancel() bool
+	}
+	if tc, ok := l.(terminalCanceller); ok {
+		return tc.WorkerTerminalCancel()
+	}
+	return false
 }
 
 func (w *tripleWorker) cancelLease(l Lease, msgID types.MessageID) {
@@ -1398,6 +1422,10 @@ func (w *tripleWorker) streamChunks(
 				}
 				return streamPaused, lease
 			}
+			// Suspend the inter-chunk watchdog before the pause wait/Pause
+			// call so host-side pause latency is never mistaken for an engine
+			// wedge; pauseInAudio re-arms it on resume.
+			stopTimer(recvTimer)
 			res, done, pending := w.pauseInAudio(outerCtx, attemptCtx, streamCancel, lease, req, ps, recvTimer, interChunkDeadline, recvCh, stashed, client)
 			if pending != nil {
 				stashed = pending
@@ -1446,8 +1474,10 @@ func (w *tripleWorker) streamChunks(
 				if paused, _ := w.pauseState(); paused {
 					if wrote {
 						// Loop top runs the in-audio pause path; the timer
-						// channel was just drained and pauseInAudio resets it
-						// to the full inter-chunk deadline on resume.
+						// channel was just drained, so re-arm it for the
+						// resumed streaming wait in case pause clears before
+						// pauseInAudio runs (which resets it again on resume).
+						resetIdleTimer(recvTimer, interChunkDeadline)
 						continue
 					}
 					if outerCtx.Err() == nil && !leasePreempted(lease) {
@@ -1523,16 +1553,13 @@ func (w *tripleWorker) streamChunks(
 			return streamPaused, lease
 		}
 
-		// BUG 2 bounded-Recv: progress observed → re-arm with the
-		// TIGHTER inter-chunk deadline (the first-chunk-grace-period
-		// is consumed; subsequent gaps signal wedge much sooner).
-		if !recvTimer.Stop() {
-			select {
-			case <-recvTimer.C:
-			default:
-			}
-		}
-		recvTimer.Reset(interChunkDeadline)
+		// BUG 2 bounded-Recv + ADR-0016 §2.8: the watchdog measures ONLY gaps
+		// between chunks of a running Synthesize call. Suspend it while this
+		// chunk is processed — lease admission, endpoint open/OpenStream,
+		// preemption/slot wait and sink Write are HOST-side waits and must
+		// never trip a false engine wedge. It is re-armed at the bottom of
+		// the loop, immediately before waiting for the next engine chunk.
+		stopTimer(recvTimer)
 
 		if rr.err != nil {
 			if errors.Is(rr.err, io.EOF) {
@@ -1647,7 +1674,12 @@ func (w *tripleWorker) streamChunks(
 				}
 				wrapped := fmt.Errorf("dispatch: write: %w", err)
 				w.log.Error("dispatch: write", "err", err, "msg_id", uint64(req.MessageID))
-				safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+				if errors.Is(err, ErrSinkStuck) {
+					w.log.Error("dispatch: write: module stuck", "err", err, "msg_id", uint64(req.MessageID))
+					safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorInternal), w.log)
+				} else {
+					safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+				}
 				return streamFailed, lease
 			}
 			if !wrote {
@@ -1695,6 +1727,9 @@ func (w *tripleWorker) streamChunks(
 				w.d.warnCapabilityOnce(req.Engine, "progress")
 			}
 		}
+		// Host work for this chunk is done; re-arm the inter-chunk watchdog
+		// for the wait on the next engine chunk.
+		resetIdleTimer(recvTimer, interChunkDeadline)
 	}
 }
 
@@ -1731,7 +1766,11 @@ func (w *tripleWorker) pauseInAudio(
 	sinkErr := func(op string, err error) (streamResult, bool, *recvResult) {
 		wrapped := fmt.Errorf("dispatch: sink %s: %w", op, err)
 		w.log.Error("dispatch: sink "+op, "err", err, "msg_id", uint64(req.MessageID))
-		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorSink), w.log)
+		class := metrics.ErrorSink
+		if errors.Is(err, ErrSinkStuck) {
+			class = metrics.ErrorInternal
+		}
+		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, class), w.log)
 		return streamFailed, true, nil
 	}
 	pending := stashed
@@ -1906,7 +1945,7 @@ func (w *tripleWorker) acquireLease(ctx context.Context, outerCtx context.Contex
 	}
 	var candErrs []error
 	for i, module := range chain {
-		a, aerr := w.d.arbiter(module)
+		a, aerr := w.d.outputOwner(module)
 		var lease Lease
 		var err error
 		if aerr != nil {

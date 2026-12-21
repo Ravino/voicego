@@ -5,12 +5,9 @@
 # Input stage layout (built by scripts/build_release.sh):
 #   <stage>/usr/bin/voicegod
 #   <stage>/usr/bin/voicego-plugin           (optional here; required in release)
-#   <stage>/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak,rhvoice,piper}
-#   <stage>/usr/libexec/voicego/lib/libsherpa-onnx-c-api.so*
-#   <stage>/usr/libexec/voicego/lib/libonnxruntime.so*
-#     (the piper plugin's rpath is $ORIGIN/lib and $ORIGIN; the shared libs
-#      may live in lib/ or directly beside the binary). Any other runtime
-#      shared libraries the release build wants bundled also go in lib/.
+#   <stage>/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}
+#     (the core engines; RHVoice and piper are optional out-of-core per-user
+#      plugins installed separately and are not part of the core package)
 #
 # This script overlays the packaging assets before building:
 #   configs/release/*            -> <stage>/etc/voicego/
@@ -19,7 +16,6 @@
 #   docs/{PLUGIN_CONTRACT,PLUGIN_DEV,PLUGIN_SDK,ENGINE_CONTRACT,SPEC_V2}.md
 #                                -> <stage>/usr/share/doc/voicego/
 #   examples/*                   -> <stage>/usr/share/doc/voicego/examples/
-#   packaging/licenses/*         -> <stage>/usr/share/doc/voicego/third-party/
 #   contrib/orca/*               -> <stage>/usr/share/doc/voicego/orca/
 #   contrib/systemd drop-ins     -> <stage>/usr/share/voicego/examples/systemd/
 # and guarantees staged file modes are sane (0755 binaries, 0644 configs/docs).
@@ -46,9 +42,6 @@
 #                            engine whose binary is absent is warn-excluded as
 #                            long as another enabled engine binary exists; zero
 #                            available engines is still fatal at boot)
-#   --allow-missing-piper-libs
-#                            do not fail when the piper sherpa/onnxruntime
-#                            shared libraries are not staged
 #   -h, --help               show this help
 #
 # Requires: dpkg-deb (with --root-owner-group), tar, sha256sum, install, sed.
@@ -65,7 +58,6 @@ OUT="${ROOT}/build/release"
 DEB_VERSION_OVERRIDE=""
 MAINTAINER="${MAINTAINER:-VoiceGo Maintainers <maintainers@voicego.invalid>}"
 ALLOW_MISSING_ENGINES=0
-ALLOW_MISSING_PIPER_LIBS=0
 
 usage() {
     awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
@@ -91,7 +83,6 @@ while [ "$#" -gt 0 ]; do
         --deb-version) DEB_VERSION_OVERRIDE="${2:?--deb-version needs a value}"; shift 2 ;;
         --maintainer) MAINTAINER="${2:?--maintainer needs a value}"; shift 2 ;;
         --allow-missing-engines) ALLOW_MISSING_ENGINES=1; shift ;;
-        --allow-missing-piper-libs) ALLOW_MISSING_PIPER_LIBS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; while [ "$#" -gt 0 ]; do pos+=("$1"); shift; done ;;
         -*) die "unknown option: $1 (see --help)" ;;
@@ -155,7 +146,7 @@ esac
 [ -f "${STAGE}/usr/bin/voicegod" ] || die "missing staged binary: ${STAGE}/usr/bin/voicegod"
 [ -x "${STAGE}/usr/bin/voicegod" ] || die "staged binary is not executable: ${STAGE}/usr/bin/voicegod"
 
-ENGINES=(espeak-ng espeak rhvoice piper)
+ENGINES=(espeak-ng espeak)
 missing_engines=()
 for e in "${ENGINES[@]}"; do
     b="${STAGE}/usr/libexec/voicego/voicego-engine-${e}"
@@ -166,32 +157,11 @@ for e in "${ENGINES[@]}"; do
     fi
 done
 if [ "${#missing_engines[@]}" -gt 0 ]; then
-    msg="missing staged engine plugin(s): ${missing_engines[*]} (expected ${STAGE}/usr/libexec/voicego/voicego-engine-<name>). The packaged config enables all four engines; although voicegod warn-excludes an enabled engine with no binary, a release should ship all four real plugins (or ship a config with those entries disabled)."
+    msg="missing staged engine plugin(s): ${missing_engines[*]} (expected ${STAGE}/usr/libexec/voicego/voicego-engine-<name>). The packaged config enables both core engines (espeak-ng and espeak); although voicegod warn-excludes an enabled engine with no binary, a release should ship both real core plugins (or ship a config with those entries disabled)."
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         warn "${msg} [allowed by --allow-missing-engines]"
     else
         die "${msg} Pass --allow-missing-engines for local packaging tests only."
-    fi
-fi
-
-# Piper ships its sherpa-onnx / onnxruntime share libraries beside the plugin
-# ($ORIGIN or $ORIGIN/lib rpath) because the build-host module-cache path does
-# not exist on user machines.
-if [ -f "${STAGE}/usr/libexec/voicego/voicego-engine-piper" ] && [ "${ALLOW_MISSING_PIPER_LIBS}" -eq 0 ]; then
-    libdirs=("${STAGE}/usr/libexec/voicego/lib" "${STAGE}/usr/libexec/voicego")
-    have_sherpa=0
-    have_ort=0
-    for d in "${libdirs[@]}"; do
-        compgen -G "${d}/libsherpa-onnx-c-api.so*" >/dev/null 2>&1 && have_sherpa=1
-        compgen -G "${d}/libonnxruntime.so*" >/dev/null 2>&1 && have_ort=1
-    done
-    if [ "${have_sherpa}" -eq 0 ] || [ "${have_ort}" -eq 0 ]; then
-        msg="piper shared libraries not staged (need libsherpa-onnx-c-api.so* and libonnxruntime.so* under ${STAGE}/usr/libexec/voicego/lib/). Copy them from the sherpa-onnx module lib directory so the piper plugin works on machines without the build toolchain."
-        if [ "${ALLOW_MISSING_PIPER_LIBS}" -eq 1 ]; then
-            warn "${msg} [allowed by --allow-missing-piper-libs]"
-        else
-            die "${msg} Pass --allow-missing-piper-libs for local packaging tests only."
-        fi
     fi
 fi
 
@@ -216,10 +186,6 @@ copy_tree() {
 [ -d "${ROOT}/packaging/rootfs" ] || die "missing ${ROOT}/packaging/rootfs"
 [ -f "${ROOT}/docs/INSTALL.md" ] || die "missing ${ROOT}/docs/INSTALL.md"
 [ -f "${ROOT}/LICENSE" ] || die "missing ${ROOT}/LICENSE"
-[ -d "${ROOT}/packaging/licenses" ] || die "missing ${ROOT}/packaging/licenses"
-for lic in sherpa-onnx-LICENSE.txt onnxruntime-LICENSE.txt; do
-    [ -f "${ROOT}/packaging/licenses/${lic}" ] || die "missing third-party license: ${ROOT}/packaging/licenses/${lic}"
-done
 
 copy_tree "${ROOT}/configs/release" "${STAGE}/etc/voicego" 0644
 copy_tree "${ROOT}/packaging/rootfs" "${STAGE}" 0644
@@ -237,13 +203,6 @@ for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPE
 done
 [ -f "${ROOT}/examples/README.md" ] || die "missing examples README: ${ROOT}/examples/README.md"
 copy_tree "${ROOT}/examples" "${STAGE}/usr/share/doc/voicego/examples" 0644
-
-# License texts/copyright notices for the bundled piper shared libraries
-# (Apache-2.0 sherpa-onnx, MIT ONNX Runtime).
-for f in "${ROOT}"/packaging/licenses/*; do
-    [ -f "${f}" ] || continue
-    install -D -m 0644 "${f}" "${STAGE}/usr/share/doc/voicego/third-party/${f##*/}"
-done
 
 for f in "${ROOT}"/contrib/orca/*; do
     [ -f "${f}" ] || continue
@@ -278,11 +237,6 @@ else
     warn "voicego-plugin binary is not staged (scripts/build_release.sh stages usr/bin/voicego-plugin in release builds)"
 fi
 find "${STAGE}/usr/libexec/voicego" -maxdepth 1 -type f -name 'voicego-engine-*' -exec chmod 0755 {} +
-if [ -d "${STAGE}/usr/libexec/voicego/lib" ]; then
-    find "${STAGE}/usr/libexec/voicego/lib" -type d -exec chmod 0755 {} +
-    find "${STAGE}/usr/libexec/voicego/lib" -type f -exec chmod 0644 {} +
-fi
-find "${STAGE}/usr/libexec/voicego" -maxdepth 1 -type f -name '*.so*' -exec chmod 0644 {} +
 
 mkdir -p "${OUT}"
 OUT="$(cd "${OUT}" && pwd)"

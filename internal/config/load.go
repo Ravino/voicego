@@ -416,6 +416,7 @@ func stripKnownEngineKeys(m map[string]any) {
 // extras map, leaving only sink-specific opaque options.
 func stripKnownOutputKeys(m map[string]any) {
 	delete(m, "name")
+	delete(m, "endpoint")
 }
 
 // expandExtraPaths walks an Extra map and applies os.ExpandEnv to every
