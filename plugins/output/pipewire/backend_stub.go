@@ -45,11 +45,13 @@ type stubBackend struct {
 	drainBudget int64
 	fastTick    bool
 
-	writtenFr atomic.Uint64
-	underruns atomic.Uint64
+	writtenFr     atomic.Uint64
+	underruns     atomic.Uint64
+	rtProgressCtr atomic.Uint64
 	// gate mirrors the C RT render gate: 0 inactive, 1 priming, 2 active.
-	gate   atomic.Int32
-	paused atomic.Bool
+	gate     atomic.Int32
+	paused   atomic.Bool
+	draining atomic.Bool
 
 	idleDiscards atomic.Uint64
 
@@ -138,9 +140,10 @@ func (b *stubBackend) simRT() {
 			}
 			have := b.pending
 			gate := b.gate.Load()
+			paused := b.paused.Load()
 			// Priming plays silence without touching the ring or counting an
 			// underrun; paused freezes an active stream the same way.
-			if gate == 1 || (gate == 2 && b.paused.Load()) {
+			if gate == 1 || (gate == 2 && paused) {
 				b.mu.Unlock()
 				continue
 			}
@@ -160,7 +163,15 @@ func (b *stubBackend) simRT() {
 				take = want
 				if take > have {
 					take = have
-					b.underruns.Add(1)
+					if !b.draining.Load() {
+						b.underruns.Add(1)
+					}
+				}
+				// rtProgress mirrors the C render semantics: only callbacks
+				// that actually consumed queued ring bytes advance it. Idle
+				// discard, priming, paused and empty-ring callbacks do not.
+				if take > 0 {
+					b.rtProgressCtr.Add(1)
 				}
 			}
 			if b.drainBudget >= 0 {
@@ -241,6 +252,9 @@ func (b *stubBackend) startStream(frames int) int {
 }
 
 func (b *stubBackend) setPaused(paused bool) { b.paused.Store(paused) }
+func (b *stubBackend) setDraining(draining bool) {
+	b.draining.Store(draining)
+}
 
 func (b *stubBackend) prefillSilence(frames int) int {
 	if frames <= 0 {
@@ -273,6 +287,8 @@ func (b *stubBackend) prefillSilence(frames int) int {
 }
 
 func (b *stubBackend) readUnderruns() uint64 { return b.underruns.Swap(0) }
+
+func (b *stubBackend) rtProgress() uint64 { return b.rtProgressCtr.Load() }
 
 func (b *stubBackend) achieved() intsink.AchievedParams { return b.ach }
 
