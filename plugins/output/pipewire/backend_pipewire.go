@@ -29,6 +29,7 @@ package pipewire
 #include <spa/utils/dict.h>
 #include <spa/utils/hook.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -44,6 +45,10 @@ package pipewire
 typedef struct {
     void (*pw_init)(int *argc, char **argv[]);
     void (*pw_deinit)(void);
+    // Optional (present since 0.3.0): runtime library version string. Used to
+    // decide at runtime whether struct pw_buffer carries the .requested field
+    // added in PipeWire 0.3.49, independently of build-time headers.
+    const char *(*pw_get_library_version)(void);
     struct pw_main_loop *(*pw_main_loop_new)(const struct spa_dict *props);
     void (*pw_main_loop_destroy)(struct pw_main_loop *loop);
     struct pw_loop *(*pw_main_loop_get_loop)(struct pw_main_loop *loop);
@@ -77,11 +82,32 @@ typedef struct {
     // on the 0->1 transition and pw_deinit + dlclose on 1->0, so each path has
     // its own ref-counted init/deinit lifetime. Guarded by vg_pw_lib_mu.
     int refs;
+    // has_requested is true when the loaded runtime library is >= 0.3.49 and
+    // therefore provides struct pw_buffer.requested. Determined from the
+    // runtime version string, NOT from the compile-time headers: release
+    // binaries built on older headers (e.g. PipeWire 0.3.48 on Ubuntu 22.04)
+    // may run against a newer libpipewire at runtime.
+    int has_requested;
+    char version[32];
 } voicego_pw_lib;
 
 static pthread_mutex_t vg_pw_lib_mu = PTHREAD_MUTEX_INITIALIZER;
 static voicego_pw_lib vg_pw_libs[VG_PW_MAX_LIBS];
 static int vg_pw_libs_n = 0;
+
+// vg_pw_version_at_least parses a "major.minor.micro" library version string
+// (e.g. "1.4.2", "0.3.48") and reports whether it is >= the wanted version.
+// Missing/empty/unparseable strings report false (conservative: caller then
+// avoids reading version-gated struct fields).
+static int vg_pw_version_at_least(const char *v, int want_major, int want_minor, int want_micro) {
+    if (!v || !v[0]) return 0;
+    int major = 0, minor = 0, micro = 0;
+    int n = sscanf(v, "%d.%d.%d", &major, &minor, &micro);
+    if (n < 2) return 0;
+    if (major != want_major) return major > want_major;
+    if (minor != want_minor) return minor > want_minor;
+    return micro >= want_micro;
+}
 
 static void vg_pw_set_err(char *buf, size_t len, const char *fmt, ...) {
     if (!buf || len == 0) return;
@@ -144,6 +170,11 @@ static voicego_pw_lib *vg_pw_lib_acquire(const char *path, char *errbuf, size_t 
 
         VG_LOAD(pw_init, pw_init);
         VG_LOAD(pw_deinit, pw_deinit);
+        // Optional symbol: leave NULL if an ancient library lacks it.
+        {
+            void *vg_sym = dlsym(dl, "pw_get_library_version");
+            if (vg_sym) memcpy(&api.pw_get_library_version, &vg_sym, sizeof(vg_sym));
+        }
         VG_LOAD(pw_main_loop_new, pw_main_loop_new);
         VG_LOAD(pw_main_loop_destroy, pw_main_loop_destroy);
         VG_LOAD(pw_main_loop_get_loop, pw_main_loop_get_loop);
@@ -167,6 +198,12 @@ static voicego_pw_lib *vg_pw_lib_acquire(const char *path, char *errbuf, size_t 
         VG_LOAD(pw_stream_set_active, pw_stream_set_active);
         VG_LOAD(pw_stream_get_node_id, pw_stream_get_node_id);
 #undef VG_LOAD
+        const char *libver = api.pw_get_library_version ? api.pw_get_library_version() : NULL;
+        e->has_requested = vg_pw_version_at_least(libver, 0, 3, 49);
+        if (libver) {
+            strncpy(e->version, libver, sizeof(e->version) - 1);
+            e->version[sizeof(e->version) - 1] = '\0';
+        }
         e->dl = dl;
         e->api = api;
     }
@@ -269,6 +306,10 @@ struct voicego_pw_handle {
     int req_period_frames;
     int ring_periods;
     int req_format_id; // 0 = f32le, 1 = s16le
+    // runtime_has_requested is set from the dlopen'd library version: true
+    // when struct pw_buffer.requested exists at runtime (>= 0.3.49), even if
+    // the build headers predate the field.
+    int runtime_has_requested;
 };
 
 struct voicego_pw_params {
@@ -382,6 +423,56 @@ static size_t vg_pw_prefill_zero(voicego_pw_handle *h, size_t want) {
     return want / h->frame_bytes;
 }
 
+// vg_pw_buffer_requested reads struct pw_buffer.requested. The field was added
+// in PipeWire 0.3.49, so with older build headers it is accessed through the
+// documented ABI position immediately after b->size. Callers MUST only use
+// this when the loaded runtime library has requested (runtime_has_requested)
+// and must never call it on a pre-0.3.49 runtime, whose pw_buffer is shorter.
+static uint64_t vg_pw_buffer_requested(const struct pw_buffer *b) {
+#if PW_CHECK_VERSION(0, 3, 49)
+    return b->requested;
+#else
+    uint64_t requested = 0;
+    const unsigned char *base = (const unsigned char *)b;
+    memcpy(&requested, base + offsetof(struct pw_buffer, size) + sizeof(uint64_t),
+           sizeof(requested));
+    return requested;
+#endif
+}
+
+// vg_pw_fallback_frames bounds the render chunk when pw_buffer.requested is
+// unavailable (runtime < 0.3.49) or zero. It must NOT fall back to
+// d->maxsize: PipeWire may size buffers up to clock.max-quantum (observed
+// 12288 frames = 256 ms at 48 kHz), far larger than the configured ring
+// (default 8 * 20 ms = 160 ms) and the intended ~20 ms graph period; that
+// drains the ring and pads silence every callback (stutter + one underrun per
+// callback). Instead round the requested latency period up to a power of two
+// so it covers typical graph quantum snapping while staying close to the
+// configured latency.
+static uint32_t vg_pw_fallback_frames(uint32_t max_frames, uint32_t period_frames) {
+    uint32_t target = period_frames > 0 ? period_frames : 1;
+    uint32_t fallback = 1;
+    while (fallback < target && fallback < (1u << 30)) fallback <<= 1;
+    if (max_frames > 0 && fallback > max_frames) fallback = max_frames;
+    if (fallback == 0) fallback = 1;
+    return fallback;
+}
+
+// vg_pw_select_frames chooses the number of frames to render for one process
+// callback from the buffer capacity, the configured period and the runtime's
+// suggested requested frame count.
+static uint32_t vg_pw_select_frames(uint32_t max_frames, uint32_t period_frames,
+                                    uint64_t requested, int have_requested) {
+    uint32_t frames = max_frames;
+    if (have_requested && requested > 0) {
+        if (requested < (uint64_t)frames) frames = (uint32_t)requested;
+    } else {
+        frames = vg_pw_fallback_frames(max_frames, period_frames);
+    }
+    if (frames == 0) frames = 1;
+    return frames;
+}
+
 // vg_pw_render is the pure-C RT render gate (split from the stream process
 // callback so the voicego_ctest hooks can exercise it without a server).
 // Gate priority: closing -> gate==0 discard residual (read-side advance, no
@@ -444,12 +535,11 @@ static void vg_pw_on_process(void *data) {
     }
     uint32_t frame_bytes = h->frame_bytes;
     uint32_t max_frames = frame_bytes ? d->maxsize / frame_bytes : 0;
-    uint32_t frames = max_frames;
-#if PW_CHECK_VERSION(0, 3, 49)
-    if (b->requested > 0) {
-        if (b->requested < (uint64_t)frames) frames = (uint32_t)b->requested;
-    }
-#endif
+    uint64_t requested = 0;
+    int have_requested = h->runtime_has_requested;
+    if (have_requested) requested = vg_pw_buffer_requested(b);
+    uint32_t period_frames = h->req_period_frames > 0 ? (uint32_t)h->req_period_frames : 0;
+    uint32_t frames = vg_pw_select_frames(max_frames, period_frames, requested, have_requested);
     size_t want = (size_t)frames * frame_bytes;
     if (want > d->maxsize) want = d->maxsize;
     chunk->offset = 0;
@@ -677,6 +767,7 @@ int voicego_pw_open(const struct voicego_pw_params *params, void **out, char *er
     h->ring_periods = params->ring_periods;
     h->frame_bytes = (uint32_t)params->frame_bytes;
     h->req_format_id = params->format_id;
+    h->runtime_has_requested = lib->has_requested;
     strncpy(h->client_name, params->client_name ? params->client_name : "voicego", sizeof(h->client_name) - 1);
     if (params->target) strncpy(h->target, params->target, sizeof(h->target) - 1);
 
@@ -1130,6 +1221,25 @@ void voicego_pw_test_render(void *handle, void *dst, int frames) {
     voicego_pw_handle *h = (voicego_pw_handle *)handle;
     if (!h || !dst || frames <= 0) return;
     vg_pw_render(h, (uint8_t *)dst, (size_t)frames * (size_t)h->frame_bytes);
+}
+
+uint32_t voicego_pw_test_select_frames(uint32_t max_frames, uint32_t period_frames,
+                                       uint64_t requested, int have_requested) {
+    return vg_pw_select_frames(max_frames, period_frames, requested, have_requested);
+}
+
+int voicego_pw_test_version_has_requested(const char *version) {
+    return vg_pw_version_at_least(version, 0, 3, 49);
+}
+
+int voicego_pw_test_lib_has_requested(void *entry) {
+    voicego_pw_lib *e = (voicego_pw_lib *)entry;
+    return e ? e->has_requested : 0;
+}
+
+const char *voicego_pw_test_lib_version(void *entry) {
+    voicego_pw_lib *e = (voicego_pw_lib *)entry;
+    return e ? e->version : "";
 }
 
 uint64_t voicego_pw_test_take_underruns(void *handle) {
