@@ -258,6 +258,19 @@ def require_tool(name: str, purpose: str) -> str:
     return found
 
 
+def locale_probe_path() -> str | None:
+    """Return the executable locale probe helper next to this script, if any.
+
+    The helper queries glibc's charmap from an unconfined Python process;
+    locale(1) is intentionally not used as a fallback because Ubuntu 26.04
+    confines it with AppArmor, which makes LOCPATH trees unreadable.
+    """
+    probe = Path(__file__).resolve().parent / "locale_probe.py"
+    if probe.is_file() and os.access(probe, os.X_OK):
+        return str(probe)
+    return None
+
+
 def _tool_version(cmd: str, args: Sequence[str], env: Mapping[str, str] | None = None) -> str:
     proc = _run_capture_nocheck([cmd, *args], env=env)
     if proc.returncode != 0:
@@ -315,7 +328,7 @@ def check_toolchain(*, env: Mapping[str, str] | None = None) -> Toolchain:
     ldd_path = require_tool("ldd", "bundle shared-library resolution check")
     readelf_path = require_tool("readelf", "bundle DT_NEEDED/RUNPATH check")
     localedef_path = shutil.which("localedef")
-    locale_path = shutil.which("locale")
+    locale_path = locale_probe_path()
 
     versions: dict[str, str] = {}
     probe_commands = {
@@ -880,10 +893,10 @@ def locale_charmap(
     env: Mapping[str, str] | None = None,
     locale_cmd: str | None | object = _LOCALE_CMD_UNSET,
 ) -> str | None:
-    # An explicit None means "the locale tool is known to be unavailable";
-    # only an omitted argument falls back to PATH lookup.
+    # An explicit None means "the locale probe is known to be unavailable";
+    # only an omitted argument falls back to the bundled locale_probe.py helper.
     if locale_cmd is _LOCALE_CMD_UNSET:
-        cmd = shutil.which("locale")
+        cmd = locale_probe_path()
     else:
         cmd = locale_cmd
     if not cmd:
@@ -1101,7 +1114,7 @@ def prepare_locale(
     if require_locale and not info.available:
         reason = info.generation_error or "system locale check failed"
         if not tools.locale_path:
-            reason = "locale tool is not installed and no bundled locale was generated"
+            reason = "locale probe is not available and no bundled locale was generated"
         raise BuildError(
             f"--require-locale: {LOCALE_NAME} is unavailable ({reason}); install the "
             "locales package to generate it with localedef, install the system locale, "

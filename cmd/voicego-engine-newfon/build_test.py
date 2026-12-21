@@ -1426,7 +1426,7 @@ class LocaleTests(BuildTestBase):
         fixed_charmap: str | None = None,
         exit_code: int = 0,
     ) -> str:
-        """Deterministic locale(1) stand-in independent of the host."""
+        """Deterministic locale probe stand-in independent of the host."""
         system_flag = "1" if system_available else "0"
         if fixed_charmap is not None:
             return self._write_script(
@@ -1604,8 +1604,8 @@ class LocaleTests(BuildTestBase):
         self.assertTrue(info.available)
 
     def test_fake_system_locale_ignored_when_tools_report_unavailable(self) -> None:
-        # A host-installed ru_RU.KOI8-R locale and locale(1) on PATH must not
-        # change results when the recorded Toolchain has no locale tool.
+        # A host-installed ru_RU.KOI8-R locale and locale probes on PATH must
+        # not change results when the recorded Toolchain has no locale probe.
         fake_bin = self.tmp / "host-bin"
         self._fake_locale(fake_bin, system_available=True)
         env = _git_env()
@@ -1720,9 +1720,12 @@ class LocaleTests(BuildTestBase):
         self.assertIn("charmap check returned 'UTF-8'", info.generation_error or "")
         self.assertFalse((work / "locale" / build.LOCALE_NAME).exists())
 
-    @unittest.skipUnless(shutil.which("localedef") and shutil.which("locale"), "localedef/locale not installed")
     def test_real_localedef_generation_and_lexholder_locale(self) -> None:
-        tools = self._tools(localedef=shutil.which("localedef"), locale=shutil.which("locale"))
+        localedef = shutil.which("localedef")
+        locale_probe = build.locale_probe_path()
+        if not localedef or not locale_probe:
+            self.skipTest("localedef or locale_probe.py not available")
+        tools = self._tools(localedef=localedef, locale=locale_probe)
         work = self.tmp / "work-real-locale"
         info = build.prepare_locale(
             "auto",
@@ -1765,6 +1768,69 @@ class LocaleTests(BuildTestBase):
         )
         self.assertIsNone(parent)
         self.assertIn("localedef not found", error or "")
+
+
+class LocaleProbeCliTests(BuildTestBase):
+    def _run_probe(
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = _git_env()
+        for name in ("LOCPATH", "GCONV_PATH", "LANGUAGE", "LOCALE_ALIAS_PATH"):
+            env.pop(name, None)
+        env.update({"LC_ALL": "C", "LANG": "C", "TZ": "UTC"})
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, "-I", str(HERE / "locale_probe.py"), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+    def test_helper_is_executable_and_returns_c_locale_charmap(self) -> None:
+        probe = HERE / "locale_probe.py"
+        self.assertTrue(probe.is_file())
+        self.assertTrue(os.access(probe, os.X_OK))
+        self.assertEqual(build.locale_probe_path(), str(probe.resolve()))
+        proc = self._run_probe("charmap")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertTrue(proc.stdout.endswith("\n"))
+        self.assertTrue(proc.stdout.strip())
+
+    def test_invalid_locale_fails_without_stdout(self) -> None:
+        proc = self._run_probe(
+            "charmap",
+            extra_env={
+                "LC_ALL": "qaa_QQ.KOI8-R",
+                "LOCPATH": str(self.tmp / "missing-locale"),
+            },
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        lines = proc.stderr.splitlines()
+        self.assertEqual(len(lines), 1, proc.stderr)
+        self.assertTrue(lines[0].startswith("locale_probe: "), proc.stderr)
+
+    def test_version_output_format(self) -> None:
+        proc = self._run_probe("--version")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertRegex(
+            proc.stdout,
+            r"^voicego locale probe \(python \d+\.\d+\.\d+\)\n$",
+        )
+
+    def test_unknown_arguments_use_usage_exit_code(self) -> None:
+        for args in ((), ("bogus",), ("charmap", "extra"), ("--help",)):
+            with self.subTest(args=args):
+                proc = self._run_probe(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("usage:", proc.stderr)
 
 
 class ToolErrorTests(BuildTestBase):

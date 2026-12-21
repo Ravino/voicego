@@ -14,7 +14,11 @@
 #      verified not to resolve without LOCPATH, so glibc name fallback cannot
 #      mask an ignored LOCPATH), generate an isolated probe locale with
 #      localedef in a clean locale environment, and verify its charmap through
-#      LOCPATH. Platforms that ignore LOCPATH are distinguished with a repaired
+#      LOCPATH with the unconfined Python glibc probe
+#      (cmd/voicego-engine-newfon/locale_probe.py). locale(1) is not used for
+#      charmaps: Ubuntu 26.04 confines /usr/bin/locale with AppArmor, which
+#      denies opening LC_CTYPE under LOCPATH trees outside /usr/lib/locale.
+#      Platforms that ignore LOCPATH are distinguished with a repaired
 #      capability probe using the same unique name and, when the system locale
 #      is verified, skip the isolated load with a clear SKIP message and rely
 #      on the system locale; broken localedef output still fails;
@@ -54,6 +58,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"
 GO_BIN="${GO:-go}"
 PYTHON_BIN="${PYTHON:-python3}"
+LOCALE_PROBE="${REPO}/cmd/voicego-engine-newfon/locale_probe.py"
 
 usage() {
     printf 'usage: %s (no arguments; configure via environment)\n' "$0" >&2
@@ -109,6 +114,7 @@ for required in \
     cmd/voicego-engine-newfon/install-linux.sh \
     cmd/voicego-engine-newfon/build.py \
     cmd/voicego-engine-newfon/build_test.py \
+    cmd/voicego-engine-newfon/locale_probe.py \
     cmd/voicego-engine-newfon/rulex_ctest.sh \
     cmd/voicego-engine-newfon/install_contract_test.sh; do
     if [ ! -f "${REPO}/${required}" ]; then
@@ -131,6 +137,9 @@ require_tool ldd
 require_tool readelf
 require_tool localedef
 require_tool locale
+if [ ! -x "${LOCALE_PROBE}" ]; then
+    die "required locale probe helper is missing or not executable: ${LOCALE_PROBE}"
+fi
 
 if [ -e "${OUT_DIR}" ]; then
     if [ ! -d "${OUT_DIR}" ]; then
@@ -183,9 +192,9 @@ PY
 
 locale_tool_diagnostics() {
     printf 'localedef: %s\n' "$(command -v localedef || true)"
-    printf 'locale: %s\n' "$(command -v locale || true)"
+    printf 'locale probe: %s\n' "${LOCALE_PROBE}"
     localedef --version 2>&1 | sed -n '1p' || true
-    locale --version 2>&1 | sed -n '1p' || true
+    "${PYTHON_BIN}" -I "${LOCALE_PROBE}" --version 2>&1 | sed -n '1p' || true
     if command -v dpkg-query >/dev/null 2>&1; then
         dpkg-query -W -f='  ${Package} ${Version} ${Architecture}\n' \
             libc6 libc-bin libc6-dev locales 2>/dev/null || true
@@ -318,7 +327,7 @@ choose_probe_locale_name() {
         : > "${probe_err}"
         probe_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
             LC_ALL="${candidate}" LANG=C TZ=UTC \
-            locale charmap 2>"${probe_err}")" || probe_rc=$?
+            "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${probe_err}")" || probe_rc=$?
         if [ "${probe_rc}" -eq 0 ] && [ ! -s "${probe_err}" ]; then
             echo "probe locale candidate ${candidate} resolves without LOCPATH (charmap=${probe_charmap}); trying next" >&2
             continue
@@ -347,7 +356,7 @@ locale_locpath_probe() {
     ln -s -- "${known_good_dir}" "${probe_parent}/${probe_name}"
     probe_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${probe_parent}" \
-        locale charmap 2>"${probe_err}")" || probe_rc=$?
+        "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${probe_err}")" || probe_rc=$?
     printf 'LOCPATH capability probe charmap: %s (rc=%s)\n' \
         "${probe_charmap}" "${probe_rc}"
     if [ "${probe_rc}" -eq 0 ] && [ "${probe_charmap}" = "KOI8-R" ] && \
@@ -361,247 +370,14 @@ locale_locpath_probe() {
     return 1
 }
 
-locale_diag_load() {
-    local diag_root="$1"
-    local label="$2"
-    local locpath_parent="$3"
-    local name="$4"
-    local err_file="${diag_root}/${label}.err"
-    local rc=0
-    local charmap=""
-    local err_lines="0"
-
-    charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
-        LC_ALL="${name}" LANG=C TZ=UTC LOCPATH="${locpath_parent}" \
-        locale charmap 2>"${err_file}")" || rc=$?
-    if [ -s "${err_file}" ]; then
-        err_lines="$(wc -l < "${err_file}" | tr -d ' ')"
-    fi
-    printf 'diagnostics: load %-24s charmap=%s rc=%s stderr_lines=%s\n' \
-        "${label}" "${charmap}" "${rc}" "${err_lines}"
-    if [ -s "${err_file}" ]; then
-        sed -n '1,6p' "${err_file}" | sed 's/^/  /' || true
-    fi
-}
-
-locale_diag_traced_load() {
-    local diag_root="$1"
-    local label="$2"
-    local locpath_parent="$3"
-    local name="$4"
-    local probe_name="$5"
-    local preflight_root="$6"
-    local err_file="${diag_root}/${label}.err"
-    local trace_file="${diag_root}/${label}.strace"
-    local rc=0
-    local charmap=""
-    local trace_lines="0"
-
-    if ! command -v strace >/dev/null 2>&1; then
-        echo "diagnostics: strace not available (label=${label})"
-        return 0
-    fi
-    charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
-        LC_ALL="${name}" LANG=C TZ=UTC LOCPATH="${locpath_parent}" \
-        strace -f -qq -s 256 -e trace=%file,mmap -o "${trace_file}" \
-        locale charmap 2>"${err_file}")" || rc=$?
-    if [ -f "${trace_file}" ]; then
-        trace_lines="$(wc -l < "${trace_file}" | tr -d ' ')"
-    fi
-    printf 'diagnostics: strace %s charmap=%s rc=%s trace_lines=%s\n' \
-        "${label}" "${charmap}" "${rc}" "${trace_lines}"
-    if [ -s "${err_file}" ]; then
-        sed -n '1,10p' "${err_file}" | sed 's/^/  stderr: /' || true
-    fi
-    if [ -s "${trace_file}" ]; then
-        echo "diagnostics: strace ${label} filtered lines:"
-        grep -nF -e "${preflight_root}" -e "${probe_name}" \
-            -e "/usr/lib/locale" -e "gconv" -e "ENOENT" -e "EACCES" \
-            -e "EINVAL" -e "EPERM" -e "EIO" -e "ENOMEM" -e "EFAULT" \
-            -e "mmap(" "${trace_file}" 2>/dev/null | \
-            sed -n '1,120p' | sed 's/^/  /' || true
-    fi
-}
-
-locale_load_failure_diagnostics() {
-    local preflight_root="$1"
-    local probe_dir="$2"
-    local probe_name="$3"
-    local system_locale_dir="${4:-}"
-    local diag_root="${preflight_root}/load-failure-diag"
-    local alt_tmp=""
-    local path=""
-    local paths=(
-        "${preflight_root}"
-        "${preflight_root}/parent"
-        "${probe_dir}"
-        "${probe_dir}/LC_CTYPE"
-        "${probe_dir}/LC_MESSAGES"
-        "${probe_dir}/LC_MESSAGES/SYS_LC_MESSAGES"
-    )
-
-    printf 'diagnostics: id=%s umask=%s cwd=%s\n' \
-        "$(id)" "$(umask)" "$(pwd)"
-    printf 'diagnostics: probe realpath=%s\n' \
-        "$(readlink -f -- "${probe_dir}" 2>/dev/null || true)"
-    printf 'diagnostics: apparmor=%s\n' \
-        "$(cat /proc/self/attr/current 2>/dev/null || echo unavailable)"
-    ulimit -a 2>&1 | sed 's/^/diagnostics: ulimit /' || true
-    echo "diagnostics: safe environment:"
-    env | LC_ALL=C grep -E \
-        '^(LC_[A-Z]+|LANG|LANGUAGE|LOCPATH|GCONV_PATH|LOCALE_ALIAS_PATH|NLSPATH|I18NPATH|LD_[A-Z0-9_]+|GLIBC_[A-Z0-9_]+|MALLOC_[A-Z0-9_]+|SOURCE_DATE_EPOCH|TZ|HOME|TMPDIR)=' | \
-        LC_ALL=C sort | sed 's/^/  /' || true
-
+locale_failure_context() {
+    local probe_dir="$1"
+    local system_locale_dir="${2:-}"
+    echo "probe locale tree: ${probe_dir}" >&2
+    find "${probe_dir}" -maxdepth 3 -type f -printf '  %P (%s bytes)\n' \
+        2>/dev/null | LC_ALL=C sort >&2 || true
     if [ -n "${system_locale_dir}" ]; then
-        paths+=("${system_locale_dir}" "${system_locale_dir}/LC_CTYPE")
-    fi
-    for path in "${paths[@]}"; do
-        if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then
-            echo "diagnostics: missing path ${path}"
-            continue
-        fi
-        printf 'diagnostics: stat %s\n' "${path}"
-        stat -c '  type=%F mode=%a owner=%u:%g size=%s blocks=%b inode=%i' \
-            "${path}" 2>&1 || true
-        if command -v findmnt >/dev/null 2>&1; then
-            findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS -T "${path}" 2>&1 | \
-                sed 's/^/  mount: /' || true
-        else
-            stat -f -c '  fs=%T bsize=%s' "${path}" 2>&1 || true
-        fi
-    done
-    echo "diagnostics: probe tree listing:"
-    # shellcheck disable=SC2012  # modes/ACL markers are the point of this listing
-    ls -la -- "${preflight_root}/parent" "${probe_dir}" \
-        "${probe_dir}/LC_MESSAGES" 2>&1 | sed 's/^/  /' || true
-    find "${probe_dir}" -maxdepth 3 -printf '  %M %u:%g %s %p -> %l\n' \
-        2>&1 | LC_ALL=C sort || true
-
-    echo "diagnostics: locale file digests (generated vs system reference):"
-    "${PYTHON_BIN}" -I - "${probe_dir}" "${system_locale_dir}" <<'PY' || \
-        echo "diagnostics: locale file digest comparison failed"
-import hashlib
-import pathlib
-import sys
-
-generated = pathlib.Path(sys.argv[1])
-ref_arg = sys.argv[2] if len(sys.argv) > 2 else ""
-reference = pathlib.Path(ref_arg) if ref_arg else None
-
-
-def collect(root):
-    files = {}
-    if root is None or not root.is_dir():
-        return files
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            files[path.relative_to(root).as_posix()] = path.read_bytes()
-    return files
-
-
-def header(data):
-    if len(data) < 8:
-        return f" magic=short({len(data)})"
-    magic = int.from_bytes(data[0:4], "little")
-    nstrings = int.from_bytes(data[4:8], "little")
-    return f" magic=0x{magic:08x} nstrings={nstrings}"
-
-
-gen_files = collect(generated)
-ref_files = collect(reference)
-for rel in sorted(set(gen_files) | set(ref_files)):
-    gen_data = gen_files.get(rel)
-    ref_data = ref_files.get(rel)
-    if gen_data is None:
-        print(f"  {rel}: missing in generated, reference size={len(ref_data)}")
-        continue
-    line = (
-        f"  {rel}: size={len(gen_data)}{header(gen_data)}"
-        f" sha256={hashlib.sha256(gen_data).hexdigest()[:16]}"
-    )
-    if ref_data is not None:
-        if gen_data == ref_data:
-            line += " reference=identical"
-        else:
-            limit = min(len(gen_data), len(ref_data))
-            diff = next(
-                (i for i in range(limit) if gen_data[i] != ref_data[i]), limit
-            )
-            line += (
-                f" reference=DIFFERENT size={len(ref_data)}"
-                f"{header(ref_data)} first_diff_offset={diff}"
-            )
-            if diff < limit:
-                line += (
-                    f" generated=0x{gen_data[diff]:02x}"
-                    f" reference=0x{ref_data[diff]:02x}"
-                )
-    print(line)
-PY
-
-    mkdir -p -- "${diag_root}"
-
-    # Capture the original failing load (and the passing system-tree load when
-    # present) before any experiment modifies or copies files.
-    locale_diag_traced_load "${diag_root}" failed_generated \
-        "${preflight_root}/parent" "${probe_name}" "${probe_name}" \
-        "${preflight_root}"
-    if [ -n "${system_locale_dir}" ] && \
-       [ -L "${preflight_root}/locpath-probe/parent/${probe_name}" ]; then
-        locale_diag_traced_load "${diag_root}" system_symlink \
-            "${preflight_root}/locpath-probe/parent" "${probe_name}" \
-            "${probe_name}" "${preflight_root}"
-    fi
-
-    # Retry the original tree after a durability sync, then isolate whether
-    # the failure follows the tree contents, the directory entry type or the
-    # filesystem holding the tree.
-    sync "${probe_dir}/LC_CTYPE" 2>/dev/null || sync || true
-    locale_diag_load "${diag_root}" sync_retry \
-        "${preflight_root}/parent" "${probe_name}"
-
-    if mkdir -p -- "${diag_root}/copy-generated-parent" && \
-       cp -R --preserve=mode,timestamps -- "${probe_dir}" \
-           "${diag_root}/copy-generated-parent/${probe_name}"; then
-        locale_diag_load "${diag_root}" copy_generated_workspace \
-            "${diag_root}/copy-generated-parent" "${probe_name}"
-    else
-        echo "diagnostics: copy of generated probe tree within workspace failed"
-    fi
-    if mkdir -p -- "${diag_root}/symlink-generated-parent" && \
-       ln -s -- "${probe_dir}" \
-           "${diag_root}/symlink-generated-parent/${probe_name}"; then
-        locale_diag_load "${diag_root}" symlink_generated \
-            "${diag_root}/symlink-generated-parent" "${probe_name}"
-    else
-        echo "diagnostics: symlink to generated probe tree failed"
-    fi
-    if [ -n "${system_locale_dir}" ]; then
-        if mkdir -p -- "${diag_root}/copy-system-parent" && \
-           cp -R --preserve=mode,timestamps -- "${system_locale_dir}" \
-               "${diag_root}/copy-system-parent/${probe_name}"; then
-            locale_diag_load "${diag_root}" copy_system_workspace \
-                "${diag_root}/copy-system-parent" "${probe_name}"
-        else
-            echo "diagnostics: copy of system locale tree within workspace failed"
-        fi
-    fi
-
-    alt_tmp="$(mktemp -d "${TMPDIR:-/tmp}/newfon-locale-diag.XXXXXX")" || alt_tmp=""
-    if [ -n "${alt_tmp}" ]; then
-        if mkdir -p -- "${alt_tmp}/parent" && \
-           cp -R --preserve=mode,timestamps -- "${probe_dir}" "${alt_tmp}/parent/${probe_name}"; then
-            locale_diag_load "${diag_root}" copy_generated_tmp \
-                "${alt_tmp}/parent" "${probe_name}"
-        else
-            echo "diagnostics: copy of generated probe tree to ${alt_tmp} failed"
-        fi
-        rm -rf -- "${alt_tmp}"
-    fi
-
-    if chmod -R u+rwX,go+rX -- "${probe_dir}"; then
-        locale_diag_load "${diag_root}" chmod_retry \
-            "${preflight_root}/parent" "${probe_name}"
+        echo "system locale tree: ${system_locale_dir}" >&2
     fi
 }
 
@@ -632,7 +408,7 @@ locale_preflight() {
     # platform or glibc build does not honor LOCPATH for bundled locales.
     system_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="ru_RU.KOI8-R" LANG=C TZ=UTC \
-        locale charmap 2>"${system_err}")" || system_rc=$?
+        "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${system_err}")" || system_rc=$?
     printf 'system ru_RU.KOI8-R locale charmap (no LOCPATH): %s (rc=%s)\n' \
         "${system_charmap}" "${system_rc}"
     if [ "${system_rc}" -eq 0 ] && [ "${system_charmap}" = "KOI8-R" ] && \
@@ -677,7 +453,7 @@ locale_preflight() {
     # fallback without LOCPATH (a clean success would make the test meaningless).
     no_locpath_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC \
-        locale charmap 2>"${no_locpath_err}")" || no_locpath_rc=$?
+        "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${no_locpath_err}")" || no_locpath_rc=$?
     printf 'no-LOCPATH probe locale charmap: %s (rc=%s)\n' \
         "${no_locpath_charmap}" "${no_locpath_rc}"
     if { [ "${no_locpath_rc}" -eq 0 ] && [ ! -s "${no_locpath_err}" ]; } || \
@@ -693,7 +469,7 @@ locale_preflight() {
 
     charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${preflight_root}/parent" \
-        locale charmap 2>"${charmap_err}")" || charmap_rc=$?
+        "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${charmap_err}")" || charmap_rc=$?
     printf 'isolated preflight locale charmap: %s (rc=%s)\n' "${charmap}" "${charmap_rc}"
     if [ "${charmap_rc}" -eq 0 ] && [ "${charmap}" = "KOI8-R" ] && \
        [ ! -s "${charmap_err}" ]; then
@@ -726,8 +502,7 @@ locale_preflight() {
         fi
         echo "FAIL: LOCPATH is honored but localedef-generated probe locale ${probe_name} failed to load (expected KOI8-R)" >&2
         locale_tool_diagnostics >&2
-        locale_load_failure_diagnostics "${preflight_root}" "${probe_dir}" \
-            "${probe_name}" "${system_locale_dir}"
+        locale_failure_context "${probe_dir}" "${system_locale_dir}"
         return 1
     fi
     if [ "${system_ok}" -ne 1 ]; then
@@ -737,8 +512,7 @@ locale_preflight() {
         fi
         echo "FAIL: LOCPATH is not honored on this platform and system ru_RU.KOI8-R locale is unavailable" >&2
         locale_tool_diagnostics >&2
-        locale_load_failure_diagnostics "${preflight_root}" "${probe_dir}" \
-            "${probe_name}" "${system_locale_dir}"
+        locale_failure_context "${probe_dir}" "${system_locale_dir}"
         return 1
     fi
     printf '0\n' > "${WORK_DIR}/locale_locpath_supported"
@@ -804,7 +578,7 @@ locale_check() {
     ln -s -- "${locale_dir}/ru_RU.KOI8-R" "${verify_root}/${probe_name}"
     charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${verify_root}" \
-        locale charmap 2>"${charmap_err}")" || charmap_rc=$?
+        "${PYTHON_BIN}" -I "${LOCALE_PROBE}" charmap 2>"${charmap_err}")" || charmap_rc=$?
     printf 'bundled locale charmap: %s (rc=%s)\n' "${charmap}" "${charmap_rc}"
     if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
        [ -s "${charmap_err}" ]; then

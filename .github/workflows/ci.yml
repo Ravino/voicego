@@ -43,7 +43,7 @@
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
 #   newfon-native:       gcc binutils python3 git locales libc6 libc-bin
-#                        libc6-dev shellcheck strace (build.py clones the pinned
+#                        libc6-dev shellcheck (build.py clones the pinned
 #                        Newfon/Rulex sources and builds them; the job also
 #                        generates and verifies the system ru_RU.KOI8-R locale
 #                        because the hosted image ships locale sources but no
@@ -174,15 +174,17 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             --no-install-recommends \
-            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck \
-            strace
+            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck
       # The hosted image has the locales package (ru_RU and KOI8-R sources)
       # but no generated ru_RU.KOI8-R locale. Generate it explicitly with a
-      # sanitized environment and verify through glibc's charmap lookup
-      # instead of trusting localedef's exit status alone (locale(1) also
-      # exits 0 after falling back to the C locale). newfon_ci.sh performs
-      # the same system-locale verification and probes whether this glibc
-      # honors LOCPATH before enforcing its isolated LOCPATH preflight.
+      # sanitized environment and verify through glibc's charmap lookup using
+      # the unconfined Python probe (locale_probe.py) instead of trusting
+      # localedef's exit status alone (locale(1) also exits 0 after falling
+      # back to the C locale, and on Ubuntu 26.04 the AppArmor-confined
+      # locale(1) cannot open LC_CTYPE under LOCPATH trees outside
+      # /usr/lib/locale). newfon_ci.sh performs the same system-locale
+      # verification with the same probe and probes whether this glibc honors
+      # LOCPATH before enforcing its isolated LOCPATH preflight.
       - name: Provision and verify ru_RU.KOI8-R system locale
         run: |
           set -euo pipefail
@@ -205,7 +207,8 @@ jobs:
           charmap_rc=0
           charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE \
             -u LOCALE_ALIAS_PATH LC_ALL=ru_RU.KOI8-R LANG=C TZ=UTC \
-            locale charmap 2>"${locale_tmp}/charmap.err")" || charmap_rc=$?
+            python3 -I cmd/voicego-engine-newfon/locale_probe.py charmap \
+            2>"${locale_tmp}/charmap.err")" || charmap_rc=$?
           cat "${locale_tmp}/charmap.err" >&2
           if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
              [ -s "${locale_tmp}/charmap.err" ]; then
