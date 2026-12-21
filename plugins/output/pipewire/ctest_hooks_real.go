@@ -28,6 +28,11 @@ void voicego_pw_test_set_draining(void *handle, int draining);
 uint64_t voicego_pw_test_rt_progress(void *handle);
 void voicego_pw_test_set_closing(void *handle, int closing);
 void voicego_pw_test_render(void *handle, void *dst, int frames);
+uint32_t voicego_pw_test_select_frames(uint32_t max_frames, uint32_t period_frames,
+                                        uint64_t requested, int have_requested);
+int voicego_pw_test_version_has_requested(const char *version);
+int voicego_pw_test_lib_has_requested(void *entry);
+const char *voicego_pw_test_lib_version(void *entry);
 uint64_t voicego_pw_test_take_underruns(void *handle);
 void *voicego_pw_test_lib_acquire(const char *path);
 void voicego_pw_test_lib_release(void *entry);
@@ -125,6 +130,28 @@ func (c *ctPwCtx) render(frames int) []byte {
 
 func (c *ctPwCtx) takeUnderruns() uint64 {
 	return uint64(C.voicego_pw_test_take_underruns(c.p))
+}
+
+func ctSelectFrames(maxFrames, periodFrames uint32, requested uint64, haveRequested bool) uint32 {
+	have := C.int(0)
+	if haveRequested {
+		have = 1
+	}
+	return uint32(C.voicego_pw_test_select_frames(C.uint32_t(maxFrames), C.uint32_t(periodFrames), C.uint64_t(requested), have))
+}
+
+func ctVersionHasRequested(version string) bool {
+	cv := C.CString(version)
+	defer C.free(unsafe.Pointer(cv))
+	return C.voicego_pw_test_version_has_requested(cv) != 0
+}
+
+func ctLibHasRequested(entry unsafe.Pointer) bool {
+	return C.voicego_pw_test_lib_has_requested(entry) != 0
+}
+
+func ctLibVersion(entry unsafe.Pointer) string {
+	return C.GoString(C.voicego_pw_test_lib_version(entry))
 }
 
 func ctLibAcquire(path string) unsafe.Pointer {
