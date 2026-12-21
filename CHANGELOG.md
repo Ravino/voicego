@@ -1,5 +1,26 @@
 # voicego — Changelog
 
+## v2.3.3 — 2026-12-21
+
+Patch release fixing playback underruns and choppy/stuttered speech from the
+native PipeWire output sink. See
+[`docs/reports/2026-12-21-ccpp-pipewire-playback-underruns.md`](docs/reports/2026-12-21-ccpp-pipewire-playback-underruns.md)
+and ADR-0011
+([`docs/adr/0011-native-pipewire-sink-dlopen.md`](docs/adr/0011-native-pipewire-sink-dlopen.md)).
+
+- **PipeWire sink playback underruns on newer runtimes (P0).** Release v2.3.2
+  was built against PipeWire 0.3.48 headers, where `pw_buffer.requested` is
+  compiled out (`#if PW_CHECK_VERSION(0, 3, 49)`). On PipeWire 1.4.2 the RT
+  callback therefore rendered `d->maxsize` (12288 frames / 256 ms) instead of
+  the graph-requested ~512 frames (~10.7 ms), draining the 64 KiB ring on every
+  callback and producing ~1 underrun per callback and choppy ~2/3-speed speech.
+  Frame selection now detects the loaded runtime version via
+  `pw_get_library_version` and reads `requested` at its ABI position even with
+  old headers; on runtimes older than 0.3.49 or when `requested == 0` it falls
+  back to the next power-of-two of the configured latency period, capped by
+  `maxsize`. Validated with a live isolated real-engine session: v2.3.2
+  counted 50 underruns, the fixed build 0.
+
 ## v2.3.2 — 2026-12-21
 
 Patch release fixing false `device lost` events from the native PipeWire
