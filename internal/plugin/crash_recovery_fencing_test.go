@@ -27,7 +27,7 @@ type panicLogHandler struct {
 	state *panicLogState
 }
 
-func newPanicLogHandler(next slog.Handler, rule panicLogRule) slog.Handler {
+func newPanicLogHandler(next slog.Handler, rule panicLogRule) *panicLogHandler {
 	return &panicLogHandler{next: next, state: &panicLogState{rule: rule}}
 }
 
@@ -44,6 +44,13 @@ func (h *panicLogHandler) Handle(ctx context.Context, r slog.Record) error {
 	}
 	h.state.mu.Unlock()
 	return h.next.Handle(ctx, r)
+}
+
+// panicked reports whether the one-shot panic was injected.
+func (h *panicLogHandler) panicked() bool {
+	h.state.mu.Lock()
+	defer h.state.mu.Unlock()
+	return h.state.fired
 }
 
 func (h *panicLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

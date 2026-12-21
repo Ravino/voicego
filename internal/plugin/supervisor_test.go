@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -424,20 +425,44 @@ func TestManagerTeardownPanicContainedAtOuterBoundary(t *testing.T) {
 	s := newRecoverySupervisor(t, dir, []EngineSpec{
 		{Name: "stub", Load: LoadLazy, ConfigPath: cfgPath},
 	}, func(c *Config) { c.Logger = logger })
-	bootSupervisor(t, s)
 	p := s.plugins["stub"]
 	// Put the never-spawned engine in a state teardownOnExit publishes as DEAD,
-	// without starting a child process.
-	p.setState(StateDiscovered, nil)
+	// without starting a child process. Do it from the manager loop itself,
+	// gated until after Boot's anyAvailable check (DISCOVERED is not counted as
+	// available), and wait for it before Shutdown so the mutation is ordered
+	// with the loop and cannot race the cancellation.
+	var once sync.Once
+	proceed := make(chan struct{})
+	discovered := make(chan struct{})
+	p.managerObserveHook = func() {
+		once.Do(func() {
+			<-proceed
+			p.setState(StateDiscovered, nil)
+			close(discovered)
+		})
+	}
+	bootSupervisor(t, s)
+	close(proceed)
+	select {
+	case <-discovered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manager loop did not run observe hook to set DISCOVERED")
+	}
 
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	if err := s.Shutdown(sctx); err != nil {
 		t.Fatalf("Shutdown with panicking teardown log: %v", err)
 	}
-	logs := logBuf.String()
-	if !strings.Contains(logs, "panic contained") ||
-		!strings.Contains(logs, `"plugin.manage"`) {
-		t.Fatalf("missing outer containment log for teardown panic:\n%s", logs)
+	if !handler.panicked() {
+		t.Fatal("teardown state transition did not trigger the injected panic")
 	}
+	// managerWG.Done is deferred before teardownOnExit in manage(), so it runs
+	// during panic unwinding and Shutdown returns before the safego.Recover
+	// wrapper logs "panic contained". Wait for that goroutine's log.
+	waitForCond(t, "outer containment log for teardown panic", 5*time.Second, func() bool {
+		logs := logBuf.String()
+		return strings.Contains(logs, "panic contained") &&
+			strings.Contains(logs, `"plugin.manage"`)
+	})
 }
