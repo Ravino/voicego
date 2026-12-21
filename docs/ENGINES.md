@@ -1,9 +1,10 @@
 # Engines (voicego v2)
 
-The four engines shipped with voicego v2, from the operator + Orca-user
-perspective. Each section names the install path, the build tag, the C/C++
-lib it links, the measured first-chunk distribution, the tier positioning,
-the voice catalog with known surprises, and the named limitations.
+The four engines shipped with voicego v2 plus the optional out-of-tree
+`newfon` engine, from the operator + Orca-user perspective. Each section
+names the install path, the build tag, the C/C++ lib it links, the measured
+first-chunk distribution, the tier positioning, the voice catalog with known
+surprises, and the named limitations.
 
 For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
 `doc.go`; the normative third-party contract is
@@ -290,7 +291,88 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 
 ---
 
-## 5. Tier comparison (at a glance)
+## 5. `newfon` — optional out-of-tree Russian engine (source-only in v2.5.0)
+
+- **Binary:** `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon` (per-user
+  installer; no Newfon binary ships in release artifacts in v2.5.0)
+- **Build tags:** default build is a pure-Go synthetic stub
+  (`!linux || !newfon || !cgo`); native backend is `linux && newfon && cgo`,
+  built from pinned upstream sources by `build.py`
+- **Links:** native bundle links only its bundled `librulexdb-newfon.so.2`
+  (Rulex + LMDB) and libc/libm/libpthread/libdl/librt/libgcc_s; no system TTS
+  library
+- **Source:** `cmd/voicego-engine-newfon/` (`README.md`, plugin code)
+- **Reference example config:** `cmd/voicego-engine-newfon/newfon.example.toml`
+- **Installer:** `cmd/voicego-engine-newfon/install-linux.sh` (per-user XDG,
+  no root, no service/audio actions)
+
+### Latency
+
+| Phase | Value | Source |
+|---|---|---|
+| Steady-state first-chunk (native end-to-end) | not measured | see resampler report |
+| Resampler-added first-chunk p99 at 96 kHz | ≤ 0.203 ms (stub), ≤ 0.182 ms (PCM stream) | `docs/reports/2026-12-21-perf-newfon-resampler.md` |
+| Filter-table warmup at engine creation | ~1.2–1.8 ms | `resample.go`/`engine.go`, resampler report |
+
+The Newfon core synthesizes at a fixed 10 kHz in 200-sample (20 ms)
+callbacks; the plugin resampler emits output as soon as 48 input samples of
+lookahead are available. Full native end-to-end first-chunk latency has not
+been benchmarked yet, so no tier comparison number is claimed here.
+
+### Tier positioning — optional Russian engine, opt-in
+
+Opt-in engine for Russian (`ru`) speech. v2.5.0 is **source-only**: build a
+native bundle with `build.py` or the installer, or use the default stub for
+contract/CI checks only — the stub reports
+`Newfon_core stub (synthetic tone; not for production speech)` and is not
+speech. A native build requires Linux, cgo, the pinned Newfon core/Rulex/LMDB
+sources and the `ru_RU.KOI8-R` locale (system or bundled). The per-user
+installer installs under XDG paths, backs up and rolls back changes, and
+never restarts services or plays audio. See
+[`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md)
+and ADR-0015.
+
+### Sample rate and voice catalog
+
+The Newfon core always synthesizes at **10000 Hz** mono S16LE. `sample_rate`
+in the engine config sets the emitted PCM rate from **8000 to 96000 Hz**
+(default 10000) and every catalog voice reports it. At 10000 Hz the resampler
+is an exact passthrough; at other rates a pure-Go streaming windowed-sinc
+polyphase resampler runs (96 taps, Kaiser β = 8.6, 512 phases, cutoff
+`0.45 * min(in, out) / in`, chunks ≤ 2048 frames, per-rate cached tables).
+If the output sink opens at a different rate it may resample again; align
+the sink rate with `sample_rate` when possible.
+
+Catalog: language `ru` (`Russian`), voices `newfon-male-1` (default),
+`newfon-female-1`, `newfon-male-2`, `newfon-female-2`. The engine supports
+SSIP rate, pitch, pitch range, volume, spelling and cancellation; volume is
+applied linearly before resampling. `supports_ssml` is false: markup is
+stripped, not interpreted. Rulex is optional: the plugin tries the system
+`ru_RU.KOI8-R` locale, then bundled locale candidates via a temporary
+`LOCPATH`; a missing locale/database logs one warning
+(`voicego-engine-newfon: Rulex disabled: ...`) and synthesis continues
+without it. The staged Rulex build applies
+`cmd/voicego-engine-newfon/patches/rulex-bounds.patch` and checks it with an
+ASan/UBSan harness (`rulex_ctest.sh`).
+
+### Known limitations
+
+- **Default build is a synthetic stub**, not speech; only a native bundle
+  (`linux && newfon && cgo`) produces real Russian speech.
+- **Source-only in v2.5.0** — no Newfon binaries, Rulex library, dictionary
+  or locale in release tarballs, `.deb` or Arch packages.
+- **Russian only.** No non-Russian NVDA frontends, no SSML marks or SSML
+  prosody (`SupportsIndexMarks = false`).
+- **Native end-to-end first-chunk latency is unmeasured**; only the resampler
+  cost and synthetic PCM-stream figures are available.
+- **No uninstall command** in `install-linux.sh`; rollback is manual from
+  the printed backup directory (`manifest.tsv`).
+- **Resampling is not the same as a sink rate match**: a sink at another rate
+  may convert a second time.
+
+---
+
+## 6. Tier comparison (at a glance)
 
 | Engine | Tier | Steady-state first-chunk | Cold-load on 1st SPEAK | Native rate | INDEX MARK | Pitch/Vol |
 |---|---|---|---|---|---|---|
@@ -298,13 +380,16 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 | `rhvoice` | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
 | `piper` | Quality (§13 carve-out, lazy) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
 | `espeak` (classic) | Legacy compat (off by default) | ~30–34 ms | none | 22050 Hz | yes | yes |
+| `newfon` (optional, source-only) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 
-(All numbers from per-run `TestReal_FirstChunkTiming_PerRun` logs on the
-owner's Debian 13 / i7-1355U, NOT best-of-N.)
+(All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run
+`TestReal_FirstChunkTiming_PerRun` logs on the owner's Debian 13 / i7-1355U,
+NOT best-of-N. `newfon` native end-to-end numbers are not yet measured; see
+its section.)
 
 ---
 
-## 6. Warmup behaviour
+## 7. Warmup behaviour
 
 Both rhvoice (~192 ms) and piper (~1.1 s) pay a cold-load on the FIRST
 SPEAK after spawn that is intrinsic to the engine. In the current tree the
@@ -324,7 +409,7 @@ Consequences:
 
 ---
 
-## 7. Cross-references
+## 8. Cross-references
 
 | Topic | File |
 |---|---|
@@ -339,4 +424,8 @@ Consequences:
 | Migration from Phase-1/2/3 | `docs/MIGRATION.md` |
 | Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/doc.go` |
 | Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/*.example.toml` |
+| Newfon plugin guide | [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md) |
+| Newfon example config | [`cmd/voicego-engine-newfon/newfon.example.toml`](../cmd/voicego-engine-newfon/newfon.example.toml) |
+| Newfon decision record | [`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md) |
+| Newfon resampler measurements | [`docs/reports/2026-12-21-perf-newfon-resampler.md`](reports/2026-12-21-perf-newfon-resampler.md) |
 | Per-run latency tests | each plugin's `backend_real_test.go::TestReal_FirstChunkTiming_PerRun` |

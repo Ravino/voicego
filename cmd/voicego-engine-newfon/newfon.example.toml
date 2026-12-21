@@ -1,8 +1,8 @@
 # VoiceGo passes this file to the plugin via [[engines.engine]].config.
 default_voice = "newfon-male-1"
-sample_rate = 10000               # 8000..16000 Hz before interpolation
-interpolation_multiplier = 1      # 1, 2 or 4
-interpolation_algorithm = "linear" # linear or hold
+# Output PCM rate in Hz, 8000..96000 (default 10000). The Newfon core always
+# synthesizes at 10 kHz; other rates are produced by band-limited resampling.
+sample_rate = 10000
 rate = 30                         # native duration factor 0..150; smaller is faster
 pitch = 50                        # 0..100; neutral SSIP pitch uses this value
 inflection = 50                   # 0..100; neutral SSIP pitch range uses this value
@@ -12,16 +12,25 @@ zero_count_min = 3                # 2..100
 legacy_rate_algorithm = true
 decimal_point = true
 decimal_comma = true
-use_rulex = true
-rulex_dictionary = "/usr/local/share/voicego/newfon/rulex.db"
+# Rulex pronunciation lookup is disabled by default so this example works
+# as-is without a database. To enable it, set use_rulex = true and replace
+# rulex_dictionary with the real database path (for example the bundled
+# rulex.db installed by install-linux.sh).
+use_rulex = false
+rulex_dictionary = "/PATH/TO/rulex.db"
 
 # These optional tables override the supplied Newfon defaults or add rules.
 [characters]
+# Keys are one lowercase character; values replace that character in text.
 # "@" = "собака"
 
 [single_characters]
+# Keys are one lowercase character; values are their spoken names.
 # "q" = "къю"
 
 [dictionary]
-# Custom pronunciations take precedence over Rulex. Stress follows the vowel.
+# Keys are one lowercase Russian word. Custom pronunciations take precedence
+# over Rulex. Mark stress with "+" (or a combining acute accent) after the
+# stressed vowel; an explicit stress mark in the input text takes precedence
+# over both the dictionary and Rulex.
 # "замок" = "за+мок"

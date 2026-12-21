@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+# newfon_ci.sh — optional native Newfon/Rulex CI lane (Linux, network + native tools).
+#
+# Runs the same checks as the optional `newfon-native` GitHub Actions job and
+# `make newfon-ci`; never part of `make gate`. No live daemon, audio device,
+# systemd unit or production path is touched; scratch state lives under
+# build/newfon-ci-work.* and is removed on exit, logs stay in NEWFON_CI_LOG_DIR.
+#
+# Steps:
+#   1. shellcheck (installer, this script, plugin contract script) when present;
+#      set NEWFON_CI_REQUIRE_SHELLCHECK=1 to make a missing shellcheck fatal;
+#   2. build.py unit tests (python3 -m unittest discover -s cmd/voicego-engine-newfon
+#      -p build_test.py; a path to unittest would treat the hyphenated directory
+#      name as a module and fail);
+#   3. installer contract tests (cmd/voicego-engine-newfon/install_contract_test.sh);
+#   4. native bundle build via build.py --out NEWFON_OUT --race --require-locale
+#      (auto-clones the pinned upstream sources unless NEWFON_SRC is given) and
+#      asserts the compiled bundled locale exists;
+#   5. Rulex ASan/UBSan harness (cmd/voicego-engine-newfon/rulex_ctest.sh);
+#   6. black-box voicego-plugin checks on the native plugin:
+#        - with the bundled rulex.db and bundled locale resolution (LOCPATH unset),
+#        - negative copy without locale/db: must pass with graceful warning;
+#   7. ldd/readelf assertions: librulexdb-newfon.so.2 resolves inside the bundle,
+#      no TTS libraries, no unexpected system DT_NEEDED entries, $ORIGIN RPATH;
+#   8. voicegod invariant: `go list -deps ./cmd/voicegod` has no newfon package,
+#      and the built voicegod links no TTS library;
+#   9. real installer end-to-end in a scratch HOME/XDG with real voicegod -lint
+#      and voicego-plugin check, then plugin check + lint on the installed files.
+#
+# Environment:
+#   GO                        go command (default: go)
+#   PYTHON                    python3 command (default: python3)
+#   NEWFON_OUT                bundle output dir (default: <repo>/build/newfon-bundle;
+#                             must be absent or empty when build.py starts)
+#   NEWFON_SRC                optional pinned local Newfon checkout for build.py
+#   NEWFON_WORK_DIR           optional persistent build.py work directory
+#   NEWFON_CI_LOG_DIR         log directory (default: <repo>/build/newfon-ci-logs)
+#   NEWFON_CI_REQUIRE_SHELLCHECK  1 = fail when shellcheck is absent
+#
+# Exit codes: 0 all checks passed, 1 a check failed, 2 usage error.
+set -Eeuo pipefail
+umask 022
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${HERE}/.." && pwd)"
+GO_BIN="${GO:-go}"
+PYTHON_BIN="${PYTHON:-python3}"
+
+usage() {
+    printf 'usage: %s (no arguments; configure via environment)\n' "$0" >&2
+}
+
+if [ "$#" -gt 0 ]; then
+    usage
+    exit 2
+fi
+
+die() {
+    printf 'newfon-ci: error: %s\n' "$*" >&2
+    exit 1
+}
+
+abs_repo_path() {
+    case "$1" in
+        "") printf '' ;;
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "${REPO}" "$1" ;;
+    esac
+}
+
+OUT_DIR="$(abs_repo_path "${NEWFON_OUT:-build/newfon-bundle}")"
+LOG_DIR="$(abs_repo_path "${NEWFON_CI_LOG_DIR:-build/newfon-ci-logs}")"
+NEWFON_SRC_IN="${NEWFON_SRC:-}"
+if [ -n "${NEWFON_SRC_IN}" ]; then
+    NEWFON_SRC_IN="$(abs_repo_path "${NEWFON_SRC_IN}")"
+fi
+NEWFON_WORK_DIR_IN="${NEWFON_WORK_DIR:-}"
+if [ -n "${NEWFON_WORK_DIR_IN}" ]; then
+    NEWFON_WORK_DIR_IN="$(abs_repo_path "${NEWFON_WORK_DIR_IN}")"
+fi
+
+mkdir -p "${REPO}/build" "${LOG_DIR}"
+WORK_DIR="$(mktemp -d "${REPO}/build/newfon-ci-work.XXXXXX")"
+
+cleanup() {
+    local rc=$?
+    if [ -n "${WORK_DIR:-}" ] && [ -d "${WORK_DIR}" ]; then
+        rm -rf -- "${WORK_DIR}"
+    fi
+    exit "${rc}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+cd "${REPO}" || die "cannot enter repository root ${REPO}"
+
+for required in \
+    cmd/voicego-engine-newfon/install-linux.sh \
+    cmd/voicego-engine-newfon/build.py \
+    cmd/voicego-engine-newfon/build_test.py \
+    cmd/voicego-engine-newfon/rulex_ctest.sh \
+    cmd/voicego-engine-newfon/install_contract_test.sh; do
+    if [ ! -f "${REPO}/${required}" ]; then
+        die "missing required file: ${required}"
+    fi
+done
+
+require_tool() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        die "required tool not found on PATH: $1"
+    fi
+}
+
+require_tool "${PYTHON_BIN}"
+require_tool "${GO_BIN}"
+require_tool gcc
+require_tool ar
+require_tool git
+require_tool ldd
+require_tool readelf
+
+if [ -e "${OUT_DIR}" ]; then
+    if [ ! -d "${OUT_DIR}" ]; then
+        die "NEWFON_OUT exists and is not a directory: ${OUT_DIR}"
+    fi
+    if [ -n "$(find "${OUT_DIR}" -mindepth 1 -print -quit)" ]; then
+        die "NEWFON_OUT must be absent or empty: ${OUT_DIR} (remove it or set NEWFON_OUT)"
+    fi
+fi
+
+run_step() {
+    local name="$1"
+    shift
+    printf '== newfon-ci: %s ==\n' "${name}"
+    "$@" 2>&1 | tee "${LOG_DIR}/${name}.log"
+}
+
+shellcheck_step() {
+    local files=(
+        cmd/voicego-engine-newfon/install-linux.sh
+        scripts/newfon_ci.sh
+        scripts/plugin_contract_check.sh
+    )
+    if command -v shellcheck >/dev/null 2>&1; then
+        echo "shellcheck -x ${files[*]}"
+        shellcheck -x "${files[@]}"
+        echo "OK: shellcheck clean"
+        return 0
+    fi
+    if [ "${NEWFON_CI_REQUIRE_SHELLCHECK:-0}" = "1" ]; then
+        echo "FAIL: shellcheck is required but not found on PATH" >&2
+        return 1
+    fi
+    echo "SKIP: shellcheck not found on PATH (set NEWFON_CI_REQUIRE_SHELLCHECK=1 to require it)"
+}
+
+manifest_check() {
+    local manifest="$1"
+    "${PYTHON_BIN}" - "${manifest}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("manifest.json root is not a JSON object")
+print(f"OK: manifest.json parsed ({len(data)} top-level keys)")
+PY
+}
+
+locale_check() {
+    local locale_dir="$1"
+    local charmap
+    charmap="$(LC_ALL=ru_RU.KOI8-R LOCPATH="${locale_dir}" locale charmap)"
+    printf 'bundled locale charmap: %s\n' "${charmap}"
+    if [ "${charmap}" != "KOI8-R" ]; then
+        echo "FAIL: bundled locale charmap is not KOI8-R" >&2
+        return 1
+    fi
+    echo "OK: bundled ru_RU.KOI8-R locale loads through LOCPATH"
+}
+
+make_plugin_configs() {
+    local example="$1"
+    local database="$2"
+    local check_cfg="$3"
+    local negative_cfg="$4"
+    local missing_db="$5"
+    "${PYTHON_BIN}" - "${example}" "${database}" "${check_cfg}" "${negative_cfg}" "${missing_db}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+example = pathlib.Path(sys.argv[1])
+database = sys.argv[2]
+check_cfg = pathlib.Path(sys.argv[3])
+negative_cfg = pathlib.Path(sys.argv[4])
+missing_db = sys.argv[5]
+text = example.read_text(encoding="utf-8")
+
+def quoted(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+def with_rulex_enabled(content: str) -> str:
+    pattern = r"(?m)^([ \t]*use_rulex[ \t]*=[ \t]*).*$"
+    replaced, count = re.subn(pattern, lambda m: m.group(1) + "true", content, count=1)
+    if count != 1:
+        raise SystemExit("newfon.example.toml has no use_rulex assignment")
+    return replaced
+
+def with_database(value: str) -> str:
+    pattern = r"(?m)^([ \t]*rulex_dictionary[ \t]*=[ \t]*).*$"
+    replaced, count = re.subn(pattern, lambda m: m.group(1) + quoted(value), text, count=1)
+    if count != 1:
+        raise SystemExit("newfon.example.toml has no rulex_dictionary assignment")
+    return with_rulex_enabled(replaced)
+
+check_cfg.write_text(with_database(database), encoding="utf-8")
+negative_cfg.write_text(with_database(missing_db), encoding="utf-8")
+print(f"wrote plugin configs: {check_cfg}, {negative_cfg}")
+PY
+}
+
+go_list_check() {
+    local deps
+    echo "== voicegod dependency graph (go list -deps) =="
+    deps="$("${GO_BIN}" list -deps ./cmd/voicegod)" || return 1
+    if printf '%s\n' "${deps}" | grep -q 'voicego/cmd/voicego-engine-newfon'; then
+        echo "FAIL: voicegod imports voicego/cmd/voicego-engine-newfon" >&2
+        return 1
+    fi
+    if printf '%s\n' "${deps}" | grep -qi 'newfon'; then
+        echo "FAIL: voicegod dependency graph mentions newfon" >&2
+        return 1
+    fi
+    echo "OK: voicegod dependency graph contains no newfon package"
+}
+
+voicegod_linkage_check() {
+    local binary="$1"
+    local ldd_out
+    echo "== voicegod ldd =="
+    if ldd_out="$(ldd "${binary}" 2>&1)"; then
+        printf '%s\n' "${ldd_out}"
+        if printf '%s\n' "${ldd_out}" | grep -q 'not found'; then
+            echo "FAIL: unresolved shared library in voicegod" >&2
+            return 1
+        fi
+        if printf '%s\n' "${ldd_out}" | grep -qE 'libespeak|libespeak-ng|librhvoice|sherpa|onnxruntime'; then
+            echo "FAIL: voicegod links a TTS library" >&2
+            return 1
+        fi
+        echo "OK: voicegod links no TTS library"
+        return 0
+    fi
+    printf '%s\n' "${ldd_out}"
+    case "${ldd_out}" in
+        *"not a dynamic executable"*|*"not a dynamic object"*)
+            echo "OK: voicegod is statically linked (no dynamic TTS dependency)"
+            return 0
+            ;;
+    esac
+    echo "FAIL: ldd failed on voicegod" >&2
+    return 1
+}
+
+bundle_linkage_check() {
+    local plugin="$1"
+    local bundle="$2"
+    local ldd_out resolved expected needed lib
+    echo "== native plugin ldd/readelf =="
+    ldd_out="$(ldd "${plugin}")" || {
+        printf '%s\n' "${ldd_out}"
+        echo "FAIL: ldd failed on ${plugin}" >&2
+        return 1
+    }
+    printf '%s\n' "${ldd_out}"
+    if printf '%s\n' "${ldd_out}" | grep -q 'not found'; then
+        echo "FAIL: unresolved shared library in native plugin" >&2
+        return 1
+    fi
+    resolved="$(printf '%s\n' "${ldd_out}" | awk '/librulexdb-newfon\.so\.2[[:space:]]*=>/ {print $3; exit}')"
+    expected="$(readlink -f "${bundle}/librulexdb-newfon.so.2")"
+    if [ -z "${resolved}" ]; then
+        echo "FAIL: ldd did not resolve librulexdb-newfon.so.2" >&2
+        return 1
+    fi
+    if [ "$(readlink -f "${resolved}")" != "${expected}" ]; then
+        echo "FAIL: librulexdb-newfon.so.2 resolved outside bundle: ${resolved}" >&2
+        return 1
+    fi
+    echo "OK: librulexdb-newfon.so.2 resolves inside bundle: ${resolved}"
+
+    needed="$(readelf -d "${plugin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+    if [ -z "${needed}" ]; then
+        echo "FAIL: readelf found no DT_NEEDED entries in native plugin" >&2
+        return 1
+    fi
+    printf 'DT_NEEDED:\n'
+    printf '%s\n' "${needed}" | sed 's/^/  /'
+    if printf '%s\n' "${needed}" | grep -qE 'libespeak|libespeak-ng|librhvoice|sherpa|onnxruntime'; then
+        echo "FAIL: native plugin links a TTS library" >&2
+        return 1
+    fi
+    while IFS= read -r lib; do
+        [ -n "${lib}" ] || continue
+        case "${lib}" in
+            librulexdb-newfon.so.2|libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libgcc_s.so.*)
+                ;;
+            *)
+                echo "FAIL: unexpected DT_NEEDED dependency in native plugin: ${lib}" >&2
+                return 1
+                ;;
+        esac
+    done <<< "${needed}"
+    if ! readelf -d "${plugin}" | grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN'; then
+        echo "FAIL: native plugin lacks an \$ORIGIN RPATH/RUNPATH" >&2
+        return 1
+    fi
+    echo "OK: native plugin depends only on allowed system libraries and bundled Rulex"
+}
+
+run_step shellcheck shellcheck_step
+run_step build-unittest "${PYTHON_BIN}" -m unittest discover -v \
+    -s cmd/voicego-engine-newfon -p build_test.py
+run_step install-contract bash cmd/voicego-engine-newfon/install_contract_test.sh
+
+build_args=(--out "${OUT_DIR}" --race --require-locale)
+if [ -n "${NEWFON_SRC_IN}" ]; then
+    build_args+=(--newfon "${NEWFON_SRC_IN}")
+fi
+if [ -n "${NEWFON_WORK_DIR_IN}" ]; then
+    build_args+=(--work-dir "${NEWFON_WORK_DIR_IN}")
+fi
+run_step native-build "${PYTHON_BIN}" cmd/voicego-engine-newfon/build.py "${build_args[@]}"
+if [ -n "${NEWFON_SRC_IN}" ]; then
+    # Reuse the same local checkout for the sanitizer harness instead of
+    # letting rulex_ctest.sh fetch or reuse an unrelated staged tree.
+    run_step rulex-ctest env NEWFON_SRC="${NEWFON_SRC_IN}" \
+        bash cmd/voicego-engine-newfon/rulex_ctest.sh
+else
+    run_step rulex-ctest bash cmd/voicego-engine-newfon/rulex_ctest.sh
+fi
+
+BUNDLE_DIR="$(cd "${OUT_DIR}" && pwd -P)"
+PLUGIN_BIN="${BUNDLE_DIR}/voicego-engine-newfon"
+for required in voicego-engine-newfon librulexdb-newfon.so.2 rulex.db newfon.example.toml manifest.json; do
+    if [ ! -f "${BUNDLE_DIR}/${required}" ]; then
+        die "bundle is missing ${required}: ${BUNDLE_DIR}"
+    fi
+done
+if [ ! -x "${PLUGIN_BIN}" ]; then
+    die "bundle plugin is not executable: ${PLUGIN_BIN}"
+fi
+if [ ! -d "${BUNDLE_DIR}/locale/ru_RU.KOI8-R" ] || \
+   [ -z "$(find "${BUNDLE_DIR}/locale/ru_RU.KOI8-R" -type f -print -quit)" ]; then
+    die "bundle has no compiled ru_RU.KOI8-R locale under ${BUNDLE_DIR}/locale"
+fi
+
+run_step manifest-check manifest_check "${BUNDLE_DIR}/manifest.json"
+run_step locale-check locale_check "${BUNDLE_DIR}/locale"
+
+run_step build-voicego-plugin "${GO_BIN}" build -o "${WORK_DIR}/voicego-plugin" ./cmd/voicego-plugin
+run_step build-voicegod "${GO_BIN}" build -o "${WORK_DIR}/voicegod" ./cmd/voicegod
+run_step go-list-invariant go_list_check
+run_step voicegod-linkage voicegod_linkage_check "${WORK_DIR}/voicegod"
+run_step bundle-linkage bundle_linkage_check "${PLUGIN_BIN}" "${BUNDLE_DIR}"
+
+CHECK_CFG="${WORK_DIR}/newfon-check.toml"
+NEG_CFG="${WORK_DIR}/newfon-negative.toml"
+run_step plugin-configs make_plugin_configs \
+    "${BUNDLE_DIR}/newfon.example.toml" \
+    "${BUNDLE_DIR}/rulex.db" \
+    "${CHECK_CFG}" \
+    "${NEG_CFG}" \
+    "${WORK_DIR}/missing-rulex.db"
+
+NEG_DIR="${WORK_DIR}/no-rulex"
+mkdir -p "${NEG_DIR}"
+cp "${PLUGIN_BIN}" "${BUNDLE_DIR}/librulexdb-newfon.so.2" "${NEG_DIR}/"
+NEG_PLUGIN="${NEG_DIR}/voicego-engine-newfon"
+
+run_step plugin-check-bundled env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    VOICEGO_PLUGIN_CONFIG="${CHECK_CFG}" \
+    "${WORK_DIR}/voicego-plugin" check "${PLUGIN_BIN}" --config "${CHECK_CFG}"
+run_step plugin-check-negative env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    VOICEGO_PLUGIN_CONFIG="${NEG_CFG}" \
+    "${WORK_DIR}/voicego-plugin" check "${NEG_PLUGIN}" --config "${NEG_CFG}"
+
+REAL_HOME="${WORK_DIR}/install-home"
+SEED="${WORK_DIR}/install-seed.toml"
+OUTPUT_CONF="${REAL_HOME}/.config/voicego/outputs/null.toml"
+mkdir -p "${REAL_HOME}"
+"${PYTHON_BIN}" - "${SEED}" "${WORK_DIR}/voicego.sock" "${OUTPUT_CONF}" <<'PY'
+import json
+import pathlib
+import sys
+
+seed = pathlib.Path(sys.argv[1])
+sock = json.dumps(sys.argv[2], ensure_ascii=False)
+output_conf = pathlib.Path(sys.argv[3])
+output_conf.parent.mkdir(parents=True, exist_ok=True)
+output_conf.write_text('name = "null"\n', encoding="utf-8")
+# config.Validate resolves [defaults].output_module against loaded
+# [[include.output]] entries even during -lint (sinks are not opened).
+output_path = json.dumps(output_conf.as_posix(), ensure_ascii=False)
+seed.write_text(f"""[server]
+log_level = "warn"
+
+[transports.unix]
+enabled = true
+path = {sock}
+mtls_enabled = false
+
+[defaults]
+engine = "newfon"
+language = "ru"
+voice = "newfon-male-1"
+output_module = "null"
+
+[[include.output]]
+path = {output_path}
+""", encoding="utf-8")
+PY
+
+PYTHON_DIR="$(dirname "$(command -v "${PYTHON_BIN}")")"
+SAFE_PATH="${PYTHON_DIR}:/usr/bin:/bin"
+run_step install-e2e env -u LOCPATH -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
+    -u XDG_CACHE_HOME -u XDG_STATE_HOME -u VOICEGO_PLUGIN_CONFIG \
+    HOME="${REAL_HOME}" PATH="${SAFE_PATH}" \
+    bash cmd/voicego-engine-newfon/install-linux.sh \
+        --bundle "${BUNDLE_DIR}" \
+        --from-config "${SEED}" \
+        --voicegod "${WORK_DIR}/voicegod" \
+        --voicego-plugin "${WORK_DIR}/voicego-plugin"
+
+INSTALLED_PLUGIN="${REAL_HOME}/.local/share/voicego/plugins/voicego-engine-newfon"
+INSTALLED_ENGINE="${REAL_HOME}/.config/voicego/engines/newfon.toml"
+INSTALLED_ROOT="${REAL_HOME}/.config/voicego/voicego.toml"
+if [ ! -x "${INSTALLED_PLUGIN}" ]; then
+    die "installed plugin missing: ${INSTALLED_PLUGIN}"
+fi
+if [ ! -f "${INSTALLED_ENGINE}" ] || [ ! -f "${INSTALLED_ROOT}" ]; then
+    die "installed engine or root config missing under ${REAL_HOME}"
+fi
+
+run_step installed-plugin-check env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    -u VOICEGO_PLUGIN_CONFIG -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
+    -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+    HOME="${REAL_HOME}" \
+    "${WORK_DIR}/voicego-plugin" check "${INSTALLED_PLUGIN}" --config "${INSTALLED_ENGINE}"
+run_step installed-lint env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    -u VOICEGO_PLUGIN_CONFIG -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
+    -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+    HOME="${REAL_HOME}" \
+    "${WORK_DIR}/voicegod" -lint -config "${INSTALLED_ROOT}"
+
+echo "newfon-ci: all checks passed"

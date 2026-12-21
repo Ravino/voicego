@@ -12,6 +12,11 @@
 #   plugin-contract     make plugin-contract: public import boundary, enginetest/
 #                       CLI/lint tests, nested examples/external-engine module
 #                       offline (GOPROXY=off), voicego-plugin check smoke
+#   newfon-native       optional Newfon/Rulex native lane via scripts/newfon_ci.sh:
+#                       pinned upstream build, native tests, Rulex ASan harness,
+#                       plugin checks (bundled and graceful negative), installer
+#                       contract + scratch-HOME install, ldd/readelf and voicegod
+#                       dependency/linkage invariants (network required)
 #   ctest               native prerequisites via apt, strict C callback tests,
 #                       plus `make verify-ldd` linkage-invariant proof (downloads
 #                       the sherpa-onnx module explicitly for piper_real)
@@ -37,6 +42,9 @@
 #   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
+#   newfon-native:       gcc binutils python3 git locales libc6-dev shellcheck
+#                        (build.py clones the pinned Newfon/Rulex sources and
+#                        builds them; logs are uploaded as build/newfon-ci-logs)
 name: ci
 
 on:
@@ -138,6 +146,36 @@ jobs:
         run: go mod download
       - name: Plugin contract (boundary, enginetest, external module, CLI)
         run: make plugin-contract
+
+  newfon-native:
+    name: newfon native
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The lane runs shellcheck on the installer and CI scripts explicitly.
+      NEWFON_CI_REQUIRE_SHELLCHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc binutils python3 git locales libc6-dev shellcheck
+      - name: Download Go modules
+        run: go mod download
+      - name: Native Newfon/Rulex lane
+        run: bash scripts/newfon_ci.sh
+      - name: Upload newfon CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-newfon-ci-logs
+          path: build/newfon-ci-logs/
+          if-no-files-found: ignore
 
   ctest:
     name: ctest (native)

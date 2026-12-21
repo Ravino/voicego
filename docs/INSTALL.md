@@ -252,7 +252,8 @@ speech-dispatcher on the same socket path. Prevent that (see §7):
 
 All four engines ship **enabled** in `configs/release/voicego.toml`
 (`/etc/voicego/voicego.toml`, or `~/.config/voicego/voicego.toml` for a
-per-user install):
+per-user install). The optional `newfon` engine is not shipped by default; see
+[Newfon (optional)](#newfon-optional) below.
 
 | Engine | Load | Default config | Runtime needs (Debian/Ubuntu packages) | Notes |
 |---|---|---|---|---|
@@ -421,6 +422,43 @@ provide `/usr/bin/voicego-plugin`, the plugin docs under
 `/usr/share/doc/voicego/`, the example sources under
 `/usr/share/doc/voicego/examples/`, and the attached
 `voicego-<artifact_version>-src.tar.gz` source snapshot.
+
+### Newfon (optional)
+
+`newfon` is an optional out-of-tree Russian (`ru`) engine, **source-only** in
+v2.5.0: release tarballs, `.deb` and Arch packages do not include Newfon
+binaries, the Rulex library, `rulex.db` or its locale. To use it, build a
+native bundle from the source tree (or source snapshot) and install it for
+the current user:
+
+```bash
+# build from pinned upstream sources and install (no root, XDG paths only)
+bash cmd/voicego-engine-newfon/install-linux.sh
+# or preview the planned actions without writing anything
+bash cmd/voicego-engine-newfon/install-linux.sh --dry-run
+```
+
+The installer writes the plugin and `librulexdb-newfon.so.2` into
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`, puts `rulex.db`,
+licenses and the bundled locale under `.../voicego/newfon`, generates
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml`, and appends one
+`enabled = true` `newfon` stanza to your user `voicego.toml` (existing
+configs are left untouched; changes are backed up under
+`$XDG_STATE_HOME/voicego/backups/` and rolled back on failure). It never
+starts, stops or reloads services or plays audio; restart your voicego user
+service yourself. There is no uninstall command — roll back manually from
+the printed backup manifest.
+
+The Newfon core is fixed at 10 kHz; `sample_rate` in the engine config emits
+PCM at 8000–96000 Hz (default 10000). A sink at another rate may resample
+again. The default `go build` of the plugin is a synthetic stub ("not for
+production speech"); only the `newfon`/cgo Linux build produces real speech.
+Rulex lookup is optional and degrades with a warning if the database or the
+`ru_RU.KOI8-R` locale is unavailable. Build flags, bundle layout, installer
+options, Rulex fallback and troubleshooting are documented in
+[`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md);
+the design record is ADR-0015
+([`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md)).
 
 ---
 

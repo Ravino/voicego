@@ -1,19 +1,17 @@
-//go:build linux && newfon && cgo
-
 package main
 
 import (
 	"context"
-	"encoding/xml"
-	"io"
+	"fmt"
 	"strings"
 	"sync"
+	"time"
 
-	"golang.org/x/text/encoding/charmap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	enginev1 "voicego/pkg/api/engine/v1"
+	"voicego/pkg/api/ssml"
 	apitypes "voicego/pkg/api/types"
 	enginesdk "voicego/pkg/sdk/engine"
 )
@@ -22,6 +20,11 @@ const (
 	engineName   = "newfon"
 	languageCode = "ru"
 	pcmFormat    = enginev1.PCMFormat_PCM_S16LE
+
+	// backendShutdownTimeout bounds backend resource cleanup once in-flight
+	// work has drained. It is independent of any single Shutdown caller's
+	// context so a short deadline cannot permanently skip cleanup.
+	backendShutdownTimeout = 5 * time.Second
 )
 
 // Ordered as in newfon_core.h. These IDs are part of the advertised catalog.
@@ -34,18 +37,69 @@ var voices = [...]struct{ name, gender string }{
 
 type newfon struct {
 	cfg    config
-	rulex  *rulexDictionary
 	mu     sync.Mutex
 	active map[string]context.CancelFunc
+	closed bool
+
+	inFlight sync.WaitGroup
+
+	backendOnce sync.Once
+	backend     backend
+
+	shutdownStart sync.Once
+	shutdownDone  chan struct{}
+	shutdownErr   error
 }
 
 var _ enginesdk.Engine = (*newfon)(nil)
 
+// newEngine snapshots cfg, constructs the build-selected backend and warms the
+// resampler table at startup.
+func newEngine(cfg config) *newfon {
+	snapshot := cloneConfig(cfg)
+	eng := &newfon{
+		cfg:     snapshot,
+		backend: newBackend(snapshot),
+		active:  make(map[string]context.CancelFunc),
+	}
+	warmResampler(coreSampleRate, snapshot.outputRate())
+	return eng
+}
+
+func cloneStringMap(source map[string]string) map[string]string {
+	if source == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(source))
+	for key, value := range source {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func cloneConfig(cfg config) config {
+	cloned := cfg
+	cloned.Characters = cloneStringMap(cfg.Characters)
+	cloned.SingleCharacters = cloneStringMap(cfg.SingleCharacters)
+	cloned.Dictionary = cloneStringMap(cfg.Dictionary)
+	return cloned
+}
+
+func (e *newfon) getBackend() backend {
+	e.backendOnce.Do(func() {
+		if e.backend == nil {
+			e.backend = newBackend(e.cfg)
+		}
+	})
+	return e.backend
+}
+
 func (e *newfon) Info(context.Context) (*enginev1.EngineInfo, error) {
+	b := e.getBackend()
 	return &enginev1.EngineInfo{
 		Name:            engineName,
-		PluginVersion:   "0.2.0",
-		LibraryVersion:  "Newfon_core a1ea7e1",
+		PluginVersion:   "0.3.0",
+		LibraryVersion:  b.libraryVersion(),
 		DefaultFormat:   pcmFormat,
 		DefaultVoice:    e.cfg.DefaultVoice,
 		DefaultLanguage: languageCode,
@@ -53,8 +107,9 @@ func (e *newfon) Info(context.Context) (*enginev1.EngineInfo, error) {
 			SupportsCancel:     true,
 			SupportsPitchRange: true,
 			SupportsSpelling:   true,
-			ReentrantSynthesis: true, // Newfon allocates its synthesis state per transfer.
+			ReentrantSynthesis: b.reentrant(),
 			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+			SupportsSsml:       false,
 		},
 	}, nil
 }
@@ -107,6 +162,38 @@ func (e *newfon) Validate(_ context.Context, req *enginev1.ValidateRequest) (*en
 	return result, nil
 }
 
+func (e *newfon) beginUtterance(ctx context.Context, id string) (context.Context, context.CancelFunc, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, nil, status.Error(codes.FailedPrecondition, "Newfon engine is shut down")
+	}
+	if id != "" {
+		if _, exists := e.active[id]; exists {
+			return nil, nil, status.Error(codes.AlreadyExists, "Newfon utterance ID is already active")
+		}
+	}
+	child, cancel := context.WithCancel(ctx)
+	if id != "" {
+		if e.active == nil {
+			e.active = make(map[string]context.CancelFunc)
+		}
+		e.active[id] = cancel
+	}
+	e.inFlight.Add(1)
+	return child, cancel, nil
+}
+
+func (e *newfon) finishUtterance(id string, cancel context.CancelFunc) {
+	cancel()
+	if id != "" {
+		e.mu.Lock()
+		delete(e.active, id)
+		e.mu.Unlock()
+	}
+	e.inFlight.Done()
+}
+
 func (e *newfon) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error {
 	name := req.GetVoice()
 	if name == "" {
@@ -118,39 +205,71 @@ func (e *newfon) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sin
 	}
 	text := req.GetText()
 	if req.GetSsml() {
-		// Some SSIP clients keep SSML_MODE on when changing engines. Read the
-		// textual content and leave SSML-specific events and prosody unsupported.
-		plain, err := speechText(text)
-		if err != nil {
-			return status.Error(codes.InvalidArgument, "malformed SSML")
+		// SupportsSsml is false; if a direct caller still sets ssml=true,
+		// strip markup exactly like the host does.
+		text = ssml.Strip(text)
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return status.Error(codes.FailedPrecondition, "Newfon engine is shut down")
 		}
-		text = plain
+		return nil
 	}
 	id := req.GetUtteranceId()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if id != "" {
-		e.mu.Lock()
-		if _, present := e.active[id]; present {
-			e.mu.Unlock()
-			return status.Error(codes.AlreadyExists, "Newfon utterance ID is already active")
-		}
-		if e.active == nil {
-			e.active = make(map[string]context.CancelFunc)
-		}
-		e.active[id] = cancel
-		e.mu.Unlock()
-		defer func() {
-			e.mu.Lock()
-			delete(e.active, id)
-			e.mu.Unlock()
-		}()
-	}
-	prepared, err := e.prepare(ctx, text, req.GetSpelling() || req.GetKind() == enginev1.UtteranceKind_UTTERANCE_KIND_CHAR)
+	childCtx, cancel, err := e.beginUtterance(ctx, id)
 	if err != nil {
 		return err
 	}
-	return synthesizeNative(ctx, encodeText(prepared), voice, e.cfg, req, sink)
+	defer e.finishUtterance(id, cancel)
+	if err := childCtx.Err(); err != nil {
+		return err
+	}
+	spell := req.GetSpelling() || req.GetKind() == enginev1.UtteranceKind_UTTERANCE_KIND_CHAR
+	var processed string
+	if spell {
+		processed = spellingText(text, e.cfg)
+	} else {
+		processed = processText(text, e.cfg)
+	}
+	lookup := func(_ context.Context, word string) (string, bool, error) {
+		return e.getBackend().lookup(childCtx, word)
+	}
+	var segments [][]byte
+	for _, chunk := range sourceSegments(processed) {
+		if err := childCtx.Err(); err != nil {
+			return err
+		}
+		encoded, err := encodeChunk(chunk, e.cfg, lookup)
+		if err != nil {
+			return err
+		}
+		if len(encoded) > 0 {
+			segments = append(segments, encoded)
+		}
+	}
+	if len(segments) == 0 {
+		return nil
+	}
+	if err := childCtx.Err(); err != nil {
+		return err
+	}
+	stream, err := newPCMStream(childCtx, sink, e.cfg.outputRate(), req.GetVolume())
+	if err != nil {
+		return status.Errorf(codes.Internal, "Newfon resampler: %v", err)
+	}
+	if err := e.getBackend().synthesize(childCtx, e.cfg, voice, segments, req, stream); err != nil {
+		return err
+	}
+	if err := childCtx.Err(); err != nil {
+		return err
+	}
+	// Flush the resampler tail only after natural completion; cancellation or
+	// sink/backend errors must not emit a padded tail.
+	return stream.flush()
 }
 
 func (e *newfon) Cancel(_ context.Context, id string) (bool, error) {
@@ -166,54 +285,43 @@ func (e *newfon) Cancel(_ context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-func (e *newfon) Shutdown(context.Context) error {
-	if e.rulex != nil {
-		return e.rulex.close()
-	}
-	return nil
-}
-
-func speechText(markup string) (string, error) {
-	decoder := xml.NewDecoder(strings.NewReader(markup))
-	var text strings.Builder
-	for {
-		token, err := decoder.Token()
-		if err == io.EOF {
-			return text.String(), nil
-		}
-		if err != nil {
-			return "", err
-		}
-		switch token := token.(type) {
-		case xml.CharData:
-			text.Write(token)
-		case xml.EndElement:
-			if token.Name.Local == "p" || token.Name.Local == "s" {
-				text.WriteByte('\n')
+func (e *newfon) Shutdown(ctx context.Context) error {
+	e.shutdownStart.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		cancels := make([]context.CancelFunc, 0, len(e.active))
+		for id, cancel := range e.active {
+			if cancel != nil {
+				cancels = append(cancels, cancel)
+				e.active[id] = nil
 			}
 		}
-	}
-}
-
-func encodeText(text string) string {
-	var encoded strings.Builder
-	encoded.Grow(len(text))
-	for _, r := range text {
-		switch r {
-		case '\t', '\x00':
-			r = ' '
-		case '–', '—', '−':
-			r = '-'
-		case '…':
-			encoded.WriteString("...")
-			continue
+		e.mu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
 		}
-		b, ok := charmap.KOI8R.EncodeRune(r)
-		if !ok || (b >= 0x80 && b < 0xc0 && r != 'ё' && r != 'Ё') {
-			// Use a separator so unrepresentable symbols cannot join adjacent words.
-			b = ' '
-		}
-		encoded.WriteByte(b)
+		done := make(chan struct{})
+		e.shutdownDone = done
+		// Drain in-flight work and then release backend resources once, even
+		// if the caller's deadline expires first. Callers wait for done only
+		// within their own context; later calls observe the stored result.
+		go func() {
+			defer close(done)
+			e.inFlight.Wait()
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), backendShutdownTimeout)
+			defer cancel()
+			e.shutdownErr = e.getBackend().shutdown(cleanupCtx)
+		}()
+	})
+	select {
+	case <-e.shutdownDone:
+		return e.shutdownErr
+	default:
 	}
-	return encoded.String()
+	select {
+	case <-e.shutdownDone:
+		return e.shutdownErr
+	case <-ctx.Done():
+		return fmt.Errorf("newfon shutdown: %w", ctx.Err())
+	}
 }

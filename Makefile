@@ -41,6 +41,19 @@ VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
 # Scratch dir for plugin-contract (external example binary + voicego-plugin CLI).
 PLUGIN_CONTRACT_OUT ?= $(CURDIR)/build/plugin-contract
 
+# Optional native Newfon/Rulex targets (NOT part of `make build`, `make test`
+# or `make gate`; require Linux, network, gcc/binutils/python3/git/locales and
+# Go). cmd/voicego-engine-newfon/build.py owns the pinned upstream revisions
+# and bundle layout; these variables only select local paths/flags. NEWFON_OUT
+# and NEWFON_TEST_OUT must be absent or empty when build.py starts.
+NEWFON_OUT         ?= $(CURDIR)/build/newfon-bundle
+NEWFON_TEST_OUT    ?= $(CURDIR)/build/newfon-test-bundle
+NEWFON_SRC         ?=
+NEWFON_WORK_DIR    ?=
+NEWFON_FLAGS       ?=
+NEWFON_TEST_FLAGS  ?= --race
+NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
+
 # Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
 # that is removed on exit. The runtime test harnesses build stub plugins with
 # os.MkdirTemp("", "voicego*-bin-") and never delete them; this stops the
@@ -112,7 +125,8 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         engine-rhvoice engine-rhvoice-real install-engine-rhvoice \
         engine-piper engine-piper-real install-engine-piper \
         voicegod-real install-voicegod install \
-        verify-ldd clean-test-tmp clean
+        verify-ldd clean-test-tmp clean \
+        newfon-bundle newfon-test newfon-install-test newfon-ci
 
 all: build
 
@@ -367,6 +381,52 @@ systemd-units:
 plugin-contract:
 	@GO="$(GO)" PLUGIN_CONTRACT_OUT="$(PLUGIN_CONTRACT_OUT)" \
 	    $(HERMETIC_RUN) "$(CURDIR)/scripts/plugin_contract_check.sh"
+
+## newfon-bundle: optional native Linux Newfon/Rulex bundle (NOT in gate).
+## Runs cmd/voicego-engine-newfon/build.py: clones the pinned upstream
+## Newfon/Rulex/LMDB sources automatically unless NEWFON_SRC points at an
+## existing checkout, applies tracked patches, builds the locale, Rulex
+## library and Go plugin, runs native tests and writes the bundle to
+## NEWFON_OUT (must be absent/empty). Extra build.py flags go in NEWFON_FLAGS
+## (for example NEWFON_FLAGS=--race); NEWFON_WORK_DIR optionally reuses a
+## persistent build work directory. Requires network + native toolchain.
+newfon-bundle:
+	python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
+		--out "$(NEWFON_OUT)" \
+		$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
+		$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
+		$(NEWFON_FLAGS)
+
+## newfon-test: optional native Newfon build + native/race tests via build.py
+## into NEWFON_TEST_OUT (must be absent/empty). Same prerequisites as
+## newfon-bundle; never part of `make test` or `make gate`.
+newfon-test:
+	python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
+		--out "$(NEWFON_TEST_OUT)" \
+		$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
+		$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
+		$(NEWFON_TEST_FLAGS)
+
+## newfon-install-test: installer contract tests (scratch HOME/XDG only; no
+## live paths, daemons, systemd units or audio devices).
+newfon-install-test:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-newfon/install_contract_test.sh" ]; then \
+		echo "FATAL: cmd/voicego-engine-newfon/install_contract_test.sh is missing" >&2; \
+		exit 2; \
+	fi
+	bash "$(CURDIR)/cmd/voicego-engine-newfon/install_contract_test.sh"
+
+## newfon-ci: optional native Newfon CI lane locally (scripts/newfon_ci.sh):
+## build.py unit tests, native bundle build with race tests, Rulex ASan
+## harness, plugin checks (bundled locale + graceful negative), installer
+## contract test, ldd/go-list linkage invariants and shellcheck. Requires
+## network + native prerequisites; never part of gate.
+newfon-ci:
+	@NEWFON_CI_LOG_DIR="$(NEWFON_CI_LOG_DIR)" \
+		NEWFON_OUT="$(NEWFON_OUT)" \
+		NEWFON_SRC="$(NEWFON_SRC)" \
+		NEWFON_WORK_DIR="$(NEWFON_WORK_DIR)" \
+		bash "$(CURDIR)/scripts/newfon_ci.sh"
 
 ## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
 ## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt +

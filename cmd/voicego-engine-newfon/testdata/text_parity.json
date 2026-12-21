@@ -1,0 +1,1452 @@
+{
+  "newfon_revision": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
+  "upstream_sha256": "dc50f0af8f430289c1f520fc55094e35561083a805adee2c61b6c388b267f30b",
+  "cases": [
+    {
+      "name": "single-cyrillic-be",
+      "input": "б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "бэ",
+      "segments": [
+        "бэ"
+      ],
+      "encoded_hex": [
+        "c2dc"
+      ]
+    },
+    {
+      "name": "single-cyrillic-be-upper",
+      "input": "Б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "бэ",
+      "segments": [
+        "бэ"
+      ],
+      "encoded_hex": [
+        "c2dc"
+      ]
+    },
+    {
+      "name": "single-cyrillic-yo",
+      "input": "ё",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ё",
+      "segments": [
+        "ё"
+      ],
+      "encoded_hex": [
+        "a3"
+      ]
+    },
+    {
+      "name": "single-latin-a",
+      "input": "a",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эй",
+      "segments": [
+        "эй"
+      ],
+      "encoded_hex": [
+        "dcca"
+      ]
+    },
+    {
+      "name": "single-latin-a-upper",
+      "input": "A",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эй",
+      "segments": [
+        "эй"
+      ],
+      "encoded_hex": [
+        "dcca"
+      ]
+    },
+    {
+      "name": "single-latin-q",
+      "input": "q",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "къю",
+      "segments": [
+        "къю"
+      ],
+      "encoded_hex": [
+        "cbdfc0"
+      ]
+    },
+    {
+      "name": "single-space",
+      "input": " ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "",
+      "segments": [],
+      "encoded_hex": []
+    },
+    {
+      "name": "single-paren-open",
+      "input": "(",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "(",
+      "segments": [
+        "("
+      ],
+      "encoded_hex": [
+        "20"
+      ]
+    },
+    {
+      "name": "single-paren-close",
+      "input": ")",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": ")",
+      "segments": [
+        ")"
+      ],
+      "encoded_hex": [
+        "20"
+      ]
+    },
+    {
+      "name": "single-braille-blank",
+      "input": "⠀",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "⠀",
+      "segments": [
+        "⠀"
+      ],
+      "encoded_hex": [
+        "20c2d2c1caccc5d7d3cbc9ca20d0d2cfc2c5cc20"
+      ]
+    },
+    {
+      "name": "single-braille-dot-1",
+      "input": "⠁",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "⠁",
+      "segments": [
+        "⠁"
+      ],
+      "encoded_hex": [
+        "20d0c5d2d7c1d120c2d2c1caccc5d7d3cbc1d120d4cfdecbc120"
+      ]
+    },
+    {
+      "name": "single-braille-two-dots",
+      "input": "⠃",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "⠃",
+      "segments": [
+        "⠃"
+      ],
+      "encoded_hex": [
+        "20d0c5d2d7c1d120d7d4cfd2c1d120c2d2c1caccc5d7d3cbc9c520d4cfdecbc920"
+      ]
+    },
+    {
+      "name": "single-braille-eight-dots",
+      "input": "⣿",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "⣿",
+      "segments": [
+        "⣿"
+      ],
+      "encoded_hex": [
+        "20c2d2c1caccc5d7d3cbcfc520d7cfd3d8cdc9d4cfdec9c520"
+      ]
+    },
+    {
+      "name": "camel-chatgpt",
+      "input": "chatGPT",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "chat джи пи ти",
+      "segments": [
+        "chat джи пи ти"
+      ],
+      "encoded_hex": [
+        "6368617420c4d6c920d0c920d4c9"
+      ]
+    },
+    {
+      "name": "camel-rutts",
+      "input": "RuTTS",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "Ru ти ти эс",
+      "segments": [
+        "Ru ти ти эс"
+      ],
+      "encoded_hex": [
+        "527520d4c920d4c920dcd3"
+      ]
+    },
+    {
+      "name": "camel-ttsengine",
+      "input": "TTSEngine",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ти ти эс Engine",
+      "segments": [
+        "ти ти эс Engine"
+      ],
+      "encoded_hex": [
+        "d4c920d4c920dcd320c56e67696ec5"
+      ]
+    },
+    {
+      "name": "abbrev-html",
+      "input": "HTML",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эйчь ти эм эл",
+      "segments": [
+        "эйчь ти эм эл"
+      ],
+      "encoded_hex": [
+        "dccaded820d4c920dccd20dccc"
+      ]
+    },
+    {
+      "name": "abbrev-xhtml",
+      "input": "xHTML",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "экс эйчь ти эм эл",
+      "segments": [
+        "экс эйчь ти эм эл"
+      ],
+      "encoded_hex": [
+        "dccbd320dccaded820d4c920dccd20dccc"
+      ]
+    },
+    {
+      "name": "abbrev-vsnh",
+      "input": "ВСНХ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "вэ эс эн ха",
+      "segments": [
+        "вэ эс эн ха"
+      ],
+      "encoded_hex": [
+        "d7dc20dcd320dcce20c8c1"
+      ]
+    },
+    {
+      "name": "abbrev-mvd",
+      "input": "МВД",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эм вэ дэ",
+      "segments": [
+        "эм вэ дэ"
+      ],
+      "encoded_hex": [
+        "dccd20d7dc20c4dc"
+      ]
+    },
+    {
+      "name": "word-ozon",
+      "input": "ОЗОН",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ОЗОН",
+      "segments": [
+        "ОЗОН"
+      ],
+      "encoded_hex": [
+        "effaefee"
+      ]
+    },
+    {
+      "name": "word-gif",
+      "input": "GIF",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "GIF",
+      "segments": [
+        "GIF"
+      ],
+      "encoded_hex": [
+        "474946"
+      ]
+    },
+    {
+      "name": "abbrev-scsi",
+      "input": "SCSI",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эс си эс ай",
+      "segments": [
+        "эс си эс ай"
+      ],
+      "encoded_hex": [
+        "dcd320d3c920dcd320c1ca"
+      ]
+    },
+    {
+      "name": "abbrev-png",
+      "input": "PNG",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "пи эн джи",
+      "segments": [
+        "пи эн джи"
+      ],
+      "encoded_hex": [
+        "d0c920dcce20c4d6c9"
+      ]
+    },
+    {
+      "name": "abbrev-abcd",
+      "input": "ABCD",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ABCD",
+      "segments": [
+        "ABCD"
+      ],
+      "encoded_hex": [
+        "41424344"
+      ]
+    },
+    {
+      "name": "camel-cyrillic-case",
+      "input": "АБВГд",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "АБВ гэ дэ",
+      "segments": [
+        "АБВ гэ дэ"
+      ],
+      "encoded_hex": [
+        "e1e2f720c7dc20c4dc"
+      ]
+    },
+    {
+      "name": "camel-cyrillic-word",
+      "input": "приветМир",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "привет Мир",
+      "segments": [
+        "привет Мир"
+      ],
+      "encoded_hex": [
+        "d0d2c9d7c5d420edc9d2"
+      ]
+    },
+    {
+      "name": "abbrev-lower-tts",
+      "input": "ттс",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "тэ тэ эс",
+      "segments": [
+        "тэ тэ эс"
+      ],
+      "encoded_hex": [
+        "d4dc20d4dc20dcd3"
+      ]
+    },
+    {
+      "name": "abbrev-mixed-tts",
+      "input": "ТтС",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "тэ тэ С",
+      "segments": [
+        "тэ тэ С"
+      ],
+      "encoded_hex": [
+        "d4dc20d4dc20f3"
+      ]
+    },
+    {
+      "name": "single-latin-between-cyrillic",
+      "input": "а b в",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "а би в",
+      "segments": [
+        "а би в"
+      ],
+      "encoded_hex": [
+        "c120c2c920d7"
+      ]
+    },
+    {
+      "name": "single-latin-trimmed",
+      "input": " a ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эй",
+      "segments": [
+        "эй"
+      ],
+      "encoded_hex": [
+        "dcca"
+      ]
+    },
+    {
+      "name": "single-latin-word",
+      "input": "ab",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ab",
+      "segments": [
+        "ab"
+      ],
+      "encoded_hex": [
+        "6162"
+      ]
+    },
+    {
+      "name": "single-latin-adjacent-cyrillic",
+      "input": "aб",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "aб",
+      "segments": [
+        "aб"
+      ],
+      "encoded_hex": [
+        "61c2"
+      ]
+    },
+    {
+      "name": "single-latin-before-extra-i",
+      "input": "aі",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эйі",
+      "segments": [
+        "эйі"
+      ],
+      "encoded_hex": [
+        "dccac9"
+      ]
+    },
+    {
+      "name": "single-latin-before-yat",
+      "input": "aѣ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "эйѣ",
+      "segments": [
+        "эйѣ"
+      ],
+      "encoded_hex": [
+        "dccac5"
+      ]
+    },
+    {
+      "name": "digit-letter-cyrillic",
+      "input": "1а",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "1 а",
+      "segments": [
+        "1 а"
+      ],
+      "encoded_hex": [
+        "3120c1"
+      ]
+    },
+    {
+      "name": "digit-letter-latin",
+      "input": "2b",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "2 би",
+      "segments": [
+        "2 би"
+      ],
+      "encoded_hex": [
+        "3220c2c9"
+      ]
+    },
+    {
+      "name": "digit-letter-cyrillic-be",
+      "input": "2б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "2 б",
+      "segments": [
+        "2 б"
+      ],
+      "encoded_hex": [
+        "3220c2"
+      ]
+    },
+    {
+      "name": "digit-letter-multidigit",
+      "input": "12б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "12 б",
+      "segments": [
+        "12 б"
+      ],
+      "encoded_hex": [
+        "313220c2"
+      ]
+    },
+    {
+      "name": "digit-letter-ya",
+      "input": "3я",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "3 я",
+      "segments": [
+        "3 я"
+      ],
+      "encoded_hex": [
+        "3320d1"
+      ]
+    },
+    {
+      "name": "digit-letter-pairs",
+      "input": "1а2б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "1 а2 б",
+      "segments": [
+        "1 а2 б"
+      ],
+      "encoded_hex": [
+        "3120c13220c2"
+      ]
+    },
+    {
+      "name": "digit-extra-letter",
+      "input": "1і",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "1і",
+      "segments": [
+        "1і"
+      ],
+      "encoded_hex": [
+        "31c9"
+      ]
+    },
+    {
+      "name": "prereform-word",
+      "input": "ХЛѢБЪ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ХЛѢБЪ",
+      "segments": [
+        "ХЛѢБЪ"
+      ],
+      "encoded_hex": [
+        "e8ecc5e2ff"
+      ]
+    },
+    {
+      "name": "extra-letters-word",
+      "input": "іѣѳѵўґ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "іѣѳѵўґ",
+      "segments": [
+        "іѣѳѵўґ"
+      ],
+      "encoded_hex": [
+        "c9c5c6c9d5c7"
+      ]
+    },
+    {
+      "name": "extra-letter-yat-single",
+      "input": "ѣ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ять",
+      "segments": [
+        "ять"
+      ],
+      "encoded_hex": [
+        "d1d4d8"
+      ]
+    },
+    {
+      "name": "extra-letter-ge-upper",
+      "input": "Ґ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "гэ взрывное",
+      "segments": [
+        "гэ взрывное"
+      ],
+      "encoded_hex": [
+        "c7dc20d7dad2d9d7cecfc5"
+      ]
+    },
+    {
+      "name": "combining-acute",
+      "input": "мо́локо",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "мо́локо",
+      "segments": [
+        "мо́локо"
+      ],
+      "encoded_hex": [
+        "cdcf2bcccfcbcf"
+      ]
+    },
+    {
+      "name": "explicit-plus-accent",
+      "input": "мо+локо",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "мо+локо",
+      "segments": [
+        "мо+локо"
+      ],
+      "encoded_hex": [
+        "cdcf2bcccfcbcf"
+      ]
+    },
+    {
+      "name": "combining-acute-two-words",
+      "input": "мо́локо и хле́б",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "мо́локо и хле́б",
+      "segments": [
+        "мо́локо и хле́б"
+      ],
+      "encoded_hex": [
+        "cdcf2bcccfcbcf20c920c8ccc52bc2"
+      ]
+    },
+    {
+      "name": "combining-acute-after-characters",
+      "input": "хлѣ́бъ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "хлѣ́бъ",
+      "segments": [
+        "хлѣ́бъ"
+      ],
+      "encoded_hex": [
+        "c8ccc52bc2df"
+      ]
+    },
+    {
+      "name": "combining-acute-second-in-word",
+      "input": "мо́ло́ко",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "мо́ло́ко",
+      "segments": [
+        "мо́ло́ко"
+      ],
+      "encoded_hex": [
+        "cdcf2bcccf20cbcf"
+      ]
+    },
+    {
+      "name": "parens-phrase",
+      "input": "да (нет)",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да (нет)",
+      "segments": [
+        "да (нет)"
+      ],
+      "encoded_hex": [
+        "c4c12020cec5d420"
+      ]
+    },
+    {
+      "name": "parens-around-word",
+      "input": "(привет)",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "(привет)",
+      "segments": [
+        "(привет)"
+      ],
+      "encoded_hex": [
+        "20d0d2c9d7c5d420"
+      ]
+    },
+    {
+      "name": "parens-between-words",
+      "input": "раз(два)три",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "раз(два)три",
+      "segments": [
+        "раз(два)три"
+      ],
+      "encoded_hex": [
+        "d2c1da20c4d7c120d4d2c9"
+      ]
+    },
+    {
+      "name": "braille-dots-sequence",
+      "input": "⠁⠃",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "⠁⠃",
+      "segments": [
+        "⠁⠃"
+      ],
+      "encoded_hex": [
+        "20d0c5d2d7c1d120c2d2c1caccc5d7d3cbc1d120d4cfdecbc12020d0c5d2d7c1d120d7d4cfd2c1d120c2d2c1caccc5d7d3cbc9c520d4cfdecbc920"
+      ]
+    },
+    {
+      "name": "braille-in-text",
+      "input": "код ⠿ ок",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "код ⠿ ок",
+      "segments": [
+        "код ⠿ ок"
+      ],
+      "encoded_hex": [
+        "cbcfc42020d0c5d2d7c1d120d7d4cfd2c1d120d4d2c5d4d8d120dec5d4d7a3d2d4c1d120d0d1d4c1d120dbc5d3d4c1d120c2d2c1caccc5d7d3cbc9c520d4cfdecbc92020cfcb"
+      ]
+    },
+    {
+      "name": "braille-blank-in-text",
+      "input": "да⠀нет",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да⠀нет",
+      "segments": [
+        "да⠀нет"
+      ],
+      "encoded_hex": [
+        "c4c120c2d2c1caccc5d7d3cbc9ca20d0d2cfc2c5cc20cec5d4"
+      ]
+    },
+    {
+      "name": "unreadable-graphics",
+      "input": "©│°",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "©│°",
+      "segments": [
+        "©│°"
+      ],
+      "encoded_hex": [
+        "202020"
+      ]
+    },
+    {
+      "name": "unreadable-mixed",
+      "input": "да│нет©°",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да│нет©°",
+      "segments": [
+        "да│нет©°"
+      ],
+      "encoded_hex": [
+        "c4c120cec5d42020"
+      ]
+    },
+    {
+      "name": "unreadable-rating-bar",
+      "input": "ratings │",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ratings │",
+      "segments": [
+        "ratings │"
+      ],
+      "encoded_hex": [
+        "726174696e67732020"
+      ]
+    },
+    {
+      "name": "unencodable-emoji-dash-ellipsis",
+      "input": "Ёлка🌲растёт — да…",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "Ёлка🌲растёт — да…",
+      "segments": [
+        "Ёлка🌲растёт — да…"
+      ],
+      "encoded_hex": [
+        "b3cccbc120d2c1d3d4a3d4202020c4c120"
+      ]
+    },
+    {
+      "name": "unencodable-punctuation",
+      "input": "да — нет… «так» №1",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да — нет… «так» №1",
+      "segments": [
+        "да — нет… «так» №1"
+      ],
+      "encoded_hex": [
+        "c4c1202020cec5d4202020d4c1cb20202031"
+      ]
+    },
+    {
+      "name": "unencodable-emoji-only",
+      "input": "🌲",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "🌲",
+      "segments": [
+        "🌲"
+      ],
+      "encoded_hex": [
+        "20"
+      ]
+    },
+    {
+      "name": "characters-at-sign",
+      "input": "да@нет",
+      "mode": "normal",
+      "characters": {
+        "@": "собака"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да@нет",
+      "segments": [
+        "да@нет"
+      ],
+      "encoded_hex": [
+        "c4c1d3cfc2c1cbc1cec5d4"
+      ]
+    },
+    {
+      "name": "characters-copyright",
+      "input": "©",
+      "mode": "normal",
+      "characters": {
+        "©": "копирайт"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "©",
+      "segments": [
+        "©"
+      ],
+      "encoded_hex": [
+        "cbcfd0c9d2c1cad4"
+      ]
+    },
+    {
+      "name": "characters-graphics-bar",
+      "input": "│",
+      "mode": "normal",
+      "characters": {
+        "│": "вертикальная черта"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "│",
+      "segments": [
+        "│"
+      ],
+      "encoded_hex": [
+        "d7c5d2d4c9cbc1ccd8cec1d120dec5d2d4c1"
+      ]
+    },
+    {
+      "name": "characters-emoji-in-gap",
+      "input": "Ёлка🌲растёт",
+      "mode": "normal",
+      "characters": {
+        "🌲": "ёлка"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "Ёлка🌲растёт",
+      "segments": [
+        "Ёлка🌲растёт"
+      ],
+      "encoded_hex": [
+        "b3cccbc1a3cccbc1d2c1d3d4a3d4"
+      ]
+    },
+    {
+      "name": "characters-unreadable-combined",
+      "input": "©│°🌲",
+      "mode": "normal",
+      "characters": {
+        "©": "копирайт",
+        "│": "черта",
+        "°": "градус",
+        "🌲": "ёлка"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "©│°🌲",
+      "segments": [
+        "©│°🌲"
+      ],
+      "encoded_hex": [
+        "cbcfd0c9d2c1cad4dec5d2d4c1c7d2c1c4d5d3a3cccbc1"
+      ]
+    },
+    {
+      "name": "characters-inside-word-override",
+      "input": "ХЛѢБЪ",
+      "mode": "normal",
+      "characters": {
+        "ѣ": "ять"
+      },
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ХЛѢБЪ",
+      "segments": [
+        "ХЛѢБЪ"
+      ],
+      "encoded_hex": [
+        "e8ecd1d4d8e2ff"
+      ]
+    },
+    {
+      "name": "single-characters-q",
+      "input": "q",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "q": "ку"
+      },
+      "dictionary": {},
+      "processed": "ку",
+      "segments": [
+        "ку"
+      ],
+      "encoded_hex": [
+        "cbd5"
+      ]
+    },
+    {
+      "name": "single-characters-q-upper",
+      "input": "Q",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "q": "ку"
+      },
+      "dictionary": {},
+      "processed": "ку",
+      "segments": [
+        "ку"
+      ],
+      "encoded_hex": [
+        "cbd5"
+      ]
+    },
+    {
+      "name": "single-characters-q-upper-key",
+      "input": "Q",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "Q": "ку"
+      },
+      "dictionary": {},
+      "processed": "ку",
+      "segments": [
+        "ку"
+      ],
+      "encoded_hex": [
+        "cbd5"
+      ]
+    },
+    {
+      "name": "single-characters-copyright",
+      "input": "©",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "©": "копирайт"
+      },
+      "dictionary": {},
+      "processed": "копирайт",
+      "segments": [
+        "копирайт"
+      ],
+      "encoded_hex": [
+        "cbcfd0c9d2c1cad4"
+      ]
+    },
+    {
+      "name": "single-characters-graphics-bar",
+      "input": "│",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "│": "вертикальная черта"
+      },
+      "dictionary": {},
+      "processed": "вертикальная черта",
+      "segments": [
+        "вертикальная черта"
+      ],
+      "encoded_hex": [
+        "d7c5d2d4c9cbc1ccd8cec1d120dec5d2d4c1"
+      ]
+    },
+    {
+      "name": "single-characters-override-abbreviation",
+      "input": "QQ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {
+        "q": "ку"
+      },
+      "dictionary": {},
+      "processed": "ку ку",
+      "segments": [
+        "ку ку"
+      ],
+      "encoded_hex": [
+        "cbd520cbd5"
+      ]
+    },
+    {
+      "name": "whitespace-collapse",
+      "input": "  привет   мир \n",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "привет   мир",
+      "segments": [
+        "привет   мир"
+      ],
+      "encoded_hex": [
+        "d0d2c9d7c5d420cdc9d2"
+      ]
+    },
+    {
+      "name": "whitespace-tabs-newlines",
+      "input": "да\t\tнет\n\n—\r\nтак",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да\t\tнет\n\n—\r\nтак",
+      "segments": [
+        "да\t\tнет\n\n—\r\nтак"
+      ],
+      "encoded_hex": [
+        "c4c120cec5d4202020d4c1cb"
+      ]
+    },
+    {
+      "name": "whitespace-inner-punctuation",
+      "input": "  да.   нет  ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "да.   нет",
+      "segments": [
+        "да.   нет"
+      ],
+      "encoded_hex": [
+        "c4c12e20cec5d4"
+      ]
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "",
+      "segments": [],
+      "encoded_hex": []
+    },
+    {
+      "name": "whitespace-only",
+      "input": " \t\n\r ",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "",
+      "segments": [],
+      "encoded_hex": []
+    },
+    {
+      "name": "long-first-punct-100",
+      "input": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа. ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа. ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа. ",
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12e",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-first-below-softstart",
+      "input": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12ec1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-first-whitespace-fallback",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа ",
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-first-hard-limit-160",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-first-punct-at-80",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12e",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-first-punct-at-159",
+      "input": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c13f",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-second-punct-700",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ",
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа?",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c121",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c13f",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-second-hard-limit",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c121",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-second-whitespace",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа ",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c121",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-digit-run-first",
+      "input": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890 ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890 ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890 ",
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c131323334353637383930",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-digit-run-second",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890 аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа! ",
+        "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа1234567890 ",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c121",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c131323334353637383930",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-multi-segment-1000",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    {
+      "name": "long-cyrillic-punctuation",
+      "input": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "mode": "normal",
+      "characters": {},
+      "single_characters": {},
+      "dictionary": {},
+      "processed": "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа",
+      "segments": [
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа.",
+        "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
+      ],
+      "encoded_hex": [
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12e",
+        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    }
+  ]
+}
