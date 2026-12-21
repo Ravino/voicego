@@ -40,6 +40,15 @@ const (
 	drainDeadlineFloor = 2 * time.Second
 )
 
+// defaultStallGrace is the minimum time a full ring may make no RT progress
+// before the writer reports a fallback device-stall condition. It is much
+// larger than a PipeWire graph quantum (default clock.max-quantum is 2048
+// frames, quantum-limit 8192 frames), so normal callback pacing at a low
+// sample rate or a temporarily slow graph never looks like a dead device.
+// Genuine PipeWire loss is detected separately and promptly via stream state
+// (ERROR/UNCONNECTED) and main-loop exit.
+const defaultStallGrace = 2 * time.Second
+
 // drainPollInterval is how often serveDrain polls readSpace and ctx.Done.
 const drainPollInterval = 5 * time.Millisecond
 
@@ -106,7 +115,15 @@ type writer struct {
 
 	deviceLost       atomic.Bool
 	deviceLostStatus atomic.Int32
-	rtStalled        atomic.Bool
+	// rtStalled is true only while the ring is full and the RT consumer has
+	// consumed no queued bytes (rtProgress unchanged) for stallThreshold(). It
+	// clears when progress resumes and on every stream lifecycle transition
+	// (start, Drain exit, Cancel, Pause, device loss, Close); the monitor also
+	// requires two consecutive stalled polls with unchanged progress/read
+	// space before emitting. See pushToRing/serveDrain/monitor.checkHealth.
+	rtStalled atomic.Bool
+	// stallGrace overrides defaultStallGrace in tests; zero uses the default.
+	stallGrace time.Duration
 
 	closeOnce sync.Once
 	cmdPool   sync.Pool
@@ -255,6 +272,8 @@ func (w *writer) serveWrite(ctx context.Context, pcm []byte) error {
 		w.utterFrames = 0
 		// Prime the gate, prefill one period, then activate atomically inside
 		// the backend so no RT callback can observe active with an empty ring.
+		w.handle.setDraining(false)
+		w.clearRTStalled()
 		w.utterFrames += w.handle.startStream(w.periodFrames)
 	}
 	if len(pcm)%w.bytesS16 != 0 {
@@ -374,6 +393,7 @@ func (w *writer) servePause() error {
 	if w.paused || !w.streaming.Load() {
 		return nil
 	}
+	w.clearRTStalled()
 	w.handle.setPaused(true)
 	w.paused = true
 	return nil
@@ -388,6 +408,7 @@ func (w *writer) serveResume() error {
 	}
 	w.handle.setPaused(false)
 	w.paused = false
+	w.clearRTStalled()
 	return nil
 }
 
@@ -408,6 +429,7 @@ func (w *writer) checkDevice() error {
 	if !lost && !resync {
 		return nil
 	}
+	w.clearRTStalled()
 	w.deviceLost.Store(true)
 	if lost {
 		w.deviceLostStatus.Store(int32(status))
@@ -418,17 +440,52 @@ func (w *writer) checkDevice() error {
 }
 
 func (w *writer) stallThreshold() time.Duration {
-	d := 2 * time.Duration(w.periodNs)
-	if d < 20*time.Millisecond {
-		d = 20 * time.Millisecond
+	d := w.stallGrace
+	if d <= 0 {
+		d = defaultStallGrace
+	}
+	if p := 2 * time.Duration(w.periodNs); p > d {
+		d = p
 	}
 	return d
 }
 
+// markRTStalled records that a full ring has made no RT progress across the
+// stall grace window. Idempotent; logs once per stall transition.
+func (w *writer) markRTStalled() {
+	if w.rtStalled.CompareAndSwap(false, true) {
+		if w.logger != nil {
+			w.logger.Debug("pipewire: RT consumer stalled with full ring",
+				"queued_bytes", w.handle.readSpace(),
+				"grace", w.stallThreshold())
+		}
+	}
+}
+
+// clearRTStalled clears a pending stall whenever RT/write progress resumes or
+// the stream lifecycle moves on (stream start, Drain exit, Cancel, Pause,
+// device loss/resync, Close/shutdown), so a stale latch can never outlive the
+// backpressure episode that produced it or race the monitor's health poll.
+func (w *writer) clearRTStalled() {
+	if w.rtStalled.Swap(false) {
+		if w.logger != nil {
+			w.logger.Debug("pipewire: RT stall cleared")
+		}
+	}
+}
+
 // pushToRing implements ctx-cancellable backpressure on a full ring.
+//
+// Backpressure alone is normal: a full ring paces the writer to the RT graph
+// rate, which can be one large PipeWire quantum (tens of ms, or up to
+// clock.quantum-limit at a low rate). The fallback stall signal therefore
+// requires BOTH a full ring with zero accepted bytes AND no RT process-callback
+// progress for the stall grace window. Progress is sampled from rtProgress()
+// and clears a pending stall if it resumes before the monitor poll.
 func (w *writer) pushToRing(ctx context.Context, pcm []byte) error {
 	off := 0
 	var stalledSince time.Time
+	lastProgress := w.handle.rtProgress()
 	for off < len(pcm) {
 		if err := w.checkDevice(); err != nil {
 			return err
@@ -438,19 +495,28 @@ func (w *writer) pushToRing(ctx context.Context, pcm []byte) error {
 		w.bytesIn.Add(uint64(n))
 		if n > 0 {
 			stalledSince = time.Time{}
+			lastProgress = w.handle.rtProgress()
+			w.clearRTStalled()
 		}
 		if off >= len(pcm) {
 			return nil
 		}
+		if prog := w.handle.rtProgress(); prog != lastProgress {
+			lastProgress = prog
+			stalledSince = time.Time{}
+			w.clearRTStalled()
+		}
 		if stalledSince.IsZero() {
 			stalledSince = time.Now()
 		} else if time.Since(stalledSince) > w.stallThreshold() {
-			w.rtStalled.Store(true)
+			w.markRTStalled()
 		}
 		select {
 		case <-ctx.Done():
+			w.clearRTStalled()
 			return ctx.Err()
 		case <-w.shutdownCh:
+			w.clearRTStalled()
 			return ErrSinkClosed
 		case <-time.After(time.Duration(w.periodNs)):
 		}
@@ -482,12 +548,17 @@ func (w *writer) serveDrain(ctx context.Context) error {
 	defer func() {
 		w.streaming.Store(false)
 		w.handle.setActive(false)
+		w.handle.setDraining(false)
+		w.clearRTStalled()
 	}()
 	w.clearPaused()
 	if err := w.checkDevice(); err != nil {
 		return err
 	}
 
+	// From here through ring-empty, any short RT read is the intentional
+	// end-of-utterance silence pad, not an underrun.
+	w.handle.setDraining(true)
 	if err := w.flushResampler(ctx); err != nil {
 		if ctx.Err() == nil {
 			return err
@@ -496,6 +567,7 @@ func (w *writer) serveDrain(ctx context.Context) error {
 
 	deadline := time.Now().Add(w.drainDeadline())
 	lastRS := w.handle.readSpace()
+	lastProgress := w.handle.rtProgress()
 	var stalledSince time.Time
 	for time.Now().Before(deadline) {
 		if err := w.checkDevice(); err != nil {
@@ -505,14 +577,17 @@ func (w *writer) serveDrain(ctx context.Context) error {
 		if rs == 0 {
 			break
 		}
-		if rs != lastRS {
+		prog := w.handle.rtProgress()
+		if rs != lastRS || prog != lastProgress {
 			lastRS = rs
+			lastProgress = prog
 			stalledSince = time.Time{}
+			w.clearRTStalled()
 		} else if w.handle.writeSpace() == 0 {
 			if stalledSince.IsZero() {
 				stalledSince = time.Now()
 			} else if time.Since(stalledSince) > w.stallThreshold() {
-				w.rtStalled.Store(true)
+				w.markRTStalled()
 			}
 		}
 		select {
@@ -601,15 +676,19 @@ func (w *writer) serveCancel(ctx context.Context) error {
 		w.streaming.Store(false)
 		w.pendingRate = 0
 		w.utterFrames = 0
+		w.handle.setDraining(false)
 		w.clearPaused()
+		w.clearRTStalled()
 	}
 	w.clearPaused()
+	w.handle.setDraining(false)
 	if err := w.checkDevice(); err != nil {
 		w.handle.setActive(false)
 		resetState()
 		return err
 	}
 	if !w.streaming.Load() && w.handle.readSpace() == 0 {
+		w.clearRTStalled()
 		return nil
 	}
 	w.handle.setActive(false)
@@ -636,9 +715,11 @@ func (w *writer) serveCancel(ctx context.Context) error {
 	}
 	w.resampler.reset()
 	w.clearPaused()
+	w.handle.setDraining(false)
 	w.streaming.Store(false)
 	w.pendingRate = 0
 	w.utterFrames = 0
+	w.clearRTStalled()
 	w.logger.Debug("pipewire: serveCancel", "nan_scrubbed_total", w.nanScrubbed.Load())
 	return nil
 }
@@ -647,8 +728,11 @@ func (w *writer) stop() error {
 	var closeErr error
 	w.closeOnce.Do(func() {
 		w.closed.Store(true)
+		w.clearRTStalled()
+		w.handle.setDraining(false)
 		close(w.shutdownCh)
 		<-w.done
+		w.clearRTStalled()
 		w.paused = false
 		w.handle.setPaused(false)
 		w.resampler.close()
