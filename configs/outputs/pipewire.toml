@@ -47,12 +47,20 @@ format = "f32le"
 
 # latency_ms: requested PipeWire graph latency in milliseconds (1..1000,
 # default 20). Converted to node.latency frames = rate * latency_ms / 1000;
-# PipeWire may snap the quantum to a supported value.
+# PipeWire may snap the quantum to a supported value. The RT process callback
+# renders the frame count requested by the PipeWire graph
+# (pw_buffer.requested, detected from the loaded runtime library version, so
+# binaries built against older 0.3.48 headers still honor it). On runtimes
+# older than 0.3.49 without that field the callback falls back to the next
+# power-of-two of the latency period, capped by maxsize (never unconditionally
+# the much larger d->maxsize).
 latency_ms = 20
 
 # ring_periods: ringbuffer size in latency periods (>= 2, default 8). Larger
 # values give the writer more slack against underruns but discard more audio
-# on Cancel; they do not add first-chunk latency.
+# on Cancel; they do not add first-chunk latency. With the default 20 ms
+# latency, 8 periods hold ~160 ms of resampled audio (e.g. 65536 bytes of
+# stereo f32le at 48 kHz), enough to absorb bursty TTS/dispatch chunking.
 ring_periods = 8
 
 # max_chunk_frames: pre-sizes the writer's SRC/interleave scratch buffers for
