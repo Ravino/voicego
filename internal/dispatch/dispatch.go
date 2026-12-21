@@ -1113,6 +1113,24 @@ func (d *Dispatcher) ActiveTriplesPublic() int {
 	return len(d.workers)
 }
 
+// ActiveRequestsPublic returns the live count of triple workers whose
+// current request has been popped from the pending lanes into the active
+// slot. Diagnostic exposure used by tests to distinguish active requests
+// from queued ones (STOP cancels only active requests).
+func (d *Dispatcher) ActiveRequestsPublic() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	n := 0
+	for _, w := range d.workers {
+		w.stateMu.Lock()
+		if w.active != nil {
+			n++
+		}
+		w.stateMu.Unlock()
+	}
+	return n
+}
+
 // acquireEngineGate serialises Synthesize streams per engine. Called from
 // tripleWorker.processSegment just before the outbound client.Synthesize.
 //

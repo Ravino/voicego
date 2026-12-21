@@ -421,8 +421,27 @@ func TestServer_CancelNumericIsClientUID(t *testing.T) {
 	c2.quit()
 }
 
-// TestServer_AllScopes: STOP ALL and CANCEL ALL cancel every client's requests
-// and reply with their respective command codes.
+// waitActiveRequests waits until at least want triple workers have a request
+// popped into their active slot.
+func waitActiveRequests(t *testing.T, f *sharedWireFixture, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := f.disp.ActiveRequestsPublic()
+		if got >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active requests=%d, want at least %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestServer_AllScopes: STOP ALL and CANCEL ALL cancel every active request
+// and reply with their respective command codes. CANCEL ALL also retires
+// workers and drains queued requests (703 each); STOP ALL is active-only and
+// leaves queues intact (ADR-0002 §6.1).
 func TestServer_AllScopes(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -453,6 +472,11 @@ func TestServer_AllScopes(t *testing.T) {
 			expectCode(t, c1.frames, time.Second, 230)
 			q1 := expectCode(t, c1.frames, time.Second, 225)
 			id1, _ := frameID(q1)
+			// 225 is emitted at admission, before c1's worker pops the
+			// request into its active slot. STOP ALL only cancels active
+			// requests, so wait until both requests are active; otherwise
+			// STOP may legally leave c1's queued request untouched (no 703).
+			waitActiveRequests(t, f, 2)
 
 			c2.sendLine(tc.command)
 
@@ -507,6 +531,96 @@ func TestServer_AllScopes(t *testing.T) {
 			c2.quit()
 		})
 	}
+}
+
+// TestServer_StopAllQueuedOnlyClientSurvives: STOP all cancels the active
+// request of every triple (703) and clears pause state, but leaves a request
+// still queued on another client's worker untouched (no 703); once unpaused it
+// runs to completion (701/702). Covers the active-only STOP semantics that
+// TestServer_AllScopes previously raced against worker admission timing.
+func TestServer_StopAllQueuedOnlyClientSurvives(t *testing.T) {
+	f := newSharedWireFixture(t)
+	c1 := f.newSession()
+	c2 := f.newSession()
+	c1.subscribeAll()
+	c2.subscribeAll()
+	f.router.client.gate.gate(true)
+	defer f.router.client.gate.releaseAll()
+
+	// c2's request becomes active and parks inside Synthesize, holding the
+	// per-engine gate.
+	c2.sendSpeak("active")
+	expectCode(t, c2.frames, time.Second, 230)
+	q2 := expectCode(t, c2.frames, time.Second, 225)
+	id2, _ := frameID(q2)
+	waitForCond(t, "c2 enters Synthesize", 2*time.Second, func() bool {
+		return f.router.client.synthCount() >= 1
+	})
+
+	// Pause c1 before admitting its SPEAK so the request stays queued in
+	// c1's worker and is never popped into the active slot.
+	c1.sendLine("PAUSE self")
+	if fr := nextFrame(t, c1.frames); fr.code != 211 {
+		t.Fatalf("PAUSE self reply=%d want 211", fr.code)
+	}
+	c1.sendSpeak("queued")
+	expectCode(t, c1.frames, time.Second, 230)
+	q1 := expectCode(t, c1.frames, time.Second, 225)
+	id1, _ := frameID(q1)
+	if got := f.disp.ActiveRequestsPublic(); got != 1 {
+		t.Fatalf("active requests=%d before STOP all, want 1 (c1 request must be queued)", got)
+	}
+
+	c2.sendLine("STOP all")
+	gotReply, gotCancel := false, false
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for !gotReply || !gotCancel {
+		select {
+		case fr := <-c2.frames:
+			switch fr.code {
+			case 210:
+				if gotReply {
+					t.Fatal("duplicate 210 STOP all reply")
+				}
+				gotReply = true
+			case 703:
+				id, _ := frameID(fr)
+				if id != id2 {
+					t.Fatalf("c2 cancelled id=%q want active %q", id, id2)
+				}
+				if gotCancel {
+					t.Fatalf("duplicate 703 for id %q", id2)
+				}
+				gotCancel = true
+			default:
+				t.Fatalf("c2 unexpected frame=%d body=%v (want 210 or 703)", fr.code, fr.body)
+			}
+		case <-timer.C:
+			t.Fatalf("timeout waiting for STOP all reply+703: reply=%v cancel=%v", gotReply, gotCancel)
+		}
+	}
+
+	// STOP all cleared c1's pause gate, but its queued request must not be
+	// cancelled and must not complete while c2 still holds the engine gate.
+	select {
+	case fr := <-c1.frames:
+		t.Fatalf("queued-only c1 got frame %d body=%v after STOP all, want none", fr.code, fr.body)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Releasing the gate lets the queued request run normally.
+	f.router.client.gate.releaseAll()
+	b := nextFrame(t, c1.frames)
+	if b.code != 701 || !frameMatchesID(b, id1) {
+		t.Fatalf("queued c1 frame=%d body=%v, want 701 id %s", b.code, b.body, id1)
+	}
+	e := nextFrame(t, c1.frames)
+	if e.code != 702 || !frameMatchesID(e, id1) {
+		t.Fatalf("queued c1 end=%d body=%v, want 702 id %s", e.code, e.body, id1)
+	}
+	c1.quit()
+	c2.quit()
 }
 
 // TestServer_StopSelfLeavesQueuedAndWorker: STOP self cancels only the active
@@ -912,7 +1026,10 @@ func TestServer_StopAtEngineGateWait(t *testing.T) {
 	expectCode(t, c1.frames, time.Second, 230)
 	q1 := expectCode(t, c1.frames, time.Second, 225)
 	id1, _ := frameID(q1)
-	time.Sleep(30 * time.Millisecond)
+	// 225 is emitted at admission; wait until c1's request is actually in
+	// the active slot before STOP self, so the test does not rely on a sleep
+	// for the worker pop.
+	waitActiveRequests(t, f, 2)
 	if got := f.router.client.synthCount(); got != 1 {
 		t.Fatalf("synthCount=%d want 1 (c1 still blocked on the engine gate)", got)
 	}
