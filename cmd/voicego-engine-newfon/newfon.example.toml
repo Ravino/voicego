@@ -1,0 +1,27 @@
+# VoiceGo passes this file to the plugin via [[engines.engine]].config.
+default_voice = "newfon-male-1"
+sample_rate = 10000               # 8000..16000 Hz before interpolation
+interpolation_multiplier = 1      # 1, 2 or 4
+interpolation_algorithm = "linear" # linear or hold
+rate = 30                         # native duration factor 0..150; smaller is faster
+pitch = 50                        # 0..100; neutral SSIP pitch uses this value
+inflection = 50                   # 0..100; neutral SSIP pitch range uses this value
+acceleration = 0                  # 0 off, 1 strongest, 7 mildest
+interclause_pause = 100           # 0..255
+zero_count_min = 3                # 2..100
+legacy_rate_algorithm = true
+decimal_point = true
+decimal_comma = true
+use_rulex = true
+rulex_dictionary = "/usr/local/share/voicego/newfon/rulex.db"
+
+# These optional tables override the supplied Newfon defaults or add rules.
+[characters]
+# "@" = "собака"
+
+[single_characters]
+# "q" = "къю"
+
+[dictionary]
+# Custom pronunciations take precedence over Rulex. Stress follows the vowel.
+# "замок" = "за+мок"
