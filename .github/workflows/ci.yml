@@ -43,7 +43,7 @@
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
 #   newfon-native:       gcc binutils python3 git locales libc6 libc-bin
-#                        libc6-dev shellcheck (build.py clones the pinned
+#                        libc6-dev shellcheck strace (build.py clones the pinned
 #                        Newfon/Rulex sources and builds them; the job also
 #                        generates and verifies the system ru_RU.KOI8-R locale
 #                        because the hosted image ships locale sources but no
@@ -174,7 +174,8 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             --no-install-recommends \
-            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck
+            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck \
+            strace
       # The hosted image has the locales package (ru_RU and KOI8-R sources)
       # but no generated ru_RU.KOI8-R locale. Generate it explicitly with a
       # sanitized environment and verify through glibc's charmap lookup
