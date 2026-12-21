@@ -1326,6 +1326,10 @@ var semverRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?
 //   - EngineInfo.default_format must be a known PCM encoding (S16LE/F32LE);
 //   - sdk_version is diagnostic only; non-semver warns once.
 func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
+	// EngineInfo.name must equal the engine id (binary suffix, configured
+	// stanza name and manifest engine id are all p.disc.Name). A mismatch is
+	// a load failure: spawn/discardStagedEpoch excludes the engine under
+	// validate=warn and fails boot under validate=strict (ADR-0017 §8.1).
 	if got := info.GetName(); got != p.disc.Name {
 		return fmt.Errorf("engine name mismatch: binary=%q EngineInfo.name=%q", p.disc.Name, got)
 	}

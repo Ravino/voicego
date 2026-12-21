@@ -297,7 +297,10 @@ func (c Config) clientConfigFor(
 	if c.runnerFor != nil {
 		cmd = c.runnerFor(d, configPath)
 	} else {
-		cmd = exec.Command(d.Path) //nolint:gosec // path is a discovered, executable engine binary (§4.1)
+		// Pinned path from discovery: ResolvedPath (falling back to Path only
+		// for synthetic Discovered values in tests) so a symlink swap between
+		// discovery and spawn cannot redirect execution (ADR-0017 §2.1/§7.4).
+		cmd = exec.Command(d.ExecPath()) //nolint:gosec // path is a discovered, executable engine binary (§4.1)
 	}
 	applyProcAttrs(cmd)
 	// Layer the host-supplied env on top of whatever the runner set. cmd.Environ

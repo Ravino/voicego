@@ -43,20 +43,39 @@ func ValidEngineName(name string) bool {
 type Discovered struct {
 	// Name is the <name> suffix after "voicego-engine-" (e.g. "espeak-ng").
 	Name string
-	// Path is the absolute path to the executable binary (the entry path, which
-	// may be a symlink; permissions are checked on the resolved target).
+	// Path is the entry path, which may be a symlink (e.g. the plugin manager's
+	// activation symlink). Kept for diagnostics and provenance; spawning uses
+	// ResolvedPath so a post-discovery symlink swap cannot change what is run.
 	Path string
+	// ResolvedPath is the canonical path of the regular executable file after
+	// following symlinks (filepath.EvalSymlinks). Its permissions and those of
+	// its parent directory, plus the entry path's parent directory, passed the
+	// discovery permission checks. This is the path the host spawns
+	// (ADR-0017 §2.1/§7.4). Empty only for synthetic Discovered values built
+	// directly in tests/older callers; ExecPath then falls back to Path.
+	ResolvedPath string
 	// Dir is the search directory it was found in (for logging which dir won a
 	// shadowing race).
 	Dir string
 }
 
+// ExecPath returns the pinned path to execute for this discovered engine:
+// ResolvedPath when set, else the entry Path for backwards compatibility with
+// callers that construct Discovered directly.
+func (d Discovered) ExecPath() string {
+	if d.ResolvedPath != "" {
+		return d.ResolvedPath
+	}
+	return d.Path
+}
+
 // PermissionIssue reports a discovered candidate rejected because the resolved
-// binary or its resolved parent directory is group- or world-writable
-// (ADR-0007 §2.9). Lint surfaces these as ERRORs; boot excludes the candidate.
+// executable, the entry path's parent directory, or the resolved executable's
+// parent directory is group- or world-writable (ADR-0007 §2.9, ADR-0017
+// §2.1). Lint surfaces these as ERRORs; boot excludes the candidate.
 type PermissionIssue struct {
 	Name   string
-	Path   string // offending resolved path (file or parent dir)
+	Path   string // offending resolved path (file or directory)
 	Mode   os.FileMode
 	Detail string
 }
@@ -150,9 +169,11 @@ func Discover(pluginDir string, logger *slog.Logger) (map[string]Discovered, err
 //   - Only names matching [A-Za-z0-9][A-Za-z0-9._-]* are considered; unsafe
 //     names are skipped.
 //   - Symlinks are resolved; only regular files with at least one execute bit
-//     are candidates. A candidate whose resolved binary OR resolved parent
-//     directory is group- or world-writable (mode&0o022 != 0) is skipped and
-//     recorded in PermissionErrors (never executed).
+//     are candidates. A candidate whose resolved binary, entry-parent
+//     directory, OR resolved parent directory is group- or world-writable
+//     (mode&0o022 != 0) is skipped and recorded in PermissionErrors (never
+//     executed). The search dir may itself be a symlink; its resolved
+//     directory is what is checked.
 //   - Two candidates with the SAME <name> in the SAME dir → ErrDuplicateInDir
 //     (fatal). Cross-dir collisions are shadowing, not this error.
 //
@@ -221,8 +242,14 @@ func DiscoverWithReport(pluginDir string, logger *slog.Logger) (Discovery, error
 					"name", name, "winner", existing.Path, "winner_dir", existing.Dir, "shadowed", full)
 				continue
 			}
-			report.Engines[name] = Discovered{Name: name, Path: full, Dir: dir}
-			logger.Debug("engine discovered", "name", name, "path", full, "dir", dir)
+			report.Engines[name] = Discovered{
+				Name:         name,
+				Path:         full,
+				ResolvedPath: resolved,
+				Dir:          dir,
+			}
+			logger.Debug("engine discovered",
+				"name", name, "path", full, "resolved_path", resolved, "dir", dir)
 		}
 	}
 	return report, nil
@@ -249,12 +276,22 @@ func inspectEngineCandidate(path string) (resolvedPath, reason string) {
 	return resolved, ""
 }
 
-// checkCandidatePermissions enforces ADR-0007 §2.9: both the resolved binary
-// and its resolved parent directory must not be group- or world-writable.
+// checkCandidatePermissions enforces ADR-0007 §2.9 and ADR-0017 §2.1/§7.4:
+// the resolved executable, the entry path's parent directory (the search dir
+// that contains the entry, e.g. the plugins dir holding an activation symlink)
+// and the resolved executable's parent directory (e.g. the immutable version
+// dir) must all be free of group/world write bits. Symlinked directories are
+// checked after resolving them (§5.2).
 func checkCandidatePermissions(name, entryPath, resolvedPath string) (PermissionIssue, bool) {
 	fi, err := os.Stat(resolvedPath)
 	if err != nil {
-		return PermissionIssue{}, true
+		return PermissionIssue{
+			Name: name,
+			Path: resolvedPath,
+			Mode: 0,
+			Detail: fmt.Sprintf("engine binary %q cannot be stat'd: %v",
+				resolvedPath, err),
+		}, true
 	}
 	if fi.Mode().Perm()&0o022 != 0 {
 		return PermissionIssue{
@@ -265,24 +302,65 @@ func checkCandidatePermissions(name, entryPath, resolvedPath string) (Permission
 				resolvedPath, fi.Mode().Perm()),
 		}, true
 	}
-	parent := filepath.Dir(resolvedPath)
-	di, err := os.Stat(parent)
+
+	// Entry-parent check: the directory holding the discovered entry name.
+	// This closes the activation-symlink gap where the resolved target lives
+	// in a safe version dir but the plugins directory holding the symlink is
+	// writable (or vice versa).
+	entryParent := filepath.Dir(entryPath)
+	resolvedEntryParent, rerr := filepath.EvalSymlinks(entryParent)
+	if rerr != nil {
+		return PermissionIssue{
+			Name: name,
+			Path: entryParent,
+			Mode: 0,
+			Detail: fmt.Sprintf("engine binary %q entry parent directory %q cannot be resolved: %v",
+				entryPath, entryParent, rerr),
+		}, true
+	}
+	if issue, bad := checkDirPermissions(name, resolvedEntryParent, "entry parent directory"); bad {
+		return issue, true
+	}
+
+	// Resolved-parent check: the directory holding the pinned binary target.
+	// Skip when it is the same directory already checked above.
+	resolvedParent := filepath.Dir(resolvedPath)
+	if filepath.Clean(resolvedParent) != filepath.Clean(resolvedEntryParent) {
+		if issue, bad := checkDirPermissions(name, resolvedParent, "resolved parent directory"); bad {
+			return issue, true
+		}
+	}
+	return PermissionIssue{}, false
+}
+
+// checkDirPermissions rejects a directory carrying group/world write bits.
+func checkDirPermissions(name, dir, label string) (PermissionIssue, bool) {
+	di, err := os.Stat(dir)
 	if err != nil {
 		return PermissionIssue{
 			Name: name,
-			Path: entryPath,
+			Path: dir,
 			Mode: 0,
-			Detail: fmt.Sprintf("engine binary %q parent directory %q cannot be stat'd: %v",
-				entryPath, parent, err),
+			Detail: fmt.Sprintf("engine binary %s %q cannot be stat'd: %v",
+				label, dir, err),
+		}, true
+	}
+	if !di.IsDir() {
+		return PermissionIssue{
+			Name: name,
+			Path: dir,
+			Mode: di.Mode().Perm(),
+			Detail: fmt.Sprintf("engine binary %s %q is not a directory",
+				label, dir),
 		}, true
 	}
 	if di.Mode().Perm()&0o022 != 0 {
 		return PermissionIssue{
 			Name: name,
-			Path: parent,
+			Path: dir,
 			Mode: di.Mode().Perm(),
-			Detail: fmt.Sprintf("engine binary parent directory %q is group/world writable (mode %04o)",
-				parent, di.Mode().Perm()),
+			Detail: fmt.Sprintf("engine binary %s %q is group/world writable (mode %04o)",
+				label, dir, di.Mode().Perm()),
 		}, true
 	}
 	return PermissionIssue{}, false
