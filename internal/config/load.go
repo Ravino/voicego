@@ -111,6 +111,39 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 	// contiguous block of keys headed by "engines.engine" — we count blocks and
 	// check whether the i-th block contains an "engines.engine.enabled" key).
 	root.Engines.PluginDir = os.ExpandEnv(root.Engines.PluginDir)
+	// Global [engines] recovery policy (ADR-0014 §2.1). Presence is detected
+	// via TOML metadata so explicit "0s" (disable) and explicit -1 (unlimited
+	// attempts) are distinguishable from unset; unset keys get the documented
+	// defaults. Malformed duration strings are structural Load errors, matching
+	// the existing duration parsing pattern.
+	root.Engines.RecoveryCooldownSet = md.IsDefined("engines", "recovery_cooldown")
+	root.Engines.RecoveryCooldown = DefaultRecoveryCooldown
+	if root.Engines.RecoveryCooldownSet {
+		if root.Engines.RecoveryCooldownRaw == "" {
+			return nil, fmt.Errorf("config: parse engines.recovery_cooldown: empty duration")
+		}
+		d, perr := time.ParseDuration(root.Engines.RecoveryCooldownRaw)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse engines.recovery_cooldown %q: %w", root.Engines.RecoveryCooldownRaw, perr)
+		}
+		root.Engines.RecoveryCooldown = d
+	}
+	root.Engines.RecoveryCooldownMaxSet = md.IsDefined("engines", "recovery_cooldown_max")
+	root.Engines.RecoveryCooldownMax = DefaultRecoveryCooldownMax
+	if root.Engines.RecoveryCooldownMaxSet {
+		if root.Engines.RecoveryCooldownMaxRaw == "" {
+			return nil, fmt.Errorf("config: parse engines.recovery_cooldown_max: empty duration")
+		}
+		d, perr := time.ParseDuration(root.Engines.RecoveryCooldownMaxRaw)
+		if perr != nil {
+			return nil, fmt.Errorf("config: parse engines.recovery_cooldown_max %q: %w", root.Engines.RecoveryCooldownMaxRaw, perr)
+		}
+		root.Engines.RecoveryCooldownMax = d
+	}
+	root.Engines.RecoveryMaxAttemptsSet = md.IsDefined("engines", "recovery_max_attempts")
+	if !root.Engines.RecoveryMaxAttemptsSet {
+		root.Engines.RecoveryMaxAttempts = DefaultRecoveryMaxAttempts
+	}
 	enabledSet := engineEnabledPresence(md, len(root.Engines.Engine))
 	for i := range root.Engines.Engine {
 		root.Engines.Engine[i].Config = os.ExpandEnv(root.Engines.Engine[i].Config)

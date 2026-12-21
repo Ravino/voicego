@@ -175,7 +175,10 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 	// Start all manager goroutines first so spawn requests have a receiver.
 	for _, p := range plugins {
 		s.wg.Add(1)
-		go p.manage(s.ctx)
+		// Outer panic boundary for the manager goroutine (R7): protect() contains
+		// panics in individual manager steps, but loop prelude work and the
+		// deferred teardownOnExit still run outside it. Recover catches both.
+		safego.Go(p.log, "plugin.manage", func() { p.manage(s.ctx) })
 	}
 
 	// Eager spawn in parallel; collect outcomes. Under validate=strict any
@@ -365,6 +368,13 @@ func (s *Supervisor) KickSpawn(name string) error {
 		return ErrSupervisorClosed
 	default:
 	}
+	// DEAD (including quarantine/probing) and EXCLUDED are no-ops: only the
+	// manager's recovery timer may probe a DEAD engine, and request storms must
+	// not trigger spawn storms (ADR-0014 §2.1).
+	switch p.getState() {
+	case StateDead, StateExcluded:
+		return nil
+	}
 	// Non-blocking, coalescing send. spawnReq has capacity 1, so this never
 	// waits for the manager goroutine (which may be busy in a handshake or in
 	// restart backoff). If the buffer is already occupied a kick/EnsureReady
@@ -376,23 +386,18 @@ func (s *Supervisor) KickSpawn(name string) error {
 	return nil
 }
 
-// RestartOnWedge signals the manager goroutine of `name` to treat the
-// engine as crashed and restart its subprocess. Used by the dispatcher's
-// BUG 2 bounded-Recv fix (2026-06-05) when stream.Recv exceeds the
-// per-chunk deadline — the CGo wrapper has wedged and a kill+respawn is
-// the only known recovery (verified 2026-06-05: kill espeak-ng pid →
-// supervisor respawn → next SPEAK plays).
+// RestartOnWedge signals the manager goroutine of `name` to treat the live
+// engine generation as crashed and restart its subprocess. Used by the
+// dispatcher's BUG 2 bounded-Recv fix (2026-06-05) when stream.Recv exceeds the
+// per-chunk deadline. It carries no client identity, so it can only target
+// the currently live generation: while DEAD, EXCLUDED, REGISTERED,
+// HANDSHAKING, RESTARTING or CRASHED it is a no-op (no crash queued, no budget
+// charged). Prefer RestartOnWedgeClient, which fences the signal to the
+// timed-out client's generation.
 //
-// Non-blocking: send is a select with default so a wedge-storm cannot
-// back up here (the underlying crashCh is cap=1). A successful send is
-// "manager will handle on its next iteration"; a dropped send means a
-// crash is already pending and the next iteration will respawn anyway.
-//
-// Returns ErrUnknownEngine for an unknown name, ErrSupervisorClosed if
-// the supervisor is shutting down. Cached SynthClient in the Router
-// adapter is implicitly invalidated: handleCrash sets p.client=nil and
-// the manager's respawn rebuilds it from scratch; the next EnsureReady
-// returns the FRESH *Client.
+// Non-blocking: the epoch's crash mailbox is cap=1 and the send selects with
+// default so a wedge storm cannot back up here. Returns ErrUnknownEngine for an
+// unknown name, ErrSupervisorClosed if the supervisor is shutting down.
 func (s *Supervisor) RestartOnWedge(name string) error {
 	p, err := s.lookup(name)
 	if err != nil {
@@ -401,20 +406,98 @@ func (s *Supervisor) RestartOnWedge(name string) error {
 	select {
 	case <-s.ctx.Done():
 		return ErrSupervisorClosed
-	case p.crashCh <- fmt.Errorf("%w: stream.Recv exceeded deadline", errCrashWedge):
+	default:
+	}
+	p.mu.RLock()
+	st := p.state
+	ep := p.liveEpoch
+	gen := p.gen
+	p.mu.RUnlock()
+	if !isLiveState(st) || ep == nil {
+		s.log.Debug("supervisor: restart-on-wedge ignored (no live generation)",
+			slog.String("engine", name),
+			slog.String("cause", "wedge"),
+			slog.String("source", "dispatcher_wedge"),
+			slog.String("reason", wedgeIgnoreReason(st)),
+			slog.Uint64("current_gen", gen))
+		return nil
+	}
+	return s.sendWedge(name, ep)
+}
+
+// RestartOnWedgeClient is the generation-identifying wedge signal: it acts
+// only if client is the supervisor's current live client for name. A late
+// timeout from a previous generation (crashed, respawned or recovered) is
+// dropped without enqueueing a crash or charging the crash/recovery budget.
+// Returns ErrUnknownEngine/ErrSupervisorClosed as RestartOnWedge does.
+func (s *Supervisor) RestartOnWedgeClient(name string, client *Client) error {
+	p, err := s.lookup(name)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-s.ctx.Done():
+		return ErrSupervisorClosed
+	default:
+	}
+	var clientGen uint64
+	if client != nil {
+		clientGen = client.gen
+	}
+	p.mu.RLock()
+	st := p.state
+	ep := p.liveEpoch
+	gen := p.gen
+	match := client != nil && isLiveState(st) && ep != nil && ep.client == client
+	p.mu.RUnlock()
+	if !match {
+		reason := "stale_client"
+		if !isLiveState(st) || ep == nil {
+			reason = wedgeIgnoreReason(st)
+		}
+		s.log.Debug("supervisor: restart-on-wedge ignored (stale or non-live client)",
+			slog.String("engine", name),
+			slog.String("cause", "wedge"),
+			slog.String("source", "dispatcher_wedge"),
+			slog.String("reason", reason),
+			slog.Uint64("client_gen", clientGen),
+			slog.Uint64("current_gen", gen))
+		return nil
+	}
+	return s.sendWedge(name, ep)
+}
+
+func wedgeIgnoreReason(st State) string {
+	switch st {
+	case StateDead:
+		return "dead"
+	case StateExcluded:
+		return "excluded"
+	default:
+		return "no_live_generation"
+	}
+}
+
+// sendWedge enqueues one fenced wedge crash on ep's per-generation mailbox.
+// ep.id and ep.crashCh are immutable once created, so the send is safe after
+// unlocking; if the epoch detached meanwhile the write lands on a detached
+// channel that is never read again. Non-blocking.
+func (s *Supervisor) sendWedge(name string, ep *genEpoch) error {
+	cause := fmt.Errorf("%w: stream.Recv exceeded deadline", errCrashWedge)
+	select {
+	case ep.crashCh <- crashEvent{gen: ep.id, cause: cause}:
 		s.log.Warn("supervisor: restart-on-wedge requested",
 			slog.String("engine", name),
 			slog.String("cause", "wedge"),
 			slog.String("source", "dispatcher_wedge"))
-		return nil
 	default:
-		// crashCh full → a crash is already queued; respawn is imminent.
+		// Mailbox full → a crash is already queued for this generation.
 		s.log.Debug("supervisor: restart-on-wedge dropped (crash already queued)",
 			slog.String("engine", name),
 			slog.String("cause", "wedge"),
 			slog.String("source", "dispatcher_wedge"))
-		return nil
 	}
+	return nil
 }
 
 // EnsureReady BLOCKS until the named engine is READY (returning its *Client) or
@@ -432,7 +515,26 @@ func (s *Supervisor) EnsureReady(ctx context.Context, name string) (*Client, err
 	return s.ensureReadyOn(ctx, p)
 }
 
+// deadOrExcludedErr reads the published dead/excluded state and returns the
+// wrapped sentinel error without going through the manager request channel, so
+// EnsureReady fails fast while an engine is quarantined/probing or excluded.
+func (p *enginePlugin) deadOrExcludedErr() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	switch p.state {
+	case StateDead:
+		return fmt.Errorf("%w: %v", ErrEngineDead, p.lastErr)
+	case StateExcluded:
+		return fmt.Errorf("%w: %v", ErrEngineExcluded, p.lastErr)
+	default:
+		return nil
+	}
+}
+
 func (s *Supervisor) ensureReadyOn(ctx context.Context, p *enginePlugin) (*Client, error) {
+	if err := p.deadOrExcludedErr(); err != nil {
+		return nil, err
+	}
 	resp := make(chan waitRes, 1)
 	select {
 	case p.spawnReq <- spawnRequest{block: true, ctx: ctx, resp: resp}:
@@ -475,10 +577,7 @@ func (s *Supervisor) ClientAlive(name string, client *Client) bool {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.client != client {
-		return false
-	}
-	return p.state == StateReady || p.state == StateBusy
+	return isLiveState(p.state) && p.liveEpoch != nil && p.liveEpoch.client == client
 }
 
 // Catalog returns the cached catalog snapshot for the named engine (SPEC_V2
@@ -519,11 +618,33 @@ func (s *Supervisor) lookup(name string) (*enginePlugin, error) {
 	return p, nil
 }
 
+// healthyContrib reports whether this engine contributes a healthy signal to
+// the systemd watchdog predicate (ADR-0014 §1.5): live/spawning/restarting
+// states, lazy REGISTERED, or DEAD with recovery pending (quarantined/probing).
+func (p *enginePlugin) healthyContrib() bool {
+	p.mu.RLock()
+	st, recoverable := p.state, p.deadRecoverable
+	p.mu.RUnlock()
+	switch st {
+	case StateReady, StateBusy, StateHandshaking, StateRestarting, StateDiscovered:
+		return true
+	case StateRegistered:
+		return p.load == LoadLazy
+	case StateDead:
+		return recoverable
+	default:
+		return false
+	}
+}
+
 // Healthy reports whether the supervisor is running and at least one engine
-// is in a non-terminal state (READY, BUSY, HANDSHAKING, RESTARTING, or a
-// not-yet-spawned lazy REGISTERED). Used by the systemd watchdog predicate:
-// all-DEAD/EXCLUDED withholds keepalive so systemd restarts the daemon and
-// resets the restart budget. A closed supervisor is never healthy.
+// is healthy: READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, lazy REGISTERED, or
+// DEAD with recovery pending (quarantined/probing). Terminal DEAD and EXCLUDED
+// are unhealthy. Used by the systemd watchdog predicate: all-terminal/excluded
+// withholds keepalive so systemd restarts the daemon after WatchdogSec and
+// resets process budgets, while recoverable DEAD keeps the daemon alive so
+// sessions and other engines survive (ADR-0014 §1.5). A closed supervisor is
+// never healthy.
 func (s *Supervisor) Healthy() bool {
 	if s == nil {
 		return false
@@ -539,14 +660,8 @@ func (s *Supervisor) Healthy() bool {
 		return false
 	}
 	for _, p := range plugins {
-		st := p.getState()
-		switch st {
-		case StateReady, StateBusy, StateHandshaking, StateRestarting, StateDiscovered:
+		if p.healthyContrib() {
 			return true
-		case StateRegistered:
-			if p.load == LoadLazy {
-				return true
-			}
 		}
 	}
 	return false

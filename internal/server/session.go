@@ -751,6 +751,13 @@ func (s *session) recordWriteDrop(pri writePriority) {
 // frame was dropped before it closes the connection to unblock a stalled peer.
 const criticalDrainTimeout = 100 * time.Millisecond
 
+// writerDrainTimeout bounds how long cleanup waits for the writer goroutine to
+// flush queued frames before falling back to closing the connection. A peer
+// that stopped reading can leave the writer blocked in a conn write; without
+// this bound, cleanup's writer join would pin the session (and its goroutine)
+// until the peer went away.
+const writerDrainTimeout = 250 * time.Millisecond
+
 // beginCriticalDropClose implements the C-7 writer drop policy: a critical
 // frame (any command reply, 225/2xx terminator, 702 END, 703 CANCELED, binary
 // 5xx) dropped because writeCh was full cannot be silently ignored, or a
@@ -892,7 +899,17 @@ func (s *session) cleanup() {
 	if s.writerLaunched.Load() {
 		<-s.writerStarted
 		s.closeWriter()
-		<-s.writerDone
+		timer := time.NewTimer(writerDrainTimeout)
+		select {
+		case <-s.writerDone:
+			timer.Stop()
+		case <-timer.C:
+			// The peer is not reading (or the write is otherwise stuck).
+			// Closing the conn unblocks the writer's pending write so the
+			// drain finishes and the join below cannot hang.
+			_ = s.conn.Close()
+			<-s.writerDone
+		}
 	}
 	_ = s.conn.Close()
 }
@@ -1668,6 +1685,7 @@ func (s *session) cmdGet(args []string) {
 	s.settingsMu.Lock()
 	settings := s.settings
 	prio := s.priority
+	punctSet := s.punctSet
 	s.settingsMu.Unlock()
 	var value string
 	switch strings.ToUpper(args[0]) {
@@ -1696,7 +1714,17 @@ func (s *session) cmdGet(args []string) {
 	case "VOLUME":
 		value = itoa(settings.Volume)
 	case "PUNCTUATION":
-		value = settings.Punctuation.String()
+		// ADR-0014 §2.5/§3.3: an explicit SET PUNCTUATION always wins
+		// (including an explicit "none"); otherwise report the effective
+		// engine's advertised config default when known and canonical, else
+		// the v2.3 "none" fallback. GET never sets punctSet, and SPEAK keeps
+		// forwarding "" until an explicit SET so the plugin TOML default is
+		// applied once by the plugin.
+		if punctSet {
+			value = settings.Punctuation.String()
+		} else {
+			value = s.engineDefaultPunctuation()
+		}
 	case "SPELLING":
 		if settings.SpellingMode {
 			value = "on"
@@ -1765,6 +1793,20 @@ func (s *session) cmdSpeak() bool {
 		// with a single-line 227 OK MESSAGE CANCELED — no message id, no 225,
 		// no lifecycle events.
 		s.reply(ssip.CodeOKMsgCancelled, "OK MESSAGE CANCELED")
+		return false
+	}
+	// ADR-0014 §2.6/§3.4: validate the decoded data-block payload as UTF-8
+	// synchronously, matching CHAR/KEY/SOUND_ICON and SET LANGUAGE. The reply
+	// is the canonical 501 / legacy 412 ERR INVALID ENCODING; no message ID is
+	// allocated, no 225/events are emitted and nothing is enqueued. ReadData
+	// has already consumed the whole data block (including dot-unstuffing or
+	// the binary data frame), so the session and parser stay synchronized and
+	// the connection stays open. This runs AFTER ReadData and after the empty
+	// check, so max_data_bytes/max_frame_size violations still close the
+	// connection and an empty body still yields 227.
+	if !utf8.ValidString(text) {
+		s.replyErr(ssip.CodeCanonicalInvalidEncoding, ssip.CodeErrInvalidEncoding,
+			"ERR INVALID ENCODING", "ERR INVALID ENCODING")
 		return false
 	}
 	id, err := s.enqueueSpeak(text)
@@ -1862,12 +1904,13 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	// Capabilities.supports_voice_type). Older plugins or engines without
 	// voice_type support fall through to the normal voice/language-default
 	// tier instead of landing on the plugin default (e.g. piper's English
-	// default for a ru-RU request).
+	// default for a ru-RU request). Unknown/lazy metadata (zero snapshot, or
+	// no cached catalog entry yet) is conservative: no delegation on the first
+	// SPEAK; later SPEAKs follow the advertised bit once the catalog is cached
+	// (ADR-0014 §2.4). VoiceType itself is still forwarded to the plugin.
 	voiceTypeDelegated := false
-	if settings.VoiceType != "" && settings.Voice == "" {
-		if eng := s.srv.engines; eng == nil {
-			voiceTypeDelegated = true
-		} else if cat, ok := eng.Catalog(engineName); !ok || cat.supportsVoiceType() {
+	if settings.VoiceType != "" && settings.Voice == "" && s.srv.engines != nil {
+		if cat, ok := s.srv.engines.Catalog(engineName); ok && cat.supportsVoiceType() {
 			voiceTypeDelegated = true
 		}
 	}
@@ -2671,6 +2714,33 @@ func looksLikeLanguageTag(token string) bool {
 		}
 	}
 	return true
+}
+
+// engineDefaultPunctuation returns the effective engine's advertised default
+// punctuation token for GET PUNCTUATION when the session has no explicit SET
+// PUNCTUATION (ADR-0014 §2.5/§3.3). It resolves the effective engine (same as
+// GET OUTPUT_MODULE) against the cached directory snapshot; lazy uncached
+// engines, old-minor plugins, invalid/empty tokens, EXCLUDED/unknown engines
+// and the no-directory case all fall back to "none".
+func (s *session) engineDefaultPunctuation() string {
+	debugDefault := types.PunctNone.String()
+	eng := s.effectiveEngineName()
+	if eng == "" || s.srv.engines == nil {
+		return debugDefault
+	}
+	cat, ok := s.lookupEngineCatalog(eng)
+	if !ok {
+		return debugDefault
+	}
+	// default_punctuation is an additive MINOR 3 field; be defensive here even
+	// though the production adapter already projects it empty for minor < 3.
+	if cat.ProtocolMinor < 3 {
+		return debugDefault
+	}
+	if tok, valid := canonicalPunctuationToken(cat.DefaultPunctuation); valid {
+		return tok
+	}
+	return debugDefault
 }
 
 // lookupEngineCatalog returns the cached catalog for an enabled, non-EXCLUDED

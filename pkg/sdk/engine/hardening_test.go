@@ -19,9 +19,9 @@ import (
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
-func TestSDKVersionIs1200(t *testing.T) {
-	if Version != "1.2.0" {
-		t.Fatalf("SDK Version = %q, want 1.2.0 (ADR-0007 §2.3)", Version)
+func TestSDKVersionIs1300(t *testing.T) {
+	if Version != "1.3.0" {
+		t.Fatalf("SDK Version = %q, want 1.3.0 (ADR-0007 §2.3, ADR-0014)", Version)
 	}
 }
 

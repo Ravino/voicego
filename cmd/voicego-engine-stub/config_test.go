@@ -28,6 +28,17 @@ func TestConfigDefaults(t *testing.T) {
 	if !p.reentrant || !p.supportsCancel {
 		t.Errorf("default caps should be reentrant+supportsCancel true")
 	}
+	if !p.supportsIndexMarks || p.supportsSsml || !p.supportsProgress {
+		t.Errorf("default caps = indexMarks:%v ssml:%v progress:%v, want true/false/true",
+			p.supportsIndexMarks, p.supportsSsml, p.supportsProgress)
+	}
+	if p.supportsPunctuation || p.supportsCapLetRecogn || p.supportsPitchRange ||
+		p.supportsVoiceType || p.supportsSpelling {
+		t.Errorf("default advisory/param caps should be false: %+v", p)
+	}
+	if p.defaultPunctuation != "none" {
+		t.Errorf("default punctuation = %q, want none", p.defaultPunctuation)
+	}
 	if p.protoMajor != enginev1.ProtocolVersion {
 		t.Errorf("default protoMajor = %d, want %d", p.protoMajor, enginev1.ProtocolVersion)
 	}
@@ -45,6 +56,7 @@ func TestConfigParseAll(t *testing.T) {
 		ProtocolMinor:   3,
 		Name:            "myengine",
 		StartMarker:     "/tmp/slow.marker",
+		Punctuation:     "most",
 	}
 	p, err := c.normalize()
 	if err != nil {
@@ -70,6 +82,66 @@ func TestConfigParseAll(t *testing.T) {
 	}
 	if p.startMarker != "/tmp/slow.marker" {
 		t.Errorf("startMarker = %q, want /tmp/slow.marker", p.startMarker)
+	}
+	if p.defaultPunctuation != "most" {
+		t.Errorf("defaultPunctuation = %q, want most", p.defaultPunctuation)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestConfigCapabilityKnobs(t *testing.T) {
+	c := Config{
+		Reentrant:            boolPtr(false),
+		SupportsCancel:       boolPtr(false),
+		SupportsIndexMarks:   boolPtr(false),
+		SupportsSsml:         boolPtr(true),
+		SupportsProgress:     boolPtr(false),
+		SupportsPunctuation:  boolPtr(true),
+		SupportsCapLetRecogn: boolPtr(true),
+		SupportsPitchRange:   boolPtr(true),
+		SupportsVoiceType:    boolPtr(true),
+		SupportsSpelling:     boolPtr(true),
+	}
+	p, err := c.normalize()
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if p.reentrant || p.supportsCancel || p.supportsIndexMarks || !p.supportsSsml ||
+		p.supportsProgress || !p.supportsPunctuation || !p.supportsCapLetRecogn ||
+		!p.supportsPitchRange || !p.supportsVoiceType || !p.supportsSpelling {
+		t.Errorf("capability knobs not applied: %+v", p)
+	}
+
+	// reentrant_synthesis alias works and explicit reentrant wins.
+	p2, err := (Config{ReentrantSynthesis: boolPtr(false)}).normalize()
+	if err != nil {
+		t.Fatalf("normalize alias: %v", err)
+	}
+	if p2.reentrant {
+		t.Error("reentrant_synthesis=false did not disable reentrant")
+	}
+	p3, err := (Config{Reentrant: boolPtr(true), ReentrantSynthesis: boolPtr(false)}).normalize()
+	if err != nil {
+		t.Fatalf("normalize both: %v", err)
+	}
+	if !p3.reentrant {
+		t.Error("reentrant should take precedence over reentrant_synthesis alias")
+	}
+}
+
+func TestConfigPunctuationTokens(t *testing.T) {
+	for _, tok := range []string{"none", "some", "most", "all"} {
+		p, err := (Config{Punctuation: tok}).normalize()
+		if err != nil {
+			t.Fatalf("normalize(%q): %v", tok, err)
+		}
+		if p.defaultPunctuation != tok {
+			t.Errorf("defaultPunctuation = %q, want %q", p.defaultPunctuation, tok)
+		}
+	}
+	if _, err := (Config{Punctuation: "loud"}).normalize(); err == nil {
+		t.Error("unknown punctuation should error")
 	}
 }
 

@@ -278,6 +278,13 @@ type Dispatcher struct {
 	warnMu         sync.Mutex
 	warnedFeatures map[string]struct{}
 
+	// capWarnMu guards capWarned, the once-per-(engine, feature) latches for
+	// capability-enforcement WARN/INFO notices (contract v1.3). Kept separate
+	// from warnedFeatures (ProtocolMinor-2 parameter gating) so keys and
+	// messages never collide.
+	capWarnMu sync.Mutex
+	capWarned map[string]struct{}
+
 	// streamsInFlight is the live count of triple-worker streamChunks
 	// invocations currently in progress (entered streamChunks but not
 	// yet returned). Bumped +1 on entry and -1 via defer on every exit
@@ -431,6 +438,7 @@ func New(
 		pauseWatch:     make(chan struct{}),
 		engineGates:    make(map[string]*engineGate),
 		warnedFeatures: make(map[string]struct{}),
+		capWarned:      make(map[string]struct{}),
 		metrics:        cfg.Metrics,
 		engineOutputs:  engineOutputs,
 		autoCandidates: autoCandidates,

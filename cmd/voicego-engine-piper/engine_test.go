@@ -169,6 +169,9 @@ func TestInfoAndCaps(t *testing.T) {
 	if info.GetDefaultFormat() != enginev1.PCMFormat_PCM_S16LE {
 		t.Errorf("default format = %v, want S16LE", info.GetDefaultFormat())
 	}
+	if info.GetDefaultPunctuation() != "" {
+		t.Errorf("default_punctuation = %q, want empty (piper has no punctuation mode)", info.GetDefaultPunctuation())
+	}
 }
 
 func TestEnumeration(t *testing.T) {

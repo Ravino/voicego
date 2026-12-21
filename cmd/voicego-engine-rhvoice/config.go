@@ -42,11 +42,12 @@ type Config struct {
 // parsedConfig is the validated, type-converted config the engine consumes. The
 // punctuation/capitals strings are resolved to RHVoice native enum ints once.
 type parsedConfig struct {
-	dataPath        string
-	defaultVoice    string
-	defaultLanguage string
-	punctuation     int // RHVoice_punctuation_mode native value
-	capitals        int // RHVoice_capitals_mode native value
+	dataPath           string
+	defaultVoice       string
+	defaultLanguage    string
+	punctuation        int    // RHVoice_punctuation_mode native value
+	defaultPunctuation string // canonical wire token, "" for native "default" (v1.3)
+	capitals           int    // RHVoice_capitals_mode native value
 }
 
 // RHVoice native punctuation modes (RHVoice_common.h RHVoice_punctuation_mode).
@@ -89,12 +90,16 @@ func (c Config) normalize() (*parsedConfig, error) {
 	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
 	case "", "default":
 		p.punctuation = punctDefault
+		p.defaultPunctuation = "" // native default maps to empty/unspecified (host reports none)
 	case "none":
 		p.punctuation = punctNone
+		p.defaultPunctuation = "none"
 	case "all":
 		p.punctuation = punctAll
+		p.defaultPunctuation = "all"
 	case "some":
 		p.punctuation = punctSome
+		p.defaultPunctuation = "some"
 	default:
 		return nil, fmt.Errorf("%w: punctuation %q (want default|none|some|all)", ErrConfig, c.Punctuation)
 	}

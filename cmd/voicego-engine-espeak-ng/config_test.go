@@ -21,6 +21,9 @@ func TestConfigDefaults(t *testing.T) {
 	if p.punctuation != punctNone {
 		t.Errorf("default punctuation = %d, want none", p.punctuation)
 	}
+	if p.defaultPunctuation != "none" {
+		t.Errorf("defaultPunctuation = %q, want none", p.defaultPunctuation)
+	}
 	if p.voiceSet != voiceSetFull {
 		t.Errorf("default voice_set = %q, want %q", p.voiceSet, voiceSetFull)
 	}
@@ -95,6 +98,9 @@ capitals = 2`
 	}
 	if p.punctuation != punctSome {
 		t.Errorf("punctuation = %d, want some(%d)", p.punctuation, punctSome)
+	}
+	if p.defaultPunctuation != "some" {
+		t.Errorf("defaultPunctuation = %q, want some", p.defaultPunctuation)
 	}
 }
 
@@ -192,6 +198,28 @@ func TestConfigRateBoundsInvalid(t *testing.T) {
 		}
 		if _, err := loadConfig(path); !errors.Is(err, ErrConfig) {
 			t.Errorf("%s: err = %v, want ErrConfig", name, err)
+		}
+	}
+}
+
+func TestConfigDefaultPunctuationTokens(t *testing.T) {
+	for _, tc := range []struct {
+		in     string
+		native int
+		token  string
+	}{
+		{"", punctNone, "none"},
+		{"none", punctNone, "none"},
+		{"NONE", punctNone, "none"},
+		{"some", punctSome, "some"},
+		{"all", punctAll, "all"},
+	} {
+		p, err := (Config{Punctuation: tc.in}).normalize(map[string]bool{})
+		if err != nil {
+			t.Fatalf("normalize(%q): %v", tc.in, err)
+		}
+		if p.punctuation != tc.native || p.defaultPunctuation != tc.token {
+			t.Errorf("punctuation %q -> (%d,%q), want (%d,%q)", tc.in, p.punctuation, p.defaultPunctuation, tc.native, tc.token)
 		}
 	}
 }

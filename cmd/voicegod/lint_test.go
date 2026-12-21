@@ -521,9 +521,54 @@ func TestLint_UnconfiguredBinaryWarnedAndNeverSpawned(t *testing.T) {
 	}
 }
 
-func TestLintCatalogContractWarnings(t *testing.T) {
+func validLintCatalog() *enginehost.Catalog {
+	return &enginehost.Catalog{
+		Info: &enginev1.EngineInfo{
+			Name:               "eng",
+			ProtocolVersion:    enginev1.ProtocolVersion,
+			ProtocolMinor:      enginev1.ProtocolMinor,
+			DefaultFormat:      enginev1.PCMFormat_PCM_S16LE,
+			DefaultVoice:       "v-en",
+			DefaultLanguage:    "en-US",
+			DefaultPunctuation: "some",
+		},
+		Languages: []*enginev1.Language{
+			{Code: "en-US", Name: "English"},
+		},
+		Voices: []*enginev1.Voice{
+			{Name: "v-en", Language: "en-US", Gender: "female"},
+		},
+	}
+}
+
+// TestLintEngineCatalog_Valid: a current-contract catalogue produces no fatal
+// issues and no warnings through the CLI lint path.
+func TestLintEngineCatalog_Valid(t *testing.T) {
+	logger, buf := captureLogger()
+	issues := lintEngineCatalog("eng", validLintCatalog(), logger)
+	if len(issues) != 0 {
+		t.Fatalf("lintEngineCatalog(valid) issues = %v, want none", issues)
+	}
+	if logs := buf.String(); logs != "" {
+		t.Fatalf("lintEngineCatalog(valid) logged warnings:\n%s", logs)
+	}
+}
+
+// TestLintEngineCatalog_ContractViolationsWarn: ADR-0014 catalog validation is
+// wired into the CLI lint path; contract violations including invalid
+// default_punctuation are reported as warnings (runtime tolerates them).
+func TestLintEngineCatalog_ContractViolationsWarn(t *testing.T) {
 	logger, buf := captureLogger()
 	cat := &enginehost.Catalog{
+		Info: &enginev1.EngineInfo{
+			Name:               "eng",
+			ProtocolVersion:    enginev1.ProtocolVersion,
+			ProtocolMinor:      enginev1.ProtocolMinor,
+			DefaultFormat:      enginev1.PCMFormat_PCM_S16LE,
+			DefaultVoice:       "v",
+			DefaultLanguage:    "en-US",
+			DefaultPunctuation: "loud",
+		},
 		Languages: []*enginev1.Language{
 			{Code: ""},
 			{Code: "en-US"},
@@ -532,27 +577,97 @@ func TestLintCatalogContractWarnings(t *testing.T) {
 		},
 		Voices: []*enginev1.Voice{
 			{Name: "", Language: "en-US"},
-			{Name: "v", Language: "en-US"},
+			{Name: "v", Language: "en-US", Gender: "robot"},
 			{Name: "v", Language: "en-US"},
 			{Name: "v2", Language: ""},
 			{Name: "v3", Language: "fr-FR"},
-			{Name: "v4", Language: "bad/tag"},
+			{Name: "v4", Language: "bad/tag", Variant: "bad\tvariant"},
+			{Name: "v 5", Language: "en-US"},
 		},
 	}
-	lintCatalogContract("eng", cat, logger)
+	issues := lintEngineCatalog("eng", cat, logger)
+	if len(issues) != 0 {
+		t.Fatalf("contract violations must be warnings, got fatal issues %v", issues)
+	}
 	logs := buf.String()
 	for _, want := range []string{
-		"catalog language has empty code",
-		"catalog language tag is malformed",
-		"duplicate catalog language code after normalization",
-		"catalog voice has empty name",
-		"duplicate catalog voice name",
-		"catalog voice has empty language",
-		"catalog voice language is not present in ListLanguages",
-		"catalog voice language tag is malformed",
+		"catalog contract violation",
+		"engine=eng",
+		"field=info.default_punctuation",
+		`default_punctuation \"loud\" is invalid`,
+		"field=languages[0].code",
+		"language code is empty",
+		"not a canonical BCP-47 tag",
+		"duplicate language code",
+		"field=voices[0].name",
+		"voice name is empty",
+		"field=voices[1].gender",
+		"field=voices[2].name",
+		"duplicate voice name",
+		"field=voices[3].language",
+		`voice \"v2\" has an empty language`,
+		"field=voices[4].language",
+		"not declared in ListLanguages",
+		"field=voices[5].variant",
+		"tab/newline/control characters",
+		"field=voices[6].name",
+		"whitespace or control characters",
 	} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("catalog warning %q missing:\n%s", want, logs)
 		}
+	}
+}
+
+// TestLintEngineCatalog_EmptyCatalogsWarn: ADR-0014 requires non-empty
+// language and voice catalogs; empty ones are reported.
+func TestLintEngineCatalog_EmptyCatalogsWarn(t *testing.T) {
+	logger, buf := captureLogger()
+	cat := &enginehost.Catalog{
+		Info: &enginev1.EngineInfo{
+			Name:            "eng",
+			ProtocolVersion: enginev1.ProtocolVersion,
+			ProtocolMinor:   enginev1.ProtocolMinor,
+			DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+		},
+	}
+	if issues := lintEngineCatalog("eng", cat, logger); len(issues) != 0 {
+		t.Fatalf("empty catalogs must be warnings, got fatal issues %v", issues)
+	}
+	logs := buf.String()
+	for _, want := range []string{
+		"field=languages",
+		"at least one language is required",
+		"field=voices",
+		"at least one voice is required",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("empty-catalog warning %q missing:\n%s", want, logs)
+		}
+	}
+}
+
+// TestLintEngineCatalog_FatalDefaultMembership: plugin defaults absent from the
+// catalogue remain fatal lint issues (CLI ERROR policy).
+func TestLintEngineCatalog_FatalDefaultMembership(t *testing.T) {
+	logger, buf := captureLogger()
+	cat := validLintCatalog()
+	cat.Info.DefaultVoice = "ghost"
+	cat.Info.DefaultLanguage = "fr-FR"
+	issues := lintEngineCatalog("eng", cat, logger)
+	if len(issues) != 2 {
+		t.Fatalf("fatal issues = %v, want 2 default membership issues", issues)
+	}
+	joined := strings.Join(issues, "\n")
+	for _, want := range []string{
+		`plugin default_voice="ghost" is not present in the engine's voice catalogue`,
+		`plugin default_language="fr-FR" is not present in the engine's language catalogue`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("fatal issue %q missing from %v", want, issues)
+		}
+	}
+	if logs := buf.String(); logs != "" {
+		t.Fatalf("fatal default membership issues must not also warn:\n%s", logs)
 	}
 }

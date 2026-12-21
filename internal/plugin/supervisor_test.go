@@ -4,6 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,26 +227,66 @@ min_duration = "10s"`) // long utterance so we can cancel mid-stream
 }
 
 // TestCancelRPC: an engine with supports_cancel honours the cooperative Cancel
-// RPC (SPEC_V2 §2.3 mechanism 2).
+// RPC (SPEC_V2 §2.3 mechanism 2): Cancel accepts an in-flight utterance ID and
+// rejects an unknown/completed ID.
 func TestCancelRPC(t *testing.T) {
 	t.Parallel()
 	dir := stubDir(t)
-	cfgPath := writeStubConfig(t, `mode = "silence"`)
+	startMarker := filepath.Join(t.TempDir(), "started.marker")
+	cfgPath := writeStubConfig(t, `mode = "slow_synth"
+first_chunk_delay = "2s"
+start_marker = "`+startMarker+`"
+min_duration = "10ms"`)
+	// Lazy so Boot does not run warmup Synthesize against the slow mode.
 	s := newSupervisorForTest(t, dir, cfgPath, []EngineSpec{
-		{Name: "stub", Load: LoadEager, ConfigPath: cfgPath},
+		{Name: "stub", Load: LoadLazy, ConfigPath: cfgPath},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := s.Boot(ctx); err != nil {
 		t.Fatalf("Boot: %v", err)
 	}
-	client, _ := s.EnsureReady(ctx, "stub")
-	accepted, err := client.Cancel(ctx, "u-unknown")
+	client, err := s.EnsureReady(ctx, "stub")
 	if err != nil {
-		t.Fatalf("Cancel: %v", err)
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	if accepted, err := client.Cancel(ctx, "u-unknown"); err != nil {
+		t.Fatalf("Cancel unknown: %v", err)
+	} else if accepted {
+		t.Error("Cancel of unknown utterance accepted=true, want false")
+	}
+	sctx, scancel := context.WithCancel(ctx)
+	defer scancel()
+	stream, err := client.Synthesize(sctx, &enginev1.SynthRequest{
+		Text:        "cancel me",
+		Voice:       "stub-en-us",
+		UtteranceId: "u-active",
+	})
+	if err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, statErr := os.Stat(startMarker); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("synthesize never reached start marker")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	accepted, err := client.Cancel(ctx, "u-active")
+	if err != nil {
+		t.Fatalf("Cancel active: %v", err)
 	}
 	if !accepted {
-		t.Error("expected supports_cancel stub to accept Cancel")
+		t.Error("expected supports_cancel stub to accept Cancel for in-flight utterance")
+	}
+	scancel()
+	for {
+		if _, rerr := stream.Recv(); rerr != nil {
+			break
+		}
 	}
 }
 
@@ -324,5 +369,75 @@ func TestShutdownNeverSpawnedLazy(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
 		t.Errorf("shutdown of never-spawned engine took %s, want near-instant", elapsed)
+	}
+}
+
+// TestManagerPanicContainedAtOuterBoundary (R7): a panic escaping the manager
+// loop outside protect() (here the manager observe hook) is contained at the
+// outer safego.Go boundary instead of taking down the daemon; the deferred
+// teardown and WaitGroup Done still run so Shutdown completes.
+func TestManagerPanicContainedAtOuterBoundary(t *testing.T) {
+	dir := stubDir(t)
+	cfgPath := writeStubConfig(t, `mode = "silence"`)
+	var logBuf recLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	s := newRecoverySupervisor(t, dir, []EngineSpec{
+		{Name: "stub", Load: LoadLazy, ConfigPath: cfgPath},
+	}, func(c *Config) { c.Logger = logger })
+	p := s.plugins["stub"]
+	var armed atomic.Bool
+	p.managerObserveHook = func() {
+		if armed.Load() {
+			panic("injected outer manager panic")
+		}
+	}
+	bootSupervisor(t, s)
+	armed.Store(true)
+	if err := s.KickSpawn("stub"); err != nil {
+		t.Fatalf("KickSpawn: %v", err)
+	}
+	waitForCond(t, "outer manager panic contained", 5*time.Second, func() bool {
+		logs := logBuf.String()
+		return strings.Contains(logs, "panic contained") &&
+			strings.Contains(logs, `"plugin.manage"`)
+	})
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	if err := s.Shutdown(sctx); err != nil {
+		t.Fatalf("Shutdown after contained manager panic: %v", err)
+	}
+}
+
+// TestManagerTeardownPanicContainedAtOuterBoundary (R7): a panic during the
+// deferred teardownOnExit (here a panicking logger sink on the shutdown state
+// transition) is contained at the outer safego.Go boundary, and WaitGroup Done
+// still runs before the panic unwinds out of manage.
+func TestManagerTeardownPanicContainedAtOuterBoundary(t *testing.T) {
+	dir := stubDir(t)
+	cfgPath := writeStubConfig(t, `mode = "silence"`)
+	var logBuf recLogBuffer
+	handler := newPanicLogHandler(
+		slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		stateTransitionTo("DEAD"),
+	)
+	logger := slog.New(handler)
+	s := newRecoverySupervisor(t, dir, []EngineSpec{
+		{Name: "stub", Load: LoadLazy, ConfigPath: cfgPath},
+	}, func(c *Config) { c.Logger = logger })
+	bootSupervisor(t, s)
+	p := s.plugins["stub"]
+	// Put the never-spawned engine in a state teardownOnExit publishes as DEAD,
+	// without starting a child process.
+	p.setState(StateDiscovered, nil)
+
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	if err := s.Shutdown(sctx); err != nil {
+		t.Fatalf("Shutdown with panicking teardown log: %v", err)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "panic contained") ||
+		!strings.Contains(logs, `"plugin.manage"`) {
+		t.Fatalf("missing outer containment log for teardown panic:\n%s", logs)
 	}
 }

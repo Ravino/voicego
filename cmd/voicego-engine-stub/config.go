@@ -98,14 +98,69 @@ type Config struct {
 	ProtocolMajor uint32 `toml:"protocol_major"`
 	ProtocolMinor uint32 `toml:"protocol_minor"`
 
+	// Punctuation: plugin default punctuation mode reported as
+	// EngineInfo.default_punctuation (v1.3/ProtocolMinor 3) and used for host
+	// GET PUNCTUATION before an explicit SET. Canonical none|some|most|all;
+	// default "none".
+	Punctuation string `toml:"punctuation"`
+
+	// Capability knobs (v2.4/contract 1.3). All are pointers so an unset value
+	// keeps the documented default; each maps to the same-named
+	// enginev1.Capabilities boolean. Defaults:
+	//
+	//	reentrant (reentrant_synthesis) = true
+	//	supports_cancel                 = true
+	//	supports_index_marks            = true
+	//	supports_ssml                   = false
+	//	supports_progress               = true
+	//	supports_punctuation            = false
+	//	supports_cap_let_recogn         = false
+	//	supports_pitch_range            = false
+	//	supports_voice_type             = false
+	//	supports_spelling               = false
+	//
+	// Integration tests flip these to exercise host capability enforcement
+	// without code changes.
+
 	// Reentrant: advertised reentrant_synthesis capability (SPEC_V2 §11, §1.3).
 	// Pointer so an unset value defaults to true; set false to exercise host
 	// serialisation.
 	Reentrant *bool `toml:"reentrant"`
 
+	// ReentrantSynthesis is an alias for Reentrant (the contract field name);
+	// Reentrant wins when both are set.
+	ReentrantSynthesis *bool `toml:"reentrant_synthesis"`
+
 	// SupportsCancel: advertised supports_cancel capability. Pointer; default
 	// true.
 	SupportsCancel *bool `toml:"supports_cancel"`
+
+	// SupportsIndexMarks: advertised supports_index_marks. Default true.
+	SupportsIndexMarks *bool `toml:"supports_index_marks"`
+
+	// SupportsSsml: advertised supports_ssml. Default false.
+	SupportsSsml *bool `toml:"supports_ssml"`
+
+	// SupportsProgress: advertised supports_progress. Default true.
+	SupportsProgress *bool `toml:"supports_progress"`
+
+	// SupportsPunctuation: advertised supports_punctuation (advisory). Default
+	// false.
+	SupportsPunctuation *bool `toml:"supports_punctuation"`
+
+	// SupportsCapLetRecogn: advertised supports_cap_let_recogn (advisory).
+	// Default false.
+	SupportsCapLetRecogn *bool `toml:"supports_cap_let_recogn"`
+
+	// SupportsPitchRange: advertised supports_pitch_range (advisory). Default
+	// false.
+	SupportsPitchRange *bool `toml:"supports_pitch_range"`
+
+	// SupportsVoiceType: advertised supports_voice_type. Default false.
+	SupportsVoiceType *bool `toml:"supports_voice_type"`
+
+	// SupportsSpelling: advertised supports_spelling. Default false.
+	SupportsSpelling *bool `toml:"supports_spelling"`
 
 	// Name overrides the advertised EngineInfo.name (default "stub"). Used to
 	// exercise the binary<name> ≠ EngineInfo.name mismatch (→ EXCLUDED, §3
@@ -152,30 +207,39 @@ type Config struct {
 
 // parsed holds the validated, type-converted config.
 type parsed struct {
-	mode            string
-	crashOnSynthN   int
-	firstChunkDelay time.Duration
-	startMarker     string
-	errorCode       string
-	sampleRate      uint32
-	channels        uint32
-	format          enginev1.PCMFormat
-	durationPerChar time.Duration
-	minDuration     time.Duration
-	emitMarks       bool
-	marks           []mark
-	ignoreCancel    bool
-	protoMajor      uint32
-	protoMinor      uint32
-	reentrant       bool
-	supportsCancel  bool
-	name            string
-	crashMarker     string
-	crashAfter      time.Duration
-	shutdownDelay   time.Duration
-	hangOnShutdown  bool
-	defaultVoice    string
-	defaultLanguage string
+	mode                 string
+	crashOnSynthN        int
+	firstChunkDelay      time.Duration
+	startMarker          string
+	errorCode            string
+	sampleRate           uint32
+	channels             uint32
+	format               enginev1.PCMFormat
+	durationPerChar      time.Duration
+	minDuration          time.Duration
+	emitMarks            bool
+	marks                []mark
+	ignoreCancel         bool
+	protoMajor           uint32
+	protoMinor           uint32
+	reentrant            bool
+	supportsCancel       bool
+	supportsIndexMarks   bool
+	supportsSsml         bool
+	supportsProgress     bool
+	supportsPunctuation  bool
+	supportsCapLetRecogn bool
+	supportsPitchRange   bool
+	supportsVoiceType    bool
+	supportsSpelling     bool
+	defaultPunctuation   string
+	name                 string
+	crashMarker          string
+	crashAfter           time.Duration
+	shutdownDelay        time.Duration
+	hangOnShutdown       bool
+	defaultVoice         string
+	defaultLanguage      string
 }
 
 type mark struct {
@@ -199,23 +263,32 @@ func loadConfig(path string) (*parsed, error) {
 
 func (c Config) normalize() (*parsed, error) {
 	p := &parsed{
-		mode:            strings.ToLower(orDefault(c.Mode, "silence")),
-		crashOnSynthN:   orDefaultInt(c.CrashOnSynthN, 1),
-		errorCode:       strings.ToUpper(orDefault(c.ErrorCode, "INTERNAL")),
-		sampleRate:      orDefaultU32(c.SampleRate, 22050),
-		channels:        orDefaultU32(c.Channels, 1),
-		emitMarks:       c.EmitMarks,
-		ignoreCancel:    c.IgnoreCancel,
-		protoMajor:      orDefaultU32(c.ProtocolMajor, enginev1.ProtocolVersion),
-		protoMinor:      c.ProtocolMinor, // 0 is a valid minor; do not default-up
-		reentrant:       boolOr(c.Reentrant, true),
-		supportsCancel:  boolOr(c.SupportsCancel, true),
-		name:            orDefault(c.Name, defaultEngineName()),
-		startMarker:     c.StartMarker,
-		crashMarker:     c.CrashMarker,
-		hangOnShutdown:  c.HangOnShutdown,
-		defaultVoice:    c.DefaultVoice,
-		defaultLanguage: c.DefaultLanguage,
+		mode:                 strings.ToLower(orDefault(c.Mode, "silence")),
+		crashOnSynthN:        orDefaultInt(c.CrashOnSynthN, 1),
+		errorCode:            strings.ToUpper(orDefault(c.ErrorCode, "INTERNAL")),
+		sampleRate:           orDefaultU32(c.SampleRate, 22050),
+		channels:             orDefaultU32(c.Channels, 1),
+		emitMarks:            c.EmitMarks,
+		ignoreCancel:         c.IgnoreCancel,
+		protoMajor:           orDefaultU32(c.ProtocolMajor, enginev1.ProtocolVersion),
+		protoMinor:           c.ProtocolMinor, // 0 is a valid minor; do not default-up
+		reentrant:            boolOr(c.Reentrant, boolOr(c.ReentrantSynthesis, true)),
+		supportsCancel:       boolOr(c.SupportsCancel, true),
+		supportsIndexMarks:   boolOr(c.SupportsIndexMarks, true),
+		supportsSsml:         boolOr(c.SupportsSsml, false),
+		supportsProgress:     boolOr(c.SupportsProgress, true),
+		supportsPunctuation:  boolOr(c.SupportsPunctuation, false),
+		supportsCapLetRecogn: boolOr(c.SupportsCapLetRecogn, false),
+		supportsPitchRange:   boolOr(c.SupportsPitchRange, false),
+		supportsVoiceType:    boolOr(c.SupportsVoiceType, false),
+		supportsSpelling:     boolOr(c.SupportsSpelling, false),
+		defaultPunctuation:   "none",
+		name:                 orDefault(c.Name, defaultEngineName()),
+		startMarker:          c.StartMarker,
+		crashMarker:          c.CrashMarker,
+		hangOnShutdown:       c.HangOnShutdown,
+		defaultVoice:         c.DefaultVoice,
+		defaultLanguage:      c.DefaultLanguage,
 	}
 
 	var err error
@@ -242,6 +315,19 @@ func (c Config) normalize() (*parsed, error) {
 		p.format = enginev1.PCMFormat_PCM_F32LE
 	default:
 		return nil, fmt.Errorf("stub: unknown format %q (want s16le|f32le)", c.Format)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
+	case "", "none":
+		p.defaultPunctuation = "none"
+	case "some":
+		p.defaultPunctuation = "some"
+	case "most":
+		p.defaultPunctuation = "most"
+	case "all":
+		p.defaultPunctuation = "all"
+	default:
+		return nil, fmt.Errorf("stub: unknown punctuation %q (want none|some|most|all)", c.Punctuation)
 	}
 
 	if p.emitMarks {

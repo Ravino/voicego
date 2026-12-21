@@ -47,7 +47,7 @@ import (
 // (1); SDK MINOR tracks the protocol minor targeted plus additive Go API; SDK
 // PATCH is bug fixes. It is reported to the host as EngineInfo.sdk_version for
 // diagnostics only and is NOT used in version negotiation.
-const Version = "1.2.0"
+const Version = "1.3.0"
 
 // StandaloneEnv, when set to a non-empty value in the plugin's env, puts Serve
 // into the dev-only standalone mode (SPEC_V2 §9.2): the magic-cookie gate is

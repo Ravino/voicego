@@ -38,7 +38,16 @@ const (
 	//     and 10 (spelling) are now consumed by engines. Effective minor =
 	//     min(host, plugin); engines at minor < 2 ignore the new fields and the
 	//     host degrades with one WARN per (engine, explicitly requested feature).
-	ProtocolMinor uint32 = 2
+	//   v1.3 (v2.4.0 engine reliability/contract, ADR-0014): additive
+	//     EngineInfo.default_punctuation (11), the plugin's configured default
+	//     punctuation mode for GET PUNCTUATION (canonical none|some|most|all;
+	//     empty = unspecified). Capability-bit semantics become normative for
+	//     host behavior (Cancel RPC gated by supports_cancel; SSML stripped,
+	//     marks/progress dropped, spelling cleared when unsupported; voice_type
+	//     delegation conservative; reentrant_synthesis deferred/serialised).
+	//     Old hosts ignore field 11; new hosts withhold it from plugins at
+	//     minor < 3. Effective minor = min(host, plugin).
+	ProtocolMinor uint32 = 3
 )
 
 // Handshake constants for the go-plugin magic-cookie gate (SPEC_V2 §4.2). The

@@ -89,8 +89,9 @@ func (f *fakeEngine) defaultInfo() *enginev1.EngineInfo {
 		LibraryVersion:  "fake",
 		ProtocolVersion: enginev1.ProtocolVersion,
 		ProtocolMinor:   enginev1.ProtocolMinor,
-		SdkVersion:      "1.2.0",
+		SdkVersion:      "1.3.0",
 		Caps: &enginev1.Capabilities{
+			SupportsCancel:     true,
 			SupportsIndexMarks: true,
 			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
 		},
@@ -145,8 +146,9 @@ func goodRaw() *rawServer {
 			LibraryVersion:  "fake raw",
 			ProtocolVersion: enginev1.ProtocolVersion,
 			ProtocolMinor:   enginev1.ProtocolMinor,
-			SdkVersion:      "1.2.0",
+			SdkVersion:      "1.3.0",
 			Caps: &enginev1.Capabilities{
+				SupportsCancel:     true,
 				SupportsIndexMarks: true,
 				SharingMode:        enginev1.SharingMode_SHARING_SHARED,
 			},
@@ -235,6 +237,23 @@ func TestCheckEngineGood(t *testing.T) {
 
 func TestCheckServerGoodRaw(t *testing.T) {
 	CheckServer(t, goodRaw())
+}
+
+// TestCheckEngineSupportsCancelFalseSkipsCancelRPC proves contract v1.3:
+// engines advertising supports_cancel=false are not invoked via the Cancel RPC
+// (their Cancel implementation may be a non-cancel stub), while stream-context
+// cancellation and subsequent synthesis still get exercised.
+func TestCheckEngineSupportsCancelFalseSkipsCancelRPC(t *testing.T) {
+	f := goodFakeEngine()
+	f.infoFn = func(context.Context) (*enginev1.EngineInfo, error) {
+		info := f.defaultInfo()
+		info.Caps.SupportsCancel = false
+		return info, nil
+	}
+	f.cancelFn = func(context.Context, string) (bool, error) {
+		return false, errors.New("Cancel RPC must not be invoked when supports_cancel=false")
+	}
+	CheckEngine(t, f)
 }
 
 // --- Unit checks for kit helpers -------------------------------------------
@@ -347,6 +366,11 @@ func runBrokenInProcess(t *testing.T) {
 	t.Run("default_format", func(t *testing.T) {
 		s := goodRaw()
 		s.info.DefaultFormat = enginev1.PCMFormat(9)
+		CheckServer(t, s)
+	})
+	t.Run("default_punctuation", func(t *testing.T) {
+		s := goodRaw()
+		s.info.DefaultPunctuation = "loud"
 		CheckServer(t, s)
 	})
 	t.Run("nil_caps", func(t *testing.T) {
@@ -629,6 +653,7 @@ func TestBrokenFakesFail(t *testing.T) {
 		"protocol_version = 2",
 		"protocol_minor = 0",
 		"default_format = 9",
+		`default_punctuation = "loud"`,
 		"caps is nil",
 		"sharing_mode = 7",
 		"plugin_version = \"not-semver\"",

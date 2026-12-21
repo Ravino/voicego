@@ -60,7 +60,18 @@ func (r *scriptedRouter) EnsureReady(context.Context, string) (SynthClient, erro
 }
 
 func (r *scriptedRouter) Catalog(string) (RouterCatalog, bool) {
-	return RouterCatalog{Info: &enginev1.EngineInfo{Name: "e", ProtocolVersion: enginev1.ProtocolVersion, ProtocolMinor: enginev1.ProtocolMinor, DefaultFormat: enginev1.PCMFormat_PCM_S16LE}}, true
+	return RouterCatalog{Info: &enginev1.EngineInfo{
+		Name:            "e",
+		ProtocolVersion: enginev1.ProtocolVersion,
+		ProtocolMinor:   enginev1.ProtocolMinor,
+		DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+		Caps: &enginev1.Capabilities{
+			SupportsCancel:     true,
+			SupportsIndexMarks: true,
+			SupportsSsml:       true,
+			SupportsSpelling:   true,
+		},
+	}}, true
 }
 
 func (r *scriptedRouter) RestartOnWedge(string) {}

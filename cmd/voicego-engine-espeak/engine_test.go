@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -103,6 +104,37 @@ func TestInfoAndCaps(t *testing.T) {
 	}
 	if info.GetDefaultFormat() != enginev1.PCMFormat_PCM_S16LE {
 		t.Errorf("default format = %v, want S16LE", info.GetDefaultFormat())
+	}
+	if info.GetDefaultPunctuation() != "none" {
+		t.Errorf("default_punctuation = %q, want none", info.GetDefaultPunctuation())
+	}
+}
+
+func TestInfoDefaultPunctuationFromConfig(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`punctuation = "some"`, "some"},
+		{`punctuation = "all"`, "all"},
+		{`punctuation = "none"`, "none"},
+	} {
+		path := t.TempDir() + "/espeak.toml"
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("loadConfig(%q): %v", tc.body, err)
+		}
+		e := newEngine(cfg, slog.New(slog.DiscardHandler))
+		info, err := e.Info(context.Background())
+		if err != nil {
+			t.Fatalf("Info: %v", err)
+		}
+		if got := info.GetDefaultPunctuation(); got != tc.want {
+			t.Errorf("default_punctuation = %q, want %q (config %q)", got, tc.want, tc.body)
+		}
 	}
 }
 

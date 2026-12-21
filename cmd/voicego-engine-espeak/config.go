@@ -78,7 +78,8 @@ type parsedConfig struct {
 	defaultLanguage    string
 	buflenMS           int
 	wordGap            int
-	punctuation        int // espeakPUNCTUATION native value
+	punctuation        int    // espeakPUNCTUATION native value
+	defaultPunctuation string // canonical wire token reported as EngineInfo.default_punctuation
 	capitals           int
 	capitalPitchRise   int
 	pitchRangeBaseline int
@@ -187,10 +188,13 @@ func (c Config) normalize(defined map[string]bool) (*parsedConfig, error) {
 	switch strings.ToLower(strings.TrimSpace(c.Punctuation)) {
 	case "", "none":
 		p.punctuation = punctNone
+		p.defaultPunctuation = "none"
 	case "all":
 		p.punctuation = punctAll
+		p.defaultPunctuation = "all"
 	case "some":
 		p.punctuation = punctSome
+		p.defaultPunctuation = "some"
 	default:
 		return nil, fmt.Errorf("%w: punctuation %q (want none|some|all)", ErrConfig, c.Punctuation)
 	}

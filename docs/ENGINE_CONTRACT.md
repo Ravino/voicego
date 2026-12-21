@@ -2,7 +2,7 @@
 
 How to write a new voicego engine plugin. This is the implementer-facing
 overview; the **normative** public contract for third-party engines is
-[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) (protocol MAJOR 1 / MINOR 2 frozen,
+[`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) (protocol MAJOR 1 / MINOR 3 frozen,
 compatibility, error taxonomy, trust model) and the practical build guide is
 [`PLUGIN_DEV.md`](PLUGIN_DEV.md). This document is the companion to
 `SPEC_V2.md` §1–§4 (the wire spec) and `PLUGIN_SDK.md` (the Go SDK that does
@@ -66,7 +66,7 @@ client; the plugin is the server.
 | `ListVoices` | Once per language at boot cascade (cached) | Per-language voice list (scan-authoritative) |
 | `Validate` | Once at spawn cascade (eager boot or first lazy spawn) | `valid=true/false` + reason — confirms the engine can actually synthesize |
 | `Synthesize` | Per SPEAK plus one eager-boot warmup (discarded) | Stream of `AudioChunk` until EOF or non-OK status |
-| `Cancel` | Best-effort (500 ms fire-and-forget) on STOP/CANCEL, pre-begin pause-abort, and stream failure — **always callable** | `accepted=true/false` (advisory) |
+| `Cancel` | Best-effort (500 ms fire-and-forget) on STOP/CANCEL, pre-begin pause-abort, and stream failure — **only when `supports_cancel=true`** (v2.4) | `accepted=true/false` (advisory) |
 | `Shutdown` | Once at voicegod shutdown (3 s bounded) | Empty; release the synth lib (`espeak_Terminate`, free onnx session, etc.) |
 
 The catalog RPCs (`GetInfo`, `ListLanguages`, `ListVoices`, `Validate`) are
@@ -134,7 +134,9 @@ A chunk MAY carry PCM, OR an event (`IndexMark` / `Progress`) in the
 arrives after the chunk(s) carrying the PCM up to position N. voicegod
 emits SSIP `700 INDEX_MARK <name>` for each `IndexMark` in stream order,
 AFTER the chunk's PCM was handed to the sink (`internal/dispatch/triple.go`
-`streamChunks`).
+`streamChunks`). Since v2.4 the host drops `IndexMark`/`Progress` events when
+the plugin advertises `supports_index_marks=false` / `supports_progress=false`
+(§8b).
 
 **Strict v1.2 PCM rules (ADR-0007 §2.5).** A non-empty PCM chunk MUST carry
 `format` in `{PCM_S16LE, PCM_F32LE}`, `channels == 1` (mono only; stereo is out
@@ -191,16 +193,17 @@ mechanism is identical — HTTP/2 windows are the throttle.
    `Synthesize` promptly when `ctx.Err() != nil`. This is the host's
    guaranteed stop; it does not require `Capabilities.SupportsCancel`.
 
-2. **`Cancel(utterance_id)` RPC (always callable, best-effort).** The host
-   issues `Cancel(utterance_id)` fire-and-forget with a 500 ms timeout on
-   STOP/CANCEL, on a pre-begin pause-abort, and best-effort on stream
-   failure/wedge — for **every** engine, regardless of
-   `Capabilities.SupportsCancel`. `Cancel` is not gated; a plugin must always
-   answer safely, returning `accepted=false` for an unknown, finished or
-   already-cancelled utterance. For engines with a native cancel
-   (`espeak_Cancel`, `RHVoice_cancel`), `supports_cancel = true` advertises
-   that the native path can flush quickly; otherwise `accepted=false` and the
-   stream-context cancel stops the synth.
+2. **`Cancel(utterance_id)` RPC (gated by `supports_cancel`, best-effort).**
+   Since v2.4 the host issues `Cancel(utterance_id)` fire-and-forget with a
+   500 ms timeout on STOP/CANCEL, on a pre-begin pause-abort, and best-effort
+   on stream failure/wedge **only when `Capabilities.SupportsCancel = true`**.
+   When the bit is false the host never calls `Cancel`; stream-context
+   cancellation (mechanism 1) is the sole stop. `Cancel` is still a required
+   RPC in the service definition: a plugin advertising `true` (e.g. native
+   cancels `espeak_Cancel`, `RHVoice_cancel`) must answer safely, returning
+   `accepted=false` for an unknown, finished or already-cancelled utterance.
+   A plugin advertising `false` must still honour stream-context cancellation
+   promptly.
 
 Utterance IDs are opaque, attempt-unique host strings
 (`u-<client>-<msg>-<attempt>`); the same ID is used for a `Synthesize` call
@@ -225,9 +228,10 @@ is a post-admission failure (text `703`, binary id-carrying `502`).
 
 `Capabilities.ReentrantSynthesis`:
 
-- `true` — your engine is safe under concurrent `Synthesize` streams. The
-  host may run >1 stream concurrently against this plugin, but today it may
-  also serialize per engine; do not assume concurrency.
+- `true` — your engine declares it is safe under concurrent `Synthesize`
+  streams. **Concurrency is deferred in v2.4:** the host still serialises
+  `Synthesize` per engine through its engine gate and logs one INFO per
+  engine; do not assume concurrency is ever delivered.
 - `false` — your engine is process-shared (typical for a library with
   global state: `libespeak`, `libespeak-ng`). The host serializes
   `Synthesize` per engine; a non-reentrant plugin is always safe.
@@ -273,17 +277,28 @@ with canonical BCP-47 language tags (`en-US`, `en-GB`, `ru`); piper uses the
 name (`Aleksandr`, `Irina`); classic espeak uses ITS native names (`default`
 for English, `russian` for Russian — NOT espeak-ng's display names).
 
-**Catalog rules (v1.2, enforced by `--lint` and `enginetest`).**
-`ListLanguages` returns canonical non-empty BCP-47 tags, unique after
-normalization (`pkg/api/types.NormalizeLanguageTag`). `ListVoices` names are
-non-empty, unique per engine and contain no whitespace or control characters;
-voice `language` matches a declared language (`MatchLanguage`); `variant` has
-no tabs/newlines; `gender` is `male`, `female` or empty; `sample_rate` is
-advisory. `EngineInfo.default_voice` / `default_language` must exist in the
-plugin's own catalog when non-empty. Public BCP-47 helpers live in
-`voicego/pkg/api/types`; plugins outside the repository must not import
-`voicego/internal/types`. The host tolerates malformed catalog entries at
-runtime (first-wins) but lint/`enginetest` report them as contract violations.
+**Catalog rules (v1.2/v1.3, enforced by `enginetest` and the public
+`ValidateCatalog` helper).**
+`EngineInfo.name` is `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes, equal to
+the binary suffix. `ListLanguages` returns canonical non-empty BCP-47 tags,
+unique after normalization (`pkg/api/types.NormalizeLanguageTag`);
+`ListVoices` names are non-empty, unique per engine and contain no whitespace
+or control characters; voice `language` matches a declared language
+(`MatchLanguage`); `variant` has no control characters/tabs/newlines; `gender`
+is `male`, `female` or empty; `sample_rate` is advisory.
+`EngineInfo.default_voice` / `default_language` must exist in the plugin's own
+catalog when non-empty. `EngineInfo.default_punctuation` (v1.3 / MINOR 3)
+must be canonical `none|some|most|all` or empty (empty = unspecified / engine
+default; the host ignores the field from plugins reporting minor < 3). Public
+BCP-47 helpers live in `voicego/pkg/api/types`; plugins outside the repository
+must not import `voicego/internal/types`. The host tolerates malformed catalog
+entries at runtime (first-wins) and returns `none` for an invalid default
+punctuation token; `voicegod --lint` (via `enginehost.LintCatalog`),
+`enginetest` and `pkg/sdk/engine.ValidateCatalog` report violations.
+`--lint` calls `ValidateCatalog` and checks canonical `default_punctuation`:
+a missing `GetInfo` or plugin `default_voice`/`default_language` absent from
+the catalog is an ERROR; other catalog violations (including an invalid
+`default_punctuation`) are WARN.
 
 **Error and trust summary.** Handshake/control-plane failures, a `Validate`
 error or `valid=false`, a name mismatch or a protocol MAJOR mismatch exclude
@@ -298,9 +313,12 @@ trusted native code with no sandbox; never put secrets in errors.
 
 ---
 
-## 8b. ProtocolMinor 2 — per-request SSIP parameter wave
+## 8b. ProtocolMinor 2/3 — per-request parameters, capabilities, default punctuation
 
-`ProtocolMinor` is 2. The additive fields are:
+`ProtocolMinor` is 3 (v2.4; SDK `1.3.0`). MINOR 2 added the per-request
+parameter wave; MINOR 3 adds one additive `EngineInfo` field
+(`default_punctuation`, field 11) and makes the capability bits normative.
+The MINOR 2 additive request fields are:
 
 - `SynthRequest.pitch_range` (11): SSIP wire `-100..100`, `0` = native default.
 - `SynthRequest.cap_let_recogn` (12): `""` = plugin config default; else
@@ -316,7 +334,27 @@ trusted native code with no sandbox; never put secrets in errors.
   `ErrVoiceNotFound`.
 - `SynthRequest.kind` (14): `UTTERANCE_KIND_TEXT|CHAR|KEY|SOUND_ICON`.
 - `Capabilities.supports_punctuation/cap_let_recogn/pitch_range/voice_type/
-  spelling` (7..11): advisory bits; the host never gates a `SET` on them.
+  spelling` (7..11): see the normative table below (`voice_type` and
+  `spelling` are enforced by the host; `punctuation`/`cap_let_recogn`/
+  `pitch_range` remain advisory per-request hints and the host never gates a
+  `SET` on them).
+- `EngineInfo.default_punctuation` (field 11, MINOR 3): canonical
+  `none|some|most|all`, or empty for unspecified/engine default. `Adapt`
+  preserves it and stamps `protocol_minor=3` when left zero. For SSIP
+  `GET PUNCTUATION` before an explicit `SET`, the host projects the effective
+  engine's cached value only when `protocol_minor >= 3` and the token is
+  canonical; otherwise (minor < 3, lazy uncached engine, invalid token,
+  EXCLUDED/unknown) it returns `none`. `SPEAK` still forwards
+  `Punctuation=""` until an explicit SET (including explicit `none`, which
+  wins over the plugin default), so the plugin's own TOML default applies;
+  `GET` never marks the session punctuation as explicitly set. `voicegod`
+  never parses plugin TOML. Shipped defaults: espeak-ng/espeak `none|some|all`
+  (native `default` = unspecified), rhvoice `none|some|all` (native `default`
+  → empty), piper empty, stub `none`. SSIP `SPEAK` text with invalid UTF-8 is
+  rejected synchronously after `ReadData` and the empty-body check (`227 OK
+  MESSAGE CANCELED`): canonical `501 ERR INVALID ENCODING`, legacy
+  `412 ERR INVALID ENCODING`, session stays open, no message ID/`225`/events/
+  enqueue.
 
 Effective minor is `min(host, plugin)`. Fields 9 (`punctuation`) and 10
 (`spelling`) exist since minor 1 and are always forwarded for wire
@@ -331,16 +369,47 @@ the client explicitly requested a value: non-empty `punctuation` (including
 `capitals` remain operator defaults; an explicit SET including `none` overrides
 them. Engine mode caches advance only after a successful setter call.
 
-**Capability bits are advisory (ADR-0007 §1.2 rule 7).** The host ignores
-unknown bits and never gates a request on them: `Cancel` is called best-effort
-for every engine regardless of `supports_cancel` (stream-context cancel is the
-guaranteed stop); `SynthRequest.ssml` and the requested parameter fields are
-forwarded even when `supports_ssml`/the `supports_*` bits are false (the plugin
-must tolerate them by treating SSML as plain text or ignoring unsupported
-parameters); and `reentrant_synthesis`/`sharing_mode` are future-scheduling
-declarations — the host may serialise `Synthesize` per engine either way. The
-only host-side use of a capability bit is `supports_voice_type` (with minor
-≥ 2) to skip host voice-name substitution for `VOICE_TYPE`.
+**Capability bits are normative host behavior since v2.4 (ADR-0014 §2.2,
+`PLUGIN_CONTRACT.md` §1.2 rule 7).** After `EnsureReady`, the host snapshots
+the cached catalog's bits for the segment; missing catalog/capability info
+means all bits false (one WARN per engine), so lazy/uncached engines take the
+conservative path on their first SPEAK (notably `supports_voice_type=false`
+until the catalog is cached, with minor >= 2). Unknown bits are ignored.
+
+| Bit | Host behavior when `false` | When `true` |
+|---|---|---|
+| `supports_cancel` | No `Cancel` RPC; stream-context cancel + gate release only | Fire-and-forget `Cancel` RPC (500 ms) |
+| `supports_ssml` | Host strips markup (`pkg/api/ssml.Strip`), sets `SynthRequest.ssml=false`, WARN once | Forwarded unchanged |
+| `supports_index_marks` | Host drops `IndexMark` events (no `700`), WARN once if emitted | `700` ordering unchanged |
+| `supports_progress` | Host drops `Progress` events, WARN once if emitted | Host-side only |
+| `supports_spelling` | Host clears `SynthRequest.spelling=false`; session `SET`/`GET` state unchanged, WARN once | Forwarded unchanged |
+| `reentrant_synthesis` | Serialised via engine gate | Serialised anyway (deferred concurrency), INFO once |
+| `supports_voice_type` | Host applies its voice-name substitution tier (still forwards `voice_type`) | Plugin resolves `VOICE_TYPE` (requires minor >= 2) |
+| `supports_punctuation`, `supports_cap_let_recogn`, `supports_pitch_range` | Advisory per-request hints; fields forwarded, plugin ignores unsupported values | Same |
+| `sharing_mode` | Advisory/future; host serialises one stream per engine | Same |
+
+**v2.4 migration.** A plugin that advertised `supports_ssml=false` now
+receives plain text with `ssml=false`; `supports_spelling=false` never sees
+`spelling=true`; a plugin emitting unadvertised marks/progress has them
+dropped; `supports_cancel=false` sees no `Cancel` RPC. Keeping a plugin-side
+sanitizer is harmless belt-and-braces. Reentrant engines remain serialised.
+
+**Recovery and watchdog (v2.4, ADR-0014 §2.1).** Post-READY failures follow
+crash backoff (1/2/4/8/16 s, max 5) then recoverable `DEAD` with bounded
+exponential cooldown probes (global `[engines]` keys `recovery_cooldown`
+default `10s` range `0s..24h` where `0s` disables recovery, i.e. v2.3 terminal
+`DEAD`; `recovery_cooldown_max` default `5m` range `1s..24h`; 
+`recovery_max_attempts` default `5`, `-1` unlimited, `1..1000`, `0` rejected).
+Default probe deadlines are ≈10/30/70/150/310 s. A recovered engine stays
+`DEAD` publicly while quarantined/probing (catalog retained, fast-fail
+`503`/`703`); a successful probe returns to READY without resetting budgets
+until it stays READY for 60 s, which resets both crash and recovery attempts.
+Initial spawn failure stays EXCLUDED and is never retried. The host counts a
+recoverable `DEAD` as healthy for the systemd watchdog (`WATCHDOG=1` kept);
+only terminal `DEAD`/`EXCLUDED` (all engines) withholds keepalive, making
+systemd restart the daemon after `WatchdogSec` (`-1` recovery attempts
+disables that escalation). Shutdown stops recovery timers, bounds in-flight
+probe cleanup, and clears dead/pending gauges.
 
 Reference engine behaviour:
 

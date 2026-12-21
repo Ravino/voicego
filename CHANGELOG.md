@@ -1,5 +1,91 @@
 # voicego — Changelog
 
+## v2.4.0 — 2026-12-21
+
+Engine reliability and contract release: recoverable `DEAD` with bounded
+quarantine/probe recovery, a normative engine capability contract (protocol
+MAJOR 1 / MINOR 3, SDK `1.3.0`), plugin-default punctuation projection,
+synchronous `SPEAK` UTF-8 validation and SDK executor/catalog hardening. See
+ADR-0014
+([`docs/adr/0014-engine-reliability-and-contract-v2.4.md`](docs/adr/0014-engine-reliability-and-contract-v2.4.md)),
+the architect report
+([`docs/reports/2026-12-21-architect-v2.4-engine-reliability.md`](docs/reports/2026-12-21-architect-v2.4-engine-reliability.md))
+and the adversarial review
+([`docs/reports/2026-12-21-reviewer-v2.4.md`](docs/reports/2026-12-21-reviewer-v2.4.md)).
+
+- **Recoverable `DEAD` with bounded recovery (P0).** Post-READY crashes keep
+  the crash backoff (1/2/4/8/16 s, max 5) then enter a recoverable `DEAD`
+  (quarantine → timer-owned probe → READY or terminal `DEAD`); public state
+  stays `DEAD` throughout (SPEAK fast-fails `503 ERR ENGINE_DEAD`/`703`, the
+  last-known catalog is retained) and a successful probe returns to READY,
+  resetting both crash and recovery attempt counters only after 60 s stable
+  READY. New global `[engines]` keys: `recovery_cooldown` (default `10s`,
+  range `0s..24h`; `0s` disables recovery and restores v2.3 terminal `DEAD`),
+  `recovery_cooldown_max` (default `5m`, range `1s..24h`, `>= cooldown` when
+  enabled) and `recovery_max_attempts` (default `5`, `-1` unlimited or
+  `1..1000`, `0` rejected). Initial spawn failure remains `EXCLUDED` and is
+  never retried; shutdown stops recovery timers, bounds in-flight probe cleanup
+  and clears dead/pending gauges. Defaults probe at roughly 10/30/70/150/310 s.
+- **Generation-fenced restarts and probe-panic cleanup.** Each engine
+  incarnation attempt (spawn, respawn, recovery probe) gets a generation id
+  with its own crash mailbox; READY (client, catalog, live epoch, health
+  watcher, stable timer) is published atomically, stale crash/health signals
+  and generation-tagged stable/recovery timer fires are dropped, and a panic
+  during probe staging cleans up the staged child/watcher/timer and
+  re-quarantines or terminates while preserving the last-known catalog. The
+  dispatcher now uses the additive client-bound wedge restart
+  (`WedgeRestarter.RestartOnWedgeClient`) so a late timeout from a previous
+  generation cannot crash or charge the budget of a newer one (legacy
+  name-only `RestartOnWedge` remains as a documented residual, ADR-0014
+  Amendment A1).
+- **Watchdog health semantics (P0).** `Supervisor.Healthy()` treats a
+  recoverable `DEAD`, plus READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED and
+  lazy REGISTERED engines, as healthy (systemd `WATCHDOG=1` kept); only
+  terminal `DEAD`/`EXCLUDED` across all engines (or zero engines/closed
+  supervisor) withholds keepalive so systemd restarts after `WatchdogSec`.
+  `recovery_max_attempts = -1` keeps the engine recoverable and disables that
+  escalation.
+- **Normative capability contract, protocol MINOR 3, SDK 1.3.0 (P1).**
+  Capability bits are enforced host-side from the cached catalog snapshot after
+  `EnsureReady` (missing metadata = all false, WARN once): `supports_cancel=false`
+  means the host never calls the `Cancel` RPC (stream-context cancellation is
+  the guaranteed stop); `supports_ssml=false` strips markup via new public
+  `pkg/api/ssml.Strip` and sets `ssml=false`; `supports_spelling=false` clears
+  `SynthRequest.spelling`; `supports_index_marks=false`/`supports_progress=false`
+  drop marks/progress; `reentrant_synthesis=true` is still serialised (INFO
+  once, concurrency deferred); lazy unknown `supports_voice_type` is false
+  until the catalog is cached; `supports_punctuation`/`cap_let_recogn`/
+  `pitch_range` stay advisory per-request hints. `EngineInfo.default_punctuation`
+  (field 11, MINOR 3, canonical `none|some|most|all` or empty) is added and
+  ignored from plugins reporting minor < 3. Shipped plugin defaults: espeak-ng/
+  espeak `none|some|all`, rhvoice `none|some|all`, piper empty, stub `none`;
+  the stub also exposes capability knobs for conformance tests.
+- **`GET PUNCTUATION` plugin default and `SPEAK` UTF-8 validation (P1).**
+  Before an explicit `SET PUNCTUATION`, `GET PUNCTUATION` returns the effective
+  engine's canonical `default_punctuation` when its plugin reports minor ≥ 3
+  (else `none`); an explicit SET (including explicit `none`) wins, `SPEAK`
+  still forwards `Punctuation=""` until an explicit SET, and `GET` never sets
+  the explicit flag (`voicegod` still never parses plugin TOML). `SPEAK` text
+  data blocks with invalid UTF-8 are now rejected synchronously after
+  `ReadData` and the empty-body check: canonical `501 ERR INVALID ENCODING` /
+  legacy `412 ERR INVALID ENCODING`, session stays open, no message ID/`225`/
+  events/enqueue.
+- **SDK and conformance hardening (P1).** `CGoExecutor.Start()` double-call
+  returns an error wrapping `ErrExecutorStopped`; work-item panics are
+  recovered on the pinned worker (bounded error result, worker survives);
+  `Stop` is bounded (`DefaultExecutorStopTimeout = 2s`,
+  `NewCGoExecutorWithStopTimeout`, `StopContext` with `ErrExecutorStopTimeout`
+  and abandoned queued items, idempotent). New public
+  `ValidateCatalog`/`CatalogIssue` in `pkg/sdk/engine`; `enginetest`/CLI v1.3
+  validate `default_punctuation` and gate `Cancel` RPC checks on
+  `supports_cancel` while always testing stream-context cancellation.
+- **Docs and ADR (P2).** [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md),
+  [`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md),
+  [`docs/SPEC_V2.md`](docs/SPEC_V2.md) and
+  [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md) updated for contract
+  v1.3, recovery configuration, watchdog semantics, `GET PUNCTUATION` and
+  `SPEAK` UTF-8 validation.
+
 ## v2.3.3 — 2026-12-21
 
 Patch release fixing playback underruns and choppy/stuttered speech from the

@@ -134,6 +134,12 @@ volume = 0
 [engines]
 plugin_dir = "/usr/libexec/voicego"
 
+# Recovery policy (v2.4, ADR-0014). Global for all engines; keys must stay
+# before the first [[engines.engine]] block. Defaults shown (commented):
+# recovery_cooldown     = "10s"  # 0s..24h; "0s" disables recovery (v2.3 terminal DEAD)
+# recovery_cooldown_max = "5m"   # 1s..24h; >= recovery_cooldown when enabled
+# recovery_max_attempts = 5      # -1 = unlimited, else 1..1000 (0 rejected)
+
 # espeak-ng — latency-tier default (~1.6 ms first-chunk, no cold-load).
 [[engines.engine]]
 name = "espeak-ng"

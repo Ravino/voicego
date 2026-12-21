@@ -94,29 +94,52 @@ message EngineInfo {
   // ADDITIVE MINOR (§4.4): ProtocolMinor bumps to 1.
   string default_voice = 9;
   string default_language = 10;
+
+  // v1.3 (additive minor): plugin's configured default punctuation mode for
+  // GET PUNCTUATION before an explicit SET PUNCTUATION. Canonical wire token
+  // none|some|most|all; empty = unspecified/engine default (host reports none).
+  // Old hosts ignore this field; new hosts withhold it from plugins reporting
+  // protocol_minor < 3. ADDITIVE MINOR (§4.4): ProtocolMinor bumps to 3.
+  string default_punctuation = 11;
 }
 
 // Capabilities mirrors engine.EngineCaps' behavioural bits (SPEC_V2 §1.3).
-// Capability bits are advisory unless documented otherwise; unknown bits are
-// ignored (ADR-0007 §1 item 7).
+// Unknown bits are ignored (ADR-0007 §1 item 7).
+//
+// Contract v1.3 (ADR-0014 §2.2) makes bits 1..5 and 11 NORMATIVE for host
+// behavior:
+//   - supports_cancel: the host invokes the Cancel RPC only when true; false
+//     means stream-context cancellation is the sole stop mechanism.
+//   - supports_index_marks: false => the host drops Mark events (no 700).
+//   - supports_ssml: false => the host strips markup and sets ssml=false.
+//   - supports_progress: false => the host drops Progress events.
+//   - reentrant_synthesis: true is advisory until a future host engine pool;
+//     the v1.3 host still serialises Synthesize per engine (logged once).
+//   - supports_spelling: false => the host clears SynthRequest.spelling.
+//   - supports_voice_type: host delegates VoiceType resolution only when the
+//     plugin advertises protocol_minor >= 2 and this bit is true.
+// Missing/nil Capabilities are treated conservatively as all bits false.
+// Bits 7, 8 and 9 remain explicitly ADVISORY per-request hints; the host
+// forwards the fields (subject to protocol minor) and engines ignore
+// unsupported values (logging once).
 message Capabilities {
-  bool supports_cancel = 1;      // advisory: advertises native cooperative Cancel;
-                                 // Cancel RPC is always callable (ADR-0007 §1 item 5)
-  bool supports_index_marks = 2; // emits IndexMark events (espeak-ng: true)
-  bool supports_ssml = 3;        // accepts SynthRequest.ssml = true
-  bool supports_progress = 4;    // emits Progress events
-  bool reentrant_synthesis = 5;  // safe to run >1 Synthesize stream concurrently
-  SharingMode sharing_mode = 6;  // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+  bool supports_cancel = 1;      // normative v1.3: gate Cancel RPC invocation
+  bool supports_index_marks = 2; // normative v1.3: emits IndexMark events (700)
+  bool supports_ssml = 3;        // normative v1.3: accepts SynthRequest.ssml = true
+  bool supports_progress = 4;    // normative v1.3: emits Progress events
+  bool reentrant_synthesis = 5;  // advisory: safe to run >1 Synthesize concurrently;
+                                 // v1.3 host serialises per engine (pool deferred)
+  SharingMode sharing_mode = 6;  // advisory/future: SHARED | PER_CLIENT
 
   // v1.2 (SSIP conformance params, additive minor): ADVISORY capability bits
   // for the per-request parameters added to SynthRequest fields 11..14. The
   // host never gates a SET on these (SET is a session snapshot, not an engine
   // RPC); engines may log once when asked for a value they cannot apply.
-  bool supports_punctuation = 7;    // per-request SynthRequest.punctuation
-  bool supports_cap_let_recogn = 8; // per-request SynthRequest.cap_let_recogn
-  bool supports_pitch_range = 9;    // per-request SynthRequest.pitch_range
-  bool supports_voice_type = 10;    // per-request SynthRequest.voice_type
-  bool supports_spelling = 11;      // per-request SynthRequest.spelling
+  bool supports_punctuation = 7;    // advisory: per-request SynthRequest.punctuation
+  bool supports_cap_let_recogn = 8; // advisory: per-request SynthRequest.cap_let_recogn
+  bool supports_pitch_range = 9;    // advisory: per-request SynthRequest.pitch_range
+  bool supports_voice_type = 10;    // normative v1.3: voice_type delegation (minor >= 2)
+  bool supports_spelling = 11;      // normative v1.3: accepts SynthRequest.spelling
 }
 
 // UtteranceKind distinguishes the SSIP verbs that share the synthesis path
@@ -232,11 +255,12 @@ message Progress {
 }
 
 // CancelRequest names the in-flight utterance to cooperatively cancel
-// (SPEC_V2 §2.3). Cancel is always callable (ADR-0007 §1 item 5): the host may
-// call it best-effort for any engine regardless of
-// Capabilities.supports_cancel, which is advisory and only advertises native
-// cooperative cancellation. Plugins must answer safely: accepted=false for an
-// unknown, already finished or already cancelled utterance, and never
+// (SPEC_V2 §2.3). Contract v1.3 (ADR-0014 §2.2): the host invokes Cancel RPC
+// only when Capabilities.supports_cancel is true; engines advertising false
+// rely on stream-context cancellation (always the guaranteed stop) and need
+// not implement native cancel, though Cancel remains safely callable and
+// should return accepted=false. Plugins must answer safely: accepted=false for
+// an unknown, already finished or already cancelled utterance, and never
 // interrupt a subsequent utterance.
 message CancelRequest {
   string utterance_id = 1;

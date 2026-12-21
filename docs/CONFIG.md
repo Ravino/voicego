@@ -393,6 +393,10 @@ deduplicated). Semantics:
 ```toml
 [engines]
 # plugin_dir = "/opt/voicego/plugins"    # OPTIONAL; prepended to the search path
+# Recovery policy (v2.4, ADR-0014): defaults shown; see the table below.
+# recovery_cooldown     = "10s"         # "0s" disables recovery (v2.3 terminal DEAD)
+# recovery_cooldown_max = "5m"          # cap on exponential probe cooldown
+# recovery_max_attempts = 5             # -1 = unlimited; 0 is rejected
 
 [[engines.engine]]
 name     = "espeak-ng"                   # binary suffix: voicego-engine-espeak-ng
@@ -402,6 +406,35 @@ config   = "/etc/voicego/engines/espeak-ng.toml"  # optional
 validate = "warn"                       # "warn" (default) | "strict"
 output_module = "auto"                  # optional sink override; loaded sink or "auto"
 ```
+
+TOML does not allow adding keys to a table after an array-of-tables header,
+so keep every `[engines]` key (including the recovery keys) above the first
+`[[engines.engine]]` block. The recovery keys are global for all engines.
+
+#### `[engines]` recovery policy (v2.4, ADR-0014)
+
+After the crash-restart budget is exhausted an engine enters recoverable
+`DEAD`: its public state stays `DEAD` (requests fast-fail `503`/`703`, the
+cached catalog is retained, no warmup on recovery) while voicegod probes it
+with bounded exponential cooldown. A recoverable `DEAD` counts as healthy for
+the systemd watchdog; only terminal `DEAD`/`EXCLUDED` withholds keepalives
+(see §6). Recovery budgets reset only after the engine stays READY for 60 s.
+
+| Key | Type / default | Validation | Meaning |
+|---|---|---|---|
+| `recovery_cooldown` | duration `"10s"` | `0s..24h`; `0s` disables automatic recovery (engine reaches terminal `DEAD` after the crash budget, i.e. v2.3 behaviour) | Base cooldown after entering `DEAD` and after a failed probe; doubles per failed probe up to `recovery_cooldown_max` |
+| `recovery_cooldown_max` | duration `"5m"` | `1s..24h`; must be `>= recovery_cooldown` when recovery is enabled | Cap on the exponential probe cooldown |
+| `recovery_max_attempts` | int `5` | `-1` (unlimited) or `1..1000`; an explicit `0` is rejected | Probe attempts per unstable episode before the engine becomes terminal `DEAD`; `-1` also disables watchdog escalation |
+
+With the defaults the probe deadlines are roughly 10, 30, 70, 150 and 310 s
+after `DEAD` (following the 1/2/4/8/16 s crash backoff), so a permanently
+broken engine becomes terminal about 5 minutes after `DEAD`. Initial spawn
+failure at boot stays `EXCLUDED` and is never retried. Recovery activity is
+exported as `voicegod_engine_recovery_attempts_total{engine}`,
+`voicegod_engine_recovery_failures_total{engine}`,
+`voicegod_engine_recoveries_total{engine}`,
+`voicegod_engine_recovery_pending{engine}` and the
+`voicegod_engine_recovery_cooldown_seconds{engine}` histogram.
 
 #### `[engines].plugin_dir`
 
@@ -550,6 +583,9 @@ The checks `Validate` runs that are specific to `[engines]`:
 | `validate` token in `{"", "warn", "strict"}` | `engines.engine[<i>].validate` | `must be "warn" or "strict", got "<bad>"` |
 | Entry `output_module`, when non-empty, names a loaded sink or `"auto"` (validated for disabled entries too) | `engines.engine[<i>].output_module` | `sink "<name>" not in registry (loaded: ...)` / `"auto" requires at least one loaded output` |
 | Enabled entry `config`, when non-empty, is a readable regular file | `engines.engine[<i>].config` | `plugin config "<path>" unreadable: <os err>` |
+| `recovery_cooldown` in `0s..24h` (duration string) | `engines.recovery_cooldown` | `must be between 0s and 24h, got <d>` (a malformed duration fails `Load`) |
+| `recovery_cooldown_max` in `1s..24h` and `>= recovery_cooldown` when recovery is enabled | `engines.recovery_cooldown_max` | `must be between 1s and 24h, got <d>` / `must be >= engines.recovery_cooldown (<cooldown>), got <max>` |
+| `recovery_max_attempts` is `-1` or `1..1000` (explicit `0` rejected) | `engines.recovery_max_attempts` | `must be -1 (unlimited) or between 1 and 1000, got <n>` |
 | `defaults.engine` resolves to an **enabled** entry | `defaults.engine` | `engine "<name>" is not an enabled [[engines.engine]] entry` |
 | `defaults.output_module` names a loaded sink or `"auto"` | `defaults.output_module` | `sink "<name>" not in registry (loaded: ...)` / `"auto" requires at least one loaded output` |
 
@@ -649,8 +685,17 @@ Both the espeak-ng and classic espeak plugin configs also accept the optional
 `espeakRANGE` for SSIP `PITCH_RANGE` 0) and `sound_icons_dir` (default empty;
 `<dir>/<name>.wav|.ogg` enables `<audio>` for `SOUND_ICON`). The existing
 `punctuation`/`capitals` keys are operator defaults; an explicit client
-`SET PUNCTUATION`/`SET CAP_LET_RECOGN` overrides them per message. See
-`configs/engines/espeak-ng.toml` and `espeak.toml`.
+`SET PUNCTUATION`/`SET CAP_LET_RECOGN` overrides them per message. Since v2.4
+a plugin reports its configured punctuation default through
+`EngineInfo.default_punctuation` (contract MINOR 3; canonical
+`none|some|most|all`), and `voicegod` uses it for `GET PUNCTUATION` when the
+client has not issued an explicit `SET PUNCTUATION` — `voicegod` itself never
+parses the plugin TOML. In the shipped set, espeak-ng and espeak accept
+`none|some|all`, rhvoice accepts `none|some|all` (native `default` is reported
+as empty), piper reports empty, and the stub plugin accepts
+`none|some|most|all` (default `none`). Empty, an invalid value, or a plugin
+minor below 3 yields `none`. See `configs/engines/espeak-ng.toml` and
+`espeak.toml`.
 
 Off by default in `configs/voicego.toml.example`. Enable only when the
 operator needs the classic-vs-ng behaviour differences (different voice
@@ -707,9 +752,14 @@ Notification sequence:
   (`<-srv.Started()`) and before the first client is served. `-lint` never sends
   READY or STOPPING.
 - `WATCHDOG=1` is withheld while the health predicate is false: the accept loops
-  are not all alive, or no engine is in a non-terminal state (all DEAD/EXCLUDED
-  and no lazy engine left). The predicate failure is logged at WARN; voicegod
-  itself never exits because of it (systemd decides from the missing pings).
+  are not all alive, or no engine is healthy. Healthy means any engine
+  `READY`/`BUSY`/`HANDSHAKING`/`RESTARTING`/`DISCOVERED`, a lazy `REGISTERED`
+  engine, or a recoverable `DEAD` still in quarantine/probe (v2.4, ADR-0014).
+  Only terminal `DEAD`/`EXCLUDED` for every engine (recovery disabled with
+  `recovery_cooldown = "0s"`, `recovery_max_attempts` exhausted, or nothing
+  ever started) withholds keepalives; systemd then restarts the daemon after
+  `WatchdogSec` (the daemon never exits itself). `recovery_max_attempts = -1`
+  disables that escalation. The predicate failure is logged at WARN.
 - `STOPPING=1` is sent immediately on SIGTERM/SIGINT (before the drain phases)
   and stops the watchdog pinger.
 

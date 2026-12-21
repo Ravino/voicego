@@ -22,11 +22,10 @@ func TestProtectCapsConsecutivePanics(t *testing.T) {
 	for i := 0; i < maxManagerPanics; i++ {
 		p.protect("step", func() { panic("boom") })
 		if i < maxManagerPanics-1 {
-			select {
-			case <-p.crashCh:
-			default:
+			if p.pendingSelfCrash == nil {
 				t.Fatalf("panic %d did not enter the crash path", i+1)
 			}
+			p.pendingSelfCrash = nil // simulate the manage loop draining it
 		}
 	}
 	if got := p.getState(); got != StateDead {
@@ -41,7 +40,10 @@ func TestProtectCapsConsecutivePanics(t *testing.T) {
 func TestProtectStreakResets(t *testing.T) {
 	p := newProtectPlugin()
 	p.protect("step", func() { panic("boom") })
-	<-p.crashCh
+	if p.pendingSelfCrash == nil {
+		t.Fatal("panic did not enter the crash path")
+	}
+	p.pendingSelfCrash = nil // simulate the manage loop draining it
 	p.protect("step", func() {})
 	if p.panicStreak != 0 {
 		t.Fatalf("streak=%d want 0", p.panicStreak)

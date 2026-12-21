@@ -7,21 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"voicego/internal/config"
 	enginehost "voicego/internal/plugin"
-	apitypes "voicego/pkg/api/types"
 )
-
-// catalogLanguageRE matches a canonicalised BCP-47-ish language tag accepted in
-// plugin catalogs: a 2–3 letter primary language subtag followed by optional
-// alphanumeric subtags of 1–8 characters (script/region/variant). Empty tags,
-// non-alphabetic primaries and stray separators fail.
-var catalogLanguageRE = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$`)
 
 // lintConfig validates the operator's config + the live plugin catalogs and
 // returns a non-nil error if any ERROR-level check fails. It runs the same
@@ -205,13 +197,16 @@ func lintReportDiscovery(report *engineSpecBuildReport, logger *slog.Logger) []s
 }
 
 // lintCheckCatalogs validates each loaded engine's plugin-reported defaults
-// against the engine's own cached catalogue and checks the v1.2 catalog
-// contract (ADR-0007 §2.11):
+// against the engine's own cached catalogue and checks the catalog contract
+// (ADR-0007 §2.11, ADR-0014 §2.4) through the shared public validator
+// pkg/sdk/engine.ValidateCatalog:
 //
-//   - plugin default_voice / default_language missing from the catalog → ERROR;
-//   - empty/duplicate voice names, empty/malformed language tags, duplicate
-//     normalized language codes, voice languages not listed in ListLanguages →
-//     warnings (contract violations; runtime tolerates them first-wins).
+//   - missing GetInfo, or plugin default_voice / default_language missing from
+//     the catalog → ERROR (enginehost.LintCatalog returns them as fatal);
+//   - every other catalog contract violation (empty catalogs, language/voice
+//     shape, duplicates, undeclared voice languages, voice-name/variant
+//     controls, gender enum, default_punctuation canonicality) → warning
+//     (runtime tolerates them first-wins).
 //
 // EXCLUDED engines (warn-excluded spawn/cascade failure) are logged as WARN and
 // not treated as config errors: release configs enable all four engines and
@@ -236,105 +231,16 @@ func lintCheckCatalogs(supervisor *enginehost.Supervisor, logger *slog.Logger) [
 				slog.String("engine", name))
 			continue
 		}
-		info := cat.Info
-		if info == nil {
-			issues = append(issues, fmt.Sprintf("engine %q: no GetInfo response cached", name))
-			continue
-		}
-
-		if dv := info.GetDefaultVoice(); dv != "" {
-			found := false
-			for _, v := range cat.Voices {
-				if v.GetName() == dv {
-					found = true
-					break
-				}
-			}
-			if !found {
-				issues = append(issues, fmt.Sprintf(
-					"engine %q: plugin default_voice=%q is not present in the engine's voice catalogue",
-					name, dv))
-			}
-		}
-
-		if dl := info.GetDefaultLanguage(); dl != "" {
-			found := false
-			for _, l := range cat.Languages {
-				if l.GetCode() == dl {
-					found = true
-					break
-				}
-			}
-			if !found {
-				issues = append(issues, fmt.Sprintf(
-					"engine %q: plugin default_language=%q is not present in the engine's language catalogue",
-					name, dl))
-			}
-		}
-
-		lintCatalogContract(name, cat, logger)
+		issues = append(issues, lintEngineCatalog(name, cat, logger)...)
 	}
 	return issues
 }
 
-// lintCatalogContract logs WARN diagnostics for v1.2 catalog contract
-// violations (ADR-0007 §2.11). Runtime tolerates these (first-wins indexes).
-func lintCatalogContract(engineName string, cat *enginehost.Catalog, logger *slog.Logger) {
-	langSeen := make(map[string]int, len(cat.Languages))
-	listed := make(map[string]struct{}, len(cat.Languages))
-	for _, l := range cat.Languages {
-		code := l.GetCode()
-		if strings.TrimSpace(code) == "" {
-			logger.Warn("voicegod --lint: catalog language has empty code", slog.String("engine", engineName))
-			continue
-		}
-		norm := apitypes.NormalizeLanguageTag(code)
-		if !catalogLanguageRE.MatchString(norm) {
-			logger.Warn("voicegod --lint: catalog language tag is malformed",
-				slog.String("engine", engineName), slog.String("code", code))
-		}
-		if norm != "" {
-			langSeen[norm]++
-			if langSeen[norm] == 2 {
-				logger.Warn("voicegod --lint: duplicate catalog language code after normalization",
-					slog.String("engine", engineName), slog.String("code", code), slog.String("normalized", norm))
-			}
-			listed[norm] = struct{}{}
-		}
-	}
-
-	voiceSeen := make(map[string]int, len(cat.Voices))
-	missingLangWarned := make(map[string]bool)
-	for _, v := range cat.Voices {
-		vn := v.GetName()
-		if strings.TrimSpace(vn) == "" {
-			logger.Warn("voicegod --lint: catalog voice has empty name", slog.String("engine", engineName))
-		} else {
-			voiceSeen[vn]++
-			if voiceSeen[vn] == 2 {
-				logger.Warn("voicegod --lint: duplicate catalog voice name",
-					slog.String("engine", engineName), slog.String("voice", vn))
-			}
-		}
-		vl := v.GetLanguage()
-		if strings.TrimSpace(vl) == "" {
-			logger.Warn("voicegod --lint: catalog voice has empty language",
-				slog.String("engine", engineName), slog.String("voice", vn))
-			continue
-		}
-		norm := apitypes.NormalizeLanguageTag(vl)
-		if !catalogLanguageRE.MatchString(norm) {
-			logger.Warn("voicegod --lint: catalog voice language tag is malformed",
-				slog.String("engine", engineName), slog.String("voice", vn), slog.String("language", vl))
-		}
-		if norm != "" {
-			if _, ok := listed[norm]; !ok && !missingLangWarned[norm] {
-				missingLangWarned[norm] = true
-				logger.Warn("voicegod --lint: catalog voice language is not present in ListLanguages",
-					slog.String("engine", engineName), slog.String("voice", vn), slog.String("language", vl))
-			}
-		}
-	}
+// lintEngineCatalog validates one engine's cached catalogue using the public
+// catalog contract validator via enginehost.LintCatalog. Fatal issues are
+// returned; warnings are logged through logger.
+func lintEngineCatalog(name string, cat *enginehost.Catalog, logger *slog.Logger) []string {
+	return enginehost.LintCatalog(name, cat, logger)
 }
 
 // lintCheckGlobalDefaults validates the root [defaults] section references

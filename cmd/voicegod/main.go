@@ -68,6 +68,27 @@ const (
 	prewarmSkipEngineFormat          = "engine-not-mono"
 )
 
+// applyEngineRecoveryConfig maps the global [engines] recovery policy onto the
+// supervisor config (ADR-0014 §2.1). An explicit recovery_cooldown = "0s"
+// disables automatic recovery (v2.3 terminal DEAD); unset keys keep the
+// enginehost defaults (10s base / 5m cap / 5 attempts).
+func applyEngineRecoveryConfig(cfg enginehost.Config, eng config.EnginesSection) enginehost.Config {
+	if eng.RecoveryCooldownSet {
+		if eng.RecoveryCooldown == 0 {
+			cfg.DisableRecovery = true
+		} else {
+			cfg.RecoveryCooldown = eng.RecoveryCooldown
+		}
+	}
+	if eng.RecoveryCooldownMaxSet {
+		cfg.RecoveryCooldownMax = eng.RecoveryCooldownMax
+	}
+	if eng.RecoveryMaxAttemptsSet {
+		cfg.RecoveryMaxAttempts = eng.RecoveryMaxAttempts
+	}
+	return cfg
+}
+
 // engineOutputOverrides collects the enabled [[engines.engine]].output_module
 // overrides for the dispatcher route table. Disabled entries are inert and not
 // forwarded (config.Validate still checks their values).
@@ -570,12 +591,12 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	if err != nil {
 		return err
 	}
-	supervisor, err := enginehost.New(enginehost.Config{
+	supervisor, err := enginehost.New(applyEngineRecoveryConfig(enginehost.Config{
 		Logger:          logger,
 		Metrics:         metricsReg,
 		PluginLogLevel:  loaded.Root.Server.LogLevel,
 		PluginLogFormat: loaded.Root.Server.LogFormat,
-	}, loaded.Root.Engines.PluginDir, specs)
+	}, loaded.Root.Engines), loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
 		return fmt.Errorf("voicegod: build engine supervisor: %w", err)
 	}

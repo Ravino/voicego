@@ -28,13 +28,14 @@ func roundtrip[T proto.Message](t *testing.T, m T, fresh T) T {
 
 func TestRoundtrip_EngineInfo(t *testing.T) {
 	in := &enginev1.EngineInfo{
-		Name:            "espeak-ng",
-		PluginVersion:   "2.1.0",
-		LibraryVersion:  "espeak-ng 1.52",
-		ProtocolVersion: enginev1.ProtocolVersion,
-		ProtocolMinor:   enginev1.ProtocolMinor,
-		SdkVersion:      "sdk-1.0.0",
-		DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+		Name:               "espeak-ng",
+		PluginVersion:      "2.1.0",
+		LibraryVersion:     "espeak-ng 1.52",
+		ProtocolVersion:    enginev1.ProtocolVersion,
+		ProtocolMinor:      enginev1.ProtocolMinor,
+		SdkVersion:         "sdk-1.0.0",
+		DefaultFormat:      enginev1.PCMFormat_PCM_S16LE,
+		DefaultPunctuation: "some",
 		Caps: &enginev1.Capabilities{
 			SupportsCancel:     true,
 			SupportsIndexMarks: true,
@@ -50,6 +51,30 @@ func TestRoundtrip_EngineInfo(t *testing.T) {
 	}
 	if out.GetCaps().GetSharingMode() != enginev1.SharingMode_SHARING_SHARED {
 		t.Errorf("sharing_mode lost in roundtrip")
+	}
+	if out.GetDefaultPunctuation() != "some" {
+		t.Errorf("default_punctuation = %q, want %q", out.GetDefaultPunctuation(), "some")
+	}
+}
+
+func TestRoundtrip_EngineInfoDefaultPunctuation(t *testing.T) {
+	// ProtocolMinor 3 additive field 11: default_punctuation must survive the
+	// wire verbatim; empty remains empty for plugins with no configured default.
+	for _, token := range []string{"", "none", "some", "most", "all"} {
+		in := &enginev1.EngineInfo{
+			Name:               "eng",
+			ProtocolVersion:    enginev1.ProtocolVersion,
+			ProtocolMinor:      enginev1.ProtocolMinor,
+			DefaultPunctuation: token,
+		}
+		out := roundtrip(t, in, &enginev1.EngineInfo{})
+		if out.GetDefaultPunctuation() != token {
+			t.Errorf("default_punctuation = %q, want %q", out.GetDefaultPunctuation(), token)
+		}
+	}
+	// Zero-value EngineInfo reports the empty token.
+	if got := (&enginev1.EngineInfo{}).GetDefaultPunctuation(); got != "" {
+		t.Errorf("zero EngineInfo.GetDefaultPunctuation() = %q, want empty", got)
 	}
 }
 
@@ -262,9 +287,10 @@ func TestProtocolConstants(t *testing.T) {
 	if enginev1.ProtocolVersion != 1 {
 		t.Errorf("ProtocolVersion = %d, want 1 (proto package is v1)", enginev1.ProtocolVersion)
 	}
-	// ProtocolMinor 2 carries the SSIP per-request parameter wave.
-	if enginev1.ProtocolMinor != 2 {
-		t.Errorf("ProtocolMinor = %d, want 2 (param wave)", enginev1.ProtocolMinor)
+	// ProtocolMinor 3 carries the v1.3 default_punctuation field and normative
+	// capability-bit semantics (ADR-0014).
+	if enginev1.ProtocolMinor != 3 {
+		t.Errorf("ProtocolMinor = %d, want 3 (v1.3 contract)", enginev1.ProtocolMinor)
 	}
 	if enginev1.MagicCookieKey == "" || enginev1.MagicCookieValue == "" {
 		t.Error("magic cookie key/value must be non-empty")

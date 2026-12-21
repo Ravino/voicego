@@ -106,6 +106,9 @@ func TestInfoAndCaps(t *testing.T) {
 	if info.GetDefaultFormat() != enginev1.PCMFormat_PCM_S16LE {
 		t.Errorf("default format = %v, want S16LE", info.GetDefaultFormat())
 	}
+	if info.GetDefaultPunctuation() != "" {
+		t.Errorf("default_punctuation = %q, want empty for native default", info.GetDefaultPunctuation())
+	}
 }
 
 // TestGetInfo_PopulatesDefaultsFromConfig verifies the v2.0.3 plumbing
@@ -118,6 +121,7 @@ func TestGetInfo_PopulatesDefaultsFromConfig(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "rhvoice.toml")
 	const cfgTOML = `default_voice = "Irina"
 default_language = "ru"
+punctuation = "some"
 `
 	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -146,6 +150,9 @@ default_language = "ru"
 	}
 	if got, want := info.GetDefaultLanguage(), "ru"; got != want {
 		t.Errorf("EngineInfo.DefaultLanguage = %q, want %q (config flow broken)", got, want)
+	}
+	if got, want := info.GetDefaultPunctuation(), "some"; got != want {
+		t.Errorf("EngineInfo.DefaultPunctuation = %q, want %q (config flow broken)", got, want)
 	}
 }
 

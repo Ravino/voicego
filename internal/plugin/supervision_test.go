@@ -40,6 +40,9 @@ func newSupervisionSupervisor(t *testing.T, dir, cfgPath string, specs []EngineS
 		KillTimeout:        500 * time.Millisecond,
 		Backoff:            fastBackoff(),
 		RuntimeBase:        shortRuntimeBase(t),
+		// Existing supervision tests pin the v2.3 terminal-DEAD behavior;
+		// recovery_test.go exercises recovery explicitly.
+		DisableRecovery: true,
 	}
 	if mutate != nil {
 		mutate(&cfg)

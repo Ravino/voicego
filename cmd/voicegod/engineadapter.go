@@ -10,6 +10,7 @@ import (
 	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/server"
+	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
@@ -157,6 +158,18 @@ func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, 
 	if cat == nil {
 		return server.EngineCatalogSnapshot{}, true // lazy, not yet spawned
 	}
+	// ADR-0014 §2.5/§3.3: project EngineInfo.default_punctuation for GET
+	// PUNCTUATION before an explicit SET, but only for plugins reporting
+	// ProtocolMinor >= 3 (field 11 is additive MINOR 3; minor < 3 plugins do
+	// not know it) and only when the token is canonical none|some|most|all.
+	// Anything else projects empty and GET returns "none". voicegod never
+	// parses plugin TOML — the plugin reports its own configured default.
+	defaultPunctuation := ""
+	if cat.Info.GetProtocolMinor() >= 3 {
+		if p, ok := types.ParsePunctuation(cat.Info.GetDefaultPunctuation()); ok {
+			defaultPunctuation = p.String()
+		}
+	}
 	// v2.0.3 (Bug #6): forward the plugin-reported per-config defaults so the
 	// server's enqueueSpeak catalog-aware fallback can substitute them when a
 	// client requests a voice/language outside this engine's catalog. A v1.0
@@ -175,12 +188,13 @@ func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, 
 		// / voiceLanguage fall back to linear scans over Voices, which under
 		// voice_set="full" on espeak-ng is ~14 700 entries per call — the
 		// 2026-06-07 pprof on gorca's lang_switch hot path.
-		VoiceNameSet:     cat.VoiceNameSet,
-		VoiceLangsByName: cat.VoiceLangsByName,
-		VoiceNameToLang:  cat.VoiceNameToLang,
-		LanguageSet:      cat.LanguageSet,
-		ProtocolMinor:    cat.Info.GetProtocolMinor(),
-		Caps:             cat.Info.GetCaps(),
+		VoiceNameSet:       cat.VoiceNameSet,
+		VoiceLangsByName:   cat.VoiceLangsByName,
+		VoiceNameToLang:    cat.VoiceNameToLang,
+		LanguageSet:        cat.LanguageSet,
+		ProtocolMinor:      cat.Info.GetProtocolMinor(),
+		Caps:               cat.Info.GetCaps(),
+		DefaultPunctuation: defaultPunctuation,
 	}, true
 }
 

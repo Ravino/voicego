@@ -20,7 +20,11 @@
 //	emit_marks = true; marks = ["m1@100ms","m2@300ms"]   # IndexMark events (700)
 //	ignore_cancel = true      # only stream-context cancel stops synth (§2.3)
 //	protocol_major / protocol_minor = N   # advertise a version (§4.4)
-//	reentrant = false; supports_cancel = false            # advertised caps
+//	punctuation = "most"      # default_punctuation none|some|most|all (default none)
+//	reentrant = false; supports_cancel = false; supports_index_marks = false
+//	supports_ssml = true; supports_progress = false; supports_spelling = true
+//	supports_voice_type = true; supports_punctuation = true
+//	supports_cap_let_recogn = true; supports_pitch_range = true  # advertised caps
 //	name = "stub"             # advertised EngineInfo.name (mismatch → EXCLUDED)
 //
 // The "force DEAD" scenario from the §11 table (dead_after_restarts) is realised

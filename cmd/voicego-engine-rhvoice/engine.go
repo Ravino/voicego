@@ -235,8 +235,9 @@ func (e *rhvoiceEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		// catalog-aware fallback can substitute a valid voice when the client
 		// requests one outside this plugin's catalog (e.g. ESpeak-NG's "Russian"
 		// being routed to RHVoice whose voices are person names like "Irina").
-		DefaultVoice:    e.cfg.defaultVoice,
-		DefaultLanguage: e.cfg.defaultLanguage,
+		DefaultVoice:       e.cfg.defaultVoice,
+		DefaultLanguage:    e.cfg.defaultLanguage,
+		DefaultPunctuation: e.cfg.defaultPunctuation, // v1.3 ("" for native default)
 	}, nil
 }
 

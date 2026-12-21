@@ -337,8 +337,22 @@ type Snapshot struct {
 	EngineRestartAttempts []EngineCount
 	// EngineRestartsOK counts successful respawns per engine.
 	EngineRestartsOK []EngineCount
-	// EngineDead reports the per-engine DEAD gauge (1 when DEAD).
+	// EngineDead reports the per-engine DEAD gauge (1 when DEAD, recoverable
+	// or terminal).
 	EngineDead []EngineDeadSample
+	// EngineRecoveryAttempts counts recovery probes started per engine.
+	EngineRecoveryAttempts []EngineCount
+	// EngineRecoveryFailures counts recovery probes that failed (excluding
+	// shutdown-aborted probes) per engine.
+	EngineRecoveryFailures []EngineCount
+	// EngineRecoveries counts recovery probes that reached READY per engine.
+	EngineRecoveries []EngineCount
+	// EngineRecoveryPending reports the per-engine recovery-pending gauge
+	// (1 while DEAD and quarantined/probing, 0 otherwise).
+	EngineRecoveryPending []EnginePendingSample
+	// EngineRecoveryCooldown observes the cooldown duration armed before each
+	// recovery probe.
+	EngineRecoveryCooldown HistogramSnapshot
 	// EngineKillAbandoned counts bounded-kill timeouts that escalated to a
 	// process-group SIGKILL per engine.
 	EngineKillAbandoned []EngineCount
@@ -426,6 +440,12 @@ type EngineDeadSample struct {
 	Dead   bool
 }
 
+// EnginePendingSample is one per-engine recovery-pending gauge series.
+type EnginePendingSample struct {
+	Engine  string
+	Pending bool
+}
+
 // SinkDeviceLossCount is one per-module/kind device-loss counter series.
 type SinkDeviceLossCount struct {
 	Module string
@@ -467,6 +487,11 @@ type Registry struct {
 	engineRestartAttempts  map[string]uint64
 	engineRestartsOK       map[string]uint64
 	engineDeadMap          map[string]bool
+	engineRecoveryAttempts map[string]uint64
+	engineRecoveryFailures map[string]uint64
+	engineRecoveries       map[string]uint64
+	engineRecoveryPending  map[string]bool
+	engineRecoveryCooldown Histogram
 	engineKillAbandonedMap map[string]uint64
 	engineRestartBackoff   Histogram
 
@@ -531,6 +556,18 @@ func New() *Registry {
 		8 * time.Second,
 		16 * time.Second,
 		32 * time.Second,
+	})
+	r.engineRecoveryCooldown.init([]time.Duration{
+		time.Second,
+		5 * time.Second,
+		15 * time.Second,
+		30 * time.Second,
+		time.Minute,
+		2 * time.Minute,
+		5 * time.Minute,
+		10 * time.Minute,
+		30 * time.Minute,
+		time.Hour,
 	})
 	return r
 }
@@ -710,6 +747,70 @@ func (r *Registry) EngineDead(engine string, dead bool) {
 		r.engineDeadMap = make(map[string]bool)
 	}
 	r.engineDeadMap[engine] = dead
+}
+
+// EngineRecoveryAttempt records one recovery probe start for engine.
+func (r *Registry) EngineRecoveryAttempt(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRecoveryAttempts == nil {
+		r.engineRecoveryAttempts = make(map[string]uint64)
+	}
+	r.engineRecoveryAttempts[engine]++
+}
+
+// EngineRecoveryFailure records one failed recovery probe for engine.
+func (r *Registry) EngineRecoveryFailure(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRecoveryFailures == nil {
+		r.engineRecoveryFailures = make(map[string]uint64)
+	}
+	r.engineRecoveryFailures[engine]++
+}
+
+// EngineRecoveryOK records one recovery probe that reached READY for engine.
+func (r *Registry) EngineRecoveryOK(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRecoveries == nil {
+		r.engineRecoveries = make(map[string]uint64)
+	}
+	r.engineRecoveries[engine]++
+}
+
+// EngineRecoveryPending sets the per-engine recovery-pending gauge (1 while
+// the engine is DEAD and quarantined/probing, 0 otherwise).
+func (r *Registry) EngineRecoveryPending(engine string, pending bool) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineRecoveryPending == nil {
+		r.engineRecoveryPending = make(map[string]bool)
+	}
+	r.engineRecoveryPending[engine] = pending
+}
+
+// ObserveEngineRecoveryCooldown records the cooldown armed before a recovery
+// probe.
+func (r *Registry) ObserveEngineRecoveryCooldown(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.engineMu.Lock()
+	r.engineRecoveryCooldown.Observe(d)
+	r.engineMu.Unlock()
 }
 
 // EngineKillAbandoned records one bounded-kill timeout that escalated to a
@@ -994,6 +1095,18 @@ func (r *Registry) Snapshot() Snapshot {
 	for eng := range r.engineDeadMap {
 		seen[eng] = true
 	}
+	for eng := range r.engineRecoveryAttempts {
+		seen[eng] = true
+	}
+	for eng := range r.engineRecoveryFailures {
+		seen[eng] = true
+	}
+	for eng := range r.engineRecoveries {
+		seen[eng] = true
+	}
+	for eng := range r.engineRecoveryPending {
+		seen[eng] = true
+	}
 	for eng := range r.engineKillAbandonedMap {
 		seen[eng] = true
 	}
@@ -1039,11 +1152,24 @@ func (r *Registry) Snapshot() Snapshot {
 		if dead, ok := r.engineDeadMap[eng]; ok {
 			s.EngineDead = append(s.EngineDead, EngineDeadSample{Engine: eng, Dead: dead})
 		}
+		if n, ok := r.engineRecoveryAttempts[eng]; ok {
+			s.EngineRecoveryAttempts = append(s.EngineRecoveryAttempts, EngineCount{Engine: eng, Count: n})
+		}
+		if n, ok := r.engineRecoveryFailures[eng]; ok {
+			s.EngineRecoveryFailures = append(s.EngineRecoveryFailures, EngineCount{Engine: eng, Count: n})
+		}
+		if n, ok := r.engineRecoveries[eng]; ok {
+			s.EngineRecoveries = append(s.EngineRecoveries, EngineCount{Engine: eng, Count: n})
+		}
+		if pending, ok := r.engineRecoveryPending[eng]; ok {
+			s.EngineRecoveryPending = append(s.EngineRecoveryPending, EnginePendingSample{Engine: eng, Pending: pending})
+		}
 		if n, ok := r.engineKillAbandonedMap[eng]; ok {
 			s.EngineKillAbandoned = append(s.EngineKillAbandoned, EngineCount{Engine: eng, Count: n})
 		}
 	}
 	s.EngineRestartBackoff = r.engineRestartBackoff.snapshot()
+	s.EngineRecoveryCooldown = r.engineRecoveryCooldown.snapshot()
 	r.engineMu.Unlock()
 
 	r.sinkDeviceLossMu.Lock()

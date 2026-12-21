@@ -1,6 +1,6 @@
 # Plugin SDK (`pkg/sdk/engine`)
 
-The Go SDK for writing a voicego engine plugin (`Version = "1.2.0"`). The
+The Go SDK for writing a voicego engine plugin (`Version = "1.3.0"`). The
 normative contract is [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md), the build
 and tooling guide is [`PLUGIN_DEV.md`](PLUGIN_DEV.md), the implementer
 overview is `docs/ENGINE_CONTRACT.md`, and the wire proto is
@@ -103,18 +103,18 @@ All four shipped plugins use Route B. Look at
 | `Voices(ctx, lang) ([]*Voice, error)` | On `ListVoices` (`lang=""` means all) | Voice list — scan-authoritative |
 | `Validate(ctx, req) (*ValidationResult, error)` | On boot cascade / first lazy spawn | `valid=bool`, optional `detail`, optional `missing[]` for human ops |
 | `Synthesize(ctx, req, sink) error` | On every SPEAK, plus one eager-boot warmup (`Text="warmup"`, `Voice=""`) whose PCM is discarded | Push PCM and events to `sink`; return when done, or when `ctx.Err() != nil` |
-| `Cancel(ctx, utteranceID) (bool, error)` | Best-effort (500 ms, fire-and-forget) for every engine on STOP/CANCEL and aborts, regardless of `SupportsCancel` | `accepted=true` only if the named utterance was in flight; `false` for unknown/finished/already cancelled; never disturb a later utterance |
+| `Cancel(ctx, utteranceID) (bool, error)` | Best-effort (500 ms, fire-and-forget) on STOP/CANCEL and aborts **only when `SupportsCancel=true`** (contract 1.3); stream-context cancellation is the guaranteed stop for every engine | `accepted=true` only if the named utterance was in flight; `false` for unknown/finished/already cancelled; never disturb a later utterance |
 | `Shutdown(ctx) error` | Once at voicegod shutdown (3 s bounded) | Release the native lib (`espeak_Terminate`, free onnx) |
 
-**Concurrency contract (verbatim from `pkg/sdk/engine/engine.go`):** the SDK
-may invoke any of `Info / Languages / Voices / Validate / Synthesize` from
+**Concurrency contract (from `pkg/sdk/engine/engine.go`):** the SDK may
+invoke any of `Info / Languages / Voices / Validate / Synthesize` from
 different goroutines. An engine that advertises
 `Capabilities.ReentrantSynthesis=false` MUST still be safe for concurrent
-control-plane calls. The HOST is responsible for serialising `Synthesize`
-for a non-reentrant engine (today it may serialize per engine regardless of
-the bit) — **the SDK does NOT serialise on the engine's behalf**. If your
-engine has process-global state (libespeak, libespeak-ng), use the
-single-serializer-goroutine pattern from the shipped plugins.
+control-plane calls. **The SDK does NOT serialise on the engine's behalf.**
+Since contract 1.3 the host always serialises `Synthesize` per engine through
+its engine gate; `reentrant_synthesis=true` is handled as explicitly deferred
+concurrency (INFO log once) rather than a concurrency guarantee. The contract
+still expects control-plane calls to be safe concurrently with `Synthesize`.
 
 **Error contract.** Returning `nil` ends `Synthesize` cleanly (EOF). The
 host treats a `codes.Canceled` status or local request cancellation as
@@ -145,7 +145,7 @@ type Sink interface {
   channels * bytesPerSample`). The first PCM chunk flushes immediately
   (even if smaller than the target); leading `Mark`/`Progress` events do not
   delay it.
-- **Strict v1.2 payload validation (ADR-0007 §2.5).** Every non-empty write
+- **Strict v1.2 (MINOR 2) payload validation (ADR-0007 §2.5).** Every non-empty write
   must carry a known `format` (`PCM_S16LE` or `PCM_F32LE`), `channels == 1`
   (mono), `sampleRate > 0` and a length that is a multiple of
   `channels * bytesPerSample` (2 bytes for S16LE, 4 for F32LE). One constant
@@ -168,10 +168,13 @@ precedes it (causal order, SPEC_V2 §2.4). The host maps each mark to SSIP
 `700 INDEX_MARK <name>` when the message's notification snapshot subscribes
 to `index_marks`.
 
-Only emit marks if your `Info()` advertises `SupportsIndexMarks=true`; the
-bit is advisory to clients and the host never excludes an engine for an
-inconsistency, but `enginetest` treats a mismatched advertisement as a
-contract defect.
+Only emit marks if your `Info()` advertises `SupportsIndexMarks=true`. Since
+contract 1.3 the bit is normative host behaviour: when `false`, the host
+drops `IndexMark` events (no SSIP `700`) even if the plugin emits them and
+logs one WARN per engine; the same applies to `Progress` with
+`SupportsProgress=false`. The host never excludes an engine for an
+inconsistency, but avoiding unadvertised events keeps logs clean and
+`enginetest` flags a mismatched advertisement as a contract defect.
 
 **Catalog metadata is sanitized by the host.** Voice names, language
 codes/names, variants and genders are treated as untrusted when rendered in
@@ -182,8 +185,10 @@ without whitespace/control characters, as required by `PLUGIN_CONTRACT.md` §3.1
 
 ### `Progress(percent uint32) error`
 
-Optional coarse progress 0..100. The host logs it; there is no FROZEN SSIP
-progress code, so this is host-side observability only (not on the wire).
+Optional coarse progress 0..100. The host logs it when
+`SupportsProgress=true`; there is no FROZEN SSIP progress code, so this is
+host-side observability only (not on the wire). With `SupportsProgress=false`
+the host drops `Progress` events and warns once per engine if any arrive.
 
 ---
 
@@ -359,6 +364,37 @@ call. Respawned engines are not re-warmed.
 
 ---
 
+## 6b. Protocol 1.3 helpers (SDK 1.3.0)
+
+- **`EngineInfo.default_punctuation`** (field 11, optional, canonical
+  `none|some|most|all` or empty). Report your configured default if you have
+  one; `voicegod` uses it for SSIP `GET PUNCTUATION` when the client has not
+  issued an explicit `SET PUNCTUATION` (empty or an old host/plugin minor
+  yields `none`). `Adapt` leaves the field untouched and stamps
+  `protocol_minor=3` and `sdk_version=1.3.0` when left zero.
+- **`ValidateCatalog(info, languages, voices) []CatalogIssue`** — public
+  catalog checker (engine name, non-empty catalogs, canonical unique BCP-47
+  tags, voice naming, language membership, variants, gender, defaults
+  membership and canonical `default_punctuation`). Use it from tests/tooling;
+  the host stays tolerant at runtime and `voicegod --lint` reports violations
+  as WARN (missing defaults remain ERROR).
+- **`CGoExecutor`** — confines C-API calls to one pinned worker goroutine.
+  Double `Start()` (or `Start` after `Stop`) returns an error wrapping
+  `ErrExecutorStopped`; panicking work items return a bounded error and the
+  worker survives. `Stop()` uses `DefaultExecutorStopTimeout` (2 s; override
+  with `NewCGoExecutorWithStopTimeout`); `StopContext(ctx)` returns an error
+  wrapping `ErrExecutorStopTimeout` and `ctx.Err()` on timeout and abandons
+  not-yet-started queued items with `ErrExecutorStopped`. Both are idempotent;
+  a running C call cannot be interrupted.
+- **Capability bits are normative** (contract 1.3): `supports_ssml=false`
+  gives you plain text (host strips markup via `pkg/api/ssml.Strip`, sets
+  `ssml=false`); `supports_spelling=false` clears `spelling`; unadvertised
+  marks/progress are dropped; `supports_cancel=false` means no `Cancel` RPC —
+  honour `ctx` cancellation in `Synthesize` as the guaranteed stop. See
+  `PLUGIN_CONTRACT.md` §1.2 rule 7.
+
+---
+
 ## 7. Worked example — "Hello PCM" engine (skeleton)
 
 A minimal engine that streams ≈100 ms of silence at 22050 Hz S16LE. Not a
@@ -499,7 +535,7 @@ when you write your own.
 | Engine contract (implementer view) | `docs/ENGINE_CONTRACT.md` |
 | Operator engines reference | `docs/ENGINES.md` |
 | gRPC + go-plugin + error mapping | `docs/IPC_PROTOCOL.md` |
-| SDK source | `pkg/sdk/engine/{engine,sdk,adapt,chunker,hardening}.go` |
+| SDK source | `pkg/sdk/engine/{engine,sdk,adapt,chunker,hardening,catalog,cgo_executor}.go` |
 | Conformance kit | `pkg/sdk/engine/enginetest/` |
 | Developer CLI | `cmd/voicego-plugin/` |
 | Reference plugins | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/` |

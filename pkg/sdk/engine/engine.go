@@ -45,12 +45,13 @@ type Engine interface {
 	Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink Sink) error
 
 	// Cancel cooperatively cancels the named in-flight utterance (SPEC_V2 §2.3).
-	// The host may call Cancel for ANY engine (it is always callable; the RPC
-	// is best-effort fire-and-forget, 500 ms); Capabilities.SupportsCancel is
-	// advisory metadata, not a gate. Engines without native cancel should
-	// return accepted=false safely (never block, never panic) and rely on the
-	// SDK's context-cancel path, which stops Synthesize regardless. Unknown,
-	// finished or already-cancelled utterance IDs return accepted=false.
+	// Contract v1.3 (ADR-0014 §2.2): the host invokes the Cancel RPC only when
+	// Capabilities.SupportsCancel is true. Engines advertising false must rely
+	// on the SDK's stream-context cancellation (always the guaranteed stop),
+	// need not implement native cancel, and should still answer safely:
+	// returning accepted=false without blocking or panicking is always valid
+	// (the RPC remains callable). Unknown, finished or already-cancelled
+	// utterance IDs return accepted=false.
 	Cancel(ctx context.Context, utteranceID string) (accepted bool, err error)
 
 	// Shutdown releases engine-owned resources (SPEC_V2 §3 graceful shutdown

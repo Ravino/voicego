@@ -17,7 +17,9 @@ implemented).
 
 Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
 `src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-21 (v2.3 text-SPEAK `max_data_bytes` cap,
+Last reviewed: 2026-12-21 (v2.4 contract 1.3 capability enforcement,
+`default_punctuation`/`GET PUNCTUATION`, synchronous invalid-UTF-8 SPEAK
+rejection, recoverable `DEAD`; v2.3 text-SPEAK `max_data_bytes` cap,
 catalog/reply metadata sanitization, mTLS revocation close without in-band
 `402`, sink routing/`auto` not on the wire).
 
@@ -58,6 +60,7 @@ The mapping for error replies:
 | Unknown SET parameter | `500 ERR INVALID COMMAND` | `410 ERR INVALID PARAM` |
 | Unknown verb | `500 ERR INVALID COMMAND` | `420 ERR UNKNOWN COMMAND` |
 | Invalid UTF-8 in `SET LANGUAGE` | `501 ERR INVALID ENCODING` | `412 ERR INVALID ENCODING` |
+| Invalid UTF-8 in a `SPEAK` text data block (v2.4; checked after `ReadData` and the empty-body `227`, before message ID/`225`/events/enqueue; session stays open) | `501 ERR INVALID ENCODING` | `412 ERR INVALID ENCODING` |
 | Unsupported HISTORY form / `SET HISTORY` | `380 ERR NOT YET IMPLEMENTED` | `299 OK BUT NOT IMPLEMENTED` |
 | Scope numeric token `<= 0` | `406 ERR ID DOESNT EXIST` | `406 ERR ID DOESNT EXIST` |
 
@@ -396,9 +399,18 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
 - The C-1 canonical reply-code profile is implemented and is the default;
   `legacy` is a compatibility switch and may be removed in a later major
   release.
-- Engine parameter wave G2–G6/G13 is implemented over engine proto
-  ProtocolMinor 2 (`SynthRequest` fields 11–14: `pitch_range`,
-  `cap_let_recogn`, `voice_type`, `kind`; capabilities 7–11 advisory). For a
+- Engine parameter wave G2–G6/G13 is implemented over engine protocol
+  since ProtocolMinor 2 (`SynthRequest` fields 11–14: `pitch_range`,
+  `cap_let_recogn`, `voice_type`, `kind`). Since v2.4 (contract MINOR 3,
+  ADR-0014) capability bits are enforced host-side rather than advisory:
+  `supports_ssml`, `supports_spelling`, `supports_index_marks`,
+  `supports_progress`, `supports_voice_type` and `supports_cancel`
+  normatively shape host behaviour (markup stripped, spelling cleared,
+  marks/progress dropped, `Cancel` RPC skipped, lazy uncached `voice_type`
+  treated conservatively false); `reentrant_synthesis` remains serialised
+  (deferred concurrency). `supports_punctuation`, `supports_cap_let_recogn`,
+  `supports_pitch_range` and `sharing_mode` remain advisory per-request hints
+  (`PLUGIN_CONTRACT.md` §1.2 rule 7). For a
   plugin at effective minor < 2 the host forwards fields 9 (`punctuation`) and
   10 (`spelling`) unchanged for wire compatibility — older plugins ignore them
   — withholds fields 11–14, and restores `CHAR`/`KEY "space"` to the
@@ -435,6 +447,18 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   (`pipewire -> alsa -> jack2 -> null`) are host configuration/runtime
   behaviour with no new wire verb or reply code; see `docs/CONFIG.md` and
   `docs/DEPLOYMENT.md`.
+- **v2.4 engine reliability/contract notes:** no SSIP reply code or verb was
+  added. Wire-visible changes are: `GET PUNCTUATION` before an explicit `SET`
+  now reports the effective engine plugin's configured `default_punctuation`
+  when the plugin reports protocol MINOR ≥ 3 and the token is canonical
+  (otherwise `none`; `SPEAK` still forwards `""` until an explicit `SET`, and
+  `GET` never sets the explicit flag); a `SPEAK` text data block with invalid
+  UTF-8 is rejected synchronously (`501`/`412`) with the session kept open; a
+  recoverable `DEAD` engine (quarantine/probe, ADR-0014) fast-fails `SPEAK`
+  with the existing `503 ERR ENGINE_DEAD`/`703` and may recover later; and
+  capability bits are enforced host-side (no wire change: plugins receive
+  plain text when `supports_ssml=false`, `spelling=false` when
+  `supports_spelling=false`, and no `Cancel` RPC when `supports_cancel=false`).
 
 ### 7.1 Per-engine parameter support (ProtocolMinor 2)
 
@@ -447,7 +471,12 @@ plugins whose protocol has no `kind`, so old plugins speak the word instead of
 a silent bare space. Invalid UTF-8 is `501`. `VOICE_TYPE` selection skips host
 voice-name substitution only when the plugin advertises minor >= 2 and
 `Caps.supports_voice_type`; otherwise the host resolves the language default
-voice. Engines that support `voice_type` fall back from an unresolved type to
+voice (a lazy, not-yet-cached engine's unknown metadata is treated
+conservatively as false for its first SPEAK, then delegated once the catalog is
+cached). Since v2.4 `GET PUNCTUATION` without an explicit `SET` returns the
+effective engine's canonical plugin `default_punctuation` (plugin minor ≥ 3)
+or `none`; an explicit `SET PUNCTUATION` (including explicit `none`) wins.
+Engines that support `voice_type` fall back from an unresolved type to
 the language default, then the plugin default (espeak-ng/classic also keep the
 current library voice if no default is configured). Per-request punctuation /
 capitals / range caches advance only when the engine setter succeeded, so a

@@ -382,6 +382,9 @@ func (e *piperEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		// requests one outside this plugin's catalog.
 		DefaultVoice:    e.cfg.defaultVoice,
 		DefaultLanguage: e.cfg.defaultLanguage,
+		// DefaultPunctuation is intentionally empty: piper has no native
+		// punctuation mode (host GET PUNCTUATION reports none).
+		DefaultPunctuation: "",
 	}, nil
 }
 

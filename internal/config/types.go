@@ -51,6 +51,28 @@ const DefaultTCPIdleTimeout = time.Hour
 // logging.
 const DefaultMetricsInterval = 60 * time.Second
 
+// Engine recovery defaults and bounds for the global [engines] recovery policy
+// (ADR-0014 §2.1). RecoveryCooldown "0s" disables automatic recovery.
+const (
+	// DefaultRecoveryCooldown is the base cooldown after entering DEAD and
+	// after a failed recovery probe when recovery_cooldown is unset.
+	DefaultRecoveryCooldown = 10 * time.Second
+	// DefaultRecoveryCooldownMax caps the exponential recovery cooldown when
+	// recovery_cooldown_max is unset.
+	DefaultRecoveryCooldownMax = 5 * time.Minute
+	// DefaultRecoveryMaxAttempts is the recovery probe budget per unstable
+	// episode when recovery_max_attempts is unset.
+	DefaultRecoveryMaxAttempts = 5
+	// MaxRecoveryCooldown is the upper bound accepted for both cooldown keys.
+	MaxRecoveryCooldown = 24 * time.Hour
+	// MinRecoveryCooldownMax is the lower bound accepted for
+	// recovery_cooldown_max.
+	MinRecoveryCooldownMax = time.Second
+	// MaxRecoveryMaxAttempts is the upper bound accepted for
+	// recovery_max_attempts (-1 means unlimited).
+	MaxRecoveryMaxAttempts = 1000
+)
+
 // DefaultMetricsCacheMS is the Prometheus exposition cache TTL (milliseconds)
 // applied when [server].metrics_cache_ms is unset. An explicit 0 disables the
 // cache (render per scrape).
@@ -206,6 +228,36 @@ type EnginesSection struct {
 	// "voicego-engine-<name>" binaries, prepended to the default search path
 	// (ADR-0007 §2.6). Empty selects the default search order.
 	PluginDir string `toml:"plugin_dir"`
+
+	// RecoveryCooldownRaw is the raw [engines].recovery_cooldown duration
+	// string. Load parses it into RecoveryCooldown.
+	RecoveryCooldownRaw string `toml:"recovery_cooldown"`
+	// RecoveryCooldown is the base cooldown after entering DEAD and after a
+	// failed recovery probe. Default DefaultRecoveryCooldown; "0s" disables
+	// automatic recovery.
+	RecoveryCooldown time.Duration `toml:"-"`
+	// RecoveryCooldownSet records whether recovery_cooldown was present in the
+	// TOML so an explicit "0s" is distinguishable from unset.
+	RecoveryCooldownSet bool `toml:"-"`
+
+	// RecoveryCooldownMaxRaw is the raw [engines].recovery_cooldown_max
+	// duration string. Load parses it into RecoveryCooldownMax.
+	RecoveryCooldownMaxRaw string `toml:"recovery_cooldown_max"`
+	// RecoveryCooldownMax caps the exponential recovery cooldown. Default
+	// DefaultRecoveryCooldownMax.
+	RecoveryCooldownMax time.Duration `toml:"-"`
+	// RecoveryCooldownMaxSet records whether recovery_cooldown_max was present
+	// in the TOML.
+	RecoveryCooldownMaxSet bool `toml:"-"`
+
+	// RecoveryMaxAttempts is the maximum number of recovery probes per unstable
+	// episode (no stable READY window); -1 means unlimited. Default
+	// DefaultRecoveryMaxAttempts.
+	RecoveryMaxAttempts int `toml:"recovery_max_attempts"`
+	// RecoveryMaxAttemptsSet records whether recovery_max_attempts was present
+	// in the TOML so an explicit -1/0 is distinguishable from unset.
+	RecoveryMaxAttemptsSet bool `toml:"-"`
+
 	// Engine is the per-engine plugin spec list.
 	Engine []EngineV2Spec `toml:"engine"`
 }

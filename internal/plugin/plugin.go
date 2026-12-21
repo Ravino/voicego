@@ -45,6 +45,77 @@ func crashReasonOf(err error) string {
 	}
 }
 
+// recoveryPhase is the manager-owned recovery sub-phase while the public
+// lifecycle state is StateDead (ADR-0014 §2.1). StateDead remains the only
+// public dead state; deadRecoverable is published under mu for Healthy().
+type recoveryPhase uint8
+
+const (
+	recoveryNone        recoveryPhase = iota // not dead (or pre-recovery)
+	recoveryQuarantined                      // DEAD: cooldown timer armed, no child process
+	recoveryProbing                          // DEAD: recovery spawn/handshake in flight inline
+	recoveryTerminal                         // DEAD: no further automatic attempts
+)
+
+// crashEvent is a fenced crash report addressed to one generation.
+type crashEvent struct {
+	gen   uint64 // epoch id the sender observed; manager validates on receipt
+	cause error  // errCrashWedge etc.; crashReasonOf stays unchanged
+}
+
+// genEpoch is the fencing token for one child launch attempt (spawn, respawn,
+// or recovery probe). Created only by the manager goroutine. A fresh crashCh
+// per epoch makes signals for old generations structurally unreachable.
+type genEpoch struct {
+	id      uint64
+	gp      *plugin.Client  // go-plugin handle owned by this attempt (may be nil)
+	fence   *spawnFence     // spawn fence for gp
+	client  *Client         // host wrapper; .gen == id; published only on READY commit
+	crashCh chan crashEvent // cap 1; external wedge mailbox for this generation
+}
+
+// genTimer tags a manager timer with the generation it was armed for.
+type genTimer struct {
+	t   *time.Timer
+	gen uint64
+}
+
+// readyKind identifies which lifecycle path committed READY (logging/metrics).
+type readyKind uint8
+
+const (
+	readySpawn readyKind = iota
+	readyRespawn
+	readyRecovery
+)
+
+func (k readyKind) String() string {
+	switch k {
+	case readySpawn:
+		return "spawn"
+	case readyRespawn:
+		return "respawn"
+	case readyRecovery:
+		return "recovery"
+	default:
+		return "unknown"
+	}
+}
+
+// dispensed is the pure result of dispenseAndCatalog: built catalog snapshot
+// and host client, published only by commitReady.
+type dispensed struct {
+	info    *enginev1.EngineInfo
+	catalog *Catalog
+	client  *Client
+}
+
+// isLiveState reports whether the public lifecycle state is one in which a
+// published generation (liveEpoch) may exist.
+func isLiveState(s State) bool {
+	return s == StateReady || s == StateBusy
+}
+
 // spawnFence marks one spawn/respawn attempt as abandoned once the manager has
 // given up on it (handshake timeout, crash kill, or shutdown teardown). A late
 // onProcessStarted callback that observes an abandoned fence SIGKILLs the
@@ -175,12 +246,17 @@ type enginePlugin struct {
 	killAbandoned atomic.Bool
 
 	// --- manager-owned (mutated ONLY by the manager goroutine) ---
-	gpClient     *plugin.Client // live go-plugin client; nil when not spawned
-	gpFence      *spawnFence    // fence for the spawn attempt owning gpClient
-	client       *Client        // ergonomic wrapper over the dispensed gRPC client
-	attempts     int            // restart attempts since the last stable READY window
-	stableTimer  *time.Timer    // resets attempts after StableResetAfter READY
-	killInFlight bool           // a kill goroutine was abandoned (leave runtime dir)
+	nextGen      uint64    // monotonic generation counter, never reset
+	epoch        *genEpoch // current child attempt; nil between attempts/DEAD/teardown
+	attempts     int       // restart attempts since the last stable READY window
+	stableTimer  *genTimer // resets attempts after StableResetAfter READY (gen-tagged)
+	killInFlight bool      // a kill goroutine was abandoned (leave runtime dir)
+
+	// recovery sub-phase state (manager-owned; ADR-0014 §2.1):
+	recoveryPhase    recoveryPhase
+	recoveryAttempts int       // probes started since last stable READY window
+	recoveryTimer    *genTimer // armed only in recoveryQuarantined (gen-tagged)
+	deadSince        time.Time // when DEAD was entered (for dead_for_ms)
 
 	// health watcher control (manager-owned):
 	healthStop   chan struct{}      // closed by the manager to stop the health watcher
@@ -192,21 +268,48 @@ type enginePlugin struct {
 	// crash from a previous generation can never reach the manager after a
 	// respawn (P2-4). Manager-owned; nil when no watcher is active.
 	healthCrash chan error
-	// crashCh carries non-watcher crash sources (dispatcher wedge,
-	// manager-panic protect path) and is stable for the plugin lifetime.
-	crashCh chan error
+	healthGen   uint64 // epoch id the current health watcher belongs to (0 if none)
+	// pendingSelfCrash is the manager-owned, cap-1, generation-tagged mailbox
+	// for crashes forwarded from a panicking manager step (ADR-0014 A1 §6.1).
+	// manage drains it before selecting the next event and validates gen
+	// against the epoch it targets, so a forwarded panic can never be charged
+	// to a fresh generation. External wedges use epoch.crashCh.
+	pendingSelfCrash *crashEvent
+	// crashCause is the cause of the crash currently being handled (fresh
+	// handleCrash entry); it lets a resumed handleCrash after a contained
+	// panic use the original cause instead of the panic wrapper.
+	crashCause error
+	// restartPending/restartBackoff record an in-progress CRASHED→RESTARTING
+	// decision so a panic inside handleCrash resumes the same backoff/respawn
+	// without charging a duplicate crash or restart attempt (R4).
+	restartPending bool
+	restartBackoff time.Duration
+	// probeStageHook, when non-nil, runs during handshake/probe staging:
+	// "dispensed" after a child is dispensed and before catalog RPCs,
+	// "staged" during a recovery probe after watcher/stable-timer start and
+	// before commitReady, "committed" after commitReady/metrics/log.
+	// Test-only panic injection hook.
+	probeStageHook func(string)
+	// managerObserveHook, when non-nil, runs at the top of every manager loop
+	// iteration on the manager goroutine (after any step, before waiting for the
+	// next event). Test-only invariant observation hook; must not block or panic.
+	managerObserveHook func()
 
 	// --- request channels into the manager ---
 	spawnReq  chan spawnRequest // EnsureReady / KickSpawn → manager
 	managerWG *sync.WaitGroup   // supervisor's WaitGroup; manager calls Done
 
 	// --- published snapshot (single-writer: manager; many readers) ---
-	mu       sync.RWMutex
-	state    State
-	catalog  *Catalog       // last-known catalog; survives DEAD (§7.6)
-	lastErr  error          // last spawn/crash error for logs + EnsureReady
-	readyGen uint64         // bumped each time we reach READY (waiter wakeups)
-	waiters  []parkedWaiter // EnsureReady waiters parked until READY/DEAD/EXCLUDED
+	mu              sync.RWMutex
+	state           State
+	gen             uint64         // last allocated generation id (diagnostics/tests)
+	liveEpoch       *genEpoch      // non-nil iff state is READY/BUSY
+	client          *Client        // published live client; nil unless READY/BUSY
+	catalog         *Catalog       // last-known catalog; survives DEAD (§7.6)
+	lastErr         error          // last spawn/crash error for logs + EnsureReady
+	readyGen        uint64         // bumped each time we reach READY (waiter wakeups)
+	waiters         []parkedWaiter // EnsureReady waiters parked until READY/DEAD/EXCLUDED
+	deadRecoverable bool           // true iff DEAD and quarantine/probe pending
 
 	panicStreak int // consecutive panicking manager steps (manager goroutine only)
 }
@@ -246,7 +349,6 @@ func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg 
 		spawnReq:  make(chan spawnRequest, 1),
 		managerWG: wg,
 		state:     StateRegistered,
-		crashCh:   make(chan error, 1),
 	}
 }
 
@@ -298,6 +400,16 @@ func (p *enginePlugin) setState(s State, err error) {
 	p.mu.Lock()
 	prev := p.state
 	p.state = s
+	if !isLiveState(s) {
+		// Published invariant P1: liveEpoch (and the live client) exist only
+		// while READY/BUSY; clear them atomically with the state change.
+		p.liveEpoch = nil
+		p.client = nil
+	}
+	if s != StateDead {
+		p.deadRecoverable = false
+	}
+	recoverable := p.deadRecoverable
 	if err != nil {
 		p.lastErr = err
 	}
@@ -317,6 +429,7 @@ func (p *enginePlugin) setState(s State, err error) {
 
 	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(s))
 	p.cfg.Metrics.EngineDead(p.disc.Name, s == StateDead)
+	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, recoverable)
 	if prev != s {
 		attrs := []any{"from", prev.String(), "to", s.String()}
 		if err != nil {
@@ -340,6 +453,88 @@ func (p *enginePlugin) setState(s State, err error) {
 	}
 }
 
+// commitReady atomically publishes a committed READY generation (epoch.client,
+// catalog, state READY, liveEpoch) in one p.mu critical section (manager-only).
+// The critical section contains only field assignments and a slice swap so a
+// recovered panic cannot leave a half-published snapshot; metrics, logs and
+// waiter wakes run after unlock. clearRecovery clears the recovery sub-phase
+// (recovery commit); the published deadRecoverable bit is always cleared.
+func (p *enginePlugin) commitReady(epoch *genEpoch, catalog *Catalog, kind readyKind) {
+	if epoch == nil || epoch.client == nil || epoch.client.gen != epoch.id || epoch.crashCh == nil {
+		panic("commitReady: incomplete generation epoch")
+	}
+	p.mu.Lock()
+	prev := p.state
+	p.state = StateReady
+	p.client = epoch.client
+	p.catalog = catalog
+	p.liveEpoch = epoch
+	p.deadRecoverable = false
+	p.recoveryPhase = recoveryNone
+	p.readyGen++
+	wake := p.waiters
+	p.waiters = nil
+	client := p.client
+	le := p.lastErr
+	p.mu.Unlock()
+
+	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(StateReady))
+	p.cfg.Metrics.EngineDead(p.disc.Name, false)
+	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, false)
+	if prev != StateReady {
+		attrs := []any{"from", prev.String(), "to", StateReady.String()}
+		p.log.Info("state transition", attrs...)
+	}
+	_ = kind
+	for _, w := range wake {
+		if w.ctx != nil && w.ctx.Err() != nil {
+			continue
+		}
+		select {
+		case w.resp <- p.resultFor(StateReady, client, le):
+		default:
+		}
+	}
+}
+
+// startEpoch allocates a fresh manager-owned generation epoch (spawn, respawn
+// or recovery probe) and returns it. Increments nextGen (never reset/wrapped;
+// exhaustion is treated as a manager panic to terminal DEAD). Manager-only.
+func (p *enginePlugin) startEpoch() *genEpoch {
+	if p.nextGen == ^uint64(0) {
+		cause := errors.New("engine generation counter exhausted")
+		p.markDead(cause)
+		panic(cause)
+	}
+	p.nextGen++
+	ep := &genEpoch{
+		id:      p.nextGen,
+		crashCh: make(chan crashEvent, 1),
+	}
+	p.epoch = ep
+	p.mu.Lock()
+	p.gen = ep.id
+	p.mu.Unlock()
+	return ep
+}
+
+func (p *enginePlugin) currentGen() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.gen
+}
+
+// currentLiveGen returns the published live epoch id, or 0 when no live
+// generation is published. Used by stable-timer fencing.
+func (p *enginePlugin) currentLiveGen() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !isLiveState(p.state) || p.liveEpoch == nil {
+		return 0
+	}
+	return p.liveEpoch.id
+}
+
 // resultFor builds the waitRes for a terminal state.
 func (p *enginePlugin) resultFor(s State, client *Client, lastErr error) waitRes {
 	switch s {
@@ -354,6 +549,158 @@ func (p *enginePlugin) resultFor(s State, client *Client, lastErr error) waitRes
 	}
 }
 
+// isDeadRecoverable reads the published recoverability bit (any goroutine).
+func (p *enginePlugin) isDeadRecoverable() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.deadRecoverable
+}
+
+// setDeadRecoverable publishes the recoverability bit and updates the
+// recovery-pending gauge (manager-only).
+func (p *enginePlugin) setDeadRecoverable(v bool) {
+	p.mu.Lock()
+	p.deadRecoverable = v
+	p.mu.Unlock()
+	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, v)
+}
+
+// recoveryDelay computes min(base * 2^attempt, max) without overflow. Once the
+// running value reaches max the loop returns immediately, so an unlimited
+// attempt counter saturates at max.
+func recoveryDelay(base, max time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if max < base {
+		max = base
+	}
+	d := base
+	for i := 0; i < attempt; i++ {
+		if d >= max {
+			return max
+		}
+		if d > max-d {
+			return max
+		}
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return d
+}
+
+// recoveryBudgetExhausted reports whether the configured recovery probe budget
+// has been consumed (always false for unlimited).
+func (p *enginePlugin) recoveryBudgetExhausted() bool {
+	max := p.cfg.recoveryMaxAttempts()
+	return max >= 0 && p.recoveryAttempts >= max
+}
+
+// stopRecoveryTimer stops and clears the armed recovery cooldown timer
+// (manager-only). Safe to call in any phase.
+func (p *enginePlugin) stopRecoveryTimer() {
+	if p.recoveryTimer != nil {
+		if p.recoveryTimer.t != nil {
+			if !p.recoveryTimer.t.Stop() {
+				select {
+				case <-p.recoveryTimer.t.C:
+				default:
+				}
+			}
+		}
+		p.recoveryTimer = nil
+	}
+}
+
+// armRecoveryTimer stops any prior recovery timer and arms a new
+// generation-tagged one for delay, recording the cooldown metric exactly once
+// per quarantine. Manager-only.
+func (p *enginePlugin) armRecoveryTimer(delay time.Duration) {
+	p.stopRecoveryTimer()
+	if delay < 0 {
+		delay = 0
+	}
+	p.recoveryTimer = &genTimer{t: time.NewTimer(delay), gen: p.currentGen()}
+	p.cfg.Metrics.ObserveEngineRecoveryCooldown(delay)
+}
+
+// requarantine re-arms the recovery cooldown after a failed/pending probe or a
+// manager panic in the recovery branch: phase quarantined, deadRecoverable
+// true, one fresh generation-tagged timer, public state DEAD. Returns the
+// armed delay. Manager-only.
+func (p *enginePlugin) requarantine(cause error) time.Duration {
+	p.recoveryPhase = recoveryQuarantined
+	p.setDeadRecoverable(true)
+	delay := recoveryDelay(p.cfg.recoveryCooldown(), p.cfg.recoveryCooldownMax(), p.recoveryAttempts)
+	p.armRecoveryTimer(delay)
+	p.setState(StateDead, cause)
+	return delay
+}
+
+// killClientForTeardown kills gpClient bounded by the supervisor shutdown
+// deadline when one is published, else by KillTimeout.
+func (p *enginePlugin) killClientForTeardown(gpClient *plugin.Client, fence *spawnFence) {
+	if gpClient == nil {
+		return
+	}
+	if dl, ok := p.shutdownInfo.getDeadline(); ok {
+		p.killClientWithDeadline(gpClient, fence, dl)
+		return
+	}
+	p.killClientBounded(gpClient, fence)
+}
+
+// detachEpochGP detaches the go-plugin handle and fence from ep so exactly one
+// kill path owns them (manager-only).
+func detachEpochGP(ep *genEpoch) (*plugin.Client, *spawnFence) {
+	if ep == nil {
+		return nil, nil
+	}
+	gp := ep.gp
+	fence := ep.fence
+	ep.gp = nil
+	ep.fence = nil
+	return gp, fence
+}
+
+// clearEpoch detaches the manager's current epoch, kills any remaining child
+// handle with its fence, and defensively clears the published client/liveEpoch
+// if they still point at that epoch. Callers must publish a non-live state
+// first (setState clears liveEpoch/client atomically) so invariant P1 holds
+// while the child is being killed. The published catalog is never touched.
+// Manager-only.
+func (p *enginePlugin) clearEpoch() {
+	ep := p.epoch
+	if ep == nil {
+		return
+	}
+	p.epoch = nil
+	gp, fence := detachEpochGP(ep)
+	if gp != nil {
+		p.killClientForTeardown(gp, fence)
+	}
+	p.mu.Lock()
+	if p.liveEpoch == ep {
+		p.liveEpoch = nil
+	}
+	if ep.client != nil && p.client == ep.client {
+		p.client = nil
+	}
+	p.mu.Unlock()
+}
+
+// discardStagedEpoch cleans up a staged but uncommitted child epoch after a
+// cancelled or panicking spawn/respawn/probe: stop the stable timer and health
+// watcher (if started), kill the staged child bounded with its fence, and clear
+// the epoch without touching the published catalog. Idempotent. Manager-only.
+func (p *enginePlugin) discardStagedEpoch() {
+	p.stopStableTimer()
+	p.stopHealthWatcher()
+	p.clearEpoch()
+}
+
 // manage is the per-plugin manager goroutine (goroutine #1 in the inventory).
 // It owns every state transition and the go-plugin client. It returns (and
 // calls managerWG.Done) only when ctx is cancelled — i.e. supervisor shutdown.
@@ -363,35 +710,166 @@ func (p *enginePlugin) manage(ctx context.Context) {
 
 	for {
 		p.pruneWaiters()
-		var stableC <-chan time.Time
-		if p.stableTimer != nil {
-			stableC = p.stableTimer.C
+		if p.managerObserveHook != nil {
+			p.managerObserveHook()
 		}
+		if p.processPendingSelfCrash(ctx) {
+			continue
+		}
+		st := p.stableTimer
+		var stableC <-chan time.Time
+		if st != nil && st.t != nil {
+			stableC = st.t.C
+		}
+		rt := p.recoveryTimer
+		var recoveryC <-chan time.Time
+		if p.recoveryPhase == recoveryQuarantined && rt != nil && rt.t != nil {
+			recoveryC = rt.t.C
+		}
+		var epochCrashC <-chan crashEvent
+		if p.epoch != nil {
+			epochCrashC = p.epoch.crashCh
+		}
+		healthC := p.healthCrash
 		select {
 		case <-ctx.Done():
 			return
 		case req := <-p.spawnReq:
 			p.protect("handleSpawnRequest", func() { p.handleSpawnRequest(ctx, req) })
-		case err := <-p.crashCh:
-			if p.getState() == StateDead {
-				continue // DEAD is terminal; ignore a late crash report
+		case ev := <-epochCrashC:
+			if p.epoch == nil || ev.gen != p.epoch.id || !isLiveState(p.getState()) {
+				p.log.Debug("stale crash signal dropped",
+					"gen", ev.gen, "current_gen", p.currentGen(), "cause", ev.cause)
+				continue
 			}
-			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
-		case err := <-p.healthCrash:
-			if p.getState() == StateDead {
-				continue // DEAD is terminal; ignore a late crash report
+			p.protect("handleCrash", func() { p.handleCrash(ctx, ev.cause) })
+		case err := <-healthC:
+			cur := p.healthCrash
+			if cur == nil || cur != healthC || p.epoch == nil || p.healthGen != p.epoch.id || !isLiveState(p.getState()) {
+				p.log.Debug("stale health signal dropped",
+					"health_gen", p.healthGen, "current_gen", p.currentGen(), "err", err)
+				continue
 			}
 			p.protect("handleCrash", func() { p.handleCrash(ctx, err) })
 		case <-stableC:
-			p.stableTimer = nil
-			if p.getState() == StateReady {
-				p.attempts = 0
-				p.log.Info("engine stable; restart attempt budget reset",
-					"stable_after_ms", p.cfg.StableResetAfter.Milliseconds(),
-					"attempt", 0, "max_attempts", len(p.cfg.Backoff))
+			// R5: timer handlers run inside protect so a panic is contained to
+			// this engine instead of escaping the manager goroutine and killing
+			// the daemon. Their own pointer/generation/state fencing stays in
+			// handleStableTimerFire/handleRecoveryTimerFire.
+			p.protect("handleStableTimerFire", func() { p.handleStableTimerFire(st) })
+		case <-recoveryC:
+			fire := false
+			p.protect("handleRecoveryTimerFire", func() { fire = p.handleRecoveryTimerFire(rt) })
+			if !fire {
+				continue
 			}
+			if ctx.Err() != nil {
+				return
+			}
+			p.protect("probeRecovery", func() { p.probeRecovery(ctx) })
 		}
 	}
+}
+
+// processPendingSelfCrash drains the manager-owned tagged self-crash mailbox
+// before the next event is selected (ADR-0014 A1 §6.1, R3). A live-state
+// signal is accepted only when ev.gen matches the current published epoch,
+// exactly like an external wedge on epoch.crashCh; a signal for a dead or
+// excluded engine is dropped. Signals recorded while an earlier handleCrash
+// transition was interrupted by a contained panic resume that transition
+// (R4) instead of wedging the engine in CRASHED/RESTARTING.
+func (p *enginePlugin) processPendingSelfCrash(ctx context.Context) bool {
+	ev := p.pendingSelfCrash
+	if ev == nil {
+		return false
+	}
+	p.pendingSelfCrash = nil
+	if ctx.Err() != nil {
+		return false
+	}
+	state := p.getState()
+	switch state {
+	case StateDead, StateExcluded:
+		p.log.Debug("stale self crash signal dropped",
+			"gen", ev.gen, "current_gen", p.currentGen(), "state", state.String(), "cause", ev.cause)
+		return true
+	case StateCrashed, StateRestarting, StateHandshaking, StateDiscovered, StateRegistered:
+		// Non-live lifecycle state: the generation that panicked is already
+		// fenced off, so this resumes/continues that transition.
+	default:
+		if p.epoch == nil || ev.gen != p.epoch.id || !isLiveState(state) {
+			p.log.Debug("stale self crash signal dropped",
+				"gen", ev.gen, "current_gen", p.currentGen(), "state", state.String(), "cause", ev.cause)
+			return true
+		}
+	}
+	cause := ev.cause
+	switch state {
+	case StateHandshaking, StateDiscovered, StateRegistered:
+		// A panic outside a live generation (spawn/handshake) is a failed
+		// spawn attempt and must consume the restart budget as such.
+		cause = fmt.Errorf("%w: %v", errCrashSpawn, cause)
+	}
+	p.protect("handleCrash", func() { p.handleCrash(ctx, cause) })
+	return true
+}
+
+// handleStableTimerFire processes a fired stable-window timer (manager-only).
+// It accepts the event only if st is still the current timer, was armed for
+// the published live generation, and the engine is READY; a stale or
+// generation-mismatched timer is dropped without touching either budget.
+func (p *enginePlugin) handleStableTimerFire(st *genTimer) bool {
+	liveGen := p.currentLiveGen()
+	state := p.getState()
+	same := p.stableTimer == st
+	if same {
+		p.stableTimer = nil
+	}
+	if st == nil || !same || st.gen != liveGen || state != StateReady {
+		gen := uint64(0)
+		if st != nil {
+			gen = st.gen
+		}
+		p.log.Debug("stale stable timer signal dropped",
+			"gen", gen, "current_gen", liveGen, "state", state.String())
+		return false
+	}
+	prevRecovery := p.recoveryAttempts
+	p.attempts = 0
+	p.recoveryAttempts = 0
+	attrs := []any{
+		"stable_after_ms", p.cfg.StableResetAfter.Milliseconds(),
+		"attempt", 0,
+		"max_attempts", len(p.cfg.Backoff),
+	}
+	if prevRecovery > 0 {
+		attrs = append(attrs, "recovery_attempt", 0)
+	}
+	p.log.Info("engine stable; restart attempt budget reset", attrs...)
+	return true
+}
+
+// handleRecoveryTimerFire validates a fired recovery cooldown timer
+// (manager-only). It returns true only if rt is still the armed timer, its
+// generation matches the current generation, and the plugin is quarantined;
+// the caller must then run one probe unless ctx is done.
+func (p *enginePlugin) handleRecoveryTimerFire(rt *genTimer) bool {
+	curGen := p.currentGen()
+	phase := p.recoveryPhase
+	same := p.recoveryTimer == rt
+	if same {
+		p.recoveryTimer = nil
+	}
+	if rt == nil || !same || rt.gen != curGen || phase != recoveryQuarantined {
+		gen := uint64(0)
+		if rt != nil {
+			gen = rt.gen
+		}
+		p.log.Debug("stale recovery timer signal dropped",
+			"gen", gen, "current_gen", curGen)
+		return false
+	}
+	return true
 }
 
 // pruneWaiters drops parked EnsureReady waiters whose caller context is done
@@ -439,10 +917,7 @@ func (p *enginePlugin) protect(step string, fn func()) {
 				p.markDead(err)
 				return
 			}
-			select {
-			case p.crashCh <- err:
-			default:
-			}
+			p.handleStepPanic(err)
 		})
 		fn()
 	}()
@@ -451,20 +926,188 @@ func (p *enginePlugin) protect(step string, fn func()) {
 	}
 }
 
-// markDead makes DEAD terminal: the state is published first (waking waiters),
-// then the health watcher is stopped and the plugin process killed, so neither
-// leaks and a late crash report cannot restart the engine. Manager goroutine
-// only; the caller's recover covers a panic in Kill.
+// handleStepPanic contains a recovered manager panic outside the terminal-panic
+// limit (ADR-0014 §1.4): in a recovery sub-phase it counts as a failed
+// step/probe and re-arms the timer or goes terminal so "recoverable => armed
+// timer or active probe" always holds; otherwise it feeds the normal crash
+// path.
+func (p *enginePlugin) handleStepPanic(err error) {
+	if p.getState() == StateDead {
+		phase := p.recoveryPhase
+		if phase == recoveryTerminal || (phase != recoveryProbing && !p.isDeadRecoverable()) {
+			// Terminal/non-recoverable DEAD stays terminal, but a panic that
+			// aborted its cleanup (e.g. in a log line) must not leak the
+			// staged child, watcher or timer (A1 §6.2).
+			if phase != recoveryProbing {
+				p.discardStagedEpoch()
+				p.stopRecoveryTimer()
+			}
+			return
+		}
+		wasProbing := phase == recoveryProbing
+		p.discardStagedEpoch()
+		if wasProbing {
+			p.cfg.Metrics.EngineRecoveryFailure(p.disc.Name)
+		}
+		if p.recoveryBudgetExhausted() {
+			p.enterTerminalDead(err, "max_recovery_attempts")
+			return
+		}
+		delay := p.requarantine(err)
+		p.log.Warn("engine recovery attempt failed; re-quarantining",
+			"attempt", p.recoveryAttempts,
+			"max_attempts", p.cfg.recoveryMaxAttempts(),
+			"backoff_ms", delay.Milliseconds(),
+			"err", err)
+		return
+	}
+	// Forward the contained panic as a generation-tagged self crash (R3):
+	// the mailbox is cap-1 and drained by manage before the next event.
+	// A live state tags the currently published epoch; non-live states carry
+	// the manager generation so resume logic can still identify the crash.
+	gen := p.currentGen()
+	if p.epoch != nil {
+		gen = p.epoch.id
+	}
+	if p.pendingSelfCrash == nil {
+		p.pendingSelfCrash = &crashEvent{gen: gen, cause: err}
+	}
+}
+
+// markDead makes DEAD terminal (manager panic): the state is published first
+// (waking waiters), then the health watcher is stopped and the plugin process
+// killed, so neither leaks and a late crash report cannot restart the engine.
+// Manager goroutine only; the caller's recover covers a panic in Kill.
 func (p *enginePlugin) markDead(cause error) {
 	p.stopStableTimer()
+	p.stopRecoveryTimer()
+	p.recoveryPhase = recoveryTerminal
+	p.setDeadRecoverable(false)
 	p.setState(StateDead, cause)
 	p.stopHealthWatcher()
-	if p.gpClient != nil {
-		p.killClientBounded(p.gpClient, p.gpFence)
+	p.clearEpoch()
+	p.log.Error("engine dead", "state", "dead", "terminal", true, "reason", "manager_panic",
+		"attempts", p.attempts, "max_attempts", len(p.cfg.Backoff),
+		"recovery_attempts", p.recoveryAttempts, "last_err", cause)
+}
+
+// enterDead handles crash-budget exhaustion: terminal DEAD when recovery is
+// disabled or its budget is spent, else DEAD/quarantined with an armed cooldown
+// timer (ADR-0014 §2.1). Manager-only.
+func (p *enginePlugin) enterDead(cause error) {
+	p.stopStableTimer()
+	p.stopHealthWatcher()
+	p.clearEpoch()
+	p.stopRecoveryTimer()
+	p.deadSince = time.Now()
+	if !p.cfg.recoveryEnabled() {
+		p.enterTerminalDead(cause, "disabled")
+		return
 	}
-	p.mu.Lock()
-	p.client = nil
-	p.mu.Unlock()
+	if p.recoveryBudgetExhausted() {
+		p.enterTerminalDead(cause, "max_recovery_attempts")
+		return
+	}
+	delay := p.requarantine(cause)
+	p.log.Error("engine dead",
+		"state", "dead",
+		"attempts", p.attempts,
+		"max_attempts", len(p.cfg.Backoff),
+		"last_err", cause,
+		"recoverable", true,
+		"terminal", false,
+		"recovery_in_ms", delay.Milliseconds(),
+		"recovery_attempt", p.recoveryAttempts+1,
+		"recovery_max_attempts", p.cfg.recoveryMaxAttempts(),
+	)
+}
+
+// enterTerminalDead publishes terminal DEAD with a bounded reason. Manager-only.
+func (p *enginePlugin) enterTerminalDead(cause error, reason string) {
+	p.stopStableTimer()
+	p.stopRecoveryTimer()
+	p.stopHealthWatcher()
+	p.recoveryPhase = recoveryTerminal
+	p.setDeadRecoverable(false)
+	p.setState(StateDead, cause)
+	p.clearEpoch()
+	p.log.Error("engine dead",
+		"state", "dead",
+		"terminal", true,
+		"reason", reason,
+		"attempts", p.attempts,
+		"max_attempts", len(p.cfg.Backoff),
+		"recovery_attempts", p.recoveryAttempts,
+		"last_err", cause,
+	)
+}
+
+// probeRecovery runs one inline recovery probe while the public state stays
+// DEAD (ADR-0014 §1.3). Manager-only; no extra goroutines beyond the existing
+// dispense watcher and bounded Kill used by spawn.
+func (p *enginePlugin) probeRecovery(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	p.recoveryPhase = recoveryProbing
+	p.recoveryAttempts++
+	attempt := p.recoveryAttempts
+	maxAttempts := p.cfg.recoveryMaxAttempts()
+	ep := p.startEpoch()
+	p.cfg.Metrics.EngineRecoveryAttempt(p.disc.Name)
+	p.log.Info("engine recovery attempt", "attempt", attempt, "max_attempts", maxAttempts)
+
+	p.pid.Store(0)
+	fence := &spawnFence{}
+	ep.fence = fence
+	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	gpClient := plugin.NewClient(plan.cfg)
+	ep.gp = gpClient
+
+	d, err := p.dispenseAndCatalog(ctx, gpClient)
+	if ctx.Err() != nil {
+		// Shutdown aborted the probe: kill/fence the child bounded and do not
+		// count a failure or schedule another attempt.
+		p.discardStagedEpoch()
+		return
+	}
+	if err != nil {
+		p.discardStagedEpoch()
+		p.cfg.Metrics.EngineRecoveryFailure(p.disc.Name)
+		if p.recoveryBudgetExhausted() {
+			p.enterTerminalDead(err, "max_recovery_attempts")
+			return
+		}
+		delay := p.requarantine(err)
+		p.log.Warn("engine recovery attempt failed; re-quarantining",
+			"attempt", attempt,
+			"max_attempts", maxAttempts,
+			"backoff_ms", delay.Milliseconds(),
+			"err", err)
+		return
+	}
+
+	// Probe succeeded: stage the epoch (client, watcher, stable timer) while
+	// public state stays DEAD/recoverable/probing, then commit READY atomically.
+	// attempt and recoveryAttempts are deliberately NOT reset here (stable
+	// window resets).
+	d.client.gen = ep.id
+	ep.client = d.client
+	p.startHealthWatcher()
+	p.startStableTimer(ep.id)
+	if hook := p.probeStageHook; hook != nil {
+		hook("staged")
+	}
+	p.stopRecoveryTimer()
+	p.commitReady(ep, d.catalog, readyRecovery)
+	p.cfg.Metrics.EngineRecoveryOK(p.disc.Name)
+	p.log.Info("engine recovered",
+		"dead_for_ms", time.Since(p.deadSince).Milliseconds(),
+		"attempt", attempt)
+	if hook := p.probeStageHook; hook != nil {
+		hook("committed")
+	}
 }
 
 // handleSpawnRequest processes an EnsureReady/KickSpawn request. If the plugin
@@ -537,13 +1180,17 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	p.setState(StateHandshaking, nil)
 
 	p.pid.Store(0)
+	ep := p.startEpoch()
 	fence := &spawnFence{}
+	ep.fence = fence
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
 	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
 	gpClient := plugin.NewClient(plan.cfg)
+	ep.gp = gpClient
 
-	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
-		p.killClientBounded(gpClient, fence)
+	d, err := p.dispenseAndCatalog(ctx, gpClient)
+	if err != nil {
+		p.discardStagedEpoch()
 		if p.strict {
 			p.log.Error("engine spawn failed under validate=strict; excluding",
 				"phase", spawnPhase(err), "err", err)
@@ -554,21 +1201,22 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 		return
 	}
 
-	p.gpClient = gpClient
-	p.gpFence = fence
+	d.client.gen = ep.id
+	ep.client = d.client
 	p.attempts = 0 // successful initial handshake resets the restart counter
 	p.stopStableTimer()
 	p.startHealthWatcher()
-	p.setState(StateReady, nil)
-	p.log.Info("engine ready", "voices", catalogVoiceCount(p.catalog),
+	p.commitReady(ep, d.catalog, readySpawn)
+	p.log.Info("engine ready", "voices", catalogVoiceCount(d.catalog),
 		"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff))
 }
 
 // dispenseAndCatalog dials the plugin, runs GetInfo + version negotiation +
-// ListLanguages + ListVoices + Validate, and caches the catalog snapshot
-// (SPEC_V2 §3 steps 2-4, §7.1). On any failure it returns a *SpawnError and
-// leaves gpClient for the caller to avoid blocking on.
-func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.Client) error {
+// ListLanguages + ListVoices + Validate, and builds the catalog snapshot
+// (SPEC_V2 §3 steps 2-4, §7.1). It does NOT mutate published state; publication
+// happens atomically in commitReady. On any failure it returns a *SpawnError
+// and leaves gpClient for the caller to avoid blocking on.
+func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.Client) (dispensed, error) {
 	hctx, cancel := context.WithTimeout(ctx, p.cfg.HandshakeTimeout)
 	defer cancel()
 
@@ -599,52 +1247,54 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 	var raw any
 	select {
 	case <-hctx.Done():
-		return &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: hctx.Err()}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: hctx.Err()}
 	case r := <-resCh:
 		if r.err != nil {
-			return &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: r.err}
+			return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: r.err}
 		}
 		raw = r.raw
 	}
 
 	gc, ok := raw.(enginev1.EngineServiceClient)
 	if !ok {
-		return &SpawnError{Engine: p.disc.Name, Phase: "handshake",
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "handshake",
 			Err: fmt.Errorf("dispensed %T, want EngineServiceClient", raw)}
 	}
 	client := newClient(gc)
+	if hook := p.probeStageHook; hook != nil {
+		hook("dispensed")
+	}
 
 	info, err := client.GetInfo(hctx)
 	if err != nil {
-		return &SpawnError{Engine: p.disc.Name, Phase: "getinfo", Err: err}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "getinfo", Err: err}
 	}
 	if err := p.negotiateVersion(info); err != nil {
-		return &SpawnError{Engine: p.disc.Name, Phase: "version", Err: err}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "version", Err: err}
 	}
 
 	langs, err := client.ListLanguages(hctx)
 	if err != nil {
-		return &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: fmt.Errorf("ListLanguages: %w", err)}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: fmt.Errorf("ListLanguages: %w", err)}
 	}
 	voices, err := client.ListVoices(hctx, "")
 	if err != nil {
-		return &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: fmt.Errorf("ListVoices: %w", err)}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "handshake", Err: fmt.Errorf("ListVoices: %w", err)}
 	}
 	val, err := client.Validate(hctx, "", "")
 	if err != nil {
-		return &SpawnError{Engine: p.disc.Name, Phase: "validate", Err: err}
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "validate", Err: err}
 	}
 	if !val.GetValid() {
-		return &SpawnError{Engine: p.disc.Name, Phase: "validate",
+		return dispensed{}, &SpawnError{Engine: p.disc.Name, Phase: "validate",
 			Err: fmt.Errorf("Validate reported invalid: %s (missing=%v)", val.GetDetail(), val.GetMissing())}
 	}
 
-	// Publish the immutable catalog snapshot (atomic replace from a reader's
-	// view, §7.6) and the live client.
+	// Build the immutable catalog snapshot without publishing it: the manager
+	// commits it atomically with READY (commitReady) so a failed or panicking
+	// staging step never replaces the last-known catalog/client.
 	nameSet, langsByName, nameToLang, langSet := buildCatalogIndexes(langs, voices)
-	p.mu.Lock()
-	p.client = client
-	p.catalog = &Catalog{
+	cat := &Catalog{
 		Info:               info,
 		Languages:          langs,
 		Voices:             voices,
@@ -655,8 +1305,7 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 		VoiceNameToLang:    nameToLang,
 		LanguageSet:        langSet,
 	}
-	p.mu.Unlock()
-	return nil
+	return dispensed{info: info, catalog: cat, client: client}, nil
 }
 
 // semverRE matches the semver shape accepted for EngineInfo.sdk_version
@@ -735,7 +1384,12 @@ func (p *enginePlugin) startHealthWatcher() {
 	p.healthDone = make(chan struct{})
 	pingCtx, pingCancel := context.WithCancel(context.Background())
 	p.healthCancel = pingCancel
-	gpClient := p.gpClient
+	var gpClient *plugin.Client
+	p.healthGen = 0
+	if p.epoch != nil {
+		gpClient = p.epoch.gp
+		p.healthGen = p.epoch.id
+	}
 	interval := p.cfg.HealthInterval
 	if interval <= 0 {
 		interval = 1 * time.Second
@@ -765,6 +1419,9 @@ func (p *enginePlugin) startHealthWatcher() {
 			case <-pingCtx.Done():
 				return
 			case <-t.C:
+				if gpClient == nil {
+					continue
+				}
 				if gpClient.Exited() {
 					select {
 					case crashCh <- fmt.Errorf("%w: plugin process exited", errCrashExit):
@@ -863,8 +1520,8 @@ func (p *enginePlugin) stopHealthWatcher() {
 	case <-time.After(wait):
 		p.log.Warn("health watcher did not stop within timeout; killing plugin to unblock",
 			"timeout", wait)
-		if p.gpClient != nil {
-			p.killClientBounded(p.gpClient, p.gpFence)
+		if gp, fence := detachEpochGP(p.epoch); gp != nil {
+			p.killClientBounded(gp, fence)
 		}
 		select {
 		case <-p.healthDone:
@@ -877,6 +1534,7 @@ func (p *enginePlugin) stopHealthWatcher() {
 	p.healthStop = nil
 	p.healthDone = nil
 	p.healthCrash = nil
+	p.healthGen = 0
 	// Drain any crash the current-generation watcher raced in just before
 	// stopping so it does not linger after a clean stop. An abandoned older
 	// watcher can only write to its own detached channel, which the manager
@@ -890,22 +1548,25 @@ func (p *enginePlugin) stopHealthWatcher() {
 }
 
 // startStableTimer arms the STABLE→budget-reset timer after a respawn reaches
-// READY (manager-only).
-func (p *enginePlugin) startStableTimer() {
+// READY or a recovery probe commits, tagged with the committed epoch id
+// (manager-only).
+func (p *enginePlugin) startStableTimer(gen uint64) {
 	p.stopStableTimer()
 	window := p.cfg.StableResetAfter
 	if window <= 0 {
 		return
 	}
-	p.stableTimer = time.NewTimer(window)
+	p.stableTimer = &genTimer{t: time.NewTimer(window), gen: gen}
 }
 
 func (p *enginePlugin) stopStableTimer() {
 	if p.stableTimer != nil {
-		if !p.stableTimer.Stop() {
-			select {
-			case <-p.stableTimer.C:
-			default:
+		if p.stableTimer.t != nil {
+			if !p.stableTimer.t.Stop() {
+				select {
+				case <-p.stableTimer.t.C:
+				default:
+				}
 			}
 		}
 		p.stableTimer = nil
@@ -974,58 +1635,105 @@ func (p *enginePlugin) killAndClearPIDErr() (int, error) {
 
 // handleCrash drives CRASHED → RESTARTING (backoff) → respawn, or → DEAD after
 // the budget is exhausted (SPEC_V2 §6). Manager-only.
+//
+// It is re-entrant across a contained panic (ADR-0014 A1 §6.2, R4): entering
+// in CRASHED or RESTARTING resumes the in-progress transition from the stored
+// crashCause/restartPending/restartBackoff state without charging a duplicate
+// crash or restart attempt, so a panic never wedges the engine in a non-live
+// crash state.
 func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
-	reason := crashReasonOf(cause)
-	p.stopStableTimer()
-	p.stopHealthWatcher()
-	if p.gpClient != nil {
-		p.killClientBounded(p.gpClient, p.gpFence)
+	state := p.getState()
+	if state != StateCrashed && state != StateRestarting {
+		// Fresh crash: tear down the crashed generation exactly once and charge
+		// it. Publish the non-live state (atomically clearing liveEpoch/client)
+		// before killing the epoch's child so invariant P1 holds throughout.
+		p.crashCause = cause
+		p.restartPending = false
+		p.restartBackoff = 0
+		reason := crashReasonOf(cause)
+		p.stopStableTimer()
+		p.stopHealthWatcher()
+		p.cfg.Metrics.EngineCrash(p.disc.Name, reason)
+		p.setState(StateCrashed, cause)
+		p.clearEpoch()
+		p.log.Warn("engine crashed", "cause", cause, "reason", reason,
+			"attempt", p.attempts+1, "max_attempts", len(p.cfg.Backoff))
+	} else {
+		// Re-entry after a contained panic inside handleCrash: clean up
+		// idempotently without charging another crash or overwriting the cause.
+		if p.crashCause == nil {
+			p.crashCause = cause
+		}
+		if state == StateCrashed {
+			p.stopStableTimer()
+			p.stopHealthWatcher()
+			p.clearEpoch()
+		}
 	}
-	p.mu.Lock()
-	p.client = nil
-	p.mu.Unlock()
-
-	p.cfg.Metrics.EngineCrash(p.disc.Name, reason)
-	p.setState(StateCrashed, cause)
-	p.log.Warn("engine crashed", "cause", cause, "reason", reason,
-		"attempt", p.attempts+1, "max_attempts", len(p.cfg.Backoff))
-
-	if p.attempts >= len(p.cfg.Backoff) {
-		// Budget exhausted → DEAD (critical line; removed from live routing set;
-		// catalog KEPT, §6, §7.6). Other engines keep serving.
-		p.log.Error("engine dead", "state", "dead", "attempts", p.attempts,
-			"max_attempts", len(p.cfg.Backoff), "last_err", cause)
-		p.setState(StateDead, cause)
-		return
+	crashCause := p.crashCause
+	if crashCause == nil {
+		crashCause = cause
 	}
 
-	backoff := p.cfg.Backoff[p.attempts]
-	p.attempts++
-	p.cfg.Metrics.EngineRestartAttempt(p.disc.Name)
-	p.cfg.Metrics.ObserveEngineBackoff(backoff)
-	p.setState(StateRestarting, cause)
-	p.log.Info("engine restarting after backoff",
-		"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff),
-		"backoff_ms", backoff.Milliseconds(), "restart_in_ms", backoff.Milliseconds())
+	// Decide the restart/DEAD outcome at most once. Persist restartPending and
+	// restartBackoff before publishing RESTARTING so any later panic resumes
+	// the same attempt instead of re-charging it.
+	if !p.restartPending {
+		if p.attempts >= len(p.cfg.Backoff) {
+			// Budget exhausted → DEAD (recoverable quarantine or terminal; catalog
+			// KEPT, §6, §7.6). Other engines keep serving.
+			p.crashCause = nil
+			p.restartPending = false
+			p.restartBackoff = 0
+			p.enterDead(crashCause)
+			return
+		}
+		backoff := p.cfg.Backoff[p.attempts]
+		p.restartBackoff = backoff
+		p.restartPending = true
+		p.attempts++
+		p.cfg.Metrics.EngineRestartAttempt(p.disc.Name)
+		p.cfg.Metrics.ObserveEngineBackoff(backoff)
+		p.setState(StateRestarting, crashCause)
+		p.log.Info("engine restarting after backoff",
+			"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff),
+			"backoff_ms", backoff.Milliseconds(), "restart_in_ms", backoff.Milliseconds())
+	} else if p.getState() != StateRestarting {
+		// Resume after a panic between persisting the decision and publishing
+		// RESTARTING (e.g. in a metric or log call): publish the state and log
+		// without charging the attempt again.
+		p.setState(StateRestarting, crashCause)
+		p.log.Info("engine restarting after backoff",
+			"attempt", p.attempts, "max_attempts", len(p.cfg.Backoff),
+			"backoff_ms", p.restartBackoff.Milliseconds(), "restart_in_ms", p.restartBackoff.Milliseconds())
+	}
 
 	// Wait out the backoff WITHOUT blocking the manager from observing ctx
 	// cancellation. We do not service new spawnReq during backoff (an engine
 	// crash-looping should not be re-kicked); the parked waiters stay parked and
 	// are woken by the respawn's READY/DEAD.
-	timer := time.NewTimer(backoff)
+	timer := time.NewTimer(p.restartBackoff)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		p.restartPending = false
+		p.restartBackoff = 0
 		return
 	case <-timer.C:
 	}
 
+	// The restart decision has been consumed; a panic inside respawn is a
+	// failed restart attempt and enters handleCrash as a fresh spawn crash.
+	p.restartPending = false
+	p.restartBackoff = 0
 	// Respawn. On failure here we treat it as another crash (the restart
 	// attempt itself failed) and recurse the backoff via a synthetic crash, so
 	// the budget is honoured exactly (5 attempts total).
 	if err := p.respawn(ctx); err != nil {
 		p.handleCrash(ctx, fmt.Errorf("%w: %v", errCrashSpawn, err))
+		return
 	}
+	p.crashCause = nil
 }
 
 // respawn relaunches the plugin after a crash (RESTARTING → HANDSHAKING →
@@ -1036,20 +1744,24 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 func (p *enginePlugin) respawn(ctx context.Context) error {
 	p.setState(StateHandshaking, nil)
 	p.pid.Store(0)
+	ep := p.startEpoch()
 	fence := &spawnFence{}
+	ep.fence = fence
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
 	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
 	gpClient := plugin.NewClient(plan.cfg)
-	if err := p.dispenseAndCatalog(ctx, gpClient); err != nil {
-		p.killClientBounded(gpClient, fence)
+	ep.gp = gpClient
+	d, err := p.dispenseAndCatalog(ctx, gpClient)
+	if err != nil {
+		p.discardStagedEpoch()
 		return err
 	}
-	p.gpClient = gpClient
-	p.gpFence = fence
+	d.client.gen = ep.id
+	ep.client = d.client
 	p.startHealthWatcher()
 	p.cfg.Metrics.EngineRestartOK(p.disc.Name)
-	p.startStableTimer()
-	p.setState(StateReady, nil)
+	p.startStableTimer(ep.id)
+	p.commitReady(ep, d.catalog, readyRespawn)
 	p.log.Info("engine restarted and ready", "attempt", p.attempts,
 		"max_attempts", len(p.cfg.Backoff))
 	return nil
@@ -1059,24 +1771,28 @@ func (p *enginePlugin) respawn(ctx context.Context) error {
 // drain→Shutdown→exit→kill sequence (SPEC_V2 §3 graceful shutdown). A never-
 // spawned engine (no gpClient) is a no-op (§3 step 0: skip REGISTERED).
 func (p *enginePlugin) teardownOnExit() {
+	p.pendingSelfCrash = nil
+	p.crashCause = nil
+	p.restartPending = false
+	p.restartBackoff = 0
 	p.stopStableTimer()
+	p.stopRecoveryTimer()
 	p.stopHealthWatcher()
-	if p.gpClient == nil {
-		// stopHealthWatcher may have killed a wedged plugin and cleared the
-		// client; still publish the terminal shutdown state so the engine
-		// gauge does not stay READY/HANDSHAKING after supervisor shutdown.
-		switch st := p.getState(); st {
-		case StateDiscovered, StateHandshaking, StateReady, StateBusy, StateCrashed, StateRestarting:
-			p.setState(StateDead, errors.New("shutdown"))
-			p.cfg.Metrics.EngineDead(p.disc.Name, false)
-		}
-		return
+	p.recoveryPhase = recoveryTerminal
+	p.setDeadRecoverable(false)
+	p.mu.RLock()
+	client := p.client
+	st := p.state
+	p.mu.RUnlock()
+	// Still publish the terminal shutdown state (clearing liveEpoch/client)
+	// even when stopHealthWatcher already killed the child, so the engine gauge
+	// does not stay READY/HANDSHAKING after supervisor shutdown.
+	switch st {
+	case StateDiscovered, StateHandshaking, StateReady, StateBusy, StateCrashed, StateRestarting, StateDead:
+		p.setState(StateDead, errors.New("shutdown"))
 	}
 	// Step 3: Shutdown RPC so the plugin releases its TTS lib (§3 step 3),
 	// bounded by ShutdownRPCTimeout and the supervisor Shutdown deadline.
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
 	deadline, hasDeadline := p.shutdownInfo.getDeadline()
 	skipRPC := false
 	rpcTimeout := p.cfg.ShutdownRPCTimeout
@@ -1095,21 +1811,20 @@ func (p *enginePlugin) teardownOnExit() {
 		}
 		cancel()
 	}
-	// Steps 4-5: bounded Kill + process-group SIGKILL.
-	if hasDeadline {
-		p.killClientWithDeadline(p.gpClient, p.gpFence, deadline)
-	} else {
-		p.killClientBounded(p.gpClient, p.gpFence)
-	}
-	// Shutdown is not a "dead" state for the engine_dead gauge (contract §1.4).
-	p.setState(StateDead, errors.New("shutdown"))
+	// Steps 4-5: bounded Kill + process-group SIGKILL of the current epoch's
+	// child (including a staged/probe child never published as READY).
+	p.clearEpoch()
+	// Shutdown is not a "dead" state for the engine_dead gauge (contract §1.4)
+	// and never leaves a pending-recovery gauge set, even with no client.
 	p.cfg.Metrics.EngineDead(p.disc.Name, false)
+	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, false)
 }
 
 // killClientBounded bounds go-plugin Kill by KillTimeout, logs/records a
-// timeout, then best-effort SIGKILLs the child's process group (descendants)
-// and clears the client references. The attempt's fence is abandoned before
-// the Kill wait so a cmd.Start that was blocked past the handshake timeout and
+// timeout, then best-effort SIGKILLs the child's process group (descendants).
+// The caller owns detaching the client from epoch/published state so exactly
+// one kill path runs per child. The attempt's fence is abandoned before the
+// Kill wait so a cmd.Start that was blocked past the handshake timeout and
 // completes concurrently either kills its own child in onProcessStarted or has
 // its pid captured by killAndClearPID here; the pid is never snapshotted
 // before Kill or clobbered after.
@@ -1144,13 +1859,6 @@ func (p *enginePlugin) killClientBounded(gpClient *plugin.Client, fence *spawnFe
 	// unrelated process before this call, kill(-pid) could address that group;
 	// the contract sequence keeps Setpgid leaders and bounds the window.
 	p.killAndClearPID()
-	if p.gpClient == gpClient {
-		p.gpClient = nil
-		p.gpFence = nil
-	}
-	p.mu.Lock()
-	p.client = nil
-	p.mu.Unlock()
 }
 
 // killClientWithDeadline is killClientBounded bounded by the Supervisor
@@ -1176,13 +1884,6 @@ func (p *enginePlugin) killClientWithDeadline(gpClient *plugin.Client, fence *sp
 			gpClient.Kill()
 		}()
 		p.killAndClearPID()
-		if p.gpClient == gpClient {
-			p.gpClient = nil
-			p.gpFence = nil
-		}
-		p.mu.Lock()
-		p.client = nil
-		p.mu.Unlock()
 		return
 	}
 	if rem < wait {
@@ -1204,13 +1905,6 @@ func (p *enginePlugin) killClientWithDeadline(gpClient *plugin.Client, fence *sp
 		p.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
 	}
 	p.killAndClearPID()
-	if p.gpClient == gpClient {
-		p.gpClient = nil
-		p.gpFence = nil
-	}
-	p.mu.Lock()
-	p.client = nil
-	p.mu.Unlock()
 }
 
 func catalogVoiceCount(c *Catalog) int {

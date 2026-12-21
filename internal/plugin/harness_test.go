@@ -222,6 +222,9 @@ func newSupervisorForTest(t *testing.T, dir, configPath string, specs []EngineSp
 		ShutdownRPCTimeout: 1 * time.Second,
 		KillTimeout:        2 * time.Second,
 		Backoff:            fastBackoff(),
+		// Existing lifecycle tests pin the v2.3 terminal-DEAD behavior;
+		// recovery_test.go constructs supervisors with recovery enabled.
+		DisableRecovery: true,
 	}
 	s, err := New(cfg, dir, specs)
 	if err != nil {

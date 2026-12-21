@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -358,4 +359,357 @@ func TestCGoExecutor_StressRaceClean(t *testing.T) {
 	if err := e.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
+}
+
+// --- v1.3 CGoExecutor contract tests (ADR-0014 §2.4) ----------------------
+
+func TestCGoExecutor_DoubleStartErrors(t *testing.T) {
+	e := NewCGoExecutor()
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = e.Stop() })
+
+	err := e.Start()
+	if !errors.Is(err, ErrExecutorStopped) {
+		t.Fatalf("second Start err = %v, want errors.Is(ErrExecutorStopped)", err)
+	}
+	// The executor remains usable after the rejected second Start.
+	v, err := e.SubmitValue(context.Background(), func() (any, error) { return "ok", nil })
+	if err != nil || v != "ok" {
+		t.Fatalf("SubmitValue after double Start = (%v, %v), want (ok, nil)", v, err)
+	}
+
+	if err := e.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := e.Start(); !errors.Is(err, ErrExecutorStopped) {
+		t.Fatalf("Start after Stop err = %v, want errors.Is(ErrExecutorStopped)", err)
+	}
+}
+
+func TestCGoExecutor_PanicRecoverySameThread(t *testing.T) {
+	e := NewCGoExecutor()
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = e.Stop() })
+
+	var tidBefore, tidAfter int
+	_, err := e.SubmitValue(context.Background(), func() (any, error) {
+		tidBefore = syscall.Gettid()
+		panic("boom value")
+	})
+	if err == nil || !strings.Contains(err.Error(), "cgo executor: panic: boom value") {
+		t.Fatalf("SubmitValue panic err = %v, want cgo executor panic error", err)
+	}
+	v, err := e.SubmitValue(context.Background(), func() (any, error) {
+		tidAfter = syscall.Gettid()
+		return 7, nil
+	})
+	if err != nil || v != 7 {
+		t.Fatalf("post-panic SubmitValue = (%v, %v), want (7, nil)", v, err)
+	}
+	if tidAfter != tidBefore {
+		t.Fatalf("worker thread drifted after panic: before=%d after=%d", tidBefore, tidAfter)
+	}
+
+	// Submit maps panics to a non-nil error too and keeps the worker alive.
+	err = e.Submit(context.Background(), func() error {
+		if got := syscall.Gettid(); got != tidBefore {
+			t.Errorf("Submit panic fn ran on tid %d, want %d", got, tidBefore)
+		}
+		panic(errors.New("submit boom"))
+	})
+	if err == nil || !strings.Contains(err.Error(), "cgo executor: panic: submit boom") {
+		t.Fatalf("Submit panic err = %v, want cgo executor panic error", err)
+	}
+	if err := e.Submit(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("Submit after panic: %v", err)
+	}
+
+	// Panic text is bounded.
+	_, err = e.SubmitValue(context.Background(), func() (any, error) {
+		panic(strings.Repeat("x", 8*1024))
+	})
+	if err == nil {
+		t.Fatal("oversized panic returned nil error")
+	}
+	maxLen := len("cgo executor: panic: ") + maxCGoPanicMessageBytes + len("...")
+	if len(err.Error()) > maxLen {
+		t.Fatalf("panic error length = %d, want <= %d", len(err.Error()), maxLen)
+	}
+}
+
+func TestCGoExecutor_PanicDuringStopDrain(t *testing.T) {
+	e := NewCGoExecutor()
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	park := make(chan struct{})
+	parked := make(chan struct{})
+	inFlightDone := make(chan error, 1)
+	go func() {
+		inFlightDone <- e.Submit(context.Background(), func() error {
+			close(parked)
+			<-park
+			return nil
+		})
+	}()
+	<-parked
+
+	resultCh := make(chan cgoWorkItemResult, 1)
+	e.work <- cgoWorkItem{
+		fn:       func() (any, error) { panic("drain boom") },
+		resultCh: resultCh,
+		claim:    &cgoWorkItemClaim{},
+	}
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- e.Stop() }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		e.mu.Lock()
+		stopped := e.stopped
+		e.mu.Unlock()
+		if stopped {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Stop did not mark the executor stopped")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(park)
+	select {
+	case err := <-inFlightDone:
+		if err != nil {
+			t.Fatalf("in-flight Submit: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Submit did not return")
+	}
+	select {
+	case res := <-resultCh:
+		if res.err == nil || !strings.Contains(res.err.Error(), "cgo executor: panic: drain boom") {
+			t.Fatalf("stop-drain panic result = %v, want cgo executor panic error", res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop-drain item did not receive a result")
+	}
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+}
+
+func waitWorkLen(t *testing.T, e *CGoExecutor, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if len(e.work) == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("work channel len = %d, want %d", len(e.work), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCGoExecutor_StopContextTimeoutAbandonsQueue(t *testing.T) {
+	e := NewCGoExecutor()
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	hungDone := make(chan error, 1)
+	go func() {
+		hungDone <- e.Submit(context.Background(), func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+
+	var queuedRan atomic.Bool
+	queuedDone := make(chan error, 1)
+	go func() {
+		queuedDone <- e.Submit(context.Background(), func() error {
+			queuedRan.Store(true)
+			return nil
+		})
+	}()
+	waitWorkLen(t, e, 1)
+
+	// Fill the remaining buffer so a further Submit blocks on enqueue.
+	var fillerChs []chan cgoWorkItemResult
+	for range cgoExecutorWorkChanCap - 1 {
+		ch := make(chan cgoWorkItemResult, 1)
+		fillerChs = append(fillerChs, ch)
+		e.work <- cgoWorkItem{
+			fn:       func() (any, error) { return nil, nil },
+			resultCh: ch,
+		}
+	}
+	waitWorkLen(t, e, cgoExecutorWorkChanCap)
+
+	blockedDone := make(chan error, 1)
+	go func() {
+		blockedDone <- e.Submit(context.Background(), func() error {
+			t.Error("blocked submitter's fn must never run")
+			return nil
+		})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := e.StopContext(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrExecutorStopTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StopContext timeout err = %v, want wrapping ErrExecutorStopTimeout and context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("StopContext took %v, want prompt bounded return", elapsed)
+	}
+
+	select {
+	case qerr := <-queuedDone:
+		if !errors.Is(qerr, ErrExecutorStopped) {
+			t.Fatalf("queued Submit err = %v, want ErrExecutorStopped", qerr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued Submit did not unblock after abandonment")
+	}
+	if queuedRan.Load() {
+		t.Fatal("queued fn ran despite StopContext abandonment")
+	}
+	select {
+	case berr := <-blockedDone:
+		if !errors.Is(berr, ErrExecutorStopped) {
+			t.Fatalf("blocked Submit err = %v, want ErrExecutorStopped", berr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked Submit did not unblock after StopContext")
+	}
+	// Buffered items abandoned by StopContext receive ErrExecutorStopped on
+	// their result channels promptly, without waiting for the hung fn.
+	for i, ch := range fillerChs {
+		select {
+		case res := <-ch:
+			if !errors.Is(res.err, ErrExecutorStopped) {
+				t.Fatalf("filler[%d] result err = %v, want ErrExecutorStopped", i, res.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("filler[%d] did not receive ErrExecutorStopped after abandonment", i)
+		}
+	}
+
+	// A repeated StopContext while still hung is also bounded/idempotent.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	if err := e.StopContext(ctx2); !errors.Is(err, ErrExecutorStopTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second StopContext err = %v, want timeout wrapping", err)
+	}
+
+	// Unblocking the in-flight fn lets the worker finish and a retry Stop
+	// return nil once the worker exits.
+	close(release)
+	select {
+	case herr := <-hungDone:
+		if herr != nil {
+			t.Fatalf("in-flight Submit after release: %v", herr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Submit did not return after fn released")
+	}
+	if err := e.Stop(); err != nil {
+		t.Fatalf("retry Stop after worker exit = %v, want nil", err)
+	}
+}
+
+func TestCGoExecutor_ConfiguredStopTimeoutAndNeverStarted(t *testing.T) {
+	t.Run("configured timeout bounds Stop", func(t *testing.T) {
+		e := NewCGoExecutorWithStopTimeout(20 * time.Millisecond)
+		if err := e.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		release := make(chan struct{})
+		started := make(chan struct{})
+		submitDone := make(chan error, 1)
+		go func() {
+			submitDone <- e.Submit(context.Background(), func() error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		<-started
+		start := time.Now()
+		err := e.Stop()
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrExecutorStopTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Stop err = %v, want timeout wrapping ErrExecutorStopTimeout + DeadlineExceeded", err)
+		}
+		if elapsed < 10*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("configured Stop elapsed = %v, want bounded around 20ms", elapsed)
+		}
+		close(release)
+		select {
+		case err := <-submitDone:
+			if err != nil {
+				t.Fatalf("in-flight Submit: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight Submit did not return")
+		}
+		if err := e.Stop(); err != nil {
+			t.Fatalf("retry Stop: %v", err)
+		}
+	})
+
+	t.Run("never started Stop and StopContext are nil", func(t *testing.T) {
+		e := NewCGoExecutor()
+		if err := e.Stop(); err != nil {
+			t.Fatalf("Stop before Start: %v", err)
+		}
+		if err := e.Start(); !errors.Is(err, ErrExecutorStopped) {
+			t.Fatalf("Start after Stop-before-Start = %v, want ErrExecutorStopped", err)
+		}
+
+		e2 := NewCGoExecutorWithStopTimeout(10 * time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := e2.StopContext(ctx); err != nil {
+			t.Fatalf("StopContext before Start = %v, want nil", err)
+		}
+	})
+
+	t.Run("normal StopContext drain is idempotent", func(t *testing.T) {
+		e := NewCGoExecutor()
+		if err := e.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := e.Submit(context.Background(), func() error { return nil }); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := e.StopContext(ctx); err != nil {
+			t.Fatalf("StopContext: %v", err)
+		}
+		if err := e.StopContext(ctx); err != nil {
+			t.Fatalf("second StopContext: %v", err)
+		}
+	})
 }

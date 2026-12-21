@@ -132,7 +132,7 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	writeUint(b, "voicegod_engine_restart_triggers_total", s.EngineRestartTriggers)
 
 	writeHelpType(b, "voicegod_engine_dead", "gauge",
-		"1 when an engine's restart budget is exhausted (DEAD); 0 otherwise.")
+		"1 when an engine is DEAD (recoverable or terminal); see voicegod_engine_recovery_pending. 0 otherwise.")
 	for _, e := range s.EngineDead {
 		v := 0
 		if e.Dead {
@@ -140,6 +140,38 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 		}
 		fmt.Fprintf(b, "voicegod_engine_dead{engine=%q} %d\n", e.Engine, v)
 	}
+
+	writeHelpType(b, "voicegod_engine_recovery_attempts_total", "counter",
+		"Engine recovery probes started, by engine.")
+	for _, c := range s.EngineRecoveryAttempts {
+		fmt.Fprintf(b, "voicegod_engine_recovery_attempts_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_recovery_failures_total", "counter",
+		"Engine recovery probes that failed handshake/validate/start, by engine.")
+	for _, c := range s.EngineRecoveryFailures {
+		fmt.Fprintf(b, "voicegod_engine_recovery_failures_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_recoveries_total", "counter",
+		"Engine recovery probes that reached READY, by engine.")
+	for _, c := range s.EngineRecoveries {
+		fmt.Fprintf(b, "voicegod_engine_recoveries_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_recovery_pending", "gauge",
+		"1 while an engine is DEAD and recovery is pending (quarantined or probing); 0 otherwise.")
+	for _, e := range s.EngineRecoveryPending {
+		v := 0
+		if e.Pending {
+			v = 1
+		}
+		fmt.Fprintf(b, "voicegod_engine_recovery_pending{engine=%q} %d\n", e.Engine, v)
+	}
+
+	writeHistogram(b, "voicegod_engine_recovery_cooldown_seconds",
+		"Cooldown duration armed before each recovery probe in seconds.",
+		s.EngineRecoveryCooldown)
 
 	writeHelpType(b, "voicegod_engine_kill_abandoned_total", "counter",
 		"Engine kills that exceeded the bounded timeout and escalated to process-group SIGKILL.")

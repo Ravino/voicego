@@ -69,6 +69,16 @@ type StreamHealth interface {
 	ClientAlive(engine string, client SynthClient) bool
 }
 
+// WedgeRestarter is an optional Router extension that fences a wedge signal to
+// the SynthClient generation whose stream timed out (ADR-0014, M4). A router
+// that implements it is called via RestartOnWedgeClient; the legacy
+// RestartOnWedge (no client identity) is only used as a fallback for routers
+// that do not implement this interface. client is the SynthClient returned by
+// EnsureReady for the stream that timed out. Non-blocking, fire-and-forget.
+type WedgeRestarter interface {
+	RestartOnWedgeClient(engine string, client SynthClient)
+}
+
 // RouterCatalog is the dispatcher's read-only view of a plugin's cached catalog
 // (SPEC_V2 §7.6). Only the fields the dispatcher needs on the synth path are
 // projected; the SSIP X-/LIST verbs read the richer enginehost.Catalog directly

@@ -91,7 +91,7 @@ func checkClient(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 	}
 
 	// --- Cancel ---
-	checkCancel(t, c, obs, voice, lang, finishedID)
+	checkCancel(t, c, obs, info.GetCaps().GetSupportsCancel(), voice, lang, finishedID)
 
 	// --- Shutdown (must be last: no RPC runs after it by contract) ---
 	checkShutdown(t, c)
@@ -128,7 +128,7 @@ func checkGetInfo(t testing.TB, c enginev1.EngineServiceClient, expectedBinaryNa
 	}
 	switch minor := info.GetProtocolMinor(); {
 	case minor == 0:
-		t.Errorf("GetInfo: protocol_minor = 0 (not reported); plugins must report a truthful nonzero minor (SDK 1.2 reports %d)", enginev1.ProtocolMinor)
+		t.Errorf("GetInfo: protocol_minor = 0 (not reported); plugins must report a truthful nonzero minor (SDK 1.3 reports %d)", enginev1.ProtocolMinor)
 	case minor > enginev1.ProtocolMinor:
 		t.Logf("GetInfo: plugin protocol_minor %d is newer than this kit's %d; additive compatibility is assumed and the host withholds newer fields", minor, enginev1.ProtocolMinor)
 	}
@@ -159,6 +159,12 @@ func checkGetInfo(t testing.TB, c enginev1.EngineServiceClient, expectedBinaryNa
 	case enginev1.PCMFormat_PCM_S16LE, enginev1.PCMFormat_PCM_F32LE:
 	default:
 		t.Errorf("GetInfo: default_format = %d is not a known PCMFormat (want PCM_S16LE or PCM_F32LE)", info.GetDefaultFormat())
+	}
+
+	// v1.3 (ProtocolMinor 3): default_punctuation is empty (unspecified) or a
+	// canonical SSIP punctuation token.
+	if dp := info.GetDefaultPunctuation(); dp != "" && !isCanonicalPunctuation(dp) {
+		t.Errorf("GetInfo: default_punctuation = %q; want \"\" or one of none|some|most|all", dp)
 	}
 	return info
 }
@@ -573,19 +579,25 @@ func validateAudioChunk(t testing.TB, label string, idx int, ch *enginev1.AudioC
 
 // --- Cancel ----------------------------------------------------------------
 
-func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState, voice, lang, finishedID string) {
+// checkCancel verifies cancellation conformance. Contract v1.3 (ADR-0014):
+// Cancel RPC assertions run only for engines advertising supports_cancel=true;
+// stream-context cancellation, bounded termination and subsequent synthesis
+// are checked for every engine.
+func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState, supportsCancel bool, voice, lang, finishedID string) {
 	t.Helper()
 
-	// Unknown ID: must answer accepted=false without error.
-	unknownID := "voicego-enginetest-unknown-utterance"
-	cancelExpectFalse(t, c, unknownID, "unknown utterance id")
+	if supportsCancel {
+		// Unknown ID: must answer accepted=false without error.
+		unknownID := "voicego-enginetest-unknown-utterance"
+		cancelExpectFalse(t, c, unknownID, "unknown utterance id")
 
-	// Empty ID is also unknown.
-	cancelExpectFalse(t, c, "", "empty utterance id")
+		// Empty ID is also unknown.
+		cancelExpectFalse(t, c, "", "empty utterance id")
 
-	// A completed utterance reused as a Cancel target must return false.
-	if finishedID != "" {
-		cancelExpectFalse(t, c, finishedID, "already finished utterance id")
+		// A completed utterance reused as a Cancel target must return false.
+		if finishedID != "" {
+			cancelExpectFalse(t, c, finishedID, "already finished utterance id")
+		}
 	}
 
 	// In-flight / bounded-cancellation check.
@@ -617,26 +629,33 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 		pump.close()
 		if r.err == io.EOF {
 			// The engine finished faster than we could cancel: verify the reused
-			// ID is rejected and move on.
-			cancelExpectFalse(t, c, longID, "finished utterance id (fast engine)")
+			// ID is rejected when Cancel is supported, and that a subsequent
+			// utterance still works.
+			if supportsCancel {
+				cancelExpectFalse(t, c, longID, "finished utterance id (fast engine)")
+			}
+			checkSynthesizeAfterCancel(t, c, voice, lang)
 			return
 		}
 		t.Errorf("Cancel: long Synthesize failed before cancellation: %v", r.err)
 		return
 	}
 
-	// Cooperative Cancel RPC on the in-flight utterance: must return a result
-	// without error; accepted is advisory (supports_cancel may be false).
-	cctx, ccancel := context.WithTimeout(context.Background(), rpcTimeout)
-	res, cerr := c.Cancel(cctx, &enginev1.CancelRequest{UtteranceId: longID})
-	ccancel()
-	if cerr != nil {
-		t.Errorf("Cancel: in-flight Cancel(%q) returned error: %v", longID, cerr)
-	} else if res == nil {
-		t.Errorf("Cancel: in-flight Cancel(%q) returned nil CancelResult", longID)
+	if supportsCancel {
+		// Cooperative Cancel RPC on the in-flight utterance: must return a
+		// result without error; accepted is advisory.
+		cctx, ccancel := context.WithTimeout(context.Background(), rpcTimeout)
+		res, cerr := c.Cancel(cctx, &enginev1.CancelRequest{UtteranceId: longID})
+		ccancel()
+		if cerr != nil {
+			t.Errorf("Cancel: in-flight Cancel(%q) returned error: %v", longID, cerr)
+		} else if res == nil {
+			t.Errorf("Cancel: in-flight Cancel(%q) returned nil CancelResult", longID)
+		}
 	}
 
-	// Stream-context cancellation is the guaranteed stop mechanism.
+	// Stream-context cancellation is the guaranteed stop mechanism for all
+	// engines (including those advertising supports_cancel=false).
 	cancelAt := time.Now()
 	cancel()
 	handlerDone := true
@@ -670,11 +689,17 @@ func checkCancel(t testing.TB, c enginev1.EngineServiceClient, obs *observeState
 	// Reusing the cancelled/finished ID must not be accepted. For black-box
 	// clients the server may still be unwinding; assert only when we observed
 	// handler completion (in-process).
-	if obs == nil || handlerDone {
+	if supportsCancel && (obs == nil || handlerDone) {
 		cancelExpectFalse(t, c, longID, "already cancelled utterance id")
 	}
 
-	// A Cancel must never disturb a subsequent utterance.
+	checkSynthesizeAfterCancel(t, c, voice, lang)
+}
+
+// checkSynthesizeAfterCancel verifies a Cancel (or stream cancellation) never
+// disturbs a subsequent utterance.
+func checkSynthesizeAfterCancel(t testing.TB, c enginev1.EngineServiceClient, voice, lang string) {
+	t.Helper()
 	afterReq := &enginev1.SynthRequest{
 		Text:        "voicego enginetest after cancel",
 		Voice:       voice,
@@ -776,6 +801,17 @@ func languageDeclared(langs []*enginev1.Language, tag string) bool {
 		}
 	}
 	return false
+}
+
+// isCanonicalPunctuation reports whether token is one of the canonical SSIP
+// punctuation values accepted for EngineInfo.default_punctuation.
+func isCanonicalPunctuation(token string) bool {
+	switch token {
+	case "none", "some", "most", "all":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasSpaceOrControl(s string) bool {

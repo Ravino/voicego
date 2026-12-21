@@ -396,6 +396,7 @@ func ValidateSinkRef(name string, loaded map[string]struct{}) error {
 // boot with the full search order; a missing binary is logged and the engine
 // EXCLUDED per validate policy (warn) or reported loudly (strict).
 func validateEnginesV2(s EnginesSection, availableSinks map[string]struct{}, errs *ConfigError) map[string]int {
+	validateEngineRecovery(s, errs)
 	enabled := make(map[string]int, len(s.Engine))
 	if len(s.Engine) == 0 {
 		return enabled
@@ -471,6 +472,42 @@ func validateEnginesV2(s EnginesSection, availableSinks map[string]struct{}, err
 		}
 	}
 	return enabled
+}
+
+// validateEngineRecovery enforces the global [engines] recovery policy
+// (ADR-0014 §2.1): recovery_cooldown 0s..24h ("0s" disables), recovery_cooldown_max
+// 1s..24h and >= recovery_cooldown when recovery is enabled, and
+// recovery_max_attempts -1 (unlimited) or 1..1000 (0 rejected). Unset fields
+// keep their documented defaults (the zero Go value from a direct struct is
+// treated as unset unless the *Set flag is true).
+func validateEngineRecovery(s EnginesSection, errs *ConfigError) {
+	cooldown := DefaultRecoveryCooldown
+	if s.RecoveryCooldownSet || s.RecoveryCooldown != 0 {
+		cooldown = s.RecoveryCooldown
+	}
+	if cooldown < 0 || cooldown > MaxRecoveryCooldown {
+		errs.add("engines.recovery_cooldown",
+			"must be between 0s and 24h, got "+cooldown.String())
+	}
+	cooldownMax := DefaultRecoveryCooldownMax
+	if s.RecoveryCooldownMaxSet || s.RecoveryCooldownMax != 0 {
+		cooldownMax = s.RecoveryCooldownMax
+	}
+	if cooldownMax < MinRecoveryCooldownMax || cooldownMax > MaxRecoveryCooldown {
+		errs.add("engines.recovery_cooldown_max",
+			"must be between 1s and 24h, got "+cooldownMax.String())
+	} else if cooldown > 0 && cooldown <= MaxRecoveryCooldown && cooldownMax < cooldown {
+		errs.add("engines.recovery_cooldown_max",
+			"must be >= engines.recovery_cooldown ("+cooldown.String()+"), got "+cooldownMax.String())
+	}
+	attempts := DefaultRecoveryMaxAttempts
+	if s.RecoveryMaxAttemptsSet || s.RecoveryMaxAttempts != 0 {
+		attempts = s.RecoveryMaxAttempts
+	}
+	if (s.RecoveryMaxAttemptsSet && attempts == 0) || attempts < -1 || attempts > MaxRecoveryMaxAttempts {
+		errs.add("engines.recovery_max_attempts",
+			"must be -1 (unlimited) or between 1 and 1000, got "+itoa(attempts))
+	}
 }
 
 // configFileReadable confirms path is a regular file the current process can

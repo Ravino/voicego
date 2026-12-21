@@ -81,6 +81,10 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("engine_restart_attempts_total", sumEngineCounts(s.EngineRestartAttempts)),
 		slog.Uint64("engine_crashes_total", sumEngineReasonCounts(s.EngineCrashes)),
 		slog.Int64("engine_dead_count", countEngineDead(s.EngineDead)),
+		slog.Uint64("engine_recovery_attempts", sumEngineCounts(s.EngineRecoveryAttempts)),
+		slog.Uint64("engine_recovery_failures", sumEngineCounts(s.EngineRecoveryFailures)),
+		slog.Uint64("engine_recoveries", sumEngineCounts(s.EngineRecoveries)),
+		slog.Int64("engine_recovery_pending", countEnginePending(s.EngineRecoveryPending)),
 		slog.Uint64("engine_kill_abandoned_total", sumEngineCounts(s.EngineKillAbandoned)),
 		slog.String("engine_states", s.EngineStatesString()),
 		slog.Uint64("engine_exclusions_total", s.EngineExclusions),
@@ -110,6 +114,7 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		{"first_chunk", s.FirstChunk},
 		{"total", s.Total},
 		{"engine_restart_backoff", s.EngineRestartBackoff},
+		{"engine_recovery_cooldown", s.EngineRecoveryCooldown},
 	}
 	for _, item := range histograms {
 		attrs = appendLatencyAttrs(attrs, item.prefix, item.h)
@@ -157,6 +162,16 @@ func countEngineDead(in []EngineDeadSample) int64 {
 	var n int64
 	for _, e := range in {
 		if e.Dead {
+			n++
+		}
+	}
+	return n
+}
+
+func countEnginePending(in []EnginePendingSample) int64 {
+	var n int64
+	for _, e := range in {
+		if e.Pending {
 			n++
 		}
 	}

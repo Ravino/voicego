@@ -20,6 +20,10 @@ import (
 // 4.8) can map status codes to SSIP replies per §1.6.
 type Client struct {
 	grpc enginev1.EngineServiceClient
+	// gen is the manager-owned generation epoch id this client belongs to
+	// (stamped before publication; immutable afterwards). Unexported: no public
+	// API change; used for identity invariants and diagnostics.
+	gen uint64
 }
 
 // newClient wraps a generated EngineServiceClient. Unexported: Clients are

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,13 +25,21 @@ type stubEngine struct {
 	// synthCount counts Synthesize calls (for crash_on_synth_n). Atomic: the
 	// host may run concurrent streams against a reentrant stub.
 	synthCount atomic.Int64
+
+	// activeMu guards activeIDs, the set of in-flight utterance IDs. Cancel
+	// reports accepted=true only for an ID currently being synthesised, so
+	// unknown/empty/already-finished IDs answer accepted=false (contract
+	// §2.3). A concurrent map is unnecessary: streams are short and updates
+	// are two map ops per utterance.
+	activeMu  sync.Mutex
+	activeIDs map[string]struct{}
 }
 
 func newStubEngine(cfg *parsed, logger *slog.Logger) *stubEngine {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &stubEngine{cfg: cfg, logger: logger}
+	return &stubEngine{cfg: cfg, logger: logger, activeIDs: make(map[string]struct{})}
 }
 
 var _ enginesdk.Engine = (*stubEngine)(nil)
@@ -38,7 +47,7 @@ var _ enginesdk.Engine = (*stubEngine)(nil)
 func (e *stubEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 	return &enginev1.EngineInfo{
 		Name:           e.cfg.name,
-		PluginVersion:  "stub-1.0.0",
+		PluginVersion:  "1.0.0", // semver: Enginetest rejects a prefixed version
 		LibraryVersion: "none (silence)",
 		// Version fields: advertise the configured values to exercise §4.4
 		// negotiation. The SDK only auto-fills these when zero, so we set them
@@ -46,12 +55,17 @@ func (e *stubEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		ProtocolVersion: e.cfg.protoMajor,
 		ProtocolMinor:   e.cfg.protoMinor,
 		Caps: &enginev1.Capabilities{
-			SupportsCancel:     e.cfg.supportsCancel,
-			SupportsIndexMarks: true,
-			SupportsSsml:       false,
-			SupportsProgress:   true,
-			ReentrantSynthesis: e.cfg.reentrant,
-			SharingMode:        enginev1.SharingMode_SHARING_SHARED,
+			SupportsCancel:       e.cfg.supportsCancel,
+			SupportsIndexMarks:   e.cfg.supportsIndexMarks,
+			SupportsSsml:         e.cfg.supportsSsml,
+			SupportsProgress:     e.cfg.supportsProgress,
+			ReentrantSynthesis:   e.cfg.reentrant,
+			SharingMode:          enginev1.SharingMode_SHARING_SHARED,
+			SupportsPunctuation:  e.cfg.supportsPunctuation,
+			SupportsCapLetRecogn: e.cfg.supportsCapLetRecogn,
+			SupportsPitchRange:   e.cfg.supportsPitchRange,
+			SupportsVoiceType:    e.cfg.supportsVoiceType,
+			SupportsSpelling:     e.cfg.supportsSpelling,
 		},
 		DefaultFormat: e.cfg.format,
 		// v2.0.3 (Bug #6): report the plugin's per-config defaults so voicegod's
@@ -59,8 +73,9 @@ func (e *stubEngine) Info(_ context.Context) (*enginev1.EngineInfo, error) {
 		// client requests one outside this plugin's catalog. The stub forwards
 		// its own configured defaults so integration tests can exercise the
 		// host-side fallback path; both default empty.
-		DefaultVoice:    e.cfg.defaultVoice,
-		DefaultLanguage: e.cfg.defaultLanguage,
+		DefaultVoice:       e.cfg.defaultVoice,
+		DefaultLanguage:    e.cfg.defaultLanguage,
+		DefaultPunctuation: e.cfg.defaultPunctuation, // v1.3 (ProtocolMinor 3)
 	}, nil
 }
 
@@ -100,6 +115,16 @@ func (e *stubEngine) Validate(_ context.Context, _ *enginev1.ValidateRequest) (*
 }
 
 func (e *stubEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink) error {
+	if id := req.GetUtteranceId(); id != "" {
+		e.activeMu.Lock()
+		e.activeIDs[id] = struct{}{}
+		e.activeMu.Unlock()
+		defer func() {
+			e.activeMu.Lock()
+			delete(e.activeIDs, id)
+			e.activeMu.Unlock()
+		}()
+	}
 	n := e.synthCount.Add(1)
 	if e.cfg.startMarker != "" {
 		// Best-effort test synchronization marker (see Config.StartMarker).
@@ -193,13 +218,23 @@ func (e *stubEngine) utteranceDuration(text string) time.Duration {
 	return d
 }
 
-func (e *stubEngine) Cancel(_ context.Context, _ string) (bool, error) {
+func (e *stubEngine) Cancel(_ context.Context, utteranceID string) (bool, error) {
 	if e.cfg.ignoreCancel {
 		// Only the stream-context cancel stops us (§2.3 dual mechanism); report
 		// not-accepted so the host falls back to the guaranteed stop.
 		return false, nil
 	}
-	// Stateless stub: report accepted; the SDK cancels the Synthesize ctx, which
+	if utteranceID == "" {
+		return false, nil
+	}
+	e.activeMu.Lock()
+	_, active := e.activeIDs[utteranceID]
+	e.activeMu.Unlock()
+	if !active {
+		// Unknown, already finished or already cancelled.
+		return false, nil
+	}
+	// The SDK cancels the Synthesize ctx for this utterance, which
 	// streamSilence observes via ctx.Err().
 	return true, nil
 }

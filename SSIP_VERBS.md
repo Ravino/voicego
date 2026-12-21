@@ -2,8 +2,11 @@
 
 Operator/developer inventory of the verbs, arguments, reply codes and verified
 wire behaviour accepted by `voicegod` after the server-side SSIP conformance
-wave (2026-12-19), the v2.2 release (2026-12-20) and the v2.3 hardening wave
-(2026-12-21). Source of truth is the code under `internal/server/`,
+wave (2026-12-19), the v2.2 release (2026-12-20), the v2.3 hardening wave
+(2026-12-21) and the v2.4 reliability/contract wave (2026-12-21, ADR-0014:
+synchronous `SPEAK` UTF-8 validation, `GET PUNCTUATION` plugin default from
+`EngineInfo.default_punctuation`, normative engine capability bits, recoverable
+`DEAD` quarantine). Source of truth is the code under `internal/server/`,
 `internal/ssip/`, `internal/dispatch/`, `internal/types/`, `internal/plugin/`
 and `internal/config/`. Behavioural `PAUSE`/`RESUME` landed in v2.2 (ADR-0008);
 `BLOCK` grouping remains deferred after v2.3 (ADR-0009, see `docs/ROADMAP.md`); `HISTORY`
@@ -73,7 +76,7 @@ of the command; sessions created later start from `[defaults]`.
 | Verb | Args | Success | Error(s) | Behaviour |
 |---|---|---|---|---|
 | `HELLO` | none | `200 OK HELLO` | — | Stateless ack. |
-| `SPEAK` | data block follows | `230 OK RECEIVING DATA`, then `225-<id>` / `225 OK MESSAGE QUEUED` on admission | Zero-byte payload: `230` then `227 OK MESSAGE CANCELED` (no `225`, no events). Missing/pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (no `225`). Post-admission failure: text `703 CANCELED` event; binary id-carrying `502`/`503` (see `WIRE_DIVERGENCES.md` §4) | Reads payload, captures session settings + notification mask snapshot, resolves engine/voice/language via the engine catalog, enqueues; `225` is queued under admission lock before any event. Empty payload is answered `227` after `230`. |
+| `SPEAK` | data block follows | `230 OK RECEIVING DATA`, then `225-<id>` / `225 OK MESSAGE QUEUED` on admission | Zero-byte payload: `230` then `227 OK MESSAGE CANCELED` (no `225`, no events). Invalid UTF-8 payload: synchronous `501 ERR INVALID ENCODING` (legacy `412`) with no `225`, no message ID and no events; the session stays open and binary framing stays synchronized. Missing/pre-admission enqueue failure: synchronous single-line `502 ERR QUEUE FULL` / `502 ERR SERVER SHUTTING DOWN` / `502 ERR INTERNAL` (no `225`). Post-admission failure: text `703 CANCELED` event; binary id-carrying `502`/`503` (see `WIRE_DIVERGENCES.md` §4) | Reads payload, validates UTF-8 (after the empty-body `227` check), captures session settings + notification mask snapshot, resolves engine/voice/language via the engine catalog, enqueues; `225` is queued under admission lock before any event. Empty payload is answered `227` after `230`. |
 | `CHAR` / `KEY` / `SOUND_ICON` | first arg only (raw token) | `225-<id>` / `225 OK MESSAGE QUEUED` | Missing arg: `510 ERR MISSING PARAMETER` (legacy `411 ERR BAD SYNTAX`); invalid UTF-8: `501 ERR INVALID ENCODING`; pre-admission enqueue failure as SPEAK; post-admission failure as SPEAK | Plain-text lane (`SSML` forced off); `CHAR`/`KEY` map `space` → `" "`; carries `Request.Kind` (proto `UtteranceKind`) to the engine: espeak/espeak-ng emit upstream `tts:char`/`tts:key`/`<audio>` markup, RHVoice/piper speak the mapped token or icon name. |
 | `STOP [scope]` | optional scope | `210 OK STOPPED` | `514`/`410` invalid token; `406` numeric `<=0` | Cancels only the currently active request(s) of matching clients/triples (`703`). Queued requests and workers remain; queued work runs after the active request unwinds. Active `703` may arrive before or after `210` on the issuing client. Also clears the target client(s)' pause gate after cancelling active requests (ADR-0008; a paused active message ends `703`, never `705`; queued messages survive and start after the gate clears). |
 | `CANCEL [scope]` | optional scope | `213 OK CANCELED` | `514`/`410` invalid token; `406` numeric `<=0` | Retires matching workers: drains queued requests with `703` (no `701`), cancels active requests (`703`), and clears/deletes the target client(s)' pause gate. Next SPEAK gets a fresh worker and (unless separately paused) runs unpaused. |
@@ -114,7 +117,7 @@ COULDNT_SET). `VOICE` and `VOICE_TYPE` clear each other.
 | `PITCH` | self/all/uid | int, clamp ±100 | `204 OK PITCH SET` | non-int: `511`; unknown UID: `304` |
 | `PITCH_RANGE` | self/all/uid | int, clamp ±100; mapped to espeak `RANGE` around baseline 50 | `263 OK PITCH RANGE SET` | non-int: `511`; unknown UID: `340` |
 | `VOLUME` | self/all/uid | int, clamp ±100 | `218 OK VOLUME SET` | non-int: `511`; unknown UID: `314` |
-| `PUNCTUATION` | self/all/uid | `none`/`some`/`most`/`all` | `205 OK PUNCT MODE SET` | invalid: `514` (legacy `424`); unknown UID: `305` |
+| `PUNCTUATION` | self/all/uid | `none`/`some`/`most`/`all`; an explicit value (even `none`) overrides the engine's advertised default for `GET` and is forwarded per message | `205 OK PUNCT MODE SET` | invalid: `514` (legacy `424`); unknown UID: `305` |
 | `SPELLING` | self/all/uid | `on`/`off` | `207 OK SPELLING SET` | invalid: `513`; unknown UID: `308` |
 | `CAP_LET_RECOGN` | self/all/uid | `none`/`spell`/`icon` | `206 OK CAP LET RECOGN SET` | invalid: `514`; unknown UID: `306` |
 | `SSML_MODE` | self/all/uid | `on`/`off` | `219 OK SSML MODE SET` | invalid: `513`; unknown UID: `315` |
@@ -138,7 +141,16 @@ Supported: `OUTPUT_MODULE`, `LANGUAGE`, `VOICE`, `SYNTHESIS_VOICE`,
 - `LANGUAGE` returns the canonicalized tag; `VOICE_TYPE` returns `NO_VOICE`
   when unset, otherwise uppercase (`FEMALE2`).
 - `SPELLING`, `SSML_MODE`: `on`/`off`. `CAP_LET_RECOGN`: `none` when unset.
-- Unknown parameter: `514` canonical / `410` legacy; no arg: `510`/`413`.
+- `PUNCTUATION`: an explicit `SET PUNCTUATION` on the session always wins
+  (including an explicit `none`). Without one, `GET PUNCTUATION` returns the
+  effective engine's advertised `EngineInfo.default_punctuation` when the
+  cached catalog has a valid canonical value (`none`/`some`/`most`/`all`) and
+  the plugin speaks protocol MINOR >= 3; otherwise it returns `none` (empty
+  value, old plugin minor, or a lazy engine whose catalog is not yet cached).
+  `GET` never marks the value as explicitly set, and `SPEAK` keeps forwarding
+  an empty punctuation until an explicit `SET`, so the plugin's own config
+  default applies once. Unknown parameter: `514` canonical / `410` legacy; no
+  arg: `510`/`413`.
 
 ## 5. Notification mask and events
 
@@ -226,15 +238,30 @@ tls=<bool>` per bound transport, `mtls: <bool>`, one `engine: <name>`, and one
   `CHAR`/`KEY`/`SOUND_ICON` kinds are snapshotted per message. Fields 11–14
   (`pitch_range`, `cap_let_recogn`, `voice_type`, `kind`) are forwarded only
   to plugins speaking minor >= 2; fields 9–10 (`punctuation`, `spelling`) are
-  always forwarded, but older plugins ignore them. For a plugin at effective
+  always sent (with the v2.4 capability clearing applied first), but older
+  plugins ignore them. For a plugin at effective
   minor < 2 the host logs one WARN per (engine, dropped feature) when the
   client explicitly requested a value (including `CAP_LET_RECOGN none`,
   explicit `PUNCTUATION`, `SPELLING on`, `VOICE_TYPE`, non-zero `PITCH_RANGE`,
   and non-`SPEAK` kinds), and restores `CHAR`/`KEY "space"` to the literal
   `space` token so older plugins speak the word rather than a bare space.
   `VOICE_TYPE` skips host voice-name substitution only when the engine
-  advertises minor >= 2 and `caps.supports_voice_type`; otherwise the host
-  applies the language/default voice tier. espeak-ng/espeak apply all
+  advertises minor >= 2 and `caps.supports_voice_type`; since v2.4 a lazy
+  engine with no cached catalog yet is conservatively treated as
+  `supports_voice_type=false` on its first SPEAK (still forwarding
+  `voice_type`), so the host applies the language/default voice tier until the
+  catalog is cached. Under plugin contract 1.3
+  (v2.4, ADR-0014) capability bits are normative for host behaviour (see
+  `docs/PLUGIN_CONTRACT.md` §1.2 rule 7): `supports_ssml=false` gets
+  host-stripped plain text with `ssml=false`; `supports_spelling=false`
+  clears `spelling` before `Synthesize` while `SET`/`GET SPELLING` session
+  state is unchanged; unadvertised index marks (no `700`) and progress
+  events are dropped; `reentrant_synthesis=true` is logged once and the host
+  still serialises per engine; `supports_cancel=false` means the host never
+  calls `Cancel` (stream-context cancellation is the sole stop). If the
+  engine cannot be reached (`DEAD`, recoverable or terminal), SPEAK keeps the
+  post-admission `703` (text) / id-carrying `503` (binary) behaviour.
+  espeak-ng/espeak apply all
   parameters; RHVoice applies punctuation, capitals, voice type (falling back
   to the language default when unresolved) and plain-text spelling and WARNs
   once for pitch range; piper accepts them as no-ops with once-per-process

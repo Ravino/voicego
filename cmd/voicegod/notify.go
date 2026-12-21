@@ -136,7 +136,10 @@ func (c *notifyController) runWatchdog(ctx context.Context, ticks <-chan time.Ti
 }
 
 // daemonHealthy is the watchdog health predicate: the server accept loops are
-// alive and at least one engine is non-terminal.
+// alive and at least one engine is healthy. Supervisor.Healthy() treats
+// recoverable DEAD (quarantine/probing pending) as healthy and terminal
+// DEAD/EXCLUDED as unhealthy (ADR-0014 §1.5); the predicate itself is
+// unchanged.
 func daemonHealthy(srv healthyServer, sup healthySupervisor) func() bool {
 	return func() bool {
 		if srv == nil || !srv.Healthy() {

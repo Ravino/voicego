@@ -45,7 +45,7 @@ Commands:
           --voicego PATH voicego checkout used by the replace directive
                          (default: detected from 'go env GOMOD')
           --force        overwrite existing scaffold files
-  check   Run the v1.2 black-box conformance checks against a built plugin
+  check   Run the v1.3 black-box conformance checks against a built plugin
           binary named voicego-engine-<name>.
           --config PATH  optional plugin config passed in VOICEGO_PLUGIN_CONFIG
           --json         emit a machine-readable JSON result
@@ -87,7 +87,7 @@ Scaffold an external voicego engine plugin module named <name>.
 func checkUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: voicego-plugin check <binary> [--config PATH] [--json]
 
-Run the v1.2 black-box conformance checks against a built
+Run the v1.3 black-box conformance checks against a built
 voicego-engine-<name> plugin binary.
 `)
 }
@@ -397,9 +397,9 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else if res.OK {
-		fmt.Fprintf(stdout, "OK: %s passed the v1.2 conformance checks\n", binary)
+		fmt.Fprintf(stdout, "OK: %s passed the v1.3 conformance checks\n", binary)
 	} else {
-		fmt.Fprintf(stderr, "FAIL: %s failed the v1.2 conformance checks (%d issue(s)):\n", binary, len(errs))
+		fmt.Fprintf(stderr, "FAIL: %s failed the v1.3 conformance checks (%d issue(s)):\n", binary, len(errs))
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "  - %s\n", e)
 		}

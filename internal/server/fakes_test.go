@@ -27,6 +27,9 @@ type fakeRouter struct {
 
 	engMu      sync.Mutex
 	lastEngine string
+
+	catMu   sync.Mutex
+	catInfo *enginev1.EngineInfo
 }
 
 func newFakeRouter() *fakeRouter {
@@ -57,11 +60,48 @@ func (r *fakeRouter) lastEngineSeen() string {
 	return r.lastEngine
 }
 
+// fakeCapabilities advertises every capability the in-process fake engine
+// implements. Tests that need conservative missing/unadvertised behavior use
+// an explicit EngineInfo or EngineCatalogSnapshot override instead.
+func fakeCapabilities() *enginev1.Capabilities {
+	return &enginev1.Capabilities{
+		SupportsCancel:     true,
+		SupportsSsml:       true,
+		SupportsIndexMarks: true,
+		SupportsProgress:   true,
+		SupportsSpelling:   true,
+		SupportsVoiceType:  true,
+		ReentrantSynthesis: false,
+	}
+}
+
+// setCatalogInfo overrides the EngineInfo returned by Catalog for the "fake"
+// engine. Passing nil restores the default current-contract Info with
+// fakeCapabilities. Tests that exercise conservative missing/unadvertised
+// capability behavior pass an explicit Info.
+func (r *fakeRouter) setCatalogInfo(info *enginev1.EngineInfo) {
+	r.catMu.Lock()
+	r.catInfo = info
+	r.catMu.Unlock()
+}
+
 func (r *fakeRouter) Catalog(engineName string) (dispatch.RouterCatalog, bool) {
 	if engineName != "fake" {
 		return dispatch.RouterCatalog{}, false
 	}
-	return dispatch.RouterCatalog{Info: &enginev1.EngineInfo{Name: "fake", ProtocolVersion: enginev1.ProtocolVersion, ProtocolMinor: enginev1.ProtocolMinor, DefaultFormat: enginev1.PCMFormat_PCM_S16LE, Caps: &enginev1.Capabilities{}}}, true
+	r.catMu.Lock()
+	info := r.catInfo
+	r.catMu.Unlock()
+	if info == nil {
+		info = &enginev1.EngineInfo{
+			Name:            "fake",
+			ProtocolVersion: enginev1.ProtocolVersion,
+			ProtocolMinor:   enginev1.ProtocolMinor,
+			DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+			Caps:            fakeCapabilities(),
+		}
+	}
+	return dispatch.RouterCatalog{Info: info}, true
 }
 
 // fakeSynthClient streams exactly one small PCM chunk per Synthesize, unless its
@@ -219,8 +259,10 @@ func newFakeEngineDir() *fakeEngineDir {
 		excluded: map[string]bool{},
 		cats: map[string]EngineCatalogSnapshot{
 			"fake": {
-				Languages: []*enginev1.Language{{Code: "en", Name: "English"}},
-				Voices:    []*enginev1.Voice{{Name: "default", Language: "en", Gender: "male"}},
+				Languages:     []*enginev1.Language{{Code: "en", Name: "English"}},
+				Voices:        []*enginev1.Voice{{Name: "default", Language: "en", Gender: "male"}},
+				ProtocolMinor: enginev1.ProtocolMinor,
+				Caps:          fakeCapabilities(),
 			},
 		},
 	}

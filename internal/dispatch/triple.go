@@ -15,6 +15,7 @@ import (
 	"voicego/internal/types"
 	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
+	"voicego/pkg/api/ssml"
 	apitypes "voicego/pkg/api/types"
 )
 
@@ -939,6 +940,14 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		return segAbort
 	}
 
+	// Capability snapshot (contract v1.3): taken once per segment after
+	// EnsureReady from the cached catalog so every decision for this segment
+	// (Cancel RPC gating, SSML stripping, spelling clearing, index-mark /
+	// progress filtering, reentrant notice) uses one generation's caps. No
+	// gRPC call is made; a respawn refreshes the catalog and the next segment
+	// picks up the new bits.
+	caps := w.d.capsFor(req.Engine)
+
 	// ProtocolMinor 2 gating: the new per-request fields (pitch_range,
 	// cap_let_recogn, voice_type, kind) are only forwarded when the plugin
 	// advertised minor >= 2 (effective minor = min(host, plugin)). Older
@@ -946,6 +955,22 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 	// keeps the wire contract honest and WARNs once if the client actually
 	// asked for a value the engine cannot understand.
 	w.forwardMinor2Params(synthReq, req)
+
+	// Capability enforcement on the outbound Synthesize request (ADR-0014
+	// §2.2): engines advertising supports_ssml=false get text stripped via
+	// pkg/api/ssml.Strip and ssml=false (each segment is stripped as its own
+	// piece); engines advertising supports_spelling=false get spelling=false.
+	// Both WARN once per (engine, feature) when the client actually asked.
+	// Plain CHAR/KEY/SOUND_ICON requests never carry ssml=true.
+	if !caps.SSML && synthReq.Ssml {
+		w.d.warnCapabilityOnce(req.Engine, "ssml")
+		synthReq.Text = ssml.Strip(synthReq.Text)
+		synthReq.Ssml = false
+	}
+	if !caps.Spelling && synthReq.Spelling {
+		w.d.warnCapabilityOnce(req.Engine, "spelling")
+		synthReq.Spelling = false
+	}
 
 	// Timestamp the Synthesize call so synth_rpc can measure pure
 	// gRPC+engine synthesis for the segment that delivers the first PCM.
@@ -971,20 +996,21 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 			(isGRPC && st == grpcCodeCancelled) {
 			if !outerCancelled && attemptCtx.Err() != nil {
 				// Pause cancellation surfaces as a gRPC CANCELLED status.
-				w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+				w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 				return segPaused
 			}
 			// 2026-06-07 plugin Cancel RPC fix: streamCtx is done, but the
 			// plugin may have started its backend (CGo backend.synth) before
 			// returning the stream. Issue Cancel so its serializer can
 			// release before we drop the gate. See cancelPluginUtterance
-			// for the dispatcher↔plugin Cancel contract.
-			w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+			// for the dispatcher↔plugin Cancel contract. Skipped entirely when
+			// the engine advertises supports_cancel=false (contract 1.3).
+			w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 			safeOnCancel(req.Events, req.MessageID, w.log)
 			return segAbort
 		}
 		if attemptCtx.Err() != nil {
-			w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+			w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 			return segPaused
 		}
 		wrapped := fmt.Errorf("dispatch: synthesize: %w", err)
@@ -993,7 +1019,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		return segAbort
 	}
 
-	res, lease := w.streamChunks(attemptCtx, outerCtx, streamCancel, stream, client, route, req, timing, ps, ap, attemptCancel)
+	res, lease := w.streamChunks(attemptCtx, outerCtx, streamCancel, stream, client, route, req, timing, ps, ap, attemptCancel, caps)
 	if lease != nil {
 		defer lease.Release()
 	}
@@ -1003,7 +1029,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// emitted. Cancel the plugin utterance (old attempt ID), cancel and
 		// release any acquired-but-unwritten lease, and let the process loop
 		// park/retry after resume. Cancellation racing the abort wins.
-		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+		w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 		if lease != nil && !leasePreempted(lease) {
 			w.cancelLease(lease, req.MessageID)
 		}
@@ -1023,7 +1049,7 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// stays wedged forever, the gate barrier holds at mu.Lock for
 		// the next SPEAK, and 0 BEGINs are emitted under a CANCEL
 		// storm. See cancelPluginUtterance docstring for the contract.
-		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+		w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 		// Residual audio must be dropped before the next utterance can
 		// write. A preempted lease already has its residual Cancel owned
 		// by the arbiter (which runs it before granting the next lease);
@@ -1041,8 +1067,10 @@ func (w *tripleWorker) processSegment(reqCtx context.Context, reqCancel context.
 		// non-wedge stream errors (Recv error / sink write error /
 		// 502-class status) leave the plugin alive with a backend that
 		// may still be running — we want it to release ASAP so the
-		// next SPEAK on this engine doesn't wait on the gate.
-		w.cancelPluginUtterance(client, synthReq.UtteranceId, req)
+		// next SPEAK on this engine doesn't wait on the gate. Skipped when the
+		// engine advertises supports_cancel=false (stream ctx cancellation is
+		// the guaranteed stop, contract 1.3).
+		w.cancelPluginUtterance(client, synthReq.UtteranceId, req, caps)
 		// Teardown the sink on failure too: PCM already handed to the device
 		// (ALSA hardware buffer / JACK ring) must not keep playing under the
 		// next utterance after the engine failed mid-stream.
@@ -1130,7 +1158,10 @@ func (w *tripleWorker) cancelLease(l Lease, msgID types.MessageID) {
 const pluginCancelTimeout = 500 * time.Millisecond
 
 // cancelPluginUtterance dispatches the plugin's Cancel RPC for
-// utteranceID (SPEC_V2 §2.3) FIRE-AND-FORGET. It is the dispatcher↔
+// utteranceID (SPEC_V2 §2.3) FIRE-AND-FORGET, only when the segment's
+// capability snapshot advertises supports_cancel=true (contract v1.3; see
+// ADR-0014 §2.2 — supports_cancel=false engines rely solely on
+// stream-context cancellation and gate release). It is the dispatcher↔
 // plugin handshake that unblocks the plugin's BACKEND cancel state —
 // most importantly the CGo ringbuffer-write-blocking callback in
 // espeak-ng / rhvoice that parks once the host stops Recv'ing chunks.
@@ -1162,7 +1193,14 @@ const pluginCancelTimeout = 500 * time.Millisecond
 // impossible. Cannot leak because the bounded ctx tears the RPC down
 // at the transport layer even if a plugin's adapter.Cancel ignores
 // it.
-func (w *tripleWorker) cancelPluginUtterance(client SynthClient, utteranceID string, req Request) {
+func (w *tripleWorker) cancelPluginUtterance(client SynthClient, utteranceID string, req Request, caps engineCaps) {
+	// supports_cancel=false (contract 1.3): NEVER call the Cancel RPC on any
+	// path. Stream-context cancellation (already cancelled by the caller on
+	// every cancel-class exit) plus the engine-gate release are the guaranteed
+	// stop; compliant engines respond to context cancellation.
+	if !caps.Cancel {
+		return
+	}
 	if client == nil || utteranceID == "" {
 		return
 	}
@@ -1261,6 +1299,7 @@ func (w *tripleWorker) streamChunks(
 	ps *requestPauseState,
 	ap *attemptPause,
 	attemptCancel context.CancelFunc,
+	caps engineCaps,
 ) (streamResult, Lease) {
 	// BUG 2 wedge instrumentation (2026-06-05): bounded-resource counter
 	// for in-flight streamChunks. atomic.AddInt64 +1 on entry, -1 via
@@ -1441,7 +1480,14 @@ func (w *tripleWorker) streamChunks(
 				// the supervisor's manager handles the synthetic crash on
 				// its next iteration.
 				w.d.metrics.EngineRestart()
-				w.d.router.RestartOnWedge(req.Engine)
+				// S1/M4: bind the wedge signal to the generation whose stream
+				// timed out when the router supports it; fall back to the legacy
+				// unbound call only for routers without WedgeRestarter.
+				if wr, ok := w.d.router.(WedgeRestarter); ok {
+					wr.RestartOnWedgeClient(req.Engine, client)
+				} else {
+					w.d.router.RestartOnWedge(req.Engine)
+				}
 				safeOnError(req.Events, req.MessageID,
 					withErrorClass(fmt.Errorf("dispatch: engine wedge: stream.Recv exceeded deadline (first=%s inter=%s); engine restart triggered", firstChunkDeadline, interChunkDeadline), metrics.ErrorEngineWedge),
 					w.log)
@@ -1625,10 +1671,29 @@ func (w *tripleWorker) streamChunks(
 			w.d.metrics.AudioBytesWritten(len(pcm))
 		}
 		// Interleaved IndexMark → 700 INDEX_MARK, AFTER the chunk's PCM was
-		// handed to the sink (§2.4 ordering). Progress is host-side only (no
-		// FROZEN SSIP progress code, §2.4) — logged, not emitted.
+		// handed to the sink (§2.4 ordering). Engines advertising
+		// supports_index_marks=false have their mark events dropped (no 700)
+		// with a one-time WARN per engine when an unadvertised mark arrives
+		// (contract v1.3, ADR-0014 §2.2).
 		if m := rr.chunk.GetMark(); m != nil {
-			safeOnIndexMark(req.Events, req.MessageID, m.GetName(), w.log)
+			if caps.IndexMarks {
+				safeOnIndexMark(req.Events, req.MessageID, m.GetName(), w.log)
+			} else {
+				w.d.warnCapabilityOnce(req.Engine, "index_marks")
+			}
+		}
+		// Progress is host-side only (no SSIP progress code exists, §2.4);
+		// debug-logged when advertised, dropped with a one-time WARN when the
+		// engine did not advertise supports_progress (contract v1.3).
+		if pr := rr.chunk.GetProgress(); pr != nil {
+			if caps.Progress {
+				w.log.Debug("dispatch: engine progress",
+					"msg_id", uint64(req.MessageID),
+					"engine", req.Engine,
+					"percent", pr.GetPercent())
+			} else {
+				w.d.warnCapabilityOnce(req.Engine, "progress")
+			}
 		}
 	}
 }

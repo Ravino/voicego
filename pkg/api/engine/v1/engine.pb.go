@@ -261,8 +261,14 @@ type EngineInfo struct {
 	// ADDITIVE MINOR (§4.4): ProtocolMinor bumps to 1.
 	DefaultVoice    string `protobuf:"bytes,9,opt,name=default_voice,json=defaultVoice,proto3" json:"default_voice,omitempty"`
 	DefaultLanguage string `protobuf:"bytes,10,opt,name=default_language,json=defaultLanguage,proto3" json:"default_language,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// v1.3 (additive minor): plugin's configured default punctuation mode for
+	// GET PUNCTUATION before an explicit SET PUNCTUATION. Canonical wire token
+	// none|some|most|all; empty = unspecified/engine default (host reports none).
+	// Old hosts ignore this field; new hosts withhold it from plugins reporting
+	// protocol_minor < 3. ADDITIVE MINOR (§4.4): ProtocolMinor bumps to 3.
+	DefaultPunctuation string `protobuf:"bytes,11,opt,name=default_punctuation,json=defaultPunctuation,proto3" json:"default_punctuation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *EngineInfo) Reset() {
@@ -365,27 +371,51 @@ func (x *EngineInfo) GetDefaultLanguage() string {
 	return ""
 }
 
+func (x *EngineInfo) GetDefaultPunctuation() string {
+	if x != nil {
+		return x.DefaultPunctuation
+	}
+	return ""
+}
+
 // Capabilities mirrors engine.EngineCaps' behavioural bits (SPEC_V2 §1.3).
-// Capability bits are advisory unless documented otherwise; unknown bits are
-// ignored (ADR-0007 §1 item 7).
+// Unknown bits are ignored (ADR-0007 §1 item 7).
+//
+// Contract v1.3 (ADR-0014 §2.2) makes bits 1..5 and 11 NORMATIVE for host
+// behavior:
+//   - supports_cancel: the host invokes the Cancel RPC only when true; false
+//     means stream-context cancellation is the sole stop mechanism.
+//   - supports_index_marks: false => the host drops Mark events (no 700).
+//   - supports_ssml: false => the host strips markup and sets ssml=false.
+//   - supports_progress: false => the host drops Progress events.
+//   - reentrant_synthesis: true is advisory until a future host engine pool;
+//     the v1.3 host still serialises Synthesize per engine (logged once).
+//   - supports_spelling: false => the host clears SynthRequest.spelling.
+//   - supports_voice_type: host delegates VoiceType resolution only when the
+//     plugin advertises protocol_minor >= 2 and this bit is true.
+//
+// Missing/nil Capabilities are treated conservatively as all bits false.
+// Bits 7, 8 and 9 remain explicitly ADVISORY per-request hints; the host
+// forwards the fields (subject to protocol minor) and engines ignore
+// unsupported values (logging once).
 type Capabilities struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	SupportsCancel bool                   `protobuf:"varint,1,opt,name=supports_cancel,json=supportsCancel,proto3" json:"supports_cancel,omitempty"` // advisory: advertises native cooperative Cancel;
-	// Cancel RPC is always callable (ADR-0007 §1 item 5)
-	SupportsIndexMarks bool        `protobuf:"varint,2,opt,name=supports_index_marks,json=supportsIndexMarks,proto3" json:"supports_index_marks,omitempty"`             // emits IndexMark events (espeak-ng: true)
-	SupportsSsml       bool        `protobuf:"varint,3,opt,name=supports_ssml,json=supportsSsml,proto3" json:"supports_ssml,omitempty"`                                 // accepts SynthRequest.ssml = true
-	SupportsProgress   bool        `protobuf:"varint,4,opt,name=supports_progress,json=supportsProgress,proto3" json:"supports_progress,omitempty"`                     // emits Progress events
-	ReentrantSynthesis bool        `protobuf:"varint,5,opt,name=reentrant_synthesis,json=reentrantSynthesis,proto3" json:"reentrant_synthesis,omitempty"`               // safe to run >1 Synthesize stream concurrently
-	SharingMode        SharingMode `protobuf:"varint,6,opt,name=sharing_mode,json=sharingMode,proto3,enum=voicego.engine.v1.SharingMode" json:"sharing_mode,omitempty"` // SHARED | PER_CLIENT (mirrors engine.SharingMode)
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	SupportsCancel     bool                   `protobuf:"varint,1,opt,name=supports_cancel,json=supportsCancel,proto3" json:"supports_cancel,omitempty"`               // normative v1.3: gate Cancel RPC invocation
+	SupportsIndexMarks bool                   `protobuf:"varint,2,opt,name=supports_index_marks,json=supportsIndexMarks,proto3" json:"supports_index_marks,omitempty"` // normative v1.3: emits IndexMark events (700)
+	SupportsSsml       bool                   `protobuf:"varint,3,opt,name=supports_ssml,json=supportsSsml,proto3" json:"supports_ssml,omitempty"`                     // normative v1.3: accepts SynthRequest.ssml = true
+	SupportsProgress   bool                   `protobuf:"varint,4,opt,name=supports_progress,json=supportsProgress,proto3" json:"supports_progress,omitempty"`         // normative v1.3: emits Progress events
+	ReentrantSynthesis bool                   `protobuf:"varint,5,opt,name=reentrant_synthesis,json=reentrantSynthesis,proto3" json:"reentrant_synthesis,omitempty"`   // advisory: safe to run >1 Synthesize concurrently;
+	// v1.3 host serialises per engine (pool deferred)
+	SharingMode SharingMode `protobuf:"varint,6,opt,name=sharing_mode,json=sharingMode,proto3,enum=voicego.engine.v1.SharingMode" json:"sharing_mode,omitempty"` // advisory/future: SHARED | PER_CLIENT
 	// v1.2 (SSIP conformance params, additive minor): ADVISORY capability bits
 	// for the per-request parameters added to SynthRequest fields 11..14. The
 	// host never gates a SET on these (SET is a session snapshot, not an engine
 	// RPC); engines may log once when asked for a value they cannot apply.
-	SupportsPunctuation  bool `protobuf:"varint,7,opt,name=supports_punctuation,json=supportsPunctuation,proto3" json:"supports_punctuation,omitempty"`        // per-request SynthRequest.punctuation
-	SupportsCapLetRecogn bool `protobuf:"varint,8,opt,name=supports_cap_let_recogn,json=supportsCapLetRecogn,proto3" json:"supports_cap_let_recogn,omitempty"` // per-request SynthRequest.cap_let_recogn
-	SupportsPitchRange   bool `protobuf:"varint,9,opt,name=supports_pitch_range,json=supportsPitchRange,proto3" json:"supports_pitch_range,omitempty"`         // per-request SynthRequest.pitch_range
-	SupportsVoiceType    bool `protobuf:"varint,10,opt,name=supports_voice_type,json=supportsVoiceType,proto3" json:"supports_voice_type,omitempty"`           // per-request SynthRequest.voice_type
-	SupportsSpelling     bool `protobuf:"varint,11,opt,name=supports_spelling,json=supportsSpelling,proto3" json:"supports_spelling,omitempty"`                // per-request SynthRequest.spelling
+	SupportsPunctuation  bool `protobuf:"varint,7,opt,name=supports_punctuation,json=supportsPunctuation,proto3" json:"supports_punctuation,omitempty"`        // advisory: per-request SynthRequest.punctuation
+	SupportsCapLetRecogn bool `protobuf:"varint,8,opt,name=supports_cap_let_recogn,json=supportsCapLetRecogn,proto3" json:"supports_cap_let_recogn,omitempty"` // advisory: per-request SynthRequest.cap_let_recogn
+	SupportsPitchRange   bool `protobuf:"varint,9,opt,name=supports_pitch_range,json=supportsPitchRange,proto3" json:"supports_pitch_range,omitempty"`         // advisory: per-request SynthRequest.pitch_range
+	SupportsVoiceType    bool `protobuf:"varint,10,opt,name=supports_voice_type,json=supportsVoiceType,proto3" json:"supports_voice_type,omitempty"`           // normative v1.3: voice_type delegation (minor >= 2)
+	SupportsSpelling     bool `protobuf:"varint,11,opt,name=supports_spelling,json=supportsSpelling,proto3" json:"supports_spelling,omitempty"`                // normative v1.3: accepts SynthRequest.spelling
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -1263,11 +1293,12 @@ func (x *Progress) GetPercent() uint32 {
 }
 
 // CancelRequest names the in-flight utterance to cooperatively cancel
-// (SPEC_V2 §2.3). Cancel is always callable (ADR-0007 §1 item 5): the host may
-// call it best-effort for any engine regardless of
-// Capabilities.supports_cancel, which is advisory and only advertises native
-// cooperative cancellation. Plugins must answer safely: accepted=false for an
-// unknown, already finished or already cancelled utterance, and never
+// (SPEC_V2 §2.3). Contract v1.3 (ADR-0014 §2.2): the host invokes Cancel RPC
+// only when Capabilities.supports_cancel is true; engines advertising false
+// rely on stream-context cancellation (always the guaranteed stop) and need
+// not implement native cancel, though Cancel remains safely callable and
+// should return accepted=false. Plugins must answer safely: accepted=false for
+// an unknown, already finished or already cancelled utterance, and never
 // interrupt a subsequent utterance.
 type CancelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1363,7 +1394,7 @@ var File_engine_proto protoreflect.FileDescriptor
 const file_engine_proto_rawDesc = "" +
 	"\n" +
 	"\fengine.proto\x12\x11voicego.engine.v1\"\a\n" +
-	"\x05Empty\"\xad\x03\n" +
+	"\x05Empty\"\xde\x03\n" +
 	"\n" +
 	"EngineInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12%\n" +
@@ -1377,7 +1408,8 @@ const file_engine_proto_rawDesc = "" +
 	"\x0edefault_format\x18\b \x01(\x0e2\x1c.voicego.engine.v1.PCMFormatR\rdefaultFormat\x12#\n" +
 	"\rdefault_voice\x18\t \x01(\tR\fdefaultVoice\x12)\n" +
 	"\x10default_language\x18\n" +
-	" \x01(\tR\x0fdefaultLanguage\"\xa8\x04\n" +
+	" \x01(\tR\x0fdefaultLanguage\x12/\n" +
+	"\x13default_punctuation\x18\v \x01(\tR\x12defaultPunctuation\"\xa8\x04\n" +
 	"\fCapabilities\x12'\n" +
 	"\x0fsupports_cancel\x18\x01 \x01(\bR\x0esupportsCancel\x120\n" +
 	"\x14supports_index_marks\x18\x02 \x01(\bR\x12supportsIndexMarks\x12#\n" +

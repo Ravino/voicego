@@ -102,24 +102,48 @@ type EngineCatalogSnapshot struct {
 	// and capability bits, projected so SPEAK-time resolution can decide
 	// whether the engine itself can resolve VOICE_TYPE. Both are zero/nil for
 	// a never-spawned lazy engine (and for fixtures that do not set them);
-	// supportsVoiceType treats that unknown state as delegated to the plugin
-	// to preserve historical behaviour.
+	// supportsVoiceType treats that unknown state conservatively as NOT
+	// delegated (ADR-0014 §2.2/§2.4) so the host applies its fallback tier on
+	// the first SPEAK until the catalog is cached.
 	ProtocolMinor uint32
 	Caps          *enginev1.Capabilities
+
+	// DefaultPunctuation is the effective engine plugin's configured default
+	// punctuation mode, projected from EngineInfo.default_punctuation (protocol
+	// MINOR 3+) as a canonical wire token none|some|most|all. Empty means
+	// unknown/unspecified (lazy uncached engine, old-minor plugin, invalid
+	// token, or plugin default empty); GET PUNCTUATION then falls back to
+	// "none" (ADR-0014 §2.5/§3.3).
+	DefaultPunctuation string
 }
 
 // supportsVoiceType reports whether the host should leave Voice empty and let
-// the plugin resolve a symbolic VOICE_TYPE itself. That requires ProtocolMinor
-// >= 2 and Capabilities.supports_voice_type; when no EngineInfo metadata is
-// known yet (lazy engine / zero fixture) it returns true so the historical
-// delegation behaviour is preserved. An older plugin or an engine that does
-// not implement voice_type returns false so the host applies its language /
-// default voice tier instead.
+// the plugin resolve a symbolic VOICE_TYPE itself. That requires advertised
+// EngineInfo metadata (ProtocolMinor >= 2 and Capabilities.supports_voice_type).
+// Unknown/lazy metadata (zero snapshot: ProtocolMinor 0, Caps nil) returns
+// false conservatively: the first SPEAK to an uncached lazy engine uses the
+// host language/default-voice tier while still forwarding VoiceType, and the
+// next SPEAK after the catalog is cached follows the advertised capability
+// (ADR-0014 §2.4). An older plugin or an engine that does not implement
+// voice_type also returns false.
 func (c EngineCatalogSnapshot) supportsVoiceType() bool {
-	if c.ProtocolMinor == 0 && c.Caps == nil {
-		return true
-	}
 	return c.ProtocolMinor >= 2 && c.GetCaps().GetSupportsVoiceType()
+}
+
+// canonicalPunctuationToken validates a punctuation token against the
+// canonical wire vocabulary (none|some|most|all). It returns the canonical
+// token and true when valid, or "" and false otherwise. Invalid tokens from a
+// buggy plugin are ignored (GET falls back to "none"); enginetest/lint catch
+// them (ADR-0014 §2.5).
+func canonicalPunctuationToken(tok string) (string, bool) {
+	if tok == "" {
+		return "", false
+	}
+	p, ok := types.ParsePunctuation(tok)
+	if !ok {
+		return "", false
+	}
+	return p.String(), true
 }
 
 // GetCaps is a nil-safe accessor for the projected capability bits.

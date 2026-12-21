@@ -1,6 +1,6 @@
 // Package enginetest is the public conformance kit for voicego engine plugins
 // (ADR-0007 §2.8.2, docs/PLUGIN_CONTRACT.md). It verifies an engine against the
-// frozen v1.2 contract using only public packages and constants: no
+// frozen v1.3 contract using only public packages and constants: no
 // voicego/internal import, no running voicegod, no audio device and no daemon.
 //
 // Three entry points:
@@ -13,16 +13,18 @@
 //	                           voicego-engine-<name> binary at path; cfg is the
 //	                           optional VOICEGO_PLUGIN_CONFIG path ("" = omit).
 //
-// Checks performed (ADR-0007 §2.8.2 and §2.11): GetInfo identity, versions,
-// capabilities and default format; ListLanguages canonical/unique BCP-47;
-// ListVoices uniqueness, naming, language membership, metadata and filter
-// consistency; default_voice/default_language membership; Validate; Synthesize
-// PCM chunk contract (known format, mono, rate > 0, frame alignment, constant
-// format per utterance, mark/progress sanity, clean EOF, at least one PCM
-// chunk); Cancel safety for unknown/finished IDs and bounded context
-// cancellation; Shutdown; and panic containment (a panic in an RPC handler is
-// recovered and reported as a failure with the RPC name instead of crashing the
-// test process).
+// Checks performed (ADR-0007 §2.8.2, §2.11; ADR-0014): GetInfo identity,
+// versions, capabilities, default format and default_punctuation canonicality;
+// ListLanguages canonical/unique BCP-47; ListVoices uniqueness, naming,
+// language membership, metadata and filter consistency;
+// default_voice/default_language membership; Validate; Synthesize PCM chunk
+// contract (known format, mono, rate > 0, frame alignment, constant format per
+// utterance, mark/progress sanity, clean EOF, at least one PCM chunk); Cancel
+// RPC safety for unknown/finished/in-flight IDs only when the engine advertises
+// supports_cancel=true, plus stream-context cancellation, bounded termination
+// and subsequent synthesis for every engine; Shutdown; and panic containment (a
+// panic in an RPC handler is recovered and reported as a failure with the RPC
+// name instead of crashing the test process).
 //
 // The kit is intended for use inside Go tests:
 //

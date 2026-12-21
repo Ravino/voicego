@@ -6,11 +6,29 @@ conformance waves). The canonical proto is
 `pkg/api/engine/v1/engine.proto`; the proto blocks below are illustrative and
 pin field numbers, types and semantics the implementation honours.
 
-**Implementation status (2026-12-20):** the engine-plugin architecture, config
+**Implementation status (2026-12-21):** the engine-plugin architecture, config
 split, supervisor lifecycle, crash policy, catalogs, stub engine and error
 model are implemented. Additional implemented changes since this spec was
 written:
 
+- **v2.4.0 release (engine reliability and contract, ADR-0014/ADR-0012):**
+  - **Protocol MAJOR 1 / MINOR 3, SDK `1.3.0`:** additive `EngineInfo.default_punctuation`
+    (field 11); capability bits are now normative host behavior (`supports_cancel`
+    gates the `Cancel` RPC; host SSML stripping, spelling clearing, index-mark/
+    progress drop, reentrant serialisation with INFO, conservative lazy
+    `supports_voice_type`); `GET PUNCTUATION` reflects the effective engine's
+    plugin default when minor ≥ 3 and canonical (else `none`); `SPEAK` rejects
+    invalid UTF-8 synchronously (`501`/`412`); SDK `CGoExecutor` panic recovery
+    and bounded stop, public `ValidateCatalog`/`CatalogIssue`, `enginetest`/CLI
+    v1.3. Details: [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) §1.2, §3.1;
+    [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md) §8b.
+  - **Recoverable DEAD (ADR-0014 §2.1):** post-READY crashes enter crash backoff
+    then a recoverable `DEAD` (quarantine → bounded exponential cooldown probes →
+    READY or terminal `DEAD`) with global `[engines]` keys `recovery_cooldown`
+    (default `10s`; `0s` disables recovery), `recovery_cooldown_max` (default
+    `5m`) and `recovery_max_attempts` (default `5`; `-1` unlimited).
+    Watchdog-healthy includes recoverable `DEAD`; only terminal `DEAD`/`EXCLUDED`
+    (all engines) withholds keepalive. Details in §5.1, §6.
 - **Engine ProtocolMinor 2 (parameter wave G2–G6, G13):** `SynthRequest` fields
   11–14 + `UtteranceKind`, `Capabilities` fields 7–11, host minor-gating and
   minor-1 `CHAR`/`KEY "space"` restoration (`docs/ENGINE_CONTRACT.md` §8b).
@@ -190,21 +208,27 @@ message EngineInfo {
   // ProtocolMinor 1 additive plugin defaults (optional; empty = unset).
   string default_voice    = 9;
   string default_language = 10;
+
+  // ProtocolMinor 3 additive default (optional; empty = unspecified/engine
+  // default): canonical "none"|"some"|"most"|"all". Host ignores this field
+  // from plugins reporting ProtocolMinor < 3.
+  string default_punctuation = 11;
 }
 
 message Capabilities {
-  bool supports_cancel        = 1; // honours Cancel(utterance_id) mid-stream
+  bool supports_cancel        = 1; // honours Cancel(utterance_id) mid-stream; false = host never calls Cancel RPC (v2.4)
   bool supports_index_marks   = 2; // emits IndexMark events (espeak-ng: true)
   bool supports_ssml          = 3; // accepts SynthRequest.ssml = true
   bool supports_progress      = 4; // emits Progress events
   bool reentrant_synthesis    = 5; // safe to run >1 Synthesize stream concurrently
   SharingMode sharing_mode    = 6; // SHARED | PER_CLIENT (mirrors engine.SharingMode)
-  // ProtocolMinor 2 additive advisory bits (host never gates SET on them):
-  bool supports_punctuation   = 7;  // applies SynthRequest.punctuation
-  bool supports_cap_let_recogn = 8; // applies SynthRequest.cap_let_recogn
-  bool supports_pitch_range   = 9;  // applies SynthRequest.pitch_range
-  bool supports_voice_type    = 10; // resolves SynthRequest.voice_type
-  bool supports_spelling      = 11; // applies SynthRequest.spelling
+  // ProtocolMinor 2 bits; normative host behavior since v2.4 for
+  // supports_voice_type (minor >= 2) and supports_spelling:
+  bool supports_punctuation   = 7;  // advisory: applies SynthRequest.punctuation (host never gates SET)
+  bool supports_cap_let_recogn = 8; // advisory: applies SynthRequest.cap_let_recogn (host never gates SET)
+  bool supports_pitch_range   = 9;  // advisory: applies SynthRequest.pitch_range (host never gates SET)
+  bool supports_voice_type    = 10; // resolves SynthRequest.voice_type; host skips its voice substitution only when minor >= 2 and true
+  bool supports_spelling      = 11; // false: host clears SynthRequest.spelling before Synthesize
 }
 
 enum SharingMode {
@@ -216,16 +240,28 @@ enum SharingMode {
 There is **no** `ParamBounds`/param-scale message in `EngineInfo`: parameter
 clamping and the wire→native mapping are entirely plugin-internal (§1.7), so the
 host never needs per-engine bounds. `EngineInfo` carries identity, protocol
-versions, capabilities, the default PCM format and (minor ≥ 1) optional
-`default_voice`/`default_language` only. **v2.2 update:** capability bits are
-advisory metadata (`PLUGIN_CONTRACT.md` §1.2 rule 7): unknown bits are ignored,
-`Cancel` is always callable regardless of `supports_cancel`, `SynthRequest.ssml`
-and the minor-2 parameters are forwarded regardless of `supports_ssml`/the
-`supports_*` bits (the plugin tolerates or ignores them), and a
-`reentrant_synthesis` declaration never forces the host to run streams
-concurrently (it may serialise per engine). The only host use of a capability
-bit is `supports_voice_type` (with minor ≥ 2) to skip host voice-name
-substitution for `VOICE_TYPE` (§8b of `docs/ENGINE_CONTRACT.md`).
+versions, capabilities, the default PCM format, (minor ≥ 1) optional
+`default_voice`/`default_language` and (minor ≥ 3) optional
+`default_punctuation`. **v2.4 update:** capability bits are normative host
+behavior (`PLUGIN_CONTRACT.md` §1.2 rule 7; `docs/ENGINE_CONTRACT.md` §8b):
+unknown bits and missing capability metadata (all false, one WARN per engine)
+take the conservative path; `supports_cancel=false` means the host never calls
+the `Cancel` RPC; `supports_ssml=false` makes the host strip markup via
+`pkg/api/ssml.Strip` and set `SynthRequest.ssml=false`; `supports_spelling=false`
+clears `SynthRequest.spelling`; `supports_index_marks=false`/
+`supports_progress=false` drop marks/progress; `reentrant_synthesis=true` is
+deferred (host still serialises via its engine gate, INFO once); lazy unknown
+`supports_voice_type` is false until the catalog is cached; and
+`supports_punctuation`/`supports_cap_let_recogn`/`supports_pitch_range` remain
+advisory per-request hints (the host never gates `SET` on them).
+
+`default_punctuation` (field 11, minor ≥ 3, canonical `none|some|most|all`
+or empty) is projected into the cached catalog only for plugins reporting
+`ProtocolMinor >= 3` with a canonical token; SSIP `GET PUNCTUATION` returns an
+explicit `SET PUNCTUATION` value (including explicit `none`) when set, else
+that projected default, else `none`. `SPEAK` forwards `Punctuation=""` until an
+explicit SET so the plugin's own TOML default applies, and `GET` never sets the
+session's explicit punctuation flag. `voicegod` never parses plugin TOML.
 
 `reentrant_synthesis = false` (e.g. vanilla espeak's process-global state) means
 the **host** must serialise `Synthesize` calls to that plugin (§3, §5). The
@@ -363,7 +399,8 @@ deadline (§2.5) so an unresponsive plugin fails fast.
 | Synthesis internal failure (engine lib returned error) | `INTERNAL` | abort utterance, log | post-admission failure for the msg id: `703 CANCELED` event on text (cause in log), `502-<id>` / `502 ERR INTERNAL` on binary framing; END not sent |
 | Bad request the engine rejects (unknown voice slipped past host validation) | `INVALID_ARGUMENT` | abort utterance, log | post-admission failure as above (`703 CANCELED` on text; `502 ERR INTERNAL` on binary; input was host-validated, so reaching here is a host bug) |
 | Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | mark crashed, trigger restart (§6) | post-admission failure as above (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary); the utterance is lost + reported |
-| Plugin marked DEAD (restart budget exhausted, §6) — SPEAK routed to it | n/a (no call made) | refuse before calling | post-admission failure for the msg id (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary framing), immediately, no hang — additive v2 code, see below |
+| Plugin marked DEAD (restart budget exhausted §6, recoverable quarantine/probe §6) — SPEAK routed to it | n/a (no call made) | refuse before calling (fast-fail during recovery; catalog retained) | post-admission failure for the msg id (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary framing), immediately, no hang — additive v2 code, see below |
+| `SPEAK` text data block is invalid UTF-8 (after `ReadData` and empty-body check) | n/a (no engine call; checked synchronously before message ID/`225`/enqueue) | reject synchronously; session stays open | canonical `501 ERR INVALID ENCODING`, legacy profile `412 ERR INVALID ENCODING` (same as `CHAR`/`KEY`/`SET LANGUAGE`) |
 | RPC deadline exceeded (engine wedged, not crashed) | `DEADLINE_EXCEEDED` | cancel stream, treat as failed synth; health-check may demote plugin (§3) | post-admission failure as above (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary) |
 | Host-initiated `Cancel`/stream-context cancel | `CANCELLED` | normal stop; emit cancel event | `703 EVENT CANCELLED` (no error) |
 | Strict PCM violation (unknown format, non-mono, zero rate, unaligned PCM, mid-utterance format/channel/rate change) | host validation failure (`dispatch.ErrInvalidPCM`, metric class `format_mismatch`; SDK rejects before the wire) | reject the chunk before touching the sink (no `701` if it is the first chunk), log | post-admission failure as above (`703 CANCELED` on text; id-carrying `502` on binary framing) |
@@ -427,11 +464,14 @@ post-admission failure — whether it maps to `502` or `503` — is delivered as
 `703 CANCELED` (see Delivery after admission above); the only synchronous `502`
 a text session sees is a pre-admission enqueue failure.
 
-**`503` vs `502` boundary + client guidance (clarification #1).** `503
-ENGINE_DEAD` is **permanent** for the session — the engine stays dead until
-`voicegod` restarts or an operator intervenes (§6); a retry will not help. `502
-ERR INTERNAL` is **transient** — a one-off synth/internal failure (or an
-in-flight loss during a not-yet-exhausted restart); a retry may succeed.
+**`503` vs `502` boundary + client guidance (clarification #1).** Since v2.4
+`503 ENGINE_DEAD` is **terminal** — the engine stays dead until `voicegod`
+restarts or an operator intervenes (§6) — while a recoverable `DEAD` (quarantine
+or probe in progress) also fast-fails SPEAK with `503`, but may recover on a
+later retry after the bounded cooldown probe succeeds. `502 ERR INTERNAL` is
+**transient** — a one-off synth/internal failure (or an in-flight loss during a
+not-yet-exhausted restart); a retry may succeed. In all cases a restart does not
+replay lost utterances.
 Client guidance: on `503`, switch to a different engine; on `502`, retry the
 same engine or fall back to another. Note that on text sessions these
 post-admission codes are delivered as `703 CANCELED`; only the pre-admission
@@ -538,20 +578,23 @@ not redundant:
    the stream down. This works for **every** plugin regardless of
    `Capabilities.supports_cancel`, because it is a gRPC/HTTP-2 transport
    primitive, not an engine feature. It is the host's guaranteed stop.
-2. **`Cancel(utterance_id)` RPC (cooperative, always callable in v2.2).** The
-   host sends a `Cancel` unary RPC naming the `utterance_id`, letting the engine
+2. **`Cancel(utterance_id)` RPC (cooperative, only when `supports_cancel=true`).**
+   When the plugin advertises `Capabilities.supports_cancel=true`, the host
+   sends a `Cancel` unary RPC naming the `utterance_id`, letting the engine
    call its native cancel (`espeak_Cancel`, etc.) promptly and flush native
    buffers — faster and cleaner than waiting for the stream teardown to
-   propagate. `Capabilities.supports_cancel` is advisory (capability reporting
-   only, not a cascade-excluded feature); the SDK/runtime tracks cancellation
-   with an attempt-unique utterance ID (`u-<client>-<msg>-<attempt>`), returns
-   `accepted=false` for unknown, finished or already-cancelled IDs, and never
-   disturbs a later utterance. The engine then closes the `Synthesize` stream
-   with `CANCELLED`. **v2.2 update:** Cancel is always callable best-effort
-   (500 ms) regardless of `supports_cancel`; on every cancel-class exit the
-   host stream context is cancelled and the fire-and-forget `Cancel` RPC for
-   that attempt's ID is dispatched alongside it, so the stop never depends on
-   the engine answering.
+   propagate. Since v2.4 the host **never calls the `Cancel` RPC** when
+   `supports_cancel=false`; stream-context cancellation is then the sole stop.
+   The SDK/runtime tracks cancellation with an attempt-unique utterance ID
+   (`u-<client>-<msg>-<attempt>`), returns `accepted=false` for unknown,
+   finished or already-cancelled IDs, and never disturbs a later utterance.
+   The engine then closes the `Synthesize` stream with `CANCELLED`.
+   **v2.4 update:** on every cancel-class exit the host stream context is
+   cancelled (the guaranteed stop) and, when `supports_cancel=true`, the
+   fire-and-forget `Cancel` RPC for that attempt's ID is dispatched alongside
+   it (500 ms), so the stop never depends on the engine answering. Every
+   plugin, regardless of the bit, must return promptly on stream-context
+   cancellation.
 
 ```proto
 message CancelRequest { string utterance_id = 1; }
@@ -562,7 +605,7 @@ message CancelResult  { bool accepted = 1; } // false if utterance_id unknown/al
 
 ```
 SSIP STOP self  ─▶ dispatcher cancels the triple's in-flight ctx
-                ─▶ send Cancel(utterance_id) (best-effort, 500 ms) concurrently
+                ─▶ if supports_cancel: send Cancel(utterance_id) (best-effort, 500 ms) concurrently
                 ─▶ cancel the Synthesize stream context (the guaranteed stop)
                 ─▶ drain/flush sink for that stream; emit SSIP 703 EVENT CANCELLED
 ```
@@ -587,9 +630,11 @@ carrying those N samples. The host emits SSIP events in stream order:
 - first PCM of an utterance → `701 EVENT BEGIN` (host-synthesised on first chunk);
 - each `IndexMark` chunk → `700 INDEX_MARK <name>` emitted to the client, ordered
   by stream position (and, for a mark co-located in a PCM chunk, after that
-  chunk's PCM is handed to the sink);
+  chunk's PCM is handed to the sink); **v2.4:** dropped (no `700`, WARN once if
+  emitted) when the plugin advertises `supports_index_marks=false`;
 - each `Progress` → host metric / optional event (no FROZEN SSIP progress code is
-  newly introduced);
+  newly introduced); **v2.4:** dropped (WARN once if emitted) when the plugin
+  advertises `supports_progress=false`;
 - stream EOF after `sink.Drain` → `702 EVENT END`.
 
 This matches the in-process `engine.AudioChunk.Mark` semantics (mark byte-offset
@@ -673,7 +718,7 @@ validation is timed are specified in §3.1 and §7.7.
          │ attempts == 5 → mark dead
          ▼
    ┌──────────┐
-   │   DEAD   │  (critical log; SPEAK → post-admission failure: 503 binary / 703 text; other engines keep serving)
+   │   DEAD   │  (critical log; SPEAK → 503 binary / 703 text fast-fail; recoverable quarantine/probe in v2.4; other engines keep serving)
    └──────────┘
 ```
 
@@ -686,7 +731,7 @@ validation is timed are specified in §3.1 and §7.7.
 | BUSY | ≥1 in-flight `Synthesize` (or, for `reentrant=false`, exactly 1) | Synthesize start | → READY (done); → CRASHED (lost mid-stream) |
 | CRASHED | connection lost / process exit / panic | go-plugin reports exit | → RESTARTING (attempts<5); → DEAD (attempts==5) |
 | RESTARTING | waiting out backoff, then relaunch | crash with budget left | → HANDSHAKING (relaunch) |
-| DEAD | restart budget exhausted | 5th failed restart | terminal until operator restart / SIGHUP-equivalent (none in v2; restart voicegod) |
+| DEAD | restart budget exhausted; v2.4: recoverable (quarantine → bounded cooldown probes → READY) until the recovery attempt budget is exhausted, or immediately terminal when `recovery_cooldown = "0s"` | 5th failed restart | → READY (successful probe); → terminal DEAD (recovery budget exhausted; until operator restart / voicegod restart) |
 | EXCLUDED | validation/handshake rejected it | boot (eager) OR first-spawn (lazy), §4.4/§7 | terminal for this process life |
 
 Note: EXCLUDED is no longer boot-only — a **lazy** engine can be excluded at its
@@ -878,8 +923,8 @@ Two version axes, both negotiated at handshake:
      (host ignores fields it does not know — proto3 default); an older plugin
      talking to a newer host is fine (host detects absent capabilities via
      `Capabilities`/`protocol_minor` and degrades).
-   - **v2.2 update:** the frozen current contract is MAJOR 1, MINOR 2; the SDK
-     reports `sdk_version = "1.2.0"`. `Adapt` stamps
+   - **v2.4 update:** the frozen current contract is MAJOR 1, MINOR 3; the SDK
+     reports `sdk_version = "1.3.0"`. `Adapt` stamps
      `protocol_version`/`protocol_minor`/`sdk_version` only when left zero. Raw
      plugins advertising `protocol_version=0`/`protocol_minor=0` are treated as
      protocol 1.0/minor 0. Within MAJOR 1 changes are additive-only; a future
@@ -894,7 +939,7 @@ Two version axes, both negotiated at handshake:
 | MAJOR differs | **fail-loud per plugin**: EXCLUDED at boot, critical log naming expected vs got. Other engines load. Never silently exec. |
 | MINOR: plugin newer than host | **graceful**: host uses min(minor); ignores unknown fields. Plugin SHOULD gate newer-minor features behind effective-minor. |
 | MINOR: plugin older than host | **graceful-degraded**: host disables features above plugin's minor; logs at info which features are unavailable for that engine. |
-| Capability bit absent (e.g. `supports_cancel=false`, `supports_ssml=false`) | advisory only (ADR-0007 §2.3): unknown bits are ignored; `Cancel` is still called best-effort and stream-context cancel is always used (§2.3); `SynthRequest.ssml` and requested parameter fields are still forwarded and the plugin tolerates/ignores them; no failure. |
+| Capability bit absent or false (e.g. `supports_cancel=false`, `supports_ssml=false`) | **normative host degradation since v2.4** (ADR-0014 §2.2; `PLUGIN_CONTRACT.md` §1.2 rule 7): unknown bits and missing capability metadata (all false, WARN once) are treated conservatively; `Cancel` RPC is never called when `supports_cancel=false` (stream-context cancel always used, §2.3); `supports_ssml=false` strips markup host-side (`pkg/api/ssml.Strip`) and sets `ssml=false`; `supports_spelling=false` clears `SynthRequest.spelling`; unadvertised index marks/progress are dropped; `reentrant_synthesis=true` is still serialised (INFO once); lazy unknown `supports_voice_type` is false until the catalog is cached; `supports_punctuation`/`cap_let_recogn`/`pitch_range` remain advisory per-request hints. No failure. |
 
 A MAJOR mismatch is per-plugin fail-loud, NOT process-fatal — a screen reader
 must not be bricked because one engine binary is stale. This matches the crash
@@ -913,10 +958,13 @@ but the contract is language-agnostic (any gRPC implementation can speak it);
 that is an explicit non-goal to *exercise* in v2 but the contract does not
 preclude it.
 
-**v2.2 update:** SDK `Version = "1.2.0"`. Only the public boundary packages
-(`pkg/api/engine/v1`, `pkg/sdk/engine`, `pkg/sdk/engine/enginetest`,
-`pkg/api/types`) are supported for third-party engines — no
-`voicego/internal/...`. Out-of-tree engines are built as a nested module with
+**v2.4 update:** SDK `Version = "1.3.0"` (v2.2 shipped `"1.2.0"`). Only the
+public boundary packages (`pkg/api/engine/v1`, `pkg/sdk/engine`,
+`pkg/sdk/engine/enginetest`, `pkg/api/types`, and `pkg/api/ssml` since v2.4)
+are supported for third-party engines — no `voicego/internal/...`. SDK 1.3
+adds `CGoExecutor` panic recovery/`StopContext`/bounded stop and public
+`ValidateCatalog`/`CatalogIssue`; `enginetest` validates
+`default_punctuation` and gates `Cancel` RPC checks on `supports_cancel`. Out-of-tree engines are built as a nested module with
 `require voicego v0.0.0` + `replace voicego => ../..` (or a `go.work`). The
 conformance kit (`enginetest.CheckEngine`/`CheckBinary`) and `voicego-plugin`
 CLI (`init`/`check`) are the supported authoring/testing path; see
@@ -1044,6 +1092,10 @@ output_module = "alsa"
 [engines]
 # Optional: prepends the default search order (§4.1, D-V2-2).
 plugin_dir = "/usr/libexec/voicego"
+# v2.4 recovery policy (keys must precede the first [[engines.engine]] block):
+recovery_cooldown      = "10s"   # 0s disables recovery (v2.3 terminal DEAD); range 0s..24h
+recovery_cooldown_max  = "5m"    # exponential cooldown cap; range 1s..24h, >= recovery_cooldown
+recovery_max_attempts  = 5       # -1 = unlimited; 1..1000; 0 rejected
 
 [[engines.engine]]
 name     = "espeak-ng"
@@ -1080,6 +1132,22 @@ set voicegod understands per engine):
 | `config` | optional path to the plugin's OWN config file. voicegod passes a non-empty path to the plugin via `VOICEGO_PLUGIN_CONFIG` (§4.6), **never parses it**, and when set checks only that it is a readable regular file. Omitted/empty means no config env and the plugin supplies its defaults. |
 | `validate` | `"warn"` (default) or `"strict"`. **v2.2 update:** both are wired. `warn` excludes a failing engine and continues; `strict` makes eager boot failures (including missing binaries) fatal at boot, while a lazy first-spawn failure logs ERROR and fails that SPEAK without taking the daemon down. Lazy specs are checked for binary discovery at boot (missing binary is fatal under strict); enabled entries' non-empty `config` paths are checked for readability by root-config validation regardless of policy. Zero available engines is always fatal. |
 | `output_module` | optional sink override (v2.3): a loaded `[[include.output]]` sink name or `"auto"` (fixed order `pipewire -> alsa -> jack2 -> null` among loaded sinks). Empty inherits `[defaults].output_module`. Validated for all entries (including disabled ones); the value lives in the root config because voicegod never opens the plugin's own TOML. Per-request sink precedence is internal request pin > this engine override > `[defaults].output_module`. |
+
+Global `[engines]` keys (v2.4, ADR-0014 §2.1; strict schema — unknown keys
+rejected, keys must appear before the first `[[engines.engine]]` block):
+
+| Key | Default | Range / semantics |
+|---|---|---|
+| `recovery_cooldown` | `10s` | `0s..24h`. Base delay before the first recovery probe of a recoverable `DEAD`. `0s` disables recovery entirely: `DEAD` becomes terminal immediately (v2.3 behaviour). Empty/malformed durations are config errors. |
+| `recovery_cooldown_max` | `5m` | `1s..24h`; must be `>= recovery_cooldown` when recovery is enabled. Caps the exponential cooldown `min(base*2^n, max)` across recovery attempts. |
+| `recovery_max_attempts` | `5` | `-1` (unlimited) or `1..1000`; `0` is rejected. Number of recovery probes before `DEAD` becomes terminal. |
+
+With defaults, probe deadlines fall at roughly 10, 30, 70, 150 and 310 s after
+`DEAD` (after the crash-backoff attempts), then terminal. A successful probe
+returns the engine to READY without resetting the crash or recovery attempt
+counters until it stays READY for 60 s (`StableResetAfter`), which resets both;
+so repeatedly unstable recoveries still reach terminal `DEAD`. Initial spawn
+failure remains `EXCLUDED` and is never retried.
 
 The cascade policy defaults to **warn-and-exclude** (D-V2-3, §12): a plugin
 that fails `Validate`/handshake is excluded + logged, the rest serve —
@@ -1185,11 +1253,36 @@ Preserves SPEC §7.4 intent over the plugin boundary:
   `HealthInterval`/`HealthPingTimeout` (default 1 s); a bounded `Kill`
   escalates to a process-group `SIGKILL` after `KillTimeout` (default 3 s);
   children run with `Pdeathsig=SIGKILL`, `Setpgid`, and a sanitized env.
-- **Mark dead:** after the 5th failed restart, the plugin → DEAD: a **critical**
-  slog line (`engine=<name> state=dead attempts=5 last_err=...`), and the engine
-  is removed from the live routing set (but kept in the catalog, §7.6).
-  **Other engines keep serving** — the screen reader does not go silent because
-  one engine crash-loops.
+- **Mark dead:** after the 5th failed restart, the plugin → public state `DEAD`:
+  a **critical** slog line (`engine=<name> state=dead attempts=5 last_err=...`),
+  and the engine is removed from the live routing set (but kept in the catalog,
+  §7.6). **Other engines keep serving** — the screen reader does not go silent
+  because one engine crash-loops.
+- **v2.4 recovery/quarantine (ADR-0014 §2.1):** since v2.4 a post-READY `DEAD`
+  is recoverable when `[engines].recovery_cooldown > 0s` and the recovery
+  attempt budget is not exhausted. Public state stays `DEAD` throughout
+  quarantine/probe (SPEAK fast-fails with `503`/`703`, last-known catalog
+  retained). Internal phases are `recoveryNone`, `Quarantined` (cooldown timer
+  armed), `Probing` (timer-owned spawn/handshake only; request-triggered spawns
+  never probe), and `Terminal`. A failed probe kills/cleans the child with a
+  bounded kill (no Shutdown RPC in the probe path), increments the recovery
+  attempt counter, and re-quarantines with exponential delay `min(base*2^n, max)`
+  or becomes terminal when the budget is exhausted (`recovery_max_attempts`,
+  `-1` = unlimited). A successful probe starts the health watcher and stable
+  timer, returns to READY, and logs `engine recovered` (`dead_for_ms`); both
+  crash and recovery counters reset only after 60 s stable READY, so unstable
+  recoveries eventually reach terminal `DEAD`. `recovery_cooldown = 0s`
+  disables recovery (`Terminal` immediately = v2.3 behavior). Initial spawn
+  failure is `EXCLUDED` and never retried.
+- **Watchdog-healthy (v2.4):** the supervisor reports healthy when any engine
+  is READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, a lazy engine is still
+  REGISTERED, or an engine is `DEAD` with recovery still possible
+  (`deadRecoverable=true`). All engines terminal `DEAD`/`EXCLUDED` (or zero
+  engines / closed supervisor) withholds the systemd keepalive, so systemd
+  restarts the daemon after `WatchdogSec`; `recovery_max_attempts = -1`
+  (unlimited) keeps recoverable health forever and disables this escalation.
+  Shutdown stops recovery timers, bounds in-flight probe cleanup (cancel/fence/
+  kill, fenced late children killed), and clears dead/pending gauges.
 - **In-flight loss:** a crash mid-`Synthesize` loses that utterance. The host
   reports it as a post-admission failure for the message (§1.6: `703 CANCELED`
   on text sessions, id-carrying `502-<id>` / `502 ERR INTERNAL` on
@@ -1200,21 +1293,25 @@ Preserves SPEC §7.4 intent over the plugin boundary:
 - **SPEAK to a dead engine:** refused before any gRPC call → immediate
   post-admission `503 ERR ENGINE_DEAD` delivery (§1.6, the additive v2 code,
   D-V2-5: `703 CANCELED` on text, id-carrying `503-<id>` / `503 ERR
-  ENGINE_DEAD` on binary framing), never a hang. This is the one case that
-  earns the dedicated code rather than `502`; a `SET OUTPUT_MODULE
-  <dead-engine>` still returns `216 OK` at SET time (FROZEN) and the failure
-  surfaces at the subsequent SPEAK. The dead engine stays in the catalog marked
-  dead (§7.6, D-V2-5).
-- **Recovery paths (clarification #3):** DEAD is terminal for the running
-  `voicegod` — there is **no automatic** un-dead in v2 (after the 5 attempts we
-  do not retry indefinitely; rationale: protect against crash loops and give the
-  operator visibility into a persistently-broken engine rather than thrashing).
-  Three remediation paths:
+  ENGINE_DEAD` on binary framing), never a hang. Since v2.4 this also applies
+  while a recoverable engine is quarantined/probing (fast-fail), and never
+  waits for the recovery timer. This is the one case that earns the dedicated
+  code rather than `502`; a `SET OUTPUT_MODULE <dead-engine>` still returns
+  `216 OK` at SET time (FROZEN) and the failure surfaces at the subsequent
+  SPEAK. The dead engine stays in the catalog with its last-known catalog
+  (§7.6, D-V2-5); a successful recovery replaces it atomically.
+- **Recovery paths (clarification #3; v2.4 update):** terminal `DEAD` is
+  terminal for the running `voicegod` (no automatic un-dead after the recovery
+  budget is exhausted; `recovery_max_attempts = -1` removes that limit).
+  Remediation paths:
+  - **Automatic (v2.4):** bounded exponential recovery probes per ADR-0014
+    §2.1 and the `[engines]` recovery keys above (`recovery_cooldown`,
+    `recovery_cooldown_max`, `recovery_max_attempts`), stopped at terminal
+    `DEAD` or when `recovery_cooldown = "0s"`.
   - **Manual:** a future `X-COMMAND ENGINE_RESTART <name>` admin verb — **deferred
     post-v2** (not in this scope).
   - **`voicegod` restart:** all engines re-load on boot (eager) / re-register
     (lazy); the cleanest reset.
-  - **Automatic:** none — by design.
 
 ---
 
@@ -1334,7 +1431,11 @@ set does not change — §1.2). Therefore:
   the generic `502` — the additive v2 wire signal that distinguishes
   "permanently dead module" from a transient internal error, delivered as a
   post-admission failure (`703 CANCELED` on text sessions, id-carrying `503` on
-  binary-framing sessions).
+  binary-framing sessions). Since v2.4 the same last-known catalog is retained
+  during recovery quarantine/probing and replaced atomically on successful
+  recovery; `EngineInfo.default_punctuation` (minor ≥ 3, canonical) is
+  projected into this cached snapshot for SSIP `GET PUNCTUATION` default
+  (§1.3).
 
 ### 7.7 Lazy engine in the catalog (before first spawn)
 

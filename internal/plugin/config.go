@@ -88,6 +88,28 @@ type Config struct {
 	// window keeps consuming the remaining budget.
 	StableResetAfter time.Duration
 
+	// DisableRecovery restores the v2.3 terminal-DEAD behavior (equivalent to
+	// recovery_cooldown = "0s"): no recovery probes are scheduled after DEAD.
+	// Existing tests that pin terminal DEAD set this; production leaves it
+	// false.
+	DisableRecovery bool
+
+	// RecoveryCooldown is the base delay after entering DEAD and after a failed
+	// recovery probe (ADR-0014 §2.1). Zero selects the default 10s when recovery
+	// is enabled. Recovery probes use bounded exponential backoff up to
+	// RecoveryCooldownMax.
+	RecoveryCooldown time.Duration
+
+	// RecoveryCooldownMax caps the exponential recovery cooldown. Zero selects
+	// the default 5m; a value below RecoveryCooldown is defensively clamped to
+	// RecoveryCooldown.
+	RecoveryCooldownMax time.Duration
+
+	// RecoveryMaxAttempts is the maximum number of recovery probes per unstable
+	// episode (no stable READY window). Zero selects the default 5; -1 means
+	// unlimited (still rate-limited by RecoveryCooldownMax).
+	RecoveryMaxAttempts int
+
 	// RuntimeBase overrides the base directory under which the go-plugin
 	// socket runtime directory (<RuntimeBase>/plugins, 0700) is created.
 	// Empty selects $XDG_RUNTIME_DIR/voicego (when usable) else
@@ -133,7 +155,75 @@ func (c Config) withDefaults() Config {
 	if c.StableResetAfter <= 0 {
 		c.StableResetAfter = defaultStableResetAfter
 	}
+	if !c.DisableRecovery {
+		if c.RecoveryCooldown <= 0 {
+			c.RecoveryCooldown = defaultRecoveryCooldown
+		}
+		if c.RecoveryCooldownMax <= 0 {
+			c.RecoveryCooldownMax = defaultRecoveryCooldownMax
+		}
+		if c.RecoveryCooldownMax < c.RecoveryCooldown {
+			c.RecoveryCooldownMax = c.RecoveryCooldown
+		}
+		if c.RecoveryMaxAttempts == 0 {
+			c.RecoveryMaxAttempts = defaultRecoveryMaxAttempts
+		}
+	}
 	return c
+}
+
+// Recovery defaults for an enabled recovery policy (ADR-0014 §2.1).
+const (
+	defaultRecoveryCooldown    = 10 * time.Second
+	defaultRecoveryCooldownMax = 5 * time.Minute
+	defaultRecoveryMaxAttempts = 5
+)
+
+// recoveryEnabled reports whether automatic post-DEAD recovery is enabled.
+func (c Config) recoveryEnabled() bool {
+	return !c.DisableRecovery && c.recoveryCooldown() > 0
+}
+
+// recoveryCooldown returns the effective base cooldown. It applies the default
+// when Config was built without withDefaults and 0 means disabled only via
+// DisableRecovery.
+func (c Config) recoveryCooldown() time.Duration {
+	if c.DisableRecovery {
+		return 0
+	}
+	if c.RecoveryCooldown <= 0 {
+		return defaultRecoveryCooldown
+	}
+	return c.RecoveryCooldown
+}
+
+// recoveryCooldownMax returns the effective cooldown cap, defensively clamped to
+// at least the base cooldown.
+func (c Config) recoveryCooldownMax() time.Duration {
+	base := c.recoveryCooldown()
+	max := c.RecoveryCooldownMax
+	if max <= 0 {
+		max = defaultRecoveryCooldownMax
+	}
+	if max < base {
+		max = base
+	}
+	return max
+}
+
+// recoveryMaxAttempts returns the effective probe budget; -1 means unlimited.
+func (c Config) recoveryMaxAttempts() int {
+	if c.DisableRecovery {
+		return 0
+	}
+	v := c.RecoveryMaxAttempts
+	if v == 0 {
+		return defaultRecoveryMaxAttempts
+	}
+	if v < 0 {
+		return -1
+	}
+	return v
 }
 
 // defaultStableResetAfter is the stability window after a successful respawn

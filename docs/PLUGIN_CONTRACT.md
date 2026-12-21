@@ -1,11 +1,14 @@
-# VoiceGo Engine Plugin Contract (v1.2)
+# VoiceGo Engine Plugin Contract (v1.3)
 
 This is the **normative public contract** for third-party VoiceGo engine
 plugins (`voicego-engine-<name>` binaries). It freezes engine protocol
-**MAJOR 1, MINOR 2** for the v2.2 line; v2.3 keeps the same protocol/SDK
-contract (no engine RPC or field changes) and ships the developer CLI, plugin
-docs, example sources and a source snapshot in release artifacts. The contract
-defines what a plugin may rely on and what the host guarantees.
+**MAJOR 1, MINOR 3** and SDK **1.3.0** for the v2.4 line. MINOR 3 is additive
+over MINOR 2 (v2.2/v2.3): it adds one `EngineInfo` field
+(`default_punctuation`) and makes the existing capability bits normative for
+host behavior; no RPC or request field is added or removed. v2.3 kept the
+MINOR 2 contract and shipped the developer CLI, plugin docs, example sources
+and a source snapshot in release artifacts. The contract defines what a plugin
+may rely on and what the host guarantees.
 
 Normative sources, in precedence order:
 
@@ -24,7 +27,7 @@ The Go SDK (`pkg/sdk/engine`) implements this contract; see
 
 ## 1. Contract identity and versioning
 
-### 1.1 Frozen identities (v2.2 / protocol 1.2)
+### 1.1 Frozen identities (v2.4 / protocol 1.3)
 
 | Item | Value |
 |---|---|
@@ -33,10 +36,11 @@ The Go SDK (`pkg/sdk/engine`) implements this contract; see
 | Dispense key (`PluginName`) | `"engine"` |
 | Magic cookie | key `VOICEGO_ENGINE_PLUGIN`, value `voicego-engine-v1-9f3c7a21` |
 | Proto package | `voicego.engine.v1` (`pkg/api/engine/v1`) |
-| Required RPCs | `GetInfo`, `ListLanguages`, `ListVoices`, `Validate`, `Synthesize`, `Cancel`, `Shutdown` |
-| SDK semver | `pkg/sdk/engine.Version == "1.2.0"` |
+| Required RPCs | `GetInfo`, `ListLanguages`, `ListVoices`, `Validate`, `Synthesize`, `Cancel`, `Shutdown` (the host invokes `Cancel` only when `supports_cancel=true`, §1.2 rule 5) |
+| SDK semver | `pkg/sdk/engine.Version == "1.3.0"` |
 
-No RPC is added or removed in MINOR 2. Normal releases do not bump
+No RPC is added or removed in MINOR 3 (`protocol_minor = 3`,
+`protocol_version = 1` unchanged). Normal releases do not bump
 `ProtocolMinor` opportunistically: a new minor requires an ADR or explicit
 amendment plus tests proving the host withholds new fields from plugins at an
 older minor. Any removal/rename/repurposing of a field, RPC, enum value,
@@ -51,23 +55,25 @@ Effective minor is `min(host_minor, plugin_minor)`:
 
 | Host | Plugin | Behaviour |
 |---|---|---|
-| 1.2 | 1.0 / 1.1 | Supported. Host withholds fields added after the plugin's minor. Minor-2 request fields 11–14 are withheld for minor < 2; `CHAR`/`KEY` `"space"` is restored to the literal `space` token. An explicitly requested unavailable value logs one WARN per `(engine, feature)`. |
-| 1.2 | 1.2 | Full v1.2 contract. |
-| 1.2 | 1.3+ (future) | Supported at effective minor 1.2 **provided the plugin obeys the additive rule**: the host ignores unknown fields/enum values/capability bits; the plugin tolerates missing fields above 1.2 and must not require the host to speak its newer minor. The host logs one INFO line when plugin minor > host minor. |
+| 1.3 | 1.0 / 1.1 | Supported. Host withholds fields added after the plugin's minor. Minor-2 request fields 11–14 are withheld for minor < 2; `CHAR`/`KEY` `"space"` is restored to the literal `space` token; `EngineInfo.default_punctuation` (field 11) is ignored from minor < 3 plugins. An explicitly requested unavailable value logs one WARN per `(engine, feature)`. |
+| 1.3 | 1.2 | Supported. Host withholds/ignores `default_punctuation` (minor < 3) and honours the plugin's capability bits normatively (rule 7). |
+| 1.3 | 1.3 | Full v2.4 contract. |
+| 1.3 | 1.4+ (future) | Supported at effective minor 1.3 **provided the plugin obeys the additive rule**: the host ignores unknown fields/enum values/capability bits; the plugin tolerates missing fields above 1.3 and must not require the host to speak its newer minor. The host logs one INFO line when plugin minor > host minor. |
 | Any | MAJOR != 1 (except raw 0/0 below) | Fail-loud per engine: go-plugin rejects the handshake before any RPC; the `EngineInfo.protocol_version` check is defense in depth. Engine is EXCLUDED under `warn` or boot-fatal under `strict` for eager engines (§2.2). |
 
 Rules for both sides:
 
 1. **Additive only within MAJOR 1.** New fields are optional with zero-value
    semantics equal to the old behaviour; new enum values are ignorable by older
-   readers; new capability bits are advisory; existing field numbers, names,
-   types and meanings never change. A field the host *must* send for a plugin
-   to function is a MAJOR change, not a minor.
+   readers; new capability bits default to the conservative (unsupported)
+   behaviour defined in rule 7; existing field numbers, names, types and
+   meanings never change. A field the host *must* send for a plugin to function
+   is a MAJOR change, not a minor.
 2. **The host never sends fields the plugin's effective minor cannot
    understand** (today this covers `SynthRequest` fields 11–14 and any future
    additive request field).
 3. **Report `protocol_version = 1` and a truthful `protocol_minor`.** The SDK's
-   `Adapt` stamps `1` and `2` only when the author leaves them zero; overriding
+   `Adapt` stamps `1` and `3` only when the author leaves them zero; overriding
    them explicitly is the author's responsibility. A raw gRPC plugin that omits
    both fields (0/0) is treated as protocol 1.0 (minor 0) — degraded, not
    rejected — so hand-written minimal plugins still work; conformance tooling
@@ -81,29 +87,51 @@ Rules for both sides:
    `plugin_version` is the plugin binary's semver string; `library_version` is
    free-form; `sdk_version` is diagnostic only (empty is valid for raw
    plugins; a non-semver value logs one WARN and is never rejected).
-5. **`Cancel` is always callable.** The host issues `Cancel(utterance_id)`
-   best-effort for every engine (500 ms timeout, fire-and-forget), regardless
-   of `supports_cancel`. `Capabilities.supports_cancel` advertises native
-   cooperative cancellation; it does not gate the RPC. Every plugin MUST answer
-   `Cancel` safely: `accepted=false` for an unknown, finished or already
-   cancelled utterance; never interrupt a subsequent utterance (generation
-   guard). Stream-context cancellation remains the guaranteed stop mechanism
-   (§3.5).
-6. **Utterance IDs are opaque host strings.** v2.2 generates
+   `default_punctuation` (minor ≥ 3) is the plugin's configured default
+   punctuation mode: canonical `none|some|most|all`, or empty for
+   unspecified/engine default. The host ignores it from minor < 3 plugins and
+   never infers it from the plugin's TOML (§3.1).
+5. **`Cancel` RPC is gated by `supports_cancel`.** When
+   `Capabilities.supports_cancel = true` the host issues `Cancel(utterance_id)`
+   best-effort (500 ms timeout, fire-and-forget) on STOP/CANCEL, pre-begin
+   pause-abort and stream failure/wedge before releasing the engine gate. When
+   `supports_cancel = false` the host **never calls the `Cancel` RPC**; it
+   relies solely on stream-context cancellation (the guaranteed stop, §3.3).
+   `Cancel` remains a required RPC in the service definition; a plugin that
+   advertises `true` MUST answer it safely: `accepted=false` for an unknown,
+   finished or already cancelled utterance; never interrupt a subsequent
+   utterance (generation guard). Every plugin, regardless of the bit, MUST
+   react to stream-context cancellation promptly (§3.3).
+6. **Utterance IDs are opaque host strings.** The host generates
    attempt-unique IDs `u-<client>-<msg>-<attempt>`; the same ID is used for the
    `Synthesize` call and its matching `Cancel`. Plugins must not parse the ID
    format or assume reuse across attempts.
-7. **Capability bits are advisory unless stated otherwise.** Unknown bits are
-   ignored. `reentrant_synthesis` and `sharing_mode` are declarations for future
-   scheduling; the host may serialise `Synthesize` per engine today, so a
-   non-reentrant plugin is safe and a reentrant plugin must not assume
-   concurrency. `supports_index_marks`, `supports_ssml`, `supports_progress`
-   and the minor-2 support bits describe what the engine actually honours; the
-   host does not gate `SET` on them (it forwards requested values and the
-   plugin clamps/ignores). The host forwards `SynthRequest.ssml` from the
-   session `SSML_MODE` setting regardless of the bit; a plugin that advertises
-   `supports_ssml=false` should tolerate `ssml=true` by treating the text as
-   plain text (or stripping markup) instead of failing.
+7. **Capability bits are normative host behavior.** Unknown bits are ignored.
+   After `EnsureReady`, the host snapshots the cached catalog's capability bits
+   for the segment; missing catalog/capability info means all bits false
+   (conservative, one WARN per engine). No gRPC call is added on the hot path;
+   respawned engines supply fresh caps on the next segment. The bits mean:
+
+   | Capability bit | Host behavior in v2.4 |
+   |---|---|
+   | `supports_cancel` | `true`: fire-and-forget `Cancel` RPC as in v1.2. `false`: **no `Cancel` RPC**; stream-context cancellation + gate release only. |
+   | `supports_ssml` | `false`: the host strips markup (`pkg/api/ssml.Strip`: tags/comments/CDATA/DOCTYPE/PIs removed, XML entities decoded, C0 except `\t\n\r` and DEL removed, bare `<`/`&` and other text kept, may return empty) and sets `SynthRequest.ssml=false`; one WARN per engine when SSML was enabled. `true`: forwarded unchanged. `CHAR`/`KEY`/`SOUND_ICON` already force plain text. |
+   | `supports_index_marks` | `false`: host drops `IndexMark` events (no SSIP `700`) even if emitted; one WARN per engine if an unadvertised mark arrives. `true`: unchanged `700` ordering after PCM handoff. |
+   | `supports_progress` | `false`: host drops `Progress` events; one WARN per engine if emitted. `true`: host-side only (no SSIP progress code exists, no warning). |
+   | `supports_spelling` | `false`: host clears `SynthRequest.spelling=false` before `Synthesize`; `SET`/`GET SPELLING` session state is unchanged; one WARN per engine when a client requested spelling. `true`: forwarded unchanged. |
+   | `reentrant_synthesis` | **deferred concurrency**: the host still serialises `Synthesize` per engine through `engineGate` and logs one INFO per engine when `true`. Contract meaning: safe if the host runs concurrently; the v2.4 host chooses one call at a time. `false`: unchanged. |
+   | `supports_voice_type` | The session delegates `VOICE_TYPE` resolution to the plugin only when the cached catalog has `protocol_minor >= 2 && supports_voice_type`; unknown/lazy-uncached metadata (zero snapshot) is **false** (conservative). The first SPEAK to an uncached lazy engine therefore uses the host language/default-voice fallback (still forwarding `voice_type`); later SPEAKs use the advertised bit. |
+   | `supports_punctuation`, `supports_cap_let_recogn`, `supports_pitch_range` | Explicitly **advisory per-request hints**: the host forwards the fields (subject to minor ≥ 2/wire compatibility); engines ignore unsupported values and log once. |
+   | `sharing_mode` | Advisory/future; the host serialises one stream per engine, compatible with both values. |
+
+   **v2.4 migration note.** The normative change affects plugins that
+   advertised `supports_cancel=false` (the host no longer calls `Cancel`; rely
+   on stream-context cancellation) and plugins that advertised
+   `supports_ssml`/`supports_spelling`/`supports_index_marks`/
+   `supports_progress=false` (the host now strips/clears/drops before the
+   call; a plugin-side sanitizer such as piper's remains safe as
+   belt-and-braces). Reentrant engines remain serialised (documented
+   limitation, not silently ignored).
 
 ### 1.3 SDK semver and public API boundary
 
@@ -164,6 +192,9 @@ Rules:
 ```toml
 [engines]
 plugin_dir = "/opt/voicego/plugins"   # optional; empty = default search path
+recovery_cooldown = "10s"             # 0s disables recovery (v2.3 terminal DEAD)
+recovery_cooldown_max = "5m"          # exponential cooldown cap
+recovery_max_attempts = 5             # -1 = unlimited; 0 rejected
 
 [[engines.engine]]
 name     = "hello"
@@ -176,6 +207,21 @@ validate = "warn"                     # "warn" (default) | "strict"
 - `plugin_dir` is optional. A config with zero enabled entries is rejected;
   a config where no enabled engine is discoverable is fatal at boot (zero-engine
   rule).
+- **Recovery policy (v2.4, global `[engines]` keys).** Keys must appear before
+  the first `[[engines.engine]]` block. `recovery_cooldown` (default `10s`,
+  range `0s..24h`; `0s` disables recovery and restores terminal `DEAD` after
+  the crash budget); `recovery_cooldown_max` (default `5m`, range `1s..24h`,
+  `>= recovery_cooldown` when enabled; caps the exponential cooldown); and
+  `recovery_max_attempts` (default `5`, `-1` unlimited or `1..1000`, `0`
+  rejected). Defaults give probe deadlines of roughly 10, 30, 70, 150 and
+  310 s after `DEAD` (after the 1/2/4/8/16 s crash backoff, max 5 crash
+  attempts). While `DEAD` is recoverable the public state stays `DEAD`
+  (SPEAK gets `503 ERR ENGINE_DEAD`/`703` fast, catalog retained); a
+  successful probe returns to READY without resetting the crash or recovery
+  budgets until the engine stays READY for 60 s (`stableResetAfter`), so five
+  unstable probes reach terminal `DEAD`. Only post-READY failures enter
+  recovery: an initial spawn failure stays `EXCLUDED` and is never retried.
+  Shutdown stops the recovery timer and bounds any in-flight probe kill.
 - `config` is optional. When non-empty the host validates that it is a readable
   regular file and passes its path in `VOICEGO_PLUGIN_CONFIG`; when empty the
   host omits `VOICEGO_PLUGIN_CONFIG` and the plugin uses built-in defaults (or
@@ -295,9 +341,10 @@ ERROR-level findings:
   ERROR under `strict`, WARN under `warn` (warn-excluded engines still lint
   clean, preserving portable all-engines-enabled configs);
 - discovered-but-unconfigured binary (WARN with config snippet); cross-dir
-  shadow (WARN); catalog contract violations (empty/duplicate voice names,
-  malformed/duplicate language tags, voice language not in `ListLanguages`) —
-  WARN.
+  shadow (WARN); catalog contract violations from the shared public
+  `ValidateCatalog` (empty/duplicate voice names, malformed/duplicate language
+  tags, voice language not in `ListLanguages`, bad gender/variant, non-canonical
+  `default_punctuation`) — WARN.
 
 ---
 
@@ -309,8 +356,17 @@ ERROR-level findings:
   static post-handshake. A plugin must not change its catalog without a
   respawn/re-handshake.
 - `GetInfo` returns identity, versions, `Capabilities`, `default_format`,
-  and (minor ≥ 1) optional `default_voice`/`default_language`.
-  `default_format` must be `PCM_S16LE` or `PCM_F32LE` (unknown is rejected).
+  (minor ≥ 1) optional `default_voice`/`default_language`, and (minor ≥ 3)
+  optional `default_punctuation` (canonical `none|some|most|all`; empty =
+  unspecified/engine default). `default_format` must be `PCM_S16LE` or
+  `PCM_F32LE` (unknown is rejected). The host exposes
+  `default_punctuation` to SSIP `GET PUNCTUATION` only when the plugin reports
+  `protocol_minor >= 3` and the token is canonical; otherwise (including lazy
+  uncached engines and minor < 3 plugins) `GET PUNCTUATION` returns `none`
+  until an explicit `SET PUNCTUATION`. `SPEAK` still forwards
+  `Punctuation=""` until an explicit SET so the plugin's own TOML default is
+  applied once by the plugin; `GET` never marks the session punctuation as
+  explicitly set. `voicegod` never parses the plugin's TOML for this.
 - `ListLanguages` returns at least one language; each code is a non-empty,
   canonical BCP-47 tag (`pkg/api/types.NormalizeLanguageTag`), unique after
   normalization; `name` is an optional human label.
@@ -376,21 +432,28 @@ ERROR-level findings:
 
 ### 3.3 `Cancel`
 
+Called only when the plugin advertises `supports_cancel=true` (§1.2 rule 5).
 Best-effort, bounded (host timeout 500 ms), fire-and-forget; `accepted` is
-advisory and errors are logged without failing the original request. Always
-callable regardless of `supports_cancel` (see §1.2 rule 5). Must be safe for
-unknown, finished and already-cancelled IDs (`accepted=false`), and must use a
-generation guard so a late Cancel cannot interrupt a subsequent utterance.
-`Synthesize` must also return promptly when its stream context is cancelled —
-that is the guaranteed stop. The host may call `Cancel` on STOP/CANCEL, on a
+advisory and errors are logged without failing the original request. When
+`supports_cancel=false` the host never calls `Cancel`; stream-context
+cancellation is the sole stop. Must be safe for unknown, finished and
+already-cancelled IDs (`accepted=false`), and must use a generation guard so a
+late Cancel cannot interrupt a subsequent utterance. Every plugin's
+`Synthesize` MUST return promptly when its stream context is cancelled — that
+is the guaranteed stop. The host may call `Cancel` on STOP/CANCEL, on a
 pre-begin pause-abort of an attempt (old attempt ID; the resumed retry gets a
 new ID), and best-effort on stream failure/wedge.
 
 ### 3.4 `Shutdown`
 
 Called once during daemon shutdown with a bounded timeout (3 s default);
-release native resources and return. Errors/timeouts are logged and the process
-is killed via the ADR-0003 budget. No RPC runs after `Shutdown` returns.
+release native resources and return promptly. Errors/timeouts are logged and
+the process is killed via the ADR-0003 budget. No RPC runs after `Shutdown`
+returns. Shutdown also covers `DEAD`/quarantine: the host stops the recovery
+timer, bounds any in-flight recovery probe (cancel/fence/kill, never leaving an
+orphan child), clears dead/pending metrics, and then performs the normal
+per-engine shutdown budget. Failure to answer within the budget is never
+allowed to hang daemon exit.
 
 ### 3.5 Interaction with PAUSE/RESUME (host-side, no engine change)
 
@@ -413,7 +476,9 @@ writes; there is no new RPC or proto field. While paused with an audio lease:
 `Validate` at spawn): spawn failure, cookie/handshake failure, handshake
 timeout (30 s), non-OK RPC status, name mismatch, protocol MAJOR mismatch or
 `Validate.valid=false` → engine EXCLUDED with a bounded diagnostic and not
-restarted (post-READY crashes follow ADR-0003 restart/backoff). Under `strict`
+restarted (post-READY crashes follow the ADR-0003 crash-backoff then ADR-0014
+recovery/quarantine path: `CRASHED` → `RESTARTING` → `DEAD`, then bounded
+cooldown probes until terminal `DEAD`). Under `strict`
 an eager boot-time failure (or missing binary in any enabled entry) is fatal;
 a lazy first-spawn failure logs ERROR and excludes the engine while the daemon
 stays up. Under `warn` the engine is logged and excluded.
@@ -426,8 +491,8 @@ stays up. Under `warn` the engine is logged and excluded.
 | `codes.Canceled` or host request-context cancellation | cancellation; terminal `703` after `701` if already begun; no error event, no `702`. |
 | Any other gRPC status (`InvalidArgument`, `FailedPrecondition`, `Unimplemented`, `Internal`, `Unknown`, `Unavailable`, `DeadlineExceeded`, …) | post-admission failure: text-framed sessions receive terminal `703 CANCELED` (cause logged); binary-framed sessions receive id-carrying `502 ERR INTERNAL`. The plugin process is not killed for an ordinary RPC error; wedge/health/exit rules apply only on deadline/health/process failure. |
 | Data violation (§4: unknown format, non-mono, rate ≤ 0, misaligned length, format change within utterance) | synth failure with a specific log message: the host error wraps `dispatch.ErrInvalidPCM` and records the `format_mismatch` failure class; the chunk never reaches the sink (a first-chunk violation emits no `701`); same `703`/id-carrying `502` delivery. |
-| SPEAK routed to a DEAD engine (refused at admission) | `503 ERR ENGINE_DEAD` on binary framing; `703 CANCELED` on text. |
-| First-chunk 12 s / inter-chunk 3 s timeout | stream cancelled, engine-wedge failure, restart requested; `Cancel` sent best-effort. |
+| SPEAK routed to a DEAD engine (refused at admission; also during recovery quarantine/probe, fast-fail without waiting) | `503 ERR ENGINE_DEAD` on binary framing; `703 CANCELED` on text. |
+| First-chunk 12 s / inter-chunk 3 s timeout | stream cancelled, engine-wedge failure, restart requested; `Cancel` sent best-effort only when `supports_cancel=true`. |
 
 SDK error normalisation (behavior-compatible hardening): `context.Canceled` →
 `codes.Canceled`; `context.DeadlineExceeded` → `codes.DeadlineExceeded`;
@@ -498,9 +563,14 @@ Enforcement:
   same-user daemon.
 - Runtime isolation per ADR-0003: process groups, `Pdeathsig(SIGKILL)`, bounded
   kills, restart backoff (1/2/4/8/16 s, max 5), 60 s stability window and
-  shutdown budgets (drain 5 s / Shutdown RPC 3 s / kill 3 s). go-plugin sockets
-  stay in the per-daemon `0700` runtime directory. Plugins never receive the
-  daemon's SSIP listener socket.
+  shutdown budgets (drain 5 s / Shutdown RPC 3 s / kill 3 s). Per ADR-0014,
+  post-READY `DEAD` is recoverable (quarantine → bounded exponential cooldown
+  probes → READY or terminal `DEAD`) with the global `[engines]` recovery
+  policy (§2.2). A recoverable `DEAD` counts as healthy for the systemd
+  watchdog (`WATCHDOG=1` kept); terminal `DEAD`/`EXCLUDED` (all engines) withholds
+  keepalive so systemd restarts the daemon after `WatchdogSec`. go-plugin
+  sockets stay in the per-daemon `0700` runtime directory. Plugins never
+  receive the daemon's SSIP listener socket.
 - Only engine plugin binaries may link a TTS library; `voicegod` links none
   (`make verify-ldd`).
 - Discovery never executes unconfigured binaries; only explicitly enabled
@@ -538,13 +608,36 @@ upstreaming the sink; dynamic sink plugins are a later-major question.
 - `pkg/api/sink`: additive `Prober` interface and `ErrUnavailable` sentinel
   (v2.3) used by the `"auto"` sink selection; `Diagnostics`, `EventSource`
   and `PauseController` remain optional extensions.
-- `pkg/sdk/engine`: `Engine`, `Sink`, `Adapt`, `Serve`, `Version`,
+- `pkg/api/ssml`: `Strip` (v2.4) — host-side SSML sanitizer used when a plugin
+  advertises `supports_ssml=false`; byte-identical semantics to piper's
+  sanitizer and parity-tested.
+- `pkg/sdk/engine`: `Engine`, `Sink`, `Adapt`, `Serve`, `Version` (`1.3.0`),
   `ConfigPath`, `ConfigBytes`, `ErrNoConfig`, `WithLogger`,
   `WithStandalone`, `StandaloneEnv`, `LoggerFromEnv` (plus the
   `PluginLogLevelEnv` / `PluginLogFormatEnv` constants and defaults), and
-  optional interfaces. See `docs/PLUGIN_SDK.md`.
+  optional interfaces. v2.4 SDK hardening (§3.7):
+  - `CGoExecutor.Start()` called twice returns an error wrapping
+    `ErrExecutorStopped` (no second worker; the executor stays usable), and
+    after `Stop` returns `ErrExecutorStopped`. Each work item is panic-recovered
+    on the pinned worker; a panic becomes a bounded non-nil error result and the
+    worker stays pinned and alive.
+  - `Stop()` uses a bounded join timeout (`DefaultExecutorStopTimeout = 2s`,
+    `NewCGoExecutorWithStopTimeout`); `StopContext(ctx)` returns an error
+    wrapping `ErrExecutorStopTimeout` and `ctx.Err()` on timeout and abandons
+    not-yet-started queued items (`ErrExecutorStopped`); a running C call
+    cannot be interrupted (the host's bounded Shutdown/Kill is the remedy).
+    Stop/StopContext are idempotent.
+  - `ValidateCatalog(info, languages, voices) []CatalogIssue` checks catalog
+    rules (engine name, non-empty catalogs, canonical unique BCP-47 tags, voice
+    name rules, declared voice languages, variants, gender, defaults
+    membership and canonical `default_punctuation`); the host stays tolerant
+    at runtime while `enginetest`/tooling report violations.
+  See `docs/PLUGIN_SDK.md`.
 - `pkg/sdk/engine/enginetest`: conformance checks (`CheckServer`,
-  `CheckEngine`, `CheckBinary`); see `docs/PLUGIN_DEV.md`.
+  `CheckEngine`, `CheckBinary`); v1.3 validates `default_punctuation`
+  canonicality and asserts `Cancel` RPC behavior only when
+  `supports_cancel=true`, while always testing stream-context cancellation,
+  bounded termination and subsequent synthesis. See `docs/PLUGIN_DEV.md`.
 
 ---
 
@@ -592,3 +685,4 @@ Full instructions and compatibility matrix are in `docs/PLUGIN_DEV.md`.
 | ADR-0010 (output sink routing) | `docs/adr/0010-output-sink-routing.md` |
 | ADR-0011 (native PipeWire sink) | `docs/adr/0011-native-pipewire-sink-dlopen.md` |
 | ADR-0013 (Arch package and developer artifacts) | `docs/adr/0013-arch-package-and-developer-artifacts.md` |
+| ADR-0014 (engine reliability and contract v2.4) | `docs/adr/0014-engine-reliability-and-contract-v2.4.md` |

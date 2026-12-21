@@ -80,7 +80,7 @@ wrong.
 | Capability | voicego |
 |---|---|
 | **Parallel synthesis** | One worker per `(client, engine, voice)` triple, with five priority lanes (IMPORTANT → MESSAGE → TEXT → NOTIFICATION → PROGRESS), a hard bounded pending queue, lane aging and per-triple preemption (ADR-0002). Independent triples run concurrently. |
-| **Engine crash isolation** | Engines are supervised subprocesses with process groups/`Pdeathsig`, bounded kills and a stability-window restart budget (ADR-0003). A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, marks it dead, so later SPEAKs to that engine fail with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text). |
+| **Engine crash isolation** | Engines are supervised subprocesses with process groups/`Pdeathsig`, bounded kills and a stability-window restart budget (ADR-0003). A plugin crash is contained; the supervisor restarts it with backoff and, after 5 failed attempts, enters `DEAD` quarantine and probes recovery on a bounded exponential cooldown (ADR-0014: `[engines]` `recovery_cooldown` 10s, `recovery_cooldown_max` 5m, `recovery_max_attempts` 5; `"0s"` disables recovery, `-1` unlimited) until READY or terminal `DEAD`. While DEAD, SPEAKs to that engine fail fast with the additive `503 ERR ENGINE_DEAD` (binary framing; `703 CANCELED` on text); a recoverable DEAD still counts as healthy for the systemd watchdog, and terminal all-DEAD withholds keepalive. |
 | **Transports** | UNIX socket, TCP, and **mutual TLS** wrapping (TLS 1.3, UNIX or TCP) — selectable per transport. Optional systemd socket activation for the UNIX transport (ADR-0004). |
 | **Wire framing** | Standard text SSIP, plus an optional **binary framing mode** auto-detected per connection (see [Features](#features)). |
 | **Audio output** | Pluggable in-process sinks: `null`, native **PipeWire** (`pipewire`, dlopens `libpipewire-0.3.so.0`), `alsa`, and a direct **JACK** client with per-stream sample-rate conversion. Engine PCM may be mono S16LE or F32LE (F32LE is normalised to S16LE inside the sink adapters). Sink selection is per engine override or `[defaults].output_module`, with `"auto"` (`pipewire -> alsa -> jack2 -> null`) boot-probed and falling back on open failure. One Output Arbiter per module serialises device access, supports real pause/resume through the optional `PauseController` contract, and recovers from device loss. |
@@ -131,9 +131,10 @@ resets; health checks and kills are bounded. Plugins are discovered in
 `/usr/local/libexec/voicego`, then `/usr/libexec/voicego`; the resolved binary
 and parent directory must not be group/world writable. Engine plugins are
 trusted native code with no sandbox, and only explicitly enabled config
-entries are spawned. Protocol MAJOR 1 / MINOR 2 is frozen (additive-only,
-effective minor `min(host, plugin)`), and per-engine PCM is strictly mono S16LE
-or F32LE. Per-engine `config` is optional, `validate = "warn"|"strict"` is
+entries are spawned. Protocol MAJOR 1 / MINOR 3 is current (additive-only,
+effective minor `min(host, plugin)`; MINOR 3 adds
+`EngineInfo.default_punctuation` and makes capability bits normative for host
+behavior), and per-engine PCM is strictly mono S16LE or F32LE. Per-engine `config` is optional, `validate = "warn"|"strict"` is
 wired (eager boot failures are fatal under `strict`), and eager engines get one
 discarded boot warmup synthesis. See
 [`docs/adr/0003-plugin-process-lifecycle.md`](docs/adr/0003-plugin-process-lifecycle.md),
@@ -149,8 +150,16 @@ the historical 4xx family for one release), canonical BCP-47 language tags,
 `LIST SYNTHESIS_VOICES` language/variant filters, empty SPEAK payload `227`,
 `GET OUTPUT_MODULE`, and `CHAR`/`KEY`/`SOUND_ICON` message kinds. Engine
 parameters `PUNCTUATION`, `CAP_LET_RECOGN`, `PITCH_RANGE`, `VOICE_TYPE`,
-`SPELLING` and utterance kinds travel over engine protocol minor 2 (plugins at
-minor < 2 keep legacy behaviour with one WARN per engine/feature). Behavioural
+`SPELLING` and utterance kinds travel over the engine protocol since minor 2
+(current contract MINOR 3; plugins at minor < 2 keep legacy behaviour with one
+WARN per engine/feature). In v2.4
+(contract 1.3, ADR-0014) capability bits are enforced host-side: the host
+strips SSML for `supports_ssml=false`, clears spelling for
+`supports_spelling=false`, drops index marks/progress, skips the `Cancel` RPC
+for `supports_cancel=false`, and returns a plugin's canonical
+`default_punctuation` from `GET PUNCTUATION` before an explicit `SET PUNCTUATION`;
+a `SPEAK` data block with invalid UTF-8 is rejected synchronously
+(`501`/`412`) with the session kept open. Behavioural
 `PAUSE`/`RESUME` is implemented (ADR-0008): shared scope grammar (`self`,
 `all`, numeric client UID), `211 OK PAUSED` / `212 OK RESUMED`, notification-
 gated `704`/`705` events, dispatch parking/preemption, `PauseController` in the
@@ -588,12 +597,12 @@ version.
 ## Writing your own engine plugin
 
 A voicego engine is a standalone executable that implements the gRPC
-`EngineService` contract (MAJOR 1, MINOR 2). The Go SDK (`pkg/sdk/engine`,
-version 1.2.0) reduces this to implementing one small interface — it handles
+`EngineService` contract (MAJOR 1, MINOR 3). The Go SDK (`pkg/sdk/engine`,
+version 1.3.0) reduces this to implementing one small interface — it handles
 the go-plugin handshake, gRPC registration, the default chunker, PCM validation,
 panic recovery/error normalisation, and index-mark/progress plumbing for you.
 Only public packages may be imported (`pkg/api/engine/v1`, `pkg/sdk/engine`,
-`pkg/sdk/engine/enginetest`, `pkg/api/types`); build third-party engines as an
+`pkg/sdk/engine/enginetest`, `pkg/api/types`, `pkg/api/ssml`); build third-party engines as an
 out-of-tree module with a `replace` (see `examples/external-engine/`), or
 scaffold one with `go run ./cmd/voicego-plugin init <name> --dir <dir> --voicego "$PWD"`.
 `voicego-plugin check <binary>` and `enginetest.CheckEngine`/`CheckBinary`
@@ -630,9 +639,10 @@ var _ enginesdk.Engine = (*myEngine)(nil)
 // EngineInfo.Name MUST equal the <name> in voicego-engine-<name>.
 func (e *myEngine) Info(ctx context.Context) (*enginev1.EngineInfo, error) {
 	return &enginev1.EngineInfo{
-		Name:          "myengine",
-		PluginVersion: "0.1.0",
-		Caps:          &enginev1.Capabilities{ /* SupportsCancel, SupportsSsml, … */ },
+		Name:               "myengine",
+		PluginVersion:      "0.1.0",
+		DefaultPunctuation: "none", // optional (minor 3): none|some|most|all
+		Caps:               &enginev1.Capabilities{ /* SupportsCancel, SupportsSsml, … */ },
 	}, nil
 }
 
@@ -652,8 +662,9 @@ func (e *myEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest, s
 	return sink.WritePCM(pcm, sampleRate, 1, enginev1.PCMFormat_PCM_S16LE)
 }
 
-// Cancel is always callable best-effort; return accepted=false for
-// unknown/finished IDs. The SDK still cancels the Synthesize context.
+// Cancel is called best-effort (500 ms) only when SupportsCancel is true;
+// return accepted=false for unknown/finished IDs and never disturb a later
+// utterance. Synthesize must honour ctx cancellation in all cases.
 func (e *myEngine) Cancel(ctx context.Context, utteranceID string) (bool, error) { return false, nil }
 
 func (e *myEngine) Shutdown(ctx context.Context) error { /* free engine resources */ return nil }

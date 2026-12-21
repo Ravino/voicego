@@ -63,6 +63,9 @@ func startCrashHarness(t *testing.T, fast bool, specs ...stubEngineSpec) *integr
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 10 * time.Second,
 		DrainTimeout:     2 * time.Second,
+		// CR1-CR5 pin the v2.3 terminal-DEAD contract; recovery is covered by
+		// integration_recovery_test.go (v2.4, recovery_cooldown = "0s" here).
+		DisableRecovery: true,
 	}
 	if fast {
 		// Fast schedule for "verify max-5-then-DEAD" tests where the backoff
@@ -637,6 +640,7 @@ min_duration = "10ms"`)
 	cfg := enginehost.Config{
 		RuntimeBase:      shortRuntimeBase(t),
 		HandshakeTimeout: 10 * time.Second,
+		DisableRecovery:  true,
 		Backoff: []time.Duration{
 			5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond,
 			5 * time.Millisecond, 5 * time.Millisecond,

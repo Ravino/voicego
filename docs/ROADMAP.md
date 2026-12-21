@@ -89,6 +89,28 @@ user units, all-engine graceful exclusion with default-engine fallback,
   `voicegod_build_info`, Go runtime/RSS gauges, `voicegod_pause_active`/
   `voicegod_pause_total` and `voicegod_sink_fallbacks_total` (ADR-0012).
 
+**Landed in v2.4 (2026-12-21, ADR-0014 + Amendment 1):**
+
+- **Recoverable `DEAD` quarantine:** bounded exponential cooldown probes
+  (`[engines].recovery_cooldown` default `10s`, `recovery_cooldown_max` `5m`,
+  `recovery_max_attempts` `5`; `0s` disables to v2.3 terminal `DEAD`, `-1`
+  unlimited), public state stays `DEAD` while probing with fast `503`/`703`
+  and retained catalog, stability-coupled budget reset after 60 s READY,
+  terminal give-up; recoverable `DEAD` counts watchdog-healthy (watchdog
+  escalation only on terminal all-`DEAD`/`EXCLUDED`); recovery metrics;
+  per-generation crash mailbox/publication fencing and client-bound
+  `RestartOnWedgeClient`.
+- **Plugin contract MINOR 3 / SDK 1.3.0:** capability bits are normative host
+  behaviour (`supports_cancel`, `supports_ssml` host stripping via
+  `pkg/api/ssml`, index marks/progress/spelling drop, reentrant concurrency
+  deferred, lazy `supports_voice_type` conservative false);
+  `EngineInfo.default_punctuation` (field 11) feeds `GET PUNCTUATION` default;
+  synchronous `SPEAK` invalid-UTF-8 validation (canonical `501` / legacy
+  `412`); `CGoExecutor` double-`Start` error, panic recovery and bounded
+  `Stop`/`StopContext`; public `ValidateCatalog` and `--lint` enforcement;
+  `enginetest`/`voicego-plugin` bumped to 1.3.
+- Resolves post-release audit items P1-2, P2-6 and P2-7 (below).
+
 **Explicitly deferred:** `BLOCK` grouping and group-aware equal-priority
 preemption (ADR-0009) — still open after v2.3; full `HISTORY`; paused-lease
 suspension (yielding the output module while paused, still open after v2.3);
@@ -333,6 +355,13 @@ channel); P2-5 (SIGHUP handled unconditionally; logged/ignored without mTLS).
   reports `none` when the client never set it even if a plugin TOML default is
   active; `SPEAK` bodies are not UTF-8 validated synchronously (unlike
   `CHAR`/`KEY`/`SOUND_ICON`/`SET LANGUAGE`).
+- **Status: P1-2, P2-6 and P2-7 are fixed in v2.4 (ADR-0014),** kept above as
+  the audit record. P1-2: capability bits are now normative host behaviour
+  (including lazy `supports_voice_type` conservative false). P2-6:
+  `CGoExecutor` errors on double `Start`, recovers worker panics and bounds
+  `Stop`/`StopContext`; `ValidateCatalog` is public. P2-7: `GET PUNCTUATION`
+  uses `EngineInfo.default_punctuation`; `SPEAK` validates UTF-8 synchronously
+  (`501`/`412`).
 - **`BLOCK` and `HISTORY` status unchanged:** `BLOCK` grouping remains
   deferred after v2.3 (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains
   minimal (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`).

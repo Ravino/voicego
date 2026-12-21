@@ -10,7 +10,7 @@ This doc summarises the protocol mechanically. The canonical, source-of-
 truth files are:
 
 - `pkg/api/engine/v1/engine.proto` — the proto definition (protocol MAJOR 1,
-  MINOR 2)
+  MINOR 3)
 - `pkg/api/engine/v1/version.go` — handshake constants + protocol versions
 - `pkg/api/engine/v1/goplugin.go` — the go-plugin binding
 - `internal/dispatch/synth_grpc.go` + `internal/dispatch/triple.go` — the
@@ -58,7 +58,7 @@ The methods + their wire/control-plane roles:
 | `ListVoices` | unary | — | voice list per language (`""` = all). Called once at spawn cascade. |
 | `Validate` | unary | — | cascade check at spawn (eager boot or first lazy spawn). |
 | `Synthesize` | server-stream | YES | per-SPEAK PCM + interleaved events, plus one eager-boot warmup (discarded). The hot path. |
-| `Cancel` | unary | — | cooperative cancel of an in-flight utterance (always callable; best-effort 500 ms fire-and-forget). |
+| `Cancel` | unary | — | cooperative cancel of an in-flight utterance (called only when the plugin advertises `supports_cancel=true`; best-effort 500 ms fire-and-forget). |
 | `Shutdown` | unary | — | release the synth lib at voicegod shutdown (3 s bounded). |
 
 ### Message shapes — what carries the load
@@ -68,15 +68,26 @@ narrative.)
 
 - `EngineInfo` carries identity (`name`, `plugin_version`, `library_version`),
   versions (`protocol_version`, `protocol_minor`, `sdk_version`), behavioural
-  bits (`Capabilities`), and the engine's `default_format` (PCM rate/channels/
-  format the engine defaults to when a voice does not override). It does NOT
-  carry param bounds — wire-to-native param mapping is plugin-internal by
-  D-V2-1.
+  bits (`Capabilities`), the engine's `default_format` (PCM rate/channels/
+  format the engine defaults to when a voice does not override), and (minor ≥ 3)
+  optional `default_punctuation` (canonical `none|some|most|all`; empty =
+  unspecified/engine default). It does NOT carry param bounds — wire-to-native
+  param mapping is plugin-internal by D-V2-1.
 - `Capabilities` is 11 booleans + a `SharingMode` enum: `supports_cancel`,
   `supports_index_marks`, `supports_ssml`, `supports_progress`,
   `reentrant_synthesis`, `sharing_mode = {SHARED, PER_CLIENT}`, plus the
-  ProtocolMinor 2 advisory bits `supports_punctuation`, `supports_cap_let_recogn`,
-  `supports_pitch_range`, `supports_voice_type`, `supports_spelling`.
+  ProtocolMinor 2 support bits `supports_punctuation`, `supports_cap_let_recogn`,
+  `supports_pitch_range`, `supports_voice_type`, `supports_spelling`. Since
+  v2.4 (contract 1.3) the host enforces capabilities normatively (regardless of
+  protocol minor): `supports_cancel=false` means no `Cancel` RPC;
+  `supports_ssml=false` strips markup host-side and sets `ssml=false`;
+  `supports_spelling=false` clears `spelling`; `supports_index_marks=false` /
+  `supports_progress=false` drop those events; unknown/lazy
+  `supports_voice_type` resolves conservatively false; `reentrant_synthesis=true`
+  is logged once and synthesis stays serialised (deferred concurrency).
+  `supports_punctuation`, `supports_cap_let_recogn`, `supports_pitch_range` and
+  `sharing_mode` remain advisory. Full table: `docs/PLUGIN_CONTRACT.md` §1.2
+  rule 7.
 - `SynthRequest` carries `text`, `voice`, `language`, `rate/pitch/volume`
   (`int32` on the SSIP wire scale `-100..+100`, forwarded VERBATIM —
   SPEC_V2 §1.7), `ssml`, `utterance_id` (host-assigned, backs Cancel),
@@ -98,10 +109,11 @@ narrative.)
   never coerced to S16LE; the host validates before touching the sink and
   treats violations as post-admission failures (table in §4).
 - `CancelRequest{utterance_id}` / `CancelResult{accepted}` — best-effort,
-  500 ms deadline-bounded cancel. It is always sent regardless of
-  `supports_cancel` (advisory); `accepted` is advisory and unknown, finished
-  or already-cancelled IDs return `false`. A hung plugin must NOT delay the
-  host's guaranteed stream-context cancel.
+  500 ms deadline-bounded cancel, sent only when the plugin advertises
+  `supports_cancel=true`. When `supports_cancel=false` the host never calls
+  `Cancel`; `accepted` is advisory and unknown, finished or already-cancelled
+  IDs return `false`. A hung plugin must NOT delay the host's guaranteed
+  stream-context cancel.
 
 ### Protocol-version fields and compatibility policy
 
@@ -131,6 +143,10 @@ Negotiation rules:
   `kind`) are withheld from plugins at effective minor < 2; `CHAR`/`KEY`
   `"space"` is restored to the literal `space` token. Explicitly requested
   unavailable values log one WARN per `(engine, feature)`.
+- `EngineInfo.default_punctuation` (field 11, MINOR 3) is ignored from plugins
+  reporting minor < 3; the host exposes it to `GET PUNCTUATION` only when
+  minor ≥ 3 and the token is canonical. Capability enforcement applies
+  regardless of protocol minor (truthful caps are required).
 - Minor > host minor is supported under the additive-only rule (host ignores
   unknown fields/enum values/capability bits). Adding a required-by-wire field
   or changing an existing field's meaning requires a new MAJOR (new proto
@@ -138,7 +154,7 @@ Negotiation rules:
   rejected, never misinterpreted).
 - `sdk_version` is diagnostic only (empty is valid; non-semver logs one WARN,
   never rejected). `pkg/sdk/engine/adapt.go` auto-fills `protocol_version`,
-  `protocol_minor` (= 2), and `sdk_version` (= `1.2.0`) if your `Info()`
+  `protocol_minor` (= 3), and `sdk_version` (= `1.3.0`) if your `Info()`
   returns them zero — an explicit non-zero value is preserved.
 
 Full tables: `docs/PLUGIN_CONTRACT.md` §1.
@@ -213,6 +229,15 @@ PCM).
    `Synthesize(Text="warmup", Voice="", UtteranceId="warmup-<name>")` and
    discards the PCM (WARN on failure, engine stays READY). Respawned engines
    are not re-warmed.
+6. Post-READY recovery (ADR-0014): an engine that exhausts the crash budget
+   enters `DEAD` quarantine (last-known catalog retained; SPEAK fast-fails
+   `503`/`703`). On cooldown expiry the manager runs an inline probe — the same
+   spawn + cascade with a fresh go-plugin client and spawn fence, **no warmup**
+   — while public state stays `DEAD`. Probe success atomically replaces the
+   catalog and returns to READY; failures re-quarantine on the bounded
+   exponential cooldown until `recovery_max_attempts` reach terminal `DEAD`.
+   `KickSpawn`/`RestartOnWedge` are no-ops while `DEAD`/`EXCLUDED`; only the
+   manager timer owns recovery.
 
 ---
 
@@ -231,14 +256,15 @@ applies:
 | Unknown PCM format enum, non-mono channels, zero sample rate, misaligned PCM length or mid-utterance format change | n/a — host data validation before the sink | same post-admission delivery (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary); cause logged, no sink write |
 | Plugin process dead / connection lost | `UNAVAILABLE` (or go-plugin "exited") | same post-admission delivery (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary); supervisor marks CRASHED + restart |
 | RPC deadline exceeded (engine wedged) | `DEADLINE_EXCEEDED` | same post-admission delivery (`703 CANCELED` on text; id-carrying `502 ERR INTERNAL` on binary) |
-| SPEAK routed to a DEAD engine (refused before any gRPC call) | n/a — no call made | same post-admission delivery with the additive v2 code (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary, D-V2-5) |
-| Host first-chunk (12 s) or inter-chunk (3 s) watchdog timeout | stream cancelled | post-admission failure as `DEADLINE_EXCEEDED`; engine wedge failure, restart requested, `Cancel` sent best-effort; suspended while host playback is paused |
+| SPEAK routed to a DEAD engine (refused before any gRPC call, including during recovery quarantine/probe) | n/a — no call made | same post-admission delivery with the additive v2 code (`703 CANCELED` on text; id-carrying `503-<id>` / `503 ERR ENGINE_DEAD` on binary, D-V2-5) |
+| Host first-chunk (12 s) or inter-chunk (3 s) watchdog timeout | stream cancelled | post-admission failure as `DEADLINE_EXCEEDED`; engine wedge failure, restart requested, `Cancel` sent best-effort only when `supports_cancel=true`; suspended while host playback is paused |
 | `Validate` fails at handshake | `FAILED_PRECONDITION` or `valid=false` | n/a at request time; engine excluded per cascade policy (`strict` boot-fatal for eager) |
 
 The engine-side SDK truncates error messages to ≤ 1024 bytes and maps
 `context.Canceled`/`context.DeadlineExceeded` to the corresponding gRPC codes;
 existing status errors are preserved. `Cancel` is best-effort with a 500 ms
-host timeout and never fails the original request; `Shutdown` is bounded (3 s)
+host timeout (sent only when `supports_cancel=true`) and never fails the original
+request; `Shutdown` is bounded (3 s)
 and the process is killed via the ADR-0003 budget if it does not return.
 
 Every row after the cancel row is post-admission: `225 OK MESSAGE QUEUED` is
@@ -259,14 +285,19 @@ Three SSIP codes carry this:
   on binary framing and for pre-admission enqueue failures the `502` reaches
   the wire. `internal/ssip/codes.go::CodeErrInternal`.
 - **`503 ERR ENGINE_DEAD`** — the ONE additive v2 wire code (D-V2-5).
-  Permanent for the session: the engine stays dead until voicegod
-  restarts; a retry will not help. Sits in the 5xx server-error band
+  The engine is not routable while DEAD. Since v2.4 (ADR-0014) a post-READY
+  `DEAD` is recoverable: the host runs bounded cooldown probes and may return
+  the engine to READY without a daemon restart, so a later SPEAK may succeed;
+  terminal `DEAD` (`recovery_cooldown = "0s"` or the probe budget exhausted)
+  lasts until voicegod restarts. Sits in the 5xx server-error band
   immediately after 502; a binary-framing client sees the id-carrying 5xx and
   text sessions see `703 CANCELED`, so it does not break the FROZEN-wire
   contract. `internal/ssip/codes.go::CodeErrEngineDead`.
 
-Boundary: `503 ERR ENGINE_DEAD` is **permanent** — switch to another
-engine. `502 ERR INTERNAL` is **transient** — a retry may succeed.
+Boundary: `503 ERR ENGINE_DEAD` means that engine is unavailable for this
+request — switch to another engine, or retry after a recoverable engine
+recovers (terminal DEAD lasts until daemon restart). `502 ERR INTERNAL` is
+**transient** — a retry may succeed.
 A `SET OUTPUT_MODULE <dead-engine>` still returns `216 OK` at SET time
 (FROZEN); the failure surfaces at the subsequent SPEAK as the post-admission
 `503` delivery above.
@@ -292,7 +323,7 @@ SPEC_V2 §2.2). The first PCM chunk emits immediately on the first non-empty
 `WritePCM` (even if smaller than target) — the engine MUST NOT buffer the
 whole utterance before sending. Leading events do not delay it.
 
-PCM payloads obey the strict v1.2 rules (§2): mono S16LE or F32LE with a
+PCM payloads obey the strict v1.2 (MINOR 2) rules (§2): mono S16LE or F32LE with a
 positive rate, frame-aligned length and one constant format per call. The
 host rejects malformed chunks before the sink; the SDK rejects them before the
 wire.
@@ -334,8 +365,8 @@ requires no proto/SDK/engine change: the worker stops reading `recvCh`, HTTP/2
 flow control stalls the engine's `Send`, and the stream context stays alive
 (health checks continue). The inter-chunk watchdog is stopped and reset to the
 full deadline on resume; a pause before the first chunk aborts the attempt
-(plugin `Cancel` with the old attempt ID) and retries after resume with a new
-attempt-unique utterance ID. DO NOT treat backpressure as cancellation.
+(best-effort plugin `Cancel` with the old attempt ID when `supports_cancel=true`)
+and retries after resume with a new attempt-unique utterance ID. DO NOT treat backpressure as cancellation.
 
 ---
 
@@ -347,19 +378,23 @@ The host uses BOTH. They are not redundant.
 SSIP STOP self  ─▶ dispatcher cancels the triple's in-flight ctx
                 ─▶ cancel the Synthesize stream context (guaranteed stop)
                    and send Cancel(utterance_id) (best-effort, 500 ms
-                   fire-and-forget, always sent; concurrent/independent)
+                   fire-and-forget, only when supports_cancel=true;
+                   concurrent/independent)
                 ─▶ drain/flush sink; emit SSIP 703 EVENT CANCELLED
 ```
 
 `Cancel(utterance_id)` is best-effort and deadline-bounded — a hung
 plugin must not delay the guaranteed stream-context cancel. If `Cancel`
 errors or times out, the stream-context cancel still fires; the stop is
-never blocked on the engine. The host calls `Cancel` for **every** engine
-regardless of `Capabilities.supports_cancel`; the bit is advisory metadata.
-A plugin must answer `Cancel` safely (`accepted=false` for unknown, finished
-or already-cancelled IDs) and guard against interrupting a later utterance.
-`Cancel` is also sent on a pre-begin pause-abort (old attempt ID) and
-best-effort on stream failure/wedge.
+never blocked on the engine. The host calls `Cancel` **only** when the engine
+advertises `Capabilities.supports_cancel=true`; when false the Cancel RPC is
+never sent and stream-context cancellation is the sole (guaranteed) stop.
+Every plugin must still react to stream-context cancellation promptly, and a
+plugin advertising `supports_cancel=true` must answer `Cancel` safely
+(`accepted=false` for unknown, finished or already-cancelled IDs) and guard
+against interrupting a later utterance. `Cancel` is also sent on a pre-begin
+pause-abort (old attempt ID) and best-effort on stream failure/wedge, subject
+to the same capability gate.
 
 The host generates an attempt-unique `utterance_id` per `Synthesize` attempt
 in `internal/dispatch/synth_grpc.go::utteranceID`:

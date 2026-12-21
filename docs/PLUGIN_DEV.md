@@ -184,8 +184,9 @@ Key rules to get right:
   in `voicego-engine-<name>` exactly.
 - `Info` supplies `Name`, `PluginVersion` (semver), `Caps`,
   `DefaultFormat` (`PCM_S16LE` or `PCM_F32LE`) and optional `DefaultVoice` /
-  `DefaultLanguage`; `Adapt` stamps `protocol_version`, `protocol_minor` and
-  `sdk_version` when left zero.
+  `DefaultLanguage` / `DefaultPunctuation` (canonical `none|some|most|all` or
+  empty; minor 3, feeds `GET PUNCTUATION`); `Adapt` stamps `protocol_version`
+  (= 1), `protocol_minor` (= 3) and `sdk_version` (= `1.3.0`) when left zero.
 - Catalog entries are static after handshake: canonical BCP-47 language tags,
   unique voices, no whitespace/control characters in voice names, voice
   languages present in `ListLanguages`.
@@ -193,10 +194,20 @@ Key rules to get right:
   `(sampleRate, channels=1, format)` per call, honours `ctx` cancellation, and
   keeps `WritePCM` buffer sizes arbitrary (the SDK chunker frames them to
   ~20 ms and flushes the first PCM chunk immediately).
-- `Cancel` must be safe for any engine: return `accepted=false` for unknown,
-  finished or already-cancelled IDs; never disturb a later utterance. The host
-  calls it best-effort even if `SupportsCancel=false`; stream-context
-  cancellation is the guaranteed stop.
+- `Cancel` is called (best-effort, 500 ms) only when `SupportsCancel=true`;
+  return `accepted=false` for unknown, finished or already-cancelled IDs and
+  never disturb a later utterance. Advertising `supports_cancel=true` commits
+  the plugin to answering safely. Whatever the bit, stream-context
+  cancellation is the guaranteed stop and `Synthesize` must honour `ctx`
+  cancellation promptly.
+- Capability bits are normative host behaviour since contract 1.3
+  (`PLUGIN_CONTRACT.md` §1.2 rule 7): `supports_ssml=false` gets plain text
+  from the host (markup stripped via `pkg/api/ssml.Strip`, `ssml=false`);
+  `supports_spelling=false` never sees `spelling=true`; unadvertised
+  `IndexMark`/`Progress` events are dropped; `reentrant_synthesis=true` only
+  declares concurrency (the host still serialises per engine via `engineGate`);
+  a lazy engine whose catalog is not yet cached is treated as
+  `supports_voice_type=false`.
 - Read and parse `VOICEGO_PLUGIN_CONFIG` (via `enginesdk.ConfigPath()` /
   `ConfigBytes()`) and initialise native resources **before** `Serve`; an init
   error exits and becomes a failed handshake. When `[[engines.engine]].config`
@@ -219,10 +230,26 @@ Key rules to get right:
   host-side, and emits each line once. Do not open or rotate log files from a
   plugin.
 
-### 2.4 SDK 1.2.0 hardening (what the SDK enforces for you)
+### 2.4 SDK 1.3.0 hardening (what the SDK enforces for you)
 
-- `Version = "1.2.0"`. `GetInfo` auto-stamps `protocol_version=1`,
-  `protocol_minor=2`, `sdk_version=1.2.0` on a clone when zero.
+- `Version = "1.3.0"`. `GetInfo` auto-stamps `protocol_version=1`,
+  `protocol_minor=3`, `sdk_version=1.3.0` on a clone when zero.
+- `CGoExecutor`: a second `Start()` returns an error wrapping
+  `ErrExecutorStopped` (the executor stays usable) and `Start()` after `Stop`
+  returns `ErrExecutorStopped`; a panicking work item returns a bounded
+  non-nil error and the pinned worker survives; `Stop()` joins with a bounded
+  timeout (`DefaultExecutorStopTimeout = 2s`,
+  `NewCGoExecutorWithStopTimeout`) and `StopContext(ctx)` returns an error
+  wrapping `ErrExecutorStopTimeout` and `ctx.Err()` on timeout, abandoning
+  not-yet-started queued items with `ErrExecutorStopped` (a running C call
+  cannot be interrupted; the host's bounded Shutdown/Kill is the remedy).
+  `Stop`/`StopContext` are idempotent.
+- `ValidateCatalog(info, languages, voices) []CatalogIssue` checks catalog
+  rules (engine name syntax/length, non-empty catalogs, canonical unique
+  BCP-47 tags, voice name uniqueness/no whitespace/control, voice language
+  membership, variant controls, gender `male|female|""`, defaults membership
+  and canonical `default_punctuation`); use it in tests or tooling. The host
+  stays tolerant at runtime; `voicegod --lint` reports violations as WARN.
 - `Sink.WritePCM` validates non-empty writes (known format, mono,
   `sampleRate > 0`, frame-aligned) and rejects a mid-utterance
   `(rate, channels, format)` change with an error before emitting. Unknown
@@ -292,9 +319,11 @@ enginetest.CheckBinary(t, "./voicego-engine-hello", "./hello.toml")
   uniqueness, language membership, metadata, filter consistency, catalog
   defaults; `Validate` overall and for a catalog pair; `Synthesize` PCM chunk
   contract (known format, mono, rate > 0, alignment, constant format, event
-  sanity, at least one PCM chunk, clean EOF, first chunk promptly); `Cancel`
-  for unknown/empty/finished/cancelled IDs, bounded response to stream-context
-  cancellation, no interference with a later utterance; `Shutdown`; and panic
+  sanity, at least one PCM chunk, clean EOF, first chunk promptly);
+  `default_punctuation` canonicality; `Cancel` assertions (unknown/empty/
+  finished/cancelled IDs, no interference with a later utterance) only when
+  `supports_cancel=true`, while stream-context cancellation, bounded
+  termination and subsequent synthesis are always tested; `Shutdown`; and panic
   containment (reported as a failed check naming the RPC).
 - `CheckEngine(t, impl)` wraps `impl` with `Adapt` and calls `CheckServer`.
 - `CheckBinary(t, path, cfgPath)` spawns the real binary through go-plugin
@@ -316,7 +345,10 @@ enginetest.CheckBinary(t, "./voicego-engine-hello", "./hello.toml")
 `voicegod --lint --config <path>` is the operator-facing check: config schema,
 discovery, permissions, shadowed/unconfigured binaries, spawns and validates
 every enabled engine including lazy ones, catalog/default and global-default
-diagnostics. It exits non-zero only on ERROR-level findings (see
+diagnostics. Catalog contract violations reported by the public
+`ValidateCatalog` — including a non-canonical `default_punctuation` — are
+WARN; a missing catalog or global default is ERROR. It exits non-zero only on
+ERROR-level findings (see
 `PLUGIN_CONTRACT.md` §2.4); a release config with optional `warn`-excluded
 engines still exits 0.
 
@@ -367,18 +399,19 @@ engines still exits 0.
 
 ## 5. Compatibility matrix
 
-| Plugin protocol | Host `voicegod` v2.2/v2.3 (host minor 2) | Notes |
-|---|---|---|
-| MAJOR 1, minor 0 (incl. raw plugins omitting both fields) | Supported, degraded | Minor-2 request fields 11–14 withheld; one WARN per (engine, explicitly requested feature); `CHAR`/`KEY "space"` restored to literal `space`. |
-| MAJOR 1, minor 1 | Supported | Minor-2 request fields withheld; defaults/capability bits as above. |
-| MAJOR 1, minor 2 | Full v1.2 contract | Current SDK 1.2.0. |
-| MAJOR 1, minor 3+ | Supported under the additive rule | Effective minor 2; host ignores unknown fields/enum values/caps; plugin must not require host minor 3. INFO log. |
-| MAJOR 0 or 2+ | Rejected per engine | go-plugin handshake and/or `EngineInfo.protocol_version` check; EXCLUDED (`warn`) or boot-fatal (`strict`). |
+| Plugin protocol | Host `voicegod` v2.4 (host minor 3) | Host v2.2/v2.3 (host minor 2) | Notes |
+|---|---|---|---|
+| MAJOR 1, minor 0 (incl. raw plugins omitting both fields) | Supported, degraded | Supported, degraded | Minor-2 request fields 11–14 withheld; one WARN per (engine, explicitly requested feature); `CHAR`/`KEY "space"` restored to literal `space`. |
+| MAJOR 1, minor 1 | Supported | Supported | Minor-2 request fields withheld; defaults/capability bits as above. |
+| MAJOR 1, minor 2 | Supported | Full v1.2 contract | Host ignores `default_punctuation` (minor < 3) and honours capability bits normatively (v2.4). |
+| MAJOR 1, minor 3 | Full v1.3 contract | Supported under the additive rule | Current SDK 1.3.0. On v2.4: `default_punctuation` feeds `GET PUNCTUATION`. On v2.3: effective minor 2, field 11 ignored. |
+| MAJOR 1, minor 4+ | Supported under the additive rule | Supported under the additive rule | Effective minor `min(host, plugin)`; host ignores unknown fields/enum values/caps; plugin must not require a newer host minor. INFO log. |
+| MAJOR 0 or 2+ | Rejected per engine | Rejected per engine | go-plugin handshake and/or `EngineInfo.protocol_version` check; EXCLUDED (`warn`) or boot-fatal (`strict`). |
 
-SDK compatibility: new plugins should use SDK ≥ 1.2.0. SDK MAJOR matches
+SDK compatibility: new plugins should use SDK ≥ 1.3.0. SDK MAJOR matches
 protocol MAJOR; SDK MINOR tracks the protocol minor plus additive Go API; SDK
 PATCH is bug fixes. `sdk_version` is diagnostic only (empty is valid for raw
-gRPC plugins; non-semver warns once). SDK 1.0/1.1-built plugins remain
+gRPC plugins; non-semver warns once). SDK 1.0–1.2-built plugins remain
 supported via the table above. SDK 2.0 / protocol MAJOR 2 would use a new proto
 package and cookie.
 
@@ -390,7 +423,7 @@ package and cookie.
 |---|---|
 | Engine EXCLUDED with "engine name mismatch" | `EngineInfo.Name` differs from the binary suffix `voicego-engine-<name>` (exact, case-sensitive) or the `[[engines.engine]].name` entry. Names are `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes. |
 | Voice/language shows break characters in SSIP replies | The host sanitizes untrusted catalog metadata (invalid UTF-8 → U+FFFD, CR/LF/C0/TAB → spaces, max 256 runes) before replying; fix the engine's catalog strings (no control characters/whitespace in voice names). |
-| Engine EXCLUDED with "protocol MAJOR mismatch" | `EngineInfo.protocol_version` is not 1 (or a raw server set only one of version/minor). Leave both zero under `Adapt` or set 1/2. |
+| Engine EXCLUDED with "protocol MAJOR mismatch" | `EngineInfo.protocol_version` is not 1 (or a raw server set only one of version/minor). Leave both zero under `Adapt` or set 1/3. |
 | Handshake failed / plugin exited during start | Init failure before `Serve` (bad config, missing library/model); stderr is logged by the host. Test standalone with `VOICEGO_PLUGIN_CONFIG=...` and `voicego-plugin check`. |
 | `Validate reported invalid` | `Validate` returned `valid=false`; inspect `detail`/`missing` in the log and test with the engine's own config. |
 | "engine binary has insecure permissions" | Binary or its parent directory is group/world-writable. `chmod 0755` the binary and `0755` (or stricter) the directory. |

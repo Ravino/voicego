@@ -18,6 +18,9 @@ func TestConfigDefaults(t *testing.T) {
 	if p.punctuation != punctDefault {
 		t.Errorf("default punctuation = %d, want default(%d)", p.punctuation, punctDefault)
 	}
+	if p.defaultPunctuation != "" {
+		t.Errorf("defaultPunctuation = %q, want empty for native default", p.defaultPunctuation)
+	}
 	if p.capitals != capsDefault {
 		t.Errorf("default capitals = %d, want default(%d)", p.capitals, capsDefault)
 	}
@@ -45,6 +48,9 @@ capitals = "word"`
 	}
 	if p.punctuation != punctSome {
 		t.Errorf("punctuation = %d, want some(%d)", p.punctuation, punctSome)
+	}
+	if p.defaultPunctuation != "some" {
+		t.Errorf("defaultPunctuation = %q, want some", p.defaultPunctuation)
 	}
 	if p.capitals != capsWord {
 		t.Errorf("capitals = %d, want word(%d)", p.capitals, capsWord)
@@ -79,5 +85,27 @@ func TestConfigMissingFile(t *testing.T) {
 func TestExampleConfigParses(t *testing.T) {
 	if _, err := loadConfig("rhvoice.example.toml"); err != nil {
 		t.Fatalf("example config does not parse: %v", err)
+	}
+}
+
+func TestConfigDefaultPunctuationTokens(t *testing.T) {
+	for _, tc := range []struct {
+		in     string
+		native int
+		token  string
+	}{
+		{"", punctDefault, ""},
+		{"default", punctDefault, ""},
+		{"none", punctNone, "none"},
+		{"some", punctSome, "some"},
+		{"ALL", punctAll, "all"},
+	} {
+		p, err := (Config{Punctuation: tc.in}).normalize()
+		if err != nil {
+			t.Fatalf("normalize(%q): %v", tc.in, err)
+		}
+		if p.punctuation != tc.native || p.defaultPunctuation != tc.token {
+			t.Errorf("punctuation %q -> (%d,%q), want (%d,%q)", tc.in, p.punctuation, p.defaultPunctuation, tc.native, tc.token)
+		}
 	}
 }

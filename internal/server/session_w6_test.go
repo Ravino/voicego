@@ -165,6 +165,31 @@ func TestSession_EnqueueWriteNeverBlocks(t *testing.T) {
 	<-drainDone
 }
 
+// TestSession_CleanupDoesNotHangOnUnreadWriter guards the bounded writer join
+// in cleanup: a client that queues a response-worthy event, sends QUIT, and
+// stops reading leaves the session writer blocked in its net.Pipe write.
+// Cleanup must still complete promptly instead of pinning the session
+// goroutine (and conn) indefinitely.
+func TestSession_CleanupDoesNotHangOnUnreadWriter(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	done := f.startSessionLoop()
+
+	br := bufio.NewReader(f.client)
+	f.sendLine("HELLO")
+	_ = f.client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "200") {
+		t.Fatalf("HELLO reply = %q err=%v, want 200", line, err)
+	}
+	_ = f.client.SetReadDeadline(time.Time{})
+
+	// Queue an event, then stop reading. The writer must dispatch the queued
+	// event before exiting, which blocks on the unread net.Pipe.
+	f.sess.event(ssip.CodeEventBegin, 1, uint64(f.sess.id), "")
+	f.sendLine("QUIT")
+	waitClosed(t, done, 2*time.Second)
+}
+
 // TestSession_EnqueueWrite_DropLogRateLimited proves the rate-limited warn-log
 // fires at most ~1×/second under a sustained drop storm. We swap the session's
 // logger for one that counts WARN records and run two short bursts ~50 ms

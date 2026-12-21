@@ -298,7 +298,11 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   engine and the unlabeled restarts total is derived as their sum, while the
   dispatcher's wedge request has its own trigger counter. The restart budget
   resets only after the engine stays READY for `StableResetAfter` (default
-  60 s), so a crash-looping engine still reaches terminal `DEAD`. Each
+  60 s), so a crash-looping engine reaches `DEAD` quarantine (ADR-0014); the
+  public state stays `DEAD` while bounded exponential cooldown probes run
+  (terminal `DEAD` once the recovery budget is spent or recovery is disabled
+  with `recovery_cooldown = "0s"`), and a probe that returns READY resets
+  neither budget until the engine stays READY for 60 s. Each
   health-watcher generation owns a fresh `healthCrash` channel, so an abandoned
   watcher from a prior generation can never inject a stale crash after respawn;
   stopping a watcher drains the current-generation channel and bounds the wait
@@ -598,21 +602,28 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
 - **ADR-0004 — systemd service integration:** `Type=notify` readiness, health-
   gated watchdog, `STOPPING=1`, runtime/state dirs, limits/sandbox, optional
   UNIX socket activation with `LISTEN_FDS`/`LISTEN_FDNAMES` claim before engine
-  spawn and explicit mTLS+activation rejection.
+  spawn and explicit mTLS+activation rejection. Amended by ADR-0014: a
+  recoverable `DEAD` engine (quarantine or probe in progress) counts as healthy
+  for keepalives; only terminal all-`DEAD`/`EXCLUDED` withholds them.
 - **ADR-0005 — zero-downtime restart / session handoff non-goal:** restart
   resilience comes from socket activation + bounded drain; live connections
   and in-flight speech are not migrated.
 - **ADR-0006 — optional sink device events/diagnostics:** `EventSource`
   (`DeviceLost`/`DeviceReset`), `Diagnostics` (`Underruns`), and arbiter
   reopen/metrics behaviour.
-- **ADR-0007 — engine plugin contract v1.2 (frozen MAJOR 1 / MINOR 2):**
+- **ADR-0007 — engine plugin contract v1 (MAJOR 1, current MINOR 3):**
   additive-only minor policy, effective minor `min(host, plugin)`, strict mono
   S16LE/F32LE PCM (ADR-0007 §2.5), discovery/permissions/env isolation,
   optional `plugin_dir`/`config`, wired `validate = "warn"|"strict"`, eager
   warmup, and the public developer surface (`PLUGIN_CONTRACT.md`,
-  `PLUGIN_DEV.md`, SDK 1.2.0, `voicego-plugin` CLI, `enginetest`,
-  `examples/external-engine/`). Capability bits are advisory: `Cancel` is
-  always callable, and SSML/parameter/reentrancy bits never gate the host.
+  `PLUGIN_DEV.md`, `voicego-plugin` CLI, `enginetest`,
+  `examples/external-engine/`). The original 1.2 freeze treated capability
+  bits as advisory; **ADR-0014 amended the contract to MINOR 3 / SDK 1.3.0**:
+  capability bits are normative host behaviour (`Cancel` RPC only when
+  `supports_cancel=true`, host SSML stripping and spelling clear, unadvertised
+  marks/progress dropped, `reentrant_synthesis` deferred and still
+  serialised, lazy `supports_voice_type` conservative false), and
+  `EngineInfo.default_punctuation` (field 11) feeds `GET PUNCTUATION`.
 - **ADR-0008 — behavioural `PAUSE`/`RESUME` landed:** scoped `211`/`212`,
   per-client level-triggered dispatcher gate, notification-gated `704`/`705`
   events, attempt-scoped pre-Write abort and attempt-unique utterance IDs
@@ -626,13 +637,27 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
   `GroupID`, no group-aware equal-priority preemption. Full `HISTORY` also
   remains minimal (only `HISTORY GET CLIENT_ID`). See `SSIP_VERBS.md`,
   `docs/WIRE_DIVERGENCES.md`, and `docs/ENGINE_CONTRACT.md` §8b.
+- **ADR-0014 — engine reliability and contract v2.4 (Amendment 1):**
+  recoverable `DEAD` quarantine with bounded exponential cooldown probes
+  (`[engines]` `recovery_cooldown` default `10s`, `recovery_cooldown_max` `5m`,
+  `recovery_max_attempts` `5`, `0s` disables, `-1` unlimited), public state
+  stays `DEAD` while probing (fast `503`/`703`, catalog retained, atomic
+  replace on success, no warmup), stability-coupled budget reset after 60 s
+  READY, terminal give-up and watchdog escalation only for terminal
+  all-`DEAD`/`EXCLUDED`, recovery metrics; contract MINOR 3 / SDK 1.3.0 with
+  normative capability bits, `default_punctuation`, `ValidateCatalog` and
+  `--lint`, `GET PUNCTUATION` plugin default, synchronous `SPEAK` UTF-8
+  validation (canonical `501` / legacy `412`), and `CGoExecutor`
+  double-`Start` error, panic recovery and bounded `Stop`/`StopContext`.
+  Amendment 1 adds per-generation crash mailbox/publication fencing and
+  client-bound `RestartOnWedgeClient`; wire and config unchanged.
 - **Explicit non-goals** (see `docs/ROADMAP.md`): D-Bus Spiel, subprocess sinks
   and transports, GPU execution providers, live session/engine handoff.
 
 ## Open questions → SPEC_V2
 
 Most of the items below were resolved by `SPEC_V2.md` (§4.4–§4.6, §7, §11),
-`docs/PLUGIN_CONTRACT.md`/ADR-0007 (plugin contract 1.2, external
+`docs/PLUGIN_CONTRACT.md`/ADR-0007/ADR-0014 (plugin contract 1.3, external
 extensibility and developer tooling), and the implementation; the original list
 is kept as the pivot record.
 

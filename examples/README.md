@@ -38,15 +38,15 @@ The thin interface (`pkg/sdk/engine/engine.go`) is:
 
 | Method | Purpose |
 |---|---|
-| `Info(ctx)` | Identity, capabilities, default PCM format/voice/language. `EngineInfo.Name` must match the `voicego-engine-<name>` binary suffix; `Adapt` stamps `protocol_version`/`protocol_minor`/`sdk_version` when left zero. |
+| `Info(ctx)` | Identity, capabilities, default PCM format/voice/language and optional `default_punctuation` (`none`/`some`/`most`/`all`; feeds `GET PUNCTUATION`). `EngineInfo.Name` must match the `voicego-engine-<name>` binary suffix; `Adapt` stamps `protocol_version=1`/`protocol_minor=3`/`sdk_version=1.3.0` when left zero. |
 | `Languages(ctx)` | Canonical BCP-47 language list for `LIST LANGUAGES`. |
 | `Voices(ctx, lang)` | Voice catalogue (`lang=""` = all) for `LIST SYNTHESIS_VOICES`; unique names without whitespace/control characters. |
 | `Validate(ctx, req)` | Cascade check at spawn (`valid=false` excludes the engine under `warn`; boot-fatal under `strict` for eager engines). Must pass for the overall (empty) request. |
 | `Synthesize(ctx, req, sink)` | Produce mono PCM via `sink.WritePCM` (S16LE or F32LE, positive rate, frame-aligned, one constant format per call), events via `sink.Mark`/`sink.Progress`. Honour `ctx` cancellation and return `ctx.Err()`. Also called once for the eager-boot warmup (`Text="warmup"`, empty voice), discarded. |
-| `Cancel(ctx, utteranceID)` | Always callable best-effort (500 ms); return `accepted=false` for unknown/finished/already-cancelled IDs and never disturb a later utterance. `SupportsCancel` is advisory. |
+| `Cancel(ctx, utteranceID)` | Called best-effort (500 ms) only when `SupportsCancel=true` (contract 1.3; stream-context cancellation is always the guaranteed stop, so `Synthesize` must honour `ctx`). Return `accepted=false` for unknown/finished/already-cancelled IDs and never disturb a later utterance. |
 | `Shutdown(ctx)` | Release native/library resources once at shutdown. |
 
-The SDK (`Version = "1.2.0"`) handles the go-plugin magic-cookie handshake,
+The SDK (`Version = "1.3.0"`) handles the go-plugin magic-cookie handshake,
 gRPC server setup, panic recovery (returns `codes.Internal` and logs the stack),
 error normalisation/truncation, the ~20 ms PCM chunker (first PCM chunk
 flushes immediately; invalid PCM and mid-utterance format changes are errors),

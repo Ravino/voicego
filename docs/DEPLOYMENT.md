@@ -229,10 +229,30 @@ Paths used by the unit:
   30 s warmup per engine, in parallel). A build that never sends `READY=1`
   will time out under this unit type.
 - `WatchdogSec=30s`: the daemon pings `WATCHDOG=1` every 15 s only while the
-  accept loops are alive and at least one engine is non-terminal (`READY`,
-  `HANDSHAKING`, `RESTARTING` or lazy `REGISTERED`). When every engine is
-  `DEAD`, keepalives stop and systemd restarts the daemon; during normal
-  operation keepalives continue through a single engine's backoff/handshake.
+  accept loops are alive and at least one engine is healthy: `READY`, `BUSY`,
+  `HANDSHAKING`, `RESTARTING`, `DISCOVERED`, lazy `REGISTERED`, or `DEAD` with
+  recovery still armed (recoverable quarantine/probe, ADR-0014). A recoverable
+  `DEAD` therefore keeps keepalives flowing — no unnecessary daemon restart
+  while a crashed engine is being probed. When every engine is terminal `DEAD`
+  or `EXCLUDED` (recovery disabled with `recovery_cooldown = "0s"`, probe
+  budget exhausted, or no engine ever came up), keepalives stop and systemd
+  restarts the daemon after `WatchdogSec` (the documented escalation; the
+  daemon never exits itself). `recovery_max_attempts = -1` (unlimited probes)
+  disables that escalation; during normal operation keepalives continue
+  through a single engine's backoff/handshake.
+- **Engine recovery policy (v2.4, ADR-0014):** global `[engines]` keys
+  `recovery_cooldown` (default `10s`, `0s` disables recovery and restores v2.3
+  terminal `DEAD` after the crash budget), `recovery_cooldown_max` (default
+  `5m`, cap on the exponential cooldown) and `recovery_max_attempts` (default
+  `5`, `-1` unlimited, `0` rejected) control post-`DEAD` probes. Defaults give
+  probe deadlines of roughly 10, 30, 70, 150 and 310 s after `DEAD` (after the
+  1/2/4/8/16 s crash backoff), so a permanently broken engine reaches terminal
+  `DEAD` about 5 minutes after `DEAD` before the systemd watchdog escalates.
+  Recovery is rate-limited and observable via
+  `voicegod_engine_recovery_attempts_total`/`_failures_total`/`_recoveries_total`,
+  `voicegod_engine_recovery_pending` and the
+  `voicegod_engine_recovery_cooldown_seconds` histogram (see `docs/CONFIG.md`
+  `[engines]` and `docs/ENGINE_CONTRACT.md` §8b).
 - On SIGTERM/SIGINT the daemon sends `STOPPING=1` and drains in bounded phases
   within `-shutdown-grace` (default 5 s). The session-drain phase gets 20% of
   the grace (1 s default), so an active utterance is allowed to finish only in

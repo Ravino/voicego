@@ -24,11 +24,14 @@ func TestAbandonedHealthWatcherCrashIgnoredAfterRespawn(t *testing.T) {
 		HealthInterval:    time.Hour, // no ticks during the test
 		HealthPingTimeout: 10 * time.Millisecond,
 		Backoff:           []time.Duration{}, // accepted crash -> immediate DEAD
+		DisableRecovery:   true,
 		Metrics:           reg,
 	}
 	var wg sync.WaitGroup
 	p := newEnginePlugin(Discovered{Name: "stub"}, LoadEager, "", cfg, &wg)
-	p.setState(StateReady, nil)
+	ep := p.startEpoch()
+	ep.client = &Client{gen: ep.id}
+	p.commitReady(ep, &Catalog{}, readySpawn)
 
 	// Generation 1: a watcher stuck past the stop bound (ignores healthStop).
 	oldCrash := make(chan error, 1)

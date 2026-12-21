@@ -18,7 +18,7 @@ import (
 // import cycle (dispatchtest cannot import dispatch).
 type FakeRouter struct {
 	mu      sync.Mutex
-	clients map[string]*FakeSynthClient
+	clients map[string]SynthClient
 	infos   map[string]*enginev1.EngineInfo
 	dead    map[string]bool
 	errs    map[string]error
@@ -29,7 +29,7 @@ type FakeRouter struct {
 
 func NewFakeRouter() *FakeRouter {
 	return &FakeRouter{
-		clients: map[string]*FakeSynthClient{},
+		clients: map[string]SynthClient{},
 		infos:   map[string]*enginev1.EngineInfo{},
 		dead:    map[string]bool{},
 		errs:    map[string]error{},
@@ -39,17 +39,38 @@ func NewFakeRouter() *FakeRouter {
 	}
 }
 
-func (r *FakeRouter) AddEngine(name string, client *FakeSynthClient) *FakeRouter {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.clients[name] = client
-	r.infos[name] = &enginev1.EngineInfo{
+func defaultFakeInfo(name string) *enginev1.EngineInfo {
+	return &enginev1.EngineInfo{
 		Name:            name,
 		ProtocolVersion: enginev1.ProtocolVersion,
 		ProtocolMinor:   enginev1.ProtocolMinor,
 		DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
-		Caps:            &enginev1.Capabilities{SupportsIndexMarks: true, SupportsCancel: true},
+		Caps: &enginev1.Capabilities{
+			SupportsCancel:     true,
+			SupportsIndexMarks: true,
+			SupportsSsml:       true,
+			SupportsSpelling:   true,
+		},
 	}
+}
+
+// AddClient registers an arbitrary SynthClient implementation with the default
+// fake EngineInfo (minor 2 + Cancel/IndexMarks/SSML/Spelling caps). Tests use
+// it for clients that must observe protocol details FakeSynthClient does not
+// expose (such as full-stream concurrency).
+func (r *FakeRouter) AddClient(name string, client SynthClient) *FakeRouter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clients[name] = client
+	r.infos[name] = defaultFakeInfo(name)
+	return r
+}
+
+func (r *FakeRouter) AddEngine(name string, client *FakeSynthClient) *FakeRouter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clients[name] = client
+	r.infos[name] = defaultFakeInfo(name)
 	return r
 }
 
@@ -61,6 +82,31 @@ func (r *FakeRouter) SetProtocolMinor(name string, minor uint32) {
 	if info, ok := r.infos[name]; ok {
 		info.ProtocolMinor = minor
 	}
+}
+
+// SetCaps overrides the advertised Capabilities for the named engine (nil
+// simulates a legacy/raw plugin with no Caps message).
+func (r *FakeRouter) SetCaps(name string, caps *enginev1.Capabilities) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if info, ok := r.infos[name]; ok {
+		info.Caps = caps
+	}
+}
+
+// SetInfo replaces the cached EngineInfo for the named engine; info may be nil
+// to simulate a catalog entry with no info.
+func (r *FakeRouter) SetInfo(name string, info *enginev1.EngineInfo) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infos[name] = info
+}
+
+// ClearCatalog removes the cached catalog entry so Catalog reports ok=false.
+func (r *FakeRouter) ClearCatalog(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.infos, name)
 }
 
 func (r *FakeRouter) MarkDead(name string) {
@@ -162,6 +208,7 @@ type FakeSynthClient struct {
 	mu          sync.Mutex
 	synthCount  int
 	lastSynth   *enginev1.SynthRequest
+	synthReqs   []*enginev1.SynthRequest
 	synthIDs    []string
 	cancelCount int
 	cancelIDs   []string
@@ -173,6 +220,7 @@ func (c *FakeSynthClient) Synthesize(ctx context.Context, req *enginev1.SynthReq
 	c.mu.Lock()
 	c.synthCount++
 	c.lastSynth = req
+	c.synthReqs = append(c.synthReqs, req)
 	c.synthIDs = append(c.synthIDs, req.GetUtteranceId())
 	if c.SynthErr != nil {
 		err := c.SynthErr
@@ -277,6 +325,15 @@ func (c *FakeSynthClient) LastRequest() *enginev1.SynthRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastSynth
+}
+
+// SynthRequests returns every SynthRequest in order (one per segment attempt).
+func (c *FakeSynthClient) SynthRequests() []*enginev1.SynthRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*enginev1.SynthRequest, len(c.synthReqs))
+	copy(out, c.synthReqs)
+	return out
 }
 
 type recvItem struct {
