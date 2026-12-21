@@ -1,5 +1,26 @@
 # voicego — Changelog
 
+## v2.3.2 — 2026-12-21
+
+Patch release fixing false `device lost` events from the native PipeWire
+output sink. See
+[`docs/reports/2026-12-21-ccpp-pipewire-device-lost.md`](docs/reports/2026-12-21-ccpp-pipewire-device-lost.md).
+
+- **PipeWire sink false `device lost` on backpressure (P0).** The monitor
+  treated normal full-ring backpressure during stream link/activation
+  (`PAUSED` → `STREAMING`, observed 64 ms in live sessions vs the old 40 ms
+  threshold) as device loss, triggering a reopen per `SPEAK`. The stall
+  fallback now requires actual RT consumed-audio progress (`rtProgress`) to be
+  unchanged over a 2 s grace window, and the monitor confirms a stall over two
+  consecutive health polls before emitting an event. The stall latch is
+  cleared on lifecycle paths (start, recovery, cancel, drain exit, pause/resume,
+  close), real device loss/reset detection and `auto` fallback semantics are
+  preserved, and the intentional drain-tail partial quantum no longer counts
+  as an underrun. Added regression tests for stall recovery, cancel/drain/close
+  latch clearing, two-poll confirmation and drain-tail suppression; validated
+  in a live PipeWire session (5/5 open/speak cycles, 0 device events, 0
+  underruns).
+
 ## Unreleased — v2.3
 
 Reliability hardening, native PipeWire output with `auto` sink selection,
