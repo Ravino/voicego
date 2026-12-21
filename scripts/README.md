@@ -71,16 +71,17 @@ other output still fails the check. Wired into `make systemd-units` and
 **Purpose.** Assert the hard linkage invariant for the core release:
 `voicegod` links no TTS library and only audio CGO
 (`asound`/`jack`/`samplerate`); its native PipeWire sink is dlopened, so it
-must also acquire NO hard `libpipewire` DT_NEEDED. The classic `espeak` plugin
-links `libespeak.so*` and never `libespeak-ng`; `espeak-ng` links
-`libespeak-ng` and never classic `libespeak.so*`. Optional out-of-core RHVoice
-and piper plugins are not part of this check; their own bundle builders and
-tests cover them. In release-stage mode a staged `usr/bin/voicego-plugin` is
-also checked for no TTS/audio/pipewire libraries.
+must also acquire NO hard `libpipewire` DT_NEEDED. The core `espeak-ng` plugin
+links `libespeak-ng` and never classic `libespeak.so*`; the optional classic
+`espeak` plugin links `libespeak.so*` and never `libespeak-ng`, while optional
+out-of-core classic espeak, RHVoice and piper plugins are not part of this
+core check; their own bundle builders and tests cover them. In release-stage
+mode a staged `usr/bin/voicego-plugin` is also checked for no
+TTS/audio/pipewire libraries.
 
-`build_verify_ldd.sh` builds the three core `*-ldd` binaries under
-`$(VERIFY_BUILD)` (default `build/verify-ldd`) — `voicegod` and the two core
-engine plugins — only when the target's native prerequisites pass
+`build_verify_ldd.sh` builds the two core `*-ldd` binaries under
+`$(VERIFY_BUILD)` (default `build/verify-ldd`) — `voicegod` and
+`voicego-engine-espeak-ng` — only when the target's native prerequisites pass
 `check_native_prereqs.sh`. `voicegod` is built with `VOICEGOD_TAGS` (default
 `alsa_real,jack_real,pipewire_real`) and therefore requires the combined
 `voicegod` prerequisite (`sinks` + `pipewire`). Binaries whose prerequisites
@@ -89,7 +90,7 @@ and listed in `$VERIFY_BUILD/skipped.txt`; they are **not** treated as linkage
 failures. A build failure after prerequisites passed is a hard failure.
 
 `verify_ldd.sh` asserts every binary that was built. Exit codes:
-- `0` — all three binaries built and every assertion passed.
+- `0` — all core binaries built and every assertion passed.
 - `1` — a built binary violated the invariant (or its build failed).
 - `2` — usage/tool error, or a missing binary not marked prerequisite-skipped.
 - `3` — prerequisite-limited: some binaries were skipped for missing native
@@ -102,11 +103,11 @@ prerequisite skips clearly, and exits non-zero (make reports `Error 3`) when
 the host lacks the native dev packages rather than claiming full verification;
 when all prerequisite packages are present it also runs the whole-tree
 `REAL_TAGS` build. Missing prerequisites on Debian 13: `pkg-config`,
-`libespeak-dev`, `libespeak-ng-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
+`libespeak-ng-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
 `libsamplerate0-dev`, `libpipewire-0.3-dev` (headers only; dlopened at
-runtime). Optional RHVoice/piper prerequisites are probed by
-`check_native_prereqs.sh` for their out-of-core builds, not by `make
-verify-ldd`.
+runtime). Optional out-of-core classic espeak, RHVoice and piper prerequisites
+are probed by `check_native_prereqs.sh` for their own bundle builds, not by
+`make verify-ldd`.
 
 ## `check_native_prereqs.sh`
 
@@ -116,25 +117,25 @@ without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for the
 `<pipewire/pipewire.h>` preprocess probe for `pipewire_real` (headers only —
 `libpipewire-0.3.so.0` is dlopened at runtime, so no `-lpipewire` link library
 is required at build); the combined `voicegod` target (`sinks` + `pipewire`);
-header + link probe for classic `espeak` (`espeak/speak_lib.h`, `-lespeak`),
-`espeak-ng` (`espeak-ng/speak_lib.h`, `-lespeak-ng`) and the optional
-out-of-core `rhvoice` (`RHVoice.h`, `-lRHVoice`); and presence of the
-sherpa-onnx Go module in the module cache for the optional out-of-core
-`piper`.
+header + link probe for core `espeak-ng` (`espeak-ng/speak_lib.h`,
+`-lespeak-ng`) and the optional out-of-core classic `espeak`
+(`espeak/speak_lib.h`, `-lespeak`), `rhvoice` (`RHVoice.h`, `-lRHVoice`); and
+presence of the sherpa-onnx Go module in the module cache for the optional
+out-of-core `piper`.
 
 ```bash
 scripts/check_native_prereqs.sh              # core release targets only
 scripts/check_native_prereqs.sh pipewire     # one target
 scripts/check_native_prereqs.sh espeak-ng    # one target
-scripts/check_native_prereqs.sh voicegod espeak espeak-ng   # full core release set
-scripts/check_native_prereqs.sh rhvoice piper               # optional out-of-core probes
+scripts/check_native_prereqs.sh voicegod espeak-ng  # full core release set
+scripts/check_native_prereqs.sh espeak rhvoice piper  # optional out-of-core probes
 make real-prereqs                            # same via Make (core targets)
 ```
 
-The default set is the core release targets (`sinks`, `pipewire`, `espeak`,
-`espeak-ng`) and matches `make real-prereqs`; the optional out-of-core RHVoice
-and piper probes run only when named explicitly, so a host without those
-optional prerequisites does not exit `3` for a core-only check. Exit `0` all
+The default set is the core release targets (`sinks`, `pipewire`,
+`espeak-ng`) and matches `make real-prereqs`; the optional out-of-core classic
+espeak, RHVoice and piper probes run only when named explicitly, so a host
+without those optional prerequisites does not exit `3` for a core-only check. Exit `0` all
 requested prerequisites present, `3` one or more missing (prerequisite-limited
 host, not a build/linkage failure), `2` usage/tool error. Respects `GO`, `CC`
 and `CGO_CFLAGS`.
@@ -142,13 +143,13 @@ and `CGO_CFLAGS`.
 ## `run_ctest.sh`
 
 **Purpose.** Run the C callback/ringbuffer tests in
-`cmd/voicego-engine-espeak/callback_ctest_test.go`,
 `cmd/voicego-engine-espeak-ng/callback_ctest_test.go` and
 `plugins/output/{jack2,pipewire}/ctest_hooks_real_test.go` (plus their
 `ctest_hooks.go` / `ctest_hooks_real.go` cgo wrappers) using tags
-`espeak_real,voicego_ctest`, `espeak_ng_real,voicego_ctest`,
-`jack_real,voicego_ctest` and `pipewire_real,voicego_ctest` and
-`-run '^TestC_'`.
+`espeak_ng_real,voicego_ctest`, `jack_real,voicego_ctest` and
+`pipewire_real,voicego_ctest` and `-run '^TestC_'`. The optional out-of-core
+classic espeak plugin keeps its own C callback tests and bundle checks and is
+not part of the core ctest target.
 
 Each suite compiles the real backend and therefore needs its engine's dev
 header+lib or, for the JACK/PipeWire suites, the sink prerequisites (`sinks`
@@ -200,10 +201,9 @@ linkage via `build_verify_ldd.sh`.
 
 The host-dependent `TestRealPrereq_*` checks in
 `cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go` are gated
-behind the explicit `voicego_real_prereq` build tag. They cover the core
-classic espeak backend plus the optional out-of-core RHVoice and piper
-backends; the optional tests skip when their packages, module or voice data
-are absent. Default `make test` and `make race` never compile them, so the
+behind the explicit `voicego_real_prereq` build tag. They cover the optional
+out-of-core classic espeak, RHVoice and piper backends; the tests skip when
+their packages, module or voice data are absent. Default `make test` and `make race` never compile them, so the
 stub-only lane stays portable on `CGO_ENABLED=0` or compiler-less hosts. Run
 them explicitly:
 
@@ -364,15 +364,16 @@ external nested module build/test, `voicego-plugin check` smoke),
 `scripts/newfon_ci.sh`: pinned upstream build, native tests, Rulex ASan
 harness, plugin checks, installer contract and ldd/readelf linkage
 invariants; network required), `ctest` (apt installs the core native
-prerequisites `pkg-config libespeak-dev libespeak-ng-dev libasound2-dev
-libjack-jackd2-dev libsamplerate0-dev libpipewire-0.3-dev`; `CTEST_STRICT=1
-make ctest`; `make verify-ldd`), `real-headless-tests` (apt installs only the
+prerequisites `pkg-config libespeak-ng-dev libasound2-dev libjack-jackd2-dev
+libsamplerate0-dev libpipewire-0.3-dev`; `CTEST_STRICT=1 make ctest`; `make
+verify-ldd`), `real-headless-tests` (apt installs only the
 sink prerequisites `pkg-config libasound2-dev libjack-jackd2-dev
 libsamplerate0-dev libpipewire-0.3-dev`; `REAL_HEADLESS_STRICT=1 make
 real-headless-tests`), `security` (SBOM artifact + blocking `make vuln`), and
 `workflow_dispatch`-only optional jobs `bench-gate` and `client-conformance`
 (installs `speech-dispatcher python3-speechd libspeechd-dev`). Optional
-out-of-core RHVoice and piper plugins are not built by CI. The workflow pins
+out-of-core classic espeak, RHVoice and piper plugins are not built by CI.
+The workflow pins
 Go 1.26.12 — keep it in sync with `go.mod`'s `toolchain` line.
 
 ## `test_harness_guard.sh`
@@ -442,14 +443,15 @@ scripts/test_guard_regression.sh
 
 ## `composition_verify.sh`
 
-**Purpose.** Static-marker scan over the 5 in-tree engine binaries (voicegod
-plus the four `voicego-engine-*` plugin daemons, including the optional
-out-of-core RHVoice and piper plugins, which are not in the core release) to
-assert that EVERY accumulated fix-round symbol/string is still present.
+**Purpose.** Static-marker scan over the core release binaries (`voicegod`
+plus `voicego-engine-espeak-ng`) to assert that EVERY accumulated fix-round
+symbol/string is still present; optional out-of-core classic espeak, RHVoice
+and piper plugins are also scanned when installed in `<libexec_dir>` and
+skipped otherwise.
 Catches the "silently dropped during rebuild" failure mode that a behavioural
 test would only flag after hours of integration runs.
 
-**Markers covered (35 probes / 28 OR-grouped slots).**
+**Markers covered (19 core probes; optional plugins add up to 16 more).**
 - voicegod: pprof handlers, dispatcher cancel path, engine gate, catalogue
   indexer, sink serveCancel, **L1** SSML-bypass-for-CHAR
   (`enqueueSpeakOpts`), **S2** writer-priority lane
@@ -521,12 +523,13 @@ scripts/start_test_daemon.sh \
   --src-libexec /www/voicego \
   --libexec /tmp/user/1000/voicego-test/libexec \
   --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
-  --engines espeak-ng,espeak
+  --engines espeak-ng
 ```
 
-Add optional out-of-core engines (for example `--engines piper,espeak-ng`) only
-when the corresponding plugin is installed and its model/voice data is
-available.
+The default engine list is the core `espeak-ng` only. Add optional
+out-of-core engines (for example `--engines espeak-ng,espeak` or
+`--engines espeak-ng,piper`) only when the corresponding plugin is installed
+and its library/model/voice data is available.
 
 **Output.** On success the last stdout line is the daemon PID — callers
 can capture it.
@@ -755,10 +758,11 @@ make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
 These scripts are for core release packaging (not the `/live-test` test
 daemon); they never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`,
 the running systemd user unit or the audio stack). All temporary output lives
-under `build/`. Core releases ship only espeak-ng and classic espeak; optional
-out-of-core RHVoice and piper plugins are built and tested separately via
-`cmd/voicego-engine-{rhvoice,piper}/build_bundle.py` and `install-linux.sh`
-(Make targets `rhvoice-bundle`, `piper-bundle`, `rhvoice-install-test`,
+under `build/`. Core releases ship only espeak-ng; optional out-of-core
+classic espeak, RHVoice and piper plugins are built and tested separately via
+`cmd/voicego-engine-{espeak,rhvoice,piper}/build_bundle.py` and
+`install-linux.sh` (Make targets `espeak-bundle`, `espeak-install-test`,
+`rhvoice-bundle`, `rhvoice-install-test`, `piper-bundle`,
 `piper-install-test`).
 
 ### `build_release.sh`
@@ -780,15 +784,15 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   libraries and no hard `libpipewire` DT_NEEDED — `libpipewire-0.3.so.0` is
   dlopened at runtime), `usr/bin/voicego-plugin` (pure-Go developer CLI,
   `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`),
-  `usr/libexec/voicego/voicego-engine-{espeak,espeak-ng}` (real tags; the two
-  core engines), `usr/share/doc/voicego/`
+  `usr/libexec/voicego/voicego-engine-espeak-ng` (real tag; the core engine),
+  `usr/share/doc/voicego/`
   (INSTALL/LICENSE/PLUGIN_CONTRACT.md/PLUGIN_DEV.md/PLUGIN_SDK.md/
   ENGINE_CONTRACT.md/SPEC_V2.md + `examples/` source tree), and
   `usr/share/voicego/build-info.txt` (includes `voicegod_tags`,
   `voicego_plugin=1`, `engines_built`, `engines_skipped` and source-snapshot
   fields). Packaging then overlays `configs/release/` → `etc/voicego/`
-  (two core engine configs, `outputs/pipewire.toml`, `output_module =
-  "auto"`), `packaging/rootfs/`, licenses/Orca/systemd examples from
+  (core engine config `espeak-ng.toml`, `outputs/pipewire.toml`,
+  `output_module = "auto"`), `packaging/rootfs/`, licenses/Orca/systemd examples from
   `packaging/build_packages.sh` (when present) or a built-in fallback.
 - **Build flags:** `-trimpath -ldflags "-s -w -X
   voicego/internal/server.versionOverride=<VERSION>"`; engines and
@@ -819,7 +823,7 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   `examples/external-engine`). The release workflow checksums and
   extracts/builds it via `release_check.sh` rather than recreating it.
 - **UPX (default on):** every staged executable (`voicegod`, `voicego-plugin`
-  and the two core engine plugins) is packed with `upx --best --lzma` and
+  and the core engine plugin) is packed with `upx --best --lzma` and
   verified with `upx -t`; UPX 4.2.4 shrinks these Go binaries to ~29% of their
   size. The tool parses an environment variable literally named `UPX` as
   options, so the script invokes upx with `env -u UPX` while keeping `UPX=0/1`
@@ -839,8 +843,8 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   tarball and (if supported) the .deb, and writes `SHA256SUMS`.
 - **Missing engines:** without `ALLOW_MISSING_ENGINES=1`, a missing native
   prerequisite or engine compile failure aborts (exit 3 prerequisite-limited /
-  exit 1 compile failure): release/CI requires both core engines espeak-ng and
-  espeak. With `ALLOW_MISSING_ENGINES=1`, missing engines are warned and
+  exit 1 compile failure): release/CI requires the core engine espeak-ng.
+  With `ALLOW_MISSING_ENGINES=1`, missing engines are warned and
   recorded in `build-info.txt` (`engines_skipped`) for local dry-runs; a
   missing `libpipewire-0.3-dev` may likewise drop `pipewire_real` from
   `voicegod_tags` with a warning.
@@ -887,9 +891,9 @@ touching live paths or audio devices:
   `go build ./...`, `voicegod`, `voicego-plugin`, the external example module
   against the extracted snapshot, and `voicego-plugin check` defaults +
   `hello.toml` on that binary;
-- artifact safety/file list (voicegod, `voicego-plugin` developer CLI, the two
-  core engine plugins `espeak-ng` and `espeak`, packaged configs including
-  `engines/{espeak-ng,espeak}.toml` and `outputs/pipewire.toml`, systemd
+- artifact safety/file list (voicegod, `voicego-plugin` developer CLI, the
+  core engine plugin `espeak-ng`, packaged configs including
+  `engines/espeak-ng.toml` and `outputs/pipewire.toml`, systemd
   units, docs/Orca add-on, plugin docs (`PLUGIN_*.md`, `ENGINE_CONTRACT.md`,
   `SPEC_V2.md`) and `examples/` source tree, `build-info.txt`); tarballs must
   carry executable `install.sh`, `INSTALL.md` and `LICENSE`; `.deb` control
@@ -923,8 +927,8 @@ touching live paths or audio devices:
 Usage: `scripts/release_check.sh [artifact ...]` or `make release-check
 RELEASE_ARTIFACT="build/release/...tar.gz build/release/...deb
 build/release/...-src.tar.gz"`. Set `ALLOW_MISSING_ENGINES=1` only for local
-dry-run artifacts; release/CI keeps `0` so both core engines espeak-ng and
-espeak are required. The
+dry-run artifacts; release/CI keeps `0` so the core engine espeak-ng is
+required. The
 source snapshot is also found automatically as the version-matched sibling of
 a tarball/.deb; pass it explicitly to verify it standalone. Offline
 snapshot/example builds need a warm Go module cache (`GOPROXY=off` is
@@ -942,11 +946,11 @@ options.
 ### `verify_ldd.sh` release stage and UPX mode
 
 Besides the legacy `VERIFY_BUILD` layout, `VERIFY_STAGE_ROOT=<stage>` checks
-`usr/bin/voicegod` and the two core engine plugins
-`usr/libexec/voicego/voicego-engine-{espeak,espeak-ng}` in a release stage,
-plus `usr/bin/voicego-plugin` when present (no TTS/audio/pipewire libraries).
-Optional out-of-core RHVoice and piper plugins are not part of the core stage
-and are covered by their own bundle tests. In stage mode every `NEEDED`
+`usr/bin/voicegod` and the core engine plugin
+`usr/libexec/voicego/voicego-engine-espeak-ng` in a release stage, plus
+`usr/bin/voicego-plugin` when present (no TTS/audio/pipewire libraries).
+Optional out-of-core classic espeak, RHVoice and piper plugins are not part of
+the core stage and are covered by their own bundle tests. In stage mode every `NEEDED`
 library must resolve (no `not found`). If a binary is UPX-packed,
 `verify_ldd.sh` decompresses a temporary copy with `upx -d` and runs `ldd` on
 that copy. `VERIFY_SKIPPED_FILE` lists basenames missing for a
@@ -961,10 +965,11 @@ compatibility; GitHub runner images are periodically retired, so if
 `ubuntu-22.04` goes away, move to an `ubuntu:22.04` container on
 `ubuntu-latest` or accept `ubuntu-24.04`/glibc 2.39 and update the package
 floor. Installs only the core native build prerequisites: `pkg-config`,
-`libespeak-dev`, `libespeak-ng-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
+`libespeak-ng-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
 `libsamplerate0-dev` and `libpipewire-0.3-dev` (headers only for the dlopened
-`pipewire_real` sink; no hard `libpipewire` DT_NEEDED). Optional RHVoice and
-piper plugins are not built or packaged by this workflow. UPX 4.2.4 is
+`pipewire_real` sink; no hard `libpipewire` DT_NEEDED). Optional out-of-core
+classic espeak, RHVoice and piper plugins are not built or packaged by this
+workflow. UPX 4.2.4 is
 downloaded from the official release tarball and verified by SHA-256; the
 workflow also checks `upx --version` case-insensitively for the exact `4.2.4`
 token (`upx 4.2.4` is lowercase on UPX 4.x), invoked with `env -u UPX`. This
@@ -974,8 +979,8 @@ The workflow sets `TEST_TMP_ROOT`/`VOICEGO_TEST_TMP_ROOT` to `/tmp/vg` and
 `RELEASE_CHECK_ROOT` to `/tmp/vg/rc` for short AF_UNIX socket paths.
 `scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) requires a
 clean working tree, builds voicegod with
-`alsa_real,jack_real,pipewire_real`, both core real engines (`espeak-ng` and
-`espeak`) and `voicego-plugin`, stages developer docs/examples, verifies the
+`alsa_real,jack_real,pipewire_real`, the core real engine `espeak-ng` and
+`voicego-plugin`, stages developer docs/examples, verifies the
 linkage invariant on the pre-UPX stage, UPX-packs every executable, creates
 the tracked source snapshot `voicego-<artifact_version>-src.tar.gz`, and
 calls `packaging/build_packages.sh`; the workflow generates a CycloneDX SBOM

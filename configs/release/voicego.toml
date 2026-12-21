@@ -5,8 +5,8 @@
 # ${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml with plugin_dir and the
 # include/engine config paths rewritten to that prefix.
 #
-# The core engine plugins (espeak-ng and classic espeak) are enabled here.
-# Optional engines (RHVoice, piper) are installed separately as per-user
+# The core engine plugin (espeak-ng) is enabled here. Optional engines
+# (classic espeak, RHVoice, piper) are installed separately as per-user
 # plugins and, when present, can be enabled in a user config. An engine whose
 # plugin binary, runtime library, voice data or model directory is unavailable
 # is excluded with a WARN at startup (validate = "warn"); the daemon keeps
@@ -130,7 +130,7 @@ volume = 0
 # $HOME/.local/share/voicego/plugins, skipped if unresolvable),
 # /usr/local/libexec/voicego, then /usr/libexec/voicego. Each entry's `config`
 # path is also OPTIONAL (empty = omit VOICEGO_PLUGIN_CONFIG, plugin uses its
-# built-in defaults). Both core plugins ship enabled.
+# built-in defaults). The core plugin ships enabled.
 # ─────────────────────────────────────────────────────────────────────────────
 [engines]
 plugin_dir = "/usr/libexec/voicego"
@@ -149,14 +149,9 @@ load = "eager"
 config = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"
 
-# classic espeak — legacy compatibility (~30 ms intrinsic first-chunk).
-# Requires libespeak1 + espeak-data; unavailable installs are excluded.
-[[engines.engine]]
-name = "espeak"
-enabled = true
-load = "eager"
-config = "/etc/voicego/engines/espeak.toml"
-validate = "warn"
+# Optional out-of-core engines (classic espeak, RHVoice, piper) are installed
+# per user by their bundle installers, which append an enabled stanza with a
+# config path under ~/.config/voicego/engines/.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [[include.output]] — in-process sinks.

@@ -5,9 +5,10 @@
 # Input stage layout (built by scripts/build_release.sh):
 #   <stage>/usr/bin/voicegod
 #   <stage>/usr/bin/voicego-plugin           (optional here; required in release)
-#   <stage>/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}
-#     (the core engines; RHVoice and piper are optional out-of-core per-user
-#      plugins installed separately and are not part of the core package)
+#   <stage>/usr/libexec/voicego/voicego-engine-espeak-ng
+#     (the core engine; classic espeak, RHVoice and piper are optional
+#      out-of-core per-user plugins installed separately and are not part of
+#      the core package)
 #
 # This script overlays the packaging assets before building:
 #   configs/release/*            -> <stage>/etc/voicego/
@@ -146,7 +147,7 @@ esac
 [ -f "${STAGE}/usr/bin/voicegod" ] || die "missing staged binary: ${STAGE}/usr/bin/voicegod"
 [ -x "${STAGE}/usr/bin/voicegod" ] || die "staged binary is not executable: ${STAGE}/usr/bin/voicegod"
 
-ENGINES=(espeak-ng espeak)
+ENGINES=(espeak-ng)
 missing_engines=()
 for e in "${ENGINES[@]}"; do
     b="${STAGE}/usr/libexec/voicego/voicego-engine-${e}"
@@ -157,7 +158,7 @@ for e in "${ENGINES[@]}"; do
     fi
 done
 if [ "${#missing_engines[@]}" -gt 0 ]; then
-    msg="missing staged engine plugin(s): ${missing_engines[*]} (expected ${STAGE}/usr/libexec/voicego/voicego-engine-<name>). The packaged config enables both core engines (espeak-ng and espeak); although voicegod warn-excludes an enabled engine with no binary, a release should ship both real core plugins (or ship a config with those entries disabled)."
+    msg="missing staged engine plugin(s): ${missing_engines[*]} (expected ${STAGE}/usr/libexec/voicego/voicego-engine-<name>). The packaged config enables the core engine espeak-ng; although voicegod warn-excludes an enabled engine with no binary, a release should ship the real core plugin (or ship a config with that entry disabled)."
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         warn "${msg} [allowed by --allow-missing-engines]"
     else

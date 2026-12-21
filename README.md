@@ -54,8 +54,8 @@ voicego is a from-scratch Go implementation of a speech server with three goals:
    each active `(client, engine, voice)` combination to its own worker, so
    independent utterances synthesize concurrently rather than queueing behind
    one global lock.
-3. **Isolation and safety.** Each speech engine (core espeak-ng and classic
-   espeak, plus optional RHVoice, piper, …) runs as its **own subprocess**,
+3. **Isolation and safety.** Each speech engine (core espeak-ng, plus optional
+   classic espeak, RHVoice, piper, …) runs as its **own subprocess**,
    supervised by voicego over gRPC with
    process-group containment, sanitized environment and bounded restart/shutdown
    budgets. A crashing or hanging engine degrades to "that one engine is
@@ -330,10 +330,10 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
   └───────┬───────────────────────┬────────────────┘
           │ gRPC                   │ gRPC
           ▼                        ▼
-  voicego-engine-espeak-ng   voicego-engine-espeak
-   (libespeak-ng)             (libespeak)
+  voicego-engine-espeak-ng              voicego-engine-espeak (optional)
+   (libespeak-ng)                        (libespeak)
 
-  optional per-user plugins: rhvoice, piper, newfon (subprocesses)
+  other optional per-user plugins: rhvoice, piper, newfon (subprocesses)
 ```
 
 - **`voicegod`** is the daemon. It terminates SSIP, routes requests, supervises
@@ -362,8 +362,8 @@ Prebuilt Linux release artifacts are attached to each
 [GitHub Release](https://github.com/Ravino/voicego/releases):
 
 - `voicego_<version>_<arch>.deb` — Debian/Ubuntu package with `voicegod`,
-  `voicego-plugin` and the two core engine plugins (espeak-ng, classic espeak)
-  under `/usr/libexec/voicego`, configs in `/etc/voicego` (dpkg conffiles),
+  `voicego-plugin` and the core engine plugin (`espeak-ng`) under
+  `/usr/libexec/voicego`, configs in `/etc/voicego` (dpkg conffiles),
   systemd **user** units in `/usr/lib/systemd/user/voicegod.{service,socket}`,
   docs, plugin contract docs/examples and the Orca add-on. The package does not
   start or enable the service.
@@ -393,17 +393,17 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 `voicegod.service` as above); `sudo ./install.sh --system` (or
 `--system --uninstall`) is supported too.
 
-**Engines.** Core release artifacts ship and enable only the two core engines
-— espeak-ng and classic espeak — in `configs/release/voicego.toml`; RHVoice
-and piper are **optional out-of-core plugins** installed per user (no root)
-from native plugin bundles, and their binaries, configs and libraries are not
-in release packages. Engine runtime libraries and voice data come from system
-packages; an enabled engine whose binary, runtime library, voice data or model
-directory is missing is excluded with a warning at startup and the daemon keeps
-serving the rest (boot fails only with zero available engines; if the
-configured default engine is excluded, voicego falls back to the first
-available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for the
-per-user RHVoice and piper bundle installers, prerequisites and voice/model
+**Engines.** Core release artifacts ship and enable only `espeak-ng` in
+`configs/release/voicego.toml`; classic espeak, RHVoice and piper are
+**optional out-of-core plugins** installed per user (no root) from native
+plugin bundles, and their binaries, configs and libraries are not in release
+packages. Engine runtime libraries and voice data come from system packages;
+an enabled engine whose binary, runtime library, voice data or model directory
+is missing is excluded with a warning at startup and the daemon keeps serving
+the rest (boot fails only with zero available engines; if the configured
+default engine is excluded, voicego falls back to the first available enabled
+engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for the per-user classic
+espeak, RHVoice and piper bundle installers, prerequisites and voice/model
 setup; Newfon is a source-only optional engine (`voicego-engine-newfon` under
 [`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md), built as a
 native bundle and installed per user with its `install-linux.sh`, which uses
@@ -436,10 +436,12 @@ binaries; `ldd`/`go version -m` do not work on packed binaries, while
 
 - Go 1.26+ (the module pins `toolchain go1.26.12`; CI uses Go 1.26.12)
 - Daemon (audio): `pkg-config`, `libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`; `libpipewire-0.3-dev` headers for the native `pipewire` sink (`pipewire_real` tag; the runtime library `libpipewire-0.3.so.0` is dlopened, not linked)
-- Core engines (built by `make install`):
-  - espeak: `libespeak-dev`
+- Core engine (built by `make install`):
   - espeak-ng: `libespeak-ng-dev`
 - Optional out-of-core plugins (installed separately, not by `make install`):
+  - classic espeak: runtime `libespeak1` and voice data (`espeak-data`);
+    building its bundle also needs `libespeak-dev` (headers/libs) plus Go, a C
+    compiler and `readelf`
   - RHVoice: runtime `librhvoice5` + an `rhvoice-*` voice package and data
     under `/usr/share/RHVoice`; building its bundle also needs `librhvoice-dev`
     (headers/libs) plus Go, a C compiler and `readelf`
@@ -451,22 +453,23 @@ binaries; `ldd`/`go version -m` do not work on packed binaries, while
 ### One-shot real build + install (recommended)
 
 ```sh
-# builds voicegod + the two core engine plugins (espeak, espeak-ng) with
-# the real backends, installs them under $PREFIX, and guarantees no stubs
+# builds voicegod + the core engine plugin (espeak-ng) with the real
+# backends, installs them under $PREFIX, and guarantees no stubs
 make install PREFIX=$HOME/.local
 
-# verify voicegod and the core plugins link their real libraries
+# verify voicegod and the core plugin link their real libraries
 make verify-ldd
 ```
 
 This installs:
 
 - `voicegod` → `$PREFIX/bin/`
-- `voicego-engine-{espeak,espeak-ng}` → `$PREFIX/libexec/voicego/`
+- `voicego-engine-espeak-ng` → `$PREFIX/libexec/voicego/`
 - example engine configs alongside the plugins
 
-Optional RHVoice and piper plugins are not installed by `make install`; build
-and install them per user with `make rhvoice-bundle` /
+Optional classic espeak, RHVoice and piper plugins are not installed by
+`make install`; build and install them per user with `make espeak-bundle` /
+`cmd/voicego-engine-espeak/install-linux.sh`, `make rhvoice-bundle` /
 `cmd/voicego-engine-rhvoice/install-linux.sh` and `make piper-bundle` /
 `cmd/voicego-engine-piper/install-linux.sh` (see
 [`docs/INSTALL.md`](docs/INSTALL.md) §5).
@@ -476,7 +479,7 @@ and install them per user with `make rhvoice-bundle` /
 ```sh
 make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
-make engine-espeak-real       # core classic espeak plugin (espeak_real tag)
+make espeak-bundle            # optional out-of-core classic espeak plugin bundle
 make rhvoice-bundle           # optional out-of-core RHVoice plugin bundle
 make piper-bundle             # optional out-of-core piper plugin bundle
 ```
@@ -708,7 +711,7 @@ writable) in a plugin search directory (per-user
 `[[engines.engine]]` entry in `voicego.toml`, and voicego will launch and
 supervise it. `config` is optional; `validate = "strict"` makes eager boot
 failures fatal. Unconfigured binaries are never executed. The four in-tree
-plugins under `cmd/` (core espeak-ng/espeak and optional rhvoice/piper) are
+plugins under `cmd/` (core espeak-ng and optional espeak/rhvoice/piper) are
 working references;
 `cmd/voicego-engine-espeak-ng/main.go` is the canonical shape.
 

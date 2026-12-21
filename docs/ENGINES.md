@@ -1,8 +1,8 @@
 # Engines (voicego v2)
 
 The engines available to voicego v2 from the operator + Orca-user
-perspective: the two core release engines (`espeak-ng`, classic `espeak`) and
-the optional out-of-core plugins (`rhvoice`, `piper`, and out-of-tree
+perspective: the core release engine (`espeak-ng`) and the optional
+out-of-core plugins (classic `espeak`, `rhvoice`, `piper`, and out-of-tree
 `newfon`). Each section names the install path, the build tag, the C/C++ lib
 it links, the measured first-chunk distribution, the tier positioning, the
 voice catalog with known surprises, and the named limitations.
@@ -13,14 +13,15 @@ For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
 [`PLUGIN_DEV.md`](PLUGIN_DEV.md). For the wire spec see `docs/SPEC_V2.md`. For
 config schema see `docs/CONFIG.md`.
 
-**Install and discovery.** Core release packages ship only `espeak-ng` and
-classic `espeak`: packaged builds install them under `/usr/libexec/voicego`,
-and the per-user tarball puts them under `~/.local/libexec/voicego`. The
-optional out-of-core RHVoice and piper plugins are built and installed per
-user by their bundle installers into `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`
-(with generated configs under `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/`
-and enabled stanzas appended to the user `voicego.toml`); the same per-user
-plugin directory holds `newfon`. `voicegod` searches the per-user directory
+**Install and discovery.** Core release packages ship only `espeak-ng`:
+packaged builds install it under `/usr/libexec/voicego`, and the per-user
+tarball puts it under `~/.local/libexec/voicego`. The optional out-of-core
+classic espeak, RHVoice and piper plugins are built and installed per user by
+their bundle installers (`build_bundle.py` + `install-linux.sh`) into
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins` (with generated configs
+under `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/` and enabled stanzas
+appended to the user `voicego.toml`); the same per-user plugin directory
+holds `newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
 `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
 `/usr/libexec/voicego`, in that order after an optional
@@ -246,14 +247,17 @@ stamps every `AudioChunk` with the currently-loaded handle's
 
 ---
 
-## 4. `espeak` — classic libespeak (legacy compatibility, off by default)
+## 4. `espeak` — optional out-of-core classic libespeak (legacy compatibility)
 
-- **Binary:** `/usr/libexec/voicego/voicego-engine-espeak`
-- **Build tag:** `espeak_real` (default build links a stub for CI)
-- **Links:** `libespeak.so.1` (`apt install libespeak-dev libespeak1`) —
-  CLASSIC, NOT espeak-ng
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-espeak`
+- **Build tag:** `espeak_real` (default build links a stub for CI); build the
+  native bundle with `cmd/voicego-engine-espeak/build_bundle.py` (Make target
+  `espeak-bundle`, optional outside `make gate`)
+- **Links:** `libespeak.so.1` (`apt install libespeak1`, data `espeak-data`;
+  building the bundle needs `libespeak-dev`) — CLASSIC, NOT espeak-ng
 - **Source:** `cmd/voicego-engine-espeak/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-espeak/espeak.example.toml`
+  (per-user installer generates `~/.config/voicego/engines/espeak.toml`)
 
 ### Latency
 
@@ -266,15 +270,18 @@ behaviour** — classic espeak lacks the espeak-ng fast-path; the per-run
 shape (rewritten test in 4.9) surfaced the head-of-line cost that earlier
 best-of-N reporting had masked. Not a plugin bug; the C library's price.
 
-### Tier positioning — legacy compatibility, opt-in
+### Tier positioning — legacy compatibility, optional out-of-core plugin
 
-Off by default. `configs/voicego.toml.example` ships
-`[engines.espeak].enabled = false`. The monolithic Phase-4 flaw was that
-classic espeak and espeak-ng both export the SAME 22 `espeak_*` C symbols;
-in one process the loader binds them all to whichever lib is first on the
-link line. v2 dissolves this by giving each engine its OWN process:
-**both plugins can coexist now**, and an operator MAY enable both. Enable
-classic when:
+Not shipped in core release artifacts or configs: classic espeak is an
+optional out-of-core plugin installed per user with
+`cmd/voicego-engine-espeak/install-linux.sh`, which verifies the bundle,
+preflights `libespeak.so.1`, installs the plugin, generates the user config,
+and appends an enabled `espeak` stanza (backup/rollback; never controls
+services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
+both export the SAME 22 `espeak_*` C symbols; in one process the loader binds
+them all to whichever lib is first on the link line. v2 dissolves this by
+giving each engine its OWN process: **both plugins can coexist now**, and an
+operator MAY install and enable both. Install classic when:
 
 - The operator needs the classic-vs-ng voice differences (different
   names, different default voice).
@@ -400,7 +407,7 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 | `espeak-ng` | Latency (Orca default) | ~1.6 ms | none | 22050 Hz | yes | yes |
 | `rhvoice` (optional out-of-core) | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
 | `piper` (optional out-of-core) | Quality (§13 carve-out) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
-| `espeak` (classic) | Legacy compat (off by default) | ~30–34 ms | none | 22050 Hz | yes | yes |
+| `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional, source-only) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 
 (All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run

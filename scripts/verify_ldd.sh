@@ -23,9 +23,10 @@
 #   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd and
 #                      voicego-engine-*-ldd (built by build_verify_ldd.sh).
 #   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod and
-#                      usr/libexec/voicego/voicego-engine-{espeak,espeak-ng};
+#                      usr/libexec/voicego/voicego-engine-espeak-ng;
 #                      usr/bin/voicego-plugin is also checked when present.
-#                      Optional out-of-core engines (RHVoice, piper) are not
+#                      Optional out-of-core engines (classic espeak, RHVoice,
+#                      piper) are not
 #                      part of the core stage and are covered by their own
 #                      plugin tests.
 #                      In this mode UPX-packed executables are transparently
@@ -65,7 +66,6 @@ if [ -n "${STAGE_ROOT}" ]; then
         exit 2
     fi
     voicegod="${STAGE_ROOT}/usr/bin/voicegod"
-    espeak="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak"
     espeak_ng="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak-ng"
     plugin="${STAGE_ROOT}/usr/bin/voicego-plugin"
 else
@@ -75,7 +75,6 @@ else
         exit 2
     fi
     voicegod="${BUILD_DIR}/voicegod-ldd"
-    espeak="${BUILD_DIR}/voicego-engine-espeak-ldd"
     espeak_ng="${BUILD_DIR}/voicego-engine-espeak-ng-ldd"
 fi
 LDD="${LDD:-ldd}"
@@ -163,7 +162,7 @@ require_bin() {
     exit 2
 }
 
-for b in "${voicegod}" "${espeak}" "${espeak_ng}"; do
+for b in "${voicegod}" "${espeak_ng}"; do
     if [ ! -r "${b}" ] && [ -z "${skipped[${b##*/}]:-}" ]; then
         echo "FATAL: missing binary ${b}" >&2
         exit 2
@@ -208,14 +207,6 @@ if require_bin "${voicegod}" "voicegod"; then
     check_present "${voicegod}" 'libsamplerate'         "voicegod links libsamplerate"
 fi
 
-echo "== classic espeak plugin: libespeak.so*, never espeak-ng =="
-if require_bin "${espeak}" "espeak plugin"; then
-    check_present "${espeak}" 'libespeak\.so'           "espeak plugin links libespeak.so*"
-    check_absent  "${espeak}" 'espeak-ng'               "espeak plugin links no libespeak-ng"
-    check_absent  "${espeak}" 'rhvoice'                 "espeak plugin links no rhvoice"
-    check_absent  "${espeak}" 'sherpa|onnxruntime'      "espeak plugin links no sherpa/onnxruntime"
-fi
-
 echo "== espeak-ng plugin: libespeak-ng, never classic libespeak.so* =="
 if require_bin "${espeak_ng}" "espeak-ng plugin"; then
     check_present "${espeak_ng}" 'libespeak-ng'         "espeak-ng plugin links libespeak-ng"
@@ -241,8 +232,7 @@ check_resolved() {
 }
 
 if [ -n "${STAGE_ROOT}" ]; then
-    for pair in "${voicegod}:voicegod" "${espeak}:espeak plugin" \
-                "${espeak_ng}:espeak-ng plugin"; do
+    for pair in "${voicegod}:voicegod" "${espeak_ng}:espeak-ng plugin"; do
         bin="${pair%%:*}"
         label="${pair##*:}"
         if require_bin "${bin}" "${label}"; then

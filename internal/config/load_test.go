@@ -258,8 +258,8 @@ func TestLoad_CancelledContext(t *testing.T) {
 // using a copy whose [[include.output]] path is rewritten to a local fixture
 // (the operator-target path /etc/voicego/outputs/alsa.toml is fine on a deployed
 // system but doesn't exist in CI). The point of the test is to confirm the
-// shipped core-only sample (espeak-ng + classic espeak; rhvoice/piper only as
-// commented optional examples) round-trips through Load, and that appending
+// shipped core-only sample (espeak-ng only; classic espeak, rhvoice and piper
+// are commented optional examples) round-trips through Load, and that appending
 // the optional out-of-core stanzas still parses.
 func TestLoad_ShippedFullFleetSample(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
@@ -284,10 +284,10 @@ func TestLoad_ShippedFullFleetSample(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load sample: %v", err)
 		}
-		if got, want := len(loaded.Root.Engines.Engine), 2; got != want {
+		if got, want := len(loaded.Root.Engines.Engine), 1; got != want {
 			t.Fatalf("engines = %d, want %d", got, want)
 		}
-		wantNames := []string{"espeak-ng", "espeak"}
+		wantNames := []string{"espeak-ng"}
 		for i, e := range loaded.Root.Engines.Engine {
 			if e.Name != wantNames[i] {
 				t.Errorf("engine[%d].name = %q, want %q", i, e.Name, wantNames[i])
@@ -299,13 +299,9 @@ func TestLoad_ShippedFullFleetSample(t *testing.T) {
 		if loaded.Root.Defaults.OutputModule != "alsa" {
 			t.Errorf("defaults.output_module = %q, want \"alsa\"", loaded.Root.Defaults.OutputModule)
 		}
-		// The classic-espeak entry is the only one with enabled=false; the
-		// commented optional rhvoice/piper examples must not be loaded.
-		if loaded.Root.Engines.Engine[1].Enabled {
-			t.Errorf("classic-espeak should be enabled=false; got true")
-		}
-		if !loaded.Root.Engines.Engine[1].EnabledSet {
-			t.Errorf("classic-espeak EnabledSet must be true (explicit value)")
+		// Commented optional classic espeak/rhvoice/piper examples must not be loaded.
+		if !loaded.Root.Engines.Engine[0].Enabled {
+			t.Errorf("espeak-ng should be enabled=true; got false")
 		}
 		if loaded.Root.Engines.Engine[0].Load != "eager" {
 			t.Errorf("espeak-ng load = %q, want \"eager\"", loaded.Root.Engines.Engine[0].Load)
@@ -314,6 +310,12 @@ func TestLoad_ShippedFullFleetSample(t *testing.T) {
 
 	t.Run("optional plugin stanzas parse when appended", func(t *testing.T) {
 		text := baseText + `
+[[engines.engine]]
+name     = "espeak"
+enabled  = false
+load     = "eager"
+config   = "$HOME/.config/voicego/engines/espeak.toml"
+
 [[engines.engine]]
 name     = "rhvoice"
 enabled  = true
@@ -339,6 +341,10 @@ config   = "$HOME/.config/voicego/engines/piper.toml"
 			if e.Name != wantNames[i] {
 				t.Errorf("engine[%d].name = %q, want %q", i, e.Name, wantNames[i])
 			}
+		}
+		espeak := loaded.Root.Engines.Engine[1]
+		if espeak.Enabled || !espeak.EnabledSet || espeak.Load != "eager" {
+			t.Errorf("classic espeak = %+v, want disabled explicit eager", espeak)
 		}
 		rhvoice := loaded.Root.Engines.Engine[2]
 		if !rhvoice.Enabled || !rhvoice.EnabledSet || rhvoice.Validate != "strict" {

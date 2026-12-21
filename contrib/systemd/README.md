@@ -39,10 +39,11 @@ Orca/Gorca) are in `docs/INSTALL.md`.
 ## Install (per user, no root)
 
 VoiceGo v2 installs under a private prefix (`$HOME/.local`) with `voicegod` in
-`~/.local/bin` and engine plugins in `~/.local/libexec/voicego` (source-tree
-layout; the release tarball and `.deb` ship the core engines and configs plus
-the Orca add-on — see `docs/INSTALL.md`). RHVoice and Piper are optional
-per-user plugins installed separately; their installers generate engine configs
+`~/.local/bin` and the core engine plugin in `~/.local/libexec/voicego`
+(source-tree layout; the release tarball and `.deb` ship the core `espeak-ng`
+engine and configs plus the Orca add-on — see `docs/INSTALL.md`). Classic
+espeak, RHVoice and Piper
+are optional per-user plugins installed separately; their installers generate engine configs
 under `~/.config/voicego/engines/` and append enabled stanzas to the user
 `voicego.toml`:
 
@@ -55,7 +56,6 @@ make install PREFIX=$HOME/.local
 mkdir -p ~/.config/voicego/{engines,outputs}
 cp configs/release/voicego.toml ~/.config/voicego/voicego.toml   # or configs/voicego.toml.example
 cp configs/release/engines/espeak-ng.toml ~/.config/voicego/engines/
-cp configs/release/engines/espeak.toml   ~/.config/voicego/engines/
 cp configs/release/outputs/alsa.toml     ~/.config/voicego/outputs/
 cp configs/release/outputs/alsa-pipewire.toml ~/.config/voicego/outputs/
 # Optional: cp configs/release/outputs/jack2.toml ~/.config/voicego/outputs/

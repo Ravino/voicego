@@ -117,7 +117,7 @@ We do **not** write our own RPC, handshake, or lifecycle. The gRPC contract
                           │ (libespeak-ng  │ │          │ │ onnx-go) │ │ classic) │  binary,
                           │  in ITS proc)  │ │          │ │          │ │          │  own proc,
                           └────────────────┘ └──────────┘ └──────────┘ └──────────┘  own CGO
-                            (espeak + espeak-ng now coexist — different processes)
+                    (espeak-ng is core; classic espeak/RHVoice/piper optional)
 ```
 
 - **`voicegod` (main)** — pure Go, links **no TTS library**. Owns: transports
@@ -126,9 +126,10 @@ We do **not** write our own RPC, handshake, or lifecycle. The gRPC contract
   the audio sink. The sink is the **only** CGO in main (libasound/libjack).
 - **Each engine = a standalone `voicego-engine-<name>` binary**, a go-plugin gRPC
   plugin linking exactly one TTS library in its own process. Independently
-  buildable and runnable. **espeak (classic) and espeak-ng now coexist** — they
-  are different processes, so the `espeak_*` symbol collision is impossible. The
-  build-tag mutex is **removed**.
+  buildable and runnable. **When the optional classic espeak plugin is
+  installed, it and espeak-ng coexist** — they are different processes, so the
+  `espeak_*` symbol collision is impossible. The build-tag mutex is
+  **removed**.
 - **gRPC over go-plugin** carries the control plane (info/catalog/validate/cancel/
   shutdown) and the data plane (a server-stream of `AudioChunk`s with PCM + INDEX
   MARK + progress events). go-plugin negotiates the transport (a local socket) and
@@ -527,7 +528,7 @@ arguments are never interpreted as message ids.
 | Axis | Monolith | v2 (engine plugins) |
 |------|----------|----------------------|
 | Crash blast radius | whole server (silence) | one engine; supervisor restarts; others serve |
-| C-symbol isolation | shared; collisions | total — separate processes; espeak + espeak-ng coexist |
+| C-symbol isolation | shared; collisions | total — separate processes; optional classic espeak + core espeak-ng can coexist |
 | Heterogeneous rates | one pinned format | per-chunk rate; sink resamples |
 | Third-party engines | must be Go, linked in | any language speaking the gRPC contract (v2 ships Go-only) |
 | Standalone debug | no | yes — run an engine binary directly |

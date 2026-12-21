@@ -836,8 +836,8 @@ interval/timeout). See ADR-0003 for the exact contract.
 ### 4.1 Discovery
 
 - **Naming:** `voicego-engine-<name>` (FROZEN by ARCHITECTURE_V2.md). Core
-  release engines: `voicego-engine-espeak-ng` and `voicego-engine-espeak`;
-  optional out-of-core plugins: `voicego-engine-rhvoice` and
+  release engine: `voicego-engine-espeak-ng`; optional out-of-core plugins:
+  `voicego-engine-espeak`, `voicego-engine-rhvoice` and
   `voicego-engine-piper` (plus out-of-tree engines such as `newfon`). Plus
   the test plugin `voicego-engine-stub` (§9, §11).
 - **Search path (in order; D-V2-2 RESOLVED — override PREPENDS):**
@@ -1107,9 +1107,15 @@ config   = "/etc/voicego/engines/espeak-ng.toml"  # optional; readability checke
 validate = "warn"                       # "warn" (exclude failing engine) | "strict" (boot-fatal eager failures)
 output_module = "auto"                  # optional sink override: loaded sink or "auto" (v2.3)
 
-# Optional out-of-core plugins: the per-user RHVoice/piper installers generate
-# ~/.config/voicego/engines/<name>.toml and append stanzas like these to the
-# user voicego.toml (core release ships only espeak-ng/classic espeak):
+# Optional out-of-core plugins: the per-user classic espeak/RHVoice/piper
+# installers generate ~/.config/voicego/engines/<name>.toml and append stanzas
+# like these to the user voicego.toml (core release ships only espeak-ng):
+#
+# [[engines.engine]]
+# name    = "espeak"
+# enabled = true
+# load    = "eager"
+# config  = "$HOME/.config/voicego/engines/espeak.toml"
 #
 # [[engines.engine]]
 # name    = "rhvoice"
@@ -1505,14 +1511,14 @@ There are no real v1 operators yet, so this is light — a checklist, not a tool
 
 **Deployment changes:**
 
-- Install **N additional binaries** — core release engines
-  `voicego-engine-espeak-ng` and `voicego-engine-espeak` — into
-  `/usr/libexec/voicego/` (packaged), `/usr/local/libexec/voicego/` (local
-  build), or the per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
+- Install **N additional binaries** — the core release engine
+  `voicego-engine-espeak-ng` — into `/usr/libexec/voicego/` (packaged),
+  `/usr/local/libexec/voicego/` (local build), or the per-user
+  `$XDG_DATA_HOME/voicego/plugins` (fallback
   `$HOME/.local/share/voicego/plugins`), or point `[engines].plugin_dir` at a
-  build tree. Optional out-of-core plugins (`rhvoice`, `piper`) are installed
-  per user under `$XDG_DATA_HOME/voicego/plugins` with generated configs under
-  `$XDG_CONFIG_HOME/voicego/engines/`. **v2.2:** the binary and its parent
+  build tree. Optional out-of-core plugins (`espeak`, `rhvoice`, `piper`) are
+  installed per user under `$XDG_DATA_HOME/voicego/plugins` with generated
+  configs under `$XDG_CONFIG_HOME/voicego/engines/`. **v2.2:** the binary and its parent
   dir must not be group/world writable; install `0755` and strict permissions
   on directories. Engine plugins are trusted native code with no sandbox;
   unconfigured binaries are never executed; sinks remain in-process (no

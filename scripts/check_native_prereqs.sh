@@ -10,15 +10,16 @@
 # Usage:
 #   scripts/check_native_prereqs.sh [target ...]
 #
-# Targets (default: core release targets: sinks pipewire espeak espeak-ng):
+# Targets (default: core release targets: sinks pipewire espeak-ng):
 #   sinks      ALSA/JACK sink tags (alsa_real,jack_real): pkg-config alsa jack samplerate
 #   pipewire   pipewire_real sink headers: pkg-config libpipewire-0.3 +
 #              <pipewire/pipewire.h> (headers only: libpipewire-0.3.so.0 is
 #              dlopened at runtime, so no -lpipewire link library is required)
 #   voicegod   combined voicegod audio tags (alsa_real,jack_real,pipewire_real):
 #              sinks + pipewire
-#   espeak     classic libespeak: <espeak/speak_lib.h> + -lespeak
 #   espeak-ng  libespeak-ng: <espeak-ng/speak_lib.h> + -lespeak-ng
+#   espeak     (optional out-of-core plugin) classic libespeak:
+#              <espeak/speak_lib.h> + -lespeak
 #   rhvoice    (optional out-of-core plugin) RHVoice: <RHVoice.h> + -lRHVoice
 #   piper      (optional out-of-core plugin) piper_real:
 #              github.com/k2-fsa/sherpa-onnx-go-linux in the module cache
@@ -201,9 +202,10 @@ check_piper() {
 
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
-    # Core release prerequisites only. RHVoice and piper are optional
-    # out-of-core per-user plugins and are probed only when named explicitly.
-    targets=(sinks pipewire espeak espeak-ng)
+    # Core release prerequisites only. Classic espeak, RHVoice and piper are
+    # optional out-of-core per-user plugins and are probed only when named
+    # explicitly.
+    targets=(sinks pipewire espeak-ng)
 fi
 
 overall=0
@@ -222,7 +224,7 @@ for raw in "${targets[@]}"; do
         rhvoice) check_rhvoice ;;
         piper) check_piper ;;
         *)
-            echo "usage: $0 [sinks|pipewire|voicegod|espeak|espeak-ng] [rhvoice|piper ...] (rhvoice/piper are optional out-of-core plugins)" >&2
+            echo "usage: $0 [sinks|pipewire|voicegod|espeak-ng] [espeak|rhvoice|piper ...] (espeak/rhvoice/piper are optional out-of-core plugins)" >&2
             exit 2
             ;;
     esac

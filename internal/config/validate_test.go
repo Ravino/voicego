@@ -556,7 +556,7 @@ func TestValidate_EnginesV2_EmptySectionFallsBackToLegacy(t *testing.T) {
 // voicego.toml.example (with [[include.output]] + per-engine config paths
 // rewritten to a fixture-backed temp dir so the existence checks succeed) and
 // confirms Validate accepts it. This is the operator-acceptance test for the
-// core-only shipped sample (espeak-ng + classic espeak; optional rhvoice/piper
+// core-only shipped sample (espeak-ng; optional classic espeak/rhvoice/piper
 // stanzas are commented examples and not loaded).
 func TestValidate_ShippedFullFleetSample(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
@@ -567,12 +567,9 @@ func TestValidate_ShippedFullFleetSample(t *testing.T) {
 	outputPath := fixture(t, "output-null.toml")
 	pcfg := writePluginCfg(t)
 	text := strings.ReplaceAll(string(src), "/etc/voicego/outputs/alsa.toml", outputPath)
-	// Re-point the core per-engine config paths at the same stub file.
-	// validateEnginesV2 only checks for readability — it never parses these.
+	// Re-point the core per-engine config path at a stub file.
+	// validateEnginesV2 only checks for readability — it never parses this.
 	text = strings.ReplaceAll(text, "/etc/voicego/engines/espeak-ng.toml", pcfg)
-	// classic espeak is enabled=false → its config path is not checked even if
-	// it stays as /etc/voicego/engines/espeak.toml. Rewrite it anyway for symmetry.
-	text = strings.ReplaceAll(text, "/etc/voicego/engines/espeak.toml", pcfg)
 
 	dst := filepath.Join(t.TempDir(), "voicego.toml")
 	if err := os.WriteFile(dst, []byte(text), 0o600); err != nil {

@@ -44,16 +44,18 @@
 #     no-op (idempotent).
 #   - Per-user mode needs no root and touches only the chosen prefix and
 #     config/systemd directories.
-#   - Upgrades and uninstall remove legacy core RHVoice/piper binaries,
-#     bundled piper libraries and byte-identical shipped engine configs/docs
-#     left by older core releases. Per-user plugin directories and modified or
-#     custom configs are never touched.
+#   - Upgrades and uninstall remove legacy core classic espeak/RHVoice/piper
+#     binaries, bundled piper libraries and byte-identical shipped engine
+#     configs/docs left by older core releases. Per-user plugin directories and
+#     modified or custom configs are never touched.
 set -euo pipefail
 umask 022
 
 # SHA-256 digests of engine configs and the piper models README shipped in
-# releases that bundled RHVoice/piper as core engines. Only files whose
-# contents still match these exact digests are removed by legacy cleanup.
+# releases that bundled classic espeak/RHVoice/piper as core engines. Only
+# files whose contents still match these exact digests are removed by legacy
+# cleanup.
+LEGACY_ESPEAK_CONFIG_SHA256=bf4632ec862c53c22c4bd3f280e3356a7b21952b52536dcb57175303943c4b64
 LEGACY_RHVOICE_CONFIG_SHA256=75733fbcacbdd354fafb604962b8ebaa31a6e1953c58292bd310bd2ea3033ca9
 LEGACY_PIPER_CONFIG_SHA256=3b415e3034c83243b00656202d1982a09d8455527a32f028c191535394e0c6ed
 LEGACY_PIPER_README_SHA256=27cb1c9425c264339ea644c2f49c431d44e07de4d5d50b48d8bba59fde2f2797
@@ -202,13 +204,14 @@ remove_legacy_hash_match() {
 }
 
 # cleanup_legacy_core_artifacts — remove files left by older releases that
-# bundled RHVoice/piper as core engine plugins. Exact legacy binary/library
+# bundled classic espeak/RHVoice/piper as core engine plugins. Exact legacy binary/library
 # paths and byte-identical legacy configs/docs are removed; optional out-of-core
 # plugins under ${XDG_DATA_HOME:-~/.local/share}/voicego/plugins and modified or
 # custom configs are untouched.
 cleanup_legacy_core_artifacts() {
     local path lib
     for path in \
+        "${PREFIX}/libexec/voicego/voicego-engine-espeak" \
         "${PREFIX}/libexec/voicego/voicego-engine-rhvoice" \
         "${PREFIX}/libexec/voicego/voicego-engine-piper"; do
         remove_legacy_regular "${path}" "engine plugin"
@@ -220,6 +223,8 @@ cleanup_legacy_core_artifacts() {
         remove_legacy_regular "${PREFIX}/libexec/voicego/lib/${lib}" "piper library"
     done
     rmdir "${PREFIX}/libexec/voicego/lib" 2>/dev/null || true
+    remove_legacy_hash_match "${CONFIG_DIR}/engines/espeak.toml" \
+        "${LEGACY_ESPEAK_CONFIG_SHA256}" "classic espeak engine config"
     remove_legacy_hash_match "${CONFIG_DIR}/engines/rhvoice.toml" \
         "${LEGACY_RHVOICE_CONFIG_SHA256}" "RHVoice engine config"
     remove_legacy_hash_match "${CONFIG_DIR}/engines/piper.toml" \
@@ -370,11 +375,9 @@ do_uninstall() {
 
     rm -f "${PREFIX}/bin/voicegod" "${PREFIX}/bin/voicego-plugin"
     local e
-    for e in espeak-ng espeak; do
-        rm -f "${PREFIX}/libexec/voicego/voicego-engine-${e}"
-    done
-    # Clean up legacy core RHVoice/piper files without touching optional
-    # out-of-core plugins under the per-user plugin directory.
+    rm -f "${PREFIX}/libexec/voicego/voicego-engine-espeak-ng"
+    # Clean up legacy core classic espeak/RHVoice/piper files without touching
+    # optional out-of-core plugins under the per-user plugin directory.
     cleanup_legacy_core_artifacts
     rmdir "${PREFIX}/libexec/voicego/lib" 2>/dev/null || true
     rmdir "${PREFIX}/libexec/voicego" 2>/dev/null || true

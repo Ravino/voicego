@@ -11,21 +11,21 @@
 # ubuntu-22.04 is on the older end. If it is retired, move this job to an
 # ubuntu:22.04 container on ubuntu-latest (preserving glibc 2.35) or accept
 # ubuntu-24.04/glibc 2.39 and update the package dependency floor.
-# Core release ships only the two core engine plugins (espeak-ng and classic
-# espeak). RHVoice and piper are optional out-of-core per-user plugins built
+# Core release ships only the core espeak-ng engine plugin. Optional
+# out-of-core per-user plugins (classic espeak, RHVoice, piper) are built
 # separately; they are not compiled or packaged by this workflow.
 #
 # Build/probe steps:
 #   - Go 1.26.12 (keep in sync with go.mod toolchain);
-#   - native prerequisites: pkg-config, libespeak-dev (classic),
-#     libespeak-ng-dev, libasound2-dev, libjack-jackd2-dev,
-#     libsamplerate0-dev, libpipewire-0.3-dev (headers for the pipewire_real
-#     sink; dlopened, not linked);
+#   - native prerequisites: pkg-config, libespeak-ng-dev,
+#     libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
+#     libpipewire-0.3-dev (headers for the pipewire_real sink; dlopened, not
+#     linked);
 #   - pinned UPX 4.2.4 from the official release tarball with a SHA-256 check
 #     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4);
 #   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real,
-#     pipewire_real; libpipewire is dlopened, no hard DT_NEEDED) + both core
-#     real engine plugins + the pure-Go voicego-plugin developer CLI, stages
+#     pipewire_real; libpipewire is dlopened, no hard DT_NEEDED) + the core
+#     real espeak-ng engine plugin + the pure-Go voicego-plugin developer CLI, stages
 #     developer docs/examples, verifies the linkage invariant, creates the
 #     tracked source snapshot voicego-<artifact_version>-src.tar.gz, UPX-packs
 #     every executable, and calls packaging/build_packages.sh for the .deb +
@@ -167,7 +167,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libespeak-dev libespeak-ng-dev \
+            libespeak-ng-dev \
             libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
             libpipewire-0.3-dev
 
@@ -192,7 +192,7 @@ jobs:
           }
           echo "${upx_dir}" >> "${GITHUB_PATH}"
 
-      - name: Build release artifacts (core engines espeak-ng + espeak, UPX, packages)
+      - name: Build release artifacts (core engine espeak-ng, UPX, packages)
         env:
           VERSION: ${{ steps.rel.outputs.version }}
           PGO: ${{ steps.rel.outputs.pgo }}

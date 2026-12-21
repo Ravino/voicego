@@ -7,7 +7,7 @@
 #   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
 #     usr/bin/voicegod
 #     usr/bin/voicego-plugin
-#     usr/libexec/voicego/voicego-engine-{espeak,espeak-ng}
+#     usr/libexec/voicego/voicego-engine-espeak-ng
 #     usr/share/doc/voicego/{INSTALL.md,PLUGIN_CONTRACT.md,PLUGIN_DEV.md,PLUGIN_SDK.md,ENGINE_CONTRACT.md,SPEC_V2.md}
 #     usr/share/doc/voicego/examples/...
 #     usr/share/voicego/build-info.txt
@@ -24,8 +24,8 @@
 #     library and NO hard libpipewire — the PipeWire sink dlopens
 #     libpipewire-0.3.so.0 at runtime; invariant checked by
 #     scripts/verify_ldd.sh stage mode before UPX);
-#   - the core engine plugins espeak-ng and classic espeak with their *_real
-#     tags (RHVoice and piper are optional out-of-core per-user plugins built
+#   - the core engine plugin espeak-ng with its espeak_ng_real tag (classic
+#     espeak, RHVoice and piper are optional out-of-core per-user plugins built
 #     separately and are not part of the core release);
 #   - cmd/voicego-plugin (developer CLI; CGO disabled, -trimpath, no TTS/audio
 #     libraries) staged as usr/bin/voicego-plugin;
@@ -62,8 +62,8 @@
 #   PGO_PROFILE                explicit profile path (implies PGO on)
 #   ALLOW_MISSING_ENGINES      1 = local dry-run: warn-skip engines whose
 #                              prerequisites or build are unavailable (never
-#                              for release/CI, which require both core engines
-#                              espeak-ng and espeak)
+#                              for release/CI, which require the core engine
+#                              espeak-ng)
 #   ALLOW_DIRTY_SOURCE         1 = allow a dirty/untracked working tree for a
 #                              local dry-run (implied by
 #                              ALLOW_MISSING_ENGINES=1). The source snapshot
@@ -353,7 +353,7 @@ build_engine() {
             engines_skipped+=("${name}")
             return 0
         fi
-        echo "FATAL: prerequisite missing for engine ${name}; install native dev packages or set ALLOW_MISSING_ENGINES=1 for a local dry-run (release/CI requires both core engines espeak-ng and espeak)" >&2
+        echo "FATAL: prerequisite missing for engine ${name}; install native dev packages or set ALLOW_MISSING_ENGINES=1 for a local dry-run (release/CI requires the core engine espeak-ng)" >&2
         exit 3
     fi
     echo "BUILD:   voicego-engine-${name} (-tags ${tags})"
@@ -372,7 +372,6 @@ build_engine() {
 }
 
 build_engine espeak-ng espeak_ng_real espeak-ng ./cmd/voicego-engine-espeak-ng
-build_engine espeak espeak_real espeak ./cmd/voicego-engine-espeak
 
 # --- developer docs + example sources ---------------------------------------
 # Staged here so even SKIP_PACKAGING=1 builds carry the developer contract

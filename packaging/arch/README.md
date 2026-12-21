@@ -29,8 +29,8 @@ package; CI does not publish it.
   scripts if a matching stage is built; CI publishes x86_64).
 - **Payload (same FHS layout as `.deb`/tarball):**
   - `/usr/bin/voicegod` (+ `/usr/bin/voicego-plugin` when staged by the release build)
-  - `/usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}` (core engines;
-    optional RHVoice/piper per-user plugins are installed separately)
+  - `/usr/libexec/voicego/voicego-engine-espeak-ng` (core engine; optional
+    classic espeak/RHVoice/piper per-user plugins are installed separately)
   - `/etc/voicego/{voicego.toml,engines/*.toml,outputs/*.toml}` (including
     `outputs/pipewire.toml`; the packaged root config uses
     `output_module = "auto"` with pipewire → alsa fallback)
@@ -55,10 +55,10 @@ package; CI does not publish it.
   `libstdc++`. `libpipewire` is **not** a hard dependency: the native PipeWire
   sink dlopens `libpipewire-0.3.so.0` at runtime and falls back to ALSA when
   absent. `optdepends` cover `libpipewire`, `pipewire`, `wireplumber`,
-  `pipewire-alsa`, `pipewire-jack`, `espeak-ng`, AUR classic `espeak`,
-  `speech-dispatcher` and `orca`; optional RHVoice/piper engines are per-user
-  plugins installed separately. All dependency/provide names were verified
-  against the Arch package database (2026-12-20/21).
+  `pipewire-alsa`, `pipewire-jack`, `espeak-ng`, `speech-dispatcher` and
+  `orca`; optional classic espeak/RHVoice/piper engines are per-user plugins
+  installed separately. All dependency/provide names were verified against the
+  Arch package database (2026-12-20/21).
 
 ## Arch-specific packaging note: `/usr/share/doc` and `NoExtract`
 
@@ -105,11 +105,11 @@ What the smoke test does inside the container:
 1. `pacman -Sy` and installs runtime/test packages: `alsa-lib`, `libsamplerate`,
    `jack2`, `espeak-ng`, `libpipewire`, `openbsd-netcat` and `upx`.
 2. `pacman -U --noconfirm` of the built package plus `pacman -Q voicego`.
-3. Asserts layout (binaries, core engines, configs, units, docs/examples,
+3. Asserts layout (binaries, core engine, configs, units, docs/examples,
    licenses), `voicegod -version` against `build-info.txt`, linkage via
    `ldd` on UPX-decompressed copies (no TTS libs in `voicegod`, no hard
-   `libpipewire` dependency, per-engine TTS lib separation), and
-   `voicegod -lint -config /etc/voicego/voicego.toml`.
+   `libpipewire` dependency, core espeak-ng plugin links `libespeak-ng` and no
+   classic `libespeak`), and `voicegod -lint -config /etc/voicego/voicego.toml`.
 4. Starts an isolated `voicegod` daemon with a private socket and a generated
    `null` output config, waits for `"voicegod: ready"`, probes SSIP
    `HELLO`/`X-CAPABILITIES` over `nc -U`, and terminates only its own process
@@ -174,8 +174,8 @@ Suggested Arch subsection for `docs/INSTALL.md` §2 (adapt heading/numbering):
 > Optional packages (`pacman -Qi voicego` / `optdepends`) provide engine and
 > output runtimes: `libpipewire` + `pipewire` + `wireplumber` (native PipeWire
 > sink; dlopened at runtime, not required), `pipewire-alsa`, `espeak-ng`
-> (default engine), classic AUR `espeak`, `speech-dispatcher` and `orca`.
-> Optional RHVoice/piper engines are installed separately as per-user plugins.
+> (default engine), `speech-dispatcher` and `orca`. Optional classic
+> espeak/RHVoice/piper engines are installed separately as per-user plugins.
 >
 > The package uses the same FHS layout as the `.deb`
 > (`/usr/bin/voicegod`, `/usr/libexec/voicego/`, `/etc/voicego/`,
@@ -203,9 +203,9 @@ the `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` and
   probe) in `archlinux:base-devel` pinned at digest
   `sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a`
   on 2026-12-21. That earlier local dry-run used a stage with espeak-ng +
-  piper (the host lacks classic espeak dev headers), so the classic espeak
-  engine plugin binary was not built locally; the core release CI stage
-  requires both core engines (espeak-ng and espeak) and its linkage checks
-  cover both. RHVoice/piper are now optional out-of-core plugins.
+  piper (the host lacks classic espeak dev headers). The current core release
+  stage requires only `espeak-ng`; classic espeak, RHVoice and piper are
+  optional out-of-core per-user plugins and are not covered by the core stage
+  or its linkage checks.
 - Package metadata (`pacman -Qip`/`-Qlp`, `.PKGINFO` backup list) and file
   list verified; checksum sidecar and merged `SHA256SUMS` verified.

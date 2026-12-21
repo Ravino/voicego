@@ -8,7 +8,7 @@
 #
 # Checks per artifact (.tar.gz, .deb, or a stage directory):
 #   - unpack and verify the staged file list (voicegod + voicego-plugin
-#     developer CLI + core engine plugins espeak-ng/espeak + packaged configs
+#     developer CLI + core engine plugin espeak-ng + packaged configs
 #     incl. outputs/pipewire.toml + systemd units + docs/orca + plugin docs
 #     and example sources + build-info.txt); tarballs must also carry
 #     install.sh/INSTALL.md/LICENSE and .debs must have a consistent
@@ -34,7 +34,7 @@
 #     executable when built with UPX=1);
 #   - linkage invariant via scripts/verify_ldd.sh stage mode (UPX binaries are
 #     decompressed to a scratch copy for ldd; no hard libpipewire in voicegod
-#     or voicego-plugin; core engines link only their own TTS library);
+#     or voicego-plugin; the core engine links only its own TTS library);
 #   - for tarballs: a per-user install.sh smoke test into a scratch prefix
 #     (path rewrite, units, plugin/docs/config install, idempotent reinstall,
 #     installed -lint, uninstall, --purge-config);
@@ -60,9 +60,9 @@
 #   ALLOW_MISSING_ENGINES  1 = accept artifacts built with
 #                          ALLOW_MISSING_ENGINES=1 (local dry-run; missing
 #                          engines are reported as SKIP); release/CI leaves 0
-#                          so both core engines (espeak-ng and espeak) are
-#                          required. Optional RHVoice/piper per-user plugins
-#                          are not part of the core artifact.
+#                          so the core engine (espeak-ng) is required.
+#                          Optional classic espeak/RHVoice/piper per-user
+#                          plugins are not part of the core artifact.
 #   RELEASE_CHECK_SPEAK    1 (default) require the isolated SPEAK to complete;
 #                          0 only probes control verbs.
 #   RELEASE_CHECK_ROOT     scratch parent (default <repo>/build/rc; kept short
@@ -141,7 +141,7 @@ for arg in "$@"; do
     fi
 done
 
-ENGINES=(espeak-ng espeak)
+ENGINES=(espeak-ng)
 daemon_pid=""
 launch_pid=""
 work=""
@@ -436,7 +436,6 @@ ensure_source_snapshot() {
         packaging/arch/aur/voicego-bin/voicego-bin.install \
         configs/release/voicego.toml \
         configs/release/engines/espeak-ng.toml \
-        configs/release/engines/espeak.toml \
         configs/release/outputs/alsa.toml \
         configs/release/outputs/alsa-pipewire.toml \
         configs/release/outputs/jack2.toml \
@@ -709,7 +708,7 @@ check_one() {
         die "voicego-plugin --help output missing usage text"
     echo "ok:   voicego-plugin --help works"
 
-    # --- file list / core engines --------------------------------------------
+    # --- file list / core engine ---------------------------------------------
     local e bin missing=() present=()
     for e in "${ENGINES[@]}"; do
         bin="${root}/usr/libexec/voicego/voicego-engine-${e}"
@@ -726,10 +725,10 @@ check_one() {
         if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
             echo "SKIP: engines not built (ALLOW_MISSING_ENGINES=1): ${missing[*]}"
         else
-            die "missing engine plugin binaries: ${missing[*]} (release artifacts require both core engines espeak-ng and espeak; set ALLOW_MISSING_ENGINES=1 only for local dry-runs)"
+            die "missing engine plugin binary: ${missing[*]} (release artifacts require the core engine espeak-ng; set ALLOW_MISSING_ENGINES=1 only for local dry-runs)"
         fi
     fi
-    echo "ok:   core engines present: ${present[*]}"
+    echo "ok:   core engine present: ${present[*]}"
 
     [ -f "${root}/etc/voicego/voicego.toml" ] || die "missing packaged config etc/voicego/voicego.toml"
 
@@ -737,7 +736,6 @@ check_one() {
     local rel f
     for rel in \
         etc/voicego/engines/espeak-ng.toml \
-        etc/voicego/engines/espeak.toml \
         etc/voicego/outputs/alsa.toml \
         etc/voicego/outputs/pipewire.toml \
         usr/lib/systemd/user/voicegod.service \

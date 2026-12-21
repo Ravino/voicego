@@ -13,7 +13,7 @@ Arch-specific details live in [`arch/README.md`](arch/README.md).
 | `deb/DEBIAN/control.in` | Debian control template (`@VERSION@`, `@ARCH@`, `@MAINTAINER@`, `@INSTALLED_SIZE@`); Recommends include `libpipewire-0.3-0t64 \| libpipewire-0.3-0`, `pipewire`, `wireplumber` (optional; the PipeWire sink is dlopened, not a hard dependency) |
 | `deb/DEBIAN/postinst` | Prints enable instructions only; never starts/enables a user unit |
 | `arch/` | Arch Linux binary package: `PKGBUILD.in`, `voicego.install`, `build_arch_pkg.sh` (container build + install/smoke test), `aur/voicego-bin/` template, `README.md` |
-| `../configs/release/` | Packaged configs overlaid as `/etc/voicego` (root `voicego.toml` with `output_module = "auto"`, the two core engine configs `espeak-ng` and `espeak`, output configs including `pipewire.toml` + `alsa.toml`) |
+| `../configs/release/` | Packaged configs overlaid as `/etc/voicego` (root `voicego.toml` with `output_module = "auto"`, the core engine config `espeak-ng`, output configs including `pipewire.toml` + `alsa.toml`) |
 
 ## Integration contract for the release build
 
@@ -33,14 +33,14 @@ Required in `<stage-dir>` **before** the call:
   optional here only for hand-made local stages — `build_packages.sh`
   normalizes its mode to 0755 and warns when absent; `release_check.sh` and
   the Arch job's `--require-plugin` fail if it is missing)
-- `usr/libexec/voicego/voicego-engine-{espeak-ng,espeak}`
-  (executables; each with its own `*_real` tag, **both core engines** — strict
+- `usr/libexec/voicego/voicego-engine-espeak-ng`
+  (executable; built with `espeak_ng_real`, the **core engine** — strict
   by default; `--allow-missing-engines` exists for local tests only).
-  RHVoice and piper are optional out-of-core per-user plugins built
-  separately, not part of the core release stage.
+  Classic espeak, RHVoice and piper are optional out-of-core per-user plugins
+  built separately, not part of the core release stage.
 
 `scripts/build_release.sh` builds the stage (voicegod with
-`alsa_real,jack_real,pipewire_real`, both core real engines, and the pure-Go
+`alsa_real,jack_real,pipewire_real`, the core real engine `espeak-ng`, and the pure-Go
 `voicego-plugin` developer CLI), stages developer docs/examples and the
 `voicego-<artifact-version>-src.tar.gz` source snapshot, verifies
 linkage (including no hard `libpipewire` DT_NEEDED), optionally UPX-packs the
@@ -83,7 +83,7 @@ user edits across upgrades.
 ```bash
 stage=build/tmp/stage; mkdir -p "$stage/usr/bin" "$stage/usr/libexec/voicego"
 install -m0755 build/prod/voicegod "$stage/usr/bin/"
-install -m0755 build/prod/voicego-engine-espeak build/prod/voicego-engine-espeak-ng \
+install -m0755 build/prod/voicego-engine-espeak-ng \
   "$stage/usr/libexec/voicego/"
 packaging/build_packages.sh --stage "$stage" --version 2.0.0-test --arch amd64 \
   --out build/tmp/pkg-out --allow-missing-engines

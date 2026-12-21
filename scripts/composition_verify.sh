@@ -8,8 +8,10 @@
 # rebuild has silently dropped a fix — the only way to catch that without
 # re-running every behavioural test is a marker scan over the binary.
 #
-# This script greps each of 5 binaries (voicegod + 4 plugin daemons) for
-# 28 distinct markers covering every fix that should still be live:
+# This script greps the core release binaries (voicegod + espeak-ng) for the
+# core markers below, and additionally scans any installed optional
+# out-of-core plugins (classic espeak, rhvoice, piper) when present in
+# <libexec_dir>:
 #
 #   voicegod (12)
 #     1.  installPprofOnSIGUSR2          — SIGUSR2 pprof handler
@@ -56,8 +58,8 @@
 #     5.  ErrSuperseded                  — cancel-supersedes-prior sentinel
 #     6.  voice_lru_cap AND num_threads (R3 WARN format)
 #
-# Total: 12 + 7 + 5 + 5 + 6 = 35 individual marker probes, condensed into
-# 28 PASS/FAIL slots (some markers are OR-groups counted as one slot).
+# Total core: 12 + 7 = 19 individual marker probes. Optional plugins add
+# 5 + 5 + 6 = 16 probes when installed (skipped otherwise).
 #
 # Known acceptable miss: 1 string slot may legitimately be missing if the
 # compiler folded the matching const (e.g. piper queuePurgeWindow has been
@@ -101,7 +103,7 @@ PLUGIN_ESPEAK="${LIBEXEC_DIR}/voicego-engine-espeak"
 PLUGIN_RHVOICE="${LIBEXEC_DIR}/voicego-engine-rhvoice"
 PLUGIN_PIPER="${LIBEXEC_DIR}/voicego-engine-piper"
 
-for b in "$VOICEGOD" "$PLUGIN_ESPEAK_NG" "$PLUGIN_ESPEAK" "$PLUGIN_RHVOICE" "$PLUGIN_PIPER"; do
+for b in "$VOICEGOD" "$PLUGIN_ESPEAK_NG"; do
     if [ ! -r "$b" ]; then
         echo "FATAL: binary unreadable: $b" >&2
         exit 2
@@ -179,30 +181,43 @@ check "$PLUGIN_ESPEAK_NG" "pendingCmds (setup-cancel)" 'pendingCmds'
 check "$PLUGIN_ESPEAK_NG" "cancelCh (setup-cancel)" 'cancelCh'
 check "$PLUGIN_ESPEAK_NG" "producer-abort"          'producer-abort'
 
-echo
-echo "espeak ($PLUGIN_ESPEAK) [md5=$(md5sum "$PLUGIN_ESPEAK" | awk '{print $1}')]"
-check "$PLUGIN_ESPEAK" "dumpPprofOnSIGUSR2"        'dumpPprofOnSIGUSR2'
-check "$PLUGIN_ESPEAK" "realBackend.cancel (R1)"   'realBackend\)\.cancel|realBackend.*cancel'
-check "$PLUGIN_ESPEAK" "pendingCmds"               'pendingCmds'
-check "$PLUGIN_ESPEAK" "cancelCh"                  'cancelCh'
-check "$PLUGIN_ESPEAK" "producer-abort"            'producer-abort'
+optional_plugin() {
+    local label=$1 bin=$2
+    echo
+    if [ ! -r "$bin" ]; then
+        echo "${label} ($bin): SKIP (optional out-of-core plugin not installed)"
+        return 0
+    fi
+    echo "${label} ($bin) [md5=$(md5sum "$bin" | awk '{print $1}')]"
+}
 
-echo
-echo "rhvoice ($PLUGIN_RHVOICE) [md5=$(md5sum "$PLUGIN_RHVOICE" | awk '{print $1}')]"
-check "$PLUGIN_RHVOICE" "dumpPprofOnSIGUSR2"       'dumpPprofOnSIGUSR2'
-check "$PLUGIN_RHVOICE" "realBackend.cancel (R1)"  'realBackend\)\.cancel|realBackend.*cancel'
-check "$PLUGIN_RHVOICE" "pendingCmds"              'pendingCmds'
-check "$PLUGIN_RHVOICE" "cancelCh"                 'cancelCh'
-check "$PLUGIN_RHVOICE" "producer-abort"           'producer-abort'
+optional_plugin espeak "$PLUGIN_ESPEAK"
+if [ -r "$PLUGIN_ESPEAK" ]; then
+    check "$PLUGIN_ESPEAK" "dumpPprofOnSIGUSR2"        'dumpPprofOnSIGUSR2'
+    check "$PLUGIN_ESPEAK" "realBackend.cancel (R1)"   'realBackend\)\.cancel|realBackend.*cancel'
+    check "$PLUGIN_ESPEAK" "pendingCmds"               'pendingCmds'
+    check "$PLUGIN_ESPEAK" "cancelCh"                  'cancelCh'
+    check "$PLUGIN_ESPEAK" "producer-abort"            'producer-abort'
+fi
 
-echo
-echo "piper ($PLUGIN_PIPER) [md5=$(md5sum "$PLUGIN_PIPER" | awk '{print $1}')]"
-check "$PLUGIN_PIPER" "dumpPprofOnSIGUSR2"         'dumpPprofOnSIGUSR2'
-check "$PLUGIN_PIPER" "sanitizeForPiper"           'sanitizeForPiper'
-check "$PLUGIN_PIPER" "preloadVoices"              'preloadVoices'
-check "$PLUGIN_PIPER" "warnSuboptimalConfig (R3)"  'warnSuboptimalConfig'
-check "$PLUGIN_PIPER" "ErrSuperseded"              'ErrSuperseded'
-check "$PLUGIN_PIPER" "voice_lru_cap=|num_threads= (R3 WARN format)" 'voice_lru_cap|num_threads'
+optional_plugin rhvoice "$PLUGIN_RHVOICE"
+if [ -r "$PLUGIN_RHVOICE" ]; then
+    check "$PLUGIN_RHVOICE" "dumpPprofOnSIGUSR2"       'dumpPprofOnSIGUSR2'
+    check "$PLUGIN_RHVOICE" "realBackend.cancel (R1)"  'realBackend\)\.cancel|realBackend.*cancel'
+    check "$PLUGIN_RHVOICE" "pendingCmds"              'pendingCmds'
+    check "$PLUGIN_RHVOICE" "cancelCh"                 'cancelCh'
+    check "$PLUGIN_RHVOICE" "producer-abort"           'producer-abort'
+fi
+
+optional_plugin piper "$PLUGIN_PIPER"
+if [ -r "$PLUGIN_PIPER" ]; then
+    check "$PLUGIN_PIPER" "dumpPprofOnSIGUSR2"         'dumpPprofOnSIGUSR2'
+    check "$PLUGIN_PIPER" "sanitizeForPiper"           'sanitizeForPiper'
+    check "$PLUGIN_PIPER" "preloadVoices"              'preloadVoices'
+    check "$PLUGIN_PIPER" "warnSuboptimalConfig (R3)"  'warnSuboptimalConfig'
+    check "$PLUGIN_PIPER" "ErrSuperseded"              'ErrSuperseded'
+    check "$PLUGIN_PIPER" "voice_lru_cap=|num_threads= (R3 WARN format)" 'voice_lru_cap|num_threads'
+fi
 
 TOTAL=$((PASS + FAIL))
 echo

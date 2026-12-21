@@ -39,10 +39,12 @@ import (
 //
 // CI uses the STUB backends (both binaries build without libespeak/-ng), which
 // proves the DUAL-SPAWN + ROUTING + concurrent synthesis under one voicegod with
-// no symbol clash. The real-library coexistence is proven structurally by
-// `make verify-ldd` (classic plugin links libespeak.so.1 NOT -ng; ng plugin links
-// libespeak-ng.so.1). An optional real-tag local boot can drive a SPEAK through
-// each real engine; that is the owner's acceptance, not a CI gate.
+// no symbol clash. The core release linkage check (`make verify-ldd`) covers
+// voicegod plus the espeak-ng plugin (libespeak-ng.so.1 only); the optional
+// out-of-core classic espeak plugin links libespeak.so.1 and is covered by its
+// own bundle/installer tests. An optional real-tag local boot can drive a
+// SPEAK through each real engine; that is the owner's acceptance, not a CI
+// gate.
 
 var (
 	symEspeakBuildOnce sync.Once

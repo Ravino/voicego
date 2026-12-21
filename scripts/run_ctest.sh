@@ -1,13 +1,13 @@
 #!/bin/bash
 # run_ctest.sh — run the engine and sink C callback/ringbuffer tests.
 #
-# The tests live in cmd/voicego-engine-{espeak,espeak-ng}/callback_ctest_test.go,
+# The tests live in cmd/voicego-engine-espeak-ng/callback_ctest_test.go,
 # cmd/voicego-engine-espeak-ng/params_real_test.go and
 # plugins/output/{jack2,pipewire}/ctest_hooks_real_test.go (TestC_* names, with
 # cgo wrappers in ctest_hooks.go / params_real_test.go / ctest_hooks_real.go)
 # behind the extra `voicego_ctest` tag:
-#   espeak_real,voicego_ctest      -> cmd/voicego-engine-espeak
 #   espeak_ng_real,voicego_ctest   -> cmd/voicego-engine-espeak-ng
+# (classic espeak is an optional out-of-core plugin covered by its own tests)
 #   jack_real,voicego_ctest        -> plugins/output/jack2
 #   pipewire_real,voicego_ctest    -> plugins/output/pipewire
 # They compile the real backend, so each suite needs its engine's or sink's dev
@@ -75,7 +75,6 @@ run_suite() {
     ran=$((ran + 1))
 }
 
-run_suite espeak espeak espeak_real,voicego_ctest ./cmd/voicego-engine-espeak
 run_suite espeak-ng espeak-ng espeak_ng_real,voicego_ctest ./cmd/voicego-engine-espeak-ng
 run_suite jack sinks jack_real,voicego_ctest ./plugins/output/jack2
 run_suite pipewire pipewire pipewire_real,voicego_ctest ./plugins/output/pipewire

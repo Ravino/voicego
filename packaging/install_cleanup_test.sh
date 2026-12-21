@@ -1,13 +1,13 @@
 #!/bin/bash
 # install_cleanup_test.sh — lightweight regression for packaging/install.sh
-# legacy core RHVoice/piper cleanup.
+# legacy core classic espeak/RHVoice/piper cleanup.
 #
 # Runs entirely in a scratch tree under build/ (or TEST_TMP_ROOT), never
 # touches live paths, never starts/stops services and never plays audio.
-# Verifies that install/upgrade/uninstall remove old core RHVoice/piper
-# binaries, bundled piper libraries, byte-identical shipped engine configs and
-# the legacy piper models README, while preserving modified/custom configs and
-# per-user out-of-core plugin directories.
+# Verifies that install/upgrade/uninstall remove old core classic espeak/
+# RHVoice/piper binaries, bundled piper libraries, byte-identical shipped
+# engine configs and the legacy piper models README, while preserving
+# modified/custom configs and per-user out-of-core plugin directories.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,6 +61,8 @@ assert_fixture_hash() {
     fi
 }
 
+assert_fixture_hash "${FIXTURES}/engines/espeak.toml" \
+    bf4632ec862c53c22c4bd3f280e3356a7b21952b52536dcb57175303943c4b64
 assert_fixture_hash "${FIXTURES}/engines/rhvoice.toml" \
     75733fbcacbdd354fafb604962b8ebaa31a6e1953c58292bd310bd2ea3033ca9
 assert_fixture_hash "${FIXTURES}/engines/piper.toml" \
@@ -87,11 +89,10 @@ printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/bin/voicegod"
 chmod 0755 "${payload}/usr/bin/voicegod"
 printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/bin/voicego-plugin"
 chmod 0755 "${payload}/usr/bin/voicego-plugin"
-for e in espeak-ng espeak; do
-    printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/libexec/voicego/voicego-engine-${e}"
-    chmod 0755 "${payload}/usr/libexec/voicego/voicego-engine-${e}"
-    printf '# core %s config\n' "${e}" > "${payload}/etc/voicego/engines/${e}.toml"
-done
+e=espeak-ng
+printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/libexec/voicego/voicego-engine-${e}"
+chmod 0755 "${payload}/usr/libexec/voicego/voicego-engine-${e}"
+printf '# core %s config\n' "${e}" > "${payload}/etc/voicego/engines/${e}.toml"
 printf '# core output config\n' > "${payload}/etc/voicego/outputs/pipewire.toml"
 cat > "${payload}/etc/voicego/voicego.toml" <<'EOF'
 [engines]
@@ -103,6 +104,7 @@ printf '# test docs\n' > "${payload}/usr/share/doc/voicego/INSTALL.md"
 # survive every core install/uninstall operation.
 printf '# user root config\n' > "${config}/custom.toml"
 printf '# user engine config\n' > "${config}/engines/custom.toml"
+printf 'user plugin binary marker\n' > "${data_home}/voicego/plugins/voicego-engine-espeak"
 printf 'user plugin binary marker\n' > "${data_home}/voicego/plugins/voicego-engine-rhvoice"
 printf 'user plugin binary marker\n' > "${data_home}/voicego/plugins/voicego-engine-piper"
 printf 'user plugin lib marker\n' > "${data_home}/voicego/plugins/lib/libonnxruntime.so"
@@ -110,7 +112,7 @@ printf 'user plugin lib marker\n' > "${data_home}/voicego/plugins/lib/libonnxrun
 seed_legacy_bins_libs() {
     mkdir -p "${prefix}/libexec/voicego/lib"
     local e lib
-    for e in rhvoice piper; do
+    for e in espeak rhvoice piper; do
         printf 'legacy core binary\n' > "${prefix}/libexec/voicego/voicego-engine-${e}"
         chmod 0755 "${prefix}/libexec/voicego/voicego-engine-${e}"
     done
@@ -149,6 +151,7 @@ run_installer() {
 assert_user_state_kept() {
     assert_content "${config}/custom.toml" "# user root config"
     assert_content "${config}/engines/custom.toml" "# user engine config"
+    assert_content "${data_home}/voicego/plugins/voicego-engine-espeak" "user plugin binary marker"
     assert_content "${data_home}/voicego/plugins/voicego-engine-rhvoice" "user plugin binary marker"
     assert_content "${data_home}/voicego/plugins/voicego-engine-piper" "user plugin binary marker"
     assert_content "${data_home}/voicego/plugins/lib/libonnxruntime.so" "user plugin lib marker"
@@ -158,40 +161,42 @@ assert_user_state_kept() {
 seed_legacy_bins_libs
 seed_legacy_readme
 mkdir -p "${config}/engines"
+cp "${FIXTURES}/engines/espeak.toml" "${config}/engines/espeak.toml"
 cp "${FIXTURES}/engines/rhvoice.toml" "${config}/engines/rhvoice.toml"
 cp "${FIXTURES}/engines/piper.toml" "${config}/engines/piper.toml"
 
 run_installer install >/dev/null
 
-for e in rhvoice piper; do
+for e in espeak rhvoice piper; do
     assert_gone "${prefix}/libexec/voicego/voicego-engine-${e}"
 done
-for e in espeak-ng espeak; do
-    assert_exists "${prefix}/libexec/voicego/voicego-engine-${e}"
-done
+assert_exists "${prefix}/libexec/voicego/voicego-engine-espeak-ng"
 assert_gone "${prefix}/libexec/voicego/lib/libsherpa-onnx-c-api.so"
 assert_gone "${prefix}/libexec/voicego/lib/libsherpa-onnx-cxx-api.so"
 assert_gone "${prefix}/libexec/voicego/lib/libonnxruntime.so"
 assert_gone "${prefix}/libexec/voicego/lib"
+assert_gone "${config}/engines/espeak.toml"
 assert_gone "${config}/engines/rhvoice.toml"
 assert_gone "${config}/engines/piper.toml"
 assert_gone "${prefix}/share/voicego/piper-models/README"
 assert_gone "${prefix}/share/voicego/piper-models"
 assert_exists "${config}/engines/espeak-ng.toml"
-assert_exists "${config}/engines/espeak.toml"
 assert_user_state_kept
 
 # Scenario B: reinstall must preserve modified engine configs while still
 # removing regenerated legacy binaries/libs.
 seed_legacy_bins_libs
+printf '# user modified espeak config\n' > "${config}/engines/espeak.toml"
 printf '# user modified rhvoice config\n' > "${config}/engines/rhvoice.toml"
 printf '# user modified piper config\n' > "${config}/engines/piper.toml"
 
 run_installer install >/dev/null
 
+assert_gone "${prefix}/libexec/voicego/voicego-engine-espeak"
 assert_gone "${prefix}/libexec/voicego/voicego-engine-rhvoice"
 assert_gone "${prefix}/libexec/voicego/voicego-engine-piper"
 assert_gone "${prefix}/libexec/voicego/lib"
+assert_content "${config}/engines/espeak.toml" "# user modified espeak config"
 assert_content "${config}/engines/rhvoice.toml" "# user modified rhvoice config"
 assert_content "${config}/engines/piper.toml" "# user modified piper config"
 assert_user_state_kept
@@ -200,6 +205,7 @@ assert_user_state_kept
 # keeps modified configs, the root config and per-user plugin files.
 seed_legacy_bins_libs
 seed_legacy_readme
+cp "${FIXTURES}/engines/espeak.toml" "${config}/engines/espeak.toml"
 cp "${FIXTURES}/engines/piper.toml" "${config}/engines/piper.toml"
 
 run_installer uninstall >/dev/null
@@ -212,6 +218,7 @@ assert_gone "${prefix}/libexec/voicego/voicego-engine-piper"
 assert_gone "${prefix}/libexec/voicego/lib"
 assert_gone "${prefix}/share/voicego/piper-models/README"
 assert_gone "${prefix}/share/voicego/piper-models"
+assert_gone "${config}/engines/espeak.toml"
 assert_gone "${config}/engines/piper.toml"
 assert_content "${config}/engines/rhvoice.toml" "# user modified rhvoice config"
 assert_exists "${config}/voicego.toml"
@@ -220,6 +227,7 @@ assert_user_state_kept
 # Explicit purge removes the config dir but still leaves per-user plugin files.
 run_installer uninstall --purge-config >/dev/null
 assert_gone "${config}"
+assert_content "${data_home}/voicego/plugins/voicego-engine-espeak" "user plugin binary marker"
 assert_content "${data_home}/voicego/plugins/voicego-engine-rhvoice" "user plugin binary marker"
 
 if [ "${failures}" -ne 0 ]; then

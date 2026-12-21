@@ -1,5 +1,26 @@
 # voicego — Changelog
 
+## v2.6.1 — 2026-12-22
+
+- **Classic espeak moved out of the core release (optional per-user plugin).**
+  Core release artifacts and configs now ship only `espeak-ng`; classic
+  espeak (voice identifier `espeak`, binary `voicego-engine-espeak`, build tag
+  `espeak_real`, vanilla `libespeak.so.1`) is built from its own native bundle
+  via `cmd/voicego-engine-espeak/build_bundle.py` (optional `make
+  espeak-bundle`, outside `make gate`) and installed per user with
+  `cmd/voicego-engine-espeak/install-linux.sh`. The installer places the
+  plugin under `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`, generates
+  `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml`, appends an
+  enabled stanza to the user `voicego.toml`, backs up changes under
+  `${XDG_STATE_HOME:-~/.local/state}/voicego/backups/` with rollback on
+  failure, validates with `voicego-plugin check` and `voicegod -lint`, and
+  never starts/stops services or plays audio. Core release scripts, packaging,
+  installer legacy cleanup, composition checks, CI/release workflows, shipped
+  configs and tests now assume `espeak-ng` as the sole core engine; the
+  legacy classic `espeak.toml` hash is cleaned up on upgrade/uninstall.
+  Optional installer contract target `espeak-install-test` stays outside
+  `make gate`; see `docs/INSTALL.md` and `docs/ENGINES.md`.
+
 ## v2.6.0 — 2026-12-22
 
 - **RHVoice and piper moved out of the core release (optional per-user

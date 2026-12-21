@@ -1,18 +1,20 @@
 # voicego-engine-espeak plugin config (SPEC_V2 §4.6, §5.2) — CLASSIC espeak.
 #
-# Positioning: legacy-compatibility opt-in. Off by default in the shipped
-# four-engine fleet (voicego.toml.example sets enabled=false). Enable only when
-# an operator needs the classic libespeak.so.1 voice catalogue or behaviours
-# that DIFFER from espeak-ng (different voice names, different punctuation
-# semantics — see the per-key notes). Empirical first-chunk: ~30 ms intrinsic
-# steady-state (slower than espeak-ng because the classic library lacks the ng
-# fast-path); measured 4.9 on the owner's Debian 13 / i7-1355U.
+# Positioning: optional out-of-core plugin for legacy compatibility. It is
+# NOT part of the bundled release (espeak-ng is the default core engine); build
+# and install it per user from cmd/voicego-engine-espeak (build_bundle.py +
+# install-linux.sh) or from the prebuilt bundle. Enable it only when you need
+# the classic libespeak.so.1 voice catalogue or behaviours that DIFFER from
+# espeak-ng (different voice names, different punctuation semantics — see the
+# per-key notes). Empirical first-chunk: ~30 ms intrinsic steady-state (slower
+# than espeak-ng because the classic library lacks the ng fast-path); measured
+# 4.9 on the owner's Debian 13 / i7-1355U.
 #
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
 # its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
-# plugin reads + parses it before completing the go-plugin handshake. Point your
-# voicegod.toml [[engines.engine]].config at a copy of this file (the matching
-# engine name is "espeak" — see voicego.toml.example).
+# plugin reads + parses it before completing the go-plugin handshake. The
+# per-user installer writes a config with the resolved voice_data_path and adds
+# an [[engines.engine]] stanza (name = "espeak") to the user's voicego.toml.
 #
 # Every key is optional with a documented default; an empty/absent file yields a
 # working engine on classic espeak's built-in data location.

@@ -90,13 +90,7 @@ enabled = true
 load    = "eager"
 config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak-ng.toml"
 
-[[engines.engine]]
-name    = "espeak"
-enabled = true
-load    = "eager"
-config  = "/home/evgeniynekrasov/.config/voicego/engines/espeak.toml"
-
-# Optional out-of-core plugins (for example rhvoice or piper) may be added as
+# Optional out-of-core plugins (classic espeak, rhvoice, piper) are added as
 # extra [[engines.engine]] blocks after installing them as per-user plugins.
 
 # ALSA sink sidecar — the ONLY supported form is `path`. Write the sidecar

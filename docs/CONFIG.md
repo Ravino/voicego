@@ -480,17 +480,17 @@ v2.2 has no plugin sandbox (see `docs/PLUGIN_CONTRACT.md` §5).
 #### Engine-name to binary-suffix mapping
 
 The engine plugin implementations in the source tree and their `name` values.
-Core release artifacts ship and enable only `espeak-ng` and classic `espeak`;
-`rhvoice` and `piper` are optional out-of-core plugins installed per user with
-their bundle/installer flow (see [`docs/INSTALL.md`](INSTALL.md) §5). The
-source example `configs/voicego.toml.example` leaves classic `espeak` disabled.
+Core release artifacts ship and enable only `espeak-ng`; classic `espeak`,
+`rhvoice` and `piper` are optional out-of-core plugins installed per user
+with their bundle/installer flow (see [`docs/INSTALL.md`](INSTALL.md) §5). The
+source example `configs/voicego.toml.example` also contains only `espeak-ng`.
 
 | `name` | Binary | Positioning |
 |---|---|---|
 | `espeak-ng` | `voicego-engine-espeak-ng` | Core, latency-tier default — ~1.6 ms first-chunk, no cold-load. |
+| `espeak` | `voicego-engine-espeak` | Optional out-of-core plugin, classic libespeak (legacy compat) — ~30 ms intrinsic. |
 | `rhvoice` | `voicego-engine-rhvoice` | Optional out-of-core plugin — Russian-native + extended voice variety, ~5 ms steady, ~192 ms cold. |
 | `piper` | `voicego-engine-piper` | Optional out-of-core plugin, quality tier — ~68 ms first-chunk at `num_threads=4`, ~1.1 s cold. SPEC §13 carve-out from the ≤30 ms p99 budget. |
-| `espeak` | `voicego-engine-espeak` | Core, classic libespeak (legacy compat; disabled in the source example, enabled in release) — ~30 ms intrinsic. |
 
 ### `[[include.output]]` — in-process output endpoints
 
@@ -642,14 +642,14 @@ both surface failures via the supervisor.
 ## 4. The engine plugins — install + config
 
 The per-engine TOML files in `configs/engines/` are source-tree operator
-templates for all four plugin implementations. They are based on the matching
-plugin's `<engine>.example.toml` (the plugin's own `config.go` is the source of
-truth for keys and defaults). Core release packages ship only the
-`configs/release/engines/{espeak-ng,espeak}.toml` configs. For the optional
-out-of-core RHVoice and piper plugins, their per-user installers generate
-`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/{rhvoice,piper}.toml` and
-append an enabled engine stanza to the user `voicego.toml`; the template notes
-below describe the plugin schemas and source-tree templates.
+templates for the in-tree plugin implementations. They are based on the
+matching plugin's `<engine>.example.toml` (the plugin's own `config.go` is the
+source of truth for keys and defaults). Core release packages ship only the
+`configs/release/engines/espeak-ng.toml` config. For the optional out-of-core
+classic espeak, RHVoice and piper plugins, their per-user installers generate
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/{espeak,rhvoice,piper}.toml`
+and append an enabled engine stanza to the user `voicego.toml`; the template
+notes below describe the plugin schemas and source-tree templates.
 
 ### `configs/engines/espeak-ng.toml` — espeak-ng (latency-tier default)
 
@@ -663,6 +663,20 @@ bare `"en"` is not a catalogue name). Optional
 rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450 wpm)
 override the SSIP rate mapping; set 375/500/1500 to match a speech-dispatcher
 `modules/espeak-ng.conf` (`EspeakMinRate`/`EspeakNormalRate`/`EspeakMaxRate`).
+
+### `configs/engines/espeak.toml` — classic espeak (optional out-of-core)
+
+Optional out-of-core plugin; install per user with the classic espeak bundle
+installer ([`docs/INSTALL.md`](docs/INSTALL.md) §5). Runtime prerequisites:
+`libespeak1` and `espeak-data` (`libespeak-dev` is only needed to build the
+bundle). Data path differs from espeak-ng: classic's `espeak_Initialize`
+APPENDS `"espeak-data"` to the path argument, so set the value to the PARENT
+directory (`/usr/lib/x86_64-linux-gnu` on the owner's host) or leave it empty
+for the compiled-in default. Different voice names than espeak-ng (`"default"`
+for en, `"russian"` for ru — NOT `"en"` / `"Russian"`). Optional rate bounds
+`rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450 wpm) work the same
+way as in espeak-ng (see `modules/espeak.conf` for the speech-dispatcher
+equivalents).
 
 ### `configs/engines/rhvoice.toml` — RHVoice (ru + extra variety)
 
@@ -705,18 +719,6 @@ the first SPEAK rather than blocking it.
 for the sink's RT-thread (audio-out is sacred; click in output is
 unacceptable) and the engine's supervisor goroutine.
 
-### `configs/engines/espeak.toml` — classic espeak (legacy, off)
-
-Install: `apt install libespeak-dev libespeak1`. Data path differs from
-espeak-ng: classic's `espeak_Initialize` APPENDS `"espeak-data"` to the path
-argument, so set the value to the PARENT directory
-(`/usr/lib/x86_64-linux-gnu` on the owner's host). Different voice names
-than espeak-ng (`"default"` for en, `"russian"` for ru — NOT `"en"` / `"Russian"`).
-
-Optional rate bounds `rate_min`/`rate_normal`/`rate_max` (defaults 80/175/450
-wpm) work the same way as in espeak-ng (see `modules/espeak.conf` for the
-speech-dispatcher equivalents).
-
 Both the espeak-ng and classic espeak plugin configs also accept the optional
 `capital_pitch_rise` (default 800; espeakCAPITALS value for
 `SET CAP_LET_RECOGN none`), `pitch_range_baseline` (0..100, default 50; native
@@ -735,10 +737,9 @@ as empty), piper reports empty, and the stub plugin accepts
 minor below 3 yields `none`. See `configs/engines/espeak-ng.toml` and
 `espeak.toml`.
 
-Disabled in `configs/voicego.toml.example` and enabled in
-`configs/release/voicego.toml`. Enable it in a source config only when the
-operator needs the classic-vs-ng behaviour differences (different voice
-catalogue, different punctuation semantics).
+When the operator needs the classic-vs-ng behaviour differences (different
+voice catalogue, different punctuation semantics), install and enable classic
+espeak per user.
 
 ---
 

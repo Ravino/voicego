@@ -1,18 +1,21 @@
 # voicego-engine-espeak plugin config (SPEC_V2 §4.6, §5.2) — CLASSIC espeak.
 #
-# Positioning: legacy-compatibility opt-in. Off by default in the shipped
-# four-engine fleet (voicego.toml.example sets enabled=false). Enable only when
-# an operator needs the classic libespeak.so.1 voice catalogue or behaviours
-# that DIFFER from espeak-ng (different voice names, different punctuation
-# semantics — see the per-key notes). Empirical first-chunk: ~30 ms intrinsic
-# steady-state (slower than espeak-ng because the classic library lacks the ng
-# fast-path); measured 4.9 on the owner's Debian 13 / i7-1355U.
+# Positioning: optional out-of-core legacy-compatibility plugin. It is NOT
+# part of the bundled core release; build it from cmd/voicego-engine-espeak with
+# build_bundle.py and install it per user with install-linux.sh (or a prebuilt
+# bundle). Enable it only when an operator needs the classic libespeak.so.1
+# voice catalogue or behaviours that DIFFER from espeak-ng (different voice
+# names, different punctuation semantics — see the per-key notes). Empirical
+# first-chunk: ~30 ms intrinsic steady-state (slower than espeak-ng because the
+# classic library lacks the ng fast-path); measured 4.9 on the owner's Debian
+# 13 / i7-1355U.
 #
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host hands
 # its path to the plugin via the VOICEGO_PLUGIN_CONFIG env var at spawn; the
-# plugin reads + parses it before completing the go-plugin handshake. Point your
-# voicego.toml [[engines.engine]].config at a copy of this file (the matching
-# engine name is "espeak" — see voicego.toml.example).
+# plugin reads + parses it before completing the go-plugin handshake. The
+# installer generates ~/.config/voicego/engines/espeak.toml from this template
+# and appends an enabled [[engines.engine]] stanza to the user voicego.toml
+# (the matching engine name is "espeak").
 #
 # Every key is optional with a documented default; an empty/absent file yields a
 # working engine on classic espeak's built-in data location.

@@ -34,7 +34,6 @@ optdepends=(
   'pipewire-alsa: ALSA-to-PipeWire bridge for the ALSA sink'
   'pipewire-jack: PipeWire JACK bridge (alternative to jack2)'
   'espeak-ng: espeak-ng engine plugin runtime (default engine)'
-  'espeak: classic espeak engine plugin runtime (AUR; conflicts with espeak-ng)'
   'speech-dispatcher: spd-say client for testing'
   'orca: screen reader using the SSIP socket'
 )

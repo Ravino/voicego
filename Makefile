@@ -17,13 +17,11 @@ BINDIR    ?= $(DESTDIR)$(LIBEXEC)
 BIN       ?= $(DESTDIR)$(PREFIX)/bin
 
 # Real-backend build tags for the whole-tree real build of the CORE engines.
-# espeak_real (classic libespeak) + espeak_ng_real (libespeak-ng) coexist
-# because each only affects its OWN plugin binary — they are separate
-# processes, so the 22 colliding espeak_* symbols never meet in one address
-# space (the v2 resolution of monolithic flaw #1). RHVoice and piper are
-# optional out-of-core plugins built through their own bundle targets
-# (rhvoice-bundle, piper-bundle), not through REAL_TAGS or gate.
-REAL_TAGS ?= espeak_real,espeak_ng_real,alsa_real,jack_real,pipewire_real
+# espeak_ng_real (libespeak-ng) is the bundled core engine. Classic espeak
+# (espeak_real, libespeak), RHVoice and piper are optional out-of-core plugins
+# built through their own bundle targets (espeak-bundle, rhvoice-bundle,
+# piper-bundle), not through REAL_TAGS or gate.
+REAL_TAGS ?= espeak_ng_real,alsa_real,jack_real,pipewire_real
 
 # voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real,
 # pipewire_real). It links NO TTS library by design — engines are separate
@@ -55,12 +53,14 @@ NEWFON_FLAGS       ?=
 NEWFON_TEST_FLAGS  ?= --race
 NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
 
-# Optional out-of-core RHVoice and piper per-user plugin bundles (NOT part of
-# `make build`, `make test` or `make gate`; require their native prerequisites
-# and Linux). cmd/voicego-engine-<name>/ owns the bundle layout, manifest and
-# installer; these variables only select local paths/flags. RHVOICE_OUT and
-# PIPER_OUT must be absent or empty when the builder starts unless --force is
-# passed through RHVOICE_FLAGS / PIPER_FLAGS.
+# Optional out-of-core classic espeak, RHVoice and piper per-user plugin
+# bundles (NOT part of `make build`, `make test` or `make gate`; require their
+# native prerequisites and Linux). cmd/voicego-engine-<name>/ owns the bundle
+# layout, manifest and installer; these variables only select local
+# paths/flags. ESPEAK_OUT, RHVOICE_OUT and PIPER_OUT must be absent or empty
+# when the builder starts unless --force is passed through the *_FLAGS var.
+ESPEAK_OUT       ?= $(CURDIR)/build/espeak-bundle
+ESPEAK_FLAGS     ?=
 RHVOICE_OUT      ?= $(CURDIR)/build/rhvoice-bundle
 RHVOICE_FLAGS    ?=
 PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
@@ -115,9 +115,10 @@ SBOM_OUT           ?= $(CURDIR)/build/sbom/voicego.cdx.json
 # Release packaging (scripts/build_release.sh, scripts/release_check.sh,
 # scripts/gen_pgo.sh). Defaults: VERSION from `git describe --tags --always
 # --dirty`; ARCH=amd64; GOAMD64=v1 for broad Linux compatibility; UPX=1;
-# both core real engines (espeak-ng and classic espeak) required unless
+# the core real engine (espeak-ng) required unless
 # ALLOW_MISSING_ENGINES=1 (local dry-run only); optional out-of-core plugins
-# (RHVoice, piper) are not part of the core release. See scripts/README.md.
+# (classic espeak, RHVoice, piper) are not part of the core release. See
+# scripts/README.md.
 RELEASE_VERSION    ?=
 RELEASE_ARCH       ?= amd64
 RELEASE_GOAMD64    ?= v1
@@ -133,11 +134,11 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         vuln sbom pgo pgo-profile release release-check gate \
         systemd-units pipewire-tests \
         real-prereqs real-prereq-tests \
-        engine-espeak engine-espeak-real install-engine-espeak \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
         voicegod-real install-voicegod install \
         verify-ldd clean-test-tmp clean \
         newfon-bundle newfon-test newfon-install-test newfon-ci \
+        espeak-bundle espeak-install-test \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test
 
@@ -160,8 +161,8 @@ race:
 
 ## real-prereqs: report host prerequisites for the core release real-tag
 ## builds (native dev headers/libraries for the sinks, PipeWire headers and
-## the espeak/espeak-ng engines). Optional out-of-core RHVoice/piper probes
-## run only when named explicitly via scripts/check_native_prereqs.sh.
+## the espeak-ng engine). Optional out-of-core classic espeak/RHVoice/piper
+## probes run only when named explicitly via scripts/check_native_prereqs.sh.
 ## Exit 0 when all requested prerequisites are present, 3 when any is missing
 ## (prerequisite-limited host, not a build/linkage failure), 2 on usage/tool
 ## error. See scripts/check_native_prereqs.sh.
@@ -169,22 +170,22 @@ real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
-## in-tree espeak/rhvoice/piper real backends
+## in-tree espeak/espeak-ng/rhvoice/piper real backends
 ## (cmd/voicego-engine-*/native_prereq_test.go, gated behind the
-## voicego_real_prereq build tag; rhvoice/piper are optional out-of-core
-## engines). Never part of default `make test`/`make race` or `make gate`;
+## voicego_real_prereq build tag; classic espeak/rhvoice/piper are optional
+## out-of-core engines). Never part of default `make test`/`make race` or
+## `make gate`;
 ## each test skips clearly when cgo/cc, headers/libs, the sherpa module, voice
 ## data or the piper model is absent.
 real-prereq-tests:
 	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
 		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
 
-## ctest: run the C callback/ringbuffer tests in
-## cmd/voicego-engine-espeak and cmd/voicego-engine-espeak-ng with
-## `espeak_real,voicego_ctest` / `espeak_ng_real,voicego_ctest`. Each suite
-## requires its engine's dev header+lib; when absent it is SKIPPED with a
-## clear prerequisite message (never silently). CTEST_STRICT=1 makes a skipped
-## prerequisite suite fail (exit 3).
+## ctest: run the C callback/ringbuffer tests in the core engine
+## cmd/voicego-engine-espeak-ng (`espeak_ng_real,voicego_ctest`) and the
+## sink C tests. Each suite requires its engine/sink dev header+lib; when
+## absent it is SKIPPED with a clear prerequisite message (never silently).
+## CTEST_STRICT=1 makes a skipped prerequisite suite fail (exit 3).
 ctest:
 	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
 
@@ -369,7 +370,7 @@ pgo-profile:
 	GO="$(GO)" "$(CURDIR)/scripts/gen_pgo.sh" "$(PGO_OUT)"
 
 ## release: build the release stage + tarball/.deb (scripts/build_release.sh).
-## Requires both core real engine prerequisites (espeak-ng, espeak) unless
+## Requires the core real engine prerequisite (espeak-ng) unless
 ## ALLOW_MISSING_ENGINES=1 for a local dry-run. Applies UPX (RELEASE_UPX=1
 ## default). Optional out-of-core plugins are not part of the core release.
 release:
@@ -446,6 +447,37 @@ newfon-ci:
 		NEWFON_SRC="$(NEWFON_SRC)" \
 		NEWFON_WORK_DIR="$(NEWFON_WORK_DIR)" \
 		bash "$(CURDIR)/scripts/newfon_ci.sh"
+
+## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
+## gate). Runs cmd/voicego-engine-espeak/build_bundle.py: builds the plugin
+## with the espeak_real tag against the host (or user-supplied) classic
+## espeak headers/libs and writes a manifest-verified bundle to ESPEAK_OUT
+## (must be absent/empty; pass ESPEAK_FLAGS=--force to replace). Extra builder
+## flags go in ESPEAK_FLAGS. Requires classic libespeak-dev and readelf.
+espeak-bundle:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" ]; then \
+		echo "FATAL: cmd/voicego-engine-espeak/build_bundle.py is missing" >&2; \
+		exit 2; \
+	fi
+	python3 "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" \
+		--out "$(ESPEAK_OUT)" \
+		$(ESPEAK_FLAGS)
+
+## espeak-install-test: optional classic espeak per-user installer tests
+## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
+## gate). Runs install_contract_test.sh from cmd/voicego-engine-espeak.
+espeak-install-test:
+	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-espeak/install-linux.sh" ]; then \
+		echo "FATAL: cmd/voicego-engine-espeak/install-linux.sh is missing" >&2; \
+		exit 2; \
+	fi
+	@if [ -f "$(CURDIR)/cmd/voicego-engine-espeak/install_contract_test.sh" ]; then \
+		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
+			bash "$(CURDIR)/cmd/voicego-engine-espeak/install_contract_test.sh"; \
+	else \
+		echo "FATAL: cmd/voicego-engine-espeak/install_contract_test.sh is missing" >&2; \
+		exit 2; \
+	fi
 
 ## rhvoice-bundle: optional out-of-core RHVoice plugin bundle (NOT in gate).
 ## Runs cmd/voicego-engine-rhvoice/build_bundle.py: builds the plugin with the
@@ -554,10 +586,11 @@ piper-install-test:
 ## linkage violation: that stage exits 3 and gate stops with a clear
 ## "PREREQUISITE-LIMITED" message (run `make real-prereqs` for details). When
 ## all prerequisites are present, the whole-tree REAL_TAGS build also proves
-## both core engines + sinks coexist (separate processes, so no symbol clash).
-## Optional out-of-core engines (RHVoice, piper) are built separately via
-## rhvoice-bundle/piper-bundle and are not part of gate.
-## Prerequisite packages: libespeak-dev, libespeak-ng-dev,
+## the core engine + sinks coexist (separate processes, so no symbol clash).
+## Optional out-of-core engines (classic espeak, RHVoice, piper) are built
+## separately via espeak-bundle/rhvoice-bundle/piper-bundle and are not part of
+## gate.
+## Prerequisite packages: libespeak-ng-dev,
 ## libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
 ## libpipewire-0.3-dev (headers only; dlopened at runtime) and pkg-config.
 gate: build test vet fmt-check plugin-contract ctest real-headless-tests clean-tmp-regression systemd-units
@@ -582,25 +615,6 @@ gate: build test vet fmt-check plugin-contract ctest real-headless-tests clean-t
 	echo "== whole-tree REAL_TAGS build =="; \
 	$(GO) build -tags $(REAL_TAGS) ./... && echo "gate: all checks passed"
 
-## engine-espeak: build the CLASSIC espeak plugin with the STUB backend (CI / no
-## libespeak). DISTINCT binary from engine-espeak-ng — links libespeak.so.1, not -ng.
-engine-espeak:
-	$(GO) build -o voicego-engine-espeak ./cmd/voicego-engine-espeak
-
-## engine-espeak-real: build the CLASSIC espeak plugin with the REAL libespeak
-## backend. Requires libespeak-dev (Debian 13: libespeak-dev + libespeak1 +
-## espeak-data) — the LEGACY libespeak, NOT libespeak-ng-dev.
-engine-espeak-real:
-	$(GO) build -tags espeak_real -o voicego-engine-espeak ./cmd/voicego-engine-espeak
-
-## install-engine-espeak: install the REAL classic-espeak plugin into the primary
-## search path ($(LIBEXEC); /usr/local/libexec/voicego is the local override).
-## Also installs the example config alongside it.
-install-engine-espeak: engine-espeak-real
-	install -d $(BINDIR)
-	install -m0755 voicego-engine-espeak $(BINDIR)/voicego-engine-espeak
-	install -m0644 cmd/voicego-engine-espeak/espeak.example.toml $(BINDIR)/espeak.example.toml
-
 ## engine-espeak-ng: build the espeak-ng plugin with the STUB backend (CI / no libespeak-ng).
 engine-espeak-ng:
 	$(GO) build -o voicego-engine-espeak-ng ./cmd/voicego-engine-espeak-ng
@@ -618,10 +632,11 @@ install-engine-espeak-ng: engine-espeak-ng-real
 	install -m0755 voicego-engine-espeak-ng $(BINDIR)/voicego-engine-espeak-ng
 	install -m0644 cmd/voicego-engine-espeak-ng/espeak-ng.example.toml $(BINDIR)/espeak-ng.example.toml
 
-## Optional out-of-core engines (RHVoice, piper): their sources remain in-tree
-## and buildable as stubs via `make build`/`go build ./...` and as real plugins
-## through rhvoice-bundle/piper-bundle above; they are not installed by `make
-## install` and are not part of the core release/gate.
+## Optional out-of-core engines (classic espeak, RHVoice, piper): their sources
+## remain in-tree and buildable as stubs via `make build`/`go build ./...` and
+## as real plugins through espeak-bundle/rhvoice-bundle/piper-bundle above; they
+## are not installed by `make install` and are not part of the core
+## release/gate.
 
 ## voicegod-real: build the voicegod daemon with the REAL audio-sink tags
 ## (alsa_real,jack_real,pipewire_real). voicegod links NO TTS library — engines
@@ -637,18 +652,19 @@ install-voicegod: voicegod-real
 	install -d $(BIN)
 	install -m0755 voicegod $(BIN)/voicegod
 
-## install: install voicegod + the two CORE engine plugins (espeak,
-## espeak-ng) with their REAL tags. This is the one-shot core release-install
-## target: a single `make install PREFIX=$$HOME/.local` produces a working set
-## under ~/.local/bin and ~/.local/libexec/voicego with NO stub backends — the
+## install: install voicegod + the CORE engine plugin (espeak-ng) with its
+## REAL tag. This is the one-shot core release-install target: a single
+## `make install PREFIX=$$HOME/.local` produces a working set under
+## ~/.local/bin and ~/.local/libexec/voicego with NO stub backends — the
 ## stub-bug that produced 220 Hz sine instead of speech (v2.0.4 RC build
-## mistake, 2026-06-03) cannot happen via this target because each
-## install-engine-* depends on its -real sub-target. Optional out-of-core
-## plugins (RHVoice, piper, Newfon) are installed per-user from their own
-## bundle plus installer (rhvoice-bundle then
+## mistake, 2026-06-03) cannot happen via this target because
+## install-engine-espeak-ng depends on its -real sub-target. Optional
+## out-of-core plugins (classic espeak, RHVoice, piper, Newfon) are installed
+## per-user from their own bundle plus installer (espeak-bundle then
+## cmd/voicego-engine-espeak/install-linux.sh, rhvoice-bundle then
 ## cmd/voicego-engine-rhvoice/install-linux.sh, piper-bundle then
 ## cmd/voicego-engine-piper/install-linux.sh, newfon-*), not by this target.
-install: install-voicegod install-engine-espeak install-engine-espeak-ng
+install: install-voicegod install-engine-espeak-ng
 	@echo ""
 	@echo "voicego installed:"
 	@echo "  voicegod        → $(BIN)/voicegod"
@@ -661,11 +677,9 @@ install: install-voicegod install-engine-espeak install-engine-espeak-ng
 ## voicegod (all real tags) links NO TTS library (NOT libespeak, NOT
 ## libespeak-ng, NOT librhvoice, NOT sherpa/onnxruntime); each CORE engine
 ## plugin (its own real tag) links ONLY its own TTS libs and no other engine's.
-## The CRITICAL classic-vs-ng check: the classic-espeak plugin must link
-## libespeak.so.1 and NOT libespeak-ng.so.1 (a mislink would be the 22-symbol
-## collision sneaking back). voicegod's only CGO is the audio stack
-## (asound/jack/samplerate). Optional out-of-core engines (RHVoice, piper) are
-## covered by their own plugin/bundle tests, not this target.
+## voicegod's only CGO is the audio stack (asound/jack/samplerate). Optional
+## out-of-core engines (classic espeak, RHVoice, piper) are covered by their
+## own plugin/bundle tests, not this target.
 ## verify-ldd asserts that voicegod links NO TTS library and each core engine
 ## plugin links only its own TTS library. scripts/build_verify_ldd.sh builds
 ## each binary when its native prerequisites are present and calls
@@ -684,5 +698,5 @@ clean-test-tmp:
 	@"$(CURDIR)/scripts/clean_test_tmp.sh" $(CLEAN_ARGS)
 
 clean:
-	rm -f voicegod voicego-engine-espeak voicego-engine-espeak-ng voicego-engine-rhvoice voicego-engine-piper
+	rm -f voicegod voicego-engine-espeak-ng voicego-engine-rhvoice voicego-engine-piper
 	rm -rf $(VERIFY_BUILD)

@@ -1,7 +1,7 @@
 # voicego-engine-espeak-ng plugin config (SPEC_V2 §4.6, §5.2).
 #
-# Positioning: espeak-ng is the latency-tier default engine — fastest first
-# chunk in the four-engine fleet, the engine Orca's screen-reader UI defaults to.
+# Positioning: espeak-ng is the bundled latency-tier default engine — fastest
+# first chunk, the engine Orca's screen-reader UI defaults to.
 # Empirical first-chunk: ~1.6 ms steady-state on the owner's Debian 13 / i7-1355U
 # (measured 4.7; no model-load cold start — the espeak-ng data path is read-only
 # memory-mapped at process init).

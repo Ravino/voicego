@@ -19,7 +19,7 @@
 #                       dependency/linkage invariants (network required)
 #   ctest               native prerequisites via apt, strict C callback tests,
 #                       plus `make verify-ldd` linkage-invariant proof for
-#                       voicegod and the two core engines (espeak-ng, espeak)
+#                       voicegod and the core espeak-ng engine
 #   real-headless-tests native sink prerequisites via apt, strict real-tag
 #                       ALSA/JACK unit tests (null PCM / injected JACK handles)
 #   security            deterministic SBOM artifact + blocking govulncheck
@@ -31,13 +31,14 @@
 #                       when a client is absent
 #
 # Native prerequisite packages (Debian/Ubuntu names) installed via apt below:
-#   ctest:               pkg-config libespeak-dev libespeak-ng-dev
+#   ctest:               pkg-config libespeak-ng-dev
 #                        libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev
 #                        libpipewire-0.3-dev supplies headers only for the
 #                        pipewire_real sink (dlopened at runtime; no
-#                        -lpipewire link). RHVoice/piper are optional
-#                        out-of-core plugins, not built by this job.
+#                        -lpipewire link). Classic espeak, RHVoice and piper
+#                        are optional out-of-core plugins, not built by this
+#                        job.
 #   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
@@ -245,7 +246,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libespeak-dev libespeak-ng-dev \
+            pkg-config libespeak-ng-dev \
             libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
             libpipewire-0.3-dev
       - name: C callback/ringbuffer tests (strict)

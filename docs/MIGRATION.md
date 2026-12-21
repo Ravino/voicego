@@ -84,23 +84,17 @@ load     = "eager"
 config   = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"                            # or "strict" (fatal boot on eager failure)
 
-# Core release ships only espeak-ng and classic espeak. The optional
-# out-of-core RHVoice and piper plugins are installed per user by their
-# bundle installers, which generate ~/.config/voicego/engines/<name>.toml
-# and append an enabled stanza like this to the user voicego.toml:
+# Core release ships only espeak-ng. Optional out-of-core classic espeak,
+# RHVoice and piper plugins are installed per user by their bundle
+# installers, which generate ~/.config/voicego/engines/<name>.toml and
+# append an enabled stanza like this to the user voicego.toml:
 #
 # [[engines.engine]]
-# name     = "rhvoice"     # or "piper"
+# name     = "espeak"      # or "rhvoice" / "piper"
 # enabled  = true
 # load     = "eager"
-# config   = "$HOME/.config/voicego/engines/rhvoice.toml"
+# config   = "$HOME/.config/voicego/engines/espeak.toml"
 # validate = "strict"
-
-[[engines.engine]]
-name    = "espeak"           # classic libespeak (legacy compat)
-enabled = false
-load    = "eager"
-config  = "/etc/voicego/engines/espeak.toml"
 ```
 
 ### Migration walkthrough (operator-side)
@@ -123,7 +117,7 @@ config  = "/etc/voicego/engines/espeak.toml"
    plus `enabled`, `load` (`"eager"` default; `"lazy"` for manual piper
    cold-load setups), optional `config` pointing at the plugin's own TOML
    file, and `validate` (`"warn"` default or `"strict"`). Core installs use
-   espeak-ng/classic espeak; optional per-user RHVoice/piper plugins are
+   espeak-ng; optional per-user classic espeak/RHVoice/piper plugins are
    normally configured by their bundle installers under `~/.config/voicego/`.
 4. **Move engine-specific keys** out of `voicegod.toml` (where they
    previously sat under the in-process config) into the per-plugin TOML
@@ -166,12 +160,14 @@ binaries on disk".
 | Binaries on disk | One `voicegod` | `voicegod` + N `voicego-engine-<name>` (one per enabled engine) |
 | `voicegod` ldd | Linked TTS libs (under build tags) | **NO TTS libs** — only the sink CGO (libasound/libjack/libsamplerate) |
 | Build-tag mutex `espeak_real` vs `espeak_ng_real` | REQUIRED — both libs in one process → 22 colliding `espeak_*` symbols | **GONE** — each engine is its own process, both plugins coexist |
-| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; core release engine plugins (`espeak-ng`, classic `espeak`) go to `/usr/libexec/voicego/voicego-engine-*` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; optional out-of-core RHVoice/piper plugins install per user under `$XDG_DATA_HOME/voicego/plugins` with configs under `$XDG_CONFIG_HOME/voicego/engines/`; binary and parent dir must not be group/world writable |
+| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; the core release engine plugin (`espeak-ng`) goes to `/usr/libexec/voicego/voicego-engine-espeak-ng` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; optional out-of-core classic espeak/RHVoice/piper plugins install per user under `$XDG_DATA_HOME/voicego/plugins` with configs under `$XDG_CONFIG_HOME/voicego/engines/`; binary and parent dir must not be group/world writable |
 | systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children (no per-engine units). It is now `Type=notify` with readiness/watchdog, optional `voicegod.socket` activation, `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004; `contrib/systemd/README.md`). |
 | Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (systemd activation/notify, `LISTEN_*`, `VOICEGO_ENGINE_*` incl. `VOICEGO_ENGINE_STANDALONE`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` stripped; HOME/PATH/TMPDIR/locale/XDG/audio preserved; cookie and optional config appended) (ADR-0003, ADR-0007). |
 
-`make verify-ldd` enforces that voicegod links zero TTS libs even when
-built with `-tags espeak_real,espeak_ng_real,rhvoice_real,piper_real,alsa_real,jack_real,pipewire_real`.
+`make verify-ldd` enforces that voicegod links zero TTS libs (core build tags
+`espeak_ng_real,alsa_real,jack_real,pipewire_real`; optional plugin tags
+`espeak_real`, `rhvoice_real` and `piper_real` are covered by their own bundle
+linkage checks).
 
 See `docs/DEPLOYMENT.md` for the install + systemd walkthrough.
 
@@ -185,9 +181,9 @@ the full rationale.
 
 | Flaw | Resolution |
 |---|---|
-| **#1 Symbol collisions** — classic espeak and espeak-ng both export `espeak_*`; one process binds them all to the first lib on the link line. The Phase 4.2 build-tag mutex (classic OR ng, never both) capped the lineup but did not generalise. | Each engine in its OWN process. The 22 colliding symbols never meet in one address space. Build-tag mutex removed. Proven by `cmd/voicegod/integration_symbol_isolation_test.go`. |
+| **#1 Symbol collisions** — classic espeak and espeak-ng both export `espeak_*`; one process binds them all to the first lib on the link line. The Phase 4.2 build-tag mutex (classic OR ng, never both) capped the lineup but did not generalise. | Each engine in its OWN process. The 22 colliding symbols never meet in one address space. Build-tag mutex removed. Proven by `cmd/voicegod/integration_symbol_isolation_test.go` (stub binaries) and the optional classic espeak bundle linkage check. |
 | **#2 Configuration conflation (D1)** — `SET OUTPUT_MODULE` drove both the engine and the sink from one value; a name that matched only the engine produced a swallowed 502 + hung client. | D1 preserved + clarified: `OUTPUT_MODULE` selects the **engine plugin**; the sink is chosen separately by configuration (v2.3: enabled per-engine `output_module` override or `[defaults].output_module`, including `"auto"`; D6 single-handle-per-module still holds). SPEC_V2 §5. |
-| **#3 Sample-rate heterogeneity** — the in-process sink cache pinned one PCM format per sink; engines at different rates (espeak-ng 22050, rhvoice 24000, piper per-voice) clashed; the Variant-C patch stopped at ALSA in the monolith. | Variant C is natural in v2: every `AudioChunk` carries its `sample_rate / channels / format`; the in-process sink resamples per-stream. Proven by `cmd/voicegod/integration_*_test.go` and the four-engine ldd matrix. |
+| **#3 Sample-rate heterogeneity** — the in-process sink cache pinned one PCM format per sink; engines at different rates (espeak-ng 22050, rhvoice 24000, piper per-voice) clashed; the Variant-C patch stopped at ALSA in the monolith. | Variant C is natural in v2: every `AudioChunk` carries its `sample_rate / channels / format`; the in-process sink resamples per-stream. Proven by `cmd/voicegod/integration_*_test.go` and the core linkage check. |
 | **#4 No crash isolation** — any CGO segfault in any engine took down voicegod and the screen-reader user went silent. On an a11y stack this is a *safety* problem. | Plugin process death is detected by go-plugin; the supervisor restarts with backoff (1/2/4/8/16 s, max 5), then marks DEAD. Other engines keep serving. A SPEAK to a DEAD engine is a post-admission failure: `703 CANCELED` on text sessions, id-carrying `503 ERR ENGINE_DEAD` on binary framing (D-V2-5). Since v2.4 `DEAD` is recoverable quarantine: bounded exponential probes may return the engine to READY without a daemon restart, and only terminal give-up (or `recovery_cooldown = "0s"`) withholds watchdog keepalives. Proven by the 4.12 crash-injection integration suite (`cmd/voicegod/integration_crash_test.go`). |
 
 The architectural proofs landed across 4.7–4.12. Each integration test

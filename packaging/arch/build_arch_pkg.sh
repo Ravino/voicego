@@ -10,7 +10,7 @@
 #
 # What it does:
 #   1. Extracts/reads the release payload (usr/, etc/) and validates its
-#      layout (voicegod, core engine plugins, configs, units, docs).
+#      layout (voicegod, core engine plugin, configs, units, docs).
 #   2. Generates PKGBUILD from PKGBUILD.in (sanitized Arch pkgver, backup=()
 #      from every file under etc/voicego).
 #   3. Builds voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst with makepkg as a
@@ -190,7 +190,7 @@ fi
 
 present_engines=()
 missing_engines=()
-for e in espeak-ng espeak; do
+for e in espeak-ng; do
     b="${STAGE}/usr/libexec/voicego/voicego-engine-${e}"
     if [ -f "${b}" ]; then
         [ -x "${b}" ] || die "staged engine is not executable: ${b}"
@@ -203,7 +203,7 @@ if [ "${#missing_engines[@]}" -gt 0 ]; then
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         warn "missing engine plugin(s): ${missing_engines[*]} [allowed by --allow-missing-engines]"
     else
-        die "missing engine plugin(s): ${missing_engines[*]} (release requires both core engines espeak-ng and espeak; pass --allow-missing-engines for a local dry-run)"
+        die "missing engine plugin(s): ${missing_engines[*]} (release requires the core engine espeak-ng; pass --allow-missing-engines for a local dry-run)"
     fi
 fi
 

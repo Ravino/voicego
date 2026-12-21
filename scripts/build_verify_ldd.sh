@@ -2,6 +2,11 @@
 # build_verify_ldd.sh — build the per-process linkage-check binaries and assert
 # the voicego linkage invariant via verify_ldd.sh.
 #
+# Only the core release binaries are checked here: voicegod and the bundled
+# espeak-ng engine plugin. Optional out-of-core engines (classic espeak,
+# RHVoice, piper) are built and linkage-checked by their own bundle/installer
+# tests.
+#
 # Each real-tag binary is built only if its native prerequisites are present
 # (scripts/check_native_prereqs.sh). A missing prerequisite is reported as
 # SKIP (PREREQUISITE MISSING) and listed in VERIFY_SKIPPED_FILE so
@@ -80,7 +85,6 @@ build_one() {
 }
 
 build_one voicegod   voicegod-ldd               voicegod  "${VOICEGOD_TAGS}" ./cmd/voicegod
-build_one espeak     voicego-engine-espeak-ldd  espeak    espeak_real       ./cmd/voicego-engine-espeak
 build_one espeak-ng  voicego-engine-espeak-ng-ldd espeak-ng espeak_ng_real  ./cmd/voicego-engine-espeak-ng
 
 if [ "${build_failed}" -ne 0 ]; then
