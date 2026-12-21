@@ -107,3 +107,59 @@ All source/log mtimes: latest source edit 19:57:11; CI/gate logs 20:11:37-20:16:
 - No live-daemon/audio/installer-real-binary tests were run in this review; installer real-bundle behavior rests on existing CI logs. Rollback failure paths, symlink replacement, malformed gorca and `//` XDG edge (S6) are untested.
 - Bundle manifest is integrity-checked, not authenticated; pinned-source fetch trusts HTTPS/git revision pins. `rulex` C harness does not cover `lexholder.c`/`rulex.c` and compiled the local stage rather than a fresh clone (S3); `detect_implicit` recursion is uncapped for crafted equal-length replacement rules (low risk with pinned data).
 - No source files were modified by this review; no daemons, audio devices or production paths were touched.
+
+---
+
+## Re-check (commit `505d6e4`, diff `54b7ad4..505d6e4`)
+
+**Verdict: Ship — no remaining MUST-FIX.** M1 and S1–S6 are fixed or substantially
+fixed; remaining items are SHOULD-FIX/nits below. Confidence: high on the code
+paths and local tests, medium on unrerun native CI end-to-end.
+
+### Prior findings status
+
+| ID | Status | Evidence |
+|---|---|---|
+| **M1** Rulex Close hang | **Fixed** | `rulex.go:537-584`: `Close` now starts cleanup once (`startClose`, `593-615`), installs a `closeDone` channel, and waits only on the caller context or the 2 s `DefaultExecutorStopTimeout`; on expiry it returns a bounded error (`ErrExecutorStopTimeout` + detail) while `finishClose` (`623-663`) drains active lookups on `idle`, serializes the C close through the FIFO executor, then `StopContext`s it. The pinned OS thread and executor confinement are unchanged; `db`/`locale` stay owned by the executor until the background closure runs, so an early `Close` return does not free memory still in use by a running C lookup (the closure only starts after `active` reaches zero and the FIFO orders it after queued lookups). A wedged C op leaves the background goroutine, pinned thread, and LMDB handle alive until process exit — inherent to an uninterruptible C call. Tests: `TestRulexCloseBoundedWithWedgedLookup` (`rulex_integrity_test.go:573`) and `TestRulexCloseOrdersAfterActiveLookup` (`:696`). |
+| **S1** Engine `Shutdown` cleanup | **Fixed** | `engine.go:288-327`: `shutdownStart.Do` cancels active work and launches cleanup in the background with an independent 5 s `backendShutdownTimeout` (`engine.go:24-27, 311`); `shutdownErr` is published before `close(done)` and observed by later callers. Tests `TestShutdownTimeoutCleanupRunsWhenInFlightFinishes` (`engine_test.go:1206`), `TestShutdownReturnsBackendErrorOnce` (`:1275`) cover it. |
+| **S2** Rulex key encoding | **Fixed** | Lowercase then drop unencodable KOI8-R runes (matching pinned upstream), reject empty/NUL/oversize keys; comment matches `rulex.go`. |
+| **S3** `rulex_ctest` validity | **Fixed (with residual)** | `rulex_ctest.sh:121-232, 319-337`: pinned SHA-256 base manifests for all six Rulex files and LMDB, git revision checks, revision-aware patch-state detection/reverse-or-apply, and hash validation of local stages; `lexholder.c`/`rulex.c` are now compiled as wrapper TUs (`:385-415`) and `bounded_strlen`, `detect_implicit`, `append_data`, recursion cap, `mkdtemp/unlink/rmdir` (no `system("rm -rf")`) are covered (`testdata/rulex_bounds_test.c`). Residual: `ASAN_OPTIONS` still defaults to `detect_leaks=0` (`rulex_ctest.sh:433`), so leaks stay invisible unless overridden. |
+| **S4** Parity fixture | **Fixed** | `text_parity_test.go:66` now hard-fails on missing/invalid fixtures (revision/upstream hash/case count 93 validated). |
+| **S5** `build.py` pins/manifest/lexholder/HEAD | **Fixed** | Pinned revisions + 40-hex validation; HEAD example via `git ls-tree`/`git show` (`build.py:1608-1620`); optional `lexholder-ru` linkage; `_validate_manifest_metadata` (`:1858`) cross-checks version/locale/modes; `validate_bundle` (`:2122`) validates schema/modes/hashes/symlinks/licenses; 50 unit tests pass. |
+| **S6** Installer XDG/manifest | **Fixed (with residual)** | XDG path normalization/rejection (`install-linux.sh:219-252`, tested with `//`, `///`, `/.`, `/..`); `verify_bundle` (`:306`) validates schema 1, manifest mode 0644, hashes/modes/symlinks/nonempty licenses; root config merge/backup/rollback tested (17 contract tests pass). Residual test gaps: no rollback-failure injection; `verify_installed` (`:1627-1760`) does not internally check the root config stanza or `gorca` result (external tests do); `norm_rel` normalizes duplicate/trailing slashes instead of rejecting them. |
+
+### Docs/config consistency
+
+Checked `cmd/voicego-engine-newfon/README.md`, `docs/adr/0015-newfon-optional-engine.md`,
+`CHANGELOG.md` v2.5.0, `docs/ENGINES.md`, `docs/INSTALL.md`, `newfon.example.toml`,
+`config.go` and `build.py`: defaults/ranges, resampler parameters, Rulex lifecycle/
+locale/encoding, installer paths/XDG/rollback, build tags/pins/CI claims and removed
+legacy keys all match the code. No doc inaccuracies found.
+
+### Remaining findings
+
+**SHOULD-FIX**
+1. `cmd/voicego-engine-newfon/patches/rulex-bounds.patch` has whitespace errors in added lines; `git diff --check main..HEAD` exits 2 (trailing whitespace/space-before-tab dozens of lines). Prior report claimed clean; fix the patch generator so repo checks stay clean.
+2. Installer test gaps (S6 residual above): add rollback-failure injection (e.g. failing backup/rename) and unit-level checks in `verify_installed` for root config stanza and `gorca` output, or document why external tests suffice.
+3. `.gitignore` has no `__pycache__/`/`*.pyc`; an untracked `cmd/voicego-engine-newfon/__pycache__/` exists in the worktree from Python runs. Nothing tracked/staged (`git status --porcelain` shows only `??`), but add ignore entries and clean the local dir to avoid accidental `git add -A` noise.
+
+**NIT**
+4. `rulex_ctest.sh:433`: default `detect_leaks=0` hides lexdb/LMDB leaks; consider enabling leaks for the harness or documenting the reason.
+5. C harness compile emits upstream `lexholder.c:447` implicit-fallthrough warning (`-Wextra`); add a targeted `-Wno-implicit-fallthrough` or suppress locally so new warnings stand out.
+6. `rulex.go:571-583`: on caller-context expiry before `StopContext` is reached, the error still joins `ErrExecutorStopTimeout`; and repeated `Close(context.Background())` calls while cleanup is wedged each wait 2 s before returning the error. Semantics are documented/safe, but could distinguish "caller canceled" from "cleanup timed out".
+7. Staged-build coverage: native full bundle build/race lane and real-binary installer E2E were not rerun fresh in this re-check (existing logs inspected previously); CI `newfon-native` has still never run on GitHub.
+
+### Re-check commands and results
+
+- Toolchain via `source /www/voicego/build/review-gate-env.sh`; RAM 22 GB available, memory PSI 0.00 before race run.
+- `gofmt -l` clean; `go vet ./cmd/voicego-engine-newfon` OK; `bash -n` on four newfon scripts OK.
+- `go test -count=1 ./cmd/voicego-engine-newfon` (stub): **ok 4.060 s**.
+- `go test -race -count=1 ./cmd/voicego-engine-newfon`: **ok 61.657 s**.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -B cmd/voicego-engine-newfon/build_test.py`: **50/50 passed** (2.206 s).
+- `cmd/voicego-engine-newfon/rulex_ctest.sh` with local stage fallback and with `NEWFON_SRC=/www/voicego/build/pr1-upstream/newfon`: both **rc=0**, `rulex bounds tests passed` (only implicit-fallthrough warning).
+- `cmd/voicego-engine-newfon/install_contract_test.sh`: **17 tests, 0 failed**, rc=0.
+- `go list -deps ./cmd/voicegod`: **no TTS/newfon deps** (`NO_TTS_DEPS`).
+- `git status --porcelain`: only `?? cmd/voicego-engine-newfon/__pycache__/`; `git ls-files` has no `.claude`, `.envrc`, `build/`, `__pycache__`, or `.pyc` entries.
+- `git diff --check main..HEAD`: **fails (exit 2)** on `patches/rulex-bounds.patch` whitespace (finding 1).
+
+No source files were modified in this re-check; only this report section was appended. No daemons, audio devices or production paths were touched.
