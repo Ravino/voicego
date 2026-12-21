@@ -132,8 +132,10 @@ Prerequisites: Go matching `go.mod` (1.26.0, toolchain go1.26.12), Git,
 Python 3, a Linux C compiler and archiver (`gcc`, `ar`/binutils), and
 `localedef` with the `ru_RU`/KOI8-R sources (Debian: package `locales`). The
 `newfon-native` CI job also installs `shellcheck` (and the matching `libc6`/
-`libc-bin`), generates and verifies the system `ru_RU.KOI8-R` locale, and runs
-an isolated locale preflight in `scripts/newfon_ci.sh`.
+`libc-bin`), generates and verifies the system `ru_RU.KOI8-R` locale without
+`LOCPATH`, and runs `scripts/newfon_ci.sh`, which verifies that system locale
+and probes `LOCPATH` support before enforcing its isolated locale preflight
+(skipping the `LOCPATH` load with a clear SKIP when the platform ignores it).
 
 From the VoiceGo checkout, either point `build.py` at a local pinned source
 tree or let it clone the pinned upstream revisions (network required):

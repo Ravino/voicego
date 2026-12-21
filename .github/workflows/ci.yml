@@ -47,8 +47,10 @@
 #                        Newfon/Rulex sources and builds them; the job also
 #                        generates and verifies the system ru_RU.KOI8-R locale
 #                        because the hosted image ships locale sources but no
-#                        pre-generated Russian KOI8-R locale; logs are uploaded
-#                        as build/newfon-ci-logs)
+#                        pre-generated Russian KOI8-R locale; newfon_ci.sh
+#                        verifies that system locale without LOCPATH and probes
+#                        LOCPATH support before enforcing the isolated preflight;
+#                        logs are uploaded as build/newfon-ci-logs)
 name: ci
 
 on:
@@ -174,7 +176,9 @@ jobs:
       # but no generated ru_RU.KOI8-R locale. Generate it explicitly with a
       # sanitized environment and verify through glibc's charmap lookup
       # instead of trusting localedef's exit status alone (locale(1) also
-      # exits 0 after falling back to the C locale).
+      # exits 0 after falling back to the C locale). newfon_ci.sh performs
+      # the same system-locale verification and probes whether this glibc
+      # honors LOCPATH before enforcing its isolated LOCPATH preflight.
       - name: Provision and verify ru_RU.KOI8-R system locale
         run: |
           set -euo pipefail

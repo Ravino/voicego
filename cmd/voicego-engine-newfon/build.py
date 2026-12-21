@@ -870,16 +870,25 @@ def _env_without_locale(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return result
 
 
+_LOCALE_CMD_UNSET = object()
+
+
 def locale_charmap(
     locale_name: str,
     *,
     locpath: Path | str | None = None,
     env: Mapping[str, str] | None = None,
-    locale_cmd: str | None = None,
+    locale_cmd: str | None | object = _LOCALE_CMD_UNSET,
 ) -> str | None:
-    cmd = locale_cmd or shutil.which("locale")
+    # An explicit None means "the locale tool is known to be unavailable";
+    # only an omitted argument falls back to PATH lookup.
+    if locale_cmd is _LOCALE_CMD_UNSET:
+        cmd = shutil.which("locale")
+    else:
+        cmd = locale_cmd
     if not cmd:
         return None
+    assert isinstance(cmd, str)
     run_env = _env_without_locale(env)
     run_env["LC_ALL"] = locale_name
     if locpath is None:
@@ -1081,8 +1090,10 @@ def prepare_locale(
         info.canonical_dir = destination
         info.verified = True
 
-    system_charmap = locale_charmap(
-        LOCALE_NAME, locpath=None, locale_cmd=tools.locale_path
+    system_charmap = (
+        locale_charmap(LOCALE_NAME, locpath=None, locale_cmd=tools.locale_path)
+        if tools.locale_path
+        else None
     )
     info.system_charmap = system_charmap
     info.system_available = system_charmap == EXPECTED_CHARMAP

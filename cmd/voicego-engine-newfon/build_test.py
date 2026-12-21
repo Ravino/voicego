@@ -1411,6 +1411,80 @@ class LocaleTests(BuildTestBase):
         (canonical / "LC_MESSAGES" / "SYS_LC_MESSAGES").write_bytes(b"messages")
         return canonical
 
+    def _write_script(self, directory: Path, name: str, body: str) -> str:
+        directory.mkdir(parents=True, exist_ok=True)
+        script = directory / name
+        script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        os.chmod(script, 0o755)
+        return str(script)
+
+    def _fake_locale(
+        self,
+        directory: Path,
+        *,
+        system_available: bool = False,
+        fixed_charmap: str | None = None,
+        exit_code: int = 0,
+    ) -> str:
+        """Deterministic locale(1) stand-in independent of the host."""
+        system_flag = "1" if system_available else "0"
+        if fixed_charmap is not None:
+            return self._write_script(
+                directory,
+                "locale",
+                f"if [ \"${{1:-}}\" != charmap ]; then exit 2; fi\n"
+                f"printf '%s\\n' '{fixed_charmap}'\n",
+            )
+        return self._write_script(
+            directory,
+            "locale",
+            f"if [ \"${{1:-}}\" != charmap ]; then exit 2; fi\n"
+            f"if [ {exit_code} -ne 0 ]; then\n"
+            f"  printf 'fake locale failure\\n' >&2\n"
+            f"  exit {exit_code}\n"
+            f"fi\n"
+            f"case \"${{LC_ALL:-}}\" in\n"
+            f"  {build.LOCALE_NAME}|{build.LOCALE_CHARSET_NAME}) ;;\n"
+            f"  *) printf 'UTF-8\\n'; exit 0 ;;\n"
+            f"esac\n"
+            f"if [ '{system_flag}' = 1 ] && [ \"${{LC_ALL:-}}\" = {build.LOCALE_NAME} ]; then\n"
+            f"  printf '{build.EXPECTED_CHARMAP}\\n'\n"
+            f"  exit 0\n"
+            f"fi\n"
+            f"if [ -n \"${{LOCPATH:-}}\" ] && [ -d \"${{LOCPATH}}/${{LC_ALL}}\" ]; then\n"
+            f"  printf '{build.EXPECTED_CHARMAP}\\n'\n"
+            f"  exit 0\n"
+            f"fi\n"
+            f"printf 'ANSI_X3.4-1968\\n'\n",
+        )
+
+    def _fake_localedef(
+        self,
+        directory: Path,
+        *,
+        fail: bool = False,
+    ) -> str:
+        """Deterministic localedef(1) stand-in independent of the host."""
+        if fail:
+            return self._write_script(
+                directory,
+                "localedef",
+                "printf 'fatal: fake localedef failure\\n' >&2\n"
+                "exit 1\n",
+            )
+        return self._write_script(
+            directory,
+            "localedef",
+            "if [ \"${1:-}\" != --no-archive ]; then exit 2; fi\n"
+            "target=''\n"
+            "for arg in \"$@\"; do target=\"$arg\"; done\n"
+            "if [ -z \"$target\" ]; then exit 2; fi\n"
+            "mkdir -p \"$target/LC_MESSAGES\" || exit 1\n"
+            "printf 'fake locale ctype\\n' > \"$target/LC_CTYPE\" || exit 1\n"
+            "printf 'fake locale messages\\n' > \"$target/LC_MESSAGES/SYS_LC_MESSAGES\" || exit 1\n"
+            "exit 0\n",
+        )
+
     def test_locale_none_does_not_bundle_or_require_locale(self) -> None:
         work = self.tmp / "work"
         info = build.prepare_locale(
@@ -1479,19 +1553,172 @@ class LocaleTests(BuildTestBase):
         with self.assertRaises(build.BuildError):
             build._validate_provided_locale_path(link_parent)
 
+        locale_cmd = self._fake_locale(self.tmp / "tools-provided", system_available=False)
         info = build.prepare_locale(
             str(parent),
             canonical,
             self.tmp / "work",
-            tools=self._tools(),
+            tools=self._tools(locale=locale_cmd),
             env=_git_env(),
             require_locale=True,
         )
         self.assertTrue(info.bundled)
         self.assertEqual(info.source, "provided")
         self.assertTrue(info.available)
+        self.assertFalse(info.system_available)
         self.assertEqual(info.mode, "provided")
         self.assertTrue((self.tmp / "work/locale" / build.LOCALE_NAME / "LC_CTYPE").exists())
+        self.assertIsNone(info.generation_error)
+
+    def test_provided_locale_dir_requires_matching_charmap(self) -> None:
+        parent = self.tmp / "provided-bad-charmap"
+        canonical = self._locale_tree(parent)
+        locale_cmd = self._fake_locale(
+            self.tmp / "tools-bad-charmap",
+            fixed_charmap="UTF-8",
+        )
+        with self.assertRaises(build.BuildError) as ctx:
+            build.prepare_locale(
+                str(parent),
+                canonical,
+                self.tmp / "work-bad-charmap",
+                tools=self._tools(locale=locale_cmd),
+                env=_git_env(),
+                require_locale=False,
+            )
+        self.assertIn("charmap check returned 'UTF-8'", str(ctx.exception))
+
+    def test_locale_none_with_fake_system_locale_available(self) -> None:
+        locale_cmd = self._fake_locale(self.tmp / "tools-system", system_available=True)
+        info = build.prepare_locale(
+            "none",
+            None,
+            self.tmp / "work-system",
+            tools=self._tools(locale=locale_cmd),
+            env=_git_env(),
+            require_locale=True,
+        )
+        self.assertFalse(info.bundled)
+        self.assertTrue(info.system_available)
+        self.assertEqual(info.system_charmap, build.EXPECTED_CHARMAP)
+        self.assertTrue(info.available)
+
+    def test_fake_system_locale_ignored_when_tools_report_unavailable(self) -> None:
+        # A host-installed ru_RU.KOI8-R locale and locale(1) on PATH must not
+        # change results when the recorded Toolchain has no locale tool.
+        fake_bin = self.tmp / "host-bin"
+        self._fake_locale(fake_bin, system_available=True)
+        env = _git_env()
+        with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{env['PATH']}"}):
+            info = build.prepare_locale(
+                "none",
+                None,
+                self.tmp / "work-host-none",
+                tools=self._tools(),
+                env=env,
+                require_locale=False,
+            )
+            self.assertFalse(info.available)
+            self.assertIsNone(info.system_charmap)
+            auto = build.prepare_locale(
+                "auto",
+                None,
+                self.tmp / "work-host-auto",
+                tools=self._tools(),
+                env=env,
+                require_locale=False,
+            )
+            self.assertFalse(auto.bundled)
+            self.assertFalse(auto.available)
+            self.assertIn("localedef not found", auto.generation_error or "")
+            parent, error = build._prepare_lexholder_locale(
+                auto,
+                self.tmp / "work-host-auto",
+                tools=self._tools(),
+                env=env,
+            )
+        self.assertIsNone(parent)
+        self.assertIn("localedef not found", error or "")
+
+    def test_auto_with_fake_localedef_bundles_and_prepares_lexholder(self) -> None:
+        script_dir = self.tmp / "tools-auto-ok"
+        tools = self._tools(
+            localedef=self._fake_localedef(script_dir),
+            locale=self._fake_locale(script_dir, system_available=False),
+        )
+        work = self.tmp / "work-auto-ok"
+        info = build.prepare_locale(
+            "auto",
+            None,
+            work,
+            tools=tools,
+            env=_git_env(),
+            require_locale=True,
+        )
+        self.assertTrue(info.bundled)
+        self.assertEqual(info.source, "generated")
+        self.assertTrue(info.verified)
+        self.assertIsNone(info.generation_error)
+        self.assertFalse(info.system_available)
+        self.assertEqual(info.system_charmap, "ANSI_X3.4-1968")
+        self.assertEqual(info.lexholder_locale, None)
+        self.assertTrue((work / "locale" / build.LOCALE_NAME / "LC_CTYPE").exists())
+
+        parent, error = build._prepare_lexholder_locale(
+            info, work, tools=tools, env=_git_env()
+        )
+        self.assertIsNone(error)
+        self.assertEqual(parent, work / "lexholder-locale")
+        self.assertTrue(
+            (work / "lexholder-locale" / build.LOCALE_CHARSET_NAME / "LC_CTYPE").exists()
+        )
+
+    def test_auto_fake_localedef_failure_records_error_and_fallback(self) -> None:
+        script_dir = self.tmp / "tools-auto-fail"
+        tools = self._tools(
+            localedef=self._fake_localedef(script_dir, fail=True),
+            locale=self._fake_locale(script_dir, system_available=False),
+        )
+        work = self.tmp / "work-auto-fail"
+        info = build.prepare_locale(
+            "auto",
+            None,
+            work,
+            tools=tools,
+            env=_git_env(),
+            require_locale=False,
+        )
+        self.assertFalse(info.bundled)
+        self.assertFalse(info.available)
+        self.assertIn("localedef failed", info.generation_error or "")
+        self.assertIn("fake localedef failure", info.generation_error or "")
+        parent, error = build._prepare_lexholder_locale(
+            info, work, tools=tools, env=_git_env()
+        )
+        self.assertIsNone(parent)
+        self.assertIn("localedef failed", error or "")
+
+    def test_auto_generated_locale_fails_charmap_verification_and_cleans_up(self) -> None:
+        script_dir = self.tmp / "tools-auto-bad-charmap"
+        tools = self._tools(
+            localedef=self._fake_localedef(script_dir),
+            locale=self._fake_locale(
+                script_dir,
+                fixed_charmap="UTF-8",
+            ),
+        )
+        work = self.tmp / "work-auto-bad-charmap"
+        info = build.prepare_locale(
+            "auto",
+            None,
+            work,
+            tools=tools,
+            env=_git_env(),
+            require_locale=False,
+        )
+        self.assertFalse(info.bundled)
+        self.assertIn("charmap check returned 'UTF-8'", info.generation_error or "")
+        self.assertFalse((work / "locale" / build.LOCALE_NAME).exists())
 
     @unittest.skipUnless(shutil.which("localedef") and shutil.which("locale"), "localedef/locale not installed")
     def test_real_localedef_generation_and_lexholder_locale(self) -> None:

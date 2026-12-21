@@ -9,10 +9,13 @@
 # Steps:
 #   1. shellcheck (installer, this script, plugin contract script) when present;
 #      set NEWFON_CI_REQUIRE_SHELLCHECK=1 to make a missing shellcheck fatal;
-#   2. isolated locale preflight: generate a probe locale with localedef using
-#      a clean locale environment and verify its charmap through LOCPATH with
-#      diagnostics (a locally generated probe name prevents the system locale
-#      from masking a broken localedef output);
+#   2. locale preflight: verify the system ru_RU.KOI8-R locale without LOCPATH,
+#      probe whether the platform honors LOCPATH using a verified system locale
+#      tree, generate an isolated probe locale with localedef in a clean locale
+#      environment, and verify its charmap through LOCPATH only when supported
+#      (a locally generated probe name prevents the system locale from masking
+#      broken localedef output; platforms that ignore LOCPATH skip the isolated
+#      load with a clear SKIP message and rely on the verified system locale);
 #   3. build.py unit tests (python3 -m unittest discover -s cmd/voicego-engine-newfon
 #      -p build_test.py; a path to unittest would treat the hyphenated directory
 #      name as a module and fail);
@@ -85,6 +88,7 @@ fi
 
 mkdir -p "${REPO}/build" "${LOG_DIR}"
 WORK_DIR="$(mktemp -d "${REPO}/build/newfon-ci-work.XXXXXX")"
+LOCALE_LOCPATH_SUPPORTED="1"
 
 cleanup() {
     local rc=$?
@@ -194,6 +198,113 @@ locale_tool_diagnostics() {
         sed 's/^/  /' || true
 }
 
+find_system_locale_dir() {
+    local locale_name="$1"
+    local locale_base
+    for locale_base in /usr/lib/locale /usr/lib64/locale /usr/lib32/locale; do
+        if [ -s "${locale_base}/${locale_name}/LC_CTYPE" ]; then
+            printf '%s\n' "${locale_base}/${locale_name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+locale_tree_check() {
+    local locale_root="$1"
+    local reference_root="${2:-}"
+    "${PYTHON_BIN}" - "${locale_root}" "${reference_root}" <<'PY'
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+reference = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+required = {
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES/SYS_LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+}
+
+def collect_tree(path, label):
+    if path.is_symlink() or not path.is_dir():
+        raise SystemExit(f"FAIL: {label} is not a real directory: {path}")
+    entries = {}
+    for child in sorted(path.rglob("*")):
+        rel = child.relative_to(path).as_posix()
+        if child.is_symlink():
+            raise SystemExit(f"FAIL: {label} contains symlink: {rel}")
+        if child.is_dir():
+            continue
+        if not child.is_file():
+            raise SystemExit(f"FAIL: {label} contains non-regular file: {rel}")
+        data = child.read_bytes()
+        if not data:
+            raise SystemExit(f"FAIL: {label} contains empty file: {rel}")
+        entries[rel] = data
+    return entries
+
+entries = collect_tree(root, "locale tree")
+missing = sorted(required - entries.keys())
+if missing:
+    raise SystemExit(f"FAIL: locale tree is missing required files: {', '.join(missing)}")
+for name in ("LC_CTYPE", "LC_IDENTIFICATION"):
+    if b"KOI8-R" not in entries[name]:
+        raise SystemExit(f"FAIL: locale tree {name} does not embed the KOI8-R charset")
+if reference is not None:
+    ref_entries = collect_tree(reference, "reference locale tree")
+    if entries.keys() != ref_entries.keys():
+        missing = sorted(ref_entries.keys() - entries.keys())
+        extra = sorted(entries.keys() - ref_entries.keys())
+        raise SystemExit(
+            "FAIL: bundled locale file set differs from reference "
+            f"(missing={missing}, extra={extra})"
+        )
+    for rel in sorted(entries):
+        if entries[rel] != ref_entries[rel]:
+            raise SystemExit(
+                f"FAIL: bundled locale file {rel} differs from freshly generated reference"
+            )
+print(f"OK: locale tree {root} validated ({len(entries)} regular files)")
+PY
+}
+
+locale_locpath_probe() {
+    local probe_root="$1"
+    local known_good_dir="$2"
+    local probe_name="ru_XX.KOI8-R"
+    local probe_parent="${probe_root}/parent"
+    local probe_err="${probe_root}/charmap.err"
+    local probe_rc=0
+    local probe_charmap=""
+
+    rm -rf -- "${probe_root}"
+    mkdir -p -- "${probe_parent}"
+    ln -s -- "${known_good_dir}" "${probe_parent}/${probe_name}"
+    probe_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${probe_parent}" \
+        locale charmap 2>"${probe_err}")" || probe_rc=$?
+    printf 'LOCPATH capability probe charmap: %s (rc=%s)\n' \
+        "${probe_charmap}" "${probe_rc}"
+    if [ "${probe_rc}" -eq 0 ] && [ "${probe_charmap}" = "KOI8-R" ] && \
+       [ ! -s "${probe_err}" ]; then
+        return 0
+    fi
+    if [ -s "${probe_err}" ]; then
+        echo "LOCPATH capability probe stderr:"
+        sed -n '1,20p' "${probe_err}"
+    fi
+    return 1
+}
+
 locale_preflight() {
     local preflight_root="${WORK_DIR}/locale-preflight"
     # Use a distinctive territory so a broken LOCPATH result cannot fall back
@@ -202,13 +313,52 @@ locale_preflight() {
     local probe_dir="${preflight_root}/parent/${probe_name}"
     local localedef_log="${preflight_root}/localedef.log"
     local charmap_err="${preflight_root}/charmap.err"
+    local system_err="${preflight_root}/system-charmap.err"
     local localedef_rc=0
     local charmap_rc=0
+    local system_rc=0
     local charmap=""
+    local system_charmap=""
+    local system_ok=0
+    local locpath_probe_rc=2
+    local system_locale_dir=""
 
     rm -rf -- "${preflight_root}"
     mkdir -p -- "${preflight_root}/parent" "${preflight_root}/tmp"
     locale_tool_diagnostics
+
+    # A verified system ru_RU.KOI8-R locale is the production fallback when a
+    # platform or glibc build does not honor LOCPATH for bundled locales.
+    system_charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+        LC_ALL="ru_RU.KOI8-R" LANG=C TZ=UTC \
+        locale charmap 2>"${system_err}")" || system_rc=$?
+    printf 'system ru_RU.KOI8-R locale charmap (no LOCPATH): %s (rc=%s)\n' \
+        "${system_charmap}" "${system_rc}"
+    if [ "${system_rc}" -eq 0 ] && [ "${system_charmap}" = "KOI8-R" ] && \
+       [ ! -s "${system_err}" ]; then
+        system_ok=1
+        echo "OK: system ru_RU.KOI8-R locale verified without LOCPATH"
+    else
+        if [ -s "${system_err}" ]; then
+            echo "system locale stderr:"
+            sed -n '1,20p' "${system_err}"
+        fi
+        echo "NOTE: system ru_RU.KOI8-R locale is not usable; relying on isolated LOCPATH locale"
+    fi
+
+    if [ "${system_ok}" -eq 1 ]; then
+        if system_locale_dir="$(find_system_locale_dir "ru_RU.KOI8-R")"; then
+            if locale_locpath_probe "${preflight_root}/locpath-probe" \
+                "${system_locale_dir}"; then
+                locpath_probe_rc=0
+            else
+                locpath_probe_rc=1
+            fi
+        else
+            echo "NOTE: system ru_RU.KOI8-R locale directory not found under /usr/lib/locale; cannot pre-probe LOCPATH support"
+        fi
+    fi
+
     env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL=C LANG=C TZ=UTC TMPDIR="${preflight_root}/tmp" \
         localedef --no-archive -i ru_RU -f KOI8-R "${probe_dir}" \
@@ -221,6 +371,24 @@ locale_preflight() {
         locale_tool_diagnostics >&2
         return 1
     fi
+    if ! locale_tree_check "${probe_dir}"; then
+        echo "FAIL: localedef output has an invalid locale tree structure" >&2
+        locale_tool_diagnostics >&2
+        return 1
+    fi
+
+    if [ "${locpath_probe_rc}" -eq 1 ]; then
+        if [ "${system_ok}" -ne 1 ]; then
+            echo "FAIL: LOCPATH is not honored on this platform and system ru_RU.KOI8-R locale is unavailable" >&2
+            locale_tool_diagnostics >&2
+            return 1
+        fi
+        LOCALE_LOCPATH_SUPPORTED="0"
+        echo "SKIP: isolated LOCPATH preflight skipped: this platform ignores LOCPATH (capability probe with the verified system locale tree failed); generated localedef output passed structural validation"
+        echo "OK: system ru_RU.KOI8-R locale satisfies locale preflight without LOCPATH"
+        return 0
+    fi
+
     charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${preflight_root}/parent" \
         locale charmap 2>"${charmap_err}")" || charmap_rc=$?
@@ -235,6 +403,7 @@ locale_preflight() {
         locale_tool_diagnostics >&2
         return 1
     fi
+    LOCALE_LOCPATH_SUPPORTED="1"
     echo "OK: isolated localedef generation and charmap verification passed"
 }
 
@@ -250,6 +419,34 @@ locale_check() {
 
     rm -rf -- "${verify_root}"
     mkdir -p -- "${verify_root}"
+    if [ "${LOCALE_LOCPATH_SUPPORTED}" != "1" ]; then
+        local reference_root="${verify_root}/reference"
+        local reference_dir="${reference_root}/ru_XX.KOI8-R"
+        local localedef_log="${verify_root}/localedef.log"
+        local localedef_rc=0
+        mkdir -p -- "${reference_root}"
+        env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+            LC_ALL=C LANG=C TZ=UTC TMPDIR="${verify_root}" \
+            localedef --no-archive -i ru_RU -f KOI8-R "${reference_dir}" \
+            >"${localedef_log}" 2>&1 || localedef_rc=$?
+        if [ -s "${localedef_log}" ]; then
+            sed -n '1,80p' "${localedef_log}"
+        fi
+        if [ "${localedef_rc}" -ne 0 ] || [ ! -s "${reference_dir}/LC_CTYPE" ]; then
+            echo "FAIL: cannot generate reference locale for LOCPATH-free bundle validation (rc=${localedef_rc})" >&2
+            return 1
+        fi
+        if ! locale_tree_check "${locale_dir}/ru_RU.KOI8-R" "${reference_dir}"; then
+            echo "FAIL: bundled locale does not match freshly generated localedef output" >&2
+            return 1
+        fi
+        echo "OK: bundled ru_RU.KOI8-R locale matches freshly generated localedef reference (validated without LOCPATH because this platform ignores LOCPATH)"
+        return 0
+    fi
+    if ! locale_tree_check "${locale_dir}/ru_RU.KOI8-R"; then
+        echo "FAIL: bundled locale tree is invalid" >&2
+        return 1
+    fi
     ln -s -- "${locale_dir}/ru_RU.KOI8-R" "${verify_root}/${probe_name}"
     charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
         LC_ALL="${probe_name}" LANG=C TZ=UTC LOCPATH="${verify_root}" \
