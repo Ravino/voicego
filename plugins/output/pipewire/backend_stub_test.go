@@ -132,6 +132,100 @@ func TestStubSimRTGates(t *testing.T) {
 	}
 }
 
+func TestStubRTProgressCountsConsumedBytesAndDraining(t *testing.T) {
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+
+	ec := stubConfigExtra(map[string]any{"format": "s16le", "latency_ms": 10, "ring_periods": 4})
+	sb, _ := newStubForTest(t, ec, 48000)
+	sb.setPinned(true)
+	if got := sb.rtProgress(); got != 0 {
+		t.Fatalf("initial rtProgress=%d want 0", got)
+	}
+
+	// Gate 0 (inactive) consumes/discards queued bytes but must not advance
+	// rtProgress or count underruns.
+	if n := sb.prefillSilence(ec.periodFrames()); n != ec.periodFrames() {
+		t.Fatalf("prefill=%d want %d", n, ec.periodFrames())
+	}
+	sb.setFastTick(true)
+	sb.setPinned(false)
+	waitFor("idle discard", func() bool { return sb.pendingBytes() == 0 })
+	if got := sb.rtProgress(); got != 0 {
+		t.Fatalf("idle discard advanced rtProgress=%d want 0", got)
+	}
+	if got := sb.readUnderruns(); got != 0 {
+		t.Fatalf("idle discard underruns=%d want 0", got)
+	}
+
+	// Active consumption advances rtProgress and counts no underrun when a
+	// full period was available. Pin while arming, and cap the simulated drain
+	// budget at exactly one period so later active ticks have want=0 and cannot
+	// increment underruns between the pending check and readUnderruns.
+	sb.setPinned(true)
+	sb.setDrainBudget(int64(ec.periodFrames()))
+	if n := sb.startStream(ec.periodFrames()); n != ec.periodFrames() {
+		t.Fatalf("startStream=%d want %d", n, ec.periodFrames())
+	}
+	sb.setPinned(false)
+	waitFor("active consumption", func() bool {
+		return sb.rtProgress() > 0 && sb.pendingBytes() == 0
+	})
+	activeProg := sb.rtProgress()
+	if got := sb.readUnderruns(); got != 0 {
+		t.Fatalf("active consumption underruns=%d want 0", got)
+	}
+
+	// Paused callbacks neither consume the ring, advance progress, nor count
+	// underruns.
+	sb.setPinned(true)
+	sb.setPaused(true)
+	if n := sb.prefillSilence(ec.periodFrames()); n != ec.periodFrames() {
+		t.Fatalf("paused prefill=%d want %d", n, ec.periodFrames())
+	}
+	pendingPaused := sb.pendingBytes()
+	sb.setPinned(false)
+	time.Sleep(25 * time.Millisecond)
+	if got := sb.rtProgress(); got != activeProg {
+		t.Fatalf("paused rtProgress=%d want %d", got, activeProg)
+	}
+	if got := sb.pendingBytes(); got != pendingPaused {
+		t.Fatalf("paused consumed ring: pending=%d want %d", got, pendingPaused)
+	}
+	if got := sb.readUnderruns(); got != 0 {
+		t.Fatalf("paused underruns=%d want 0", got)
+	}
+
+	// Draining suppresses the intentional end-of-utterance short-read
+	// underrun; the one buffered period is consumed (progress +1) and later
+	// empty ticks advance neither counter. Remove the one-period budget cap
+	// restored to the normal unlimited drain behavior.
+	sb.setDrainBudget(-1)
+	sb.setDraining(true)
+	sb.setPaused(false)
+	waitFor("draining consume", func() bool { return sb.pendingBytes() == 0 })
+	progAfterDrain := sb.rtProgress()
+	if progAfterDrain != activeProg+1 {
+		t.Fatalf("draining rtProgress=%d want %d", progAfterDrain, activeProg+1)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := sb.rtProgress(); got != progAfterDrain {
+		t.Fatalf("empty draining ticks advanced rtProgress %d -> %d", progAfterDrain, got)
+	}
+	if got := sb.readUnderruns(); got != 0 {
+		t.Fatalf("draining empty ticks counted underruns=%d want 0", got)
+	}
+}
+
 func TestStubDeviceStatusKnobs(t *testing.T) {
 	ec := stubConfigExtra(nil)
 	sb, _ := newStubForTest(t, ec, 22050)
