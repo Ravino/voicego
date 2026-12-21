@@ -311,3 +311,85 @@ func TestC_ClosingGatesOutput(t *testing.T) {
 		t.Fatalf("closing underruns=%d want 0", u)
 	}
 }
+
+// TestC_ProcessFramesHonorRuntimeRequested pins the real-session fix: the RT
+// process callback must render the graph-requested frame count (e.g. 512 at
+// 48 kHz), not the buffer maxsize (98304 bytes / 12288 frames = 256 ms in
+// PipeWire 1.4.2). Rendering maxsize exceeded the 64 KiB ring and produced one
+// underrun and an 86 ms silence gap per 256 ms callback.
+func TestC_ProcessFramesHonorRuntimeRequested(t *testing.T) {
+	if got := ctSelectFrames(12288, 960, 512, true); got != 512 {
+		t.Fatalf("requested=512 selected frames=%d want 512", got)
+	}
+	if got := ctSelectFrames(12288, 960, 960, true); got != 960 {
+		t.Fatalf("requested=960 selected frames=%d want 960", got)
+	}
+	// A requested count above d->maxsize can never exceed the buffer.
+	if got := ctSelectFrames(12288, 960, 50000, true); got != 12288 {
+		t.Fatalf("requested=50000 selected frames=%d want max 12288", got)
+	}
+}
+
+// TestC_ProcessFramesFallbackWhenRequestedAbsentOrZero covers builds whose
+// compile-time headers predate struct pw_buffer.requested or a runtime/library
+// that reports requested=0: the fallback must stay near the configured
+// period (next power of two), never d->maxsize (which is larger than the
+// ring and caused underruns every callback).
+func TestC_ProcessFramesFallbackWhenRequestedAbsentOrZero(t *testing.T) {
+	for _, have := range []bool{false, true} {
+		if got := ctSelectFrames(12288, 960, 0, have); got != 1024 {
+			t.Fatalf("have_requested=%v period=960 selected frames=%d want fallback 1024", have, got)
+		}
+		if got := ctSelectFrames(12288, 480, 0, have); got != 512 {
+			t.Fatalf("have_requested=%v period=480 selected frames=%d want fallback 512", have, got)
+		}
+		if got := ctSelectFrames(12288, 441, 0, have); got != 512 {
+			t.Fatalf("have_requested=%v period=441 selected frames=%d want fallback 512", have, got)
+		}
+		if got := ctSelectFrames(100, 960, 0, have); got != 100 {
+			t.Fatalf("have_requested=%v max_frames=100 selected frames=%d want capped 100", have, got)
+		}
+	}
+}
+
+// TestC_RuntimeVersionGateForRequestedField verifies the runtime version
+// comparison that gates reading pw_buffer.requested (added in 0.3.49).
+func TestC_RuntimeVersionGateForRequestedField(t *testing.T) {
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"0.3.48", false},
+		{"0.3.49", true},
+		{"0.3.75", true},
+		{"1.0.0", true},
+		{"1.4.2", true},
+		{"2.0.0", true},
+		{"", false},
+		{"garbage", false},
+	}
+	for _, tc := range cases {
+		if got := ctVersionHasRequested(tc.version); got != tc.want {
+			t.Errorf("version %q has_requested=%v want %v", tc.version, got, tc.want)
+		}
+	}
+}
+
+// TestC_LibraryVersionGateMatchesLoadedRuntime verifies that the dlopen path
+// records the runtime version and derives has_requested from it (so a binary
+// compiled against old 0.3.48 headers still uses requested on a newer runtime).
+func TestC_LibraryVersionGateMatchesLoadedRuntime(t *testing.T) {
+	const path = "libpipewire-0.3.so.0"
+	e := ctLibAcquire(path)
+	if e == nil {
+		t.Skipf("dlopen(%s) unavailable in this build environment", path)
+	}
+	defer ctLibRelease(e)
+	ver := ctLibVersion(e)
+	if ver == "" {
+		t.Fatalf("loaded %s reported empty version string", path)
+	}
+	if got, want := ctLibHasRequested(e), ctVersionHasRequested(ver); got != want {
+		t.Fatalf("lib %s version %q has_requested=%v want %v", path, ver, got, want)
+	}
+}
