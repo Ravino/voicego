@@ -207,6 +207,90 @@ func TestC_ShortReadPadsSilenceAndCountsUnderrun(t *testing.T) {
 	}
 }
 
+func TestC_RtProgressTracksConsumedAudioAndDrainSuppressesTailUnderrun(t *testing.T) {
+	c := ctNewPwCtx()
+	defer c.free()
+	if !c.initRing(64, 4) { // 16 s16le stereo frames
+		t.Fatal("initRing failed")
+	}
+	if got := c.rtProgress(); got != 0 {
+		t.Fatalf("initial rtProgress=%d want 0", got)
+	}
+	// Gate 0 (inactive) discards queued bytes without counting progress or
+	// underrun.
+	c.write([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	c.render(2)
+	if got := c.rtProgress(); got != 0 {
+		t.Fatalf("idle discard rtProgress=%d want 0", got)
+	}
+	if u := c.takeUnderruns(); u != 0 {
+		t.Fatalf("idle discard underruns=%d want 0", u)
+	}
+
+	// Active consumption of prefilled audio advances progress once.
+	if n := c.startStream(2); n != 2 {
+		t.Fatalf("startStream(2)=%d want 2", n)
+	}
+	c.render(2)
+	if got := c.rtProgress(); got != 1 {
+		t.Fatalf("active prefilled render rtProgress=%d want 1", got)
+	}
+	if u := c.takeUnderruns(); u != 0 {
+		t.Fatalf("active prefilled render underruns=%d want 0", u)
+	}
+
+	// Paused callbacks do not consume or advance progress.
+	c.write([]byte{9, 8, 7, 6, 5, 4, 3, 2})
+	c.setPaused(true)
+	c.render(2)
+	if got := c.rtProgress(); got != 1 {
+		t.Fatalf("paused render advanced rtProgress to %d", got)
+	}
+	if got := c.readSpace(); got != 8 {
+		t.Fatalf("paused render changed readSpace=%d want 8", got)
+	}
+	if u := c.takeUnderruns(); u != 0 {
+		t.Fatalf("paused render underruns=%d want 0", u)
+	}
+	c.setPaused(false)
+	c.render(2)
+	if got := c.rtProgress(); got != 2 {
+		t.Fatalf("resumed render rtProgress=%d want 2", got)
+	}
+
+	// An empty active callback is an underrun but consumed no queued audio:
+	// it must not advance rtProgress.
+	c.render(2)
+	if got := c.rtProgress(); got != 2 {
+		t.Fatalf("empty active render advanced rtProgress to %d", got)
+	}
+	if u := c.takeUnderruns(); u != 1 {
+		t.Fatalf("empty active render underruns=%d want 1", u)
+	}
+
+	// During Drain a short read is the intentional tail pad: progress advances
+	// from the consumed bytes, but no underrun is counted.
+	c.setDraining(true)
+	c.write([]byte{1, 2, 3, 4})
+	c.render(4) // wants 16 bytes, has 4
+	if got := c.rtProgress(); got != 3 {
+		t.Fatalf("draining partial render rtProgress=%d want 3", got)
+	}
+	if u := c.takeUnderruns(); u != 0 {
+		t.Fatalf("draining partial render underruns=%d want 0", u)
+	}
+	// Clearing draining restores normal short-read underrun accounting.
+	c.setDraining(false)
+	c.write([]byte{1, 2, 3, 4})
+	c.render(4)
+	if got := c.rtProgress(); got != 4 {
+		t.Fatalf("post-drain partial render rtProgress=%d want 4", got)
+	}
+	if u := c.takeUnderruns(); u != 1 {
+		t.Fatalf("post-drain partial render underruns=%d want 1", u)
+	}
+}
+
 func TestC_ClosingGatesOutput(t *testing.T) {
 	c := ctNewPwCtx()
 	defer c.free()
