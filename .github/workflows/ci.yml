@@ -12,6 +12,11 @@
 #   plugin-contract     make plugin-contract: public import boundary, enginetest/
 #                       CLI/lint tests, nested examples/external-engine module
 #                       offline (GOPROXY=off), voicego-plugin check smoke
+#   newfon-native       optional Newfon/Rulex native lane via scripts/newfon_ci.sh:
+#                       pinned upstream build, native tests, Rulex ASan harness,
+#                       plugin checks (bundled and graceful negative), installer
+#                       contract + scratch-HOME install, ldd/readelf and voicegod
+#                       dependency/linkage invariants (network required)
 #   ctest               native prerequisites via apt, strict C callback tests,
 #                       plus `make verify-ldd` linkage-invariant proof (downloads
 #                       the sherpa-onnx module explicitly for piper_real)
@@ -37,6 +42,18 @@
 #   real-headless-tests: pkg-config libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev (sink tests
 #                        only; no TTS headers)
+#   newfon-native:       gcc binutils python3 git locales libc6 libc-bin
+#                        libc6-dev shellcheck (build.py clones the pinned
+#                        Newfon/Rulex sources and builds them; the job also
+#                        generates and verifies the system ru_RU.KOI8-R locale
+#                        because the hosted image ships locale sources but no
+#                        pre-generated Russian KOI8-R locale; newfon_ci.sh
+#                        verifies that system locale without LOCPATH, chooses a
+#                        unique probe locale name that cannot fall back to an
+#                        installed locale, and checks LOCPATH loading; platforms
+#                        that ignore LOCPATH skip the isolated load and validate
+#                        the bundled tree against a fresh localedef reference;
+#                        logs are uploaded as build/newfon-ci-logs)
 name: ci
 
 on:
@@ -138,6 +155,82 @@ jobs:
         run: go mod download
       - name: Plugin contract (boundary, enginetest, external module, CLI)
         run: make plugin-contract
+
+  newfon-native:
+    name: newfon native
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The lane runs shellcheck on the installer and CI scripts explicitly.
+      NEWFON_CI_REQUIRE_SHELLCHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Install native build prerequisites
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-install-recommends \
+            gcc binutils python3 git locales libc6 libc-bin libc6-dev shellcheck
+      # The hosted image has the locales package (ru_RU and KOI8-R sources)
+      # but no generated ru_RU.KOI8-R locale. Generate it explicitly with a
+      # sanitized environment and verify through glibc's charmap lookup using
+      # the unconfined Python probe (locale_probe.py) instead of trusting
+      # localedef's exit status alone (locale(1) also exits 0 after falling
+      # back to the C locale, and on Ubuntu 26.04 the AppArmor-confined
+      # locale(1) cannot open LC_CTYPE under LOCPATH trees outside
+      # /usr/lib/locale). newfon_ci.sh performs the same system-locale
+      # verification with the same probe and probes whether this glibc honors
+      # LOCPATH before enforcing its isolated LOCPATH preflight.
+      - name: Provision and verify ru_RU.KOI8-R system locale
+        run: |
+          set -euo pipefail
+          locale_tmp="${RUNNER_TEMP:-/tmp}/newfon-locale"
+          rm -rf -- "${locale_tmp}"
+          mkdir -p -- "${locale_tmp}"
+          sudo rm -rf -- /usr/lib/locale/ru_RU.KOI8-R
+          sudo env -u LOCPATH -u GCONV_PATH -u LANGUAGE -u LOCALE_ALIAS_PATH \
+            LC_ALL=C LANG=C TZ=UTC TMPDIR="${locale_tmp}" \
+            localedef --no-archive -i ru_RU -f KOI8-R \
+              /usr/lib/locale/ru_RU.KOI8-R
+          test -s /usr/lib/locale/ru_RU.KOI8-R/LC_CTYPE
+          available_locales="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE \
+            -u LOCALE_ALIAS_PATH LC_ALL=C LANG=C locale -a)"
+          if ! grep -qx 'ru_RU.KOI8-R' <<<"${available_locales}"; then
+            echo "FAIL: locale -a does not list ru_RU.KOI8-R" >&2
+            printf '%s\n' "${available_locales}" >&2
+            exit 1
+          fi
+          charmap_rc=0
+          charmap="$(env -u LOCPATH -u GCONV_PATH -u LANGUAGE \
+            -u LOCALE_ALIAS_PATH LC_ALL=ru_RU.KOI8-R LANG=C TZ=UTC \
+            python3 -I cmd/voicego-engine-newfon/locale_probe.py charmap \
+            2>"${locale_tmp}/charmap.err")" || charmap_rc=$?
+          cat "${locale_tmp}/charmap.err" >&2
+          if [ "${charmap_rc}" -ne 0 ] || [ "${charmap}" != "KOI8-R" ] || \
+             [ -s "${locale_tmp}/charmap.err" ]; then
+            echo "FAIL: system ru_RU.KOI8-R locale verification failed (rc=${charmap_rc}, charmap=${charmap})" >&2
+            localedef --version 2>&1 | sed -n '1p' >&2 || true
+            locale --version 2>&1 | sed -n '1p' >&2 || true
+            dpkg-query -W -f='  ${Package} ${Version} ${Architecture}\n' \
+              libc6 libc-bin libc6-dev locales >&2 || true
+            exit 1
+          fi
+          echo "OK: system ru_RU.KOI8-R locale charmap=${charmap}"
+      - name: Download Go modules
+        run: go mod download
+      - name: Native Newfon/Rulex lane
+        run: bash scripts/newfon_ci.sh
+      - name: Upload newfon CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-newfon-ci-logs
+          path: build/newfon-ci-logs/
+          if-no-files-found: ignore
 
   ctest:
     name: ctest (native)

@@ -1,5 +1,75 @@
 # voicego — Changelog
 
+## v2.5.0 — 2026-12-21
+
+Optional Newfon engine plugin release: an opt-in Linux engine for Russian
+TTS with plugin-local sample-rate conversion, a hardened Rulex pronunciation
+path, a per-user installer and an optional native CI lane. Source-only for
+Newfon: no Newfon binaries, Rulex library, dictionary or locale are staged
+into release artifacts, and `voicegod` still links no TTS library. See
+ADR-0015
+([`docs/adr/0015-newfon-optional-engine.md`](docs/adr/0015-newfon-optional-engine.md)),
+the architect plan
+([`docs/reports/2026-12-21-architect-pr1-newfon-fix-plan.md`](docs/reports/2026-12-21-architect-pr1-newfon-fix-plan.md))
+and the resampler report
+([`docs/reports/2026-12-21-perf-newfon-resampler.md`](docs/reports/2026-12-21-perf-newfon-resampler.md)).
+
+- **Optional Newfon engine plugin (`voicego-engine-newfon`, v0.3.0).** Adds a
+  plugin built only on the public `pkg/api`/`pkg/sdk`, exposing `newfon` with
+  language `ru`, voices `newfon-male-1` (default), `newfon-female-1`,
+  `newfon-male-2`, `newfon-female-2`, and SSIP rate, pitch, pitch range,
+  volume, spelling and cancellation; SSML markup is stripped on direct
+  calls. The default build compiles a pure-Go deterministic synthetic stub
+  (labeled "not for production speech") so `go build ./...`,
+  `make gate` and `scripts/plugin_contract_check.sh` exercise the plugin
+  without native dependencies; the native backend lives behind
+  `//go:build linux && newfon && cgo` and is built from pinned upstream
+  `newfon`/`Newfon_core`/`rulex`/`lmdb` revisions by `build.py`.
+- **Plugin-local resampler and `sample_rate`.** The Newfon core is fixed at
+  10 kHz mono; the plugin emits PCM at a configurable `sample_rate`
+  (8000–96000 Hz, default 10000, reported in every voice catalog entry)
+  through a pure-Go streaming windowed-sinc resampler (96 taps, Kaiser
+  β=8.6, 512 phases, 2048-frame output chunks, cached filter tables, no cgo
+  dependency). At 10 kHz the path is exact passthrough; otherwise `flush`
+  emits the exact duration count. Removed pre-release keys
+  `interpolation_multiplier`/`interpolation_algorithm` are rejected with an
+  actionable error. A sink running at a different rate may resample again.
+- **Rulex hardening and graceful degradation.** A tracked
+  `patches/rulex-bounds.patch` is applied to staged Rulex sources (bounded
+  key/value packing, NULL/empty-key and overflow checks, safe close), with a
+  Go open/closing/closed lifecycle, serialized searches, bounded KOI8-R
+  result/key handling and idempotent `Close`; an ASan/UBSan C harness
+  (`rulex_ctest.sh`) backs the patch. Locale resolution tries the system
+  `ru_RU.KOI8-R` locale, then bundled `locale` directories via temporary
+  `LOCPATH`; missing locale/database logs one warning and synthesis continues
+  without Rulex. Config, text parity and engine/resampler/native test suites
+  cover defaults, validation, clamps, cancellation, Shutdown and
+  sample-rate contracts.
+- **Per-user installer (`install-linux.sh`).** No root, XDG paths only;
+  installs the plugin/library into `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`,
+  data and licenses into `.../voicego/newfon`, generates
+  `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` (existing file
+  left untouched), and appends one `newfon` stanza to the user root config
+  (existing stanza untouched; absent config seeded from `--from-config` or
+  readable `/etc/voicego/voicego.toml`). Every change is backed up under
+  `$XDG_STATE_HOME/voicego/backups/` with a manifest and rolled back
+  automatically on failure; `--dry-run`, `--bundle DIR`, `--build-only`,
+  `--no-rulex`, optional `--configure-gorca` and validation via
+  `voicego-plugin check` + `voicegod -lint` are supported. The installer
+  never starts/stops/reloads services or plays audio; there is no uninstall
+  command (manual rollback via the backup manifest).
+- **Bundle builder, optional CI lane and Make targets.** `build.py` verifies
+  pinned revisions, stages tracked sources, applies patches, builds the
+  core/Rulex/LMDB/lexholder/locale/`rulex.db`, runs native tests (optionally
+  `--race`/`--asan`), and atomically publishes a validated manifest bundle
+  (`manifest.json` schema 1, SHA-256/mode checks, no symlinks, `$ORIGIN`
+  RUNPATH, no TTS `DT_NEEDED`, license files). New opt-in Make targets
+  `newfon-bundle`, `newfon-test`, `newfon-install-test` and `newfon-ci` are
+  outside `make gate`; CI gains an optional `newfon-native` job running
+  `scripts/newfon_ci.sh` (shellcheck, build/tests, installer contract and
+  end-to-end scratch-HOME install, linkage and `voicegod` dependency
+  invariants).
+
 ## v2.4.0 — 2026-12-21
 
 Engine reliability and contract release: recoverable `DEAD` with bounded

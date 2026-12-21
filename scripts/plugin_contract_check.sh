@@ -12,7 +12,9 @@
 #      replace directive; its binary is written to PLUGIN_CONTRACT_OUT;
 #   4. voicego-plugin check (black-box go-plugin conformance) passes on that
 #      external example binary, both with built-in defaults and with
-#      examples/external-engine/hello.toml.
+#      examples/external-engine/hello.toml;
+#   5. the default stub build of the optional newfon engine plugin passes
+#      voicego-plugin check without native libraries or a config file.
 #
 # The root module cache must already be warm (CI runs `go mod download`).
 # Scratch binaries go to PLUGIN_CONTRACT_OUT (default build/plugin-contract
@@ -43,7 +45,7 @@ fi
 
 cd "${REPO}" || exit 2
 mkdir -p "${OUT}"
-rm -f "${OUT}/voicego-plugin" "${OUT}/voicego-engine-hello"
+rm -f "${OUT}/voicego-plugin" "${OUT}/voicego-engine-hello" "${OUT}/voicego-engine-newfon"
 
 echo "== plugin-contract: public import boundary =="
 "${GO_BIN}" test -count=1 -run '^TestPublicImportBoundary$' ./pkg/api/types
@@ -63,10 +65,14 @@ echo "== plugin-contract: external nested module (offline) =="
 echo "== plugin-contract: build voicego-plugin CLI =="
 "${GO_BIN}" build -o "${OUT}/voicego-plugin" ./cmd/voicego-plugin
 
+echo "== plugin-contract: build newfon stub engine =="
+"${GO_BIN}" build -o "${OUT}/voicego-engine-newfon" ./cmd/voicego-engine-newfon
+
 echo "== plugin-contract: voicego-plugin check smoke =="
 "${OUT}/voicego-plugin" --help >/dev/null
 "${OUT}/voicego-plugin" check "${OUT}/voicego-engine-hello"
 "${OUT}/voicego-plugin" check "${OUT}/voicego-engine-hello" \
     --config "${REPO}/examples/external-engine/hello.toml"
+"${OUT}/voicego-plugin" check "${OUT}/voicego-engine-newfon"
 
 echo "plugin-contract: all checks passed"

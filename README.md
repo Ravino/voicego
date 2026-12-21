@@ -402,6 +402,22 @@ bundled — download them from the
 [sherpa-onnx `tts-models` release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models)
 and follow [`docs/INSTALL.md`](docs/INSTALL.md) §5.
 
+**Optional Newfon engine.** An opt-in Russian (`ru`) engine plugin,
+`voicego-engine-newfon`, lives under
+[`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md). It is
+source-only in v2.5.0 (no Newfon binaries, Rulex library, dictionary or
+locale in release artifacts): build a native bundle with
+`cmd/voicego-engine-newfon/build.py` (tag `newfon` + cgo on Linux) and
+install it for the current user with
+`cmd/voicego-engine-newfon/install-linux.sh`, which uses XDG paths, appends
+one engine stanza to your user `voicego.toml`, backs up changes and never
+touches services or audio. The Newfon core is fixed at 10 kHz; `sample_rate`
+selects the emitted rate from 8000 to 96000 Hz (default 10000) via a
+pure-Go resampler, and a sink at another rate may resample again. The
+default build is a synthetic stub ("not for production speech"). See
+[`docs/INSTALL.md`](docs/INSTALL.md) §5 and
+[`docs/ENGINES.md`](docs/ENGINES.md) §5.
+
 **UPX note.** Release executables (`voicegod` and the engine plugins) are
 packed with `upx --best --lzma` to roughly 29% of their size; bundled `.so`
 libraries are not packed. They decompress at each spawn, trading slightly
