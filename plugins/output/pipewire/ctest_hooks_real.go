@@ -24,6 +24,8 @@ int voicego_pw_test_read_space(void *handle);
 void voicego_pw_test_set_active(void *handle, int active);
 int voicego_pw_test_start_stream(void *handle, int frames);
 void voicego_pw_test_set_paused(void *handle, int paused);
+void voicego_pw_test_set_draining(void *handle, int draining);
+uint64_t voicego_pw_test_rt_progress(void *handle);
 void voicego_pw_test_set_closing(void *handle, int closing);
 void voicego_pw_test_render(void *handle, void *dst, int frames);
 uint64_t voicego_pw_test_take_underruns(void *handle);
@@ -92,6 +94,18 @@ func (c *ctPwCtx) setPaused(v bool) {
 		iv = 1
 	}
 	C.voicego_pw_test_set_paused(c.p, iv)
+}
+
+func (c *ctPwCtx) setDraining(v bool) {
+	iv := C.int(0)
+	if v {
+		iv = 1
+	}
+	C.voicego_pw_test_set_draining(c.p, iv)
+}
+
+func (c *ctPwCtx) rtProgress() uint64 {
+	return uint64(C.voicego_pw_test_rt_progress(c.p))
 }
 
 func (c *ctPwCtx) setClosing(v bool) {
