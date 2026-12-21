@@ -494,8 +494,8 @@ Config (`name = "pipewire"` required; every other key optional):
 | `target` | string `""` | trimmed; empty = WirePlumber/PipeWire default sink | output node selector (node name or id/serial string) passed via `target.object` (also `node.target` for older servers) |
 | `rate` | int `48000` | `0` = default; explicit `8000..192000` | device stream rate; engine per-utterance rates are resampled to it |
 | `format` | string `"f32le"` | `"f32le"` or `"s16le"` (case-insensitive) | stereo device sample format (interleaved) |
-| `latency_ms` | int `20` | `1..1000` | requested graph latency (`node.latency` frames = `rate*latency_ms/1000`; PipeWire may snap to the graph quantum) |
-| `ring_periods` | int `8` | `>= 2` | ringbuffer size in latency periods (backpressure/cancel-tail trade-off) |
+| `latency_ms` | int `20` | `1..1000` | requested graph latency (`node.latency` frames = `rate*latency_ms/1000`; PipeWire may snap to the graph quantum); the RT callback renders the graph-requested frame count (`pw_buffer.requested`, runtime-detected, or the next power-of-two of this period on pre-0.3.49 runtimes) |
+| `ring_periods` | int `8` | `>= 2` | ringbuffer size in latency periods (backpressure/cancel-tail trade-off); default 8 at 20 ms holds ~160 ms of output audio, independent of PipeWire's potentially larger buffer maxsize |
 | `max_chunk_frames` | int `65536` | `> 0` | pre-sized SRC/interleave scratch cap (mono input frames) |
 | `drain_fudge_ms` | int `20` | `>= 0` | extra tail wait after ring read-space reaches 0 |
 | `drain_timeout_ms` | int `0` | `>= 0`; `0` derives `utteranceDur*2 + 2s` | Drain deadline override |
@@ -506,7 +506,18 @@ the device stream output is stereo (`f32le` default or `s16le`). `Pause`
 freezes ring consumption without counting paused silence as underruns (same
 sample-exact resume contract as JACK, ADR-0008); `Cancel` discards residual
 audio; `Drain` waits for the ring plus `drain_fudge_ms`; `Close` is idempotent.
-The sample file is `configs/outputs/pipewire.toml` (packaged copy under
+The RT process callback renders `pw_buffer.requested` frames per PipeWire
+callback (the graph quantum, e.g. 512 frames / ~10.7 ms at 48 kHz), not the
+buffer `maxsize` (which PipeWire may allocate up to `clock.max-quantum`, e.g.
+12288 frames / 256 ms — larger than the ring and a source of per-callback
+underruns/stutter if used as the render size). Because `requested` exists only
+since PipeWire 0.3.49, its availability is detected from the loaded runtime
+library's version (`pw_get_library_version`) rather than compile-time headers;
+this keeps release binaries built on 0.3.48 headers (Ubuntu 22.04) correct on
+newer runtimes. Without `requested` the callback uses the next power-of-two of
+the configured latency period, capped by `maxsize` (never unconditionally
+`maxsize`). The sample file is
+`configs/outputs/pipewire.toml` (packaged copy under
 `configs/release/outputs/`). Without `auto`, a missing library or unreachable
 PipeWire daemon makes a SPEAK fail with a normal sink error (no fallback).
 
