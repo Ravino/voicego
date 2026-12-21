@@ -25,7 +25,9 @@ type testFakeHandle struct {
 
 	active    atomic.Bool
 	paused    atomic.Bool
+	draining  atomic.Bool
 	underruns atomic.Uint64
+	progress  atomic.Uint64
 
 	lost    atomic.Bool
 	status  atomic.Int32
@@ -98,7 +100,8 @@ func (h *testFakeHandle) startStream(frames int) int {
 	h.active.Store(true)
 	return n
 }
-func (h *testFakeHandle) setPaused(paused bool) { h.paused.Store(paused) }
+func (h *testFakeHandle) setPaused(paused bool)     { h.paused.Store(paused) }
+func (h *testFakeHandle) setDraining(draining bool) { h.draining.Store(draining) }
 
 func (h *testFakeHandle) prefillSilence(frames int) int {
 	if frames <= 0 {
@@ -127,6 +130,8 @@ func (h *testFakeHandle) prefillSilence(frames int) int {
 }
 
 func (h *testFakeHandle) readUnderruns() uint64 { return h.underruns.Swap(0) }
+
+func (h *testFakeHandle) rtProgress() uint64 { return h.progress.Load() }
 
 func (h *testFakeHandle) achieved() intsink.AchievedParams { return h.ach }
 
