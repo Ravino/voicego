@@ -70,6 +70,16 @@ func TestRealLivePipeWire(t *testing.T) {
 	if err := p.Drain(t.Context()); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
+	// A healthy stream must not emit a device-lost/reset event, even when the
+	// private daemon runs a graph quantum larger than the writer's period
+	// (normal backpressure must not be mistaken for device loss).
+	select {
+	case ev, ok := <-p.Events():
+		if ok {
+			t.Fatalf("unexpected sink event during healthy run: %+v", ev)
+		}
+	default:
+	}
 	if u := p.Underruns(); u != 0 {
 		t.Errorf("Underruns=%d want 0", u)
 	}
