@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	enginehost "voicego/internal/plugin"
+	goruntime "voicego/internal/runtime"
 	apisink "voicego/pkg/api/sink"
 )
 
@@ -415,6 +417,156 @@ func TestRunStartupOrderingReadyThenAcceptAndStopping(t *testing.T) {
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("run did not return after context cancel")
+	}
+}
+
+// TestRunPublishesRuntimeIdentityOnlyAfterReloadReady proves runtime.json is
+// not externally visible before the reload worker and accept loops are ready
+// (and READY=1 is sent), yet a SIGHUP arriving in that window is still applied,
+// and that shutdown removes the identity file.
+func TestRunPublishesRuntimeIdentityOnlyAfterReloadReady(t *testing.T) {
+	dir := shortActDir(t)
+	rootPath := writeRunConfig(t, dir)
+	origCfg, err := os.ReadFile(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedCfg := bytes.Replace(origCfg, []byte(`language = "en"`), []byte(`language = "de"`), 1)
+	if bytes.Equal(changedCfg, origCfg) {
+		t.Fatal("test config did not contain language = \"en\"")
+	}
+	notifyPath := filepath.Join(dir, "notify.sock")
+	pc, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyPath, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	for _, k := range []string{"LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES", "WATCHDOG_USEC", "WATCHDOG_PID"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("NOTIFY_SOCKET", notifyPath)
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+
+	sigCh := make(chan os.Signal, 1)
+	restore := stubRunSignalContext(t, sigCh)
+	defer restore()
+
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHook) }) }
+	oldHook := startupBeforeReadyHook
+	startupBeforeReadyHook = func() {
+		close(hookEntered)
+		<-releaseHook
+	}
+	defer func() { startupBeforeReadyHook = oldHook }()
+
+	done := make(chan error, 1)
+	go func() { done <- run(context.Background(), rootPath, 2*time.Second) }()
+	runFinished := false
+	t.Cleanup(func() {
+		release()
+		if runFinished {
+			return
+		}
+		select {
+		case sigCh <- syscall.SIGTERM:
+		default:
+		}
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+		}
+	})
+
+	select {
+	case <-hookEntered:
+	case err := <-done:
+		runFinished = true
+		t.Fatalf("run exited before READY hook: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not reach READY publish hook")
+	}
+
+	runtimePath := filepath.Join(dir, "voicego", "runtime.json")
+	if _, err := os.Stat(runtimePath); !os.IsNotExist(err) {
+		t.Fatalf("runtime.json visible before READY/reload activation: stat err=%v", err)
+	}
+
+	sockPath := filepath.Join(dir, "v.sock")
+	client := dialUnixClient(t, sockPath)
+	client.send(t, "HELLO")
+	if _, err := client.expectCode(t, 3*time.Second, 200); err != nil {
+		t.Fatalf("HELLO: %v", err)
+	}
+
+	writeReloadAtomic(t, rootPath, changedCfg)
+	sendReloadSelfSIGHUP(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		client.send(t, "GET LANGUAGE")
+		fr, err := client.expectCode(t, time.Second, 251)
+		if err == nil && len(fr.body) > 0 && fr.body[0] == "de" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reload not applied before READY (language body=%v err=%v)", fr.body, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(runtimePath); !os.IsNotExist(err) {
+		t.Fatalf("runtime.json visible after reload but before READY: stat err=%v", err)
+	}
+
+	release()
+	_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 256)
+	for {
+		n, err := pc.Read(buf)
+		if err != nil {
+			t.Fatalf("waiting for READY=1: %v", err)
+		}
+		state := strings.TrimSpace(string(buf[:n]))
+		if state == "READY=1" {
+			break
+		}
+		if state == "WATCHDOG=1" {
+			continue
+		}
+		t.Logf("notify state before READY=1: %q", state)
+	}
+	rt, err := goruntime.ReadVerified(runtimePath, os.Geteuid())
+	if err != nil {
+		t.Fatalf("runtime.json after READY: %v", err)
+	}
+	if rt.Generation != 1 || rt.LastReload == nil || rt.LastReload.Outcome != "accepted" {
+		t.Fatalf("runtime.json after READY = gen=%d last=%+v, want generation 1 accepted reload", rt.Generation, rt.LastReload)
+	}
+
+	sigCh <- syscall.SIGTERM
+	_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		n, err := pc.Read(buf)
+		if err != nil {
+			t.Fatalf("waiting for STOPPING=1: %v", err)
+		}
+		if strings.TrimSpace(string(buf[:n])) == "STOPPING=1" {
+			break
+		}
+	}
+	select {
+	case err := <-done:
+		runFinished = true
+		if err != nil {
+			t.Fatalf("run returned error: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("run did not return after SIGTERM")
+	}
+	if _, err := os.Stat(runtimePath); !os.IsNotExist(err) {
+		t.Fatalf("runtime.json still present after shutdown: stat err=%v", err)
 	}
 }
 

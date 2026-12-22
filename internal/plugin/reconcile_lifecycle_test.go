@@ -272,6 +272,141 @@ func TestReconcileShutdownCancelsRetireDrain(t *testing.T) {
 	finishLongStream(t, f)
 }
 
+// TestReconcileCommitContextCanceledLeavesSnapshotUntouched proves a context
+// cancellation observed under the supervisor lock discards the prepared
+// generation without publishing a partial swap.
+func TestReconcileCommitContextCanceledLeavesSnapshotUntouched(t *testing.T) {
+	dir := fakeEngineDir(t, "anchor", "alpha")
+	s := anchorSupervisor(t, dir, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	desired := fakeDesired(t, dir, "alpha", LoadLazy, ValidateModeWarn,
+		quickFakeConfig(filepath.Join(base, "echo.json"), filepath.Join(base, "spawn"), nil))
+	plan, err := s.PlanReconcile([]DesiredEngine{anchorDesiredFor(t, s), desired})
+	if err != nil {
+		t.Fatalf("PlanReconcile: %v", err)
+	}
+	prep, err := s.Prepare(ctx, plan)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	staged := prep.staged["alpha"]
+	if staged == nil || staged.genDir == "" {
+		t.Fatalf("staged alpha generation missing: %+v", staged)
+	}
+	genDir := staged.genDir
+	beforeSnapshot := s.DirectorySnapshot()
+
+	// Hold the supervisor lock so CommitContext passes its initial ctx check
+	// and blocks on s.mu; cancel then, exercising the under-lock check.
+	cctx, ccancel := context.WithCancel(ctx)
+	defer ccancel()
+	s.mu.Lock()
+	type commitResult struct {
+		retired *Retired
+		err     error
+	}
+	resCh := make(chan commitResult, 1)
+	go func() {
+		r, e := s.CommitContext(cctx, prep)
+		resCh <- commitResult{retired: r, err: e}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for prep.mu.TryLock() {
+		prep.mu.Unlock()
+		select {
+		case res := <-resCh:
+			s.mu.Unlock()
+			t.Fatalf("CommitContext returned before cancellation: retired=%v err=%v", res.retired, res.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			s.mu.Unlock()
+			t.Fatal("CommitContext never reached the supervisor lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ccancel()
+	s.mu.Unlock()
+	res := <-resCh
+	if !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("CommitContext canceled error = %v, want context.Canceled", res.err)
+	}
+	if res.retired == nil || res.retired.Len() != 0 {
+		t.Fatalf("canceled CommitContext retired = %v, want empty", res.retired)
+	}
+	if s.DirectorySnapshot() != beforeSnapshot {
+		t.Fatal("canceled CommitContext replaced directory snapshot")
+	}
+	if _, ok := s.State("alpha"); ok {
+		t.Fatal("canceled CommitContext published alpha")
+	}
+	prep.Discard()
+	waitGenerationReleased(t, s, staged, time.Second)
+	if snapshotRetiredCount(s) != 0 {
+		t.Fatalf("retired map not empty after cancelled commit cleanup: %d", snapshotRetiredCount(s))
+	}
+	if snapshotGenerationCount(s) != 1 {
+		t.Fatalf("generation tracking = %d, want only the boot anchor", snapshotGenerationCount(s))
+	}
+	if _, err := os.Stat(genDir); !os.IsNotExist(err) {
+		t.Fatalf("staged gen dir still present after cancelled commit cleanup: %v", err)
+	}
+}
+
+// TestReconcileCommitContextClosedReturnsError proves a closed supervisor
+// rejects CommitContext with ErrSupervisorClosed and does not publish staged
+// generations, leaving the caller's snapshots untouched.
+func TestReconcileCommitContextClosedReturnsError(t *testing.T) {
+	dir := fakeEngineDir(t, "anchor", "alpha")
+	s := anchorSupervisor(t, dir, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	desired := fakeDesired(t, dir, "alpha", LoadLazy, ValidateModeWarn,
+		quickFakeConfig(filepath.Join(base, "echo.json"), filepath.Join(base, "spawn"), nil))
+	plan, err := s.PlanReconcile([]DesiredEngine{anchorDesiredFor(t, s), desired})
+	if err != nil {
+		t.Fatalf("PlanReconcile: %v", err)
+	}
+	prep, err := s.Prepare(ctx, plan)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	staged := prep.staged["alpha"]
+	if staged == nil || staged.genDir == "" {
+		t.Fatalf("staged alpha generation missing: %+v", staged)
+	}
+	genDir := staged.genDir
+	beforeSnapshot := s.DirectorySnapshot()
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	retired, err := s.CommitContext(ctx, prep)
+	if !errors.Is(err, ErrSupervisorClosed) {
+		t.Fatalf("CommitContext after Shutdown error = %v, want ErrSupervisorClosed", err)
+	}
+	if retired.Len() != 1 || !slices.Equal(retired.Names(), []string{"alpha"}) {
+		t.Fatalf("closed CommitContext retired = %d %v, want staged alpha", retired.Len(), retired.Names())
+	}
+	if s.DirectorySnapshot() != beforeSnapshot {
+		t.Fatal("closed CommitContext replaced directory snapshot")
+	}
+	if _, ok := s.State("alpha"); ok {
+		t.Fatal("closed CommitContext published alpha")
+	}
+	s.Retire(ctx, retired)
+	prep.Discard()
+	waitGenerationReleased(t, s, staged, time.Second)
+	if snapshotRetiredCount(s) != 0 {
+		t.Fatalf("retired map not empty after closed commit cleanup: %d", snapshotRetiredCount(s))
+	}
+	if _, err := os.Stat(genDir); !os.IsNotExist(err) {
+		t.Fatalf("staged gen dir still present after closed commit cleanup: %v", err)
+	}
+}
+
 func TestReconcileCommitAfterShutdownHandsBackStaged(t *testing.T) {
 	dir := fakeEngineDir(t, "anchor", "alpha")
 	s := anchorSupervisor(t, dir, nil)

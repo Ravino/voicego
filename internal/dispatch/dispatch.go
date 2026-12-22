@@ -216,22 +216,33 @@ const (
 	defaultIdleTTL   = 30 * time.Second
 )
 
+// dispatchSnapshot is the immutable routing configuration swapped atomically
+// on reload (ADR-0017 §7.5). defaults and engineOutputs must never be mutated
+// after publication; UpdateDefaults builds a fresh snapshot.
+type dispatchSnapshot struct {
+	defaults      Defaults
+	engineOutputs map[string]string
+}
+
 // Dispatcher routes Requests to per-triple worker goroutines.
 //
 // One Dispatcher per server process. Construct with New.
 type Dispatcher struct {
-	router   Router
-	sinks    map[string]apisink.Plugin
-	outputs  map[string]apisink.Config
-	defaults Defaults
-	cfg      Config
-	logger   *slog.Logger
+	router  Router
+	sinks   map[string]apisink.Plugin
+	outputs map[string]apisink.Config
+	cfg     Config
+	logger  *slog.Logger
 
-	// engineOutputs is a copy of Defaults.EngineOutputModules (non-empty
-	// values only); autoCandidates is the fixed auto order filtered to loaded
-	// sinks. stickyMu guards sticky, the per-source (defaults / engine:<name> /
+	// runtime holds the immutable routing defaults snapshot. Each routing
+	// decision reads it once; UpdateDefaults atomically swaps it during reload
+	// commit (linearization point is the server snapshot swap that precedes
+	// it: supervisor commit -> server snapshot swap -> dispatch update).
+	runtime atomic.Pointer[dispatchSnapshot]
+
+	// autoCandidates is the fixed auto order filtered to loaded sinks.
+	// stickyMu guards sticky, the per-source (defaults / engine:<name> /
 	// request) working sink chosen by boot probing or a successful fallback.
-	engineOutputs  map[string]string
 	autoCandidates []string
 	stickyMu       sync.Mutex
 	sticky         map[string]string
@@ -358,6 +369,71 @@ type gateOwner struct {
 	cancel context.CancelFunc
 }
 
+// buildDispatchSnapshot validates defaults against the loaded sinks and returns
+// an immutable snapshot owning a copy of non-empty EngineOutputModules.
+func buildDispatchSnapshot(sinks map[string]apisink.Plugin, autoCandidates []string, defaults Defaults, errPrefix string) (*dispatchSnapshot, error) {
+	if defaults.OutputModule != "" {
+		if defaults.OutputModule == AutoOutputModule {
+			if len(autoCandidates) == 0 {
+				return nil, fmt.Errorf("%sdefaults.OutputModule=\"auto\" but no auto candidate sink is loaded", errPrefix)
+			}
+		} else if _, ok := sinks[defaults.OutputModule]; !ok {
+			return nil, fmt.Errorf("%sdefaults.OutputModule=%q not in sinks map", errPrefix, defaults.OutputModule)
+		}
+	}
+	engineOutputs := make(map[string]string, len(defaults.EngineOutputModules))
+	for engine, mod := range defaults.EngineOutputModules {
+		if mod == "" {
+			continue
+		}
+		if mod == AutoOutputModule {
+			if len(autoCandidates) == 0 {
+				return nil, fmt.Errorf("%sengine %q output_module=\"auto\" but no auto candidate sink is loaded", errPrefix, engine)
+			}
+		} else if _, ok := sinks[mod]; !ok {
+			return nil, fmt.Errorf("%sengine %q output_module=%q not in sinks map", errPrefix, engine, mod)
+		}
+		engineOutputs[engine] = mod
+	}
+	defaults.EngineOutputModules = nil
+	return &dispatchSnapshot{defaults: defaults, engineOutputs: engineOutputs}, nil
+}
+
+// snapshot returns the current immutable routing defaults.
+func (d *Dispatcher) snapshot() *dispatchSnapshot {
+	if snap := d.runtime.Load(); snap != nil {
+		return snap
+	}
+	return &dispatchSnapshot{engineOutputs: map[string]string{}}
+}
+
+// UpdateDefaults atomically replaces the dispatcher routing defaults during a
+// reload commit (ADR-0017 §7.5). The commit order is supervisor Commit ->
+// server snapshot swap -> UpdateDefaults; this method is the final step and
+// requests started concurrently observe either the old or new snapshot
+// consistently. EngineOutputModules values are validated against the loaded
+// sinks and copied so caller mutation cannot race with routing.
+// ValidateDefaults checks that defaults (including per-engine output_module
+// overrides) reference only loaded sinks or "auto", using the same rules as
+// UpdateDefaults, without publishing a snapshot. The reload worker calls it
+// during Prepare so Commit cannot fail validation.
+func (d *Dispatcher) ValidateDefaults(defaults Defaults) error {
+	if d == nil {
+		return errors.New("dispatch: ValidateDefaults: nil dispatcher")
+	}
+	_, err := buildDispatchSnapshot(d.sinks, d.autoCandidates, defaults, "dispatch: ValidateDefaults: ")
+	return err
+}
+
+func (d *Dispatcher) UpdateDefaults(defaults Defaults) error {
+	snap, err := buildDispatchSnapshot(d.sinks, d.autoCandidates, defaults, "dispatch: UpdateDefaults: ")
+	if err != nil {
+		return err
+	}
+	d.runtime.Store(snap)
+	return nil
+}
+
 // New constructs a Dispatcher (Phase 4.4: plugin routing).
 //
 // router is the engine-plugin supervisor façade the triple workers drive: SPEAK
@@ -401,32 +477,10 @@ func New(
 		return nil, fmt.Errorf("dispatch: New: invalid SinkOpenTimeout=%s", cfg.SinkOpenTimeout)
 	}
 	autoCandidates := buildAutoCandidatesWithEndpoints(sinks, outputs, cfg.EndpointKinds, cfg.EndpointOrder)
-	if defaults.OutputModule != "" {
-		if defaults.OutputModule == AutoOutputModule {
-			if len(autoCandidates) == 0 {
-				return nil, errors.New("dispatch: New: defaults.OutputModule=\"auto\" but no auto candidate sink is loaded")
-			}
-		} else if _, ok := sinks[defaults.OutputModule]; !ok {
-			return nil, fmt.Errorf("dispatch: New: defaults.OutputModule=%q not in sinks map", defaults.OutputModule)
-		}
+	snap, err := buildDispatchSnapshot(sinks, autoCandidates, defaults, "dispatch: New: ")
+	if err != nil {
+		return nil, err
 	}
-	engineOutputs := make(map[string]string, len(defaults.EngineOutputModules))
-	for engine, mod := range defaults.EngineOutputModules {
-		if mod == "" {
-			continue
-		}
-		if mod == AutoOutputModule {
-			if len(autoCandidates) == 0 {
-				return nil, fmt.Errorf("dispatch: New: engine %q output_module=\"auto\" but no auto candidate sink is loaded", engine)
-			}
-		} else if _, ok := sinks[mod]; !ok {
-			return nil, fmt.Errorf("dispatch: New: engine %q output_module=%q not in sinks map", engine, mod)
-		}
-		engineOutputs[engine] = mod
-	}
-	// The defaults passed into Defaults carry maps; keep an owned copy of
-	// EngineOutputModules via engineOutputs so caller mutation cannot race.
-	defaults.EngineOutputModules = nil
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -439,7 +493,6 @@ func New(
 		router:         router,
 		sinks:          sinks,
 		outputs:        outputs,
-		defaults:       defaults,
 		cfg:            cfg,
 		logger:         logger,
 		rootCtx:        rootCtx,
@@ -452,10 +505,10 @@ func New(
 		warnedFeatures: make(map[string]struct{}),
 		capWarned:      make(map[string]struct{}),
 		metrics:        cfg.Metrics,
-		engineOutputs:  engineOutputs,
 		autoCandidates: autoCandidates,
 		sticky:         make(map[string]string),
 	}
+	d.runtime.Store(snap)
 	d.arbiters = make(map[string]*outputArbiter, len(sinks))
 	d.endpoints = make(map[string]*endpointRuntime, len(sinks))
 	for name, plugin := range sinks {

@@ -186,7 +186,10 @@ min_duration = "10ms"`)
 	}
 
 	actions := shutdownActions{
-		stopAccepting:    srv.StopAccepting,
+		stopAccepting: func(context.Context) error {
+			srv.StopAccepting()
+			return nil
+		},
 		drainSessions:    srv.DrainSessions,
 		shutdownSessions: srv.Shutdown,
 		drainDispatcher:  disp.Drain,

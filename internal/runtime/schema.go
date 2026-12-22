@@ -162,20 +162,26 @@ func (r *ReloadRecord) RestartRequiredOnly() bool {
 }
 
 // Stable changed[] tokens (ADR-0017 §7.1). The suffix after ':' is the engine
-// name (or drop-in path); defaults.<key> and engines.plugin_dir are root
-// field paths.
+// name (or drop-in path); defaults.<key>, engines.<key> and
+// engines.plugin_dir are root field paths. Drop-in tokens distinguish an
+// added file (engines.d:+), a removed file (engines.d:-) and an in-place
+// content edit (engines.d:~).
 func TokenEnginesAdded(name string) string    { return "engines.added:" + name }
 func TokenEnginesRemoved(name string) string  { return "engines.removed:" + name }
 func TokenEnginesReplaced(name string) string { return "engines.replaced:" + name }
 func TokenEnginesKept(name string) string     { return "engines.kept:" + name }
 func TokenEnginesExcluded(name string) string { return "engines.excluded:" + name }
 func TokenDefaults(key string) string         { return "defaults." + key }
+func TokenEngines(key string) string          { return "engines." + key }
 func TokenEnginesPluginDir() string           { return "engines.plugin_dir" }
 func TokenEnginesDropinAdded(path string) string {
 	return "engines.d:+" + path
 }
 func TokenEnginesDropinRemoved(path string) string {
 	return "engines.d:-" + path
+}
+func TokenEnginesDropinChanged(path string) string {
+	return "engines.d:~" + path
 }
 
 // FindEngine returns the runtime entry for name, if present.

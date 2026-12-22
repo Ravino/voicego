@@ -10,9 +10,10 @@ import (
 
 // TestIntegrationStrictLazySpawnFailureKeepsDaemonUp drives a strict lazy
 // engine whose first spawn fails Validate through the full daemon: boot
-// succeeds (lazy preflight only), the failure excludes that engine with a
-// terminal error for the SPEAK, LIST OUTPUT_MODULES drops it, the healthy
-// sibling still serves, and the supervisor stays healthy.
+// succeeds (lazy preflight only), the failure excludes that engine (LIST
+// OUTPUT_MODULES drops it), SPEAK on the retained EXCLUDED pin falls back to
+// the default healthy sibling (ADR-0017 §2.6), it still serves, and the
+// supervisor stays healthy.
 func TestIntegrationStrictLazySpawnFailureKeepsDaemonUp(t *testing.T) {
 	h := startPauseHarness(t, pauseHarnessOptions{
 		defaultEngine: "good",
@@ -42,14 +43,12 @@ func TestIntegrationStrictLazySpawnFailureKeepsDaemonUp(t *testing.T) {
 		return st == enginehost.StateExcluded
 	})
 
+	// The session's pin stays on lazybad, but SPEAK falls back to the default
+	// engine without clearing it (ADR-0017 §2.6).
 	id := pauseSpeak(t, c, "engine excluded")
-	frames := pauseReadCode(t, c, 703, 4*time.Second)
-	if got := frameCodes(frames); !eqCodes(got, []int{703}) {
-		t.Fatalf("excluded engine frames = %v, want [703] (no BEGIN)", got)
-	}
-	fr, _ := pauseHasCode(frames, 703)
-	if !pauseFrameMatchesID(fr, id) {
-		t.Fatalf("703 body=%v, want id %s", fr.body, id)
+	frames := pauseReadCode(t, c, 702, 4*time.Second)
+	if got := eventsForID(frames, id); !eqCodes(got, []int{701, 702}) {
+		t.Fatalf("fallback SPEAK events = %v, want [701 702] (no 703)", got)
 	}
 	if !h.supervisor.Healthy() {
 		t.Fatal("supervisor unhealthy after lazy strict spawn failure; daemon must stay up")

@@ -183,6 +183,16 @@ type session struct {
 	// plugin's TOML punctuation default (operator config) stays in effect;
 	// an explicit SET PUNCTUATION none forwards "none" and overrides it.
 	punctSet bool
+	// Explicit-setting masks for fields mirrored in [defaults]. Unset fields
+	// follow the live RuntimeSnapshot so a reload changes omitted request
+	// fields and GET output without mutating explicit session settings
+	// (ADR-0017 §7.5). All guarded by settingsMu.
+	languageSet  bool
+	voiceSet     bool
+	voiceTypeSet bool
+	rateSet      bool
+	pitchSet     bool
+	volumeSet    bool
 	// debug and pauseContext record SET DEBUG / SET PAUSE_CONTEXT values
 	// (validated; GET does not expose them, matching upstream).
 	debug        bool
@@ -202,7 +212,14 @@ type session struct {
 	// (frozen D1: OUTPUT_MODULE == engine in the SSIP wire model). The sink is
 	// never selected by SSIP; the dispatcher resolves it per request as
 	// Request.OutputMod > engine output_module override > [defaults].
+	// It holds ONLY an explicit session pin (empty means defer to the current
+	// RuntimeSnapshot Defaults.Engine, so live default changes apply to omitted
+	// request fields without mutating explicit session settings).
 	engineName string
+	// cmdSnap is the RuntimeSnapshot captured once at command start (nil
+	// outside a command handler, in which case snapshot() loads the current
+	// one). The session read loop is single-goroutine, so no lock is needed.
+	cmdSnap *RuntimeSnapshot
 
 	// activeMu guards activeMsgs which tracks in-flight message IDs and the
 	// notification mask snapshotted for each at admission. It suppresses
@@ -253,7 +270,8 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 	}
 	br := bufio.NewReaderSize(conn, readBufSize)
 	bw := bufio.NewWriter(conn)
-	maxDataBytes := srv.defaults.MaxDataBytes
+	snap := srv.snapshot()
+	maxDataBytes := snap.Defaults.MaxDataBytes
 	if maxDataBytes <= 0 {
 		maxDataBytes = config.DefaultMaxDataBytes
 	}
@@ -278,9 +296,8 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 		writeClose:    make(chan struct{}),
 		writerDone:    make(chan struct{}),
 		writerStarted: make(chan struct{}),
-		settings:      defaultsToWire(srv.defaults),
+		settings:      defaultsToWire(snap.Defaults),
 		priority:      types.PriorityText,
-		engineName:    srv.defaults.Engine,
 		activeMsgs:    make(map[types.MessageID]types.NotifyMask),
 	}
 
@@ -318,6 +335,34 @@ func netConnOf(conn apitransport.Connection) net.Conn {
 		return nc
 	}
 	return nil
+}
+
+// effectiveSettingsLocked overlays the live snapshot defaults onto fields the
+// session has not explicitly SET. Caller holds settingsMu.
+func (s *session) effectiveSettingsLocked(snap *RuntimeSnapshot) types.WireSettings {
+	out := s.settings
+	var d config.DefaultsSection
+	if snap != nil {
+		d = snap.Defaults
+	}
+	if !s.languageSet {
+		out.Language = types.NormalizeLanguageTag(d.Language)
+	}
+	if s.voiceTypeSet {
+		out.Voice = ""
+	} else if !s.voiceSet {
+		out.Voice = d.Voice
+	}
+	if !s.rateSet {
+		out.Rate = d.Params.Rate
+	}
+	if !s.pitchSet {
+		out.Pitch = d.Params.Pitch
+	}
+	if !s.volumeSet {
+		out.Volume = d.Params.Volume
+	}
+	return out
 }
 
 // defaultsToWire converts the TOML [defaults] block into the wire-shape
@@ -424,7 +469,56 @@ func (s *session) handleProtected(line string) (quit bool) {
 	defer safego.Recover(s.logger, "session.handle", func(any) {
 		s.reply(ssip.CodeErrInternal, "ERR INTERNAL")
 	})
+	prev := s.cmdSnap
+	s.cmdSnap = s.srv.snapshot()
+	defer func() { s.cmdSnap = prev }()
 	return s.handle(line)
+}
+
+// snapshot returns the RuntimeSnapshot captured for the current command, or
+// the server's current snapshot outside a command handler.
+func (s *session) snapshot() *RuntimeSnapshot {
+	if s.cmdSnap != nil {
+		return s.cmdSnap
+	}
+	return s.srv.snapshot()
+}
+
+// engineListed reports whether name is a currently listed (known and not
+// EXCLUDED) engine in the directory.
+func engineListed(dir EngineDirectory, name string) bool {
+	if dir == nil || name == "" || dir.IsExcluded(name) {
+		return false
+	}
+	for _, n := range dir.Engines() {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// enginePresent reports whether name is still listed in the directory
+// snapshot (including DEAD/lazy). An EXCLUDED name is hidden and behaves like
+// an absent engine for effective-engine resolution and request defaulting; a
+// session pin to it is retained (not cleared), so a later reload that
+// reintroduces the engine makes the pin effective again.
+func enginePresent(dir EngineDirectory, name string) bool {
+	return engineListed(dir, name)
+}
+
+// pinnedEngine returns the explicit session engine pin when it is currently
+// listed in snap, or "" when the pin is absent, EXCLUDED, or removed (the
+// caller then uses snap.Defaults.Engine). The pin itself is never mutated, so
+// a later reload that reintroduces the engine makes the pin effective again.
+func (s *session) pinnedEngine(snap *RuntimeSnapshot) string {
+	s.settingsMu.Lock()
+	name := s.engineName
+	s.settingsMu.Unlock()
+	if !enginePresent(snap.Engines, name) {
+		return ""
+	}
+	return name
 }
 
 // selectEncoding decides the wire encoding ONCE at session start and assigns
@@ -1336,7 +1430,7 @@ func (s *session) cmdSet(args []string) {
 		}
 		s.reply(ssip.CodeOKOutputModuleSet, "OK OUTPUT MODULE SET")
 		if v != "" {
-			if err := s.srv.engines.KickSpawn(v); err != nil {
+			if err := s.snapshot().Engines.KickSpawn(v); err != nil {
 				s.logger.Debug("session: SET OUTPUT_MODULE kick-spawn", "engine", v, "err", err)
 			}
 		}
@@ -1356,6 +1450,7 @@ func (s *session) cmdSet(args []string) {
 		for _, t := range targets {
 			t.settingsMu.Lock()
 			t.settings.Language = norm
+			t.languageSet = true
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKLanguageSet, "OK LANGUAGE SET")
@@ -1370,6 +1465,8 @@ func (s *session) cmdSet(args []string) {
 			t.settingsMu.Lock()
 			t.settings.Voice = value
 			t.settings.VoiceType = ""
+			t.voiceSet = true
+			t.voiceTypeSet = false
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKVoiceSet, "OK VOICE SET")
@@ -1390,6 +1487,8 @@ func (s *session) cmdSet(args []string) {
 			t.settingsMu.Lock()
 			t.settings.VoiceType = vtype
 			t.settings.Voice = ""
+			t.voiceTypeSet = true
+			t.voiceSet = false
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKVoiceSet, "OK VOICE SET")
@@ -1408,6 +1507,7 @@ func (s *session) cmdSet(args []string) {
 		for _, t := range targets {
 			t.settingsMu.Lock()
 			t.settings.Rate = n
+			t.rateSet = true
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKRateSet, "OK RATE SET")
@@ -1426,6 +1526,7 @@ func (s *session) cmdSet(args []string) {
 		for _, t := range targets {
 			t.settingsMu.Lock()
 			t.settings.Pitch = n
+			t.pitchSet = true
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKPitchSet, "OK PITCH SET")
@@ -1462,6 +1563,7 @@ func (s *session) cmdSet(args []string) {
 		for _, t := range targets {
 			t.settingsMu.Lock()
 			t.settings.Volume = n
+			t.volumeSet = true
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKVolumeSet, "OK VOLUME SET")
@@ -1682,8 +1784,9 @@ func (s *session) cmdGet(args []string) {
 		s.replyMissingParameter()
 		return
 	}
+	snap := s.snapshot()
 	s.settingsMu.Lock()
-	settings := s.settings
+	settings := s.effectiveSettingsLocked(snap)
 	prio := s.priority
 	punctSet := s.punctSet
 	s.settingsMu.Unlock()
@@ -1833,10 +1936,11 @@ func (s *session) replyEnqueueError(msgID types.MessageID, err error) {
 		// any one of them can saturate its bounded queue. Operators need a live
 		// log line to correlate "owner felt a stutter" with "which triple is
 		// hot".
+		engine := s.effectiveEngineName()
+		snap := s.snapshot()
 		s.settingsMu.Lock()
-		engine := s.engineName
-		voice := s.settings.Voice
-		lang := s.settings.Language
+		voice := s.effectiveSettingsLocked(snap).Voice
+		lang := s.effectiveSettingsLocked(snap).Language
 		s.settingsMu.Unlock()
 		s.logger.Warn("session: triple queue full; refusing SPEAK",
 			slog.String("engine", engine),
@@ -1880,8 +1984,9 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	if s.srv.draining.Load() {
 		return 0, dispatch.ErrShutdown
 	}
+	snap := s.snapshot()
 	s.settingsMu.Lock()
-	settings := s.settings
+	settings := s.effectiveSettingsLocked(snap)
 	prio := s.priority
 	engineName := s.engineName
 	notify := s.notifyMask
@@ -1895,8 +2000,11 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	requestedEngine := engineName
 	requestedVoice := settings.Voice
 	requestedLang := settings.Language
-	if engineName == "" {
-		engineName = s.srv.defaults.Engine
+	if engineName == "" || !enginePresent(snap.Engines, engineName) {
+		// Explicit pin absent/removed/EXCLUDED from this snapshot, or no pin:
+		// fall back to the live default without mutating the pin (a later
+		// reload that lists the pinned engine again makes it effective).
+		engineName = snap.Defaults.Engine
 	}
 	// G5: when VOICE_TYPE is set and no explicit voice is set, let the engine
 	// resolve the symbolic type rather than substituting a host voice name —
@@ -1909,8 +2017,8 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	// SPEAK; later SPEAKs follow the advertised bit once the catalog is cached
 	// (ADR-0014 §2.4). VoiceType itself is still forwarded to the plugin.
 	voiceTypeDelegated := false
-	if settings.VoiceType != "" && settings.Voice == "" && s.srv.engines != nil {
-		if cat, ok := s.srv.engines.Catalog(engineName); ok && cat.supportsVoiceType() {
+	if settings.VoiceType != "" && settings.Voice == "" && snap.Engines != nil {
+		if cat, ok := snap.Engines.Catalog(engineName); ok && cat.supportsVoiceType() {
 			voiceTypeDelegated = true
 		}
 	}
@@ -1920,11 +2028,11 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	outputMod := settings.OutputModule
 	lang := types.NormalizeLanguageTag(settings.Language)
 	if lang == "" {
-		lang = types.NormalizeLanguageTag(s.srv.defaults.Language)
+		lang = types.NormalizeLanguageTag(snap.Defaults.Language)
 	}
 	voice := settings.Voice
 	if voice == "" && !voiceTypeDelegated {
-		voice = s.srv.defaults.Voice
+		voice = snap.Defaults.Voice
 	}
 
 	// v2.0.3 (Bug #5/#6): catalog-aware validation. The dispatcher forwards SSIP
@@ -1945,7 +2053,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	// G5: when VOICE_TYPE is active (VoiceType set, Voice empty) the voice
 	// stage is skipped so the engine plugin resolves the symbolic voice type
 	// itself; language/engine resolution still runs.
-	if eng := s.srv.engines; eng != nil {
+	if eng := snap.Engines; eng != nil {
 		if cat, ok := eng.Catalog(engineName); ok {
 			// LANGUAGE STAGE (capture the client's requested lang BEFORE any
 			// substitution — used as the per-language hint for the voice stage).
@@ -2261,10 +2369,11 @@ func (s *session) cmdList(args []string) {
 // the order matches across verbs). A DEAD or never-spawned-lazy engine IS listed
 // (§7.2, §7.7); an EXCLUDED engine is filtered out (§7.7).
 func (s *session) engineNames() []string {
-	all := sortedEngines(s.srv.engines)
+	eng := s.snapshot().Engines
+	all := sortedEngines(eng)
 	out := make([]string, 0, len(all))
 	for _, n := range all {
-		if s.srv.engines.IsExcluded(n) {
+		if eng.IsExcluded(n) {
 			continue
 		}
 		out = append(out, n)
@@ -2390,14 +2499,12 @@ func (s *session) cmdListLanguages() {
 // the first enabled engine. Used by GET OUTPUT_MODULE and the no-argument
 // X-LANGUAGES / X-VOICES forms so the wire value is never empty.
 func (s *session) effectiveEngineName() string {
-	s.settingsMu.Lock()
-	name := s.engineName
-	s.settingsMu.Unlock()
-	if name != "" {
+	snap := s.snapshot()
+	if name := s.pinnedEngine(snap); name != "" {
 		return name
 	}
-	if s.srv.defaults.Engine != "" {
-		return s.srv.defaults.Engine
+	if snap.Defaults.Engine != "" {
+		return snap.Defaults.Engine
 	}
 	if names := s.engineNames(); len(names) > 0 {
 		return names[0]
@@ -2407,21 +2514,21 @@ func (s *session) effectiveEngineName() string {
 
 // resolveCurrentCatalog returns the cached catalog for the session's CURRENT
 // output module (= current engine, §7.6). Resolution: the session's engineName
-// (SET OUTPUT_MODULE; defaults to the server default engine at construction); if
-// that is absent from the directory, fall back to the server default engine.
-// ok=false → the caller emits an actionable 4xx. engineName is read under
-// settingsMu (SET OUTPUT_MODULE writes it under the same lock).
+// (SET OUTPUT_MODULE) when currently listed in the snapshot, else the snapshot
+// default engine (an EXCLUDED or disappeared pin falls back without clearing
+// the pin). ok=false → the caller emits an actionable 4xx. engineName is read
+// under settingsMu (SET OUTPUT_MODULE writes it under the same lock).
 func (s *session) resolveCurrentCatalog() (EngineCatalogSnapshot, bool) {
 	s.settingsMu.Lock()
 	current := s.engineName
 	s.settingsMu.Unlock()
 
-	if current != "" {
+	if current != "" && engineListed(s.snapshot().Engines, current) {
 		if cat, ok := s.lookupEngineCatalog(current); ok {
 			return cat, true
 		}
 	}
-	if def := s.srv.defaults.Engine; def != "" && def != current {
+	if def := s.snapshot().Defaults.Engine; def != "" && def != current {
 		if cat, ok := s.lookupEngineCatalog(def); ok {
 			return cat, true
 		}
@@ -2549,9 +2656,14 @@ func (s *session) cmdXCapabilities() {
 func (s *session) cmdXEngines() {
 	names := s.engineNames()
 	lines := make([]string, 0, len(names))
+	snap := s.snapshot()
+	defaultEngine := snap.DefaultEngine
+	if defaultEngine == "" {
+		defaultEngine = snap.Defaults.Engine
+	}
 	for _, n := range names {
 		line := sanitizeMetadata(n) + " enabled"
-		if n == s.srv.defaultEngine {
+		if n == defaultEngine {
 			line += " default"
 		}
 		lines = append(lines, line)
@@ -2725,7 +2837,7 @@ func looksLikeLanguageTag(token string) bool {
 func (s *session) engineDefaultPunctuation() string {
 	debugDefault := types.PunctNone.String()
 	eng := s.effectiveEngineName()
-	if eng == "" || s.srv.engines == nil {
+	if eng == "" || s.snapshot().Engines == nil {
 		return debugDefault
 	}
 	cat, ok := s.lookupEngineCatalog(eng)
@@ -2748,10 +2860,11 @@ func (s *session) engineDefaultPunctuation() string {
 // the same 4xx, matching the pre-pivot-snapshot behaviour where disabled engines
 // were absent).
 func (s *session) lookupEngineCatalog(name string) (EngineCatalogSnapshot, bool) {
-	if s.srv.engines.IsExcluded(name) {
+	eng := s.snapshot().Engines
+	if eng.IsExcluded(name) {
 		return EngineCatalogSnapshot{}, false
 	}
-	return s.srv.engines.Catalog(name)
+	return eng.Catalog(name)
 }
 
 // knownEnginesHint renders the enabled engine names as a comma-separated hint

@@ -240,6 +240,12 @@ type enginePlugin struct {
 	// retiring is set when the generation leaves the current map (reload
 	// commit/removal). New acquisitions must never receive it.
 	retiring atomic.Bool
+	// recoveryPolicy overrides the recovery settings copied into cfg at
+	// generation creation. Reload updates it atomically on every live
+	// generation without resetting timers or race-reading p.cfg. Nil falls back
+	// to cfg (boot generations and unit tests that replace p.cfg).
+	recoveryPolicy atomic.Pointer[recoveryPolicy]
+
 	// marker is true for a resource-free EXCLUDED placeholder created by a
 	// validate=warn prepare failure. Markers never start a manager and are
 	// dropped (not retired) when replaced.
@@ -710,10 +716,66 @@ func recoveryDelay(base, max time.Duration, attempt int) time.Duration {
 	return d
 }
 
+// recoveryPolicy is the immutable recovery configuration a generation reads on
+// crash/recovery events. A live reload swaps the pointer atomically so new
+// events use the new policy without resetting existing timers.
+type recoveryPolicy struct {
+	enabled     bool
+	cooldown    time.Duration
+	cooldownMax time.Duration
+	maxAttempts int
+}
+
+// newRecoveryPolicy derives the effective policy from a normalized Config.
+func newRecoveryPolicy(cfg Config) *recoveryPolicy {
+	return &recoveryPolicy{
+		enabled:     cfg.recoveryEnabled(),
+		cooldown:    cfg.recoveryCooldown(),
+		cooldownMax: cfg.recoveryCooldownMax(),
+		maxAttempts: cfg.recoveryMaxAttempts(),
+	}
+}
+
+// setRecoveryPolicy installs a new atomic recovery policy for this generation.
+func (p *enginePlugin) setRecoveryPolicy(pol *recoveryPolicy) {
+	if pol == nil {
+		return
+	}
+	p.recoveryPolicy.Store(pol)
+}
+
+func (p *enginePlugin) recoveryEnabled() bool {
+	if pol := p.recoveryPolicy.Load(); pol != nil {
+		return pol.enabled
+	}
+	return p.cfg.recoveryEnabled()
+}
+
+func (p *enginePlugin) recoveryCooldown() time.Duration {
+	if pol := p.recoveryPolicy.Load(); pol != nil {
+		return pol.cooldown
+	}
+	return p.cfg.recoveryCooldown()
+}
+
+func (p *enginePlugin) recoveryCooldownMax() time.Duration {
+	if pol := p.recoveryPolicy.Load(); pol != nil {
+		return pol.cooldownMax
+	}
+	return p.cfg.recoveryCooldownMax()
+}
+
+func (p *enginePlugin) recoveryMaxAttempts() int {
+	if pol := p.recoveryPolicy.Load(); pol != nil {
+		return pol.maxAttempts
+	}
+	return p.cfg.recoveryMaxAttempts()
+}
+
 // recoveryBudgetExhausted reports whether the configured recovery probe budget
 // has been consumed (always false for unlimited).
 func (p *enginePlugin) recoveryBudgetExhausted() bool {
-	max := p.cfg.recoveryMaxAttempts()
+	max := p.recoveryMaxAttempts()
 	return max >= 0 && p.recoveryAttempts >= max
 }
 
@@ -752,7 +814,7 @@ func (p *enginePlugin) armRecoveryTimer(delay time.Duration) {
 func (p *enginePlugin) requarantine(cause error) time.Duration {
 	p.recoveryPhase = recoveryQuarantined
 	p.setDeadRecoverable(true)
-	delay := recoveryDelay(p.cfg.recoveryCooldown(), p.cfg.recoveryCooldownMax(), p.recoveryAttempts)
+	delay := recoveryDelay(p.recoveryCooldown(), p.recoveryCooldownMax(), p.recoveryAttempts)
 	p.armRecoveryTimer(delay)
 	p.setState(StateDead, cause)
 	return delay
@@ -1076,7 +1138,7 @@ func (p *enginePlugin) handleStepPanic(err error) {
 		delay := p.requarantine(err)
 		p.log.Warn("engine recovery attempt failed; re-quarantining",
 			"attempt", p.recoveryAttempts,
-			"max_attempts", p.cfg.recoveryMaxAttempts(),
+			"max_attempts", p.recoveryMaxAttempts(),
 			"backoff_ms", delay.Milliseconds(),
 			"err", err)
 		return
@@ -1120,7 +1182,7 @@ func (p *enginePlugin) enterDead(cause error) {
 	p.clearEpoch()
 	p.stopRecoveryTimer()
 	p.deadSince = time.Now()
-	if !p.cfg.recoveryEnabled() {
+	if !p.recoveryEnabled() {
 		p.enterTerminalDead(cause, "disabled")
 		return
 	}
@@ -1138,7 +1200,7 @@ func (p *enginePlugin) enterDead(cause error) {
 		"terminal", false,
 		"recovery_in_ms", delay.Milliseconds(),
 		"recovery_attempt", p.recoveryAttempts+1,
-		"recovery_max_attempts", p.cfg.recoveryMaxAttempts(),
+		"recovery_max_attempts", p.recoveryMaxAttempts(),
 	)
 }
 
@@ -1172,7 +1234,7 @@ func (p *enginePlugin) probeRecovery(ctx context.Context) {
 	p.recoveryPhase = recoveryProbing
 	p.recoveryAttempts++
 	attempt := p.recoveryAttempts
-	maxAttempts := p.cfg.recoveryMaxAttempts()
+	maxAttempts := p.recoveryMaxAttempts()
 	ep := p.startEpoch()
 	p.cfg.Metrics.EngineRecoveryAttempt(p.disc.Name)
 	p.log.Info("engine recovery attempt", "attempt", attempt, "max_attempts", maxAttempts)

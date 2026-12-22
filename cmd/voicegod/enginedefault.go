@@ -91,7 +91,8 @@ func buildSupervisorSpecsWithReport(loaded *config.Loaded, logger *slog.Logger) 
 		enabled++
 		enabledNames[ec.Name] = struct{}{}
 		strict := ec.Validate == config.EngineValidateStrict
-		if _, ok := discReport.Engines[ec.Name]; !ok {
+		disc, ok := discReport.Engines[ec.Name]
+		if !ok {
 			detail := missingBinaryDetail(discReport, ec.Name)
 			report.Missing = append(report.Missing, missingEngine{Name: ec.Name, Strict: strict, Detail: detail})
 			if strict {
@@ -108,12 +109,31 @@ func buildSupervisorSpecsWithReport(loaded *config.Loaded, logger *slog.Logger) 
 			}
 			continue
 		}
-		specs = append(specs, enginehost.EngineSpec{
-			Name:       ec.Name,
-			Load:       enginehost.ParseLoad(ec.Load),
-			ConfigPath: ec.Config,
-			Validate:   ec.Validate,
+		var cfgBytes []byte
+		if loaded.EngineConfigPaths != nil && loaded.EngineConfigPaths[ec.Name] == ec.Config {
+			if b, ok := loaded.EngineConfigBytes[ec.Name]; ok {
+				cfgBytes = append([]byte(nil), b...)
+			}
+		}
+		load := enginehost.ParseLoad(ec.Load)
+		spec := enginehost.EngineSpec{
+			Name:         ec.Name,
+			Load:         load,
+			ConfigPath:   ec.Config,
+			Validate:     ec.Validate,
+			ConfigBytes:  cfgBytes,
+			OutputModule: ec.OutputModule,
+		}
+		spec.Fingerprint = enginehost.ComputeEngineFingerprint(enginehost.DesiredEngine{
+			Name:         ec.Name,
+			Load:         load,
+			Validate:     enginehost.ValidateMode(ec.Validate),
+			ConfigPath:   ec.Config,
+			ConfigBytes:  cfgBytes,
+			OutputModule: ec.OutputModule,
+			Binary:       disc,
 		})
+		specs = append(specs, spec)
 	}
 	if enabled == 0 {
 		return nil, nil, errors.New("voicegod: [engines] configured but every [[engines.engine]] is disabled; voicegod cannot start with zero engines")

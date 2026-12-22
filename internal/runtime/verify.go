@@ -196,11 +196,22 @@ func VerifyProcessAt(rt *RuntimeFile, euid int, procRoot string) error {
 	return nil
 }
 
+// procExeDeletedSuffix is what Linux appends to a /proc/<pid>/exe readlink
+// target after the executable file was unlinked or replaced (for example by a
+// package upgrade while the daemon is running). The process still runs the
+// same recorded executable inode, so verification must accept the normalized
+// target instead of treating an upgrade as an identity mismatch (ADR-0017
+// §7.6: reloads must keep working after binary replacement).
+const procExeDeletedSuffix = " (deleted)"
+
 func exeMatches(linkTarget, recorded string) bool {
 	if linkTarget == "" || recorded == "" {
 		return false
 	}
-	got := filepath.Clean(linkTarget)
+	// Trim the kernel's deleted marker only from the live /proc link, never
+	// from the recorded path: a path that literally ends in " (deleted)" is
+	// compared verbatim and cannot alias a different executable.
+	got := filepath.Clean(strings.TrimSuffix(linkTarget, procExeDeletedSuffix))
 	want := filepath.Clean(recorded)
 	if got == want {
 		return true

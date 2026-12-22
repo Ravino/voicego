@@ -55,6 +55,10 @@ SuccessExitStatus=0
 # also probes /etc/voicego/voicego.toml. v2 flags are only -config,
 # -shutdown-grace and -lint.
 ExecStart=%h/.local/bin/voicegod -config %h/.config/voicego/voicego.toml
+# SIGHUP triggers an online reload (mTLS material first, then reloadable
+# config/engine reconciliation); restart-required changes are reported in
+# runtime.json and require a full restart.
+ExecReload=/bin/kill -HUP $MAINPID
 
 # Engine plugins are children in this cgroup. mixed sends SIGTERM to voicegod
 # and SIGKILL to the whole cgroup after TimeoutStopSec, so plugin children are

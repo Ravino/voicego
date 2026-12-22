@@ -114,7 +114,12 @@ type Server struct {
 	dispatcher *dispatch.Dispatcher
 	ids        types.IDSource
 	logger     *slog.Logger
-	defaults   config.DefaultsSection
+	// runtime holds the latest immutable runtime snapshot (defaults, effective
+	// default engine, engine directory). Sessions load it once per command;
+	// SwapRuntimeSnapshot publishes a fresh value at reload commit (ADR-0017
+	// §7.5). The zero value is never used: New initializes it and every swap
+	// normalizes nil fields.
+	runtime atomic.Pointer[RuntimeSnapshot]
 	// logLimiter bounds repeated DEBUG lines shared across sessions (noisy
 	// per-SPEAK catalog fallbacks, per-command breadcrumbs). Immutable after
 	// New (the Limiter is internally synchronised).
@@ -138,17 +143,6 @@ type Server struct {
 	// value. The X-CAPABILITIES extension verb serialises it. It never changes
 	// after New, so sessions read it without synchronisation.
 	caps Capabilities
-
-	// engines is the engine-plugin directory the catalog verbs and SET
-	// OUTPUT_MODULE read (Phase 4.4). Set once via SetEngineDirectory before
-	// Serve (happens-before every session goroutine), so sessions read it
-	// without synchronisation. Defaults to a no-op directory so a server built
-	// without a supervisor (catalog-less tests) still answers the verbs
-	// (returning empty lists / unknown-engine 4xx).
-	engines EngineDirectory
-	// defaultEngine is [defaults].engine — the X-ENGINES "default" marker
-	// (FROZEN wire). Immutable after New.
-	defaultEngine string
 
 	// metrics is the optional metrics registry injected via SetMetrics before
 	// Serve. Sessions read it without synchronisation (happens-before the
@@ -276,21 +270,23 @@ func New(
 	}
 
 	srv := &Server{
-		transports:    bound,
-		dispatcher:    dispatcher,
-		ids:           ids,
-		logger:        logger,
-		defaults:      defaults,
-		logLimiter:    loglimit.New(loglimit.DefaultInterval),
-		maxFrameSize:  maxFrameSize,
-		shutdownCh:    make(chan struct{}),
-		shutdownDone:  make(chan struct{}),
-		startedCh:     make(chan struct{}),
-		sessions:      make(map[*session]struct{}),
-		engines:       noopEngineDirectory{},
-		defaultEngine: defaults.Engine,
-		replyProfile:  config.ReplyCodeProfileUpstream,
+		transports:   bound,
+		dispatcher:   dispatcher,
+		ids:          ids,
+		logger:       logger,
+		logLimiter:   loglimit.New(loglimit.DefaultInterval),
+		maxFrameSize: maxFrameSize,
+		shutdownCh:   make(chan struct{}),
+		shutdownDone: make(chan struct{}),
+		startedCh:    make(chan struct{}),
+		sessions:     make(map[*session]struct{}),
+		replyProfile: config.ReplyCodeProfileUpstream,
 	}
+	srv.runtime.Store(&RuntimeSnapshot{
+		Defaults:      defaults,
+		DefaultEngine: defaults.Engine,
+		Engines:       noopEngineDirectory{},
+	})
 	// Compute the X-CAPABILITIES snapshot once, now that the transports are
 	// bound (so each transport's Name() reflects any TLS wrapper). Immutable
 	// thereafter; sessions read it by value.
@@ -316,16 +312,48 @@ func (s *Server) SetReplyCodeProfile(profile string) {
 	s.replyProfile = config.ReplyCodeProfileUpstream
 }
 
+// RuntimeSnapshot is the immutable set of live-reloadable server state
+// (ADR-0017 §7.5). Sessions observe one snapshot per command; the reload
+// worker publishes a new value atomically at Commit.
+type RuntimeSnapshot struct {
+	Defaults      config.DefaultsSection
+	DefaultEngine string
+	Engines       EngineDirectory // immutable directory view for this generation
+}
+
+// snapshot returns the current runtime snapshot (never nil).
+func (s *Server) snapshot() *RuntimeSnapshot {
+	if snap := s.runtime.Load(); snap != nil {
+		return snap
+	}
+	return &RuntimeSnapshot{Engines: noopEngineDirectory{}}
+}
+
+// SwapRuntimeSnapshot atomically publishes a new runtime snapshot (reload
+// commit). Nil Engines normalize to the no-op directory; an empty DefaultEngine
+// defaults to Defaults.Engine. The swap is the linearization point for server
+// defaults, engine catalogues and the X-ENGINES default marker.
+func (s *Server) SwapRuntimeSnapshot(snap RuntimeSnapshot) {
+	if snap.Engines == nil {
+		snap.Engines = noopEngineDirectory{}
+	}
+	if snap.DefaultEngine == "" {
+		snap.DefaultEngine = snap.Defaults.Engine
+	}
+	s.runtime.Store(&snap)
+}
+
 // SetEngineDirectory injects the engine-plugin directory the catalog verbs and
-// SET OUTPUT_MODULE read (Phase 4.4). Call it after New and BEFORE Serve: the
-// assignment happens-before every session goroutine spawn (the `go` in
-// spawnSession is the happens-before edge), so sessions observe the directory
-// without synchronisation. A nil directory resets to the no-op directory.
+// SET OUTPUT_MODULE read (Phase 4.4). Kept for startup wiring; it atomically
+// replaces the engine directory while preserving defaults. A nil directory
+// resets to the no-op directory.
 func (s *Server) SetEngineDirectory(d EngineDirectory) {
 	if d == nil {
 		d = noopEngineDirectory{}
 	}
-	s.engines = d
+	cur := *s.snapshot()
+	cur.Engines = d
+	s.runtime.Store(&cur)
 }
 
 // TransportInfo is one bound transport's name + address, for startup logging.

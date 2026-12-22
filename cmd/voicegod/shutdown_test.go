@@ -105,7 +105,7 @@ func TestShutdownAllOrdering(t *testing.T) {
 		}
 	}
 	act := shutdownActions{
-		stopAccepting:      func() { _ = record("0_stop_accepting")() },
+		stopAccepting:      func(context.Context) error { return record("0_stop_accepting")() },
 		drainSessions:      func(context.Context) error { return record("1_session_drain")() },
 		shutdownSessions:   func(context.Context) error { return record("1_shutdown_sessions")() },
 		drainDispatcher:    func(context.Context) error { return record("2_dispatcher_drain")() },
@@ -157,7 +157,7 @@ func TestShutdownAllExpiredCtxStillInitiatesAll(t *testing.T) {
 		return nil
 	}
 	act := shutdownActions{
-		stopAccepting:      func() { _ = note("0_stop_accepting", nil) },
+		stopAccepting:      func(context.Context) error { return note("0_stop_accepting", nil) },
 		drainSessions:      func(c context.Context) error { return note("1_session_drain", c) },
 		drainDispatcher:    func(c context.Context) error { return note("2_dispatcher_drain", c) },
 		shutdownDispatcher: func(c context.Context) error { return note("2_shutdown_dispatcher", c) },
@@ -201,10 +201,11 @@ func TestShutdownAllBoundedByGrace(t *testing.T) {
 		}
 	}
 	act := shutdownActions{
-		stopAccepting: func() {
+		stopAccepting: func(context.Context) error {
 			mu.Lock()
 			seen["0_stop_accepting"] = true
 			mu.Unlock()
+			return nil
 		},
 		drainSessions:   block("1_session_drain", nil),
 		drainDispatcher: block("2_dispatcher_drain", nil),

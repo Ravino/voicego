@@ -25,8 +25,9 @@ type fakeRouter struct {
 	dead   bool
 	err    error
 
-	engMu      sync.Mutex
-	lastEngine string
+	engMu        sync.Mutex
+	lastEngine   string
+	extraEngines map[string]bool
 
 	catMu   sync.Mutex
 	catInfo *enginev1.EngineInfo
@@ -36,11 +37,23 @@ func newFakeRouter() *fakeRouter {
 	return &fakeRouter{client: newFakeSynthClient()}
 }
 
+// allowEngine permits EnsureReady for an additional engine name backed by the
+// same fakeSynthClient (for reload/session tests that need a second engine).
+func (r *fakeRouter) allowEngine(name string) {
+	r.engMu.Lock()
+	if r.extraEngines == nil {
+		r.extraEngines = make(map[string]bool)
+	}
+	r.extraEngines[name] = true
+	r.engMu.Unlock()
+}
+
 func (r *fakeRouter) EnsureReady(ctx context.Context, engineName string) (dispatch.SynthClient, error) {
 	r.engMu.Lock()
 	r.lastEngine = engineName
+	allowed := engineName == "fake" || r.extraEngines[engineName]
 	r.engMu.Unlock()
-	if engineName != "fake" {
+	if !allowed {
 		return nil, errors.New("server_test: unknown engine " + engineName)
 	}
 	if r.dead {
@@ -87,7 +100,20 @@ func (r *fakeRouter) setCatalogInfo(info *enginev1.EngineInfo) {
 
 func (r *fakeRouter) Catalog(engineName string) (dispatch.RouterCatalog, bool) {
 	if engineName != "fake" {
-		return dispatch.RouterCatalog{}, false
+		r.engMu.Lock()
+		allowed := r.extraEngines[engineName]
+		r.engMu.Unlock()
+		if !allowed {
+			return dispatch.RouterCatalog{}, false
+		}
+		info := &enginev1.EngineInfo{
+			Name:            engineName,
+			ProtocolVersion: enginev1.ProtocolVersion,
+			ProtocolMinor:   enginev1.ProtocolMinor,
+			DefaultFormat:   enginev1.PCMFormat_PCM_S16LE,
+			Caps:            fakeCapabilities(),
+		}
+		return dispatch.RouterCatalog{Info: info}, true
 	}
 	r.catMu.Lock()
 	info := r.catInfo

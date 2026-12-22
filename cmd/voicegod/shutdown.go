@@ -34,7 +34,7 @@ func phaseDeadline(parent context.Context, now time.Time, budget, futureReserves
 // initiate teardown synchronously and honour ctx (returning promptly when ctx
 // is already expired while still issuing cancellations / group SIGKILLs).
 type shutdownActions struct {
-	stopAccepting      func()
+	stopAccepting      func(ctx context.Context) error
 	drainSessions      func(ctx context.Context) error
 	shutdownSessions   func(ctx context.Context) error
 	drainDispatcher    func(ctx context.Context) error
@@ -87,7 +87,7 @@ func isShutdownBudgetError(err error) bool {
 //
 // Phase budgets (fractions of grace, defaults in parentheses):
 //
-//	0 stop accepting   non-blocking
+//	0 stop accepting   10% grace (listeners close immediately; reload join bounded)
 //	1 session drain   20% grace
 //	2 dispatcher      40% grace, reserves 35% engine + sinkReserve
 //	3 engines         remaining - sinkReserve
@@ -150,12 +150,16 @@ func shutdownAll(ctx context.Context, grace time.Duration, logger *slog.Logger, 
 			slog.String("err", errStr))
 	}
 
-	// Phase 0: stop accepting (non-blocking).
+	// Phase 0: stop accepting and cancel/join the reload worker. The reload
+	// join is bounded by its phase budget (10% grace, reserving the rest).
 	runPhase("0_stop_accepting", func() error {
-		if act.stopAccepting != nil {
-			act.stopAccepting()
+		if act.stopAccepting == nil {
+			return nil
 		}
-		return nil
+		stopBudget := g * 10 / 100
+		pctx, cancel := phaseDeadline(overall, time.Now(), stopBudget, g-stopBudget)
+		defer cancel()
+		return act.stopAccepting(pctx)
 	})
 
 	// Phase 1: session drain.

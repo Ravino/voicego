@@ -281,6 +281,36 @@ func TestVerifyProcessAt(t *testing.T) {
 		if err := VerifyProcessAt(&aliasRT, sub2.euid, sub2.root); err != nil {
 			t.Fatalf("symlinked recorded exe: %v", err)
 		}
+
+		// Linux appends " (deleted)" to /proc/<pid>/exe after the binary was
+		// replaced on disk. The same recorded path is still this process.
+		sub3 := newProcFixture(t)
+		exeLink := filepath.Join(sub3.pidDir, "exe")
+		if err := os.Remove(exeLink); err != nil {
+			t.Fatalf("remove exe link: %v", err)
+		}
+		if err := os.Symlink(sub3.exe+procExeDeletedSuffix, exeLink); err != nil {
+			t.Fatalf("symlink deleted exe: %v", err)
+		}
+		if err := VerifyProcessAt(sub3.rt, sub3.euid, sub3.root); err != nil {
+			t.Fatalf("deleted-suffix exe: %v", err)
+		}
+		// The alias recording also matches a deleted canonical target.
+		sub3Alias := filepath.Join(sub3.root, "alias-voicegod")
+		if err := os.Symlink(sub3.exe, sub3Alias); err != nil {
+			t.Fatalf("symlink sub3 alias: %v", err)
+		}
+		aliasDeleted := *sub3.rt
+		aliasDeleted.Exe = sub3Alias
+		if err := VerifyProcessAt(&aliasDeleted, sub3.euid, sub3.root); err != nil {
+			t.Fatalf("deleted-suffix exe via recorded symlink: %v", err)
+		}
+		// A different executable reporting the suffix is still rejected.
+		wrongDeleted := *sub3.rt
+		wrongDeleted.Exe = filepath.Join(sub3.root, "bin", "other")
+		if err := VerifyProcessAt(&wrongDeleted, sub3.euid, sub3.root); !errors.Is(err, ErrProcessMismatch) {
+			t.Fatalf("wrong deleted-suffix exe = %v, want ErrProcessMismatch", err)
+		}
 	})
 
 	t.Run("stat", func(t *testing.T) {
@@ -421,6 +451,12 @@ func TestExeMatches(t *testing.T) {
 	}
 	if exeMatches(link, real) {
 		t.Fatalf("non-canonical proc exe accepted")
+	}
+	if !exeMatches(real+procExeDeletedSuffix, real) {
+		t.Fatalf("deleted proc exe suffix rejected")
+	}
+	if exeMatches(filepath.Join(dir, "other")+procExeDeletedSuffix, real) {
+		t.Fatalf("deleted suffix accepted for a different executable")
 	}
 }
 

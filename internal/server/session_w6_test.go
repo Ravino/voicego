@@ -260,21 +260,12 @@ func TestSession_EnqueueWrite_DropLogRateLimited(t *testing.T) {
 // missing terminal frame.
 func TestSession_CriticalWriteDropsAccountedSeparately(t *testing.T) {
 	f := newSessionFixture(t, defaultSettings())
-	frames := f.readFrames(t.Context())
+
+	// Start run but send no bytes: selectEncoding blocks in DetectBinary and
+	// never spawns the writer goroutine, so writeCh has no consumer. This
+	// makes saturation deterministic — no polling, no writer-pop race —
+	// while still exercising the real session teardown path below.
 	done := f.startSessionLoop()
-
-	// Bring up the writer (HELLO -> 200 ack).
-	f.sendLine("HELLO")
-	expectCode(t, frames, 2*time.Second, ssip.CodeOK)
-	select {
-	case <-f.sess.writerStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("writer goroutine did not start")
-	}
-
-	// From here on, do NOT drain `frames` — the readFrames cap-64 chan
-	// fills, its goroutine stops draining the pipe, the writer goroutine
-	// stops draining writeCh, and writeCh (cap writeChCap = 512) fills.
 
 	// First saturate with advisory BEGINs only. Advisory drops are counted
 	// but must NOT close the session (ordinary events may be dropped under
@@ -284,8 +275,13 @@ func TestSession_CriticalWriteDropsAccountedSeparately(t *testing.T) {
 		f.sess.event(ssip.CodeEventBegin, uint64(i), uint64(f.sess.id), "")
 	}
 	advisoryDropped := f.sess.WritesDropped()
-	if advisoryDropped == 0 {
-		t.Fatalf("advisory burst did not exercise the drop path (cap=%d)", cap(f.sess.writeCh))
+	const wantAdvisoryDropped = advisoryBurst - writeChCap
+	if advisoryDropped != wantAdvisoryDropped {
+		t.Fatalf("advisory WritesDropped=%d, want %d (burst=%d, cap=%d)",
+			advisoryDropped, wantAdvisoryDropped, advisoryBurst, writeChCap)
+	}
+	if got := f.sess.CriticalWritesDropped(); got != 0 {
+		t.Fatalf("CriticalWritesDropped=%d after advisory-only burst, want 0", got)
 	}
 	select {
 	case <-f.sess.writeClose:
@@ -304,9 +300,13 @@ func TestSession_CriticalWriteDropsAccountedSeparately(t *testing.T) {
 	if got := f.sess.WritesDropped(); got != advisoryDropped+1 {
 		t.Fatalf("WritesDropped=%d, want advisory %d + 1 critical drop", got, advisoryDropped)
 	}
-	// The session's auto-close must tear down the connection even though the
-	// client never reads (bounded drain, then close). run's deferred cleanup
-	// exits once the connection closes.
+	// The session's auto-close must close the write gate and tear down the
+	// connection; run's deferred cleanup then exits.
+	select {
+	case <-f.sess.writeClose:
+	case <-time.After(2 * time.Second):
+		t.Fatal("critical drop did not close writeClose")
+	}
 	waitClosed(t, done, 3*time.Second)
 }
 

@@ -115,6 +115,33 @@ func (p *Prepared) Excluded() []string {
 	return append([]string(nil), p.excluded...)
 }
 
+// Discard stops and cleans every staged generation in an uncommitted Prepared
+// result. It is safe to call after Commit (no-op) and on a nil receiver, so
+// callers can defer it around validation/commit decisions.
+func (p *Prepared) Discard() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.committed {
+		p.mu.Unlock()
+		return
+	}
+	p.committed = true
+	staged := p.staged
+	p.staged = nil
+	owner := p.owner
+	p.mu.Unlock()
+	if owner == nil {
+		return
+	}
+	for _, gen := range staged {
+		if gen != nil && !gen.marker {
+			owner.discardGeneration(gen)
+		}
+	}
+}
+
 // Retired is the set of generations that left the current map at Commit and
 // must be drained/stopped by Retire. Retire is idempotent.
 type Retired struct {
@@ -616,6 +643,7 @@ func (s *Supervisor) newStagedGeneration(d DesiredEngine) (*enginePlugin, error)
 	}
 
 	p := newEnginePlugin(d.Binary, d.Load, effectiveConfigPath, s.cfg, &s.wg)
+	s.applyCurrentRecoveryPolicy(p)
 	p.logicalConfigPath = d.ConfigPath
 	p.strict = d.Validate == ValidateModeStrict
 	p.fingerprint = d.Fingerprint
@@ -683,6 +711,7 @@ func writeStagedConfig(path string, data []byte) error {
 // from Engines() and reported EXCLUDED in status until the next retry.
 func (s *Supervisor) newExcludedMarker(d DesiredEngine, cause error) *enginePlugin {
 	p := newEnginePlugin(d.Binary, d.Load, "", s.cfg, nil)
+	s.applyCurrentRecoveryPolicy(p)
 	p.logicalConfigPath = d.ConfigPath
 	p.strict = d.Validate == ValidateModeStrict
 	p.fingerprint = d.Fingerprint
@@ -701,27 +730,53 @@ func (s *Supervisor) newExcludedMarker(d DesiredEngine, cause error) *enginePlug
 // preserved); removed/replaced old generations are marked retiring and moved to
 // the returned Retired set. If the supervisor has begun shutdown, nothing is
 // committed and the staged generations are returned for cleanup.
+//
+// Commit is the background-context convenience wrapper around CommitContext.
+// Callers that perform multi-component swaps or must distinguish a closed
+// supervisor from a successful commit should use CommitContext.
 func (s *Supervisor) Commit(prep *Prepared) *Retired {
+	retired, _ := s.CommitContext(context.Background(), prep)
+	return retired
+}
+
+// CommitContext atomically publishes a prepared reconcile if the supervisor is
+// open and ctx is still live. Cancellation before the swap returns ctx.Err()
+// without marking prep committed, so the caller's deferred Prepared.Discard
+// cleans up every staged generation and no live snapshot changes. A supervisor
+// that has begun shutdown returns ErrSupervisorClosed together with the staged
+// generations in Retired for cleanup; nothing is published and the caller must
+// treat the commit as failed and leave its own snapshots unchanged.
+func (s *Supervisor) CommitContext(ctx context.Context, prep *Prepared) (*Retired, error) {
 	if s == nil || prep == nil {
-		return &Retired{}
+		return &Retired{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return &Retired{}, err
 	}
 	prep.mu.Lock()
 	if prep.committed {
 		prep.mu.Unlock()
-		return &Retired{}
+		return &Retired{}, nil
 	}
-	prep.committed = true
+	if prep.owner != nil && prep.owner != s {
+		prep.mu.Unlock()
+		return &Retired{}, errors.New("enginehost: prepared result belongs to another supervisor")
+	}
 	staged := prep.staged
 	removed := prep.removed
 	keepDesired := prep.keepDesired
-	prep.mu.Unlock()
-
-	if prep.owner != nil && prep.owner != s {
-		return &Retired{}
-	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		prep.mu.Unlock()
+		return &Retired{}, err
+	}
 	if s.closed {
+		prep.committed = true
 		// Do not publish staged generations after shutdown began; hand them to
 		// the caller as Retired so it can clean them up (managers are already
 		// cancelled through s.ctx).
@@ -732,8 +787,10 @@ func (s *Supervisor) Commit(prep *Prepared) *Retired {
 			}
 		}
 		s.mu.Unlock()
-		return &Retired{gens: leftover}
+		prep.mu.Unlock()
+		return &Retired{gens: leftover}, ErrSupervisorClosed
 	}
+	prep.committed = true
 
 	next := make(map[string]*enginePlugin, len(s.plugins)+len(staged))
 	for name, p := range s.plugins {
@@ -782,8 +839,9 @@ func (s *Supervisor) Commit(prep *Prepared) *Retired {
 	s.plugins = next
 	s.snapshot = newDirectorySnapshot(s, next)
 	s.mu.Unlock()
+	prep.mu.Unlock()
 
-	return &Retired{gens: retiring}
+	return &Retired{gens: retiring}, nil
 }
 
 // Retire drains and stops retired generations in the background under the

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"voicego/internal/safego"
@@ -78,6 +79,9 @@ type Supervisor struct {
 	// snapshot is the last committed immutable directory view (nil until a
 	// reconcile Commit). Guarded by mu.
 	snapshot *DirectorySnapshot
+	// recovery is the latest live-reload recovery policy applied to every
+	// generation. Nil until the first UpdateRecoveryPolicy (boot uses s.cfg).
+	recovery atomic.Pointer[recoveryPolicy]
 }
 
 // New builds a Supervisor for the given specs, discovering each spec's binary on
@@ -1076,5 +1080,47 @@ func (s *Supervisor) killAllProcessGroups() {
 				"engine", p.disc.Name, "pid", pid, "pgid", pid, "err", err)
 		}
 		s.cfg.Metrics.EngineKillAbandoned(p.disc.Name)
+	}
+}
+
+// UpdateRecoveryPolicy installs a live-reloaded recovery policy on every
+// supervisor-owned generation (current, staged, retired) without resetting
+// timers or restarting processes, and remembers it for future generations.
+// Existing crash/recovery state and timers are untouched; the new policy takes
+// effect at the next crash or recovery event.
+func (s *Supervisor) UpdateRecoveryPolicy(cfg Config) {
+	pol := newRecoveryPolicy(cfg)
+	s.recovery.Store(pol)
+	s.mu.RLock()
+	gens := make([]*enginePlugin, 0, len(s.generations)+len(s.plugins)+len(s.retired))
+	for p := range s.generations {
+		gens = append(gens, p)
+	}
+	for _, p := range s.plugins {
+		gens = append(gens, p)
+	}
+	for p := range s.retired {
+		gens = append(gens, p)
+	}
+	s.mu.RUnlock()
+	for _, p := range gens {
+		p.setRecoveryPolicy(pol)
+	}
+}
+
+// currentRecoveryPolicy returns the installed live-reload recovery policy, or
+// nil when boot configuration still governs.
+func (s *Supervisor) currentRecoveryPolicy() *recoveryPolicy {
+	return s.recovery.Load()
+}
+
+// applyCurrentRecoveryPolicy propagates the supervisor's installed policy to a
+// newly created generation (including staged generations).
+func (s *Supervisor) applyCurrentRecoveryPolicy(p *enginePlugin) {
+	if p == nil {
+		return
+	}
+	if pol := s.recovery.Load(); pol != nil {
+		p.setRecoveryPolicy(pol)
 	}
 }

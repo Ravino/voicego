@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -396,6 +397,13 @@ func (m *TLSManager) verifyConnection(cs tls.ConnectionState) error {
 // OLD cert and logs the error — it never breaks the listener or crashes
 // (point 4). Safe to call from SIGHUP and the fsnotify goroutine concurrently.
 func (m *TLSManager) reloadCert() {
+	_, _ = m.reloadCertStatus()
+}
+
+// reloadCertStatus is reloadCert with a change/error result for the daemon
+// SIGHUP runtime status record. Logging and keep-last-good semantics are
+// identical to reloadCert.
+func (m *TLSManager) reloadCertStatus() (bool, error) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 
@@ -403,10 +411,14 @@ func (m *TLSManager) reloadCert() {
 	if err != nil {
 		m.logger.Error("mtls: cert reload failed, keeping previous certificate",
 			slog.String("err", err.Error()))
-		return
+		return false, err
 	}
+	old := m.cert.Load()
+	changed := old == nil || len(old.Certificate) == 0 || len(cert.Certificate) == 0 ||
+		!bytes.Equal(old.Certificate[0], cert.Certificate[0])
 	m.cert.Store(cert)
 	m.logger.Info("mtls: server certificate reloaded")
+	return changed, nil
 }
 
 // reloadRevoked re-reads the revoked-serials file, swaps the set atomically,
@@ -415,8 +427,15 @@ func (m *TLSManager) reloadCert() {
 // logs the error (point 5). No configured path → no-op. Safe to call from
 // SIGHUP and the interval goroutine concurrently.
 func (m *TLSManager) reloadRevoked() {
+	_, _ = m.reloadRevokedStatus()
+}
+
+// reloadRevokedStatus is reloadRevoked with a change/error result for the
+// daemon SIGHUP runtime status record. Logging and keep-last-good semantics
+// are identical to reloadRevoked.
+func (m *TLSManager) reloadRevokedStatus() (bool, error) {
 	if m.revokedPath == "" {
-		return
+		return false, nil
 	}
 
 	// Hold reloadMu only for the file load + atomic swap. Closing victims is
@@ -430,8 +449,10 @@ func (m *TLSManager) reloadRevoked() {
 		m.logger.Error("mtls: revoked reload failed, keeping last-good set",
 			slog.String("path", m.revokedPath),
 			slog.String("err", err.Error()))
-		return
+		return false, err
 	}
+	old := m.revoked.Load()
+	changed := !revokedSetsEqual(old, set)
 	m.revoked.Store(set)
 	m.reloadMu.Unlock()
 
@@ -444,6 +465,22 @@ func (m *TLSManager) reloadRevoked() {
 	// already rejected by verifyConnection reading the freshly-stored set; this
 	// closes the connections that were established BEFORE the revocation.
 	m.closeRevokedSessions(set)
+	return changed, nil
+}
+
+func revokedSetsEqual(a, b *revokedSet) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.serials) != len(b.serials) {
+		return false
+	}
+	for k := range a.serials {
+		if _, ok := b.serials[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // closeRevokedSessions walks the active-session registry and closes every
@@ -560,8 +597,37 @@ func (m *TLSManager) deregisterSession(s *tlsSession) {
 // SIGHUP triggers the SAME reload path as the watchers). Exposed for main to
 // wire to the signal handler and for tests.
 func (m *TLSManager) Reload() {
-	m.reloadCert()
-	m.reloadRevoked()
+	m.ReloadWithResult()
+}
+
+// ReloadResult is the independent outcome of one SIGHUP mTLS reload attempt.
+// A cert failure and a revoked-set failure are reported separately and never
+// prevent the other side from being attempted.
+type ReloadResult struct {
+	CertChanged       bool
+	RevokedChanged    bool
+	RevokedConfigured bool
+	CertErr           error
+	RevokedErr        error
+}
+
+// Changed reports whether any live TLS material changed.
+func (r ReloadResult) Changed() bool { return r.CertChanged || r.RevokedChanged }
+
+// Err joins independent cert/revoked reload failures, or nil.
+func (r ReloadResult) Err() error {
+	return errors.Join(r.CertErr, r.RevokedErr)
+}
+
+// ReloadWithResult runs the SIGHUP reload path (cert + revoked, in that order)
+// and reports whether material changed or which independent load failed. The
+// live certificate/revoked state keeps its last-good value on failure.
+func (m *TLSManager) ReloadWithResult() ReloadResult {
+	var r ReloadResult
+	r.CertChanged, r.CertErr = m.reloadCertStatus()
+	r.RevokedConfigured = m.revokedPath != ""
+	r.RevokedChanged, r.RevokedErr = m.reloadRevokedStatus()
+	return r
 }
 
 // Start launches the watcher goroutines: the periodic revoked-reload ticker

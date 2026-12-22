@@ -41,6 +41,7 @@ import (
 	"voicego/internal/dispatch"
 	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
+	goruntime "voicego/internal/runtime"
 	"voicego/internal/safego"
 	"voicego/internal/sdnotify"
 	"voicego/internal/server"
@@ -407,6 +408,12 @@ var runSignalContext = func(ctx context.Context) (context.Context, context.Cance
 // in tests to inject sink teardown failures through the real run() path.
 var newSinkPlugin = sinkfactory.New
 
+// startupBeforeReadyHook is a test seam invoked after the reload worker and
+// accept loops are running, just before runtime.json is published and
+// READY=1 is sent. It lets tests prove identity stays unpublished until the
+// daemon can serve SIGHUP reloads.
+var startupBeforeReadyHook = func() {}
+
 // startSIGHUPHandler installs the SIGHUP handler for the daemon lifetime.
 // SIGHUP is always caught: with reload non-nil (mTLS enabled) it triggers
 // reload (cert + revoked set); with reload nil (mTLS disabled) it logs and
@@ -591,12 +598,13 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	if err != nil {
 		return err
 	}
-	supervisor, err := enginehost.New(applyEngineRecoveryConfig(enginehost.Config{
+	baseEngineConfig := enginehost.Config{
 		Logger:          logger,
 		Metrics:         metricsReg,
 		PluginLogLevel:  loaded.Root.Server.LogLevel,
 		PluginLogFormat: loaded.Root.Server.LogFormat,
-	}, loaded.Root.Engines), loaded.Root.Engines.PluginDir, specs)
+	}
+	supervisor, err := enginehost.New(applyEngineRecoveryConfig(baseEngineConfig, loaded.Root.Engines), loaded.Root.Engines.PluginDir, specs)
 	if err != nil {
 		return fmt.Errorf("voicegod: build engine supervisor: %w", err)
 	}
@@ -615,7 +623,8 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// config.Validate still required the configured name to be an enabled
 	// [[engines.engine]] entry; an explicit SET OUTPUT_MODULE to an excluded
 	// engine keeps its existing error semantics.
-	if effective := resolveEffectiveDefaultEngine(loaded.Root.Defaults.Engine, supervisor, logger); effective != loaded.Root.Defaults.Engine {
+	configuredDefaultEngine := loaded.Root.Defaults.Engine
+	if effective := resolveEffectiveDefaultEngine(configuredDefaultEngine, supervisor, logger); effective != configuredDefaultEngine {
 		loaded.Root.Defaults.Engine = effective
 	}
 	// Supervisor shutdown is sequenced in the drain phase below (after the
@@ -762,13 +771,28 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	srv.SetMetrics(metricsReg)
 	srv.SetReplyCodeProfile(loaded.Root.SSIP.ReplyCodeProfile)
 
-	// mTLS watchers + SIGHUP. Start the cert/revoked watchers now that the
-	// server is bound, and wire SIGHUP to the SAME reload path the watchers
-	// use (owner point 4: SIGHUP reloads cert + revoked). SIGHUP is installed
-	// unconditionally: when mTLS is disabled it is a logged no-op instead of
-	// Go's default terminate disposition (P2-5). Both are stopped before
-	// shutdownAll's auxiliary phase returns (deferred tlsMgr.Stop; stopHUP).
-	var sighupReload func()
+	// Publish runtime.json (schema 1) for voicego-ctl and other operators,
+	// including the bound UNIX socket path when the daemon listens on one.
+	runtimeConfigPath := loaded.RootPath
+	if runtimeConfigPath == "" {
+		runtimeConfigPath = cfgPath
+	}
+	runtimeTransport := goruntime.Transport{UnixSocket: runtimeUnixSocket(srv.Transports())}
+	status := newRuntimeStatus(logger, runtimeConfigPath, loaded, supervisor.EngineStatuses)
+	if status != nil {
+		// Hold runtime.json writes until SIGHUP handling is installed and the
+		// daemon is actually ready to serve reloads (listeners/READY path).
+		status.Hold()
+		status.SetTransport(runtimeTransport)
+		status.SetActive(runtimeStateForLoaded(loaded, 0, runtimeTransport, nil))
+		defer status.Close()
+	}
+
+	// mTLS watchers + SIGHUP reconcile. Start the cert/revoked watchers now
+	// that the server is bound. SIGHUP drives the serialized reload worker
+	// (ADR-0017 §2.6/§7.7): mTLS cert/revoked reload first, then candidate
+	// config validation and engine reconciliation. SIGHUP is installed
+	// unconditionally, even when mTLS is disabled.
 	if tlsMgr != nil {
 		if err := tlsMgr.Start(rootCtx); err != nil {
 			errCtx, errCancel := startupShutdownContext(grace)
@@ -780,13 +804,32 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 			return fmt.Errorf("voicegod: start TLS watchers: %w", err)
 		}
 		defer tlsMgr.Stop()
-		sighupReload = tlsMgr.Reload
 	}
-	// Owner: main. Stop: stopHUP cancels the relay context (deferred) so the
-	// goroutine returns and unregisters SIGHUP. Observation point: the select
-	// over the signal channel / ctx.Done.
-	stopHUP := startSIGHUPHandler(context.Background(), logger, sighupReload)
-	defer stopHUP()
+	reload := newReloadWorker(reloadWorkerConfig{
+		Logger:                  logger,
+		ConfigPath:              runtimeConfigPath,
+		Supervisor:              supervisor,
+		Server:                  srv,
+		Dispatcher:              disp,
+		TLSManager:              tlsMgr,
+		Status:                  status,
+		BaseEngineConfig:        baseEngineConfig,
+		Transport:               runtimeTransport,
+		ActiveConfig:            loaded,
+		ActiveConfiguredDefault: configuredDefaultEngine,
+	})
+	_ = reload.Start(rootCtx)
+	// Do not leave an unbounded join in the deferred cleanup path: a worker
+	// stuck in an uncancellable step must not hang process exit even after the
+	// bounded shutdown phases. On the normal path StopWorkerContext has
+	// already completed in phase 0; this is the early-exit cleanup.
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), reloadStopTimeout)
+		defer cancel()
+		if err := reload.StopContext(sctx); err != nil {
+			logger.Warn("voicegod: reload worker did not stop", "err", err)
+		}
+	}()
 
 	// SIGUSR2 → on-disk pprof bundle. Owner-instructed file-based pprof for
 	// the production daemon, where the HTTP pprof endpoint may be off or
@@ -884,8 +927,12 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 			slog.String("version", server.Version),
 			slog.Int("engines", len(supervisor.Engines())),
 			slog.Int("sinks", len(sinks)))
+		// Publish runtime.json only now, after the reload worker/SIGHUP
+		// handling is installed and accept loops are running (ADR-0017).
 		// READY only if shutdown was not already requested while starting.
 		if rootCtx.Err() == nil && !serveReturned {
+			startupBeforeReadyHook()
+			status.Publish()
 			notify.Ready(rootCtx)
 		}
 	}
@@ -908,7 +955,10 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// Phased shutdown with per-phase budgets derived from grace; the caller's
 	// ctx is a hard upper bound.
 	actions := shutdownActions{
-		stopAccepting:    srv.StopAccepting,
+		stopAccepting: func(c context.Context) error {
+			srv.StopAccepting()
+			return reload.StopWorkerContext(c)
+		},
 		drainSessions:    srv.DrainSessions,
 		shutdownSessions: srv.Shutdown,
 		drainDispatcher:  disp.Drain,
@@ -941,6 +991,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 			if tlsMgr != nil {
 				tlsMgr.Stop()
 			}
+			status.Close()
 			if !serveReturned {
 				select {
 				case err := <-serveErr:
@@ -975,6 +1026,10 @@ func startServe(logger *slog.Logger, ctx context.Context, serve func(context.Con
 	}()
 	return ch
 }
+
+// reloadStopTimeout bounds the deferred final reload-worker stop (the normal
+// shutdown path already stopped and joined it within phase 0).
+const reloadStopTimeout = time.Second
 
 // metricsReporterStopTimeout bounds the early-exit wait for the metrics
 // reporter's final snapshot so a blocked slog writer cannot hang shutdown.

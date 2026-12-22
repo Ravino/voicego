@@ -245,9 +245,11 @@ func TestSchemaHelpers(t *testing.T) {
 		TokenEnginesKept("espeak"):               "engines.kept:espeak",
 		TokenEnginesExcluded("bad"):              "engines.excluded:bad",
 		TokenDefaults("engine"):                  "defaults.engine",
+		TokenEngines("recovery_cooldown"):        "engines.recovery_cooldown",
 		TokenEnginesPluginDir():                  "engines.plugin_dir",
 		TokenEnginesDropinAdded("/etc/e.toml"):   "engines.d:+/etc/e.toml",
 		TokenEnginesDropinRemoved("/etc/e.toml"): "engines.d:-/etc/e.toml",
+		TokenEnginesDropinChanged("/etc/e.toml"): "engines.d:~/etc/e.toml",
 	} {
 		if got != want {
 			t.Errorf("token = %q, want %q", got, want)

@@ -155,8 +155,14 @@ func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, 
 	if !ok {
 		return server.EngineCatalogSnapshot{}, false
 	}
+	return projectEngineCatalog(cat), true
+}
+
+// projectEngineCatalog converts a supervisor catalog (nil for a never-spawned
+// lazy engine or EXCLUDED marker) into the server's immutable snapshot form.
+func projectEngineCatalog(cat *enginehost.Catalog) server.EngineCatalogSnapshot {
 	if cat == nil {
-		return server.EngineCatalogSnapshot{}, true // lazy, not yet spawned
+		return server.EngineCatalogSnapshot{} // lazy, not yet spawned
 	}
 	// ADR-0014 §2.5/§3.3: project EngineInfo.default_punctuation for GET
 	// PUNCTUATION before an explicit SET, but only for plugins reporting
@@ -195,7 +201,7 @@ func (a engineDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, 
 		ProtocolMinor:      cat.Info.GetProtocolMinor(),
 		Caps:               cat.Info.GetCaps(),
 		DefaultPunctuation: defaultPunctuation,
-	}, true
+	}
 }
 
 // IsExcluded implements server.EngineDirectory.
@@ -206,3 +212,41 @@ func (a engineDirAdapter) IsExcluded(engine string) bool {
 
 // KickSpawn implements server.EngineDirectory.
 func (a engineDirAdapter) KickSpawn(engine string) error { return a.sup.KickSpawn(engine) }
+
+// snapshotDirAdapter bridges one pinned *Supervisor DirectorySnapshot to
+// server.EngineDirectory. The reload worker pins the directory view at Commit
+// and installs this adapter atomically in the server RuntimeSnapshot so every
+// session command sees one coherent engine set (catalogs, listed names,
+// EXCLUDED markers, lazy spawn) across the swap.
+type snapshotDirAdapter struct {
+	snap *enginehost.DirectorySnapshot
+}
+
+func (a snapshotDirAdapter) Engines() []string {
+	if a.snap == nil {
+		return nil
+	}
+	return a.snap.Engines()
+}
+
+func (a snapshotDirAdapter) Catalog(engine string) (server.EngineCatalogSnapshot, bool) {
+	if a.snap == nil {
+		return server.EngineCatalogSnapshot{}, false
+	}
+	cat, ok := a.snap.Catalog(engine)
+	if !ok {
+		return server.EngineCatalogSnapshot{}, false
+	}
+	return projectEngineCatalog(cat), true
+}
+
+func (a snapshotDirAdapter) IsExcluded(engine string) bool {
+	return a.snap != nil && a.snap.IsExcluded(engine)
+}
+
+func (a snapshotDirAdapter) KickSpawn(engine string) error {
+	if a.snap == nil {
+		return enginehost.ErrUnknownEngine
+	}
+	return a.snap.KickSpawn(engine)
+}

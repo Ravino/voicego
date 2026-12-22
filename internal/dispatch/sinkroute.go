@@ -119,19 +119,20 @@ func buildAutoCandidatesWithEndpoints(
 // It returns an error when no module is configured or a referenced name is not
 // loaded.
 func (d *Dispatcher) resolveSinkRoute(engine, requestOverride string) (sinkRoute, error) {
+	snap := d.snapshot()
 	var spec, source string
 	if requestOverride != "" {
 		spec = requestOverride
 		source = "request"
 	} else {
 		if engine != "" {
-			if ov, ok := d.engineOutputs[engine]; ok && ov != "" {
+			if ov, ok := snap.engineOutputs[engine]; ok && ov != "" {
 				spec = ov
 				source = "engine:" + engine
 			}
 		}
 		if spec == "" {
-			spec = d.defaults.OutputModule
+			spec = snap.defaults.OutputModule
 			source = "defaults"
 		}
 	}
@@ -210,12 +211,13 @@ func (d *Dispatcher) OutputCandidates(engine, requestOverride string) ([]string,
 // autoSourceKeys returns the sorted source keys whose configured module is
 // "auto": "defaults" and "engine:<name>" for every enabled engine override.
 func (d *Dispatcher) autoSourceKeys() []string {
+	snap := d.snapshot()
 	var keys []string
-	if d.defaults.OutputModule == AutoOutputModule {
+	if snap.defaults.OutputModule == AutoOutputModule {
 		keys = append(keys, "defaults")
 	}
-	engines := make([]string, 0, len(d.engineOutputs))
-	for name, mod := range d.engineOutputs {
+	engines := make([]string, 0, len(snap.engineOutputs))
+	for name, mod := range snap.engineOutputs {
 		if mod == AutoOutputModule {
 			engines = append(engines, name)
 		}
