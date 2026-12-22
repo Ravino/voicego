@@ -211,9 +211,14 @@ func TestLifecycle_ManySpawnCrashRestart_NoLeaks(t *testing.T) {
 	for life := 0; life < 3; life++ {
 		marker := filepath.Join(t.TempDir(), fmt.Sprintf("life%d.marker", life))
 		dir := pluginDirFor(t, stubEngineSpec{name: "stub"})
+		// crash_after must comfortably exceed cold plugin startup + gRPC
+		// handshake on a loaded or -race CI runner. If the first process exits
+		// before READY, the marker is already written, every respawn fails the
+		// handshake, and Boot fails with "zero engines" instead of exercising
+		// crash/restart to DEAD.
 		cfgPath := writeStubTOML(t, fmt.Sprintf(`mode = "silence"
 crash_marker = "%s"
-crash_after = "20ms"
+crash_after = "2s"
 min_duration = "10ms"`, marker))
 		logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 		sup, err := enginehost.New(enginehost.Config{

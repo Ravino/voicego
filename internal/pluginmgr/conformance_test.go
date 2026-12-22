@@ -82,25 +82,51 @@ func TestConformanceSuccessWithFakeEngine(t *testing.T) {
 }
 
 func TestConformanceTimeoutHangingEngine(t *testing.T) {
-	e := newTestEnv(t)
 	binBytes := readFakeEngineBytes(t)
-	bundle, _ := e.bundle(bundleSpec{
-		Engine: "fake", Version: "1.0.0", Sign: true,
-		Binary:   binBytes,
-		Template: "voice = \"en\"\nhandshake_hang = true\n",
+	configData := []byte("voice = \"en\"\nhandshake_hang = true\n")
+
+	// Bound RunConformance itself: Install additionally hashes, stages and
+	// extracts the fairly large fake-engine binary, which scales with host CPU
+	// load and is not covered by the conformance timeout. Measuring all of
+	// Install made the bound flaky on shared CI runners.
+	t.Run("conformance call is bounded", func(t *testing.T) {
+		binPath := filepath.Join(t.TempDir(), "voicego-engine-fake")
+		if err := os.WriteFile(binPath, binBytes, 0o755); err != nil {
+			t.Fatalf("write fake engine: %v", err)
+		}
+		const timeout = 700 * time.Millisecond
+		start := time.Now()
+		err := RunConformance(t.Context(), binPath, "fake", configData, timeout, false)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("hanging engine conformance succeeded, want timeout error")
+		}
+		// The timer must not fire early; it may fire late when the runner is
+		// heavily loaded, but a hung handshake must never run unbounded.
+		if elapsed < timeout-200*time.Millisecond {
+			t.Fatalf("hanging engine conformance returned early after %s (timeout %s): %v", elapsed, timeout, err)
+		}
+		if elapsed > 10*time.Second {
+			t.Fatalf("hanging engine conformance took too long: %s (timeout %s): %v", elapsed, timeout, err)
+		}
+		t.Logf("hanging engine conformance elapsed: %s (timeout %s)", elapsed, timeout)
 	})
-	mgr := e.manager(func(o *Options) {
-		o.NoCheck = false
-		o.ConformanceTimeout = 700 * time.Millisecond
+
+	t.Run("failed timeout install leaves no state", func(t *testing.T) {
+		e := newTestEnv(t)
+		bundle, _ := e.bundle(bundleSpec{
+			Engine: "fake", Version: "1.0.0", Sign: true,
+			Binary:   binBytes,
+			Template: string(configData),
+		})
+		mgr := e.manager(func(o *Options) {
+			o.NoCheck = false
+			o.ConformanceTimeout = 700 * time.Millisecond
+		})
+		_, err := mgr.Install(t.Context(), InstallRequest{File: bundle})
+		assertExitCode(t, err, 4)
+		if pathExists(e.symlink("fake")) || pathExists(e.ledgerPath("fake")) || pathExists(e.versionDir("fake", "1.0.0")) {
+			t.Fatal("timed-out conformance install left state")
+		}
 	})
-	start := time.Now()
-	_, err := mgr.Install(t.Context(), InstallRequest{File: bundle})
-	elapsed := time.Since(start)
-	assertExitCode(t, err, 4)
-	if elapsed > 15*time.Second {
-		t.Fatalf("hanging engine conformance took too long: %s", elapsed)
-	}
-	if pathExists(e.symlink("fake")) || pathExists(e.ledgerPath("fake")) || pathExists(e.versionDir("fake", "1.0.0")) {
-		t.Fatal("timed-out conformance install left state")
-	}
 }

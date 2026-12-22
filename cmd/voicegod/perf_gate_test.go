@@ -39,13 +39,12 @@ import (
 // acquisition/sink write, so it does not include sink-open delay. The
 // steady-state first-sink-write p99 gate is ≤5 ms on this host (hard budgets
 // ≤30 ms synth-start target, ≤50 ms first-chunk target) and cold first
-// utterance (prewarmed, no warm-up) is ≤30 ms.
+// utterance (prewarmed, no warm-up) is ≤30 ms. These wall-clock gates are
+// enforced in normal builds; under -race the test still runs and logs the
+// measurements but does not fail on timing.
 func TestPerf_E2EFirstSinkWriteP99(t *testing.T) {
 	if testing.Short() {
 		t.Skip("perf gate skipped in -short")
-	}
-	if raceEnabled {
-		t.Skip("E2E first-sink-write latency gate skipped under -race: race instrumentation distorts timing; strict p99 <=5ms gate applies to normal builds")
 	}
 	h := startPerfHarness(t, 0)
 	prewarmDefaultSink(t, h, 22050)
@@ -56,8 +55,10 @@ func TestPerf_E2EFirstSinkWriteP99(t *testing.T) {
 	// Cold first utterance: no warm-up, prewarm enabled.
 	coldWrite, coldBegin := h.utter(t)
 	t.Logf("cold first utterance: speak->first-sink-write=%v speak->701=%v", coldWrite, coldBegin)
-	if coldWrite > 30*time.Millisecond {
+	if !raceEnabled && coldWrite > 30*time.Millisecond {
 		t.Errorf("cold first-sink-write = %v, want <= 30ms (host stub budget)", coldWrite)
+	} else if raceEnabled && coldWrite > 30*time.Millisecond {
+		t.Logf("cold first-sink-write = %v exceeds 30ms (ignored under -race)", coldWrite)
 	}
 
 	const warmup = 5
@@ -100,26 +101,35 @@ func TestPerf_E2EFirstSinkWriteP99(t *testing.T) {
 	t.Logf("E2E samples=%d speak->first-sink-write p50=%v p95=%v p99=%v max=%v; speak->701 p50=%v p95=%v p99=%v; cold=%v",
 		samples, wP50, wP95, wP99, wMax, bP50, bP95, bP99, coldWrite)
 
-	// Contract steady-state host gate is <= 5 ms. The race detector skips this
-	// test above rather than relaxing the gate, so this assertion always runs
-	// with the strict contract threshold.
+	// Contract steady-state host gate is <= 5 ms. The gate is enforced in
+	// normal builds only: under -race instrumentation and parallel package
+	// tests wall-clock timings are distorted. Under -race keep running and
+	// logging the measurement, but do not fail.
 	const hostGate = 5 * time.Millisecond
-	if wP99 > hostGate {
+	if !raceEnabled && wP99 > hostGate {
 		t.Errorf("first-sink-write p99 = %v, want <= %v (steady-state host gate)", wP99, hostGate)
+	} else if raceEnabled && wP99 > hostGate {
+		t.Logf("first-sink-write p99 = %v exceeds %v (ignored under -race)", wP99, hostGate)
 	}
-	if wP99 > 30*time.Millisecond {
+	if !raceEnabled && wP99 > 30*time.Millisecond {
 		t.Errorf("first-sink-write p99 = %v, want <= 30ms (hard synth-start budget)", wP99)
 	}
-	if wP99 > 50*time.Millisecond {
+	if !raceEnabled && wP99 > 50*time.Millisecond {
 		t.Errorf("first-sink-write p99 = %v, want <= 50ms (hard first-chunk budget)", wP99)
 	}
 
 	// Optional regression guard against a stored p99 baseline. No baseline is
-	// committed yet; when one exists, it fails on >20% regression.
+	// committed yet; when one exists, it fails on >20% regression in normal
+	// builds (ignored under -race for the same reason as the host gate).
 	if baseline, ok := loadE2EBaselineP99(); ok {
 		if float64(wP99)/float64(time.Millisecond) > baseline*1.20 {
-			t.Errorf("first-sink-write p99 = %v exceeds stored baseline %.3fms by >20%%",
-				wP99, baseline)
+			if raceEnabled {
+				t.Logf("first-sink-write p99 = %v exceeds stored baseline %.3fms by >20%% (ignored under -race)",
+					wP99, baseline)
+			} else {
+				t.Errorf("first-sink-write p99 = %v exceeds stored baseline %.3fms by >20%%",
+					wP99, baseline)
+			}
 		}
 	} else if !ok {
 		t.Logf("no stored E2E baseline; regression guard skipped")
