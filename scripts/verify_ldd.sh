@@ -2,10 +2,11 @@
 # verify_ldd.sh — assert the voicego linkage invariant on built binaries.
 #
 # HARD INVARIANT (CLAUDE.md): only engine plugin binaries link a TTS library;
-# voicegod links NONE. Each plugin must link only its own TTS library and never
-# another engine's (classic libespeak vs libespeak-ng are the 22-colliding-
-# symbol pair and must never meet). The native PipeWire sink is dlopened at
-# runtime: voicegod (and in stage mode voicego-plugin) must acquire NO hard
+# voicegod links NONE. The pure-Go voicego control CLI (and voicego-plugin in
+# stage mode) must link NO TTS, audio or PipeWire library. Each plugin must
+# link only its own TTS library and never another engine's (classic libespeak
+# vs libespeak-ng are the 22-colliding-symbol pair and must never meet). The
+# native PipeWire sink is dlopened at runtime: voicegod must acquire NO hard
 # libpipewire DT_NEEDED.
 #
 # The Makefile's verify-ldd target builds the binaries under build/verify-ldd
@@ -20,9 +21,11 @@
 # as prerequisite-skipped is a usage error (exit 2), not a silent skip.
 #
 # Two layouts are supported:
-#   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd and
-#                      voicego-engine-*-ldd (built by build_verify_ldd.sh).
-#   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod and
+#   legacy (default):  VERIFY_BUILD=<dir> containing voicegod-ldd,
+#                      voicego-ldd and voicego-engine-*-ldd (built by
+#                      build_verify_ldd.sh).
+#   release stage:     VERIFY_STAGE_ROOT=<stage> containing usr/bin/voicegod,
+#                      usr/bin/voicego and
 #                      usr/libexec/voicego/voicego-engine-espeak-ng;
 #                      usr/bin/voicego-plugin is also checked when present.
 #                      Optional out-of-core engines (classic espeak, RHVoice,
@@ -66,6 +69,7 @@ if [ -n "${STAGE_ROOT}" ]; then
         exit 2
     fi
     voicegod="${STAGE_ROOT}/usr/bin/voicegod"
+    voicego_cli="${STAGE_ROOT}/usr/bin/voicego"
     espeak_ng="${STAGE_ROOT}/usr/libexec/voicego/voicego-engine-espeak-ng"
     plugin="${STAGE_ROOT}/usr/bin/voicego-plugin"
 else
@@ -75,6 +79,7 @@ else
         exit 2
     fi
     voicegod="${BUILD_DIR}/voicegod-ldd"
+    voicego_cli="${BUILD_DIR}/voicego-ldd"
     espeak_ng="${BUILD_DIR}/voicego-engine-espeak-ng-ldd"
 fi
 LDD="${LDD:-ldd}"
@@ -162,7 +167,7 @@ require_bin() {
     exit 2
 }
 
-for b in "${voicegod}" "${espeak_ng}"; do
+for b in "${voicegod}" "${voicego_cli}" "${espeak_ng}"; do
     if [ ! -r "${b}" ] && [ -z "${skipped[${b##*/}]:-}" ]; then
         echo "FATAL: missing binary ${b}" >&2
         exit 2
@@ -196,25 +201,6 @@ check_present() {
     fi
 }
 
-echo "== voicegod: no TTS libs, no hard libpipewire, audio CGO present =="
-if require_bin "${voicegod}" "voicegod"; then
-    check_absent  "${voicegod}" 'espeak'                "voicegod links no espeak/espeak-ng"
-    check_absent  "${voicegod}" 'rhvoice'               "voicegod links no rhvoice"
-    check_absent  "${voicegod}" 'sherpa|onnxruntime'    "voicegod links no sherpa/onnxruntime"
-    check_absent  "${voicegod}" 'libpipewire'           "voicegod links no hard libpipewire (dlopen)"
-    check_present "${voicegod}" 'libasound'             "voicegod links libasound"
-    check_present "${voicegod}" 'libjack'               "voicegod links libjack"
-    check_present "${voicegod}" 'libsamplerate'         "voicegod links libsamplerate"
-fi
-
-echo "== espeak-ng plugin: libespeak-ng, never classic libespeak.so* =="
-if require_bin "${espeak_ng}" "espeak-ng plugin"; then
-    check_present "${espeak_ng}" 'libespeak-ng'         "espeak-ng plugin links libespeak-ng"
-    check_absent  "${espeak_ng}" 'libespeak\.so'        "espeak-ng plugin links no classic libespeak"
-    check_absent  "${espeak_ng}" 'rhvoice'              "espeak-ng plugin links no rhvoice"
-    check_absent  "${espeak_ng}" 'sherpa|onnxruntime'   "espeak-ng plugin links no sherpa/onnxruntime"
-fi
-
 # check_resolved <binary> <label> — stage layout: every NEEDED library must
 # resolve on this host (no "not found" lines). Legacy make-gate builds keep the
 # historical checks only.
@@ -230,6 +216,34 @@ check_resolved() {
         echo "ok:   ${label}: all shared libraries resolved"
     fi
 }
+
+echo "== voicegod: no TTS libs, no hard libpipewire, audio CGO present =="
+if require_bin "${voicegod}" "voicegod"; then
+    check_absent  "${voicegod}" 'espeak'                "voicegod links no espeak/espeak-ng"
+    check_absent  "${voicegod}" 'rhvoice'               "voicegod links no rhvoice"
+    check_absent  "${voicegod}" 'sherpa|onnxruntime'    "voicegod links no sherpa/onnxruntime"
+    check_absent  "${voicegod}" 'libpipewire'           "voicegod links no hard libpipewire (dlopen)"
+    check_present "${voicegod}" 'libasound'             "voicegod links libasound"
+    check_present "${voicegod}" 'libjack'               "voicegod links libjack"
+    check_present "${voicegod}" 'libsamplerate'         "voicegod links libsamplerate"
+fi
+
+echo "== voicego CLI: pure Go, no TTS/audio/pipewire libs =="
+if require_bin "${voicego_cli}" "voicego CLI"; then
+    check_absent "${voicego_cli}" 'espeak|rhvoice|sherpa|onnxruntime|libpipewire|libasound|libjack|libsamplerate' \
+        "voicego CLI links no TTS/audio/pipewire libs"
+    if [ -n "${STAGE_ROOT}" ]; then
+        check_resolved "${voicego_cli}" "voicego CLI"
+    fi
+fi
+
+echo "== espeak-ng plugin: libespeak-ng, never classic libespeak.so* =="
+if require_bin "${espeak_ng}" "espeak-ng plugin"; then
+    check_present "${espeak_ng}" 'libespeak-ng'         "espeak-ng plugin links libespeak-ng"
+    check_absent  "${espeak_ng}" 'libespeak\.so'        "espeak-ng plugin links no classic libespeak"
+    check_absent  "${espeak_ng}" 'rhvoice'              "espeak-ng plugin links no rhvoice"
+    check_absent  "${espeak_ng}" 'sherpa|onnxruntime'   "espeak-ng plugin links no sherpa/onnxruntime"
+fi
 
 if [ -n "${STAGE_ROOT}" ]; then
     for pair in "${voicegod}:voicegod" "${espeak_ng}:espeak-ng plugin"; do

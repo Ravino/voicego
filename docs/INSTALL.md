@@ -20,7 +20,7 @@ Release artifacts (one per architecture, e.g. `amd64`):
 
 | Artifact | Contents |
 |---|---|
-| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod` and `voicego-plugin`, the core engine plugin (`espeak-ng`) in `/usr/libexec/voicego`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples and Orca add-on in `/usr/share/doc/voicego` |
+| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod`, `/usr/bin/voicego` (control/plugin CLI) and `/usr/bin/voicego-plugin`, the core engine plugin (`espeak-ng`) in `/usr/libexec/voicego` with metadata in `/usr/share/voicego/engines`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples (including `examples/engines.d/`) and Orca add-on in `/usr/share/doc/voicego` |
 | `voicego-<version>-linux-<arch>.tar.gz` | Same payload tree (`usr/`, `etc/`) plus `install.sh`, `INSTALL.md`, `LICENSE` |
 | `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | Arch Linux binary package built from the same release stage (see §2 Arch Linux); also a `.sha256` sidecar |
 | `voicego-<artifact_version>-src.tar.gz` | Deterministic tracked source snapshot (for building external engine plugins offline against the local `voicego` module; it contains no vendored modules, so offline builds need a warm Go module cache) |
@@ -31,14 +31,16 @@ Installed system layout (`.deb`, or tarball `--system`):
 | Path | Purpose |
 |---|---|
 | `/usr/bin/voicegod` | Daemon (links no TTS library; ALSA/JACK/libsamplerate only; native PipeWire sink dlopens `libpipewire-0.3.so.0`) |
+| `/usr/bin/voicego` | Control and plugin-manager CLI (`voicego ctl ...`, `voicego plugin ...`); pure Go, links no TTS/audio/PipeWire libraries |
 | `/usr/bin/voicego-plugin` | Developer CLI for scaffolding/conformance-checking third-party engine plugins (`init`/`check`); not an engine binary |
 | `/usr/libexec/voicego/voicego-engine-espeak-ng` | Core engine plugin (separate subprocess) |
+| `/usr/share/voicego/engines/espeak-ng/plugin.json` | Core engine metadata (schema 1 manifest: compatibility, runtime requirements, config schema) |
 | `/etc/voicego/voicego.toml` | Root config (dpkg conffile) |
 | `/etc/voicego/engines/*.toml` | Per-engine plugin configs |
 | `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` | In-process sink configs |
 | `/usr/lib/systemd/user/voicegod.service` (+ `voicegod.socket`) | systemd **user** units (not enabled by the package) |
 | `/usr/share/voicego/examples/systemd/` | Optional socket-activation/limits drop-ins and notes |
-| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, plugin docs (`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), `examples/` (engine plugin examples), Orca add-on (`orca/`) |
+| `/usr/share/doc/voicego/` | `INSTALL.md`, `LICENSE`, `copyright`, plugin docs (`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), `examples/` (engine plugin examples plus `examples/engines.d/` drop-in examples such as `espeak.toml`), Orca add-on (`orca/`) |
 
 Classic espeak, RHVoice and piper are optional out-of-core plugins: release
 packages do not include their binaries, configs or libraries. Install them per
@@ -125,7 +127,8 @@ out-of-core plugins, not Arch package dependencies; install them separately
 per user (§5).
 
 The package uses the same FHS layout as the `.deb`
-(`/usr/bin/voicegod`, `/usr/bin/voicego-plugin`, `/usr/libexec/voicego/`,
+(`/usr/bin/voicegod`, `/usr/bin/voicego`, `/usr/bin/voicego-plugin`,
+`/usr/libexec/voicego/`, `/usr/share/voicego/engines/espeak-ng/plugin.json`,
 `/etc/voicego/`, `/usr/lib/systemd/user/voicegod.{service,socket}`) and never
 starts or enables the service; enable it as your user with `systemctl --user
 daemon-reload && systemctl --user enable --now voicegod.service`. Files under
@@ -154,10 +157,10 @@ Per-user defaults (override with `--prefix`, `--config-dir`, `--systemd-dir`):
 
 | Item | Default location |
 |---|---|
-| Daemon / engines | `~/.local/bin/voicegod` (and `voicego-plugin` when staged), `~/.local/libexec/voicego/` |
+| Daemon / engines | `~/.local/bin/voicegod`, `~/.local/bin/voicego` (control/plugin CLI) and `~/.local/bin/voicego-plugin` (when staged), `~/.local/libexec/voicego/`, core metadata under `~/.local/share/voicego/engines/` |
 | Config | `${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml` + `engines/` + `outputs/` |
 | systemd user units | `${XDG_CONFIG_HOME:-~/.config}/systemd/user/voicegod.{service,socket}` |
-| Docs / Orca add-on | `~/.local/share/doc/voicego/` (including plugin docs and `examples/`) |
+| Docs / Orca add-on | `~/.local/share/doc/voicego/` (including plugin docs and `examples/`, with `examples/engines.d/espeak.toml`) |
 | Examples / build info | `~/.local/share/voicego/` |
 
 `install.sh` rewrites `plugin_dir`, engine config paths, output-config paths
@@ -237,8 +240,12 @@ runtime data or setting `enabled = false` (§5).
 
 Third-party plugins can be built, scaffolded and conformance-checked with the
 `voicego-plugin` CLI and `pkg/sdk/engine/enginetest`. Release packages install
-`/usr/bin/voicego-plugin` (tarball: `$PREFIX/bin/voicego-plugin`) and ship the
-plugin docs and `examples/` under `/usr/share/doc/voicego/`; attach the
+`/usr/bin/voicego` (control/plugin manager, e.g. `voicego ctl ...` and
+`voicego plugin ...`), `/usr/bin/voicego-plugin` (tarball: under
+`$PREFIX/bin/`), the core engine metadata under
+`/usr/share/voicego/engines/espeak-ng/plugin.json`, and the plugin docs and
+`examples/` (including `examples/engines.d/espeak.toml`) under
+`/usr/share/doc/voicego/`; attach the
 `voicego-<artifact_version>-src.tar.gz` source snapshot to build an
 out-of-tree module offline against the local `voicego` module. The snapshot
 has no vendored Go modules: `GOPROXY=off` builds still require a warm module
@@ -275,7 +282,7 @@ system-wide):
 
 | Engine | Load | Default config | Runtime needs | Notes |
 |---|---|---|---|---|
-| `espeak` (classic) | eager (installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml` (generated) | `libespeak1` + `espeak-data` | Legacy `libespeak.so.1` compatibility; ~30 ms; see [Classic espeak (optional)](#classic-espeak-optional) |
+| `espeak` (classic) | eager (managed drop-in or installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml` (seeded by `voicego plugin install` or generated by the legacy installer) | `libespeak1` + `espeak-data` (Debian/Ubuntu); `espeak` (Arch/Fedora) | Legacy `libespeak.so.1` compatibility; ~30 ms; installed from the signed W6 plugin bundle or legacy installer; see [Classic espeak (optional)](#classic-espeak-optional) |
 | `rhvoice` | eager (installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/rhvoice.toml` (generated) | `librhvoice5` + at least one `rhvoice-*` voice package (Debian non-free / Ubuntu multiverse), data `/usr/share/RHVoice` | See [RHVoice (optional)](#rhvoice-optional) |
 | `piper` | eager (installer stanza; plugin config supports lazy) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (generated) | plugin-bundled sherpa-onnx/ONNX Runtime libs; user-supplied VITS models | Models are not shipped or downloaded; see [Piper (optional)](#piper-optional) |
 
@@ -398,43 +405,114 @@ per-user plugins).
 
 Classic espeak is the legacy `libespeak.so.1` engine, kept as an optional
 out-of-core plugin for voice catalogues and behaviours that differ from
-espeak-ng. Build its native bundle from the source tree (or source snapshot):
+espeak-ng. It is not part of the core release artifacts; it ships as a W6
+signed plugin bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed per
+user with `voicego plugin install`. Runtime packages are system-wide: Debian
+`libespeak1` + `espeak-data` (or `sudo apt install libespeak1 espeak-data`),
+Arch/Fedora `espeak`. `voice_data_path = ""` uses libespeak's compiled-in
+data location (on Debian `/usr/lib/x86_64-linux-gnu/espeak-data`); set an
+absolute parent path only for non-standard prefixes.
+
+#### Install the release plugin bundle (preferred)
+
+The plugin bundle is signed with the project Ed25519 manifest key. Verify and
+install it for the current user (no root):
 
 ```bash
-# 1. Build a native bundle (Go, C compiler/cgo, readelf,
-#    classic espeak headers/libs such as espeak/speak_lib.h and libespeak.so):
-python3 cmd/voicego-engine-espeak/build_bundle.py \
-  --out build/espeak-bundle --force
-#    Non-standard prefix: add --espeak-root <prefix> (or --include-dir/--lib-dir).
-#    On Debian/Ubuntu: sudo apt install libespeak-dev (build) and
-#    libespeak1 + espeak-data (runtime).
-
-# 2. Install for the current user (no root):
-bash cmd/voicego-engine-espeak/install-linux.sh \
-  --bundle build/espeak-bundle \
-  --data-path /usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)
+# From the downloaded release asset (not part of the core tarball):
+voicego plugin install --file espeak-<version>-linux-<arch>.tar.gz \
+  --trust-key /path/to/voicego-plugin-public-key.json
+# Or resolve from the signed plugin catalog:
+voicego plugin install espeak \
+  --trust-key /path/to/voicego-plugin-public-key.json
 ```
 
-The installer verifies the bundle manifest, preflights `libespeak.so.1` with
-`ldd`, installs
-`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-espeak` and
-its license under `.../voicego/espeak`, generates
+Trust comes from a `--trust-key FILE` argument, `VOICEGO_PLUGIN_TRUST_KEYS`
+(JSON or colon-separated key files), or a configured trust ring; there is
+no production key embedded in this repository. A custom `--index URL|PATH`
+catalog requires explicit trust. `--allow-unsigned` is for local tests only:
+it permits an unsigned bundle/catalog after an explicit warning and records
+the install as unsigned in the plugin ledger; never use it for release
+assets or catalogs. Inspect first with `voicego plugin search espeak --json`
+or `voicego plugin info espeak`, and add `--dry-run` to preview an install.
+
+`voicego plugin install` verifies the archive signature, manifest and file
+hashes/modes; preflights the `libespeak.so.1` runtime requirement; stages the
+binary and manifest under `$XDG_DATA_HOME/voicego/plugins/espeak/<version>/`
+with the activation symlink in `$XDG_DATA_HOME/voicego/plugins/`, writes the
+plugin ledger under `$XDG_STATE_HOME/voicego/plugins/`, seeds
+`$XDG_CONFIG_HOME/voicego/engines/espeak.toml` (mode 0600), and writes the
+managed user drop-in `$XDG_CONFIG_HOME/voicego/engines.d/espeak.toml` (mode
+0644, enabled eager/`validate = "warn"`, absolute config path). The seeded
+config matches `configs/engines/espeak.toml`; see
+`examples/engines.d/espeak.toml` for the drop-in shape. A root
+`[[engines.engine]]` entry with `name = "espeak"` in `voicego.toml` overrides
+the drop-in (the daemon reports the shadowed drop-in). Reload/restart your
+voicego user service as prompted. `voicego plugin list --installed`,
+`voicego plugin update` and `voicego plugin remove espeak` manage the
+installed plugin.
+
+#### Build, sign and publish the bundle (maintainers)
+
+Build/sign the W6 bundle from the source tree (or source snapshot) with
+`scripts/build_espeak_plugin_bundle.py` (or `make espeak-plugin-bundle`). It
+runs the legacy `cmd/voicego-engine-espeak/build_bundle.py` natively unless
+`--input-dir` names an existing legacy bundle, then validates the legacy
+bundle, adds the W6 `plugin.json` manifest and license/example, and writes a
+deterministic flat archive `espeak-<version>-linux-<arch>.tar.gz`, its
+`.sha256`, and `plugin.json.sig` inside the archive:
+
+```bash
+# Build + sign (requires an Ed25519 PKCS#8 PEM key kept OUTSIDE the repository;
+# --key-id must match the entry in clients' trust ring):
+python3 scripts/build_espeak_plugin_bundle.py \
+  --out-dir build/plugin-bundles \
+  --signing-key /path/to/plugin-signing-ed25519.pem \
+  --key-id voicego-plugin-<id>
+
+# Or via make (ESPEAK_PLUGIN_OUT, ESPEAK_SIGNING_KEY, ESPEAK_KEY_ID,
+# ESPEAK_CATALOG_OUT, ESPEAK_URL_BASE):
+make espeak-plugin-bundle \
+  ESPEAK_SIGNING_KEY=/path/to/plugin-signing-ed25519.pem \
+  ESPEAK_KEY_ID=voicego-plugin-<id> \
+  ESPEAK_CATALOG_OUT=build/plugin-bundles/plugin-index.json
+```
+
+The classic C build requires Go >= 1.26 and classic espeak headers/libs
+(`espeak/speak_lib.h`, `libespeak.so`; Debian `libespeak-dev`); when invoking
+the wrapper under a local toolchain pass `--go /path/to/go`. `--input-dir`
+reuses an existing legacy bundle; `--espeak-root`, `--include-dir`, `--lib-dir`
+and `--license` are forwarded for non-standard prefixes. The generated catalog
+fragment (`plugin-index.json`, schema 1) targets asset URLs under
+`--url-base` (default
+`https://github.com/Ravino/voicego/releases/download/plugin-catalog`); when
+signed, the wrapper also writes `plugin-index.json.sig` (index signature
+domain). Public release workflows use the maintainers' external signing key
+and a manual publication step to the `plugin-catalog` release (or another
+signed catalog); no CI job or repository secret is wired in this tree.
+Unsigned output is only for local testing (`--allow-unsigned`, or
+`ESPEAK_W6_FLAGS=--allow-unsigned`).
+
+#### Legacy source installer (kept)
+
+`cmd/voicego-engine-espeak/build_bundle.py` and `install-linux.sh` remain
+available for source builds. The installer verifies the legacy bundle manifest,
+preflights `libespeak.so.1` with `ldd`, installs the binary and license under
+`.../voicego/espeak`, generates
 `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml` (`voice_data_path`
 set to `--data-path`, `default_voice = "default"`, `default_language = "en"`),
-and appends an enabled eager/`validate = "warn"` `espeak` stanza to your
-user `voicego.toml`. Existing engine configs and stanzas are left untouched;
-changes are backed up under
-`${XDG_STATE_HOME:-~/.local/state}/voicego/backups/espeak-<UTC>-<pid>` and
-rolled back on failure. It validates with `voicegod -lint` and
+and appends an enabled eager/`validate = "warn"` `espeak` stanza to your user
+`voicego.toml`. Existing engine configs and stanzas are left untouched; changes
+are backed up under `${XDG_STATE_HOME:-~/.local/state}/voicego/backups/espeak-<UTC>-<pid>`
+and rolled back on failure. It validates with `voicegod -lint` and
 `voicego-plugin check`, and never starts, stops or reloads services or plays
-audio — restart your voicego user service yourself. There is no uninstall
-command; roll back manually from the printed backup manifest. `--dry-run`
-prints the changes without writing; `--default-voice`/`--default-language`
-override defaults for a fresh config. From the repository, `make espeak-bundle`
-builds the bundle, `make espeak-install-test` runs the installer contract test
-against a scratch home and `make espeak-ctest` runs the classic C callback test
-when classic espeak dev headers/libs are installed (all optional, outside
-`make gate`).
+audio. It has no uninstall command (roll back manually from the printed backup
+manifest). `--dry-run` prints changes without writing;
+`--default-voice`/`--default-language` override defaults for a fresh config.
+From the repository, `make espeak-bundle` builds the legacy bundle,
+`make espeak-install-test` runs the installer contract test against a scratch
+home and `make espeak-ctest` runs the classic C callback test when classic
+espeak dev headers/libs are installed (all optional, outside `make gate`).
 
 ### RHVoice (optional)
 
@@ -791,8 +869,9 @@ tree) and `docs/DEPLOYMENT.md` §2.3. It is off by default.
 
 Official release artifacts are built by `scripts/build_release.sh` with
 `-trimpath -ldflags "-s -w"` and, by default (`UPX=1`), pack every staged
-executable (`voicegod`, `voicego-plugin` and the core `voicego-engine-espeak-ng`
-plugin) with `upx --best --lzma` to shrink the download. Core release
+executable (`voicegod`, `voicego`, `voicego-plugin` and the core
+`voicego-engine-espeak-ng` plugin) with `upx --best --lzma` to shrink the
+download. Core release
 artifacts contain no bundled shared libraries; the optional piper plugin's
 `.so` files are installed separately by its installer and are **not**
 UPX-packed.
@@ -838,7 +917,7 @@ UPX-packed.
 | Startup fails with `bind server.metrics_addr` / `bind server.pprof_addr` | The configured observability address is invalid or the port is in use; fix the address/port, use `-metrics-addr`/`-pprof-addr` to override for testing, or clear the key to disable the endpoint |
 | Orca does not show VoiceGo | Ensure the add-on files are in `~/.local/share/orca/` (not a `.py` syntax error), restart Orca with `orca --replace`; Orca 48.x is required by the add-on; stock-factory fallback works with `SPEECHD_ADDRESS` |
 | First piper speech is slow or fails | Expected cold load (~1 s+); ensure VITS models are under the configured `models_path` (installer default `~/.local/share/voicego/models`) and restart; check `journalctl` for `piper: ...` init errors |
-| Optional classic espeak engine is excluded | Install `libespeak1` and `espeak-data`, pass `--data-path` (parent directory containing `espeak-data/`), and re-run the installer or check the generated `espeak.toml`; check `journalctl` for missing-library/data errors |
+| Optional classic espeak engine is excluded | Install `libespeak1` and `espeak-data` (Arch/Fedora: `espeak`); check `voicego plugin list --installed` and the managed drop-in `$XDG_CONFIG_HOME/voicego/engines.d/espeak.toml` plus seeded `engines/espeak.toml`; for a non-standard prefix set `voice_data_path` to the parent directory containing `espeak-data/`; re-run `voicego plugin install` or the legacy installer; check `journalctl` for missing-library/data errors |
 | Optional RHVoice engine is excluded | Install `librhvoice5` plus at least one `rhvoice-*` voice package, and ensure voice data exists under `/usr/share/RHVoice` or the installer's `--data-path`; check `journalctl` for the available-voices error |
 | `default_voice ... not in catalogue` or `not installed` for RHVoice | Voice names are case-sensitive (`Alan`, `Bdl`, `Clb`, `Slt`, `Irina`, `Evgeniy-Rus`, ...). The error lists available voices; with only English voices installed use e.g. `default_voice = "Alan"` and `default_language = "en"`, or re-run the installer with `--default-voice` |
 | Config edited but no effect | Restart `voicegod.service` (root config and engine configs are read at start; there is no hot reload of them) |

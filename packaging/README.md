@@ -7,7 +7,7 @@ Arch-specific details live in [`arch/README.md`](arch/README.md).
 | Path | Purpose |
 |---|---|
 | `build_packages.sh` | Validates a staged rootfs, overlays packaging assets (configs, units, docs, plugin docs/examples, Orca, systemd examples), builds `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` + `SHA256SUMS` |
-| `install.sh` | Tarball installer: per-user (`--prefix`, default `~/.local`), `--system`, `--uninstall`, `--purge-config`; installs `voicego-plugin` when present, rewrites config/unit paths, backs up differing files, never starts/stops services |
+| `install.sh` | Tarball installer: per-user (`--prefix`, default `~/.local`), `--system`, `--uninstall`, `--purge-config`; installs `voicegod`, `voicego` CLI, `voicego-plugin` when present, core metadata, configs/units, docs/examples (including `examples/engines.d/`), rewrites config/unit paths, backs up differing files, never starts/stops services |
 | `rootfs/` | Files overlaid into the staged rootfs: package-layout systemd user units (`/usr/lib/systemd/user/voicegod.{service,socket}`) |
 | `licenses/` | Reference license texts/notices for the optional out-of-core piper plugin's libraries (sherpa-onnx Apache-2.0, ONNX Runtime MIT). Not staged by the core release build; the optional piper plugin bundle carries its own notices |
 | `deb/DEBIAN/control.in` | Debian control template (`@VERSION@`, `@ARCH@`, `@MAINTAINER@`, `@INSTALLED_SIZE@`); Recommends include `libpipewire-0.3-0t64 \| libpipewire-0.3-0`, `pipewire`, `wireplumber` (optional; the PipeWire sink is dlopened, not a hard dependency) |
@@ -29,10 +29,16 @@ Positional form is also accepted:
 Required in `<stage-dir>` **before** the call:
 
 - `usr/bin/voicegod` (executable; built with `alsa_real,jack_real,pipewire_real`)
+- `usr/bin/voicego` (pure-Go control/plugin CLI, `CGO_ENABLED=0`; built and
+  staged by `scripts/build_release.sh`; optional here only for hand-made local
+  stages — `build_packages.sh` normalizes its mode to 0755 and warns when
+  absent; `release_check.sh` and the Arch job fail if missing)
 - `usr/bin/voicego-plugin` (built and staged by `scripts/build_release.sh`;
   optional here only for hand-made local stages — `build_packages.sh`
   normalizes its mode to 0755 and warns when absent; `release_check.sh` and
   the Arch job's `--require-plugin` fail if it is missing)
+- `usr/share/voicego/engines/espeak-ng/plugin.json` (core engine metadata,
+  staged from `packaging/metadata/espeak-ng/plugin.json`; required)
 - `usr/libexec/voicego/voicego-engine-espeak-ng`
   (executable; built with `espeak_ng_real`, the **core engine** — strict
   by default; `--allow-missing-engines` exists for local tests only).
@@ -40,8 +46,10 @@ Required in `<stage-dir>` **before** the call:
   built separately, not part of the core release stage.
 
 `scripts/build_release.sh` builds the stage (voicegod with
-`alsa_real,jack_real,pipewire_real`, the core real engine `espeak-ng`, and the pure-Go
-`voicego-plugin` developer CLI), stages developer docs/examples and the
+`alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` control/plugin CLI,
+the core real engine `espeak-ng` with metadata, and the pure-Go
+`voicego-plugin` developer CLI), stages developer docs/examples (including
+`examples/engines.d/espeak.toml`) and the
 `voicego-<artifact-version>-src.tar.gz` source snapshot, verifies
 linkage (including no hard `libpipewire` DT_NEEDED), optionally UPX-packs the
 executables (`UPX=1` default; tested with UPX 4.2.4, and release CI downloads
@@ -65,7 +73,7 @@ preserved as deb conffiles / pacman `.pacnew`).
 `build_packages.sh` then overlays, into the stage/output:
 `configs/release` → `etc/voicego`, `packaging/rootfs` → stage root,
 `docs/INSTALL.md` + `LICENSE` + `docs/{PLUGIN_CONTRACT,PLUGIN_DEV,PLUGIN_SDK,ENGINE_CONTRACT,SPEC_V2}.md`
-+ `contrib/orca` → `usr/share/doc/voicego/`, `examples/*` →
++ `contrib/orca` → `usr/share/doc/voicego/`, `examples/*` (including `examples/engines.d/espeak.toml`) →
 `usr/share/doc/voicego/examples/`,
 `contrib/systemd/{voicegod-socket.conf,voicegod-limits.conf,README.md}` →
 `usr/share/voicego/examples/systemd/`.
@@ -81,10 +89,14 @@ user edits across upgrades.
 ## Local verification (no root, no live paths)
 
 ```bash
-stage=build/tmp/stage; mkdir -p "$stage/usr/bin" "$stage/usr/libexec/voicego"
+stage=build/tmp/stage; mkdir -p "$stage/usr/bin" "$stage/usr/libexec/voicego" \
+  "$stage/usr/share/voicego/engines/espeak-ng"
 install -m0755 build/prod/voicegod "$stage/usr/bin/"
+CGO_ENABLED=0 go build -o "$stage/usr/bin/voicego" ./cmd/voicego
 install -m0755 build/prod/voicego-engine-espeak-ng \
   "$stage/usr/libexec/voicego/"
+install -m0644 packaging/metadata/espeak-ng/plugin.json \
+  "$stage/usr/share/voicego/engines/espeak-ng/plugin.json"
 packaging/build_packages.sh --stage "$stage" --version 2.0.0-test --arch amd64 \
   --out build/tmp/pkg-out --allow-missing-engines
 

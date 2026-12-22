@@ -362,11 +362,13 @@ Prebuilt Linux release artifacts are attached to each
 [GitHub Release](https://github.com/Ravino/voicego/releases):
 
 - `voicego_<version>_<arch>.deb` — Debian/Ubuntu package with `voicegod`,
-  `voicego-plugin` and the core engine plugin (`espeak-ng`) under
-  `/usr/libexec/voicego`, configs in `/etc/voicego` (dpkg conffiles),
-  systemd **user** units in `/usr/lib/systemd/user/voicegod.{service,socket}`,
-  docs, plugin contract docs/examples and the Orca add-on. The package does not
-  start or enable the service.
+  `voicego` (control/plugin CLI), `voicego-plugin` and the core engine plugin
+  (`espeak-ng`) under `/usr/libexec/voicego` with metadata in
+  `/usr/share/voicego/engines/espeak-ng/plugin.json`, configs in
+  `/etc/voicego` (dpkg conffiles), systemd **user** units in
+  `/usr/lib/systemd/user/voicegod.{service,socket}`, docs, plugin contract
+  docs/examples (including `examples/engines.d/`) and the Orca add-on. The
+  package does not start or enable the service.
 - `voicego-<version>-linux-<arch>.tar.gz` — relocatable tarball with
   `install.sh` (per-user into `~/.local` by default, `--system` for the
   `/usr` + `/etc/voicego` layout; supports `--uninstall`/`--purge-config`).
@@ -397,14 +399,19 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 `configs/release/voicego.toml`; classic espeak, RHVoice and piper are
 **optional out-of-core plugins** installed per user (no root) from native
 plugin bundles, and their binaries, configs and libraries are not in release
-packages. Engine runtime libraries and voice data come from system packages;
-an enabled engine whose binary, runtime library, voice data or model directory
-is missing is excluded with a warning at startup and the daemon keeps serving
-the rest (boot fails only with zero available engines; if the configured
-default engine is excluded, voicego falls back to the first available enabled
-engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for the per-user classic
-espeak, RHVoice and piper bundle installers, prerequisites and voice/model
-setup; Newfon is a source-only optional engine (`voicego-engine-newfon` under
+packages. Classic espeak ships as a signed W6 plugin bundle
+(`espeak-<version>-linux-<arch>.tar.gz`) installed with
+`voicego plugin install`, which writes a managed user drop-in under
+`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the legacy
+installer remains available. Engine runtime libraries and voice data come from
+system packages; an enabled engine whose binary, runtime library, voice data or
+model directory is missing is excluded with a warning at startup and the
+daemon keeps serving the rest (boot fails only with zero available engines; if
+the configured default engine is excluded, voicego falls back to the first
+available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for the
+per-user classic espeak, RHVoice and piper bundle installation, prerequisites
+and voice/model setup (plus the classic bundle signing/publication runbook);
+Newfon is a source-only optional engine (`voicego-engine-newfon` under
 [`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md), built as a
 native bundle and installed per user with its `install-linux.sh`, which uses
 XDG paths, appends one stanza to the user `voicego.toml`, backs up changes and
@@ -414,9 +421,9 @@ and the default build is a synthetic stub ("not for production speech"). Piper
 voice models are user-supplied; see [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
 [`docs/ENGINES.md`](docs/ENGINES.md) §5.
 
-**UPX note.** Release executables (`voicegod`, `voicego-plugin` and the core
-engine plugins) are packed with `upx --best --lzma` to roughly 29% of their
-size; shared libraries are not packed. They decompress at each spawn, trading
+**UPX note.** Release executables (`voicegod`, `voicego`, `voicego-plugin`
+and the core engine plugins) are packed with `upx --best --lzma` to roughly
+29% of their size; shared libraries are not packed. They decompress at each spawn, trading
 slightly slower startup and extra exec-time RAM for a smaller download. Rebuild
 with `UPX=0 make release` or unpack with `upx -d` if you prefer unpacked
 binaries; `ldd`/`go version -m` do not work on packed binaries, while
@@ -453,23 +460,28 @@ binaries; `ldd`/`go version -m` do not work on packed binaries, while
 ### One-shot real build + install (recommended)
 
 ```sh
-# builds voicegod + the core engine plugin (espeak-ng) with the real
-# backends, installs them under $PREFIX, and guarantees no stubs
+# builds voicegod + the voicego control CLI + the core engine plugin
+# (espeak-ng) with the real backends, installs them under $PREFIX, and
+# guarantees no stubs
 make install PREFIX=$HOME/.local
 
-# verify voicegod and the core plugin link their real libraries
+# verify voicegod, the pure-Go CLI and the core plugin link correctly
 make verify-ldd
 ```
 
 This installs:
 
-- `voicegod` → `$PREFIX/bin/`
+- `voicegod` and `voicego` (control/plugin CLI) → `$PREFIX/bin/`
 - `voicego-engine-espeak-ng` → `$PREFIX/libexec/voicego/`
+- core engine metadata → `$PREFIX/share/voicego/engines/espeak-ng/plugin.json`
 - example engine configs alongside the plugins
 
 Optional classic espeak, RHVoice and piper plugins are not installed by
-`make install`; build and install them per user with `make espeak-bundle` /
-`cmd/voicego-engine-espeak/install-linux.sh`, `make rhvoice-bundle` /
+`make install`. Classic espeak can be installed from a signed W6 plugin bundle
+with `make espeak-plugin-bundle` (or the released bundle) plus
+`voicego plugin install --file ... --trust-key ...`; the legacy
+`make espeak-bundle` / `cmd/voicego-engine-espeak/install-linux.sh` remains
+available. RHVoice and piper use `make rhvoice-bundle` /
 `cmd/voicego-engine-rhvoice/install-linux.sh` and `make piper-bundle` /
 `cmd/voicego-engine-piper/install-linux.sh` (see
 [`docs/INSTALL.md`](docs/INSTALL.md) §5).
@@ -478,8 +490,10 @@ Optional classic espeak, RHVoice and piper plugins are not installed by
 
 ```sh
 make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
+make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
-make espeak-bundle            # optional out-of-core classic espeak plugin bundle
+make espeak-plugin-bundle     # optional classic espeak W6 plugin bundle (+ sign/catalog)
+make espeak-bundle            # optional out-of-core classic espeak legacy bundle
 make rhvoice-bundle           # optional out-of-core RHVoice plugin bundle
 make piper-bundle             # optional out-of-core piper plugin bundle
 ```

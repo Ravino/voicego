@@ -14,14 +14,23 @@ For the implementer view see `docs/ENGINE_CONTRACT.md` + each plugin's
 config schema see `docs/CONFIG.md`.
 
 **Install and discovery.** Core release packages ship only `espeak-ng`:
-packaged builds install it under `/usr/libexec/voicego`, and the per-user
-tarball puts it under `~/.local/libexec/voicego`. The optional out-of-core
-classic espeak, RHVoice and piper plugins are built and installed per user by
-their bundle installers (`build_bundle.py` + `install-linux.sh`) into
-`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins` (with generated configs
-under `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/` and enabled stanzas
-appended to the user `voicego.toml`); the same per-user plugin directory
-holds `newfon`. `voicegod` searches the per-user directory
+packaged builds install it under `/usr/libexec/voicego` with its engine
+metadata under `/usr/share/voicego/engines/espeak-ng/plugin.json`, and the
+per-user tarball puts them under `~/.local/libexec/voicego` and
+`~/.local/share/voicego/engines/espeak-ng/plugin.json`. Core artifacts also
+ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
+examples. The optional out-of-core classic espeak plugin is published as a
+signed v2.7 plugin bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed
+per user with `voicego plugin install`, which verifies the manifest and
+Ed25519 signature, runs the runtime preflight, places the binary under
+`$XDG_DATA_HOME/voicego/plugins`, seeds
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml`, and writes a
+managed drop-in `engines.d/espeak.toml`. A root `[[engines.engine]]` stanza
+with the same name overrides the drop-in; the legacy
+`build_bundle.py` + `install-linux.sh` installers generate the config and
+append enabled stanzas to the user `voicego.toml` directly. The optional
+RHVoice and piper plugins keep that legacy per-user installer path; the same
+per-user plugin directory holds `newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
 `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
 `/usr/libexec/voicego`, in that order after an optional
@@ -251,8 +260,10 @@ stamps every `AudioChunk` with the currently-loaded handle's
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-espeak`
 - **Build tag:** `espeak_real` (default build links a stub for CI); build the
-  native bundle with `cmd/voicego-engine-espeak/build_bundle.py` (Make target
-  `espeak-bundle`, optional outside `make gate`)
+  signed v2.7 plugin bundle with `scripts/build_espeak_plugin_bundle.py` (Make
+  target `espeak-plugin-bundle`) or the legacy
+  `cmd/voicego-engine-espeak/build_bundle.py` (Make target `espeak-bundle`;
+  both optional outside `make gate`)
 - **Links:** `libespeak.so.1` (`apt install libespeak1`, data `espeak-data`;
   building the bundle needs `libespeak-dev`) — CLASSIC, NOT espeak-ng
 - **Source:** `cmd/voicego-engine-espeak/`, doc-comment `doc.go`
@@ -273,11 +284,16 @@ best-of-N reporting had masked. Not a plugin bug; the C library's price.
 ### Tier positioning — legacy compatibility, optional out-of-core plugin
 
 Not shipped in core release artifacts or configs: classic espeak is an
-optional out-of-core plugin installed per user with
-`cmd/voicego-engine-espeak/install-linux.sh`, which verifies the bundle,
-preflights `libespeak.so.1`, installs the plugin, generates the user config,
-and appends an enabled `espeak` stanza (backup/rollback; never controls
-services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
+optional out-of-core plugin. The release path is a signed v2.7 plugin bundle
+installed per user with `voicego plugin install`
+(`docs/INSTALL.md` §5), which verifies the manifest/signature and runtime
+preflight, installs the versioned plugin binary, seeds
+`~/.config/voicego/engines/espeak.toml`, and writes a managed drop-in
+`~/.config/voicego/engines.d/espeak.toml`. The legacy
+`cmd/voicego-engine-espeak/install-linux.sh` remains available: it verifies
+the legacy bundle, preflights `libespeak.so.1`, installs the plugin, generates
+the user config, and appends an enabled `espeak` stanza (backup/rollback;
+never controls services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
 both export the SAME 22 `espeak_*` C symbols; in one process the loader binds
 them all to whichever lib is first on the link line. v2 dissolves this by
 giving each engine its OWN process: **both plugins can coexist now**, and an

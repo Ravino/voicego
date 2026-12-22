@@ -7,7 +7,11 @@
 #
 # The core engine plugin (espeak-ng) is enabled here. Optional engines
 # (classic espeak, RHVoice, piper) are installed separately as per-user
-# plugins and, when present, can be enabled in a user config. An engine whose
+# plugins: classic espeak via its signed plugin bundle and
+# `voicego plugin install`, which writes a managed user drop-in under
+# $XDG_CONFIG_HOME/voicego/engines.d/; RHVoice/piper via their per-user
+# installers or user config stanzas. A root [[engines.engine]] entry overrides
+# a drop-in of the same name. An engine whose
 # plugin binary, runtime library, voice data or model directory is unavailable
 # is excluded with a WARN at startup (validate = "warn"); the daemon keeps
 # serving the remaining engines. Boot is fatal only if ZERO engines are available. If
@@ -150,8 +154,11 @@ config = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"
 
 # Optional out-of-core engines (classic espeak, RHVoice, piper) are installed
-# per user by their bundle installers, which append an enabled stanza with a
-# config path under ~/.config/voicego/engines/.
+# per user: classic espeak with `voicego plugin install` (managed drop-in in
+# $XDG_CONFIG_HOME/voicego/engines.d/ plus seeded config under
+# $XDG_CONFIG_HOME/voicego/engines/), RHVoice/piper with their per-user
+# installers or a user config stanza. A root [[engines.engine]] entry with the
+# same name overrides a drop-in (see examples/engines.d/espeak.toml).
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [[include.output]] — in-process sinks.

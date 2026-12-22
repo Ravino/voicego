@@ -4,6 +4,7 @@
 #
 # Input stage layout (built by scripts/build_release.sh):
 #   <stage>/usr/bin/voicegod
+#   <stage>/usr/bin/voicego                  (control/plugin CLI; staged by build_release.sh)
 #   <stage>/usr/bin/voicego-plugin           (optional here; required in release)
 #   <stage>/usr/libexec/voicego/voicego-engine-espeak-ng
 #     (the core engine; classic espeak, RHVoice and piper are optional
@@ -13,6 +14,8 @@
 # This script overlays the packaging assets before building:
 #   configs/release/*            -> <stage>/etc/voicego/
 #   packaging/rootfs/*           -> <stage>/
+#   packaging/metadata/espeak-ng/plugin.json
+#                                -> <stage>/usr/share/voicego/engines/espeak-ng/plugin.json
 #   docs/INSTALL.md, LICENSE     -> <stage>/usr/share/doc/voicego/
 #   docs/{PLUGIN_CONTRACT,PLUGIN_DEV,PLUGIN_SDK,ENGINE_CONTRACT,SPEC_V2}.md
 #                                -> <stage>/usr/share/doc/voicego/
@@ -191,6 +194,12 @@ copy_tree() {
 copy_tree "${ROOT}/configs/release" "${STAGE}/etc/voicego" 0644
 copy_tree "${ROOT}/packaging/rootfs" "${STAGE}" 0644
 
+# Core engine metadata (manifest schema 1) for plugin/daemon core lookup.
+[ -f "${ROOT}/packaging/metadata/espeak-ng/plugin.json" ] || \
+    die "missing core engine metadata: ${ROOT}/packaging/metadata/espeak-ng/plugin.json"
+install -D -m 0644 "${ROOT}/packaging/metadata/espeak-ng/plugin.json" \
+    "${STAGE}/usr/share/voicego/engines/espeak-ng/plugin.json"
+
 install -D -m 0644 "${ROOT}/docs/INSTALL.md" "${STAGE}/usr/share/doc/voicego/INSTALL.md"
 install -D -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/voicego/LICENSE"
 install -D -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/voicego/copyright"
@@ -229,6 +238,12 @@ find "${STAGE}/usr/share" -type f -exec chmod 0644 {} + 2>/dev/null || true
 find "${STAGE}/usr/lib/systemd/user" -type d -exec chmod 0755 {} + 2>/dev/null || true
 find "${STAGE}/usr/lib/systemd/user" -type f -exec chmod 0644 {} + 2>/dev/null || true
 chmod 0755 "${STAGE}/usr/bin/voicegod"
+if [ -f "${STAGE}/usr/bin/voicego" ]; then
+    [ -x "${STAGE}/usr/bin/voicego" ] || die "staged voicego CLI is not executable: ${STAGE}/usr/bin/voicego"
+    chmod 0755 "${STAGE}/usr/bin/voicego"
+else
+    warn "voicego CLI binary is not staged (scripts/build_release.sh stages usr/bin/voicego in release builds)"
+fi
 if [ -f "${STAGE}/usr/bin/voicego-plugin" ]; then
     if [ ! -x "${STAGE}/usr/bin/voicego-plugin" ]; then
         die "staged voicego-plugin is not executable: ${STAGE}/usr/bin/voicego-plugin"

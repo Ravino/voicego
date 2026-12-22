@@ -23,7 +23,7 @@ print_post_install() {
     Install engine/output runtime packages from optdepends as needed
     (for example espeak-ng, libpipewire, pipewire, wireplumber). Optional
     engines (classic espeak, RHVoice, piper) are installed separately as
-    per-user plugins.
+    per-user plugins (classic espeak: `voicego plugin install espeak`).
     Packages are not needed to run `voicegod -lint`; missing engine runtime
     libraries are warn-excluded at startup.
 EOF

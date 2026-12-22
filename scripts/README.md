@@ -92,12 +92,15 @@ must also acquire NO hard `libpipewire` DT_NEEDED. The core `espeak-ng` plugin
 links `libespeak-ng` and never classic `libespeak.so*`; the optional classic
 `espeak` plugin links `libespeak.so*` and never `libespeak-ng`, while optional
 out-of-core classic espeak, RHVoice and piper plugins are not part of this
-core check; their own bundle builders and tests cover them. In release-stage
-mode a staged `usr/bin/voicego-plugin` is also checked for no
+core check; their own bundle builders and tests cover them. The pure-Go
+`voicego` control/plugin CLI is checked for no TTS/audio/pipewire libraries
+both in build mode (`voicego-ldd`) and release-stage mode (`usr/bin/voicego`);
+in release-stage mode a staged `usr/bin/voicego-plugin` is also checked for no
 TTS/audio/pipewire libraries.
 
-`build_verify_ldd.sh` builds the two core `*-ldd` binaries under
-`$(VERIFY_BUILD)` (default `build/verify-ldd`) — `voicegod` and
+`build_verify_ldd.sh` builds `voicego-ldd` (`CGO_ENABLED=0 ./cmd/voicego`,
+unconditional, no native prerequisites) and the two core native `*-ldd`
+binaries under `$(VERIFY_BUILD)` (default `build/verify-ldd`) — `voicegod` and
 `voicego-engine-espeak-ng` — only when the target's native prerequisites pass
 `check_native_prereqs.sh`. `voicegod` is built with `VOICEGOD_TAGS` (default
 `alsa_real,jack_real,pipewire_real`) and therefore requires the combined
@@ -800,12 +803,15 @@ make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
 These scripts are for core release packaging (not the `/live-test` test
 daemon); they never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`,
 the running systemd user unit or the audio stack). All temporary output lives
-under `build/`. Core releases ship only espeak-ng; optional out-of-core
-classic espeak, RHVoice and piper plugins are built and tested separately via
-`cmd/voicego-engine-{espeak,rhvoice,piper}/build_bundle.py` and
-`install-linux.sh` (Make targets `espeak-bundle`, `espeak-install-test`,
-`rhvoice-bundle`, `rhvoice-install-test`, `piper-bundle`,
-`piper-install-test`).
+under `build/`. Core releases ship only espeak-ng. Classic espeak is an
+optional out-of-core plugin whose release path is a signed v2.7 plugin bundle
+built with `scripts/build_espeak_plugin_bundle.py` (Make target
+`espeak-plugin-bundle`); the legacy `build_bundle.py` + `install-linux.sh`
+installers remain available for classic espeak, RHVoice and piper (Make
+targets `espeak-bundle`, `espeak-install-test`, `rhvoice-bundle`,
+`rhvoice-install-test`, `piper-bundle`, `piper-install-test`). The classic
+W6 bundle is built/signed and published manually with an external Ed25519 key;
+the release workflow has no signing secret or bundle publication job.
 
 ### `build_release.sh`
 
@@ -824,12 +830,16 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
 - **Stage layout:** `build/release/voicego-<artifact-version>-linux-<arch>/`
   with `usr/bin/voicegod` (`-tags alsa_real,jack_real,pipewire_real`; no TTS
   libraries and no hard `libpipewire` DT_NEEDED — `libpipewire-0.3.so.0` is
-  dlopened at runtime), `usr/bin/voicego-plugin` (pure-Go developer CLI,
-  `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`),
+  dlopened at runtime), `usr/bin/voicego` (pure-Go control/plugin CLI,
+  `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`), `usr/bin/voicego-plugin`
+  (pure-Go developer CLI, `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`),
   `usr/libexec/voicego/voicego-engine-espeak-ng` (real tag; the core engine),
+  `usr/share/voicego/engines/espeak-ng/plugin.json` (core engine metadata,
+  staged from `packaging/metadata/espeak-ng/plugin.json`),
   `usr/share/doc/voicego/`
   (INSTALL/LICENSE/PLUGIN_CONTRACT.md/PLUGIN_DEV.md/PLUGIN_SDK.md/
-  ENGINE_CONTRACT.md/SPEC_V2.md + `examples/` source tree), and
+  ENGINE_CONTRACT.md/SPEC_V2.md + `examples/` source tree including
+  `examples/engines.d/espeak.toml`), and
   `usr/share/voicego/build-info.txt` (includes `voicegod_tags`,
   `voicego_plugin=1`, `engines_built`, `engines_skipped` and source-snapshot
   fields). Packaging then overlays `configs/release/` → `etc/voicego/`
@@ -837,9 +847,9 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   `output_module = "auto"`), `packaging/rootfs/`, licenses/Orca/systemd examples from
   `packaging/build_packages.sh` (when present) or a built-in fallback.
 - **Build flags:** `-trimpath -ldflags "-s -w -X
-  voicego/internal/server.versionOverride=<VERSION>"`; engines and
-  `voicego-plugin` always build with `-pgo=off` (`voicego-plugin` uses
-  `-s -w` and `CGO_ENABLED=0`). `voicegod` requires the `sinks` and `pipewire`
+  voicego/internal/server.versionOverride=<VERSION>"`; engines, `voicego`
+  CLI and `voicego-plugin` always build with `-pgo=off` (`voicego` and
+  `voicego-plugin` use `-s -w` and `CGO_ENABLED=0`). `voicegod` requires the `sinks` and `pipewire`
   prerequisites (`libasound2-dev`, `libjack-jackd2-dev`, `libsamplerate0-dev`,
   `libpipewire-0.3-dev`); a local `ALLOW_MISSING_ENGINES=1` dry-run may omit
   `pipewire_real` when its headers are absent (warned, recorded in
@@ -864,8 +874,8 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   module cache (`go mod download` while online, including
   `examples/external-engine`). The release workflow checksums and
   extracts/builds it via `release_check.sh` rather than recreating it.
-- **UPX (default on):** every staged executable (`voicegod`, `voicego-plugin`
-  and the core engine plugin) is packed with `upx --best --lzma` and
+- **UPX (default on):** every staged executable (`voicegod`, `voicego` CLI,
+  `voicego-plugin` and the core engine plugin) is packed with `upx --best --lzma` and
   verified with `upx -t`; UPX 4.2.4 shrinks these Go binaries to ~29% of their
   size. The tool parses an environment variable literally named `UPX` as
   options, so the script invokes upx with `env -u UPX` while keeping `UPX=0/1`
@@ -928,22 +938,34 @@ touching live paths or audio devices:
   files (`go.mod`, `cmd/*`, `packaging/` incl. `arch/PKGBUILD.in`,
   `voicego.install`, `build_arch_pkg.sh`, AUR `PKGBUILD`/`.install` with
   `bash -n` + placeholder/backup-list consistency against
-  `configs/release`, plugin docs, `examples/external-engine`), and when Go is
+  `configs/release`, plugin docs, `examples/external-engine`,
+  `packaging/metadata/espeak-ng/plugin.json`,
+  `examples/engines.d/espeak.toml`, the classic espeak config template and
+  `scripts/build_espeak_plugin_bundle.py`), validates the wrapper's
+  `classic_config_schema()` against the template active keys and the drop-in
+  with Python `-I`, and when Go is
   available an offline build (`GOPROXY=off`, warm module cache required) of
-  `go build ./...`, `voicegod`, `voicego-plugin`, the external example module
+  `go build ./...`, `voicegod`, `voicego`, `voicego` `--help`,
+  `voicego-plugin`, the external example module
   against the extracted snapshot, and `voicego-plugin check` defaults +
   `hello.toml` on that binary;
-- artifact safety/file list (voicegod, `voicego-plugin` developer CLI, the
+- artifact safety/file list (voicegod, `voicego` control/plugin CLI,
+  `voicego-plugin` developer CLI, core metadata
+  `share/voicego/engines/espeak-ng/plugin.json` matching the snapshot, the
   core engine plugin `espeak-ng`, packaged configs including
   `engines/espeak-ng.toml` and `outputs/pipewire.toml`, systemd
   units, docs/Orca add-on, plugin docs (`PLUGIN_*.md`, `ENGINE_CONTRACT.md`,
-  `SPEC_V2.md`) and `examples/` source tree, `build-info.txt`); tarballs must
+  `SPEC_V2.md`) and `examples/` source tree including
+  `examples/engines.d/espeak.toml` matching the snapshot, `build-info.txt`);
+  tarballs must
   carry executable `install.sh`, `INSTALL.md` and `LICENSE`; `.deb` control
   must have Maintainer/Description/Depends and a conffiles list matching the
   `etc/voicego` payload; a `source_snapshot_dirty=1` build-info fails release
   checks and warns in dry-run mode;
-- `voicegod -version` (runtime version + embedded `debug.ReadBuildInfo` on a
-  packed binary) against `build-info.txt`, and `voicego-plugin --help`;
+- `voicego version`, `voicego --help`, `voicego --json version` against the
+  version, `voicegod -version` (runtime version + embedded
+  `debug.ReadBuildInfo` on a packed binary) against `build-info.txt`, and
+  `voicego-plugin --help`;
 - when a Go toolchain is available, the packaged `examples/external-engine`
   source must match the source snapshot and is built offline with its
   `replace voicego` pointed at the extracted snapshot (or this checkout for a
@@ -953,11 +975,12 @@ touching live paths or audio devices:
   (path/config/unit rewrites, plugin/docs/examples install, idempotent
   reinstall, installed `-lint`, uninstall keeps config/removes plugin,
   `--purge-config` removes config);
-- UPX packing (`upx -t` for voicegod, `voicego-plugin` and engine binaries)
-  when the artifact was built with `UPX=1`;
+- UPX packing (`upx -t` for voicegod, `voicego`, `voicego-plugin` and engine
+  binaries) when the artifact was built with `UPX=1`;
 - the linkage invariant via `verify_ldd.sh` stage mode, decompressing UPX
-  copies and asserting no hard `libpipewire` in voicegod/voicego-plugin and
-  that each core engine links only its own TTS library;
+  copies and asserting no TTS/audio/pipewire libraries in
+  voicego/voicego-plugin and that each core engine links only its own TTS
+  library;
 - `voicegod -lint` with the packaged config rewritten into the scratch prefix;
 - an isolated daemon start with the packaged config switched to the `null`
   sink and a private socket, followed by an SSIP probe (`HELLO`,
@@ -988,7 +1011,7 @@ options.
 ### `verify_ldd.sh` release stage and UPX mode
 
 Besides the legacy `VERIFY_BUILD` layout, `VERIFY_STAGE_ROOT=<stage>` checks
-`usr/bin/voicegod` and the core engine plugin
+`usr/bin/voicegod`, `usr/bin/voicego` and the core engine plugin
 `usr/libexec/voicego/voicego-engine-espeak-ng` in a release stage, plus
 `usr/bin/voicego-plugin` when present (no TTS/audio/pipewire libraries).
 Optional out-of-core classic espeak, RHVoice and piper plugins are not part of
@@ -1011,7 +1034,9 @@ floor. Installs only the core native build prerequisites: `pkg-config`,
 `libsamplerate0-dev` and `libpipewire-0.3-dev` (headers only for the dlopened
 `pipewire_real` sink; no hard `libpipewire` DT_NEEDED). Optional out-of-core
 classic espeak, RHVoice and piper plugins are not built or packaged by this
-workflow. UPX 4.2.4 is
+workflow: classic espeak's signed W6 bundle is built/signed and published
+manually with an external key (`docs/INSTALL.md` §5); no signing secret or
+bundle job is wired in CI. UPX 4.2.4 is
 downloaded from the official release tarball and verified by SHA-256; the
 workflow also checks `upx --version` case-insensitively for the exact `4.2.4`
 token (`upx 4.2.4` is lowercase on UPX 4.x), invoked with `env -u UPX`. This
@@ -1021,13 +1046,15 @@ The workflow sets `TEST_TMP_ROOT`/`VOICEGO_TEST_TMP_ROOT` to `/tmp/vg` and
 `RELEASE_CHECK_ROOT` to `/tmp/vg/rc` for short AF_UNIX socket paths.
 `scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) requires a
 clean working tree, builds voicegod with
-`alsa_real,jack_real,pipewire_real`, the core real engine `espeak-ng` and
-`voicego-plugin`, stages developer docs/examples, verifies the
+`alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` CLI, the core real
+engine `espeak-ng` with metadata, and `voicego-plugin`, stages developer
+docs/examples including `examples/engines.d/espeak.toml`, verifies the
 linkage invariant on the pre-UPX stage, UPX-packs every executable, creates
 the tracked source snapshot `voicego-<artifact_version>-src.tar.gz`, and
 calls `packaging/build_packages.sh`; the workflow generates a CycloneDX SBOM
 via `scripts/gen_sbom.sh`, verifies the source snapshot checksum, verifies
-the release stage carries `voicego-plugin`/plugin docs/examples and
+the release stage carries `voicego` CLI, core metadata,
+`voicego-plugin`/plugin docs/examples (`examples/engines.d/espeak.toml`) and
 `pipewire.toml`, verifies the tarball, .deb and source snapshot with
 `scripts/release_check.sh` (extract + offline build against the warm Go module
 cache), uploads workflow artifacts, and publishes a GitHub Release with

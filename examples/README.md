@@ -5,11 +5,14 @@ that speak gRPC over hashicorp/go-plugin. The normative contract is
 [`docs/PLUGIN_CONTRACT.md`](../docs/PLUGIN_CONTRACT.md); the developer guide
 is [`docs/PLUGIN_DEV.md`](../docs/PLUGIN_DEV.md).
 
-Release artifacts ship these examples and the plugin docs under
-`/usr/share/doc/voicego/` (`examples/`, `PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`,
-`PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`), install the
-`voicego-plugin` CLI as `/usr/bin/voicego-plugin` (tarball:
-`$PREFIX/bin/voicego-plugin`), and attach the source snapshot
+Release artifacts ship these examples (including `engines.d/espeak.toml`) and
+the plugin docs under `/usr/share/doc/voicego/` (`examples/`,
+`PLUGIN_CONTRACT.md`, `PLUGIN_DEV.md`, `PLUGIN_SDK.md`, `ENGINE_CONTRACT.md`,
+`SPEC_V2.md`), install the `voicego` control/plugin CLI as
+`/usr/bin/voicego` and the `voicego-plugin` developer CLI as
+`/usr/bin/voicego-plugin` (tarball: `$PREFIX/bin/`), ship the core
+`espeak-ng` metadata as `/usr/share/voicego/engines/espeak-ng/plugin.json`,
+and attach the source snapshot
 `voicego-<artifact_version>-src.tar.gz` for offline builds against the local
 `voicego` module. The snapshot contains no vendored Go modules, so
 `GOPROXY=off` builds still need a warm Go module cache (`go mod download`
@@ -99,6 +102,14 @@ capped at 4096 bytes; rotation is host-side).
    validate = "warn"     # "strict" fails boot on a broken eager engine
    # config = "/etc/voicego/engines/<name>.toml"
    ```
+   Alternatively, a packaged W6 plugin bundle (manifest plus signed archive)
+   can be installed with `voicego plugin install --file <bundle.tar.gz>
+   --trust-key <key-file>`, which validates the manifest/files/preflight and
+   writes a managed user drop-in under `$XDG_CONFIG_HOME/voicego/engines.d/`
+   plus a seeded config under `$XDG_CONFIG_HOME/voicego/engines/`. A root
+   `[[engines.engine]]` entry with the same name overrides the drop-in. See
+   `engines.d/espeak.toml` for the classic espeak drop-in shape; local
+   unsigned testing uses `--allow-unsigned` (never for release artifacts).
 5. Run `voicegod --lint -config ...`, restart voicegod, and verify with
    `LIST OUTPUT_MODULES` / `spd-say` or the test harness.
 

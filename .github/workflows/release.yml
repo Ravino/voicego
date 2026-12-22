@@ -11,9 +11,16 @@
 # ubuntu-22.04 is on the older end. If it is retired, move this job to an
 # ubuntu:22.04 container on ubuntu-latest (preserving glibc 2.35) or accept
 # ubuntu-24.04/glibc 2.39 and update the package dependency floor.
-# Core release ships only the core espeak-ng engine plugin. Optional
-# out-of-core per-user plugins (classic espeak, RHVoice, piper) are built
-# separately; they are not compiled or packaged by this workflow.
+# Core release ships only the core espeak-ng engine plugin plus its core
+# metadata (packaging/metadata/espeak-ng/plugin.json -> usr/share/voicego/
+# engines/espeak-ng/plugin.json). Optional out-of-core per-user plugins
+# (classic espeak, RHVoice, piper) are built separately; they are not compiled
+# or packaged by this workflow. The classic espeak W6 plugin bundle
+# (espeak-<version>-linux-<arch>.tar.gz) is built/signed locally with
+# scripts/build_espeak_plugin_bundle.py from the legacy build_bundle.py output
+# and published to the plugin-catalog release; it requires the project
+# ed25519 signing key held outside the repository (runbook in
+# docs/INSTALL.md), so no release job or secret is wired here yet.
 #
 # Build/probe steps:
 #   - Go 1.26.12 (keep in sync with go.mod toolchain);
@@ -25,14 +32,17 @@
 #     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4);
 #   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real,
 #     pipewire_real; libpipewire is dlopened, no hard DT_NEEDED) + the core
-#     real espeak-ng engine plugin + the pure-Go voicego-plugin developer CLI, stages
-#     developer docs/examples, verifies the linkage invariant, creates the
-#     tracked source snapshot voicego-<artifact_version>-src.tar.gz, UPX-packs
-#     every executable, and calls packaging/build_packages.sh for the .deb +
-#     .tar.gz + SHA256SUMS;
+#     real espeak-ng engine plugin + the pure-Go CGO-disabled voicego
+#     control/plugin CLI + the pure-Go voicego-plugin developer CLI, stages
+#     developer docs/examples and the core espeak-ng plugin.json metadata,
+#     verifies the linkage invariant (voicegod and voicego link no TTS/audio
+#     libs), creates the tracked source snapshot
+#     voicego-<artifact_version>-src.tar.gz, UPX-packs every executable, and
+#     calls packaging/build_packages.sh for the .deb + .tar.gz + SHA256SUMS;
 #   - scripts/gen_sbom.sh writes a deterministic CycloneDX SBOM;
 #   - scripts/release_check.sh verifies all artifacts (tarball, .deb and the
 #     source snapshot) in an isolated prefix (package layout/units/docs,
+#     voicego CLI version/help/JSON output and core metadata schema/lint,
 #     tarball install.sh smoke, lint, linkage, UPX, debug.ReadBuildInfo
 #     version, isolated null-sink daemon + SSIP probe, checksums, and source
 #     snapshot extraction/offline build against a warm module cache);
@@ -230,19 +240,22 @@ jobs:
           set -euo pipefail
           stage="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64"
           missing=()
+          [ -x "${stage}/usr/bin/voicego" ] || missing+=("usr/bin/voicego")
           [ -x "${stage}/usr/bin/voicego-plugin" ] || missing+=("usr/bin/voicego-plugin")
+          [ -f "${stage}/usr/share/voicego/engines/espeak-ng/plugin.json" ] || missing+=("usr/share/voicego/engines/espeak-ng/plugin.json")
           for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
             [ -f "${stage}/usr/share/doc/voicego/${doc}" ] || missing+=("usr/share/doc/voicego/${doc}")
           done
           [ -f "${stage}/usr/share/doc/voicego/examples/README.md" ] || missing+=("usr/share/doc/voicego/examples/README.md")
+          [ -f "${stage}/usr/share/doc/voicego/examples/engines.d/espeak.toml" ] || missing+=("usr/share/doc/voicego/examples/engines.d/espeak.toml")
           [ -f "${stage}/usr/share/doc/voicego/examples/external-engine/go.mod" ] || missing+=("usr/share/doc/voicego/examples/external-engine/go.mod")
           [ -f "${stage}/etc/voicego/outputs/pipewire.toml" ] || missing+=("etc/voicego/outputs/pipewire.toml")
           if [ "${#missing[@]}" -gt 0 ]; then
-            echo "release stage is missing developer/pipewire artifacts: ${missing[*]}" >&2
-            echo "scripts/build_release.sh must build/stage cmd/voicego-plugin as usr/bin/voicego-plugin" >&2
+            echo "release stage is missing developer/CLI/core-metadata/pipewire artifacts: ${missing[*]}" >&2
+            echo "scripts/build_release.sh must build/stage cmd/voicego as usr/bin/voicego, cmd/voicego-plugin as usr/bin/voicego-plugin, packaging/metadata/espeak-ng/plugin.json as usr/share/voicego/engines/espeak-ng/plugin.json, and examples/ (including examples/engines.d/espeak.toml) as usr/share/doc/voicego/examples" >&2
             exit 1
           fi
-          echo "ok: release stage carries voicego-plugin, plugin docs and example sources"
+          echo "ok: release stage carries voicego, voicego-plugin, core espeak-ng metadata, plugin docs and example sources (including examples/engines.d)"
 
       - name: Verify release artifacts in isolated prefix
         env:
@@ -294,6 +307,8 @@ jobs:
             echo "- \`voicego-${ARTIFACT_VERSION}-src.tar.gz\` — tracked source snapshot for building external plugins"
             echo "- \`voicego-${ARTIFACT_VERSION}.sbom.cdx.json\` — CycloneDX 1.5 SBOM"
             echo "- \`SHA256SUMS\` / \`*.sha256\` — checksums"
+            echo
+            echo "Core artifacts ship \`voicegod\`, \`voicego\` (control/plugin CLI), \`voicego-plugin\`, and the core \`espeak-ng\` engine plugin with its metadata. Optional out-of-core plugins (classic espeak, RHVoice, piper) are not included; see \`docs/INSTALL.md\` §5 for per-user installation and the classic espeak plugin-bundle signing/publication runbook."
             echo
             echo "### Changes"
             echo

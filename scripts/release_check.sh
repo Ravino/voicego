@@ -7,10 +7,11 @@
 # UNIX socket.
 #
 # Checks per artifact (.tar.gz, .deb, or a stage directory):
-#   - unpack and verify the staged file list (voicegod + voicego-plugin
-#     developer CLI + core engine plugin espeak-ng + packaged configs
-#     incl. outputs/pipewire.toml + systemd units + docs/orca + plugin docs
-#     and example sources + build-info.txt); tarballs must also carry
+#   - unpack and verify the staged file list (voicegod + voicego control/plugin
+#     CLI + voicego-plugin developer CLI + core engine plugin espeak-ng + core
+#     engine metadata share/voicego/engines/espeak-ng/plugin.json + packaged
+#     configs incl. outputs/pipewire.toml + systemd units + docs/orca + plugin
+#     docs and example sources + build-info.txt); tarballs must also carry
 #     install.sh/INSTALL.md/LICENSE and .debs must have a consistent
 #     control/conffiles set;
 #   - source snapshot voicego-<version>-src.tar.gz: required next to release
@@ -18,26 +19,34 @@
 #     dir, checked for safe single-prefix archive paths and required source
 #     files (go.mod, packaging/arch PKGBUILD.in + AUR template + install
 #     scripts with bash -n and placeholder/backup consistency, configs/release,
-#     examples/external-engine, plugin docs), and (when Go is available) built
-#     offline with GOPROXY=off: voicegod + voicego-plugin, the external
-#     example module against the extracted snapshot, and `voicego-plugin
-#     check` on it. Offline builds need a warm Go module cache (the snapshot
-#     has no vendored modules);
+#     packaging/metadata/espeak-ng/plugin.json, examples/external-engine,
+#     examples/engines.d/espeak.toml, plugin docs, classic espeak template and
+#     the classic plugin bundle wrapper scripts/build_espeak_plugin_bundle.py
+#     with a syntax/schema/template cross-check), and (when Go is available)
+#     built offline with GOPROXY=off: voicegod + voicego CLI + voicego-plugin,
+#     the external example module against the extracted snapshot, and
+#     `voicego-plugin check` on it. Offline builds need a warm Go module cache
+#     (the snapshot has no vendored modules);
 #   - `voicegod -version` (runtime version + embedded debug.ReadBuildInfo on
-#     the possibly UPX-packed binary), `voicego-plugin --help`, and (when Go is
-#     available) an offline build of the packaged examples/external-engine
-#     source against the extracted source snapshot (or this checkout when no
-#     snapshot is available for a stage dir / RELEASE_CHECK_SOURCE=0) +
-#     packaged `voicego-plugin check` (defaults and hello.toml); packaged
-#     examples must match the source snapshot;
-#   - UPX check (`upx -t` for voicegod, voicego-plugin and every engine
-#     executable when built with UPX=1);
+#     the possibly UPX-packed binary), `voicego version` / `--help` /
+#     `--json version`, `voicego-plugin --help`, validation of the packaged
+#     core engine metadata (schema 1, engine espeak-ng, config_schema covers the
+#     active espeak-ng template keys), and (when Go is available) an offline
+#     build of the packaged examples/external-engine source against the
+#     extracted source snapshot (or this checkout when no snapshot is
+#     available for a stage dir / RELEASE_CHECK_SOURCE=0) + packaged
+#     `voicego-plugin check` (defaults and hello.toml); packaged examples and
+#     core metadata must match the source snapshot;
+#   - UPX check (`upx -t` for voicegod, the voicego CLI, voicego-plugin and
+#     every engine executable when built with UPX=1);
 #   - linkage invariant via scripts/verify_ldd.sh stage mode (UPX binaries are
-#     decompressed to a scratch copy for ldd; no hard libpipewire in voicegod
-#     or voicego-plugin; the core engine links only its own TTS library);
+#     decompressed to a scratch copy for ldd; no hard libpipewire/TTS libs in
+#     voicegod, voicego CLI or voicego-plugin; the core engine links only its
+#     own TTS library);
 #   - for tarballs: a per-user install.sh smoke test into a scratch prefix
-#     (path rewrite, units, plugin/docs/config install, idempotent reinstall,
-#     installed -lint, uninstall, --purge-config);
+#     (path rewrite, units, CLI/metadata/plugin/docs/config install, CLI
+#     version, idempotent reinstall, installed -lint, uninstall,
+#     --purge-config);
 #   - packaged config copied/rewritten into the isolated prefix and run through
 #     `voicegod -lint` (no audio, no socket bind);
 #   - isolated daemon start with the packaged config switched to the null sink
@@ -409,12 +418,14 @@ ensure_source_snapshot() {
     local rel missing=()
     for rel in \
         go.mod go.sum LICENSE \
-        cmd/voicegod/main.go cmd/voicego-plugin/main.go \
+        cmd/voicegod/main.go cmd/voicego/main.go cmd/voicego-plugin/main.go \
         cmd/voicego-engine-espeak/main.go \
+        cmd/voicego-engine-espeak/espeak.example.toml \
         cmd/voicego-engine-espeak-ng/main.go \
         cmd/voicego-engine-rhvoice/main.go \
         cmd/voicego-engine-piper/main.go \
         examples/README.md \
+        examples/engines.d/espeak.toml \
         examples/external-engine/go.mod \
         examples/external-engine/go.sum \
         examples/external-engine/main.go \
@@ -424,6 +435,7 @@ ensure_source_snapshot() {
         packaging/README.md \
         packaging/build_packages.sh \
         packaging/install.sh \
+        packaging/metadata/espeak-ng/plugin.json \
         packaging/deb/DEBIAN/control.in \
         packaging/deb/DEBIAN/postinst \
         packaging/rootfs/usr/lib/systemd/user/voicegod.service \
@@ -434,6 +446,7 @@ ensure_source_snapshot() {
         packaging/arch/README.md \
         packaging/arch/aur/voicego-bin/PKGBUILD \
         packaging/arch/aur/voicego-bin/voicego-bin.install \
+        configs/engines/espeak.toml \
         configs/release/voicego.toml \
         configs/release/engines/espeak-ng.toml \
         configs/release/outputs/alsa.toml \
@@ -443,7 +456,9 @@ ensure_source_snapshot() {
         docs/INSTALL.md docs/PLUGIN_CONTRACT.md docs/PLUGIN_DEV.md \
         docs/PLUGIN_SDK.md docs/ENGINE_CONTRACT.md docs/SPEC_V2.md \
         scripts/release_check.sh scripts/build_release.sh \
-        scripts/verify_ldd.sh scripts/plugin_contract_check.sh \
+        scripts/verify_ldd.sh scripts/build_verify_ldd.sh \
+        scripts/plugin_contract_check.sh \
+        scripts/build_espeak_plugin_bundle.py \
         contrib/orca/README.md; do
         [ -f "${snap_root}/${rel}" ] || missing+=("${rel}")
     done
@@ -452,7 +467,8 @@ ensure_source_snapshot() {
     fi
     local exe
     for exe in scripts/release_check.sh scripts/build_release.sh \
-        scripts/verify_ldd.sh packaging/arch/build_arch_pkg.sh \
+        scripts/verify_ldd.sh scripts/build_verify_ldd.sh \
+        packaging/arch/build_arch_pkg.sh \
         packaging/build_packages.sh packaging/install.sh; do
         [ -x "${snap_root}/${exe}" ] || die "source snapshot file is not executable: ${exe}"
     done
@@ -490,10 +506,68 @@ ensure_source_snapshot() {
         packaging/build_packages.sh \
         packaging/install.sh \
         scripts/release_check.sh \
-        scripts/build_release.sh; do
+        scripts/build_release.sh \
+        scripts/verify_ldd.sh \
+        scripts/build_verify_ldd.sh; do
         bash -n "${snap_root}/${sh_file}" || \
             die "source snapshot shell syntax error: ${sh_file}"
     done
+    command -v python3 >/dev/null 2>&1 || \
+        die "python3 not found (needed to validate the classic espeak bundle wrapper)"
+    if ! python3 -I - \
+        "${snap_root}/scripts/build_espeak_plugin_bundle.py" \
+        "${snap_root}/cmd/voicego-engine-espeak/espeak.example.toml" \
+        "${snap_root}/configs/engines/espeak.toml" \
+        "${snap_root}/examples/engines.d/espeak.toml" <<'PY'
+import importlib.util, pathlib, re, sys, tomllib
+
+sys.dont_write_bytecode = True
+wrapper_path, tpl_path, cfg_path, dropin_path = map(pathlib.Path, sys.argv[1:5])
+spec = importlib.util.spec_from_file_location("espeak_w6_bundle_release_check", wrapper_path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"cannot load classic bundle wrapper: {wrapper_path}")
+wrapper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wrapper)
+schema = wrapper.classic_config_schema()
+if schema.get("schema") != 1:
+    raise SystemExit(f"classic config schema={schema.get('schema')!r}, want 1")
+fields = {f.get("key"): f for f in schema.get("fields", [])}
+if len(fields) != len(schema.get("fields", [])) or "" in fields:
+    raise SystemExit("classic config schema has duplicate or empty field keys")
+tpl_bytes = tpl_path.read_bytes()
+if tpl_bytes != cfg_path.read_bytes():
+    raise SystemExit("cmd/voicego-engine-espeak/espeak.example.toml and configs/engines/espeak.toml differ")
+active = tomllib.loads(tpl_bytes.decode("utf-8"))
+if set(active) - set(fields):
+    raise SystemExit(f"classic template active keys not in schema: {sorted(set(active) - set(fields))}")
+commented = set()
+for line in tpl_bytes.decode("utf-8").splitlines():
+    m = re.match(r"^#\s*([a-z_][a-z0-9_]*)\s*=", line.strip())
+    if m:
+        commented.add(m.group(1))
+missing = sorted(set(fields) - (set(active) | commented))
+if missing:
+    raise SystemExit(f"classic template does not document schema keys: {missing}")
+dropin = tomllib.loads(dropin_path.read_text(encoding="utf-8"))
+if set(dropin) != {"engines"} or set(dropin["engines"]) != {"engine"}:
+    raise SystemExit("examples/engines.d/espeak.toml must contain only one [[engines.engine]] table")
+entries = dropin["engines"]["engine"]
+if not isinstance(entries, list) or len(entries) != 1:
+    raise SystemExit("examples/engines.d/espeak.toml must contain exactly one [[engines.engine]] block")
+want = {
+    "name": "espeak",
+    "enabled": True,
+    "load": "eager",
+    "config": "$HOME/.config/voicego/engines/espeak.toml",
+    "validate": "warn",
+}
+if entries[0] != want:
+    raise SystemExit(f"examples/engines.d/espeak.toml entry={entries[0]!r}, want {want!r}")
+print(f"ok:   classic espeak wrapper/template/drop-in: schema fields={len(fields)}")
+PY
+    then
+        die "source snapshot classic espeak wrapper/template validation failed"
+    fi
     local aur_backup release_conf
     aur_backup="$(sed -n '/^backup=(/,/^)/p' "${aur_pkgbuild}" | \
         sed -n "s/^[[:space:]]*'\(etc\/voicego\/[^']*\)'.*/\1/p" | LC_ALL=C sort)"
@@ -525,6 +599,11 @@ ensure_source_snapshot() {
                 build -pgo=off -o "${build_bin}/voicego-plugin" ./cmd/voicego-plugin); then
             die "source snapshot voicego-plugin build failed"
         fi
+        if ! (cd "${snap_root}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
+                build -pgo=off -ldflags "-X main.version=snapshot" \
+                -o "${build_bin}/voicego" ./cmd/voicego); then
+            die "source snapshot voicego CLI build failed"
+        fi
         local ex_src="${snap_root}/examples/external-engine"
         if ! (cd "${ex_src}" && timeout 300 "${go_env[@]}" "${go_cmd}" \
                 build -pgo=off -mod=readonly -o "${build_bin}/voicego-engine-hello" .); then
@@ -540,6 +619,19 @@ ensure_source_snapshot() {
         if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego-plugin" --help >/dev/null 2>&1; then
             die "source snapshot voicego-plugin --help failed"
         fi
+        local snap_cli_ver
+        if ! snap_cli_ver="$(timeout 60 "${check_env[@]}" "${build_bin}/voicego" version 2>&1)"; then
+            die "source snapshot voicego version failed: ${snap_cli_ver}"
+        fi
+        [ "${snap_cli_ver}" = "voicego snapshot" ] || \
+            die "source snapshot voicego version output '${snap_cli_ver}' != 'voicego snapshot'"
+        if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego" --help >/dev/null 2>&1; then
+            die "source snapshot voicego --help failed"
+        fi
+        if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego" --json version 2>&1 | \
+                grep -q '"version":"snapshot"'; then
+            die "source snapshot voicego --json version failed"
+        fi
         if ! timeout 60 "${check_env[@]}" "${build_bin}/voicego-plugin" \
                 check "${build_bin}/voicego-engine-hello" >/dev/null 2>&1; then
             die "source snapshot voicego-plugin check failed on the external example"
@@ -549,7 +641,7 @@ ensure_source_snapshot() {
                 --config "${ex_src}/hello.toml" >/dev/null 2>&1; then
             die "source snapshot voicego-plugin check --config hello.toml failed"
         fi
-        echo "ok:   source snapshot builds offline in isolated dir (go build ./..., voicegod, voicego-plugin, external example + check)"
+        echo "ok:   source snapshot builds offline in isolated dir (go build ./..., voicegod, voicego CLI, voicego-plugin, external example + check)"
     else
         echo "SKIP: source snapshot offline build (go toolchain unavailable)"
     fi
@@ -634,14 +726,19 @@ check_one() {
     local voicegod="${root}/usr/bin/voicegod"
     [ -f "${voicegod}" ] || die "missing usr/bin/voicegod"
     [ -x "${voicegod}" ] || die "usr/bin/voicegod is not executable"
+    local voicego_cli="${root}/usr/bin/voicego"
+    [ -f "${voicego_cli}" ] || die "missing usr/bin/voicego (control/plugin CLI)"
+    [ -x "${voicego_cli}" ] || die "usr/bin/voicego is not executable"
     local voicego_plugin="${root}/usr/bin/voicego-plugin"
     [ -f "${voicego_plugin}" ] || die "missing usr/bin/voicego-plugin (developer CLI)"
     [ -x "${voicego_plugin}" ] || die "usr/bin/voicego-plugin is not executable"
+    local core_metadata="${root}/usr/share/voicego/engines/espeak-ng/plugin.json"
+    [ -f "${core_metadata}" ] || die "missing usr/share/voicego/engines/espeak-ng/plugin.json (core engine metadata)"
 
     # --- build-info / versions ----------------------------------------------
     local info_file="${root}/usr/share/voicego/build-info.txt"
     [ -f "${info_file}" ] || die "missing usr/share/voicego/build-info.txt"
-    local info_version="" info_upx="" info_built="" info_skipped="" info_src_dirty=""
+    local info_version="" info_upx="" info_built="" info_skipped="" info_src_dirty="" info_voicego=""
     while IFS='=' read -r k v; do
         case "${k}" in
             version) info_version="${v}" ;;
@@ -649,9 +746,12 @@ check_one() {
             engines_built) info_built="${v}" ;;
             engines_skipped) info_skipped="${v}" ;;
             source_snapshot_dirty) info_src_dirty="${v}" ;;
+            voicego) info_voicego="${v}" ;;
         esac
     done < "${info_file}"
-    echo "ok:   build-info: version=${info_version:-<empty>} upx=${info_upx:-<empty>} built=${info_built:-<empty>} skipped=${info_skipped:-<none>}"
+    echo "ok:   build-info: version=${info_version:-<empty>} upx=${info_upx:-<empty>} built=${info_built:-<empty>} skipped=${info_skipped:-<none>} voicego=${info_voicego:-<empty>}"
+    [ "${info_voicego}" = "1" ] || \
+        die "build-info does not record voicego=1 (staged artifact predates the voicego control CLI)"
     if [ "${info_src_dirty:-0}" = "1" ]; then
         if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
             echo "WARN: artifact was built from a dirty working tree (source_snapshot_dirty=1; local dry-run snapshot, not a release commit)"
@@ -697,6 +797,69 @@ check_one() {
     fi
     echo "ok:   version: ${actual_version} (Go build info readable on the release binary)"
 
+    # --- voicego control/plugin CLI smoke ------------------------------------
+    local cli_env=(env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES
+        -u WATCHDOG_USEC -u WATCHDOG_PID HOME="${work}/home" TMPDIR="${work}/tmp")
+    local cli_ver_out cli_version actual_cli_version
+    if ! cli_ver_out="$(timeout 60 "${cli_env[@]}" "${voicego_cli}" version 2>&1)"; then
+        die "voicego version failed: ${cli_ver_out}"
+    fi
+    actual_cli_version="${cli_ver_out#voicego }"
+    [ "${cli_ver_out}" = "voicego ${actual_cli_version}" ] || \
+        die "unexpected voicego version output: ${cli_ver_out}"
+    [ -n "${actual_cli_version}" ] || die "voicego version produced no version: ${cli_ver_out}"
+    if [ -n "${info_version}" ] && [ "${actual_cli_version}" != "${info_version}" ]; then
+        die "voicego CLI version mismatch: binary reports ${actual_cli_version}, build-info says ${info_version}"
+    fi
+    if ! timeout 60 "${cli_env[@]}" "${voicego_cli}" --help 2>&1 | grep -q 'Usage: voicego'; then
+        die "voicego --help output missing usage text"
+    fi
+    if ! timeout 60 "${cli_env[@]}" "${voicego_cli}" --json version 2>&1 | \
+            grep -qF "{\"version\":\"${actual_cli_version}\"}"; then
+        die "voicego --json version did not report ${actual_cli_version}"
+    fi
+    echo "ok:   voicego CLI: version ${actual_cli_version} (--help and --json version work)"
+
+    # --- core engine metadata ------------------------------------------------
+    command -v python3 >/dev/null 2>&1 || die "python3 not found (needed to validate core engine metadata)"
+    if ! python3 - "${core_metadata}" "${root}/etc/voicego/engines/espeak-ng.toml" <<'PY'
+import json, re, sys
+meta_path, cfg_path = sys.argv[1], sys.argv[2]
+with open(meta_path, "r", encoding="utf-8") as f:
+    meta = json.load(f)
+if meta.get("schema_version") != 1:
+    raise SystemExit(f"core metadata schema_version={meta.get('schema_version')!r}, want 1")
+if meta.get("engine") != "espeak-ng":
+    raise SystemExit(f"core metadata engine={meta.get('engine')!r}, want espeak-ng")
+if not meta.get("plugin_version"):
+    raise SystemExit("core metadata missing plugin_version")
+schema = meta.get("config_schema") or {}
+if schema.get("schema") != 1:
+    raise SystemExit(f"core metadata config_schema.schema={schema.get('schema')!r}, want 1")
+fields = {f.get("key") for f in schema.get("fields", [])}
+if not fields or "" in fields:
+    raise SystemExit("core metadata config_schema fields are empty or lack keys")
+active, commented = set(), set()
+with open(cfg_path, "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        m = re.match(r"^([a-z_][a-z0-9_]*)\s*=", s)
+        if m:
+            active.add(m.group(1))
+            continue
+        m = re.match(r"^#\s*([a-z_][a-z0-9_]*)\s*=", s)
+        if m:
+            commented.add(m.group(1))
+missing = sorted((active | commented) - fields)
+if missing:
+    raise SystemExit(f"config_schema missing espeak-ng config keys: {missing}")
+print(f"ok:   core metadata: engine=espeak-ng schema=1 config_schema fields={len(fields)}")
+PY
+    then
+        die "packaged core engine metadata validation failed"
+    fi
+    echo "ok:   packaged core engine metadata matches espeak-ng config templates"
+
     # --- developer CLI smoke --------------------------------------------------
     local plugin_out
     if ! plugin_out="$(env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES \
@@ -740,6 +903,7 @@ check_one() {
         etc/voicego/outputs/pipewire.toml \
         usr/lib/systemd/user/voicegod.service \
         usr/lib/systemd/user/voicegod.socket \
+        usr/share/voicego/engines/espeak-ng/plugin.json \
         usr/share/doc/voicego/INSTALL.md \
         usr/share/doc/voicego/LICENSE \
         usr/share/doc/voicego/PLUGIN_CONTRACT.md \
@@ -748,6 +912,7 @@ check_one() {
         usr/share/doc/voicego/ENGINE_CONTRACT.md \
         usr/share/doc/voicego/SPEC_V2.md \
         usr/share/doc/voicego/examples/README.md \
+        usr/share/doc/voicego/examples/engines.d/espeak.toml \
         usr/share/doc/voicego/examples/external-engine/go.mod \
         usr/share/doc/voicego/examples/external-engine/main.go \
         usr/share/doc/voicego/examples/external-engine/hello.toml \
@@ -761,13 +926,21 @@ check_one() {
     grep -qxF 'ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml' \
         "${root}/usr/lib/systemd/user/voicegod.service" || \
         die "packaged voicegod.service ExecStart does not match the /usr + /etc/voicego layout"
+    if [ -n "${snap_root}" ]; then
+        cmp -s "${snap_root}/packaging/metadata/espeak-ng/plugin.json" "${core_metadata}" || \
+            die "packaged core engine metadata differs from the source snapshot"
+        if ! diff -r -- "${snap_root}/examples/engines.d" \
+                "${root}/usr/share/doc/voicego/examples/engines.d" >/dev/null 2>&1; then
+            die "packaged examples/engines.d differs from the source snapshot (binary artifact and source snapshot are from different trees)"
+        fi
+    fi
     if [ "${kind}" = "tar" ]; then
         [ -f "${root}/install.sh" ] || die "tarball missing install.sh"
         [ -x "${root}/install.sh" ] || die "tarball install.sh is not executable"
         [ -f "${root}/INSTALL.md" ] || die "tarball missing INSTALL.md"
         [ -f "${root}/LICENSE" ] || die "tarball missing LICENSE"
     fi
-    echo "ok:   packaged layout: configs (incl. pipewire.toml), systemd units, docs/plugin docs/examples/orca, build-info"
+    echo "ok:   packaged layout: binaries, core metadata, configs (incl. pipewire.toml), systemd units, docs/plugin docs/examples/orca, build-info"
 
     # --- packaged developer example + installed voicego-plugin check ---------
     # Build the packaged external-engine example offline against the extracted
@@ -831,11 +1004,22 @@ check_one() {
             die "tarball install.sh per-user install failed"
         fi
         [ -x "${inst_prefix}/bin/voicegod" ] || die "install.sh did not install bin/voicegod"
+        [ -x "${inst_prefix}/bin/voicego" ] || die "install.sh did not install bin/voicego"
+        [ -f "${inst_prefix}/share/voicego/engines/espeak-ng/plugin.json" ] || \
+            die "install.sh did not install core engine metadata under share/voicego/engines/espeak-ng"
         [ -x "${inst_prefix}/bin/voicego-plugin" ] || die "install.sh did not install bin/voicego-plugin"
+        local inst_cli_ver
+        if ! inst_cli_ver="$(timeout 60 "${inst_env[@]}" "${inst_prefix}/bin/voicego" version 2>&1)"; then
+            die "installed voicego CLI version failed: ${inst_cli_ver}"
+        fi
+        [ "${inst_cli_ver}" = "voicego ${info_version}" ] || \
+            die "installed voicego CLI version '${inst_cli_ver}' != 'voicego ${info_version}'"
         [ -f "${inst_prefix}/share/doc/voicego/PLUGIN_CONTRACT.md" ] || \
             die "install.sh did not install plugin docs under share/doc/voicego"
         [ -f "${inst_prefix}/share/doc/voicego/examples/README.md" ] || \
             die "install.sh did not install example sources under share/doc/voicego/examples"
+        [ -f "${inst_prefix}/share/doc/voicego/examples/engines.d/espeak.toml" ] || \
+            die "install.sh did not install the classic espeak drop-in example"
         for e in "${present[@]}"; do
             [ -x "${inst_prefix}/libexec/voicego/voicego-engine-${e}" ] || \
                 die "install.sh did not install engine ${e} under ${inst_prefix}/libexec/voicego"
@@ -875,7 +1059,16 @@ check_one() {
             die "tarball install.sh --uninstall failed"
         fi
         [ ! -e "${inst_prefix}/bin/voicegod" ] || die "install.sh --uninstall left bin/voicegod"
+        [ ! -e "${inst_prefix}/bin/voicego" ] || die "install.sh --uninstall left bin/voicego"
         [ ! -e "${inst_prefix}/bin/voicego-plugin" ] || die "install.sh --uninstall left bin/voicego-plugin"
+        [ ! -e "${inst_prefix}/share/voicego/engines/espeak-ng/plugin.json" ] || \
+            die "install.sh --uninstall left core engine metadata"
+        [ ! -e "${inst_prefix}/share/voicego/engines/espeak-ng" ] || \
+            die "install.sh --uninstall left the core engine metadata directory"
+        [ ! -e "${inst_prefix}/share/voicego/engines" ] || \
+            die "install.sh --uninstall left the engines metadata directory"
+        [ ! -e "${inst_prefix}/share/doc/voicego/examples/engines.d/espeak.toml" ] || \
+            die "install.sh --uninstall left the classic espeak drop-in example"
         [ ! -e "${inst_units}/voicegod.service" ] || die "install.sh --uninstall left voicegod.service"
         [ -f "${inst_config}/voicego.toml" ] || die "install.sh --uninstall removed config without --purge-config"
         if ! timeout 120 "${inst_env[@]}" "${root}/install.sh" --uninstall --purge-config \
@@ -884,7 +1077,7 @@ check_one() {
             die "tarball install.sh --uninstall --purge-config failed"
         fi
         [ ! -e "${inst_config}" ] || die "install.sh --uninstall --purge-config left the config dir"
-        echo "ok:   tarball install.sh smoke: install/rewrite/idempotent/lint/uninstall/purge"
+        echo "ok:   tarball install.sh smoke: install/CLI+metadata/rewrite/idempotent/lint/uninstall/purge"
     else
         echo "SKIP: install.sh smoke (not a tarball artifact)"
     fi
@@ -907,8 +1100,9 @@ check_one() {
                 die "engine ${e} is not UPX-packed (upx -t failed)"
         done
         env -u UPX upx -t "${voicegod}" >/dev/null 2>&1 || die "voicegod is not UPX-packed (upx -t failed)"
+        env -u UPX upx -t "${voicego_cli}" >/dev/null 2>&1 || die "voicego CLI is not UPX-packed (upx -t failed)"
         env -u UPX upx -t "${voicego_plugin}" >/dev/null 2>&1 || die "voicego-plugin is not UPX-packed (upx -t failed)"
-        echo "ok:   UPX packed: voicegod + voicego-plugin + ${#present[@]} engine binaries pass upx -t"
+        echo "ok:   UPX packed: voicegod + voicego CLI + voicego-plugin + ${#present[@]} engine binaries pass upx -t"
     else
         if [ "${upx_forced}" = "1" ] && [ "${info_upx:-}" = "1" ]; then
             echo "SKIP: UPX check (UPX_CHECK=0 forced off; artifact says upx=1)"

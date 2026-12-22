@@ -28,15 +28,17 @@ package; CI does not publish it.
 - **Architecture:** `amd64` maps to `x86_64` (`aarch64` supported by the
   scripts if a matching stage is built; CI publishes x86_64).
 - **Payload (same FHS layout as `.deb`/tarball):**
-  - `/usr/bin/voicegod` (+ `/usr/bin/voicego-plugin` when staged by the release build)
+  - `/usr/bin/voicegod`, `/usr/bin/voicego` (control/plugin CLI) (+ `/usr/bin/voicego-plugin` when staged by the release build)
   - `/usr/libexec/voicego/voicego-engine-espeak-ng` (core engine; optional
     classic espeak/RHVoice/piper per-user plugins are installed separately)
+  - `/usr/share/voicego/engines/espeak-ng/plugin.json` (core engine metadata)
   - `/etc/voicego/{voicego.toml,engines/*.toml,outputs/*.toml}` (including
     `outputs/pipewire.toml`; the packaged root config uses
     `output_module = "auto"` with pipewire → alsa fallback)
   - `/usr/lib/systemd/user/voicegod.{service,socket}`
   - `/usr/share/doc/voicego/` (`INSTALL.md`, `LICENSE`, `copyright`,
-    `PLUGIN_*.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`, `examples/`, `orca/`)
+    `PLUGIN_*.md`, `ENGINE_CONTRACT.md`, `SPEC_V2.md`, `examples/` incl.
+    `engines.d/espeak.toml`, `orca/`)
   - `/usr/share/voicego/` (`examples/systemd/`, `build-info.txt`)
   - `/usr/share/licenses/voicego/` (Arch-specific copy of `LICENSE` and
     `copyright`; see the `NoExtract` note below)
@@ -178,8 +180,10 @@ Suggested Arch subsection for `docs/INSTALL.md` §2 (adapt heading/numbering):
 > espeak/RHVoice/piper engines are installed separately as per-user plugins.
 >
 > The package uses the same FHS layout as the `.deb`
-> (`/usr/bin/voicegod`, `/usr/libexec/voicego/`, `/etc/voicego/`,
-> `/usr/lib/systemd/user/voicegod.{service,socket}`) and never starts or
+> (`/usr/bin/voicegod`, `/usr/bin/voicego` control/plugin CLI,
+> `/usr/libexec/voicego/`, `/usr/share/voicego/engines/espeak-ng/plugin.json`,
+> `/etc/voicego/`, `/usr/lib/systemd/user/voicegod.{service,socket}`) and
+> never starts or
 > enables the service; enable it as your user with `systemctl --user
 > daemon-reload && systemctl --user enable --now voicegod.service`. Files under
 > `/etc/voicego` are pacman backup files (`*.pacnew` on upgrades). Arch's
@@ -189,11 +193,10 @@ Suggested Arch subsection for `docs/INSTALL.md` §2 (adapt heading/numbering):
 > `/usr/share/licenses/voicego/`. An AUR `voicego-bin` template lives in
 > `packaging/arch/aur/voicego-bin/` (not published by CI).
 
-Also update the §1 artifact/layout tables: add the `.pkg.tar.zst` artifact row,
-the `/etc/voicego/outputs/{alsa,alsa-pipewire,jack2,pipewire}.toml` and
-`/usr/bin/voicego-plugin` rows, and note `libpipewire` / `pipewire` /
-`wireplumber` in the audio/package sections once the `pipewire` sink and
-`voicego-plugin` staging land.
+Also update the §1 artifact/layout tables when the package payload changes
+(e.g. the `.pkg.tar.zst` artifact row, output configs, `/usr/bin/voicego`,
+`/usr/bin/voicego-plugin`, core metadata and `libpipewire` / `pipewire` /
+`wireplumber` notes).
 
 ## Validation performed locally
 

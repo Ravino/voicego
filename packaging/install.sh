@@ -8,6 +8,7 @@
 #   ./install.sh [--prefix ~/.local]
 # Installs:
 #   $PREFIX/bin/voicegod
+#   $PREFIX/bin/voicego                        (control/plugin CLI; when present)
 #   $PREFIX/bin/voicego-plugin                 (when present in the payload)
 #   $PREFIX/libexec/voicego/voicego-engine-*   (core engine plugins)
 #   ${XDG_CONFIG_HOME:-~/.config}/voicego/{voicego.toml,engines/,outputs/}
@@ -15,7 +16,8 @@
 #   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/voicegod.service (+ .socket)
 #       with ExecStart rewritten to the install prefix/config
 #   $PREFIX/share/doc/voicego/  (INSTALL.md, LICENSE, orca add-on)
-#   $PREFIX/share/voicego/      (systemd examples, build-info.txt)
+#   $PREFIX/share/voicego/      (systemd examples, build-info.txt,
+#                                engines/espeak-ng/plugin.json core metadata)
 #
 # System-wide (root):
 #   sudo ./install.sh --system
@@ -301,6 +303,9 @@ do_install() {
 
     echo "Installing VoiceGo (${PREFIX})..."
     install_replace "${SELF_DIR}/usr/bin/voicegod" "${PREFIX}/bin/voicegod" 0755
+    if [ -f "${SELF_DIR}/usr/bin/voicego" ]; then
+        install_replace "${SELF_DIR}/usr/bin/voicego" "${PREFIX}/bin/voicego" 0755
+    fi
     if [ -f "${SELF_DIR}/usr/bin/voicego-plugin" ]; then
         install_replace "${SELF_DIR}/usr/bin/voicego-plugin" "${PREFIX}/bin/voicego-plugin" 0755
     fi
@@ -337,6 +342,9 @@ do_install() {
     echo
     echo "Installed VoiceGo:"
     echo "  binary:  ${PREFIX}/bin/voicegod"
+    if [ -f "${PREFIX}/bin/voicego" ]; then
+        echo "  cli:     ${PREFIX}/bin/voicego"
+    fi
     echo "  engines: ${PREFIX}/libexec/voicego/voicego-engine-*"
     echo "  config:  ${CONFIG_DIR}/voicego.toml"
     if [ "${NO_UNITS}" -eq 0 ]; then
@@ -373,7 +381,7 @@ do_uninstall() {
         echo "  systemctl --user disable --now voicegod.service"
     fi
 
-    rm -f "${PREFIX}/bin/voicegod" "${PREFIX}/bin/voicego-plugin"
+    rm -f "${PREFIX}/bin/voicegod" "${PREFIX}/bin/voicego" "${PREFIX}/bin/voicego-plugin"
     local e
     rm -f "${PREFIX}/libexec/voicego/voicego-engine-espeak-ng"
     # Clean up legacy core classic espeak/RHVoice/piper files without touching
@@ -396,7 +404,10 @@ do_uninstall() {
     rm -f "${SHARE_DIR}/examples/systemd/voicegod-socket.conf" \
           "${SHARE_DIR}/examples/systemd/voicegod-limits.conf" \
           "${SHARE_DIR}/examples/systemd/README.md" \
-          "${SHARE_DIR}/build-info.txt"
+          "${SHARE_DIR}/build-info.txt" \
+          "${SHARE_DIR}/engines/espeak-ng/plugin.json"
+    rmdir "${SHARE_DIR}/engines/espeak-ng" 2>/dev/null || true
+    rmdir "${SHARE_DIR}/engines" 2>/dev/null || true
     rmdir "${SHARE_DIR}/examples/systemd" 2>/dev/null || true
     rmdir "${SHARE_DIR}/examples" 2>/dev/null || true
     rmdir "${SHARE_DIR}" 2>/dev/null || true

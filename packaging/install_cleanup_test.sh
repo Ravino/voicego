@@ -87,6 +87,8 @@ mkdir -p "${payload}/usr/bin" "${payload}/usr/libexec/voicego" \
 cp "${HERE}/install.sh" "${payload}/install.sh"
 printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/bin/voicegod"
 chmod 0755 "${payload}/usr/bin/voicegod"
+printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/bin/voicego"
+chmod 0755 "${payload}/usr/bin/voicego"
 printf '#!/bin/sh\nexit 0\n' > "${payload}/usr/bin/voicego-plugin"
 chmod 0755 "${payload}/usr/bin/voicego-plugin"
 e=espeak-ng
@@ -99,6 +101,9 @@ cat > "${payload}/etc/voicego/voicego.toml" <<'EOF'
 plugin_dir = "/usr/libexec/voicego"
 EOF
 printf '# test docs\n' > "${payload}/usr/share/doc/voicego/INSTALL.md"
+mkdir -p "${payload}/usr/share/voicego/engines/espeak-ng"
+cp "${HERE}/metadata/espeak-ng/plugin.json" \
+    "${payload}/usr/share/voicego/engines/espeak-ng/plugin.json"
 
 # User-owned files and an optional out-of-core per-user plugin install must
 # survive every core install/uninstall operation.
@@ -171,6 +176,9 @@ for e in espeak rhvoice piper; do
     assert_gone "${prefix}/libexec/voicego/voicego-engine-${e}"
 done
 assert_exists "${prefix}/libexec/voicego/voicego-engine-espeak-ng"
+assert_exists "${prefix}/bin/voicego"
+assert_exists "${prefix}/bin/voicego-plugin"
+assert_exists "${prefix}/share/voicego/engines/espeak-ng/plugin.json"
 assert_gone "${prefix}/libexec/voicego/lib/libsherpa-onnx-c-api.so"
 assert_gone "${prefix}/libexec/voicego/lib/libsherpa-onnx-cxx-api.so"
 assert_gone "${prefix}/libexec/voicego/lib/libonnxruntime.so"
@@ -211,6 +219,11 @@ cp "${FIXTURES}/engines/piper.toml" "${config}/engines/piper.toml"
 run_installer uninstall >/dev/null
 
 assert_gone "${prefix}/bin/voicegod"
+assert_gone "${prefix}/bin/voicego"
+assert_gone "${prefix}/bin/voicego-plugin"
+assert_gone "${prefix}/share/voicego/engines/espeak-ng/plugin.json"
+assert_gone "${prefix}/share/voicego/engines/espeak-ng"
+assert_gone "${prefix}/share/voicego/engines"
 assert_gone "${prefix}/libexec/voicego/voicego-engine-espeak-ng"
 assert_gone "${prefix}/libexec/voicego/voicego-engine-espeak"
 assert_gone "${prefix}/libexec/voicego/voicego-engine-rhvoice"

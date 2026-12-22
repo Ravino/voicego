@@ -10,7 +10,8 @@
 #
 # What it does:
 #   1. Extracts/reads the release payload (usr/, etc/) and validates its
-#      layout (voicegod, core engine plugin, configs, units, docs).
+#      layout (voicegod, voicego CLI, core metadata, core engine plugin,
+#      configs, units, docs).
 #   2. Generates PKGBUILD from PKGBUILD.in (sanitized Arch pkgver, backup=()
 #      from every file under etc/voicego).
 #   3. Builds voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst with makepkg as a
@@ -34,7 +35,9 @@
 #   --pkgrel N               Arch pkgrel (default 1)
 #   --checksum-base FILE     existing SHA256SUMS to merge into out/SHA256SUMS
 #   --allow-missing-engines  local dry-run only: tolerate missing engine binaries
-#   --require-plugin         fail if /usr/bin/voicego-plugin is absent
+#   --require-plugin         fail if release plugin assets are absent
+#                            (/usr/bin/voicego-plugin, /usr/bin/voicego CLI,
+#                            core engine metadata)
 #   --skip-smoke             build the package only (no pacman install smoke)
 #   -h, --help               show this help
 #
@@ -215,6 +218,20 @@ else
     fi
     warn "payload has no usr/bin/voicego-plugin; the package will ship without the plugin developer CLI"
 fi
+if [ -f "${STAGE}/usr/bin/voicego" ]; then
+    [ -x "${STAGE}/usr/bin/voicego" ] || die "staged voicego CLI is not executable"
+else
+    if [ "${REQUIRE_PLUGIN}" -eq 1 ]; then
+        die "payload missing usr/bin/voicego CLI (build_release.sh must stage cmd/voicego)"
+    fi
+    warn "payload has no usr/bin/voicego; the package will ship without the voicego control/plugin CLI"
+fi
+if [ ! -f "${STAGE}/usr/share/voicego/engines/espeak-ng/plugin.json" ]; then
+    if [ "${REQUIRE_PLUGIN}" -eq 1 ]; then
+        die "payload missing usr/share/voicego/engines/espeak-ng/plugin.json (core engine metadata)"
+    fi
+    warn "payload has no usr/share/voicego/engines/espeak-ng/plugin.json core metadata"
+fi
 if [ ! -f "${STAGE}/usr/share/doc/voicego/PLUGIN_CONTRACT.md" ] || \
    [ ! -d "${STAGE}/usr/share/doc/voicego/examples" ]; then
     if [ "${REQUIRE_PLUGIN}" -eq 1 ]; then
@@ -346,6 +363,13 @@ for p in /usr/bin/voicegod /etc/voicego/voicego.toml \
          /usr/share/voicego/build-info.txt; do
     pkg_has_file "${p}" || die "package file list missing ${p}"
 done
+if [ -f "${PAYLOAD}/usr/bin/voicego" ]; then
+    pkg_has_file "/usr/bin/voicego" || die "package file list missing /usr/bin/voicego"
+fi
+if [ -f "${PAYLOAD}/usr/share/voicego/engines/espeak-ng/plugin.json" ]; then
+    pkg_has_file "/usr/share/voicego/engines/espeak-ng/plugin.json" || \
+        die "package file list missing /usr/share/voicego/engines/espeak-ng/plugin.json"
+fi
 for e in "${present_engines[@]}"; do
     pkg_has_file "/usr/libexec/voicego/voicego-engine-${e}" || die "package file list missing engine ${e}"
 done
@@ -425,6 +449,13 @@ for p in /usr/bin/voicegod /etc/voicego/voicego.toml \
          /usr/share/voicego/examples/systemd/README.md; do
     [ -e "${p}" ] || die "installed layout missing ${p}"
 done
+if [ -f "${PAYLOAD}/usr/bin/voicego" ]; then
+    [ -x /usr/bin/voicego ] || die "installed voicego CLI missing/not executable"
+fi
+if [ -f "${PAYLOAD}/usr/share/voicego/engines/espeak-ng/plugin.json" ]; then
+    [ -f /usr/share/voicego/engines/espeak-ng/plugin.json ] || \
+        die "installed layout missing /usr/share/voicego/engines/espeak-ng/plugin.json"
+fi
 for e in "${present_engines[@]}"; do
     [ -x "/usr/libexec/voicego/voicego-engine-${e}" ] || die "installed engine missing: ${e}"
 done
@@ -457,6 +488,18 @@ info_version="$(sed -n 's/^version=//p' /usr/share/voicego/build-info.txt | head
 [ "${actual_version}" = "${info_version}" ] || \
     die "voicegod -version '${actual_version}' != build-info version '${info_version}'"
 note "version ok: ${actual_version}"
+
+if [ -x /usr/bin/voicego ]; then
+    cli_version_out="$(env -u LD_LIBRARY_PATH env -u LD_PRELOAD /usr/bin/voicego version 2>&1)" || {
+        printf '%s\n' "${cli_version_out}" >&2
+        die "voicego version failed"
+    }
+    [ "${cli_version_out}" = "voicego ${info_version}" ] || \
+        die "voicego version '${cli_version_out}' != build-info version '${info_version}'"
+    /usr/bin/voicego --help >/dev/null 2>&1 || die "voicego --help failed"
+    /usr/bin/voicego --json version >/dev/null 2>&1 || die "voicego --json version failed"
+    note "voicego CLI version ok: ${info_version}"
+fi
 
 note "== smoke: linkage invariant (no TTS / no hard libpipewire) =="
 vldd_dir="${WORK}/vldd"
@@ -530,6 +573,11 @@ check_engine() {
 for e in "${present_engines[@]}"; do
     check_engine "${e}"
 done
+if [ -f /usr/bin/voicego ]; then
+    cli_ldd="$(ldd_for /usr/bin/voicego)"
+    assert_forbidden_absent "voicego" "${cli_ldd}" 'libpipewire|espeak|rhvoice|sherpa|onnxruntime|libasound|libjack|libsamplerate'
+    note "ok: voicego CLI linkage"
+fi
 if [ -f /usr/bin/voicego-plugin ]; then
     pl_ldd="$(ldd_for /usr/bin/voicego-plugin)"
     assert_forbidden_absent "voicego-plugin" "${pl_ldd}" 'libpipewire|espeak|rhvoice|sherpa|onnxruntime|libasound|libjack|libsamplerate'

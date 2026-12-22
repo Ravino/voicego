@@ -84,10 +84,13 @@ load     = "eager"
 config   = "/etc/voicego/engines/espeak-ng.toml"
 validate = "warn"                            # or "strict" (fatal boot on eager failure)
 
-# Core release ships only espeak-ng. Optional out-of-core classic espeak,
-# RHVoice and piper plugins are installed per user by their bundle
-# installers, which generate ~/.config/voicego/engines/<name>.toml and
-# append an enabled stanza like this to the user voicego.toml:
+# Core release ships only espeak-ng. The optional out-of-core classic espeak
+# plugin is installed per user from its signed v2.7 plugin bundle with
+# `voicego plugin install`, which seeds ~/.config/voicego/engines/espeak.toml
+# and writes a managed drop-in (~/.config/voicego/engines.d/espeak.toml).
+# RHVoice and piper are installed by their legacy bundle installers. Legacy
+# installers generate ~/.config/voicego/engines/<name>.toml and append an
+# enabled stanza like this to the user voicego.toml:
 #
 # [[engines.engine]]
 # name     = "espeak"      # or "rhvoice" / "piper"
@@ -118,7 +121,9 @@ validate = "warn"                            # or "strict" (fatal boot on eager 
    cold-load setups), optional `config` pointing at the plugin's own TOML
    file, and `validate` (`"warn"` default or `"strict"`). Core installs use
    espeak-ng; optional per-user classic espeak/RHVoice/piper plugins are
-   normally configured by their bundle installers under `~/.config/voicego/`.
+   normally configured by their signed plugin-bundle install (`voicego plugin
+   install`, managed drop-in plus seeded config) or legacy bundle installers
+   under `~/.config/voicego/`.
 4. **Move engine-specific keys** out of `voicegod.toml` (where they
    previously sat under the in-process config) into the per-plugin TOML
    files. Each plugin's `<name>.example.toml` (under
@@ -160,14 +165,14 @@ binaries on disk".
 | Binaries on disk | One `voicegod` | `voicegod` + N `voicego-engine-<name>` (one per enabled engine) |
 | `voicegod` ldd | Linked TTS libs (under build tags) | **NO TTS libs** — only the sink CGO (libasound/libjack/libsamplerate) |
 | Build-tag mutex `espeak_real` vs `espeak_ng_real` | REQUIRED — both libs in one process → 22 colliding `espeak_*` symbols | **GONE** — each engine is its own process, both plugins coexist |
-| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged; the core release engine plugin (`espeak-ng`) goes to `/usr/libexec/voicego/voicego-engine-espeak-ng` (FHS), `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; optional out-of-core classic espeak/RHVoice/piper plugins install per user under `$XDG_DATA_HOME/voicego/plugins` with configs under `$XDG_CONFIG_HOME/voicego/engines/`; binary and parent dir must not be group/world writable |
+| Install paths | `voicegod` to `~/.local/bin/` or `/usr/local/bin/` | `voicegod` unchanged, plus the `voicego` control/plugin CLI; the core release engine plugin (`espeak-ng`) goes to `/usr/libexec/voicego/voicego-engine-espeak-ng` (FHS) with metadata `/usr/share/voicego/engines/espeak-ng/plugin.json`, `/usr/local/libexec/voicego/`, or per-user `$XDG_DATA_HOME/voicego/plugins` (fallback `$HOME/.local/share/voicego/plugins`), or `[engines].plugin_dir`; optional out-of-core classic espeak/RHVoice/piper plugins install per user under `$XDG_DATA_HOME/voicego/plugins` with configs under `$XDG_CONFIG_HOME/voicego/engines/` (classic espeak via `voicego plugin install` writes a managed `engines.d/` drop-in too); binary and parent dir must not be group/world writable |
 | systemd unit | One `voicegod.service` | Same one `voicegod.service`; it spawns plugin subprocesses as children (no per-engine units). It is now `Type=notify` with readiness/watchdog, optional `voicegod.socket` activation, `RuntimeDirectory`/`StateDirectory`, limits and sandboxing (ADR-0004; `contrib/systemd/README.md`). |
 | Plugin runtime dir | — | go-plugin sockets live under `$XDG_RUNTIME_DIR/voicego/plugins` (else `<tempdir>/voicego-<uid>/plugins`), 0700, lock-scoped stale reaping; engine children get `Pdeathsig` + own process group and a sanitized env (systemd activation/notify, `LISTEN_*`, `VOICEGO_ENGINE_*` incl. `VOICEGO_ENGINE_STANDALONE`, `VOICEGO_DAEMONIZED`, host `PLUGIN_*` stripped; HOME/PATH/TMPDIR/locale/XDG/audio preserved; cookie and optional config appended) (ADR-0003, ADR-0007). |
 
-`make verify-ldd` enforces that voicegod links zero TTS libs (core build tags
-`espeak_ng_real,alsa_real,jack_real,pipewire_real`; optional plugin tags
-`espeak_real`, `rhvoice_real` and `piper_real` are covered by their own bundle
-linkage checks).
+`make verify-ldd` enforces that `voicegod` and the pure-Go `voicego` CLI link
+zero TTS libs (core build tags `espeak_ng_real,alsa_real,jack_real,pipewire_real`;
+optional plugin tags `espeak_real`, `rhvoice_real` and `piper_real` are
+covered by their own bundle linkage checks).
 
 See `docs/DEPLOYMENT.md` for the install + systemd walkthrough.
 

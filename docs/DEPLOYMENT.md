@@ -17,28 +17,36 @@ from earlier voicego see `docs/MIGRATION.md`. For the per-engine details see
 | Path | Purpose |
 |---|---|
 | `/usr/bin/voicegod` (system) or `~/.local/bin/voicegod` (per-user) | The orchestrator. Links no TTS library; only the in-process sink CGO (`libasound`, `libjack`, `libsamplerate`). The native PipeWire sink is built with `pipewire_real` and dlopens `libpipewire-0.3.so.0` at runtime, so `voicegod` has no hard `libpipewire` `DT_NEEDED` and still starts without the library. |
+| `/usr/bin/voicego` (or `$PREFIX/bin/voicego`) | Control and plugin-manager CLI (`voicego ctl ...`, `voicego plugin ...`); static pure-Go (`CGO_ENABLED=0`), links no TTS/audio/PipeWire libraries. Shipped by release packages and `make install`. |
 | `/usr/bin/voicego-plugin` (or `$PREFIX/bin/voicego-plugin`) | Developer CLI for scaffolding and conformance-checking third-party engine plugins (`init`/`check`). Not an engine binary (not discovered as `voicego-engine-*`); shipped by release packages and used with the attached source snapshot (no vendored Go modules — offline builds need a warm Go module cache). |
 | `/usr/libexec/voicego/voicego-engine-espeak-ng` | Core espeak-ng plugin (`-tags espeak_ng_real`) |
+| `/usr/share/voicego/engines/espeak-ng/plugin.json` (or `$PREFIX/share/voicego/...`) | Core engine metadata (schema 1 manifest: compatibility, runtime requirements, config schema); installed by packages and `make install` for host lookup and `voicego plugin`. |
 | `/usr/local/libexec/voicego/voicego-engine-*` | Fallback search path for locally-built engines (SPEC_V2 §4.1) |
 | `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/` | Per-user optional out-of-core plugin directory (classic espeak, RHVoice, piper, Newfon), searched before system paths; piper's shared libraries live in its `lib/` subdirectory |
 
 Release packages (`.deb`, tarball via `packaging/build_packages.sh`, and the
 Arch package built from the same stage under `packaging/arch/`) install
-`voicegod` and (when staged by the release build) `voicego-plugin` to
-`/usr/bin`, the core engine plugin (`espeak-ng`) to `/usr/libexec/voicego`,
-configs to `/etc/voicego`, systemd user units to `/usr/lib/systemd/user`, and
-plugin docs/examples under `/usr/share/doc/voicego/`. Classic espeak, RHVoice
-and piper are optional out-of-core plugins not included in release packages;
-each has its own per-user bundle builder and installer (see
-[`docs/INSTALL.md`](INSTALL.md) §5). End-user install instructions are in
+`voicegod`, the `voicego` control/plugin CLI and (when staged by the release
+build) `voicego-plugin` to `/usr/bin`, the core engine plugin (`espeak-ng`) to
+`/usr/libexec/voicego` with its metadata at
+`/usr/share/voicego/engines/espeak-ng/plugin.json`, configs to `/etc/voicego`,
+systemd user units to `/usr/lib/systemd/user`, and plugin docs/examples
+(including `examples/engines.d/espeak.toml`) under `/usr/share/doc/voicego/`.
+Classic espeak, RHVoice and piper are optional out-of-core plugins not included
+in release packages; classic espeak ships as a signed W6 plugin bundle for
+`voicego plugin install` (managed user drop-in and seeded config), while the
+legacy per-user bundle installers remain available; see
+[`docs/INSTALL.md`](INSTALL.md) §5. End-user install instructions are in
 [`docs/INSTALL.md`](INSTALL.md).
 
 `make install` is the one-shot **core** real install: it builds `voicegod` with
-`alsa_real,jack_real,pipewire_real` and the core engine plugin (`espeak-ng`)
-with its own real tag, then installs the binaries and engine example configs.
-Optional classic espeak, RHVoice and piper plugins are not installed by
-`make install`; build their bundles with `make espeak-bundle` /
-`rhvoice-bundle` / `piper-bundle` and install them per user. Builds require Go
+`alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` CLI and the core
+engine plugin (`espeak-ng`) with its own real tag, then installs the binaries,
+core metadata and engine example configs. Optional classic espeak, RHVoice and
+piper plugins are not installed by `make install`; classic espeak uses
+`make espeak-plugin-bundle` + `voicego plugin install` (or the legacy
+`make espeak-bundle` / installer), and RHVoice/piper use
+`make rhvoice-bundle` / `piper-bundle` and their per-user installers. Builds require Go
 1.26+
 (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`); core real-backend builds
 need the native dev packages listed in `README.md` and `make real-prereqs`
@@ -57,10 +65,12 @@ Individual targets (`install-engine-<name>`, `install-voicegod`) exist for
 partial installs. `PREFIX` defaults to `/usr`; `DESTDIR` is supported for
 staged packaging.
 
-`make verify-ldd` asserts the hard invariant over `voicegod` and the core
-engine plugin (`espeak-ng`): voicegod links zero TTS libs and only the audio
-CGO libraries; the core engine plugin links only `libespeak-ng`, never classic
-`libespeak`. The check fails non-zero on a violation and is used by the
+`make verify-ldd` asserts the hard invariant over `voicegod`, the pure-Go
+`voicego` control CLI and the core engine plugin (`espeak-ng`): voicegod links
+zero TTS libs and only the audio CGO libraries; `voicego` links no
+TTS/audio/PipeWire libraries; the core engine plugin links only
+`libespeak-ng`, never classic `libespeak`. The check fails non-zero on a
+violation and is used by the
 release checks (it needs the native dev packages for the core engine).
 Optional classic espeak, RHVoice and piper bundles perform their own
 runtime/linkage checks in the bundle builders and installers. Run it after
@@ -88,9 +98,17 @@ native `pipewire.toml` and `alsa.toml` outputs included),
 `configs/voicego.toml.example` keeps `output_module = "alsa"` (include
 `pipewire.toml` and switch to `"auto"` or `"pipewire"` explicitly) and
 contains only the core `espeak-ng` engine block. Optional out-of-core classic
-espeak, RHVoice and piper configs are generated per user by their installers
-(`~/.config/voicego/engines/{espeak,rhvoice,piper}.toml`) with stanzas
-appended to the user `voicego.toml`; release packages carry no such configs.
+espeak is installed per user from its signed W6 plugin bundle with
+`voicego plugin install`, which seeds
+`~/.config/voicego/engines/espeak.toml` and writes a managed drop-in
+`~/.config/voicego/engines.d/espeak.toml` (a root `[[engines.engine]]` entry
+overrides it; see `examples/engines.d/espeak.toml`). RHVoice and piper
+configs are generated per user by their installers
+(`~/.config/voicego/engines/{rhvoice,piper}.toml`) with stanzas appended to
+the user `voicego.toml`; the legacy classic installer also appends a stanza.
+Release packages carry no optional-engine configs (only core espeak-ng);
+the classic template ships at `configs/engines/espeak.toml` and in the plugin
+bundle.
 Notable differences from the hand-copied source layout:
 
 - `engines/espeak-ng.toml` leaves `voice_data_path = ""` (libespeak-ng's
@@ -413,7 +431,8 @@ removal, and closes only its duped listener without unlinking the path.
 ### 2.5 Install and client setup
 
 **Packaged install (release artifacts).** `scripts/build_release.sh` builds
-`voicegod`, the core real engine (`espeak-ng`) and `voicego-plugin`, verifies
+`voicegod`, the pure-Go `voicego` CLI, the core real engine (`espeak-ng` with
+metadata) and `voicego-plugin`, verifies
 the linkage invariant, UPX-packs the executables by
 default (`UPX=0` disables; tested with UPX 4.2.4, and release CI uses pinned
 UPX 4.2.4 verified by SHA-256; distro packer versions may differ — see
@@ -913,10 +932,12 @@ temp socket); it is not part of `make gate` and must never touch the production
 unit or audio stack.
 
 `make verify-ldd` runs `scripts/verify_ldd.sh` over `voicegod` (built with
-the real tags) and the core engine plugin (`espeak-ng`) and **fails** on any
+the real tags), the pure-Go `voicego` CLI and the core engine plugin
+(`espeak-ng`) and **fails** on any
 violation. voicegod must show no `libespeak*`, `librhvoice`, `sherpa`, or
 `onnxruntime`, and its audio CGO libs (`libasound`, `libjack`, `libsamplerate`)
-must be present; the core `espeak-ng` plugin must show ONLY `libespeak-ng`
+must be present; `voicego` must link no TTS/audio/PipeWire libraries; the core
+`espeak-ng` plugin must show ONLY `libespeak-ng`
 (never classic `libespeak.so*`). Optional out-of-core classic espeak, RHVoice
 and piper plugins are not part of this core check; their bundle builders and
 installers verify the plugin's own linkage and runtime library resolution. The native PipeWire sink is dlopened,

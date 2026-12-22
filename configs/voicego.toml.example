@@ -16,11 +16,14 @@
 # Classic espeak (legacy compatibility with libespeak.so.1), RHVoice
 # (Russian-native + extended voice variety) and piper (quality-tier, higher
 # cold-load) are optional out-of-core plugins: release packages do not ship
-# their binaries or configs. Install them per user with the bundle installers
-# (docs/INSTALL.md §5), which generate a config under
-# ~/.config/voicego/engines/ and append an enabled stanza to the user
-# voicego.toml. Do not add /etc/voicego/engines/{espeak,rhvoice,piper}.toml
-# stanzas to a core-only install.
+# their binaries or configs. Install classic espeak per user from its signed
+# W6 plugin bundle with `voicego plugin install` (docs/INSTALL.md §5), which
+# seeds $XDG_CONFIG_HOME/voicego/engines/espeak.toml and writes a managed
+# drop-in at $XDG_CONFIG_HOME/voicego/engines.d/espeak.toml. RHVoice, piper and
+# newfon still use their per-user installers, which append an enabled root
+# stanza to the user voicego.toml. A root [[engines.engine]] entry with the same
+# name overrides a drop-in entry. Do not add /etc/voicego/engines/... stanzas
+# to a core-only install.
 #
 # Two-file model (SPEC_V2 §5):
 #   voicego.toml   — voicegod orchestrates which engines to spawn.
@@ -213,8 +216,13 @@ validate = "warn"    # warn-and-exclude on cascade failure (D-V2-3 default)
 # Optional out-of-core engines: classic espeak (legacy libespeak.so.1 voice
 # catalogue, ~30 ms first-chunk), rhvoice (~5 ms steady, ~192 ms cold) and
 # piper (~68 ms steady at num_threads=4, ~1.1 s cold; plugin config supports
-# lazy load, installer writes eager). The core release ships none of them;
-# their bundle installers append e.g.:
+# lazy load, installer writes eager). The core release ships none of them.
+# `voicego plugin install` manages classic espeak through a drop-in
+# ($XDG_CONFIG_HOME/voicego/engines.d/espeak.toml); RHVoice/piper/newfon
+# installers append a root stanza like the example below. A root entry with the
+# same name overrides a drop-in. Drop-in files contain exactly one
+# [[engines.engine]] block and no other root keys; the file stem must equal
+# name (see examples/engines.d/espeak.toml). Example root entry:
 #
 #   [[engines.engine]]
 #   name     = "rhvoice"

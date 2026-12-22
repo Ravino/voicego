@@ -5,7 +5,8 @@
 # native deps; the real backends are gated behind build tags and link the C libs.
 #
 # HARD INVARIANT: only the engine PLUGIN binaries link a TTS library. voicegod's
-# main links none (verify with `make verify-ldd`).
+# main and the voicego control CLI (CGO-disabled, pure Go) link no TTS, audio
+# or PipeWire library (verify with `make verify-ldd`).
 
 GO        ?= go
 PREFIX    ?= /usr
@@ -15,12 +16,15 @@ BINDIR    ?= $(DESTDIR)$(LIBEXEC)
 # Owner's box installs into $HOME/.local/{bin,libexec/voicego}; invoke as
 # `make install PREFIX=$$HOME/.local`.
 BIN       ?= $(DESTDIR)$(PREFIX)/bin
+# Core engine metadata (not compiled into the CLI) installed for plugin lookup.
+SHAREDIR  ?= $(DESTDIR)$(PREFIX)/share/voicego
+CLI_VERSION ?= dev
 
 # Real-backend build tags for the whole-tree real build of the CORE engines.
 # espeak_ng_real (libespeak-ng) is the bundled core engine. Classic espeak
 # (espeak_real, libespeak), RHVoice and piper are optional out-of-core plugins
-# built through their own bundle targets (espeak-bundle, rhvoice-bundle,
-# piper-bundle), not through REAL_TAGS or gate.
+# built through their own bundle targets (espeak-bundle, espeak-plugin-bundle,
+# rhvoice-bundle, piper-bundle), not through REAL_TAGS or gate.
 REAL_TAGS ?= espeak_ng_real,alsa_real,jack_real,pipewire_real
 
 # voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real,
@@ -63,6 +67,19 @@ NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
 # when the builder starts unless --force is passed through the *_FLAGS var.
 ESPEAK_OUT       ?= $(CURDIR)/build/espeak-bundle
 ESPEAK_FLAGS     ?=
+# v2.7 signed W6 plugin bundle (espeak-plugin-bundle). The output dir holds
+# espeak-<version>-linux-<arch>.tar.gz + .sha256. Signing is required for
+# release bundles: set ESPEAK_SIGNING_KEY to an external PKCS#8 PEM Ed25519
+# private key (never in the repo) and ESPEAK_KEY_ID to its trust-ring id. For a
+# local unsigned test bundle only, pass ESPEAK_W6_FLAGS=--allow-unsigned.
+# ESPEAK_CATALOG_OUT writes a signed plugin-catalog fragment (+ .sig) beside
+# the bundle; ESPEAK_URL_BASE sets the catalog asset URL base.
+ESPEAK_PLUGIN_OUT  ?= $(CURDIR)/build/espeak-plugin-bundles
+ESPEAK_SIGNING_KEY ?=
+ESPEAK_KEY_ID      ?=
+ESPEAK_CATALOG_OUT ?=
+ESPEAK_URL_BASE    ?= https://github.com/Ravino/voicego/releases/download/plugin-catalog
+ESPEAK_W6_FLAGS    ?=
 RHVOICE_OUT      ?= $(CURDIR)/build/rhvoice-bundle
 RHVOICE_FLAGS    ?=
 PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
@@ -140,10 +157,11 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         systemd-units pipewire-tests \
         real-prereqs real-prereq-tests \
         engine-espeak-ng engine-espeak-ng-real install-engine-espeak-ng \
-        voicegod-real install-voicegod install \
+        voicegod-real install-voicegod voicego-cli install-voicego-cli \
+        install-core-metadata install \
         verify-ldd clean-test-tmp clean \
         newfon-bundle newfon-test newfon-install-test newfon-ci \
-        espeak-bundle espeak-install-test espeak-ctest \
+        espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test
 
@@ -475,6 +493,30 @@ espeak-bundle:
 		--out "$(ESPEAK_OUT)" \
 		$(ESPEAK_FLAGS)
 
+## espeak-plugin-bundle: optional classic espeak signed W6 plugin bundle for
+## `voicego plugin install --file` / the plugin catalog (v2.7; NOT in gate).
+## Runs scripts/build_espeak_plugin_bundle.py, which invokes build_bundle.py in
+## a scratch dir under build/, emits a schema-1 plugin.json with the classic
+## config_schema, deterministic flat .tar.gz and .sha256. Signing is required:
+## ESPEAK_SIGNING_KEY is an external PKCS#8 PEM Ed25519 private key (never in
+## the repo) and ESPEAK_KEY_ID matches its trust-ring key_id. Local tests only:
+## ESPEAK_W6_FLAGS=--allow-unsigned. ESPEAK_CATALOG_OUT writes a signed catalog
+## fragment next to the bundle; extra wrapper flags (--force, --input-dir,
+## --go, --espeak-root, --include-dir, --lib-dir, --license) go in
+## ESPEAK_W6_FLAGS. Legacy espeak-bundle output is unchanged.
+espeak-plugin-bundle:
+	@if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
+		echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
+		exit 2; \
+	fi
+	python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
+		--out-dir "$(ESPEAK_PLUGIN_OUT)" \
+		$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
+		$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
+		$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
+		--url-base "$(ESPEAK_URL_BASE)" \
+		$(ESPEAK_W6_FLAGS)
+
 ## espeak-install-test: optional classic espeak per-user installer tests
 ## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
 ## gate). Runs install_contract_test.sh from cmd/voicego-engine-espeak.
@@ -646,9 +688,9 @@ install-engine-espeak-ng: engine-espeak-ng-real
 
 ## Optional out-of-core engines (classic espeak, RHVoice, piper): their sources
 ## remain in-tree and buildable as stubs via `make build`/`go build ./...` and
-## as real plugins through espeak-bundle/rhvoice-bundle/piper-bundle above; they
-## are not installed by `make install` and are not part of the core
-## release/gate.
+## as real plugins through espeak-bundle/espeak-plugin-bundle/rhvoice-bundle/
+## piper-bundle above; they are not installed by `make install` and are not
+## part of the core release/gate.
 
 ## voicegod-real: build the voicegod daemon with the REAL audio-sink tags
 ## (alsa_real,jack_real,pipewire_real). voicegod links NO TTS library — engines
@@ -664,23 +706,44 @@ install-voicegod: voicegod-real
 	install -d $(BIN)
 	install -m0755 voicegod $(BIN)/voicegod
 
-## install: install voicegod + the CORE engine plugin (espeak-ng) with its
-## REAL tag. This is the one-shot core release-install target: a single
+## voicego-cli: build the static (CGO-disabled) voicego control/plugin CLI.
+## It is pure Go and links no TTS, audio or PipeWire library.
+voicego-cli:
+	CGO_ENABLED=0 $(GO) build -trimpath -pgo=off \
+		-ldflags "-s -w -X main.version=$(CLI_VERSION)" -o voicego ./cmd/voicego
+
+## install-voicego-cli: install the voicego CLI binary into $(BIN).
+install-voicego-cli: voicego-cli
+	install -d $(BIN)
+	install -m0755 voicego $(BIN)/voicego
+
+## install-core-metadata: install the core engine metadata (plugin.json) used
+## by `voicego plugin` and the daemon's core-plugin manifest lookup.
+install-core-metadata:
+	install -d $(SHAREDIR)/engines/espeak-ng
+	install -m0644 packaging/metadata/espeak-ng/plugin.json $(SHAREDIR)/engines/espeak-ng/plugin.json
+
+## install: install voicegod, the voicego control CLI, core engine metadata
+## and the CORE engine plugin (espeak-ng) with its REAL tag. This is the
+## one-shot core release-install target: a single
 ## `make install PREFIX=$$HOME/.local` produces a working set under
-## ~/.local/bin and ~/.local/libexec/voicego with NO stub backends — the
-## stub-bug that produced 220 Hz sine instead of speech (v2.0.4 RC build
-## mistake, 2026-06-03) cannot happen via this target because
+## ~/.local/bin, ~/.local/libexec/voicego and ~/.local/share/voicego with NO
+## stub backends — the stub-bug that produced 220 Hz sine instead of speech
+## (v2.0.4 RC build mistake, 2026-06-03) cannot happen via this target because
 ## install-engine-espeak-ng depends on its -real sub-target. Optional
 ## out-of-core plugins (classic espeak, RHVoice, piper, Newfon) are installed
-## per-user from their own bundle plus installer (espeak-bundle then
-## cmd/voicego-engine-espeak/install-linux.sh, rhvoice-bundle then
-## cmd/voicego-engine-rhvoice/install-linux.sh, piper-bundle then
-## cmd/voicego-engine-piper/install-linux.sh, newfon-*), not by this target.
-install: install-voicegod install-engine-espeak-ng
+## per-user from their own bundle (classic espeak: espeak-plugin-bundle then
+## `voicego plugin install --file`; legacy espeak-bundle + install-linux.sh
+## still works; rhvoice-bundle + cmd/voicego-engine-rhvoice/install-linux.sh;
+## piper-bundle + cmd/voicego-engine-piper/install-linux.sh; newfon-*), not by
+## this target.
+install: install-voicegod install-voicego-cli install-core-metadata install-engine-espeak-ng
 	@echo ""
 	@echo "voicego installed:"
 	@echo "  voicegod        → $(BIN)/voicegod"
+	@echo "  voicego CLI     → $(BIN)/voicego"
 	@echo "  engine plugins  → $(BINDIR)/voicego-engine-*"
+	@echo "  engine metadata → $(SHAREDIR)/engines/*/plugin.json"
 	@echo "  example configs → $(BINDIR)/*.example.toml"
 	@echo ""
 	@echo "Verify all plugins linked their real TTS libs: make verify-ldd"
@@ -692,8 +755,9 @@ install: install-voicegod install-engine-espeak-ng
 ## voicegod's only CGO is the audio stack (asound/jack/samplerate). Optional
 ## out-of-core engines (classic espeak, RHVoice, piper) are covered by their
 ## own plugin/bundle tests, not this target.
-## verify-ldd asserts that voicegod links NO TTS library and each core engine
-## plugin links only its own TTS library. scripts/build_verify_ldd.sh builds
+## verify-ldd asserts that voicegod and the pure-Go voicego CLI link NO TTS
+## library (nor audio/PipeWire libs for the CLI) and each core engine plugin
+## links only its own TTS library. scripts/build_verify_ldd.sh builds
 ## each binary when its native prerequisites are present and calls
 ## scripts/verify_ldd.sh, which exits 0 (all verified), 1 (linkage violation or
 ## build failure), 2 (usage/tool) or 3 (prerequisite-limited: some binaries
@@ -710,5 +774,5 @@ clean-test-tmp:
 	@"$(CURDIR)/scripts/clean_test_tmp.sh" $(CLEAN_ARGS)
 
 clean:
-	rm -f voicegod voicego-engine-espeak-ng voicego-engine-rhvoice voicego-engine-piper
+	rm -f voicegod voicego voicego-engine-espeak-ng voicego-engine-rhvoice voicego-engine-piper
 	rm -rf $(VERIFY_BUILD)

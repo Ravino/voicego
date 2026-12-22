@@ -16,7 +16,11 @@ Release packages ship a package-layout copy of this unit at
 `/usr/lib/systemd/user/voicegod.service` with
 `ExecStart=/usr/bin/voicegod -config /etc/voicego/voicego.toml` (and
 `/usr/lib/systemd/user/voicegod.socket`). Configs come from
-`configs/release/` under `/etc/voicego/`. The `.deb` does not enable or start
+`configs/release/` under `/etc/voicego/`, the `voicego` control/plugin CLI is
+installed as `/usr/bin/voicego`, core engine metadata as
+`/usr/share/voicego/engines/espeak-ng/plugin.json`, and config examples
+including `examples/engines.d/espeak.toml` under
+`/usr/share/doc/voicego/examples/`. The `.deb` does not enable or start
 the unit; run as your user:
 
 ```bash
@@ -41,11 +45,13 @@ Orca/Gorca) are in `docs/INSTALL.md`.
 VoiceGo v2 installs under a private prefix (`$HOME/.local`) with `voicegod` in
 `~/.local/bin` and the core engine plugin in `~/.local/libexec/voicego`
 (source-tree layout; the release tarball and `.deb` ship the core `espeak-ng`
-engine and configs plus the Orca add-on — see `docs/INSTALL.md`). Classic
-espeak, RHVoice and Piper
-are optional per-user plugins installed separately; their installers generate engine configs
-under `~/.config/voicego/engines/` and append enabled stanzas to the user
-`voicego.toml`:
+engine, its metadata, the `voicego` CLI, configs and the Orca add-on — see
+`docs/INSTALL.md`). Classic espeak, RHVoice and Piper
+are optional per-user plugins installed separately. Classic espeak's release
+path is the signed v2.7 plugin bundle installed with `voicego plugin install`
+(seeded config plus managed `engines.d/espeak.toml` drop-in); the legacy
+installers generate engine configs under `~/.config/voicego/engines/` and
+append enabled stanzas to the user `voicego.toml`:
 
 ```bash
 make install PREFIX=$HOME/.local

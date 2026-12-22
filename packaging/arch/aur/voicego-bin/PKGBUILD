@@ -64,9 +64,14 @@ package() {
     echo "voicego-bin: missing ${top}/usr/bin/voicegod in release tarball" >&2
     exit 1
   }
+  [ -x "${top}/usr/bin/voicego" ] || {
+    echo "voicego-bin: missing ${top}/usr/bin/voicego in release tarball" >&2
+    exit 1
+  }
   install -d "${pkgdir}/usr" "${pkgdir}/etc"
   cp -a --no-preserve=ownership "${top}/usr/." "${pkgdir}/usr/"
   cp -a --no-preserve=ownership "${top}/etc/." "${pkgdir}/etc/"
+  chmod 0755 "${pkgdir}/usr/bin/voicegod" "${pkgdir}/usr/bin/voicego"
   # Stock Arch pacman.conf skips extracting usr/share/doc/*, so also install
   # license texts under the Arch-standard /usr/share/licenses/voicego/.
   if [ -f "${pkgdir}/usr/share/doc/voicego/LICENSE" ]; then

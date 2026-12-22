@@ -62,6 +62,9 @@ package() {
   # Defensive mode normalization (the release stage already has sane modes;
   # UPX-packed executables are kept verbatim).
   chmod 0755 "${pkgdir}/usr/bin/voicegod"
+  if [ -f "${pkgdir}/usr/bin/voicego" ]; then
+    chmod 0755 "${pkgdir}/usr/bin/voicego"
+  fi
   if [ -f "${pkgdir}/usr/bin/voicego-plugin" ]; then
     chmod 0755 "${pkgdir}/usr/bin/voicego-plugin"
   fi

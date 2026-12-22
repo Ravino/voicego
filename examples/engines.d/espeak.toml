@@ -1,0 +1,21 @@
+# Example user drop-in: enable the optional classic espeak plugin engine.
+#
+# `voicego plugin install --file espeak-<ver>-linux-<arch>.tar.gz` (or
+# `voicego plugin install espeak` from the signed catalog) writes a managed
+# drop-in of this shape at $XDG_CONFIG_HOME/voicego/engines.d/espeak.toml and
+# seeds $XDG_CONFIG_HOME/voicego/engines/espeak.toml from the bundle template.
+# This copy is documentation only; it is not installed into /etc or ~/.config
+# by the core package. See examples/README.md and docs/INSTALL.md.
+#
+# Drop-in rules (strict): exactly one [[engines.engine]] block, no other root
+# keys, filename stem must equal `name` ("espeak"), file mode must be 0644
+# (not group/world-writable), and the config path is env-expanded at load time.
+# A root-config [[engines.engine]] entry with name = "espeak" overrides this
+# whole drop-in entry (it does not merge fields). Replace the $HOME path below
+# if XDG_CONFIG_HOME is not $HOME/.config.
+[[engines.engine]]
+name = "espeak"
+enabled = true
+load = "eager"
+config = "$HOME/.config/voicego/engines/espeak.toml"
+validate = "warn"

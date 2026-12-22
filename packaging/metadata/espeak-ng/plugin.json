@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "engine": "espeak-ng",
+  "plugin_version": "1.0.0",
+  "display_name": "eSpeak NG",
+  "description": "Bundled latency-tier speech engine using eSpeak NG (libespeak-ng); core release default.",
+  "publisher": "voicego",
+  "source": {
+    "url": "https://github.com/Ravino/voicego",
+    "revision": "core"
+  },
+  "tags": [
+    "core",
+    "espeak-ng",
+    "latency-tier"
+  ],
+  "engine_defaults": {
+    "load": "eager",
+    "config_template": "espeak-ng.toml"
+  },
+  "compatibility": {
+    "engine_protocol": {
+      "major": 1,
+      "min_minor": 0
+    },
+    "min_voicego": "2.7.0"
+  },
+  "runtime": {
+    "requirements": [
+      {
+        "id": "libespeak-ng",
+        "kind": "library",
+        "soname": "libespeak-ng.so.1",
+        "provided_by": [
+          "system"
+        ],
+        "system_packages": {
+          "debian": "libespeak-ng1 espeak-ng-data",
+          "arch": "espeak-ng",
+          "fedora": "espeak-ng"
+        },
+        "optional": false,
+        "config_key": "voice_data_path"
+      }
+    ]
+  },
+  "voices": {
+    "mode": "dynamic"
+  },
+  "config_schema": {
+    "schema": 1,
+    "additional_keys": false,
+    "fields": [
+      {
+        "key": "voice_data_path",
+        "type": "path",
+        "default": "",
+        "description": "eSpeak NG voice data directory passed to espeak_ng_InitializePath; empty uses libespeak-ng's compiled-in default.",
+        "group": "data"
+      },
+      {
+        "key": "default_voice",
+        "type": "string",
+        "default": "English (America)",
+        "description": "Catalogue voice name or BCP-47 tag loaded when a request omits the voice; empty keeps libespeak-ng's default.",
+        "group": "voices"
+      },
+      {
+        "key": "default_language",
+        "type": "string",
+        "default": "en-US",
+        "description": "Fallback wire language (BCP-47) used when a request omits both voice and language.",
+        "group": "voices"
+      },
+      {
+        "key": "buflen_ms",
+        "type": "integer",
+        "default": 0,
+        "min": 0,
+        "description": "Internal synthesis chunk size in milliseconds passed to espeak_ng_InitializeOutput; 0 uses the engine default.",
+        "group": "latency"
+      },
+      {
+        "key": "word_gap",
+        "type": "integer",
+        "default": 0,
+        "min": 0,
+        "description": "Inter-word gap in units of 10 ms (espeakWORDGAP); 0 disables the extra gap.",
+        "group": "prosody"
+      },
+      {
+        "key": "punctuation",
+        "type": "string",
+        "default": "none",
+        "enum": [
+          "none",
+          "some",
+          "all"
+        ],
+        "description": "Default punctuation announcement when a client has not issued SET PUNCTUATION.",
+        "group": "prosody"
+      },
+      {
+        "key": "capitals",
+        "type": "integer",
+        "default": 0,
+        "min": 0,
+        "description": "Default capital-letter mode (0 none, 1 sound, 2 spell, >2 pitch rise in Hz) when a client has not issued SET CAP_LET_RECOGN.",
+        "group": "prosody"
+      },
+      {
+        "key": "capital_pitch_rise",
+        "type": "integer",
+        "default": 800,
+        "min": 0,
+        "description": "Pitch-rise value (Hz) used for SET CAP_LET_RECOGN none; values 1 and 2 are coerced to 0.",
+        "group": "prosody"
+      },
+      {
+        "key": "pitch_range_baseline",
+        "type": "integer",
+        "default": 50,
+        "min": 0,
+        "max": 100,
+        "description": "Native espeakRANGE baseline mapped from SSIP PITCH_RANGE wire 0.",
+        "group": "prosody"
+      },
+      {
+        "key": "sound_icons_dir",
+        "type": "path",
+        "default": "",
+        "description": "Optional directory of SOUND_ICON clips (<name>.wav or .ogg); empty or missing disables clip lookup.",
+        "group": "data"
+      },
+      {
+        "key": "voice_set",
+        "type": "string",
+        "default": "full",
+        "enum": [
+          "full",
+          "curated"
+        ],
+        "description": "Variant overlay set exposed through X-VOICES: full (all on-disk variants) or curated (trimmed allowlist).",
+        "group": "voices"
+      },
+      {
+        "key": "rate_min",
+        "type": "integer",
+        "default": 80,
+        "min": 1,
+        "max": 3000,
+        "description": "Minimum words-per-minute bound for the SSIP rate axis (wire -100).",
+        "group": "rate"
+      },
+      {
+        "key": "rate_normal",
+        "type": "integer",
+        "default": 175,
+        "min": 1,
+        "max": 3000,
+        "description": "Words-per-minute at SSIP rate wire 0.",
+        "group": "rate"
+      },
+      {
+        "key": "rate_max",
+        "type": "integer",
+        "default": 450,
+        "min": 1,
+        "max": 3000,
+        "description": "Maximum words-per-minute bound for the SSIP rate axis (wire +100).",
+        "group": "rate"
+      }
+    ]
+  }
+}

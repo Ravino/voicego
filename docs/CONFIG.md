@@ -645,8 +645,14 @@ The per-engine TOML files in `configs/engines/` are source-tree operator
 templates for the in-tree plugin implementations. They are based on the
 matching plugin's `<engine>.example.toml` (the plugin's own `config.go` is the
 source of truth for keys and defaults). Core release packages ship only the
-`configs/release/engines/espeak-ng.toml` config. For the optional out-of-core
-classic espeak, RHVoice and piper plugins, their per-user installers generate
+`configs/release/engines/espeak-ng.toml` config plus the core metadata
+`/usr/share/voicego/engines/espeak-ng/plugin.json` and the
+`examples/engines.d/` drop-in example. The signed v2.7 classic espeak plugin
+bundle is installed per user with `voicego plugin install`, which seeds
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml` and writes a
+managed `engines.d/espeak.toml` drop-in; a root `[[engines.engine]]` entry
+with the same name overrides that drop-in. The legacy classic espeak bundle
+installer and the RHVoice/piper per-user installers generate
 `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/{espeak,rhvoice,piper}.toml`
 and append an enabled engine stanza to the user `voicego.toml`; the template
 notes below describe the plugin schemas and source-tree templates.
@@ -666,10 +672,12 @@ override the SSIP rate mapping; set 375/500/1500 to match a speech-dispatcher
 
 ### `configs/engines/espeak.toml` — classic espeak (optional out-of-core)
 
-Optional out-of-core plugin; install per user with the classic espeak bundle
-installer ([`docs/INSTALL.md`](docs/INSTALL.md) §5). Runtime prerequisites:
-`libespeak1` and `espeak-data` (`libespeak-dev` is only needed to build the
-bundle). Data path differs from espeak-ng: classic's `espeak_Initialize`
+Optional out-of-core plugin; install per user from the signed v2.7 plugin
+bundle with `voicego plugin install` ([`docs/INSTALL.md`](INSTALL.md) §5),
+which seeds this config and writes a managed drop-in; the legacy bundle
+installer remains available. Runtime prerequisites: `libespeak1` and
+`espeak-data` (`libespeak-dev` is only needed to build the bundle). Data path
+differs from espeak-ng: classic's `espeak_Initialize`
 APPENDS `"espeak-data"` to the path argument, so set the value to the PARENT
 directory (`/usr/lib/x86_64-linux-gnu` on the owner's host) or leave it empty
 for the compiled-in default. Different voice names than espeak-ng (`"default"`

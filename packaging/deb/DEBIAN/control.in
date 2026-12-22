@@ -14,13 +14,15 @@ Description: SSIP-compatible speech server (speech-dispatcher protocol)
  implements the speech-dispatcher SSIP wire protocol for existing
  libspeechd clients such as Orca and spd-say.
  .
- It ships the espeak-ng engine plugin plus ALSA, PipeWire-compatible ALSA,
- native PipeWire (libpipewire is dlopened at runtime when installed) and
- JACK2 audio sinks. The core engine is enabled in the packaged configuration;
- an engine whose runtime library or voice data is unavailable is excluded at
- startup with a warning while the remaining engines keep serving. Optional
- engines (classic espeak, RHVoice, piper) are installed separately as
- per-user plugins.
+ It ships the espeak-ng engine plugin, the voicego control/plugin CLI
+ (built pure Go; it links no TTS or audio library) and ALSA,
+ PipeWire-compatible ALSA, native PipeWire (libpipewire is dlopened at
+ runtime when installed) and JACK2 audio sinks. The core engine is enabled in
+ the packaged configuration; an engine whose runtime library or voice data is
+ unavailable is excluded at startup with a warning while the remaining engines
+ keep serving. Optional engines (classic espeak, RHVoice, piper) are installed
+ separately as per-user plugins (for classic espeak, a signed plugin bundle
+ installed with `voicego plugin install espeak`).
  .
  The daemon runs as a systemd user service (voicegod.service) under
  /usr/lib/systemd/user. It is not started or enabled automatically by this

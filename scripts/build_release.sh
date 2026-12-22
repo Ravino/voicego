@@ -6,8 +6,10 @@
 # Stage contract:
 #   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
 #     usr/bin/voicegod
+#     usr/bin/voicego                 (control/plugin CLI, static pure Go)
 #     usr/bin/voicego-plugin
 #     usr/libexec/voicego/voicego-engine-espeak-ng
+#     usr/share/voicego/engines/espeak-ng/plugin.json  (core engine metadata)
 #     usr/share/doc/voicego/{INSTALL.md,PLUGIN_CONTRACT.md,PLUGIN_DEV.md,PLUGIN_SDK.md,ENGINE_CONTRACT.md,SPEC_V2.md}
 #     usr/share/doc/voicego/examples/...
 #     usr/share/voicego/build-info.txt
@@ -27,6 +29,10 @@
 #   - the core engine plugin espeak-ng with its espeak_ng_real tag (classic
 #     espeak, RHVoice and piper are optional out-of-core per-user plugins built
 #     separately and are not part of the core release);
+#   - cmd/voicego (voicego control/plugin CLI; CGO disabled, -trimpath, no
+#     TTS/audio libraries, -X main.version=<VERSION>) staged as usr/bin/voicego,
+#     plus the core engine metadata packaging/metadata/espeak-ng/plugin.json
+#     staged as usr/share/voicego/engines/espeak-ng/plugin.json;
 #   - cmd/voicego-plugin (developer CLI; CGO disabled, -trimpath, no TTS/audio
 #     libraries) staged as usr/bin/voicego-plugin;
 #   - developer docs + examples source from the checkout (also re-overlaid by
@@ -269,6 +275,9 @@ GO_BUILD_COMMON=(-trimpath -ldflags "${LDFLAGS_STR}")
 # voicego-plugin has no version symbol; CGO is disabled (pure Go CLI).
 PLUGIN_LDFLAGS_STR="-s -w"
 GO_BUILD_PLUGIN=(-trimpath -ldflags "${PLUGIN_LDFLAGS_STR}")
+# voicego control CLI: static pure Go, version stamped into main.version.
+CLI_LDFLAGS_STR="-s -w -X main.version=${VERSION}"
+GO_BUILD_CLI=(-trimpath -ldflags "${CLI_LDFLAGS_STR}")
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/usr/bin" "${STAGE_DIR}/usr/libexec/voicego" "${STAGE_DIR}/usr/share/voicego"
@@ -331,6 +340,15 @@ if ! (cd "${REPO}" && "${GO_BIN}" build "${GO_BUILD_COMMON[@]}" "${pgo_arg}" -ta
     exit 1
 fi
 chmod 0755 "${STAGE_DIR}/usr/bin/voicegod"
+
+# --- control CLI (voicego) ---------------------------------------------------
+# Pure-Go control/plugin CLI: CGO disabled, no TTS/audio/pipewire libs.
+echo "BUILD: voicego (CGO_ENABLED=0 -trimpath)"
+if ! (cd "${REPO}" && CGO_ENABLED=0 "${GO_BIN}" build "${GO_BUILD_CLI[@]}" -pgo=off -o "${STAGE_DIR}/usr/bin/voicego" ./cmd/voicego); then
+    echo "FATAL: voicego CLI build failed" >&2
+    exit 1
+fi
+chmod 0755 "${STAGE_DIR}/usr/bin/voicego"
 
 # --- developer CLI (voicego-plugin) -----------------------------------------
 # Pure-Go developer tool: build with CGO disabled, no TTS/audio/pipewire libs.
@@ -402,6 +420,17 @@ else
     echo "WARN:    examples/ directory missing; developer examples not staged" >&2
 fi
 
+# --- core engine metadata ---------------------------------------------------
+# Packaging data is not compiled into the CLI/daemon; install it under the
+# standard share path so plugin/daemon core lookup (and `voicego plugin list`)
+# can describe espeak-ng.
+if [ ! -f "${REPO}/packaging/metadata/espeak-ng/plugin.json" ]; then
+    echo "FATAL: core engine metadata missing: packaging/metadata/espeak-ng/plugin.json" >&2
+    exit 1
+fi
+install -D -m 0644 "${REPO}/packaging/metadata/espeak-ng/plugin.json" \
+    "${STAGE_DIR}/usr/share/voicego/engines/espeak-ng/plugin.json"
+
 # --- build-info metadata ----------------------------------------------------
 {
     echo "format=1"
@@ -412,6 +441,7 @@ fi
     echo "pgo=${pgo_state}"
     echo "upx=${UPX}"
     echo "voicegod_tags=${VOICEGOD_TAGS}"
+    echo "voicego=1"
     echo "voicego_plugin=1"
     echo "engines_built=${engines_built[*]:-}"
     echo "engines_skipped=${engines_skipped[*]:-}"
@@ -505,7 +535,7 @@ if [ "${UPX}" -eq 1 ]; then
         exit 2
     fi
     shopt -s nullglob
-    for bin in "${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}/usr/bin/voicego-plugin" "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
+    for bin in "${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}/usr/bin/voicego" "${STAGE_DIR}/usr/bin/voicego-plugin" "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
         [ -f "${bin}" ] || continue
         before="$(stat -c '%s' "${bin}")"
         # UPX also reads an environment variable named UPX as command-line
