@@ -647,8 +647,14 @@ func TestResamplerEngineFirstChunkLatency(t *testing.T) {
 		}
 		sort.Float64s(latencies)
 		p99 := perfPercentile(latencies, 0.99)
-		if p99 > 50_000 {
+		// The 50 ms p99 design target is enforced in normal builds only: under
+		// -race instrumentation and parallel package tests wall-clock timings
+		// are distorted (CI saw 78 ms at 96 kHz while 48 kHz passed). Under
+		// -race keep running and logging the measurement, but do not fail.
+		if !raceEnabled && p99 > 50_000 {
 			t.Errorf("rate %d: first-chunk p99 %.0f us exceeds 50000 us", outRate, p99)
+		} else if raceEnabled && p99 > 50_000 {
+			t.Logf("rate %d: first-chunk p99 %.0f us exceeds 50000 us (ignored under -race)", outRate, p99)
 		}
 		t.Logf("engine firstChunk rate=%5d frames=%4d latency us p50=%.0f p99=%.0f max=%.0f",
 			outRate, frames, perfPercentile(latencies, 0.50), p99, latencies[len(latencies)-1])
