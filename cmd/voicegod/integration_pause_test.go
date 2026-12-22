@@ -814,6 +814,111 @@ func TestIntegrationPause_StopAndCancelWhilePaused(t *testing.T) {
 	})
 }
 
+// wedgedCancelIntegrationSink blocks in Cancel ignoring its context so the
+// arbiter's wedge timer must bound the teardown. It counts Cancel invocations
+// on entry so a duplicate sink call is visible while the first is still stuck.
+type wedgedCancelIntegrationSink struct {
+	*pauseIntegrationSink
+	cancelEntered chan struct{}
+	cancelGate    chan struct{}
+}
+
+func newWedgedCancelIntegrationSink(name string) *wedgedCancelIntegrationSink {
+	return &wedgedCancelIntegrationSink{
+		pauseIntegrationSink: newPauseIntegrationSink(name),
+		cancelEntered:        make(chan struct{}, 1),
+		cancelGate:           make(chan struct{}),
+	}
+}
+
+func (s *wedgedCancelIntegrationSink) Cancel(context.Context) error {
+	s.mu.Lock()
+	s.cancelCalls++
+	s.ops = append(s.ops, "cancel-enter")
+	s.mu.Unlock()
+	select {
+	case s.cancelEntered <- struct{}{}:
+	default:
+	}
+	<-s.cancelGate
+	s.mu.Lock()
+	s.paused = false
+	s.ops = append(s.ops, "cancel-return")
+	s.mu.Unlock()
+	return nil
+}
+
+// TestIntegrationPause_WedgedCancelWhilePausedSingleBounded: CANCEL while
+// paused must clear the sink pause before the 703 terminal. When the sink
+// Cancel wedges, the terminal is bounded by one teardown budget, the worker's
+// cleanup must not issue a second sink Cancel, and releasing the wedge recovers.
+func TestIntegrationPause_WedgedCancelWhilePausedSingleBounded(t *testing.T) {
+	sink := newWedgedCancelIntegrationSink("fake")
+	sink.writeDelay = 8 * time.Millisecond
+	h := startPauseHarness(t, pauseHarnessOptions{
+		defaultEngine: "stub",
+		specs:         []pauseEngineSpec{{name: "stub", load: enginehost.LoadEager, tomlBody: pauseFastStub}},
+		outputs:       map[string]apisink.Plugin{"fake": sink},
+		defaultOutput: "fake",
+	})
+	c := h.dialClient(t)
+	id1 := pauseSpeak(t, c, longPauseText(150))
+	all := pauseReadCode(t, c, 701, 3*time.Second)
+	pauseWaitFor(t, "first sink write", 3*time.Second, func() bool { return sink.writeCount() >= 1 })
+	c.send(t, "PAUSE self")
+	all = append(all, pauseReadUntil(t, c, 3*time.Second, func(got []ssipFrame) bool {
+		_, r := pauseHasCode(got, 211)
+		_, p := pauseHasCode(got, 704)
+		return r && p
+	})...)
+	id2 := pauseSpeak(t, c, "queued-to-cancel")
+	pauseExpectNoFrame(t, c, 80*time.Millisecond)
+	if sn := sink.snapshot(); !sn.paused {
+		t.Fatal("sink not paused before CANCEL")
+	}
+
+	start := time.Now()
+	c.send(t, "CANCEL self")
+	rest := pauseReadUntil(t, c, 4*time.Second, func(got []ssipFrame) bool {
+		_, a := pauseHasCode(got, 213)
+		return a && frameIDHasEvent(got, id1, 703) && frameIDHasEvent(got, id2, 703)
+	})
+	elapsed := time.Since(start)
+	all = append(all, rest...)
+	select {
+	case <-sink.cancelEntered:
+	default:
+		t.Fatal("sink Cancel was never invoked")
+	}
+	if got, want := eventsForID(all, id1), []int{701, 704, 703}; !eqCodes(got, want) {
+		t.Fatalf("wedged-cancel active events = %v, want %v", got, want)
+	}
+	if got, want := eventsForID(all, id2), []int{703}; !eqCodes(got, want) {
+		t.Fatalf("wedged-cancel queued events = %v, want %v", got, want)
+	}
+	for _, fr := range all {
+		if fr.code == 705 {
+			t.Fatalf("unexpected 705 after CANCEL while paused: %v", frameCodes(all))
+		}
+	}
+	if elapsed > 3500*time.Millisecond {
+		t.Fatalf("wedged-cancel terminal took %s, want bounded (< 3.5s)", elapsed)
+	}
+	if sn := sink.snapshot(); sn.cancelCalls != 1 {
+		t.Fatalf("sink cancel calls at wedged-cancel terminal = %d, want 1", sn.cancelCalls)
+	}
+
+	// Release the wedge: the sink pause clears and no duplicate Cancel arrives.
+	close(sink.cancelGate)
+	pauseWaitFor(t, "sink pause cleared after wedge release", 2*time.Second, func() bool {
+		return !sink.snapshot().paused
+	})
+	if sn := sink.snapshot(); sn.cancelCalls != 1 {
+		t.Fatalf("sink cancel calls after wedge release = %d, want 1", sn.cancelCalls)
+	}
+	c.send(t, "QUIT")
+}
+
 func frameIDHasEvent(frames []ssipFrame, id string, code int) bool {
 	for _, fr := range frames {
 		if fr.code == code && pauseFrameMatchesID(fr, id) {
@@ -1383,6 +1488,7 @@ crash_after = "600ms"
 	if got := eventsForID(all, id); !eqCodes(got, []int{701, 704}) {
 		t.Fatalf("pre-resume crash events = %v, want [701 704]", got)
 	}
+	writesAtPause := sink.writeCount()
 	c.send(t, "RESUME self")
 	all = append(all, pauseReadUntil(t, c, 5*time.Second, func(got []ssipFrame) bool {
 		_, r := pauseHasCode(got, 212)
@@ -1398,8 +1504,21 @@ crash_after = "600ms"
 	if !eqCodes(got, []int{701, 704, 703}) {
 		t.Fatalf("engine crash while paused events = %v, want [701 704 703] (no 705)", got)
 	}
-	if sink.snapshot().paused {
+	// Deterministic ordering: the sink pause must already be cleared (by the
+	// failure-path lease Cancel) when the failure terminal becomes visible,
+	// and no further chunks may be written after RESUME.
+	sn := sink.snapshot()
+	if sn.paused {
 		t.Fatal("sink still paused after crash-while-paused terminal failure")
+	}
+	if sn.cancelCalls != 1 {
+		t.Fatalf("sink cancel calls at crash-while-paused terminal = %d, want 1", sn.cancelCalls)
+	}
+	if sn.resumeCalls != 0 {
+		t.Fatalf("sink resume calls at crash-while-paused terminal = %d, want 0 (no 705 path)", sn.resumeCalls)
+	}
+	if got := sink.writeCount(); got != writesAtPause {
+		t.Fatalf("sink writes after crash-while-paused terminal = %d, want %d (no audio after RESUME)", got, writesAtPause)
 	}
 	c.send(t, "QUIT")
 	_ = pauseReadCode(t, c, 231, 2*time.Second)

@@ -24,8 +24,16 @@ const (
 	// MaxLineBytes is the maximum accepted response line length, excluding the
 	// line terminator.
 	MaxLineBytes = 64 << 10
-	// MaxResponseLines bounds one reply's lines (continuations + final).
-	MaxResponseLines = 10000
+	// MaxResponseLines bounds one reply's lines (continuations, final line
+	// and skipped async-event lines). Sized for large engine catalogs such as
+	// real X-VOICES replies.
+	MaxResponseLines = 100000
+	// MaxResponseBytes bounds the total payload read for one reply (line text
+	// without terminators), including skipped async events. Together with
+	// MaxResponseLines it caps retained reply memory at MaxResponseBytes of
+	// line text plus at most MaxResponseLines slice headers; exceeding either
+	// bound fails with ErrProtocol instead of buffering without limit.
+	MaxResponseBytes = 8 << 20
 	// maxSanitizedMessage caps per-verb error text shown to the operator.
 	maxSanitizedMessage = 256
 )
@@ -574,17 +582,33 @@ func perVerbError(rep *Reply) (string, bool) {
 }
 
 func readReply(br *bufio.Reader, verb string) (*Reply, error) {
+	return readReplyLimited(br, verb, MaxResponseLines, MaxResponseBytes)
+}
+
+func readReplyLimited(br *bufio.Reader, verb string, maxLines, maxBytes int) (*Reply, error) {
 	rep := &Reply{}
 	seenFinal := false
-	for !seenFinal {
-		if rep.Lines >= MaxResponseLines {
-			return nil, errOf(ErrProtocol, verb, fmt.Sprintf("response exceeds %d lines", MaxResponseLines), nil)
+	totalBytes := 0
+	nextLine := func() (string, error) {
+		if rep.Lines >= maxLines {
+			return "", errOf(ErrProtocol, verb, fmt.Sprintf("response exceeds %d lines", maxLines), nil)
 		}
 		line, err := readLine(br)
 		if err != nil {
-			return nil, wrapIO(verb, "read", err)
+			return "", wrapIO(verb, "read", err)
+		}
+		totalBytes += len(line)
+		if totalBytes > maxBytes {
+			return "", errOf(ErrProtocol, verb, fmt.Sprintf("response exceeds %d bytes", maxBytes), nil)
 		}
 		rep.Lines++
+		return line, nil
+	}
+	for !seenFinal {
+		line, err := nextLine()
+		if err != nil {
+			return nil, err
+		}
 		code, sep, text, ok := splitStatusLine(line)
 		if !ok {
 			return nil, errOf(ErrProtocol, verb, "malformed reply line "+strconv.Quote(sanitizeMessage(line)), nil)
@@ -595,14 +619,10 @@ func readReply(br *bufio.Reader, verb string) (*Reply, error) {
 			// the command reply.
 			if sep == '-' {
 				for {
-					if rep.Lines >= MaxResponseLines {
-						return nil, errOf(ErrProtocol, verb, fmt.Sprintf("response exceeds %d lines", MaxResponseLines), nil)
-					}
-					ev, err := readLine(br)
+					ev, err := nextLine()
 					if err != nil {
-						return nil, wrapIO(verb, "read", err)
+						return nil, err
 					}
-					rep.Lines++
 					c2, sep2, _, ok2 := splitStatusLine(ev)
 					if !ok2 {
 						continue

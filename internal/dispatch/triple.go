@@ -1744,7 +1744,8 @@ func (w *tripleWorker) streamChunks(
 // failed or the engine client died while paused. ADR-0008 §2.4 requires an
 // engine crash while paused to end in a failure terminal with NO 705; skipping
 // Resume/705 also avoids waiting behind buffered chunks that hide the stream
-// error (the sink pause is cleared by the failure-path lease cancel).
+// error: the sink's paused state is cleared by the failure-path lease Cancel
+// before the failure terminal is emitted (no 705 is emitted on the error path).
 func (w *tripleWorker) pauseInAudio(
 	outerCtx context.Context,
 	ctx context.Context,
@@ -1758,14 +1759,27 @@ func (w *tripleWorker) pauseInAudio(
 	stashed *recvResult,
 	client SynthClient,
 ) (streamResult, bool, *recvResult) {
+	// clearSinkPause clears the sink's paused state synchronously before a
+	// terminal event is emitted. The failure/cancel paths in processSegment
+	// would otherwise run lease.Cancel only after the terminal event was
+	// enqueued, letting a client observe it while the sink is still paused.
+	// Preempted legacy leases are cleared by the arbiter's residual Cancel and
+	// must not be cancelled here; endpoint leases own their terminal Cancel.
+	clearSinkPause := func() {
+		if lease != nil && (!leasePreempted(lease) || leaseWorkerTerminalCancel(lease)) {
+			w.cancelLease(lease, req.MessageID)
+		}
+	}
 	cancelOut := func() (streamResult, bool, *recvResult) {
 		streamCancel()
+		clearSinkPause()
 		safeOnCancel(req.Events, req.MessageID, w.log)
 		return streamCancelled, true, nil
 	}
 	sinkErr := func(op string, err error) (streamResult, bool, *recvResult) {
 		wrapped := fmt.Errorf("dispatch: sink %s: %w", op, err)
 		w.log.Error("dispatch: sink "+op, "err", err, "msg_id", uint64(req.MessageID))
+		clearSinkPause()
 		class := metrics.ErrorSink
 		if errors.Is(err, ErrSinkStuck) {
 			class = metrics.ErrorInternal
@@ -1795,10 +1809,10 @@ func (w *tripleWorker) pauseInAudio(
 			return 0, false
 		}
 		if outerCtx.Err() != nil || leasePreempted(lease) {
-			streamCancel()
-			safeOnCancel(req.Events, req.MessageID, w.log)
+			cancelOut()
 			return streamCancelled, true
 		}
+		clearSinkPause()
 		return w.classifyStreamErr(outerCtx, pending.err, req), true
 	}
 	// engineGone reports a crash detected by the supervisor: the stream is
@@ -1807,6 +1821,7 @@ func (w *tripleWorker) pauseInAudio(
 		if w.clientAlive(req.Engine, client) {
 			return 0, false
 		}
+		clearSinkPause()
 		wrapped := fmt.Errorf("dispatch: synth stream: engine %s is no longer alive while paused: %w", req.Engine, ErrEngineDead)
 		w.log.Error("dispatch: engine died while paused", "engine", req.Engine, "msg_id", uint64(req.MessageID))
 		safeOnError(req.Events, req.MessageID, withErrorClass(wrapped, metrics.ErrorEngineDead), w.log)

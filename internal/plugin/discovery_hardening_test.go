@@ -790,3 +790,298 @@ func TestValidateFilePermissions(t *testing.T) {
 		})
 	}
 }
+
+// TestOverflowTranslationActive: only a user-namespace uid_map that maps
+// neither host root nor overflowUID as an inside id makes an observed
+// overflow uid an unambiguous overflow translation.
+func TestOverflowTranslationActive(t *testing.T) {
+	t.Parallel()
+	const overflow uint32 = defaultOverflowUID
+	cases := []struct {
+		name     string
+		uidMap   string
+		overflow uint32
+		want     bool
+	}{
+		{
+			name:     "initial namespace identity mapping",
+			uidMap:   "         0          0 4294967295\n",
+			overflow: overflow,
+			want:     false,
+		},
+		{
+			name:     "systemd user namespace mapping current uid only",
+			uidMap:   "      1000       1000          1\n",
+			overflow: overflow,
+			want:     true,
+		},
+		{
+			name:     "user namespace mapping uid to root",
+			uidMap:   "         0       1000          1\n",
+			overflow: overflow,
+			want:     true,
+		},
+		{
+			name:     "host root mapped keeps overflow genuine",
+			uidMap:   "         0          0          1\n",
+			overflow: overflow,
+			want:     false,
+		},
+		{
+			name:     "overflow uid mapped as genuine inside id",
+			uidMap:   "         0       1000      65536\n",
+			overflow: overflow,
+			want:     false,
+		},
+		{
+			name:     "malformed map is conservative",
+			uidMap:   "0 1000\n",
+			overflow: overflow,
+			want:     false,
+		},
+		{
+			name:     "empty map is conservative",
+			uidMap:   "",
+			overflow: overflow,
+			want:     false,
+		},
+		{
+			name:     "custom overflow uid unmapped",
+			uidMap:   "      1000       1000          1\n",
+			overflow: 65000,
+			want:     true,
+		},
+		{
+			name:     "custom overflow uid mapped inside",
+			uidMap:   "      1000       1000          1\n      65000      65000          1\n",
+			overflow: 65000,
+			want:     false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := overflowTranslationActive([]byte(tc.uidMap), tc.overflow)
+			if got != tc.want {
+				t.Fatalf("overflowTranslationActive(%q, %d) = %v, want %v", tc.uidMap, tc.overflow, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestValidatePermissionsOverflowNamespace reproduces the unprivileged
+// systemd user-unit sandbox (ReadWritePaths/ProtectSystem): host root stats
+// as overflow uid 65534 for /, /home and root-owned engine binaries. Overflow
+// directories are accepted only for non-group/world-writable traversal; an
+// overflow engine-binary leaf is rejected by default and accepted only when
+// the entire traversal chain is observably root/overflow-owned. Foreign
+// owners, genuine 65534 owners outside a user namespace, sticky /tmp
+// ancestors, and writable overflow-owned entries stay rejected.
+func TestValidatePermissionsOverflowNamespace(t *testing.T) {
+	t.Parallel()
+	euid := uint32(os.Geteuid())
+	if euid == defaultOverflowUID {
+		// The policy's euid must be distinguishable from the overflow uid for
+		// these matrix assertions to be meaningful.
+		euid = 1000
+	}
+	foreignUID := uint32(4242)
+	if foreignUID == euid || foreignUID == defaultOverflowUID {
+		foreignUID = 4243
+	}
+	dirMode := func(m os.FileMode) os.FileMode { return os.ModeDir | m }
+	overflow := defaultOverflowUID
+	active := ownershipPolicy{euid: euid, overflowUID: overflow, overflowActive: true}
+	inactive := ownershipPolicy{euid: euid, overflowUID: overflow, overflowActive: false}
+	cases := []struct {
+		name           string
+		policy         ownershipPolicy
+		fi             os.FileInfo
+		strictAncestor bool
+		wantBad        bool
+		wantSub        string
+	}{
+		{
+			name:   "overflow root-owned 0755 ancestor allowed",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "home",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			strictAncestor: true,
+		},
+		{
+			name:   "overflow root-owned 0755 entry parent allowed",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+		},
+		{
+			name:   "overflow root-owned group-writable rejected",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "home",
+				mode: dirMode(0o775),
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "group/world writable",
+		},
+		{
+			name:   "overflow sticky /tmp ancestor still rejected (no root-sticky exemption)",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "tmp",
+				mode: dirMode(os.ModeSticky | 0o777),
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "group/world writable",
+		},
+		{
+			name:   "foreign uid rejected even in overflow namespace",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "foreign",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: foreignUID},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "improperly owned",
+		},
+		{
+			name:   "genuine overflow uid rejected outside user namespace",
+			policy: inactive,
+			fi: fakeFileInfo{
+				name: "nobody",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "improperly owned",
+		},
+		{
+			name:   "current-user 0755 still allowed in overflow namespace",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "plugins",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: euid},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issue, bad := validateDirPermissionsWith(tc.policy, "eng", "/some/dir", "ancestor directory", tc.fi, tc.strictAncestor)
+			if bad != tc.wantBad {
+				t.Fatalf("bad = %v (issue %+v), want %v", bad, issue, tc.wantBad)
+			}
+			if tc.wantBad && !strings.Contains(issue.Detail, tc.wantSub) {
+				t.Errorf("detail = %q, want %q", issue.Detail, tc.wantSub)
+			}
+		})
+	}
+
+	fileCases := []struct {
+		name             string
+		policy           ownershipPolicy
+		fi               os.FileInfo
+		allowOverflowDir bool
+		wantBad          bool
+		wantSub          string
+	}{
+		{
+			name:   "overflow root-owned engine binary rejected without root-controlled chain",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			wantBad: true,
+			wantSub: "improperly owned",
+		},
+		{
+			name:   "overflow root-owned engine binary allowed with root-controlled chain",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			allowOverflowDir: true,
+		},
+		{
+			name:   "overflow root-owned writable binary rejected",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o775,
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			allowOverflowDir: true,
+			wantBad:          true,
+			wantSub:          "group/world writable",
+		},
+		{
+			name:   "genuine overflow-owned binary rejected outside user namespace",
+			policy: inactive,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: overflow},
+			},
+			allowOverflowDir: true,
+			wantBad:          true,
+			wantSub:          "improperly owned",
+		},
+		{
+			name:   "foreign-owned binary rejected in overflow namespace",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: foreignUID},
+			},
+			allowOverflowDir: true,
+			wantBad:          true,
+			wantSub:          "improperly owned",
+		},
+		{
+			name:   "current-user engine binary allowed without overflow chain",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: euid},
+			},
+		},
+		{
+			name:   "root-owned engine binary allowed without overflow chain",
+			policy: active,
+			fi: fakeFileInfo{
+				name: "voicego-engine-espeak-ng",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: 0},
+			},
+		},
+	}
+	for _, tc := range fileCases {
+		t.Run(tc.name, func(t *testing.T) {
+			issue, bad := validateFilePermissionsWith(tc.policy, "eng", "/some/voicego-engine-espeak-ng", tc.fi, tc.allowOverflowDir)
+			if bad != tc.wantBad {
+				t.Fatalf("bad = %v (issue %+v), want %v", bad, issue, tc.wantBad)
+			}
+			if tc.wantBad && !strings.Contains(issue.Detail, tc.wantSub) {
+				t.Errorf("detail = %q, want %q", issue.Detail, tc.wantSub)
+			}
+		})
+	}
+}

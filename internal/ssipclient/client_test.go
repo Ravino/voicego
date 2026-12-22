@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -522,5 +523,85 @@ func TestSanitizeAndSplitStatusLine(t *testing.T) {
 	long := sanitizeMessage(strings.Repeat("z", maxSanitizedMessage+50))
 	if len(long) > maxSanitizedMessage+3 {
 		t.Errorf("long message not capped: len=%d", len(long))
+	}
+}
+
+// TestSnapshotLargeVoiceCatalog: a real X-VOICES reply with more than the old
+// 10000-line ceiling must be read, parsed and bounded by MaxResponseBytes.
+func TestSnapshotLargeVoiceCatalog(t *testing.T) {
+	const voiceCount = 12000
+	voiceLines := make([]string, 0, voiceCount+1)
+	for i := 0; i < voiceCount; i++ {
+		voiceLines = append(voiceLines, fmt.Sprintf("284-voice-%05d male lazy", i))
+	}
+	voiceLines = append(voiceLines, "284 OK VOICE LIST SENT")
+	base := fullHandler()
+	fs := newFakeServer(t, func(cmd string) ([]string, bool) {
+		if strings.HasPrefix(cmd, "X-VOICES") {
+			return voiceLines, true
+		}
+		return base(cmd)
+	})
+	c := New(fs.path())
+	snap, err := c.Snapshot(context.Background(), Options{Engine: "espeak-ng", NoDefaults: true})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Voices) != voiceCount {
+		t.Fatalf("voices = %d, want %d", len(snap.Voices), voiceCount)
+	}
+	if got := snap.Voices[voiceCount-1].Name; got != fmt.Sprintf("voice-%05d", voiceCount-1) {
+		t.Errorf("last voice = %q", got)
+	}
+	if msg, ok := snap.Errors["X-VOICES espeak-ng"]; ok {
+		t.Errorf("X-VOICES error = %q", msg)
+	}
+}
+
+// TestReadReplyLimitedBounds: both the line cap and the payload byte cap fail
+// with ErrProtocol before unbounded buffering.
+func TestReadReplyLimitedBounds(t *testing.T) {
+	t.Parallel()
+	payload := "284-a\n284-b\n284 OK\n"
+	cases := []struct {
+		name     string
+		maxLines int
+		maxBytes int
+		wantSub  string
+	}{
+		{name: "line cap", maxLines: 2, maxBytes: 1 << 20, wantSub: "response exceeds 2 lines"},
+		{name: "byte cap", maxLines: 100, maxBytes: 8, wantSub: "response exceeds 8 bytes"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := readReplyLimited(bufio.NewReader(strings.NewReader(payload)), "X-VOICES", tc.maxLines, tc.maxBytes)
+			if rep != nil {
+				t.Fatalf("reply = %+v, want nil", rep)
+			}
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("err = %v, want ErrProtocol", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestReadReplyLargeCatalogOverOldLimit(t *testing.T) {
+	t.Parallel()
+	const n = 12001
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "284-voice-%05d female lazy\n", i)
+	}
+	b.WriteString("284 OK VOICE LIST SENT\n")
+	rep, err := readReply(bufio.NewReader(strings.NewReader(b.String())), "X-VOICES")
+	if err != nil {
+		t.Fatalf("readReply: %v", err)
+	}
+	if rep.Code != 284 || len(rep.Continuations) != n || rep.Lines != n+1 {
+		t.Fatalf("reply code=%d continuations=%d lines=%d, want 284/%d/%d",
+			rep.Code, len(rep.Continuations), rep.Lines, n, n+1)
 	}
 }

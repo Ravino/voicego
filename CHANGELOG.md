@@ -1,5 +1,23 @@
 # voicego — Changelog
 
+## v2.7.1 — 2026-12-22
+
+- **Plugin discovery under sandboxed systemd user units.** The ancestor
+  ownership hardening now recognises user-namespace overflow uid translations
+  (`/proc/self/uid_map`), so root-owned ancestors and engine binaries exposed
+  as uid 65534 by `ReadWritePaths`/mount sandboxing are accepted when
+  non-group/world-writable and part of an observably root-controlled chain.
+  Genuine foreign owners, writable directories and sticky traversal
+  directories remain rejected.
+- **`voicego ctl status` with large real catalogs.** The SSIP client response
+  bound is raised to 100000 lines with an 8 MiB payload cap, so `X-VOICES`
+  replies from real espeak-ng catalogs no longer report the live daemon as
+  unavailable.
+- **Pause failure ordering and single sink Cancel.** Resume-after-pause
+  failure, STOP/CANCEL and sink-error paths clear the sink pause state before
+  emitting the terminal event, and explicit Cancel is single-shot even under
+  racing or wedged teardown.
+
 ## v2.7.0 — 2026-12-22
 
 - **`voicego` control and plugin CLI.** Adds the static pure-Go `voicego`

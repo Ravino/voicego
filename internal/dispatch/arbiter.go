@@ -182,6 +182,7 @@ type sinkLease struct {
 	writeAttempted bool
 	terminalDone   bool
 	cancelled      bool
+	cancelStarted  bool
 	cancelQueued   bool
 	revoked        bool
 	released       bool

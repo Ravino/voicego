@@ -383,7 +383,10 @@ func TestCancelWhilePausedClearsPauseAndRetiresWorker(t *testing.T) {
 	if got, want := rec.kindsFor(2), []string{"cancel"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("events for cancelled queued message = %v, want %v", got, want)
 	}
-	waitFor(t, 3*time.Second, func() bool { _, _, _, _, cc, _, _, _ := sink.snapshot(); return cc >= 1 })
+	_, _, _, _, cc, _, _, paused := sink.snapshot()
+	if cc != 1 || paused {
+		t.Fatalf("cancel calls/paused at terminal = %d/%t, want 1/false", cc, paused)
+	}
 
 	close(gate)
 	if err := enqueuePause(t, d, Request{ClientID: 1, MessageID: 3, Events: rec}); err != nil {
@@ -861,9 +864,12 @@ func TestLeasePauseHostFallbackAndCancelClearsPaused(t *testing.T) {
 	if err := l2.Cancel(ctx); err != nil {
 		t.Fatalf("Cancel while paused: %v", err)
 	}
+	if err := l2.Cancel(ctx); err != nil {
+		t.Fatalf("second Cancel while paused: %v", err)
+	}
 	l2.Release()
 	_, _, _, _, cc, _, _, paused := sink.snapshot()
-	if cc < 1 || paused {
-		t.Fatalf("cancel calls/paused = %d/%t, want >=1/false", cc, paused)
+	if cc != 1 || paused {
+		t.Fatalf("cancel calls/paused = %d/%t, want 1/false", cc, paused)
 	}
 }

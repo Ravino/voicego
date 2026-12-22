@@ -535,7 +535,12 @@ func (a *outputArbiter) handleCancel(req arbRequest) {
 		sendReply(req.reply, arbReply{err: errLeaseInvalid})
 		return
 	}
-	if l.cancelled || l.revoked {
+	if l.cancelled || l.revoked || l.cancelStarted {
+		// Cancel is idempotent: once an explicit Cancel has been accepted (or
+		// the lease was revoked/cleared by a residual Cancel), duplicates
+		// return success without queueing a second sink Cancel. In particular
+		// a racing or wedged first Cancel must not double the terminal call or
+		// its teardown budget.
 		l.paused = false
 		l.pauseApplied = false
 		sendReply(req.reply, arbReply{err: nil})
@@ -563,6 +568,7 @@ func (a *outputArbiter) handleCancel(req arbRequest) {
 	if ctx == nil {
 		ctx, cancel = context.WithTimeout(context.Background(), residualCancelTimeout)
 	}
+	l.cancelStarted = true
 	l.terminalDone = true
 	op := a.allocDeviceOp()
 	op.kind = execCancel
@@ -803,7 +809,11 @@ func (a *outputArbiter) pumpDeviceOps() {
 		op := a.popQueuedDeviceOp()
 		if op.lease != nil && !op.internal {
 			terminalConflict := op.lease.terminalDone && op.kind != execCancel
-			if op.lease.revoked || op.lease.released || terminalConflict {
+			// An explicit Cancel accepted by handleCancel must still reach the
+			// device even if Release raced the queue: it is the lease's single
+			// terminal call and may carry the only clear of a sink pause.
+			releaseConflict := op.lease.released && op.kind != execCancel
+			if op.lease.revoked || releaseConflict || terminalConflict {
 				err := context.Canceled
 				if !op.lease.revoked {
 					err = errLeaseInvalid
