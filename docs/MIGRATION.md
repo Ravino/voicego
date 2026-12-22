@@ -11,6 +11,72 @@ detailed config schema see `docs/CONFIG.md`.
 
 ---
 
+## v2.6 → v2.7 migration (CLI, drop-ins, distribution, reload)
+
+v2.7 is additive for existing configs and SSIP clients, but operators gain
+new tools and should know the authority and reload rules. For full command
+reference see [`CLI.md`](CLI.md); for plugin bundles and trust see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md); for the decision record
+see [`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ctl-and-plugin-distribution.md).
+
+- **`voicego` control and plugin CLI.** Release artifacts and `make install`
+  now ship the pure-Go static `voicego` binary alongside `voicegod` and
+  `voicego-plugin`. It provides `voicego ctl ...` for transactional config
+  inspection/editing, live discovery, validation, backups and verified reload,
+  and `voicego plugin ...` for catalog queries, signed bundle install,
+  update, rollback, enable/disable, remove and conformance checks. Do not
+  edit a running daemon's files and assume they take effect; use `ctl reload`
+  or restart as described below. Existing hand-edited configs remain valid.
+- **Config drop-ins and schema.** The root `voicego.toml` is decoded strictly
+  (unknown keys are errors). The effective engine list can come from
+  `engines.d/*.toml` drop-ins in the root-sibling directory and the user
+  `$XDG_CONFIG_HOME/voicego/engines.d/`, with root `[[engines.engine]]`
+  entries highest in precedence; see `docs/CONFIG.md` §1. One block per file,
+  filename stem must match engine name, duplicate names in one directory are
+  fatal, and shadowing is reported as warnings. `ctl` maintains a shared
+  effective-config digest (`sha256:...`) computed over the root, parsed
+  drop-ins, output files and configured engine configs, and the daemon writes
+  verified runtime state to `runtime.json` under `$XDG_RUNTIME_DIR/voicego/`
+  (fallback under `$XDG_STATE_HOME/voicego/run/`). Engine config files remain
+  plugin-owned and are passed via `VOICEGO_PLUGIN_CONFIG`; the host snapshots
+  and digests them but does not interpret engine-specific keys.
+- **Reload semantics.** There is still no filesystem watcher. `SIGHUP` (or
+  `voicego ctl reload`, which verifies the daemon identity and reload result
+  before exiting) runs a full serialized reconcile. Live keys are `[engines]`
+  and `[defaults]`, plus per-engine `output_module` overrides to already
+  loaded endpoints. Changes to `[server]`, `[transports.*]`,
+  `[ssip.limits]`, `[mtls]` structure, the `[[include.output]]` set, or output
+  endpoint files are restart-required; a candidate mixing live and
+  restart-required changes is rejected. mTLS server certificate/key and
+  revoked-set contents still reload on `SIGHUP`; CA pool changes require a
+  restart. `voicego plugin` mutations trigger an automatic reload of the
+  running daemon when it is safe to do so (`--no-reload` opts out).
+- **Engine/plugin split and classic espeak bundle.** Core release artifacts
+  ship only the `espeak-ng` engine; classic espeak, RHVoice, piper and Newfon
+  are optional per-user plugins. Classic espeak is packaged as a signed v2.7
+  bundle (`make espeak-plugin-bundle`, built by
+  `scripts/build_espeak_plugin_bundle.py`) and installed with
+  `voicego plugin install --file <bundle.tar.gz> --trust-key <key>` (plus
+  `--allow-unsigned` only for local testing, never release artifacts). The
+  installer seeds `~/.config/voicego/engines/espeak.toml` and writes a managed
+  `~/.config/voicego/engines.d/espeak.toml` drop-in; root `[[engines.engine]]`
+  stanzas override it. Legacy per-user installers remain available. The
+  default catalog release requires an explicit trust key until a production
+  key is embedded.
+- **Plugin manifests and catalogs.** Schema-1 `plugin.json` gains/formalizes
+  `voices`, `config_schema`, `runtime.requirements`, `model_requirements`,
+  and `engine_defaults`; `requirements` are preflighted at install and
+  model downloads are deferred (not downloaded by the plugin manager). Voice
+  name uniqueness is language-scoped per ADR-0018: duplicates across different
+  canonical BCP-47 languages are valid, while duplicate `(language, name)` in
+  one canonical language remain invalid and fail conformance at install.
+  `voicego-plugin check` wraps binary conformance (`{ok,binary,config,errors}`).
+- **No wire or protocol break.** SSIP clients, plugin protocol 1.x, SDK 1.3.0
+  and existing engine binaries keep working. v2.7 adds CLI, distribution,
+  config-edit, and reload infrastructure rather than a new wire version.
+
+---
+
 ## 1. What stays the same (FROZEN)
 
 The Layer-1 SSIP wire keeps the same protocol shape and stock clients keep
@@ -265,6 +331,10 @@ these operator-visible differences:
 | Architecture rationale | `docs/ARCHITECTURE_V2.md` |
 | Wire + lifecycle spec | `docs/SPEC_V2.md` |
 | Operator config schema | `docs/CONFIG.md` |
+| Control/plugin CLI reference | `docs/CLI.md` |
+| Plugin distribution, trust and bundles | `docs/PLUGIN_DISTRIBUTION.md` |
+| Control CLI and plugin distribution ADR | `docs/adr/0017-voicego-ctl-and-plugin-distribution.md` |
+| Language-scoped voice uniqueness ADR | `docs/adr/0018-language-scoped-voice-name-uniqueness.md` |
 | Deployment guide | `docs/DEPLOYMENT.md` |
 | Engine reference (per-engine view) | `docs/ENGINES.md` |
 | Engine plugin contract | `docs/PLUGIN_CONTRACT.md` |

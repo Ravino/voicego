@@ -28,6 +28,7 @@ where latency, reliability, and crash-isolation matter.
 - [Architecture](#architecture)
 - [Build &amp; install](#build--install)
 - [Configuration](#configuration)
+- [Control CLI and plugins](#control-cli-and-plugins)
 - [Examples](#examples)
 - [The Orca add-on (contrib/orca)](#the-orca-add-on-contriborca)
 - [Writing your own engine plugin](#writing-your-own-engine-plugin)
@@ -228,8 +229,10 @@ only (mTLS + activation is rejected at startup). Configured via an
 `server_cert`, `server_key`, `ca_path` (a single client-authentication CA), an
 optional `revoked_serials_path` CRL-style list with a periodic re-check, and
 `auto_reload_on_change` for hot certificate rotation (SIGHUP / file-watch).
-`SIGHUP` is handled even without mTLS (logged and ignored instead of
-terminating the daemon). Revoking a live session aborts its connection
+`SIGHUP` is handled even without mTLS: in v2.7 it drives the full configuration
+reconcile and the mTLS reload path (server certificate/key and revoked-set
+reloads are reported separately in runtime status; CA changes need a restart)
+instead of terminating or ignoring the signal. Revoking a live session aborts its connection
 asynchronously with no guaranteed in-band SSIP message (no raw `402` is
 written). Each
 client is identified by a stable `cert_id = hex(sha256(cert)[:16])`. TLS 1.3
@@ -399,7 +402,7 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 `configs/release/voicego.toml`; classic espeak, RHVoice and piper are
 **optional out-of-core plugins** installed per user (no root) from native
 plugin bundles, and their binaries, configs and libraries are not in release
-packages. Classic espeak ships as a signed W6 plugin bundle
+packages. Classic espeak ships as a signed v2.7 plugin bundle
 (`espeak-<version>-linux-<arch>.tar.gz`) installed with
 `voicego plugin install`, which writes a managed user drop-in under
 `$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the legacy
@@ -477,7 +480,7 @@ This installs:
 - example engine configs alongside the plugins
 
 Optional classic espeak, RHVoice and piper plugins are not installed by
-`make install`. Classic espeak can be installed from a signed W6 plugin bundle
+`make install`. Classic espeak can be installed from a signed v2.7 plugin bundle
 with `make espeak-plugin-bundle` (or the released bundle) plus
 `voicego plugin install --file ... --trust-key ...`; the legacy
 `make espeak-bundle` / `cmd/voicego-engine-espeak/install-linux.sh` remains
@@ -492,7 +495,7 @@ available. RHVoice and piper use `make rhvoice-bundle` /
 make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
 make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
-make espeak-plugin-bundle     # optional classic espeak W6 plugin bundle (+ sign/catalog)
+make espeak-plugin-bundle     # optional classic espeak v2.7 plugin bundle (+ sign/catalog)
 make espeak-bundle            # optional out-of-core classic espeak legacy bundle
 make rhvoice-bundle           # optional out-of-core RHVoice plugin bundle
 make piper-bundle             # optional out-of-core piper plugin bundle
@@ -532,7 +535,8 @@ fresh bounded context with the 5 s default — see
 `[server].metrics_addr` / `[server].pprof_addr`; the empty default keeps the
 config value), `-lint` (validate config and engine catalogs, then exit without
 binding transports; endpoint address syntax is checked but not bound) and
-`-version`. The service runs `voicegod -config ...`.
+`-version`. The service runs `voicegod -config ...`. Configuration and plugin
+management use the separate `voicego` CLI (see below).
 
 The sample config sets the socket to `$XDG_RUNTIME_DIR/voicego/voicego.sock`
 (`[transports.unix].path`; there is no built-in default). Point any SSIP client
@@ -564,20 +568,71 @@ vulnerabilities with govulncheck v1.11.0).
 
 ## Configuration
 
-voicego reads one root TOML (`/etc/voicego/voicego.toml`, or
+voicego reads a root TOML (`/etc/voicego/voicego.toml`, or
 `$XDG_CONFIG_HOME/voicego/voicego.toml` when present) that selects transports,
 the default sink and engine, and lists the engine plugins. Unknown root keys
 are rejected; `voicegod -lint -config <path>` validates the config (and engine
 catalogs) before starting, including lazy engines, and reports diagnostics per
 policy. `[engines].plugin_dir` and each engine `config` are optional; when
-`config` is unset the host omits `VOICEGO_PLUGIN_CONFIG`. Each engine and sink
-has its own small config file; the daemon hands an engine its config path via
-`VOICEGO_PLUGIN_CONFIG` and never parses it itself. Per-engine `validate` is
-`"warn"` (default: exclude a failing engine) or `"strict"` (fatal boot on eager
-failures). Example configs ship next to each plugin (`*.example.toml`) and
-under `configs/`.
+`config` is unset the host omits `VOICEGO_PLUGIN_CONFIG`.
+
+v2.7 adds an `engines.d/*.toml` drop-in layer for engine stanzas (system
+drop-ins, then user drop-ins, with root `[[engines.engine]]` entries always
+winning; shadowing is reported as a warning). Engine config files remain owned
+by the plugin: the daemon hands an engine its config path via
+`VOICEGO_PLUGIN_CONFIG` and does not interpret engine-specific keys itself.
+For validation, schema metadata, and the effective config digest, the CLI and
+daemon read the root, every parsed drop-in, output endpoint files, and
+configured engine config files. Per-engine `validate` is `"warn"` (default:
+exclude a failing engine) or `"strict"` (fatal boot on eager failures). Example
+configs ship next to each plugin (`*.example.toml`) and under `configs/`.
+
+A running daemon reconciles configuration on `SIGHUP` (or verified
+`voicego ctl reload`): `[engines]` and `[defaults]` changes apply live, while
+`[server]`, transports, SSIP limits, mTLS structure, and output endpoint sets
+require a restart. There is no filesystem watcher; re-read
+[`docs/CONFIG.md`](docs/CONFIG.md) and [`docs/CLI.md`](docs/CLI.md) for reload
+classes and runtime state.
 
 Full reference: [`docs/CONFIG.md`](docs/CONFIG.md).
+
+---
+
+## Control CLI and plugins
+
+The pure-Go (CGO-disabled, no TTS linkage) `voicego` CLI manages configuration
+and engine plugins:
+
+```sh
+# Read-only inspection and live status
+voicego ctl status --json
+voicego ctl show all
+voicego ctl voices --json
+
+# Edit config files transactionally and reload a verified daemon
+voicego ctl set defaults.engine espeak-ng --deep --reload
+voicego ctl validate --deep
+voicego ctl reload --wait 10s
+
+# Plugin catalog and signed bundle installation
+voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
+voicego plugin install espeak --trust-key ~/.config/voicego/trust-keys.json
+voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz --trust-key keys.json
+voicego plugin list --installed
+```
+
+`voicego plugin` installs signed schema-1 bundles from the plugin catalog at
+the fixed `plugin-catalog` GitHub release tag (or a local `--file`), verifies
+ed25519 signatures and archive safety, seeds the engine config without
+overwriting existing files, writes a managed `engines.d/<engine>.toml`
+drop-in, records a ledger/journal for update/rollback/remove, and notifies a
+matching running daemon unless `--no-reload`. The repository does not embed a
+production signing key; pass `--trust-key` (or a trust-key environment
+variable), use a custom `--index` with a trusted key, or explicitly opt in to
+`--allow-unsigned` for local tests.
+
+Full reference: [`docs/CLI.md`](docs/CLI.md) and
+[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md).
 
 ---
 

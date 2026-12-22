@@ -1,0 +1,527 @@
+# voicego CLI Reference (v2.7)
+
+Operator reference for the `voicego` command introduced in v2.7. The CLI is
+built with `CGO_ENABLED=0` and links no TTS or audio library. It manages
+configuration files, queries the daemon read-only over SSIP, requests verified
+reloads by `SIGHUP`, and installs signed engine plugins via the plugin manager
+described in [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
+
+`voicegod` runs the server, `voicego` manages it, and `voicego-plugin` authors
+and checks engine binaries. See [`CONFIG.md`](CONFIG.md) for the configuration
+model and [`DEPLOYMENT.md`](DEPLOYMENT.md) for service setup.
+
+---
+
+## 1. Synopsis and global options
+
+```text
+voicego [global-options] <command> [args]
+
+Commands:
+  ctl <command>     Control configuration, status and the running daemon
+  plugin <command>  Install and manage engine plugins
+  version           Print version
+  help              Show this help
+```
+
+`voicego help ctl` is equivalent to `voicego ctl --help`.
+
+Global options accepted before or after the subcommand where supported:
+
+| Option | Meaning |
+|---|---|
+| `--json` | JSON output for commands that support it. Encoded without HTML escaping and with two-space indentation. |
+| `--quiet` | Suppress non-essential output (including console prompts). |
+| `--color=MODE` | `auto`, `always`, or `never`. `auto` colors only a TTY. |
+| `--no-color` | Same as `--color=never`. |
+| `--config PATH` | Root config file path. Also accepted per command. |
+| `-h`, `--help` | Show command help. |
+
+`version [--json]` prints `voicego <version>` or `{"version":"<version>"}`.
+
+### Exit codes
+
+The CLI uses one exit-code vocabulary across `ctl` and `plugin`:
+
+| Code | Constant | Meaning |
+|---|---|---|
+| `0` | `ExitOK` | Success. |
+| `1` | `ExitOperational` | Operational or I/O error. |
+| `2` | `ExitUsage` | Usage error or policy refusal (bad flag, root refusal, missing explicit config, malformed selector). |
+| `3` | `ExitValidation` | Configuration, archive, manifest, or signature validation failure. |
+| `4` | `ExitRuntime` | Runtime/precondition failure (daemon unavailable when required, conformance or requirement preflight failure, reload timeout). |
+| `5` | `ExitConflict` | State conflict (mutation lock busy, daemon config mismatch, externally modified managed file). |
+
+Errors are printed as `error: ...` on stderr, with structured diagnostics and
+paths where available. `--json` errors include the same structured fields and
+a nonzero exit code. A busy mutation lock is exit 5; a reload rejected by
+validation is exit 3.
+
+### Config target resolution (`ctl`)
+
+`voicego ctl` chooses the root config file in this order:
+
+1. Explicit `--config PATH` (per command or global) or `VOICEGO_CONFIG`.
+2. The readable `config_path` recorded in verified or present
+   `runtime.json` (file-level only; the daemon need not be verified for this
+   fallback).
+3. The readable user config `$XDG_CONFIG_HOME/voicego/voicego.toml`.
+4. The readable system config `/etc/voicego/voicego.toml`.
+5. Otherwise exit 2: `no config found; create <path> ... or pass --config PATH`.
+
+An explicitly named config must be a readable regular file, else exit 2.
+When running as root (`EUID 0`), `ctl` refuses without an explicit `--config`
+or `VOICEGO_CONFIG`: `refusing to run as root without an explicit --config
+path`.
+
+`voicego plugin` resolves its root config as explicit `--config`/
+`VOICEGO_CONFIG`, readable user config, readable system config, otherwise the
+user path; mutations require a readable root. Plugin commands always refuse
+to run as root.
+
+`voicego ctl` never writes through SSIP and never sends signals by process
+name. It edits TOML files through the transactional editor, reads the daemon
+through a read-only SSIP connection on the configured UNIX socket (or the
+running daemon's socket when the config path matches), and delivers reloads
+only to a verified daemon process (see §6).
+
+---
+
+## 2. Selectors
+
+Commands that read or edit configuration accept dotted selectors:
+
+```text
+server.max_clients
+defaults.engine
+defaults.params.rate
+engine.espeak.enabled
+engine.espeak.config
+endpoint.alsa.path
+```
+
+Bare segments match `[A-Za-z0-9_-]+`; quote segments that need dots or special
+characters (`engine."my.engine".enabled`). Quoted segments are decoded with
+the TOML key decoder. Empty or trailing segments are validation errors.
+
+- `ctl get`, `ctl set`, `ctl unset`, and `ctl edit` use root-config selectors:
+  `server.*`, `ssip.*`, `mtls.*`, `transports.*`, `defaults.*`,
+  `engine.<name>.<key>`, `include.*`, and `include.output.*` as applicable.
+- `ctl endpoint set/show` uses `endpoint.<id>.<key>`; a leading `endpoint.` is
+  optional on `endpoint set`.
+- Read-only live data uses `runtime.*`, `live.*`, `voices.*`, and `status.*`;
+  these are rejected by mutating commands.
+- `ctl edit` rejects endpoint selectors (`endpoint.*` is managed through
+  `ctl endpoint`) and read-only selectors.
+
+---
+
+## 3. `voicego ctl` commands
+
+```text
+Usage: voicego ctl [console|command] [options]
+```
+
+With no command, `voicego ctl` prints usage and exits 2.
+
+### 3.1 `ctl console`
+
+Starts the interactive draft/edit console on a terminal. Non-TTY invocation
+is refused with a usage error. Banner:
+
+```text
+voicego ctl console (type 'help' for commands, 'quit' to exit)
+voicego> 
+```
+
+Console commands mirror the non-interactive verbs: `show`, `get`, `set`,
+`unset`, `diff`, `validate`, `save`, `discard`, `edit`, `engine`, `endpoint`,
+`voices`, `live`, `status`, `reload`, `backups`, `revert`, `help`/`?`, and
+`quit`/`exit`. `set`, `unset`, and engine/endpoint edits modify an in-memory
+draft; `save [--deep] [--reload [--wait D]]` validates and writes the draft,
+and `discard` drops it. `edit <selector>` opens `VISUAL`/`EDITOR` against a
+temporary copy and updates the draft (refuses clipboard/GUI helpers). `show`,
+`diff`, and `validate` inspect the draft. Unsaved changes prompt for
+confirmation on `quit` or a console EOF; the default is No. Ctrl-C twice in a
+row exits, discarding the draft with a notice; the first Ctrl-C prints a hint.
+Non-interactive `save` without `--reload` does not signal the daemon. On a TTY
+with a verified matching daemon, `save` offers a reload prompt with default
+No.
+
+### 3.2 `ctl show [section|all|--live] [--json]`
+
+Shows the merged effective configuration with provenance, merged with runtime
+and optional live values. Sections:
+
+`all` (default), `server`, `ssip`, `mtls`, `transports`, `defaults`, `engines`,
+`endpoints`, `include`, `runtime`, `live`, `voices`, `status`.
+
+`--live` is equivalent to section `live` and uses a strict live SSIP query
+(exit 4 if unavailable). Sections `live` and `voices` always require live
+SSIP. Other sections include live values when a verified daemon is reachable
+and note the reason when it is not. `show` accepts `--section NAME` as an
+alternative to the positional section; specifying both is a usage error.
+
+### 3.3 `ctl get <selector> [--json]`
+
+Prints one effective value and its source file (and selector). Without
+`--json`, output is `selector = value` with string quoting where needed.
+Invalid selectors or unknown values are validation errors.
+
+### 3.4 `ctl set <selector> <value> ...` and `ctl unset <selector> ...`
+
+```text
+voicego ctl set <selector> <value> [--deep] [--reload [--wait D]] [--dry-run]
+voicego ctl unset <selector> [--deep] [--reload [--wait D]] [--dry-run]
+```
+
+Edits the owning config file using a span-preserving TOML editor (comments and
+layout outside the edited value are preserved), takes the shared mutation lock
+(waiting up to 5 s), validates before and after the edit, records a backup
+under `$XDG_STATE_HOME/voicego/backups/ctl/<id>` (retention 20), and writes a
+`ctl-journal.json` transaction journal. A failed edit leaves the previous
+file intact.
+
+- `--dry-run` prints the planned change without writing.
+- `--deep` runs the deep validation path (including cross-file/engine checks);
+  the default fast path checks schema and value validity.
+- `--reload` requests a verified daemon reload after the write (see §6);
+  `--wait D` requires `--reload` and sets the wait budget (default `10s`).
+  Without `--reload`, the change is saved only; use `ctl reload` or a later
+  `save --reload`.
+- `--json` emits the mutation result including `config_path`,
+  `config_source`, `command`, changed `files`, `backups`, diagnostics, and
+  reload outcome when requested.
+
+Shell values are parsed as TOML where possible (numbers, booleans, arrays,
+tables), with fallback to a string; use quoting for literal strings.
+
+### 3.5 `ctl validate [--deep] [--json]`
+
+Loads the root config and all drop-ins/output files and reports diagnostics.
+The fast path checks structure and values; `--deep` performs the full lint
+cascade (engine config files, schema, requirement/engine checks). Exit 0 when
+valid, 3 when validation errors are found. `--json` emits the diagnostics.
+
+### 3.6 `ctl diff [--json]`
+
+Compares the persisted effective config with the verified running daemon's
+config digest/generation and reports pending changes. If the daemon is not
+verified or stale, the diff explains that state. When files differ, it prints:
+
+```text
+config files differ from running daemon (`voicego ctl reload` to apply; restart-required keys may remain)
+```
+
+### 3.7 `ctl edit <selector> [--yes]`
+
+Opens the config file that owns a selector in `$VISUAL` or `$EDITOR` (terminal
+editors only; clipboard/GUI helpers are refused). The file must exist and be
+readable. After the editor exits, the file is revalidated and installed with a
+backup/transaction. In non-interactive use, `--yes` is required to apply
+changes; without it, the command refuses with a usage error after showing the
+diff. No change returns `no changes`.
+
+### 3.8 `ctl engine ...`
+
+```text
+voicego ctl engine list [--json]
+voicego ctl engine add <name> [--load eager|lazy] [--validate strict|warn] [--config PATH] [--output-module MOD] [--enabled]
+voicego ctl engine enable <name> [--yes]
+voicego ctl engine disable <name> [--yes]
+voicego ctl engine remove <name> [--yes]
+```
+
+`engine list` shows the merged engine set with sources (root or drop-in),
+configuration paths, and live engine state when available. `engine add` writes
+a root-config stanza. Adding a name already present as a root stanza is a
+conflict; adding over a drop-in is allowed and warns that the root stanza
+shadows the drop-in.
+
+`enable`/`disable`/`remove` require a root stanza. If the engine exists only
+in a managed plugin drop-in, the command exits 5 with hints to add a root
+stanza or remove the plugin instead. `remove` prompts on a TTY (default No)
+unless `--yes`; non-interactive use proceeds without prompting.
+
+### 3.9 `ctl endpoint ...`
+
+```text
+voicego ctl endpoint list [--json]
+voicego ctl endpoint show <id> [--json]
+voicego ctl endpoint set <selector> <value> [--deep] [--reload [--wait D]] [--dry-run]
+voicego ctl endpoint add <id> --kind K --path F [--force] [--yes]
+voicego ctl endpoint remove <id> [--delete-file] [--force-default NEW] [--yes]
+```
+
+Output endpoints are declared by `[[include.output]]` files under the config
+directory; the CLI edits those files. `endpoint add` requires `--kind` and
+`--path` and refuses an existing id unless `--force`. `endpoint remove`
+refuses to remove the default endpoint unless `--force-default NEW` names a
+replacement, prompts on a TTY unless `--yes` (non-interactive use proceeds without prompting), and deletes the endpoint file
+with `--delete-file`. Endpoint changes are restart-required (§4).
+
+### 3.10 Live queries and status
+
+```text
+voicego ctl voices [engine] [--json]
+voicego ctl status [--require-live] [--json]
+```
+
+`voices` queries a live daemon read-only over SSIP and lists voices (all
+engines or one engine). Unavailable live SSIP is a runtime error (exit 4).
+`status` combines persisted files, verified runtime state, and live SSIP:
+
+- `files`: path, source, validity, digest, diagnostics, engines, endpoints,
+  defaults.
+- `runtime`: path and state `verified`, `stale`, `absent`, or `unavailable`,
+  with pid, exe, uptime, generation, config path/digest, socket, engines, and
+  `last_reload` when available.
+- `live`: socket, availability, reason, snapshot.
+- `pending_changes` plus `pending_note` when files differ from the daemon;
+  `config_mismatch`/`mismatch_note` when the daemon uses another config path;
+  `previous_config_note` (`daemon still running previous config`) when files
+  fail validation while a verified daemon is still running.
+
+`--require-live` turns an unavailable live query into exit 4.
+
+### 3.11 `ctl backups` and `ctl revert`
+
+```text
+voicego ctl backups [--json]
+voicego ctl revert [<id>] [--force] [--dry-run] [--yes]
+```
+
+Backups are stored under `$XDG_STATE_HOME/voicego/backups/ctl/<id>` and record
+the config files replaced by ctl edits. `revert` restores the newest backup or
+the named `<id>`. On a TTY it prompts (default No) unless `--yes`;
+non-interactive invocations proceed without a prompt, and `--dry-run` skips
+confirmation and prints files that would change; a backup that no longer matches or
+conflicts with current files refuses unless `--force`.
+
+---
+
+## 4. Configuration reload semantics
+
+The three-layer model is:
+
+1. TOML files (`voicego.toml`, `engines.d/*.toml`, `engines/<name>.toml`,
+   output endpoint files) are the desired configuration.
+2. Read-only SSIP over the UNIX socket reports live engines and voices.
+3. `runtime.json` (written by `voicegod` at
+   `$XDG_RUNTIME_DIR/voicego/runtime.json`, falling back to
+   `$XDG_STATE_HOME/voicego/run/runtime.json`) identifies the process and its
+   last reload attempt.
+
+There is no filesystem watcher. Changes take effect through an explicit reload
+request.
+
+### 4.1 Reload classes
+
+Live-reloadable (`SIGHUP` / `ctl reload`):
+
+- `[engines]`: `plugin_dir`, recovery keys, the set and fields of root and
+  drop-in engine stanzas, engine binary identity, engine config path and
+  content.
+- `[defaults]`: engine, language, voice, output module, and params.
+- Per-engine `output_module` overrides to already-loaded output endpoints.
+
+Restart-required (the daemon rejects a reload containing these and reports
+the files to restart):
+
+- All `[server]` settings, `[transports.unix]`, `[transports.tcp]`,
+  `[ssip.limits]`, `[mtls]` structure (server certificate/key and revoked-set
+  contents still reload through the mTLS path on `SIGHUP`; CA pool changes
+  require a restart), the `[[include.output]]` endpoint
+  set, and output endpoint files.
+
+If a candidate mixes reloadable and restart-required changes, the reload is
+rejected with a precise error and `restart_required`/`restart_required_files`;
+the running configuration is left untouched.
+
+### 4.2 What the daemon does on reload
+
+On `SIGHUP`, `voicegod` keeps its signal-notify loop (including mTLS
+certificate/key/revoked-set reload) and notifies a serialized reload worker;
+repeated signals coalesce. The worker progresses through
+`Idle → Validating → Preparing → Committing → Idle` using the recorded
+`config_path`. It loads a candidate tree, combines non-reloadable current
+sections with reloadable candidate sections, validates, and rejects a
+candidate with zero listed engines.
+
+Engine fingerprints cover the resolved binary identity (path, device, inode,
+size, mtime), config path, config content SHA-256, `load`, and `validate`.
+New or replaced eager engines are prepared before commit in isolated
+per-instance directories with staged config bytes, handshake name check, and
+catalog validation; strict validation failure rejects the reload and `warn`
+excludes that engine. Lazy engines are registered unspawned. Commit swaps an
+immutable snapshot atomically; old engine processes retire asynchronously
+after a grace period (5 s). Existing sessions keep negotiated fields; a
+session pinned to a disappeared engine falls back to the new default engine,
+and in-flight requests finish or cancel.
+
+Every attempt increments `generation` and writes `last_reload` to
+`runtime.json` with outcome `accepted`, `accepted_with_warnings`, or
+`rejected`, changed tokens, errors/warnings with paths, restart-required
+keys/files, and mTLS reload status (`unchanged`, `reloaded`, `failed`,
+`disabled`, `skipped`). A rejected reload leaves the running daemon on its
+previous snapshot and still records the rejection.
+
+### 4.3 `ctl reload`
+
+```text
+voicego ctl reload [--config PATH] [--wait D] [--no-wait] [--json]
+```
+
+`ctl reload` verifies `runtime.json` before signaling: the file is opened
+without following symlinks, must be a regular file not group/world-writable
+and owned by the effective UID; `/proc/<pid>/exe`, `/proc/<pid>/stat` start
+time, boot id, and `/proc/<pid>` owner are checked; the resolved target config
+path must equal the runtime file's `config_path`; self-signal is refused. It
+then sends `SIGHUP` once directly with `syscall.Kill` (never `systemctl`,
+`pkill`, or `killall`).
+
+- If the daemon is stale or absent, it prints `voicegod is not running (or
+  runtime state is unavailable)` and sends nothing (exit 4).
+- Identity failures exit 4. A running daemon on a different config path exits
+  5: `running daemon (pid N) uses config X, not Y; refusing to signal`.
+- With `--wait D` (default `10s`), it polls `runtime.json` for the next
+  outcome beyond the baseline generation/digest. `accepted`,
+  `accepted_with_warnings`, or `requested` exit 0; `rejected` or unknown
+  outcome exits 3; timeout exits 4.
+- `--no-wait` requests the reload and returns immediately (`requested`,
+  exit 0). `--wait` and `--no-wait` are mutually exclusive.
+- `--json` emits `reload_result` fields: `runtime_path`, `pid`, `exe`,
+  `baseline_generation`, `baseline_digest`, `config_path`, `requested_at`,
+  `waited`, `outcome`, and the reload `record`.
+
+Plain output prints `reload <outcome> (pid N, generation G)` with changed
+tokens, diagnostics, restart-required keys/files, and mTLS status, or
+`reload requested; check 'voicego ctl status'` with `--no-wait`.
+
+The v2.7 contract expects systemd to send the same signal with
+`ExecReload=/bin/kill -HUP $MAINPID`. Check the installed unit: if it lacks
+`ExecReload`, use `voicego ctl reload` (verified delivery) or send `SIGHUP`
+manually to the unit's main process; a plain `systemctl reload voicegod`
+will fail in that case.
+
+---
+
+## 5. `voicego plugin` commands
+
+```text
+Usage: voicego plugin <command> [args] [global-options]
+```
+
+See [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) for the catalog,
+manifest, trust, archive, filesystem, ledger, and recovery details. Common
+options:
+
+`--index URL|PATH`, `--trust-key FILE`, `--allow-unsigned`, `--variant NAME`,
+`--offline`, `--no-check`, `--dry-run`, `--check`, `--version V`,
+`--no-reload`, `--wait DURATION` (default `10s`), `--no-wait`, `--purge`,
+`--force`, `--yes`, `--json`, `--quiet`, `--color=MODE`, `--config PATH`,
+`-h, --help`.
+
+Environment: `VOICEGO_PLUGIN_TRUST_KEYS`, `VOICEGO_PLUGIN_INDEX_KEY`,
+`VOICEGO_PLUGIN_INDEX`. No production public key is embedded in the source
+tree; the default catalog requires an explicit trust key or
+`--allow-unsigned`.
+
+| Command | Usage and behavior |
+|---|---|
+| `search [query]` | `voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. Searches the verified catalog (and optional query); `--offline` uses the verified cache only. |
+| `list` | `voicego plugin list [--installed] [--available] [--offline] [--json]`. Lists installed plugins and/or catalog plugins. |
+| `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows metadata, versions, config, voices, and runtime requirements; installed plugins show ledger and modification state. |
+| `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]`. Installs from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, requirements preflight, config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds the engine config if absent, updates the ledger/journal, and may auto-reload a matching verified daemon. |
+| `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]`. Updates one or more installed plugins to the newest compatible catalog version; `--version` requires a single name; `--check` reports available updates only. Batch failures continue and return the first nonzero code. |
+| `remove` / `uninstall` | `voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]`. Removes the managed drop-in and version directories (moves them to `.trash/`). Keeps the engine config unless `--purge`, which deletes only an unchanged config (or with `--force`). Externally modified drop-ins/configs conflict unless forced. Non-interactive `--purge` requires `--yes` or `--force`; TTY prompts default No. |
+| `rollback` | `voicego plugin rollback <name> [--no-check] [--no-reload] [--dry-run] [--json]`. Verifies the active symlink, previous version directory, ledger hashes, config compatibility, and conformance (unless `--no-check`), then swaps `active`/`previous` atomically with journal compensation. |
+| `help` | Show plugin help. |
+
+After a committed install/update/remove/rollback, the plugin manager
+auto-reloads only a verified daemon on the same root config whose loaded
+drop-in dirs/search dirs/engine config paths are affected. `--no-reload`
+skips the attempt; a different or absent daemon is skipped with a notice.
+Auto-reload never fails or rolls back a committed plugin change. Results
+report `reloaded`/attempt details including whether reload was attempted,
+skipped, relevant, the outcome, error, and exit code. A reload rejection or
+timeout can make the command exit nonzero (3/4) after reporting the committed
+change; check `voicego plugin info` and `voicego ctl status`.
+
+---
+
+## 6. JSON output outline
+
+With `--json`, supported commands emit a single JSON document on stdout and
+errors still exit nonzero. Stable top-level shapes include:
+
+- `ctl status`: `config_path`, `config_source`, `files`, `runtime`, `live`,
+  `pending_changes`, `pending_note`, `config_mismatch`, `mismatch_note`,
+  `previous_config_note`.
+- `ctl show`: section values with provenance, runtime, and live snapshots.
+- `ctl get`: selector, value, source.
+- Mutations (`set`, `unset`, `edit`, `engine`, `endpoint`, `revert`):
+  `config_path`, `config_source`, `command`, `files`, backups, diagnostics,
+  warnings, and reload result when requested.
+- `ctl validate`: diagnostics array and validity summary.
+- `ctl diff`: pending/restart-required summary and live/failed state.
+- `ctl reload`: reload result and `record` as described in §4.3.
+- `ctl backups`: `backups`.
+- `ctl voices` / `ctl live show`: SSIP snapshot.
+- `plugin` commands: typed result objects for search, list, info, install,
+  update, remove, rollback, including `reloaded` outcome, requirements, and
+  diagnostics.
+
+Fields not applicable to the current state are omitted. Do not parse human
+messages; use the JSON fields and exit codes.
+
+---
+
+## 7. Examples
+
+```sh
+# Inspect the effective configuration and live state
+voicego ctl show all --json
+voicego ctl status --require-live --json
+voicego ctl diff
+
+# Change the default engine and apply it live
+voicego ctl set defaults.engine espeak-ng --deep --reload --wait 10s
+voicego ctl unset defaults.params.rate --reload
+
+# Validate a candidate config before installing it
+voicego ctl validate --deep --json
+
+# Preview and apply an endpoint edit (restart-required)
+voicego ctl endpoint set alsa.path "hw:0,0" --dry-run
+voicego ctl endpoint set alsa.path "hw:0,0"
+
+# Reload the verified daemon and wait for the result
+voicego ctl reload --wait 15s --json
+
+# Restore the previous config edit
+voicego ctl backups --json
+voicego ctl revert --yes
+
+# Plugin catalog and installation
+voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
+voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz \
+  --trust-key ~/.config/voicego/trust-keys.json
+voicego plugin info espeak --json
+voicego plugin update --all --no-reload
+voicego plugin rollback espeak
+voicego plugin remove espeak --purge --yes
+```
+
+---
+
+## 8. Cross-references
+
+| Topic | File |
+|---|---|
+| Plugin catalog, manifests, trust, archive safety, ledger | [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) |
+| Config files, drop-ins, schema, digest, reload classes | [`CONFIG.md`](CONFIG.md) |
+| Service installation and systemd | [`DEPLOYMENT.md`](DEPLOYMENT.md), [`INSTALL.md`](INSTALL.md) |
+| Authoring and checking engines | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
+| Engine/plugin contracts | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md), [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md) |
+| ADRs | [`adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ctl-and-plugin-distribution.md), [`adr/0018-language-scoped-voice-name-uniqueness.md`](adr/0018-language-scoped-voice-name-uniqueness.md) |

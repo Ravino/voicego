@@ -1,5 +1,73 @@
 # voicego — Changelog
 
+## v2.7.0 — 2026-12-22
+
+- **`voicego` control and plugin CLI.** Adds the static pure-Go `voicego`
+  binary alongside `voicegod`: `voicego ctl` provides transactional config
+  inspection/editing (`show`, `get`, `set`, `unset`, `validate`, `diff`,
+  `edit`, engine and endpoint helpers, `voices`, `status`, `reload`,
+  `backups`, `revert`), a TTY console with draft save/discard, and a shared
+  exit-code contract (`0` ok, `1` operational/IO, `2` usage/policy,
+  `3` validation/verification, `4` runtime/precondition, `5` conflict).
+  `voicego plugin` manages signed engine bundles (`search`, `info`, `install`,
+  `list`, `update`, `rollback`, `enable`/`disable`, `remove`/`uninstall`).
+  JSON output, `--quiet`, color handling and dotted TOML selectors are
+  supported; see [`docs/CLI.md`](docs/CLI.md).
+- **Plugin manager and distribution (ADR-0017).** Adds schema-1 plugin
+  manifests (`plugin.json`) and a signed schema-1 catalog
+  (`plugin-index.json` on the fixed GitHub `plugin-catalog` release tag) with
+  Ed25519 signatures over domain-separated bytes, explicit trust keys
+  (`--trust-key`/environment) and `--allow-unsigned` for local tests only. No
+  production signing key is embedded in the source tree. Installs support
+  catalog and offline `--file` bundles, enforce safe single-member `.tar.gz`
+  extraction (regular files/explicit dirs only, canonical paths, mode/hash/
+  size checks, no links/devices or zstd), preflight
+  `runtime.requirements`, validate plugin `config_schema`, run binary
+  conformance, seed engine configs, and write managed `engines.d/` drop-ins.
+  Transactions use a shared `mutation.lock`, ledger, journals, backups,
+  `.staging/`/`.trash/` and rollback/recovery; automatic reload targets only a
+  verified matching daemon (`--no-reload` opts out). `model_requirements` is
+  an accepted extension point with downloads deferred. Adds the signed
+  classic espeak bundle builder (`scripts/build_espeak_plugin_bundle.py`,
+  `make espeak-plugin-bundle`); see
+  [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md).
+- **Configuration model (v2.7).** Root `voicego.toml` is decoded strictly.
+  Engine entries can come from root-sibling and user `engines.d/*.toml`
+  drop-ins (one block per file, filename stem equals engine name, root stanzas
+  win, shadowing reported as warnings, strict file/dir permission checks).
+  Engine configs stay plugin-owned via `VOICEGO_PLUGIN_CONFIG` while the host
+  snapshots and digests them; adds the shared effective-config digest
+  (`voicego-config-digest-v1`) and daemon-written verified `runtime.json`.
+  Reload classes separate live `[engines]`/`[defaults]` changes from
+  restart-required `[server]`/transports/SSIP limits/mTLS structure/output
+  endpoint changes; a reload mixing both is rejected. `voicego ctl reload`
+  verifies `runtime.json` identity and reports the reload outcome; see
+  [`docs/CONFIG.md`](docs/CONFIG.md).
+- **SIGHUP reconciliation.** `SIGHUP` is handled unconditionally for the
+  daemon lifetime: it drives the full serialized configuration reconcile in
+  addition to the existing mTLS server certificate/key and revoked-set reload
+  path. CA pool changes still require a restart. There is no filesystem
+  watcher; changes activate through `SIGHUP`/`voicego ctl reload` or restart.
+- **Language-scoped voice name uniqueness (ADR-0018).** Voice names in the
+  engine catalog contract are unique per `(canonical BCP-47 language tag,
+  exact name)`: repeated variant names across different languages are valid,
+  while same-language duplicates remain invalid in `ValidateCatalog`, lint
+  and `enginetest` conformance (and therefore fail plugin install). No wire,
+  protocol or SDK version bump.
+- **Plugin manifest and developer tooling updates.** Schema-1 `plugin.json`
+  adds/formalizes `voices`, `config_schema`, `runtime.requirements` and the
+  `runtime.model_requirements` extension point; `voicego-plugin check`
+  reports black-box conformance results with optional `--json`
+  (`{ok, binary, config, errors}`). Documentation updated across
+  [`README.md`](README.md), [`docs/INSTALL.md`](docs/INSTALL.md),
+  [`docs/CONFIG.md`](docs/CONFIG.md), [`docs/MIGRATION.md`](docs/MIGRATION.md),
+  [`docs/PLUGIN_DEV.md`](docs/PLUGIN_DEV.md), [`docs/ENGINES.md`](docs/ENGINES.md),
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and
+  [`examples/README.md`](examples/README.md); see ADR-0017
+  ([`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](docs/adr/0017-voicego-ctl-and-plugin-distribution.md))
+  and ADR-0018
+  ([`docs/adr/0018-language-scoped-voice-name-uniqueness.md`](docs/adr/0018-language-scoped-voice-name-uniqueness.md)).
+
 ## v2.6.1 — 2026-12-22
 
 - **Classic espeak moved out of the core release (optional per-user plugin).**

@@ -43,7 +43,7 @@ The thin interface (`pkg/sdk/engine/engine.go`) is:
 |---|---|
 | `Info(ctx)` | Identity, capabilities, default PCM format/voice/language and optional `default_punctuation` (`none`/`some`/`most`/`all`; feeds `GET PUNCTUATION`). `EngineInfo.Name` must match the `voicego-engine-<name>` binary suffix; `Adapt` stamps `protocol_version=1`/`protocol_minor=3`/`sdk_version=1.3.0` when left zero. |
 | `Languages(ctx)` | Canonical BCP-47 language list for `LIST LANGUAGES`. |
-| `Voices(ctx, lang)` | Voice catalogue (`lang=""` = all) for `LIST SYNTHESIS_VOICES`; unique names without whitespace/control characters. |
+| `Voices(ctx, lang)` | Voice catalogue (`lang=""` = all) for `LIST SYNTHESIS_VOICES`; canonical BCP-47 language tags, exact voice names without whitespace/control characters. Names are unique per `(canonical language tag, exact name)` — the same name may repeat across different languages, while a same-language duplicate is a conformance error (ADR-0018). |
 | `Validate(ctx, req)` | Cascade check at spawn (`valid=false` excludes the engine under `warn`; boot-fatal under `strict` for eager engines). Must pass for the overall (empty) request. |
 | `Synthesize(ctx, req, sink)` | Produce mono PCM via `sink.WritePCM` (S16LE or F32LE, positive rate, frame-aligned, one constant format per call), events via `sink.Mark`/`sink.Progress`. Honour `ctx` cancellation and return `ctx.Err()`. Also called once for the eager-boot warmup (`Text="warmup"`, empty voice), discarded. |
 | `Cancel(ctx, utteranceID)` | Called best-effort (500 ms) only when `SupportsCancel=true` (contract 1.3; stream-context cancellation is always the guaranteed stop, so `Synthesize` must honour `ctx`). Return `accepted=false` for unknown/finished/already-cancelled IDs and never disturb a later utterance. |
@@ -102,16 +102,22 @@ capped at 4096 bytes; rotation is host-side).
    validate = "warn"     # "strict" fails boot on a broken eager engine
    # config = "/etc/voicego/engines/<name>.toml"
    ```
-   Alternatively, a packaged W6 plugin bundle (manifest plus signed archive)
-   can be installed with `voicego plugin install --file <bundle.tar.gz>
-   --trust-key <key-file>`, which validates the manifest/files/preflight and
-   writes a managed user drop-in under `$XDG_CONFIG_HOME/voicego/engines.d/`
-   plus a seeded config under `$XDG_CONFIG_HOME/voicego/engines/`. A root
-   `[[engines.engine]]` entry with the same name overrides the drop-in. See
-   `engines.d/espeak.toml` for the classic espeak drop-in shape; local
-   unsigned testing uses `--allow-unsigned` (never for release artifacts).
-5. Run `voicegod --lint -config ...`, restart voicegod, and verify with
-   `LIST OUTPUT_MODULES` / `spd-say` or the test harness.
+   Alternatively, publish and install a signed schema-1 v2.7 plugin bundle
+   (manifest `plugin.json` plus archive) with `voicego plugin install --file
+   <bundle.tar.gz> --trust-key <key-file>`; it validates the manifest, archive
+   layout, config schema and runtime requirements, runs binary conformance,
+   and writes a managed user drop-in under
+   `$XDG_CONFIG_HOME/voicego/engines.d/` plus a seeded config under
+   `$XDG_CONFIG_HOME/voicego/engines/`. A root `[[engines.engine]]` entry with
+   the same name overrides the drop-in. A verified running daemon is reloaded
+   automatically when safe (`--no-reload` opts out). See
+   [`docs/PLUGIN_DISTRIBUTION.md`](../docs/PLUGIN_DISTRIBUTION.md) for the
+   manifest/catalog formats, signing, catalog publishing and rollback, and
+   [`docs/CLI.md`](../docs/CLI.md) for the command reference. Local unsigned
+   testing uses `--allow-unsigned` (never for release artifacts).
+5. Run `voicegod --lint -config ...`, apply changes with `voicego ctl reload`
+   (or restart for restart-required keys), and verify with `LIST
+   OUTPUT_MODULES` / `spd-say` or `voicego ctl voices` / the test harness.
 
 Trust model: engine plugins are trusted native code running as the daemon's
 user with no sandbox; only explicitly enabled config entries are spawned

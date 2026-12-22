@@ -1,0 +1,493 @@
+# Engine Plugin Distribution (v2.7)
+
+Operator and publisher reference for engine plugin bundles, the signed plugin
+catalog, safe installation, and rollback. It complements
+[`CLI.md`](CLI.md) for command syntax, [`PLUGIN_DEV.md`](PLUGIN_DEV.md) for
+building an engine, and [`CONFIG.md`](CONFIG.md) for the configuration model.
+
+`voicegod` runs the daemon, `voicego` manages configuration and plugins
+(`voicego ctl ...`, `voicego plugin ...`), and `voicego-plugin` authors and
+conformance-checks engine binaries. The `voicego` CLI is pure Go
+(`CGO_ENABLED=0`) and never links a TTS library.
+
+---
+
+## 1. Catalog and bundle formats
+
+### 1.1 Catalog (`plugin-index.json`, schema 1)
+
+The default catalog is the static release asset at:
+
+```
+https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index.json
+```
+
+The release tag `plugin-catalog` is fixed. The catalog is a plain JSON file
+with the signature beside it (`plugin-index.json.sig`); no GitHub API is used.
+Catalogs are capped at 8 MiB and signatures at 256 KiB. Remote fetches are
+HTTPS-only (TLS 1.3 minimum) with at most 5 redirects and a 30 s timeout;
+plain HTTP is accepted only for loopback test hosts.
+
+Schema 1 fields:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-22T12:00:00Z",
+  "plugins": {
+    "espeak": {
+      "engine": "espeak",
+      "display_name": "Classic eSpeak",
+      "description": "...",
+      "source_repo": "https://github.com/Ravino/voicego",
+      "publisher_key": "",
+      "tags": ["espeak", "classic"],
+      "versions": {
+        "2.7.0": {
+          "plugin_version": "2.7.0",
+          "engine_protocol": {"major": 1, "min_minor": 0},
+          "min_voicego": "2.7.0",
+          "voices": {},
+          "config_schema": {},
+          "model_requirements": null,
+          "assets": [
+            {
+              "variant": "linux-amd64",
+              "os": "linux",
+              "arch": "amd64",
+              "url": "https://github.com/Ravino/voicego/releases/download/plugin-catalog/espeak-2.7.0-linux-amd64.tar.gz",
+              "sha256": "<64 lowercase hex>",
+              "size": 1234567,
+              "format": "tar.gz"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+- `plugins` is keyed by engine name; `versions` is keyed by plugin version.
+  `engine`, `display_name`, `description`, `source_repo`, `publisher_key`,
+  `tags`, `voices`, `config_schema`, `model_requirements`, and asset `format`
+  are metadata. Asset `variant`, `os`, `arch`, `url`, `sha256`, and `size`
+  are required and drive selection/verification.
+- Version compatibility is checked against `engine_protocol` (major 1,
+  `min_minor` no greater than the host's protocol minor) and `min_voicego`.
+- `SelectAsset` chooses the newest compatible version (or an explicit
+  `@version`/`--version`) and a matching `os`/`arch` asset. `--variant`
+  selects a named variant; otherwise the highest-ranked matching asset is
+  used. Unknown asset `format` values do not replace `.tar.gz` bundles.
+- Entries incompatible with the running voicego are filtered from search and
+  install and reported as warnings when relevant.
+
+`voicego plugin` caches the verified catalog under
+`$XDG_CACHE_HOME/voicego/catalog/plugin-index.json` with its `.sig`. If a
+network fetch fails, a verified cached copy is used with a warning; `--offline`
+never touches the network and requires a verified cache.
+
+### 1.2 Bundle manifest (`plugin.json`, schema 1)
+
+A bundle is a flat `.tar.gz` containing `plugin.json`, optional
+`plugin.json.sig`, and the files listed in `plugin.json`. The manifest is at
+most 1 MiB; signature files at most 256 KiB. Unknown JSON fields are ignored
+for additive compatibility within schema 1. Structural validation rejects
+malformed or trailing JSON and any `schema_version` other than `1`.
+
+Required and common fields:
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | Must be `1`. |
+| `engine` | Engine name, `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes; the binary must be named `voicego-engine-<engine>`. |
+| `plugin_version` | Semantic version (`MAJOR.MINOR.PATCH`, optional prerelease/build). |
+| `display_name`, `description`, `publisher`, `tags` | Human-facing metadata. |
+| `source.url` (`revision` optional) | Required provenance URL. |
+| `engine_defaults.load` | `eager` or `lazy` (default behavior is host default eager). |
+| `engine_defaults.config_template` | Optional relative path to a `0644` file listed in `files`; used to seed the user config. |
+| `compatibility.engine_protocol` | Required `{major, min_minor}`; major must be `1`, `min_minor` must be supported by the host. |
+| `compatibility.min_voicego` | Required semantic version; installs are refused below it. |
+| `runtime.requirements` | Optional preflight list (§1.3). |
+| `runtime.model_requirements` | Accepted extension point; displayed only, downloads are deferred. |
+| `files` | Non-empty map of relative path to `{sha256, size, mode}`. |
+| `voices` | Optional `{mode, items}` where `mode` is `dynamic` or `enumerated`. |
+| `config_schema` | Optional schema-1 configuration schema used for editing and validation; an unsupported schema version warns and falls back to generic editing. |
+
+`files` rules:
+
+- Paths must be canonical relative POSIX paths. Every entry needs a 32-byte
+  SHA-256 hex digest, a non-negative size, and mode `0644` or `0755` only.
+- The engine binary `voicego-engine-<engine>` is required and must be `0755`.
+- At least one non-empty `LICENSE.txt` or `*-LICENSE.txt` is required.
+- `plugin.json` and `plugin.json.sig` must not be listed in `files`.
+- File sizes are capped at 512 MiB per file and 2 GiB total extracted size.
+- `voices` is advisory metadata for `info`/listings and never served over SSIP;
+  the engine's `ListVoices` catalog remains authoritative. Voice uniqueness is
+  language-scoped per ADR-0018: duplicate names are legal across different
+  canonical BCP-47 language tags, but a duplicate `(canonical language, exact
+  name)` is a conformance error. See [`PLUGIN_DEV.md`](PLUGIN_DEV.md).
+
+### 1.3 Runtime requirements and model extension point
+
+`runtime.requirements` entries have `id`, `kind`, `provided_by`, and optional
+fields:
+
+- `kind`: `library`, `data_dir`, or `model_dir`.
+- `provided_by`: one or more of `system`, `bundled`, `user`.
+- `bundled_path`: relative path inside the bundle when `bundled` is allowed;
+  the file must be listed in `files`.
+- `soname`: library filename checked against `LD_LIBRARY_PATH`, `/usr/local/lib`,
+  `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, and the Debian multiarch
+  directories. Versioned symlinks to regular files are accepted.
+- `config_key`, `default`, `bundled_path`: candidate paths checked for
+  `user`/`system` requirements; the engine config TOML key takes precedence
+  over `default`, then `bundled_path`. `~/` expands through `HOME`.
+- `system_packages` (map of distro to package hint), `hint_url`,
+  `optional`, `format`, `size_hint`, `license_url`.
+
+Preflight runs before installation writes and never invokes package managers.
+A missing required dependency fails with exit 4 and prints the package/URL
+hints; optional missing entries are reported only. `model_dir` checks that the
+directory exists and is non-empty; its detail is `model downloads are deferred;
+install the model files manually`. Automatic model downloads are not
+implemented in v2.7.
+
+---
+
+## 2. Trust model
+
+Catalog and manifest signatures use ed25519 over domain-separated bytes:
+
+- Catalog signature domain: `voicego-plugin-index-v1\n`.
+- Bundle manifest signature domain: `voicego-plugin-manifest-v1\n`.
+
+A signature file is normally a JSON envelope:
+
+```json
+{
+  "schema_version": 1,
+  "key_id": "voicego-project",
+  "sig": "<base64 ed25519 signature>"
+}
+```
+
+`sig` is canonical; `signature` is accepted as an alias. A bare base64
+signature is accepted only with a wildcard trusted key. The exact signed bytes
+are the catalog or manifest file bytes; signing does not canonicalize JSON.
+
+Trusted keys are resolved in this order for catalog verification:
+
+1. `--trust-key FILE` and the `VOICEGO_PLUGIN_TRUST_KEYS` /
+   `VOICEGO_PLUGIN_INDEX_KEY` environment variables. Explicit keys replace
+   embedded project keys.
+2. Embedded project keys for the default catalog.
+3. No keys with `--allow-unsigned`.
+
+The source tree embeds an empty placeholder (`EmbeddedKeyID =
+"voicego-project-placeholder"`, empty public key): **no production signing key
+is present in this repository**. A release build injects the project public
+key. Consequently, an unconfigured build using the default catalog requires
+`--trust-key`, a trust-key environment variable, or explicit
+`--allow-unsigned`.
+
+Custom catalog sources (`--index` or `VOICEGO_PLUGIN_INDEX`) always require an
+explicit trust key unless `--allow-unsigned` is given. A custom source never
+uses embedded project keys. An invalid signature, unknown key, or expired
+policy is a verification failure (exit 3); `--allow-unsigned` permits a
+missing signature, never an invalid one.
+
+Trust key JSON accepts a single `{"key_id": "...", "public_key": "..."}`
+object, an array of such entries, or `{"keys": [...]}`. `public_key` accepts
+PEM (PKIX ed25519), hex, base64, or `ed25519:`-prefixed base64; `key` is an
+alias for `public_key`. Trust key files must be regular, at most 1 MiB, and
+should be mode `0600`.
+
+Environment variables:
+
+- `VOICEGO_PLUGIN_TRUST_KEYS`: JSON key data or a colon-separated list of key
+  files.
+- `VOICEGO_PLUGIN_INDEX_KEY`: one public key, optionally `key_id:key`.
+- `VOICEGO_PLUGIN_INDEX`: alternate catalog URL or path.
+
+A catalog can set `publisher_key` per plugin. When present, the downloaded
+bundle must verify under that publisher key rather than the catalog trust ring;
+otherwise it is verified under the local trust ring. `--allow-unsigned` permits
+an unsigned bundle explicitly and prompts on a TTY unless `--yes` or
+`--dry-run` is used (prompt default No); non-interactive invocations proceed
+without prompting.
+
+---
+
+## 3. Offline and local installation
+
+```sh
+# Signed bundle produced by a publisher or release pipeline
+voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz \
+  --trust-key ~/.config/voicego/trust-keys.json
+
+# Local test bundle; asks for confirmation on a TTY
+voicego plugin install --file ./espeak-test.tar.gz --allow-unsigned
+
+# Catalog install pinned to a version and variant
+voicego plugin install espeak@2.7.0 --variant linux-amd64 --trust-key keys.json
+
+# Verified cache only (no network)
+voicego plugin search --offline
+voicego plugin install espeak --offline --trust-key keys.json
+```
+
+`--file` requires an absolute or relative local `.tar.gz` path and cannot be
+combined with a plugin name. Bundle downloads and inspected local files are
+checked against the catalog/manifest hash and size before extraction.
+
+---
+
+## 4. Safe archive layout and extraction
+
+Only single-member `.tar.gz` archives are accepted. Trailing compressed or tar
+bytes, corrupt streams, and additional gzip members are rejected. A bundle may
+contain regular files and explicit directories only:
+
+- Links, devices, FIFOs, and files with special mode bits are rejected.
+- Paths must be canonical relative POSIX paths: no absolute paths, `.`/`..`
+  components, empty or duplicate separators, backslashes, NULs, components
+  over 255 bytes, or paths over 1024 bytes.
+- Duplicate entries and file/directory conflicts are rejected.
+- Limits: at most 4096 files, 512 MiB per file, 2 GiB extracted, and 256 MiB
+  compressed.
+- File modes are limited to `0644` and `0755`; directory modes to `0755` and
+  `0700`.
+- Every extracted file must be listed in `plugin.json`; unlisted files and
+  metadata files are rejected during extraction. Manifest file hashes, sizes,
+  and modes are verified before the files are made visible.
+- Structural failures are validation errors (exit 3); extraction writes
+  private files with `O_EXCL|O_NOFOLLOW` and verifies them before use.
+
+Legacy bundles that contain a legacy `manifest.json` layout are not accepted
+by `voicego plugin install --file`; use the schema-1 `plugin.json` bundle
+format described above. Compression other than gzip (for example zstd) is not
+supported.
+
+---
+
+## 5. User filesystem layout
+
+The `voicego` CLI resolves XDG paths from the environment. Relative or `/`
+XDG values fall back to `HOME/.config`, `HOME/.local/share`,
+`HOME/.local/state`, and `HOME/.cache`; `HOME` must be absolute and non-root.
+
+| Path | Purpose |
+|---|---|
+| `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` | Immutable installed bundle files. |
+| `$XDG_DATA_HOME/voicego/plugins/<engine>/voicego-engine-<engine>` | Relative activation symlink to the active version binary. |
+| `$XDG_DATA_HOME/voicego/plugins/.staging/` | Private staging area during transactions. |
+| `$XDG_DATA_HOME/voicego/plugins/.trash/` | Removed/old version directories awaiting cleanup. |
+| `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` | Seeded engine config; created from the bundle template if absent and never overwritten. |
+| `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` | Plugin-managed drop-in containing one enabled `[[engines.engine]]` stanza. |
+| `$XDG_STATE_HOME/voicego/plugins/<engine>.json` | Plugin ledger (schema 1, mode `0600`). |
+| `$XDG_STATE_HOME/voicego/plugin-journal.json` | In-flight plugin transaction journal (schema 1, mode `0600`). |
+| `$XDG_STATE_HOME/voicego/ctl-journal.json` | Config-edit transaction journal. |
+| `$XDG_STATE_HOME/voicego/backups/` | Config backups and rollback data. |
+| `$XDG_STATE_HOME/voicego/mutation.lock` | Shared flock serializing config edits and plugin mutations. |
+| `$XDG_STATE_HOME/voicego/tmp/` | Temporary files for editor/save workflows. |
+| `$XDG_STATE_HOME/voicego/runtime.json` | Daemon runtime state when `$XDG_RUNTIME_DIR` is unavailable (otherwise `$XDG_RUNTIME_DIR/voicego/runtime.json`). |
+| `$XDG_CACHE_HOME/voicego/catalog/` | Verified catalog cache and signature. |
+| `$XDG_CACHE_HOME/voicego/downloads/` | Verified asset downloads keyed by SHA-256. |
+
+`voicego plugin` refuses to run as root. The root policy for `voicego ctl` is
+described in [`CLI.md`](CLI.md).
+
+The plugin manager chooses the root config in this order: explicit
+`--config`/`VOICEGO_CONFIG`; readable `$XDG_CONFIG_HOME/voicego/voicego.toml`;
+readable `/etc/voicego/voicego.toml`; otherwise the user path (which must exist
+for a mutation). The root config is not required to live under `$HOME` when an
+explicit path is used.
+
+### Managed drop-in and seeded config
+
+Install writes a managed drop-in at
+`$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` with a header naming the
+installed version and removal command. It contains one enabled stanza, the
+manifest's load mode (`eager` or `lazy`), `validate = "warn"`, and the engine
+config path when the engine uses one. Root-config entries for the same engine
+override this drop-in; a shadowed drop-in produces a host warning.
+
+The engine config is seeded once from `engine_defaults.config_template` if it
+does not exist. Existing user config is never overwritten. `info` reports
+whether the drop-in or config was modified outside plugin management. External
+modification is a conflict for `update`/`remove` unless explicitly forced.
+
+---
+
+## 6. Transactions, recovery, rollback, and removal
+
+Mutations take the shared `mutation.lock` flock (5 s default wait) before
+reading the ledger or touching config. A busy lock is reported as exit 5.
+Operations stage files privately, update the ledger and journal, atomically
+switch the activation symlink and drop-in, and clean up trash after commit.
+The journal records `STAGED`, `ACTIVATING`, and `FINALIZING` states with
+before/after file and ledger details. On the next mutating command, recovery
+reconciles an interrupted journal forward or rolls it back according to the
+recorded state; divergence from recorded file hashes refuses unsafe recovery.
+
+Ledger schema 1 records `schema_version`, `engine`, `active`, `previous`,
+`versions` (variant, signed flag, key id, source URL/SHA-256/size/repo,
+install time, file hashes, manifest SHA-256), drop-in path/hash, config
+path/seeding state/hash at install, and status (`active`, `pending`, `broken`).
+Version directories are immutable; updates keep the previous version for
+`rollback`.
+
+Commands:
+
+- `voicego plugin update [<name>...] [--all] [--check] [--version V]` updates
+  one or more installed plugins to the newest compatible catalog version (or a
+  requested version). Failures in a batch do not stop remaining plugins; the
+  first failing exit code is returned. `--check` reports updates without
+  applying them.
+- `voicego plugin rollback <name>` switches `active` back to the recorded
+  `previous` version after verifying the activation symlink, version directory,
+  ledger hashes, config schema compatibility, and conformance. It requires a
+  distinct previous version and swaps `active`/`previous` with journal
+  compensation on failure.
+- `voicego plugin remove <name> [--purge]` removes the managed drop-in and
+  version directories, retaining the config by default. `--purge` also deletes
+  the engine config only if it is unchanged since installation (or with
+  `--force`), with a warning when force is required. Modified drop-ins or
+  configs conflict unless `--force`; removal moves version directories to
+  `.trash/`. `--purge` on a TTY prompts (default No); non-interactively it
+  requires `--yes` or `--force`. `uninstall` is an alias for `remove`.
+- `--dry-run` prints the plan (version directory, symlink target, drop-in and
+  config actions, trash directory, requirement checks) without writing.
+
+---
+
+## 7. Conformance and auto-reload
+
+Install, update, and rollback validate the seeded/existing engine config
+against the manifest `config_schema` (`lint.ValidateEngineConfig`; failures
+are exit 3), preflight `runtime.requirements` (exit 4 on missing required
+items), and run the black-box conformance suite (`enginetest.CheckBinaryContext`,
+default 60 s timeout) against the staged binary. Conformance checks the binary
+basename, `VOICEGO_PLUGIN_CONFIG` handling, handshake/catalog contract,
+including language-scoped voice uniqueness. `--no-check` skips the conformance
+run but still performs file preflight; a preflight failure is exit 4.
+
+After a successful mutation, `voicego plugin` may notify a verified running
+`voicegod` by sending `SIGHUP` directly (never through systemd or process-name
+signals). It only does so when `runtime.json` verifies the process identity and
+config path, and when the change affects the daemon: a changed drop-in
+directory is in `loaded_dropin_dirs`, a changed plugin search/root entry is in
+`search_dirs`, or an engine config changed. If the daemon is absent, stale, or
+uses a different config, the committed plugin change succeeds with a skip
+notice; `--no-reload` suppresses the notification intentionally. The default
+wait budget is 10 s; `--no-wait` requests reload without waiting. A rejected
+reload is reported with exit 3 (or the reload's failure code), while the plugin
+files remain committed as reported.
+
+For operator configuration changes, use `voicego ctl reload` with the same
+verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
+
+---
+
+## 8. Building and publishing the classic espeak bundle
+
+The classic `espeak` engine is no longer in the core release; the core ships
+`espeak-ng`. Classic espeak is distributed as a signed schema-1 plugin bundle
+built by the wrapper around the legacy builder:
+
+```sh
+# Build a signed release bundle and catalog fragment (key outside the repo)
+make espeak-plugin-bundle \
+  ESPEAK_SIGNING_KEY=/secure/path/espeak-signing.pem \
+  ESPEAK_KEY_ID=voicego-project \
+  ESPEAK_CATALOG_OUT=build/espeak-plugin-bundles/catalog-entry.json
+
+# Local unsigned test bundle only (never for release)
+ESPEAK_W6_FLAGS=--allow-unsigned make espeak-plugin-bundle
+```
+
+`scripts/build_espeak_plugin_bundle.py` accepts `--input-dir`, `--out-dir`
+(default `build/plugin-bundles`), `--signing-key`, `--key-id`, `--go`,
+`--espeak-root`, `--include-dir`, `--lib-dir`, `--license`, `--url-base`,
+`--catalog-out`, and `--allow-unsigned`. It runs the legacy
+`cmd/voicego-engine-espeak/build_bundle.py` into a scratch directory, checks the
+legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
+`espeak.example.toml` (`0644`), and a classic `*-LICENSE.txt`, then emits:
+
+- `espeak-<version>-linux-<arch>.tar.gz` with a flat schema-1 `plugin.json`,
+  classic espeak `config_schema`, `min_voicego = "2.7.0"`, and protocol major
+  1/min minor 0;
+- a `.sha256` checksum;
+- optionally `plugin.json.sig` (ed25519, PKCS#8 PEM private key) and a catalog
+  fragment plus `plugin-index.json.sig` under `--catalog-out`.
+
+The signing private key is external to the repository. No CI job is configured
+to sign or publish the catalog; publication of the catalog index and assets to
+the `plugin-catalog` GitHub release is a manual owner/release step. Unsigned
+bundles are for local tests only.
+
+### 8.1 Publishing other engine bundles
+
+The out-of-core RHVoice, piper, and newfon plugins keep their own source bundle
+builders and per-user legacy installers, and can be published as schema-1
+bundles using the same conventions:
+
+- **RHVoice**: `make rhvoice-bundle` (or `cmd/voicego-engine-rhvoice/build_bundle.py`
+  through `install-linux.sh --build-only`); the installer
+  `cmd/voicego-engine-rhvoice/install-linux.sh` installs into
+  `$XDG_DATA_HOME/voicego/plugins`, creates
+  `$XDG_CONFIG_HOME/voicego/engines/rhvoice.toml`, appends an enabled stanza to
+  the user `voicego.toml`, backs up under `$XDG_STATE_HOME/voicego/backups/`,
+  rolls back on failure, and validates with `voicego-plugin check` and
+  `voicegod -lint`. RHVoice libraries and voice data remain system/user
+  supplied and are preflighted.
+- **piper**: `make piper-bundle` / `cmd/voicego-engine-piper/build_bundle.py`;
+  its installer bundles sherpa-onnx/onnxruntime shared libraries under
+  `$XDG_DATA_HOME/voicego/plugins/lib` and writes a config using user-supplied
+  VITS models (default `$XDG_DATA_HOME/voicego/models`). Models are never
+  downloaded.
+- **newfon**: `cmd/voicego-engine-newfon/build.py` (`--bundle`) and
+  `install-linux.sh`, with data under `$XDG_DATA_HOME/voicego/newfon`; bundle
+  mode performs no network access.
+- **classic espeak**: prefer the signed schema-1 bundle and
+  `voicego plugin install --file` (or the catalog). The legacy
+  `cmd/voicego-engine-espeak/install-linux.sh` remains for compatibility and
+  is not the v2.7 managed-plugin path.
+
+For catalog publishing, publish each `.tar.gz` at the asset URL recorded in
+`plugin-index.json`, include its exact SHA-256 and size, sign the catalog with
+the project/publisher key, and keep older assets for pinned versions. Installers
+must not start, stop, or reload services or play audio; users reload explicitly
+with `voicego ctl reload`.
+
+---
+
+## 9. Limitations in v2.7
+
+- Automatic model downloads are not implemented. `model_requirements` is an
+  accepted extension field shown by `info`; operators install models manually
+  and point engine configs at them.
+- Only `.tar.gz` bundles are accepted; zstd-compressed archives are not
+  supported.
+- Catalog signatures and manifests are ed25519 only; no X.509 or key rotation
+  protocol beyond multiple trusted keys is provided.
+- Plugin distribution is user-scoped. Installing plugins as root is refused;
+  system-wide engines use the distribution package layout and core metadata.
+- No plugin-level dependency resolver is provided: each plugin's runtime
+  requirements are preflighted independently against the local system.
+
+---
+
+## 10. Cross-references
+
+| Topic | File |
+|---|---|
+| CLI syntax, exit codes, JSON output | [`CLI.md`](CLI.md) |
+| Configuration root, drop-ins, reload | [`CONFIG.md`](CONFIG.md) |
+| Building and conforming an engine | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
+| Normative plugin and engine contracts | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md), [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md) |
+| Engine install and optional bundles | [`INSTALL.md`](INSTALL.md), [`ENGINES.md`](ENGINES.md) |
+| Deployment and systemd | [`DEPLOYMENT.md`](DEPLOYMENT.md) |
+| v2.6 → v2.7 migration | [`MIGRATION.md`](MIGRATION.md) |
+| ADRs | [`adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ctl-and-plugin-distribution.md), [`adr/0018-language-scoped-voice-name-uniqueness.md`](adr/0018-language-scoped-voice-name-uniqueness.md) |

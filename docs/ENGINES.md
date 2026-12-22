@@ -458,6 +458,10 @@ Consequences:
 | Topic | File |
 |---|---|
 | Operator config schema | `docs/CONFIG.md` |
+| Control/plugin CLI | `docs/CLI.md` |
+| Plugin distribution, bundles and trust | `docs/PLUGIN_DISTRIBUTION.md` |
+| v2.6 → v2.7 migration | `docs/MIGRATION.md` |
+| Language-scoped voice uniqueness ADR | `docs/adr/0018-language-scoped-voice-name-uniqueness.md` |
 | Architecture | `docs/ARCHITECTURE_V2.md` |
 | Wire spec | `docs/SPEC_V2.md` |
 | Engine implementer view | `docs/ENGINE_CONTRACT.md` |

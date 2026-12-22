@@ -359,40 +359,104 @@ engines still exits 0.
 
 ## 4. Packaging, installation and trust
 
-- Binary name: `voicego-engine-<name>`; mode `0755`; install in any search
+For the complete operator and publisher reference see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md); for CLI syntax see
+[`CLI.md`](CLI.md). This section summarizes the plugin-author view.
+
+- **Binary:** `voicego-engine-<name>`; mode `0755`; install in any search
   directory — per-user `$XDG_DATA_HOME/voicego/plugins` (fallback
   `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego`, or
-  `/usr/libexec/voicego` — or list an explicit `[engines].plugin_dir` (searched
-  first). Search order is first-match-wins; later same-named binaries are
-  shadowed (WARN at boot, reported by `--lint`).
+  `/usr/libexec/voicego` — or list an explicit `[engines].plugin_dir`
+  (searched first). Search order is first-match-wins; later same-named
+  binaries are shadowed (WARN at boot, reported by `--lint`).
 - **Permissions are enforced:** the resolved binary and its resolved parent
   directory must not be group- or world-writable (`mode & 0o022 == 0`), and
   symlinks are resolved first. Unsafe candidates are excluded at boot (ERROR in
   `--lint`). Do not install into a `0775`/`0777` directory.
-- Configs: system `/etc/voicego/engines/<name>.toml` (mode `0644`), per-user
-  `$XDG_CONFIG_HOME/voicego/engines/<name>.toml`. `config` is optional in
-  `[[engines.engine]]`.
+- **Configs:** system `/etc/voicego/engines/<name>.toml` (mode `0644`),
+  per-user `$XDG_CONFIG_HOME/voicego/engines/<name>.toml`. `config` is
+  optional in `[[engines.engine]]`; the host never parses the file and only
+  passes its path via `VOICEGO_PLUGIN_CONFIG`.
 - **Trust model:** plugins are trusted native code running as the daemon's
   user; there is no sandbox (no seccomp, namespaces, UID split or capability
   drop). Installing a plugin is equivalent to granting code execution as that
   user. The magic cookie is a handshake guard, not authentication, and
   `VOICEGO_PLUGIN_CONFIG` is not a secret. Only explicitly enabled config
-  entries are ever executed.
-- Debian packaging needs no new `Depends` for third-party plugins; ship the
-  binary (and optionally its config) yourself.
-- **Release artifacts (v2.3):** packages stage `/usr/bin/voicego-plugin`
-  (tarball: `$PREFIX/bin/voicego-plugin`) and ship the plugin docs plus
-  `examples/` under `/usr/share/doc/voicego/`; each release also attaches the
-  deterministic source snapshot `voicego-<artifact_version>-src.tar.gz`
-  (tracked files only) and lists its checksum in `SHA256SUMS`. With the
-  installed CLI and the source snapshot, an external plugin can be scaffolded,
-  built and conformance-checked offline **provided the Go module cache is
-  warm** (the snapshot has no vendored modules; the pinned third-party
-  dependencies must already be in `GOMODCACHE` — see §2.1). From a checkout
-  use `make build` / `make plugin-contract`. `voicego-plugin` is not an engine plugin and is not
-  discovered as `voicego-engine-*`. Release packaging and developer artifacts
-  are recorded in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
-- `pkg/api/sink` sinks are in-process/compile-time; there are no dynamically
+  entries are ever executed. Signed v2.7 bundles authenticate the publisher
+  archive; they do not sandbox the binary once installed.
+- **Schema-1 bundle format (`plugin.json`).** A bundle is a single-member
+  `.tar.gz` with `plugin.json` at the root, optional `plugin.json.sig`, and the
+  files listed in `plugin.json` (`files` maps path to `{sha256, size, mode}`,
+  modes `0644`/`0755` only, with the engine binary as `0755` and a non-empty
+  `LICENSE.txt` or `*-LICENSE.txt`). Manifest fields include:
+  `schema_version` (`1`), `engine`, `plugin_version`, `display_name`,
+  `description`, `publisher`, `source.url`/`revision`, `tags`,
+  `engine_defaults.{load, config_template}`,
+  `compatibility.{engine_protocol: {major, min_minor}, min_voicego}`,
+  `runtime.{requirements, model_requirements}`, `files`,
+  `voices` (optional `{mode: "dynamic"|"enumerated", items: [{name, language,
+  variant, gender, requires}]}`), and `config_schema` (optional schema-1
+  configuration schema used by `ctl`/lint editing and install validation).
+  Unknown JSON fields are ignored within schema 1; malformed JSON, trailing
+  data and other schema versions are rejected.
+- **Requirements and model extension point.** `runtime.requirements` entries
+  (`id`, `kind` = `library`/`data_dir`/`model_dir`, `provided_by` =
+  `system`/`bundled`/`user`, plus optional `soname`, `bundled_path`,
+  `system_packages`, `config_key`, `default`, `format`, `size_hint`,
+  `license_url`, `hint_url`, `optional`) are preflighted at install without
+  invoking package managers; missing required entries fail with exit 4 and
+  print hints. `runtime.model_requirements` is an accepted extension point:
+  displayed by `info`, never downloaded in v2.7. Model-bearing plugins (piper,
+  newfon, etc.) ship no models and expect operators to supply them.
+- **Signed install and catalog.** Publishers sign the manifest with ed25519
+  over `voicego-plugin-manifest-v1\n` plus the exact `plugin.json` bytes and
+  publish a schema-1 `plugin-index.json` (fixed `plugin-catalog` GitHub release
+  tag) signed over `voicego-plugin-index-v1\n`. Operators install from the
+  catalog or offline with
+  `voicego plugin install <name>[@version] [--variant ...] --trust-key FILE`
+  or `voicego plugin install --file <bundle.tar.gz> --trust-key FILE`;
+  `--allow-unsigned` is for local testing only (prompts on a TTY unless
+  `--yes`/`--dry-run`; explicit opt-in, never downgrades an invalid
+  signature). No production trust key is embedded in the source tree; release
+  builds inject it. A catalog `publisher_key` pins that plugin's bundle key.
+- **Safe extraction and layout.** Extraction accepts only regular files and
+  explicit directories under canonical relative POSIX paths, rejects
+  links/devices/special bits/duplicate entries and enforces file/dir modes
+  and size limits (≤4096 files, ≤512 MiB/file, ≤2 GiB extracted, ≤256 MiB
+  compressed; only gzip, no zstd). Installed files live under
+  `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with an activation
+  symlink; `plugin.json`, the ledger
+  `$XDG_STATE_HOME/voicego/plugins/<engine>.json`, transaction journals,
+  backups and `mutation.lock` live under the XDG data/state dirs. `voicego
+  plugin` refuses to run as root; `--file` legacy `manifest.json` bundles are
+  not accepted.
+- **Managed drop-in and seeded config.** Install writes one enabled stanza to
+  `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` and seeds
+  `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` from
+  `engine_defaults.config_template` only when absent (never overwrites
+  existing config). A root `[[engines.engine]]` entry overrides the drop-in.
+  Modified drop-ins/configs conflict with `update`/`remove`/`rollback` unless
+  forced; `remove` keeps config by default and `--purge` deletes unchanged
+  config (non-interactive purge requires `--yes`/`--force`); `rollback` swaps
+  to the previous version after hash, schema and conformance checks.
+- **Conformance on install.** Install/update/rollback validate the config
+  against `config_schema` (exit 3), preflight requirements (exit 4), and run
+  `enginetest.CheckBinaryContext` (default 60 s) against the staged binary;
+  `--no-check` skips only the conformance run. `voicego-plugin check <binary>
+  [--config PATH] [--json]` runs the same black-box suite for authors, exiting
+  `0` ok, `1` check failure, `2` usage error; `--json` emits
+  `{ok, binary, config, errors}`. Auto-reload after a plugin mutation targets
+  a verified running daemon via direct `SIGHUP` unless `--no-reload`.
+- **Release artifacts and sinks.** Packages stage `/usr/bin/voicego` and
+  `/usr/bin/voicego-plugin` (tarball: `$PREFIX/bin/`), ship the plugin docs and
+  `examples/` under `/usr/share/doc/voicego/`, and attach the deterministic
+  source snapshot `voicego-<artifact_version>-src.tar.gz` (tracked files only;
+  no vendored modules, so offline builds need a warm Go module cache — see
+  §2.1). From a checkout use `make build` / `make plugin-contract`.
+  `voicego-plugin` is not an engine plugin and is not discovered as
+  `voicego-engine-*`. Release packaging and developer artifacts are recorded
+  in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
+  `pkg/api/sink` sinks are in-process/compile-time; there are no dynamically
   installable sink plugins (`PLUGIN_CONTRACT.md` §6). v2.3 adds the in-process
   native `pipewire` sink and the additive `sink.Prober`/`ErrUnavailable`
   optional contract used by `output_module = "auto"` (ADR-0010, ADR-0011:
@@ -452,7 +516,10 @@ package and cookie.
 | Implementer overview | [`ENGINE_CONTRACT.md`](ENGINE_CONTRACT.md) |
 | gRPC transport details | [`IPC_PROTOCOL.md`](IPC_PROTOCOL.md) |
 | Operator config | [`CONFIG.md`](CONFIG.md) |
+| Control/plugin CLI | [`CLI.md`](CLI.md) |
+| Plugin distribution, bundles and trust | [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) |
 | Engine operations | [`ENGINES.md`](ENGINES.md) |
+| v2.6 → v2.7 migration | [`MIGRATION.md`](MIGRATION.md) |
 | External example | `examples/external-engine/README.md` |
 | Conformance kit | `pkg/sdk/engine/enginetest/` |
 | Developer CLI | `cmd/voicego-plugin/` |

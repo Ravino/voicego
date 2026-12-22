@@ -33,7 +33,7 @@ build) `voicego-plugin` to `/usr/bin`, the core engine plugin (`espeak-ng`) to
 systemd user units to `/usr/lib/systemd/user`, and plugin docs/examples
 (including `examples/engines.d/espeak.toml`) under `/usr/share/doc/voicego/`.
 Classic espeak, RHVoice and piper are optional out-of-core plugins not included
-in release packages; classic espeak ships as a signed W6 plugin bundle for
+in release packages; classic espeak ships as a signed v2.7 plugin bundle for
 `voicego plugin install` (managed user drop-in and seeded config), while the
 legacy per-user bundle installers remain available; see
 [`docs/INSTALL.md`](INSTALL.md) §5. End-user install instructions are in
@@ -98,7 +98,7 @@ native `pipewire.toml` and `alsa.toml` outputs included),
 `configs/voicego.toml.example` keeps `output_module = "alsa"` (include
 `pipewire.toml` and switch to `"auto"` or `"pipewire"` explicitly) and
 contains only the core `espeak-ng` engine block. Optional out-of-core classic
-espeak is installed per user from its signed W6 plugin bundle with
+espeak is installed per user from its signed v2.7 plugin bundle with
 `voicego plugin install`, which seeds
 `~/.config/voicego/engines/espeak.toml` and writes a managed drop-in
 `~/.config/voicego/engines.d/espeak.toml` (a root `[[engines.engine]]` entry
@@ -298,11 +298,23 @@ Paths used by the unit:
   `Restart=on-failure`, an intentional stop is therefore not a failed unit.
   `TimeoutStopSec=15s` leaves room for teardown before `KillMode=mixed` sends
   SIGKILL to the whole cgroup.
-- `SIGHUP` is always handled: with mTLS enabled it reloads the cert/key and
-  revoked set; without mTLS it logs `voicegod: SIGHUP ignored (mTLS disabled)`
-  and keeps serving (never terminates the daemon). There is no `ExecReload`
-  and no config-file hot reload; restart the unit for config changes
-  (`docs/CONFIG.md` "SIGHUP handling", `MTLS_SETUP.md`).
+- `SIGHUP` is always handled and never terminates the daemon. In v2.7 it
+  triggers both the full configuration reconcile (reloading `[engines]` and
+  `[defaults]` changes live; a candidate touching `[server]`,
+  `[transports.*]`, `[ssip.limits]`, `[mtls]` structure, the
+  `[[include.output]]` set, or output endpoint files is rejected as
+  restart-required) and the mTLS reload path (server cert/key and revoked-set
+  contents; CA pool changes still require a restart). There is **no filesystem
+  watcher**: changes take effect only after `SIGHUP`/`voicego ctl reload` or a
+  restart. Prefer `voicego ctl reload`, which verifies `runtime.json` identity
+  before signaling and waits for the reload result; `voicego ctl diff` reports
+  pending changes and `voicego ctl status --json` reports `last_reload`. A
+  reload that mixes live and restart-required changes is rejected, leaving the
+  running daemon unchanged; restart the unit for restart-required keys. The
+  shipped `contrib/systemd/voicegod.service` in this tree does not yet set
+  `ExecReload=/bin/kill -HUP $MAINPID`; until the unit carries it, use
+  `voicego ctl reload` rather than `systemctl --user reload voicegod.service`
+  (see `docs/CLI.md` §4 and `docs/CONFIG.md` "SIGHUP handling").
 - **Observability endpoints:** `[server].metrics_addr` and `[server].pprof_addr`
   are disabled when empty (default) and otherwise env-expanded, validated and
   loopback (`127.0.0.1:port`) by default; non-loopback IP literals log a WARN.
@@ -563,7 +575,9 @@ documented in **`MTLS_SETUP.md`** (repo root). This deployment doc does
 not duplicate it. Note that evicting a revoked live session aborts the
 connection asynchronously with **no guaranteed in-band SSIP message** (no raw
 `402` is written); clients treat the close as rejection. `SIGHUP` reloads
-cert/key/revoked set only; without mTLS it is logged and ignored.
+the server certificate/key and revoked set; the CA pool is not hot-reloaded
+(restart for CA changes). In v2.7 the same `SIGHUP` also drives the
+configuration reconcile described in §2.2.
 
 Typical material layout:
 
@@ -952,6 +966,9 @@ package smoke test checks this; the release build compiles with
 | Topic | File |
 |---|---|
 | Configuration schema | `docs/CONFIG.md` |
+| Control/plugin CLI and reload semantics | `docs/CLI.md` |
+| Plugin distribution and trust | `docs/PLUGIN_DISTRIBUTION.md` |
+| v2.6 → v2.7 migration | `docs/MIGRATION.md` |
 | Architecture | `docs/ARCHITECTURE_V2.md` |
 | Wire + lifecycle spec | `docs/SPEC_V2.md` |
 | Per-engine details | `docs/ENGINES.md` |

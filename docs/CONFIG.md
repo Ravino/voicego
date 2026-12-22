@@ -1,9 +1,11 @@
-# voicego Configuration Reference (Phase 4.11)
+# voicego Configuration Reference (v2.7)
 
-This document is the schema reference for `voicego.toml`, the root configuration
-file `voicegod` parses. It is the operator-facing complement to `SPEC_V2.md` §5
-("Configuration model"), with the empirical numbers and per-engine positioning
-from the Phase-4 plugin rollout (4.7–4.10).
+This document is the schema and authority reference for `voicego.toml`, the
+`engines.d/` drop-in directory, engine and output endpoint config files, and
+how files, the live daemon, and runtime state relate. It is the operator-facing
+complement to `SPEC_V2.md` §5 ("Configuration model") and the v2.7 CLI and
+plugin documentation in [`CLI.md`](CLI.md) and
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
 
 For a working starting point see `configs/voicego.toml.example`; the per-engine
 plugin configs are in `configs/engines/`. The default deployed paths used by the
@@ -12,47 +14,145 @@ sample (`/etc/voicego/voicego.toml`, `/etc/voicego/engines/<name>.toml`,
 
 ---
 
-## 1. Two-file model (what owns what)
+## 1. Configuration model and authority (v2.7)
 
-voicego v2 splits configuration into **two files with two owners**:
+voicego v2.7 separates configuration into three layers that must not be
+confused:
 
-| File | Owner | Parsed by |
-|---|---|---|
-| `voicego.toml` | voicegod | voicegod (`internal/config`) |
-| `<engine>.toml` (per engine) | the plugin author | the plugin binary |
+| Layer | Owner | Examples | Mutability |
+|---|---|---|---|
+| TOML files (desired config) | operator / `voicego ctl` / `voicego plugin` | root `voicego.toml`, `engines.d/*.toml`, engine `engines/<name>.toml`, output endpoint files | Editable by hand or through CLI transactions; read at boot and on reload |
+| Live SSIP over UNIX socket | `voicegod` | `X-ENGINES`, `LIST SYNTHESIS_VOICES`, status | Read-only query; never a config write path |
+| `runtime.json` | `voicegod` | pid/exe identity, generation, loaded drop-in dirs, engines, `last_reload` | Daemon-written, mode `0600`; advisory and verified by the CLI before signaling |
 
-`voicegod` parses `voicego.toml` and from it learns, for each engine: is it
-enabled, eager or lazy, and **the path to its own config file**. That is the
-entire extent of voicegod's knowledge of any engine's configuration.
+`voicegod` reads the file tree at startup and on `SIGHUP` (there is no
+filesystem watcher), validates a candidate tree, and atomically swaps the
+active runtime snapshot. `voicego ctl` edits files transactionally and can
+request a verified `SIGHUP` reload; `voicego plugin` manages engine bundles and
+plugin-owned drop-ins/configs. See [`CLI.md`](CLI.md) for commands and
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) for plugin layout.
+
+### 1.1 File precedence and overlays
+
+The effective engine list is assembled from root and drop-in sources, low to
+high precedence:
+
+1. System drop-ins: `<root-config-dir>/engines.d/*.toml` (for the default
+   install `/etc/voicego/engines.d/*.toml`).
+2. User drop-ins: `$XDG_CONFIG_HOME/voicego/engines.d/*.toml` (default
+   `~/.config/voicego/engines.d/*.toml`). When the user and root-sibling
+   directories resolve to the same directory, it is read once.
+3. Root config: `[[engines.engine]]` entries in the root `voicego.toml` always
+   win over any drop-in for the same engine name.
+
+Drop-in rules:
+
+- Only files ending in `.toml` are read; files are processed in filename
+  order. Each drop-in holds one `[[engines.engine]]` block with strict
+  unknown-key checking, at most 64 KiB. The filename stem must equal the
+  engine `name`.
+- Two drop-ins in the same directory with the same engine name are a load
+  error. A higher-precedence drop-in or a root stanza that shadows a lower one
+  is recorded as `ShadowedDropIn{Name, ShadowedPath, WinnerPath,
+  WinnerSource}`; startup, lint, and `ctl` surface these as warnings
+  (`drop-in engine "name" at path shadowed by root|dropin path`).
+- Drop-in files must be regular files (no symlinks) and not group/world
+  writable (`mode & 0o022 == 0`). Drop-in directories may be symlinks; the
+  resolved target must be a directory with the same permission rule. A
+  dangling symlink, non-directory, or unwritable directory is an error.
+- `engines.d` is optional; an absent directory is not an error. The loader
+  records both candidate directories so a first plugin install can trigger
+  auto-reload when the directory is created.
+- There is no separate merge for `[server]`, `[defaults]`, etc.: those exist
+  only in the root config. `[[include.output]]` files contribute output
+  endpoint declarations.
+
+### 1.2 Root schema and strict decoding
 
 The root file is decoded **strictly**: an unknown key in `voicego.toml` is a
 load error (`config: parse root <path>: unknown key(s): ...`) instead of being
 silently ignored, because a typo like `max_connection` would otherwise hide a
-setting that has no effect. Per-engine and per-output config files are
-deliberately opaque to voicegod, so strict decoding applies to the root file
-only.
+setting that has no effect.
 
-`voicegod` **never parses or validates an engine's own config contents**. It
-hands the path to the plugin via the `VOICEGO_PLUGIN_CONFIG` environment
-variable at spawn (SPEC_V2 §4.6); the plugin reads it itself with a standard
-TOML parser before completing the go-plugin handshake. `config` is optional:
-when the entry omits it, the host omits `VOICEGO_PLUGIN_CONFIG` entirely and
-the plugin uses built-in defaults (or fails its own init/`Validate` cleanly).
-When non-empty, `config.Validate` only checks that it is a readable regular
-file; a plugin parse failure surfaces via the handshake.
+The static key metadata used by `ctl`/lint (type, bounds, enum, default,
+reload class, description, target) lives in `internal/config/schema`; it is
+consulted for editing and diagnostics, while the daemon loader and validator
+remain authoritative at boot and reload. §2 below is the reference for accepted
+keys; §3 describes validation and provenance.
 
-This is the configuration face of the v2 separation: voicegod is dumb about
-engine internals, the plugin owns full engine knowledge — including its own
-config schema. The plugin can therefore add, remove, or restructure its own
-keys without ever touching voicegod.
+### 1.3 Engine config ownership
 
-For independent debugging:
+Engine config files (`<engine>.toml`) are owned by the plugin author and the
+plugin binary:
 
-```bash
-# after installing the optional piper plugin for the current user
-VOICEGO_PLUGIN_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/voicego/engines/piper.toml" \
-  ~/.local/share/voicego/plugins/voicego-engine-piper
+- For each enabled engine, voicegod learns from the root/drop-in stanza the
+  config file path (`config`), and passes it through `VOICEGO_PLUGIN_CONFIG`.
+  `config` is optional: when omitted, the host omits `VOICEGO_PLUGIN_CONFIG`
+  and the plugin uses built-in defaults or fails its own init cleanly.
+- `voicegod` does not interpret engine-specific keys. For config validation,
+  provenance, and the effective config digest it reads/snapshots configured
+  engine config bytes and, through the plugin contract, lints engine config
+  files using the plugin-provided schema; it still treats the contents as
+  plugin-owned. The plugin parses its own file with a standard TOML parser
+  before completing the go-plugin handshake. A plugin parse failure surfaces
+  via the handshake.
+- A missing or unreadable configured engine config contributes the `missing`
+  marker to the digest and is reported by validation, but does not make the
+  host parse engine keys itself.
+
+### 1.4 Effective config and digest
+
+The CLI and daemon share an effective-config digest for detecting pending
+changes between files and a running daemon:
+
 ```
+config_digest = "sha256:" || hex(sha256(
+  "voicego-config-digest-v1\n" ||
+  for each input sorted by resolved absolute path:
+    resolved_path || 0x00 || sha256_hex_or_"missing" || "\n"))
+```
+
+Inputs are the root config, every parsed `engines.d/*.toml` drop-in (including
+shadowed entries), every loaded `[[include.output]]` output file, and every
+configured engine config file. Paths are normalized absolute paths with
+symlinks resolved where they exist (parent directories resolved for not-yet-
+existing candidates); files are deduplicated by resolved path, and a readable
+occurrence wins over a missing one. Unreadable/missing inputs contribute the
+literal `missing` marker. The digest is recorded in `runtime.json` as
+`config_digest`, and `voicego ctl diff`/`status` compare it with the files. A
+nil loaded configuration yields an empty digest.
+
+### 1.5 Transactional editing and runtime state
+
+`voicego ctl` and `voicego plugin` mutate config/plugin state under a shared
+flock (`$XDG_STATE_HOME/voicego/mutation.lock`), validate candidates, keep
+backups, and write a journal so interrupted edits can be reconciled. `ctl`
+preserves comments and formatting outside the edited span. Edits are not
+visible to a running daemon until a reload or restart.
+
+`voicegod` writes `runtime.json` at `$XDG_RUNTIME_DIR/voicego/runtime.json`
+(or `$XDG_STATE_HOME/voicego/run/runtime.json` when `XDG_RUNTIME_DIR` is
+unset/invalid). It contains `schema_version`, `pid`, `exe`,
+`start_time_ticks`, `boot_id`, `uid`, `config_path`, `config_digest`,
+`loaded_dropin_dirs`, `search_dirs`, `generation`, `started_at`, `updated_at`,
+`transport.unix_socket`, per-engine state, and `last_reload`. The file is
+advisory: readers verify process identity (`/proc/<pid>`, start time, boot id,
+effective UID) before trusting it. A committed reload increments `generation`
+and records `last_reload` even when the candidate is rejected. See [`CLI.md`](CLI.md)
+for the verified reload protocol.
+
+### 1.6 Reload classes
+
+| Class | Keys/files | Behavior |
+|---|---|---|
+| Live (SIGHUP / `ctl reload`) | `[engines]` (`plugin_dir`, recovery policy, engine stanza set/fields, binary identity, engine config path/content) and `[defaults]` (engine, language, voice, output module, params); per-engine `output_module` overrides to already-loaded output endpoints | Validated and applied by the serialized reload worker; eager engine changes are prepared in isolation before atomic commit |
+| Restart-required | all `[server]`, `[transports.unix]`, `[transports.tcp]`, `[ssip.limits]`, `[mtls]` structure, `[[include.output]]` set, and output endpoint files | A reload candidate containing these is rejected with `restart-required` entries and file paths; restart the daemon. mTLS server cert/key and revoked-set contents still reload through the separate mTLS reload path on SIGHUP; CA pool changes require a restart |
+
+A candidate that mixes both classes in a way where a live change depends on a
+restart-required change is rejected. Reload status and diagnostics are written
+to `runtime.json` and reported by `ctl reload --json`/`ctl status`. Detailed
+fingerprints, atomic commit, session behavior, and engine retirement are in
+[`CLI.md`](CLI.md) §4.2.
 
 ---
 
@@ -928,17 +1028,31 @@ never a possibly-cancelled root context.
   errors are. Startup-error cleanup after supervisor boot uses the fresh 5 s
   default context as described above.
 
-### SIGHUP handling
+### SIGHUP handling (v2.7)
 
-`SIGHUP` is installed unconditionally for the daemon lifetime:
+`SIGHUP` is installed unconditionally for the daemon lifetime. In v2.7 it
+drives the full configuration reconcile described in §1.6 and
+[`CLI.md`](CLI.md) §4:
 
-- With mTLS enabled it reloads the server cert/key and the revoked set
-  immediately (same path as the file watcher; see `MTLS_SETUP.md`), logging
-  `voicegod: SIGHUP, reloading mTLS cert + revoked set`.
-- With mTLS disabled it logs `voicegod: SIGHUP ignored (mTLS disabled)` at INFO
-  and keeps running. It does **not** fall through to Go's default SIGHUP
-  disposition (which would terminate the daemon). Root config and engine config
-  files are not reloaded by SIGHUP; restart the service for config changes.
+- The signal-notify loop keeps the mTLS reload on `SIGHUP`: with mTLS enabled
+  it reloads the server cert/key and revoked set (same path as the file
+  watcher; see `MTLS_SETUP.md`), logging the reload result in `runtime.json`
+  (`last_reload.mtls.outcome`: `unchanged`, `reloaded`, `failed`, `disabled`,
+  or `skipped`).
+- It also notifies the serialized reload worker. Repeated `SIGHUP`s while a
+  reload is in flight coalesce. The worker loads the recorded `config_path`,
+  merges non-reloadable current sections with reloadable candidate sections,
+  validates, prepares new/replaced eager engines, and atomically commits or
+  rejects; a rejected candidate leaves the running configuration active and
+  records the error.
+- With mTLS disabled it still processes the same `SIGHUP` config reconcile; it
+  does **not** fall through to Go's default SIGHUP disposition (which would
+  terminate the daemon). Logging is at the daemon's configured level, and
+  outcomes are recorded in `runtime.json`.
+
+Reloadable and restart-required keys are listed in §1.6. A live reload cannot
+change `[server]`, listener, SSIP limit, `[mtls]` structure, or output endpoint
+sets; restart the service for those.
 
 ---
 
@@ -947,6 +1061,9 @@ never a possibly-cancelled root context.
 | Topic | File |
 |---|---|
 | Architecture overview | `docs/ARCHITECTURE_V2.md` |
+| CLI, exit codes, verified reload, runtime.json | [`CLI.md`](CLI.md) |
+| Plugin catalog, bundles, trust, ledger | [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) |
+| v2.6 → v2.7 migration | [`MIGRATION.md`](MIGRATION.md) |
 | Engine plugin contract (normative) | [`PLUGIN_CONTRACT.md`](PLUGIN_CONTRACT.md) |
 | Plugin developer guide | [`PLUGIN_DEV.md`](PLUGIN_DEV.md) |
 | Engine gRPC contract + lifecycle | `docs/SPEC_V2.md` §1–§7 |
