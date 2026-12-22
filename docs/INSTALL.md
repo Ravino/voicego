@@ -431,9 +431,13 @@ voicego plugin install espeak \
 ```
 
 Trust comes from a `--trust-key FILE` argument, `VOICEGO_PLUGIN_TRUST_KEYS`
-(JSON or colon-separated key files), or a configured trust ring; there is
-no production key embedded in this repository. A custom `--index URL|PATH`
-catalog requires explicit trust. `--allow-unsigned` is for local tests only:
+(JSON or colon-separated key files), or a configured trust ring; there is no
+production signing key in this repository. The CLI embeds an empty project-key
+placeholder unless a release build injects the Ed25519 public key at build
+time (`-ldflags -X`; see `docs/PLUGIN_DISTRIBUTION.md` §2), and an
+unconfigured build rejects the default catalog with exit 2. A custom
+`--index URL|PATH` catalog requires explicit trust. `--allow-unsigned` is for
+local tests only:
 it permits an unsigned bundle/catalog after an explicit warning and records
 the install as unsigned in the plugin ledger; never use it for release
 assets or catalogs. Inspect first with `voicego plugin search espeak --json`
@@ -492,7 +496,12 @@ fragment (`plugin-index.json`, schema 1) targets asset URLs under
 signed, the wrapper also writes `plugin-index.json.sig` (index signature
 domain). Public release workflows use the maintainers' external signing key
 and a manual publication step to the `plugin-catalog` release (or another
-signed catalog); no CI job or repository secret is wired in this tree.
+signed catalog); the signing private key is held outside the repository, and
+no CI job signs or publishes the catalog. The release workflow reads only the
+optional `VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64`
+repository variables (public key only) to embed the default-catalog trust key
+in the `voicego` CLI; never commit or store a private key in repository
+variables.
 Unsigned output is only for local testing (`--allow-unsigned`, or
 `ESPEAK_W6_FLAGS=--allow-unsigned`).
 

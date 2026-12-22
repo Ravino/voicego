@@ -627,9 +627,12 @@ ed25519 signatures and archive safety, seeds the engine config without
 overwriting existing files, writes a managed `engines.d/<engine>.toml`
 drop-in, records a ledger/journal for update/rollback/remove, and notifies a
 matching running daemon unless `--no-reload`. The repository does not embed a
-production signing key; pass `--trust-key` (or a trust-key environment
-variable), use a custom `--index` with a trusted key, or explicitly opt in to
-`--allow-unsigned` for local tests.
+production signing key: source builds use an empty trust-key placeholder
+unless a release build injects the project Ed25519 public key at build time
+(`-ldflags -X`; see `docs/PLUGIN_DISTRIBUTION.md` §2). An unconfigured build
+fails on the default catalog with exit 2; pass `--trust-key` (or a trust-key
+environment variable), use a custom `--index` with a trusted key, or
+explicitly opt in to `--allow-unsigned` for local tests.
 
 Full reference: [`docs/CLI.md`](docs/CLI.md) and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md).

@@ -55,7 +55,9 @@ The CLI uses one exit-code vocabulary across `ctl` and `plugin`:
 Errors are printed as `error: ...` on stderr, with structured diagnostics and
 paths where available. `--json` errors include the same structured fields and
 a nonzero exit code. A busy mutation lock is exit 5; a reload rejected by
-validation is exit 3.
+validation is exit 3. A default-catalog request with no embedded or explicit
+trust key is a policy refusal (exit 2); invalid signatures and catalog
+validation failures are exit 3.
 
 ### Config target resolution (`ctl`)
 
@@ -200,8 +202,11 @@ tables), with fallback to a string; use quoting for literal strings.
 
 Loads the root config and all drop-ins/output files and reports diagnostics.
 The fast path checks structure and values; `--deep` performs the full lint
-cascade (engine config files, schema, requirement/engine checks). Exit 0 when
-valid, 3 when validation errors are found. `--json` emits the diagnostics.
+cascade (engine config files, schema, requirement/engine checks). Planning and
+validation use the same loader and overlay as `apply` and daemon load, so
+malformed or unsafe drop-ins (symlink, non-regular, group/world-writable, or
+oversized) fail with exit 3 instead of being skipped. Exit 0 when valid, 3
+when validation errors are found. `--json` emits the diagnostics.
 
 ### 3.6 `ctl diff [--json]`
 
@@ -423,9 +428,14 @@ options:
 `-h, --help`.
 
 Environment: `VOICEGO_PLUGIN_TRUST_KEYS`, `VOICEGO_PLUGIN_INDEX_KEY`,
-`VOICEGO_PLUGIN_INDEX`. No production public key is embedded in the source
-tree; the default catalog requires an explicit trust key or
-`--allow-unsigned`.
+`VOICEGO_PLUGIN_INDEX`. Source builds embed an empty trust-key placeholder
+(`EmbeddedKeyID`/`EmbeddedPublicKeyB64`); release builds may embed the project
+Ed25519 public key at build time with `-ldflags -X` (see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §2; public key only). Unless
+a project public key is embedded, the default catalog fails with exit 2 and
+requires `--trust-key FILE`, a trust-key environment variable, or
+`--allow-unsigned` (local tests only). Embedded project keys are never used
+for custom catalog sources.
 
 | Command | Usage and behavior |
 |---|---|
@@ -433,7 +443,7 @@ tree; the default catalog requires an explicit trust key or
 | `list` | `voicego plugin list [--installed] [--available] [--offline] [--json]`. Lists installed plugins and/or catalog plugins. |
 | `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows metadata, versions, config, voices, and runtime requirements; installed plugins show ledger and modification state. |
 | `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]`. Installs from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, requirements preflight, config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds the engine config if absent, updates the ledger/journal, and may auto-reload a matching verified daemon. |
-| `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]`. Updates one or more installed plugins to the newest compatible catalog version; `--version` requires a single name; `--check` reports available updates only. Batch failures continue and return the first nonzero code. |
+| `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]`. Updates one or more installed plugins to the newest compatible catalog version. `--all` and explicit names are mutually exclusive; `--version` requires a single plugin name and is rejected with `--all` or multiple names (exit 2). `--check` reports available updates only. Batch failures continue and return the first nonzero code. |
 | `remove` / `uninstall` | `voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]`. Removes the managed drop-in and version directories (moves them to `.trash/`). Keeps the engine config unless `--purge`, which deletes only an unchanged config (or with `--force`). Externally modified drop-ins/configs conflict unless forced. Non-interactive `--purge` requires `--yes` or `--force`; TTY prompts default No. |
 | `rollback` | `voicego plugin rollback <name> [--no-check] [--no-reload] [--dry-run] [--json]`. Verifies the active symlink, previous version directory, ledger hashes, config compatibility, and conformance (unless `--no-check`), then swaps `active`/`previous` atomically with journal compensation. |
 | `help` | Show plugin help. |

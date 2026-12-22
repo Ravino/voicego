@@ -10,7 +10,8 @@
   exit-code contract (`0` ok, `1` operational/IO, `2` usage/policy,
   `3` validation/verification, `4` runtime/precondition, `5` conflict).
   `voicego plugin` manages signed engine bundles (`search`, `info`, `install`,
-  `list`, `update`, `rollback`, `enable`/`disable`, `remove`/`uninstall`).
+  `list`, `update`, `rollback`, `remove`/`uninstall`); enabling and disabling
+  an engine is a `voicego ctl engine` operation.
   JSON output, `--quiet`, color handling and dotted TOML selectors are
   supported; see [`docs/CLI.md`](docs/CLI.md).
 - **Plugin manager and distribution (ADR-0017).** Adds schema-1 plugin
@@ -18,15 +19,30 @@
   (`plugin-index.json` on the fixed GitHub `plugin-catalog` release tag) with
   Ed25519 signatures over domain-separated bytes, explicit trust keys
   (`--trust-key`/environment) and `--allow-unsigned` for local tests only. No
-  production signing key is embedded in the source tree. Installs support
-  catalog and offline `--file` bundles, enforce safe single-member `.tar.gz`
+  production signing key is present in the source tree: the CLI embeds an
+  empty placeholder by default, while release builds can inject the project
+  Ed25519 public key at build time via `-ldflags -X` (Makefile
+  `PLUGIN_TRUST_KEY_ID`/`PLUGIN_TRUST_KEY_B64`, `scripts/build_release.sh`, or
+  optional release-workflow repository variables
+  `VOICEGO_PLUGIN_TRUST_KEY_ID`/`VOICEGO_PLUGIN_TRUST_KEY_B64`, public key
+  only); an unconfigured build refuses the default catalog with an actionable
+  exit-2 policy error. Catalog validation requires `plugin_version` to be
+  semver-valid and semver-equivalent to its version key, validates
+  `publisher_key` when present (optional), rejects `file:` asset URLs in
+  remote catalogs (validated `file://` assets only in local indexes), and
+  rejects HTTPS-to-plain-HTTP redirect downgrades. Contained metadata and
+  template reads are capped at 1 MiB without following symlinks. Installs
+  support catalog and offline `--file` bundles, enforce safe single-member `.tar.gz`
   extraction (regular files/explicit dirs only, canonical paths, mode/hash/
   size checks, no links/devices or zstd), preflight
   `runtime.requirements`, validate plugin `config_schema`, run binary
   conformance, seed engine configs, and write managed `engines.d/` drop-ins.
   Transactions use a shared `mutation.lock`, ledger, journals, backups,
-  `.staging/`/`.trash/` and rollback/recovery; automatic reload targets only a
-  verified matching daemon (`--no-reload` opts out). `model_requirements` is
+  `.staging/`/`.trash/` and rollback/recovery; downloads use unique temporary
+  files atomically replaced only after hash/size verification; automatic
+  reload targets only a verified matching daemon (`--no-reload` opts out).
+  `voicego plugin update --version` requires a single plugin name and is
+  rejected with `--all` or multiple names (exit 2). `model_requirements` is
   an accepted extension point with downloads deferred. Adds the signed
   classic espeak bundle builder (`scripts/build_espeak_plugin_bundle.py`,
   `make espeak-plugin-bundle`); see
@@ -36,7 +52,10 @@
   drop-ins (one block per file, filename stem equals engine name, root stanzas
   win, shadowing reported as warnings, strict file/dir permission checks).
   Engine configs stay plugin-owned via `VOICEGO_PLUGIN_CONFIG` while the host
-  snapshots and digests them; adds the shared effective-config digest
+  snapshots and digests them; config-edit planning and validation use the same
+  loader and overlay as `apply` and daemon load, so malformed or unsafe
+  drop-ins fail with exit 3 instead of being skipped; adds the shared
+  effective-config digest
   (`voicego-config-digest-v1`) and daemon-written verified `runtime.json`.
   Reload classes separate live `[engines]`/`[defaults]` changes from
   restart-required `[server]`/transports/SSIP limits/mTLS structure/output

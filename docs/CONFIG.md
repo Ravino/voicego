@@ -127,8 +127,11 @@ nil loaded configuration yields an empty digest.
 `voicego ctl` and `voicego plugin` mutate config/plugin state under a shared
 flock (`$XDG_STATE_HOME/voicego/mutation.lock`), validate candidates, keep
 backups, and write a journal so interrupted edits can be reconciled. `ctl`
-preserves comments and formatting outside the edited span. Edits are not
-visible to a running daemon until a reload or restart.
+preserves comments and formatting outside the edited span. Candidate planning
+and validation use the same loader overlay as `apply` and daemon load, so
+malformed or unsafe drop-ins (symlink, non-regular, group/world-writable, or
+oversized) fail with exit 3 instead of being skipped. Edits are not visible
+to a running daemon until a reload or restart.
 
 `voicegod` writes `runtime.json` at `$XDG_RUNTIME_DIR/voicego/runtime.json`
 (or `$XDG_STATE_HOME/voicego/run/runtime.json` when `XDG_RUNTIME_DIR` is

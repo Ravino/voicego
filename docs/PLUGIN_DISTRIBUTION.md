@@ -26,7 +26,13 @@ The release tag `plugin-catalog` is fixed. The catalog is a plain JSON file
 with the signature beside it (`plugin-index.json.sig`); no GitHub API is used.
 Catalogs are capped at 8 MiB and signatures at 256 KiB. Remote fetches are
 HTTPS-only (TLS 1.3 minimum) with at most 5 redirects and a 30 s timeout;
-plain HTTP is accepted only for loopback test hosts.
+plain HTTP is accepted only for loopback test hosts. An HTTPS-origin fetch
+never redirects to plain HTTP, including a loopback URL
+(`refusing redirect from HTTPS: ...`); loopback HTTP origins may keep
+redirecting within the loopback/HTTPS policy. Asset URLs follow the same
+policy: `file:` URLs are rejected in remote catalogs and accepted only in a
+local `--index`/`VOICEGO_PLUGIN_INDEX` catalog, where they must be
+`file:///absolute/path` with no host, query, or fragment.
 
 Schema 1 fields:
 
@@ -73,6 +79,16 @@ Schema 1 fields:
   `tags`, `voices`, `config_schema`, `model_requirements`, and asset `format`
   are metadata. Asset `variant`, `os`, `arch`, `url`, `sha256`, and `size`
   are required and drive selection/verification.
+- `publisher_key` is optional per plugin; when present it must parse as an
+  Ed25519 public key (PEM, hex, base64, or `ed25519:`-prefixed base64; an
+  invalid value fails catalog validation with exit 3) and pins bundle
+  verification for that plugin (§2).
+- Each version key is a semantic version. `plugin_version` is required,
+  non-blank, semantic-version valid, and semver-equivalent to its version key
+  (`1.0.0+build1` is equivalent to `1.0.0`).
+- Each asset requires `variant`, `os`, and `arch`; `(variant, os, arch)` must
+  be unique within a version, `url` must pass the URL policy above, `sha256`
+  must be 64 hex digits, and `size` must be positive.
 - Version compatibility is checked against `engine_protocol` (major 1,
   `min_minor` no greater than the host's protocol minor) and `min_voicego`.
 - `SelectAsset` chooses the newest compatible version (or an explicit
@@ -91,9 +107,12 @@ never touches the network and requires a verified cache.
 
 A bundle is a flat `.tar.gz` containing `plugin.json`, optional
 `plugin.json.sig`, and the files listed in `plugin.json`. The manifest is at
-most 1 MiB; signature files at most 256 KiB. Unknown JSON fields are ignored
-for additive compatibility within schema 1. Structural validation rejects
-malformed or trailing JSON and any `schema_version` other than `1`.
+most 1 MiB; signature files at most 256 KiB. Contained metadata and template
+reads (`plugin.json`, signatures, config templates, configs, and drop-in
+inspection) are also capped at 1 MiB per regular file and do not follow
+symlinks. Unknown JSON fields are ignored for additive compatibility within
+schema 1. Structural validation rejects malformed or trailing JSON and any
+`schema_version` other than `1`.
 
 Required and common fields:
 
@@ -184,12 +203,35 @@ Trusted keys are resolved in this order for catalog verification:
 2. Embedded project keys for the default catalog.
 3. No keys with `--allow-unsigned`.
 
-The source tree embeds an empty placeholder (`EmbeddedKeyID =
-"voicego-project-placeholder"`, empty public key): **no production signing key
-is present in this repository**. A release build injects the project public
-key. Consequently, an unconfigured build using the default catalog requires
-`--trust-key`, a trust-key environment variable, or explicit
-`--allow-unsigned`.
+The source default is an empty placeholder (`EmbeddedKeyID =
+"voicego-project-placeholder"`, `EmbeddedPublicKeyB64 = ""`): **no production
+signing key is present in this repository**. Release builds inject the project
+Ed25519 **public** key at build time with Go linker flags:
+
+```sh
+go build -ldflags "\
+  -X voicego/internal/pluginmgr.EmbeddedKeyID=<key_id> \
+  -X voicego/internal/pluginmgr.EmbeddedPublicKeyB64=<base64-or-hex-public-key>" \
+  ./cmd/voicego
+```
+
+The Go variables are mutable solely so `-X` can set them. `make voicego-cli`
+accepts `PLUGIN_TRUST_KEY_ID` and `PLUGIN_TRUST_KEY_B64`;
+`scripts/build_release.sh` reads the same environment variables (defaults:
+ID `voicego-project-placeholder`, empty key), rejects values containing
+whitespace with exit 2, and expects a single base64 or hex public-key token.
+The release workflow forwards the optional repository variables
+`VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64` to those
+environment variables. Only public-key material belongs in these values:
+never commit a private key, store one in repository variables, or pass one to
+a build.
+
+An unset or invalid embedded key leaves the trust ring empty. Consequently an
+unconfigured build using the default catalog fails with an actionable usage
+error (exit 2: `no project trust key is embedded in this build for the
+default catalog; ...`) unless `--trust-key FILE`, a trust-key environment
+variable, or explicit `--allow-unsigned` is given. Use a release build or pass
+an explicit trust key to install from the default catalog.
 
 Custom catalog sources (`--index` or `VOICEGO_PLUGIN_INDEX`) always require an
 explicit trust key unless `--allow-unsigned` is given. A custom source never
@@ -210,12 +252,13 @@ Environment variables:
 - `VOICEGO_PLUGIN_INDEX_KEY`: one public key, optionally `key_id:key`.
 - `VOICEGO_PLUGIN_INDEX`: alternate catalog URL or path.
 
-A catalog can set `publisher_key` per plugin. When present, the downloaded
-bundle must verify under that publisher key rather than the catalog trust ring;
-otherwise it is verified under the local trust ring. `--allow-unsigned` permits
-an unsigned bundle explicitly and prompts on a TTY unless `--yes` or
-`--dry-run` is used (prompt default No); non-interactive invocations proceed
-without prompting.
+`publisher_key` is optional per catalog plugin; when present it must be a
+valid Ed25519 public key (same encodings as trust keys; an invalid value fails
+catalog validation with exit 3) and the downloaded bundle must verify under
+that publisher key rather than the catalog trust ring. When absent, the bundle
+is verified under the local trust ring. `--allow-unsigned` permits an unsigned
+bundle explicitly and prompts on a TTY unless `--yes` or `--dry-run` is used
+(prompt default No); non-interactive invocations proceed without prompting.
 
 ---
 
@@ -239,7 +282,12 @@ voicego plugin install espeak --offline --trust-key keys.json
 
 `--file` requires an absolute or relative local `.tar.gz` path and cannot be
 combined with a plugin name. Bundle downloads and inspected local files are
-checked against the catalog/manifest hash and size before extraction.
+checked against the catalog/manifest hash and size before extraction. Catalog
+asset downloads stream into a unique per-download temporary file
+(`.<sha256>.*.part`) in the download cache, are verified for SHA-256 and size,
+fsynced, and atomically renamed to `<sha256>`; a corrupt regular cache entry is
+atomically replaced, not deleted. Local catalog assets are opened without
+following symlinks and must be regular files.
 
 ---
 
@@ -255,7 +303,9 @@ contain regular files and explicit directories only:
   over 255 bytes, or paths over 1024 bytes.
 - Duplicate entries and file/directory conflicts are rejected.
 - Limits: at most 4096 files, 512 MiB per file, 2 GiB extracted, and 256 MiB
-  compressed.
+  compressed. Contained metadata and template reads (manifest, signatures,
+  config templates, configs, drop-ins) are capped at 1 MiB and reject
+  symlinks even though archive payload files may be larger.
 - File modes are limited to `0644` and `0755`; directory modes to `0755` and
   `0700`.
 - Every extracted file must be listed in `plugin.json`; unlisted files and
@@ -342,9 +392,11 @@ Commands:
 
 - `voicego plugin update [<name>...] [--all] [--check] [--version V]` updates
   one or more installed plugins to the newest compatible catalog version (or a
-  requested version). Failures in a batch do not stop remaining plugins; the
-  first failing exit code is returned. `--check` reports updates without
-  applying them.
+  requested version). `--all` cannot be combined with explicit names, and
+  `--version` requires a single plugin name and is rejected with `--all` or
+  multiple names (usage error, exit 2). Failures in a batch do not stop
+  remaining plugins; the first failing exit code is returned. `--check`
+  reports updates without applying them.
 - `voicego plugin rollback <name>` switches `active` back to the recorded
   `previous` version after verifying the activation symlink, version directory,
   ledger hashes, config schema compatibility, and conformance. It requires a
@@ -424,8 +476,12 @@ legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
 
 The signing private key is external to the repository. No CI job is configured
 to sign or publish the catalog; publication of the catalog index and assets to
-the `plugin-catalog` GitHub release is a manual owner/release step. Unsigned
-bundles are for local tests only.
+the `plugin-catalog` GitHub release is a manual owner/release step. The release
+workflow reads only the optional public-key repository variables
+`VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64` to embed the
+default-catalog trust key in the `voicego` CLI; never commit a private key,
+place one in repository variables, or include one in release artifacts.
+Unsigned bundles are for local tests only.
 
 ### 8.1 Publishing other engine bundles
 

@@ -398,7 +398,9 @@ For the complete operator and publisher reference see
   variant, gender, requires}]}`), and `config_schema` (optional schema-1
   configuration schema used by `ctl`/lint editing and install validation).
   Unknown JSON fields are ignored within schema 1; malformed JSON, trailing
-  data and other schema versions are rejected.
+  data and other schema versions are rejected. The manifest and signature are
+  bounded at 1 MiB and 256 KiB; contained metadata/template reads are capped
+  at 1 MiB without following symlinks.
 - **Requirements and model extension point.** `runtime.requirements` entries
   (`id`, `kind` = `library`/`data_dir`/`model_dir`, `provided_by` =
   `system`/`bundled`/`user`, plus optional `soname`, `bundled_path`,
@@ -417,8 +419,14 @@ For the complete operator and publisher reference see
   or `voicego plugin install --file <bundle.tar.gz> --trust-key FILE`;
   `--allow-unsigned` is for local testing only (prompts on a TTY unless
   `--yes`/`--dry-run`; explicit opt-in, never downgrades an invalid
-  signature). No production trust key is embedded in the source tree; release
-  builds inject it. A catalog `publisher_key` pins that plugin's bundle key.
+  signature). No production signing key is present in the source tree; the
+  default embedded trust key is an empty placeholder, and release builds may
+  inject the project Ed25519 public key at build time via `-ldflags -X`
+  (`EmbeddedKeyID`/`EmbeddedPublicKeyB64`, public key only). An unconfigured
+  build rejects the default catalog with exit 2 unless `--trust-key` or a
+  trust-key environment variable is passed. A catalog `publisher_key` is
+  optional; when present it must be a valid Ed25519 public key and pins that
+  plugin's bundle key.
 - **Safe extraction and layout.** Extraction accepts only regular files and
   explicit directories under canonical relative POSIX paths, rejects
   links/devices/special bits/duplicate entries and enforces file/dir modes

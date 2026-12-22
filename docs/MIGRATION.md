@@ -24,7 +24,8 @@ see [`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ct
   `voicego-plugin`. It provides `voicego ctl ...` for transactional config
   inspection/editing, live discovery, validation, backups and verified reload,
   and `voicego plugin ...` for catalog queries, signed bundle install,
-  update, rollback, enable/disable, remove and conformance checks. Do not
+  update, rollback, remove and conformance checks (engine enable/disable is a
+  `ctl engine` operation, not a plugin command). Do not
   edit a running daemon's files and assume they take effect; use `ctl reload`
   or restart as described below. Existing hand-edited configs remain valid.
 - **Config drop-ins and schema.** The root `voicego.toml` is decoded strictly
@@ -61,8 +62,11 @@ see [`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ct
   installer seeds `~/.config/voicego/engines/espeak.toml` and writes a managed
   `~/.config/voicego/engines.d/espeak.toml` drop-in; root `[[engines.engine]]`
   stanzas override it. Legacy per-user installers remain available. The
-  default catalog release requires an explicit trust key until a production
-  key is embedded.
+  default catalog requires an embedded or explicit project trust key: source
+  builds embed an empty placeholder and fail with exit 2 on the default catalog
+  unless `--trust-key`, a trust-key environment variable, or `--allow-unsigned`
+  is given, while release builds may inject the project Ed25519 public key at
+  build time (`-ldflags -X`; no private key lives in the repository).
 - **Plugin manifests and catalogs.** Schema-1 `plugin.json` gains/formalizes
   `voices`, `config_schema`, `runtime.requirements`, `model_requirements`,
   and `engine_defaults`; `requirements` are preflighted at install and
