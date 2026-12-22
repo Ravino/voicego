@@ -59,20 +59,36 @@
   (`voicego-config-digest-v1`) and daemon-written verified `runtime.json`.
   Reload classes separate live `[engines]`/`[defaults]` changes from
   restart-required `[server]`/transports/SSIP limits/mTLS structure/output
-  endpoint changes; a reload mixing both is rejected. `voicego ctl reload`
-  verifies `runtime.json` identity and reports the reload outcome; see
-  [`docs/CONFIG.md`](docs/CONFIG.md).
+  endpoint changes; restart-required differences are reported in
+  `restart_required`/`restart_required_files` and stay on the active snapshot
+  until a restart (a reload whose only changes are restart-required is
+  accepted, while a live change depending on an unapplied restart-required
+  change is rejected). `voicego ctl reload` verifies `runtime.json` identity
+  and reports the reload outcome; see [`docs/CONFIG.md`](docs/CONFIG.md).
 - **SIGHUP reconciliation.** `SIGHUP` is handled unconditionally for the
-  daemon lifetime: it drives the full serialized configuration reconcile in
-  addition to the existing mTLS server certificate/key and revoked-set reload
-  path. CA pool changes still require a restart. There is no filesystem
-  watcher; changes activate through `SIGHUP`/`voicego ctl reload` or restart.
+  daemon lifetime: it runs the independent mTLS server certificate/key and
+  revoked-set reload (`ReloadWithResult`, reporting `unchanged`, `reloaded`,
+  `failed`, `disabled`, or `skipped`, even when mTLS is disabled) and then
+  drives the serialized configuration reconcile (validated effective config,
+  snapshot swap, engine reconcile). CA pool changes still require a restart.
+  Every attempt increments `generation` and rewrites `runtime.json`; there is
+  no filesystem watcher or daemon restart, and changes activate through
+  `SIGHUP`/`voicego ctl reload`. The shipped systemd unit carries
+  `ExecReload=/bin/kill -HUP $MAINPID`.
 - **Language-scoped voice name uniqueness (ADR-0018).** Voice names in the
   engine catalog contract are unique per `(canonical BCP-47 language tag,
   exact name)`: repeated variant names across different languages are valid,
   while same-language duplicates remain invalid in `ValidateCatalog`, lint
   and `enginetest` conformance (and therefore fail plugin install). No wire,
   protocol or SDK version bump.
+- **Real-engine fixes.** espeak-ng/espeak catalogs emit each variant set once per
+  canonical language, deterministically sanitize display names (whitespace/control
+  runs to `_`), map them back to native espeak-ng names for `SetVoiceByName`, and
+  normalize `default_voice` to catalog membership; real binaries pass
+  `voicego-plugin check`. Classic espeak `Cancel` avoids `espeak_Cancel`
+  (concurrent Cancel/consumer abort deadlock risk in libespeak 1.48) via
+  per-utterance atomic ringbuffer flags and callback return 1, with a
+  repeated-Cancel conformance fix.
 - **Plugin manifest and developer tooling updates.** Schema-1 `plugin.json`
   adds/formalizes `voices`, `config_schema`, `runtime.requirements` and the
   `runtime.model_requirements` extension point; `voicego-plugin check`

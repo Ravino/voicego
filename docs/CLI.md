@@ -179,7 +179,7 @@ voicego ctl unset <selector> [--deep] [--reload [--wait D]] [--dry-run]
 
 Edits the owning config file using a span-preserving TOML editor (comments and
 layout outside the edited value are preserved), takes the shared mutation lock
-(waiting up to 5 s), validates before and after the edit, records a backup
+(a busy lock exits 5), validates before and after the edit, records a backup
 under `$XDG_STATE_HOME/voicego/backups/ctl/<id>` (retention 20), and writes a
 `ctl-journal.json` transaction journal. A failed edit leaves the previous
 file intact.
@@ -330,8 +330,8 @@ Live-reloadable (`SIGHUP` / `ctl reload`):
 - `[defaults]`: engine, language, voice, output module, and params.
 - Per-engine `output_module` overrides to already-loaded output endpoints.
 
-Restart-required (the daemon rejects a reload containing these and reports
-the files to restart):
+Restart-required (reported as `restart_required`/`restart_required_files`;
+the running snapshot keeps its active values until a restart):
 
 - All `[server]` settings, `[transports.unix]`, `[transports.tcp]`,
   `[ssip.limits]`, `[mtls]` structure (server certificate/key and revoked-set
@@ -339,15 +339,21 @@ the files to restart):
   require a restart), the `[[include.output]]` endpoint
   set, and output endpoint files.
 
-If a candidate mixes reloadable and restart-required changes, the reload is
-rejected with a precise error and `restart_required`/`restart_required_files`;
-the running configuration is left untouched.
+A reload whose only changes are restart-required is accepted and reports
+`restart_required`/`restart_required_files`; those settings stay on the active
+snapshot until a restart. If a reloadable change depends on a restart-required
+change (for example `defaults.output_module` names an endpoint added in the
+same edit), effective-config validation rejects the reload with a precise
+error and reports `restart_required`/`restart_required_files`; the running
+configuration is left untouched.
 
 ### 4.2 What the daemon does on reload
 
-On `SIGHUP`, `voicegod` keeps its signal-notify loop (including mTLS
-certificate/key/revoked-set reload) and notifies a serialized reload worker;
-repeated signals coalesce. The worker progresses through
+On `SIGHUP`, `voicegod` runs the mTLS certificate/key/revoked-set reload first
+and independently (`ReloadWithResult`, recorded as
+`last_reload.mtls.outcome`: `unchanged`, `reloaded`, `failed`, `disabled`, or
+`skipped`, even when mTLS is disabled) and notifies a serialized reload
+worker; repeated signals coalesce. The worker progresses through
 `Idle → Validating → Preparing → Committing → Idle` using the recorded
 `config_path`. It loads a candidate tree, combines non-reloadable current
 sections with reloadable candidate sections, validates, and rejects a
@@ -403,11 +409,12 @@ Plain output prints `reload <outcome> (pid N, generation G)` with changed
 tokens, diagnostics, restart-required keys/files, and mTLS status, or
 `reload requested; check 'voicego ctl status'` with `--no-wait`.
 
-The v2.7 contract expects systemd to send the same signal with
-`ExecReload=/bin/kill -HUP $MAINPID`. Check the installed unit: if it lacks
-`ExecReload`, use `voicego ctl reload` (verified delivery) or send `SIGHUP`
-manually to the unit's main process; a plain `systemctl reload voicegod`
-will fail in that case.
+The shipped `contrib/systemd/voicegod.service` sets
+`ExecReload=/bin/kill -HUP $MAINPID`, so `systemctl --user reload
+voicegod.service` sends the same signal. If an installed unit lacks
+`ExecReload` (older unit file), reinstall the shipped unit or use
+`voicego ctl reload` (verified delivery) or send `SIGHUP` manually to the
+unit's main process; a plain `systemctl reload voicegod` fails without it.
 
 ---
 

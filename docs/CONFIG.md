@@ -149,7 +149,7 @@ for the verified reload protocol.
 | Class | Keys/files | Behavior |
 |---|---|---|
 | Live (SIGHUP / `ctl reload`) | `[engines]` (`plugin_dir`, recovery policy, engine stanza set/fields, binary identity, engine config path/content) and `[defaults]` (engine, language, voice, output module, params); per-engine `output_module` overrides to already-loaded output endpoints | Validated and applied by the serialized reload worker; eager engine changes are prepared in isolation before atomic commit |
-| Restart-required | all `[server]`, `[transports.unix]`, `[transports.tcp]`, `[ssip.limits]`, `[mtls]` structure, `[[include.output]]` set, and output endpoint files | A reload candidate containing these is rejected with `restart-required` entries and file paths; restart the daemon. mTLS server cert/key and revoked-set contents still reload through the separate mTLS reload path on SIGHUP; CA pool changes require a restart |
+| Restart-required | all `[server]`, `[transports.unix]`, `[transports.tcp]`, `[ssip.limits]`, `[mtls]` structure, `[[include.output]]` set, and output endpoint files | Reported in `last_reload.restart_required` / `restart_required_files` with file paths; the active snapshot keeps the running values until a daemon restart. A candidate whose only changes are restart-required is still accepted. mTLS server cert/key and revoked-set contents still reload through the separate mTLS reload path on SIGHUP; CA pool changes require a restart |
 
 A candidate that mixes both classes in a way where a live change depends on a
 restart-required change is rejected. Reload status and diagnostics are written
@@ -1037,17 +1037,19 @@ never a possibly-cancelled root context.
 drives the full configuration reconcile described in §1.6 and
 [`CLI.md`](CLI.md) §4:
 
-- The signal-notify loop keeps the mTLS reload on `SIGHUP`: with mTLS enabled
-  it reloads the server cert/key and revoked set (same path as the file
-  watcher; see `MTLS_SETUP.md`), logging the reload result in `runtime.json`
-  (`last_reload.mtls.outcome`: `unchanged`, `reloaded`, `failed`, `disabled`,
-  or `skipped`).
-- It also notifies the serialized reload worker. Repeated `SIGHUP`s while a
-  reload is in flight coalesce. The worker loads the recorded `config_path`,
-  merges non-reloadable current sections with reloadable candidate sections,
+- The reload worker runs the mTLS reload first and independently of config
+  reconciliation, via `ReloadWithResult`: with mTLS enabled it reloads the
+  server cert/key and revoked set (same path as the file watcher; see
+  `MTLS_SETUP.md`), recording `last_reload.mtls.outcome` as `unchanged`,
+  `reloaded`, `failed`, `disabled` (mTLS not configured), or `skipped`.
+- It then reconciles config. Repeated `SIGHUP`s while a reload is in flight
+  coalesce. The worker loads the recorded `config_path`, merges
+  non-reloadable current sections with reloadable candidate sections,
   validates, prepares new/replaced eager engines, and atomically commits or
   rejects; a rejected candidate leaves the running configuration active and
-  records the error.
+  records the error. Restart-required differences are reported in
+  `restart_required`/`restart_required_files` and remain on the active
+  snapshot until restart.
 - With mTLS disabled it still processes the same `SIGHUP` config reconcile; it
   does **not** fall through to Go's default SIGHUP disposition (which would
   terminate the daemon). Logging is at the daemon's configured level, and

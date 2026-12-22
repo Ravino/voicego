@@ -300,21 +300,24 @@ Paths used by the unit:
   SIGKILL to the whole cgroup.
 - `SIGHUP` is always handled and never terminates the daemon. In v2.7 it
   triggers both the full configuration reconcile (reloading `[engines]` and
-  `[defaults]` changes live; a candidate touching `[server]`,
-  `[transports.*]`, `[ssip.limits]`, `[mtls]` structure, the
-  `[[include.output]]` set, or output endpoint files is rejected as
-  restart-required) and the mTLS reload path (server cert/key and revoked-set
-  contents; CA pool changes still require a restart). There is **no filesystem
-  watcher**: changes take effect only after `SIGHUP`/`voicego ctl reload` or a
-  restart. Prefer `voicego ctl reload`, which verifies `runtime.json` identity
-  before signaling and waits for the reload result; `voicego ctl diff` reports
-  pending changes and `voicego ctl status --json` reports `last_reload`. A
-  reload that mixes live and restart-required changes is rejected, leaving the
-  running daemon unchanged; restart the unit for restart-required keys. The
-  shipped `contrib/systemd/voicegod.service` in this tree does not yet set
-  `ExecReload=/bin/kill -HUP $MAINPID`; until the unit carries it, use
-  `voicego ctl reload` rather than `systemctl --user reload voicegod.service`
-  (see `docs/CLI.md` §4 and `docs/CONFIG.md` "SIGHUP handling").
+  `[defaults]` changes live via snapshot swap and engine reconcile; changes to
+  `[server]`, `[transports.*]`, `[ssip.limits]`, `[mtls]` structure, the
+  `[[include.output]]` set, or output endpoint files are reported as
+  `restart-required` and stay on the active snapshot until restart) and the
+  independent mTLS reload path (`ReloadWithResult`; server cert/key and
+  revoked-set contents; CA pool changes still require a restart). A reload
+  whose only changes are restart-required is accepted and reports them; a
+  reloadable change that depends on a restart-required change is rejected,
+  leaving the running daemon unchanged. There is **no filesystem watcher**:
+  changes take effect only after `SIGHUP`/`voicego ctl reload` or a restart.
+  Prefer `voicego ctl reload`, which verifies `runtime.json` identity before
+  signaling and waits for the reload result; `voicego ctl diff` reports
+  pending changes and `voicego ctl status --json` reports `last_reload`. The
+  shipped `contrib/systemd/voicegod.service` sets
+  `ExecReload=/bin/kill -HUP $MAINPID`, so `systemctl --user reload
+  voicegod.service` sends the same signal; if an older installed unit lacks
+  it, use `voicego ctl reload` or reinstall the unit (see `docs/CLI.md` §4 and
+  `docs/CONFIG.md` "SIGHUP handling").
 - **Observability endpoints:** `[server].metrics_addr` and `[server].pprof_addr`
   are disabled when empty (default) and otherwise env-expanded, validated and
   loopback (`127.0.0.1:port`) by default; non-loopback IP literals log a WARN.

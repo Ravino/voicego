@@ -47,10 +47,12 @@ see [`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ct
   and `[defaults]`, plus per-engine `output_module` overrides to already
   loaded endpoints. Changes to `[server]`, `[transports.*]`,
   `[ssip.limits]`, `[mtls]` structure, the `[[include.output]]` set, or output
-  endpoint files are restart-required; a candidate mixing live and
-  restart-required changes is rejected. mTLS server certificate/key and
-  revoked-set contents still reload on `SIGHUP`; CA pool changes require a
-  restart. `voicego plugin` mutations trigger an automatic reload of the
+  endpoint files are restart-required: they are reported in `last_reload` and
+  stay on the active snapshot until a restart (a reload whose only changes
+  are restart-required is accepted; a live change that depends on an
+  unapplied restart-required change is rejected). mTLS server
+  certificate/key and revoked-set contents still reload on `SIGHUP`; CA pool
+  changes require a restart. `voicego plugin` mutations trigger an automatic reload of the
   running daemon when it is safe to do so (`--no-reload` opts out).
 - **Engine/plugin split and classic espeak bundle.** Core release artifacts
   ship only the `espeak-ng` engine; classic espeak, RHVoice, piper and Newfon

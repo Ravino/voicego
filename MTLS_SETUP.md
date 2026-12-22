@@ -133,10 +133,16 @@ The cert/key and the revoked set reload **without a restart**:
 
 - **`SIGHUP`** reloads both the server cert/key and the revoked set immediately
   (works regardless of `auto_reload_on_change`). The signal is handled for the
-  whole daemon lifetime: when mTLS is disabled, `SIGHUP` is logged at INFO
-  (`voicegod: SIGHUP ignored (mTLS disabled)`) and ignored instead of
-  terminating `voicegod` (Go's default disposition). Root/engine config files
-  are not reloaded by `SIGHUP`.
+  whole daemon lifetime and always triggers the serialized reload worker: the
+  independent mTLS reload runs first via `ReloadWithResult` (even when mTLS is
+  disabled, recording `last_reload.mtls.outcome` as `unchanged`, `reloaded`,
+  `failed`, `disabled`, or `skipped`), then reloadable `[engines]`/`[defaults]`
+  and routing changes are applied by snapshot swap and engine reconcile.
+  Restart-required `[server]`/transport/SSIP-limit/mTLS-structure/output
+  changes are reported in `restart_required`/`restart_required_files` and stay
+  on the active snapshot until a restart; every attempt rewrites `runtime.json`.
+  `SIGHUP` is never ignored or allowed to fall through to Go's default
+  terminate disposition.
 - **`auto_reload_on_change = true`** additionally watches the cert/key/revoked
   *directory* with fsnotify (a directory watch survives the editor/tooling
   `write-temp + rename` pattern that a plain file watch would miss).

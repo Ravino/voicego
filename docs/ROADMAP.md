@@ -63,7 +63,8 @@ user units, all-engine graceful exclusion with default-engine fallback,
 - **P0 hardening (post-release audit):** shutdown exit-code classification
   (grace-budget/cancel-only phases WARN and exit 0; real teardown errors exit
   1; `-shutdown-grace <= 0` with zero sessions exits 0); `SIGHUP` installed
-  unconditionally (logged/ignored without mTLS); text `SPEAK` total body cap
+  unconditionally (logged/ignored without mTLS; superseded in v2.7 by the
+  always-on reload worker); text `SPEAK` total body cap
   `[ssip.limits].max_data_bytes` (default 4 MiB, ceiling 16 MiB) closing
   over-cap connections; engine/catalog reply metadata sanitized and capped at
   256 runes with 64-byte engine names; mTLS revoked-session reload releases
@@ -334,7 +335,11 @@ releases the lock and closes victims asynchronously with bounded wait; no raw
 `402`, no binary-frame corruption); P2-2 (text `SPEAK` `max_data_bytes` cap
 closes over-cap connections; engine/catalog reply metadata sanitized/capped;
 engine names capped at 64 bytes); P2-4 (per-generation health-watcher crash
-channel); P2-5 (SIGHUP handled unconditionally; logged/ignored without mTLS).
+channel); P2-5 (SIGHUP handled unconditionally; logged/ignored without mTLS) —
+superseded in v2.7 by the verified SIGHUP online reload (ADR-0017): `SIGHUP`
+always runs the serialized reload worker and independent mTLS `ReloadWithResult`
+path, applies reloadable config/engine changes, reports restart-required keys,
+and rewrites `runtime.json`.
 
 **Still open after v2.3:**
 

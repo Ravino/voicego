@@ -339,14 +339,32 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   mark the handle broken, revoke the active lease without calling into the
   dead backend, and let the next lease reopen a fresh handle, with
   `voicegod_sink_device_loss_total{module,kind}` recorded.
-- **mTLS reload and revocation.** `SIGHUP` is installed for the whole daemon
-  lifetime: with mTLS enabled it reloads the server cert/key and revoked set;
-  without mTLS it logs INFO `voicegod: SIGHUP ignored (mTLS disabled)` and
-  keeps running instead of taking Go's default terminate disposition. A reload
-  that revokes live sessions snapshots and removes them under the session lock
-  without holding `reloadMu`, then closes their connections asynchronously
-  within a bounded wait; it writes no in-band `402` and the normal session
-  deregistration path runs. (TLS handshake rejection still replies
+- **SIGHUP online reload and mTLS revocation.** `SIGHUP` is installed for the
+  whole daemon lifetime and always triggers the serialized reload worker;
+  repeated signals coalesce. Each pass runs the independent mTLS reload first
+  via `ReloadWithResult` even when mTLS is disabled, recording
+  `last_reload.mtls.outcome` as `unchanged`, `reloaded`, `failed`, `disabled`
+  (mTLS not configured), or `skipped` (pass cancelled). The worker then
+  re-reads and validates the effective config from the recorded `config_path`
+  (active non-reloadable sections plus candidate reloadable sections);
+  reloadable `[engines]`, `[defaults]`, routing, and per-engine
+  `output_module` changes are applied by an atomic snapshot swap and engine
+  reconcile (new/replaced eager engines are staged before commit; retired
+  engines drain asynchronously). `[server]`, `[transports.*]`,
+  `[ssip.limits]`, `[mtls]` structure, the `[[include.output]]` set, and
+  output endpoint files are classified as restart-required and reported in
+  `last_reload.restart_required` / `restart_required_files`; those settings
+  stay on the active snapshot until a daemon restart, and a candidate whose
+  only changes are restart-required is still accepted. Load, validation,
+  preparation, or dispatch-precondition failures reject the reload and leave
+  the active snapshot untouched. Every attempt increments `generation` and
+  rewrites the daemon-owned `runtime.json`; no daemon restart or fsnotify
+  watcher is involved. The shipped systemd unit carries
+  `ExecReload=/bin/kill -HUP $MAINPID`. A reload that revokes live sessions
+  snapshots and removes them under the session lock without holding
+  `reloadMu`, then closes their connections asynchronously within a bounded
+  wait; it writes no in-band `402` and the normal session deregistration path
+  runs. (TLS handshake rejection still replies
   `402 ERR TLS HANDSHAKE FAILED`.)
 - **Observability and logging.** Optional `[server].metrics_addr` and
   `[server].pprof_addr` are env-expanded/validated (loopback by default) and
