@@ -519,7 +519,96 @@ ensure_source_snapshot() {
         "${snap_root}/cmd/voicego-engine-espeak/espeak.example.toml" \
         "${snap_root}/configs/engines/espeak.toml" \
         "${snap_root}/examples/engines.d/espeak.toml" <<'PY'
-import importlib.util, pathlib, re, sys, tomllib
+import importlib.util, json, pathlib, re, sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
+
+
+def _parse_simple_toml(text):
+    # Minimal strict TOML subset for the classic espeak template/drop-in when
+    # tomllib/tomli is unavailable: comments, bare keys, basic double-quoted
+    # strings, booleans, integers and [[array-of-tables]] headers only.
+    root = {}
+    table = root
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = ""
+        in_str = False
+        esc = False
+        for ch in raw:
+            if in_str:
+                line += ch
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+                line += ch
+            elif ch == "#":
+                break
+            else:
+                line += ch
+        if in_str:
+            raise ValueError(f"line {lineno}: unterminated string")
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("[["):
+            if not line.endswith("]]"):
+                raise ValueError(f"line {lineno}: malformed table header")
+            path = [p.strip() for p in line[2:-2].split(".")]
+            if not path or any(not re.fullmatch(r"[A-Za-z0-9_-]+", p) for p in path):
+                raise ValueError(f"line {lineno}: unsupported table header {line!r}")
+            parent = root
+            for key in path[:-1]:
+                parent = parent.setdefault(key, {})
+                if not isinstance(parent, dict):
+                    raise ValueError(f"line {lineno}: conflicting table path {line!r}")
+            arr = parent.setdefault(path[-1], [])
+            if not isinstance(arr, list):
+                raise ValueError(f"line {lineno}: conflicting array path {line!r}")
+            table = {}
+            arr.append(table)
+            continue
+        if line.startswith("["):
+            raise ValueError(f"line {lineno}: unsupported table header {line!r}")
+        if "=" not in line:
+            raise ValueError(f"line {lineno}: expected key = value")
+        key, val = (part.strip() for part in line.split("=", 1))
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            raise ValueError(f"line {lineno}: unsupported key {key!r}")
+        if val.startswith('"'):
+            if len(val) < 2 or not val.endswith('"'):
+                raise ValueError(f"line {lineno}: malformed string {val!r}")
+            try:
+                parsed = json.loads(val)
+            except ValueError as exc:
+                raise ValueError(f"line {lineno}: malformed string {val!r}: {exc}") from exc
+        elif val in ("true", "false"):
+            parsed = val == "true"
+        elif re.fullmatch(r"[+-]?[0-9]+", val):
+            parsed = int(val)
+        else:
+            raise ValueError(f"line {lineno}: unsupported value {val!r}")
+        if key in table:
+            raise ValueError(f"line {lineno}: duplicate key {key!r}")
+        table[key] = parsed
+    return root
+
+
+def _loads_toml(text):
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return _parse_simple_toml(text)
+
 
 sys.dont_write_bytecode = True
 wrapper_path, tpl_path, cfg_path, dropin_path = map(pathlib.Path, sys.argv[1:5])
@@ -537,7 +626,7 @@ if len(fields) != len(schema.get("fields", [])) or "" in fields:
 tpl_bytes = tpl_path.read_bytes()
 if tpl_bytes != cfg_path.read_bytes():
     raise SystemExit("cmd/voicego-engine-espeak/espeak.example.toml and configs/engines/espeak.toml differ")
-active = tomllib.loads(tpl_bytes.decode("utf-8"))
+active = _loads_toml(tpl_bytes.decode("utf-8"))
 if set(active) - set(fields):
     raise SystemExit(f"classic template active keys not in schema: {sorted(set(active) - set(fields))}")
 commented = set()
@@ -548,7 +637,7 @@ for line in tpl_bytes.decode("utf-8").splitlines():
 missing = sorted(set(fields) - (set(active) | commented))
 if missing:
     raise SystemExit(f"classic template does not document schema keys: {missing}")
-dropin = tomllib.loads(dropin_path.read_text(encoding="utf-8"))
+dropin = _loads_toml(dropin_path.read_text(encoding="utf-8"))
 if set(dropin) != {"engines"} or set(dropin["engines"]) != {"engine"}:
     raise SystemExit("examples/engines.d/espeak.toml must contain only one [[engines.engine]] table")
 entries = dropin["engines"]["engine"]
