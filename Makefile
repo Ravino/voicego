@@ -138,7 +138,7 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         voicegod-real install-voicegod install \
         verify-ldd clean-test-tmp clean \
         newfon-bundle newfon-test newfon-install-test newfon-ci \
-        espeak-bundle espeak-install-test \
+        espeak-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test
 
@@ -170,13 +170,13 @@ real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
-## in-tree espeak/espeak-ng/rhvoice/piper real backends
-## (cmd/voicego-engine-*/native_prereq_test.go, gated behind the
-## voicego_real_prereq build tag; classic espeak/rhvoice/piper are optional
-## out-of-core engines). Never part of default `make test`/`make race` or
-## `make gate`;
-## each test skips clearly when cgo/cc, headers/libs, the sherpa module, voice
-## data or the piper model is absent.
+## optional out-of-core classic espeak/rhvoice/piper backends
+## (cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go, gated
+## behind the voicego_real_prereq build tag; the core espeak-ng backend is
+## covered by ctest and the real-backend stage). Never part of default
+## `make test`/`make race` or `make gate`; each test skips clearly when
+## cgo/cc, headers/libs, the sherpa module, voice data or the piper model is
+## absent.
 real-prereq-tests:
 	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
 		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
@@ -188,6 +188,13 @@ real-prereq-tests:
 ## CTEST_STRICT=1 makes a skipped prerequisite suite fail (exit 3).
 ctest:
 	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
+
+## espeak-ctest: opt-in classic espeak C callback suite
+## (`espeak_real,voicego_ctest ./cmd/voicego-engine-espeak`), outside `make
+## gate`. Runs the core ctest suites plus the optional classic suite; each
+## skips clearly when its native dev headers/libs are absent.
+espeak-ctest:
+	@CTEST_OPTIONAL=1 CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
 
 ## real-headless-tests: compile + run the real-tag sink unit tests
 ## (`-tags alsa_real ./plugins/output/alsa`, `-tags jack_real

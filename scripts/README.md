@@ -148,8 +148,11 @@ and `CGO_CFLAGS`.
 `ctest_hooks.go` / `ctest_hooks_real.go` cgo wrappers) using tags
 `espeak_ng_real,voicego_ctest`, `jack_real,voicego_ctest` and
 `pipewire_real,voicego_ctest` and `-run '^TestC_'`. The optional out-of-core
-classic espeak plugin keeps its own C callback tests and bundle checks and is
-not part of the core ctest target.
+classic espeak plugin's C callback suite (`cmd/voicego-engine-espeak/
+callback_ctest_test.go`, tags `espeak_real,voicego_ctest`) is not part of the
+core `make ctest`/gate run; set `CTEST_OPTIONAL=1` or run `make espeak-ctest`
+to include it (it skips clearly when classic espeak dev headers/libs are
+absent).
 
 Each suite compiles the real backend and therefore needs its engine's dev
 header+lib or, for the JACK/PipeWire suites, the sink prerequisites (`sinks`
@@ -164,7 +167,8 @@ daemon or audio device. `CTEST_STRICT=1` turns a skipped prerequisite suite
 into exit `3` (use on CI/release hosts that expect native dev packages). Exit
 codes: `0` applicable suites passed (skips allowed unless strict), `1` test
 failure, `2` usage/tool error, `3` strict mode with a skipped suite. Wired
-into `make ctest`, which is a prerequisite of `make gate`.
+into `make ctest`, which is a prerequisite of `make gate`; `make espeak-ctest`
+sets `CTEST_OPTIONAL=1` for the optional classic espeak suite outside gate.
 
 ### Real-tag sink unit tests (`make real-headless-tests`)
 

@@ -710,13 +710,8 @@ Recommended system packages (no Python/network needed by this installer):
   Fedora/openSUSE: install espeak from your repos
 
 Runtime libraries must be discoverable by the dynamic loader without
-LD_LIBRARY_PATH (matching the systemd user service runtime).
-
-Rootless alternative (extract packages into a user-owned prefix):
-  mkdir -p "\$prefix" && cd "\$prefix"
-  apt-get download libespeak1 espeak-data
-  for deb in ./*.deb; do dpkg-deb -x "\$deb" "\$prefix"; done
-  ./install-linux.sh --bundle DIR --data-path "\$prefix/usr/lib/\$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+LD_LIBRARY_PATH (matching the systemd user service runtime). This installer
+does not bundle runtime libraries or use a user-owned library prefix.
 Then restart your voicego user service yourself when convenient (this installer
 never starts, stops or reloads services).
 EOF
@@ -726,7 +721,8 @@ print_espeak_data_remediation() {
   local data_dir=$1
   cat >&2 <<EOF
 Classic espeak data was not found or is incomplete at: $data_dir
-Expected '$data_dir/espeak-data/voices/' and '$data_dir/espeak-data/phondata'.
+Expected '$data_dir/espeak-data/voices/' (with voice files) and a nonempty
+'$data_dir/espeak-data/phondata' (a regular file on Debian/Ubuntu).
 voice_data_path must be the PARENT directory that CONTAINS espeak-data, not
 the espeak-data directory itself.
 
@@ -735,10 +731,11 @@ Recommended system packages:
   Arch:          install the espeak package (classic espeak-data)
   Fedora/openSUSE: install espeak-data from your repos
 
-Rootless data alternative:
-  apt-get download libespeak1 espeak-data
+Rootless data-only alternative (the system libespeak1 runtime library is
+still required for the loader preflight):
+  apt-get download espeak-data
   for deb in ./*.deb; do dpkg-deb -x "\$deb" "\$prefix"; done
-  then pass --data-path "\$prefix/usr/lib/<multiarch>".
+  then pass --data-path "\$prefix/usr/lib/\$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)".
 EOF
 }
 
@@ -1034,8 +1031,9 @@ if [[ -z $data_path ]]; then
   die "classic espeak data not found; install libespeak1 and espeak-data or pass --data-path DIR"
 fi
 
+phondata_path=$data_path/espeak-data/phondata
 if [[ ! -d $data_path/espeak-data ]]; then
-  if [[ -d $data_path/voices || -d $data_path/phondata ]]; then
+  if [[ -d $data_path/voices || -e $data_path/phondata ]]; then
     die "--data-path looks like the espeak-data directory itself ($data_path); pass its PARENT directory (which contains espeak-data)"
   fi
   if [[ $data_path_from_existing == yes && -z $existing_data_path ]]; then
@@ -1044,7 +1042,10 @@ if [[ ! -d $data_path/espeak-data ]]; then
   print_espeak_data_remediation "$data_path"
   die "classic espeak data directory is incomplete: $data_path (missing $data_path/espeak-data)"
 fi
-if [[ ! -d $data_path/espeak-data/voices || ! -d $data_path/espeak-data/phondata ]]; then
+# phondata is a regular file on Debian/Ubuntu; other builds may use a
+# directory or symlink. Require voices/ and an existing phondata entry,
+# rejecting a zero-byte regular file.
+if [[ ! -d $data_path/espeak-data/voices || ! -e $phondata_path || ( -f $phondata_path && ! -s $phondata_path ) ]]; then
   print_espeak_data_remediation "$data_path"
   die "classic espeak data directory is incomplete: $data_path/espeak-data"
 fi

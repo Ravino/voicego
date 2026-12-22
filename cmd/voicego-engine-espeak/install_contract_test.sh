@@ -329,14 +329,15 @@ make_bundle() {
 make_data() {
   local dir=$1
   rm -rf -- "$dir"
-  mkdir -p -- "$dir/espeak-data/voices/!v" "$dir/espeak-data/phondata"
+  mkdir -p -- "$dir/espeak-data/voices/!v"
   printf 'name m1\n' > "$dir/espeak-data/voices/!v/m1"
   printf 'name en\n' > "$dir/espeak-data/voices/en"
-  printf 'phondata fixture\n' > "$dir/espeak-data/phondata/phontab"
+  # Debian/Ubuntu ship phondata as a regular file, not a directory.
+  printf 'phondata fixture\n' > "$dir/espeak-data/phondata"
   chmod 0755 -- "$dir" "$dir/espeak-data" "$dir/espeak-data/voices" \
-    "$dir/espeak-data/voices/!v" "$dir/espeak-data/phondata"
+    "$dir/espeak-data/voices/!v"
   chmod 0644 -- "$dir/espeak-data/voices/!v/m1" "$dir/espeak-data/voices/en" \
-    "$dir/espeak-data/phondata/phontab"
+    "$dir/espeak-data/phondata"
 }
 
 parse_toml() {
@@ -600,7 +601,7 @@ test_runtime_deps_and_data_diagnostics() {
     --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml" --default-voice default --default-language en
   assert_contains "$LAST_ERR" "classic espeak runtime dependencies are missing" "missing lib failure"
   assert_contains "$LAST_ERR" "libespeak1" "missing lib package hint"
-  assert_contains "$LAST_ERR" "apt-get download" "rootless data hint"
+  assert_not_contains "$LAST_ERR" "apt-get download" "no misleading rootless library remediation"
   assert_contains "$LAST_ERR" "without" "systemd runtime hint"
   assert_contains "$LAST_ERR" "LD_LIBRARY_PATH" "LD_LIBRARY_PATH isolation hint"
   assert_no_voicego_tree
@@ -630,16 +631,44 @@ test_runtime_deps_and_data_diagnostics() {
   assert_contains "$LAST_ERR" "espeak-data" "data package hint"
   assert_no_voicego_tree
 
-  # Incomplete data directory: missing phondata and empty voices.
+  # Incomplete data directory: missing phondata, empty phondata file, and
+  # empty voices.
   mkdir -p "$CASE_DIR/incomplete/espeak-data/voices"
+  printf 'name en\n' > "$CASE_DIR/incomplete/espeak-data/voices/en"
   run_install_fail incomplete_data --bundle "$CASE_DIR/bundle" \
     --data-path "$CASE_DIR/incomplete" --from-config "$CASE_DIR/seed.toml" --default-voice default --default-language en
   assert_contains "$LAST_ERR" "classic espeak data directory is incomplete" "incomplete data"
-  mkdir -p "$CASE_DIR/empty-voices/espeak-data/voices" "$CASE_DIR/empty-voices/espeak-data/phondata"
+  mkdir -p "$CASE_DIR/empty-phondata/espeak-data/voices"
+  printf 'name en\n' > "$CASE_DIR/empty-phondata/espeak-data/voices/en"
+  : > "$CASE_DIR/empty-phondata/espeak-data/phondata"
+  run_install_fail empty_phondata --bundle "$CASE_DIR/bundle" \
+    --data-path "$CASE_DIR/empty-phondata" --from-config "$CASE_DIR/seed.toml" --default-voice default --default-language en
+  assert_contains "$LAST_ERR" "classic espeak data directory is incomplete" "empty phondata"
+  mkdir -p "$CASE_DIR/empty-voices/espeak-data/voices"
+  printf 'phondata fixture\n' > "$CASE_DIR/empty-voices/espeak-data/phondata"
   run_install_fail empty_voices --bundle "$CASE_DIR/bundle" \
     --data-path "$CASE_DIR/empty-voices" --from-config "$CASE_DIR/seed.toml" --default-voice default --default-language en
   assert_contains "$LAST_ERR" "no classic espeak voice data found" "empty voices"
   assert_no_voicego_tree
+
+  # Real Debian layout: nonempty regular-file phondata directly under
+  # espeak-data (regression for the former directory-only predicate).
+  new_case real_phondata_file
+  make_bundle "$CASE_DIR/bundle"
+  mkdir -p "$CASE_DIR/data/espeak-data/voices"
+  printf 'name en\n' > "$CASE_DIR/data/espeak-data/voices/en"
+  printf 'phondata fixture\n' > "$CASE_DIR/data/espeak-data/phondata"
+  write_seed "$CASE_DIR/seed.toml"
+  unset LD_LIBRARY_PATH || true
+  run_install_ok real_layout --bundle "$CASE_DIR/bundle" \
+    --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml" \
+    --default-voice default --default-language en
+  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  parse_toml "$XDG_CONFIG_HOME/voicego/engines/espeak.toml" '
+assert doc["voice_data_path"] == "'"$CASE_DIR/data"'", doc
+assert doc["default_voice"] == "default", doc
+assert doc["default_language"] == "en", doc
+'
   assert_no_forbidden
 }
 
@@ -1391,6 +1420,7 @@ test_actual_source_build_and_install() {
       --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml" \
       --default-voice default --default-language en
     assert_contains "$LAST_ERR" "classic espeak runtime dependencies are missing" "actual plugin requires system libespeak1"
+    assert_not_contains "$LAST_ERR" "apt-get download" "no misleading rootless library remediation"
     assert_no_voicego_tree
     skip "actual_full_install" "system libespeak1 not installed; preflight correctly requires loader resolution without LD_LIBRARY_PATH"
     SKIPPED=$((SKIPPED + 1))

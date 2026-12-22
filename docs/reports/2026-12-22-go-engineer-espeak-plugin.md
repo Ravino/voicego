@@ -98,34 +98,76 @@ Toolchain: Go 1.26.12 (`GOTOOLCHAIN=local`), `GOMAXPROCS=6`; tests run with
 - `make espeak-install-test` (and direct `install_contract_test.sh`) — `15
   tests, 0 failed` (`build/tmp/espeak-install-test.log`,
   `build/tmp/espeak-contract2.log`), includes an actual source-build install.
+  After the final comment-only edit in `install-linux.sh`, reran the target:
+  `15 tests, 0 failed` (`build/tmp/espeak-install-review2.log`), `bash -n`
+  clean.
 - `packaging/install_cleanup_test.sh` — passed (segmented legacy classic
   espeak/RHVoice/piper cleanup; per-user plugin markers preserved).
 - `scripts/check_native_prereqs.sh` default and explicit `espeak` — exit 0.
 - `bash -n` on all shell scripts and PKGBUILDs; YAML parse of both workflows;
   TOML parse of all changed configs/templates (`espeak-ng` only in shipped
   configs).
-- `make gate` — exit 0 (`build/tmp/espeak-gate.log`, 2026-12-22 02:39–02:41
-  +03:00): fmt-check, build, test (shuffle), vet, plugin-contract, ctest
-  (3 suites), real-headless (alsa/jack2/pipewire, 3 suites),
-  `check_systemd_units`, clean test tmp, real-backend builds + `verify-ldd`
-  (core `voicegod` + `voicego-engine-espeak-ng` only, whole-tree REAL_TAGS
-  build).
-- `make race` — exit 0 (`build/tmp/espeak-race.log`, 02:41–02:43): all race
-  packages pass, including `internal/plugin`, `internal/server`,
-  `cmd/voicegod`, `pkg/sdk/engine/enginetest`, `plugins/output/jack2`.
+- `make gate` — exit 0 (`build/tmp/espeak-gate.log`, 2026-12-22
+  03:00:53–03:03:32 +03:00): fmt-check, build, test (shuffle), vet,
+  plugin-contract, ctest (3 suites), real-headless (alsa/jack2/pipewire, 3
+  suites), `check_systemd_units`, clean test tmp, real-backend builds +
+  `verify-ldd` (core `voicegod` + `voicego-engine-espeak-ng` only,
+  whole-tree REAL_TAGS build). Earlier successful gate run: 02:39–02:41.
+- `make race` — exit 0 (`build/tmp/espeak-race.log`, 2026-12-22
+  03:03:32–03:06:00 +03:00): 41 packages ok, no `FAIL`/`DATA RACE`,
+  including `internal/plugin`, `internal/server`, `cmd/voicegod`,
+  `pkg/sdk/engine/enginetest`, `plugins/output/jack2`.
 - Gate run used `umask 0022`, isolated XDG, and short dot-prefixed scratch
-  roots (`TEST_TMP_ROOT=build/.t`, `TMPDIR=build/.tmp`) — `/www/voicego/build/.t`
-  keeps the longest test socket path at 105 bytes and is ignored by
-  `go ./...` scanning. Earlier attempts are preserved alongside:
-  `build/tmp/espeak-gate-fail1.log` (root `build/.esrt` made
-  `TestSpeechdPython_ConformanceNotificationsAndOrdering` socket 108 bytes,
-  `bind: invalid argument`), `build/tmp/espeak-gate-fail2.log`
-  (`TestCheckBinaryContextFailureCollector` stderr-capture flake in the
-  concurrently edited `pkg/sdk/engine/enginetest`; passed standalone
-  `build/tmp/espeak-pc1.log` and in the final gate),
-  `build/tmp/espeak-gate-fail3.log` (`TestLint_OutputModuleAutoAccepted`
-  raced a concurrent `internal/lint` refactor mid-edit, fixed by that lane at
-  02:36:57 before the passing run).
+  root `TEST_TMP_ROOT=TMPDIR=/www/voicego/build/.p` (mode 0700): its 2-char
+  leaf keeps the longest test socket path at 105 bytes, is ignored by
+  `go ./...` scanning, and acts as a trusted private root for the concurrent
+  plugin discovery ancestor-permission hardening (repo root `/www/voicego` is
+  host `0770`).
+  Review-fix attempts are preserved alongside: `build/tmp/espeak-gate-fail4.log`
+  (`internal/config/load.go` mid-edit by another lane: unused variables),
+  `build/tmp/espeak-gate-fail5.log` (`cmd/voicegod` lint tests hit repo-root
+  0770 ancestor check before the 0700 root was used),
+  `build/tmp/espeak-gate-fail6.log` (`internal/config` new drop-in tests
+  mid-edit by another lane), `build/tmp/espeak-gate-fail7.log` (transient
+  `TestArbiterWedgedOpContainment` timeout; passed standalone
+  `build/tmp/dispatch-target.log` and in the final gate). Original attempts
+  before review: `build/tmp/espeak-gate-fail1.log` (`build/.esrt` socket 108
+  bytes), `fail2.log` (enginetest stderr flake), `fail3.log` (lint refactor
+  race).
+
+## Review fixes (2026-12-22)
+
+- **Must-fix — real Debian classic data layout:** `install-linux.sh` required
+  `espeak-data/phondata` to be a directory, but Debian/Ubuntu (and this host,
+  `/usr/lib/x86_64-linux-gnu/espeak-data/phondata`, regular file 450528 bytes)
+  ship a nonempty regular file. The data check now requires existing
+  `voices/`, an existing `phondata` entry (`-e`), and rejects an empty
+  regular file; the "passed espeak-data itself" detection also uses `-e`.
+  Remediation text now describes nonempty `phondata` and the parent rule.
+  `install_contract_test.sh` `make_data` now creates a regular-file
+  `phondata`; runtime diagnostics add an empty-phondata rejection case and an
+  explicit real-layout (`real_phondata_file`) success case. All 15 contract
+  tests pass, including the actual source-build install against the host
+  layout.
+- **Should-fix — rootless remediation coherence:** removed the misleading
+  rootless `libespeak1` unpack instructions from library remediation (preflight
+  intentionally unsets `LD_LIBRARY_PATH` like the systemd user service);
+  library text now states this installer does not bundle libraries or use a
+  user-owned library prefix. Data remediation keeps a rootless `espeak-data`
+  unpack path and explicitly notes system `libespeak1` is still required.
+  Contract tests assert the library error does not suggest `apt-get download`.
+- **Should-fix — docs `validate`:** `docs/INSTALL.md` classic espeak section
+  now says the installer writes `validate = "warn"` (was `strict`), matching
+  `install-linux.sh`.
+- **Nits — Makefile prereq wording and classic ctest target:** aligned
+  `real-prereq-tests` comment to the optional classic espeak/RHVoice/piper
+  probes actually in its recipe (core espeak-ng is covered by ctest and
+  real-backend). `scripts/run_ctest.sh` now accepts `CTEST_OPTIONAL=1`
+  (`CTEST_OPTIONAL=1` runs the classic `espeak_real,voicego_ctest` callback
+  suite in addition to core suites); added `make espeak-ctest` (outside gate,
+  PHONY) and documented it in `scripts/README.md` and `docs/INSTALL.md`.
+  `make espeak-ctest` ran 4 suites (espeak-ng, jack, pipewire, espeak), 0
+  skipped (`build/tmp/espeak-ctest.log`).
 
 ## Risks / open questions
 

@@ -7,9 +7,11 @@
 # cgo wrappers in ctest_hooks.go / params_real_test.go / ctest_hooks_real.go)
 # behind the extra `voicego_ctest` tag:
 #   espeak_ng_real,voicego_ctest   -> cmd/voicego-engine-espeak-ng
-# (classic espeak is an optional out-of-core plugin covered by its own tests)
 #   jack_real,voicego_ctest        -> plugins/output/jack2
 #   pipewire_real,voicego_ctest    -> plugins/output/pipewire
+# The optional out-of-core classic espeak suite
+#   espeak_real,voicego_ctest      -> cmd/voicego-engine-espeak
+# runs only when CTEST_OPTIONAL=1 (or `make espeak-ctest`), outside `make gate`.
 # They compile the real backend, so each suite needs its engine's or sink's dev
 # headers + libraries (see scripts/check_native_prereqs.sh). The PipeWire C
 # ring/render hooks are driven in-process with synthetic buffers only; no
@@ -27,14 +29,16 @@
 #   3  CTEST_STRICT=1 and at least one suite was skipped for missing prerequisite
 #
 # Environment:
-#   GO            go command (default: go)
-#   CTEST_STRICT  1 -> missing prerequisite is a failure (default: 0)
+#   GO              go command (default: go)
+#   CTEST_STRICT    1 -> missing prerequisite is a failure (default: 0)
+#   CTEST_OPTIONAL  1 -> also run the optional classic espeak suite (default: 0)
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"
 GO_BIN="${GO:-go}"
 STRICT="${CTEST_STRICT:-0}"
+OPTIONAL="${CTEST_OPTIONAL:-0}"
 
 if ! command -v "${GO_BIN}" >/dev/null 2>&1; then
     echo "FATAL: go command not found: ${GO_BIN}" >&2
@@ -78,6 +82,9 @@ run_suite() {
 run_suite espeak-ng espeak-ng espeak_ng_real,voicego_ctest ./cmd/voicego-engine-espeak-ng
 run_suite jack sinks jack_real,voicego_ctest ./plugins/output/jack2
 run_suite pipewire pipewire pipewire_real,voicego_ctest ./plugins/output/pipewire
+if [ "${OPTIONAL}" = "1" ]; then
+    run_suite espeak espeak espeak_real,voicego_ctest ./cmd/voicego-engine-espeak
+fi
 
 if [ "${probe_failed}" -ne 0 ]; then
     exit 2

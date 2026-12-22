@@ -421,7 +421,7 @@ The installer verifies the bundle manifest, preflights `libespeak.so.1` with
 its license under `.../voicego/espeak`, generates
 `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml` (`voice_data_path`
 set to `--data-path`, `default_voice = "default"`, `default_language = "en"`),
-and appends an enabled eager/`validate = "strict"` `espeak` stanza to your
+and appends an enabled eager/`validate = "warn"` `espeak` stanza to your
 user `voicego.toml`. Existing engine configs and stanzas are left untouched;
 changes are backed up under
 `${XDG_STATE_HOME:-~/.local/state}/voicego/backups/espeak-<UTC>-<pid>` and
@@ -431,8 +431,10 @@ audio — restart your voicego user service yourself. There is no uninstall
 command; roll back manually from the printed backup manifest. `--dry-run`
 prints the changes without writing; `--default-voice`/`--default-language`
 override defaults for a fresh config. From the repository, `make espeak-bundle`
-builds the bundle and `make espeak-install-test` runs the installer contract
-test against a scratch home (both optional, outside `make gate`).
+builds the bundle, `make espeak-install-test` runs the installer contract test
+against a scratch home and `make espeak-ctest` runs the classic C callback test
+when classic espeak dev headers/libs are installed (all optional, outside
+`make gate`).
 
 ### RHVoice (optional)
 
