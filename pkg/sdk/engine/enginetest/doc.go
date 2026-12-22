@@ -20,8 +20,9 @@
 //
 // Checks performed (ADR-0007 §2.8.2, §2.11; ADR-0014): GetInfo identity,
 // versions, capabilities, default format and default_punctuation canonicality;
-// ListLanguages canonical/unique BCP-47; ListVoices uniqueness, naming,
-// language membership, metadata and filter consistency;
+// ListLanguages canonical/unique BCP-47; ListVoices naming, per-(canonical
+// language, exact name) uniqueness, language membership, metadata and filter
+// consistency;
 // default_voice/default_language membership; Validate; Synthesize PCM chunk
 // contract (known format, mono, rate > 0, frame alignment, constant format per
 // utterance, mark/progress sanity, clean EOF, at least one PCM chunk); Cancel

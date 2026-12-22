@@ -188,8 +188,9 @@ Key rules to get right:
   empty; minor 3, feeds `GET PUNCTUATION`); `Adapt` stamps `protocol_version`
   (= 1), `protocol_minor` (= 3) and `sdk_version` (= `1.3.0`) when left zero.
 - Catalog entries are static after handshake: canonical BCP-47 language tags,
-  unique voices, no whitespace/control characters in voice names, voice
-  languages present in `ListLanguages`.
+  voice names unique per `(canonical language tag, exact name)` (the same name
+  may repeat across languages), no whitespace/control characters in voice
+  names, voice languages present in `ListLanguages`.
 - `Synthesize` pushes mono PCM (`WritePCM`) with one constant
   `(sampleRate, channels=1, format)` per call, honours `ctx` cancellation, and
   keeps `WritePCM` buffer sizes arbitrary (the SDK chunker frames them to
@@ -246,9 +247,10 @@ Key rules to get right:
   `Stop`/`StopContext` are idempotent.
 - `ValidateCatalog(info, languages, voices) []CatalogIssue` checks catalog
   rules (engine name syntax/length, non-empty catalogs, canonical unique
-  BCP-47 tags, voice name uniqueness/no whitespace/control, voice language
-  membership, variant controls, gender `male|female|""`, defaults membership
-  and canonical `default_punctuation`); use it in tests or tooling. The host
+  BCP-47 tags, voice name uniqueness per canonical language/no
+  whitespace/control, voice language membership, variant controls, gender
+  `male|female|""`, defaults membership and canonical
+  `default_punctuation`); use it in tests or tooling. The host
   stays tolerant at runtime; `voicegod --lint` reports violations as WARN.
 - `Sink.WritePCM` validates non-empty writes (known format, mono,
   `sampleRate > 0`, frame-aligned) and rejects a mid-utterance
@@ -316,7 +318,8 @@ enginetest.CheckBinary(t, "./voicego-engine-hello", "./hello.toml")
 - `CheckServer(t, impl)` serves the implementation in-process over bufconn and
   runs the checks: `GetInfo` identity/name/semver/versions/caps/default format;
   `ListLanguages` non-empty, canonical, unique BCP-47; `ListVoices` naming,
-  uniqueness, language membership, metadata, filter consistency, catalog
+  per-canonical-language uniqueness, language membership, metadata, filter
+  consistency, catalog
   defaults; `Validate` overall and for a catalog pair; `Synthesize` PCM chunk
   contract (known format, mono, rate > 0, alignment, constant format, event
   sanity, at least one PCM chunk, clean EOF, first chunk promptly);

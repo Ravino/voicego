@@ -50,6 +50,132 @@ func TestValidateCatalogValid(t *testing.T) {
 			t.Errorf("default_punctuation %q reported issues: %v", token, issues)
 		}
 	}
+
+	// The same exact voice name in a different canonical language is valid.
+	info4, l4, v4 := validCatalog()
+	v4 = append(v4, &enginev1.Voice{Name: "voice-en", Language: "ru"})
+	if issues := ValidateCatalog(info4, l4, v4); len(issues) != 0 {
+		t.Fatalf("cross-language duplicate voice name reported issues: %v", issues)
+	}
+}
+
+func TestValidateCatalogVoiceNameUniqueness(t *testing.T) {
+	newInfo := func() *enginev1.EngineInfo {
+		return &enginev1.EngineInfo{
+			Name:               "my-engine",
+			DefaultVoice:       "f3",
+			DefaultLanguage:    "en-US",
+			DefaultPunctuation: "none",
+		}
+	}
+	cases := []struct {
+		name string
+		// langs and voices form the catalog under test.
+		langs []*enginev1.Language
+		// voices holds at least one catalog entry.
+		voices []*enginev1.Voice
+		// wantField is the duplicate issue field; empty means no issues.
+		wantField string
+		// wantSubs must all appear in the duplicate issue's Error() text.
+		wantSubs []string
+	}{
+		{
+			name: "cross-language same name valid",
+			langs: []*enginev1.Language{
+				{Code: "ru", Name: "Russian"},
+				{Code: "en-US", Name: "English (US)"},
+			},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "ru", Variant: "f3", SampleRate: 22050},
+				{Name: "f3", Language: "en-US", Variant: "f3", SampleRate: 22050},
+			},
+		},
+		{
+			name: "primary and region tags with same name valid",
+			langs: []*enginev1.Language{
+				{Code: "en", Name: "English"},
+				{Code: "en-US", Name: "English (US)"},
+			},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "en", SampleRate: 22050},
+				{Name: "f3", Language: "en-US", SampleRate: 22050},
+			},
+		},
+		{
+			name:  "exact name case-sensitive",
+			langs: []*enginev1.Language{{Code: "en-US", Name: "English (US)"}},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "en-US", SampleRate: 22050},
+				{Name: "F3", Language: "en-US", SampleRate: 22050},
+			},
+		},
+		{
+			name:  "same language different variants duplicate",
+			langs: []*enginev1.Language{{Code: "en-US", Name: "English (US)"}},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "en-US", Variant: "a", SampleRate: 22050},
+				{Name: "f3", Language: "en-US", Variant: "b", SampleRate: 22050},
+			},
+			wantField: "voices[1].name",
+			wantSubs: []string{
+				`duplicate voice name "f3"`,
+				`for language "en-US"`,
+				"already declared at voices[0]",
+			},
+		},
+		{
+			name:  "base and variant with same name duplicate",
+			langs: []*enginev1.Language{{Code: "en-US", Name: "English (US)"}},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "en-US", SampleRate: 22050},
+				{Name: "f3", Language: "en-US", Variant: "f3", SampleRate: 22050},
+			},
+			wantField: "voices[1].name",
+			wantSubs: []string{
+				`duplicate voice name "f3"`,
+				`for language "en-US"`,
+				"already declared at voices[0]",
+			},
+		},
+		{
+			name:  "normalized language collision duplicate",
+			langs: []*enginev1.Language{{Code: "en-US", Name: "English (US)"}},
+			voices: []*enginev1.Voice{
+				{Name: "f3", Language: "en-US", SampleRate: 22050},
+				{Name: "f3", Language: "en-us", SampleRate: 22050},
+			},
+			wantField: "voices[1].name",
+			wantSubs: []string{
+				`duplicate voice name "f3"`,
+				`for language "en-US"`,
+				"already declared at voices[0]",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := ValidateCatalog(newInfo(), tc.langs, tc.voices)
+			if tc.wantField == "" {
+				if len(issues) != 0 {
+					t.Fatalf("valid catalog reported issues: %v", issues)
+				}
+				return
+			}
+			for _, is := range issues {
+				if is.Field != tc.wantField {
+					continue
+				}
+				got := is.Error()
+				for _, sub := range tc.wantSubs {
+					if !strings.Contains(got, sub) {
+						t.Errorf("duplicate issue %q missing %q", got, sub)
+					}
+				}
+				return
+			}
+			t.Errorf("issues = %v, want duplicate issue on %s", issues, tc.wantField)
+		})
+	}
 }
 
 func TestValidateCatalogNilInfo(t *testing.T) {
@@ -171,9 +297,19 @@ func TestValidateCatalogViolations(t *testing.T) {
 			wantSub: "control",
 		},
 		{
-			name: "duplicate voice name",
+			name: "duplicate voice name in same language",
 			mutate: func(_ *enginev1.EngineInfo, _ *[]*enginev1.Language, voices *[]*enginev1.Voice) {
 				(*voices)[1].Name = (*voices)[0].Name
+				(*voices)[1].Language = (*voices)[0].Language
+			},
+			field:   "voices[1].name",
+			wantSub: "duplicate",
+		},
+		{
+			name: "duplicate voice name after language normalization",
+			mutate: func(_ *enginev1.EngineInfo, _ *[]*enginev1.Language, voices *[]*enginev1.Voice) {
+				(*voices)[1].Name = (*voices)[0].Name
+				(*voices)[1].Language = "en-us"
 			},
 			field:   "voices[1].name",
 			wantSub: "duplicate",

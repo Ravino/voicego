@@ -282,8 +282,10 @@ for English, `russian` for Russian — NOT espeak-ng's display names).
 `EngineInfo.name` is `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes, equal to
 the binary suffix. `ListLanguages` returns canonical non-empty BCP-47 tags,
 unique after normalization (`pkg/api/types.NormalizeLanguageTag`);
-`ListVoices` names are non-empty, unique per engine and contain no whitespace
-or control characters; voice `language` matches a declared language
+`ListVoices` names are non-empty, unique per `(canonical language tag, exact
+voice name)` (`NormalizeLanguageTag`; the same name may appear in different
+languages) and contain no whitespace or control characters; voice `language`
+matches a declared language
 (`MatchLanguage`); `variant` has no control characters/tabs/newlines; `gender`
 is `male`, `female` or empty; `sample_rate` is advisory.
 `EngineInfo.default_voice` / `default_language` must exist in the plugin's own

@@ -576,7 +576,10 @@ func TestInstallRequirements(t *testing.T) {
 	if err := os.MkdirAll(libDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(libDir, "libfixture.so.1"), []byte("lib"), 0o644)
+	writeTestFile(t, filepath.Join(libDir, "libfixture.so.1.1.49"), []byte("lib"), 0o644)
+	if err := os.Symlink("libfixture.so.1.1.49", filepath.Join(libDir, "libfixture.so.1")); err != nil {
+		t.Fatalf("symlink fixture library: %v", err)
+	}
 	t.Setenv("LD_LIBRARY_PATH", libDir)
 
 	bundle, _ := e2.bundle(bundleSpec{

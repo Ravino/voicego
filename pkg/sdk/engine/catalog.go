@@ -33,7 +33,8 @@ func (i CatalogIssue) Error() string { return i.Field + ": " + i.Message }
 //   - languages non-nil entries, non-empty canonical BCP-47 codes, unique
 //     after NormalizeLanguageTag;
 //   - voices non-nil entries, non-empty names without whitespace/control,
-//     unique; language non-empty, canonical and declared by ListLanguages;
+//     unique per (canonical language tag, exact name); language non-empty,
+//     canonical and declared by ListLanguages;
 //     variant free of tab/newline/control; gender male|female|"";
 //   - default_voice present in the voice catalog when non-empty;
 //     default_language declared by ListLanguages when non-empty;
@@ -89,6 +90,7 @@ func ValidateCatalog(info *enginev1.EngineInfo, languages []*enginev1.Language, 
 
 	// --- voices ---
 	voiceNames := make(map[string]int, len(voices))
+	voiceKeys := make(map[[2]string]int, len(voices))
 	if len(voices) == 0 {
 		add("voices", "at least one voice is required")
 	}
@@ -98,20 +100,25 @@ func ValidateCatalog(info *enginev1.EngineInfo, languages []*enginev1.Language, 
 			continue
 		}
 		name := v.GetName()
+		vl := v.GetLanguage()
+		normLang := apitypes.NormalizeLanguageTag(vl)
 		if name == "" {
 			add(fmt.Sprintf("voices[%d].name", i), "voice name is empty")
 		} else {
 			if hasCatalogSpaceOrControl(name) {
 				add(fmt.Sprintf("voices[%d].name", i), "voice name %q contains whitespace or control characters", name)
 			}
-			if prev, dup := voiceNames[name]; dup {
-				add(fmt.Sprintf("voices[%d].name", i), "duplicate voice name %q (already declared at voices[%d])", name, prev)
-			} else {
+			if _, exists := voiceNames[name]; !exists {
 				voiceNames[name] = i
+			}
+			key := [2]string{normLang, name}
+			if prev, dup := voiceKeys[key]; dup {
+				add(fmt.Sprintf("voices[%d].name", i), "duplicate voice name %q for language %q (already declared at voices[%d])", name, normLang, prev)
+			} else {
+				voiceKeys[key] = i
 			}
 		}
 
-		vl := v.GetLanguage()
 		switch {
 		case vl == "":
 			add(fmt.Sprintf("voices[%d].language", i), "voice %q has an empty language", name)

@@ -239,6 +239,17 @@ func TestCheckServerGoodRaw(t *testing.T) {
 	CheckServer(t, goodRaw())
 }
 
+func TestCheckServerCrossLanguageDuplicateVoiceNameAllowed(t *testing.T) {
+	s := goodRaw()
+	s.langs = []*enginev1.Language{{Code: "en-US", Name: "English (US)"}, {Code: "ru", Name: "Russian"}}
+	s.voices = []*enginev1.Voice{
+		{Name: "default", Language: "en-US", SampleRate: 22050},
+		{Name: "default", Language: "ru", SampleRate: 22050},
+	}
+	s.info.DefaultVoice = "default"
+	CheckServer(t, s)
+}
+
 // TestCheckEngineSupportsCancelFalseSkipsCancelRPC proves contract v1.3:
 // engines advertising supports_cancel=false are not invoked via the Cancel RPC
 // (their Cancel implementation may be a non-cancel stub), while stream-context
@@ -412,6 +423,32 @@ func runBrokenInProcess(t *testing.T) {
 	t.Run("dup_voice", func(t *testing.T) {
 		s := goodRaw()
 		s.voices = append(s.voices, &enginev1.Voice{Name: "en-test", Language: "en-US", SampleRate: 22050})
+		CheckServer(t, s)
+	})
+	t.Run("dup_voice_variant", func(t *testing.T) {
+		s := goodRaw()
+		s.voices = []*enginev1.Voice{
+			{Name: "en-test", Language: "en-US", SampleRate: 22050},
+			{Name: "variant-dup", Language: "en-US", Variant: "a", SampleRate: 22050},
+			{Name: "variant-dup", Language: "en-US", Variant: "b", SampleRate: 22050},
+		}
+		CheckServer(t, s)
+	})
+	t.Run("dup_voice_base_variant", func(t *testing.T) {
+		s := goodRaw()
+		s.voices = []*enginev1.Voice{
+			{Name: "en-test", Language: "en-US", SampleRate: 22050},
+			{Name: "base-dup", Language: "en-US", SampleRate: 22050},
+			{Name: "base-dup", Language: "en-US", Variant: "f3", SampleRate: 22050},
+		}
+		CheckServer(t, s)
+	})
+	t.Run("dup_voice_normalized_language", func(t *testing.T) {
+		s := goodRaw()
+		s.voices = []*enginev1.Voice{
+			{Name: "norm-dup", Language: "en-US", SampleRate: 22050},
+			{Name: "norm-dup", Language: "en-us", SampleRate: 22050},
+		}
 		CheckServer(t, s)
 	})
 	t.Run("voice_space_name", func(t *testing.T) {
@@ -642,6 +679,17 @@ func runHelper(t *testing.T, scenario string, extraEnv ...string) (string, error
 	return string(out), err
 }
 
+func TestCheckServerVoiceNameCaseSensitiveAllowed(t *testing.T) {
+	s := goodRaw()
+	s.langs = []*enginev1.Language{{Code: "en-US", Name: "English (US)"}}
+	s.voices = []*enginev1.Voice{
+		{Name: "en-test", Language: "en-US", SampleRate: 22050},
+		{Name: "En-Test", Language: "en-US", SampleRate: 22050},
+	}
+	s.info.DefaultVoice = "en-test"
+	CheckServer(t, s)
+}
+
 func TestBrokenFakesFail(t *testing.T) {
 	out, err := runHelper(t, "broken-inprocess")
 	if err == nil {
@@ -661,7 +709,11 @@ func TestBrokenFakesFail(t *testing.T) {
 		"not a canonical BCP-47",
 		"duplicate language code \"en-US\"",
 		"empty language catalog",
-		"duplicate voice name \"en-test\"",
+		`duplicate voice name "en-test" for language "en-US" (entries 0 and 1)`,
+		`duplicate voice name "variant-dup" for language "en-US" (entries 1 and 2)`,
+		`duplicate voice name "base-dup" for language "en-US" (entries 1 and 2)`,
+		`duplicate voice name "norm-dup" for language "en-US" (entries 0 and 1)`,
+		"voice names must be unique per (canonical language, exact name)",
 		"contains whitespace or control characters",
 		"not present in ListLanguages",
 		`gender = "robot"`,

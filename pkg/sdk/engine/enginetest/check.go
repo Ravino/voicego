@@ -237,6 +237,7 @@ func checkVoices(run *checkRun, c enginev1.EngineServiceClient, info *enginev1.E
 	}
 
 	seenNames := make(map[string]int, len(voices))
+	seenVoiceKeys := make(map[[2]string]int, len(voices))
 	out := make([]*enginev1.Voice, 0, len(voices))
 	for i, v := range voices {
 		if v == nil {
@@ -252,13 +253,17 @@ func checkVoices(run *checkRun, c enginev1.EngineServiceClient, info *enginev1.E
 			run.errorf("ListVoices: voice %q contains whitespace or control characters (SSIP LIST SYNTHESIS_VOICES is tab-delimited)", name)
 			continue
 		}
-		if prev, dup := seenNames[name]; dup {
-			run.errorf("ListVoices: duplicate voice name %q (entries %d and %d); voice names must be unique per engine", name, prev, i)
+		vl := v.GetLanguage()
+		normLang := apitypes.NormalizeLanguageTag(vl)
+		key := [2]string{normLang, name}
+		if prev, dup := seenVoiceKeys[key]; dup {
+			run.errorf("ListVoices: duplicate voice name %q for language %q (entries %d and %d); voice names must be unique per (canonical language, exact name)", name, normLang, prev, i)
 			continue
 		}
-		seenNames[name] = i
-
-		vl := v.GetLanguage()
+		seenVoiceKeys[key] = i
+		if _, exists := seenNames[name]; !exists {
+			seenNames[name] = i
+		}
 		switch {
 		case vl == "":
 			run.errorf("ListVoices: voice %q has an empty language; it must be a declared BCP-47 language", name)

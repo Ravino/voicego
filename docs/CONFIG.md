@@ -625,9 +625,9 @@ without binding transports, then force-validates every enabled engine
 - missing binary or spawn/handshake/version/`Validate` failure as **ERROR**
   under strict and **WARN** under warn;
 - discovered-but-unconfigured binary (with config snippet), cross-directory
-  shadowing, and catalog contract violations (empty/duplicate voice names,
-  malformed/duplicate language tags, voice language not in `ListLanguages`) as
-  **WARN**.
+  shadowing, and catalog contract violations (empty voice names or duplicate
+  names within the same canonical language, malformed/duplicate language tags,
+  voice language not in `ListLanguages`) as **WARN**.
 It exits non-zero on any ERROR; a portable release config with optional
 warn-excluded engines still exits 0.
 

@@ -374,8 +374,9 @@ call. Respawned engines are not re-warmed.
   `protocol_minor=3` and `sdk_version=1.3.0` when left zero.
 - **`ValidateCatalog(info, languages, voices) []CatalogIssue`** — public
   catalog checker (engine name, non-empty catalogs, canonical unique BCP-47
-  tags, voice naming, language membership, variants, gender, defaults
-  membership and canonical `default_punctuation`). Use it from tests/tooling;
+  tags, voice naming and per-canonical-language name uniqueness, language
+  membership, variants, gender, defaults membership and canonical
+  `default_punctuation`). Use it from tests/tooling;
   the host stays tolerant at runtime and `voicegod --lint` reports violations
   as WARN (missing defaults remain ERROR).
 - **`CGoExecutor`** — confines C-API calls to one pinned worker goroutine.

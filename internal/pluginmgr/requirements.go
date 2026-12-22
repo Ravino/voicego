@@ -202,12 +202,29 @@ func expandUserPath(p string, getenv func(string) string) string {
 	return p
 }
 
+// regularFileTarget follows symlinks, requires a regular file and returns the
+// resolved target path so system-library checks accept versioned sonames such
+// as libespeak.so.1 -> libespeak.so.1.1.49 while still rejecting directories,
+// devices, dangling links and loops.
+func regularFileTarget(path string) (string, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	fi, err = os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	return resolved, true
+}
+
 func findSystemLibrary(soname string, getenv func(string) string) (string, bool) {
 	if filepath.IsAbs(soname) {
-		if fi, err := os.Stat(soname); err == nil && fi.Mode().IsRegular() {
-			return soname, true
-		}
-		return "", false
+		return regularFileTarget(soname)
 	}
 	// Reject path separators in a soname; the manifest validator does not
 	// model sonames, but runtime requirement entries are untrusted input.
@@ -235,8 +252,8 @@ func findSystemLibrary(soname string, getenv func(string) string) (string, bool)
 	}
 	for _, d := range dirs {
 		p := filepath.Join(d, soname)
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
-			return p, true
+		if target, ok := regularFileTarget(p); ok {
+			return target, true
 		}
 	}
 	return "", false

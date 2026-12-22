@@ -342,9 +342,10 @@ ERROR-level findings:
   clean, preserving portable all-engines-enabled configs);
 - discovered-but-unconfigured binary (WARN with config snippet); cross-dir
   shadow (WARN); catalog contract violations from the shared public
-  `ValidateCatalog` (empty/duplicate voice names, malformed/duplicate language
-  tags, voice language not in `ListLanguages`, bad gender/variant, non-canonical
-  `default_punctuation`) — WARN.
+  `ValidateCatalog` (empty voice names or duplicate names within the same
+  canonical language, malformed/duplicate language tags, voice language not in
+  `ListLanguages`, bad gender/variant, non-canonical `default_punctuation`) —
+  WARN.
 
 ---
 
@@ -372,10 +373,11 @@ ERROR-level findings:
   normalization; `name` is an optional human label.
 - `ListVoices` returns the voices for the requested language filter (`""` = all)
   and must be consistent with the filter. Catalog rules:
-  - `Voice.name` is non-empty, unique per engine, stable, and contains no
-    whitespace or control characters (SSIP `LIST SYNTHESIS_VOICES` is
-    tab-delimited). It is the value clients pass as `SET VOICE` and the host
-    forwards in `SynthRequest.voice`.
+  - `Voice.name` is non-empty, stable, and contains no whitespace or control
+    characters (SSIP `LIST SYNTHESIS_VOICES` is tab-delimited). It is unique
+    per `(canonical language tag, exact voice name)` (`NormalizeLanguageTag`);
+    the same name may appear in different languages. It is the value clients
+    pass as `SET VOICE` and the host forwards in `SynthRequest.voice`.
   - `Voice.language` is a valid canonical BCP-47 tag matching a declared
     `Language` (via `MatchLanguage`); a plugin SHOULD accept any BCP-47 tag that
     matches via `MatchLanguage`.
@@ -401,7 +403,8 @@ ERROR-level findings:
   replaces invalid UTF-8 with U+FFFD, and replaces CR/LF/C0 controls (including
   TAB) with spaces; the SSIP writer also sanitizes every reply/event line as
   defence in depth. Plugins should still emit clean metadata: voice names must
-  be non-empty, unique, stable and free of whitespace/control characters.
+  be non-empty, stable, free of whitespace/control characters, and unique
+  within each canonical language.
 - Each health-watcher generation owns its own crash-report channel: an
   abandoned watcher from a previous process generation cannot deliver a stale
   crash into a healthy respawned engine. This is host-internal hardening with
@@ -629,8 +632,9 @@ upstreaming the sink; dynamic sink plugins are a later-major question.
     Stop/StopContext are idempotent.
   - `ValidateCatalog(info, languages, voices) []CatalogIssue` checks catalog
     rules (engine name, non-empty catalogs, canonical unique BCP-47 tags, voice
-    name rules, declared voice languages, variants, gender, defaults
-    membership and canonical `default_punctuation`); the host stays tolerant
+    name rules including uniqueness per canonical language, declared voice
+    languages, variants, gender, defaults membership and canonical
+    `default_punctuation`); the host stays tolerant
     at runtime while `enginetest`/tooling report violations.
   See `docs/PLUGIN_SDK.md`.
 - `pkg/sdk/engine/enginetest`: conformance checks (`CheckServer`,
