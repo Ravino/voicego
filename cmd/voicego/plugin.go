@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"voicego/internal/configedit"
@@ -243,10 +244,11 @@ func (c *pluginCLI) useColor() bool {
 	return c.opts.StdoutTTY
 }
 
-// sanitizeTerminalText escapes control characters and invalid UTF-8 bytes so
-// untrusted catalog, manifest and error text cannot inject terminal escape
-// sequences, clear the screen, rewrite the title or forge output lines.
-// Printable UTF-8 passes through unchanged.
+// sanitizeTerminalText escapes control characters, Unicode format controls
+// (including bidi overrides/isolates) and invalid UTF-8 bytes so untrusted
+// catalog, manifest and error text cannot inject terminal escape sequences,
+// clear the screen, rewrite the title, spoof rendered text or forge output
+// lines. Printable UTF-8 passes through unchanged.
 func sanitizeTerminalText(s string) string {
 	if s == "" {
 		return s
@@ -270,6 +272,8 @@ func sanitizeTerminalText(s string) string {
 		case r < 0x20 || r == 0x7f:
 			fmt.Fprintf(&b, "\\x%02x", r)
 		case r >= 0x80 && r <= 0x9f:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		case unicode.Is(unicode.Cf, r):
 			fmt.Fprintf(&b, "\\u%04x", r)
 		default:
 			b.WriteRune(r)

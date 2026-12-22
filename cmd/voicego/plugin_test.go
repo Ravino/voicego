@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"voicego/internal/configedit"
@@ -1373,7 +1374,7 @@ func hasRawTerminalControl(s string, allowLayout bool) bool {
 		if allowLayout && (r == '\n' || r == '\t') {
 			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -1381,7 +1382,8 @@ func hasRawTerminalControl(s string, allowLayout bool) bool {
 }
 
 func TestSanitizeTerminalText(t *testing.T) {
-	in := "ok привет \x1b[31mred\x1b[0m \x1b]0;title\x07 \x00\x7f\u009b2J\u009d0;x\u0085\n\r\t" + string([]byte{0xff}) + "A"
+	format := "\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff"
+	in := "ok привет \x1b[31mred\x1b[0m \x1b]0;title\x07 \x00\x7f\u009b2J\u009d0;x\u0085\n\r\t" + string([]byte{0xff}) + "A" + format
 	got := sanitizeTerminalText(in)
 	if !utf8.ValidString(got) {
 		t.Fatalf("sanitized text is not valid UTF-8: %q", got)
@@ -1397,6 +1399,10 @@ func TestSanitizeTerminalText(t *testing.T) {
 		`\x1b[31mred\x1b[0m`,
 		`\x1b]0;title\x07`,
 		`\x00`, `\x7f`, `\u009b2J`, `\u009d0;x`, `\u0085`,
+		`\u061c`, `\u200b`, `\u200e`, `\u200f`,
+		`\u202a`, `\u202b`, `\u202c`, `\u202d`, `\u202e`,
+		`\u2060`, `\u2061`, `\u2062`, `\u2063`, `\u2064`,
+		`\u2066`, `\u2067`, `\u2068`, `\u2069`, `\ufeff`,
 		`\n`, `\r`, `\t`, `\xffA`,
 	} {
 		if !strings.Contains(got, want) {
@@ -1407,12 +1413,12 @@ func TestSanitizeTerminalText(t *testing.T) {
 
 func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
 	e := newPluginTestEnv(t)
-	evilName := "EvilName\x1b[31mRed\x1b[0m\tTAIL\nFAKE"
-	evilDesc := "Desc\x1b]0;TITLE\x07\u009b2J"
-	evilPub := "Publisher\u009d0;PWN\x7f"
-	evilTag := "tag\x1b[1mBOLD\x1b[0m"
-	evilVoice := "voice\nFAKE\x1b[32mGreen\x1b[0m"
-	evilReq := "lib\x07"
+	evilName := "EvilName\x1b[31mRed\x1b[0m\u202eRLO\u2066LRI\u2069PDI\tTAIL\nFAKE\u200b"
+	evilDesc := "Desc\x1b]0;TITLE\x07\u009b2J\u200f"
+	evilPub := "Publisher\u009d0;PWN\x7f\u061c"
+	evilTag := "tag\x1b[1mBOLD\x1b[0m\u2060"
+	evilVoice := "voice\nFAKE\x1b[32mGreen\x1b[0m\ufeff"
+	evilReq := "lib\x07\u202d"
 	bundlePath, _ := e.bundle(pluginBundleSpec{
 		Engine: "beta", Version: "1.0.0", DisplayName: evilName, Description: evilDesc,
 		Publisher: evilPub, Tags: []string{evilTag},
@@ -1436,7 +1442,7 @@ func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
 	if strings.Count(out, "\t") != 3 || strings.Count(out, "\n") != 1 {
 		t.Fatalf("search output layout changed: %q", out)
 	}
-	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\tTAIL\nFAKE`) {
+	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\u202eRLO\u2066LRI\u2069PDI\tTAIL\nFAKE\u200b`) {
 		t.Fatalf("search text did not escape display name: %q", out)
 	}
 
@@ -1468,7 +1474,7 @@ func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
 	if hasRawTerminalControl(out, true) {
 		t.Fatalf("list text leaked raw controls: %q", out)
 	}
-	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\tTAIL\nFAKE`) {
+	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\u202eRLO\u2066LRI\u2069PDI\tTAIL\nFAKE\u200b`) {
 		t.Fatalf("list text did not escape display name: %q", out)
 	}
 	code, out, errOut = e.run("info", "beta", "--index", index, "--trust-key", e.trustKeyPath)
@@ -1479,11 +1485,11 @@ func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
 		t.Fatalf("info text leaked raw controls: %q", out)
 	}
 	for _, want := range []string{
-		`Name: EvilName\x1b[31mRed\x1b[0m\tTAIL\nFAKE`,
-		`Description: Desc\x1b]0;TITLE\x07\u009b2J`,
-		`Publisher: Publisher\u009d0;PWN\x7f`,
-		`Tags: tag\x1b[1mBOLD\x1b[0m`,
-		`Declared voices: voice\nFAKE\x1b[32mGreen\x1b[0m [en] (requires lib\x07)`,
+		`Name: EvilName\x1b[31mRed\x1b[0m\u202eRLO\u2066LRI\u2069PDI\tTAIL\nFAKE\u200b`,
+		`Description: Desc\x1b]0;TITLE\x07\u009b2J\u200f`,
+		`Publisher: Publisher\u009d0;PWN\x7f\u061c`,
+		`Tags: tag\x1b[1mBOLD\x1b[0m\u2060`,
+		`Declared voices: voice\nFAKE\x1b[32mGreen\x1b[0m\ufeff [en] (requires lib\x07\u202d)`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("info text missing escaped %q:\n%q", want, out)
