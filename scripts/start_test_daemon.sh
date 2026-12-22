@@ -25,6 +25,13 @@
 # This script refuses to operate if --install-bin resolves to a path under
 # ~/.local/bin/ — a hard belt-and-braces lock.
 #
+# --libexec must satisfy plugin discovery's ancestor-chain permission rule:
+# owned by the current user (or root) with no group/world-writable directory
+# all the way to /. /tmp/user/1000/voicego-test is NOT usable for plugins
+# because /tmp/user is group-writable; use a directory under
+# $XDG_RUNTIME_DIR (e.g. $XDG_RUNTIME_DIR/voicego-test/libexec) and point the
+# daemon config's [engines].plugin_dir at the same path.
+#
 # Usage:
 #   scripts/start_test_daemon.sh \
 #     --procname vgod-t1bin \
@@ -32,7 +39,7 @@
 #     --src-bin /www/voicego/voicegod \
 #     --install-bin /tmp/user/1000/voicego-test/vgod-t1bin \
 #     --src-libexec /www/voicego/build/plugins \
-#     --libexec /tmp/user/1000/voicego-test/libexec \
+#     --libexec "${XDG_RUNTIME_DIR}/voicego-test/libexec" \
 #     --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
 #     [--skip-plugin-copy]    # skip if disk build not present
 #     [--engines espeak-ng]         # only copy/check matching plugin pids
@@ -43,6 +50,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="${HERE}/test_harness_guard.sh"
+# shellcheck source=lib/safe_test_path.sh
+. "${HERE}/lib/safe_test_path.sh"
 
 procname=""
 socket=""
@@ -81,6 +90,16 @@ case "${install_bin}" in
     *) echo "FATAL: install_bin must be an absolute path: ${install_bin}" >&2; exit 2;;
 esac
 install_bin_abs=$(readlink -m "${install_bin}")
+
+case "${libexec}" in
+    /*) ;;
+    *) echo "FATAL: libexec must be an absolute path: ${libexec}" >&2; exit 2;;
+esac
+if ! vg_usable_path "${libexec}"; then
+    echo "FATAL: libexec ${libexec} is not usable by plugin discovery (requires a user-owned directory with no group/world-writable ancestor; /tmp may only be a root-owned sticky strict ancestor)." >&2
+    echo "       Use e.g. \${XDG_RUNTIME_DIR}/voicego-test/libexec and set [engines].plugin_dir to the same path." >&2
+    exit 2
+fi
 
 # Belt-and-braces: refuse to operate on production install path.
 for prod in "${HOME}/.local/bin/voicegod" "/usr/local/bin/voicegod" "/usr/bin/voicegod"; do
@@ -164,7 +183,7 @@ install_bin_real=$(readlink -f "${install_bin}")
 echo "      voicegod: $(md5sum "${install_bin}" | awk '{print $1}')  ${install_bin}"
 
 if [ "${skip_plugin_copy}" -eq 0 ] && [ -n "${src_libexec}" ] && [ -d "${src_libexec}" ]; then
-    mkdir -p "${libexec}"
+    (umask 077; mkdir -p -- "${libexec}")
     for eng in ${engines//,/ }; do
         src="${src_libexec}/voicego-engine-${eng}"
         dst="${libexec}/voicego-engine-${eng}"

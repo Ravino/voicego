@@ -38,7 +38,9 @@ VOICEGOD_TAGS ?= alsa_real,jack_real,pipewire_real
 # /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
 VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
 # Scratch dir for plugin-contract (external example binary + voicego-plugin CLI).
-PLUGIN_CONTRACT_OUT ?= $(CURDIR)/build/plugin-contract
+# Default (empty) lets scripts/plugin_contract_check.sh use the safe per-run
+# TMPDIR supplied by with_test_tmp.sh instead of an unsafe repo path.
+PLUGIN_CONTRACT_OUT ?=
 
 # Optional native Newfon/Rulex targets (NOT part of `make build`, `make test`
 # or `make gate`; require Linux, network, gcc/binutils/python3/git/locales and
@@ -71,7 +73,10 @@ PIPER_FLAGS      ?=
 # os.MkdirTemp("", "voicego*-bin-") and never delete them; this stops the
 # ~200 MB/run leak under /tmp and survives failed tests. The directory name is
 # kept short so AF_UNIX test sockets stay under the 107-byte path limit.
-TEST_TMP_ROOT ?= $(CURDIR)/build/tmp
+# Default root is resolved by with_test_tmp.sh: it keeps build/tmp when the
+# whole ancestor chain is safe for plugin discovery, and otherwise falls back
+# to a short user-owned 0700 root under $XDG_RUNTIME_DIR or /tmp.
+TEST_TMP_ROOT ?= $(shell "$(CURDIR)/scripts/with_test_tmp.sh" --print-root)
 HERMETIC_RUN   = VOICEGO_TEST_TMP_ROOT="$(TEST_TMP_ROOT)" "$(CURDIR)/scripts/with_test_tmp.sh"
 FUZZTIME      ?= 5s
 BENCH_PKGS    ?= ./...

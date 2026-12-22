@@ -17,14 +17,16 @@
 #      voicego-plugin check without native libraries or a config file.
 #
 # The root module cache must already be warm (CI runs `go mod download`).
-# Scratch binaries go to PLUGIN_CONTRACT_OUT (default build/plugin-contract
-# inside the work tree). Invoke via `make plugin-contract`, which wraps TMPDIR
-# in scripts/with_test_tmp.sh with a short scratch root, or directly through
-# `scripts/with_test_tmp.sh scripts/plugin_contract_check.sh`.
+# Scratch binaries go to PLUGIN_CONTRACT_OUT (default ${TMPDIR:-/tmp}/vg-pc,
+# inside the safe per-run scratch directory when invoked through
+# scripts/with_test_tmp.sh). The output directory and built binaries are made
+# owner-only/non-group-writable because plugin discovery validates the full
+# ancestor chain of every checked binary. Invoke via `make plugin-contract`, or
+# directly through `scripts/with_test_tmp.sh scripts/plugin_contract_check.sh`.
 #
 # Environment:
 #   GO                   go command (default: go)
-#   PLUGIN_CONTRACT_OUT  scratch output dir (default: <repo>/build/plugin-contract)
+#   PLUGIN_CONTRACT_OUT  scratch output dir (default: ${TMPDIR:-/tmp}/vg-pc)
 #
 # Exit codes: 0 all checks passed, 1 a check failed, 2 usage/tool error.
 set -euo pipefail
@@ -32,7 +34,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"
 GO_BIN="${GO:-go}"
-OUT="${PLUGIN_CONTRACT_OUT:-${REPO}/build/plugin-contract}"
+OUT="${PLUGIN_CONTRACT_OUT:-${TMPDIR:-/tmp}/vg-pc}"
 
 if [ "$#" -gt 0 ]; then
     echo "usage: $0 (no arguments; configure via GO and PLUGIN_CONTRACT_OUT)" >&2
@@ -44,7 +46,7 @@ if ! command -v "${GO_BIN}" >/dev/null 2>&1; then
 fi
 
 cd "${REPO}" || exit 2
-mkdir -p "${OUT}"
+(umask 077; mkdir -p -- "${OUT}")
 rm -f "${OUT}/voicego-plugin" "${OUT}/voicego-engine-hello" "${OUT}/voicego-engine-newfon"
 
 echo "== plugin-contract: public import boundary =="
@@ -59,14 +61,17 @@ echo "== plugin-contract: external nested module (offline) =="
     cd "${REPO}/examples/external-engine"
     GOPROXY=off GOSUMDB=off "${GO_BIN}" build -mod=readonly \
         -o "${OUT}/voicego-engine-hello" .
+    chmod 0755 "${OUT}/voicego-engine-hello"
     GOPROXY=off GOSUMDB=off "${GO_BIN}" test -count=1 -mod=readonly ./...
 )
 
 echo "== plugin-contract: build voicego-plugin CLI =="
 "${GO_BIN}" build -o "${OUT}/voicego-plugin" ./cmd/voicego-plugin
+chmod 0755 "${OUT}/voicego-plugin"
 
 echo "== plugin-contract: build newfon stub engine =="
 "${GO_BIN}" build -o "${OUT}/voicego-engine-newfon" ./cmd/voicego-engine-newfon
+chmod 0755 "${OUT}/voicego-engine-newfon"
 
 echo "== plugin-contract: voicego-plugin check smoke =="
 "${OUT}/voicego-plugin" --help >/dev/null

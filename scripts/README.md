@@ -13,25 +13,42 @@ acceptance runs.
 ## `with_test_tmp.sh`
 
 **Purpose.** Run any command with `TMPDIR` pointing at a short, isolated
-scratch directory under `build/tmp/` and remove it on exit (including failed
-runs). The Go test harnesses build stub plugin binaries at runtime in temp
-dirs; `cmd/voicegod` and `internal/plugin` now register those dirs with a
-per-package `TestMain` cleanup, and this wrapper is the outer safety net that
-also cleans up crashes or killed runs. The leaf is two hex chars so AF_UNIX
-test socket paths stay under the 107-byte limit.
+scratch directory and remove it on exit (including failed runs). The Go test
+harnesses build stub plugin binaries at runtime in temp dirs; `cmd/voicegod`
+and `internal/plugin` now register those dirs with a per-package `TestMain`
+cleanup, and this wrapper is the outer safety net that also cleans up crashes
+or killed runs. The leaf is two hex chars so AF_UNIX test socket paths stay
+under the 107-byte limit.
+
+The default parent is `build/tmp/`, but plugin discovery requires every
+ancestor directory of a plugin binary to be owned by root or the current user
+with no group/world write bits (`/tmp` is allowed only as a root-owned sticky
+strict ancestor). A checkout such as `/www/voicego` (mode 0770) makes
+`build/tmp` unusable for plugin fixtures. When the configured root fails that
+check, `with_test_tmp.sh` automatically falls back to a short, user-owned 0700
+root under `$XDG_RUNTIME_DIR/vgt` or `/tmp/vg-tmp-<uid>`; it never changes
+permissions of existing directories. `--print-root` prints the selected
+canonical parent path without running a command or warning.
+
+Each wrapped command also gets private `XDG_{DATA,CONFIG,STATE,CACHE}_HOME`
+directories under its per-run scratch dir, so tests never discover the user's
+real installed plugins or read/write production config/state (`HOME` is left
+unchanged for Go tooling defaults).
 
 ```bash
 scripts/with_test_tmp.sh go test -shuffle=on ./...
+scripts/with_test_tmp.sh --print-root   # safe scratch parent for this host
 ```
 
 The Makefile's `test`, `race`, `ctest`, `real-prereq-tests`,
 `real-headless-tests`, `client-conformance`, `fuzz-smoke` and `bench` targets
-use it automatically (`TEST_TMP_ROOT` overrides the parent dir; the Makefile
-passes it to the script as `VOICEGO_TEST_TMP_ROOT`). Set
-`VOICEGO_TEST_KEEP_TMP=1` to keep the directory for debugging. The CI and
-release workflows set `TEST_TMP_ROOT=/tmp/vg` because GitHub-hosted runner
-work-tree paths (`/home/runner/work/.../build/tmp/xx`) exceed the 31-char
-limit; local runs keep the `build/tmp` default.
+use it automatically (`TEST_TMP_ROOT` defaults to the output of
+`with_test_tmp.sh --print-root`, and the Makefile passes it to the script as
+`VOICEGO_TEST_TMP_ROOT`). Set `VOICEGO_TEST_KEEP_TMP=1` to keep the directory
+for debugging. The CI and release workflows set `TEST_TMP_ROOT=/tmp/vg`
+because GitHub-hosted runner work-tree paths
+(`/home/runner/work/.../build/tmp/xx`) exceed the 31-char limit; local runs
+keep the safe-default selection above.
 
 ## `clean_test_tmp.sh`
 
@@ -253,7 +270,8 @@ runs, in order:
    offline (`GOPROXY=off GOSUMDB=off go build/test -mod=readonly ./...`), with
    `replace voicego => ../..`; the binary is written to
    `$(PLUGIN_CONTRACT_OUT)/voicego-engine-hello` (default
-   `build/plugin-contract`);
+   `${TMPDIR:-/tmp}/vg-pc`, a short owner-only dir inside the safe per-run
+   scratch directory);
 4. `voicego-plugin check` (black-box go-plugin conformance) against that
    binary, both with built-in defaults and with `--config
    examples/external-engine/hello.toml`, after building the CLI into the same
@@ -262,9 +280,11 @@ runs, in order:
 The root module cache must already be warm (`go mod download`; CI does this in
 the `plugin-contract` job). The target is wired into `make gate` and wraps
 TMPDIR with `scripts/with_test_tmp.sh` so go-plugin temp dirs stay short and
-are cleaned on exit. Scratch binaries go under `build/plugin-contract/`
-(work-tree `build/`, ignored by git). Exit codes: `0` all checks passed, `1` a
-check failed, `2` usage/tool error. `make build` / `go build ./...` already
+are cleaned on exit. Scratch binaries go to `${TMPDIR:-/tmp}/vg-pc` (owner-only,
+inside the safe per-run scratch dir) because plugin discovery validates the
+whole ancestor chain of every checked binary; a work-tree path under a
+group-writable checkout would be rejected. Exit codes: `0` all checks passed,
+`1` a check failed, `2` usage/tool error. `make build` / `go build ./...` already
 includes `cmd/voicego-plugin`; `scripts/build_release.sh` also builds it
 (CGO disabled, `-trimpath`, no TTS/audio/pipewire libs) and stages it as
 `usr/bin/voicego-plugin` in the release artifacts (deb/tarball/Arch), and
@@ -272,10 +292,14 @@ includes `cmd/voicego-plugin`; `scripts/build_release.sh` also builds it
 
 ```bash
 make plugin-contract
-# manual equivalents:
+# manual equivalent, using a safe scratch output dir:
+scratch="$(scripts/with_test_tmp.sh --print-root)"
+pc="${scratch}/vg-pc"
+(umask 077; mkdir -p "${pc}")
 go test -count=1 -run '^TestPublicImportBoundary$' ./pkg/api/types
-(cd examples/external-engine && GOPROXY=off go build -o ../../build/plugin-contract/voicego-engine-hello . && GOPROXY=off go test -count=1 ./...)
-go run ./cmd/voicego-plugin check build/plugin-contract/voicego-engine-hello \
+(cd examples/external-engine && GOPROXY=off go build -o "${pc}/voicego-engine-hello" . && GOPROXY=off go test -count=1 ./...)
+chmod 0755 "${pc}/voicego-engine-hello"
+go run ./cmd/voicego-plugin check "${pc}/voicego-engine-hello" \
     --config examples/external-engine/hello.toml
 ```
 
@@ -514,21 +538,30 @@ staleness. The daemon PID is recorded in `<socket>.pid` for the next run.
 
 **Refuses** to run if `--install-bin` resolves to a production path
 (`~/.local/bin/voicegod`, `/usr/local/bin/voicegod`, `/usr/bin/voicegod`)
-or if `--procname` is `voicegod` (which would match production).
+or if `--procname` is `voicegod` (which would match production). It also
+validates `--libexec` before touching anything: plugin discovery rejects any
+binary with a group/world-writable ancestor directory, so the default
+`/tmp/user/1000/voicego-test/libexec` is not usable when `/tmp/user` is 0770.
+Keep the socket, daemon binary and launcher under the designated test dir, but
+put `--libexec` (and the daemon config's `[engines].plugin_dir`) under a safe
+user-owned path such as `$XDG_RUNTIME_DIR/voicego-test/libexec`:
 
 **Invoke (T1 example).**
 
 ```bash
+libexec="${XDG_RUNTIME_DIR}/voicego-test/libexec"
 scripts/start_test_daemon.sh \
   --procname vgod-t1bin \
   --socket /tmp/user/1000/voicego-test/voicego-t1.sock \
   --src-bin /www/voicego/voicegod \
   --install-bin /tmp/user/1000/voicego-test/vgod-t1bin \
   --src-libexec /www/voicego \
-  --libexec /tmp/user/1000/voicego-test/libexec \
+  --libexec "${libexec}" \
   --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
   --engines espeak-ng
 ```
+
+Set `[engines].plugin_dir = "<libexec>"` in the test daemon config to match.
 
 The default engine list is the core `espeak-ng` only. Add optional
 out-of-core engines (for example `--engines espeak-ng,espeak` or
@@ -698,7 +731,12 @@ What it does:
    under that test dir, `metrics_interval = "0s"` and raised connection
    limits, then starts the daemon through `scripts/start_test_daemon.sh`
    (recorded pidfile, MD5 staleness guard, process-group launch, refuses
-   production paths/procnames).
+   production paths/procnames). The plugin directory (`--libexec` and
+   `[engines].plugin_dir`) prefers `${ROOT}/libexec` when safe and otherwise
+   uses a unique 0700 dir under the safe root from
+   `scripts/with_test_tmp.sh --print-root` (e.g.
+   `$XDG_RUNTIME_DIR/vgt/rss-libexec-...`) because the default
+   `/tmp/user/1000/voicego-test` ancestor `/tmp/user` is group-writable.
 3. Opens 0/10/50/100 idle SSIP connections (each sends `HELLO`, reads `200`,
    then stays silent), reads `/proc/<pid>/status` `VmRSS`/`VmHWM` at each
    stage and prints a table.
@@ -710,8 +748,8 @@ What it does:
    `/proc/<pid>/exe` is the test binary; never kills by name. Raw output and
    conditions are preserved under `build/bench/runs/<UTC ts>-idle-rss/`
    (`idle_rss.txt`, `CONDITIONS.txt`, `voicegod.log`). The per-run test dir
-   under `/tmp/user/1000/voicego-test/` is removed unless `--keep` /
-   `VOICEGO_RSS_KEEP=1`.
+   under `/tmp/user/1000/voicego-test/` and any external safe plugin dir are
+   removed unless `--keep` / `VOICEGO_RSS_KEEP=1` (which prints both paths).
 
 Exit `0` pass, `1` budget failure, `2` usage/startup error.
 

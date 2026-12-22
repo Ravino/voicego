@@ -20,6 +20,12 @@
 #     socket, ALSA/JACK/PipeWire/speech-dispatcher or the live session bus.
 #   * Terminates only the process group it started, after verifying
 #     /proc/<pid>/exe is the test binary.
+#   * Plugin binaries live in a safe directory outside the group-writable
+#     /tmp/user ancestor chain (prefers ${ROOT}/libexec when safe, otherwise a
+#     unique 0700 dir under the safe root reported by scripts/with_test_tmp.sh
+#     --print-root, e.g. $XDG_RUNTIME_DIR/vgt). The isolated config's
+#     [engines].plugin_dir and --libexec both point there and it is removed on
+#     exit unless --keep.
 #   * Not wired into `make gate` (it starts a daemon); raw output + conditions
 #     are kept under build/bench/runs/<ts>-idle-rss/.
 #
@@ -37,6 +43,8 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/safe_test_path.sh
+. "${REPO}/scripts/lib/safe_test_path.sh"
 GO_BIN="${GO:-go}"
 TEST_DIR="${VOICEGO_TEST_DIR:-/tmp/user/1000/voicego-test}"
 STAGES="0,10,50,100"
@@ -92,6 +100,8 @@ SOCK="${ROOT}/voicego.sock"
 LOG="${ROOT}/voicegod.log"
 INSTALL_BIN="${ROOT}/vgod-rss"
 LAUNCHER="${ROOT}/launch.sh"
+PLUGIN_DIR=""
+PLUGIN_DIR_EXTERNAL=0
 
 # Tee everything to the preserved raw output.
 exec > >(tee -a "${OUT_DIR}/idle_rss.txt") 2>&1
@@ -106,6 +116,13 @@ cleanup() {
         echo "[measure_idle_rss] kept test dir: ${ROOT}"
     else
         rm -rf -- "${ROOT}" 2>/dev/null || true
+    fi
+    if [ "${PLUGIN_DIR_EXTERNAL}" = "1" ] && [ -n "${PLUGIN_DIR}" ]; then
+        if [ "${KEEP}" = "1" ]; then
+            echo "[measure_idle_rss] kept plugin dir: ${PLUGIN_DIR}"
+        else
+            rm -rf -- "${PLUGIN_DIR}" 2>/dev/null || true
+        fi
     fi
 }
 stop_daemon() {
@@ -144,6 +161,34 @@ stop_daemon() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+
+# Plugin discovery rejects any binary whose ancestor chain is group/world
+# writable (the default /tmp/user/1000/voicego-test has /tmp/user 0770), so
+# choose a safe libexec dir independent of the test-daemon socket directory.
+if vg_usable_path "${ROOT}/libexec"; then
+    PLUGIN_DIR="${ROOT}/libexec"
+else
+    safe_root="$("${REPO}/scripts/with_test_tmp.sh" --print-root 2>/dev/null || true)"
+    if [ -z "${safe_root}" ] || ! vg_usable_path "${safe_root}"; then
+        echo "FATAL: no safe scratch root for plugin dir (set VOICEGO_TEST_TMP_ROOT to a short user-owned path outside group/world-writable ancestors)" >&2
+        exit 2
+    fi
+    PLUGIN_DIR="${safe_root}/rss-libexec-${TS}-$$"
+    if ! vg_usable_path "${PLUGIN_DIR}"; then
+        echo "FATAL: unsafe plugin dir candidate ${PLUGIN_DIR}" >&2
+        exit 2
+    fi
+    if ! (umask 077; mkdir -p -- "${PLUGIN_DIR}"); then
+        echo "FATAL: cannot create plugin dir ${PLUGIN_DIR}" >&2
+        exit 2
+    fi
+    if ! vg_safe_path "${PLUGIN_DIR}"; then
+        echo "FATAL: plugin dir ${PLUGIN_DIR} failed path safety check" >&2
+        exit 2
+    fi
+    PLUGIN_DIR_EXTERNAL=1
+fi
+echo "plugin dir: ${PLUGIN_DIR}"
 
 echo "== measure_idle_rss =="
 GO="${GO_BIN}" \
@@ -199,7 +244,7 @@ voice = "stub-en-us"
 output_module = "null"
 
 [engines]
-plugin_dir = "${ROOT}/libexec"
+plugin_dir = "${PLUGIN_DIR}"
 
 [[engines.engine]]
 name = "stub"
@@ -225,7 +270,7 @@ start_out=$("${REPO}/scripts/start_test_daemon.sh" \
     --src-bin "${ROOT}/bin/voicegod" \
     --install-bin "${INSTALL_BIN}" \
     --src-libexec "${ROOT}/bin" \
-    --libexec "${ROOT}/libexec" \
+    --libexec "${PLUGIN_DIR}" \
     --launcher "${LAUNCHER}" \
     --engines stub 2>&1)
 start_rc=$?
