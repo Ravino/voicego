@@ -34,6 +34,7 @@ const (
 	OpRemoveEndpoint Op = "remove-endpoint"
 	OpSeedFile       Op = "seed-file"
 	OpReplaceFile    Op = "replace-file"
+	OpDeleteFile     Op = "delete-file"
 )
 
 // EngineSpec describes an engine root entry edit.

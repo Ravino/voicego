@@ -1,0 +1,621 @@
+package pluginmgr
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"voicego/internal/configedit"
+)
+
+func TestLoadIndexDefaultSourceRequiresTrust(t *testing.T) {
+	e := newTestEnv(t)
+	e.trustKeyPath = ""
+	opts := IndexOptions{
+		Getenv:     os.Getenv,
+		CacheDir:   t.TempDir(),
+		HTTPClient: http.DefaultClient,
+	}
+	_, err := LoadIndex(context.Background(), opts)
+	assertExitCode(t, err, configedit.ExitUsage)
+	// --allow-unsigned lets the default source proceed as unsigned; the
+	// network is irrelevant because we give a custom source below.
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	idxPath, _, _ := e.catalog(cat, false)
+	opts.URL = idxPath
+	_, err = LoadIndex(context.Background(), opts)
+	assertExitCode(t, err, configedit.ExitUsage)
+	opts.AllowUnsigned = true
+	res, err := LoadIndex(context.Background(), opts)
+	requireNoError(t, err, "unsigned custom catalog")
+	if !res.Unsigned || res.SignedKeyID != "" {
+		t.Fatalf("expected unsigned result: %+v", res)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "unsigned") {
+		t.Fatalf("missing unsigned warning: %v", res.Warnings)
+	}
+}
+
+func TestLoadIndexSignedFileSourceAndCache(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	idxPath, data, _ := e.catalog(cat, true)
+	cacheDir := t.TempDir()
+	opts := IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: cacheDir, Getenv: os.Getenv,
+	}
+	res, err := LoadIndex(context.Background(), opts)
+	requireNoError(t, err, "load signed local catalog")
+	if res.SignedKeyID != e.keyID || res.Unsigned || res.FromCache {
+		t.Fatalf("unexpected provenance: %+v", res)
+	}
+	if string(res.Bytes) != string(data) {
+		t.Fatal("catalog bytes mismatch")
+	}
+	if _, ok := res.Catalog.Plugins["alpha"]; !ok {
+		t.Fatal("alpha plugin missing from catalog")
+	}
+	// Cache files must be private and re-verifiable.
+	cachePath := filepath.Join(cacheDir, "plugin-index.json")
+	if fi, err := os.Stat(cachePath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("cache file mode: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(filepath.Join(cacheDir, "plugin-index.json.sig")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("cache sig mode: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(cacheDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("cache dir mode: %v %v", fi, err)
+	}
+	// Offline loads the verified cache.
+	res, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: cacheDir, Offline: true, Getenv: os.Getenv,
+	})
+	requireNoError(t, err, "offline cached catalog")
+	if !res.FromCache || res.SignedKeyID != e.keyID {
+		t.Fatalf("offline result: %+v", res)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "offline") {
+		t.Fatalf("offline warning missing: %v", res.Warnings)
+	}
+	// Tamper with cached catalog: offline must reject.
+	writeTestFile(t, cachePath, append(append([]byte(nil), data...), '\n'), 0o600)
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: cacheDir, Offline: true, Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+}
+
+func TestLoadIndexOfflineMissingCache(t *testing.T) {
+	e := newTestEnv(t)
+	_, err := LoadIndex(context.Background(), IndexOptions{
+		URL: "/nonexistent/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		CacheDir: t.TempDir(), Offline: true, Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitOperational)
+}
+
+func TestLoadIndexTamperedSignatureAndCatalog(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	idxPath, data, sig := e.catalog(cat, true)
+	// Tampered catalog bytes with original signature.
+	writeTestFile(t, idxPath, append(append([]byte(nil), data...), ' '), 0o644)
+	_, err := LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+	// Restore catalog bytes but replace sig with a signature from another key.
+	writeTestFile(t, idxPath, data, 0o644)
+	_, priv2, _, _ := newTestKey(t)
+	writeTestFile(t, idxPath+".sig", Sign(IndexSignatureDomain, data, "other", priv2), 0o644)
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+	// Unknown key id in envelope against trust file.
+	writeTestFile(t, idxPath+".sig", Sign(IndexSignatureDomain, data, "unknown", e.priv), 0o644)
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+	// Bad signature must fail even with --allow-unsigned.
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), AllowUnsigned: true, Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+	// Unsigned catalog without --allow-unsigned.
+	writeTestFile(t, idxPath+".sig", sig, 0o644)
+	_ = os.Remove(idxPath + ".sig")
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: idxPath, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitValidation)
+}
+
+func TestLoadIndexCustomSourceTrustViaEnv(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	idxPath, _, _ := e.catalog(cat, true)
+	t.Setenv("VOICEGO_PLUGIN_INDEX", idxPath)
+	t.Setenv("VOICEGO_PLUGIN_TRUST_KEYS", e.trustKeyPath)
+	res, err := LoadIndex(context.Background(), IndexOptions{
+		CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	requireNoError(t, err, "env source")
+	if res.Source != idxPath || res.SignedKeyID != e.keyID {
+		t.Fatalf("env source result: %+v", res)
+	}
+	// Default source URL plus explicit trust key override.
+	res, err = LoadIndex(context.Background(), IndexOptions{
+		URL: DefaultCatalogURL, TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Offline: true, Getenv: os.Getenv,
+	})
+	// Offline without cache falls back to operational (trust ring is valid).
+	assertExitCode(t, err, configedit.ExitOperational)
+	_ = res
+	// Custom source never uses embedded keys; ensure env index key works.
+	t.Setenv("VOICEGO_PLUGIN_TRUST_KEYS", "")
+	t.Setenv("VOICEGO_PLUGIN_INDEX_KEY", e.pubB64)
+	res, err = LoadIndex(context.Background(), IndexOptions{
+		CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	requireNoError(t, err, "env index key")
+	if res.SignedKeyID == "" {
+		t.Fatal("expected signed key id with wildcard index key")
+	}
+}
+
+func TestLoadIndexHTTPLoopbackAndFallback(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	_, data, sig := e.catalog(cat, true)
+	var fail atomic.Bool
+	var redirects atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/plugin-index.json":
+			if fail.Load() {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(data)
+		case "/plugin-index.json.sig":
+			_, _ = w.Write(sig)
+		case "/loop":
+			redirects.Add(1)
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cacheDir := t.TempDir()
+	base := IndexOptions{
+		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		CacheDir: cacheDir, Getenv: os.Getenv,
+	}
+	res, err := LoadIndex(context.Background(), base)
+	requireNoError(t, err, "http catalog")
+	if res.SignedKeyID != e.keyID || res.FromCache {
+		t.Fatalf("http result: %+v", res)
+	}
+	// Server failure falls back to verified cache with warning.
+	fail.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err = LoadIndex(ctx, base)
+	requireNoError(t, err, "catalog cache fallback")
+	if !res.FromCache || len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "using cached catalog") {
+		t.Fatalf("fallback result: %+v", res)
+	}
+	// Without cache, HTTP failure is operational (exit 1).
+	base.CacheDir = t.TempDir()
+	_, err = LoadIndex(ctx, base)
+	assertExitCode(t, err, configedit.ExitOperational)
+	// Redirect loop is capped.
+	_, err = LoadIndex(ctx, IndexOptions{
+		URL: srv.URL + "/loop", TrustKeyPath: e.trustKeyPath, CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitOperational)
+	if redirects.Load() > int32(MaxIndexRedirects+1) {
+		t.Fatalf("too many redirects followed: %d", redirects.Load())
+	}
+	// Non-loopback HTTP is rejected before fetching.
+	_, err = LoadIndex(context.Background(), IndexOptions{
+		URL: "http://example.com/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		CacheDir: t.TempDir(), Getenv: os.Getenv,
+	})
+	assertExitCode(t, err, configedit.ExitOperational)
+}
+
+func TestLoadIndexGracefulMissingSigOnHTTP(t *testing.T) {
+	// A signed-required catalog fetched over HTTP with no .sig (404) fails as
+	// unsigned unless --allow-unsigned; 404 for the sig is not an HTTP error.
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	_, data, _ := e.catalog(cat, false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/plugin-index.json" {
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	opts := IndexOptions{
+		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		CacheDir: t.TempDir(), Getenv: os.Getenv,
+	}
+	err := func() error {
+		_, err := LoadIndex(context.Background(), opts)
+		return err
+	}()
+	assertExitCode(t, err, configedit.ExitValidation)
+	opts.AllowUnsigned = true
+	res, err := LoadIndex(context.Background(), opts)
+	requireNoError(t, err, "unsigned over http")
+	if !res.Unsigned {
+		t.Fatal("expected unsigned")
+	}
+}
+
+func TestDefaultHTTPClientHardening(t *testing.T) {
+	c := DefaultHTTPClient()
+	if c.Timeout != DefaultIndexTimeout {
+		t.Fatalf("timeout = %v", c.Timeout)
+	}
+	if c.CheckRedirect == nil {
+		t.Fatal("redirect policy missing")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://evil.example/x", nil)
+	if err := c.CheckRedirect(req, make([]*http.Request, MaxIndexRedirects)); err == nil {
+		t.Fatal("redirect cap not enforced")
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < 0x0304 {
+		t.Fatal("TLS 1.3 minimum not configured")
+	}
+}
+
+func TestParseCatalogValidation(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	base := func() *Catalog { return e.simpleCatalog("alpha", "1.0.0", bundle) }
+
+	mutations := map[string]func(*Catalog){
+		"empty plugins":   func(c *Catalog) { c.Plugins = map[string]CatalogPlugin{} },
+		"bad schema":      func(c *Catalog) { c.SchemaVersion = 2 },
+		"bad key":         func(c *Catalog) { c.Plugins["../x"] = c.Plugins["alpha"] },
+		"engine mismatch": func(c *Catalog) { p := c.Plugins["alpha"]; p.Engine = "beta"; c.Plugins["alpha"] = p },
+		"bad publisher":   func(c *Catalog) { p := c.Plugins["alpha"]; p.PublisherKey = "nope"; c.Plugins["alpha"] = p },
+		"empty publisher": func(c *Catalog) { p := c.Plugins["alpha"]; p.PublisherKey = ""; c.Plugins["alpha"] = p },
+		"no versions":     func(c *Catalog) { p := c.Plugins["alpha"]; p.Versions = nil; c.Plugins["alpha"] = p },
+		"bad version key": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			p.Versions["bad"] = p.Versions["1.0.0"]
+			c.Plugins["alpha"] = p
+		},
+		"no assets": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets = nil
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"missing asset fields": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].Variant = ""
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"duplicate asset": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets = append(v.Assets, v.Assets[0])
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"bad asset url": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].URL = "http://example.com/x.tar.gz"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"bare local path asset": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].URL = "/tmp/x.tar.gz"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"bad asset sha": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].SHA256 = "abc"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"zero asset size": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].Size = 0
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"bad min voicego": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.MinVoicego = "nope"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+	}
+	for name, fn := range mutations {
+		t.Run(name, func(t *testing.T) {
+			c := base()
+			fn(c)
+			data, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseCatalog(data); err == nil {
+				t.Fatalf("ParseCatalog(%s) succeeded", name)
+			}
+			assertExitCode(t, func() error { _, err := ParseCatalog(data); return err }(), configedit.ExitValidation)
+		})
+	}
+	// Trailing JSON is rejected.
+	data, _ := json.Marshal(base())
+	if _, err := ParseCatalog(append(data, []byte("{}")...)); err == nil {
+		t.Fatal("trailing JSON accepted")
+	}
+	if _, err := ParseCatalog(nil); err == nil {
+		t.Fatal("empty catalog accepted")
+	}
+	if _, err := ParseCatalog(data); err != nil {
+		t.Fatalf("valid catalog rejected: %v", err)
+	}
+}
+
+func TestCatalogSelectionHelpers(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	p := cat.Plugins["alpha"]
+	p.DisplayName = "Alpha Speech"
+	p.Tags = []string{"tts"}
+	for _, ver := range []string{"2.0.0", "0.9.0"} {
+		v := p.Versions["1.0.0"]
+		v.PluginVersion = ver
+		p.Versions[ver] = v
+	}
+	p.Versions["3.0.0"] = CatalogVersion{
+		PluginVersion:  "3.0.0",
+		EngineProtocol: &EngineProtocolRange{Major: 2, MinMinor: 0},
+		Assets:         p.Versions["1.0.0"].Assets,
+	}
+	future := p.Versions["3.1.0"]
+	future.MinVoicego = "9.0.0"
+	p.Versions["3.1.0"] = future
+	cat.Plugins["alpha"] = p
+
+	if key, cp, ok := cat.LookupPlugin("Alpha Speech"); !ok || key != "alpha" || cp.DisplayName != "Alpha Speech" {
+		t.Fatalf("LookupPlugin display name failed")
+	}
+	if _, _, ok := cat.LookupPlugin("missing"); ok {
+		t.Fatal("LookupPlugin matched missing plugin")
+	}
+	if got := p.CompatibleVersions("2.7.0"); strings.Join(got, ",") != "2.0.0,1.0.0,0.9.0" {
+		t.Fatalf("CompatibleVersions = %v", got)
+	}
+	v, err := p.SelectVersion("alpha", "", "2.7.0")
+	requireNoError(t, err, "select newest compatible")
+	if v.PluginVersion != "2.0.0" {
+		t.Fatalf("selected version %s", v.PluginVersion)
+	}
+	if _, err := p.SelectVersion("alpha", "3.0.0", "2.7.0"); err == nil {
+		t.Fatal("incompatible requested version accepted")
+	}
+	if _, err := p.SelectVersion("alpha", "4.0.0", "2.7.0"); err == nil {
+		t.Fatal("missing requested version accepted")
+	}
+	if got := cat.Search("alpha speech"); len(got) != 1 || got[0] != "alpha" {
+		t.Fatalf("Search display name = %v", got)
+	}
+	if got := cat.Search("tts"); len(got) != 1 {
+		t.Fatalf("Search tag = %v", got)
+	}
+	if got := cat.Search("nomatch"); len(got) != 0 {
+		t.Fatalf("Search nomatch = %v", got)
+	}
+	if got := cat.Search(""); len(got) != 1 {
+		t.Fatalf("Search empty = %v", got)
+	}
+
+	// Asset selection: bundled preferred, variant override, unsupported
+	// archives skipped with warning, missing arch error exit 4.
+	baseAsset := CatalogAsset{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10}
+	cv := &CatalogVersion{Assets: []CatalogAsset{
+		{Variant: "native", OS: "linux", Arch: "amd64", URL: "https://example.test/n.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10},
+		{Variant: "distro", OS: "linux", Arch: "amd64", URL: "https://example.test/d.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10},
+		baseAsset,
+	}}
+	got, _, err := SelectAsset(cv, "linux", "amd64", "")
+	requireNoError(t, err, "select bundled")
+	if got.Variant != "bundled" {
+		t.Fatalf("selected variant %s", got.Variant)
+	}
+	got, _, err = SelectAsset(cv, "linux", "amd64", "distro")
+	requireNoError(t, err, "select distro override")
+	if got.Variant != "distro" {
+		t.Fatalf("override variant %s", got.Variant)
+	}
+	_, _, err = SelectAsset(cv, "linux", "amd64", "missing")
+	assertExitCode(t, err, configedit.ExitRuntime)
+	cv2 := &CatalogVersion{Assets: []CatalogAsset{{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.zip", SHA256: strings.Repeat("a", 64), Size: 10}}}
+	_, warns, err := SelectAsset(cv2, "linux", "amd64", "")
+	assertExitCode(t, err, configedit.ExitRuntime)
+	if len(warns) != 1 || !strings.Contains(warns[0], "unsupported archive format") {
+		t.Fatalf("skip warnings = %v", warns)
+	}
+
+	// Local URL handling.
+	path, local, err := CatalogAssetURL(CatalogAsset{URL: "file:///abs/path.tar.gz"})
+	requireNoError(t, err, "file url")
+	if !local || path != "/abs/path.tar.gz" {
+		t.Fatalf("asset url = %q local=%v", path, local)
+	}
+	if err := ValidateAssetURL("http://example.com/x.tar.gz"); err == nil {
+		t.Fatal("non-loopback http accepted")
+	}
+	if runtime.GOOS == "" {
+		t.Fatal("unreachable")
+	}
+}
+
+func TestDownloadAssetLocalAndCache(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	data, err := os.ReadFile(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := CatalogAsset{
+		Variant: "bundled", OS: runtime.GOOS, Arch: runtime.GOARCH,
+		URL: "file://" + bundle, SHA256: sha256HexBytes(data), Size: int64(len(data)),
+	}
+	dir := filepath.Join(e.parent, "dl")
+	opts := DownloadOptions{Dir: dir}
+	p, hit, err := DownloadAsset(context.Background(), asset, opts)
+	requireNoError(t, err, "download local asset")
+	if hit {
+		t.Fatal("first download reported cache hit")
+	}
+	if filepath.Base(p) != asset.SHA256 {
+		t.Fatalf("cache filename = %s", filepath.Base(p))
+	}
+	if mode := modeOf(t, p); mode != 0o600 {
+		t.Fatalf("cached mode = %04o", mode)
+	}
+	if mode := modeOf(t, dir); mode != 0o700 {
+		t.Fatalf("cache dir mode = %04o", mode)
+	}
+	// Second call hits cache.
+	_, hit, err = DownloadAsset(context.Background(), asset, opts)
+	requireNoError(t, err, "cached download")
+	if !hit {
+		t.Fatal("second download missed cache")
+	}
+	// Offline cache hit.
+	_, hit, err = DownloadAsset(context.Background(), asset, DownloadOptions{Dir: dir, Offline: true})
+	requireNoError(t, err, "offline cached download")
+	if !hit {
+		t.Fatal("offline download missed cache")
+	}
+	// Offline cache miss.
+	asset2 := asset
+	asset2.SHA256 = strings.Repeat("0", 64)
+	_, _, err = DownloadAsset(context.Background(), asset2, DownloadOptions{Dir: dir, Offline: true})
+	assertExitCode(t, err, configedit.ExitOperational)
+	// Corrupt cached file is redownloaded.
+	writeTestFile(t, p, []byte("corrupt"), 0o600)
+	_, hit, err = DownloadAsset(context.Background(), asset, opts)
+	requireNoError(t, err, "redownload corrupt cache")
+	if hit {
+		t.Fatal("corrupt cache reported as hit")
+	}
+	// Wrong expected hash fails validation and leaves no .part.
+	bad := asset
+	bad.SHA256 = strings.Repeat("b", 64)
+	_, _, err = DownloadAsset(context.Background(), bad, DownloadOptions{Dir: dir})
+	assertExitCode(t, err, configedit.ExitValidation)
+	if _, err := os.Lstat(filepath.Join(dir, bad.SHA256+".part")); err == nil {
+		t.Fatal("partial file left behind")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, bad.SHA256)); err == nil {
+		t.Fatal("bad file activated in cache")
+	}
+	// Wrong size fails validation.
+	badSize := asset
+	badSize.Size = asset.Size + 1
+	_, _, err = DownloadAsset(context.Background(), badSize, DownloadOptions{Dir: dir})
+	assertExitCode(t, err, configedit.ExitValidation)
+	// Invalid asset metadata rejected.
+	if _, _, err := DownloadAsset(context.Background(), CatalogAsset{URL: asset.URL, SHA256: "zz", Size: 1}, opts); ExitCode(err) != configedit.ExitValidation {
+		t.Fatalf("bad sha error: %v", err)
+	}
+	if _, _, err := DownloadAsset(context.Background(), CatalogAsset{URL: asset.URL, SHA256: asset.SHA256, Size: 0}, opts); ExitCode(err) != configedit.ExitValidation {
+		t.Fatalf("bad size error: %v", err)
+	}
+	// VerifyLocalBundleHash.
+	if err := VerifyLocalBundleHash(bundle, asset.SHA256, asset.Size); err != nil {
+		t.Fatalf("VerifyLocalBundleHash: %v", err)
+	}
+	if err := VerifyLocalBundleHash(bundle, strings.Repeat("c", 64), asset.Size); ExitCode(err) != configedit.ExitValidation {
+		t.Fatalf("VerifyLocalBundleHash mismatch: %v", err)
+	}
+}
+
+func TestDownloadAssetHTTP(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	data, err := os.ReadFile(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	asset := CatalogAsset{
+		Variant: "bundled", OS: runtime.GOOS, Arch: runtime.GOARCH, URL: srv.URL + "/a.tar.gz",
+		SHA256: sha256HexBytes(data), Size: int64(len(data)),
+	}
+	p, hit, err := DownloadAsset(context.Background(), asset, DownloadOptions{Dir: filepath.Join(e.parent, "httpdl")})
+	requireNoError(t, err, "http download")
+	if hit || filepath.Base(p) != asset.SHA256 {
+		t.Fatalf("http download hit=%v path=%s", hit, p)
+	}
+	// 404 is operational.
+	missing := asset
+	missing.URL = srv.URL + "/missing"
+	_, _, err = DownloadAsset(context.Background(), missing, DownloadOptions{Dir: filepath.Join(e.parent, "httpdl2")})
+	assertExitCode(t, err, configedit.ExitOperational)
+	// Empty Dir resolves through XDG downloads dir.
+	p, _, err = DownloadAsset(context.Background(), asset, DownloadOptions{Getenv: os.Getenv})
+	requireNoError(t, err, "default download dir")
+	if filepath.Dir(p) != e.paths.DownloadsDir() {
+		t.Fatalf("default download dir = %s", filepath.Dir(p))
+	}
+}
+
+func TestCatalogSearchViewsSkipEtc(t *testing.T) {
+	// Ensure ParseCatalog tolerates unknown fields (forward compatibility).
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	raw, _ := json.Marshal(cat)
+	raw = []byte(strings.Replace(string(raw), `"schema_version":1`, `"schema_version":1,"future_field":{"x":1}`, 1))
+	if _, err := ParseCatalog(raw); err != nil {
+		t.Fatalf("unknown catalog field rejected: %v", err)
+	}
+}

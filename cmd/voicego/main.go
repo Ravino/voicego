@@ -128,6 +128,7 @@ func writeMainUsage(w io.Writer) {
 
 Commands:
   ctl <command>     Control configuration, status and the running daemon
+  plugin <command>  Install and manage engine plugins
   version           Print version
   help              Show this help
 
@@ -139,7 +140,7 @@ Global options:
   --config PATH     Root config file path
   -h, --help        Show help
 
-Run 'voicego ctl help' for ctl commands.
+Run 'voicego ctl help' for ctl commands and 'voicego plugin help' for plugin commands.
 Exit codes: 0 ok, 1 operational, 2 usage/policy, 3 validation, 4 runtime, 5 conflict
 `)
 }

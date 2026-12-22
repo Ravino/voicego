@@ -1,0 +1,1180 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"voicego/internal/configedit"
+	"voicego/internal/ctl"
+	"voicego/internal/pluginmgr"
+)
+
+func init() {
+	registerCommand("plugin", pluginHandler)
+}
+
+// pluginFlagSpec maps long plugin flags to whether they take a value.
+type pluginFlagSpec map[string]bool
+
+type pluginFlags struct {
+	positionals []string
+	values      map[string]string
+	seen        map[string]bool
+}
+
+func (p *pluginFlags) bool(name string) bool {
+	if p == nil {
+		return false
+	}
+	return p.values[name] == "true"
+}
+
+func (p *pluginFlags) str(name string) string {
+	if p == nil {
+		return ""
+	}
+	return p.values[name]
+}
+
+func (p *pluginFlags) has(name string) bool {
+	return p != nil && p.seen[name]
+}
+
+func pluginUsagef(format string, args ...any) error {
+	return &configedit.Error{Code: configedit.ExitUsage, Op: "plugin usage", Msg: fmt.Sprintf(format, args...)}
+}
+
+func pluginGlobalSpec() pluginFlagSpec {
+	return pluginFlagSpec{
+		"json": false, "quiet": false, "color": true, "no-color": false,
+		"config": true, "help": false,
+	}
+}
+
+func pluginAddSpec(extra pluginFlagSpec) pluginFlagSpec {
+	out := pluginGlobalSpec()
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func parsePluginBoolFlag(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes":
+		return true, nil
+	case "false", "0", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean")
+}
+
+func parsePluginArgs(args []string, spec pluginFlagSpec) (*pluginFlags, error) {
+	p := &pluginFlags{values: map[string]string{}, seen: map[string]bool{}}
+	end := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if end || a == "" || a == "-" || !strings.HasPrefix(a, "-") {
+			p.positionals = append(p.positionals, a)
+			continue
+		}
+		if a == "--" {
+			end = true
+			continue
+		}
+		if a == "-h" {
+			a = "--help"
+		}
+		if !strings.HasPrefix(a, "--") {
+			return nil, pluginUsagef("unknown flag %s", a)
+		}
+		name := strings.TrimPrefix(a, "--")
+		inline := ""
+		hasInline := false
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			inline = name[idx+1:]
+			name = name[:idx]
+			hasInline = true
+		}
+		takesValue, known := spec[name]
+		if !known {
+			return nil, pluginUsagef("unknown flag --%s", name)
+		}
+		if takesValue {
+			val := inline
+			if !hasInline {
+				if i+1 >= len(args) {
+					return nil, pluginUsagef("flag --%s requires a value", name)
+				}
+				i++
+				val = args[i]
+			}
+			p.values[name] = val
+			p.seen[name] = true
+			continue
+		}
+		if hasInline {
+			b, err := parsePluginBoolFlag(inline)
+			if err != nil {
+				return nil, pluginUsagef("flag --%s does not take value %q", name, inline)
+			}
+			if b {
+				p.values[name] = "true"
+			} else {
+				p.values[name] = "false"
+			}
+		} else {
+			p.values[name] = "true"
+		}
+		p.seen[name] = true
+	}
+	return p, nil
+}
+
+// splitPluginInvocation parses leading global flags before the verb. Global
+// flags are also accepted after the verb by each command parser.
+func splitPluginInvocation(args []string, opts *ctl.Options) (verb string, rest []string, help bool, err error) {
+	for len(args) > 0 {
+		a := args[0]
+		if a == "--" {
+			args = args[1:]
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return "", nil, true, nil
+		}
+		if !strings.HasPrefix(a, "--") {
+			return a, args[1:], false, nil
+		}
+		p, perr := parsePluginArgs([]string{a}, pluginGlobalSpec())
+		if perr != nil {
+			// The flag may take a value in the following argument.
+			name := strings.TrimPrefix(a, "--")
+			base := name
+			if idx := strings.IndexByte(base, '='); idx >= 0 {
+				base = base[:idx]
+			}
+			if (base == "color" || base == "config") && len(args) > 1 && !strings.Contains(a, "=") {
+				p, perr = parsePluginArgs(args[:2], pluginGlobalSpec())
+				if perr == nil {
+					args = args[2:]
+					if aerr := applyPluginGlobals(p, opts); aerr != nil {
+						return "", nil, false, aerr
+					}
+					continue
+				}
+			}
+			return "", nil, false, perr
+		}
+		args = args[1:]
+		if aerr := applyPluginGlobals(p, opts); aerr != nil {
+			return "", nil, false, aerr
+		}
+	}
+	if len(args) == 0 {
+		return "", nil, false, nil
+	}
+	if args[0] == "-h" || args[0] == "--help" {
+		return "", nil, true, nil
+	}
+	return args[0], args[1:], false, nil
+}
+
+func applyPluginGlobals(p *pluginFlags, opts *ctl.Options) error {
+	if p.has("json") {
+		opts.Global.JSON = p.bool("json")
+	}
+	if p.has("quiet") {
+		opts.Global.Quiet = p.bool("quiet")
+	}
+	if p.has("no-color") {
+		if p.bool("no-color") {
+			opts.Global.Color = "never"
+		} else {
+			opts.Global.Color = "auto"
+		}
+	}
+	if p.has("color") {
+		switch v := strings.ToLower(strings.TrimSpace(p.str("color"))); v {
+		case "auto", "always", "never":
+			opts.Global.Color = v
+		default:
+			return pluginUsagef("invalid --color value %q (want auto, never or always)", p.str("color"))
+		}
+	}
+	if p.has("config") {
+		opts.Global.ConfigPath = p.str("config")
+	}
+	return nil
+}
+
+type pluginCLI struct {
+	ctx  context.Context
+	opts ctl.Options
+}
+
+func (c *pluginCLI) out() io.Writer    { return c.opts.Out }
+func (c *pluginCLI) errOut() io.Writer { return c.opts.Err }
+
+func (c *pluginCLI) useColor() bool {
+	if c.opts.Global.JSON {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(c.opts.Global.Color)) {
+	case "always":
+		return true
+	case "never", "off", "false":
+		return false
+	}
+	if c.opts.Getenv != nil {
+		if v := strings.TrimSpace(c.opts.Getenv("NO_COLOR")); v != "" {
+			return false
+		}
+	}
+	return c.opts.StdoutTTY
+}
+
+func (c *pluginCLI) style(code, text string) string {
+	if text == "" || !c.useColor() {
+		return text
+	}
+	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+func (c *pluginCLI) writeJSON(v any) error {
+	enc := json.NewEncoder(c.opts.Out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return &configedit.Error{Code: configedit.ExitOperational, Op: "plugin output", Msg: "encode JSON output", Err: err}
+	}
+	return nil
+}
+
+func (c *pluginCLI) reportError(err error) int {
+	if err == nil {
+		return configedit.ExitOK
+	}
+	var se *pluginSilentExit
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	code := pluginExitCode(err)
+	var ce *configedit.Error
+	if errors.As(err, &ce) {
+		for _, d := range ce.Diagnostics {
+			if !c.opts.Global.Quiet {
+				fmt.Fprintf(c.errOut(), "%s\n", c.style("33", "warning: "+d.Message))
+			}
+		}
+	}
+	if !c.opts.Global.Quiet {
+		fmt.Fprintf(c.errOut(), "%s\n", c.style("31", "error: "+err.Error()))
+	}
+	return code
+}
+
+func (c *pluginCLI) confirm(prompt string, yes bool) bool {
+	if yes {
+		return true
+	}
+	if !c.opts.StdinTTY || !c.opts.StdoutTTY {
+		return true
+	}
+	promptOut := c.opts.Out
+	if c.opts.Global.JSON {
+		promptOut = c.opts.Err
+	}
+	fmt.Fprintf(promptOut, "%s [y/N] ", prompt)
+	line, ok := pluginReadLine(c.opts.In)
+	if !ok {
+		return false
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	return ans == "y" || ans == "yes"
+}
+
+func pluginReadLine(in io.Reader) (string, bool) {
+	if in == nil {
+		return "", false
+	}
+	var b strings.Builder
+	buf := make([]byte, 1)
+	anyRead := false
+	for {
+		n, err := in.Read(buf)
+		if n > 0 {
+			anyRead = true
+			if buf[0] == '\n' {
+				return strings.TrimRight(b.String(), "\r"), true
+			}
+			b.WriteByte(buf[0])
+			if b.Len() > 64<<10 {
+				return b.String(), true
+			}
+		}
+		if err != nil {
+			return b.String(), anyRead
+		}
+		if n == 0 {
+			return b.String(), anyRead
+		}
+	}
+}
+
+func (c *pluginCLI) checkEUID() error {
+	if c.opts.SetEUID {
+		if c.opts.EUID == 0 {
+			return &configedit.Error{Code: configedit.ExitUsage, Op: "euid", Msg: "refusing to run plugin commands as root"}
+		}
+		return nil
+	}
+	return configedit.CheckPluginEUID()
+}
+
+func pluginHostVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "2.7.0"
+	}
+	if _, err := pluginmgr.ParseSemVer(v); err != nil {
+		// Development builds report "dev"; plugin compatibility checks need a
+		// semantic host version.
+		return "2.7.0"
+	}
+	return v
+}
+
+func (c *pluginCLI) parseWait(p *pluginFlags) (time.Duration, bool, error) {
+	noWait := p.bool("no-wait")
+	if p.has("wait") && noWait {
+		return 0, false, pluginUsagef("--wait and --no-wait are mutually exclusive")
+	}
+	if !p.has("wait") {
+		return 0, noWait, nil
+	}
+	raw := strings.TrimSpace(p.str("wait"))
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, false, pluginUsagef("invalid --wait duration %q: %v", raw, err)
+	}
+	if d <= 0 {
+		return 0, false, pluginUsagef("--wait duration must be positive (got %s)", raw)
+	}
+	return d, false, nil
+}
+
+func (c *pluginCLI) manager(p *pluginFlags) (*pluginmgr.Manager, error) {
+	wait, noWait, werr := c.parseWait(p)
+	if werr != nil {
+		return nil, werr
+	}
+	version := pluginHostVersion(c.opts.Version)
+	m, err := pluginmgr.New(pluginmgr.Options{
+		RootPath:      c.opts.Global.ConfigPath,
+		Getenv:        c.opts.Getenv,
+		Now:           c.opts.Now,
+		Version:       version,
+		Offline:       p.bool("offline"),
+		TrustKeyPath:  p.str("trust-key"),
+		AllowUnsigned: p.bool("allow-unsigned"),
+		CatalogURL:    p.str("index"),
+		Variant:       p.str("variant"),
+		NoCheck:       p.bool("no-check"),
+		EUID:          c.opts.EUID,
+		SetEUID:       c.opts.SetEUID,
+		ProcRoot:      c.opts.ProcRoot,
+		Signaler:      c.opts.Signaler,
+		SelfPID:       c.opts.SelfPID,
+		Wait:          wait,
+		NoWait:        noWait,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// pluginHandler is the top-level `voicego plugin` command.
+func pluginHandler(ctx context.Context, args []string, opts ctl.Options) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.In == nil {
+		opts.In = strings.NewReader("")
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.Err == nil {
+		opts.Err = os.Stderr
+	}
+	if opts.Getenv == nil {
+		opts.Getenv = os.Getenv
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Global.Color == "" {
+		opts.Global.Color = "auto"
+	}
+	c := &pluginCLI{ctx: ctx, opts: opts}
+	verb, rest, help, err := splitPluginInvocation(args, &c.opts)
+	if err != nil {
+		return c.reportError(err)
+	}
+	if help {
+		c.writeUsage(c.out())
+		return 0
+	}
+	if verb == "" {
+		c.writeUsage(c.errOut())
+		return configedit.ExitUsage
+	}
+	if verb == "help" {
+		c.writeUsage(c.out())
+		return 0
+	}
+	if err := c.checkEUID(); err != nil {
+		return c.reportError(err)
+	}
+	switch verb {
+	case "search":
+		return c.reportError(c.cmdSearch(rest))
+	case "list":
+		return c.reportError(c.cmdList(rest))
+	case "info":
+		return c.reportError(c.cmdInfo(rest))
+	case "install":
+		return c.reportError(c.cmdInstall(rest))
+	case "update":
+		return c.cmdUpdate(rest)
+	case "remove", "uninstall":
+		return c.reportError(c.cmdRemove(rest))
+	case "rollback":
+		return c.reportError(c.cmdRollback(rest))
+	default:
+		return c.reportError(pluginUsagef("unknown plugin command %q (run 'voicego plugin help')", verb))
+	}
+}
+
+func (c *pluginCLI) writeUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage: voicego plugin <command> [args] [global-options]
+
+Commands:
+  search [query]                  Search the signed plugin catalog
+  list [--installed] [--available] List installed and available plugins
+  info <name>                     Show plugin metadata, config and requirements
+  install <name>[@version]        Install a plugin from the catalog
+  install --file <bundle.tar.gz>  Install a signed local bundle
+  update [<name>...] [--all]      Update installed plugins (or --check)
+  remove <name> [--purge]         Remove an installed plugin (alias: uninstall)
+  rollback <name>                 Switch back to the previous version
+  help                            Show this help
+
+Options:
+  --index URL|PATH                Override catalog source (requires --trust-key)
+  --trust-key FILE                Trusted ed25519 catalog/publisher public key
+  --allow-unsigned                Permit unsigned catalogs/bundles explicitly
+  --variant NAME                  Artifact variant (default: auto)
+  --offline                       Use verified offline caches only
+  --no-check                      Skip engine conformance checks
+  --dry-run                       Show planned changes without applying them
+  --check                         Update: report available updates only
+  --version V                     Select a catalog version
+  --no-reload                     Skip notifying a running daemon
+  --wait DURATION                 Reload wait budget (default 10s)
+  --no-wait                       Request reload without waiting for outcome
+  --purge                         Remove also deletes the engine config
+  --force                         Force confirmation of destructive changes
+  --yes                           Confirm destructive prompts
+  --json                          JSON output
+  --quiet                         Suppress non-essential output
+  --color=MODE                    auto | always | never
+  --config PATH                   Root config file path
+  -h, --help                      Show help
+
+Run 'voicego ctl help' for configuration commands.
+Exit codes: 0 ok, 1 operational, 2 usage/policy, 3 validation, 4 runtime, 5 conflict
+`)
+}
+
+func (c *pluginCLI) cmdSearch(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]")
+		return nil
+	}
+	if len(p.positionals) > 1 {
+		return pluginUsagef("usage: voicego plugin search [query] [--offline] [--json]")
+	}
+	query := ""
+	if len(p.positionals) == 1 {
+		query = p.positionals[0]
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.Search(c.ctx, pluginmgr.SearchOptions{Query: query, Offline: p.bool("offline")})
+	if err != nil {
+		return err
+	}
+	if c.opts.Global.JSON {
+		return c.writeJSON(res)
+	}
+	c.printCatalogNotices(res.Catalog)
+	if len(res.Plugins) == 0 {
+		fmt.Fprintln(c.out(), "No plugins found.")
+		return nil
+	}
+	for _, e := range res.Plugins {
+		status := ""
+		if e.Installed {
+			status = "installed " + e.InstalledVersion
+			if e.UpgradeAvailable {
+				status += " (update " + e.LatestVersion + " available)"
+			}
+		}
+		name := e.DisplayName
+		if name == "" {
+			name = e.Engine
+		}
+		fmt.Fprintf(c.out(), "%s\t%s\t%s\t%s\n", e.Engine, name, e.LatestVersion, status)
+	}
+	return nil
+}
+
+func (c *pluginCLI) cmdList(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"installed": false, "available": false, "offline": false,
+		"index": true, "trust-key": true, "allow-unsigned": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin list [--installed] [--available] [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) > 0 {
+		return pluginUsagef("usage: voicego plugin list [--installed] [--available] [--offline] [--json]")
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.List(c.ctx, pluginmgr.ListOptions{
+		Installed: p.bool("installed"), Available: p.bool("available"), Offline: p.bool("offline"),
+	})
+	if err != nil {
+		return err
+	}
+	if c.opts.Global.JSON {
+		return c.writeJSON(res)
+	}
+	c.printCatalogNotices(res.Catalog)
+	for _, w := range res.Warnings {
+		if !c.opts.Global.Quiet {
+			fmt.Fprintf(c.out(), "warning: %s\n", w)
+		}
+	}
+	if len(res.Plugins) == 0 {
+		fmt.Fprintln(c.out(), "No plugins.")
+		return nil
+	}
+	for _, pl := range res.Plugins {
+		ver := pl.ActiveVersion
+		if ver == "" {
+			ver = pl.Version
+		}
+		name := pl.DisplayName
+		if name == "" {
+			name = pl.Engine
+		}
+		line := fmt.Sprintf("%s\t%s\t%s\t%s", pl.Engine, name, ver, pl.Status)
+		if pl.AvailableVersion != "" && pl.UpgradeAvailable {
+			line += "\tupdate " + pl.AvailableVersion + " available"
+		}
+		if pl.RestartPending {
+			line += "\trestart pending"
+		}
+		fmt.Fprintln(c.out(), line)
+	}
+	return nil
+}
+
+func (c *pluginCLI) cmdInfo(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin info <name> [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) != 1 {
+		return pluginUsagef("usage: voicego plugin info <name> [--offline] [--json]")
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.Info(c.ctx, p.positionals[0], pluginmgr.InfoOptions{Offline: p.bool("offline")})
+	if err != nil {
+		return err
+	}
+	if c.opts.Global.JSON {
+		return c.writeJSON(res)
+	}
+	c.printInfo(res)
+	return nil
+}
+
+func (c *pluginCLI) cmdInstall(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"file": true, "version": true, "variant": true, "no-check": false,
+		"no-reload": false, "dry-run": false, "yes": false, "force": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"wait": true, "no-wait": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]")
+		return nil
+	}
+	if len(p.positionals) > 1 {
+		return pluginUsagef("usage: voicego plugin install <name>[@version] [--file PATH]")
+	}
+	name := ""
+	if len(p.positionals) == 1 {
+		name = p.positionals[0]
+	}
+	version := p.str("version")
+	if idx := strings.LastIndex(name, "@"); idx > 0 {
+		if version != "" && version != name[idx+1:] {
+			return pluginUsagef("conflicting versions %q and --version %s", name[idx+1:], version)
+		}
+		version = name[idx+1:]
+		name = name[:idx]
+		if name == "" || version == "" {
+			return pluginUsagef("invalid plugin specifier")
+		}
+	}
+	file := p.str("file")
+	if file != "" && name != "" {
+		return pluginUsagef("install accepts either a plugin name or --file PATH, not both")
+	}
+	if file == "" && name == "" {
+		return pluginUsagef("usage: voicego plugin install <name>[@version] [--file PATH]")
+	}
+	if file == "" && version != "" {
+		if _, err := pluginmgr.ParseSemVer(version); err != nil {
+			return pluginUsagef("invalid version %q: %v", version, err)
+		}
+	}
+	allowUnsigned := p.bool("allow-unsigned")
+	dryRun := p.bool("dry-run")
+	yes := p.bool("yes") || p.bool("force")
+	if allowUnsigned && !dryRun && !yes {
+		if c.opts.StdinTTY && c.opts.StdoutTTY {
+			if !c.confirm("Install with unsigned verification allowed?", false) {
+				fmt.Fprintln(c.out(), "aborted")
+				return &pluginSilentExit{Code: configedit.ExitOperational}
+			}
+		}
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.Install(c.ctx, pluginmgr.InstallRequest{
+		Name: name, File: file, Version: version,
+		NoReload: p.bool("no-reload"), AllowUnsigned: allowUnsigned,
+		DryRun: dryRun, DisableCheck: p.bool("no-check"),
+	})
+	if err != nil {
+		return err
+	}
+	return c.emitOperation(res)
+}
+
+func (c *pluginCLI) cmdUpdate(args []string) int {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"all": false, "check": false, "version": true, "variant": true,
+		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"wait": true, "no-wait": false,
+	}))
+	if err != nil {
+		return c.reportError(err)
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return c.reportError(err)
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]")
+		return 0
+	}
+	names := append([]string(nil), p.positionals...)
+	if p.bool("all") {
+		if len(names) > 0 {
+			return c.reportError(pluginUsagef("usage: voicego plugin update [<name>...] [--all]"))
+		}
+	}
+	if !p.bool("all") && len(names) == 0 {
+		return c.reportError(pluginUsagef("usage: voicego plugin update [<name>...] [--all] [--check]"))
+	}
+	if len(names) > 1 && p.has("version") {
+		return c.reportError(pluginUsagef("--version requires a single plugin name"))
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return c.reportError(err)
+	}
+	if p.bool("all") {
+		paths, perr := pluginMgrPaths(m)
+		if perr != nil {
+			return c.reportError(perr)
+		}
+		ledgerNames, lerr := pluginmgr.ListLedgerNames(paths)
+		if lerr != nil {
+			return c.reportError(lerr)
+		}
+		names = ledgerNames
+	}
+	batch := &UpdateBatchResult{Action: "update", Results: []*pluginmgr.OperationResult{}}
+	exit := 0
+	for _, name := range names {
+		res, uerr := m.Update(c.ctx, pluginmgr.UpdateRequest{
+			Name: name, Version: p.str("version"), Check: p.bool("check"),
+			DryRun: p.bool("dry-run"), NoReload: p.bool("no-reload"),
+			DisableCheck: p.bool("no-check"),
+		})
+		if uerr != nil {
+			code := pluginmgr.ExitCode(uerr)
+			batch.Failed = append(batch.Failed, UpdateFailure{Name: name, Error: uerr.Error(), ExitCode: code})
+			if exit == 0 {
+				exit = code
+			}
+			continue
+		}
+		batch.Results = append(batch.Results, res)
+		if res.Changed {
+			batch.Changed++
+		}
+		if res.Reload != nil && res.Reload.ExitCode != 0 && exit == 0 {
+			exit = res.Reload.ExitCode
+		}
+	}
+	if c.opts.Global.JSON {
+		if werr := c.writeJSON(batch); werr != nil {
+			return c.reportError(werr)
+		}
+		return exit
+	}
+	if len(names) == 0 {
+		fmt.Fprintln(c.out(), "No installed plugins to update.")
+	}
+	for _, res := range batch.Results {
+		c.printOperation(res)
+	}
+	for _, f := range batch.Failed {
+		if !c.opts.Global.Quiet {
+			fmt.Fprintf(c.errOut(), "%s\n", c.style("31", "error: "+f.Name+": "+f.Error))
+		}
+	}
+	return exit
+}
+
+// UpdateFailure records one per-plugin update error in a batch result.
+type UpdateFailure struct {
+	Name     string `json:"name"`
+	Error    string `json:"error"`
+	ExitCode int    `json:"exit_code"`
+}
+
+// UpdateBatchResult is the JSON schema of `voicego plugin update`.
+type UpdateBatchResult struct {
+	Action  string                       `json:"action"`
+	Changed int                          `json:"changed"`
+	Results []*pluginmgr.OperationResult `json:"results"`
+	Failed  []UpdateFailure              `json:"failed,omitempty"`
+}
+
+func pluginMgrPaths(m *pluginmgr.Manager) (configedit.Paths, error) {
+	if m == nil {
+		return configedit.Paths{}, errors.New("nil manager")
+	}
+	return m.Paths, nil
+}
+
+func (c *pluginCLI) cmdRemove(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"purge": false, "force": false, "yes": false, "dry-run": false,
+		"no-reload": false, "wait": true, "no-wait": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]")
+		return nil
+	}
+	if len(p.positionals) != 1 {
+		return pluginUsagef("usage: voicego plugin remove <name> [--purge] [--no-reload] [--json]")
+	}
+	name := p.positionals[0]
+	purge := p.bool("purge")
+	force := p.bool("force")
+	yes := p.bool("yes") || force
+	dryRun := p.bool("dry-run")
+	if purge && !dryRun && !yes {
+		if c.opts.StdinTTY && c.opts.StdoutTTY {
+			if !c.confirm(fmt.Sprintf("Remove plugin %q and delete its engine config?", name), false) {
+				fmt.Fprintln(c.out(), "aborted")
+				return &pluginSilentExit{Code: configedit.ExitOperational}
+			}
+		} else {
+			return pluginUsagef("--yes or --force is required for --purge in non-interactive mode")
+		}
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.Remove(c.ctx, pluginmgr.RemoveRequest{
+		Name: name, Purge: purge, Force: force, DryRun: dryRun, NoReload: p.bool("no-reload"),
+	})
+	if err != nil {
+		return err
+	}
+	return c.emitOperation(res)
+}
+
+func (c *pluginCLI) cmdRollback(args []string) error {
+	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
+		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
+		"wait": true, "no-wait": false,
+	}))
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin rollback <name> [--no-check] [--no-reload] [--dry-run] [--json]")
+		return nil
+	}
+	if len(p.positionals) != 1 {
+		return pluginUsagef("usage: voicego plugin rollback <name> [--no-check] [--no-reload] [--json]")
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := m.Rollback(c.ctx, pluginmgr.RollbackRequest{
+		Name: p.positionals[0], DryRun: p.bool("dry-run"),
+		NoReload: p.bool("no-reload"), DisableCheck: p.bool("no-check"),
+	})
+	if err != nil {
+		return err
+	}
+	return c.emitOperation(res)
+}
+
+// pluginSilentExit carries an exit code after output was already rendered.
+type pluginSilentExit struct{ Code int }
+
+func (e *pluginSilentExit) Error() string { return "exit " + strconv.Itoa(e.Code) }
+
+func pluginExitCode(err error) int {
+	if err == nil {
+		return configedit.ExitOK
+	}
+	var se *pluginSilentExit
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return pluginmgr.ExitCode(err)
+}
+
+func (c *pluginCLI) emitOperation(res *pluginmgr.OperationResult) error {
+	if c.opts.Global.JSON {
+		if err := c.writeJSON(res); err != nil {
+			return err
+		}
+		if res.Reload != nil && res.Reload.ExitCode != 0 {
+			return &pluginSilentExit{Code: res.Reload.ExitCode}
+		}
+		return nil
+	}
+	c.printOperation(res)
+	if res.Reload != nil && res.Reload.ExitCode != 0 {
+		return &pluginSilentExit{Code: res.Reload.ExitCode}
+	}
+	return nil
+}
+
+func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
+	if res == nil {
+		return
+	}
+	if !c.opts.Global.Quiet || res.Message != "" {
+		msg := res.Message
+		if msg == "" {
+			msg = res.Action + " " + res.Engine
+			if res.Version != "" {
+				msg += " " + res.Version
+			}
+		}
+		fmt.Fprintln(c.out(), msg)
+	}
+	for _, ev := range res.Recovery {
+		if !c.opts.Global.Quiet {
+			fmt.Fprintf(c.out(), "recovery: %s\n", ev.Detail)
+		}
+	}
+	if res.Plan != nil && res.DryRun {
+		pl := res.Plan
+		if pl.VersionDir != "" {
+			fmt.Fprintf(c.out(), "  version_dir: %s\n", pl.VersionDir)
+		}
+		if pl.SymlinkTarget != "" {
+			fmt.Fprintf(c.out(), "  symlink_target: %s\n", pl.SymlinkTarget)
+		}
+		if pl.DropInPath != "" {
+			action := "write"
+			if pl.RemoveDropIn {
+				action = "remove"
+			}
+			fmt.Fprintf(c.out(), "  drop-in (%s): %s\n", action, pl.DropInPath)
+		}
+		if pl.ConfigPath != "" {
+			action := "keep"
+			if pl.RemoveConfig {
+				action = "delete"
+			} else if pl.ConfigSeed {
+				action = "seed"
+			}
+			fmt.Fprintf(c.out(), "  config (%s): %s\n", action, pl.ConfigPath)
+		}
+		if pl.TrashDir != "" {
+			fmt.Fprintf(c.out(), "  trash_dir: %s\n", pl.TrashDir)
+		}
+	}
+	if res.Reload != nil && !res.DryRun && res.Action != "up-to-date" && !res.Available {
+		switch {
+		case res.Reload.Attempted:
+			if res.Reload.Error != "" {
+				if !c.opts.Global.Quiet {
+					fmt.Fprintf(c.errOut(), "error: reload: %s\n", res.Reload.Error)
+				}
+			} else {
+				if res.Reload.Reason != "" {
+					fmt.Fprintf(c.out(), "reload: %s\n", res.Reload.Reason)
+				}
+				if res.Reload.Result != nil && res.Reload.Result.Record != nil && !c.opts.Global.Quiet {
+					for _, d := range res.Reload.Result.Record.Errors {
+						fmt.Fprintf(c.errOut(), "error: reload rejected: %s\n", d.Message)
+					}
+					for _, d := range res.Reload.Result.Record.Warnings {
+						fmt.Fprintf(c.errOut(), "warning: reload: %s\n", d.Message)
+					}
+				}
+			}
+		case res.Reload.Skipped && res.Reload.Reason != "":
+			if !c.opts.Global.Quiet {
+				fmt.Fprintf(c.out(), "reload skipped: %s\n", res.Reload.Reason)
+			}
+		}
+	}
+	for _, w := range res.Warnings {
+		if !c.opts.Global.Quiet {
+			fmt.Fprintf(c.out(), "warning: %s\n", w)
+		}
+	}
+}
+
+func (c *pluginCLI) printCatalogNotices(cs *pluginmgr.CatalogStatus) {
+	if cs == nil || c.opts.Global.Quiet {
+		return
+	}
+	if cs.FromCache {
+		fmt.Fprintln(c.out(), "catalog: offline cache")
+	}
+	if cs.Unsigned {
+		fmt.Fprintln(c.out(), "warning: catalog is unsigned")
+	}
+	for _, w := range cs.Warnings {
+		fmt.Fprintf(c.out(), "warning: %s\n", w)
+	}
+}
+
+func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
+	if res == nil {
+		return
+	}
+	fmt.Fprintf(c.out(), "Engine: %s\n", res.Engine)
+	if res.DisplayName != "" {
+		fmt.Fprintf(c.out(), "Name: %s\n", res.DisplayName)
+	}
+	if res.Description != "" {
+		fmt.Fprintf(c.out(), "Description: %s\n", res.Description)
+	}
+	if res.Publisher != "" {
+		fmt.Fprintf(c.out(), "Publisher: %s\n", res.Publisher)
+	}
+	if res.Version != "" {
+		fmt.Fprintf(c.out(), "Version: %s\n", res.Version)
+	}
+	if res.ActiveVersion != "" {
+		fmt.Fprintf(c.out(), "Active version: %s\n", res.ActiveVersion)
+	}
+	if res.PreviousVersion != "" {
+		fmt.Fprintf(c.out(), "Previous version: %s\n", res.PreviousVersion)
+	}
+	fmt.Fprintf(c.out(), "Status: %s\n", res.Status)
+	if res.Installed {
+		fmt.Fprintf(c.out(), "Installed: yes\n")
+	} else {
+		fmt.Fprintf(c.out(), "Installed: no\n")
+	}
+	if res.Managed {
+		fmt.Fprintf(c.out(), "Managed: yes\n")
+	}
+	if res.Signed {
+		fmt.Fprintf(c.out(), "Signature: signed (%s)\n", res.KeyID)
+	} else if res.Installed {
+		fmt.Fprintf(c.out(), "Signature: unsigned\n")
+	}
+	if len(res.Tags) > 0 {
+		fmt.Fprintf(c.out(), "Tags: %s\n", strings.Join(res.Tags, ", "))
+	}
+	if res.Config != nil {
+		fmt.Fprintf(c.out(), "Governing config: %s\n", res.Config.Governing)
+		if res.Config.EnabledSet {
+			fmt.Fprintf(c.out(), "Enabled: %v\n", res.Config.Enabled)
+		}
+		if res.Config.DropInPath != "" {
+			fmt.Fprintf(c.out(), "Drop-in: %s (exists=%v managed=%v)\n", res.Config.DropInPath, res.Config.DropInExists, res.Config.DropInManaged)
+		}
+		if res.Config.ConfigPath != "" {
+			fmt.Fprintf(c.out(), "Config: %s (exists=%v)\n", res.Config.ConfigPath, res.Config.ConfigExists)
+		}
+	}
+	if res.RestartPending {
+		fmt.Fprintln(c.out(), "Restart pending: yes (running daemon config digest differs)")
+	}
+	if res.Manifest != nil {
+		fmt.Fprintf(c.out(), "Manifest: schema=%d version=%s files=%d verified=%v\n", res.Manifest.SchemaVersion, res.Manifest.PluginVersion, res.Manifest.FileCount, res.Manifest.Verified)
+		if res.Manifest.ConfigTemplate != "" {
+			fmt.Fprintf(c.out(), "Config template: %s\n", res.Manifest.ConfigTemplate)
+		}
+	}
+	if res.ConfigSchema != nil {
+		fmt.Fprintf(c.out(), "Config schema: version=%d fields=%d\n", res.ConfigSchema.Schema, len(res.ConfigSchema.Fields))
+		for _, f := range res.ConfigSchema.Fields {
+			opt := ""
+			if f.Required {
+				opt = " (required)"
+			}
+			desc := ""
+			if f.Description != "" {
+				desc = " — " + f.Description
+			}
+			fmt.Fprintf(c.out(), "  %s: %s%s%s\n", f.Key, f.Type, opt, desc)
+		}
+	}
+	if res.Voices != nil && len(res.Voices.Items) > 0 {
+		names := make([]string, 0, len(res.Voices.Items))
+		for _, v := range res.Voices.Items {
+			s := v.Name
+			if v.Language != "" {
+				s += " [" + v.Language + "]"
+			}
+			if len(v.Requires) > 0 {
+				s += " (requires " + strings.Join(v.Requires, ", ") + ")"
+			}
+			names = append(names, s)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(c.out(), "Declared voices: %s\n", strings.Join(names, ", "))
+	}
+	if res.Requirements != nil && len(res.Requirements.Requirements) > 0 {
+		fmt.Fprintln(c.out(), "Requirements:")
+		for _, rq := range res.Requirements.Requirements {
+			status := "missing"
+			if rq.Satisfied {
+				status = "satisfied"
+			} else if rq.Optional {
+				status = "optional, not satisfied"
+			}
+			if rq.Detail != "" {
+				status += ": " + rq.Detail
+			}
+			line := fmt.Sprintf("  %s (%s): %s", rq.ID, rq.Kind, status)
+			if rq.PackageHint != "" {
+				line += " [package hint: " + rq.PackageHint + "]"
+			}
+			fmt.Fprintln(c.out(), line)
+		}
+	}
+	if len(res.Licenses) > 0 {
+		for _, lic := range res.Licenses {
+			fmt.Fprintf(c.out(), "License file: %s\n", lic.Path)
+		}
+	}
+	if res.Catalog != nil {
+		fmt.Fprintf(c.out(), "Catalog: %s", res.Catalog.Key)
+		if res.Catalog.LatestCompatible != "" {
+			fmt.Fprintf(c.out(), " latest compatible %s", res.Catalog.LatestCompatible)
+		}
+		fmt.Fprintln(c.out())
+	}
+	if res.Warnings != nil {
+		for _, w := range res.Warnings {
+			if !c.opts.Global.Quiet {
+				fmt.Fprintf(c.out(), "warning: %s\n", w)
+			}
+		}
+	}
+	if res.Broken {
+		for _, r := range res.BrokenReasons {
+			fmt.Fprintf(c.out(), "broken: %s\n", r)
+		}
+	}
+}

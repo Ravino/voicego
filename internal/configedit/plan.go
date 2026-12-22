@@ -427,6 +427,8 @@ func (p *planner) applyEdit(e Edit) error {
 		return p.seedFile(e)
 	case OpReplaceFile:
 		return p.replaceFile(e)
+	case OpDeleteFile:
+		return p.deleteFile(e)
 	default:
 		return errf(ExitUsage, "plan", "unknown edit op %q", e.Op)
 	}
@@ -1718,6 +1720,26 @@ func (p *planner) replaceFile(e Edit) error {
 		p.restart = true
 	}
 	p.addSummary("replace file %s", st.logical)
+	return nil
+}
+
+func (p *planner) deleteFile(e Edit) error {
+	if strings.TrimSpace(e.Path) == "" {
+		return errf(ExitUsage, "delete-file", "path is required")
+	}
+	st, err := p.loadState(e.Path, true)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(st.logical) == filepath.Clean(p.s.RootPath) {
+		return errf(ExitValidation, "delete-file", "refusing to delete the root config %s", st.logical)
+	}
+	if !st.existed {
+		return errf(ExitConflict, "delete-file", "file %s does not exist", st.logical)
+	}
+	st.deleted = true
+	st.touched = true
+	p.addSummary("delete file %s", st.logical)
 	return nil
 }
 
