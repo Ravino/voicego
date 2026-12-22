@@ -24,29 +24,44 @@ const (
 	ManifestSignatureDomain = "voicego-plugin-manifest-v1\n"
 )
 
-// Embedded project trust key placeholder.
+// Embedded project trust key.
 //
-// The production voicego release signing public key is injected by the release
-// build pipeline; this source tree does not contain a private key and the
-// placeholder is intentionally empty so that the default catalog cannot be
-// verified by an unconfigured local build. Operators and tests override it with
-// --trust-key FILE, VOICEGO_PLUGIN_TRUST_KEYS, or VOICEGO_PLUGIN_INDEX_KEY.
-// Custom indexes (--index / VOICEGO_PLUGIN_INDEX) ALWAYS require an explicit
-// trust key: embedded keys are never used for custom sources.
-const (
+// The production voicego release signing public key is injected at build time
+// via -ldflags "-X voicego/internal/pluginmgr.EmbeddedKeyID=... -X
+// voicego/internal/pluginmgr.EmbeddedPublicKeyB64=..." (Makefile variables
+// PLUGIN_TRUST_KEY_ID and PLUGIN_TRUST_KEY_B64). This source tree does not
+// contain a private key and the placeholder is intentionally empty so that the
+// default catalog cannot be verified by an unconfigured local build. Operators
+// and tests override it with --trust-key FILE, VOICEGO_PLUGIN_TRUST_KEYS, or
+// VOICEGO_PLUGIN_INDEX_KEY. Custom indexes (--index / VOICEGO_PLUGIN_INDEX)
+// ALWAYS require an explicit trust key: embedded keys are never used for custom
+// sources.
+//
+// These must be vars (not consts) so Go's -X linker flag can set them.
+var (
 	EmbeddedKeyID        = "voicego-project-placeholder"
 	EmbeddedPublicKeyB64 = ""
 )
 
-var embeddedProjectKeys = map[string]ed25519.PublicKey{}
-
-func init() {
-	if EmbeddedPublicKeyB64 != "" {
-		pub, err := parsePublicKeyString(EmbeddedPublicKeyB64)
-		if err == nil {
-			embeddedProjectKeys[EmbeddedKeyID] = pub
-		}
+// embeddedProjectKeys parses the compile-time injected project key. An unset
+// or invalid key yields an empty map so DefaultKeyRing reports no trust keys
+// and default catalog resolution fails with an actionable usage error.
+func embeddedProjectKeys() map[string]ed25519.PublicKey {
+	keys := map[string]ed25519.PublicKey{}
+	raw := strings.TrimSpace(EmbeddedPublicKeyB64)
+	if raw == "" {
+		return keys
 	}
+	id := strings.TrimSpace(EmbeddedKeyID)
+	if id == "" {
+		id = "voicego-project"
+	}
+	pub, err := parsePublicKeyString(raw)
+	if err != nil {
+		return keys
+	}
+	keys[id] = pub
+	return keys
 }
 
 // KeyRing maps key_id to ed25519 public keys. The wildcard id "*" accepts any
@@ -64,7 +79,7 @@ func NewKeyRing() *KeyRing {
 // DefaultKeyRing returns a copy of the embedded project keys.
 func DefaultKeyRing() *KeyRing {
 	kr := NewKeyRing()
-	for id, pub := range embeddedProjectKeys {
+	for id, pub := range embeddedProjectKeys() {
 		kr.keys[id] = append(ed25519.PublicKey(nil), pub...)
 	}
 	return kr

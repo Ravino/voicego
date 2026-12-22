@@ -28,9 +28,10 @@ type DownloadOptions struct {
 }
 
 // DownloadAsset resolves a catalog asset into the download cache. It verifies
-// the pinned SHA-256 and size while streaming, writes `<sha256>.part` and
-// atomically renames it to `<sha256>`. A valid cached file is reused. It
-// returns the cache path and whether the cache was hit.
+// the pinned SHA-256 and size while streaming into a unique per-download temp
+// file, fsyncs, and atomically renames the verified bytes to `<sha256>`. A
+// valid cached file is reused. It returns the cache path and whether the cache
+// was hit.
 func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -66,13 +67,12 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	if opts.Offline {
 		return "", false, operationalf("asset %s is not present in the download cache (%s) and --offline is set", wantHash, dest)
 	}
-	// Remove a corrupt cache entry before redownloading.
+	// A corrupt regular cache entry is left in place and atomically replaced
+	// by the verified temp file below; never remove a shared path another
+	// downloader may be reading or racing to rename.
 	if fi, lerr := os.Lstat(dest); lerr == nil {
 		if fi.IsDir() {
 			return "", false, operationalf("download cache path %s is a directory", dest)
-		}
-		if rerr := os.Remove(dest); rerr != nil {
-			return "", false, wrapErr(configedit.ExitOperational, "download", rerr, "remove corrupt cached download %s", dest)
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return "", false, wrapErr(configedit.ExitOperational, "download", lerr, "stat download cache path %s", dest)
@@ -82,14 +82,14 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	if lerr != nil {
 		return "", false, validationf("asset %s URL: %v", wantHash, lerr)
 	}
-	part := dest + ".part"
-	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", false, wrapErr(configedit.ExitOperational, "download", err, "remove stale partial download")
-	}
-	out, oerr := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	// Unique per-download temp file: concurrent installers of the same hash
+	// must never share, truncate, remove or rename each other's unverified
+	// bytes. Only the verified output is published via atomic rename.
+	out, oerr := os.CreateTemp(dir, "."+wantHash+".*.part")
 	if oerr != nil {
-		return "", false, wrapErr(configedit.ExitOperational, "download", oerr, "create partial download %s", part)
+		return "", false, wrapErr(configedit.ExitOperational, "download", oerr, "create partial download in %s", dir)
 	}
+	part := out.Name()
 	cleanup := func() {
 		_ = out.Close()
 		_ = os.Remove(part)

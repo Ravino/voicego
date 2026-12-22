@@ -78,9 +78,15 @@ func lstatContainedRegular(dir, rel string) (string, os.FileInfo, error) {
 	return "", nil, validationf("path %q is invalid", rel)
 }
 
+// maxContainedReadSize bounds contained regular file reads (config
+// templates, manifests, signatures and configs). Archive entries may be
+// larger, but these metadata files are at most 1 MiB.
+const maxContainedReadSize = 1 << 20
+
 // readContainedRegular reads rel below dir only after confirming it is a
 // local path whose components are symlink-free real directories and whose
-// final component is a regular file opened with O_NOFOLLOW.
+// final component is a regular file opened with O_NOFOLLOW. Reads are bounded
+// by maxContainedReadSize.
 func readContainedRegular(dir, rel string) ([]byte, error) {
 	full, _, err := lstatContainedRegular(dir, rel)
 	if err != nil {
@@ -98,9 +104,15 @@ func readContainedRegular(dir, rel string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, validationf("path %q is not a regular file", rel)
 	}
-	data, err := io.ReadAll(f)
+	if fi.Size() > maxContainedReadSize {
+		return nil, validationf("path %q exceeds size limit %d", rel, maxContainedReadSize)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxContainedReadSize+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxContainedReadSize {
+		return nil, validationf("path %q exceeds size limit %d", rel, maxContainedReadSize)
 	}
 	return data, nil
 }

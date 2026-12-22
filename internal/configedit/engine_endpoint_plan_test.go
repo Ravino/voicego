@@ -507,3 +507,64 @@ func TestEndpointAddAndRemove(t *testing.T) {
 	f2 := newTestFixture(t)
 	wantErrContains(t, f2.planErr(Edit{Op: OpRemoveEndpoint, Name: "null", ForceDefault: "x"}), "cannot remove the last output include")
 }
+
+func TestEffectiveEnginesMatchesLoaderDropInValidation(t *testing.T) {
+	f := newTestFixture(t)
+	dir := f.paths.EngineDirs()[0]
+	testMkdir(t, dir, 0o700)
+
+	// A malformed drop-in must be reported (matching config.Load) instead of
+	// being silently skipped by the planner.
+	bad := filepath.Join(dir, "broken.toml")
+	testWrite(t, bad, []byte("not valid toml [[["), 0o600)
+	err := f.planErr(Edit{Selector: "engine.alpha.voice", Value: "fr"})
+	wantExit(t, err, ExitValidation)
+	if !strings.Contains(err.Error(), "broken.toml") {
+		t.Fatalf("malformed drop-in error does not name file: %v", err)
+	}
+	if rerr := os.Remove(bad); rerr != nil {
+		t.Fatalf("remove malformed drop-in: %v", rerr)
+	}
+
+	// A symlinked drop-in is rejected by the loader and must not be followed
+	// by the planner either.
+	target := filepath.Join(f.base, "outside-beta.toml")
+	testWrite(t, target, []byte("[[engines.engine]]\nname = \"beta\"\n"), 0o600)
+	link := filepath.Join(dir, "beta.toml")
+	if lerr := os.Symlink(target, link); lerr != nil {
+		t.Fatalf("symlink drop-in: %v", lerr)
+	}
+	err = f.planErr(Edit{Selector: "engine.alpha.voice", Value: "fr"})
+	wantExit(t, err, ExitValidation)
+	if !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink drop-in error = %v", err)
+	}
+	if rerr := os.Remove(link); rerr != nil {
+		t.Fatalf("remove symlink: %v", rerr)
+	}
+
+	// A valid drop-in still resolves, and planner root edits are observed by
+	// effectiveEngines without touching disk first.
+	betaCfg := filepath.Join(f.paths.EngineConfigDir(), "beta.toml")
+	testWrite(t, betaCfg, []byte("voice = \"de\"\n"), 0o600)
+	good := "[[engines.engine]]\nname = \"beta\"\nconfig = " + tomlspan.FormatString(betaCfg) + "\n"
+	testWrite(t, filepath.Join(dir, "beta.toml"), []byte(good), 0o600)
+	cs, perr := f.svc.Plan(t.Context(), []Edit{
+		{Selector: "engines.engine.beta.config", Value: betaCfg},
+	})
+	if perr == nil {
+		t.Fatalf("root-only selector unexpectedly accepted drop-in beta: %+v", cs)
+	}
+	cs, perr = f.svc.Plan(t.Context(), []Edit{
+		{Selector: "engine.beta.voice", Value: "fr"},
+	})
+	if perr != nil {
+		t.Fatalf("valid drop-in plan: %v", perr)
+	}
+	if len(cs.Files) != 1 || filepath.Clean(cs.Files[0].LogicalPath) != filepath.Clean(betaCfg) {
+		t.Fatalf("drop-in plan files = %+v", cs.Files)
+	}
+	if _, aerr := f.svc.Apply(t.Context(), cs, ApplyOptions{}); aerr != nil {
+		t.Fatalf("apply: %v", aerr)
+	}
+}

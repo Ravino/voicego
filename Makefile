@@ -19,6 +19,12 @@ BIN       ?= $(DESTDIR)$(PREFIX)/bin
 # Core engine metadata (not compiled into the CLI) installed for plugin lookup.
 SHAREDIR  ?= $(DESTDIR)$(PREFIX)/share/voicego
 CLI_VERSION ?= dev
+# Build-time project trust key (ed25519 public key, base64/hex/PEM). The source
+# default is an empty placeholder so an unconfigured build refuses the default
+# catalog with an actionable usage error. Release builds inject the public key
+# via -ldflags -X; never commit a private key or a real key here.
+PLUGIN_TRUST_KEY_ID  ?= voicego-project-placeholder
+PLUGIN_TRUST_KEY_B64 ?=
 
 # Real-backend build tags for the whole-tree real build of the CORE engines.
 # espeak_ng_real (libespeak-ng) is the bundled core engine. Classic espeak
@@ -710,7 +716,8 @@ install-voicegod: voicegod-real
 ## It is pure Go and links no TTS, audio or PipeWire library.
 voicego-cli:
 	CGO_ENABLED=0 $(GO) build -trimpath -pgo=off \
-		-ldflags "-s -w -X main.version=$(CLI_VERSION)" -o voicego ./cmd/voicego
+		-ldflags "-s -w -X main.version=$(CLI_VERSION) -X voicego/internal/pluginmgr.EmbeddedKeyID=$(PLUGIN_TRUST_KEY_ID) -X voicego/internal/pluginmgr.EmbeddedPublicKeyB64=$(PLUGIN_TRUST_KEY_B64)" \
+		-o voicego ./cmd/voicego
 
 ## install-voicego-cli: install the voicego CLI binary into $(BIN).
 install-voicego-cli: voicego-cli

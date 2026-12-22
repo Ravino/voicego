@@ -155,9 +155,12 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, name, file, version 
 	if !ok {
 		return nil, validationf("plugin %q was not found in the catalog", name)
 	}
-	cv, err := p.SelectVersion(key, version, m.Version)
+	target, cv, err := selectCatalogVersion(p, key, version, m.Version)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, target) {
+		return nil, validationf("catalog version %s plugin_version %s is not semver-equivalent", target, cv.PluginVersion)
 	}
 	asset, awarn, err := SelectAsset(cv, runtime.GOOS, runtime.GOARCH, m.Variant)
 	if err != nil {
@@ -191,12 +194,15 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, name, file, version 
 	if vb.Manifest.Engine != wantEngine {
 		return nil, validationf("catalog plugin %s provides engine %q but bundle declares engine %q", key, wantEngine, vb.Manifest.Engine)
 	}
-	if cv.PluginVersion != "" && !SameSemVer(cv.PluginVersion, vb.Manifest.PluginVersion) {
-		return nil, validationf("catalog version %s does not match bundle manifest version %s", cv.PluginVersion, vb.Manifest.PluginVersion)
+	if !SameSemVer(target, vb.Manifest.PluginVersion) {
+		return nil, validationf("catalog version %s does not match bundle manifest version %s", target, vb.Manifest.PluginVersion)
+	}
+	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, vb.Manifest.PluginVersion) {
+		return nil, validationf("catalog version %s plugin_version %s does not match bundle manifest version %s", target, cv.PluginVersion, vb.Manifest.PluginVersion)
 	}
 	res.Bundle = vb
 	res.Asset = asset
-	res.Version = vb.Manifest.PluginVersion
+	res.Version = target
 	res.PluginKey = key
 	res.Plugin = p
 	res.CatalogVer = cv
@@ -295,10 +301,26 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 	if req.File == "" && strings.TrimSpace(req.Name) == "" {
 		return nil, usagef("install requires a plugin name or --file PATH")
 	}
-	rb, err := m.resolveInstallBundle(ctx, req.Name, req.File, req.Version, req.AllowUnsigned)
+	var res *OperationResult
+	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
+		rb, err := m.resolveInstallBundle(ctx, req.Name, req.File, req.Version, req.AllowUnsigned)
+		if err != nil {
+			return err
+		}
+		r, err := m.installLocked(ctx, svc, req, rb, rec)
+		if err != nil {
+			return err
+		}
+		res = r
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return res, nil
+}
+
+func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult) (*OperationResult, error) {
 	vb := rb.Bundle
 	engine := vb.Manifest.Engine
 	if !validEngineName(engine) {
@@ -314,6 +336,9 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		Sources:    &rb.Resolved,
 	}
 	res.Sources.SHA256Sig = vb.SignatureKeyID
+	if rec != nil {
+		res.Recovery = append(res.Recovery, rec.Events...)
+	}
 
 	// Determine whether a root entry governs this engine before any write.
 	preState, err := LoadRootState(ctx, m.Root)
@@ -370,10 +395,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		return res, nil
 	}
 
-	err = m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
-		if rec != nil {
-			res.Recovery = append(res.Recovery, rec.Events...)
-		}
+	err = func() error {
 		// Re-check root state under lock.
 		state, err := LoadRootState(ctx, m.Root)
 		if err != nil {
@@ -673,7 +695,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		}
 		res.Reload = m.reloadIfNeeded(ctx, req.NoReload, reasons)
 		return nil
-	})
+	}()
 	if err != nil {
 		return nil, err
 	}

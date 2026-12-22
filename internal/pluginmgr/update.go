@@ -144,27 +144,12 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 	if !ok {
 		return nil, validationf("plugin %s was not found in the catalog", engine)
 	}
-	cv, err := plugin.SelectVersion(key, req.Version, m.Version)
+	target, cv, err := selectCatalogVersion(plugin, key, req.Version, m.Version)
 	if err != nil {
 		return nil, err
 	}
-	// SelectVersion returns the map value; resolve the canonical version key.
-	target := req.Version
-	if target == "" {
-		vers := plugin.CompatibleVersions(m.Version)
-		if len(vers) == 0 {
-			return nil, validationf("plugin %s has no version compatible with this voicego build", engine)
-		}
-		target = vers[0]
-		cp := plugin.Versions[target]
-		cv = &cp
-	}
-	if cv.PluginVersion != "" && !SameSemVer(cv.PluginVersion, target) {
-		// Catalog stores the version key; prefer the explicit plugin_version
-		// only if it is semver-equivalent.
-		if _, serr := ParseSemVer(cv.PluginVersion); serr == nil {
-			target = cv.PluginVersion
-		}
+	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, target) {
+		return nil, validationf("catalog version %s plugin_version %s is not semver-equivalent", target, cv.PluginVersion)
 	}
 	if _, serr := ParseSemVer(target); serr != nil {
 		return nil, validationf("catalog version %q is not valid semver", target)
@@ -266,13 +251,14 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			res.Warnings = append(res.Warnings, "using cached download for "+DescribeAssetShort(asset.SHA256))
 		}
 		var ring *KeyRing
+		var ringErr error
 		if strings.TrimSpace(plugin.PublisherKey) != "" {
-			ring, err = PublisherKeyRing(plugin.PublisherKey)
+			ring, ringErr = PublisherKeyRing(plugin.PublisherKey)
 		} else {
-			ring, err = m.localTrustRing()
+			ring, ringErr = m.localTrustRing()
 		}
-		if err != nil {
-			return err
+		if ringErr != nil {
+			return ringErr
 		}
 		vb, ierr := InspectBundle(bundlePath, ring, m.AllowUnsigned, m.Version)
 		if ierr != nil {
@@ -289,7 +275,9 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 		if !SameSemVer(vb.Manifest.PluginVersion, target) {
 			return validationf("catalog version %s does not match bundle manifest version %s", target, vb.Manifest.PluginVersion)
 		}
-		target = vb.Manifest.PluginVersion
+		if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, vb.Manifest.PluginVersion) {
+			return validationf("catalog version %s plugin_version %s does not match bundle manifest version %s", target, cv.PluginVersion, vb.Manifest.PluginVersion)
+		}
 		source := LedgerSource{URL: asset.URL, SHA256: asset.SHA256, Size: asset.Size, Repo: plugin.SourceRepo, Variant: asset.Variant}
 		res.Sources = &ResolvedSource{
 			Kind: "catalog", URL: asset.URL, SHA256: asset.SHA256, Size: asset.Size,

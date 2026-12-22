@@ -123,15 +123,19 @@ func (m *Manager) Rollback(ctx context.Context, req RollbackRequest) (*Operation
 			}
 		}
 		var template []byte
-		if rel := prevManifest.EngineDefaults.ConfigTemplate; rel != "" {
-			tb, terr := readContainedRegular(prevDir, rel)
-			if terr != nil {
-				if IsCode(terr, configedit.ExitValidation) {
-					return terr
+		// v1 manifests may omit engine_defaults entirely; rollback must not
+		// dereference a nil EngineDefaults.
+		if prevManifest.EngineDefaults != nil {
+			if rel := prevManifest.EngineDefaults.ConfigTemplate; rel != "" {
+				tb, terr := readContainedRegular(prevDir, rel)
+				if terr != nil {
+					if IsCode(terr, configedit.ExitValidation) {
+						return terr
+					}
+					return wrapErr(configedit.ExitOperational, "rollback", terr, "read config template %s", rel)
 				}
-				return wrapErr(configedit.ExitOperational, "rollback", terr, "read config template %s", rel)
+				template = tb
 			}
-			template = tb
 		}
 		var effective []byte
 		if cfgExists {

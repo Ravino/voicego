@@ -560,6 +560,43 @@ func TestContainedPathRejectsTraversalAndSymlinkEscape(t *testing.T) {
 	if data, ok, err := readRegularFileInDir(root, "missing.txt"); err != nil || ok || data != nil {
 		t.Fatalf("readRegularFileInDir(missing.txt) = (%q, %v, %v)", data, ok, err)
 	}
+	writeTestFile(t, filepath.Join(root, "big.txt"), []byte(strings.Repeat("x", maxContainedReadSize+1)), 0o644)
+	if data, ok, err := readRegularFileInDir(root, "big.txt"); err == nil || ok || data != nil {
+		t.Fatalf("readRegularFileInDir(big.txt) = (%d bytes, %v, %v), want size error", len(data), ok, err)
+	} else if !strings.Contains(err.Error(), "exceeds size limit") {
+		t.Fatalf("big.txt error = %v", err)
+	} else {
+		assertExitCode(t, err, 3)
+	}
+}
+
+func TestViewsReadRegularFileBoundsAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.txt")
+	writeTestFile(t, valid, []byte("ok"), 0o644)
+	if data, ok, err := readRegularFile(valid); err != nil || !ok || string(data) != "ok" {
+		t.Fatalf("readRegularFile(valid) = (%q, %v, %v)", data, ok, err)
+	}
+	if data, ok, err := readRegularFile(filepath.Join(dir, "missing.txt")); err != nil || ok || data != nil {
+		t.Fatalf("readRegularFile(missing) = (%q, %v, %v)", data, ok, err)
+	}
+	big := filepath.Join(dir, "big.txt")
+	writeTestFile(t, big, []byte(strings.Repeat("x", maxViewsReadSize+1)), 0o644)
+	if data, ok, err := readRegularFile(big); err == nil || ok || data != nil || !strings.Contains(err.Error(), "exceeds size limit") {
+		t.Fatalf("readRegularFile(big) = (%d bytes, %v, %v), want size error", len(data), ok, err)
+	} else {
+		assertExitCode(t, err, 5)
+	}
+	link := filepath.Join(dir, "link.txt")
+	requireNoError(t, os.Symlink(valid, link), "create symlink")
+	if data, ok, err := readRegularFile(link); err == nil || ok || data != nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("readRegularFile(symlink) = (%q, %v, %v), want symlink error", data, ok, err)
+	} else {
+		assertExitCode(t, err, 5)
+	}
+	if data, ok, err := readRegularFile(dir); err == nil || ok || data != nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("readRegularFile(dir) = (%q, %v, %v), want regular-file error", data, ok, err)
+	}
 }
 
 func TestViewsManifestPathContainment(t *testing.T) {

@@ -165,6 +165,15 @@ func DefaultHTTPClient() *http.Client {
 			if len(via) >= MaxIndexRedirects {
 				return fmt.Errorf("too many redirects (limit %d)", MaxIndexRedirects)
 			}
+			// A fetch that started over HTTPS must never redirect to plain HTTP
+			// (including loopback HTTP). Loopback HTTP sources (tests and local
+			// mirrors) may keep redirecting within the loopback/HTTPS policy.
+			if len(via) > 0 && via[0] != nil && strings.EqualFold(via[0].URL.Scheme, "https") {
+				if err := validateFetchURL(req.URL.String(), false); err != nil {
+					return fmt.Errorf("refusing redirect from HTTPS: %v", err)
+				}
+				return nil
+			}
 			return validateFetchURL(req.URL.String(), true)
 		},
 	}
@@ -191,7 +200,7 @@ func validateFetchURL(raw string, allowLoopbackHTTP bool) error {
 		}
 		return fmt.Errorf("insecure HTTP URL %q is only allowed for loopback test hosts", raw)
 	case "file":
-		return nil
+		return fmt.Errorf("local file URL %q is not allowed for remote fetches", raw)
 	default:
 		return fmt.Errorf("unsupported URL scheme %q in %q", u.Scheme, raw)
 	}
@@ -236,7 +245,7 @@ func (o IndexOptions) trustRing(src CatalogSource) (*KeyRing, error) {
 	}
 	ring := DefaultKeyRing()
 	if ring.Len() == 0 && !o.AllowUnsigned {
-		return nil, usagef("no embedded project trust key is configured in this build for the default catalog; pass --trust-key FILE, set VOICEGO_PLUGIN_TRUST_KEYS, or use --allow-unsigned")
+		return nil, usagef("no project trust key is embedded in this build for the default catalog; pass --trust-key FILE, set VOICEGO_PLUGIN_TRUST_KEYS or VOICEGO_PLUGIN_INDEX_KEY, use --allow-unsigned, or install a release build")
 	}
 	return ring, nil
 }
@@ -269,7 +278,7 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 	sigPath := cachePath + ".sig"
 
 	if opts.Offline {
-		res, err := loadCachedIndex(cachePath, sigPath, ring, opts.AllowUnsigned)
+		res, err := loadCachedIndex(cachePath, sigPath, ring, opts.AllowUnsigned, src.Local)
 		if err != nil {
 			return nil, err
 		}
@@ -279,13 +288,13 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 
 	data, sig, fetchErr := fetchCatalog(ctx, client, src)
 	if fetchErr != nil {
-		if cached, cerr := loadCachedIndex(cachePath, sigPath, ring, opts.AllowUnsigned); cerr == nil {
+		if cached, cerr := loadCachedIndex(cachePath, sigPath, ring, opts.AllowUnsigned, src.Local); cerr == nil {
 			cached.Warnings = append(cached.Warnings, fmt.Sprintf("catalog fetch failed (%v); using cached catalog", fetchErr))
 			return cached, nil
 		}
 		return nil, wrapErr(configedit.ExitOperational, "catalog", fetchErr, "fetch catalog %s", src.URL)
 	}
-	cat, keyID, unsigned, warnings, verr := verifyAndParseCatalog(data, sig, ring, opts.AllowUnsigned)
+	cat, keyID, unsigned, warnings, verr := verifyAndParseCatalog(data, sig, ring, opts.AllowUnsigned, src.Local)
 	if verr != nil {
 		return nil, verr
 	}
@@ -411,7 +420,7 @@ func readOptionalBoundedFile(p string, maxBytes int64) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-func loadCachedIndex(cachePath, sigPath string, ring *KeyRing, allowUnsigned bool) (*IndexResult, error) {
+func loadCachedIndex(cachePath, sigPath string, ring *KeyRing, allowUnsigned, allowLocalAssets bool) (*IndexResult, error) {
 	data, err := readBoundedFile(cachePath, MaxCatalogBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -423,7 +432,7 @@ func loadCachedIndex(cachePath, sigPath string, ring *KeyRing, allowUnsigned boo
 	if err != nil {
 		return nil, wrapErr(configedit.ExitOperational, "catalog", err, "read cached catalog signature")
 	}
-	cat, keyID, unsigned, warnings, verr := verifyAndParseCatalog(data, sig, ring, allowUnsigned)
+	cat, keyID, unsigned, warnings, verr := verifyAndParseCatalog(data, sig, ring, allowUnsigned, allowLocalAssets)
 	if verr != nil {
 		return nil, verr
 	}
@@ -438,7 +447,7 @@ func loadCachedIndex(cachePath, sigPath string, ring *KeyRing, allowUnsigned boo
 	}, nil
 }
 
-func verifyAndParseCatalog(data, sig []byte, ring *KeyRing, allowUnsigned bool) (*Catalog, string, bool, []string, error) {
+func verifyAndParseCatalog(data, sig []byte, ring *KeyRing, allowUnsigned, allowLocalAssets bool) (*Catalog, string, bool, []string, error) {
 	var warnings []string
 	keyID := ""
 	unsigned := false
@@ -458,7 +467,7 @@ func verifyAndParseCatalog(data, sig []byte, ring *KeyRing, allowUnsigned bool) 
 		}
 		keyID = id
 	}
-	cat, err := ParseCatalog(data)
+	cat, err := parseCatalog(data, allowLocalAssets)
 	if err != nil {
 		return nil, "", false, nil, err
 	}
@@ -531,8 +540,14 @@ func syncDir(dir string) error {
 	return f.Sync()
 }
 
-// ParseCatalog decodes and validates catalog schema 1.
+// ParseCatalog decodes and validates catalog schema 1 under the remote
+// catalog policy (HTTPS or loopback HTTP assets; local file assets are
+// rejected). Local indexes loaded through LoadIndex allow file:// assets.
 func ParseCatalog(data []byte) (*Catalog, error) {
+	return parseCatalog(data, false)
+}
+
+func parseCatalog(data []byte, allowLocalAssets bool) (*Catalog, error) {
 	if len(data) == 0 {
 		return nil, validationf("catalog is empty")
 	}
@@ -561,8 +576,13 @@ func ParseCatalog(data []byte) (*Catalog, error) {
 		if p.Engine != "" && p.Engine != key {
 			return nil, validationf("catalog plugin %q engine field %q does not match its key", key, p.Engine)
 		}
-		if _, err := parsePublicKeyString(p.PublisherKey); err != nil {
-			return nil, validationf("catalog plugin %q publisher_key: %v", key, err)
+		// publisher_key is optional: when present it must be a valid ed25519
+		// public key and governs bundle verification; when absent the bundle is
+		// verified under the local trust ring.
+		if strings.TrimSpace(p.PublisherKey) != "" {
+			if _, err := parsePublicKeyString(p.PublisherKey); err != nil {
+				return nil, validationf("catalog plugin %q publisher_key: %v", key, err)
+			}
 		}
 		if len(p.Versions) == 0 {
 			return nil, validationf("catalog plugin %q has no versions", key)
@@ -571,10 +591,15 @@ func ParseCatalog(data []byte) (*Catalog, error) {
 			if _, err := ParseSemVer(vstr); err != nil {
 				return nil, validationf("catalog plugin %q version key %q: %v", key, vstr, err)
 			}
-			if v.PluginVersion != "" && v.PluginVersion != vstr {
-				if _, err := ParseSemVer(v.PluginVersion); err != nil {
-					return nil, validationf("catalog plugin %q version %q plugin_version %q: %v", key, vstr, v.PluginVersion, err)
-				}
+			pv := strings.TrimSpace(v.PluginVersion)
+			if pv == "" {
+				return nil, validationf("catalog plugin %q version %q is missing plugin_version", key, vstr)
+			}
+			if _, err := ParseSemVer(pv); err != nil {
+				return nil, validationf("catalog plugin %q version %q plugin_version %q: %v", key, vstr, pv, err)
+			}
+			if !SameSemVer(vstr, pv) {
+				return nil, validationf("catalog plugin %q version %q plugin_version %q is not semver-equivalent", key, vstr, pv)
 			}
 			if v.EngineProtocol != nil && v.EngineProtocol.Major != ManifestHostMajor {
 				// Incompatible entries remain in the catalog and are filtered
@@ -601,7 +626,7 @@ func ParseCatalog(data []byte) (*Catalog, error) {
 					return nil, validationf("catalog plugin %q version %q has duplicate asset %s", key, vstr, avKey)
 				}
 				seenAssets[avKey] = true
-				if err := validateFetchURL(a.URL, true); err != nil {
+				if err := validateCatalogAssetURL(a.URL, allowLocalAssets); err != nil {
 					return nil, validationf("catalog plugin %q version %q asset %s: %v", key, vstr, avKey, err)
 				}
 				rawHash, err := hex.DecodeString(a.SHA256)
@@ -713,6 +738,26 @@ func (p *CatalogPlugin) SelectVersion(pluginKey, requested, hostVersion string) 
 	return &v, nil
 }
 
+// selectCatalogVersion resolves the canonical catalog version key together
+// with its value for an install/update request.
+func selectCatalogVersion(p *CatalogPlugin, pluginKey, requested, hostVersion string) (string, *CatalogVersion, error) {
+	cv, err := p.SelectVersion(pluginKey, requested, hostVersion)
+	if err != nil {
+		return "", nil, err
+	}
+	target := requested
+	if target == "" {
+		vers := p.CompatibleVersions(hostVersion)
+		if len(vers) == 0 {
+			return "", nil, validationf("plugin %s has no version compatible with this voicego build", pluginKey)
+		}
+		target = vers[0]
+		cp := p.Versions[target]
+		cv = &cp
+	}
+	return target, cv, nil
+}
+
 // SelectAsset chooses the best artifact for goos/goarch. An explicit variant
 // overrides the default bundled > distro > native > other preference.
 func SelectAsset(v *CatalogVersion, goos, goarch, variantOverride string) (*CatalogAsset, []string, error) {
@@ -818,11 +863,42 @@ func (c *Catalog) Search(query string) []string {
 	return out
 }
 
+// validateLocalFileURL validates an absolute file:// URL without host, query
+// or fragment. Local file assets are accepted only for explicitly local
+// catalog indexes.
+func validateLocalFileURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid file URL %q: %v", raw, err)
+	}
+	if !strings.EqualFold(u.Scheme, "file") || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("file URL %q must be file:///absolute/path without host, query or fragment", raw)
+	}
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") || strings.ContainsRune(u.Path, 0) {
+		return fmt.Errorf("file URL %q must name an absolute path", raw)
+	}
+	return nil
+}
+
+func validateCatalogAssetURL(raw string, allowLocal bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		if !allowLocal {
+			return fmt.Errorf("local file URL %q is only allowed in a local catalog index", raw)
+		}
+		return validateLocalFileURL(raw)
+	}
+	return validateFetchURL(trimmed, true)
+}
+
 // CatalogAssetURL maps a local path asset URL to a filesystem path when
 // applicable.
 func CatalogAssetURL(a CatalogAsset) (localPath string, isLocal bool, err error) {
 	raw := a.URL
-	if strings.HasPrefix(raw, "file://") {
+	if strings.HasPrefix(strings.ToLower(raw), "file:") {
+		if perr := validateLocalFileURL(raw); perr != nil {
+			return "", false, perr
+		}
 		u, perr := url.Parse(raw)
 		if perr != nil {
 			return "", false, perr

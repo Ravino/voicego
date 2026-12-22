@@ -1,6 +1,8 @@
 package pluginmgr
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"voicego/internal/configedit"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/pluginmgr/archive"
 )
@@ -291,6 +294,9 @@ func TestLocalTrustRingMergesSources(t *testing.T) {
 }
 
 func TestDefaultKeyRingEmptyPlaceholder(t *testing.T) {
+	origID, origKey := EmbeddedKeyID, EmbeddedPublicKeyB64
+	t.Cleanup(func() { EmbeddedKeyID, EmbeddedPublicKeyB64 = origID, origKey })
+	EmbeddedKeyID, EmbeddedPublicKeyB64 = "voicego-project-placeholder", ""
 	ring := DefaultKeyRing()
 	if ring.Len() != 0 {
 		t.Fatalf("embedded placeholder ring len = %d, want 0", ring.Len())
@@ -298,8 +304,40 @@ func TestDefaultKeyRingEmptyPlaceholder(t *testing.T) {
 	if EmbeddedPublicKeyB64 != "" {
 		t.Fatalf("placeholder embedded key unexpectedly set")
 	}
-	if _, ok := embeddedProjectKeys[EmbeddedKeyID]; ok {
+	if _, ok := embeddedProjectKeys()[EmbeddedKeyID]; ok {
 		t.Fatalf("placeholder key id should not be present in map")
+	}
+}
+
+func TestEmbeddedProjectKeyInjection(t *testing.T) {
+	_, _, pub, pubB64 := newTestKey(t)
+	origID, origKey := EmbeddedKeyID, EmbeddedPublicKeyB64
+	t.Cleanup(func() { EmbeddedKeyID, EmbeddedPublicKeyB64 = origID, origKey })
+
+	EmbeddedKeyID, EmbeddedPublicKeyB64 = "voicego-project-test", pubB64
+	ring := DefaultKeyRing()
+	if ring.Len() != 1 {
+		t.Fatalf("injected ring len = %d, want 1", ring.Len())
+	}
+	got, ok := ring.keys["voicego-project-test"]
+	if !ok || !bytes.Equal(got, pub) {
+		t.Fatalf("injected key missing or wrong: ok=%v", ok)
+	}
+	// Invalid injected key fails closed instead of installing a bogus key.
+	EmbeddedPublicKeyB64 = "not-a-key"
+	if n := DefaultKeyRing().Len(); n != 0 {
+		t.Fatalf("invalid injected key ring len = %d, want 0", n)
+	}
+	// Default catalog resolution without a key is a clear usage error (exit 2).
+	EmbeddedPublicKeyB64 = ""
+	if DefaultKeyRing().Len() != 0 {
+		t.Fatal("empty placeholder produced trust keys")
+	}
+	opts := IndexOptions{Getenv: func(string) string { return "" }, CacheDir: t.TempDir()}
+	_, err := LoadIndex(context.Background(), opts)
+	assertExitCode(t, err, configedit.ExitUsage)
+	if !strings.Contains(err.Error(), "trust key") || !strings.Contains(err.Error(), "release build") {
+		t.Fatalf("missing-key error is not actionable: %v", err)
 	}
 }
 

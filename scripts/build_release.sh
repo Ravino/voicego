@@ -79,6 +79,16 @@
 #                              build (ALLOW_MISSING_ENGINES=0) requires a
 #                              clean tree and uses deterministic
 #                              `git archive HEAD`.
+#   PLUGIN_TRUST_KEY_ID        key_id for the optional embedded project
+#                              ed25519 public key (default
+#                              voicego-project-placeholder)
+#   PLUGIN_TRUST_KEY_B64       optional embedded project ed25519 public key
+#                              (base64 or hex, single token, public key only).
+#                              When unset/empty the CLI embeds no project key
+#                              and refuses the default catalog with an
+#                              actionable error unless an explicit trust key or
+#                              --allow-unsigned is given. Never pass private
+#                              key material.
 #   RELEASE_ROOT               output/stage parent (default build/release)
 #   GO                         go command (default go)
 #   SKIP_PACKAGING             1 = build stage only (no tarball/.deb)
@@ -275,8 +285,24 @@ GO_BUILD_COMMON=(-trimpath -ldflags "${LDFLAGS_STR}")
 # voicego-plugin has no version symbol; CGO is disabled (pure Go CLI).
 PLUGIN_LDFLAGS_STR="-s -w"
 GO_BUILD_PLUGIN=(-trimpath -ldflags "${PLUGIN_LDFLAGS_STR}")
-# voicego control CLI: static pure Go, version stamped into main.version.
-CLI_LDFLAGS_STR="-s -w -X main.version=${VERSION}"
+# voicego control CLI: static pure Go, version stamped into main.version and
+# optional project trust public key injected via -ldflags -X. Public key only;
+# an empty key leaves the placeholder (no embedded trust keys).
+PLUGIN_TRUST_KEY_ID="${PLUGIN_TRUST_KEY_ID:-voicego-project-placeholder}"
+PLUGIN_TRUST_KEY_B64="${PLUGIN_TRUST_KEY_B64:-}"
+case "${PLUGIN_TRUST_KEY_ID}" in
+    *[[:space:]]*)
+        echo "FATAL: PLUGIN_TRUST_KEY_ID must be a single token without whitespace" >&2
+        exit 2
+        ;;
+esac
+case "${PLUGIN_TRUST_KEY_B64}" in
+    *[[:space:]]*)
+        echo "FATAL: PLUGIN_TRUST_KEY_B64 must be a single base64/hex token without whitespace (public key only)" >&2
+        exit 2
+        ;;
+esac
+CLI_LDFLAGS_STR="-s -w -X main.version=${VERSION} -X voicego/internal/pluginmgr.EmbeddedKeyID=${PLUGIN_TRUST_KEY_ID} -X voicego/internal/pluginmgr.EmbeddedPublicKeyB64=${PLUGIN_TRUST_KEY_B64}"
 GO_BUILD_CLI=(-trimpath -ldflags "${CLI_LDFLAGS_STR}")
 
 rm -rf "${STAGE_DIR}"

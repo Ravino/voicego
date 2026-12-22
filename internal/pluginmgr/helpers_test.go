@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -605,6 +606,24 @@ func (e *testEnv) simpleCatalog(engine, version, bundlePath string) *Catalog {
 		SourceRepo:   "https://example.test/repo",
 		Versions:     map[string]string{version: bundlePath},
 	})
+}
+
+// useRemoteCatalogAssets rewrites fixture file:// asset URLs to HTTPS so a
+// catalog exercises the remote catalog policy when served over HTTP(S).
+func useRemoteCatalogAssets(cat *Catalog) *Catalog {
+	for key, p := range cat.Plugins {
+		for ver, v := range p.Versions {
+			for i := range v.Assets {
+				if strings.HasPrefix(strings.ToLower(v.Assets[i].URL), "file:") {
+					base := filepath.Base(strings.TrimPrefix(v.Assets[i].URL, "file://"))
+					v.Assets[i].URL = "https://example.test/assets/" + base
+				}
+			}
+			p.Versions[ver] = v
+		}
+		cat.Plugins[key] = p
+	}
+	return cat
 }
 
 func testManifest(engine, version string) *Manifest {

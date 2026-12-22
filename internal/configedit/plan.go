@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"voicego/internal/config"
 	"voicego/internal/config/schema"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/tomlspan"
@@ -722,71 +723,49 @@ func matchNamePrefix(segments []string, names []string) (string, int, bool) {
 	return bestName, bestConsumed, bestConsumed > 0
 }
 
+// candidateOverlay builds the loader overlay for files touched by the
+// current plan (and any draft base overlay) so planning observes the same
+// effective configuration the loader will use after apply.
+func (p *planner) candidateOverlay() map[string][]byte {
+	ov := make(map[string][]byte, len(p.baseOverlay)+len(p.files))
+	for k, v := range p.baseOverlay {
+		ov[k] = cloneBytes(v)
+	}
+	for res, st := range p.files {
+		if st.deleted {
+			delete(ov, res)
+			delete(ov, st.logical)
+			continue
+		}
+		if !st.touched && bytes.Equal(st.data, st.origData) {
+			continue
+		}
+		ov[st.logical] = cloneBytes(st.data)
+		if res != "" {
+			ov[res] = cloneBytes(st.data)
+		}
+	}
+	return ov
+}
+
+// effectiveEngines returns the effective engine set (root plus engines.d
+// drop-ins) from the same loader the daemon uses, including planner edits and
+// drop-in validation. Malformed, unsafe (symlink/non-regular/world-writable or
+// oversized) drop-ins fail here with ExitValidation instead of being silently
+// skipped and diverging from what apply/load will see.
 func (p *planner) effectiveEngines() ([]engineRecord, error) {
-	rootSt, err := p.rootState()
+	loaded, err := config.LoadWithOverlay(p.ctx, p.s.RootPath, config.Overlay(p.candidateOverlay()))
 	if err != nil {
-		return nil, err
-	}
-	_, rootMap, err := decodeTarget(rootSt)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := engineEntriesFromMap(rootMap)
-	if err != nil {
-		return nil, errf(ExitValidation, "plan", "root engines: %v", err)
+		return nil, &Error{Code: ExitValidation, Op: "plan", Msg: err.Error(), Err: err, Paths: []string{p.s.RootPath}}
 	}
 	seen := make(map[string]bool)
 	var out []engineRecord
-	for _, ent := range entries {
-		name, _ := ent["name"].(string)
-		if name == "" || seen[name] {
+	for _, ent := range loaded.Root.Engines.Engine {
+		if ent.Name == "" || seen[ent.Name] {
 			continue
 		}
-		cfg, _ := ent["config"].(string)
-		seen[name] = true
-		out = append(out, engineRecord{Name: name, Config: os.ExpandEnv(cfg), Root: true})
-	}
-	dirs := p.s.paths().DropInDirs(p.s.RootPath)
-	for _, dir := range dirs {
-		des, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		var names []string
-		for _, de := range des {
-			if de.IsDir() || !strings.HasSuffix(de.Name(), ".toml") {
-				continue
-			}
-			names = append(names, de.Name())
-		}
-		sort.Strings(names)
-		for _, fn := range names {
-			full := filepath.Join(dir, fn)
-			data, rerr := os.ReadFile(full)
-			if rerr != nil {
-				continue
-			}
-			m, derr := tomlspan.DecodeMap(data)
-			if derr != nil {
-				continue
-			}
-			ents, eerr := engineEntriesFromMap(m)
-			if eerr != nil {
-				continue
-			}
-			for _, ent := range ents {
-				name, _ := ent["name"].(string)
-				if name == "" || seen[name] {
-					continue
-				}
-				if name != strings.TrimSuffix(fn, ".toml") {
-					continue
-				}
-				cfg, _ := ent["config"].(string)
-				seen[name] = true
-				out = append(out, engineRecord{Name: name, Config: os.ExpandEnv(cfg), Root: false})
-			}
-		}
+		seen[ent.Name] = true
+		out = append(out, engineRecord{Name: ent.Name, Config: os.ExpandEnv(ent.Config), Root: !ent.DropIn})
 	}
 	return out, nil
 }

@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"voicego/internal/ctlrt"
 	enginehost "voicego/internal/plugin"
@@ -414,23 +416,42 @@ func readDropInState(m *Manager, engine string, l *Ledger, rootState *RootConfig
 	return ci
 }
 
+// maxViewsReadSize bounds drop-in/config/manifest reads in views.
+const maxViewsReadSize = 1 << 20
+
 func readRegularFile(path string) ([]byte, bool, error) {
 	if path == "" {
 		return nil, false, nil
 	}
-	fi, err := os.Lstat(path)
+	// Open once with O_NOFOLLOW and validate/read via the same descriptor to
+	// avoid a Lstat->ReadFile TOCTOU window.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, false, conflictf("%s is not a regular file", path)
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
 		return nil, false, err
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, false, conflictf("%s is not a regular file", path)
 	}
-	data, err := os.ReadFile(path)
+	if fi.Size() > maxViewsReadSize {
+		return nil, false, conflictf("%s exceeds size limit %d", path, maxViewsReadSize)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxViewsReadSize+1))
 	if err != nil {
 		return nil, false, err
+	}
+	if len(data) > maxViewsReadSize {
+		return nil, false, conflictf("%s exceeds size limit %d", path, maxViewsReadSize)
 	}
 	return data, true, nil
 }

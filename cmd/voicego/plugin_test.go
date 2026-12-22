@@ -723,6 +723,14 @@ func TestPluginCLIUsageAndPolicy(t *testing.T) {
 	if code != 2 || !strings.Contains(errOut, "--version requires a single") {
 		t.Fatalf("update multi version = code %d err %q", code, errOut)
 	}
+	code, _, errOut = e.run("update", "--all", "--version", "1.0.0")
+	if code != 2 || !strings.Contains(errOut, "--version requires a single") {
+		t.Fatalf("update all version = code %d err %q", code, errOut)
+	}
+	code, _, errOut = e.run("update", "--all", "--version", "notsemver")
+	if code != 2 || !strings.Contains(errOut, "--version requires a single") {
+		t.Fatalf("update all invalid version = code %d err %q", code, errOut)
+	}
 	code, _, errOut = e.run("install", "beta", "--wait", "0s")
 	if code != 2 || !strings.Contains(errOut, "--wait duration must be positive") {
 		t.Fatalf("wait zero = code %d err %q", code, errOut)

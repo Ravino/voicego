@@ -813,7 +813,7 @@ func (c *pluginCLI) cmdUpdate(args []string) int {
 	if !p.bool("all") && len(names) == 0 {
 		return c.reportError(pluginUsagef("usage: voicego plugin update [<name>...] [--all] [--check]"))
 	}
-	if len(names) > 1 && p.has("version") {
+	if p.has("version") && (p.bool("all") || len(names) > 1) {
 		return c.reportError(pluginUsagef("--version requires a single plugin name"))
 	}
 	m, err := c.manager(p)

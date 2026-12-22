@@ -24,6 +24,11 @@
 #
 # Build/probe steps:
 #   - Go 1.26.12 (keep in sync with go.mod toolchain);
+#   - optional repository variables VOICEGO_PLUGIN_TRUST_KEY_ID and
+#     VOICEGO_PLUGIN_TRUST_KEY_B64 inject the default-catalog ed25519 project
+#     PUBLIC key into the voicego CLI via -ldflags -X. Leave unset (or empty)
+#     to ship the placeholder with no embedded trust keys; never store private
+#     key material in repository variables;
 #   - native prerequisites: pkg-config, libespeak-ng-dev,
 #     libasound2-dev, libjack-jackd2-dev, libsamplerate0-dev,
 #     libpipewire-0.3-dev (headers for the pipewire_real sink; dlopened, not
@@ -207,6 +212,8 @@ jobs:
           VERSION: ${{ steps.rel.outputs.version }}
           PGO: ${{ steps.rel.outputs.pgo }}
           ALLOW_MISSING_ENGINES: "0"
+          PLUGIN_TRUST_KEY_ID: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_ID }}
+          PLUGIN_TRUST_KEY_B64: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_B64 }}
         run: |
           set -euo pipefail
           ARCH=amd64 GOAMD64=v1 UPX=1 scripts/build_release.sh

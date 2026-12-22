@@ -1,6 +1,7 @@
 package pluginmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -8,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,7 +182,7 @@ func TestLoadIndexCustomSourceTrustViaEnv(t *testing.T) {
 func TestLoadIndexHTTPLoopbackAndFallback(t *testing.T) {
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
-	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	cat := useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle))
 	_, data, sig := e.catalog(cat, true)
 	var fail atomic.Bool
 	var redirects atomic.Int32
@@ -245,7 +248,7 @@ func TestLoadIndexGracefulMissingSigOnHTTP(t *testing.T) {
 	// unsigned unless --allow-unsigned; 404 for the sig is not an HTTP error.
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
-	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	cat := useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle))
 	_, data, _ := e.catalog(cat, false)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/plugin-index.json" {
@@ -284,6 +287,22 @@ func TestDefaultHTTPClientHardening(t *testing.T) {
 	if err := c.CheckRedirect(req, make([]*http.Request, MaxIndexRedirects)); err == nil {
 		t.Fatal("redirect cap not enforced")
 	}
+	viaHTTPS, _ := http.NewRequest(http.MethodGet, "https://example.test/index.json", nil)
+	httpsNext, _ := http.NewRequest(http.MethodGet, "https://cdn.example.test/index.json", nil)
+	if err := c.CheckRedirect(httpsNext, []*http.Request{viaHTTPS}); err != nil {
+		t.Fatalf("HTTPS->HTTPS redirect rejected: %v", err)
+	}
+	for _, target := range []string{"http://127.0.0.1:8080/index.json", "http://localhost:8080/index.json", "http://example.com/index.json"} {
+		next, _ := http.NewRequest(http.MethodGet, target, nil)
+		if err := c.CheckRedirect(next, []*http.Request{viaHTTPS}); err == nil {
+			t.Fatalf("HTTPS->%s downgrade accepted", target)
+		}
+	}
+	viaLoopback, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/index.json", nil)
+	loopbackNext, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/next.json", nil)
+	if err := c.CheckRedirect(loopbackNext, []*http.Request{viaLoopback}); err != nil {
+		t.Fatalf("loopback HTTP->loopback HTTP redirect rejected: %v", err)
+	}
 	tr, ok := c.Transport.(*http.Transport)
 	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < 0x0304 {
 		t.Fatal("TLS 1.3 minimum not configured")
@@ -293,7 +312,7 @@ func TestDefaultHTTPClientHardening(t *testing.T) {
 func TestParseCatalogValidation(t *testing.T) {
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
-	base := func() *Catalog { return e.simpleCatalog("alpha", "1.0.0", bundle) }
+	base := func() *Catalog { return useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle)) }
 
 	mutations := map[string]func(*Catalog){
 		"empty plugins":   func(c *Catalog) { c.Plugins = map[string]CatalogPlugin{} },
@@ -301,7 +320,6 @@ func TestParseCatalogValidation(t *testing.T) {
 		"bad key":         func(c *Catalog) { c.Plugins["../x"] = c.Plugins["alpha"] },
 		"engine mismatch": func(c *Catalog) { p := c.Plugins["alpha"]; p.Engine = "beta"; c.Plugins["alpha"] = p },
 		"bad publisher":   func(c *Catalog) { p := c.Plugins["alpha"]; p.PublisherKey = "nope"; c.Plugins["alpha"] = p },
-		"empty publisher": func(c *Catalog) { p := c.Plugins["alpha"]; p.PublisherKey = ""; c.Plugins["alpha"] = p },
 		"no versions":     func(c *Catalog) { p := c.Plugins["alpha"]; p.Versions = nil; c.Plugins["alpha"] = p },
 		"bad version key": func(c *Catalog) {
 			p := c.Plugins["alpha"]
@@ -333,6 +351,34 @@ func TestParseCatalogValidation(t *testing.T) {
 			p := c.Plugins["alpha"]
 			v := p.Versions["1.0.0"]
 			v.Assets[0].URL = "http://example.com/x.tar.gz"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"file asset in remote catalog": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.Assets[0].URL = "file:///tmp/x.tar.gz"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"missing plugin_version": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.PluginVersion = ""
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"invalid plugin_version": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.PluginVersion = "v1"
+			p.Versions["1.0.0"] = v
+			c.Plugins["alpha"] = p
+		},
+		"mismatched plugin_version": func(c *Catalog) {
+			p := c.Plugins["alpha"]
+			v := p.Versions["1.0.0"]
+			v.PluginVersion = "9.9.9"
 			p.Versions["1.0.0"] = v
 			c.Plugins["alpha"] = p
 		},
@@ -389,6 +435,60 @@ func TestParseCatalogValidation(t *testing.T) {
 	}
 	if _, err := ParseCatalog(data); err != nil {
 		t.Fatalf("valid catalog rejected: %v", err)
+	}
+	// publisher_key is optional: a catalog entry without one is valid and is
+	// verified under the local trust ring at install/update time.
+	noPublisher := base()
+	p := noPublisher.Plugins["alpha"]
+	p.PublisherKey = ""
+	noPublisher.Plugins["alpha"] = p
+	npData, err := json.Marshal(noPublisher)
+	requireNoError(t, err, "marshal no-publisher catalog")
+	if _, err := ParseCatalog(npData); err != nil {
+		t.Fatalf("catalog without publisher_key rejected: %v", err)
+	}
+	// Build metadata differences are semver-equivalent.
+	buildMeta := base()
+	p = buildMeta.Plugins["alpha"]
+	v := p.Versions["1.0.0"]
+	v.PluginVersion = "1.0.0+build.7"
+	p.Versions["1.0.0"] = v
+	buildMeta.Plugins["alpha"] = p
+	bmData, err := json.Marshal(buildMeta)
+	requireNoError(t, err, "marshal build metadata catalog")
+	if _, err := ParseCatalog(bmData); err != nil {
+		t.Fatalf("semver-equivalent plugin_version rejected: %v", err)
+	}
+	// Local catalog indexes may reference local file assets; standalone/remote
+	// parsing rejects them.
+	localCat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	localData, err := json.Marshal(localCat)
+	requireNoError(t, err, "marshal local catalog")
+	if _, err := ParseCatalog(localData); err == nil {
+		t.Fatal("ParseCatalog accepted file:// asset in strict remote mode")
+	}
+	if _, err := parseCatalog(localData, true); err != nil {
+		t.Fatalf("local catalog with file:// asset rejected: %v", err)
+	}
+	for name, rawURL := range map[string]string{
+		"host":       "file://localhost/tmp/x.tar.gz",
+		"relative":   "file:relative/x.tar.gz",
+		"with query": "file:///tmp/x.tar.gz?x=1",
+		"with frag":  "file:///tmp/x.tar.gz#x",
+		"empty path": "file://",
+	} {
+		badCat := e.simpleCatalog("alpha", "1.0.0", bundle)
+		p := badCat.Plugins["alpha"]
+		v := p.Versions["1.0.0"]
+		v.Assets[0].URL = rawURL
+		p.Versions["1.0.0"] = v
+		badCat.Plugins["alpha"] = p
+		badData, err := json.Marshal(badCat)
+		requireNoError(t, err, "marshal bad local URL")
+		if _, err := parseCatalog(badData, true); err == nil {
+			t.Fatalf("bad local file URL %q accepted", rawURL)
+		}
+		_ = name
 	}
 }
 
@@ -483,6 +583,12 @@ func TestCatalogSelectionHelpers(t *testing.T) {
 	if err := ValidateAssetURL("http://example.com/x.tar.gz"); err == nil {
 		t.Fatal("non-loopback http accepted")
 	}
+	if err := ValidateAssetURL("file:///abs/path.tar.gz"); err == nil {
+		t.Fatal("file URL accepted as remote asset URL")
+	}
+	if _, _, err := CatalogAssetURL(CatalogAsset{URL: "file://localhost/abs/path.tar.gz"}); err == nil {
+		t.Fatal("file URL with host accepted")
+	}
 	if runtime.GOOS == "" {
 		t.Fatal("unreachable")
 	}
@@ -544,8 +650,15 @@ func TestDownloadAssetLocalAndCache(t *testing.T) {
 	bad.SHA256 = strings.Repeat("b", 64)
 	_, _, err = DownloadAsset(context.Background(), bad, DownloadOptions{Dir: dir})
 	assertExitCode(t, err, configedit.ExitValidation)
-	if _, err := os.Lstat(filepath.Join(dir, bad.SHA256+".part")); err == nil {
-		t.Fatal("partial file left behind")
+	entries, rerr := os.ReadDir(dir)
+	requireNoError(t, rerr, "read download cache dir")
+	for _, ent := range entries {
+		if ent.Name() == bad.SHA256 {
+			t.Fatal("bad file activated in cache")
+		}
+		if strings.HasSuffix(ent.Name(), ".part") || strings.HasPrefix(ent.Name(), ".voicego") {
+			t.Fatalf("partial/temp file left behind: %s", ent.Name())
+		}
 	}
 	if _, err := os.Lstat(filepath.Join(dir, bad.SHA256)); err == nil {
 		t.Fatal("bad file activated in cache")
@@ -608,11 +721,107 @@ func TestDownloadAssetHTTP(t *testing.T) {
 	}
 }
 
+func TestDownloadAssetConcurrentSameHashIsolation(t *testing.T) {
+	// Regression: concurrent downloads of the same pinned hash must use unique
+	// temp files and only rename verified bytes into the shared cache entry.
+	// Bad sources must never be able to publish their unverified bytes.
+	good := bytes.Repeat([]byte("good-data-"), 8192)
+	bad := bytes.Repeat([]byte("BAD!-data-"), 8192)
+	if len(good) != len(bad) {
+		t.Fatal("test fixtures must have equal length")
+	}
+	goodHash := sha256HexBytes(good)
+	const workers = 8
+	for round := 0; round < 3; round++ {
+		dir := filepath.Join(t.TempDir(), "downloads")
+		var arrived atomic.Int32
+		var releaseOnce sync.Once
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if arrived.Add(1) >= workers {
+				releaseOnce.Do(func() { close(release) })
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			body := good
+			if r.URL.Path == "/bad" {
+				body = bad
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			for off := 0; off < len(body); off += 4096 {
+				end := off + 4096
+				if end > len(body) {
+					end = len(body)
+				}
+				if _, err := w.Write(body[off:end]); err != nil {
+					return
+				}
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				select {
+				case <-time.After(200 * time.Microsecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}))
+		assetGood := CatalogAsset{
+			Variant: "bundled", OS: runtime.GOOS, Arch: runtime.GOARCH,
+			URL: srv.URL + "/good", SHA256: goodHash, Size: int64(len(good)),
+		}
+		assetBad := assetGood
+		assetBad.URL = srv.URL + "/bad"
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				a := assetGood
+				if i%2 == 1 {
+					a = assetBad
+				}
+				_, _, errs[i] = DownloadAsset(context.Background(), a, DownloadOptions{Dir: dir})
+			}(i)
+		}
+		wg.Wait()
+		srv.Close()
+		for i, err := range errs {
+			if i%2 == 0 {
+				if err != nil {
+					t.Fatalf("round %d good worker %d: %v", round, i, err)
+				}
+				continue
+			}
+			assertExitCode(t, err, configedit.ExitValidation)
+		}
+		dest := filepath.Join(dir, goodHash)
+		got, err := os.ReadFile(dest)
+		requireNoError(t, err, "read verified cache entry")
+		if !bytes.Equal(got, good) {
+			t.Fatalf("round %d: cache entry corrupted by concurrent download", round)
+		}
+		entries, err := os.ReadDir(dir)
+		requireNoError(t, err, "read cache dir")
+		if len(entries) != 1 || entries[0].Name() != goodHash {
+			var names []string
+			for _, ent := range entries {
+				names = append(names, ent.Name())
+			}
+			t.Fatalf("round %d: unexpected cache entries %v", round, names)
+		}
+	}
+}
+
 func TestCatalogSearchViewsSkipEtc(t *testing.T) {
 	// Ensure ParseCatalog tolerates unknown fields (forward compatibility).
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
-	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	cat := useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle))
 	raw, _ := json.Marshal(cat)
 	raw = []byte(strings.Replace(string(raw), `"schema_version":1`, `"schema_version":1,"future_field":{"x":1}`, 1))
 	if _, err := ParseCatalog(raw); err != nil {
@@ -623,7 +832,7 @@ func TestCatalogSearchViewsSkipEtc(t *testing.T) {
 func TestHTTPErrorBodiesNotIncludedInErrors(t *testing.T) {
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
-	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	cat := useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle))
 	_, data, sig := e.catalog(cat, true)
 	canary := "REMOTE-BODY-CANARY\x1b[31mRed\x1b]0;TITLE\x07\u009b2J\u009d0;x\x7f"
 	var fail atomic.Bool

@@ -274,6 +274,83 @@ func TestUpdateReusesExistingVersionAndRejectsCorruptDir(t *testing.T) {
 	assertExitCode(t, err, 5)
 }
 
+func TestCatalogPluginVersionMismatchRejected(t *testing.T) {
+	e := newTestEnv(t)
+	v1 := mustBundle(t, e, "beta", "1.0.0")
+	v2 := mustBundle(t, e, "beta", "2.0.0")
+	installCatalogVersion(t, e, "beta", "1.0.0", map[string]string{"1.0.0": v1})
+
+	buildIdx := func(engine, key, bundlePath, pluginVersion string) string {
+		t.Helper()
+		cat := buildCatalogFixture(t, catalogPluginSpec{
+			Key:          engine,
+			PublisherKey: e.pubB64,
+			SourceRepo:   "https://example.test/repo",
+			Versions:     map[string]string{key: bundlePath},
+			Mutate: func(p *CatalogPlugin) {
+				cv := p.Versions[key]
+				cv.PluginVersion = pluginVersion
+				p.Versions[key] = cv
+			},
+		})
+		idx, _, _ := e.catalog(cat, true)
+		return idx
+	}
+
+	// A catalog version key that disagrees with plugin_version must fail
+	// validation instead of being silently retargeted during update/install.
+	for name, pv := range map[string]string{
+		"mismatch": "9.9.9",
+		"missing":  "",
+	} {
+		t.Run("update "+name, func(t *testing.T) {
+			idx := buildIdx("beta", "2.0.0", v2, pv)
+			mgr := catalogMgr(e, idx)
+			_, err := mgr.Update(t.Context(), UpdateRequest{Name: "beta"})
+			assertExitCode(t, err, 3)
+			ledger, _, lerr := LoadLedger(e.paths, "beta")
+			requireNoError(t, lerr, "load ledger")
+			if ledger.Active != "1.0.0" {
+				t.Fatalf("ledger changed after rejected update: %+v", ledger)
+			}
+			if pathExists(e.versionDir("beta", "2.0.0")) {
+				t.Fatal("rejected update created a version directory")
+			}
+		})
+		t.Run("install "+name, func(t *testing.T) {
+			vGamma := mustBundle(t, e, "gamma", "1.0.0")
+			idx := buildIdx("gamma", "1.0.0", vGamma, pv)
+			mgr := catalogMgr(e, idx)
+			_, err := mgr.Install(t.Context(), InstallRequest{Name: "gamma"})
+			assertExitCode(t, err, 3)
+			if pathExists(e.versionDir("gamma", "1.0.0")) {
+				t.Fatal("rejected install created a version directory")
+			}
+		})
+	}
+
+	// Semver-equivalent build metadata is accepted; the catalog key remains the
+	// canonical installed version.
+	t.Run("semver-equivalent metadata", func(t *testing.T) {
+		v2meta := mustBundle(t, e, "beta", "2.0.0+build.5")
+		idx := buildIdx("beta", "2.0.0", v2meta, "2.0.0+build.5")
+		mgr := catalogMgr(e, idx)
+		res, err := mgr.Update(t.Context(), UpdateRequest{Name: "beta"})
+		requireNoError(t, err, "update with equivalent build metadata")
+		if res.Action != "updated" || res.Version != "2.0.0" || res.PreviousVersion != "1.0.0" {
+			t.Fatalf("update result = %+v", res)
+		}
+		ledger, _, err := LoadLedger(e.paths, "beta")
+		requireNoError(t, err, "load ledger")
+		if ledger.Active != "2.0.0" {
+			t.Fatalf("ledger active = %q, want catalog key 2.0.0", ledger.Active)
+		}
+		if !pathExists(e.versionDir("beta", "2.0.0")) {
+			t.Fatal("version directory not named after the catalog version key")
+		}
+	})
+}
+
 func fileInfoModTime(t *testing.T, p string) time.Time {
 	t.Helper()
 	fi, err := os.Stat(p)
@@ -345,6 +422,37 @@ func TestRollbackLifecycleAndDryRun(t *testing.T) {
 	requireNoError(t, err, "second rollback")
 	if res.Version != "2.0.0" || res.PreviousVersion != "1.0.0" {
 		t.Fatalf("second rollback result = %+v", res)
+	}
+}
+
+func TestRollbackV1ManifestWithoutEngineDefaults(t *testing.T) {
+	// Regression: a v1 manifest may omit engine_defaults entirely; rollback
+	// must not dereference a nil EngineDefaults pointer.
+	e := newTestEnv(t)
+	v1, _ := e.bundle(bundleSpec{
+		Engine: "beta", Version: "1.0.0", Sign: true, NoTemplate: true,
+		Mutate: func(m *Manifest) { m.EngineDefaults = nil },
+	})
+	v2, _ := e.bundle(bundleSpec{Engine: "beta", Version: "2.0.0", Sign: true})
+	bundles := map[string]string{"1.0.0": v1, "2.0.0": v2}
+	installCatalogVersion(t, e, "beta", "1.0.0", bundles)
+	idx := signedCatalogIndex(t, e, "beta", bundles)
+	mgr := catalogMgr(e, idx)
+	_, err := mgr.Update(t.Context(), UpdateRequest{Name: "beta"})
+	requireNoError(t, err, "update to 2.0.0")
+
+	res, err := mgr.Rollback(t.Context(), RollbackRequest{Name: "beta"})
+	requireNoError(t, err, "rollback to v1 manifest without engine_defaults")
+	if res.Action != "rolled-back" || res.Version != "1.0.0" || res.PreviousVersion != "2.0.0" {
+		t.Fatalf("rollback result = %+v", res)
+	}
+	ledger, has, err := LoadLedger(e.paths, "beta")
+	requireNoError(t, err, "load ledger")
+	if !has || ledger.Active != "1.0.0" || ledger.Previous != "2.0.0" {
+		t.Fatalf("ledger after rollback = %+v", ledger)
+	}
+	if symlinkTarget(t, e.symlink("beta")) != symlinkTargetFor("beta", "1.0.0") {
+		t.Fatalf("symlink after rollback = %q", symlinkTarget(t, e.symlink("beta")))
 	}
 }
 
