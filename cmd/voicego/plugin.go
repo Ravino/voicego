@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"voicego/internal/configedit"
 	"voicego/internal/ctl"
@@ -242,7 +243,61 @@ func (c *pluginCLI) useColor() bool {
 	return c.opts.StdoutTTY
 }
 
+// sanitizeTerminalText escapes control characters and invalid UTF-8 bytes so
+// untrusted catalog, manifest and error text cannot inject terminal escape
+// sequences, clear the screen, rewrite the title or forge output lines.
+// Printable UTF-8 passes through unchanged.
+func sanitizeTerminalText(s string) string {
+	if s == "" {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\n':
+			b.WriteString("\\n")
+		case r == '\r':
+			b.WriteString("\\r")
+		case r == '\t':
+			b.WriteString("\\t")
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case r >= 0x80 && r <= 0x9f:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+func sanitizeTerminalArgs(args []any) []any {
+	for i, a := range args {
+		if v, ok := a.(string); ok {
+			args[i] = sanitizeTerminalText(v)
+		}
+	}
+	return args
+}
+
+func (c *pluginCLI) printf(format string, args ...any) {
+	fmt.Fprintf(c.out(), format, sanitizeTerminalArgs(args)...)
+}
+
+func (c *pluginCLI) eprintf(format string, args ...any) {
+	fmt.Fprintf(c.errOut(), format, sanitizeTerminalArgs(args)...)
+}
+
 func (c *pluginCLI) style(code, text string) string {
+	text = sanitizeTerminalText(text)
 	if text == "" || !c.useColor() {
 		return text
 	}
@@ -293,7 +348,7 @@ func (c *pluginCLI) confirm(prompt string, yes bool) bool {
 	if c.opts.Global.JSON {
 		promptOut = c.opts.Err
 	}
-	fmt.Fprintf(promptOut, "%s [y/N] ", prompt)
+	fmt.Fprintf(promptOut, "%s [y/N] ", sanitizeTerminalText(prompt))
 	line, ok := pluginReadLine(c.opts.In)
 	if !ok {
 		return false
@@ -556,7 +611,7 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 		if name == "" {
 			name = e.Engine
 		}
-		fmt.Fprintf(c.out(), "%s\t%s\t%s\t%s\n", e.Engine, name, e.LatestVersion, status)
+		c.printf("%s\t%s\t%s\t%s\n", e.Engine, name, e.LatestVersion, status)
 	}
 	return nil
 }
@@ -595,7 +650,7 @@ func (c *pluginCLI) cmdList(args []string) error {
 	c.printCatalogNotices(res.Catalog)
 	for _, w := range res.Warnings {
 		if !c.opts.Global.Quiet {
-			fmt.Fprintf(c.out(), "warning: %s\n", w)
+			c.printf("warning: %s\n", w)
 		}
 	}
 	if len(res.Plugins) == 0 {
@@ -611,9 +666,9 @@ func (c *pluginCLI) cmdList(args []string) error {
 		if name == "" {
 			name = pl.Engine
 		}
-		line := fmt.Sprintf("%s\t%s\t%s\t%s", pl.Engine, name, ver, pl.Status)
+		line := fmt.Sprintf("%s\t%s\t%s\t%s", sanitizeTerminalText(pl.Engine), sanitizeTerminalText(name), sanitizeTerminalText(ver), sanitizeTerminalText(pl.Status))
 		if pl.AvailableVersion != "" && pl.UpgradeAvailable {
-			line += "\tupdate " + pl.AvailableVersion + " available"
+			line += "\tupdate " + sanitizeTerminalText(pl.AvailableVersion) + " available"
 		}
 		if pl.RestartPending {
 			line += "\trestart pending"
@@ -961,27 +1016,27 @@ func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
 				msg += " " + res.Version
 			}
 		}
-		fmt.Fprintln(c.out(), msg)
+		c.printf("%s\n", msg)
 	}
 	for _, ev := range res.Recovery {
 		if !c.opts.Global.Quiet {
-			fmt.Fprintf(c.out(), "recovery: %s\n", ev.Detail)
+			c.printf("recovery: %s\n", ev.Detail)
 		}
 	}
 	if res.Plan != nil && res.DryRun {
 		pl := res.Plan
 		if pl.VersionDir != "" {
-			fmt.Fprintf(c.out(), "  version_dir: %s\n", pl.VersionDir)
+			c.printf("  version_dir: %s\n", pl.VersionDir)
 		}
 		if pl.SymlinkTarget != "" {
-			fmt.Fprintf(c.out(), "  symlink_target: %s\n", pl.SymlinkTarget)
+			c.printf("  symlink_target: %s\n", pl.SymlinkTarget)
 		}
 		if pl.DropInPath != "" {
 			action := "write"
 			if pl.RemoveDropIn {
 				action = "remove"
 			}
-			fmt.Fprintf(c.out(), "  drop-in (%s): %s\n", action, pl.DropInPath)
+			c.printf("  drop-in (%s): %s\n", action, pl.DropInPath)
 		}
 		if pl.ConfigPath != "" {
 			action := "keep"
@@ -990,10 +1045,10 @@ func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
 			} else if pl.ConfigSeed {
 				action = "seed"
 			}
-			fmt.Fprintf(c.out(), "  config (%s): %s\n", action, pl.ConfigPath)
+			c.printf("  config (%s): %s\n", action, pl.ConfigPath)
 		}
 		if pl.TrashDir != "" {
-			fmt.Fprintf(c.out(), "  trash_dir: %s\n", pl.TrashDir)
+			c.printf("  trash_dir: %s\n", pl.TrashDir)
 		}
 	}
 	if res.Reload != nil && !res.DryRun && res.Action != "up-to-date" && !res.Available {
@@ -1001,30 +1056,30 @@ func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
 		case res.Reload.Attempted:
 			if res.Reload.Error != "" {
 				if !c.opts.Global.Quiet {
-					fmt.Fprintf(c.errOut(), "error: reload: %s\n", res.Reload.Error)
+					c.eprintf("error: reload: %s\n", res.Reload.Error)
 				}
 			} else {
 				if res.Reload.Reason != "" {
-					fmt.Fprintf(c.out(), "reload: %s\n", res.Reload.Reason)
+					c.printf("reload: %s\n", res.Reload.Reason)
 				}
 				if res.Reload.Result != nil && res.Reload.Result.Record != nil && !c.opts.Global.Quiet {
 					for _, d := range res.Reload.Result.Record.Errors {
-						fmt.Fprintf(c.errOut(), "error: reload rejected: %s\n", d.Message)
+						c.eprintf("error: reload rejected: %s\n", d.Message)
 					}
 					for _, d := range res.Reload.Result.Record.Warnings {
-						fmt.Fprintf(c.errOut(), "warning: reload: %s\n", d.Message)
+						c.eprintf("warning: reload: %s\n", d.Message)
 					}
 				}
 			}
 		case res.Reload.Skipped && res.Reload.Reason != "":
 			if !c.opts.Global.Quiet {
-				fmt.Fprintf(c.out(), "reload skipped: %s\n", res.Reload.Reason)
+				c.printf("reload skipped: %s\n", res.Reload.Reason)
 			}
 		}
 	}
 	for _, w := range res.Warnings {
 		if !c.opts.Global.Quiet {
-			fmt.Fprintf(c.out(), "warning: %s\n", w)
+			c.printf("warning: %s\n", w)
 		}
 	}
 }
@@ -1040,7 +1095,7 @@ func (c *pluginCLI) printCatalogNotices(cs *pluginmgr.CatalogStatus) {
 		fmt.Fprintln(c.out(), "warning: catalog is unsigned")
 	}
 	for _, w := range cs.Warnings {
-		fmt.Fprintf(c.out(), "warning: %s\n", w)
+		c.printf("warning: %s\n", w)
 	}
 }
 
@@ -1048,61 +1103,61 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 	if res == nil {
 		return
 	}
-	fmt.Fprintf(c.out(), "Engine: %s\n", res.Engine)
+	c.printf("Engine: %s\n", res.Engine)
 	if res.DisplayName != "" {
-		fmt.Fprintf(c.out(), "Name: %s\n", res.DisplayName)
+		c.printf("Name: %s\n", res.DisplayName)
 	}
 	if res.Description != "" {
-		fmt.Fprintf(c.out(), "Description: %s\n", res.Description)
+		c.printf("Description: %s\n", res.Description)
 	}
 	if res.Publisher != "" {
-		fmt.Fprintf(c.out(), "Publisher: %s\n", res.Publisher)
+		c.printf("Publisher: %s\n", res.Publisher)
 	}
 	if res.Version != "" {
-		fmt.Fprintf(c.out(), "Version: %s\n", res.Version)
+		c.printf("Version: %s\n", res.Version)
 	}
 	if res.ActiveVersion != "" {
-		fmt.Fprintf(c.out(), "Active version: %s\n", res.ActiveVersion)
+		c.printf("Active version: %s\n", res.ActiveVersion)
 	}
 	if res.PreviousVersion != "" {
-		fmt.Fprintf(c.out(), "Previous version: %s\n", res.PreviousVersion)
+		c.printf("Previous version: %s\n", res.PreviousVersion)
 	}
-	fmt.Fprintf(c.out(), "Status: %s\n", res.Status)
+	c.printf("Status: %s\n", res.Status)
 	if res.Installed {
-		fmt.Fprintf(c.out(), "Installed: yes\n")
+		fmt.Fprintln(c.out(), "Installed: yes")
 	} else {
-		fmt.Fprintf(c.out(), "Installed: no\n")
+		fmt.Fprintln(c.out(), "Installed: no")
 	}
 	if res.Managed {
-		fmt.Fprintf(c.out(), "Managed: yes\n")
+		fmt.Fprintln(c.out(), "Managed: yes")
 	}
 	if res.Signed {
-		fmt.Fprintf(c.out(), "Signature: signed (%s)\n", res.KeyID)
+		c.printf("Signature: signed (%s)\n", res.KeyID)
 	} else if res.Installed {
-		fmt.Fprintf(c.out(), "Signature: unsigned\n")
+		fmt.Fprintln(c.out(), "Signature: unsigned")
 	}
 	if len(res.Tags) > 0 {
-		fmt.Fprintf(c.out(), "Tags: %s\n", strings.Join(res.Tags, ", "))
+		c.printf("Tags: %s\n", strings.Join(res.Tags, ", "))
 	}
 	if res.Config != nil {
-		fmt.Fprintf(c.out(), "Governing config: %s\n", res.Config.Governing)
+		c.printf("Governing config: %s\n", res.Config.Governing)
 		if res.Config.EnabledSet {
 			fmt.Fprintf(c.out(), "Enabled: %v\n", res.Config.Enabled)
 		}
 		if res.Config.DropInPath != "" {
-			fmt.Fprintf(c.out(), "Drop-in: %s (exists=%v managed=%v)\n", res.Config.DropInPath, res.Config.DropInExists, res.Config.DropInManaged)
+			c.printf("Drop-in: %s (exists=%v managed=%v)\n", res.Config.DropInPath, res.Config.DropInExists, res.Config.DropInManaged)
 		}
 		if res.Config.ConfigPath != "" {
-			fmt.Fprintf(c.out(), "Config: %s (exists=%v)\n", res.Config.ConfigPath, res.Config.ConfigExists)
+			c.printf("Config: %s (exists=%v)\n", res.Config.ConfigPath, res.Config.ConfigExists)
 		}
 	}
 	if res.RestartPending {
 		fmt.Fprintln(c.out(), "Restart pending: yes (running daemon config digest differs)")
 	}
 	if res.Manifest != nil {
-		fmt.Fprintf(c.out(), "Manifest: schema=%d version=%s files=%d verified=%v\n", res.Manifest.SchemaVersion, res.Manifest.PluginVersion, res.Manifest.FileCount, res.Manifest.Verified)
+		c.printf("Manifest: schema=%d version=%s files=%d verified=%v\n", res.Manifest.SchemaVersion, res.Manifest.PluginVersion, res.Manifest.FileCount, res.Manifest.Verified)
 		if res.Manifest.ConfigTemplate != "" {
-			fmt.Fprintf(c.out(), "Config template: %s\n", res.Manifest.ConfigTemplate)
+			c.printf("Config template: %s\n", res.Manifest.ConfigTemplate)
 		}
 	}
 	if res.ConfigSchema != nil {
@@ -1116,7 +1171,7 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 			if f.Description != "" {
 				desc = " — " + f.Description
 			}
-			fmt.Fprintf(c.out(), "  %s: %s%s%s\n", f.Key, f.Type, opt, desc)
+			c.printf("  %s: %s%s%s\n", f.Key, f.Type, opt, desc)
 		}
 	}
 	if res.Voices != nil && len(res.Voices.Items) > 0 {
@@ -1129,10 +1184,10 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 			if len(v.Requires) > 0 {
 				s += " (requires " + strings.Join(v.Requires, ", ") + ")"
 			}
-			names = append(names, s)
+			names = append(names, sanitizeTerminalText(s))
 		}
 		sort.Strings(names)
-		fmt.Fprintf(c.out(), "Declared voices: %s\n", strings.Join(names, ", "))
+		c.printf("Declared voices: %s\n", strings.Join(names, ", "))
 	}
 	if res.Requirements != nil && len(res.Requirements.Requirements) > 0 {
 		fmt.Fprintln(c.out(), "Requirements:")
@@ -1150,31 +1205,31 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 			if rq.PackageHint != "" {
 				line += " [package hint: " + rq.PackageHint + "]"
 			}
-			fmt.Fprintln(c.out(), line)
+			c.printf("%s\n", line)
 		}
 	}
 	if len(res.Licenses) > 0 {
 		for _, lic := range res.Licenses {
-			fmt.Fprintf(c.out(), "License file: %s\n", lic.Path)
+			c.printf("License file: %s\n", lic.Path)
 		}
 	}
 	if res.Catalog != nil {
-		fmt.Fprintf(c.out(), "Catalog: %s", res.Catalog.Key)
+		c.printf("Catalog: %s", res.Catalog.Key)
 		if res.Catalog.LatestCompatible != "" {
-			fmt.Fprintf(c.out(), " latest compatible %s", res.Catalog.LatestCompatible)
+			c.printf(" latest compatible %s", res.Catalog.LatestCompatible)
 		}
 		fmt.Fprintln(c.out())
 	}
 	if res.Warnings != nil {
 		for _, w := range res.Warnings {
 			if !c.opts.Global.Quiet {
-				fmt.Fprintf(c.out(), "warning: %s\n", w)
+				c.printf("warning: %s\n", w)
 			}
 		}
 	}
 	if res.Broken {
 		for _, r := range res.BrokenReasons {
-			fmt.Fprintf(c.out(), "broken: %s\n", r)
+			c.printf("broken: %s\n", r)
 		}
 	}
 }

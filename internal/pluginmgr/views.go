@@ -493,7 +493,9 @@ func (m *Manager) inspectInstalledManifest(engine string, l *Ledger, dir, versio
 			mi.Signed, mi.KeyID = rec.Signed, rec.KeyID
 		}
 	}
-	if sigData, ok, _ := readRegularFile(filepath.Join(dir, archiveSignatureName)); ok {
+	if sigData, ok, serr := readRegularFileInDir(dir, archiveSignatureName); serr != nil {
+		ins.Warnings = append(ins.Warnings, "plugin.json.sig: "+serr.Error())
+	} else if ok {
 		if keyID, _, serr := ParseSignature(sigData); serr == nil {
 			if mi.KeyID == "" {
 				mi.KeyID = keyID
@@ -532,10 +534,13 @@ func (m *Manager) inspectInstalledManifest(engine string, l *Ledger, dir, versio
 		// Lightweight checks: required files exist with expected mode/size and
 		// the engine binary is executable; no hashing of bulk files.
 		for rel, fe := range mf.Files {
-			p := filepath.Join(dir, filepath.FromSlash(rel))
-			pfi, lerr := os.Lstat(p)
+			_, pfi, lerr := lstatContainedRegular(dir, rel)
 			if lerr != nil {
-				ins.BrokenReasons = append(ins.BrokenReasons, "missing file "+rel)
+				if errors.Is(lerr, os.ErrNotExist) {
+					ins.BrokenReasons = append(ins.BrokenReasons, "missing file "+rel)
+				} else {
+					ins.BrokenReasons = append(ins.BrokenReasons, "file "+rel+": "+lerr.Error())
+				}
 				continue
 			}
 			if !pfi.Mode().IsRegular() || pfi.Mode()&os.ModeSymlink != 0 {
@@ -586,19 +591,32 @@ func licensePaths(mf *Manifest) []string {
 	return out
 }
 
-func (m *Manager) licensesFor(mf *Manifest, dir string) []LicenseInfo {
+func (m *Manager) licensesFor(mf *Manifest, dir string) ([]LicenseInfo, []string) {
 	rels := licensePaths(mf)
 	var out []LicenseInfo
+	var issues []string
 	for _, rel := range rels {
-		p := filepath.Join(dir, filepath.FromSlash(rel))
-		li := LicenseInfo{Path: p, RelativePath: rel}
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
-			li.Present = true
-			li.Size = fi.Size()
+		li := LicenseInfo{RelativePath: rel}
+		full, jerr := resolveContainedPath(dir, rel)
+		if jerr != nil {
+			issues = append(issues, "license file "+rel+": "+jerr.Error())
+			out = append(out, li)
+			continue
 		}
+		li.Path = full
+		_, fi, lerr := lstatContainedRegular(dir, rel)
+		if lerr != nil {
+			if !errors.Is(lerr, os.ErrNotExist) {
+				issues = append(issues, "license file "+rel+": "+lerr.Error())
+			}
+			out = append(out, li)
+			continue
+		}
+		li.Present = true
+		li.Size = fi.Size()
 		out = append(out, li)
 	}
-	return out
+	return out, issues
 }
 
 func (m *Manager) requirementsFor(mf *Manifest, dir string, ci *InfoConfig) (*RequirementReport, []string, error) {
@@ -612,8 +630,12 @@ func (m *Manager) requirementsFor(mf *Manifest, dir string, ci *InfoConfig) (*Re
 		}
 	}
 	if cfgData == nil && mf.EngineDefaults != nil && mf.EngineDefaults.ConfigTemplate != "" {
-		rel := path.Clean(filepath.ToSlash(mf.EngineDefaults.ConfigTemplate))
-		if b, ok, err := readRegularFile(filepath.Join(dir, filepath.FromSlash(rel))); err == nil && ok {
+		rel := mf.EngineDefaults.ConfigTemplate
+		b, ok, rerr := readRegularFileInDir(dir, rel)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		if ok {
 			cfgData = b
 		}
 	}
@@ -1259,7 +1281,9 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 				res.Signed = res.Manifest.Signed
 			}
 			if manifestDir != "" {
-				res.Licenses = m.licensesFor(mf, manifestDir)
+				var licenseIssues []string
+				res.Licenses, licenseIssues = m.licensesFor(mf, manifestDir)
+				res.BrokenReasons = append(res.BrokenReasons, licenseIssues...)
 			}
 			rep, rwarns, rerr := m.requirementsFor(mf, manifestDir, res.Config)
 			res.Requirements = rep

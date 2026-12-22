@@ -336,11 +336,13 @@ func verifyVersionDir(dir, engine, wantVersion, wantManifestSHA, hostVersion str
 		files[archiveSignatureName] = "sha256:" + hex.EncodeToString(ss[:])
 	}
 	for rel, fe := range m.Files {
-		p := filepath.Join(dir, filepath.FromSlash(rel))
-		fi2, lerr := os.Lstat(p)
+		p, fi2, lerr := lstatContainedRegular(dir, rel)
 		if lerr != nil {
 			if errors.Is(lerr, os.ErrNotExist) {
 				return nil, "", nil, validationf("installed file %s is missing", rel)
+			}
+			if IsCode(lerr, configedit.ExitValidation) {
+				return nil, "", nil, lerr
 			}
 			return nil, "", nil, operationalf("stat installed file %s: %v", rel, lerr)
 		}
@@ -442,8 +444,11 @@ func readStagedTemplate(stagedDir string, vb *VerifiedBundle) ([]byte, []string,
 	if rel == "" {
 		return nil, nil, nil
 	}
-	data, err := os.ReadFile(filepath.Join(stagedDir, filepath.FromSlash(rel)))
+	data, err := readContainedRegular(stagedDir, rel)
 	if err != nil {
+		if IsCode(err, configedit.ExitValidation) {
+			return nil, nil, err
+		}
 		return nil, nil, wrapErr(configedit.ExitOperational, "stage", err, "read config template %s", rel)
 	}
 	warns, verr := ValidateTemplate(vb.Manifest.Engine, vb, data)

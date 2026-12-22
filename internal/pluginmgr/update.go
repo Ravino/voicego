@@ -111,8 +111,11 @@ func readTemplateFromDir(vb *VerifiedBundle, dir string) ([]byte, []string, erro
 	if rel == "" {
 		return nil, nil, nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+	data, err := readContainedRegular(dir, rel)
 	if err != nil {
+		if IsCode(err, configedit.ExitValidation) {
+			return nil, nil, err
+		}
 		return nil, nil, wrapErr(configedit.ExitOperational, "update", err, "read config template %s", rel)
 	}
 	warns, verr := ValidateTemplate(vb.Manifest.Engine, vb, data)

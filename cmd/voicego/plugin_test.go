@@ -25,9 +25,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"voicego/internal/configedit"
 	"voicego/internal/ctl"
+	"voicego/internal/ctlrt"
 	"voicego/internal/pluginmgr"
 	vgruntime "voicego/internal/runtime"
 	"voicego/internal/testutil"
@@ -289,6 +291,9 @@ type pluginBundleSpec struct {
 	Version     string
 	DisplayName string
 	Description string
+	Publisher   string
+	Tags        []string
+	Voices      []pluginmgr.ManifestVoice
 	Binary      []byte
 	Template    string
 	License     []byte
@@ -332,15 +337,27 @@ func buildPluginBundle(t *testing.T, dir string, spec pluginBundleSpec) (string,
 	if minVoicego == "" {
 		minVoicego = "2.7.0"
 	}
+	publisher := spec.Publisher
+	if publisher == "" {
+		publisher = "Test Publisher"
+	}
+	tags := spec.Tags
+	if tags == nil {
+		tags = []string{"test"}
+	}
+	voices := spec.Voices
+	if voices == nil {
+		voices = []pluginmgr.ManifestVoice{{Name: "en", Language: "en"}}
+	}
 	manifest := &pluginmgr.Manifest{
 		SchemaVersion:  pluginmgr.ManifestSchemaVersion,
 		Engine:         spec.Engine,
 		PluginVersion:  spec.Version,
 		DisplayName:    spec.DisplayName,
 		Description:    spec.Description,
-		Publisher:      "Test Publisher",
+		Publisher:      publisher,
 		Source:         &pluginmgr.ManifestSource{URL: "https://example.test/plugins/" + spec.Engine},
-		Tags:           []string{"test"},
+		Tags:           tags,
 		EngineDefaults: &pluginmgr.ManifestEngineDefaults{Load: "eager", ConfigTemplate: spec.Engine + ".toml"},
 		Compatibility: &pluginmgr.ManifestCompatibility{
 			EngineProtocol: &pluginmgr.EngineProtocolRange{Major: pluginmgr.ManifestHostMajor, MinMinor: 0},
@@ -348,7 +365,7 @@ func buildPluginBundle(t *testing.T, dir string, spec pluginBundleSpec) (string,
 		},
 		Voices: &pluginmgr.ManifestVoices{
 			Mode:  "enumerated",
-			Items: []pluginmgr.ManifestVoice{{Name: "en", Language: "en"}},
+			Items: voices,
 		},
 		Files: map[string]pluginmgr.ManifestFile{},
 	}
@@ -1349,4 +1366,302 @@ func mustReadFile(t *testing.T, p string) []byte {
 		t.Fatalf("read %s: %v", p, err)
 	}
 	return b
+}
+
+func hasRawTerminalControl(s string, allowLayout bool) bool {
+	for _, r := range s {
+		if allowLayout && (r == '\n' || r == '\t') {
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSanitizeTerminalText(t *testing.T) {
+	in := "ok привет \x1b[31mred\x1b[0m \x1b]0;title\x07 \x00\x7f\u009b2J\u009d0;x\u0085\n\r\t" + string([]byte{0xff}) + "A"
+	got := sanitizeTerminalText(in)
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitized text is not valid UTF-8: %q", got)
+	}
+	if hasRawTerminalControl(got, false) {
+		t.Fatalf("sanitized text still contains raw controls: %q", got)
+	}
+	if strings.IndexByte(got, 0xff) >= 0 {
+		t.Fatalf("sanitized text still contains invalid byte: %q", got)
+	}
+	for _, want := range []string{
+		"ok привет ",
+		`\x1b[31mred\x1b[0m`,
+		`\x1b]0;title\x07`,
+		`\x00`, `\x7f`, `\u009b2J`, `\u009d0;x`, `\u0085`,
+		`\n`, `\r`, `\t`, `\xffA`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("sanitized text %q missing %q", got, want)
+		}
+	}
+}
+
+func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
+	e := newPluginTestEnv(t)
+	evilName := "EvilName\x1b[31mRed\x1b[0m\tTAIL\nFAKE"
+	evilDesc := "Desc\x1b]0;TITLE\x07\u009b2J"
+	evilPub := "Publisher\u009d0;PWN\x7f"
+	evilTag := "tag\x1b[1mBOLD\x1b[0m"
+	evilVoice := "voice\nFAKE\x1b[32mGreen\x1b[0m"
+	evilReq := "lib\x07"
+	bundlePath, _ := e.bundle(pluginBundleSpec{
+		Engine: "beta", Version: "1.0.0", DisplayName: evilName, Description: evilDesc,
+		Publisher: evilPub, Tags: []string{evilTag},
+		Voices: []pluginmgr.ManifestVoice{{Name: evilVoice, Language: "en", Requires: []string{evilReq}}},
+		Sign:   true,
+	})
+	cat := buildPluginCatalog(t, "beta", e.pubB64, map[string]string{"1.0.0": bundlePath})
+	cp := cat.Plugins["beta"]
+	cp.DisplayName, cp.Description, cp.Tags = evilName, evilDesc, []string{evilTag}
+	cat.Plugins["beta"] = cp
+	index := e.catalog(cat, true)
+
+	// Text search: controls are escaped, structural tabs/newlines stay intact.
+	code, out, errOut := e.run("search", "beta", "--index", index, "--trust-key", e.trustKeyPath)
+	if code != 0 || errOut != "" {
+		t.Fatalf("search text = code %d out %q err %q", code, out, errOut)
+	}
+	if hasRawTerminalControl(out, true) {
+		t.Fatalf("search text leaked raw controls: %q", out)
+	}
+	if strings.Count(out, "\t") != 3 || strings.Count(out, "\n") != 1 {
+		t.Fatalf("search output layout changed: %q", out)
+	}
+	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\tTAIL\nFAKE`) {
+		t.Fatalf("search text did not escape display name: %q", out)
+	}
+
+	// JSON output remains valid JSON and preserves the values as data.
+	code, out, errOut = e.run("search", "beta", "--index", index, "--trust-key", e.trustKeyPath, "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("search json = code %d err %q", code, errOut)
+	}
+	var sr pluginmgr.SearchResult
+	if err := json.Unmarshal([]byte(out), &sr); err != nil {
+		t.Fatalf("search JSON: %v", err)
+	}
+	if len(sr.Plugins) != 1 || sr.Plugins[0].DisplayName != evilName || sr.Plugins[0].Description != evilDesc {
+		t.Fatalf("search JSON fields = %+v", sr.Plugins)
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("search JSON contains raw ESC: %q", out)
+	}
+
+	// Install via catalog, then inspect list and info text output.
+	code, out, errOut = e.run("install", "beta", "--index", index, "--trust-key", e.trustKeyPath, "--no-check", "--no-reload", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("install beta = code %d out %q err %q", code, out, errOut)
+	}
+	code, out, errOut = e.run("list", "--installed", "--index", index, "--trust-key", e.trustKeyPath)
+	if code != 0 || errOut != "" {
+		t.Fatalf("list text = code %d out %q err %q", code, out, errOut)
+	}
+	if hasRawTerminalControl(out, true) {
+		t.Fatalf("list text leaked raw controls: %q", out)
+	}
+	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\tTAIL\nFAKE`) {
+		t.Fatalf("list text did not escape display name: %q", out)
+	}
+	code, out, errOut = e.run("info", "beta", "--index", index, "--trust-key", e.trustKeyPath)
+	if code != 0 || errOut != "" {
+		t.Fatalf("info text = code %d out %q err %q", code, out, errOut)
+	}
+	if hasRawTerminalControl(out, true) {
+		t.Fatalf("info text leaked raw controls: %q", out)
+	}
+	for _, want := range []string{
+		`Name: EvilName\x1b[31mRed\x1b[0m\tTAIL\nFAKE`,
+		`Description: Desc\x1b]0;TITLE\x07\u009b2J`,
+		`Publisher: Publisher\u009d0;PWN\x7f`,
+		`Tags: tag\x1b[1mBOLD\x1b[0m`,
+		`Declared voices: voice\nFAKE\x1b[32mGreen\x1b[0m [en] (requires lib\x07)`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("info text missing escaped %q:\n%q", want, out)
+		}
+	}
+}
+
+func TestPluginCLITextSanitizesErrorsAndDiagnostics(t *testing.T) {
+	evil := "evil\x1b[31mRed\x1b]0;PWN\x07\u009b2J\u009d0;x\x7f\nnext"
+	escaped := `evil\x1b[31mRed\x1b]0;PWN\x07\u009b2J\u009d0;x\x7f\nnext`
+	out := &bytes.Buffer{}
+	errBuf := &bytes.Buffer{}
+	c := &pluginCLI{ctx: context.Background(), opts: ctl.Options{
+		Out: out, Err: errBuf, Global: ctl.Global{Color: "never"},
+	}}
+	reportErr := &configedit.Error{
+		Code: configedit.ExitValidation, Op: "test", Msg: "bad " + evil,
+		Diagnostics: []configedit.Diagnostic{{Severity: configedit.SeverityWarning, Message: "diag " + evil}},
+	}
+	if code := c.reportError(reportErr); code != configedit.ExitValidation {
+		t.Fatalf("reportError code = %d", code)
+	}
+	if hasRawTerminalControl(errBuf.String(), true) {
+		t.Fatalf("reportError leaked raw controls: %q", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "warning: diag "+escaped) || !strings.Contains(errBuf.String(), "error: test: bad "+escaped) {
+		t.Fatalf("reportError output = %q", errBuf.String())
+	}
+
+	// Trusted color styling is preserved while payload escapes are escaped.
+	out.Reset()
+	errBuf.Reset()
+	c.opts.Global.Color = "always"
+	c.opts.StdoutTTY = true
+	if code := c.reportError(reportErr); code != configedit.ExitValidation {
+		t.Fatalf("colored reportError code = %d", code)
+	}
+	styled := errBuf.String()
+	if !strings.Contains(styled, "\x1b[33mwarning: diag "+escaped+"\x1b[0m") ||
+		!strings.Contains(styled, "\x1b[31merror: test: bad "+escaped+"\x1b[0m") {
+		t.Fatalf("colored reportError output = %q", styled)
+	}
+	if strings.Count(styled, "\x1b") != 4 {
+		t.Fatalf("colored reportError leaked payload ESC: %q", styled)
+	}
+
+	c.opts.Global.Color = "never"
+	c.opts.StdoutTTY = false
+
+	// Dry-run plan, recovery, message and warning text.
+	out.Reset()
+	errBuf.Reset()
+	c.printOperation(&pluginmgr.OperationResult{
+		Action: "install", Engine: "alpha", Message: "installed " + evil,
+		Warnings: []string{"warn " + evil},
+		Recovery: []pluginmgr.RecoveryEvent{{Detail: "recovered " + evil}},
+		DryRun:   true,
+		Plan: &pluginmgr.DryRunPlan{
+			VersionDir: evil, SymlinkTarget: evil, DropInPath: evil, ConfigPath: evil, TrashDir: evil,
+		},
+	})
+	if hasRawTerminalControl(out.String(), true) || hasRawTerminalControl(errBuf.String(), true) {
+		t.Fatalf("operation plan leaked raw controls: out %q err %q", out.String(), errBuf.String())
+	}
+	for _, want := range []string{
+		"installed " + escaped,
+		"recovery: recovered " + escaped,
+		"version_dir: " + escaped,
+		"symlink_target: " + escaped,
+		"drop-in (write): " + escaped,
+		"config (keep): " + escaped,
+		"trash_dir: " + escaped,
+		"warning: warn " + escaped,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("operation plan output missing %q:\n%q", want, out.String())
+		}
+	}
+
+	// Reload outcome diagnostics (errors and warnings), reason, and error.
+	out.Reset()
+	errBuf.Reset()
+	c.printOperation(&pluginmgr.OperationResult{
+		Action: "update", Engine: "alpha",
+		Reload: &pluginmgr.ReloadOutcome{
+			Attempted: true, Reason: "reloaded " + evil,
+			Result: &ctlrt.ReloadResult{Record: &vgruntime.ReloadRecord{
+				Errors:   []vgruntime.Diagnostic{{Message: "reload error " + evil}},
+				Warnings: []vgruntime.Diagnostic{{Message: "reload warning " + evil}},
+			}},
+		},
+	})
+	if hasRawTerminalControl(out.String(), true) || hasRawTerminalControl(errBuf.String(), true) {
+		t.Fatalf("reload diagnostics leaked raw controls: out %q err %q", out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "reload: reloaded "+escaped) ||
+		!strings.Contains(errBuf.String(), "error: reload rejected: reload error "+escaped) ||
+		!strings.Contains(errBuf.String(), "warning: reload: reload warning "+escaped) {
+		t.Fatalf("reload diagnostics output: out %q err %q", out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	c.printOperation(&pluginmgr.OperationResult{
+		Action: "update", Engine: "alpha",
+		Reload: &pluginmgr.ReloadOutcome{Attempted: true, Error: "reload failed " + evil},
+	})
+	if !strings.Contains(errBuf.String(), "error: reload: reload failed "+escaped) || hasRawTerminalControl(errBuf.String(), true) {
+		t.Fatalf("reload error output = %q", errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	c.printOperation(&pluginmgr.OperationResult{
+		Action: "update", Engine: "alpha",
+		Reload: &pluginmgr.ReloadOutcome{Skipped: true, Reason: "skipped " + evil},
+	})
+	if !strings.Contains(out.String(), "reload skipped: skipped "+escaped) || hasRawTerminalControl(out.String(), true) {
+		t.Fatalf("reload skipped output = %q", out.String())
+	}
+
+	// Catalog notices and full info view, including warnings and broken reasons.
+	out.Reset()
+	errBuf.Reset()
+	c.printCatalogNotices(&pluginmgr.CatalogStatus{Warnings: []string{"catalog notice " + evil}})
+	c.printInfo(&pluginmgr.InfoResult{
+		Engine: "alpha", DisplayName: evil, Description: evil, Publisher: evil,
+		Tags: []string{evil}, Status: "active", KeyID: evil,
+		Config:   &pluginmgr.InfoConfig{Governing: evil, DropInPath: evil, ConfigPath: evil},
+		Manifest: &pluginmgr.InfoManifest{PluginVersion: evil, ConfigTemplate: evil},
+		Voices: &pluginmgr.ManifestVoices{Items: []pluginmgr.ManifestVoice{
+			{Name: evil, Language: evil, Requires: []string{evil}},
+		}},
+		Requirements: &pluginmgr.RequirementReport{Requirements: []pluginmgr.RequirementStatus{
+			{ID: evil, Kind: evil, Detail: evil, PackageHint: evil},
+		}},
+		Licenses:      []pluginmgr.LicenseInfo{{Path: evil}},
+		Catalog:       &pluginmgr.InfoCatalog{Key: evil, LatestCompatible: evil},
+		Warnings:      []string{"info " + evil},
+		Broken:        true,
+		BrokenReasons: []string{"broken " + evil},
+	})
+	if hasRawTerminalControl(out.String(), true) {
+		t.Fatalf("info view leaked raw controls: %q", out.String())
+	}
+	for _, want := range []string{
+		"warning: catalog notice " + escaped,
+		"Engine: alpha",
+		"Name: " + escaped,
+		"Description: " + escaped,
+		"Publisher: " + escaped,
+		"Tags: " + escaped,
+		"Governing config: " + escaped,
+		"Drop-in: " + escaped,
+		"Config: " + escaped,
+		"version=" + escaped,
+		"Config template: " + escaped,
+		"Declared voices: " + escaped + " [" + escaped + "] (requires " + escaped + ")",
+		"  " + escaped + " (" + escaped + "): missing: " + escaped + " [package hint: " + escaped + "]",
+		"License file: " + escaped,
+		"Catalog: " + escaped + " latest compatible " + escaped,
+		"warning: info " + escaped,
+		"broken: broken " + escaped,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("info view output missing %q:\n%q", want, out.String())
+		}
+	}
+
+	// Confirmation prompts include user-supplied names and are sanitized too.
+	out.Reset()
+	errBuf.Reset()
+	c.opts.StdinTTY = true
+	c.opts.StdoutTTY = true
+	c.opts.In = strings.NewReader("n\n")
+	if c.confirm("Proceed "+evil, false) {
+		t.Fatal("confirm accepted n")
+	}
+	if hasRawTerminalControl(out.String(), true) ||
+		!strings.Contains(out.String(), "Proceed "+escaped+" [y/N] ") {
+		t.Fatalf("confirm prompt output = %q", out.String())
+	}
 }

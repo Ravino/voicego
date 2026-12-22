@@ -619,3 +619,81 @@ func TestCatalogSearchViewsSkipEtc(t *testing.T) {
 		t.Fatalf("unknown catalog field rejected: %v", err)
 	}
 }
+
+func TestHTTPErrorBodiesNotIncludedInErrors(t *testing.T) {
+	e := newTestEnv(t)
+	bundle, _ := e.bundle(bundleSpec{Engine: "alpha", Version: "1.0.0", Sign: true})
+	cat := e.simpleCatalog("alpha", "1.0.0", bundle)
+	_, data, sig := e.catalog(cat, true)
+	canary := "REMOTE-BODY-CANARY\x1b[31mRed\x1b]0;TITLE\x07\u009b2J\u009d0;x\x7f"
+	var fail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(canary))
+			return
+		}
+		switch r.URL.Path {
+		case "/plugin-index.json":
+			_, _ = w.Write(data)
+		case "/plugin-index.json.sig":
+			_, _ = w.Write(sig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	bad := func(label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error", label)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "HTTP 502") {
+			t.Fatalf("%s: missing status: %q", label, msg)
+		}
+		if strings.Contains(msg, "REMOTE-BODY-CANARY") {
+			t.Fatalf("%s: error embeds remote response body: %q", label, msg)
+		}
+		if strings.ContainsAny(msg, "\x1b\x07\x7f\u009b\u009d\u0085") {
+			t.Fatalf("%s: error contains control characters: %q", label, msg)
+		}
+	}
+	fail.Store(true)
+	asset := CatalogAsset{
+		Variant: "bundled", OS: runtime.GOOS, Arch: runtime.GOARCH,
+		URL: srv.URL + "/asset.tar.gz", SHA256: strings.Repeat("a", 64), Size: 16,
+	}
+	_, _, derr := DownloadAsset(context.Background(), asset, DownloadOptions{Dir: t.TempDir()})
+	assertExitCode(t, derr, configedit.ExitOperational)
+	bad("DownloadAsset", derr)
+
+	cacheDir := t.TempDir()
+	opts := IndexOptions{
+		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		CacheDir: cacheDir, Getenv: os.Getenv,
+	}
+	_, cerr := LoadIndex(context.Background(), opts)
+	assertExitCode(t, cerr, configedit.ExitOperational)
+	bad("LoadIndex", cerr)
+
+	// A warm cache fallback warning must not carry the remote response body either.
+	fail.Store(false)
+	if _, err := LoadIndex(context.Background(), opts); err != nil {
+		t.Fatalf("warm cache LoadIndex: %v", err)
+	}
+	fail.Store(true)
+	res, err := LoadIndex(context.Background(), opts)
+	requireNoError(t, err, "LoadIndex cache fallback")
+	if !res.FromCache || len(res.Warnings) == 0 {
+		t.Fatalf("fallback result = %+v", res)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "REMOTE-BODY-CANARY") {
+			t.Fatalf("fallback warning embeds remote response body: %q", w)
+		}
+		if strings.ContainsAny(w, "\x1b\x07\x7f\u009b\u009d\u0085") {
+			t.Fatalf("fallback warning contains control characters: %q", w)
+		}
+	}
+}

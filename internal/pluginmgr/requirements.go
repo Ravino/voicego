@@ -1,6 +1,7 @@
 package pluginmgr
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,9 +79,13 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 		provided[p] = true
 	}
 	if provided["bundled"] && req.BundledPath != "" {
-		p := filepath.Join(stagedDir, filepath.FromSlash(filepath.Clean(req.BundledPath)))
-		st.Path = p
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
+		p, _, perr := lstatContainedRegular(stagedDir, req.BundledPath)
+		if perr != nil {
+			if !errors.Is(perr, os.ErrNotExist) {
+				st.Detail = "bundled_path rejected: " + perr.Error()
+			}
+		} else {
+			st.Path = p
 			st.Satisfied = true
 			st.Detail = "bundled"
 			return st

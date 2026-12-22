@@ -364,8 +364,8 @@ func fetchURLMaybe(ctx context.Context, client *http.Client, rawURL string, maxB
 		return nil, false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, false, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, rawURL, strings.TrimSpace(string(body)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil, false, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	if resp.ContentLength > maxBytes {
 		return nil, false, fmt.Errorf("response from %s exceeds size limit %d", rawURL, maxBytes)

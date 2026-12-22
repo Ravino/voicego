@@ -133,10 +133,10 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 			return "", false, wrapErr(configedit.ExitOperational, "download", derr, "download %s", asset.URL)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			_ = resp.Body.Close()
 			cleanup()
-			return "", false, operationalf("download %s: HTTP %d: %s", asset.URL, resp.StatusCode, strings.TrimSpace(string(body)))
+			return "", false, operationalf("download %s: HTTP %d", asset.URL, resp.StatusCode)
 		}
 		if resp.ContentLength > asset.Size {
 			_ = resp.Body.Close()

@@ -2,7 +2,6 @@ package pluginmgr
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -125,8 +124,11 @@ func (m *Manager) Rollback(ctx context.Context, req RollbackRequest) (*Operation
 		}
 		var template []byte
 		if rel := prevManifest.EngineDefaults.ConfigTemplate; rel != "" {
-			tb, terr := os.ReadFile(filepath.Join(prevDir, filepath.FromSlash(rel)))
+			tb, terr := readContainedRegular(prevDir, rel)
 			if terr != nil {
+				if IsCode(terr, configedit.ExitValidation) {
+					return terr
+				}
 				return wrapErr(configedit.ExitOperational, "rollback", terr, "read config template %s", rel)
 			}
 			template = tb

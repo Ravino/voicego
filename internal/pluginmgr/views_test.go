@@ -500,6 +500,188 @@ func TestViewsRuntimeAndPendingBrokenState(t *testing.T) {
 	})
 }
 
+func containsAny(s string, wants ...string) bool {
+	for _, w := range wants {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestContainedPathRejectsTraversalAndSymlinkEscape(t *testing.T) {
+	e := newTestEnv(t)
+	root := filepath.Join(e.parent, "version")
+	outside := filepath.Join(e.parent, "outside")
+	writeTestFile(t, filepath.Join(root, "safe.txt"), []byte("safe"), 0o644)
+	writeTestFile(t, filepath.Join(root, "sub", "nested.txt"), []byte("nested"), 0o644)
+	writeTestFile(t, filepath.Join(outside, "secret.txt"), []byte("outside-secret"), 0o644)
+	requireNoError(t, os.Symlink(outside, filepath.Join(root, "escape")), "symlink dir")
+	requireNoError(t, os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "link.txt")), "symlink file")
+	requireNoError(t, os.Symlink(filepath.Join(root, "safe.txt"), filepath.Join(root, "inside-link.txt")), "symlink inside")
+
+	for _, rel := range []string{
+		"../outside/secret.txt",
+		"sub/../../outside/secret.txt",
+		"/etc/passwd",
+		"",
+		".",
+		"..",
+	} {
+		data, ok, err := readRegularFileInDir(root, rel)
+		if err == nil || ok || len(data) != 0 {
+			t.Fatalf("readRegularFileInDir(%q) = (%q, %v, %v), want error", rel, data, ok, err)
+		}
+		assertExitCode(t, err, 3)
+	}
+	for _, rel := range []string{"escape/secret.txt", "link.txt", "inside-link.txt"} {
+		data, ok, err := readRegularFileInDir(root, rel)
+		if err == nil || ok || len(data) != 0 {
+			t.Fatalf("readRegularFileInDir(%q) = (%q, %v, %v), want symlink error", rel, data, ok, err)
+		}
+		if !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("readRegularFileInDir(%q) error = %v, want symbolic link", rel, err)
+		}
+		assertExitCode(t, err, 3)
+	}
+	if _, _, err := lstatContainedRegular(root, "escape/secret.txt"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("lstatContainedRegular symlink dir error = %v", err)
+	}
+	if _, _, err := lstatContainedRegular(root, "sub"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("lstatContainedRegular dir error = %v", err)
+	}
+
+	if data, ok, err := readRegularFileInDir(root, "safe.txt"); err != nil || !ok || string(data) != "safe" {
+		t.Fatalf("readRegularFileInDir(safe.txt) = (%q, %v, %v)", data, ok, err)
+	}
+	if data, ok, err := readRegularFileInDir(root, "sub/nested.txt"); err != nil || !ok || string(data) != "nested" {
+		t.Fatalf("readRegularFileInDir(sub/nested.txt) = (%q, %v, %v)", data, ok, err)
+	}
+	if data, ok, err := readRegularFileInDir(root, "missing.txt"); err != nil || ok || data != nil {
+		t.Fatalf("readRegularFileInDir(missing.txt) = (%q, %v, %v)", data, ok, err)
+	}
+}
+
+func TestViewsManifestPathContainment(t *testing.T) {
+	t.Run("traversal and absolute manifest paths", func(t *testing.T) {
+		e := newTestEnv(t)
+		bundle, _ := e.bundle(bundleSpec{Engine: "beta", Version: "1.0.0", Sign: true})
+		mgr := e.manager(func(o *Options) { o.CatalogURL = filepath.Join(e.parent, "missing-index.json") })
+		_, err := mgr.Install(t.Context(), InstallRequest{File: bundle, NoReload: true})
+		requireNoError(t, err, "install beta")
+
+		versionDir := e.versionDir("beta", "1.0.0")
+		outside := filepath.Join(e.parent, "outside")
+		requireNoError(t, os.MkdirAll(outside, 0o700), "mkdir outside")
+		secret := []byte("outside-secret")
+		writeTestFile(t, filepath.Join(outside, "outside-LICENSE.txt"), secret, 0o644)
+		writeTestFile(t, filepath.Join(outside, "secret.toml"), []byte("voice = \"OUTSIDE_SECRET\"\n"), 0o644)
+		requireNoError(t, os.Remove(e.paths.EngineConfigPath("beta")), "remove engine config")
+		requireNoError(t, os.Symlink(outside, filepath.Join(versionDir, "escape")), "symlink escape dir")
+
+		mf := testManifest("beta", "1.0.0")
+		mf.Files["../outside/outside-LICENSE.txt"] = ManifestFile{SHA256: sha256HexBytes(secret), Size: int64(len(secret)), Mode: "0644"}
+		mf.Files["/abs-LICENSE.txt"] = ManifestFile{SHA256: sha256HexBytes(secret), Size: int64(len(secret)), Mode: "0644"}
+		mf.Files["escape/outside-LICENSE.txt"] = ManifestFile{SHA256: sha256HexBytes(secret), Size: int64(len(secret)), Mode: "0644"}
+		mf.EngineDefaults.ConfigTemplate = "../outside/secret.toml"
+		raw, merr := json.Marshal(mf)
+		requireNoError(t, merr, "marshal malicious manifest")
+		writeTestFile(t, filepath.Join(versionDir, "plugin.json"), raw, 0o644)
+
+		ires, err := mgr.Info(t.Context(), "beta", InfoOptions{Offline: true})
+		requireNoError(t, err, "info malicious manifest")
+		if !ires.Broken {
+			t.Fatalf("malicious manifest info not broken: %+v", ires)
+		}
+		broken := strings.Join(ires.BrokenReasons, "\n")
+		for _, rel := range []string{"../outside/outside-LICENSE.txt", "/abs-LICENSE.txt", "escape/outside-LICENSE.txt"} {
+			if !strings.Contains(broken, rel) {
+				t.Fatalf("broken reasons missing %q: %s", rel, broken)
+			}
+		}
+		if !containsAny(broken, "not a local relative path", "traverses symbolic link") {
+			t.Fatalf("broken reasons lack containment error: %s", broken)
+		}
+		for _, li := range ires.Licenses {
+			if li.RelativePath == "../outside/outside-LICENSE.txt" || li.RelativePath == "/abs-LICENSE.txt" ||
+				li.RelativePath == "escape/outside-LICENSE.txt" {
+				if li.Present {
+					t.Fatalf("unsafe license reported present: %+v", li)
+				}
+			}
+		}
+		warnings := strings.Join(ires.Warnings, "\n")
+		if !strings.Contains(warnings, "secret.toml") || !strings.Contains(warnings, "not a local relative path") {
+			t.Fatalf("requirements warning missing config template rejection: %s", warnings)
+		}
+		if strings.Contains(warnings, "OUTSIDE_SECRET") {
+			t.Fatalf("warning leaked outside template content: %s", warnings)
+		}
+
+		mf.EngineDefaults.ConfigTemplate = "/etc/passwd"
+		if _, _, rerr := mgr.requirementsFor(mf, versionDir, nil); rerr == nil || !strings.Contains(rerr.Error(), "not a local relative path") {
+			t.Fatalf("absolute config template error = %v", rerr)
+		}
+
+		lres, err := mgr.List(t.Context(), ListOptions{Installed: true})
+		requireNoError(t, err, "list malicious manifest")
+		var beta *PluginSummary
+		for i := range lres.Plugins {
+			if lres.Plugins[i].Engine == "beta" {
+				beta = &lres.Plugins[i]
+			}
+		}
+		if beta == nil || !beta.Broken {
+			t.Fatalf("malicious manifest list summary = %+v", beta)
+		}
+		lbroken := strings.Join(beta.BrokenReasons, "\n")
+		if !strings.Contains(lbroken, "../outside/outside-LICENSE.txt") ||
+			!strings.Contains(lbroken, "/abs-LICENSE.txt") ||
+			!strings.Contains(lbroken, "escape/outside-LICENSE.txt") ||
+			!containsAny(lbroken, "not a local relative path", "traverses symbolic link") {
+			t.Fatalf("list broken reasons = %s", lbroken)
+		}
+	})
+
+	t.Run("symlink license and config template outside version dir", func(t *testing.T) {
+		e := newTestEnv(t)
+		bundle, _ := e.bundle(bundleSpec{Engine: "beta", Version: "1.0.0", Sign: true})
+		mgr := e.manager(func(o *Options) { o.CatalogURL = filepath.Join(e.parent, "missing-index.json") })
+		_, err := mgr.Install(t.Context(), InstallRequest{File: bundle, NoReload: true})
+		requireNoError(t, err, "install beta")
+
+		versionDir := e.versionDir("beta", "1.0.0")
+		outside := filepath.Join(e.parent, "outside")
+		requireNoError(t, os.MkdirAll(outside, 0o700), "mkdir outside")
+		secretLicense := filepath.Join(outside, "outside-LICENSE.txt")
+		writeTestFile(t, secretLicense, []byte("outside-license"), 0o644)
+		secretTemplate := filepath.Join(outside, "secret.toml")
+		writeTestFile(t, secretTemplate, []byte("voice = \"OUTSIDE_SECRET\"\n"), 0o644)
+		requireNoError(t, os.Remove(filepath.Join(versionDir, "beta-LICENSE.txt")), "remove license")
+		requireNoError(t, os.Symlink(secretLicense, filepath.Join(versionDir, "beta-LICENSE.txt")), "symlink license")
+		requireNoError(t, os.Remove(filepath.Join(versionDir, "beta.toml")), "remove template")
+		requireNoError(t, os.Symlink(secretTemplate, filepath.Join(versionDir, "beta.toml")), "symlink template")
+		requireNoError(t, os.Remove(e.paths.EngineConfigPath("beta")), "remove engine config")
+
+		ires, err := mgr.Info(t.Context(), "beta", InfoOptions{Offline: true})
+		requireNoError(t, err, "info symlinked files")
+		if !ires.Broken {
+			t.Fatalf("symlinked files info not broken: %+v", ires)
+		}
+		if len(ires.Licenses) != 1 || ires.Licenses[0].RelativePath != "beta-LICENSE.txt" || ires.Licenses[0].Present {
+			t.Fatalf("symlinked license = %+v", ires.Licenses)
+		}
+		broken := strings.Join(ires.BrokenReasons, "\n")
+		if !strings.Contains(broken, "license file beta-LICENSE.txt") || !strings.Contains(broken, "symbolic link") {
+			t.Fatalf("symlink broken reasons = %s", broken)
+		}
+		warnings := strings.Join(ires.Warnings, "\n")
+		if !strings.Contains(warnings, "beta.toml") || !strings.Contains(warnings, "symbolic link") {
+			t.Fatalf("symlink template warning = %s", warnings)
+		}
+	})
+}
+
 func TestViewsPendingJournal(t *testing.T) {
 	e := newTestEnv(t)
 	bundle := infoBetaBundle(t, e, "1.0.0")
