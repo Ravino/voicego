@@ -291,7 +291,7 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func runWrapperPlugin(t *testing.T, hostLevel slog.Level, envLevel string, wrapperBody string) string {
+func runWrapperPlugin(t *testing.T, hostLevel slog.Level, envLevel string, wrapperBody string) *syncBuffer {
 	t.Helper()
 	stub := buildStub(t)
 	pluginDir := mkPluginDir(t)
@@ -344,7 +344,31 @@ func runWrapperPlugin(t *testing.T, hostLevel slog.Level, envLevel string, wrapp
 			t.Fatalf("Recv: %v", rerr)
 		}
 	}
-	return buf.String()
+	return buf
+}
+
+// waitForOutput polls buf until every marker is present or timeout elapses.
+// Engine stderr is relayed by a host goroutine asynchronously from the gRPC
+// stream, so tests must wait for the last expected line instead of reading the
+// buffer the instant the RPC ends. relayStderr processes the pipe sequentially,
+// so seeing the last marker also guarantees all earlier lines were emitted.
+func waitForOutput(t *testing.T, buf *syncBuffer, timeout time.Duration, markers ...string) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		out := buf.String()
+		missing := false
+		for _, m := range markers {
+			if !strings.Contains(out, m) {
+				missing = true
+				break
+			}
+		}
+		if !missing || !time.Now().Before(deadline) {
+			return out
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestSupervisorRelaysEngineStderrWithAttributionDebug(t *testing.T) {
@@ -359,7 +383,11 @@ printf '%s\n' 'level=ERROR msg="fake-text-error"' >&2
 { printf 'LONG_MARKER'; head -c 200000 /dev/zero | tr '\0' 'L'; printf '\n'; } >&2
 printf '%s\n' 'after-long-line' >&2
 true`
-	out := runWrapperPlugin(t, slog.LevelDebug, "debug", body)
+	buf := runWrapperPlugin(t, slog.LevelDebug, "debug", body)
+	// The SDK emits its "engine synthesize start" debug line during Synthesize;
+	// wait until the async stderr relay has forwarded it (and therefore every
+	// wrapper line written before exec, including the long truncated one).
+	out := waitForOutput(t, buf, 5*time.Second, `msg="engine synthesize start"`)
 
 	markers := map[string]string{
 		"fake-json-debug":              "level=DEBUG",
@@ -432,7 +460,8 @@ printf '%s\n' '[DEBUG] fake-hclog-debug' >&2
 printf '%s\n' 'level=INFO msg="fake-info-visible"' >&2
 printf '%s\n' 'level=WARN msg="fake-warn-visible"' >&2
 true`
-	out := runWrapperPlugin(t, slog.LevelInfo, "info", body)
+	buf := runWrapperPlugin(t, slog.LevelInfo, "info", body)
+	out := waitForOutput(t, buf, 5*time.Second, "fake-warn-visible")
 	for _, marker := range []string{"fake-json-debug", "fake-text-debug", "fake-hclog-debug", "engine synthesize start"} {
 		if strings.Contains(out, marker) {
 			t.Errorf("debug marker %q leaked at info level:\n%s", marker, out)
