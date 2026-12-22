@@ -3,6 +3,7 @@ package fakeengine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +106,45 @@ sample_rate = 16000
 	}
 }
 
+func TestParseConfigAllowsCrossLanguageDuplicateVoiceNames(t *testing.T) {
+	// ADR-0018: voice names are unique per (canonical language, exact name).
+	cfg := Config{Voices: []VoiceConfig{
+		{Name: "f3", Language: "ru", Gender: "female"},
+		{Name: "f3", Language: "en-US", Gender: "female"},
+	}}
+	eng, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewEngine(cross-language duplicate): %v", err)
+	}
+	voices, err := eng.Voices(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Voices: %v", err)
+	}
+	if len(voices) != 2 || voices[0].GetName() != "f3" || voices[1].GetName() != "f3" {
+		t.Fatalf("Voices = %+v, want two f3 entries", voices)
+	}
+	langs, err := eng.Languages(context.Background())
+	if err != nil || len(langs) != 2 {
+		t.Fatalf("Languages = %v, %v; want 2", langs, err)
+	}
+}
+
+func TestParseConfigSameCanonicalLanguageDuplicateDiagnostic(t *testing.T) {
+	cfg := Config{Voices: []VoiceConfig{
+		{Name: "f3", Language: "en-US"},
+		{Name: "f3", Language: "EN_us"},
+	}}
+	_, err := NewEngine(cfg, nil)
+	if err == nil {
+		t.Fatal("NewEngine(same canonical language duplicate) succeeded, want error")
+	}
+	for _, want := range []string{`"f3"`, `"en-US"`, "voice[1]", "voice[0]"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing diagnostic %q", err, want)
+		}
+	}
+}
+
 func TestParseConfigRejectsInvalid(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -116,7 +156,8 @@ func TestParseConfigRejectsInvalid(t *testing.T) {
 		{"sample_rate", Config{SampleRate: 999999}},
 		{"voice missing name", Config{Voices: []VoiceConfig{{Language: "en-US"}}}},
 		{"voice missing language", Config{Voices: []VoiceConfig{{Name: "v"}}}},
-		{"duplicate voice", Config{Voices: []VoiceConfig{{Name: "v", Language: "en-US"}, {Name: "v", Language: "en-GB"}}}},
+		{"duplicate voice same language", Config{Voices: []VoiceConfig{{Name: "v", Language: "en-US"}, {Name: "v", Language: "en-US"}}}},
+		{"duplicate voice same canonical language", Config{Voices: []VoiceConfig{{Name: "v", Language: "en-US"}, {Name: "v", Language: "EN_us"}}}},
 		{"negative handshake_delay", Config{HandshakeDelay: "-1ms"}},
 		{"bad duration", Config{DurationPerChar: "soon"}},
 		{"negative long duration", Config{LongSynthDuration: "-1s"}},

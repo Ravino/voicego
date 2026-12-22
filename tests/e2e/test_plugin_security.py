@@ -837,9 +837,7 @@ def main() -> int:
             lib.require("duplicate voice name" in r.err or "duplicate" in r.err, r.brief())
             no_plugin_state(env, "dups", "same-language duplicate voices")
 
-            # Cross-language duplicates are legal per ADR-0018. Until W6b aligns
-            # enginetest/fakeengine, the fake engine's global uniqueness check
-            # rejects them; report that as a skip rather than a failure.
+            # Cross-language duplicates are legal per ADR-0018.
             dup_cross = (
                 '[[voices]]\nname = "f3"\nlanguage = "ru"\ngender = "female"\n\n'
                 '[[voices]]\nname = "f3"\nlanguage = "en-US"\ngender = "female"\n'
@@ -847,16 +845,9 @@ def main() -> int:
             cross_bundle = fx.build_bundle("dupc", "1.0.0", template=dup_cross)
             r = env.vg("plugin", "install", "--file", cross_bundle.path, "--trust-key", fx.trust_main,
                        "--no-reload", timeout=120)
-            if r.rc == 0:
-                lib.require((env.plugins_root / "voicego-engine-dupc").is_symlink(),
-                            "cross-language duplicate install left no symlink")
-            elif r.rc == 4 and "duplicate voice name" in r.err:
-                lib.skip(
-                    "ADR-0018 cross-language duplicate voices still rejected by fakeengine/enginetest "
-                    "(W6b validator alignment pending)"
-                )
-            else:
-                raise AssertionError(f"unexpected cross-language duplicate result: {r.brief()}")
+            expect_rc(r, 0, "cross-language duplicate voices install")
+            lib.require((env.plugins_root / "voicego-engine-dupc").is_symlink(),
+                        "cross-language duplicate install left no symlink")
         finally:
             env.cleanup()
 

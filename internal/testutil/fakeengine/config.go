@@ -48,6 +48,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	enginev1 "voicego/pkg/api/engine/v1"
+	apitypes "voicego/pkg/api/types"
 )
 
 // Modes accepted by Config.Mode.
@@ -251,7 +252,9 @@ func parseConfig(c Config) (*parsed, error) {
 	if len(voices) == 0 {
 		voices = DefaultVoices()
 	}
-	seen := make(map[string]struct{}, len(voices))
+	// Voice names are unique per (canonical BCP-47 language, exact name),
+	// matching the engine catalog contract (ADR-0018).
+	seen := make(map[[2]string]int, len(voices))
 	p.voices = make([]VoiceConfig, 0, len(voices))
 	for i, v := range voices {
 		v.Name = strings.TrimSpace(v.Name)
@@ -259,10 +262,11 @@ func parseConfig(c Config) (*parsed, error) {
 		if v.Name == "" || v.Language == "" {
 			return nil, fmt.Errorf("fake: voice[%d] requires name and language", i)
 		}
-		if _, dup := seen[v.Name]; dup {
-			return nil, fmt.Errorf("fake: duplicate voice name %q", v.Name)
+		key := [2]string{apitypes.NormalizeLanguageTag(v.Language), v.Name}
+		if prev, dup := seen[key]; dup {
+			return nil, fmt.Errorf("fake: duplicate voice name %q for language %q (voice[%d] duplicates voice[%d])", v.Name, key[0], i, prev)
 		}
-		seen[v.Name] = struct{}{}
+		seen[key] = i
 		if v.SampleRate == 0 {
 			v.SampleRate = p.sampleRate
 		}
