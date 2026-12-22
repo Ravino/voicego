@@ -119,11 +119,19 @@ if [ "${#run_dir}" -gt 31 ]; then
 fi
 
 cleanup() {
+    # Preserve the wrapped command's exit status regardless of cleanup errors:
+    # tests may leave read-only dirs (e.g. a fake HOME with a Go module cache)
+    # that need u+rwX before rm -rf can remove them.
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
     if [ "${VOICEGO_TEST_KEEP_TMP:-0}" = "1" ]; then
         echo "[with_test_tmp] kept ${run_dir}" >&2
-    else
-        rm -rf -- "${run_dir}"
+    elif [ -n "${run_dir}" ]; then
+        chmod -R u+rwX -- "${run_dir}" 2>/dev/null || true
+        rm -rf -- "${run_dir}" 2>/dev/null || true
     fi
+    exit "${rc}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

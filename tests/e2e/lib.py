@@ -239,11 +239,20 @@ def find_scratch_base() -> Path:
 
 
 class RunDir:
-    """A uniquely named, user-owned scratch directory under the test root."""
+    """A uniquely named, user-owned scratch directory under the test root.
+
+    Names are deliberately short: the daemon creates go-plugin UNIX sockets
+    under XDG_RUNTIME_DIR/voicego/plugins/g-<n>/plugin-dir<n>/plugin<n>, and
+    Linux AF_UNIX sun_path is capped at 108 bytes including the NUL byte.
+    """
+
+    _NAME_RE = re.compile(r"vge[0-9a-f]{6}")
 
     def __init__(self) -> None:
         self.base = find_scratch_base()
-        name = f"w8b-{os.getpid()}-{os.urandom(3).hex()}"
+        # 9 chars total keeps the worst plugin socket path well under 108
+        # bytes even under /run/user/<uid>/vgt.
+        name = f"vge{os.urandom(3).hex()}"
         self.path = self.base / name
         os.mkdir(self.path, 0o700)
         os.chmod(self.path, 0o700)
@@ -252,7 +261,7 @@ class RunDir:
 
     def new_dir(self, prefix: str) -> Path:
         self._counter += 1
-        p = self.path / f"{prefix}-{self._counter:03d}"
+        p = self.path / f"{prefix}{self._counter}"
         os.mkdir(p, 0o700)
         os.chmod(p, 0o700)
         return p
@@ -268,7 +277,7 @@ class RunDir:
             return
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
             return
-        if self.path.parent != self.base or not self.path.name.startswith("w8b-"):
+        if self.path.parent != self.base or not self._NAME_RE.fullmatch(self.path.name):
             return
         shutil.rmtree(self.path, ignore_errors=True)
 

@@ -172,7 +172,8 @@ def test_ssip_discovery_and_ctl_live(rd: lib.RunDir, fx: lib.Fixtures) -> None:
         r = env.vg("ctl", "status", "--require-live")
         expect_rc(r, 0, "ctl status --require-live plain")
         for needle in (
-            f"config: {env.root_config} (source: user)",
+            # W5b ctl resolution prefers runtime.json config_path over the user default.
+            f"config: {env.root_config} (source: runtime)",
             "files: valid (sha256:",
             "defaults: engine=beta",
             "engines: beta(root,enabled)",
@@ -398,6 +399,20 @@ def test_plugin_no_reload_live_daemon(rd: lib.RunDir, fx: lib.Fixtures) -> None:
         daemon.cleanup()
 
 
+def require_reload_attempted(rel: dict, what: str) -> None:
+    """Assert JSON reload outcome represents a successful live reload.
+
+    ``skipped`` is omitted when false (``omitempty``), so absence means not
+    skipped; require the positive attempted/accepted signals as well.
+    """
+    lib.require_eq(rel.get("skipped", False), False, f"{what}: skipped must be false/absent")
+    lib.require_eq(rel.get("attempted"), True, f"{what}: attempted")
+    lib.require_eq(rel.get("reason"), "daemon reloaded", f"{what}: reason")
+    lib.require_eq(rel.get("exit_code"), 0, f"{what}: exit_code")
+    result = rel.get("result") or {}
+    lib.require_eq(result.get("outcome"), "accepted", f"{what}: outcome")
+
+
 def test_plugin_auto_reload(rd: lib.RunDir, fx: lib.Fixtures) -> None:
     env, daemon = setup_daemon(rd, fx)
     gamma1 = fx.build_bundle("gamma", "1.0.0", display_name="Gamma Engine")
@@ -424,7 +439,7 @@ def test_plugin_auto_reload(rd: lib.RunDir, fx: lib.Fixtures) -> None:
                 "verified live SIGHUP reload not exercised"
             )
 
-        lib.require_eq(rel.get("skipped"), False, "auto reload not skipped with runtime")
+        require_reload_attempted(rel, "auto reload with runtime")
         lib.require(daemon.alive() and daemon.pid == pid, "daemon pid stable across reload")
         ok = lib.wait_for(
             lambda: any(e.startswith("gamma ") for e in safe_ssip_engines(env)),
@@ -438,7 +453,7 @@ def test_plugin_auto_reload(rd: lib.RunDir, fx: lib.Fixtures) -> None:
         expect_rc(r, 0, "remove gamma auto-reload")
         op = r.json()
         rel = op.get("reload") or {}
-        lib.require_eq(rel.get("skipped"), False, "auto remove reload not skipped")
+        require_reload_attempted(rel, "auto remove reload")
         ok = lib.wait_for(
             lambda: not any(e.startswith("gamma ") for e in safe_ssip_engines(env)),
             timeout=15.0,
