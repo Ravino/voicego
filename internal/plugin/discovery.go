@@ -73,9 +73,11 @@ func (d Discovered) ExecPath() string {
 
 // PermissionIssue reports a discovered candidate rejected because the resolved
 // executable, or a directory component on the entry-parent or resolved-path
-// ancestor chain, is group- or world-writable (except a root-owned sticky dir
-// such as /tmp) or improperly owned by another uid (ADR-0007 §2.9, ADR-0017
-// §2.1). Lint surfaces these as ERRORs; boot excludes the candidate.
+// ancestor chain, is group- or world-writable or improperly owned by another
+// uid (ADR-0007 §2.9, ADR-0017 §2.1). A root-owned sticky directory such as
+// /tmp is allowed only as a strict ancestor, never as the entry/search or
+// resolved parent directory itself. Lint surfaces these as ERRORs; boot
+// excludes the candidate.
 type PermissionIssue struct {
 	Name   string
 	Path   string // offending resolved path (file or directory)
@@ -173,12 +175,14 @@ func Discover(pluginDir string, logger *slog.Logger) (map[string]Discovered, err
 //     names are skipped.
 //   - Symlinks are resolved; only regular files with at least one execute bit
 //     are candidates. A candidate whose resolved binary, entry-parent
-//     directory, resolved parent directory, or any ancestor directory back to a
-//     trusted root is group- or world-writable (mode&0o022 != 0, except a
-//     root-owned sticky directory such as /tmp) or improperly owned is skipped
-//     and recorded in PermissionErrors (never executed). The search dir may
-//     itself be a symlink; both its resolved directory chain and its lexical
-//     ancestor chain are checked.
+//     directory, resolved parent directory, or any ancestor directory all the
+//     way to "/" is group- or world-writable (mode&0o022 != 0) or improperly
+//     owned is skipped and recorded in PermissionErrors (never executed). A
+//     root-owned sticky directory such as /tmp is allowed only as a strict
+//     ancestor (not as the entry/search or resolved parent itself), because its
+//     pre-existing root-owned children cannot be renamed by other users. The
+//     search dir may itself be a symlink; both its resolved directory chain and
+//     its lexical ancestor chain are checked.
 //   - Two candidates with the SAME <name> in the SAME dir → ErrDuplicateInDir
 //     (fatal). Cross-dir collisions are shadowing, not this error.
 //
@@ -282,15 +286,17 @@ func inspectEngineCandidate(path string) (resolvedPath, reason string) {
 }
 
 // checkCandidatePermissions enforces ADR-0007 §2.9 and ADR-0017 §2.1/§7.4:
-// the resolved executable, the entry path's parent directory and its ancestor
-// chain, and the resolved executable's parent directory and its ancestor chain
-// must be free of group/world write bits (a root-owned sticky directory such as
-// /tmp is allowed) and owned by root or the current uid. Walking every
-// component closes the TOCTOU gap where a writable intermediate directory
-// (e.g. plugins/<name> between plugins and plugins/<name>/<version>) could
-// substitute the executable path. Symlinked directories are checked after
-// resolving them (§5.2); lexical ancestors are also checked so a writable
-// directory holding a symlink cannot swap it.
+// the resolved executable, the entry path's parent directory and its full
+// ancestor chain, and the resolved executable's parent directory and its full
+// ancestor chain must be free of group/world write bits and owned by root or
+// the current uid. Walking every component to "/" closes TOCTOU gaps where a
+// writable intermediate directory (e.g. plugins/<name> between plugins and
+// plugins/<name>/<version>), or a writable parent that can rename a private
+// child, could substitute the executable path. Root-owned sticky directories
+// such as /tmp are allowed only as strict ancestors, never as the enumerated
+// entry/search directory or the resolved parent. Symlinked directories are
+// checked after resolving them (§5.2); lexical ancestors are also checked so a
+// writable directory holding a symlink cannot swap it.
 func checkCandidatePermissions(name, entryPath, resolvedPath string) (PermissionIssue, bool) {
 	fi, err := os.Stat(resolvedPath)
 	if err != nil {
@@ -302,19 +308,13 @@ func checkCandidatePermissions(name, entryPath, resolvedPath string) (Permission
 				resolvedPath, err),
 		}, true
 	}
-	if fi.Mode().Perm()&0o022 != 0 {
-		return PermissionIssue{
-			Name: name,
-			Path: resolvedPath,
-			Mode: fi.Mode().Perm(),
-			Detail: fmt.Sprintf("engine binary %q is group/world writable (mode %04o)",
-				resolvedPath, fi.Mode().Perm()),
-		}, true
+	if issue, bad := validateFilePermissions(name, resolvedPath, fi); bad {
+		return issue, true
 	}
 
 	// Entry-parent check: the directory holding the discovered entry name and
-	// every ancestor back to a trusted root. This closes both the
-	// activation-symlink gap and a writable directory above the search dir.
+	// every ancestor back to "/". This closes both the activation-symlink gap
+	// and a writable directory above the search dir.
 	entryParent := filepath.Clean(filepath.Dir(entryPath))
 	resolvedEntryParent, rerr := filepath.EvalSymlinks(entryParent)
 	if rerr != nil {
@@ -339,8 +339,8 @@ func checkCandidatePermissions(name, entryPath, resolvedPath string) (Permission
 	}
 
 	// Resolved-parent check: the directory holding the pinned binary target and
-	// every ancestor back to a trusted root. Skip when its canonical parent is
-	// the entry parent already walked above.
+	// every ancestor back to "/". Skip when its canonical parent is the entry
+	// parent already walked above.
 	resolvedParent := filepath.Clean(filepath.Dir(resolvedPath))
 	if resolvedParent != resolvedEntryParent {
 		if issue, bad := checkDirectoryChain(name, resolvedParent,
@@ -351,10 +351,44 @@ func checkCandidatePermissions(name, entryPath, resolvedPath string) (Permission
 	return PermissionIssue{}, false
 }
 
-// checkDirectoryChain walks dir and all of its ancestors back to a trusted
-// root, rejecting any component that is not a directory, is group/world
-// writable without being a root-owned sticky directory, or is owned by a uid
-// other than root or the current user.
+// validateFilePermissions rejects an executable that is group/world writable
+// or owned by a uid other than root or the current user. A symlinked entry is
+// checked through its resolved target, so a world-writable target or foreign
+// owner is rejected even if the link lives in a safe directory.
+func validateFilePermissions(name, path string, fi os.FileInfo) (PermissionIssue, bool) {
+	if fi.Mode().Perm()&0o022 != 0 {
+		return PermissionIssue{
+			Name:   name,
+			Path:   path,
+			Mode:   fi.Mode().Perm(),
+			Detail: fmt.Sprintf("engine binary %q is group/world writable (mode %04o)", path, fi.Mode().Perm()),
+		}, true
+	}
+	uid, haveUID := dirOwnerUID(fi)
+	if !haveUID {
+		return PermissionIssue{
+			Name:   name,
+			Path:   path,
+			Mode:   fi.Mode().Perm(),
+			Detail: fmt.Sprintf("engine binary %q ownership cannot be determined", path),
+		}, true
+	}
+	if uid != 0 && int(uid) != os.Geteuid() {
+		return PermissionIssue{
+			Name: name,
+			Path: path,
+			Mode: fi.Mode().Perm(),
+			Detail: fmt.Sprintf("engine binary %q is improperly owned (uid %d; expected root or uid %d)",
+				path, uid, os.Geteuid()),
+		}, true
+	}
+	return PermissionIssue{}, false
+}
+
+// checkDirectoryChain walks dir and all of its ancestors to "/", rejecting any
+// component that is not a directory, is group/world writable (unless it is a
+// root-owned sticky strict ancestor), or is owned by a uid other than root or
+// the current user.
 func checkDirectoryChain(name, dir, firstLabel, ancestorLabel string) (PermissionIssue, bool) {
 	cur, err := absoluteClean(dir)
 	if err != nil {
@@ -382,11 +416,8 @@ func checkDirectoryChain(name, dir, firstLabel, ancestorLabel string) (Permissio
 					label, cur, err),
 			}, true
 		}
-		if issue, bad := validateDirPermissions(name, cur, label, di); bad {
+		if issue, bad := validateDirPermissions(name, cur, label, di, !first); bad {
 			return issue, true
-		}
-		if isTrustedDirRoot(cur, di, false) {
-			return PermissionIssue{}, false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -398,11 +429,10 @@ func checkDirectoryChain(name, dir, firstLabel, ancestorLabel string) (Permissio
 }
 
 // checkLexicalDirectoryChain walks the lexically spelled directory path and
-// its parents. Symlink components are skipped (their targets are checked by
-// the canonical chain) but their containing directories are still checked, so
-// a writable lexical ancestor cannot swap a symlinked search directory. A
-// trusted root stop is only honoured when the prefix contains no symlink
-// component; otherwise walking continues to its lexical parents.
+// all of its ancestors to "/". Symlink components are skipped (their targets
+// are checked by the canonical chain) but their containing directories are
+// still checked, so a writable lexical ancestor cannot swap a symlinked search
+// directory.
 func checkLexicalDirectoryChain(name, dir, firstLabel, ancestorLabel string) (PermissionIssue, bool) {
 	cur, err := absoluteClean(dir)
 	if err != nil {
@@ -431,11 +461,8 @@ func checkLexicalDirectoryChain(name, dir, firstLabel, ancestorLabel string) (Pe
 			}, true
 		}
 		if fi.Mode()&os.ModeSymlink == 0 {
-			if issue, bad := validateDirPermissions(name, cur, label, fi); bad {
+			if issue, bad := validateDirPermissions(name, cur, label, fi, !first); bad {
 				return issue, true
-			}
-			if isTrustedDirRoot(cur, fi, true) {
-				return PermissionIssue{}, false
 			}
 		}
 		parent := filepath.Dir(cur)
@@ -448,20 +475,29 @@ func checkLexicalDirectoryChain(name, dir, firstLabel, ancestorLabel string) (Pe
 }
 
 // validateDirPermissions applies the directory permission/ownership rules to
-// one directory component.
-func validateDirPermissions(name, dir, label string, di os.FileInfo) (PermissionIssue, bool) {
+// one directory component. strictAncestor is true for components above the
+// enumerated entry-parent/resolved-parent directory; only those may be
+// root-owned sticky directories (such as /tmp).
+func validateDirPermissions(name, dir, label string, di os.FileInfo, strictAncestor bool) (PermissionIssue, bool) {
 	if !di.IsDir() {
 		return PermissionIssue{
-			Name: name,
-			Path: dir,
-			Mode: di.Mode().Perm(),
-			Detail: fmt.Sprintf("engine binary %s %q is not a directory",
-				label, dir),
+			Name:   name,
+			Path:   dir,
+			Mode:   di.Mode().Perm(),
+			Detail: fmt.Sprintf("engine binary %s %q is not a directory", label, dir),
 		}, true
 	}
 	perm := di.Mode().Perm()
 	uid, haveUID := dirOwnerUID(di)
-	if haveUID && uid != 0 && int(uid) != os.Geteuid() {
+	if !haveUID {
+		return PermissionIssue{
+			Name:   name,
+			Path:   dir,
+			Mode:   perm,
+			Detail: fmt.Sprintf("engine binary %s %q ownership cannot be determined", label, dir),
+		}, true
+	}
+	if uid != 0 && int(uid) != os.Geteuid() {
 		return PermissionIssue{
 			Name: name,
 			Path: dir,
@@ -471,8 +507,8 @@ func validateDirPermissions(name, dir, label string, di os.FileInfo) (Permission
 		}, true
 	}
 	if perm&0o022 != 0 {
-		rootSticky := haveUID && uid == 0 && di.Mode()&os.ModeSticky != 0
-		if !rootSticky {
+		rootSticky := uid == 0 && di.Mode()&os.ModeSticky != 0
+		if !rootSticky || !strictAncestor {
 			return PermissionIssue{
 				Name: name,
 				Path: dir,
@@ -483,35 +519,6 @@ func validateDirPermissions(name, dir, label string, di os.FileInfo) (Permission
 		}
 	}
 	return PermissionIssue{}, false
-}
-
-// isTrustedDirRoot reports whether cur is a trust anchor at which the ancestor
-// walk may stop. Trust anchors are the filesystem root, root-owned sticky
-// directories (such as /tmp), and private owner-only directories (mode 0700
-// and tighter, e.g. the per-user runtime/home or test temp root). In lexical
-// mode only a prefix with no symlink component can be a trust anchor, so a
-// private symlink target cannot mask a writable lexical parent.
-func isTrustedDirRoot(path string, fi os.FileInfo, lexical bool) bool {
-	path = filepath.Clean(path)
-	if path == string(filepath.Separator) {
-		return true
-	}
-	uid, haveUID := dirOwnerUID(fi)
-	if !haveUID {
-		return false
-	}
-	trusted := (uid == 0 && fi.Mode()&os.ModeSticky != 0) ||
-		(int(uid) == os.Geteuid() && fi.Mode().Perm()&0o077 == 0)
-	if !trusted {
-		return false
-	}
-	if lexical {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil || filepath.Clean(resolved) != path {
-			return false
-		}
-	}
-	return true
 }
 
 func dirOwnerUID(fi os.FileInfo) (uint32, bool) {

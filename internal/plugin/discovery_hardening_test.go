@@ -466,13 +466,262 @@ func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f fakeFileInfo) Sys() any           { return f.sys }
 
-// TestValidateDirPermissionsStickyAndOwnership: root-owned sticky directories
-// such as /tmp are allowed; writable non-sticky directories, sticky dirs owned
-// by non-root users, and directories owned by an unrelated uid are rejected.
+// TestDiscoverOwnerOnlyDirUnderWritableParentRejected: an owner-only 0700
+// directory is not a trust anchor; a group-writable parent can rename/replace
+// it, so the full ancestor chain to "/" must be validated.
+func TestDiscoverOwnerOnlyDirUnderWritableParentRejected(t *testing.T) {
+	t.Parallel()
+	parent := filepath.Join(safeDir(t), "parent")
+	plugins := filepath.Join(parent, "plugins")
+	if err := os.MkdirAll(plugins, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(plugins, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, plugins, "voicego-engine-private", 0o755)
+
+	rep, err := DiscoverWithReport(plugins, nil)
+	if err != nil {
+		t.Fatalf("DiscoverWithReport: %v", err)
+	}
+	if _, ok := rep.Engines["private"]; ok {
+		t.Fatal("engine in 0700 dir under group-writable parent was discovered")
+	}
+	if len(rep.PermissionErrors) != 1 {
+		t.Fatalf("PermissionErrors = %+v, want 1", rep.PermissionErrors)
+	}
+	issue := rep.PermissionErrors[0]
+	if issue.Path != parent || issue.Mode.Perm() != 0o775 {
+		t.Errorf("issue = %+v, want path %s mode 0775", issue, parent)
+	}
+	if !strings.Contains(issue.Detail, "entry parent ancestor directory") ||
+		!strings.Contains(issue.Detail, "group/world writable") {
+		t.Errorf("detail = %q, want entry parent ancestor directory + group/world writable", issue.Detail)
+	}
+}
+
+// TestDiscoverWritableStickySearchDirRejected: a world-writable sticky
+// directory is not accepted as the enumerated entry-parent/search directory.
+func TestDiscoverWritableStickySearchDirRejected(t *testing.T) {
+	t.Parallel()
+	plugins := filepath.Join(safeDir(t), "sticky-plugins")
+	if err := os.Mkdir(plugins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(plugins, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, plugins, "voicego-engine-sticky", 0o755)
+
+	rep, err := DiscoverWithReport(plugins, nil)
+	if err != nil {
+		t.Fatalf("DiscoverWithReport: %v", err)
+	}
+	if _, ok := rep.Engines["sticky"]; ok {
+		t.Fatal("engine in world-writable sticky search dir was discovered")
+	}
+	if len(rep.PermissionErrors) != 1 {
+		t.Fatalf("PermissionErrors = %+v, want 1", rep.PermissionErrors)
+	}
+	issue := rep.PermissionErrors[0]
+	if issue.Path != plugins || issue.Mode.Perm() != 0o777 {
+		t.Errorf("issue = %+v, want path %s mode 0777", issue, plugins)
+	}
+	if !strings.Contains(issue.Detail, "group/world writable") {
+		t.Errorf("detail = %q, want group/world writable", issue.Detail)
+	}
+}
+
+// TestDiscoverSymlinkedCandidateStickyTargetRejected: a symlinked candidate
+// resolving into a world-writable sticky directory is rejected even when the
+// entry/search directory itself is safe.
+func TestDiscoverSymlinkedCandidateStickyTargetRejected(t *testing.T) {
+	t.Parallel()
+	entryDir := safeDir(t)
+	targetDir := filepath.Join(safeDir(t), "sticky-target")
+	if err := os.Mkdir(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetDir, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
+	binary := writeExec(t, targetDir, "voicego-engine-sticky-target", 0o755)
+	if err := os.Symlink(binary, filepath.Join(entryDir, "voicego-engine-sticky-target")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	rep, err := DiscoverWithReport(entryDir, nil)
+	if err != nil {
+		t.Fatalf("DiscoverWithReport: %v", err)
+	}
+	if _, ok := rep.Engines["sticky-target"]; ok {
+		t.Fatal("symlinked candidate into world-writable sticky dir was discovered")
+	}
+	if len(rep.PermissionErrors) != 1 {
+		t.Fatalf("PermissionErrors = %+v, want 1", rep.PermissionErrors)
+	}
+	issue := rep.PermissionErrors[0]
+	if issue.Path != targetDir || issue.Mode.Perm() != 0o777 {
+		t.Errorf("issue = %+v, want path %s mode 0777", issue, targetDir)
+	}
+	if !strings.Contains(issue.Detail, "resolved parent directory") ||
+		!strings.Contains(issue.Detail, "group/world writable") {
+		t.Errorf("detail = %q, want resolved parent directory + group/world writable", issue.Detail)
+	}
+}
+
+// TestDiscoverSymlinkedCandidateWritableTargetRejected: the resolved target
+// file itself must be non-group/world-writable.
+func TestDiscoverSymlinkedCandidateWritableTargetRejected(t *testing.T) {
+	t.Parallel()
+	entryDir := safeDir(t)
+	targetDir := safeDir(t)
+	binary := writeExec(t, targetDir, "voicego-engine-writable-target", 0o777)
+	if err := os.Symlink(binary, filepath.Join(entryDir, "voicego-engine-writable-target")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	rep, err := DiscoverWithReport(entryDir, nil)
+	if err != nil {
+		t.Fatalf("DiscoverWithReport: %v", err)
+	}
+	if _, ok := rep.Engines["writable-target"]; ok {
+		t.Fatal("symlinked candidate with group/world-writable target was discovered")
+	}
+	if len(rep.PermissionErrors) != 1 {
+		t.Fatalf("PermissionErrors = %+v, want 1", rep.PermissionErrors)
+	}
+	issue := rep.PermissionErrors[0]
+	if issue.Path != binary || issue.Mode.Perm() != 0o777 {
+		t.Errorf("issue = %+v, want path %s mode 0777", issue, binary)
+	}
+	if !strings.Contains(issue.Detail, "group/world writable") {
+		t.Errorf("detail = %q, want group/world writable", issue.Detail)
+	}
+}
+
+// TestValidateDirPermissionsStickyAndOwnership covers the sticky/ownership
+// matrix: root-owned sticky dirs are allowed only as strict ancestors,
+// writable non-sticky dirs and sticky targets are rejected, and foreign or
+// unknown ownership is rejected.
 func TestValidateDirPermissionsStickyAndOwnership(t *testing.T) {
 	t.Parallel()
 	euid := uint32(os.Geteuid())
 	dirMode := func(m os.FileMode) os.FileMode { return os.ModeDir | m }
+	foreignUID := uint32(4242)
+	if foreignUID == euid {
+		foreignUID++
+	}
+	cases := []struct {
+		name           string
+		fi             os.FileInfo
+		strictAncestor bool
+		wantBad        bool
+		wantSub        string
+	}{
+		{
+			name: "root-owned sticky /tmp allowed as strict ancestor",
+			fi: fakeFileInfo{
+				name: "tmp",
+				mode: dirMode(os.ModeSticky | 0o777),
+				sys:  &syscall.Stat_t{Uid: 0},
+			},
+			strictAncestor: true,
+		},
+		{
+			name: "root-owned sticky rejected as entry/search or resolved parent",
+			fi: fakeFileInfo{
+				name: "tmp",
+				mode: dirMode(os.ModeSticky | 0o777),
+				sys:  &syscall.Stat_t{Uid: 0},
+			},
+			wantBad: true,
+			wantSub: "group/world writable",
+		},
+		{
+			name: "root-owned 1777 without sticky rejected",
+			fi: fakeFileInfo{
+				name: "tmp",
+				mode: dirMode(0o777),
+				sys:  &syscall.Stat_t{Uid: 0},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "group/world writable",
+		},
+		{
+			name: "non-root sticky writable rejected",
+			fi: fakeFileInfo{
+				name: "shared",
+				mode: dirMode(os.ModeSticky | 0o777),
+				sys:  &syscall.Stat_t{Uid: euid},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "group/world writable",
+		},
+		{
+			name: "foreign uid rejected",
+			fi: fakeFileInfo{
+				name: "foreign",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: foreignUID},
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "improperly owned",
+		},
+		{
+			name: "unknown ownership rejected",
+			fi: fakeFileInfo{
+				name: "unknown",
+				mode: dirMode(0o755),
+			},
+			strictAncestor: true,
+			wantBad:        true,
+			wantSub:        "ownership cannot be determined",
+		},
+		{
+			name: "root-owned 0755 allowed",
+			fi: fakeFileInfo{
+				name: "usr",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: 0},
+			},
+			strictAncestor: true,
+		},
+		{
+			name: "current-user 0755 allowed",
+			fi: fakeFileInfo{
+				name: "home",
+				mode: dirMode(0o755),
+				sys:  &syscall.Stat_t{Uid: euid},
+			},
+			strictAncestor: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issue, bad := validateDirPermissions("eng", "/some/dir", "ancestor directory", tc.fi, tc.strictAncestor)
+			if bad != tc.wantBad {
+				t.Fatalf("bad = %v (issue %+v), want %v", bad, issue, tc.wantBad)
+			}
+			if tc.wantBad && !strings.Contains(issue.Detail, tc.wantSub) {
+				t.Errorf("detail = %q, want %q", issue.Detail, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestValidateFilePermissions: the resolved executable must be non-group/
+// world-writable and owned by root or the current user.
+func TestValidateFilePermissions(t *testing.T) {
+	t.Parallel()
+	euid := uint32(os.Geteuid())
 	foreignUID := uint32(4242)
 	if foreignUID == euid {
 		foreignUID++
@@ -484,63 +733,54 @@ func TestValidateDirPermissionsStickyAndOwnership(t *testing.T) {
 		wantSub string
 	}{
 		{
-			name: "root-owned sticky /tmp allowed",
+			name: "current-user 0755 allowed",
 			fi: fakeFileInfo{
-				name: "tmp",
-				mode: dirMode(os.ModeSticky | 0o777),
+				name: "voicego-engine-x",
+				mode: 0o755,
+				sys:  &syscall.Stat_t{Uid: euid},
+			},
+		},
+		{
+			name: "root-owned 0755 allowed",
+			fi: fakeFileInfo{
+				name: "voicego-engine-x",
+				mode: 0o755,
 				sys:  &syscall.Stat_t{Uid: 0},
 			},
 		},
 		{
-			name: "root-owned 1777 without sticky rejected",
+			name: "group-writable rejected",
 			fi: fakeFileInfo{
-				name: "tmp",
-				mode: dirMode(0o777),
-				sys:  &syscall.Stat_t{Uid: 0},
-			},
-			wantBad: true,
-			wantSub: "group/world writable",
-		},
-		{
-			name: "non-root sticky writable rejected",
-			fi: fakeFileInfo{
-				name: "shared",
-				mode: dirMode(os.ModeSticky | 0o777),
+				name: "voicego-engine-x",
+				mode: 0o775,
 				sys:  &syscall.Stat_t{Uid: euid},
 			},
 			wantBad: true,
 			wantSub: "group/world writable",
 		},
 		{
-			name: "foreign uid rejected",
+			name: "foreign owner rejected",
 			fi: fakeFileInfo{
-				name: "foreign",
-				mode: dirMode(0o755),
+				name: "voicego-engine-x",
+				mode: 0o755,
 				sys:  &syscall.Stat_t{Uid: foreignUID},
 			},
 			wantBad: true,
 			wantSub: "improperly owned",
 		},
 		{
-			name: "root-owned 0755 allowed",
+			name: "unknown owner rejected",
 			fi: fakeFileInfo{
-				name: "usr",
-				mode: dirMode(0o755),
-				sys:  &syscall.Stat_t{Uid: 0},
+				name: "voicego-engine-x",
+				mode: 0o755,
 			},
-		},
-		{
-			name: "current-user 0755 allowed",
-			fi: fakeFileInfo{
-				name: "home",
-				mode: dirMode(0o755),
-				sys:  &syscall.Stat_t{Uid: euid},
-			},
+			wantBad: true,
+			wantSub: "ownership cannot be determined",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			issue, bad := validateDirPermissions("eng", "/some/dir", "ancestor directory", tc.fi)
+			issue, bad := validateFilePermissions("eng", "/some/voicego-engine-x", tc.fi)
 			if bad != tc.wantBad {
 				t.Fatalf("bad = %v (issue %+v), want %v", bad, issue, tc.wantBad)
 			}
