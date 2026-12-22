@@ -3,6 +3,7 @@ package enginetest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,6 +181,39 @@ func TestCheckBinaryContextFailureCollector(t *testing.T) {
 	}
 	if len(c.Errors()) == 0 {
 		t.Fatal("collector recorded no diagnostics")
+	}
+}
+
+// TestCheckBinaryContextStartFailureStderrDrain is the deterministic
+// regression for fast-exiting plugins: go-plugin reports the handshake failure
+// as soon as stdout closes, racing its asynchronous stderr relay. Every
+// iteration (including stderr without a trailing newline) must report the
+// plugin's own diagnostic in both the returned error and the collector.
+func TestCheckBinaryContextStartFailureStderrDrain(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 20; i++ {
+		marker := fmt.Sprintf("fast-exit stderr marker %d", i)
+		script := writeExecutableScript(t, dir, "voicego-engine-fastfail",
+			"#!/bin/sh\nprintf '%s' '"+marker+"' >&2\nexit 7\n")
+		var c ErrorCollector
+		err := CheckBinaryContext(context.Background(), CheckOptions{
+			BinaryPath: script,
+			Timeout:    5 * time.Second,
+		}, &c)
+		if err == nil {
+			t.Fatalf("iteration %d: CheckBinaryContext(fast-failing plugin) = nil, want error", i)
+		}
+		for name, got := range map[string]string{
+			"returned error": err.Error(),
+			"collector":      c.Err().Error(),
+		} {
+			if !strings.Contains(got, "start/handshake") {
+				t.Fatalf("iteration %d: %s = %v, want start/handshake diagnostic", i, name, got)
+			}
+			if !strings.Contains(got, marker) {
+				t.Fatalf("iteration %d: %s = %v, want stderr marker %q", i, name, got, marker)
+			}
+		}
 	}
 }
 

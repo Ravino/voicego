@@ -177,7 +177,7 @@ func checkBinary(run *checkRun, opts CheckOptions) error {
 
 	proto, err := client.Client()
 	if err != nil {
-		return run.fatalf("CheckBinary: start/handshake %q failed: %v%s", path, err, stderrSuffix(stderr))
+		return run.fatalf("CheckBinary: start/handshake %q failed: %v%s", path, err, startFailureStderr(run.ctx, cmd, client, stderr))
 	}
 	if err := run.ctx.Err(); err != nil {
 		return run.fatalf("CheckBinary: %v after plugin start", err)
@@ -223,6 +223,25 @@ func checkBinary(run *checkRun, opts CheckOptions) error {
 		}
 	}
 	return run.err()
+}
+
+// startFailureStderr formats plugin stderr for a start/handshake failure.
+//
+// go-plugin reports the handshake error as soon as the plugin's stdout closes
+// (for example a fast-exiting script that prints to stderr and exits non-zero)
+// while relaying stderr on a separate goroutine. It marks the client exited
+// only after both pipe relays have drained, so waiting for Exited before
+// formatting diagnostics guarantees the stderr line is captured deterministically.
+// The process group is killed up front (the deferred cleanup repeats this
+// idempotently) so helper processes holding stderr open cannot stall the drain.
+// If the process never started (exec failed before go-plugin started its
+// relays), there is no stderr to drain and no wait occurs.
+func startFailureStderr(ctx context.Context, cmd *exec.Cmd, client *plugin.Client, buf *lockedBuffer) string {
+	if cmd.Process != nil {
+		killProcessGroup(cmd)
+		waitProcessExit(ctx, client, binaryStartDiagnosticsTimeout)
+	}
+	return stderrSuffix(buf)
 }
 
 func waitProcessExit(ctx context.Context, client *plugin.Client, bound time.Duration) bool {

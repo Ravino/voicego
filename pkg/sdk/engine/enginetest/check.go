@@ -38,6 +38,11 @@ var (
 	shutdownTimeout = 10 * time.Second
 	// binaryStartTimeout bounds go-plugin start/handshake of a plugin binary.
 	binaryStartTimeout = 30 * time.Second
+	// binaryStartDiagnosticsTimeout bounds how long a failed start/handshake
+	// waits for the plugin process and go-plugin's asynchronous stderr relay
+	// to drain before formatting stderr diagnostics. Fast-exiting plugins drain
+	// in milliseconds; the bound only guards a process that refuses to exit.
+	binaryStartDiagnosticsTimeout = 2 * time.Second
 	// binaryExitTimeout bounds how long the plugin process may take to exit
 	// after Shutdown and closing the go-plugin connection.
 	binaryExitTimeout = 5 * time.Second
