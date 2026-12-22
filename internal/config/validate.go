@@ -93,7 +93,7 @@ func Validate(
 	// load / validate token, unknown output_module) BEFORE the supervisor
 	// tries to spawn anything.
 	enginesV2Configured := len(loaded.Root.Engines.Engine) > 0
-	enabledEnginesV2 := validateEnginesV2(loaded.Root.Engines, availableSinks, errs)
+	enabledEnginesV2 := validateEnginesV2(loaded.Root.Engines, availableSinks, loaded.EngineConfigBytes, loaded.EngineConfigPaths, errs)
 
 	// Defaults.Engine must resolve. v2 path (when [engines] is configured):
 	// against the ENABLED [[engines.engine]] list — a default that resolves to a
@@ -426,7 +426,13 @@ func ValidateSinkRef(name string, loaded map[string]struct{}) error {
 // We deliberately DO NOT check binary existence here — discovery happens at
 // boot with the full search order; a missing binary is logged and the engine
 // EXCLUDED per validate policy (warn) or reported loudly (strict).
-func validateEnginesV2(s EnginesSection, availableSinks map[string]struct{}, errs *ConfigError) map[string]int {
+func validateEnginesV2(
+	s EnginesSection,
+	availableSinks map[string]struct{},
+	suppliedConfigBytes map[string][]byte,
+	suppliedConfigPaths map[string]string,
+	errs *ConfigError,
+) map[string]int {
 	validateEngineRecovery(s, errs)
 	enabled := make(map[string]int, len(s.Engine))
 	if len(s.Engine) == 0 {
@@ -495,10 +501,18 @@ func validateEnginesV2(s EnginesSection, availableSinks map[string]struct{}, err
 		// Config path: OPTIONAL (ADR-0007 §2.6). When non-empty it must be a
 		// readable regular file; when empty the host omits VOICEGO_PLUGIN_CONFIG
 		// and the plugin uses its built-in defaults (or fails its own Validate).
+		// Bytes supplied by the loader for this exact path (overlay candidates
+		// or a Load snapshot) satisfy the check even when the file is not
+		// readable on disk; a post-Load path mutation still falls through to
+		// the disk check.
 		if e.Config != "" {
-			if err := configFileReadable(e.Config); err != nil {
-				errs.add(prefix+".config",
-					"plugin config "+strconv.Quote(e.Config)+" unreadable: "+err.Error())
+			_, haveBytes := suppliedConfigBytes[e.Name]
+			pathMatches := suppliedConfigPaths[e.Name] == e.Config
+			if !(haveBytes && pathMatches) {
+				if err := configFileReadable(e.Config); err != nil {
+					errs.add(prefix+".config",
+						"plugin config "+strconv.Quote(e.Config)+" unreadable: "+err.Error())
+				}
 			}
 		}
 	}

@@ -309,6 +309,14 @@ type EngineV2Spec struct {
 	// sinks). It lives on the root config because voicegod never opens the
 	// plugin's own TOML config.
 	OutputModule string `toml:"output_module"`
+
+	// Provenance recorded by the loader (never decoded from TOML). SourcePath
+	// is the resolved path of the file that supplied this entry (the root
+	// config or a drop-in); DropIn is true for engines.d entries; DropInPath is
+	// the resolved drop-in path when DropIn is true and empty otherwise.
+	SourcePath string `toml:"-"`
+	DropIn     bool   `toml:"-"`
+	DropInPath string `toml:"-"`
 }
 
 // LoadEager / LoadLazy are the [[engines.engine]].load enum values.

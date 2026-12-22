@@ -39,6 +39,32 @@ type Loaded struct {
 	// ignored; the caller (main) should emit a WARNING. False whenever the
 	// compat-alias synthesised transports.unix from [server].socket.
 	ServerSocketIgnored bool
+
+	// RootPath is the resolved (absolute, cleaned, symlink-resolved where
+	// possible) path of the root config file.
+	RootPath string
+	// Inputs lists every digest input file collected during Load, sorted by
+	// resolved Path (see InputFile and DigestInputs).
+	Inputs []InputFile
+	// DropInDirs lists the engines.d candidate directories for this root in
+	// specification order (user dir first, then root-sibling system dir unless
+	// they resolve to the same directory). Absent directories are included so
+	// runtime and plugin auto-reload can detect first install.
+	DropInDirs []string
+	// ShadowedDropIns records drop-in engine entries that lost to a root entry
+	// or a higher-precedence drop-in. The loader does not log; callers emit
+	// WARN diagnostics from this deterministic list.
+	ShadowedDropIns []ShadowedDropIn
+	// EngineConfigBytes holds the effective bytes of each successfully read
+	// configured engine config, keyed by engine name. Missing/unreadable
+	// engine configs are omitted (Load tolerates them; Validate reports them
+	// unless bytes were supplied via an overlay).
+	EngineConfigBytes map[string][]byte
+	// EngineConfigPaths records the configured (env-expanded) config path that
+	// produced EngineConfigBytes[name], keyed by engine name. Validate only
+	// honours supplied bytes when this path matches the entry's current Config
+	// path, so post-Load mutations are still caught.
+	EngineConfigPaths map[string]string
 }
 
 // Load parses rootPath, then walks every [[include.speech]] and
@@ -52,14 +78,28 @@ type Loaded struct {
 //
 // ctx is honoured between file reads so callers can cancel a slow walk.
 func Load(ctx context.Context, rootPath string) (*Loaded, error) {
+	return LoadWithOverlay(ctx, rootPath, nil)
+}
+
+// LoadWithOverlay is Load with an optional overlay of candidate file bytes
+// (ADR-0017 report §5.1). Before reading any file (root, include.speech,
+// include.output, engines.d drop-ins, configured engine configs) the loader
+// resolves its path, consults overlay, and decodes from candidate bytes when
+// present; a path absent from the overlay falls back to disk. A nil overlay
+// behaves exactly like Load.
+func LoadWithOverlay(ctx context.Context, rootPath string, overlay Overlay) (*Loaded, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	rootData, err := os.ReadFile(rootPath)
+	ov := newOverlaySet(overlay)
+	rootRead, err := ov.readFile(rootPath)
 	if err != nil {
 		return nil, fmt.Errorf("config: read root %s: %w", rootPath, err)
 	}
+	rootData := rootRead.data
+	inputs := newInputCollector()
+	inputs.add(InputRoot, rootPath, rootRead.resolved, rootData, false)
 
 	var root Root
 	md, err := toml.Decode(string(rootData), &root)
@@ -151,6 +191,14 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		if !root.Engines.Engine[i].EnabledSet {
 			root.Engines.Engine[i].Enabled = true
 		}
+	}
+
+	// Merge sibling/user engines.d/*.toml drop-ins (ADR-0017 report §5.2).
+	// Done before legacy-name detection so a drop-in legacy engine is caught
+	// too, and before include traversal so digest inputs cover every source.
+	dropInDirs, shadowedDropIns, err := mergeDropIns(ctx, rootPath, &root, ov, inputs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Parse the per-transport idle_timeout duration strings. Presence is
@@ -339,16 +387,20 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		Outputs:             make([]Output, 0, len(root.Include.Output)),
 		OutputBytes:         make([][]byte, 0, len(root.Include.Output)),
 		ServerSocketIgnored: serverSocketIgnored,
+		RootPath:            rootRead.resolved,
+		DropInDirs:          dropInDirs,
+		ShadowedDropIns:     shadowedDropIns,
 	}
 
 	for i, entry := range root.Include.Speech {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(entry.Path)
+		res, err := ov.readFile(entry.Path)
 		if err != nil {
 			return nil, fmt.Errorf("config: read engine include[%d] %s: %w", i, entry.Path, err)
 		}
+		data := res.data
 		var eng Engine
 		if _, err := toml.Decode(string(data), &eng); err != nil {
 			return nil, fmt.Errorf("config: parse engine include[%d] %s: %w", i, entry.Path, err)
@@ -368,10 +420,11 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(entry.Path)
+		res, err := ov.readFile(entry.Path)
 		if err != nil {
 			return nil, fmt.Errorf("config: read output include[%d] %s: %w", i, entry.Path, err)
 		}
+		data := res.data
 		var out Output
 		if _, err := toml.Decode(string(data), &out); err != nil {
 			return nil, fmt.Errorf("config: parse output include[%d] %s: %w", i, entry.Path, err)
@@ -385,7 +438,34 @@ func Load(ctx context.Context, rootPath string) (*Loaded, error) {
 		out.Extra = extra
 		loaded.Outputs = append(loaded.Outputs, out)
 		loaded.OutputBytes = append(loaded.OutputBytes, data)
+		inputs.add(InputOutput, entry.Path, res.resolved, data, false)
 	}
+
+	// Snapshot configured engine configs (root and drop-in entries). Load
+	// tolerates an unreadable/missing engine config — Validate owns that
+	// diagnostic and overlay candidates satisfy it; the digest records the
+	// "missing" marker.
+	engineConfigBytes := make(map[string][]byte)
+	engineConfigPaths := make(map[string]string)
+	for _, e := range root.Engines.Engine {
+		if e.Config == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		res, rerr := ov.readFile(e.Config)
+		if rerr != nil {
+			inputs.add(InputEngineConfig, e.Config, normalizeOverlayPath(e.Config), nil, true)
+			continue
+		}
+		inputs.add(InputEngineConfig, e.Config, res.resolved, res.data, false)
+		engineConfigBytes[e.Name] = res.data
+		engineConfigPaths[e.Name] = e.Config
+	}
+	loaded.EngineConfigBytes = engineConfigBytes
+	loaded.EngineConfigPaths = engineConfigPaths
+	loaded.Inputs = inputs.files()
 
 	return loaded, nil
 }
