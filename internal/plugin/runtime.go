@@ -138,7 +138,8 @@ func releaseRuntimeLock(f *os.File) {
 }
 
 // ReapStaleRuntimeDirs removes stale go-plugin socket directories
-// (plugin-dir*) under the runtime plugin dir. Reaping only happens while this
+// (plugin-dir*) and per-generation reconcile directories (g-*) under the
+// runtime plugin dir. Reaping only happens while this
 // supervisor holds the runtime-dir ownership lock, so a live sibling daemon
 // sharing the same runtime base (a different socket path, TCP-only instance, or
 // the /tmp fallback) can never have its plugin-dir* removed. Safety rules:
@@ -175,7 +176,7 @@ func reapStalePluginDirs(dir string, before time.Time, tracked *socketDirTracker
 	uid := os.Getuid()
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, "plugin-dir") {
+		if !strings.HasPrefix(name, "plugin-dir") && !strings.HasPrefix(name, "g-") {
 			continue
 		}
 		full := filepath.Join(dir, name)

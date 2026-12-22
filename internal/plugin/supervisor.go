@@ -31,6 +31,13 @@ type EngineSpec struct {
 	Load       Load
 	ConfigPath string
 	Validate   string
+
+	// Additive metadata used by the runtime-status/reconcile layer (W5a).
+	// Legacy Boot still forwards ConfigPath unchanged and does not stage
+	// ConfigBytes; reconciled generations use DesiredEngine instead.
+	ConfigBytes  []byte
+	OutputModule string
+	Fingerprint  string
 }
 
 // Supervisor manages the set of engine plugins: discovery, the per-plugin
@@ -60,6 +67,17 @@ type Supervisor struct {
 	mu      sync.RWMutex
 	plugins map[string]*enginePlugin // by <name>
 	closed  bool
+
+	// retired tracks generations handed to background Retire so shutdown
+	// timeout kills/kill-abandoned checks include them. Guarded by mu.
+	retired map[*enginePlugin]struct{}
+	// generations tracks every supervisor-owned generation (current, staged
+	// during Prepare, and retired) so shutdown timeout kills cover staged
+	// processes too. Guarded by mu.
+	generations map[*enginePlugin]struct{}
+	// snapshot is the last committed immutable directory view (nil until a
+	// reconcile Commit). Guarded by mu.
+	snapshot *DirectorySnapshot
 }
 
 // New builds a Supervisor for the given specs, discovering each spec's binary on
@@ -130,6 +148,8 @@ func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) 
 		socketDirs:         socketDirs,
 		shutdownInfo:       shutInfo,
 		plugins:            make(map[string]*enginePlugin, len(specs)),
+		retired:            make(map[*enginePlugin]struct{}),
+		generations:        make(map[*enginePlugin]struct{}, len(specs)),
 	}
 
 	for _, spec := range specs {
@@ -150,9 +170,47 @@ func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) 
 		p.runtimePluginDir = runtimeDir
 		p.socketDirs = socketDirs
 		p.shutdownInfo = shutInfo
+		p.outputModule = spec.OutputModule
+		if spec.Fingerprint != "" {
+			p.fingerprint = spec.Fingerprint
+		} else {
+			p.fingerprint = ComputeEngineFingerprint(DesiredEngine{
+				Name: spec.Name, Load: spec.Load, Validate: ValidateMode(spec.Validate),
+				ConfigPath: spec.ConfigPath, ConfigBytes: spec.ConfigBytes,
+				OutputModule: spec.OutputModule, Binary: d,
+			})
+		}
 		s.plugins[spec.Name] = p
+		s.generations[p] = struct{}{}
 	}
 	return s, nil
+}
+
+// startManager launches p's manager under a child context derived from parent
+// and tracks it in s.wg. Add and the closed check happen under s.mu so Shutdown
+// cannot race WaitGroup.Add. It records the generation cancel func so Retire can
+// stop this generation independently of supervisor shutdown.
+func (s *Supervisor) startManager(p *enginePlugin, parent context.Context) error {
+	if parent == nil {
+		parent = s.ctx
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return ErrSupervisorClosed
+	}
+	// Publish the generation cancel only after the closed check and WaitGroup
+	// Add succeeded: a rejected start must not look manager-started to cleanup.
+	p.setManagerCancel(cancel)
+	s.wg.Add(1)
+	s.mu.Unlock()
+	// Outer panic boundary for the manager goroutine (R7): protect() contains
+	// panics in individual manager steps, but loop prelude work and the
+	// deferred teardownOnExit still run outside it. Recover catches both.
+	safego.Go(p.log, "plugin.manage", func() { p.manage(ctx) })
+	return nil
 }
 
 // Boot starts every plugin's manager goroutine, eagerly spawning load="eager"
@@ -174,11 +232,10 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 
 	// Start all manager goroutines first so spawn requests have a receiver.
 	for _, p := range plugins {
-		s.wg.Add(1)
-		// Outer panic boundary for the manager goroutine (R7): protect() contains
-		// panics in individual manager steps, but loop prelude work and the
-		// deferred teardownOnExit still run outside it. Recover catches both.
-		safego.Go(p.log, "plugin.manage", func() { p.manage(s.ctx) })
+		if err := s.startManager(p, s.ctx); err != nil {
+			s.teardownAfterBootFailure(ctx)
+			return err
+		}
 	}
 
 	// Eager spawn in parallel; collect outcomes. Under validate=strict any
@@ -333,6 +390,38 @@ func (s *Supervisor) warmup(ctx context.Context, p *enginePlugin, client *Client
 	}
 }
 
+// warmupChecked is the error-returning form of warmup used by reconcile
+// Prepare. It drives the same Synthesize(warmup) request and drains it to EOF;
+// any RPC start error, non-EOF stream error, or timeout is returned so Prepare
+// can apply validate=strict (abort) / validate=warn (exclude) policy. Boot's
+// legacy warmup remains warn-only.
+func (s *Supervisor) warmupChecked(ctx context.Context, p *enginePlugin, client *Client) error {
+	wctx, cancel := context.WithTimeout(ctx, warmupTimeout)
+	defer cancel()
+
+	start := time.Now()
+	req := &enginev1.SynthRequest{
+		Text:        "warmup",
+		Voice:       "", // plugin resolves to its TOML default_voice
+		UtteranceId: "warmup-" + p.disc.Name,
+	}
+	stream, err := client.Synthesize(wctx, req)
+	if err != nil {
+		return fmt.Errorf("warmup synth start: %w", err)
+	}
+	for {
+		_, rerr := stream.Recv()
+		if rerr == nil {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			p.log.Info("engine warmed", "duration", time.Since(start))
+			return nil
+		}
+		return fmt.Errorf("warmup synth stream: %w", rerr)
+	}
+}
+
 // anyAvailable reports whether at least one engine can serve now or later: a
 // READY/BUSY engine, or a lazy engine still REGISTERED (it may yet spawn). A
 // DEAD/EXCLUDED engine does not count (SPEC_V2 §5.3, D-V2-3).
@@ -362,6 +451,15 @@ func (s *Supervisor) KickSpawn(name string) error {
 	p, err := s.lookup(name)
 	if err != nil {
 		return err
+	}
+	return s.kickSpawnOn(p)
+}
+
+// kickSpawnOn is the generation-targeted KickSpawn primitive shared by the
+// live supervisor and immutable DirectorySnapshot views.
+func (s *Supervisor) kickSpawnOn(p *enginePlugin) error {
+	if p.isRetiring() {
+		return fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)
 	}
 	select {
 	case <-s.ctx.Done():
@@ -519,8 +617,14 @@ func (s *Supervisor) EnsureReady(ctx context.Context, name string) (*Client, err
 // wrapped sentinel error without going through the manager request channel, so
 // EnsureReady fails fast while an engine is quarantined/probing or excluded.
 func (p *enginePlugin) deadOrExcludedErr() error {
+	if p.isRetiring() {
+		return fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.retiring.Load() {
+		return fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)
+	}
 	switch p.state {
 	case StateDead:
 		return fmt.Errorf("%w: %v", ErrEngineDead, p.lastErr)
@@ -535,6 +639,9 @@ func (s *Supervisor) ensureReadyOn(ctx context.Context, p *enginePlugin) (*Clien
 	if err := p.deadOrExcludedErr(); err != nil {
 		return nil, err
 	}
+	if p.isRetiring() {
+		return nil, fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)
+	}
 	resp := make(chan waitRes, 1)
 	select {
 	case p.spawnReq <- spawnRequest{block: true, ctx: ctx, resp: resp}:
@@ -545,6 +652,9 @@ func (s *Supervisor) ensureReadyOn(ctx context.Context, p *enginePlugin) (*Clien
 	}
 	select {
 	case res := <-resp:
+		if p.isRetiring() {
+			return nil, fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)
+		}
 		return res.client, res.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -595,6 +705,25 @@ func (s *Supervisor) Catalog(name string) (*Catalog, bool) {
 // OUTPUT_MODULES aggregation (SPEC_V2 §7.2, §7.7 — a lazy engine is listed from
 // boot).
 func (s *Supervisor) Engines() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	names := make([]string, 0, len(s.plugins))
+	for name, p := range s.plugins {
+		// Listed engine directory excludes EXCLUDED generations (ADR-0017
+		// §2.6/§7.4); State(name) and AllEngines still expose them.
+		if p.getState() == StateExcluded {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// AllEngines returns every name in the current map, including EXCLUDED
+// markers, sorted. Used by diagnostics/status writers that must report hidden
+// generations without changing the listed directory contract of Engines().
+func (s *Supervisor) AllEngines() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	names := make([]string, 0, len(s.plugins))
@@ -797,6 +926,16 @@ func (s *Supervisor) anyKillAbandoned() bool {
 			return true
 		}
 	}
+	for p := range s.retired {
+		if p.killAbandoned.Load() {
+			return true
+		}
+	}
+	for p := range s.generations {
+		if p.killAbandoned.Load() {
+			return true
+		}
+	}
 	return false
 }
 
@@ -834,6 +973,54 @@ func (t *socketDirTracker) contains(dir string) bool {
 	return ok
 }
 
+// remove deletes one recorded directory from the tracker without touching the
+// filesystem; reports whether it was present.
+func (t *socketDirTracker) remove(dir string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	_, ok := t.dirs[dir]
+	delete(t.dirs, dir)
+	t.mu.Unlock()
+	return ok
+}
+
+// removePrefix deletes all recorded entries equal to prefix or nested under
+// prefix (prefix + path separator), returning how many were removed. Used when
+// a per-generation directory is retired/removed.
+func (t *socketDirTracker) removePrefix(prefix string) int {
+	if t == nil || prefix == "" {
+		return 0
+	}
+	want := prefix + string(os.PathSeparator)
+	t.mu.Lock()
+	n := 0
+	for d := range t.dirs {
+		if d == prefix || strings.HasPrefix(d, want) {
+			delete(t.dirs, d)
+			n++
+		}
+	}
+	t.mu.Unlock()
+	return n
+}
+
+// take removes and returns every recorded socket directory path.
+func (t *socketDirTracker) take() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	dirs := make([]string, 0, len(t.dirs))
+	for d := range t.dirs {
+		dirs = append(dirs, d)
+	}
+	t.dirs = make(map[string]struct{})
+	t.mu.Unlock()
+	return dirs
+}
+
 // cleanup best-effort removes every recorded socket directory.
 func (t *socketDirTracker) cleanup() {
 	if t == nil {
@@ -855,9 +1042,23 @@ func (t *socketDirTracker) cleanup() {
 // process group (I-P1). Only pids started by this supervisor are addressed.
 func (s *Supervisor) killAllProcessGroups() {
 	s.mu.RLock()
-	plugins := make([]*enginePlugin, 0, len(s.plugins))
-	for _, p := range s.plugins {
+	seen := make(map[*enginePlugin]struct{}, len(s.plugins)+len(s.retired)+len(s.generations))
+	plugins := make([]*enginePlugin, 0, len(s.plugins)+len(s.retired)+len(s.generations))
+	add := func(p *enginePlugin) {
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
 		plugins = append(plugins, p)
+	}
+	for _, p := range s.plugins {
+		add(p)
+	}
+	for p := range s.retired {
+		add(p)
+	}
+	for p := range s.generations {
+		add(p)
 	}
 	s.mu.RUnlock()
 	for _, p := range plugins {

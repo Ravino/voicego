@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
+	"time"
 
 	enginev1 "voicego/pkg/api/engine/v1"
 )
@@ -24,12 +26,184 @@ type Client struct {
 	// (stamped before publication; immutable afterwards). Unexported: no public
 	// API change; used for identity invariants and diagnostics.
 	gen uint64
+	// tracker counts active Synthesize streams on this generation's client so
+	// Retire can drain in-flight work within reloadDrainGrace. nil (zero-value
+	// Clients in older tests) disables tracking.
+	tracker *clientTracker
 }
 
 // newClient wraps a generated EngineServiceClient. Unexported: Clients are
 // minted by the supervisor from a successful dispense, never by callers.
 func newClient(c enginev1.EngineServiceClient) *Client {
 	return &Client{grpc: c}
+}
+
+// clientTracker tracks active Synthesize streams and pending utterance tokens
+// for one engine generation. All state is guarded by mu; zeroCh is closed when
+// active transitions to zero so Retire waiters wake without polling.
+type clientTracker struct {
+	mu      sync.Mutex
+	active  int
+	zeroCh  chan struct{}
+	nextUtt map[string]map[*streamToken]struct{}
+}
+
+func newClientTracker() *clientTracker {
+	ch := make(chan struct{})
+	close(ch) // active is initially zero
+	return &clientTracker{zeroCh: ch, nextUtt: make(map[string]map[*streamToken]struct{})}
+}
+
+// acquire registers a Synthesize attempt for utteranceID and returns its
+// release token. The token must be released on stream terminal (EOF/error), an
+// accepted Cancel, context cancellation, or a failed Synthesize RPC.
+func (t *clientTracker) acquire(utteranceID string) *streamToken {
+	if t == nil {
+		return nil
+	}
+	tok := &streamToken{tracker: t, utteranceID: utteranceID}
+	t.mu.Lock()
+	if t.active == 0 {
+		t.zeroCh = make(chan struct{})
+	}
+	t.active++
+	if t.nextUtt == nil {
+		t.nextUtt = make(map[string]map[*streamToken]struct{})
+	}
+	if utteranceID != "" {
+		set := t.nextUtt[utteranceID]
+		if set == nil {
+			set = make(map[*streamToken]struct{})
+			t.nextUtt[utteranceID] = set
+		}
+		set[tok] = struct{}{}
+	}
+	t.mu.Unlock()
+	return tok
+}
+
+func (t *clientTracker) releaseToken(tok *streamToken) {
+	if t == nil || tok == nil {
+		return
+	}
+	t.mu.Lock()
+	if tok.utteranceID != "" {
+		if set := t.nextUtt[tok.utteranceID]; set != nil {
+			delete(set, tok)
+			if len(set) == 0 {
+				delete(t.nextUtt, tok.utteranceID)
+			}
+		}
+	}
+	if t.active > 0 {
+		t.active--
+		if t.active == 0 {
+			close(t.zeroCh)
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *clientTracker) releaseUtterance(utteranceID string) {
+	if t == nil || utteranceID == "" {
+		return
+	}
+	t.mu.Lock()
+	set := t.nextUtt[utteranceID]
+	toks := make([]*streamToken, 0, len(set))
+	for tok := range set {
+		toks = append(toks, tok)
+	}
+	t.mu.Unlock()
+	for _, tok := range toks {
+		tok.release()
+	}
+}
+
+// activeCount returns the number of active Synthesize streams.
+func (t *clientTracker) activeCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
+}
+
+// waitZero waits until active reaches zero, ctx or stopCtx is cancelled, or
+// grace expires. It returns true iff the generation drained cleanly.
+func (t *clientTracker) waitZero(ctx, stopCtx context.Context, grace time.Duration) bool {
+	if t == nil {
+		return true
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	for {
+		t.mu.Lock()
+		if t.active == 0 {
+			t.mu.Unlock()
+			return true
+		}
+		ch := t.zeroCh
+		t.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stopCtx.Done():
+			return false
+		case <-timer.C:
+			return false
+		case <-ch:
+		}
+	}
+}
+
+// streamToken is the idempotent release handle for one tracked Synthesize
+// stream. mu protects released/stop against concurrent Recv/Cancel/context
+// cancellation.
+type streamToken struct {
+	tracker     *clientTracker
+	utteranceID string
+	mu          sync.Mutex
+	released    bool
+	stop        func() bool
+}
+
+func (tok *streamToken) release() {
+	if tok == nil {
+		return
+	}
+	tok.mu.Lock()
+	if tok.released {
+		tok.mu.Unlock()
+		return
+	}
+	tok.released = true
+	stop := tok.stop
+	tok.stop = nil
+	tok.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if tok.tracker != nil {
+		tok.tracker.releaseToken(tok)
+	}
+}
+
+// setStop installs the context.AfterFunc stop func, immediately stopping it if
+// the token was already released concurrently.
+func (tok *streamToken) setStop(stop func() bool) {
+	if tok == nil || stop == nil {
+		return
+	}
+	tok.mu.Lock()
+	if tok.released {
+		tok.mu.Unlock()
+		stop()
+		return
+	}
+	tok.stop = stop
+	tok.mu.Unlock()
 }
 
 // GetInfo fetches the engine's identity + capabilities (SPEC_V2 §1.3).
@@ -78,7 +252,11 @@ func (c *Client) Cancel(ctx context.Context, utteranceID string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("engine Cancel(%q): %w", utteranceID, err)
 	}
-	return out.GetAccepted(), nil
+	accepted := out.GetAccepted()
+	if accepted && c.tracker != nil {
+		c.tracker.releaseUtterance(utteranceID)
+	}
+	return accepted, nil
 }
 
 // Shutdown asks the plugin to release its TTS lib and return (SPEC_V2 §3
@@ -97,11 +275,21 @@ func (c *Client) Shutdown(ctx context.Context) error {
 // caller MUST either drain the stream to EOF or cancel ctx, or the plugin-side
 // synth loop is left producing into a stalled window.
 func (c *Client) Synthesize(ctx context.Context, req *enginev1.SynthRequest) (*SynthStream, error) {
+	var tok *streamToken
+	if c.tracker != nil {
+		// Track before the RPC so a concurrent Retire waits for this stream.
+		// Context cancellation and a failed RPC both release the token.
+		tok = c.tracker.acquire(req.GetUtteranceId())
+		if ctx != nil {
+			tok.setStop(context.AfterFunc(ctx, tok.release))
+		}
+	}
 	stream, err := c.grpc.Synthesize(ctx, req)
 	if err != nil {
+		tok.release()
 		return nil, fmt.Errorf("engine Synthesize: %w", err)
 	}
-	return &SynthStream{stream: stream}, nil
+	return &SynthStream{stream: stream, token: tok}, nil
 }
 
 // SynthStream is the host-side receiver for the Synthesize server-stream
@@ -111,6 +299,7 @@ func (c *Client) Synthesize(ctx context.Context, req *enginev1.SynthRequest) (*S
 // (dispatcher → sink) owns them after Recv returns.
 type SynthStream struct {
 	stream enginev1.EngineService_SynthesizeClient
+	token  *streamToken
 }
 
 // Recv returns the next AudioChunk, or io.EOF when the stream completes cleanly
@@ -120,6 +309,7 @@ type SynthStream struct {
 func (s *SynthStream) Recv() (*enginev1.AudioChunk, error) {
 	chunk, err := s.stream.Recv()
 	if err != nil {
+		s.token.release()
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}

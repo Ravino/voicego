@@ -26,6 +26,11 @@ var (
 	// ErrSupervisorClosed is returned once the supervisor has begun shutdown;
 	// no new spawns are accepted.
 	ErrSupervisorClosed = errors.New("supervisor is shutting down")
+
+	// ErrEngineRetired is returned when a request races a reload commit and
+	// targets a generation already handed to retirement. It wraps
+	// ErrUnknownEngine so callers keep the unknown-engine mapping.
+	ErrEngineRetired = fmt.Errorf("%w: generation retired", ErrUnknownEngine)
 )
 
 // SpawnError wraps a failure to bring a plugin to READY (handshake, GetInfo,

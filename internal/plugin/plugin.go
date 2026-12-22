@@ -219,9 +219,39 @@ type enginePlugin struct {
 	// sdkWarned avoids repeating the invalid-sdk_version warning on respawn.
 	sdkWarned bool
 
-	// configPath is the [engines.<name>].config value handed to the plugin via
-	// VOICEGO_PLUGIN_CONFIG (SPEC_V2 §4.6). The supervisor never opens it.
-	configPath string
+	// configPath is the effective config path handed to the plugin via
+	// VOICEGO_PLUGIN_CONFIG. For reconciled generations this is the staged
+	// 0600 copy inside genDir; logicalConfigPath preserves the configured path
+	// for diagnostics. Legacy New/Boot generations still pass the configured
+	// path unchanged.
+	configPath        string
+	logicalConfigPath string
+	// fingerprint pins the generation's binary/config/load/validate identity.
+	fingerprint  string
+	outputModule string
+
+	// genDir is the per-generation 0700 directory holding the staged config
+	// and per-generation sockets. Empty for legacy generations (shared runtime
+	// dir and direct plugin-dir socket dirs).
+	genDir        string
+	ownSocketDirs *socketDirTracker
+	// tracker counts active Synthesize streams for this generation's client.
+	tracker *clientTracker
+	// retiring is set when the generation leaves the current map (reload
+	// commit/removal). New acquisitions must never receive it.
+	retiring atomic.Bool
+	// marker is true for a resource-free EXCLUDED placeholder created by a
+	// validate=warn prepare failure. Markers never start a manager and are
+	// dropped (not retired) when replaced.
+	marker bool
+	// manager lifecycle: genCancel cancels this generation's manager context;
+	// genDone closes after teardownOnExit completes. managerStarted is true
+	// only for supervisor-launched managers (not direct test manage calls).
+	genMu          sync.Mutex
+	genCancel      context.CancelFunc
+	genDone        chan struct{}
+	genDoneClosed  bool
+	managerStarted bool
 
 	// launcher / runtimePluginDir are shared supervisor resources.
 	launcher         *procLauncher
@@ -338,11 +368,15 @@ type waitRes struct {
 
 func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg *sync.WaitGroup) *enginePlugin {
 	return &enginePlugin{
-		disc:       d,
-		load:       load,
-		cfg:        cfg,
-		log:        cfg.Logger.With("engine", d.Name),
-		configPath: configPath,
+		disc:              d,
+		load:              load,
+		cfg:               cfg,
+		log:               cfg.Logger.With("engine", d.Name),
+		configPath:        configPath,
+		logicalConfigPath: configPath,
+		ownSocketDirs:     newSocketDirTracker(),
+		tracker:           newClientTracker(),
+		genDone:           make(chan struct{}),
 		// Buffered cap 1: KickSpawn sends non-blockingly and coalesces when a
 		// request is already queued, so the SSIP session loop never blocks on a
 		// manager busy spawning or waiting out restart backoff.
@@ -350,6 +384,76 @@ func newEnginePlugin(d Discovered, load Load, configPath string, cfg Config, wg 
 		managerWG: wg,
 		state:     StateRegistered,
 	}
+}
+
+// onSocketDir records a go-plugin socket directory created for this
+// generation. Reconciled generations isolate sockets under genDir (tracked by
+// ownSocketDirs); legacy generations also register with the supervisor-wide
+// tracker as before.
+func (p *enginePlugin) onSocketDir(dir string) {
+	if p.ownSocketDirs != nil {
+		p.ownSocketDirs.add(dir)
+	}
+	if p.genDir == "" && p.socketDirs != nil {
+		p.socketDirs.add(dir)
+	}
+}
+
+func (p *enginePlugin) isRetiring() bool { return p.retiring.Load() }
+
+// markRetiring stops new acquisitions and wakes any parked EnsureReady waiters
+// with ErrEngineRetired. Idempotent; called from Commit for old generations.
+func (p *enginePlugin) markRetiring() {
+	if p == nil {
+		return
+	}
+	if !p.retiring.Swap(true) {
+		p.mu.Lock()
+		wake := p.waiters
+		p.waiters = nil
+		p.mu.Unlock()
+		for _, w := range wake {
+			sendWait(w.resp, waitRes{err: fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)})
+		}
+	}
+}
+
+// markGenDone closes genDone exactly once when the manager has fully torn down.
+func (p *enginePlugin) markGenDone() {
+	p.genMu.Lock()
+	if !p.genDoneClosed && p.genDone != nil {
+		p.genDoneClosed = true
+		close(p.genDone)
+	}
+	p.genMu.Unlock()
+}
+
+// setManagerCancel stores the cancel func for this generation's manager
+// context.
+func (p *enginePlugin) setManagerCancel(cancel context.CancelFunc) {
+	p.genMu.Lock()
+	p.genCancel = cancel
+	p.managerStarted = true
+	p.genMu.Unlock()
+}
+
+// cancelManager cancels this generation's manager context if supervisor
+// launched. Safe on nil/legacy direct managers.
+func (p *enginePlugin) cancelManager() {
+	p.genMu.Lock()
+	cancel := p.genCancel
+	p.genCancel = nil
+	p.genMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// managerInfo reports whether the manager was started and its done channel.
+func (p *enginePlugin) managerInfo() (bool, chan struct{}) {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	return p.managerStarted, p.genDone
 }
 
 // getState reads the published state (any goroutine).
@@ -365,6 +469,21 @@ func (p *enginePlugin) getCatalog() *Catalog {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.catalog
+}
+
+// getOutputModule reads the generation's routing override (updated only by a
+// reconcile Commit keeping the same fingerprint).
+func (p *enginePlugin) getOutputModule() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.outputModule
+}
+
+// setOutputModule stores the routing override under the plugin lock.
+func (p *enginePlugin) setOutputModule(v string) {
+	p.mu.Lock()
+	p.outputModule = v
+	p.mu.Unlock()
 }
 
 // stateLabel is the lowercase label used by the voicegod_engine_state gauge.
@@ -706,6 +825,7 @@ func (p *enginePlugin) discardStagedEpoch() {
 // calls managerWG.Done) only when ctx is cancelled — i.e. supervisor shutdown.
 func (p *enginePlugin) manage(ctx context.Context) {
 	defer p.managerWG.Done()
+	defer p.markGenDone()
 	defer p.teardownOnExit()
 
 	for {
@@ -1046,7 +1166,7 @@ func (p *enginePlugin) enterTerminalDead(cause error, reason string) {
 // DEAD (ADR-0014 §1.3). Manager-only; no extra goroutines beyond the existing
 // dispense watcher and bounded Kill used by spawn.
 func (p *enginePlugin) probeRecovery(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || p.isRetiring() {
 		return
 	}
 	p.recoveryPhase = recoveryProbing
@@ -1061,14 +1181,14 @@ func (p *enginePlugin) probeRecovery(ctx context.Context) {
 	fence := &spawnFence{}
 	ep.fence = fence
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
-	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.onSocketDir)
 	gpClient := plugin.NewClient(plan.cfg)
 	ep.gp = gpClient
 
 	d, err := p.dispenseAndCatalog(ctx, gpClient)
-	if ctx.Err() != nil {
-		// Shutdown aborted the probe: kill/fence the child bounded and do not
-		// count a failure or schedule another attempt.
+	if ctx.Err() != nil || p.isRetiring() {
+		// Shutdown/retirement aborted the probe: kill/fence the child bounded
+		// and do not count a failure or commit a retired generation.
 		p.discardStagedEpoch()
 		return
 	}
@@ -1115,6 +1235,12 @@ func (p *enginePlugin) probeRecovery(ctx context.Context) {
 // (DEAD/EXCLUDED) it answers the terminal error; otherwise it parks any
 // blocking waiter and (if not already spawning) launches the spawn inline.
 func (p *enginePlugin) handleSpawnRequest(ctx context.Context, req spawnRequest) {
+	if p.isRetiring() {
+		if req.block {
+			sendWait(req.resp, waitRes{err: fmt.Errorf("%w: %q", ErrEngineRetired, p.disc.Name)})
+		}
+		return
+	}
 	switch p.getState() {
 	case StateReady, StateBusy:
 		if req.block {
@@ -1176,6 +1302,9 @@ func (p *enginePlugin) snapErr() error {
 // post-READY crash, per the state machine (a never-READY spawn failure at boot/
 // first-use is EXCLUDED, not a crash-loop, §3/§3.1/§7.7).
 func (p *enginePlugin) spawn(ctx context.Context) {
+	if p.isRetiring() {
+		return
+	}
 	p.setState(StateDiscovered, nil)
 	p.setState(StateHandshaking, nil)
 
@@ -1184,7 +1313,7 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	fence := &spawnFence{}
 	ep.fence = fence
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
-	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.onSocketDir)
 	gpClient := plugin.NewClient(plan.cfg)
 	ep.gp = gpClient
 
@@ -1198,6 +1327,13 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 			p.log.Warn("engine spawn failed; excluding", "phase", spawnPhase(err), "err", err)
 		}
 		p.setState(StateExcluded, err)
+		return
+	}
+	if ctx.Err() != nil || p.isRetiring() {
+		p.discardStagedEpoch()
+		if p.isRetiring() {
+			p.setState(StateDead, ErrEngineRetired)
+		}
 		return
 	}
 
@@ -1261,6 +1397,7 @@ func (p *enginePlugin) dispenseAndCatalog(ctx context.Context, gpClient *plugin.
 			Err: fmt.Errorf("dispensed %T, want EngineServiceClient", raw)}
 	}
 	client := newClient(gc)
+	client.tracker = p.tracker
 	if hook := p.probeStageHook; hook != nil {
 		hook("dispensed")
 	}
@@ -1646,6 +1783,18 @@ func (p *enginePlugin) killAndClearPIDErr() (int, error) {
 // crash or restart attempt, so a panic never wedges the engine in a non-live
 // crash state.
 func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
+	if p.isRetiring() {
+		// A retired generation must never start a respawn loop: tear down any
+		// live epoch once and remain non-live until the manager exits.
+		p.crashCause = nil
+		p.restartPending = false
+		p.restartBackoff = 0
+		p.stopStableTimer()
+		p.stopHealthWatcher()
+		p.setState(StateDead, ErrEngineRetired)
+		p.clearEpoch()
+		return
+	}
 	state := p.getState()
 	if state != StateCrashed && state != StateRestarting {
 		// Fresh crash: tear down the crashed generation exactly once and charge
@@ -1725,6 +1874,13 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 		return
 	case <-timer.C:
 	}
+	if p.isRetiring() {
+		p.crashCause = nil
+		p.restartPending = false
+		p.restartBackoff = 0
+		p.setState(StateDead, ErrEngineRetired)
+		return
+	}
 
 	// The restart decision has been consumed; a panic inside respawn is a
 	// failed restart attempt and enters handleCrash as a fresh spawn crash.
@@ -1746,19 +1902,29 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 // catalog (§7.6 restart re-fetch). The attempt counter is NOT reset here unless
 // StableResetAfter later fires.
 func (p *enginePlugin) respawn(ctx context.Context) error {
+	if p.isRetiring() {
+		return ErrEngineRetired
+	}
 	p.setState(StateHandshaking, nil)
 	p.pid.Store(0)
 	ep := p.startEpoch()
 	fence := &spawnFence{}
 	ep.fence = fence
 	onStarted := func(pid int) { p.onProcessStarted(fence, pid) }
-	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.socketDirs.add)
+	plan := p.cfg.clientConfigFor(p.disc, p.configPath, p.cfg.Logger, p.launcher, p.runtimePluginDir, onStarted, p.onSocketDir)
 	gpClient := plugin.NewClient(plan.cfg)
 	ep.gp = gpClient
 	d, err := p.dispenseAndCatalog(ctx, gpClient)
 	if err != nil {
 		p.discardStagedEpoch()
 		return err
+	}
+	if ctx.Err() != nil || p.isRetiring() {
+		p.discardStagedEpoch()
+		if p.isRetiring() {
+			return ErrEngineRetired
+		}
+		return ctx.Err()
 	}
 	d.client.gen = ep.id
 	ep.client = d.client
