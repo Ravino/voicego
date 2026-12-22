@@ -2,6 +2,8 @@ package main
 
 import (
 	"sort"
+	"strings"
+	"unicode"
 
 	enginev1 "voicego/pkg/api/engine/v1"
 	apitypes "voicego/pkg/api/types"
@@ -37,32 +39,51 @@ type catalog struct {
 	// ~14k entries (140 languages × ~105 variants). Validate fires on every
 	// SET SYNTHESIS_VOICE through voicegod, so the saving is per-keystroke
 	// during Orca's voice-family dropdown navigation.
-	nameSet    map[string]struct{}
-	sampleRate uint32 // stamped onto each Voice.sample_rate (engine native rate)
+	nameSet map[string]struct{}
+	// nativeBaseByClean maps a sanitized base-voice catalog name (Variant=="")
+	// back to the raw C-library display name when sanitization changed it.
+	// resolveVoice consults it for language-less base selections; selections
+	// carrying a language resolve to the safe BCP-47 token before this map is
+	// used. Variant entries reconstruct "<lang>+<variant>" and are absent.
+	nativeBaseByClean map[string]string
+	sampleRate        uint32 // stamped onto each Voice.sample_rate (engine native rate)
 }
 
 // newCatalog builds a catalog from the backend's voiceInfo list at the engine's
 // native sample rate. Built once; never mutated after return.
 func newCatalog(infos []voiceInfo, sampleRate uint32) *catalog {
 	c := &catalog{
-		voicesByLang: make(map[string][]*enginev1.Voice, len(infos)),
-		allVoices:    make([]*enginev1.Voice, 0, len(infos)),
-		nameSet:      make(map[string]struct{}, len(infos)),
-		sampleRate:   sampleRate,
+		voicesByLang:      make(map[string][]*enginev1.Voice, len(infos)),
+		allVoices:         make([]*enginev1.Voice, 0, len(infos)),
+		nameSet:           make(map[string]struct{}, len(infos)),
+		nativeBaseByClean: make(map[string]string),
+		sampleRate:        sampleRate,
 	}
 	seenLang := make(map[string]struct{}, len(infos))
 	for _, in := range infos {
 		lang := apitypes.NormalizeLanguageTag(in.Language)
+		// Catalog names must contain no whitespace/control characters
+		// (engine catalog contract; ADR-0018). espeak-ng's raw C display names
+		// include entries such as "English (America)" and "Cherokee "; map
+		// them to stable underscore names for the wire catalog while retaining
+		// the native spelling for language-less base resolution. Stub names and
+		// already-clean names pass through unchanged.
+		name := sanitizeVoiceName(in.Name)
 		v := &enginev1.Voice{
-			Name:       in.Name,
+			Name:       name,
 			Language:   lang, // canonical WIRE code
 			Variant:    in.Variant,
 			Gender:     in.Gender,
 			SampleRate: sampleRate,
 		}
 		c.allVoices = append(c.allVoices, v)
-		if in.Name != "" {
-			c.nameSet[in.Name] = struct{}{}
+		if name != "" {
+			c.nameSet[name] = struct{}{}
+		}
+		if in.Variant == "" && name != "" && name != in.Name {
+			if _, exists := c.nativeBaseByClean[name]; !exists {
+				c.nativeBaseByClean[name] = in.Name
+			}
 		}
 		if lang == "" {
 			continue
@@ -182,4 +203,54 @@ func (c *catalog) hasVoice(voice string) bool {
 	}
 	_, ok := c.nameSet[voice]
 	return ok
+}
+
+// sanitizeVoiceName maps a raw engine voice display name to a catalog-safe
+// name with no whitespace or control characters. Names are trimmed, and each
+// run of whitespace/control characters becomes a single underscore. The rule
+// is idempotent for already-clean names and deterministic for raw names:
+//
+//	"English (America)"  -> "English_(America)"
+//	"Cherokee "          -> "Cherokee"
+//
+// The raw native spelling is retained by catalog for language-less base-voice
+// synthesis (see nativeBaseByClean); language-scoped selections resolve to the
+// BCP-47 token instead and never send these names to the C library.
+func sanitizeVoiceName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	pendingSep := false
+	started := false
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			if started {
+				pendingSep = true
+			}
+			continue
+		}
+		if pendingSep {
+			b.WriteByte('_')
+			pendingSep = false
+		}
+		b.WriteRune(r)
+		started = true
+	}
+	return b.String()
+}
+
+// nativeBaseName returns the raw C-library display name for a sanitized base
+// voice name (or for the raw spelling itself), or "" when no mapping exists.
+func (c *catalog) nativeBaseName(voice string) string {
+	if c == nil || voice == "" {
+		return ""
+	}
+	if raw, ok := c.nativeBaseByClean[voice]; ok {
+		return raw
+	}
+	if clean := sanitizeVoiceName(voice); clean != voice {
+		if raw, ok := c.nativeBaseByClean[clean]; ok {
+			return raw
+		}
+	}
+	return ""
 }

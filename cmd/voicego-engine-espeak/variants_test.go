@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	apitypes "voicego/pkg/api/types"
 )
 
 func TestExpandWithVariants_NoVariants(t *testing.T) {
@@ -83,5 +85,37 @@ func TestExpandWithVariants_SkipsVariantTaggedBases(t *testing.T) {
 		if v.Language == variantLangTag && v.Variant != "" {
 			t.Errorf("variant×variant should not be emitted: %+v", v)
 		}
+	}
+}
+
+func TestExpandWithVariants_DedupesPerCanonicalLanguage(t *testing.T) {
+	// Classic espeak reports two Persian bases under `fa`; the variant overlay
+	// set must be emitted once for that language, not once per base. The same
+	// applies to language tags differing only by case (canonical collision).
+	bases := []voiceInfo{
+		{Name: "Persian+English-UK", Language: "fa", Gender: "male"},
+		{Name: "Persian+English-US", Language: "fa", Gender: "male"},
+		{Name: "russian", Language: "ru", Gender: "male"},
+		{Name: "Russian (Classic)", Language: "RU", Gender: "male"},
+	}
+	variants := []voiceInfo{
+		{Name: "female2", Language: variantLangTag, Gender: "female"},
+	}
+	got := expandWithVariants(bases, variants)
+	// 4 bases + one variant set for fa + one variant set for canonical ru = 6.
+	if len(got) != 6 {
+		t.Fatalf("expected 6 entries (4 bases + 2 deduped variant sets), got %d (%+v)", len(got), got)
+	}
+	counts := map[string]int{}
+	for _, v := range got {
+		if v.Variant == "female2" {
+			counts[apitypes.NormalizeLanguageTag(v.Language)]++
+		}
+	}
+	if counts["fa"] != 1 {
+		t.Errorf("fa variant entries = %d, want 1 (same-language duplicate regression)", counts["fa"])
+	}
+	if counts["ru"] != 1 {
+		t.Errorf("canonical ru variant entries = %d, want 1", counts["ru"])
 	}
 }

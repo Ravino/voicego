@@ -581,9 +581,10 @@ not redundant:
 2. **`Cancel(utterance_id)` RPC (cooperative, only when `supports_cancel=true`).**
    When the plugin advertises `Capabilities.supports_cancel=true`, the host
    sends a `Cancel` unary RPC naming the `utterance_id`, letting the engine
-   call its native cancel (`espeak_Cancel`, etc.) promptly and flush native
-   buffers — faster and cleaner than waiting for the stream teardown to
-   propagate. Since v2.4 the host **never calls the `Cancel` RPC** when
+   raise its native cancel signal promptly (for classic espeak a per-utterance
+   ringbuffer flag observed by the synth callback, not `espeak_Cancel`) and
+   flush native buffers — faster and cleaner than waiting for the stream
+   teardown to propagate. Since v2.4 the host **never calls the `Cancel` RPC** when
    `supports_cancel=false`; stream-context cancellation is then the sole stop.
    The SDK/runtime tracks cancellation with an attempt-unique utterance ID
    (`u-<client>-<msg>-<attempt>`), returns `accepted=false` for unknown,

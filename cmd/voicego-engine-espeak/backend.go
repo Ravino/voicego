@@ -12,8 +12,9 @@ package main
 // all methods are called from the SINGLE serializer goroutine EXCEPT cancel(),
 // which fires from the Synthesize/control goroutine. The backend implementation
 // makes cancel() safe to call from a non-serializer thread (the real backend
-// sets a ringbuffer cancel flag to break the worker's backpressure wait, then
-// also calls espeak_Cancel — see backend_real.go).
+// sets a per-utterance ringbuffer cancel flag that both breaks the worker's
+// backpressure wait and makes the synth callback return 1 to abort synthesis;
+// it does not call espeak_Cancel — see backend_real.go).
 //
 // Per-request scratch (the ringbuffer, the callback context) is owned by a
 // synthHandle returned from synth(); the serializer releases it via release().

@@ -24,12 +24,16 @@ voice_data_path = ""
 # espeak-ng voice name loaded when a SPEAK request carries no voice.
 # REAL-HW NOTE (espeak-ng 1.52, verified): espeak_ng_SetVoiceByName accepts BOTH
 # the catalog DISPLAY name (e.g. "Russian", "English (America)") AND the BCP-47
-# / identifier form (e.g. "ru", "en", "en-us", "gmw/en"). However `voicegod
-# -lint` requires plugin defaults to match the catalogue names exactly, and the
-# catalogue has display names and canonical BCP-47 tags, not bare "en". Use a
-# catalogue name (query ListVoices or `espeak-ng --voices`); empty skips the
-# check and keeps espeak-ng's built-in default voice.
-default_voice = "English (America)"
+# / identifier form (e.g. "ru", "en", "en-us", "gmw/en"). However the engine
+# catalog contract forbids whitespace in voice names (ADR-0018), so ListVoices
+# exposes sanitized names: whitespace/control runs become "_" and ends are
+# trimmed (e.g. "English (America)" -> "English_(America)"). `voicegod -lint`
+# requires plugin defaults to match those catalogue names exactly; the plugin
+# maps a sanitized base name back to the native display name when synthesizing
+# without a language, and prefers the BCP-47 token when a language is set.
+# Query ListVoices for the exact catalog names; empty skips the check and keeps
+# espeak-ng's built-in default voice.
+default_voice = "English_(America)"
 
 # Fallback wire language (BCP-47) when a request omits both voice and language.
 # Must match the catalogue exactly ("en-US"/"en-GB", not bare "en") or be empty.

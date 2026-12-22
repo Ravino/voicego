@@ -529,6 +529,16 @@ func (e *espeakEngine) Cancel(_ context.Context, utteranceID string) (bool, erro
 			cmd.req.GetUtteranceId() != utteranceID {
 			continue
 		}
+		// A second Cancel for a cmd already targeted (same utterance ID) is a
+		// no-op and reports accepted=false: once cancelled, the utterance is no
+		// longer in flight. This also closes the conformance race where the
+		// client observes stream termination (local ctx cancel) just before the
+		// server handler runs its deferred deregisterPending.
+		select {
+		case <-cmd.cancelCh:
+			continue
+		default:
+		}
 		// cancelOnce makes the close idempotent against the ctx-fired-AND-
 		// Cancel-called pair; Synthesize's defer never closes cancelCh, only
 		// Cancel + Shutdown do, so a single close per cmd is the invariant.
@@ -552,11 +562,10 @@ func (e *espeakEngine) Cancel(_ context.Context, utteranceID string) (bool, erro
 	)
 
 	// Only call backend.cancel if a cmd is currently inside its classic-espeak
-	// C mutation window AND matches the utteranceID. Calling cancel outside
-	// that window is a no-op (espeak_Cancel is documented "no effect if no
-	// synthesis"), but skipping the C round-trip when we know nothing is in
-	// flight is the safer default and avoids touching C state during a setup
-	// race with a future synth.
+	// C mutation window AND matches the utteranceID. backend.cancel only raises
+	// the active handle's per-utterance ringbuffer cancel flag (it never calls
+	// espeak_Cancel or touches global C state); skipping it when nothing is in
+	// flight avoids racing with a future synth's fresh handle.
 	if e.activeCmd != nil {
 		if utteranceID == "" || e.activeCmd.req.GetUtteranceId() == "" ||
 			e.activeCmd.req.GetUtteranceId() == utteranceID {
@@ -903,7 +912,7 @@ func (e *espeakEngine) fallbackVoiceNames(language string) []string {
 //     whose libespeak builds correctly synthesize display names).
 func (e *espeakEngine) resolveVoice(voice, lang string) string {
 	if voice == "" && lang == "" {
-		return e.cfg.defaultVoice
+		return e.resolveNativeBase(e.cfg.defaultVoice)
 	}
 	if voice == "" {
 		return espeakLangToken(lang)
@@ -931,6 +940,20 @@ func (e *espeakEngine) resolveVoice(voice, lang string) string {
 			if e.catalog == nil || e.catalog.hasLanguage(nt) {
 				return nt
 			}
+		}
+	}
+	return e.resolveNativeBase(voice)
+}
+
+// resolveNativeBase restores the raw C-library display name for a sanitized
+// base catalog name (for example "English_(America)" -> "English (America)").
+// Language-scoped selections never rely on this mapping: resolveVoice has
+// already returned the BCP-47 token (or "<lang>+<variant>") for those, which
+// is the selector that reliably synthesizes.
+func (e *espeakEngine) resolveNativeBase(voice string) string {
+	if e.catalog != nil {
+		if raw := e.catalog.nativeBaseName(voice); raw != "" {
+			return raw
 		}
 	}
 	return voice

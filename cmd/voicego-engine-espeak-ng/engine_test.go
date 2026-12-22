@@ -612,3 +612,28 @@ func TestConsumeCancelledWinsOverSynthStatusError(t *testing.T) {
 }
 
 var _ enginesdk.Sink = (*fakeSink)(nil)
+
+func TestCancelRepeatedIDReturnsFalse(t *testing.T) {
+	e := newTestEngine(t)
+	cmd := &synthCmd{
+		req:      &enginev1.SynthRequest{UtteranceId: "dup-cancel"},
+		cancelCh: make(chan struct{}),
+	}
+	e.registerPending(cmd)
+	defer e.deregisterPending(cmd)
+
+	if accepted, err := e.Cancel(context.Background(), "dup-cancel"); err != nil || !accepted {
+		t.Fatalf("first Cancel = (%v, %v), want (true, nil)", accepted, err)
+	}
+	if accepted, err := e.Cancel(context.Background(), "dup-cancel"); err != nil || accepted {
+		t.Fatalf("second Cancel = (%v, %v), want (false, nil)", accepted, err)
+	}
+	if got := e.cancelTotal.Load(); got != 2 {
+		t.Errorf("cancelTotal = %d, want 2", got)
+	}
+	select {
+	case <-cmd.cancelCh:
+	default:
+		t.Error("cancelCh was not closed by first Cancel")
+	}
+}

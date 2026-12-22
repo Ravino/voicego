@@ -1,5 +1,7 @@
 package main
 
+import apitypes "voicego/pkg/api/types"
+
 // curatedVariants is the default allowlist of !v/ overlays surfaced through
 // X-VOICES when voice_set="curated" (Config default). Hand-picked from the
 // espeak-ng-data/voices/!v/ tree (104 entries on Debian 13) for the timbre
@@ -101,6 +103,15 @@ func expandWithVariants(bases, variants []voiceInfo) []voiceInfo {
 	}
 	out := make([]voiceInfo, 0, len(bases)*(1+len(variants)))
 	out = append(out, bases...)
+	// Emit each variant set once per CANONICAL language, not once per base
+	// entry. Two base voices may share one language: classic espeak has
+	// Persian+English-UK and Persian+English-US under `fa`; espeak-ng has
+	// Chinese (Cantonese) and Chinese (Cantonese, latin as Jyutping) under
+	// `yue`. Cross-multiplying per base emitted every variant twice under
+	// that language, violating ADR-0018's same-language uniqueness rule.
+	// The first base for a language supplies the emitted Language tag; all
+	// bases remain in the catalog as distinct base entries.
+	seenLang := make(map[string]struct{}, len(bases))
 	for _, b := range bases {
 		// Skip bases with no language tag — espeak-ng's "variant"-tagged voices
 		// would be among these (their Language == "variant"), and we do NOT
@@ -108,6 +119,14 @@ func expandWithVariants(bases, variants []voiceInfo) []voiceInfo {
 		if b.Language == "" || b.Language == variantLangTag {
 			continue
 		}
+		key := apitypes.NormalizeLanguageTag(b.Language)
+		if key == "" {
+			key = b.Language
+		}
+		if _, dup := seenLang[key]; dup {
+			continue
+		}
+		seenLang[key] = struct{}{}
 		for _, v := range variants {
 			out = append(out, voiceInfo{
 				Name:     v.Name, // CLEAN variant name (e.g. "Alex", "f3").

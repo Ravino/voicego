@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	apitypes "voicego/pkg/api/types"
 )
 
 func TestExpandWithVariants_NoVariants(t *testing.T) {
@@ -292,5 +294,37 @@ func TestExpandWithVariants_SkipsEmptyLangBases(t *testing.T) {
 		if v.Language == "" && v.Variant != "" {
 			t.Errorf("empty-language base should not produce variant rows: %+v", v)
 		}
+	}
+}
+
+func TestExpandWithVariants_DedupesPerCanonicalLanguage(t *testing.T) {
+	// espeak-ng reports two Cantonese bases under `yue`; the variant overlay
+	// set must be emitted once for that language, not once per base. The same
+	// applies to language tags differing only by case (canonical collision).
+	bases := []voiceInfo{
+		{Name: "Chinese (Cantonese)", Language: "yue", Gender: "male"},
+		{Name: "Chinese (Cantonese, latin as Jyutping)", Language: "yue", Gender: "male"},
+		{Name: "Russian", Language: "ru", Gender: "male"},
+		{Name: "Russian (Classic)", Language: "RU", Gender: "male"},
+	}
+	variants := []voiceInfo{
+		{Name: "Alex", Language: variantLangTag, Gender: "male"},
+	}
+	got := expandWithVariants(bases, variants)
+	// 4 bases + one variant set for yue + one variant set for canonical ru = 6.
+	if len(got) != 6 {
+		t.Fatalf("expected 6 entries (4 bases + 2 deduped variant sets), got %d (%+v)", len(got), got)
+	}
+	counts := map[string]int{}
+	for _, v := range got {
+		if v.Variant == "Alex" {
+			counts[apitypes.NormalizeLanguageTag(v.Language)]++
+		}
+	}
+	if counts["yue"] != 1 {
+		t.Errorf("yue variant entries = %d, want 1 (same-language duplicate regression)", counts["yue"])
+	}
+	if counts["ru"] != 1 {
+		t.Errorf("canonical ru variant entries = %d, want 1", counts["ru"])
 	}
 }

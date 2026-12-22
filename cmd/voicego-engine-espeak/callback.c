@@ -67,11 +67,12 @@ int voicego_espeakc_callback(short *wav, int numsamples, espeak_EVENT *events) {
      * stops synthesis from inside the C synth loop. speech-dispatcher's
      * src/modules/espeak.c synth_callback uses the same pattern (5 identical
      * checks against stop_requested, return 1) and is wedge-free under the same
-     * flat-review storm. Pure Go-side cancel (espeak_Cancel + a ringbuffer flag
-     * that only breaks out of backpressure) does NOT unblock libespeak 1.48's
-     * internal synth state machine reliably — synth_callback return 1 does.
-     * Per-utterance reset is automatic: ctx is allocated fresh per espeak_Synth
-     * call, so `cancelled` starts at 0 for every new utterance.
+     * flat-review storm. The Go side only sets the per-utterance ringbuffer
+     * cancel flag (never espeak_Cancel, whose internal FIFO semaphores can
+     * deadlock under concurrent Cancel + consumer-abort); this callback's
+     * return 1 is what actually stops libespeak 1.48's synth loop. Per-utterance
+     * reset is automatic: ctx is allocated fresh per espeak_Synth call, so
+     * `cancelled` starts at 0 for every new utterance.
      *
      * Every abort return sets eos first: an aborted classic synth may not
      * deliver a trailing wav == NULL callback, and the Go consumer's exit

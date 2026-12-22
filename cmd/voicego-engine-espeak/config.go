@@ -22,9 +22,11 @@ type Config struct {
 	// whose InitializePath takes the espeak-ng-data dir directly.)
 	VoiceDataPath string `toml:"voice_data_path"`
 
-	// DefaultVoice is the classic espeak internal voice name loaded when a
+	// DefaultVoice is the classic espeak catalog voice name loaded when a
 	// SynthRequest carries no voice (e.g. "default" for en, "russian" for ru).
-	// Empty keeps classic espeak's built-in default.
+	// Whitespace in the configured value is normalized to the catalog form
+	// (runs -> "_", ends trimmed) so `voicegod -lint` default-voice membership
+	// matches ListVoices. Empty keeps classic espeak's built-in default.
 	DefaultVoice string `toml:"default_voice"`
 
 	// DefaultLanguage is advertised + used as the fallback wire language when a
@@ -175,7 +177,7 @@ func (c Config) normalize(defined map[string]bool) (*parsedConfig, error) {
 	}
 	p := &parsedConfig{
 		voiceDataPath:      c.VoiceDataPath,
-		defaultVoice:       c.DefaultVoice,
+		defaultVoice:       sanitizeVoiceName(c.DefaultVoice),
 		defaultLanguage:    c.DefaultLanguage,
 		buflenMS:           c.BuflenMS,
 		wordGap:            c.WordGap,

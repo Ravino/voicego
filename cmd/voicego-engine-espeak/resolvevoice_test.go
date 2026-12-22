@@ -218,3 +218,27 @@ func TestResolveVoice_CanonicalWireTags_LowercaseFixture(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveVoice_SanitizedBaseMapsToNativeWithoutLang(t *testing.T) {
+	// Shared sanitization contract: catalog names carry no whitespace/control;
+	// language-less base selection restores the raw C display name while a
+	// language-scoped selection resolves to the safe BCP-47 token.
+	cat := newCatalog([]voiceInfo{{Name: "Test Voice", Language: "ru"}}, 22050)
+	vs := cat.listVoices("ru")
+	if len(vs) != 1 || vs[0].GetName() != "Test_Voice" {
+		t.Fatalf("catalog voices = %v, want sanitized Test_Voice", vs)
+	}
+	e := &espeakEngine{
+		cfg:     &parsedConfig{defaultVoice: "Test_Voice"},
+		catalog: cat,
+	}
+	if got := e.resolveVoice("Test_Voice", ""); got != "Test Voice" {
+		t.Errorf("resolveVoice sanitized base, no lang = %q, want native %q", got, "Test Voice")
+	}
+	if got := e.resolveVoice("", ""); got != "Test Voice" {
+		t.Errorf("resolveVoice default sanitized base = %q, want native %q", got, "Test Voice")
+	}
+	if got := e.resolveVoice("Test_Voice", "ru"); got != "ru" {
+		t.Errorf("resolveVoice sanitized base with lang = %q, want %q", got, "ru")
+	}
+}

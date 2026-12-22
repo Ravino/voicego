@@ -699,6 +699,16 @@ func (e *espeakEngine) Cancel(_ context.Context, utteranceID string) (bool, erro
 			cmd.req.GetUtteranceId() != utteranceID {
 			continue
 		}
+		// A second Cancel for a cmd already targeted (same utterance ID) is a
+		// no-op and reports accepted=false: once cancelled, the utterance is no
+		// longer in flight. This also closes the conformance race where the
+		// client observes stream termination (local ctx cancel) just before the
+		// server handler runs its deferred deregisterPending.
+		select {
+		case <-cmd.cancelCh:
+			continue
+		default:
+		}
 		// cancelOnce makes the close idempotent against the ctx-fired-AND-
 		// Cancel-called pair; Synthesize's defer never closes cancelCh, only
 		// Cancel + Shutdown do, so a single close per cmd is the invariant.
@@ -1138,7 +1148,7 @@ func (e *espeakEngine) fallbackVoiceSelections(language string) []voiceSelection
 //     on hosts whose libespeak-ng synthesizes display names correctly).
 func (e *espeakEngine) resolveVoice(voice, lang string) string {
 	if voice == "" && lang == "" {
-		return e.cfg.defaultVoice
+		return e.resolveNativeBase(e.cfg.defaultVoice)
 	}
 	if voice == "" {
 		return espeakLangToken(lang)
@@ -1174,10 +1184,22 @@ func (e *espeakEngine) resolveVoice(voice, lang string) string {
 			}
 		}
 	}
-	return voice
+	return e.resolveNativeBase(voice)
 }
 
-// armCancel opens cmd's espeak-ng mutation window under cancelMu.
+// resolveNativeBase restores the raw C-library display name for a sanitized
+// base catalog name (for example "English_(America)" -> "English (America)").
+// Language-scoped selections never rely on this mapping: resolveVoice has
+// already returned the BCP-47 token (or "<lang>+<variant>") for those, which
+// is the selector that reliably synthesizes.
+func (e *espeakEngine) resolveNativeBase(voice string) string {
+	if e.catalog != nil {
+		if raw := e.catalog.nativeBaseName(voice); raw != "" {
+			return raw
+		}
+	}
+	return voice
+}
 func (e *espeakEngine) armCancel(cmd *synthCmd) {
 	e.cancelMu.Lock()
 	e.activeCmd = cmd

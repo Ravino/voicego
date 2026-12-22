@@ -96,12 +96,14 @@ const engineSampleRate = 22050
 // claimed cancel pulled utterance N+1 first-chunk under a ≤20 ms Orca SLO —
 // that hypothesis was REFUTED by data. TestReal_CancelThenSpeak_FirstChunk
 // measured 19-32 ms per iteration, overlapping the back-to-back distribution
-// above. Cancel unblocks the worker via the C ringbuffer flag +
-// espeak_Cancel, but the cancel-cleanup path (espeak unwind + synchronize +
-// consumerDone + release) holds the serializer for a similar duration to the
-// synth itself. The test is KEPT as a regression guard at <50 ms — it does
-// NOT prove cancel is fast; it documents that it isn't materially worse than
-// the back-to-back path. Do not re-introduce a sub-20 ms claim here.
+// above. Cancel unblocks the worker via the per-utterance C ringbuffer flag
+// (the callback returns 1 to abort synthesis; espeak_Cancel is deliberately
+// not used — see realBackend.cancel), but the cancel-cleanup path (espeak
+// unwind + synchronize + consumerDone + release) holds the serializer for a
+// similar duration to the synth itself. The test is KEPT as a regression guard
+// at <50 ms — it does NOT prove cancel is fast; it documents that it isn't
+// materially worse than the back-to-back path. Do not re-introduce a sub-20 ms
+// claim here.
 //
 // "BEST OF N" IS A TIMING ANTI-PATTERN. The Phase-2 multi-utterance lesson
 // (KEY INVARIANT: ≥3 sequential utterances on ONE cached sink) recurred at 4.9
@@ -192,7 +194,11 @@ func (b *realBackend) terminate() error {
 	if !b.terminated.CompareAndSwap(false, true) {
 		return nil
 	}
-	C.espeak_Cancel() // defensive in case a cancel raced us
+	// No defensive espeak_Cancel: cancellation in this backend is ringbuffer-
+	// only, Shutdown stops the serializer before terminate on the normal path,
+	// and espeak_Terminate tears down the FIFO worker itself. Reintroducing
+	// espeak_Cancel here would revive the global FIFO-semaphore deadlock hazard
+	// for no benefit.
 	if rc := C.espeak_Terminate(); rc != C.EE_OK {
 		return fmt.Errorf("espeak: espeak_Terminate returned %d", int(rc))
 	}
@@ -546,22 +552,27 @@ func (b *realBackend) synchronize() error {
 }
 
 func (b *realBackend) cancel() error {
-	// Break the worker out of any backpressure wait via the ringbuffer flag FIRST
+	// Break the worker out of any backpressure wait via the ringbuffer flag
 	// (deadlock-freedom: the consumer has stopped draining, so a callback blocked
-	// in voicego_espeakc_write_blocking would hang espeak's worker forever). Then
-	// call espeak_Cancel — unlike espeak-ng (where mid-synth espeak_ng_Cancel from
-	// another thread corrupts global state), classic espeak's espeak_Cancel IS the
-	// designed async cancel path and is safe here: the worker is the only thread
-	// inside espeak_Synth and the ringbuffer flag has already unblocked it.
+	// in voicego_espeakc_write_blocking would hang espeak's worker forever).
+	//
+	// Cancel is deliberately ringbuffer-only: we do NOT call C.espeak_Cancel().
+	// The callback observes `cancelled` on its next invocation and returns 1,
+	// which is libespeak's documented abort-synthesis contract (the same
+	// pattern speech-dispatcher uses). Calling C.espeak_Cancel() here is unsafe:
+	// Cancel and Synthesize's consumer-abort path can both invoke backend.cancel
+	// concurrently, and classic libespeak 1.48's espeak_Cancel (fifo_stop +
+	// event_clear_all) waits on an internal semaphore that a second concurrent
+	// caller can miss, hanging forever in C. It also mutates process-global
+	// cancellation state that races with espeak_Synchronize on the serializer
+	// thread. The ringbuffer flags are per-utterance and atomic, so repeated or
+	// concurrent cancel() calls are idempotent and safe.
 	b.mu.Lock()
 	h := b.active
 	b.mu.Unlock()
 	if h != nil && h.ctx != nil {
 		C.voicego_espeakc_set_cancelled(h.ctx)
 		C.voicego_espeakc_set_eos(h.ctx)
-	}
-	if rc := C.espeak_Cancel(); rc != C.EE_OK {
-		return fmt.Errorf("espeak: espeak_Cancel = %d", int(rc))
 	}
 	return nil
 }

@@ -194,3 +194,31 @@ func TestValidate_CanonicalLanguage(t *testing.T) {
 		t.Error("catalog accepts unknown fr-FR")
 	}
 }
+
+func TestResolveVoice_SanitizedBaseMapsToNativeWithoutLang(t *testing.T) {
+	// Real espeak-ng catalog names such as "English (America)" are sanitized
+	// to "English_(America)" for the catalog contract. Language-less base
+	// selection restores the native display name (which SetVoiceByName accepts)
+	// while language-scoped selection keeps the safe BCP-47 token.
+	cat := newCatalog([]voiceInfo{{Name: "English (America)", Language: "en-us"}}, 22050)
+	vs := cat.listVoices("en-us")
+	if len(vs) != 1 || vs[0].GetName() != "English_(America)" {
+		t.Fatalf("catalog voices = %v, want sanitized English_(America)", vs)
+	}
+	e := &espeakEngine{
+		cfg:     &parsedConfig{defaultVoice: "English_(America)"},
+		catalog: cat,
+	}
+	if got := e.resolveVoice("English_(America)", ""); got != "English (America)" {
+		t.Errorf("resolveVoice sanitized base, no lang = %q, want native %q", got, "English (America)")
+	}
+	if got := e.resolveVoice("English (America)", ""); got != "English (America)" {
+		t.Errorf("resolveVoice raw base, no lang = %q, want native %q", got, "English (America)")
+	}
+	if got := e.resolveVoice("", ""); got != "English (America)" {
+		t.Errorf("resolveVoice default sanitized base = %q, want native %q", got, "English (America)")
+	}
+	if got := e.resolveVoice("English_(America)", "en-US"); got != "en-us" {
+		t.Errorf("resolveVoice sanitized base with lang = %q, want %q", got, "en-us")
+	}
+}
