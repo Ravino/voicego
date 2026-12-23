@@ -267,9 +267,12 @@ min_duration = "10ms"`,
 // between two consecutive CRASHED transitions (the first observed CRASHED →
 // the second CRASHED after the §6[0]=1s backoff + a fresh failed respawn).
 // The stub's crash_marker mechanism makes this deterministic: first spawn
-// boots READY + drops marker + self-crashes after 50ms; respawn finds the
+// boots READY + drops marker + self-crashes after 1s; respawn finds the
 // marker + exits with code 4 (handshake fail) — so each restart attempt
 // ≈ (backoff + handshake timeout) and the gap CRASHED→CRASHED ≈ backoff[i].
+// crash_after must comfortably exceed cold plugin startup + go-plugin
+// handshake: the stub arms it before serving, and a pre-READY crash is
+// EXCLUDED (terminal at boot), not a restart.
 //
 // Owner-explicit policy: ±500ms tolerance under CI load; STOP-and-flag only
 // if the gap is NOWHERE NEAR 1s (e.g. <500ms or >3s).
@@ -284,7 +287,7 @@ func TestCR2_BackoffOneSecondGap(t *testing.T) {
 		name: "stub", load: enginehost.LoadEager,
 		tomlBody: `mode = "silence"
 crash_marker = "` + marker + `"
-crash_after = "50ms"
+crash_after = "1s"
 min_duration = "10ms"`,
 	})
 
@@ -299,7 +302,7 @@ min_duration = "10ms"`,
 	}
 	var trace []tick
 	prev := enginehost.StateRegistered
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		st, _ := h.supervisor.State("stub")
 		if st != prev {
@@ -369,7 +372,7 @@ func TestCR3_FiveAttemptsThenDead_503Synchronous(t *testing.T) {
 		name: "stub", load: enginehost.LoadEager,
 		tomlBody: `mode = "silence"
 crash_marker = "` + marker + `"
-crash_after = "50ms"
+crash_after = "1s"
 min_duration = "10ms"`,
 	})
 
@@ -509,12 +512,13 @@ min_duration = "10ms"`,
 			name: "doomed", load: enginehost.LoadEager,
 			tomlBody: `mode = "silence"
 crash_marker = "` + marker + `"
-crash_after = "50ms"
+crash_after = "1s"
 min_duration = "10ms"`,
 		},
 	)
-	// Wait for doomed → DEAD (fast backoff, 5×5ms = 25ms; allow generous slack).
-	waitSupState(t, h.supervisor, "doomed", enginehost.StateDead, 5*time.Second)
+	// Wait for doomed → DEAD (1s crash_after + fast backoff 5×5ms; allow
+	// generous slack for cold startup on a loaded runner).
+	waitSupState(t, h.supervisor, "doomed", enginehost.StateDead, 10*time.Second)
 
 	client := h.dialClient(t)
 	client.send(t, "HELLO")
@@ -632,7 +636,7 @@ func TestCR6_VoicegoRestartUnDeads(t *testing.T) {
 	// Phase A: crash-loop the engine to DEAD using a fast backoff.
 	cfgPath := writeStubTOML(t, `mode = "silence"
 crash_marker = "`+marker+`"
-crash_after = "50ms"
+crash_after = "1s"
 min_duration = "10ms"`)
 	specs := []enginehost.EngineSpec{
 		{Name: "stub", Load: enginehost.LoadEager, ConfigPath: cfgPath},

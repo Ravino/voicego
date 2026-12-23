@@ -176,13 +176,14 @@ func speechdConformanceHarness(t *testing.T, withDead bool) *integrationHarness 
 		marker := filepath.Join(t.TempDir(), "dead.marker")
 		specs = append(specs, stubEngineSpec{
 			name: "dead", load: enginehost.LoadEager,
-			tomlBody: fmt.Sprintf("mode=\"silence\"\ncrash_marker=%q\ncrash_after=\"100ms\"\nduration_per_char=\"0s\"\nmin_duration=\"10ms\"\n", marker),
+			tomlBody: fmt.Sprintf("mode=\"silence\"\ncrash_marker=%q\ncrash_after=\"1s\"\nduration_per_char=\"0s\"\nmin_duration=\"10ms\"\n", marker),
 		})
 	}
 	h := startStubHarness(t, "silence", specs...)
 	h.slowMarker = slowMarker
 	if withDead {
-		deadline := time.Now().Add(5 * time.Second)
+		// 1s crash_after + fast restart failures; generous slack under load.
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if st, ok := h.supervisor.State("dead"); ok && st == enginehost.StateDead {
 				break

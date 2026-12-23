@@ -297,15 +297,25 @@ func TestIntegration_LazyEngineSpawnsOnSpeak(t *testing.T) {
 // event (binary sessions carry the id-keyed 503 ERR ENGINE_DEAD reply).
 func TestIntegration_DeadEngine503(t *testing.T) {
 	marker := t.TempDir() + "/crash.marker"
+	// crash_after must comfortably exceed cold plugin startup + go-plugin
+	// handshake + catalog RPCs: the stub arms this timer before serving, and
+	// if it fires before READY the first spawn fails mid-handshake and is
+	// EXCLUDED (boot-time spawn failures are terminal, not restarts), so Boot
+	// sees zero engines. Under a loaded CI runner a 20ms budget lost that race.
 	h := startStubHarness(t, "dead",
 		stubEngineSpec{name: "dead", load: enginehost.LoadEager,
-			tomlBody: "mode=\"silence\"\ncrash_marker=\"" + marker + "\"\ncrash_after=\"20ms\""})
+			tomlBody: "mode=\"silence\"\ncrash_marker=\"" + marker + "\"\ncrash_after=\"2s\""})
 
-	// Wait for the supervisor to exhaust the (fast) restart budget → DEAD.
-	deadline := time.Now().Add(5 * time.Second)
+	// Wait for the first READY process to crash and the supervisor to exhaust
+	// the (fast) restart budget → DEAD.
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, ok := h.supervisor.State("dead"); ok && st == enginehost.StateDead {
+		st, ok := h.supervisor.State("dead")
+		if ok && st == enginehost.StateDead {
 			break
+		}
+		if ok && st == enginehost.StateExcluded {
+			t.Fatalf("engine EXCLUDED before reaching READY: crash_after fired during handshake (state=%s)", st)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
