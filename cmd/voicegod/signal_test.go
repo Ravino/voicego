@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	goruntime "voicego/internal/runtime"
 )
 
 type signalLogBuffer struct {
@@ -99,6 +101,36 @@ func TestRunSIGHUPWithoutMTLSKeepsServing(t *testing.T) {
 		select {
 		case err := <-done:
 			t.Fatalf("run exited before ready: %v", err)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The socket is bound during server.New, before run() installs the SIGHUP
+	// handler. runtime.json is published only after the reload worker/SIGHUP
+	// handling is installed, so wait for it before signalling ourselves: a
+	// SIGHUP arriving in that window hits the default disposition and kills
+	// the test binary.
+	paths, err := goruntime.ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths: %v", err)
+	}
+	rtPath := paths.RuntimeFile()
+	if rtPath == "" {
+		t.Fatal("runtime.json path is empty")
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		_, statErr := os.Stat(rtPath)
+		if statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runtime.json never published: %v", statErr)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("run exited before publishing runtime.json: %v", err)
 		default:
 		}
 		time.Sleep(10 * time.Millisecond)

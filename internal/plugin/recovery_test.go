@@ -658,7 +658,10 @@ min_duration = "10ms"
 		c.RecoveryCooldown = 400 * time.Millisecond // generous window before next probe
 		c.RecoveryCooldownMax = 2 * time.Second
 		c.RecoveryMaxAttempts = 2
-		c.HandshakeTimeout = 120 * time.Millisecond
+		// Long enough for the initial stub boot to survive a loaded CI runner
+		// (a 120ms budget flaked at boot before the probe even ran), short
+		// enough that the blocked probe still fails within the wait budgets.
+		c.HandshakeTimeout = 1 * time.Second
 		c.KillTimeout = 100 * time.Millisecond
 		c.startCmd = func(cmd *exec.Cmd) error {
 			n := starts.Add(1)
@@ -690,7 +693,7 @@ min_duration = "10ms"
 	}
 	// Wait for the handshake timeout to fail the probe and the host to kill/fence
 	// the attempt.
-	waitForCond(t, "probe failure metric", 3*time.Second, func() bool {
+	waitForCond(t, "probe failure metric", 5*time.Second, func() bool {
 		a, f, _, pending, dead := recoveryMetricValues(reg, "stub")
 		return a == 1 && f == 1 && pending && dead
 	})
