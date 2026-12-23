@@ -1151,6 +1151,146 @@ func TestSession_SetOutputModuleKicksSpawn(t *testing.T) {
 	waitClosed(t, done, time.Second)
 }
 
+// TestSession_SetOutputModuleDefaultAlias covers stock Orca 48.1 with
+// --speech-system speechdispatcherfactory: speechServerInfo=['Default
+// Synthesizer','default'] makes Orca send SET OUTPUT_MODULE default against
+// any server whose GET OUTPUT_MODULE differs from "default". Upstream
+// speech-dispatcher accepts the name and falls back to the configured default
+// output module at SPEAK time; voicego maps the "default" sentinel to the
+// deferred default lookup (clears the pin) unless a real engine is literally
+// named "default". The unknown-module fail-fast path stays intact.
+func TestSession_SetOutputModuleDefaultAlias(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	f.router.allowEngine("alt")
+	f.dir.names = []string{"fake", "alt"}
+	f.dir.cats["alt"] = EngineCatalogSnapshot{
+		Languages:     []*enginev1.Language{{Code: "en", Name: "English"}},
+		Voices:        []*enginev1.Voice{{Name: "altvoice", Language: "en", Gender: "female"}},
+		ProtocolMinor: enginev1.ProtocolMinor,
+		Caps:          fakeCapabilities(),
+	}
+	done := f.startSessionLoop()
+	frames := f.readFrames(t.Context())
+
+	// Pin a non-default engine first so the reset is observable.
+	f.sendLine("SET self OUTPUT_MODULE alt")
+	expectCode(t, frames, time.Second, 216)
+	f.sendLine("GET OUTPUT_MODULE")
+	fr := expectCode(t, frames, time.Second, 251)
+	if len(fr.body) < 1 || fr.body[0] != "alt" {
+		t.Fatalf("GET OUTPUT_MODULE after SET alt: body=%v; want [\"alt\"]", fr.body)
+	}
+
+	// Orca's default synthesizer sentinel succeeds and resets to the
+	// configured default engine ("fake" via defaults).
+	f.sendLine("SET self OUTPUT_MODULE default")
+	expectCode(t, frames, time.Second, 216)
+	f.sendLine("GET OUTPUT_MODULE")
+	fr = expectCode(t, frames, time.Second, 251)
+	if len(fr.body) < 1 || fr.body[0] != "fake" {
+		t.Fatalf("GET OUTPUT_MODULE after SET default: body=%v; want [\"fake\"]", fr.body)
+	}
+
+	// The reset also warms the configured default engine (like an explicit
+	// SET of that engine name), not the previously pinned one.
+	kicked := false
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		for _, k := range f.dir.kicks() {
+			if k == "fake" {
+				kicked = true
+			}
+		}
+		if kicked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !kicked {
+		t.Fatalf("SET OUTPUT_MODULE default did not KickSpawn the default engine; kicks=%v", f.dir.kicks())
+	}
+
+	// SPEAK after the reset routes to the configured default engine.
+	f.sendSpeak("hello")
+	expectCode(t, frames, time.Second, 230)
+	expectCode(t, frames, time.Second, 225)
+	f.waitSynthSeen(t, 1, 2*time.Second)
+	if got := f.router.lastEngineSeen(); got != "fake" {
+		t.Errorf("SPEAK after SET default routed to engine=%q; want configured default %q", got, "fake")
+	}
+
+	// Unknown module names remain fail-fast at SET time (312) and do not
+	// disturb the reset selection.
+	f.sendLine("SET self OUTPUT_MODULE notreal")
+	fr = expectCode(t, frames, time.Second, 312)
+	if len(fr.body) == 0 || !strings.Contains(fr.body[len(fr.body)-1], `"notreal"`) {
+		t.Errorf("312 reply must quote the unknown module; body=%v", fr.body)
+	}
+	f.sendLine("GET OUTPUT_MODULE")
+	fr = expectCode(t, frames, time.Second, 251)
+	if len(fr.body) < 1 || fr.body[0] != "fake" {
+		t.Errorf("rejected SET polluted selection after default reset; body=%v; want [\"fake\"]", fr.body)
+	}
+
+	f.sendLine("QUIT")
+	expectCode(t, frames, time.Second, 231)
+	waitClosed(t, done, time.Second)
+}
+
+// TestSession_SetOutputModuleDefaultRealEngine preserves existing behavior
+// when a real configured engine is literally named "default": the name
+// selects that engine instead of acting as the default-module sentinel.
+func TestSession_SetOutputModuleDefaultRealEngine(t *testing.T) {
+	f := newSessionFixture(t, defaultSettings())
+	f.router.allowEngine("default")
+	f.dir.names = []string{"fake", "default"}
+	f.dir.cats["default"] = EngineCatalogSnapshot{
+		Languages:     []*enginev1.Language{{Code: "en", Name: "English"}},
+		Voices:        []*enginev1.Voice{{Name: "default", Language: "en", Gender: "male"}},
+		ProtocolMinor: enginev1.ProtocolMinor,
+		Caps:          fakeCapabilities(),
+	}
+	done := f.startSessionLoop()
+	frames := f.readFrames(t.Context())
+
+	f.sendLine("SET self OUTPUT_MODULE default")
+	expectCode(t, frames, time.Second, 216)
+	f.sendLine("GET OUTPUT_MODULE")
+	fr := expectCode(t, frames, time.Second, 251)
+	if len(fr.body) < 1 || fr.body[0] != "default" {
+		t.Fatalf("GET OUTPUT_MODULE with real 'default' engine: body=%v; want [\"default\"]", fr.body)
+	}
+
+	f.sendSpeak("hello")
+	expectCode(t, frames, time.Second, 230)
+	expectCode(t, frames, time.Second, 225)
+	f.waitSynthSeen(t, 1, 2*time.Second)
+	if got := f.router.lastEngineSeen(); got != "default" {
+		t.Errorf("SPEAK routed to engine=%q; want real engine %q", got, "default")
+	}
+
+	kicked := false
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		for _, k := range f.dir.kicks() {
+			if k == "default" {
+				kicked = true
+			}
+		}
+		if kicked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !kicked {
+		t.Fatalf("SET OUTPUT_MODULE default did not KickSpawn the real 'default' engine; kicks=%v", f.dir.kicks())
+	}
+
+	f.sendLine("QUIT")
+	expectCode(t, frames, time.Second, 231)
+	waitClosed(t, done, time.Second)
+}
+
 // waitSynthSeen polls the fakeSynthClient until at least n Synthesize calls
 // have landed (the dispatcher worker invokes Synthesize asynchronously). It
 // returns the captured SynthRequest from the most recent call. Fatals the test

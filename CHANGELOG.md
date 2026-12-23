@@ -1,5 +1,46 @@
 # voicego — Changelog
 
+## Unreleased — post-v2.7.3
+
+- **Piper model provisioning (Phase 1).** `voicego plugin install piper[@V]`
+  can download and install curated VITS models from the signed catalog's
+  `model_assets`: `--model ID` (repeatable), `--all-models`, `--no-models`,
+  `--yes`, `--dry-run` and `--offline`. Interactive terminals list model ids,
+  sizes, licenses and destinations and preselect the recommended model; non-
+  interactive runs require `--yes` or an explicit selection. Downloads need a
+  verified catalog signature (`--allow-unsigned` refuses with exit 2), are
+  cached at `$XDG_CACHE_HOME/voicego/downloads/<sha256>` and re-verified, and
+  install under the effective piper `models_path`. Managed models are recorded
+  in `$XDG_STATE_HOME/voicego/models/piper.json`; unmanaged or modified target
+  directories conflict (exit 5). Fresh seeded configs get matching
+  `default_voice`/`default_language`; existing configs are not rewritten.
+  `voicego plugin info piper` shows model entries in text and JSON. The catalog
+  currently lists `ru_RU-irina-medium` (recommended) and `en_US-amy-low` from
+  the k2-fsa/sherpa-onnx `tts-models` release, pointing at upstream
+  `MODEL_CARD` license terms. Standalone model commands, `update --check`
+  model reporting, model refresh and `remove --purge` model cleanup are not
+  yet implemented; `update` updates the engine only and `remove` keeps models.
+- **Installed-state parity in plugin views.** `voicego plugin
+  search`/`list`/`info` share one classifier: `installed` is true for both
+  ledger-managed and discovered binaries; JSON adds `managed` and `status`
+  (search also `installed_version`); text renders `installed <ver>
+  (unmanaged)` and broken, pending, root-config and available states
+  consistently, so search no longer shows unmanaged installs as not installed.
+- **Stock Orca compatibility: `SET OUTPUT_MODULE default`.** Setting the
+  output module to `default` now resets the session to the configured default
+  engine, fixing stock Orca 48.1 `--speech-system speechdispatcherfactory`
+  (which sends `default` and previously got `312`); unknown engine names are
+  still rejected. See [`SSIP_VERBS.md`](SSIP_VERBS.md) and
+  [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md).
+- **Orca isolated smoke validation.** Orca 48.1 passed an isolated end-to-end
+  smoke test for both the `contrib/orca` add-on and stock
+  `speechdispatcherfactory` against a test daemon. Real audio, desktop
+  sessions, AT-SPI apps and GUI/braille remain untested.
+- **Documentation.** Updated [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md),
+  [`docs/CLI.md`](docs/CLI.md), [`docs/ENGINES.md`](docs/ENGINES.md),
+  [`README.md`](README.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for model
+  provisioning, installed-state parity and Orca validation.
+
 ## v2.7.3 — 2026-12-23
 
 - **RHVoice plugin 1.0.1.** Repeated `Cancel` for an already-cancelled

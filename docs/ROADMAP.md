@@ -21,6 +21,8 @@ bundled piper libraries, packaged configs (`configs/release/`) and systemd
 user units, all-engine graceful exclusion with default-engine fallback,
 `voicegod -version`, `docs/INSTALL.md`, and the GitHub release pipeline
 (`.github/workflows/release.yml`, authored and validated locally only).
+Releases v2.2 through v2.7.3 are summarized per release below; the remaining
+Phase-5 work follows.
 
 **Landed in v2.2 (2026-12-20):**
 
@@ -112,10 +114,133 @@ user units, all-engine graceful exclusion with default-engine fallback,
   `enginetest`/`voicego-plugin` bumped to 1.3.
 - Resolves post-release audit items P1-2, P2-6 and P2-7 (below).
 
+**Landed in v2.5 (2026-12-21, ADR-0015):**
+
+- **Optional Newfon engine plugin (`voicego-engine-newfon` v0.3.0,
+  source-only):** opt-in Linux Russian TTS plugin (`newfon`, language `ru`,
+  four voices) built only on public `pkg/api`/`pkg/sdk`; pure-Go deterministic
+  stub in default builds, native backend behind
+  `//go:build linux && newfon && cgo`; plugin-local pure-Go streaming
+  windowed-sinc resampler (fixed 10 kHz core to configurable `sample_rate`
+  8000–96000 Hz, default 10000); tracked Rulex bounds patch and degraded
+  locale/Rulex fallback; per-user XDG installer with backup/rollback and no
+  service/audio actions; opt-in `newfon-*` Make targets and `newfon-native`
+  CI lane outside `make gate`. No Newfon binaries, Rulex library, dictionary
+  or locale are staged into release artifacts; `voicegod` still links no TTS
+  library.
+
+**Landed in v2.6 (2026-12-22):**
+
+- **Output endpoints and concurrent streams (ADR-0016 phase 1):** additive
+  `pkg/api/sink` `Endpoint`/`Stream` contract, concurrency capabilities
+  (`ConcurrencyExclusive`/`ConcurrencyShared`, `MaxStreams`), optional
+  `[[include.output]].endpoint` IDs so multiple endpoints of one backend kind
+  can coexist, and `"auto"` expansion by backend kind
+  (`pipewire -> alsa -> jack2 -> null`) then declaration order; the dispatch
+  endpoint runtime owns per-stream leases, worker-terminal cancellation,
+  pause isolation and endpoint recovery; the null sink is unbounded shared
+  while legacy sinks are wrapped exclusive; SSIP wire unchanged.
+- **RHVoice and piper moved out of the core release (v2.6.0):** both are
+  built from native bundles (`build_bundle.py`, optional
+  `make rhvoice-bundle`/`piper-bundle` outside `make gate`) and installed per
+  user with `install-linux.sh` (XDG plugin directory, generated
+  `engines/<name>.toml`, backed-up config append, validation with
+  `voicego-plugin check` and `voicegod -lint`, no service/audio actions).
+  Piper shared libraries install under `.../voicego/plugins/lib` and models
+  stayed user-supplied in v2.6 (curated catalog model provisioning landed
+  post-v2.7.3); RHVoice uses `librhvoice5` plus `rhvoice-*` voice
+  packages and reports unknown voices with available-name hints.
+- **Classic espeak moved out of the core release (v2.6.1):** core release
+  artifacts and configs ship only `espeak-ng`; classic espeak (`espeak`,
+  `voicego-engine-espeak`, `espeak_real`, vanilla `libespeak.so.1`) is an
+  optional per-user plugin bundle and installer, and the legacy classic
+  `espeak.toml` is cleaned up on upgrade/uninstall.
+
+**Landed in v2.7 (2026-12-22; v2.7.1 2026-12-22, v2.7.2/v2.7.3 2026-12-23):**
+
+- **`voicego` control and plugin CLI (v2.7.0, ADR-0017):** CGO-disabled
+  `voicego` binary alongside `voicegod`; `voicego ctl` provides transactional
+  config inspection/editing (`show`, `get`, `set`, `unset`, `validate`,
+  `diff`, `edit`, engine and endpoint helpers, `voices`, `status`, `reload`,
+  `backups`, `revert`), a TTY console and shared exit codes `0`–`5`;
+  `voicego plugin` manages signed engine bundles (`search`, `info`, `install`,
+  `list`, `update`, `rollback`, `remove`/`uninstall`); JSON output,
+  `--quiet`, color handling and dotted TOML selectors are supported
+  (`docs/CLI.md`). `voicego-plugin` remains the developer tool.
+- **Plugin manager, manifests and catalog tooling (v2.7.0, ADR-0017):**
+  schema-1 `plugin.json` manifests (`voices`, `config_schema`,
+  `runtime.requirements`, `model_requirements` extension point) and a signed
+  schema-1 `plugin-index.json` on the fixed GitHub `plugin-catalog` release
+  tag with Ed25519 signatures, explicit trust keys (`--trust-key`/environment)
+  and `--allow-unsigned` for local tests only; unconfigured builds refuse the
+  default catalog with an actionable exit-2 policy error. Installs support
+  catalog and offline `--file` bundles with hash/size/mode-checked `.tar.gz`
+  extraction, requirement/config-schema preflight, binary conformance,
+  managed `engines.d/` drop-ins, shared `mutation.lock` ledger/journals/
+  backups/rollback and automatic reload of a verified matching daemon
+  (`--no-reload` opts out). Model downloads remained deferred in v2.7.0 and
+  landed later as Phase-1 piper provisioning (see post-v2.7.3 below). Adds the
+  signed classic espeak bundle builder (`make espeak-plugin-bundle`).
+- **Published signed plugin catalog and shell completion (v2.7.2):** the
+  default catalog is live on the `plugin-catalog` release tag, signed with
+  key id `voicego-catalog-2026`, containing espeak (classic) 1.0.0, RHVoice
+  1.0.0, Piper 1.0.0 and Newfon 0.3.0 bundles; release builds embed the
+  official trust key so `voicego plugin search/info/install/update` works
+  with the default catalog, while `scripts/build_plugin_catalog.py` (with
+  common/metadata helpers) builds deterministic schema-1 bundles, signs and
+  optionally publishes the catalog. Adds `voicego completion bash|zsh|fish`
+  and the hidden `__complete` protocol with local-only dynamic values
+  including plugin subcommands, tested with bash, zsh and fish.
+- **Configuration model and SIGHUP reconciliation (v2.7.0, ADR-0017):** strict
+  root `voicego.toml` plus root-sibling and user `engines.d/*.toml` drop-ins
+  (one block per file, filename stem equals engine name, root stanzas win,
+  shadowing warnings, strict permissions); engine configs stay plugin-owned
+  while the host snapshots and digests them, with a shared effective-config
+  digest (`voicego-config-digest-v1`) and daemon-written verified
+  `runtime.json`. Reload classes separate live `[engines]`/`[defaults]`
+  changes from restart-required `[server]`/transports/SSIP limits/mTLS
+  structure/output endpoint changes (reported in `restart_required`/
+  `restart_required_files`); unconditional `SIGHUP` runs the independent mTLS
+  reload (`ReloadWithResult`) then the serialized config reconcile, increments
+  `generation` and rewrites `runtime.json`; no filesystem watcher, CA pool
+  changes still require a restart, and the shipped systemd unit carries
+  `ExecReload=/bin/kill -HUP $MAINPID`.
+- **Language-scoped voice name uniqueness (ADR-0018):** voice names are unique
+  per `(canonical BCP-47 language tag, exact name)`; the same name may repeat
+  across languages while same-language duplicates remain
+  conformance/`ValidateCatalog` errors. No wire, protocol or SDK version bump.
+- **Real-engine fixes (v2.7.0):** espeak-ng/espeak catalogs emit each variant
+  set once per canonical language with deterministic display-name sanitization
+  and native-name mapping; classic espeak `Cancel` avoids the `espeak_Cancel`
+  concurrent abort deadlock via per-utterance atomic ringbuffer flags;
+  `voicego-plugin check` reports black-box conformance with optional `--json`.
+- **v2.7.1 fixes:** plugin discovery accepts user-namespace overflow-uid-mapped
+  root-owned ancestors and sandboxed binaries when non-writable and part of a
+  root-controlled chain (foreign owners, writable directories and sticky
+  traversal directories remain rejected); `voicego ctl status` response bound
+  raised to 100000 lines / 8 MiB payload cap for large real catalogs; pause
+  failure ordering and single-shot explicit sink `Cancel` under racing or
+  wedged teardown.
+- **RHVoice plugin 1.0.1 (v2.7.3):** repeated `Cancel` for an already-cancelled
+  utterance now returns `accepted=false` instead of failing intermittently;
+  the rebuilt bundle is published in the `plugin-catalog` release.
+- **Post-v2.7.3 work (unreleased):** Phase 1 piper model provisioning —
+  `voicego plugin install piper` downloads curated signed-catalog models
+  (`ru_RU-irina-medium` recommended, `en_US-amy-low`) with explicit consent
+  flags (`--model`, `--all-models`, `--no-models`, `--yes`, `--dry-run`,
+  `--offline`), verified cache and model ledger, seeded `default_voice`/
+  `default_language`, and `info piper` model state; installed-state parity in
+  `plugin search`/`list`/`info` (managed vs discovered unmanaged, shared
+  status labels and JSON fields); `SET OUTPUT_MODULE default` resetting to the
+  configured default engine for stock Orca; and an isolated Orca 48.1 smoke
+  pass for both the add-on and stock `speechdispatcherfactory` paths (real
+  audio/desktop/AT-SPI remain untested).
+
 **Explicitly deferred:** `BLOCK` grouping and group-aware equal-priority
-preemption (ADR-0009) — still open after v2.3; full `HISTORY`; paused-lease
-suspension (yielding the output module while paused, still open after v2.3);
-further audio device lifecycle work. This file lists the remaining work.
+preemption (ADR-0009) — still open after v2.7.3; full `HISTORY`; paused-lease
+suspension (yielding the output module while paused, still open after
+v2.7.3); further audio device lifecycle work (native Pulse sink only if
+demand appears). This file lists the remaining work.
 
 ---
 
@@ -218,11 +343,14 @@ message on overflow is worth the change.
 
 `contrib/orca/voicegofactory.py` and `contrib/orca/orca-customizations.py`
 now ship in-tree with install instructions (see `README.md` and
-`contrib/orca/README.md`). Remaining Phase-5 work is upstream-quality review:
-align the add-on with Orca 48/49+ compatibility matrices, preference UI
-behaviour, voice-family metadata (`variant="none"`), and key/cap/punctuation
-parity. Stock Orca can also use voicego through `SPEECHD_ADDRESS` with
-upstream autospawn disabled.
+`contrib/orca/README.md`). An isolated Orca 48.1 smoke pass validated both
+the add-on (`voicegofactory`) and stock `speechdispatcherfactory` through
+`SPEECHD_ADDRESS`; it uncovered and fixed the stock `SET OUTPUT_MODULE
+default` 312 bug (now resets to the configured default engine), while real
+audio, desktop sessions, AT-SPI apps and GUI/braille remain untested. Remaining
+Phase-5 work is upstream-quality review: align the add-on with Orca 48/49+
+compatibility matrices, preference UI behaviour, voice-family metadata
+(`variant="none"`), and key/cap/punctuation parity.
 
 ---
 
@@ -240,7 +368,9 @@ the legacy profile is a compatibility switch, not a separate wire mode.
 
 Landed in v2.3: the native `plugins/output/pipewire` sink, `"auto"` fallback
 (`pipewire -> alsa -> jack2 -> null`), per-engine sink overrides, and
-route-aware prewarm. Remaining audio work:
+route-aware prewarm. Landed in v2.6: ADR-0016 phase 1 output endpoints and
+concurrent streams (`Endpoint`/`Stream`, `ConcurrencyShared`/`MaxStreams`,
+named `[[include.output]].endpoint` IDs). Remaining audio work:
 
 1. **Native Pulse sink** — only if a concrete non-PipeWire demand appears
    (no libpulse sink exists; `alsa-pipewire.toml` remains the pipewire-alsa
@@ -291,7 +421,7 @@ after profiling evidence**:
 
 ## Backlog — SSIP follow-ups and client compatibility
 
-- **`BLOCK` grouping (G7) — still deferred after v2.3 (ADR-0009).** `BLOCK
+- **`BLOCK` grouping (G7) — still deferred after v2.7.3 (ADR-0009).** `BLOCK
   BEGIN`/`END` remain ack-only (`260`/`261`); no `330`/`331`/`332`, no
   `GroupID`, no group-aware equal-priority preemption. The implementation-ready
   target contract (session gid, in-block gating table, GroupID snapshot,
@@ -302,24 +432,25 @@ after profiling evidence**:
 - **Full `HISTORY` operations** (`GET LAST`, client/message lists, sorting,
   cursors) — unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is
   supported. No target release assigned.
-- **Paused-lease suspension (still open after v2.3)** — in v2.2/v2.3 a paused in-audio utterance
+- **Paused-lease suspension (still open after v2.7.3)** — in v2.2/v2.3 a paused in-audio utterance
   keeps its output-arbiter lease, so other clients' speech on the same output
   module waits until resume/stop/cancel/preemption/device loss/shutdown
   (ADR-0008 §2.8). Suspending/requeuing a lease without cancellation needs
   preserved per-utterance PCM position and sink stream reconstruction.
 - **Client conformance matrix** beyond the current raw-frame,
-  Python/libspeechd and structural Orca checks; probe stock speech-dispatcher
-  for `STOP`/`CANCEL`/`PAUSE`/`RESUME`/`BLOCK` edge behaviour and confirmation
-  for Q4.
+  Python/libspeechd and isolated Orca 48.1 checks (add-on and stock
+  `speechdispatcherfactory` smoke passed; real desktop/AT-SPI apps untested);
+  probe stock speech-dispatcher for `STOP`/`CANCEL`/`PAUSE`/`RESUME`/`BLOCK`
+  edge behaviour and confirmation for Q4.
 - `speechd.conf` migration tooling for `DefaultLanguage`/`DefaultModule`/client
   rules.
 - `BLOCK`-dependent equal-priority `TEXT`/`NOTIFICATION` preemption (ADR-0002
   deferral remains in force; `BLOCK` grouping and `Request.GroupID` did not
-  land in v2.3 and remain open after v2.3).
+  land in v2.3 and remain open after v2.7.3).
 
 ---
 
-## Backlog — post-release audit items (status after v2.3)
+## Backlog — post-release audit items (status after v2.7.3)
 
 The 2026-12-20 post-release audit
 (`docs/reports/2026-12-20-reviewer-post-release-audit.md`).
@@ -341,35 +472,27 @@ always runs the serialized reload worker and independent mTLS `ReloadWithResult`
 path, applies reloadable config/engine changes, reports restart-required keys,
 and rewrites `runtime.json`.
 
-**Still open after v2.3:**
+**Fixed in v2.4 (ADR-0014) — all audit items are closed:**
 
-- **P1-2 — engine capabilities advertised but ignored by the host.** The host
-  does not gate `Cancel` on `SupportsCancel`, does not strip/degrade SSML for
-  `SupportsSsml=false` engines, always serialises synthesis despite
-  `ReentrantSynthesis=true`, ignores `SupportsIndexMarks`/`SupportsProgress`/
-  `SupportsSpelling`, and treats an uncached lazy engine as
-  `supportsVoiceType=true` on its first SPEAK.
-- **P2-6 — remaining SDK/CGo executor footguns.** v2.2 fixed `GetInfo`
-  cloning, strict PCM validation and `Adapt`/server panic recovery; still
-  open: `CGoExecutor.Start` docs promise an error on a second call but the
-  code returns nil, worker `fn` panics are not recovered, and `Stop` waits
-  unbounded for an in-flight `fn`. Catalog strings from third-party engines
-  are now sanitized/capped in SSIP replies, but SDK-side catalog validation
-  helpers remain absent.
+- **P1-2 — engine capabilities advertised but ignored by the host.** Capability
+  bits are now normative host behaviour: `SupportsCancel` gates the `Cancel`
+  RPC, `SupportsSsml=false` strips markup via `pkg/api/ssml`, index
+  marks/progress/spelling are dropped, `ReentrantSynthesis=true` stays
+  serialized (INFO once; concurrency deferred), and an uncached lazy engine is
+  treated as `supportsVoiceType=false` until its catalog is cached.
+- **P2-6 — remaining SDK/CGo executor footguns.** `CGoExecutor.Start` errors
+  on a second call (wrapping `ErrExecutorStopped`), worker `fn` panics are
+  recovered, and `Stop`/`StopContext` are bounded
+  (`DefaultExecutorStopTimeout = 2s`, abandoned queued items); public
+  `ValidateCatalog`/`CatalogIssue` exist in `pkg/sdk/engine`.
 - **P2-7 — SSIP/config minor correctness and doc drift.** `GET PUNCTUATION`
-  reports `none` when the client never set it even if a plugin TOML default is
-  active; `SPEAK` bodies are not UTF-8 validated synchronously (unlike
-  `CHAR`/`KEY`/`SOUND_ICON`/`SET LANGUAGE`).
-- **Status: P1-2, P2-6 and P2-7 are fixed in v2.4 (ADR-0014),** kept above as
-  the audit record. P1-2: capability bits are now normative host behaviour
-  (including lazy `supports_voice_type` conservative false). P2-6:
-  `CGoExecutor` errors on double `Start`, recovers worker panics and bounds
-  `Stop`/`StopContext`; `ValidateCatalog` is public. P2-7: `GET PUNCTUATION`
-  uses `EngineInfo.default_punctuation`; `SPEAK` validates UTF-8 synchronously
-  (`501`/`412`).
+  returns the effective engine's canonical `EngineInfo.default_punctuation`
+  (field 11, contract MINOR 3) before an explicit `SET`; `SPEAK` bodies are
+  UTF-8 validated synchronously (`501`/`412`).
 - **`BLOCK` and `HISTORY` status unchanged:** `BLOCK` grouping remains
-  deferred after v2.3 (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains
-  minimal (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`).
+  deferred (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains minimal
+  (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`). Both are tracked
+  under SSIP follow-ups above, not as audit items.
 
 ---
 
@@ -381,12 +504,24 @@ out-of-tree `examples/external-engine/`, strict/warn validation wiring, eager
 warmup, F32LE acceptance and format-driven prewarm. Landed in v2.3:
 `voicego-plugin`, plugin docs and `examples/` are staged in release packages,
 and releases attach the deterministic source snapshot
-`voicego-<artifact_version>-src.tar.gz` for offline external builds. Remaining
-ideas:
+`voicego-<artifact_version>-src.tar.gz` for offline external builds. Landed in
+v2.4: contract MINOR 3 / SDK 1.3.0 (normative capabilities,
+`default_punctuation`, public `ValidateCatalog`). Landed in v2.5–v2.6: optional
+Newfon engine plugin and per-user bundle builders/installers for RHVoice,
+piper and classic espeak. Landed in v2.7: `voicego plugin` manager, schema-1
+manifests and signed catalog, `voicego-plugin check --json` conformance, the
+published `plugin-catalog` release (classic espeak, RHVoice, Piper, Newfon) and
+the catalog build/sign/publish script. Landed after v2.7.3 (unreleased):
+Phase 1 model provisioning for curated piper catalog models (signed-catalog
+downloads, cache verification, model ledger, seeded defaults, `info piper`
+model state) and installed-state parity across `plugin search`/`list`/`info`.
+Remaining ideas:
 
-- Plugin packaging/distribution helpers (e.g. install/uninstall wrappers,
-  signed/checksummed third-party bundles) and a catalog of third-party engines;
-  no such tooling exists yet.
+- Plugin distribution follow-ups: standalone `voicego plugin model
+  list|install|remove` commands, model reporting/refresh in `plugin update`,
+  model cleanup in `plugin remove --purge`, broader model auto-provisioning
+  beyond the curated piper set, and third-party catalog submission/
+  key-management policy on top of the existing build/sign/publish tooling.
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.
@@ -411,12 +546,16 @@ v2.3: Arch Linux binary package (`packaging/arch/`, built and smoke-tested in
 a pinned `archlinux:base-devel` container from the release stage, attached as
 `.pkg.tar.zst` + `.sha256` + merged `SHA256SUMS`), AUR `voicego-bin` template,
 `voicego-plugin` + plugin docs/examples + source snapshot in release
-artifacts. Remaining:
+artifacts. Landed in v2.5–v2.7: per-user native bundle/installer flow (Newfon,
+RHVoice, piper, classic espeak), core release trimmed to `espeak-ng` only,
+`voicego` control/plugin CLI, shell completion (bash/zsh/fish), and signed
+plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 
-- Packaging: man pages, shell completion, RPM/Flatpak packages, SELinux/
-  AppArmor notes, upgrade tests; arm64 release builds/UPX verification
-  (release CI currently builds amd64 only); Arch source-build validation job
-  if binary ABI drift appears; AUR publication is manual.
+- Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
+  tests; arm64 release builds/UPX verification (release CI currently builds
+  amd64 only); Arch source-build validation job if binary ABI drift appears;
+  AUR and `plugin-catalog` publication are manual; automatic CI catalog
+  publication remains open.
   `install.sh --system` custom-prefix handling remains tracked in
   `docs/reports/2026-12-20-reviewer-release-packaging.md`.
 - CI hardening: run `.github/workflows/ci.yml` and

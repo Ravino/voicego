@@ -136,6 +136,7 @@ type InfoCatalogVersion struct {
 	Voices            json.RawMessage      `json:"voices,omitempty"`
 	ConfigSchema      json.RawMessage      `json:"config_schema,omitempty"`
 	ModelRequirements json.RawMessage      `json:"model_requirements,omitempty"`
+	ModelAssets       []CatalogModelAsset  `json:"model_assets,omitempty"`
 	Assets            []CatalogAsset       `json:"assets,omitempty"`
 }
 
@@ -206,6 +207,8 @@ type SearchEntry struct {
 	Tags             []string `json:"tags,omitempty"`
 	LatestVersion    string   `json:"latest_version,omitempty"`
 	Installed        bool     `json:"installed"`
+	Managed          bool     `json:"managed"`
+	Status           string   `json:"status,omitempty"`
 	InstalledVersion string   `json:"installed_version,omitempty"`
 	UpgradeAvailable bool     `json:"upgrade_available,omitempty"`
 	SourceRepo       string   `json:"source_repo,omitempty"`
@@ -256,6 +259,8 @@ type InfoResult struct {
 	SchemaSummary     *SchemaSummary                 `json:"schema_summary,omitempty"`
 	Requirements      *RequirementReport             `json:"requirements,omitempty"`
 	ModelRequirements json.RawMessage                `json:"model_requirements,omitempty"`
+	ModelsPath        string                         `json:"models_path,omitempty"`
+	Models            []InfoModel                    `json:"models,omitempty"`
 	Licenses          []LicenseInfo                  `json:"licenses,omitempty"`
 	Paths             *InfoPaths                     `json:"paths,omitempty"`
 	Ledger            *Ledger                        `json:"ledger,omitempty"`
@@ -715,6 +720,83 @@ func catalogStatusWithWarnings(idx *IndexResult) *CatalogStatus {
 	return cs
 }
 
+// installClassInput carries execution-free state used to classify one engine.
+type installClassInput struct {
+	Engine            string
+	Ledger            *Ledger
+	LedgerPresent     bool
+	LedgerErr         error
+	Discovered        enginehost.Discovered
+	DiscoveredPresent bool
+	RootConfigured    bool
+	Pending           bool
+}
+
+// installClass is the shared installed-state classification for Search, List
+// and Info. It never executes an engine binary.
+type installClass struct {
+	Installed bool
+	Managed   bool
+	Status    string
+	Version   string
+}
+
+// classifyInstalled derives installed/managed/status/version for one engine.
+// Ledger-managed plugins win over discovered binaries; discovered binaries are
+// installed but unmanaged; root-config-only engines are not installed.
+func (m *Manager) classifyInstalled(in installClassInput) installClass {
+	if in.LedgerPresent {
+		st := installClass{Installed: true, Managed: true, Status: LedgerStatusActive}
+		if in.Ledger != nil {
+			st.Version = in.Ledger.Active
+			if in.Ledger.Status != "" {
+				st.Status = in.Ledger.Status
+			}
+			if in.Ledger.Status == LedgerStatusBroken || in.LedgerErr != nil {
+				st.Status = LedgerStatusBroken
+			}
+		} else if in.LedgerErr != nil {
+			st.Status = LedgerStatusBroken
+		}
+		if in.Pending && st.Status == LedgerStatusActive {
+			st.Status = LedgerStatusPending
+		}
+		return st
+	}
+	if in.DiscoveredPresent {
+		st := installClass{Installed: true, Managed: false, Status: "unmanaged"}
+		if _, ver := m.inferVersionDir(in.Discovered.ExecPath(), in.Engine); ver != "" {
+			st.Version = ver
+		}
+		if st.Version == "" {
+			if ins := m.inspectUnmanagedManifest(in.Engine, in.Discovered, false); ins != nil && ins.Manifest != nil {
+				st.Version = ins.Manifest.PluginVersion
+			}
+		}
+		return st
+	}
+	if in.RootConfigured {
+		return installClass{Status: "root-config"}
+	}
+	return installClass{Status: "available"}
+}
+
+// loadLedgerForView loads a ledger for read-only views. present is true when a
+// ledger file exists even if it is unreadable or corrupt (err then explains).
+func (m *Manager) loadLedgerForView(name string) (*Ledger, bool, error) {
+	if !validEngineName(name) {
+		return nil, false, nil
+	}
+	l, ok, err := LoadLedger(m.Paths, name)
+	if ok {
+		return l, true, nil
+	}
+	if err != nil && LedgerExists(m.Paths, name) {
+		return nil, true, err
+	}
+	return nil, false, err
+}
+
 // Search searches the verified catalog and annotates installed state.
 func (m *Manager) Search(ctx context.Context, opts SearchOptions) (*SearchResult, error) {
 	if ctx == nil {
@@ -728,11 +810,32 @@ func (m *Manager) Search(ctx context.Context, opts SearchOptions) (*SearchResult
 	if res.Catalog != nil {
 		res.Warnings = append(res.Warnings, idx.Warnings...)
 	}
-	installed := map[string]string{}
-	names, _ := ListLedgerNames(m.Paths)
+	rootState, rootWarnings := m.loadRootForView(ctx)
+	res.Warnings = append(res.Warnings, rootWarnings...)
+	disc, discWarnings, discErr := m.discoverForView()
+	res.Warnings = append(res.Warnings, discWarnings...)
+	if discErr != nil {
+		res.Warnings = append(res.Warnings, "engine discovery: "+discErr.Error())
+	}
+	journalEngine := ""
+	if j, ok, jerr := loadPluginJournal(m.Paths); jerr != nil {
+		res.Warnings = append(res.Warnings, "plugin journal: "+jerr.Error())
+	} else if ok {
+		journalEngine = j.Engine
+	}
+	type ledgerView struct {
+		l   *Ledger
+		err error
+	}
+	ledgers := map[string]ledgerView{}
+	names, lerr := ListLedgerNames(m.Paths)
+	if lerr != nil {
+		res.Warnings = append(res.Warnings, "ledger: "+lerr.Error())
+	}
 	for _, name := range names {
-		if l, ok, lerr := LoadLedger(m.Paths, name); lerr == nil && ok {
-			installed[l.Engine] = l.Active
+		l, present, err := m.loadLedgerForView(name)
+		if present {
+			ledgers[name] = ledgerView{l: l, err: err}
 		}
 	}
 	for _, key := range idx.Catalog.Search(opts.Query) {
@@ -741,20 +844,33 @@ func (m *Manager) Search(ctx context.Context, opts SearchOptions) (*SearchResult
 		if engine == "" {
 			engine = key
 		}
-		instVer := installed[engine]
-		if instVer == "" {
-			// Also match ledger by engine if catalog key differs.
-			if l, ok, lerr := LoadLedger(m.Paths, key); lerr == nil && ok {
+		lv, ledgerPresent := ledgers[engine]
+		if !ledgerPresent && key != engine {
+			// Also match ledger by catalog key if engine differs.
+			if fallback, ok := ledgers[key]; ok {
 				engine = key
-				instVer = l.Active
+				lv, ledgerPresent = fallback, true
 			}
 		}
+		d, discovered := disc.Engines[engine]
+		rootConfigured := false
+		if rootState != nil {
+			if _, ok := rootState.RootEntries[engine]; ok {
+				rootConfigured = true
+			}
+		}
+		cls := m.classifyInstalled(installClassInput{
+			Engine: engine, Ledger: lv.l, LedgerPresent: ledgerPresent, LedgerErr: lv.err,
+			Discovered: d, DiscoveredPresent: discovered, RootConfigured: rootConfigured,
+			Pending: journalEngine == engine,
+		})
 		latest := latestCatalogVersion(&p, m.Version)
 		res.Plugins = append(res.Plugins, SearchEntry{
 			Engine: engine, DisplayName: p.DisplayName, Description: p.Description,
 			Tags: append([]string(nil), p.Tags...), LatestVersion: latest,
-			Installed: instVer != "", InstalledVersion: instVer,
-			UpgradeAvailable: upgradeAvailable(instVer, latest),
+			Installed: cls.Installed, Managed: cls.Managed, Status: cls.Status,
+			InstalledVersion: cls.Version,
+			UpgradeAvailable: upgradeAvailable(cls.Version, latest),
 			SourceRepo:       p.SourceRepo, PublisherKey: p.PublisherKey,
 		})
 	}
@@ -806,25 +922,28 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 	}
 	for _, name := range names {
 		l, ok, err := LoadLedger(m.Paths, name)
-		summary := &PluginSummary{Engine: name, Managed: true, Installed: true, Status: "active"}
+		if err == nil && !ok {
+			continue
+		}
+		pending := journalEngine == name
+		cls := m.classifyInstalled(installClassInput{
+			Engine: name, Ledger: l, LedgerPresent: true, LedgerErr: err, Pending: pending,
+		})
+		summary := &PluginSummary{
+			Engine: name, Installed: cls.Installed, Managed: cls.Managed,
+			Status: cls.Status, Version: cls.Version,
+		}
 		if err != nil {
-			summary.Status = "broken"
 			summary.Broken = true
 			summary.BrokenReasons = append(summary.BrokenReasons, err.Error())
 			add(summary)
 			continue
 		}
-		if !ok {
-			continue
-		}
 		summary.ActiveVersion = l.Active
 		summary.PreviousVersion = l.Previous
 		summary.Version = l.Active
-		summary.Status = l.Status
-		if summary.Status == "" {
-			summary.Status = LedgerStatusActive
-		}
-		if j := journalEngine; j == name {
+		summary.Status = cls.Status
+		if pending {
 			summary.Pending = true
 			if summary.Status == LedgerStatusActive {
 				summary.Status = LedgerStatusPending
@@ -887,8 +1006,12 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 		if LedgerExists(m.Paths, name) {
 			continue // corrupt/unreadable ledger already represented
 		}
+		cls := m.classifyInstalled(installClassInput{
+			Engine: name, Discovered: d, DiscoveredPresent: true,
+		})
 		summary := &PluginSummary{
-			Engine: name, Installed: true, Status: "unmanaged",
+			Engine: name, Installed: cls.Installed, Managed: cls.Managed,
+			Status: cls.Status, Version: cls.Version,
 			BinaryPath: d.ExecPath(), SymlinkPath: d.Path,
 		}
 		if vd, ver := m.inferVersionDir(d.ExecPath(), name); vd != "" {
@@ -924,8 +1047,10 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 		if _, exists := byEngine[name]; exists {
 			continue
 		}
+		cls := m.classifyInstalled(installClassInput{Engine: name, RootConfigured: true})
 		summary := &PluginSummary{
-			Engine: name, Configured: true, Status: "root-config",
+			Engine: name, Installed: cls.Installed, Managed: cls.Managed,
+			Status: cls.Status, Version: cls.Version, Configured: true,
 			VersionDir: "", BinaryPath: "", SymlinkPath: symlinkPath(m, name),
 		}
 		summary.Config = readDropInState(m, name, nil, rootState)
@@ -959,7 +1084,11 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 				}
 				summary, exists := byEngine[engine]
 				if !exists {
-					summary = &PluginSummary{Engine: engine, Status: "available"}
+					cls := m.classifyInstalled(installClassInput{Engine: engine})
+					summary = &PluginSummary{
+						Engine: engine, Installed: cls.Installed,
+						Managed: cls.Managed, Status: cls.Status,
+					}
 					add(summary)
 				}
 				if summary.DisplayName == "" {
@@ -1087,7 +1216,8 @@ func buildInfoCatalog(idx *IndexResult, key string, p *CatalogPlugin, host strin
 			Version: vstr, Compatible: VersionCompatible(&cv, host),
 			MinVoicego: cv.MinVoicego, EngineProtocol: cv.EngineProtocol,
 			Voices: cv.Voices, ConfigSchema: cv.ConfigSchema,
-			ModelRequirements: cv.ModelRequirements, Assets: append([]CatalogAsset(nil), cv.Assets...),
+			ModelRequirements: cv.ModelRequirements, ModelAssets: append([]CatalogModelAsset(nil), cv.ModelAssets...),
+			Assets: append([]CatalogAsset(nil), cv.Assets...),
 		})
 	}
 	if ic.LatestCompatible = latestCatalogVersion(p, host); ic.LatestCompatible != "" {
@@ -1123,18 +1253,24 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	// the catalog is offline or unavailable.
 	engine := ""
 	var l *Ledger
-	if validEngineName(query) {
-		if ll, ok, err := LoadLedger(m.Paths, query); err == nil && ok {
-			engine, l = query, ll
+	ledgerPresent := false
+	var ledgerErr error
+	considerLedger := func(name string) {
+		if !validEngineName(name) {
+			return
 		}
+		ll, present, err := m.loadLedgerForView(name)
+		if !present {
+			return
+		}
+		engine, l, ledgerPresent, ledgerErr = name, ll, true, err
 	}
+	considerLedger(query)
 	if engine == "" {
 		names, _ := ListLedgerNames(m.Paths)
 		for _, n := range names {
 			if strings.EqualFold(n, query) {
-				if ll, ok, err := LoadLedger(m.Paths, n); err == nil && ok {
-					engine, l = n, ll
-				}
+				considerLedger(n)
 				break
 			}
 		}
@@ -1171,9 +1307,6 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	if engine == "" && cp != nil {
 		if cp.Engine != "" {
 			engine = cp.Engine
-			if ll, ok, err := LoadLedger(m.Paths, engine); err == nil && ok {
-				l = ll
-			}
 		} else {
 			engine = key
 		}
@@ -1187,16 +1320,15 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	if !validEngineName(engine) {
 		return nil, validationf("plugin %q resolved to invalid engine name %q", query, engine)
 	}
-	// If we resolved the engine through catalog but not yet loaded its ledger.
-	if l == nil {
-		if ll, ok, err := LoadLedger(m.Paths, engine); err == nil && ok {
-			l = ll
+	// If we resolved the engine through catalog/discovery but not yet loaded
+	// its ledger, check for one now (including a broken ledger).
+	if !ledgerPresent {
+		if ll, present, err := m.loadLedgerForView(engine); present {
+			l, ledgerPresent, ledgerErr = ll, true, err
 		}
 	}
 
 	res.Engine = engine
-	res.Managed = l != nil
-	res.Installed = l != nil
 	if cp != nil && res.Catalog == nil && idx != nil {
 		res.Catalog = buildInfoCatalog(idx, key, cp, m.Version)
 	} else if idx != nil && cp != nil {
@@ -1208,36 +1340,54 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	}
 	// Discovered binary.
 	var d enginehost.Discovered
+	discovered := false
 	if dd, ok := disc.Engines[engine]; ok {
-		d = dd
+		d, discovered = dd, true
 	}
+	rootEntry := false
+	if rootState != nil {
+		_, rootEntry = rootState.RootEntries[engine]
+	}
+	journalPending := false
+	if j, ok, _ := loadPluginJournal(m.Paths); ok && j.Engine == engine {
+		journalPending = true
+	}
+	cls := m.classifyInstalled(installClassInput{
+		Engine: engine, Ledger: l, LedgerPresent: ledgerPresent, LedgerErr: ledgerErr,
+		Discovered: d, DiscoveredPresent: discovered, RootConfigured: rootEntry,
+		Pending: journalPending,
+	})
+	res.Managed = cls.Managed
+	res.Installed = cls.Installed
+	res.Status = cls.Status
+	res.Version = cls.Version
 	manifestDir := ""
-	if l != nil {
-		res.ActiveVersion = l.Active
-		res.PreviousVersion = l.Previous
-		res.Version = l.Active
-		res.Status = l.Status
-		if res.Status == "" {
-			res.Status = LedgerStatusActive
+	if ledgerPresent {
+		if ledgerErr != nil {
+			res.BrokenReasons = append(res.BrokenReasons, ledgerErr.Error())
 		}
-		if rec := activeVersionOf(l); rec != nil {
-			res.Signed, res.KeyID = rec.Signed, rec.KeyID
-			src := rec.Source
-			res.Source = &src
-		}
-		res.VersionDir = versionDir(m, engine, l.Active)
-		res.BinaryPath = filepath.Join(res.VersionDir, EngineBinaryName(engine))
-		res.SymlinkPath = symlinkPath(m, engine)
-		manifestDir = res.VersionDir
-		if j, ok, _ := loadPluginJournal(m.Paths); ok && j.Engine == engine {
-			res.Pending = true
-			if res.Status == LedgerStatusActive {
-				res.Status = LedgerStatusPending
+		if l != nil {
+			res.ActiveVersion = l.Active
+			res.PreviousVersion = l.Previous
+			res.Version = l.Active
+			res.Status = cls.Status
+			if rec := activeVersionOf(l); rec != nil {
+				res.Signed, res.KeyID = rec.Signed, rec.KeyID
+				src := rec.Source
+				res.Source = &src
+			}
+			res.VersionDir = versionDir(m, engine, l.Active)
+			res.BinaryPath = filepath.Join(res.VersionDir, EngineBinaryName(engine))
+			res.SymlinkPath = symlinkPath(m, engine)
+			manifestDir = res.VersionDir
+			if journalPending {
+				res.Pending = true
+				if res.Status == LedgerStatusActive {
+					res.Status = LedgerStatusPending
+				}
 			}
 		}
-	} else if d.Name != "" {
-		res.Installed = true
-		res.Status = "unmanaged"
+	} else if discovered {
 		res.BinaryPath = d.ExecPath()
 		res.SymlinkPath = d.Path
 		if vd, ver := m.inferVersionDir(d.ExecPath(), engine); vd != "" {
@@ -1250,11 +1400,8 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 				manifestDir = ad
 			}
 		}
-	} else if rootState != nil {
-		if _, ok := rootState.RootEntries[engine]; ok {
-			res.Status = "root-config"
-			res.SymlinkPath = symlinkPath(m, engine)
-		}
+	} else if rootEntry {
+		res.SymlinkPath = symlinkPath(m, engine)
 	}
 	if res.Status == "" {
 		res.Status = "available"
@@ -1271,7 +1418,9 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	// Installed manifest + verification.
 	var ins *manifestInspection
 	if res.Managed {
-		ins = m.inspectInstalledManifest(engine, l, manifestDir, l.Active, true)
+		if l != nil {
+			ins = m.inspectInstalledManifest(engine, l, manifestDir, l.Active, true)
+		}
 	} else if manifestDir != "" {
 		ins = m.inspectUnmanagedManifest(engine, d, true)
 	}
@@ -1328,7 +1477,7 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			res.Voices = &v
 		}
 	}
-	if res.Managed {
+	if res.Managed && l != nil {
 		if l.Active == "" {
 			res.BrokenReasons = append(res.BrokenReasons, "ledger has no active version")
 		} else {
@@ -1348,6 +1497,29 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			res.Status = LedgerStatusBroken
 		}
 	}
+	var modelCV *CatalogVersion
+	if res.Catalog != nil && res.Catalog.Selected != nil && len(res.Catalog.Selected.ModelAssets) > 0 {
+		modelCV = res.Catalog.Selected
+	} else if cp != nil && res.Version != "" {
+		if cv, ok := cp.Versions[res.Version]; ok && len(cv.ModelAssets) > 0 {
+			modelCV = &cv
+		}
+	}
+	var modelMF *Manifest
+	if ins != nil {
+		modelMF = ins.Manifest
+	}
+	cfgPath := ""
+	if res.Config != nil {
+		cfgPath = res.Config.ConfigPath
+	}
+	pluginVer := res.Version
+	if res.Manifest != nil && res.Manifest.PluginVersion != "" {
+		pluginVer = res.Manifest.PluginVersion
+	}
+	ms, mpath, mwarns := m.infoModels(engine, cfgPath, modelCV, modelMF, pluginVer)
+	res.Models, res.ModelsPath = ms, mpath
+	res.Warnings = append(res.Warnings, mwarns...)
 	res.Ledger = l
 	res.Paths = &InfoPaths{
 		PluginsRoot: m.pluginsRoot(), VersionDir: res.VersionDir, Binary: res.BinaryPath,

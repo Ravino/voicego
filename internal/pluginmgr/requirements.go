@@ -34,6 +34,18 @@ type RequirementReport struct {
 // configData is the effective engine config (template or existing) and is
 // consulted for requirement config_key paths.
 func PreflightRequirements(m *Manifest, stagedDir string, configData []byte, getenv func(string) string) (*RequirementReport, error) {
+	return PreflightRequirementsWithOptions(m, stagedDir, configData, getenv, PreflightOptions{})
+}
+
+// PreflightOptions extends runtime requirement preflight with transaction-aware
+// inputs such as model directories staged in the current install.
+type PreflightOptions struct {
+	StagedModelPaths []string
+}
+
+// PreflightRequirementsWithOptions is PreflightRequirements with staged model
+// directories considered satisfiable for model_dir requirements.
+func PreflightRequirementsWithOptions(m *Manifest, stagedDir string, configData []byte, getenv func(string) string, opts PreflightOptions) (*RequirementReport, error) {
 	rep := &RequirementReport{}
 	if m == nil || m.Runtime == nil {
 		return rep, nil
@@ -46,7 +58,7 @@ func PreflightRequirements(m *Manifest, stagedDir string, configData []byte, get
 		_, _ = toml.Decode(string(configData), &cfg)
 	}
 	for _, req := range m.Runtime.Requirements {
-		st := checkRequirement(req, stagedDir, cfg, getenv)
+		st := checkRequirement(req, stagedDir, cfg, getenv, opts.StagedModelPaths)
 		rep.Requirements = append(rep.Requirements, st)
 		if !st.Satisfied && !req.Optional {
 			rep.Missing = append(rep.Missing, st)
@@ -63,7 +75,7 @@ func PreflightRequirements(m *Manifest, stagedDir string, configData []byte, get
 	return rep, nil
 }
 
-func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, getenv func(string) string) RequirementStatus {
+func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, getenv func(string) string, stagedModelPaths []string) RequirementStatus {
 	st := RequirementStatus{ID: req.ID, Kind: req.Kind, Optional: req.Optional}
 	for _, pkg := range sortedPackageHints(req.SystemPackages) {
 		st.Hints = append(st.Hints, pkg)
@@ -72,7 +84,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 		st.Hints = append(st.Hints, "see "+req.HintURL)
 	}
 	if req.Kind == "model_dir" {
-		st.Detail = "model downloads are deferred; install the model files manually"
+		st.Detail = "model directory is missing or empty"
 	}
 	provided := map[string]bool{}
 	for _, p := range req.ProvidedBy {
@@ -112,16 +124,21 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 						ok = false
 					}
 				}
-				if !ok && fi.Mode().IsRegular() {
+				if !ok && fi.Mode().IsRegular() && req.Kind != "model_dir" {
 					ok = true
 				}
 				if ok {
 					st.Satisfied = true
-					if req.Kind == "model_dir" && st.Detail == "" {
+					if req.Kind == "model_dir" {
 						st.Detail = "model_directory"
 					}
 					return st
 				}
+			}
+			if req.Kind == "model_dir" && stagedModelWithin(path, stagedModelPaths) {
+				st.Satisfied = true
+				st.Detail = "staged model directory"
+				return st
 			}
 		}
 	}
@@ -131,6 +148,30 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 		}
 	}
 	return st
+}
+
+func stagedModelWithin(base string, staged []string) bool {
+	base = filepath.Clean(base)
+	// The configured model directory must already exist as a real directory;
+	// otherwise a staged target string could mark a missing or non-directory
+	// path satisfied.
+	fi, err := os.Lstat(base)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false
+	}
+	for _, p := range staged {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		rel, err := filepath.Rel(base, filepath.Clean(p))
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedPackageHints(m map[string]string) []string {

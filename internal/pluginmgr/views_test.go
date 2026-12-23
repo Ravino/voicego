@@ -500,6 +500,171 @@ func TestViewsRuntimeAndPendingBrokenState(t *testing.T) {
 	})
 }
 
+func TestViewsInstalledStateParity(t *testing.T) {
+	e := newTestEnv(t)
+	engines := []string{"managed", "flat", "versioned", "alpha", "broken"}
+	bundles := map[string]string{}
+	specs := make([]catalogPluginSpec, 0, len(engines))
+	for _, name := range engines {
+		bp, _ := e.bundle(bundleSpec{Engine: name, Version: "1.0.0", Sign: true})
+		bundles[name] = bp
+		specs = append(specs, catalogPluginSpec{
+			Key: name, PublisherKey: e.pubB64, SourceRepo: "https://example.test/" + name,
+			Versions: map[string]string{"1.0.0": bp},
+		})
+	}
+	cat := buildCatalogFixture(t, specs...)
+	idx, _, _ := e.catalog(cat, true)
+	mgr := catalogMgr(e, idx)
+
+	_, err := mgr.Install(t.Context(), InstallRequest{File: bundles["managed"], NoReload: true})
+	requireNoError(t, err, "install managed")
+
+	requireNoError(t, os.MkdirAll(e.pluginsRoot(), 0o755), "mkdir plugins root")
+	flatPath := filepath.Join(e.pluginsRoot(), "voicego-engine-flat")
+	writeTestFile(t, flatPath, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	const versionedVer = "1.4.2"
+	versionedDir := e.versionDir("versioned", versionedVer)
+	versionedBinData := []byte("#!/bin/sh\nexit 0\n")
+	versionedLicData := []byte("test license\n")
+	versionedBin := filepath.Join(versionedDir, EngineBinaryName("versioned"))
+	writeTestFile(t, versionedBin, versionedBinData, 0o755)
+	writeTestFile(t, filepath.Join(versionedDir, "versioned-LICENSE.txt"), versionedLicData, 0o644)
+	versionedManifest := &Manifest{
+		SchemaVersion: ManifestSchemaVersion,
+		Engine:        "versioned",
+		PluginVersion: versionedVer,
+		DisplayName:   "Versioned",
+		Publisher:     "Test",
+		Source:        &ManifestSource{URL: "https://example.test/plugins/versioned"},
+		Compatibility: &ManifestCompatibility{
+			EngineProtocol: &EngineProtocolRange{Major: ManifestHostMajor, MinMinor: 0},
+			MinVoicego:     "2.7.0",
+		},
+		Voices: defaultVoices(),
+		Files: map[string]ManifestFile{
+			EngineBinaryName("versioned"): {
+				SHA256: sha256HexBytes(versionedBinData), Size: int64(len(versionedBinData)), Mode: "0755",
+			},
+			"versioned-LICENSE.txt": {
+				SHA256: sha256HexBytes(versionedLicData), Size: int64(len(versionedLicData)), Mode: "0644",
+			},
+		},
+	}
+	versionedManifestBytes, err := json.Marshal(versionedManifest)
+	requireNoError(t, err, "marshal versioned manifest")
+	writeTestFile(t, filepath.Join(versionedDir, archiveManifestName), versionedManifestBytes, 0o644)
+	requireNoError(t, os.Symlink(
+		filepath.Join("versioned", versionedVer, EngineBinaryName("versioned")),
+		filepath.Join(e.pluginsRoot(), EngineBinaryName("versioned")),
+	), "versioned activation symlink")
+
+	requireNoError(t, os.MkdirAll(e.paths.LedgerDir(), 0o700), "mkdir ledger dir")
+	writeTestFile(t, e.ledgerPath("broken"), []byte("{bad"), 0o600)
+
+	// State of engine "alpha" is root-config-only from the test root config.
+	want := map[string]struct {
+		installed bool
+		managed   bool
+		status    string
+		version   string
+	}{
+		"managed":   {true, true, LedgerStatusActive, "1.0.0"},
+		"flat":      {true, false, "unmanaged", ""},
+		"versioned": {true, false, "unmanaged", versionedVer},
+		"alpha":     {false, false, "root-config", ""},
+		"broken":    {true, true, LedgerStatusBroken, ""},
+	}
+
+	sres, err := mgr.Search(t.Context(), SearchOptions{})
+	requireNoError(t, err, "search installed-state parity")
+	if len(sres.Plugins) != len(engines) {
+		t.Fatalf("search plugins = %+v", sres.Plugins)
+	}
+	bySearch := map[string]SearchEntry{}
+	for _, se := range sres.Plugins {
+		bySearch[se.Engine] = se
+	}
+	for name, w := range want {
+		se, ok := bySearch[name]
+		if !ok {
+			t.Fatalf("search missing %q: %+v", name, sres.Plugins)
+		}
+		if se.Installed != w.installed || se.Managed != w.managed || se.Status != w.status || se.InstalledVersion != w.version {
+			t.Fatalf("search %s = %+v, want %+v", name, se, w)
+		}
+	}
+
+	// JSON shape includes managed, status and installed_version.
+	rawJSON, err := json.Marshal(sres)
+	requireNoError(t, err, "marshal search")
+	var rawResult struct {
+		Plugins []map[string]json.RawMessage `json:"plugins"`
+	}
+	requireNoError(t, json.Unmarshal(rawJSON, &rawResult), "unmarshal raw search")
+	rawByEngine := map[string]map[string]json.RawMessage{}
+	for _, p := range rawResult.Plugins {
+		var engine string
+		requireNoError(t, json.Unmarshal(p["engine"], &engine), "decode raw engine")
+		rawByEngine[engine] = p
+	}
+	for name, w := range want {
+		p := rawByEngine[name]
+		if _, ok := p["managed"]; !ok {
+			t.Fatalf("search JSON %s missing managed: %s", name, p)
+		}
+		if _, ok := p["status"]; !ok {
+			t.Fatalf("search JSON %s missing status: %s", name, p)
+		}
+		if w.version != "" {
+			var got string
+			requireNoError(t, json.Unmarshal(p["installed_version"], &got), "decode installed_version")
+			if got != w.version {
+				t.Fatalf("search JSON %s installed_version = %q, want %q", name, got, w.version)
+			}
+		}
+	}
+
+	lres, err := mgr.List(t.Context(), ListOptions{Installed: true})
+	requireNoError(t, err, "list installed-state parity")
+	byList := map[string]*PluginSummary{}
+	for i := range lres.Plugins {
+		byList[lres.Plugins[i].Engine] = &lres.Plugins[i]
+	}
+	for name, w := range want {
+		pl := byList[name]
+		if pl == nil {
+			t.Fatalf("list missing %q: %+v", name, lres.Plugins)
+		}
+		ver := pl.ActiveVersion
+		if ver == "" {
+			ver = pl.Version
+		}
+		if pl.Installed != w.installed || pl.Managed != w.managed || pl.Status != w.status || ver != w.version {
+			t.Fatalf("list %s = %+v, want %+v", name, pl, w)
+		}
+	}
+	if broken := byList["broken"]; broken == nil || !broken.Broken || len(broken.BrokenReasons) == 0 {
+		t.Fatalf("list broken = %+v", broken)
+	}
+
+	for name, w := range want {
+		ires, err := mgr.Info(t.Context(), name, InfoOptions{Offline: true})
+		requireNoError(t, err, "info "+name)
+		ver := ires.ActiveVersion
+		if ver == "" {
+			ver = ires.Version
+		}
+		if ires.Installed != w.installed || ires.Managed != w.managed || ires.Status != w.status || ver != w.version {
+			t.Fatalf("info %s = %+v, want %+v", name, ires, w)
+		}
+		if name == "broken" && (!ires.Broken || len(ires.BrokenReasons) == 0) {
+			t.Fatalf("info broken = %+v", ires)
+		}
+	}
+}
+
 func containsAny(s string, wants ...string) bool {
 	for _, w := range wants {
 		if strings.Contains(s, w) {

@@ -21,23 +21,30 @@ type InstallRequest struct {
 	AllowUnsigned bool
 	DryRun        bool
 	DisableCheck  bool
+	Models        []string
+	AllModels     bool
+	NoModels      bool
+	Yes           bool
+	Interactive   bool
+	ConfirmModels func(*InstallModelPlan) error
 }
 
 // DryRunPlan describes changes a dry-run would make.
 type DryRunPlan struct {
-	Engine        string   `json:"engine"`
-	Version       string   `json:"version,omitempty"`
-	VersionDir    string   `json:"version_dir,omitempty"`
-	SymlinkTarget string   `json:"symlink_target,omitempty"`
-	DropInPath    string   `json:"dropin_path,omitempty"`
-	DropInContent string   `json:"dropin_content,omitempty"`
-	ConfigPath    string   `json:"config_path,omitempty"`
-	ConfigSeed    bool     `json:"config_seed,omitempty"`
-	RootEntry     bool     `json:"root_entry,omitempty"`
-	RemoveDropIn  bool     `json:"remove_dropin,omitempty"`
-	RemoveConfig  bool     `json:"remove_config,omitempty"`
-	TrashDir      string   `json:"trash_dir,omitempty"`
-	MoveVersions  []string `json:"move_versions,omitempty"`
+	Engine        string            `json:"engine"`
+	Version       string            `json:"version,omitempty"`
+	VersionDir    string            `json:"version_dir,omitempty"`
+	SymlinkTarget string            `json:"symlink_target,omitempty"`
+	DropInPath    string            `json:"dropin_path,omitempty"`
+	DropInContent string            `json:"dropin_content,omitempty"`
+	ConfigPath    string            `json:"config_path,omitempty"`
+	ConfigSeed    bool              `json:"config_seed,omitempty"`
+	RootEntry     bool              `json:"root_entry,omitempty"`
+	RemoveDropIn  bool              `json:"remove_dropin,omitempty"`
+	RemoveConfig  bool              `json:"remove_config,omitempty"`
+	TrashDir      string            `json:"trash_dir,omitempty"`
+	MoveVersions  []string          `json:"move_versions,omitempty"`
+	Models        *InstallModelPlan `json:"models,omitempty"`
 }
 
 // OperationResult is the JSON result of install/update/remove/rollback.
@@ -63,6 +70,8 @@ type OperationResult struct {
 	Recovery        []RecoveryEvent    `json:"recovery,omitempty"`
 	Plan            *DryRunPlan        `json:"plan,omitempty"`
 	Sources         *ResolvedSource    `json:"source,omitempty"`
+	ModelsPath      string             `json:"models_path,omitempty"`
+	Models          []InstalledModel   `json:"models,omitempty"`
 }
 
 // ResolvedSource records where an install/update bundle came from.
@@ -91,9 +100,13 @@ type resolvedBundle struct {
 	CatalogRes  *IndexResult
 	FileSHA256  string
 	FileSize    int64
+	CatalogKey  string
+	ModelTrust  ModelTrust
+	CatalogOnly bool
 }
 
-func (m *Manager) resolveInstallBundle(ctx context.Context, name, file, version string, allowUnsigned bool) (*resolvedBundle, error) {
+func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) (*resolvedBundle, error) {
+	name, file, version, allowUnsigned := req.Name, req.File, req.Version, req.AllowUnsigned
 	res := &resolvedBundle{}
 	if file != "" {
 		if name != "" {
@@ -127,6 +140,9 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, name, file, version 
 		sum, _, herr := fileSHA256Hex(abs)
 		if herr != nil {
 			return nil, wrapErr(configedit.ExitOperational, "install", herr, "hash bundle %s", abs)
+		}
+		if _, merr := selectCatalogModels(nil, req); merr != nil {
+			return nil, merr
 		}
 		res.Bundle = vb
 		res.Version = vb.Manifest.PluginVersion
@@ -162,11 +178,51 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, name, file, version 
 	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, target) {
 		return nil, validationf("catalog version %s plugin_version %s is not semver-equivalent", target, cv.PluginVersion)
 	}
+	selectedModels, err := selectCatalogModels(cv, req)
+	if err != nil {
+		return nil, err
+	}
+	if len(selectedModels) > 0 {
+		// Capture the download trust proof when available, but do not refuse
+		// unsigned catalogs here: selections that are already installed need
+		// no download and must remain reinstallable offline. The download gate
+		// below requires a valid proof only when a selection actually needs
+		// download.
+		if modelTrust, terr := idx.ModelTrust(); terr == nil {
+			res.CatalogKey = modelTrust.KeyID()
+			res.ModelTrust = modelTrust
+		} else if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
+			res.CatalogKey = idx.SignedKeyID
+		}
+	} else if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
+		res.CatalogKey = idx.SignedKeyID
+	}
 	asset, awarn, err := SelectAsset(cv, runtime.GOOS, runtime.GOARCH, m.Variant)
 	if err != nil {
 		return nil, err
 	}
 	res.Warnings = append(res.Warnings, awarn...)
+	if req.DryRun {
+		res.CatalogOnly = true
+		res.Asset = asset
+		res.Version = target
+		res.PluginKey = key
+		res.Plugin = p
+		res.CatalogVer = cv
+		res.CatalogName = p.DisplayName
+		if p.Engine != "" {
+			res.PluginKey = p.Engine
+		}
+		res.Source = LedgerSource{
+			URL: asset.URL, SHA256: asset.SHA256, Size: asset.Size,
+			Repo: p.SourceRepo, Variant: asset.Variant,
+		}
+		res.Resolved = ResolvedSource{
+			Kind: "catalog", URL: asset.URL, SHA256: asset.SHA256, Size: asset.Size,
+		}
+		res.DisplayName = p.DisplayName
+		return res, nil
+	}
 	path, hit, err := DownloadAsset(ctx, *asset, m.downloadOptions())
 	if err != nil {
 		return nil, err
@@ -303,7 +359,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 	}
 	var res *OperationResult
 	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
-		rb, err := m.resolveInstallBundle(ctx, req.Name, req.File, req.Version, req.AllowUnsigned)
+		rb, err := m.resolveInstallBundle(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -320,11 +376,40 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 	return res, nil
 }
 
+func (rb *resolvedBundle) engineName() string {
+	if rb == nil {
+		return ""
+	}
+	if rb.Bundle != nil && rb.Bundle.Manifest != nil {
+		return rb.Bundle.Manifest.Engine
+	}
+	if rb.Plugin != nil && strings.TrimSpace(rb.Plugin.Engine) != "" {
+		return rb.Plugin.Engine
+	}
+	return rb.PluginKey
+}
+
+func (rb *resolvedBundle) pluginVersion() string {
+	if rb == nil {
+		return ""
+	}
+	if rb.Bundle != nil && rb.Bundle.Manifest != nil && rb.Bundle.Manifest.PluginVersion != "" {
+		return rb.Bundle.Manifest.PluginVersion
+	}
+	if rb.CatalogVer != nil && strings.TrimSpace(rb.CatalogVer.PluginVersion) != "" {
+		return rb.CatalogVer.PluginVersion
+	}
+	return rb.Version
+}
+
 func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult) (*OperationResult, error) {
 	vb := rb.Bundle
-	engine := vb.Manifest.Engine
+	engine := rb.engineName()
 	if !validEngineName(engine) {
 		return nil, validationf("invalid engine name %q", engine)
+	}
+	if vb == nil && !rb.CatalogOnly {
+		return nil, validationf("install bundle for %s was not resolved", engine)
 	}
 	version := rb.Version
 	nowStamp := NowStamp(m.Now)
@@ -335,7 +420,9 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		Warnings:   append([]string(nil), rb.Warnings...),
 		Sources:    &rb.Resolved,
 	}
-	res.Sources.SHA256Sig = vb.SignatureKeyID
+	if vb != nil {
+		res.Sources.SHA256Sig = vb.SignatureKeyID
+	}
 	if rec != nil {
 		res.Recovery = append(res.Recovery, rec.Events...)
 	}
@@ -357,6 +444,8 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			Engine: engine, Version: version, VersionDir: res.VersionDir,
 			SymlinkTarget: symlinkTargetFor(engine, version), RootEntry: hasRoot,
 		}
+		var cfgData []byte
+		cfgExists := false
 		if hasRoot {
 			e := preState.RootEntries[engine]
 			plan.ConfigPath = e.Config
@@ -367,11 +456,19 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		} else {
 			plan.DropInPath = PluginDropInPath(m.Paths, engine)
 			cfgPath := m.Paths.EngineConfigPath(engine)
-			_, cfgExists, rerr := readFileIfExists(cfgPath)
+			var rerr error
+			cfgData, cfgExists, rerr = readFileIfExists(cfgPath)
 			if rerr != nil {
 				return nil, wrapErr(configedit.ExitOperational, "install", rerr, "read engine config")
 			}
-			seed := !cfgExists && vb.TemplateRelPath() != ""
+			seed := false
+			if !cfgExists {
+				if vb != nil {
+					seed = vb.TemplateRelPath() != ""
+				} else if rb.CatalogVer != nil && len(rb.CatalogVer.ConfigSchema) > 0 {
+					seed = true
+				}
+			}
 			if seed {
 				plan.ConfigPath = cfgPath
 				plan.ConfigSeed = true
@@ -379,7 +476,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 				plan.ConfigPath = cfgPath
 			}
 			loadMode := "eager"
-			if vb.Manifest.EngineDefaults != nil && vb.Manifest.EngineDefaults.Load != "" {
+			if vb != nil && vb.Manifest.EngineDefaults != nil && vb.Manifest.EngineDefaults.Load != "" {
 				loadMode = vb.Manifest.EngineDefaults.Load
 			}
 			cfgRef := ""
@@ -388,11 +485,50 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			}
 			plan.DropInContent = string(DropInContent(engine, loadMode, cfgRef))
 		}
+		var cv *CatalogVersion
+		if rb.CatalogVer != nil {
+			cv = rb.CatalogVer
+		}
+		var manifest *Manifest
+		if vb != nil {
+			manifest = vb.Manifest
+		}
+		modelsPath := ""
+		if cv != nil && len(cv.ModelAssets) > 0 || req.NoModels || req.AllModels || len(req.Models) > 0 {
+			mp, _, merr := resolveEffectiveModelsPath(cfgData, cfgExists, manifest, cv, m.Getenv)
+			if merr != nil {
+				return nil, merr
+			}
+			modelsPath = mp
+		}
+		if cv == nil && (req.AllModels || len(req.Models) > 0 || req.NoModels) {
+			if _, merr := selectCatalogModels(nil, req); merr != nil {
+				return nil, merr
+			}
+		}
+		if cv != nil && len(cv.ModelAssets) > 0 {
+			ledger, lerr := LoadModelLedger(m.Paths, engine)
+			if lerr != nil {
+				return nil, lerr
+			}
+			mplan, msel, merr := buildModelPlan(cv, rb.CatalogKey, version, modelsPath, ledger, req, engine, rb.pluginVersion(), m.Variant)
+			if merr != nil {
+				return nil, merr
+			}
+			if modelSelectionsNeedDownload(msel) && !rb.ModelTrust.Valid() {
+				return nil, usagef("refusing to download models from an unsigned catalog")
+			}
+			plan.Models = mplan
+			res.ModelsPath = modelsPath
+		}
 		res.DryRun = true
 		res.Plan = plan
 		res.Message = "dry-run: would install " + engine + " " + version
 		res.Reload = &ReloadOutcome{Skipped: true, Reason: "--dry-run: no changes applied"}
 		return res, nil
+	}
+	if rb.CatalogOnly {
+		return nil, validationf("catalog-only resolution is only valid with --dry-run")
 	}
 
 	err = func() error {
@@ -475,16 +611,120 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			}
 		}
 		seedConfig := !hasRoot && !cfgExists && template != nil && configPath != ""
-		// Preflight and conformance always use the shipped template, never an
-		// operator-modified existing config (report §8.4).
+		cv := rb.CatalogVer
+		manifest := vb.Manifest
+		modelsCatalog := cv != nil && len(cv.ModelAssets) > 0
+		modelContext := modelsCatalog || shouldInjectModelsPath(manifest, cv, template)
+		modelsPath := ""
+		if modelContext {
+			pathData := existingData
+			pathExists := cfgExists
+			if !pathExists && template != nil {
+				pathData = template
+				pathExists = true
+			}
+			mp, _, merr := resolveEffectiveModelsPath(pathData, pathExists, manifest, cv, m.Getenv)
+			if merr != nil {
+				return merr
+			}
+			modelsPath = mp
+		}
+		seedData := template
+		if seedConfig && modelContext {
+			injected, _, ierr := seedModelsPathConfig(template, manifest, cv, modelsPath)
+			if ierr != nil {
+				return ierr
+			}
+			seedData = injected
+		}
+		var modelLedger *ModelLedger
+		var modelPlan *InstallModelPlan
+		var modelSelections []modelSelection
+		if modelsCatalog {
+			modelLedger, err = LoadModelLedger(m.Paths, engine)
+			if err != nil {
+				return err
+			}
+			modelPlan, modelSelections, err = buildModelPlan(cv, rb.CatalogKey, version, modelsPath, modelLedger, req, engine, rb.pluginVersion(), m.Variant)
+			if err != nil {
+				return err
+			}
+			res.ModelsPath = modelsPath
+			if seedConfig && modelContext && modelPlan != nil {
+				// Seeded configs are fresh files derived from the shipped
+				// template: reconcile stale template default_voice/default_language
+				// with the model selection that will actually be installed. Existing
+				// operator configs are never rewritten.
+				seedData, err = reconcileSeededModelDefaults(seedData, modelPlan)
+				if err != nil {
+					return err
+				}
+			}
+			if modelSelectionsNeedDownload(modelSelections) && !rb.ModelTrust.Valid() {
+				return usagef("refusing to download models from an unsigned catalog")
+			}
+		}
+		explicit := req.AllModels || len(req.Models) > 0
+		needsModels := modelSelectionsNeedDownload(modelSelections)
+		if needsModels && !req.Interactive && !req.Yes && !explicit {
+			return usagef("model selection requires --yes or --model/--all-models when stdin is not a TTY")
+		}
+		if req.Interactive && req.ConfirmModels != nil && modelPlan != nil && !req.NoModels && needsModels {
+			if cerr := req.ConfirmModels(modelPlan); cerr != nil {
+				return cerr
+			}
+		}
+		// Model-context installs run preflight and conformance against the
+		// effective config (existing operator config or reconciled seed) so a
+		// custom models_path and the selected models are exercised exactly as
+		// they will be at runtime. Non-model installs keep the shipped template.
 		conformanceConfig := template
+		preflightConfig := conformanceConfig
+		if modelContext {
+			if cfgExists {
+				conformanceConfig = existingData
+				preflightConfig = existingData
+			} else if seedConfig {
+				conformanceConfig = seedData
+				preflightConfig = seedData
+			}
+		}
 		configAtInstall := template
 		if cfgExists {
 			configAtInstall = existingData
-		} else if !seedConfig {
+		} else if seedConfig {
+			configAtInstall = seedData
+		} else {
 			configAtInstall = nil
 		}
-		reqReport, rerr := PreflightRequirements(vb.Manifest, stagingDir, conformanceConfig, m.Getenv)
+		var preparedModels []preparedModel
+		var modelStagingDirs, modelRootDirs []string
+		if len(modelSelections) > 0 {
+			preparedModels, modelStagingDirs, modelRootDirs, err = m.stagePreparedModels(ctx, modelSelections, rb.ModelTrust, modelsPath, engine, rb.CatalogKey, rb.pluginVersion(), nowStamp)
+			if err != nil {
+				return err
+			}
+		}
+		if len(modelStagingDirs) > 0 || len(modelRootDirs) > 0 {
+			defer func() {
+				cleanupModelStaging(modelStagingDirs)
+				cleanupEmptyDirsReverse(modelRootDirs)
+			}()
+		}
+		var newModelLedger *ModelLedger
+		modelLedgerChanged := false
+		if len(preparedModels) > 0 {
+			newModelLedger = cloneModelLedger(modelLedger, engine)
+			for _, pm := range preparedModels {
+				upsertModelLedgerEntry(newModelLedger, pm.entry)
+			}
+			modelLedgerChanged = !modelLedgerEqual(modelLedger, newModelLedger)
+		}
+		stagedModelPaths := make([]string, 0, len(preparedModels))
+		for _, pm := range preparedModels {
+			stagedModelPaths = append(stagedModelPaths, pm.targetDir)
+		}
+		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, stagingDir, preflightConfig, m.Getenv, PreflightOptions{StagedModelPaths: stagedModelPaths})
 		if reqReport != nil && (len(reqReport.Requirements) > 0 || len(reqReport.Missing) > 0) {
 			res.Requirements = reqReport
 			res.Warnings = append(res.Warnings, requirementWarnings(reqReport)...)
@@ -522,7 +762,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			edits = append(edits, EditReplaceFile(dropInPath, dropInContent))
 		}
 		if seedConfig {
-			edits = append([]configedit.Edit{EditSeedFile(configPath, template)}, edits...)
+			edits = append([]configedit.Edit{EditSeedFile(configPath, seedData)}, edits...)
 		}
 		var cs *configedit.ChangeSet
 		if len(edits) > 0 {
@@ -532,7 +772,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			}
 			// Validate the candidate config with staged plugin metadata before
 			// touching the active layout.
-			svc.IDs = stagedResolver{base: newDefaultResolver(m.Paths), engine: engine, md: StagedMetadata(vb.Manifest, template)}
+			svc.IDs = stagedResolver{base: newDefaultResolver(m.Paths), engine: engine, md: StagedMetadata(vb.Manifest, seedData)}
 			diags := svc.Validate(ctx, cs, configedit.ValidateOptions{})
 			if bad, msgs := diagnosticsHaveErrors(diags); bad {
 				return validationf("candidate config validation failed: %s", strings.Join(msgs, "; "))
@@ -578,8 +818,18 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			j.ConfigPath = configPath
 			j.ConfigExisted = false
 			j.ConfigBefore = nil
-			j.ConfigAfter = template
+			j.ConfigAfter = seedData
 			j.ConfigAfterExisted = true
+		}
+		if len(preparedModels) > 0 || modelLedgerChanged {
+			j.ModelTxn = true
+			j.OldModelLedger = modelLedger
+			j.NewModelLedger = newModelLedger
+			j.ModelStagingDirs = append([]string(nil), modelStagingDirs...)
+			j.ModelRootDirs = append([]string(nil), modelRootDirs...)
+			for _, pm := range preparedModels {
+				j.ModelTargetDirs = append(j.ModelTargetDirs, pm.targetDir)
+			}
 		}
 		if err := writePluginJournal(m.Paths, j); err != nil {
 			return err
@@ -618,6 +868,29 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		j.UpdatedAt = NowStamp(m.Now)
 		if err := writePluginJournal(m.Paths, j); err != nil {
 			return compensate(err)
+		}
+		if len(preparedModels) > 0 {
+			for _, pm := range preparedModels {
+				if _, e := os.Lstat(pm.targetDir); e == nil {
+					return compensate(conflictf("model destination %s already exists; refusing to overwrite", pm.targetDir))
+				} else if !errors.Is(e, os.ErrNotExist) {
+					return compensate(wrapErr(configedit.ExitOperational, "install", e, "stat model destination %s", pm.targetDir))
+				}
+				if err := os.Rename(pm.stagingDir, pm.targetDir); err != nil {
+					return compensate(wrapErr(configedit.ExitOperational, "install", err, "commit model directory %s", pm.targetDir))
+				}
+			}
+			if err := syncDir(modelsPath); err != nil {
+				return compensate(err)
+			}
+			if newModelLedger != nil {
+				if err := SaveModelLedger(m.Paths, newModelLedger); err != nil {
+					return compensate(err)
+				}
+			}
+			if err := failpoint.Hit("pluginmgr.after-models"); err != nil {
+				return compensate(err)
+			}
 		}
 		if err := failpoint.Hit("pluginmgr.before-symlink"); err != nil {
 			return compensate(err)
@@ -682,6 +955,14 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		res.ConfigPath = newLedger.ConfigPath
 		res.ConfigSeeded = seedConfig
 		res.Message = "installed " + engine + " " + version
+		if modelsCatalog {
+			for _, sel := range modelSelections {
+				im := modelResultFromSelection(sel)
+				im.CatalogKeyID = rb.CatalogKey
+				im.PluginVersion = rb.pluginVersion()
+				res.Models = append(res.Models, im)
+			}
+		}
 		if vb.Unsigned {
 			res.Warnings = append(res.Warnings, "installed unsigned bundle (--allow-unsigned)")
 		}

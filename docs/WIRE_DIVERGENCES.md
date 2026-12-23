@@ -76,9 +76,20 @@ events (section 4).
 - voicego: `312 ERR COULDN'T SET OUTPUT MODULE` (`312` canonical; `422`
   legacy) immediately on an unknown name; the reply includes the known-engine
   hint. Empty value clears the selection and remains a deferred lookup
-  (matches upstream). An excluded engine resolves as unknown here.
-- Rationale: blind-user safety — fail fast instead of a silent stall.
-- Since: v2.0.2; canonical numbering since the C-1 profile switch.
+  (matches upstream). `default` is accepted as an alias for the configured
+  default output module: it clears the selection (same deferred lookup as
+  empty), so `GET OUTPUT_MODULE` reports the effective default engine and
+  `SPEAK` routes there. If a real engine is literally named `default`, it is
+  selected as before. Upstream speech-dispatcher stores any name and, when no
+  module has that name, falls back to its configured default module per SPEAK
+  (`src/server/output.c` `get_some_output_module_by_name`); this keeps stock
+  Orca 48.1 (`--speech-system speechdispatcherfactory`, which sends
+  `SET OUTPUT_MODULE default`) working without weakening unknown-name
+  rejection. An excluded engine resolves as unknown here.
+- Rationale: blind-user safety — fail fast instead of a silent stall; `default`
+  is the one upstream sentinel stock clients send.
+- Since: v2.0.2; canonical numbering since the C-1 profile switch; `default`
+  alias added 2026-12-23.
 
 ### Lenient numeric handling
 - `SET RATE`, `PITCH`, `VOLUME`, `PITCH_RANGE` accept any signed decimal

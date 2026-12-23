@@ -53,7 +53,71 @@ ENGINE_META: dict[str, dict[str, Any]] = {
 }
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
+PIPER_MODELS_DOWNLOAD_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
+)
 PIPER_MODELS_DEFAULT = "~/.local/share/voicego/models"
+
+# Curated official k2-fsa/sherpa-onnx Piper model bundles (release tag
+# ``tts-models``).  Upstream MODEL_CARD files state unknown/upstream license
+# terms for these datasets, so the catalog points at the model cards rather
+# than inventing an SPDX identifier.  Entries are updated explicitly; models
+# are never auto-discovered from upstream.
+PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
+    {
+        "id": "ru_RU-irina-medium",
+        "display_name": "Russian (Irina, medium)",
+        "language": "ru-RU",
+        "voice": "ru_RU-irina-medium",
+        "license": "See upstream MODEL_CARD (rhasspy piper-voices; dataset: RHVoice)",
+        "license_url": (
+            "https://huggingface.co/rhasspy/piper-voices/blob/main/"
+            "ru/ru_RU/irina/medium/MODEL_CARD"
+        ),
+        "recommended": True,
+        "install_path": "vits-piper-ru_RU-irina-medium",
+        "assets": [
+            {
+                "variant": "linux-amd64",
+                "os": "linux",
+                "arch": "amd64",
+                "url": PIPER_MODELS_DOWNLOAD_URL
+                + "vits-piper-ru_RU-irina-medium.tar.bz2",
+                "sha256": "1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008",
+                "size": 67153308,
+                "format": "tar.bz2",
+            }
+        ],
+    },
+    {
+        "id": "en_US-amy-low",
+        "display_name": "English (Amy, low)",
+        "language": "en-US",
+        "voice": "en_US-amy-low",
+        "license": (
+            "See upstream MODEL_CARD (rhasspy piper-voices; dataset: "
+            "MycroftAI/mimic3-voices)"
+        ),
+        "license_url": (
+            "https://huggingface.co/rhasspy/piper-voices/blob/main/"
+            "en/en_US/amy/low/MODEL_CARD"
+        ),
+        "recommended": False,
+        "install_path": "vits-piper-en_US-amy-low",
+        "assets": [
+            {
+                "variant": "linux-amd64",
+                "os": "linux",
+                "arch": "amd64",
+                "url": PIPER_MODELS_DOWNLOAD_URL
+                + "vits-piper-en_US-amy-low.tar.bz2",
+                "sha256": "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639",
+                "size": 67095344,
+                "format": "tar.bz2",
+            }
+        ],
+    },
+]
 
 RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
 RHVOICE_DATA_DEFAULT = "/usr/share/RHVoice"
@@ -338,11 +402,23 @@ def model_requirements(engine: str) -> Optional[dict[str, Any]]:
         "default": PIPER_MODELS_DEFAULT,
         "format": "sherpa-onnx VITS bundle directories containing <voice>.onnx, tokens.txt and espeak-ng-data/",
         "source_url": PIPER_MODELS_URL,
-        "auto_download": False,
+        "auto_download": True,
         "size_hint": "64 MB or more per voice bundle (medium Russian voices are ~64 MB)",
         "license": "Varies by upstream model bundle; see the sherpa-onnx tts-models release",
-        "notes": "Empty models_path probes ~/.local/share/voicego/models first, then legacy and system directories; models are never downloaded automatically, so install VITS bundles manually.",
+        "notes": "Empty models_path probes ~/.local/share/voicego/models first, then legacy and system directories; catalog model assets can be downloaded automatically with user consent (--yes or an explicit model selection), or install VITS bundles manually.",
     }
+
+
+def model_assets(engine: str) -> Optional[list[dict[str, Any]]]:
+    if engine != "piper":
+        return None
+    return [
+        {
+            **{k: v for k, v in entry.items() if k != "assets"},
+            "assets": [dict(asset) for asset in entry["assets"]],
+        }
+        for entry in PIPER_MODEL_ASSETS
+    ]
 
 
 def requirements(engine: str, files: dict[str, Any]) -> list[dict[str, Any]]:
@@ -500,4 +576,7 @@ def catalog_version(engine: str, plugin_version: str, manifest: dict[str, Any], 
     model = model_requirements(engine)
     if model is not None:
         version["model_requirements"] = model
+    assets_meta = model_assets(engine)
+    if assets_meta:
+        version["model_assets"] = assets_meta
     return version

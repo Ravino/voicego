@@ -173,8 +173,9 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 
 ## 3. `piper` — optional out-of-core QUALITY TIER (carved out of SPEC §13 by design)
 
-- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-piper`
-  (per-user bundle installer; not in core release packages)
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper/voicego-engine-piper`
+  (managed plugin install; per-user bundle installer; not in core release
+  packages)
 - **Build tag:** `piper_real` (default build links a stub for CI)
 - **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (bundled with
   the plugin under `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/lib/`;
@@ -182,7 +183,8 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 - **Source:** `cmd/voicego-engine-piper/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
   (installer generates `~/.config/voicego/engines/piper.toml` with an
-  absolute `models_path`, default `~/.local/share/voicego/models`)
+  absolute `models_path`, default `~/.local/share/voicego/models`; catalog
+  install also seeds `default_voice`/`default_language` for installed models)
 
 ### Latency
 
@@ -215,6 +217,23 @@ Per-voice native rate: each VITS model carries its own (e.g.
 `en_US-amy-low` = 16000 Hz, `en_US-amy-medium` = 22050 Hz). The plugin
 stamps every `AudioChunk` with the currently-loaded handle's
 `tts.SampleRate()` — Variant C made natural.
+
+### Model provisioning
+
+`voicego plugin install piper` can download curated models from the signed
+plugin catalog and install them under the effective `models_path` (existing
+config value, else `~/.local/share/voicego/models`). The current catalog
+lists `ru_RU-irina-medium` (recommended, Russian Irina medium) and
+`en_US-amy-low` (English Amy low), both from the k2-fsa/sherpa-onnx release
+tag `tts-models`; each entry links its upstream `MODEL_CARD` for license
+terms. Archives are cached and verified by SHA-256, managed models are
+tracked in `$XDG_STATE_HOME/voicego/models/piper.json`, and `info piper`
+shows model state. `--no-models` installs the engine only and requires an
+existing non-empty model directory; `--offline` uses cached archives only.
+`plugin update` and `remove` do not change installed models (see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2). You can still
+place your own VITS bundles (`.onnx` plus `tokens.txt` and
+`espeak-ng-data/`) under `models_path` manually.
 
 ### Known limitations
 

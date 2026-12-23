@@ -1407,6 +1407,18 @@ func (s *session) cmdSet(args []string) {
 		s.reply(ssip.CodeOKPrioritySet, "OK PRIORITY SET")
 	case "OUTPUT_MODULE":
 		v := strings.ToLower(value)
+		// Stock Orca 48.1 with `--speech-system speechdispatcherfactory` sends
+		// `SET OUTPUT_MODULE default` (speechServerInfo=['Default Synthesizer',
+		// 'default']). Upstream speech-dispatcher stores any name and resolves
+		// it per SPEAK: when no module has that name, get_some_output_module_
+		// by_name() falls back to the configured default output module
+		// (src/server/output.c, 0.12.0). In voicego that is the deferred default
+		// lookup ("clear the pin"), unless a real engine is literally named
+		// "default" — real module names keep their existing selection path.
+		defaultAlias := v == "default" && !s.isKnownEngineName(v)
+		if defaultAlias {
+			v = ""
+		}
 		// v2.0.2 BREAKING: an UNKNOWN engine name is refused at SET time (fail
 		// fast: legacy 422 / canonical 312); empty is a deferred lookup that
 		// clears the pin.
@@ -1429,9 +1441,13 @@ func (s *session) cmdSet(args []string) {
 			t.settingsMu.Unlock()
 		}
 		s.reply(ssip.CodeOKOutputModuleSet, "OK OUTPUT MODULE SET")
-		if v != "" {
-			if err := s.snapshot().Engines.KickSpawn(v); err != nil {
-				s.logger.Debug("session: SET OUTPUT_MODULE kick-spawn", "engine", v, "err", err)
+		kick := v
+		if defaultAlias {
+			kick = s.configuredDefaultEngineName()
+		}
+		if kick != "" && s.isKnownEngineName(kick) {
+			if err := s.snapshot().Engines.KickSpawn(kick); err != nil {
+				s.logger.Debug("session: SET OUTPUT_MODULE kick-spawn", "engine", kick, "err", err)
 			}
 		}
 	case "LANGUAGE":
@@ -2503,8 +2519,17 @@ func (s *session) effectiveEngineName() string {
 	if name := s.pinnedEngine(snap); name != "" {
 		return name
 	}
-	if snap.Defaults.Engine != "" {
-		return snap.Defaults.Engine
+	return s.configuredDefaultEngineName()
+}
+
+// configuredDefaultEngineName resolves the server-wide default output module
+// (engine) without consulting any session pin: [defaults].engine, else the
+// first enabled engine. Used by GET OUTPUT_MODULE / effective-engine verbs and
+// to warm the default engine on `SET OUTPUT_MODULE default` (the upstream
+// speech-dispatcher sentinel for the configured default module).
+func (s *session) configuredDefaultEngineName() string {
+	if def := s.snapshot().Defaults.Engine; def != "" {
+		return def
 	}
 	if names := s.engineNames(); len(names) > 0 {
 		return names[0]

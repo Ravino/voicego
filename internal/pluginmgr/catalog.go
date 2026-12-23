@@ -67,6 +67,9 @@ type CatalogVersion struct {
 	ConfigSchema      json.RawMessage      `json:"config_schema,omitempty"`
 	ModelRequirements json.RawMessage      `json:"model_requirements,omitempty"`
 	Assets            []CatalogAsset       `json:"assets"`
+	// ModelAssets lists optional downloadable model bundles (additive within
+	// schema 1; old clients ignore the field).
+	ModelAssets []CatalogModelAsset `json:"model_assets,omitempty"`
 }
 
 // CatalogAsset is one platform artifact.
@@ -110,6 +113,9 @@ type IndexResult struct {
 	Unsigned    bool     `json:"unsigned"`
 	SignedKeyID string   `json:"key_id,omitempty"`
 	Warnings    []string `json:"warnings,omitempty"`
+	// verified is set only when the catalog signature was checked against a
+	// trusted key. It gates model downloads (see ModelTrust).
+	verified bool
 }
 
 // CatalogSource is the resolved catalog location and whether it is custom.
@@ -308,6 +314,7 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 		Unsigned:    unsigned,
 		SignedKeyID: keyID,
 		Warnings:    warnings,
+		verified:    !unsigned && keyID != "",
 	}, nil
 }
 
@@ -444,6 +451,7 @@ func loadCachedIndex(cachePath, sigPath string, ring *KeyRing, allowUnsigned, al
 		Unsigned:    unsigned,
 		SignedKeyID: keyID,
 		Warnings:    warnings,
+		verified:    !unsigned && keyID != "",
 	}, nil
 }
 
@@ -636,6 +644,9 @@ func parseCatalog(data []byte, allowLocalAssets bool) (*Catalog, error) {
 				if a.Size <= 0 || a.Size > archive.MaxCompressedSize {
 					return nil, validationf("catalog plugin %q version %q asset %s has invalid size %d", key, vstr, avKey, a.Size)
 				}
+			}
+			if err := validateCatalogModelAssets(key, vstr, v.ModelAssets, allowLocalAssets); err != nil {
+				return nil, err
 			}
 		}
 	}

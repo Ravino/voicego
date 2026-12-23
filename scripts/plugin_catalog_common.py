@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Optional
+from urllib.parse import urlparse
 
 REPO_DEFAULT = Path(__file__).resolve().parent.parent
 SEMVER_RE = re.compile(
@@ -46,6 +47,9 @@ MAX_SIGNATURE_BYTES = 256 << 10
 MAX_SINGLE_FILE_SIZE = 512 << 20
 MAX_EXTRACTED_SIZE = 2 << 30
 MAX_CATALOG_ASSET_SIZE = 256 << 20
+MAX_MODEL_ARCHIVE_SIZE = 2 << 30
+MODEL_ASSET_FORMATS = ("tar.gz", "tar.bz2")
+MODEL_ASSET_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 MAX_PATH_BYTES = 1024
 MAX_PATH_COMPONENT_BYTES = 255
 ALLOWED_MODES = {"0644": 0o644, "0755": 0o755}
@@ -593,6 +597,87 @@ def validate_manifest(manifest: Any) -> None:
                     fail(f"manifest runtime requirement {rid!r} bundled_path {bpath!r} is not listed in files")
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_allowed_url(url: Any, *, allow_local: bool = False) -> bool:
+    """Return True if *url* is an allowed catalog URL.
+
+    Remote URLs must use https.  Plain http is accepted only for exact
+    loopback hostnames.  Userinfo and whitespace/control characters are always
+    rejected.  When *allow_local* is set, ``file://`` URLs (with an empty or
+    ``localhost`` authority) and absolute POSIX paths are also accepted, as
+    they were for local signed/input catalogs before.
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+        return False
+    if allow_local and url.startswith("/"):
+        return not url.startswith("//")
+    try:
+        parsed = urlparse(url)
+        parsed.port  # validates bracket syntax and port range
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme == "https":
+        return bool(host)
+    if scheme == "http":
+        return host in LOOPBACK_HOSTS
+    if allow_local and scheme == "file":
+        return parsed.netloc in ("", "localhost") and parsed.path.startswith("/")
+    return False
+
+
+def _url_self_test() -> None:
+    good_remote = [
+        "https://example.com/a.tar.gz",
+        "http://127.0.0.1:8080/a.tar.gz",
+        "http://localhost/a.tar.gz",
+        "http://[::1]:9000/a.tar.gz",
+    ]
+    good_local = ["file:///tmp/a.tar.gz", "file://localhost/tmp/a.tar.gz", "/tmp/a.tar.gz"]
+    bad = [
+        "",
+        "http://localhost.evil/a.tar.gz",
+        "http://127.0.0.1.evil/a.tar.gz",
+        "http://127.0.0.1@evil.com/a.tar.gz",
+        "http://user:pass@localhost/a.tar.gz",
+        "https://user@example.com/a.tar.gz",
+        "https://example.com@evil.com/a.tar.gz",
+        "http://example.com/a.tar.gz",
+        "ftp://example.com/a.tar.gz",
+        "https:///no-host.tar.gz",
+        "//evil.example/a.tar.gz",
+        "https://example.com/a b.tar.gz",
+        "https://example.com/a.tar.gz\n",
+        "file://evil.example/tmp/a.tar.gz",
+        "file://user@localhost/tmp/a.tar.gz",
+        "http://127.0.0.1:bad/a.tar.gz",
+        "http://[::1/a.tar.gz",
+    ]
+    for u in good_remote:
+        if not is_allowed_url(u):
+            raise AssertionError(f"rejected valid remote URL {u!r}")
+    for u in good_local:
+        if not is_allowed_url(u, allow_local=True):
+            raise AssertionError(f"rejected valid local URL {u!r}")
+        if is_allowed_url(u):
+            raise AssertionError(f"accepted local URL without allow_local {u!r}")
+    for u in bad:
+        if is_allowed_url(u) or is_allowed_url(u, allow_local=True):
+            raise AssertionError(f"accepted forbidden URL {u!r}")
+
+
+if __name__ == "__main__":
+    _url_self_test()
+    print("url validation self-test ok")
+
+
 def validate_catalog(catalog: Any) -> None:
     if not isinstance(catalog, dict):
         fail("catalog must be an object")
@@ -639,7 +724,7 @@ def validate_catalog(catalog: Any) -> None:
                     fail(f"catalog {engine}@{version} has duplicate asset {key!r}")
                 seen_assets.add(key)
                 url = asset.get("url")
-                if not isinstance(url, str) or not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost") or url.startswith("file://") or url.startswith("/")):
+                if not isinstance(url, str) or not is_allowed_url(url, allow_local=True):
                     fail(f"catalog {engine}@{version} asset[{idx}] has unsupported url {url!r}")
                 if not HEX64_RE.match(str(asset.get("sha256", ""))):
                     fail(f"catalog {engine}@{version} asset[{idx}] has an invalid sha256")
@@ -648,6 +733,79 @@ def validate_catalog(catalog: Any) -> None:
                     fail(f"catalog {engine}@{version} asset[{idx}] has invalid size {size!r}")
                 if not url.endswith(".tar.gz"):
                     fail(f"catalog {engine}@{version} asset[{idx}] url must end in .tar.gz")
+            _validate_catalog_model_assets(engine, version, ver.get("model_assets"))
+
+
+def _validate_model_component(value: Any, what: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or ".." in value
+        or not MODEL_ASSET_COMPONENT_RE.match(value)
+    ):
+        fail(f"{what} has an invalid value {value!r}")
+
+
+def _validate_catalog_model_assets(engine: str, version: str, models: Any) -> None:
+    if models is None:
+        return
+    label = f"catalog {engine}@{version} model_assets"
+    if not isinstance(models, list):
+        fail(f"{label} must be an array")
+    seen_ids: set[str] = set()
+    for midx, model in enumerate(models):
+        mlabel = f"{label}[{midx}]"
+        if not isinstance(model, dict):
+            fail(f"{mlabel} must be an object")
+        mid = model.get("id")
+        _validate_model_component(mid, f"{mlabel} id")
+        if mid in seen_ids:
+            fail(f"{label} has duplicate model asset id {mid!r}")
+        seen_ids.add(mid)
+        mlabel = f"{label} {mid}"
+        install_path = model.get("install_path")
+        if install_path not in (None, ""):
+            _validate_model_component(install_path, f"{mlabel} install_path")
+        license_url = model.get("license_url")
+        if license_url not in (None, ""):
+            if not isinstance(license_url, str):
+                fail(f"{mlabel} license_url must be a string")
+            if not is_allowed_url(license_url):
+                fail(f"{mlabel} license_url has unsupported URL {license_url!r}")
+        assets = model.get("assets")
+        if not isinstance(assets, list) or not assets:
+            fail(f"{mlabel} assets must be non-empty")
+        seen_assets: set[tuple[str, str, str]] = set()
+        for idx, asset in enumerate(assets):
+            alabel = f"{mlabel} asset[{idx}]"
+            if not isinstance(asset, dict):
+                fail(f"{alabel} must be an object")
+            for field in ("variant", "os", "arch"):
+                if not isinstance(asset.get(field), str) or not asset[field].strip():
+                    fail(f"{alabel} missing {field}")
+            key = (asset["variant"], asset["os"], asset["arch"])
+            if key in seen_assets:
+                fail(f"{mlabel} has duplicate asset {key!r}")
+            seen_assets.add(key)
+            fmt = asset.get("format")
+            if fmt not in MODEL_ASSET_FORMATS:
+                fail(f"{alabel} has unsupported format {fmt!r} (want tar.gz or tar.bz2)")
+            url = asset.get("url")
+            if not isinstance(url, str) or not is_allowed_url(url, allow_local=True):
+                fail(f"{alabel} has unsupported url {url!r}")
+            if not url.endswith("." + fmt):
+                fail(f"{alabel} url {url!r} does not match format {fmt!r}")
+            if not HEX64_RE.match(str(asset.get("sha256", ""))):
+                fail(f"{alabel} has an invalid sha256")
+            size = asset.get("size")
+            if (
+                not isinstance(size, int)
+                or isinstance(size, bool)
+                or size <= 0
+                or size > MAX_MODEL_ARCHIVE_SIZE
+            ):
+                fail(f"{alabel} has invalid size {size!r}")
 
 
 def _semver_core(version: str) -> str:

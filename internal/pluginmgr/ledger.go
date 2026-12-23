@@ -125,6 +125,14 @@ type PluginJournal struct {
 	VersionDirCreated bool              `json:"version_dir_created,omitempty"`
 	DropInModeBefore  uint32            `json:"dropin_mode_before,omitempty"`
 	ConfigModeBefore  uint32            `json:"config_mode_before,omitempty"`
+
+	// Model transaction details (install model provisioning).
+	ModelTxn         bool         `json:"model_txn,omitempty"`
+	OldModelLedger   *ModelLedger `json:"old_model_ledger,omitempty"`
+	NewModelLedger   *ModelLedger `json:"new_model_ledger,omitempty"`
+	ModelStagingDirs []string     `json:"model_staging_dirs,omitempty"`
+	ModelTargetDirs  []string     `json:"model_target_dirs,omitempty"`
+	ModelRootDirs    []string     `json:"model_root_dirs,omitempty"`
 }
 
 func ledgerPath(paths configedit.Paths, name string) string {

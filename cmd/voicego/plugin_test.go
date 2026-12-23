@@ -297,6 +297,7 @@ type pluginBundleSpec struct {
 	Voices      []pluginmgr.ManifestVoice
 	Binary      []byte
 	Template    string
+	Runtime     *pluginmgr.ManifestRuntime
 	License     []byte
 	Sign        bool
 	KeyID       string
@@ -359,6 +360,7 @@ func buildPluginBundle(t *testing.T, dir string, spec pluginBundleSpec) (string,
 		Publisher:      publisher,
 		Source:         &pluginmgr.ManifestSource{URL: "https://example.test/plugins/" + spec.Engine},
 		Tags:           tags,
+		Runtime:        spec.Runtime,
 		EngineDefaults: &pluginmgr.ManifestEngineDefaults{Load: "eager", ConfigTemplate: spec.Engine + ".toml"},
 		Compatibility: &pluginmgr.ManifestCompatibility{
 			EngineProtocol: &pluginmgr.EngineProtocolRange{Major: pluginmgr.ManifestHostMajor, MinMinor: 0},
@@ -1677,5 +1679,230 @@ func TestPluginCLITextSanitizesErrorsAndDiagnostics(t *testing.T) {
 	if hasRawTerminalControl(out.String(), true) ||
 		!strings.Contains(out.String(), "Proceed "+escaped+" [y/N] ") {
 		t.Fatalf("confirm prompt output = %q", out.String())
+	}
+}
+
+func TestPluginCLIInstalledStateParity(t *testing.T) {
+	e := newPluginTestEnv(t)
+	engines := []string{"managed", "flat", "versioned", "alpha", "broken"}
+	bundles := map[string]string{}
+	cat := &pluginmgr.Catalog{
+		SchemaVersion: pluginmgr.CatalogSchemaVersion,
+		GeneratedAt:   "2026-12-22T10:00:00Z",
+		Plugins:       map[string]pluginmgr.CatalogPlugin{},
+	}
+	for _, name := range engines {
+		bp, _ := e.bundle(pluginBundleSpec{Engine: name, Version: "1.0.0", Sign: true})
+		bundles[name] = bp
+		one := buildPluginCatalog(t, name, e.pubB64, map[string]string{"1.0.0": bp})
+		cat.Plugins[name] = one.Plugins[name]
+	}
+	index := e.catalog(cat, true)
+
+	code, out, errOut := e.run("install", "--file", bundles["managed"], "--trust-key", e.trustKeyPath, "--no-check", "--no-reload", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("install managed = code %d out %q err %q", code, out, errOut)
+	}
+
+	pluginsRoot := e.paths.PluginDataDir()
+	if err := os.MkdirAll(pluginsRoot, 0o755); err != nil {
+		t.Fatalf("mkdir plugins root: %v", err)
+	}
+	writeTestFixture(t, filepath.Join(pluginsRoot, "voicego-engine-flat"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	const versionedVer = "1.4.2"
+	versionedDir := filepath.Join(pluginsRoot, "versioned", versionedVer)
+	versionedBinData := []byte("#!/bin/sh\nexit 0\n")
+	versionedLicData := []byte("test license\n")
+	writeTestFixture(t, filepath.Join(versionedDir, "voicego-engine-versioned"), versionedBinData, 0o755)
+	writeTestFixture(t, filepath.Join(versionedDir, "versioned-LICENSE.txt"), versionedLicData, 0o644)
+	versionedManifest := &pluginmgr.Manifest{
+		SchemaVersion: pluginmgr.ManifestSchemaVersion,
+		Engine:        "versioned",
+		PluginVersion: versionedVer,
+		DisplayName:   "Versioned",
+		Publisher:     "Test",
+		Source:        &pluginmgr.ManifestSource{URL: "https://example.test/plugins/versioned"},
+		Compatibility: &pluginmgr.ManifestCompatibility{
+			EngineProtocol: &pluginmgr.EngineProtocolRange{Major: pluginmgr.ManifestHostMajor, MinMinor: 0},
+			MinVoicego:     "2.7.0",
+		},
+		Voices: &pluginmgr.ManifestVoices{
+			Mode:  "enumerated",
+			Items: []pluginmgr.ManifestVoice{{Name: "en", Language: "en"}},
+		},
+		Files: map[string]pluginmgr.ManifestFile{
+			"voicego-engine-versioned": {
+				SHA256: sha256HexBytes(versionedBinData), Size: int64(len(versionedBinData)), Mode: "0755",
+			},
+			"versioned-LICENSE.txt": {
+				SHA256: sha256HexBytes(versionedLicData), Size: int64(len(versionedLicData)), Mode: "0644",
+			},
+		},
+	}
+	versionedManifestBytes, err := json.Marshal(versionedManifest)
+	if err != nil {
+		t.Fatalf("marshal versioned manifest: %v", err)
+	}
+	writeTestFixture(t, filepath.Join(versionedDir, "plugin.json"), versionedManifestBytes, 0o644)
+	if err := os.Symlink(filepath.Join("versioned", versionedVer, "voicego-engine-versioned"), filepath.Join(pluginsRoot, "voicego-engine-versioned")); err != nil {
+		t.Fatalf("versioned symlink: %v", err)
+	}
+	writeTestFixture(t, e.ledgerPath("broken"), []byte("{bad"), 0o600)
+
+	type wantState struct {
+		installed bool
+		managed   bool
+		status    string
+		version   string
+		search    string
+	}
+	want := map[string]wantState{
+		"managed":   {true, true, "active", "1.0.0", "\tinstalled 1.0.0"},
+		"flat":      {true, false, "unmanaged", "", "\tinstalled (unmanaged)"},
+		"versioned": {true, false, "unmanaged", versionedVer, "\tinstalled " + versionedVer + " (unmanaged)"},
+		"alpha":     {false, false, "root-config", "", "\troot-config"},
+		"broken":    {true, true, "broken", "", "\tinstalled (broken)"},
+	}
+
+	textLines := func(out string) map[string]string {
+		t.Helper()
+		lines := map[string]string{}
+		for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			engine, _, _ := strings.Cut(line, "\t")
+			lines[engine] = line
+		}
+		return lines
+	}
+
+	// Search text + JSON.
+	code, out, errOut = e.run("search", "--index", index, "--trust-key", e.trustKeyPath, "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("search json = code %d out %q err %q", code, out, errOut)
+	}
+	var sr pluginmgr.SearchResult
+	if err := json.Unmarshal([]byte(out), &sr); err != nil {
+		t.Fatalf("search JSON: %v\n%s", err, out)
+	}
+	searchBy := map[string]pluginmgr.SearchEntry{}
+	for _, se := range sr.Plugins {
+		searchBy[se.Engine] = se
+	}
+	var rawSearch struct {
+		Plugins []map[string]json.RawMessage `json:"plugins"`
+	}
+	if err := json.Unmarshal([]byte(out), &rawSearch); err != nil {
+		t.Fatalf("raw search JSON: %v", err)
+	}
+	rawBy := map[string]map[string]json.RawMessage{}
+	for _, p := range rawSearch.Plugins {
+		var engine string
+		if err := json.Unmarshal(p["engine"], &engine); err != nil {
+			t.Fatalf("raw search engine: %v", err)
+		}
+		rawBy[engine] = p
+	}
+	for name, w := range want {
+		se := searchBy[name]
+		if se.Installed != w.installed || se.Managed != w.managed || se.Status != w.status || se.InstalledVersion != w.version {
+			t.Fatalf("search JSON %s = %+v, want %+v", name, se, w)
+		}
+		if _, ok := rawBy[name]["managed"]; !ok {
+			t.Fatalf("search JSON %s missing managed", name)
+		}
+		if _, ok := rawBy[name]["status"]; !ok {
+			t.Fatalf("search JSON %s missing status", name)
+		}
+		if w.version != "" {
+			var got string
+			if err := json.Unmarshal(rawBy[name]["installed_version"], &got); err != nil || got != w.version {
+				t.Fatalf("search JSON %s installed_version = %q err=%v", name, got, err)
+			}
+		}
+	}
+	code, out, errOut = e.run("search", "--index", index, "--trust-key", e.trustKeyPath)
+	if code != 0 || errOut != "" {
+		t.Fatalf("search text = code %d out %q err %q", code, out, errOut)
+	}
+	for name, w := range want {
+		line := textLines(out)[name]
+		if !strings.HasSuffix(line, w.search) {
+			t.Fatalf("search text %s = %q, want suffix %q", name, line, w.search)
+		}
+	}
+
+	// List text + JSON.
+	code, out, errOut = e.run("list", "--installed", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("list json = code %d out %q err %q", code, out, errOut)
+	}
+	var lr pluginmgr.ListResult
+	if err := json.Unmarshal([]byte(out), &lr); err != nil {
+		t.Fatalf("list JSON: %v\n%s", err, out)
+	}
+	listBy := map[string]pluginmgr.PluginSummary{}
+	for _, pl := range lr.Plugins {
+		listBy[pl.Engine] = pl
+	}
+	for name, w := range want {
+		pl := listBy[name]
+		ver := pl.ActiveVersion
+		if ver == "" {
+			ver = pl.Version
+		}
+		if pl.Installed != w.installed || pl.Managed != w.managed || pl.Status != w.status || ver != w.version {
+			t.Fatalf("list JSON %s = %+v, want %+v", name, pl, w)
+		}
+	}
+	code, out, errOut = e.run("list", "--installed")
+	if code != 0 || errOut != "" {
+		t.Fatalf("list text = code %d out %q err %q", code, out, errOut)
+	}
+	for name, w := range want {
+		line := textLines(out)[name]
+		if !strings.HasSuffix(line, w.search) {
+			t.Fatalf("list text %s = %q, want suffix %q", name, line, w.search)
+		}
+	}
+
+	// Info text + JSON.
+	for name, w := range want {
+		code, out, errOut = e.run("info", name, "--index", index, "--trust-key", e.trustKeyPath, "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("info %s json = code %d out %q err %q", name, code, out, errOut)
+		}
+		var ir pluginmgr.InfoResult
+		if err := json.Unmarshal([]byte(out), &ir); err != nil {
+			t.Fatalf("info %s JSON: %v\n%s", name, err, out)
+		}
+		ver := ir.ActiveVersion
+		if ver == "" {
+			ver = ir.Version
+		}
+		if ir.Installed != w.installed || ir.Managed != w.managed || ir.Status != w.status || ver != w.version {
+			t.Fatalf("info JSON %s = %+v, want %+v", name, ir, w)
+		}
+		code, out, errOut = e.run("info", name, "--index", index, "--trust-key", e.trustKeyPath)
+		if code != 0 || errOut != "" {
+			t.Fatalf("info %s text = code %d out %q err %q", name, code, out, errOut)
+		}
+		if !strings.Contains(out, "Status: "+w.status+"\n") {
+			t.Fatalf("info %s text missing status %q:\n%s", name, w.status, out)
+		}
+		wantInstalled := "Installed: no\n"
+		if w.installed {
+			wantInstalled = "Installed: yes\n"
+		}
+		if !strings.Contains(out, wantInstalled) {
+			t.Fatalf("info %s text missing %q:\n%s", name, wantInstalled, out)
+		}
+		if w.managed != strings.Contains(out, "Managed: yes\n") {
+			t.Fatalf("info %s text managed mismatch:\n%s", name, out)
+		}
+		if w.version != "" && !strings.Contains(out, "Version: "+w.version+"\n") {
+			t.Fatalf("info %s text missing version %q:\n%s", name, w.version, out)
+		}
 	}
 }

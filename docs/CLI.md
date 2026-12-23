@@ -463,10 +463,10 @@ manifest, trust, archive, filesystem, ledger, and recovery details. Common
 options:
 
 `--index URL|PATH`, `--trust-key FILE`, `--allow-unsigned`, `--variant NAME`,
-`--offline`, `--no-check`, `--dry-run`, `--check`, `--version V`,
-`--no-reload`, `--wait DURATION` (default `10s`), `--no-wait`, `--purge`,
-`--force`, `--yes`, `--json`, `--quiet`, `--color=MODE`, `--config PATH`,
-`-h, --help`.
+`--model ID` (repeatable), `--all-models`, `--no-models`, `--offline`,
+`--no-check`, `--dry-run`, `--check`, `--version V`, `--no-reload`,
+`--wait DURATION` (default `10s`), `--no-wait`, `--purge`, `--force`, `--yes`,
+`--json`, `--quiet`, `--color=MODE`, `--config PATH`, `-h, --help`.
 
 Environment: `VOICEGO_PLUGIN_TRUST_KEYS`, `VOICEGO_PLUGIN_INDEX_KEY`,
 `VOICEGO_PLUGIN_INDEX`. Source builds embed an empty trust-key placeholder
@@ -480,14 +480,17 @@ for custom catalog sources.
 
 | Command | Usage and behavior |
 |---|---|
-| `search [query]` | `voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. Searches the verified catalog (and optional query); `--offline` uses the verified cache only. |
-| `list` | `voicego plugin list [--installed] [--available] [--offline] [--json]`. Lists installed plugins and/or catalog plugins. |
-| `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows metadata, versions, config, voices, and runtime requirements; installed plugins show ledger and modification state. |
-| `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]`. Installs from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, requirements preflight, config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds the engine config if absent, updates the ledger/journal, and may auto-reload a matching verified daemon. |
-| `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]`. Updates one or more installed plugins to the newest compatible catalog version. `--all` and explicit names are mutually exclusive; `--version` requires a single plugin name and is rejected with `--all` or multiple names (exit 2). `--check` reports available updates only. Batch failures continue and return the first nonzero code. |
-| `remove` / `uninstall` | `voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]`. Removes the managed drop-in and version directories (moves them to `.trash/`). Keeps the engine config unless `--purge`, which deletes only an unchanged config (or with `--force`). Externally modified drop-ins/configs conflict unless forced. Non-interactive `--purge` requires `--yes` or `--force`; TTY prompts default No. |
+| `search [query]` | `voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. Searches the verified catalog (and optional query); `--offline` uses the verified cache only. JSON entries include `installed`, `managed`, `status`, and `installed_version`; found unmanaged binaries report `installed:true`. |
+| `list` | `voicego plugin list [--installed] [--available] [--offline] [--json]`. Lists installed plugins and/or catalog plugins, including the shared installed state (`installed`, `managed`, `status`). |
+| `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows metadata, versions, config, voices, runtime requirements, and installed state (`installed`, `managed`, `status`); for piper it also lists catalog/managed models with size, license, destination, and state (`models`, `models_path` in JSON). |
+| `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--model ID]... [--all-models] [--no-models] [--offline] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]`. Installs from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, requirements preflight, config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds the engine config if absent, updates the ledger/journal, and may auto-reload a matching verified daemon. For piper, selected catalog models are downloaded from the verified catalog (cached by SHA-256 and re-verified), installed under `models_path`, and recorded in the model ledger; TTY runs list choices and confirm (default No), while non-interactive runs need `--yes` or `--model`/`--all-models` (exit 2 otherwise). `--allow-unsigned` never downloads models (exit 2); `--no-models` skips models but still preflights the models directory. |
+| `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]`. Updates one or more installed plugins to the newest compatible catalog version. `--all` and explicit names are mutually exclusive; `--version` requires a single plugin name and is rejected with `--all` or multiple names (exit 2). `--check` reports available updates only. Batch failures continue and return the first nonzero code. Updates replace the engine bundle only and do not report, refresh, or remove models. |
+| `remove` / `uninstall` | `voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]`. Removes the managed drop-in and version directories (moves them to `.trash/`). Keeps the engine config unless `--purge`, which deletes only an unchanged config (or with `--force`). Externally modified drop-ins/configs conflict unless forced. Non-interactive `--purge` requires `--yes` or `--force`; TTY prompts default No. Managed catalog models and the model ledger are kept in both cases; remove them manually. |
 | `rollback` | `voicego plugin rollback <name> [--no-check] [--no-reload] [--dry-run] [--json]`. Verifies the active symlink, previous version directory, ledger hashes, config compatibility, and conformance (unless `--no-check`), then swaps `active`/`previous` atomically with journal compensation. |
 | `help` | Show plugin help. |
+
+Text views share the same state labels: `installed <version> (unmanaged)` for
+discovered binaries, and broken, pending, root-config, or available otherwise.
 
 After a committed install/update/remove/rollback, the plugin manager
 auto-reloads only a verified daemon on the same root config whose loaded
@@ -521,7 +524,10 @@ errors still exit nonzero. Stable top-level shapes include:
 - `ctl voices` / `ctl live show`: SSIP snapshot.
 - `plugin` commands: typed result objects for search, list, info, install,
   update, remove, rollback, including `reloaded` outcome, requirements, and
-  diagnostics.
+  diagnostics. Plugin views carry `installed`, `managed`, and `status`
+  (search entries also `installed_version`); piper `info` adds `models_path`
+  and `models` entries with id, license, destination, size, and install state,
+  and `install` reports the model plan/outcome.
 
 Fields not applicable to the current state are omitted. Do not parse human
 messages; use the JSON fields and exit codes.
@@ -559,6 +565,9 @@ voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
 voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz \
   --trust-key ~/.config/voicego/trust-keys.json
 voicego plugin info espeak --json
+voicego plugin install piper --yes             # engine + recommended model
+voicego plugin install piper --model en_US-amy-low --offline
+voicego plugin install piper --no-models       # engine only
 voicego plugin update --all --no-reload
 voicego plugin rollback espeak
 voicego plugin remove espeak --purge --yes

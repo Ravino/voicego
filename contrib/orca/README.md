@@ -2,8 +2,11 @@
 
 This directory adds **VoiceGo** as a third speech system alongside Speech
 Dispatcher and Spiel in *Preferences -> Voice -> Speech system* for Orca 48.x
-(tested structurally against Debian 13's Orca 48.1 API; no live Orca session
-was run in this pass). It does not patch the Orca package.
+(checked structurally against Debian 13's Orca 48.1 API and smoke-tested in an
+isolated headless Orca 48.1 session — private Xvfb + `dbus-run-session`, test
+`voicegod`, `null` sink — for both this add-on and stock
+`speechdispatcherfactory`; real desktop AT-SPI apps, Orca GUI/braille and real
+audio output remain untested). It does not patch the Orca package.
 
 ```
 ~/.local/share/orca/
@@ -121,7 +124,13 @@ v2.2).
   sink setup and routing.
 - **No live Orca session in the automated gate.** The add-on is checked
   structurally against Debian 13's Orca 48.1 API, and the SSIP paths are
-  covered by the raw-frame and libspeechd conformance tests.
+  covered by the raw-frame and libspeechd conformance tests. An isolated
+  headless Orca 48.1 smoke test (private Xvfb + `dbus-run-session`, test
+  daemon, `null` sink) passed for both the `voicegofactory` add-on and stock
+  `speechdispatcherfactory`, covering the `SET OUTPUT_MODULE default` fix
+  (stock Orca sends `default`; VoiceGo resolves it to the configured default
+  engine). Real desktop AT-SPI apps, GUI/braille and real audio output remain
+  untested, and this smoke test is not part of the automated gate.
 - **Deferred SSIP feature** (not required for basic Orca speech, and shared
   with stock clients): `BLOCK` grouping (`332` gating) remains ack-only
   (`260`/`261`) and is deferred after v2.3 (ADR-0009); full `HISTORY` is

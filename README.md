@@ -94,7 +94,9 @@ upstream canonical speech-dispatcher profile by default; the deprecated legacy
 voicego 4xx family remains available via `[ssip] reply_code_profile =
 "legacy"` for one release. A small number of deliberate behavioural
 differences remain (for example, `SET OUTPUT_MODULE` rejects an unknown engine
-immediately instead of failing at first synth, and notifications default off).
+immediately instead of failing at first synth, while
+`SET OUTPUT_MODULE default` resets to the configured default engine for stock
+Orca compatibility, and notifications default off).
 See [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md) and
 [`docs/MIGRATION.md`](docs/MIGRATION.md) for the exact list.
 
@@ -424,9 +426,13 @@ buildable and installable from the source tree with its `install-linux.sh`,
 which uses XDG paths, appends one stanza to the user `voicego.toml`, backs up
 changes and never touches services or audio. Newfon's core is fixed at 10 kHz;
 `sample_rate` selects the emitted rate from 8000 to 96000 Hz (default 10000),
-and the default build is a synthetic stub ("not for production speech"). Piper
-voice models are user-supplied; see [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
-[`docs/ENGINES.md`](docs/ENGINES.md) §5.
+and the default build is a synthetic stub ("not for production speech").
+`voicego plugin install piper` can also download curated VITS models from the
+signed catalog (`ru_RU-irina-medium` recommended, `en_US-amy-low`; see
+[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §0.2) into
+`models_path`; user-supplied models still work. See
+[`docs/INSTALL.md`](docs/INSTALL.md) §5 and
+[`docs/ENGINES.md`](docs/ENGINES.md) for piper details.
 
 **UPX note.** Release executables (`voicegod`, `voicego`, `voicego-plugin`
 and the core engine plugins) are packed with `upx --best --lzma` to roughly
@@ -461,8 +467,9 @@ binaries; `ldd`/`go version -m` do not work on packed binaries, while
     (headers/libs) plus Go, a C compiler and `readelf`
   - piper: building its bundle needs Go, a C compiler, `readelf`, `ldd` and
     the sherpa-onnx Go module (or `--sherpa-lib-dir`); its `sherpa-onnx`/ONNX
-    Runtime shared libraries are bundled into the plugin directory, and you
-    supply VITS voice models at install/runtime
+    Runtime shared libraries are bundled into the plugin directory; VITS
+    voice models are either provisioned by `voicego plugin install piper`
+    from the signed catalog or supplied manually under `models_path`
 
 ### One-shot real build + install (recommended)
 
@@ -640,10 +647,13 @@ pass `--trust-key FILE` (a JSON public-key file), set a trust-key environment
 variable, use a custom `--index` with explicit trust, or opt in to
 `--allow-unsigned` for local tests only. Runtime prerequisites still apply:
 RHVoice needs the system `libRHVoice.so.5` and `/usr/share/RHVoice` voice data;
-Piper needs user-supplied sherpa-onnx VITS models under
-`~/.local/share/voicego/models` (never downloaded automatically); classic
+Piper needs VITS models under `models_path` (default
+`~/.local/share/voicego/models`): `plugin install piper` can download curated
+catalog models on consent (`--yes` or an explicit `--model`/`--all-models`;
+`--no-models` installs the engine only), or you can supply your own; classic
 espeak needs `libespeak.so.1` and its data package; Newfon's libraries and data
-are bundled with the plugin.
+are bundled with the plugin. `plugin search`/`list`/`info` share one installed
+state and report discovered but unmanaged binaries distinctly.
 
 Full reference: [`docs/CLI.md`](docs/CLI.md) and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
@@ -677,7 +687,8 @@ QUIT
 and `[defaults].engine` in `voicego.toml`, or override the sink per engine with
 `[[engines.engine]].output_module = "pipewire"|"alsa"|"jack2"|"null"|"auto"`.
 Per-client over the wire, `SET self OUTPUT_MODULE <engine>` selects the
-**engine** only (frozen D1); there is no SSIP sink-selection verb.
+**engine** only (frozen D1); `SET self OUTPUT_MODULE default` resets to the
+configured default engine, and there is no SSIP sink-selection verb.
 
 ---
 
@@ -698,12 +709,15 @@ orca --replace
 
 Then pick **VoiceGo** in Orca → Preferences → Voice → Speech system; set
 `ORCA_VOICEGO_DEFAULT=1` to make it the startup default. Orca 48.1's stock
-Speech Dispatcher backend can also talk to VoiceGo via `SPEECHD_ADDRESS` once
-upstream autospawn is disabled (`DisableAutoSpawn` in `speechd.conf` or
-`SPEECHD_CMD=/bin/false`). See the
-[contrib/orca README](contrib/orca/README.md) for install, socket selection and
-known core-side limitations. `X-CAPABILITIES` reports the build-derived
-version.
+Speech Dispatcher backend (`--speech-system speechdispatcherfactory`) can also
+talk to VoiceGo via `SPEECHD_ADDRESS` once upstream autospawn is disabled
+(`DisableAutoSpawn` in `speechd.conf` or `SPEECHD_CMD=/bin/false`); it relies
+on `SET OUTPUT_MODULE default` resolving to the configured default engine.
+Both paths passed an isolated Orca 48.1 smoke test against a test daemon and
+the null sink (real audio, desktop sessions, AT-SPI apps and GUI/braille remain
+untested). See the [contrib/orca README](contrib/orca/README.md) for install,
+socket selection and known core-side limitations. `X-CAPABILITIES` reports the
+build-derived version.
 
 ---
 

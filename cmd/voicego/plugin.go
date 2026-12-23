@@ -40,6 +40,7 @@ var (
 	pluginInstallSpec = pluginAddSpec(pluginFlagSpec{
 		"file": true, "version": true, "variant": true, "no-check": false,
 		"no-reload": false, "dry-run": false, "yes": false, "force": false,
+		"model": true, "all-models": false, "no-models": false,
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"wait": true, "no-wait": false,
 	})
@@ -66,6 +67,7 @@ type pluginFlags struct {
 	positionals []string
 	values      map[string]string
 	seen        map[string]bool
+	multi       map[string][]string
 }
 
 func (p *pluginFlags) bool(name string) bool {
@@ -84,6 +86,13 @@ func (p *pluginFlags) str(name string) string {
 
 func (p *pluginFlags) has(name string) bool {
 	return p != nil && p.seen[name]
+}
+
+func (p *pluginFlags) strs(name string) []string {
+	if p == nil {
+		return nil
+	}
+	return append([]string(nil), p.multi[name]...)
 }
 
 func pluginUsagef(format string, args ...any) error {
@@ -116,7 +125,7 @@ func parsePluginBoolFlag(s string) (bool, error) {
 }
 
 func parsePluginArgs(args []string, spec pluginFlagSpec) (*pluginFlags, error) {
-	p := &pluginFlags{values: map[string]string{}, seen: map[string]bool{}}
+	p := &pluginFlags{values: map[string]string{}, seen: map[string]bool{}, multi: map[string][]string{}}
 	end := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -157,6 +166,9 @@ func parsePluginArgs(args []string, spec pluginFlagSpec) (*pluginFlags, error) {
 			}
 			p.values[name] = val
 			p.seen[name] = true
+			if name == "model" {
+				p.multi[name] = append(p.multi[name], val)
+			}
 			continue
 		}
 		if hasInline {
@@ -342,6 +354,25 @@ func (c *pluginCLI) style(code, text string) string {
 		return text
 	}
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+// pluginStateLabel renders installed-state status consistently for search and
+// list text output, matching the JSON installed/managed/status semantics.
+func pluginStateLabel(installed, managed bool, version, status string) string {
+	if !installed {
+		return status
+	}
+	label := "installed"
+	if version != "" {
+		label += " " + version
+	}
+	if !managed {
+		return label + " (unmanaged)"
+	}
+	if status != "" && status != "active" {
+		label += " (" + status + ")"
+	}
+	return label
 }
 
 func (c *pluginCLI) writeJSON(v any) error {
@@ -638,12 +669,9 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 		return nil
 	}
 	for _, e := range res.Plugins {
-		status := ""
-		if e.Installed {
-			status = "installed " + e.InstalledVersion
-			if e.UpgradeAvailable {
-				status += " (update " + e.LatestVersion + " available)"
-			}
+		status := pluginStateLabel(e.Installed, e.Managed, e.InstalledVersion, e.Status)
+		if e.Installed && e.UpgradeAvailable {
+			status += " (update " + e.LatestVersion + " available)"
 		}
 		name := e.DisplayName
 		if name == "" {
@@ -701,7 +729,8 @@ func (c *pluginCLI) cmdList(args []string) error {
 		if name == "" {
 			name = pl.Engine
 		}
-		line := fmt.Sprintf("%s\t%s\t%s\t%s", sanitizeTerminalText(pl.Engine), sanitizeTerminalText(name), sanitizeTerminalText(ver), sanitizeTerminalText(pl.Status))
+		status := pluginStateLabel(pl.Installed, pl.Managed, ver, pl.Status)
+		line := fmt.Sprintf("%s\t%s\t%s\t%s", sanitizeTerminalText(pl.Engine), sanitizeTerminalText(name), sanitizeTerminalText(ver), sanitizeTerminalText(status))
 		if pl.AvailableVersion != "" && pl.UpgradeAvailable {
 			line += "\tupdate " + sanitizeTerminalText(pl.AvailableVersion) + " available"
 		}
@@ -752,7 +781,7 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--model ID]... [--all-models] [--no-models] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--offline] [--json]")
 		return nil
 	}
 	if len(p.positionals) > 1 {
@@ -800,11 +829,28 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := m.Install(c.ctx, pluginmgr.InstallRequest{
+	interactive := c.opts.StdinTTY && c.opts.StdoutTTY && !c.opts.Global.JSON
+	req := pluginmgr.InstallRequest{
 		Name: name, File: file, Version: version,
 		NoReload: p.bool("no-reload"), AllowUnsigned: allowUnsigned,
 		DryRun: dryRun, DisableCheck: p.bool("no-check"),
-	})
+		Models: p.strs("model"), AllModels: p.bool("all-models"), NoModels: p.bool("no-models"),
+		Yes: yes, Interactive: interactive,
+	}
+	if interactive && !dryRun {
+		req.ConfirmModels = func(plan *pluginmgr.InstallModelPlan) error {
+			c.printModelPlan(plan)
+			if yes || len(plan.SelectedIDs) == 0 {
+				return nil
+			}
+			if !c.confirm("Download and install the selected models and accept their licenses?", false) {
+				fmt.Fprintln(c.out(), "aborted")
+				return &pluginSilentExit{Code: configedit.ExitOperational}
+			}
+			return nil
+		}
+	}
+	res, err := m.Install(c.ctx, req)
 	if err != nil {
 		return err
 	}
@@ -1067,6 +1113,48 @@ func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
 		if pl.TrashDir != "" {
 			c.printf("  trash_dir: %s\n", pl.TrashDir)
 		}
+		if pl.Models != nil {
+			c.printModelPlan(pl.Models)
+		}
+	}
+	if !res.DryRun && len(res.Models) > 0 {
+		if res.ModelsPath != "" {
+			c.printf("Models path: %s\n", sanitizeTerminalText(res.ModelsPath))
+		}
+		fmt.Fprintln(c.out(), "Models:")
+		for _, im := range res.Models {
+			state := "installed"
+			if im.AlreadyInstalled {
+				state = "already installed"
+			} else if im.Changed {
+				state = "downloaded"
+			}
+			line := fmt.Sprintf("  %s", sanitizeTerminalText(im.ID))
+			if im.DisplayName != "" {
+				line += " — " + sanitizeTerminalText(im.DisplayName)
+			}
+			if im.Size > 0 {
+				line += fmt.Sprintf(" (%s)", pluginHumanBytes(im.Size))
+			}
+			if im.Recommended {
+				line += " [recommended]"
+			}
+			line += " [" + state + "]"
+			c.printf("%s\n", line)
+			if im.License != "" || im.LicenseURL != "" {
+				lic := sanitizeTerminalText(im.License)
+				if im.LicenseURL != "" {
+					if lic != "" {
+						lic += " — "
+					}
+					lic += sanitizeTerminalText(im.LicenseURL)
+				}
+				c.printf("    license: %s\n", lic)
+			}
+			if im.Path != "" {
+				c.printf("    path: %s\n", sanitizeTerminalText(im.Path))
+			}
+		}
 	}
 	if res.Reload != nil && !res.DryRun && res.Action != "up-to-date" && !res.Available {
 		switch {
@@ -1113,6 +1201,77 @@ func (c *pluginCLI) printCatalogNotices(cs *pluginmgr.CatalogStatus) {
 	}
 	for _, w := range cs.Warnings {
 		c.printf("warning: %s\n", w)
+	}
+}
+
+func pluginHumanBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	const unit = 1024
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func (c *pluginCLI) printModelPlan(plan *pluginmgr.InstallModelPlan) {
+	if plan == nil {
+		return
+	}
+	if plan.ModelsPath != "" {
+		c.printf("Models path: %s\n", sanitizeTerminalText(plan.ModelsPath))
+	}
+	if len(plan.Models) == 0 {
+		return
+	}
+	fmt.Fprintln(c.out(), "Models:")
+	for _, m := range plan.Models {
+		line := "  " + sanitizeTerminalText(m.ID)
+		if m.DisplayName != "" {
+			line += " — " + sanitizeTerminalText(m.DisplayName)
+		}
+		if m.Size > 0 {
+			line += fmt.Sprintf(" (%s)", pluginHumanBytes(m.Size))
+		}
+		var flags []string
+		if m.Recommended {
+			flags = append(flags, "recommended")
+		}
+		if m.Selected {
+			flags = append(flags, "selected")
+		}
+		if m.Status != "" {
+			flags = append(flags, m.Status)
+		}
+		if len(flags) > 0 {
+			line += " [" + strings.Join(flags, ", ") + "]"
+		}
+		c.printf("%s\n", line)
+		if m.License != "" || m.LicenseURL != "" {
+			lic := sanitizeTerminalText(m.License)
+			if m.LicenseURL != "" {
+				if lic != "" {
+					lic += " — "
+				}
+				lic += sanitizeTerminalText(m.LicenseURL)
+			}
+			c.printf("    license: %s\n", lic)
+		}
+		if m.Destination != "" {
+			c.printf("    destination: %s\n", sanitizeTerminalText(m.Destination))
+		}
+	}
+	if len(plan.SelectedIDs) > 0 {
+		line := fmt.Sprintf("Selected models: %s", strings.Join(plan.SelectedIDs, ", "))
+		if plan.TotalBytes > 0 {
+			line += fmt.Sprintf(" (%s)", pluginHumanBytes(plan.TotalBytes))
+		}
+		c.printf("%s\n", sanitizeTerminalText(line))
+	} else if plan.NoModels {
+		fmt.Fprintln(c.out(), "Models: skipped (--no-models)")
 	}
 }
 
@@ -1223,6 +1382,54 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 				line += " [package hint: " + rq.PackageHint + "]"
 			}
 			c.printf("%s\n", line)
+		}
+	}
+	if len(res.Models) > 0 || res.ModelsPath != "" {
+		if res.ModelsPath != "" {
+			c.printf("Models path: %s\n", sanitizeTerminalText(res.ModelsPath))
+		}
+		if len(res.Models) > 0 {
+			fmt.Fprintln(c.out(), "Models:")
+			for _, im := range res.Models {
+				line := fmt.Sprintf("  %s", sanitizeTerminalText(im.ID))
+				if im.DisplayName != "" {
+					line += " — " + sanitizeTerminalText(im.DisplayName)
+				}
+				if im.Size > 0 {
+					line += fmt.Sprintf(" (%s)", pluginHumanBytes(im.Size))
+				}
+				// Flags: recommended, status, managed/installed.
+				var flags []string
+				if im.Recommended {
+					flags = append(flags, "recommended")
+				}
+				if im.Status != "" {
+					flags = append(flags, im.Status)
+				}
+				if im.Managed {
+					flags = append(flags, "managed")
+				}
+				if im.Modified {
+					flags = append(flags, "modified")
+				}
+				if len(flags) > 0 {
+					line += " [" + strings.Join(flags, ", ") + "]"
+				}
+				c.printf("%s\n", line)
+				if im.License != "" || im.LicenseURL != "" {
+					lic := sanitizeTerminalText(im.License)
+					if im.LicenseURL != "" {
+						if lic != "" {
+							lic += " — "
+						}
+						lic += sanitizeTerminalText(im.LicenseURL)
+					}
+					c.printf("    license: %s\n", lic)
+				}
+				if im.Destination != "" {
+					c.printf("    destination: %s\n", sanitizeTerminalText(im.Destination))
+				}
+			}
 		}
 	}
 	if len(res.Licenses) > 0 {

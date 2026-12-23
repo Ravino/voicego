@@ -55,11 +55,12 @@ type ManifestCompatibility struct {
 	MinVoicego     string               `json:"min_voicego,omitempty"`
 }
 
-// ManifestRuntime holds runtime requirements (model requirements may appear as
-// an extension field and are preserved raw for display only).
+// ManifestRuntime holds runtime requirements (model requirements are preserved
+// raw for preflight; catalog model assets are installed separately).
 type ManifestRuntime struct {
 	Requirements []Requirement `json:"requirements,omitempty"`
-	// ModelRequirements is an accepted extension point (downloads deferred).
+	// ModelRequirements describes model needs for preflight; catalog model_assets
+	// are auto-downloadable with signed-catalog trust and user consent.
 	ModelRequirements json.RawMessage `json:"model_requirements,omitempty"`
 }
 
@@ -320,7 +321,7 @@ func ManifestWarnings(m *Manifest) []string {
 		out = append(out, fmt.Sprintf("config_schema version %d is not supported; using generic editing fallback", m.ConfigSchema.Schema))
 	}
 	if m != nil && m.Runtime != nil && len(m.Runtime.ModelRequirements) > 0 && string(m.Runtime.ModelRequirements) != "null" {
-		out = append(out, "model_requirements are displayed only; automatic model downloads are deferred")
+		out = append(out, "model_requirements describe model needs for preflight; catalog model_assets can be downloaded automatically with signed-catalog trust and user consent (--yes or selection); manual model installation remains supported")
 	}
 	return out
 }

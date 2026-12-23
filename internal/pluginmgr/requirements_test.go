@@ -59,3 +59,42 @@ func TestFindSystemLibraryFollowsSymlinkedSoname(t *testing.T) {
 		}
 	}
 }
+
+func TestStagedModelWithinRequiresRealDirectory(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "models")
+	staged := filepath.Join(base, "voice-a")
+	if err := os.MkdirAll(staged, 0o755); err != nil {
+		t.Fatalf("mkdir staged: %v", err)
+	}
+	if !stagedModelWithin(base, []string{staged}) {
+		t.Fatal("real directory containing staged model not satisfied")
+	}
+	if stagedModelWithin(base, []string{filepath.Join(root, "other", "voice")}) {
+		t.Fatal("staged model outside base satisfied unexpectedly")
+	}
+	if stagedModelWithin(base, []string{filepath.Join(root, "models-evil", "voice")}) {
+		t.Fatal("sibling-prefix staged model satisfied unexpectedly")
+	}
+	if stagedModelWithin(base, []string{staged, ""}) != true {
+		t.Fatal("blank staged path changed result")
+	}
+
+	regular := filepath.Join(root, "models-file")
+	writeTestFile(t, regular, []byte("not a dir"), 0o644)
+	if stagedModelWithin(regular, []string{staged}) {
+		t.Fatal("regular file marked satisfied")
+	}
+
+	link := filepath.Join(root, "models-link")
+	if err := os.Symlink(base, link); err != nil {
+		t.Fatalf("symlink models: %v", err)
+	}
+	if stagedModelWithin(link, []string{filepath.Join(link, "voice-a")}) {
+		t.Fatal("symlinked configured path marked satisfied")
+	}
+
+	if stagedModelWithin(filepath.Join(root, "missing"), []string{staged}) {
+		t.Fatal("missing configured directory marked satisfied")
+	}
+}

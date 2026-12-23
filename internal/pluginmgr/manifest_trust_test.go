@@ -44,7 +44,7 @@ func TestValidateManifestValidAndWarnings(t *testing.T) {
 		t.Fatalf("unexpected warnings: %v", ws)
 	}
 	m.Runtime = &ManifestRuntime{ModelRequirements: json.RawMessage(`{"downloads":"deferred"}`)}
-	if ws := ManifestWarnings(m); len(ws) != 1 || !strings.Contains(ws[0], "displayed only") {
+	if ws := ManifestWarnings(m); len(ws) != 1 || !strings.Contains(ws[0], "model_requirements describe") || !strings.Contains(ws[0], "manual model installation remains supported") {
 		t.Fatalf("model warning = %v", ws)
 	}
 	m.ConfigSchema = &enginehost.PluginConfigSchema{Schema: 2}
