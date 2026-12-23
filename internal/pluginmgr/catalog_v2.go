@@ -68,18 +68,25 @@ type CatalogVersion struct {
 	MinVoicego     string               `json:"min_voicego,omitempty"`
 	Voices         json.RawMessage      `json:"voices,omitempty"`
 	ConfigSchema   json.RawMessage      `json:"config_schema,omitempty"`
+	License        string               `json:"license,omitempty"`
+	LicenseURL     string               `json:"license_url,omitempty"`
+	LicenseClass   string               `json:"license_class,omitempty"`
+	SourceURL      string               `json:"source_url,omitempty"`
+	SourceRevision string               `json:"source_revision,omitempty"`
+	BuildRecipe    string               `json:"build_recipe,omitempty"`
 	Assets         []CatalogAsset       `json:"assets"`
 }
 
 // CatalogAsset is one platform plugin-release artifact.
 type CatalogAsset struct {
-	Variant string `json:"variant"`
-	OS      string `json:"os"`
-	Arch    string `json:"arch"`
-	URL     string `json:"url"`
-	SHA256  string `json:"sha256"`
-	Size    int64  `json:"size"`
-	Format  string `json:"format"`
+	Variant          string                       `json:"variant"`
+	OS               string                       `json:"os"`
+	Arch             string                       `json:"arch"`
+	URL              string                       `json:"url"`
+	SHA256           string                       `json:"sha256"`
+	Size             int64                        `json:"size"`
+	Format           string                       `json:"format"`
+	HostRequirements *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
 }
 
 // CatalogAssetDescriptor is a plugin-level install-time asset descriptor.
@@ -353,6 +360,9 @@ func validateCatalogV2(cat *Catalog, allowLocalAssets bool) error {
 					return fmt.Errorf("%s min_voicego: %v", label, err)
 				}
 			}
+			if err := validateCatalogVersionMetadata(v, label); err != nil {
+				return err
+			}
 			if len(v.ConfigSchema) > 0 && string(v.ConfigSchema) != "null" {
 				var cs enginehost.PluginConfigSchema
 				if err := json.Unmarshal(v.ConfigSchema, &cs); err != nil {
@@ -392,6 +402,21 @@ func validateCatalogV2(cat *Catalog, allowLocalAssets bool) error {
 				if a.Size <= 0 || a.Size > MaxCatalogAssetSize {
 					return fmt.Errorf("%s has invalid size %d", al, a.Size)
 				}
+				if a.OS != "linux" {
+					return fmt.Errorf("%s os %q is unsupported (want linux)", al, a.OS)
+				}
+				if a.Arch != "amd64" && a.Arch != "arm64" {
+					return fmt.Errorf("%s arch %q is unsupported (want amd64 or arm64)", al, a.Arch)
+				}
+				if a.HostRequirements != nil {
+					hr := *a.HostRequirements
+					if err := hostcompat.ValidateHostRequirements(hr); err != nil {
+						return fmt.Errorf("%s host_requirements: %v", al, err)
+					}
+					if hr.OS == "any" || hr.Arch == "any" || hr.OS != a.OS || hr.Arch != a.Arch {
+						return fmt.Errorf("%s host_requirements os/arch %s/%s does not match asset %s/%s", al, hr.OS, hr.Arch, a.OS, a.Arch)
+					}
+				}
 			}
 		}
 		for _, d := range p.Assets {
@@ -405,6 +430,44 @@ func validateCatalogV2(cat *Catalog, allowLocalAssets bool) error {
 			if !ok {
 				return fmt.Errorf("catalog plugin %q asset %q requires_plugin %q matches no released plugin version", key, d.ID, d.RequiresPlugin)
 			}
+		}
+	}
+	return nil
+}
+
+// validateCatalogVersionMetadata validates optional display-only license and
+// provenance metadata on a catalog version. Missing fields stay accepted for
+// additive schema-2 compatibility.
+func validateCatalogVersionMetadata(v CatalogVersion, label string) error {
+	for field, val := range map[string]string{
+		"license":         v.License,
+		"license_url":     v.LicenseURL,
+		"license_class":   v.LicenseClass,
+		"source_url":      v.SourceURL,
+		"source_revision": v.SourceRevision,
+		"build_recipe":    v.BuildRecipe,
+	} {
+		if val == "" {
+			continue
+		}
+		if strings.TrimSpace(val) != val || !utf8.ValidString(val) {
+			return fmt.Errorf("%s %s must be a trimmed UTF-8 string", label, field)
+		}
+		if strings.ContainsAny(val, "\x00\r\n\t") || len(val) > 1024 {
+			return fmt.Errorf("%s %s is invalid", label, field)
+		}
+	}
+	if v.LicenseClass != "" && !licenseClasses[v.LicenseClass] {
+		return fmt.Errorf("%s license_class %q must be free, nonfree or unknown", label, v.LicenseClass)
+	}
+	if v.LicenseURL != "" {
+		if err := validateCatalogArtifactURL(v.LicenseURL, false); err != nil {
+			return fmt.Errorf("%s license_url: %v", label, err)
+		}
+	}
+	if v.SourceURL != "" {
+		if err := validateCatalogArtifactURL(v.SourceURL, false); err != nil {
+			return fmt.Errorf("%s source_url: %v", label, err)
 		}
 	}
 	return nil

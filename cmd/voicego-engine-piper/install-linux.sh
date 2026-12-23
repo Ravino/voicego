@@ -2,9 +2,11 @@
 # Per-user installer for the optional voicego Piper (sherpa-onnx) engine plugin.
 #
 # Installs the plugin binary and its bundled sherpa-onnx/onnxruntime shared
-# libraries into XDG per-user paths, writes an engine config pointing at a
-# user-supplied VITS model directory, and appends one engine stanza to the
-# user's voicego.toml (with backup and rollback). It requires no root
+# libraries into XDG per-user paths, staging bundled libraries in a private
+# per-engine plugin lib/ directory resolved through the plugin RUNPATH, writes
+# an engine config pointing at a user-supplied VITS model directory, and
+# appends one engine stanza to the user's voicego.toml (with backup and
+# rollback). It requires no root
 # privileges, never downloads models or makes any network request, never
 # overwrites existing user configuration, and never starts/stops services or
 # plays audio.
@@ -38,7 +40,7 @@ Usage: install-linux.sh [OPTIONS]
 Install the optional Piper/sherpa-onnx speech engine for the current user (no root).
 
 Source:
-  --bundle DIR           Install a prebuilt bundle (verified against manifest.json).
+  --bundle DIR           Install a prebuilt bundle (verified against plugin.json).
   --voicego-repo DIR     VoiceGo checkout for a source build (auto-detected from
                          the script location when omitted).
   --build-only           Build the bundle (source-build mode) and exit; install nothing.
@@ -159,7 +161,7 @@ xdg_dir() {
 
 check_core_tools() {
   local tool
-  for tool in chmod cp date dirname find grep id install mkdir mktemp mv readlink rm sha256sum sort stat tail timeout; do
+  for tool in chmod cp date dirname find grep id install ln mkdir mktemp mv readlink rm sha256sum sort stat tail timeout; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
   done
   command -v python3 >/dev/null 2>&1 || die "python3 >= 3.11 is required"
@@ -202,7 +204,11 @@ import stat
 import sys
 from pathlib import Path, PurePosixPath
 
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_NAME = "plugin.json"
+SIGNATURE_NAME = "plugin.json.sig"
+MANIFEST_SCHEMA_VERSION = 2
+MANIFEST_MAX_BYTES = 1 << 20
+SIGNATURE_MAX_BYTES = 256 << 10
 
 
 def fail(msg):
@@ -211,19 +217,18 @@ def fail(msg):
 
 
 def parse_mode(value, rel):
-    if isinstance(value, bool):
+    if not isinstance(value, str):
         fail(f"invalid manifest mode for {rel}: {value!r}")
-    if isinstance(value, int):
-        return value & 0o777
-    if isinstance(value, str):
-        text = value.strip()
-        if text.lower().startswith("0o"):
-            text = text[2:]
-        try:
-            return int(text, 8) & 0o777
-        except ValueError:
-            fail(f"invalid manifest mode for {rel}: {value!r}")
-    fail(f"invalid manifest mode for {rel}: {value!r}")
+    text = value.strip()
+    if text.lower().startswith("0o"):
+        text = text[2:]
+    try:
+        mode = int(text, 8) & 0o777
+    except ValueError:
+        fail(f"invalid manifest mode for {rel}: {value!r}")
+    if mode not in (0o644, 0o755):
+        fail(f"unsupported manifest mode for {rel}: {value!r} (only 0644 and 0755 are allowed)")
+    return mode
 
 
 def norm_rel(value):
@@ -235,8 +240,12 @@ def norm_rel(value):
     if value.startswith("./") or "/./" in value or value.endswith("/."):
         fail(f"non-canonical path in manifest: {value!r}")
     result = str(pure)
-    if result == "manifest.json":
-        fail("manifest.json must not list itself")
+    if result != value:
+        fail(f"non-canonical path in manifest: {value!r}")
+    if result == MANIFEST_NAME:
+        fail("plugin.json must not list itself")
+    if result == SIGNATURE_NAME:
+        fail("plugin.json.sig must not be listed in files")
     return result
 
 
@@ -251,33 +260,46 @@ root_mode = stat.S_IMODE(root_st.st_mode)
 if root_mode & 0o022:
     fail(f"bundle directory is group/world writable: {root_mode:04o}")
 
-manifest_path = root / "manifest.json"
+manifest_path = root / MANIFEST_NAME
 if manifest_path.is_symlink() or not manifest_path.is_file():
-    fail("missing manifest.json")
-manifest_mode = stat.S_IMODE(manifest_path.stat().st_mode)
+    fail("missing plugin.json")
+manifest_st = manifest_path.stat()
+manifest_mode = stat.S_IMODE(manifest_st.st_mode)
 if manifest_mode != 0o644:
-    fail(f"manifest.json mode must be 0644, found {manifest_mode:04o}")
+    fail(f"plugin.json mode must be 0644, found {manifest_mode:04o}")
+if manifest_st.st_size > MANIFEST_MAX_BYTES:
+    fail("plugin.json is too large")
 try:
     raw = manifest_path.read_bytes()
 except OSError as exc:
-    fail(f"cannot read manifest.json: {exc}")
+    fail(f"cannot read plugin.json: {exc}")
 if len(raw) < 16:
-    fail("manifest.json is too short")
+    fail("plugin.json is too short")
 try:
     manifest = json.loads(raw.decode("utf-8"))
 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-    fail(f"invalid manifest.json: {exc}")
+    fail(f"invalid plugin.json: {exc}")
 if not isinstance(manifest, dict):
-    fail("manifest.json must be a JSON object")
+    fail("plugin.json must be a JSON object")
 if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
     fail(f"unexpected manifest schema_version: {manifest.get('schema_version')!r}")
 if manifest.get("engine") != "piper":
     fail(f"manifest engine is not piper: {manifest.get('engine')!r}")
 
+signature_path = root / SIGNATURE_NAME
+if signature_path.is_symlink() or signature_path.exists():
+    if signature_path.is_symlink() or not signature_path.is_file():
+        fail(f"{SIGNATURE_NAME} is not a regular file")
+    signature_mode = stat.S_IMODE(signature_path.stat().st_mode)
+    if signature_mode != 0o644:
+        fail(f"{SIGNATURE_NAME} mode must be 0644, found {signature_mode:04o}")
+    if signature_path.stat().st_size > SIGNATURE_MAX_BYTES:
+        fail(f"{SIGNATURE_NAME} is too large")
+
 files_raw = manifest.get("files")
 entries = {}
-if not isinstance(files_raw, dict):
-    fail("manifest.json must contain a files mapping")
+if not isinstance(files_raw, dict) or not files_raw:
+    fail("plugin.json must contain a files mapping")
 for rel_raw, meta in files_raw.items():
     rel = norm_rel(rel_raw)
     if not isinstance(meta, dict):
@@ -285,9 +307,14 @@ for rel_raw, meta in files_raw.items():
     digest = meta.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         fail(f"invalid sha256 for {rel} in manifest")
+    if "size" not in meta:
+        fail(f"manifest entry for {rel} is missing size")
+    size = meta["size"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        fail(f"invalid size for {rel} in manifest: {size!r}")
     if "mode" not in meta:
         fail(f"manifest entry for {rel} is missing mode")
-    entries[rel] = (digest, parse_mode(meta["mode"], rel))
+    entries[rel] = (digest, size, parse_mode(meta["mode"], rel))
 
 required = (
     "voicego-engine-piper",
@@ -305,7 +332,7 @@ for req in ("onnxruntime-LICENSE.txt", "sherpa-onnx-LICENSE.txt"):
 if not any(rel.endswith("-LICENSE.txt") for rel in entries):
     fail("bundle contains no *-LICENSE.txt license files")
 
-for rel, (want_hash, want_mode) in entries.items():
+for rel, (want_hash, want_size, want_mode) in entries.items():
     candidate = root / rel
     cur = root
     for part in PurePosixPath(rel).parts:
@@ -313,7 +340,7 @@ for rel, (want_hash, want_mode) in entries.items():
         if cur.is_symlink():
             fail(f"symlink not allowed in bundle: {rel}")
     if not candidate.exists():
-        fail(f"missing file listed in manifest.json: {rel}")
+        fail(f"missing file listed in plugin.json: {rel}")
     st = candidate.stat()
     if not stat.S_ISREG(st.st_mode):
         fail(f"not a regular file: {rel}")
@@ -322,6 +349,8 @@ for rel, (want_hash, want_mode) in entries.items():
         fail(f"{rel} is group/world writable (mode {actual_mode:04o})")
     if actual_mode != want_mode:
         fail(f"mode mismatch for {rel}: manifest {want_mode:04o}, file {actual_mode:04o}")
+    if st.st_size != want_size:
+        fail(f"size mismatch for {rel}: manifest {want_size}, file {st.st_size}")
     if st.st_size == 0 and (rel in required or rel.endswith("-LICENSE.txt")):
         fail(f"required bundle file is empty: {rel}")
     digest = hashlib.sha256()
@@ -334,7 +363,7 @@ for rel, (want_hash, want_mode) in entries.items():
     if digest.hexdigest().lower() != want_hash:
         fail(f"sha256 mismatch for {rel}")
 
-if not (entries["voicego-engine-piper"][1] & 0o111):
+if not (entries["voicego-engine-piper"][2] & 0o111):
     fail("voicego-engine-piper must be executable")
 
 for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
@@ -353,17 +382,17 @@ for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=Fals
         st = os.lstat(p)
         if not stat.S_ISREG(st.st_mode):
             fail(f"non-regular file in bundle: {rel}")
-        if rel == "manifest.json":
+        if rel in (MANIFEST_NAME, SIGNATURE_NAME):
             continue
         if rel not in entries:
-            fail(f"file not listed in manifest.json: {rel}")
+            fail(f"file not listed in plugin.json: {rel}")
 
 for lic in (p for p in root.iterdir() if p.name.endswith("-LICENSE.txt")):
     if lic.is_symlink() or not lic.is_file():
         fail(f"license entry is not a regular file: {lic.name}")
     lic_rel = lic.relative_to(root).as_posix()
     if lic_rel not in entries:
-        fail(f"license file not listed in manifest.json: {lic.name}")
+        fail(f"license file not listed in plugin.json: {lic.name}")
     if lic.stat().st_size == 0:
         fail(f"license file is empty: {lic.name}")
 PY
@@ -918,13 +947,20 @@ print_piper_library_remediation() {
   cat >&2 <<EOF
 Bundled sherpa-onnx/onnxruntime libraries are missing or unresolvable for: $plugin
 
-The bundle must contain:
+This schema-2 bundle supplies its complete runtime closure under lib/:
   lib/libsherpa-onnx-c-api.so
   lib/libsherpa-onnx-cxx-api.so
   lib/libonnxruntime.so
-Re-extract or rebuild the bundle from a complete release archive. If ldd reports
-a missing system library such as libstdc++.so.6, install your distribution's
-C++ runtime package. This installer does not download libraries.
+  plus bundled runtime libraries (such as libstdc++.so.6 and libgcc_s.so.1)
+  when required by the build.
+The installer stages them in the plugin's private lib/ directory next to the
+engine binary. Re-extract or rebuild the bundle from a complete release archive,
+or check that the installed engine directory and its lib/ directory were not
+modified or removed.
+Runtime libraries are resolved through the plugin RUNPATH
+(\$ORIGIN/lib:\$ORIGIN) without LD_LIBRARY_PATH, matching the systemd user
+service runtime. The installer never downloads libraries or replaces system
+runtime packages.
 EOF
 }
 
@@ -1021,6 +1057,32 @@ for soname in ("libsherpa-onnx-c-api.so", "libonnxruntime.so"):
         )
         ok = False
 
+try:
+    bundled_names = sorted(os.listdir(lib_dir))
+except OSError as exc:
+    print(f"error: cannot list bundled library directory {lib_dir}: {exc}", file=sys.stderr)
+    bundled_names = []
+    ok = False
+
+
+def check_bundled_resolution(resolved_map, label):
+    global ok
+    for name in bundled_names:
+        target = resolved_map.get(name)
+        if target is None:
+            continue
+        real = os.path.realpath(target)
+        if os.path.dirname(real) != want_lib_dir:
+            print(
+                f"error: bundled library {name} resolved to {target} for {label}, "
+                f"outside the bundled library directory {lib_dir}",
+                file=sys.stderr,
+            )
+            ok = False
+
+
+check_bundled_resolution(resolved, plugin)
+
 cxx_api = os.path.join(lib_dir, "libsherpa-onnx-cxx-api.so")
 if os.path.isfile(cxx_api) and not os.path.islink(cxx_api):
     resolved_cxx = run_ldd(cxx_api, cxx_api)
@@ -1037,6 +1099,7 @@ if os.path.isfile(cxx_api) and not os.path.islink(cxx_api):
                 file=sys.stderr,
             )
             ok = False
+    check_bundled_resolution(resolved_cxx, cxx_api)
 if not ok:
     sys.exit(4)
 PY
@@ -1116,8 +1179,12 @@ cache_root="$cache_home/voicego"
 state_root="$state_home/voicego"
 engine_conf="$config_root/engines/piper.toml"
 root_conf="$config_root/voicego.toml"
-plugin_dir="$data_root/plugins"
+plugin_root="$data_root/plugins"
+plugin_dir="$plugin_root/piper"
 plugin_lib_dir="$plugin_dir/lib"
+plugin_file="$plugin_dir/voicego-engine-piper"
+plugin_link="$plugin_root/voicego-engine-piper"
+plugin_link_target="piper/voicego-engine-piper"
 data_dir="$data_root/piper"
 
 check_core_tools
@@ -1157,7 +1224,7 @@ if [[ -n $bundle_opt ]]; then
   verify_bundle "$bundle"
   shopt -s nullglob
   license_files=("$bundle"/*-LICENSE.txt)
-  bundle_libs=("$bundle"/lib/*.so)
+  bundle_libs=("$bundle"/lib/*)
   shopt -u nullglob
   ((${#license_files[@]} > 0)) || die "bundle contains no *-LICENSE.txt license files"
   for req in libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so libonnxruntime.so; do
@@ -1227,7 +1294,7 @@ else
     example_file="$bundle/piper.example.toml"
     shopt -s nullglob
     license_files=("$bundle"/*-LICENSE.txt)
-    bundle_libs=("$bundle"/lib/*.so)
+    bundle_libs=("$bundle"/lib/*)
     shopt -u nullglob
     ((${#license_files[@]} > 0)) || die "bundle contains no *-LICENSE.txt license files"
     for req in libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so libonnxruntime.so; do
@@ -1252,12 +1319,16 @@ if [[ -e $engine_conf || -L $engine_conf ]]; then
   engine_conf_exists=yes
 fi
 check_not_directory "$root_conf"
-check_not_directory "$plugin_dir/voicego-engine-piper"
+check_not_directory "$plugin_link"
+check_not_directory "$plugin_file"
 check_ancestor_dir "$root_conf"
 check_ancestor_dir "$engine_conf"
-check_ancestor_dir "$plugin_dir/voicego-engine-piper"
+check_ancestor_dir "$plugin_link"
+check_ancestor_dir "$plugin_file"
+check_directory_or_absent "$plugin_dir"
 check_directory_or_absent "$plugin_lib_dir"
 check_ancestor_dir "$plugin_lib_dir"
+check_plugin_permissions "$plugin_root"
 check_plugin_permissions "$plugin_dir"
 
 if [[ $dry_run == no ]]; then
@@ -1345,15 +1416,17 @@ if [[ $dry_run == yes ]]; then
   info "  models path: $effective_models_dir"
   info "  default voice: $effective_voice (language $effective_lang)"
   info "Paths:"
+  info "  plugin root: $plugin_root"
   info "  plugin dir: $plugin_dir"
-  info "  plugin: $plugin_dir/voicego-engine-piper (0755)"
+  info "  plugin: $plugin_file (0755)"
+  info "  plugin activation: $plugin_link -> $plugin_link_target"
   if [[ -n $bundle ]]; then
-    for lib in "$bundle"/lib/*.so; do
+    for lib in "$bundle"/lib/*; do
       [[ -f $lib ]] || continue
       info "  library: $plugin_lib_dir/${lib##*/} (0644)"
     done
   else
-    info "  libraries: bundle lib/*.so -> $plugin_lib_dir (0644)"
+    info "  libraries: bundle lib/* -> $plugin_lib_dir (0644)"
   fi
   if ((${#license_files[@]} > 0)); then
     for lic in "${license_files[@]}"; do
@@ -1381,7 +1454,7 @@ if [[ $dry_run == yes ]]; then
     info "  validation: voicegod not found; -lint validation would be skipped with a warning"
   fi
   if [[ -n $plugin_bin ]]; then
-    info "  validation: would run $plugin_bin check $plugin_dir/voicego-engine-piper --config $engine_conf"
+    info "  validation: would run $plugin_bin check $plugin_file --config $engine_conf"
   elif [[ -n $repo_root ]] && command -v go >/dev/null 2>&1; then
     info "  validation: voicego-plugin not found; would run go run ./cmd/voicego-plugin check ..."
   else
@@ -1394,12 +1467,12 @@ fi
 
 engine_conf_created=no
 
-stage_plugin
 stage_libraries
+stage_plugin
 stage_licenses
 stage_engine_config
 stage_root_config
-piper_runtime_preflight "$plugin_dir/voicego-engine-piper" "$plugin_lib_dir"
+piper_runtime_preflight "$plugin_file" "$plugin_lib_dir"
 verify_installed "$engine_conf_created"
 run_plugin_check
 
@@ -1520,9 +1593,31 @@ put_file() {
   info "installed: $target (mode $mode)"
 }
 
+put_symlink() {
+  local target=$1 link_target=$2
+  if [[ -d $target && ! -L $target ]]; then die "target path is a directory: $target"; fi
+  local parent
+  parent=$(path_parent_dir "$target")
+  make_tracked_dir "$parent" 0755
+  if [[ -L $target && $(readlink -- "$target") == "$link_target" ]]; then
+    info "unchanged: $target"
+    return 0
+  fi
+  record_path "$target"
+  local tmpdir
+  tmpdir=$(mktemp -d "$parent/.piper-link.XXXXXX") || die "cannot create temporary directory in $parent"
+  if ! ln -s -- "$link_target" "$tmpdir/link" || ! mv -fT -- "$tmpdir/link" "$target"; then
+    rm -rf -- "$tmpdir"
+    die "cannot install symlink $target"
+  fi
+  rmdir -- "$tmpdir" || die "cannot remove temporary directory $tmpdir"
+  info "installed: $target -> $link_target"
+}
+
 stage_plugin() {
   make_tracked_dir "$plugin_dir" 0755
-  put_file "$bundle/voicego-engine-piper" "$plugin_dir/voicego-engine-piper" 0755
+  put_file "$bundle/voicego-engine-piper" "$plugin_file" 0755
+  put_symlink "$plugin_link" "$plugin_link_target"
 }
 
 stage_libraries() {
@@ -1530,7 +1625,7 @@ stage_libraries() {
   make_tracked_dir "$plugin_lib_dir" 0755
   if ((${#bundle_libs[@]} == 0)); then
     shopt -s nullglob
-    bundle_libs=("$bundle"/lib/*.so)
+    bundle_libs=("$bundle"/lib/*)
     shopt -u nullglob
   fi
   for lib in "${bundle_libs[@]}"; do
@@ -1633,22 +1728,26 @@ stage_root_config() {
 
 verify_installed() {
   local engine_was_created=$1
-  python3 - "$plugin_dir" "$plugin_lib_dir" "$data_dir" "$engine_conf" "$engine_was_created" "$effective_models_dir" "$effective_voice" "$effective_lang" "${license_files[@]}" <<'PY'
+  python3 - "$plugin_dir" "$plugin_lib_dir" "$plugin_link" "$data_dir" "$engine_conf" "$engine_was_created" "$effective_models_dir" "$effective_voice" "$effective_lang" "$bundle/plugin.json" "${license_files[@]}" <<'PY'
+import hashlib
+import json
 import os
 import stat
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 plugin_dir = Path(sys.argv[1])
 plugin_lib_dir = Path(sys.argv[2])
-data_dir = Path(sys.argv[3])
-engine_conf = Path(sys.argv[4])
-engine_created = sys.argv[5] == "yes"
-models_path = sys.argv[6]
-voice = sys.argv[7]
-lang = sys.argv[8]
-license_sources = [Path(arg) for arg in sys.argv[9:]]
+plugin_link = Path(sys.argv[3])
+data_dir = Path(sys.argv[4])
+engine_conf = Path(sys.argv[5])
+engine_created = sys.argv[6] == "yes"
+models_path = sys.argv[7]
+voice = sys.argv[8]
+lang = sys.argv[9]
+manifest_path = Path(sys.argv[10])
+license_sources = [Path(arg) for arg in sys.argv[11:]]
 
 
 def fail(msg):
@@ -1688,16 +1787,89 @@ def check_dir(path, label, mode_required=None):
         fail(f"{label} {path} has mode {oct(stat.S_IMODE(st.st_mode))}, expected {oct(mode_required)}")
 
 
-check_file(plugin_dir / "voicego-engine-piper", mode_required=0o755, executable=True, nonempty=True)
+def check_digest(path, rel, meta):
+    try:
+        want_hash = meta["sha256"]
+        want_size = meta["size"]
+        want_mode = int(meta["mode"], 8)
+    except (KeyError, TypeError, ValueError):
+        fail(f"invalid manifest entry for {rel}")
+    st = path.lstat()
+    if st.st_size != want_size:
+        fail(f"installed size mismatch for {rel}: {st.st_size}, expected {want_size}")
+    if stat.S_IMODE(st.st_mode) != want_mode:
+        fail(f"installed mode mismatch for {rel}: {oct(stat.S_IMODE(st.st_mode))}, expected {oct(want_mode)}")
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        fail(f"cannot hash installed file {path}: {exc}")
+    if digest.hexdigest() != want_hash:
+        fail(f"installed digest mismatch for {rel}")
+
+
+try:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    fail(f"cannot read verified manifest {manifest_path}: {exc}")
+files_meta = manifest.get("files") if isinstance(manifest, dict) else None
+if not isinstance(files_meta, dict):
+    fail("verified manifest has no files mapping")
+
+bin_rel = "voicego-engine-piper"
+if bin_rel not in files_meta:
+    fail(f"manifest does not list {bin_rel}")
+check_file(plugin_dir / bin_rel, mode_required=0o755, executable=True, nonempty=True)
+check_digest(plugin_dir / bin_rel, bin_rel, files_meta[bin_rel])
 check_dir(plugin_dir, "plugin directory")
 check_dir(plugin_lib_dir, "plugin library directory")
-for name in ("libsherpa-onnx-c-api.so", "libsherpa-onnx-cxx-api.so", "libonnxruntime.so"):
-    check_file(plugin_lib_dir / name, mode_required=0o644, nonempty=True)
+lib_entries = {rel: meta for rel, meta in files_meta.items() if rel.startswith("lib/")}
+for required in ("libsherpa-onnx-c-api.so", "libsherpa-onnx-cxx-api.so", "libonnxruntime.so"):
+    if f"lib/{required}" not in lib_entries:
+        fail(f"manifest does not list lib/{required}")
+for rel, meta in sorted(lib_entries.items()):
+    parts = PurePosixPath(rel).parts
+    if len(parts) != 2 or parts[0] != "lib":
+        fail(f"unsupported bundled library path in manifest: {rel}")
+    installed_lib = plugin_lib_dir / parts[1]
+    check_file(installed_lib, mode_required=0o644, nonempty=True)
+    check_digest(installed_lib, rel, meta)
+for entry in sorted(plugin_lib_dir.iterdir()):
+    try:
+        st = entry.lstat()
+    except OSError as exc:
+        fail(f"cannot stat plugin library entry {entry}: {exc}")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        fail(f"unexpected non-regular entry in plugin library directory: {entry}")
+    if st.st_mode & 0o022:
+        fail(f"plugin library entry is group/world-writable: {entry}")
+
 if not license_sources:
     fail("no license files were part of the bundle")
 for src in license_sources:
     check_file(data_dir / src.name, mode_required=0o644, nonempty=True)
 check_dir(data_dir, "data directory")
+
+expected_link_target = f"{plugin_dir.name}/{bin_rel}"
+try:
+    link_st = plugin_link.lstat()
+except OSError as exc:
+    fail(f"cannot stat plugin activation symlink {plugin_link}: {exc}")
+if not stat.S_ISLNK(link_st.st_mode):
+    fail(f"plugin activation path is not a symlink: {plugin_link}")
+actual_link_target = os.readlink(plugin_link)
+if actual_link_target != expected_link_target:
+    fail(f"plugin activation symlink {plugin_link} points to {actual_link_target!r}, expected {expected_link_target!r}")
+check_dir(plugin_link.parent, "plugin root directory")
+try:
+    resolved_link = plugin_link.resolve(strict=True)
+    resolved_binary = (plugin_dir / bin_rel).resolve(strict=True)
+except OSError as exc:
+    fail(f"cannot resolve plugin activation symlink {plugin_link}: {exc}")
+if resolved_link != resolved_binary:
+    fail(f"plugin activation symlink {plugin_link} resolves to {resolved_link}, expected {resolved_binary}")
 
 try:
     resolved_plugin = plugin_dir.resolve(strict=True)
@@ -1728,7 +1900,7 @@ PY
 run_plugin_check() {
   local out rc=0
   if [[ -n $plugin_bin ]]; then
-    out=$(VOICEGO_PLUGIN_CONFIG="$engine_conf" timeout 120s "$plugin_bin" check "$plugin_dir/voicego-engine-piper" --config "$engine_conf" 2>&1) || rc=$?
+    out=$(VOICEGO_PLUGIN_CONFIG="$engine_conf" timeout 120s "$plugin_bin" check "$plugin_file" --config "$engine_conf" 2>&1) || rc=$?
     if [[ $rc -ne 0 ]]; then
       if [[ -n $out ]]; then printf '%s\n' "$out" | tail -n 5 >&2; fi
       die "voicego-plugin check failed (exit $rc)"
@@ -1737,7 +1909,7 @@ run_plugin_check() {
     return 0
   fi
   if [[ -n $repo_root ]] && command -v go >/dev/null 2>&1; then
-    out=$(cd -- "$repo_root" && VOICEGO_PLUGIN_CONFIG="$engine_conf" timeout 180s go run ./cmd/voicego-plugin check "$plugin_dir/voicego-engine-piper" --config "$engine_conf" 2>&1) || rc=$?
+    out=$(cd -- "$repo_root" && VOICEGO_PLUGIN_CONFIG="$engine_conf" timeout 180s go run ./cmd/voicego-plugin check "$plugin_file" --config "$engine_conf" 2>&1) || rc=$?
     if [[ $rc -ne 0 ]]; then
       if [[ -n $out ]]; then printf '%s\n' "$out" | tail -n 5 >&2; fi
       die "voicego-plugin check (go run) failed (exit $rc)"

@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""Local dry simulation for the plugin-catalog publish workflow.
+
+Validates workflow YAML and shell syntax, exercises the frozen legacy schema-1
+inventory helpers, and runs the workflow preflight/post-publish Python blocks
+against a synthetic 10-asset release state with an ephemeral fake ``gh``.  No
+network, signing key, or real release is touched.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+
+# Snapshot of the live plugin-catalog release legacy schema-1 assets.
+LIVE_FROZEN_LEGACY = {
+    "plugin-index.json": {
+        "size": 21880,
+        "sha256": "5623655bc0d4c1bb4c1092b3de61d8359a176dcd941f2915da5049e597bbbfb5",
+    },
+    "plugin-index.json.sig": {
+        "size": 140,
+        "sha256": "9bfcca7d465ca07a0570cb402161f063824edda60e25c4c9f9ca7a9feb8ed76e",
+    },
+    "espeak-1.0.0-linux-amd64.tar.gz": {
+        "size": 9768855,
+        "sha256": "99763b67cc7cccafe6c09205de563b715bdba304cb7e5882339cc708c6bbd610",
+    },
+    "espeak-1.0.0-linux-amd64.tar.gz.sha256": {
+        "size": 98,
+        "sha256": "6b80d3dc294d8227ec9a89b4b35a31484d97f437a945d7b0fcde2d79dae2003b",
+    },
+    "newfon-0.3.0-linux-amd64.tar.gz": {
+        "size": 10613773,
+        "sha256": "d17b494b50df763d82e6295c4c27cb6ed97bc7be60b3aeb5dda914bb83c6d125",
+    },
+    "newfon-0.3.0-linux-amd64.tar.gz.sha256": {
+        "size": 98,
+        "sha256": "76374d82318b11da56d5430393dc7717707d1a4138fd3172d48a73519d3f039f",
+    },
+    "piper-1.0.0-linux-amd64.tar.gz": {
+        "size": 19555573,
+        "sha256": "4687ab5802e016809615a197b761d9f4f8451052e9c751a8c4f327c8470e90be",
+    },
+    "piper-1.0.0-linux-amd64.tar.gz.sha256": {
+        "size": 97,
+        "sha256": "655df775185a6cf0e63d878127e4c492cf17da824a1b44979ef45a431d8aa66e",
+    },
+    "rhvoice-1.0.1-linux-amd64.tar.gz": {
+        "size": 9743050,
+        "sha256": "179b838596bcd3ced6326786d03618965b9a93f50471c03cdb3d78a384d86201",
+    },
+    "rhvoice-1.0.1-linux-amd64.tar.gz.sha256": {
+        "size": 99,
+        "sha256": "ed56e600b952bddee5511dbcdf8842f9b51dc5528f6fc77ea6f9e3fcee66d59f",
+    },
+}
+
+RELEASE_ID = 494053678
+V1_IDS = {
+    "plugin-index.json": 927582617,
+    "plugin-index.json.sig": 927582607,
+}
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_GH_STATE"])
+
+
+def load():
+    return json.loads(STATE.read_text(encoding="utf-8"))
+
+
+def save(state):
+    STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def die(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+args = sys.argv[1:]
+state = load()
+if args[:2] == ["api", "repos/Ravino/voicego/releases/tags/plugin-catalog"]:
+    print(json.dumps({
+        "id": state["release_id"],
+        "tag_name": "plugin-catalog",
+        "draft": False,
+        "prerelease": False,
+        "name": "voicego plugin catalog",
+    }))
+    raise SystemExit(0)
+if args[:1] == ["api"] and len(args) == 2 and "/releases/" in args[1] and "/assets?" in args[1]:
+    asset_path = args[1]
+    query = asset_path.split("?", 1)[1]
+    params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
+    page = int(params.get("page", "1"))
+    per_page = int(params.get("per_page", "100"))
+    start = (page - 1) * per_page
+    print(json.dumps(state["assets"][start:start + per_page]))
+    raise SystemExit(0)
+if args[:2] == ["release", "upload"]:
+    if len(args) < 3:
+        die("fake gh: release upload missing tag")
+    tag = args[2]
+    if tag != "plugin-catalog":
+        die(f"fake gh: unexpected tag {tag!r}")
+    clobber = False
+    files = []
+    idx = 3
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--repo":
+            idx += 2
+            continue
+        if arg == "--clobber":
+            clobber = True
+            idx += 1
+            continue
+        files.append(arg)
+        idx += 1
+    if not files:
+        die("fake gh: release upload has no files")
+    frozen = set(state["frozen_names"])
+    by_name = {asset["name"]: asset for asset in state["assets"]}
+    for file_arg in files:
+        path = Path(file_arg)
+        if not path.is_file():
+            die(f"fake gh: missing upload file {path}")
+        name = path.name
+        if name in frozen:
+            die(f"fake gh: refusing upload of frozen legacy asset {name}")
+        if name in by_name and not clobber:
+            die(f"fake gh: asset {name} already exists (use --clobber)")
+        entry = {
+            "id": state["next_id"],
+            "name": name,
+            "size": path.stat().st_size,
+            "digest": "sha256:" + sha256_file(path),
+            "updated_at": "2026-12-23T12:00:00Z",
+        }
+        state["next_id"] += 1
+        state["assets"] = [a for a in state["assets"] if a["name"] != name] + [entry]
+        by_name[name] = entry
+        state.setdefault("uploads", []).append({"name": name, "clobber": clobber})
+    save(state)
+    print(f"fake gh: uploaded {len(files)} asset(s)")
+    raise SystemExit(0)
+if args[:2] == ["release", "download"]:
+    die("fake gh: release download is not modeled; fixtures provide API digests")
+die(f"fake gh: unsupported command {args!r}")
+'''
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_bytes(path: Path, data: bytes) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return {"sha256": sha256_bytes(data), "size": len(data)}
+
+
+def extract_heredoc(run: str, occurrence: int = 0) -> str:
+    marker = "python3 -B - <<'PY'\n"
+    parts = run.split(marker)
+    if len(parts) <= occurrence + 1:
+        raise AssertionError("workflow run block has no python heredoc")
+    body = parts[occurrence + 1]
+    end = body.find("\nPY")
+    if end < 0:
+        raise AssertionError("workflow python heredoc is unterminated")
+    return body[:end] + "\n"
+
+
+def load_workflow():
+    import yaml
+
+    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
+        raise AssertionError("workflow YAML did not parse into jobs")
+    return data
+
+
+def find_step(workflow: dict, job: str, name: str) -> dict:
+    for step in workflow["jobs"][job].get("steps", []):
+        if step.get("name") == name:
+            return step
+    raise AssertionError(f"workflow step {name!r} not found in job {job!r}")
+
+
+def make_legacy_assets() -> list[dict]:
+    assets = []
+    next_id = 930000001
+    for index, (name, entry) in enumerate(LIVE_FROZEN_LEGACY.items()):
+        asset_id = V1_IDS.get(name, next_id)
+        if name not in V1_IDS:
+            next_id += 1
+        assets.append(
+            {
+                "id": asset_id,
+                "name": name,
+                "size": entry["size"],
+                "digest": "sha256:" + entry["sha256"],
+                "updated_at": "2026-12-23T11:19:25Z",
+            }
+        )
+    return assets
+
+
+def build_fixture(workspace: Path) -> dict:
+    scripts = workspace / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "build_plugin_catalog.py",
+        "plugin_catalog_legacy_release.py",
+        "plugin_catalog_common.py",
+        "plugin_catalog_metadata.py",
+    ):
+        shutil.copy2(SCRIPTS_DIR / name, scripts / name)
+
+    signed = workspace / "build" / "catalog-signed"
+    signed.mkdir(parents=True, exist_ok=True)
+    stage = workspace / "build" / "plugin-catalog-build"
+    data_stage = stage / "data-assets"
+    (data_stage / "rhvoice").mkdir(parents=True, exist_ok=True)
+    (data_stage / "espeak").mkdir(parents=True, exist_ok=True)
+
+    write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
+    write_bytes(signed / "plugin-index-v2.json.sig", b"fixture-signature-bytes\n")
+
+    engine_bundles = (
+        "espeak-1.0.1-linux-amd64.tar.gz",
+        "rhvoice-1.0.2-linux-amd64.tar.gz",
+        "newfon-0.4.0-linux-amd64.tar.gz",
+        "piper-1.1.0-linux-amd64.tar.gz",
+    )
+    for name in engine_bundles:
+        info = write_bytes(signed / name, f"fixture bundle {name}\n".encode("ascii"))
+        write_bytes(
+            signed / (name + ".sha256"),
+            f"{info['sha256']}  {name}\n".encode("ascii"),
+        )
+
+    rhvoice_entries = []
+    for asset_id in ("rhvoice-lang-ru", "rhvoice-voice-anna"):
+        archive = f"{asset_id}-1.0.0.tar.gz"
+        info = write_bytes(signed / archive, f"fixture data {archive}\n".encode("ascii"))
+        write_bytes(
+            signed / (archive + ".sha256"),
+            f"{info['sha256']}  {archive}\n".encode("ascii"),
+        )
+        rhvoice_entries.append(
+            {
+                "id": asset_id,
+                "asset_version": "1.0.0",
+                "archive": archive,
+                "sha256": info["sha256"],
+                "size": info["size"],
+            }
+        )
+    espeak_archive = "espeak-data-1.0.0.tar.gz"
+    espeak_info = write_bytes(
+        signed / espeak_archive, b"fixture espeak data archive\n"
+    )
+    write_bytes(
+        signed / (espeak_archive + ".sha256"),
+        f"{espeak_info['sha256']}  {espeak_archive}\n".encode("ascii"),
+    )
+    (data_stage / "rhvoice" / "rhvoice-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "rhvoice",
+                "recipe": "rhvoice-data-build-v1",
+                "assets": rhvoice_entries,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (data_stage / "espeak" / "espeak-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "espeak",
+                "recipe": "espeak-classic-data-build-v1",
+                "assets": [
+                    {
+                        "id": "espeak-data",
+                        "asset_version": "1.0.0",
+                        "archive": espeak_archive,
+                        "sha256": espeak_info["sha256"],
+                        "size": espeak_info["size"],
+                    }
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    lines = []
+    for path in sorted(signed.iterdir()):
+        if path.name == "SHA256SUMS":
+            continue
+        lines.append(f"{sha256_bytes(path.read_bytes())}  {path.name}\n")
+    (signed / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
+
+    fake_bin = workspace / "fakebin"
+    fake_bin.mkdir()
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(FAKE_GH, encoding="utf-8")
+    fake_gh.chmod(0o755)
+
+    state_path = workspace / "fake-release.json"
+    state = {
+        "release_id": RELEASE_ID,
+        "next_id": 950000001,
+        "frozen_names": sorted(LIVE_FROZEN_LEGACY),
+        "assets": make_legacy_assets(),
+        "uploads": [],
+    }
+    state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {
+        "workspace": workspace,
+        "signed": signed,
+        "state_path": state_path,
+        "env": {
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "FAKE_GH_STATE": str(state_path),
+            "CATALOG_RELEASE_TAG": "plugin-catalog",
+            "CATALOG_RELEASE_REPO": "Ravino/voicego",
+            "GH_REPO": "Ravino/voicego",
+            "GH_TOKEN": "fixture-token",
+        },
+    }
+
+
+def run_workflow_python(fixture: dict, script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-B", "-"],
+        input=script,
+        cwd=fixture["workspace"],
+        env=fixture["env"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def read_release(fixture: dict) -> dict:
+    return json.loads(fixture["state_path"].read_text(encoding="utf-8"))
+
+
+def write_release(fixture: dict, state: dict) -> None:
+    fixture["state_path"].write_text(
+        json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def expect_success(proc: subprocess.CompletedProcess, label: str, needle: str = "") -> None:
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"{label} failed (rc={proc.returncode}):\nstdout={proc.stdout[-2000:]}\n"
+            f"stderr={proc.stderr[-2000:]}"
+        )
+    if needle and needle not in proc.stdout:
+        raise AssertionError(f"{label} missing output {needle!r}: {proc.stdout!r}")
+
+
+def expect_failure(proc: subprocess.CompletedProcess, label: str, needle: str) -> None:
+    if proc.returncode == 0:
+        raise AssertionError(f"{label} unexpectedly succeeded: {proc.stdout!r}")
+    combined = proc.stdout + proc.stderr
+    if needle not in combined:
+        raise AssertionError(
+            f"{label} did not report {needle!r}:\nstdout={proc.stdout[-2000:]}\n"
+            f"stderr={proc.stderr[-2000:]}"
+        )
+
+
+def test_inventory_and_helper_fail_closed(tmp_root: Path) -> None:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import plugin_catalog_legacy_release as legacy
+
+    inventory = legacy.load_frozen_legacy_inventory()
+    if inventory != LIVE_FROZEN_LEGACY:
+        raise AssertionError("frozen legacy inventory differs from the 10-asset live snapshot")
+    if legacy.asset_fingerprint({"id": 1, "size": 2, "digest": "d", "updated_at": "t"}) != {
+        "id": 1,
+        "size": 2,
+        "digest": "d",
+        "updated_at": "t",
+    }:
+        raise AssertionError("asset_fingerprint mismatch")
+
+    missing = tmp_root / "missing-builder"
+    missing.mkdir()
+    shutil.copy2(
+        SCRIPTS_DIR / "plugin_catalog_legacy_release.py",
+        missing / "plugin_catalog_legacy_release.py",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import plugin_catalog_legacy_release as l; l.load_frozen_legacy_inventory()",
+            str(missing),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode == 0 or "missing frozen legacy inventory source" not in (
+        proc.stdout + proc.stderr
+    ):
+        raise AssertionError("helper did not fail closed when builder inventory is missing")
+    print("inventory/helper: 10 live entries loaded; missing-helper fails closed")
+
+
+def test_yaml_and_shell_syntax(workflow: dict, tmp_root: Path) -> None:
+    shell_dir = tmp_root / "shell-check"
+    shell_dir.mkdir()
+    count = 0
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            script_path = shell_dir / f"{count:03d}-{job_name}.sh"
+            script_path.write_text(run, encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-n", str(script_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise AssertionError(
+                    f"bash -n failed for {job_name}/{step.get('name')}: {proc.stderr}"
+                )
+            count += 1
+    if count == 0:
+        raise AssertionError("workflow has no run blocks checked")
+    print(f"yaml/shell: parsed {len(workflow['jobs'])} jobs; bash -n passed {count} run blocks")
+
+
+def test_protected_environment_order(workflow: dict) -> None:
+    job = workflow["jobs"]["sign-publish"]
+    if job.get("environment") != "plugin-catalog":
+        raise AssertionError("sign-publish protected environment changed")
+    if job.get("needs") != [
+        "verify-lock",
+        "build-native",
+        "build-data-and-catalog",
+        "smoke",
+    ]:
+        raise AssertionError("sign-publish needs changed")
+    names = [step.get("name") for step in job.get("steps", [])]
+    preflight = names.index("Preflight publish and verify signed inputs")
+    signing = names.index("Sign and publish verified catalog with builder --publish")
+    post = names.index("Post-verify published release")
+    if not (preflight < signing < post):
+        raise AssertionError("preflight/signing/post-verify order changed")
+    sign_step = job["steps"][signing]
+    secret = sign_step.get("env", {}).get("VOICEGO_PLUGIN_SIGNING_KEY_PEM")
+    if secret != "${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}":
+        raise AssertionError("signing secret wiring changed")
+    print("protected env: plugin-catalog environment and preflight->sign->post order unchanged")
+
+
+def test_first_schema2_publish(workflow: dict, tmp_root: Path) -> None:
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import plugin_catalog_legacy_release as legacy
+
+    verify_script = extract_heredoc(
+        find_step(workflow, "verify-lock", "Verify frozen schema-1 release fingerprints")["run"]
+    )
+    preflight_script = extract_heredoc(
+        find_step(workflow, "sign-publish", "Preflight publish and verify signed inputs")["run"]
+    )
+    post_builder_script = extract_heredoc(
+        find_step(
+            workflow,
+            "sign-publish",
+            "Sign and publish verified catalog with builder --publish",
+        )["run"]
+    )
+    post_verify_script = extract_heredoc(
+        find_step(workflow, "sign-publish", "Post-verify published release")["run"]
+    )
+
+    fixture = build_fixture(tmp_root / "main")
+    proc = run_workflow_python(fixture, verify_script)
+    expect_success(proc, "verify-lock frozen fingerprint step", "10 legacy assets")
+    if read_release(fixture)["uploads"]:
+        raise AssertionError("verify-lock step performed uploads")
+
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_success(proc, "first schema-2 publish preflight", "publish preflight passed")
+    state = json.loads(
+        (fixture["workspace"] / "build" / "publish-state.json").read_text(encoding="utf-8")
+    )
+    legacy_before = state.get("frozen_legacy_before")
+    if not isinstance(legacy_before, dict) or set(legacy_before) != set(LIVE_FROZEN_LEGACY):
+        raise AssertionError("preflight state did not fingerprint all 10 frozen legacy assets")
+    release_before = read_release(fixture)
+    by_name = {a["name"]: a for a in release_before["assets"]}
+    for name in LIVE_FROZEN_LEGACY:
+        expected_fp = legacy.asset_fingerprint(by_name[name], name)
+        if legacy_before[name] != expected_fp:
+            raise AssertionError(f"preflight recorded wrong fingerprint for {name}")
+    local_names = set(state["local"])
+    if local_names & set(LIVE_FROZEN_LEGACY):
+        raise AssertionError("preflight state includes frozen legacy names")
+    if "SHA256SUMS" not in local_names or "plugin-index-v2.json" not in local_names:
+        raise AssertionError("preflight state missing schema-2 catalog outputs")
+    if release_before["uploads"]:
+        raise AssertionError("preflight performed uploads")
+
+    # Model the builder --publish uploads (schema-2 outputs only, no clobber).
+    fake_gh = fixture["workspace"] / "fakebin" / "gh"
+    for name in sorted(local_names):
+        upload = subprocess.run(
+            [
+                str(fake_gh),
+                "release",
+                "upload",
+                "plugin-catalog",
+                "--repo",
+                "Ravino/voicego",
+                str(fixture["signed"] / name),
+            ],
+            env=fixture["env"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if upload.returncode != 0:
+            raise AssertionError(f"simulated builder upload failed for {name}: {upload.stderr}")
+    release_after_builder = read_release(fixture)
+    upload_names = {entry["name"] for entry in release_after_builder["uploads"]}
+    if not upload_names <= local_names:
+        raise AssertionError("simulated builder upload touched non-schema-2 assets")
+    if upload_names & set(LIVE_FROZEN_LEGACY):
+        raise AssertionError("simulated builder upload touched frozen legacy assets")
+
+    proc = run_workflow_python(fixture, post_builder_script)
+    expect_success(proc, "post-builder frozen legacy guard", "SHA256SUMS already present and identical")
+    if len(read_release(fixture)["uploads"]) != len(release_after_builder["uploads"]):
+        raise AssertionError("SHA256SUMS was re-uploaded when already identical")
+
+    proc = run_workflow_python(fixture, post_verify_script)
+    expect_success(proc, "post-verify published release", "10 legacy")
+    release_after = read_release(fixture)
+    after_by_name = {a["name"]: a for a in release_after["assets"]}
+    for name in LIVE_FROZEN_LEGACY:
+        if legacy.asset_fingerprint(after_by_name[name], name) != legacy_before[name]:
+            raise AssertionError(f"frozen legacy asset changed in simulation: {name}")
+    print(
+        "first schema-2 publish: verify-lock, preflight, post-builder guard and "
+        "post-verify passed against 10 frozen legacy assets"
+    )
+
+
+def test_negative_cases(workflow: dict, tmp_root: Path) -> None:
+    preflight_script = extract_heredoc(
+        find_step(workflow, "sign-publish", "Preflight publish and verify signed inputs")["run"]
+    )
+    post_verify_script = extract_heredoc(
+        find_step(workflow, "sign-publish", "Post-verify published release")["run"]
+    )
+
+    # Tampered frozen legacy size/digest on release.
+    fixture = build_fixture(tmp_root / "tampered-legacy")
+    state = read_release(fixture)
+    for asset in state["assets"]:
+        if asset["name"] == "rhvoice-1.0.1-linux-amd64.tar.gz":
+            asset["digest"] = "sha256:" + "0" * 64
+            break
+    write_release(fixture, state)
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_failure(proc, "tampered legacy preflight", "frozen inventory sha256")
+    if read_release(fixture)["uploads"]:
+        raise AssertionError("tampered legacy preflight performed uploads")
+
+    # Missing frozen legacy asset.
+    fixture = build_fixture(tmp_root / "missing-legacy")
+    state = read_release(fixture)
+    state["assets"] = [
+        a for a in state["assets"] if a["name"] != "newfon-0.3.0-linux-amd64.tar.gz"
+    ]
+    write_release(fixture, state)
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_failure(proc, "missing legacy preflight", "missing frozen legacy schema-1 asset")
+
+    # Local schema-2 output collides with a frozen legacy name.
+    fixture = build_fixture(tmp_root / "colliding-local")
+    signed = fixture["signed"]
+    collision = signed / "espeak-1.0.0-linux-amd64.tar.gz"
+    write_bytes(collision, b"colliding schema-2 bytes\n")
+    lines = []
+    for path in sorted(signed.iterdir()):
+        if path.name == "SHA256SUMS":
+            continue
+        lines.append(f"{sha256_bytes(path.read_bytes())}  {path.name}\n")
+    (signed / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_failure(proc, "legacy name collision preflight", "collides with frozen legacy")
+
+    # SHA256SUMS drops coverage of a schema-2 output.
+    fixture = build_fixture(tmp_root / "missing-coverage")
+    signed = fixture["signed"]
+    text = (signed / "SHA256SUMS").read_text(encoding="ascii")
+    kept = [line for line in text.splitlines() if not line.endswith("  plugin-index-v2.json")]
+    (signed / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="ascii")
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_failure(proc, "missing schema-2 coverage", "SHA256SUMS does not cover exactly")
+
+    # SHA256SUMS tries to include a frozen legacy asset.
+    fixture = build_fixture(tmp_root / "legacy-in-sums")
+    signed = fixture["signed"]
+    text = (signed / "SHA256SUMS").read_text(encoding="ascii")
+    legacy_line = (
+        f"{LIVE_FROZEN_LEGACY['plugin-index.json']['sha256']}  plugin-index.json\n"
+    )
+    (signed / "SHA256SUMS").write_text(text + legacy_line, encoding="ascii")
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_failure(proc, "legacy entry in SHA256SUMS", "SHA256SUMS references invalid file")
+
+    # Post-verify rejects a frozen legacy asset changed between preflight and post.
+    fixture = build_fixture(tmp_root / "post-tamper")
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_success(proc, "post-tamper preflight", "publish preflight passed")
+    state = json.loads(
+        (fixture["workspace"] / "build" / "publish-state.json").read_text(encoding="utf-8")
+    )
+    release = read_release(fixture)
+    by_name = {a["name"]: a for a in release["assets"]}
+    for name in state["local"]:
+        info = state["local"][name]
+        by_name[name] = {
+            "id": release["next_id"],
+            "name": name,
+            "size": info["size"],
+            "digest": "sha256:" + info["sha256"],
+            "updated_at": "2026-12-23T12:00:00Z",
+        }
+        release["next_id"] += 1
+    release["assets"] = list(by_name.values())
+    for asset in release["assets"]:
+        if asset["name"] == "plugin-index.json.sig":
+            asset["updated_at"] = "2026-12-23T12:30:00Z"
+            break
+    write_release(fixture, release)
+    proc = run_workflow_python(fixture, post_verify_script)
+    expect_failure(proc, "post-verify tampered legacy", "changed unexpectedly")
+
+    print("negative cases: tampered/missing legacy, collisions, coverage and post-tamper rejected")
+
+
+def main() -> int:
+    tmp_root = Path(
+        tempfile.mkdtemp(
+            prefix="voicego-catalog-workflow-sim-",
+            dir=os.environ.get("VOICEGO_TEST_TMP_ROOT") or None,
+        )
+    )
+    try:
+        workflow = load_workflow()
+        test_yaml_and_shell_syntax(workflow, tmp_root)
+        test_protected_environment_order(workflow)
+        test_inventory_and_helper_fail_closed(tmp_root)
+        test_first_schema2_publish(workflow, tmp_root)
+        test_negative_cases(workflow, tmp_root)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    print("plugin catalog publish workflow simulation passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

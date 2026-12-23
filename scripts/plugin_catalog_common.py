@@ -34,7 +34,7 @@ ENGINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTOCOL_MAJOR = 1
 PROTOCOL_MIN_MINOR = 0
-MIN_VOICEGO = "2.7.0"
+MIN_VOICEGO = "2.8.0"
 MANIFEST_SIG_DOMAIN = b"voicego-plugin-manifest-v1\n"
 INDEX_SIG_DOMAIN = b"voicego-plugin-index-v2\n"
 DEFAULT_URL_BASE = "https://github.com/Ravino/voicego/releases/download/plugin-catalog/"
@@ -1312,7 +1312,12 @@ ARTIFACT_ALLOWED_FIELDS = {
     "variant", "os", "arch", "url", "sha256", "size", "format",
     "host_requirements", "layout",
 }
-RELEASE_ASSET_ALLOWED_FIELDS = {"variant", "os", "arch", "url", "sha256", "size", "format"}
+RELEASE_ASSET_ALLOWED_FIELDS = {
+    "variant", "os", "arch", "url", "sha256", "size", "format", "host_requirements",
+}
+VERSION_PROVENANCE_FIELDS = (
+    "license", "license_url", "license_class", "source_url", "source_revision", "build_recipe",
+)
 
 
 def _validate_asset_component(value: Any, what: str) -> None:
@@ -1542,6 +1547,32 @@ def _validate_release_asset(asset: Any, label: str) -> None:
     size = asset.get("size")
     if not isinstance(size, int) or isinstance(size, bool) or size <= 0 or size > MAX_CATALOG_ASSET_SIZE:
         fail(f"{label} has invalid size {size!r}")
+    if "host_requirements" not in asset:
+        fail(f"{label} requires host_requirements")
+    hr = asset["host_requirements"]
+    validate_host_requirements(hr, label)
+    if hr.get("os") == "any" or hr.get("arch") == "any":
+        fail(f"{label} native bundle host_requirements must be native, not any")
+    if hr.get("os") != asset["os"] or hr.get("arch") != asset["arch"]:
+        fail(
+            f"{label} host_requirements os/arch {hr.get('os')}/{hr.get('arch')} "
+            f"!= asset {asset['os']}/{asset['arch']}"
+        )
+
+
+def _validate_version_provenance(ver: dict[str, Any], label: str) -> None:
+    present = [field for field in VERSION_PROVENANCE_FIELDS if field in ver]
+    if not present:
+        return
+    for field in present:
+        value = ver[field]
+        if not isinstance(value, str) or not value.strip():
+            fail(f"{label} {field} must be a non-empty string")
+    if "license_class" in ver and ver["license_class"] not in LICENSE_CLASSES:
+        fail(f"{label} license_class {ver['license_class']!r} must be free, nonfree or unknown")
+    for field in ("license_url", "source_url"):
+        if field in ver and not is_allowed_url(ver[field]):
+            fail(f"{label} {field} has unsupported URL {ver[field]!r}")
 
 
 def validate_catalog(catalog: Any) -> None:
@@ -1614,7 +1645,7 @@ def validate_catalog(catalog: Any) -> None:
                 fail(f"catalog plugin {engine!r} version {version!r} must be an object")
             allowed_version = {
                 "plugin_version", "engine_protocol", "min_voicego", "voices",
-                "config_schema", "assets",
+                "config_schema", "assets", *VERSION_PROVENANCE_FIELDS,
             }
             unknown = set(ver) - allowed_version
             if unknown:
@@ -1633,6 +1664,7 @@ def validate_catalog(catalog: Any) -> None:
                     fail(f"catalog {engine}@{version} engine_protocol.min_minor is invalid")
             if "min_voicego" in ver:
                 validate_semver(str(ver["min_voicego"]), f"catalog {engine}@{version} min_voicego")
+            _validate_version_provenance(ver, f"catalog {engine}@{version}")
             if "voices" in ver:
                 _validate_voices_section(ver["voices"], f"catalog {engine}@{version}")
             if "config_schema" in ver:

@@ -84,12 +84,48 @@ ESPEAK_PLUGIN_OUT  ?= $(CURDIR)/build/espeak-plugin-bundles
 ESPEAK_SIGNING_KEY ?=
 ESPEAK_KEY_ID      ?=
 ESPEAK_CATALOG_OUT ?=
+ESPEAK_DATA_MANIFEST ?=
 ESPEAK_URL_BASE    ?= https://github.com/Ravino/voicego/releases/download/plugin-catalog
 ESPEAK_W6_FLAGS    ?=
 RHVOICE_OUT      ?= $(CURDIR)/build/rhvoice-bundle
 RHVOICE_FLAGS    ?=
 PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
 PIPER_FLAGS      ?=
+
+# Native bundle release flow (v2.8): bundle targets build inside the
+# digest-pinned Debian 11 builder image and run the ELF audit via
+# scripts/build_native_bundles_container.sh. The container build uses
+# --network none, a scratch dir under build/native/ and only the staged input
+# directory. Set NATIVE_BUNDLE_MODE=local to keep the direct host builders
+# for development (host glibc/native libs; NOT the release baseline).
+# Per-engine *_INPUTS must point at the staged inputs:
+#   RHVOICE_INPUTS  directory containing RHVoice/ (staged source + submodules)
+#   ESPEAK_INPUTS   directory containing classic espeak src/Makefile
+#   PIPER_INPUTS    directory containing the sherpa-onnx/onnxruntime libs
+#   NEWFON_INPUTS   Newfon/Rulex checkout (defaults to NEWFON_SRC if set)
+# Optional *_SMOKE_DATA directories enable the unpacked-bundle handshake
+# smoke inside the container (espeak: parent of espeak-data; rhvoice: data
+# root; piper: models root). NATIVE_BUNDLE_FORCE=1 replaces existing outputs.
+NATIVE_BUNDLE_MODE       ?= container
+NATIVE_BUNDLE_RUNNER     ?= $(CURDIR)/scripts/build_native_bundles_container.sh
+NATIVE_BUNDLE_ARCH       ?= amd64
+NATIVE_BUNDLE_DISTRO     ?= debian11
+# Must match contrib/build/builder-images.lock (the runner validates it).
+NATIVE_BUNDLE_GO_VERSION ?= 1.26.12
+NATIVE_BUNDLE_REVISION   ?=
+NATIVE_BUNDLE_EPOCH      ?= 0
+NATIVE_BUNDLE_JOBS       ?= $(shell nproc 2>/dev/null || echo 4)
+NATIVE_BUNDLE_FORCE      ?= 0
+RHVOICE_INPUTS     ?=
+RHVOICE_SMOKE_DATA ?=
+RHVOICE_VERSION    ?=
+ESPEAK_INPUTS      ?=
+ESPEAK_SMOKE_DATA  ?=
+ESPEAK_VERSION     ?=
+PIPER_INPUTS       ?=
+PIPER_SMOKE_DATA   ?=
+PIPER_VERSION      ?=
+NEWFON_INPUTS      ?= $(NEWFON_SRC)
 
 # Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
 # that is removed on exit. The runtime test harnesses build stub plugins with
@@ -169,7 +205,27 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         newfon-bundle newfon-test newfon-install-test newfon-ci \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
-        piper-bundle piper-install-test
+        piper-bundle piper-install-test plugin-coexistence-test
+
+# Shared validation for the native bundle targets (container and local modes).
+define require_native_mode
+	@case "$(NATIVE_BUNDLE_MODE)" in \
+		container|local) ;; \
+		*) echo "FATAL: NATIVE_BUNDLE_MODE must be container or local: $(NATIVE_BUNDLE_MODE)" >&2; exit 2 ;; \
+	esac
+endef
+define require_container_input
+@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+	if [ -z "$(strip $(1))" ]; then \
+		echo "FATAL: $(2) is required for NATIVE_BUNDLE_MODE=container (set $(2)=DIR)" >&2; \
+		exit 2; \
+	fi; \
+	if [ ! -d "$(1)" ]; then \
+		echo "FATAL: $(2) is not a directory: $(1)" >&2; \
+		exit 2; \
+	fi; \
+fi
+endef
 
 all: build
 
@@ -439,19 +495,37 @@ plugin-contract:
 	    $(HERMETIC_RUN) "$(CURDIR)/scripts/plugin_contract_check.sh"
 
 ## newfon-bundle: optional native Linux Newfon/Rulex bundle (NOT in gate).
-## Runs cmd/voicego-engine-newfon/build.py: clones the pinned upstream
-## Newfon/Rulex/LMDB sources automatically unless NEWFON_SRC points at an
-## existing checkout, applies tracked patches, builds the locale, Rulex
-## library and Go plugin, runs native tests and writes the bundle to
-## NEWFON_OUT (must be absent/empty). Extra build.py flags go in NEWFON_FLAGS
-## (for example NEWFON_FLAGS=--race); NEWFON_WORK_DIR optionally reuses a
-## persistent build work directory. Requires network + native toolchain.
+## Default NATIVE_BUNDLE_MODE=container builds in the digest-pinned Debian 11
+## image via scripts/build_native_bundles_container.sh and audits the result;
+## NEWFON_INPUTS must point at a Newfon/Rulex checkout (defaults to NEWFON_SRC).
+## Set NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-newfon/build.py
+## directly on the host (development; clones the pinned upstream sources
+## unless NEWFON_SRC points at an existing checkout, applies tracked patches,
+## builds the locale, Rulex library and Go plugin, runs native tests and writes
+## the bundle to NEWFON_OUT, which must be absent/empty; extra build.py flags go
+## in NEWFON_FLAGS, NEWFON_WORK_DIR reuses a persistent work dir).
 newfon-bundle:
-	python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
-		--out "$(NEWFON_OUT)" \
-		$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
-		$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
-		$(NEWFON_FLAGS)
+	$(call require_native_mode)
+	$(call require_container_input,$(NEWFON_INPUTS),NEWFON_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine newfon \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(NEWFON_INPUTS)" \
+			--out "$(NEWFON_OUT)" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
+	else \
+		python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
+			--out "$(NEWFON_OUT)" \
+			$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
+			$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
+			$(NEWFON_FLAGS); \
+	fi
 
 ## newfon-test: optional native Newfon build + native/race tests via build.py
 ## into NEWFON_TEST_OUT (must be absent/empty). Same prerequisites as
@@ -485,43 +559,107 @@ newfon-ci:
 		bash "$(CURDIR)/scripts/newfon_ci.sh"
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
-## gate). Runs cmd/voicego-engine-espeak/build_bundle.py: builds the plugin
-## with the espeak_real tag against the host (or user-supplied) classic
-## espeak headers/libs and writes a manifest-verified bundle to ESPEAK_OUT
-## (must be absent/empty; pass ESPEAK_FLAGS=--force to replace). Extra builder
-## flags go in ESPEAK_FLAGS. Requires classic libespeak-dev and readelf.
+## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned
+## Debian 11 image (ESPEAK_INPUTS = staged classic espeak source) and emits
+## schema-2 bundle + host-requirements sidecar + ELF audit report + archive in
+## scripts/build_native_bundles_container.sh. Set NATIVE_BUNDLE_MODE=local to
+## run cmd/voicego-engine-espeak/build_bundle.py directly against host (or
+## user-supplied) classic espeak headers/libs (ESPEAK_FLAGS forwarded;
+## ESPEAK_OUT must be absent/empty unless --force is in ESPEAK_FLAGS).
 espeak-bundle:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" ]; then \
-		echo "FATAL: cmd/voicego-engine-espeak/build_bundle.py is missing" >&2; \
-		exit 2; \
+	$(call require_native_mode)
+	$(call require_container_input,$(ESPEAK_INPUTS),ESPEAK_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine espeak \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(ESPEAK_INPUTS)" \
+			--out "$(ESPEAK_OUT)" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(ESPEAK_SMOKE_DATA),--smoke-data "$(ESPEAK_SMOKE_DATA)") \
+			$(if $(ESPEAK_VERSION),--version "$(ESPEAK_VERSION)") \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
+	else \
+		if [ ! -f "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" ]; then \
+			echo "FATAL: cmd/voicego-engine-espeak/build_bundle.py is missing" >&2; \
+			exit 2; \
+		fi; \
+		python3 "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" \
+			--out "$(ESPEAK_OUT)" \
+			$(ESPEAK_FLAGS); \
 	fi
-	python3 "$(CURDIR)/cmd/voicego-engine-espeak/build_bundle.py" \
-		--out "$(ESPEAK_OUT)" \
-		$(ESPEAK_FLAGS)
 
 ## espeak-plugin-bundle: optional classic espeak signed W6 plugin bundle for
-## `voicego plugin install --file` / the plugin catalog (v2.7; NOT in gate).
-## Runs scripts/build_espeak_plugin_bundle.py, which invokes build_bundle.py in
-## a scratch dir under build/, emits a schema-1 plugin.json with the classic
-## config_schema, deterministic flat .tar.gz and .sha256. Signing is required:
-## ESPEAK_SIGNING_KEY is an external PKCS#8 PEM Ed25519 private key (never in
-## the repo) and ESPEAK_KEY_ID matches its trust-ring key_id. Local tests only:
-## ESPEAK_W6_FLAGS=--allow-unsigned. ESPEAK_CATALOG_OUT writes a signed catalog
-## fragment next to the bundle; extra wrapper flags (--force, --input-dir,
-## --go, --espeak-root, --include-dir, --lib-dir, --license) go in
-## ESPEAK_W6_FLAGS. Legacy espeak-bundle output is unchanged.
+## `voicego plugin install --file` / the plugin catalog (NOT in gate). Default
+## NATIVE_BUNDLE_MODE=container builds the audited schema-2 bundle in Debian 11
+## (ESPEAK_INPUTS = staged classic espeak source) and then runs
+## scripts/build_espeak_plugin_bundle.py --input-dir on it to sign plugin.json
+## and write the deterministic .tar.gz + .sha256 (+ sidecar/catalog fragment).
+## Set NATIVE_BUNDLE_MODE=local to keep the direct wrapper/build_bundle.py host
+## flow. Signing is required: ESPEAK_SIGNING_KEY is an external PKCS#8 PEM
+## Ed25519 private key (never in the repo) and ESPEAK_KEY_ID matches its
+## trust-ring key_id. Local tests only: ESPEAK_W6_FLAGS=--allow-unsigned.
+## ESPEAK_CATALOG_OUT writes a signed catalog fragment next to the bundle;
+## ESPEAK_DATA_MANIFEST points at the pinned espeak-data build manifest
+## (required when ESPEAK_CATALOG_OUT is set). ESPEAK_VERSION overrides the
+## plugin version in container mode.
 espeak-plugin-bundle:
-	@if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
-		echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
-		exit 2; \
+	$(call require_native_mode)
+	$(call require_container_input,$(ESPEAK_INPUTS),ESPEAK_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
+			echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
+			exit 2; \
+		fi; \
+		mkdir -p "$(CURDIR)/build/native" || exit 1; \
+		scratch="$$(mktemp -d "$(CURDIR)/build/native/espeak-plugin.XXXXXX")" || exit 1; \
+		cleanup() { rm -rf -- "$$scratch"; }; \
+		trap cleanup EXIT; \
+		trap 'cleanup; exit 130' INT; \
+		trap 'cleanup; exit 143' TERM; \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine espeak \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(ESPEAK_INPUTS)" \
+			--out "$$scratch/bundle" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(ESPEAK_SMOKE_DATA),--smoke-data "$(ESPEAK_SMOKE_DATA)") \
+			$(if $(ESPEAK_VERSION),--version "$(ESPEAK_VERSION)") \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") || exit 1; \
+		python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
+			--input-dir "$$scratch/bundle" \
+			--host-requirements "$$scratch/espeak.host-requirements.json" \
+			--out-dir "$(ESPEAK_PLUGIN_OUT)" \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
+			$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
+			$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
+			$(if $(ESPEAK_DATA_MANIFEST),--espeak-data-manifest "$(ESPEAK_DATA_MANIFEST)") \
+			--url-base "$(ESPEAK_URL_BASE)" \
+			$(ESPEAK_W6_FLAGS); \
+	else \
+		if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
+			echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
+			exit 2; \
+		fi; \
+		python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
+			--out-dir "$(ESPEAK_PLUGIN_OUT)" \
+			$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
+			$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
+			$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
+			$(if $(ESPEAK_DATA_MANIFEST),--espeak-data-manifest "$(ESPEAK_DATA_MANIFEST)") \
+			--url-base "$(ESPEAK_URL_BASE)" \
+			$(if $(ESPEAK_VERSION),--version "$(ESPEAK_VERSION)") \
+			$(ESPEAK_W6_FLAGS); \
 	fi
-	python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
-		--out-dir "$(ESPEAK_PLUGIN_OUT)" \
-		$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
-		$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
-		$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
-		--url-base "$(ESPEAK_URL_BASE)" \
-		$(ESPEAK_W6_FLAGS)
 
 ## espeak-install-test: optional classic espeak per-user installer tests
 ## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
@@ -540,19 +678,39 @@ espeak-install-test:
 	fi
 
 ## rhvoice-bundle: optional out-of-core RHVoice plugin bundle (NOT in gate).
-## Runs cmd/voicego-engine-rhvoice/build_bundle.py: builds the plugin with the
-## rhvoice_real tag against the host (or user-supplied) RHVoice headers/libs
-## and writes a manifest-verified bundle to RHVOICE_OUT (must be absent/empty;
-## pass RHVOICE_FLAGS=--force to replace). Extra builder flags go in
-## RHVOICE_FLAGS. Requires RHVoice development headers/libs and readelf.
+## Default NATIVE_BUNDLE_MODE=container builds RHVoice + plugin inside the
+## digest-pinned Debian 11 image (RHVOICE_INPUTS = staged RHVoice source with
+## submodules), bundles libRHVoice*/libstdc++/libgcc_s, audits ELF and writes
+## schema-2 bundle + sidecar/report/archive via the container runner. Set
+## NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-rhvoice/build_bundle.py
+## directly against host (or user-supplied) RHVoice headers/libs (RHVOICE_FLAGS
+## forwarded; RHVOICE_OUT must be absent/empty unless --force is passed).
 rhvoice-bundle:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" ]; then \
-		echo "FATAL: cmd/voicego-engine-rhvoice/build_bundle.py is missing" >&2; \
-		exit 2; \
+	$(call require_native_mode)
+	$(call require_container_input,$(RHVOICE_INPUTS),RHVOICE_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine rhvoice \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(RHVOICE_INPUTS)" \
+			--out "$(RHVOICE_OUT)" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(RHVOICE_SMOKE_DATA),--smoke-data "$(RHVOICE_SMOKE_DATA)") \
+			$(if $(RHVOICE_VERSION),--version "$(RHVOICE_VERSION)") \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
+	else \
+		if [ ! -f "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" ]; then \
+			echo "FATAL: cmd/voicego-engine-rhvoice/build_bundle.py is missing" >&2; \
+			exit 2; \
+		fi; \
+		python3 "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" \
+			--out "$(RHVOICE_OUT)" \
+			$(RHVOICE_FLAGS); \
 	fi
-	python3 "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" \
-		--out "$(RHVOICE_OUT)" \
-		$(RHVOICE_FLAGS)
 
 ## rhvoice-install-test: optional RHVoice per-user installer tests (scratch
 ## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
@@ -585,21 +743,42 @@ rhvoice-install-test:
 	fi
 
 ## piper-bundle: optional out-of-core piper/ONNX plugin bundle (NOT in gate).
-## Runs cmd/voicego-engine-piper/build_bundle.py (or build.py): builds the
-## plugin with the piper_real tag, bundles its sherpa-onnx/onnxruntime libs
-## and writes a manifest-verified bundle to PIPER_OUT (must be absent/empty;
-## pass PIPER_FLAGS=--force to replace). Extra flags go in PIPER_FLAGS.
+## Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned
+## Debian 11 image (PIPER_INPUTS = directory with sherpa-onnx/onnxruntime
+## libs), bundles those libs + libstdc++/libgcc_s, audits ELF and writes
+## schema-2 bundle + sidecar/report/archive via the container runner. Set
+## NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-piper/build_bundle.py
+## (or build.py) directly on the host (PIPER_FLAGS forwarded; PIPER_OUT must
+## be absent/empty unless --force is passed).
 piper-bundle:
-	@builder=""; \
-	for candidate in "$(CURDIR)/cmd/voicego-engine-piper/build_bundle.py" \
-	                 "$(CURDIR)/cmd/voicego-engine-piper/build.py"; do \
-		if [ -f "$$candidate" ]; then builder="$$candidate"; break; fi; \
-	done; \
-	if [ -z "$$builder" ]; then \
-		echo "FATAL: cmd/voicego-engine-piper/build_bundle.py (or build.py) is missing" >&2; \
-		exit 2; \
-	fi; \
-	python3 "$$builder" --out "$(PIPER_OUT)" $(PIPER_FLAGS)
+	$(call require_native_mode)
+	$(call require_container_input,$(PIPER_INPUTS),PIPER_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine piper \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(PIPER_INPUTS)" \
+			--out "$(PIPER_OUT)" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(PIPER_SMOKE_DATA),--smoke-data "$(PIPER_SMOKE_DATA)") \
+			$(if $(PIPER_VERSION),--version "$(PIPER_VERSION)") \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
+	else \
+		builder=""; \
+		for candidate in "$(CURDIR)/cmd/voicego-engine-piper/build_bundle.py" \
+		                 "$(CURDIR)/cmd/voicego-engine-piper/build.py"; do \
+			if [ -f "$$candidate" ]; then builder="$$candidate"; break; fi; \
+		done; \
+		if [ -z "$$builder" ]; then \
+			echo "FATAL: cmd/voicego-engine-piper/build_bundle.py (or build.py) is missing" >&2; \
+			exit 2; \
+		fi; \
+		python3 "$$builder" --out "$(PIPER_OUT)" $(PIPER_FLAGS); \
+	fi
 
 ## piper-install-test: optional piper per-user installer tests (scratch
 ## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
@@ -630,6 +809,20 @@ piper-install-test:
 			XDG_STATE_HOME="$$scratch/state" \
 			bash "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" --dry-run; \
 	fi
+
+## plugin-coexistence-test: cross-engine installer coexistence contract test
+## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
+## gate). Installs schema-2 classic espeak, RHVoice and Piper bundles with
+## differing bundled libstdc++/libgcc_s into one scratch tree in several
+## orders and verifies private libs, digests, activation symlinks and runtime
+## resolution.
+plugin-coexistence-test:
+	@if [ ! -f "$(CURDIR)/scripts/plugin_coexistence_test.sh" ]; then \
+		echo "FATAL: scripts/plugin_coexistence_test.sh is missing" >&2; \
+		exit 2; \
+	fi
+	@TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
+		bash "$(CURDIR)/scripts/plugin_coexistence_test.sh"
 
 ## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
 ## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt +

@@ -130,13 +130,23 @@ type InfoManifest struct {
 
 // InfoCatalogVersion is one catalog version rendered for info.
 type InfoCatalogVersion struct {
-	Version        string               `json:"version"`
-	Compatible     bool                 `json:"compatible"`
-	MinVoicego     string               `json:"min_voicego,omitempty"`
-	EngineProtocol *EngineProtocolRange `json:"engine_protocol,omitempty"`
-	Voices         json.RawMessage      `json:"voices,omitempty"`
-	ConfigSchema   json.RawMessage      `json:"config_schema,omitempty"`
-	Assets         []CatalogAsset       `json:"assets,omitempty"`
+	Version          string                       `json:"version"`
+	Compatible       bool                         `json:"compatible"`
+	MinVoicego       string                       `json:"min_voicego,omitempty"`
+	EngineProtocol   *EngineProtocolRange         `json:"engine_protocol,omitempty"`
+	Voices           json.RawMessage              `json:"voices,omitempty"`
+	ConfigSchema     json.RawMessage              `json:"config_schema,omitempty"`
+	Assets           []CatalogAsset               `json:"assets,omitempty"`
+	License          string                       `json:"license,omitempty"`
+	LicenseURL       string                       `json:"license_url,omitempty"`
+	LicenseClass     string                       `json:"license_class,omitempty"`
+	SourceURL        string                       `json:"source_url,omitempty"`
+	SourceRevision   string                       `json:"source_revision,omitempty"`
+	BuildRecipe      string                       `json:"build_recipe,omitempty"`
+	Size             int64                        `json:"size,omitempty"`
+	HostRequirements *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
+	Unmet            []hostcompat.Rejection       `json:"unmet,omitempty"`
+	Rejected         []hostcompat.Rejection       `json:"rejected,omitempty"`
 }
 
 // InfoCatalog is catalog metadata for one plugin.
@@ -155,32 +165,47 @@ type InfoCatalog struct {
 
 // PluginSummary is one plugin list entry.
 type PluginSummary struct {
-	Engine           string        `json:"engine"`
-	DisplayName      string        `json:"display_name,omitempty"`
-	Description      string        `json:"description,omitempty"`
-	Tags             []string      `json:"tags,omitempty"`
-	Installed        bool          `json:"installed"`
-	Managed          bool          `json:"managed"`
-	Configured       bool          `json:"configured"`
-	Status           string        `json:"status,omitempty"`
-	Broken           bool          `json:"broken,omitempty"`
-	BrokenReasons    []string      `json:"broken_reasons,omitempty"`
-	Pending          bool          `json:"pending,omitempty"`
-	Version          string        `json:"version,omitempty"`
-	ActiveVersion    string        `json:"active_version,omitempty"`
-	PreviousVersion  string        `json:"previous_version,omitempty"`
-	AvailableVersion string        `json:"available_version,omitempty"`
-	UpgradeAvailable bool          `json:"upgrade_available,omitempty"`
-	VersionDir       string        `json:"version_dir,omitempty"`
-	BinaryPath       string        `json:"binary_path,omitempty"`
-	SymlinkPath      string        `json:"symlink_path,omitempty"`
-	SymlinkTarget    string        `json:"symlink_target,omitempty"`
-	Signed           bool          `json:"signed,omitempty"`
-	KeyID            string        `json:"key_id,omitempty"`
-	Source           *LedgerSource `json:"source,omitempty"`
-	Config           *InfoConfig   `json:"config,omitempty"`
-	Warnings         []string      `json:"warnings,omitempty"`
-	RestartPending   bool          `json:"restart_pending,omitempty"`
+	Engine             string                       `json:"engine"`
+	DisplayName        string                       `json:"display_name,omitempty"`
+	Description        string                       `json:"description,omitempty"`
+	Tags               []string                     `json:"tags,omitempty"`
+	Installed          bool                         `json:"installed"`
+	Managed            bool                         `json:"managed"`
+	Configured         bool                         `json:"configured"`
+	Status             string                       `json:"status,omitempty"`
+	Broken             bool                         `json:"broken,omitempty"`
+	BrokenReasons      []string                     `json:"broken_reasons,omitempty"`
+	Pending            bool                         `json:"pending,omitempty"`
+	Version            string                       `json:"version,omitempty"`
+	ActiveVersion      string                       `json:"active_version,omitempty"`
+	PreviousVersion    string                       `json:"previous_version,omitempty"`
+	AvailableVersion   string                       `json:"available_version,omitempty"`
+	UpgradeAvailable   bool                         `json:"upgrade_available,omitempty"`
+	VersionDir         string                       `json:"version_dir,omitempty"`
+	BinaryPath         string                       `json:"binary_path,omitempty"`
+	SymlinkPath        string                       `json:"symlink_path,omitempty"`
+	SymlinkTarget      string                       `json:"symlink_target,omitempty"`
+	Signed             bool                         `json:"signed,omitempty"`
+	KeyID              string                       `json:"key_id,omitempty"`
+	Source             *LedgerSource                `json:"source,omitempty"`
+	Config             *InfoConfig                  `json:"config,omitempty"`
+	Warnings           []string                     `json:"warnings,omitempty"`
+	RestartPending     bool                         `json:"restart_pending,omitempty"`
+	License            string                       `json:"license,omitempty"`
+	LicenseURL         string                       `json:"license_url,omitempty"`
+	LicenseClass       string                       `json:"license_class,omitempty"`
+	SourceURL          string                       `json:"source_url,omitempty"`
+	SourceRevision     string                       `json:"source_revision,omitempty"`
+	BuildRecipe        string                       `json:"build_recipe,omitempty"`
+	Size               int64                        `json:"size,omitempty"`
+	HostRequirements   *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
+	Compatible         bool                         `json:"compatible"`
+	CompatibilityKnown bool                         `json:"compatibility_known"`
+	Unmet              []hostcompat.Rejection       `json:"unmet,omitempty"`
+	Rejected           []hostcompat.Rejection       `json:"rejected,omitempty"`
+	Voices             *ManifestVoices              `json:"voices,omitempty"`
+	Assets             []AssetView                  `json:"assets,omitempty"`
+	AssetCount         int                          `json:"asset_count"`
 }
 
 // ListResult is the result of `voicego plugin list`.
@@ -193,25 +218,46 @@ type ListResult struct {
 
 // ListOptions configures plugin list filtering.
 type ListOptions struct {
-	Installed bool `json:"installed,omitempty"`
-	Available bool `json:"available,omitempty"`
-	Offline   bool `json:"offline,omitempty"`
+	Installed  bool   `json:"installed,omitempty"`
+	Available  bool   `json:"available,omitempty"`
+	Offline    bool   `json:"offline,omitempty"`
+	Query      string `json:"query,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Language   string `json:"language,omitempty"`
+	Voice      string `json:"voice,omitempty"`
+	Compatible bool   `json:"compatible,omitempty"`
+	Assets     bool   `json:"assets,omitempty"`
 }
 
 // SearchEntry is one search result.
 type SearchEntry struct {
-	Engine           string   `json:"engine"`
-	DisplayName      string   `json:"display_name,omitempty"`
-	Description      string   `json:"description,omitempty"`
-	Tags             []string `json:"tags,omitempty"`
-	LatestVersion    string   `json:"latest_version,omitempty"`
-	Installed        bool     `json:"installed"`
-	Managed          bool     `json:"managed"`
-	Status           string   `json:"status,omitempty"`
-	InstalledVersion string   `json:"installed_version,omitempty"`
-	UpgradeAvailable bool     `json:"upgrade_available,omitempty"`
-	SourceRepo       string   `json:"source_repo,omitempty"`
-	PublisherKey     string   `json:"publisher_key,omitempty"`
+	Engine             string                       `json:"engine"`
+	DisplayName        string                       `json:"display_name,omitempty"`
+	Description        string                       `json:"description,omitempty"`
+	Tags               []string                     `json:"tags,omitempty"`
+	LatestVersion      string                       `json:"latest_version,omitempty"`
+	Installed          bool                         `json:"installed"`
+	Managed            bool                         `json:"managed"`
+	Status             string                       `json:"status,omitempty"`
+	InstalledVersion   string                       `json:"installed_version,omitempty"`
+	UpgradeAvailable   bool                         `json:"upgrade_available,omitempty"`
+	SourceRepo         string                       `json:"source_repo,omitempty"`
+	PublisherKey       string                       `json:"publisher_key,omitempty"`
+	License            string                       `json:"license,omitempty"`
+	LicenseURL         string                       `json:"license_url,omitempty"`
+	LicenseClass       string                       `json:"license_class,omitempty"`
+	SourceURL          string                       `json:"source_url,omitempty"`
+	SourceRevision     string                       `json:"source_revision,omitempty"`
+	BuildRecipe        string                       `json:"build_recipe,omitempty"`
+	Size               int64                        `json:"size,omitempty"`
+	HostRequirements   *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
+	Compatible         bool                         `json:"compatible"`
+	CompatibilityKnown bool                         `json:"compatibility_known"`
+	Unmet              []hostcompat.Rejection       `json:"unmet,omitempty"`
+	Rejected           []hostcompat.Rejection       `json:"rejected,omitempty"`
+	Voices             *ManifestVoices              `json:"voices,omitempty"`
+	Assets             []AssetView                  `json:"assets,omitempty"`
+	AssetCount         int                          `json:"asset_count"`
 }
 
 // SearchResult is the result of `voicego plugin search`.
@@ -224,50 +270,68 @@ type SearchResult struct {
 
 // SearchOptions configures search.
 type SearchOptions struct {
-	Query   string `json:"query,omitempty"`
-	Offline bool   `json:"offline,omitempty"`
+	Query      string `json:"query,omitempty"`
+	Offline    bool   `json:"offline,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Language   string `json:"language,omitempty"`
+	Voice      string `json:"voice,omitempty"`
+	Compatible bool   `json:"compatible,omitempty"`
+	Assets     bool   `json:"assets,omitempty"`
 }
 
 // InfoResult is the result of `voicego plugin info`.
 type InfoResult struct {
-	Query           string                         `json:"query,omitempty"`
-	Engine          string                         `json:"engine"`
-	DisplayName     string                         `json:"display_name,omitempty"`
-	Description     string                         `json:"description,omitempty"`
-	Publisher       string                         `json:"publisher,omitempty"`
-	Tags            []string                       `json:"tags,omitempty"`
-	Installed       bool                           `json:"installed"`
-	Managed         bool                           `json:"managed"`
-	Configured      bool                           `json:"configured"`
-	Status          string                         `json:"status,omitempty"`
-	Version         string                         `json:"version,omitempty"`
-	ActiveVersion   string                         `json:"active_version,omitempty"`
-	PreviousVersion string                         `json:"previous_version,omitempty"`
-	VersionDir      string                         `json:"version_dir,omitempty"`
-	BinaryPath      string                         `json:"binary_path,omitempty"`
-	SymlinkPath     string                         `json:"symlink_path,omitempty"`
-	SymlinkTarget   string                         `json:"symlink_target,omitempty"`
-	Signed          bool                           `json:"signed,omitempty"`
-	KeyID           string                         `json:"key_id,omitempty"`
-	Source          *LedgerSource                  `json:"source,omitempty"`
-	Manifest        *InfoManifest                  `json:"manifest,omitempty"`
-	Catalog         *InfoCatalog                   `json:"catalog,omitempty"`
-	Config          *InfoConfig                    `json:"config,omitempty"`
-	Voices          *ManifestVoices                `json:"voices,omitempty"`
-	ConfigSchema    *enginehost.PluginConfigSchema `json:"config_schema,omitempty"`
-	SchemaSummary   *SchemaSummary                 `json:"schema_summary,omitempty"`
-	Requirements    *RequirementReport             `json:"requirements,omitempty"`
-	Host            *hostcompat.HostProfile        `json:"host,omitempty"`
-	Assets          []AssetView                    `json:"assets,omitempty"`
-	Licenses        []LicenseInfo                  `json:"licenses,omitempty"`
-	Paths           *InfoPaths                     `json:"paths,omitempty"`
-	Ledger          *Ledger                        `json:"ledger,omitempty"`
-	Pending         bool                           `json:"pending,omitempty"`
-	Broken          bool                           `json:"broken,omitempty"`
-	BrokenReasons   []string                       `json:"broken_reasons,omitempty"`
-	Warnings        []string                       `json:"warnings,omitempty"`
-	Runtime         *RuntimeInfo                   `json:"runtime,omitempty"`
-	RestartPending  bool                           `json:"restart_pending,omitempty"`
+	Query              string                         `json:"query,omitempty"`
+	Engine             string                         `json:"engine"`
+	DisplayName        string                         `json:"display_name,omitempty"`
+	Description        string                         `json:"description,omitempty"`
+	Publisher          string                         `json:"publisher,omitempty"`
+	Tags               []string                       `json:"tags,omitempty"`
+	Installed          bool                           `json:"installed"`
+	Managed            bool                           `json:"managed"`
+	Configured         bool                           `json:"configured"`
+	Status             string                         `json:"status,omitempty"`
+	Version            string                         `json:"version,omitempty"`
+	ActiveVersion      string                         `json:"active_version,omitempty"`
+	PreviousVersion    string                         `json:"previous_version,omitempty"`
+	VersionDir         string                         `json:"version_dir,omitempty"`
+	BinaryPath         string                         `json:"binary_path,omitempty"`
+	SymlinkPath        string                         `json:"symlink_path,omitempty"`
+	SymlinkTarget      string                         `json:"symlink_target,omitempty"`
+	Signed             bool                           `json:"signed,omitempty"`
+	KeyID              string                         `json:"key_id,omitempty"`
+	Source             *LedgerSource                  `json:"source,omitempty"`
+	Manifest           *InfoManifest                  `json:"manifest,omitempty"`
+	Catalog            *InfoCatalog                   `json:"catalog,omitempty"`
+	Config             *InfoConfig                    `json:"config,omitempty"`
+	Voices             *ManifestVoices                `json:"voices,omitempty"`
+	ConfigSchema       *enginehost.PluginConfigSchema `json:"config_schema,omitempty"`
+	SchemaSummary      *SchemaSummary                 `json:"schema_summary,omitempty"`
+	Requirements       *RequirementReport             `json:"requirements,omitempty"`
+	Host               *hostcompat.HostProfile        `json:"host,omitempty"`
+	Assets             []AssetView                    `json:"assets,omitempty"`
+	Licenses           []LicenseInfo                  `json:"licenses,omitempty"`
+	Paths              *InfoPaths                     `json:"paths,omitempty"`
+	Ledger             *Ledger                        `json:"ledger,omitempty"`
+	Pending            bool                           `json:"pending,omitempty"`
+	Broken             bool                           `json:"broken,omitempty"`
+	BrokenReasons      []string                       `json:"broken_reasons,omitempty"`
+	Warnings           []string                       `json:"warnings,omitempty"`
+	Runtime            *RuntimeInfo                   `json:"runtime,omitempty"`
+	RestartPending     bool                           `json:"restart_pending,omitempty"`
+	License            string                         `json:"license,omitempty"`
+	LicenseURL         string                         `json:"license_url,omitempty"`
+	LicenseClass       string                         `json:"license_class,omitempty"`
+	SourceURL          string                         `json:"source_url,omitempty"`
+	SourceRevision     string                         `json:"source_revision,omitempty"`
+	BuildRecipe        string                         `json:"build_recipe,omitempty"`
+	Size               int64                          `json:"size,omitempty"`
+	HostRequirements   *hostcompat.HostRequirements   `json:"host_requirements,omitempty"`
+	Compatible         bool                           `json:"compatible"`
+	CompatibilityKnown bool                           `json:"compatibility_known"`
+	Unmet              []hostcompat.Rejection         `json:"unmet,omitempty"`
+	Rejected           []hostcompat.Rejection         `json:"rejected,omitempty"`
+	AssetCount         int                            `json:"asset_count"`
 }
 
 // InfoOptions configures info.
@@ -840,7 +904,17 @@ func (m *Manager) Search(ctx context.Context, opts SearchOptions) (*SearchResult
 			ledgers[name] = ledgerView{l: l, err: err}
 		}
 	}
-	for _, key := range idx.Catalog.Search(opts.Query) {
+	res.Plugins = []SearchEntry{}
+	host, hostErr := m.hostProfile()
+	if hostErr != nil {
+		return nil, hostErr
+	}
+	keys := make([]string, 0, len(idx.Catalog.Plugins))
+	for k := range idx.Catalog.Plugins {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		p := idx.Catalog.Plugins[key]
 		engine := p.Engine
 		if engine == "" {
@@ -866,15 +940,44 @@ func (m *Manager) Search(ctx context.Context, opts SearchOptions) (*SearchResult
 			Discovered: d, DiscoveredPresent: discovered, RootConfigured: rootConfigured,
 			Pending: journalEngine == engine,
 		})
-		latest := latestCatalogVersion(&p, m.Version)
-		res.Plugins = append(res.Plugins, SearchEntry{
+		var mf *Manifest
+		versionDir := ""
+		if cls.Installed {
+			mf, versionDir = m.viewManifest(engine, lv.l, d, discovered)
+		}
+		manifestVersion := ""
+		if mf != nil {
+			manifestVersion = mf.PluginVersion
+		}
+		// Include actual source/repo fallback for matching, then catalog fields.
+		meta := buildPluginViewMeta(m, host, idx, rootState, engine, key, &p, mf, manifestVersion, cls.Version, versionDir, cls.Installed)
+		sourceRepo := p.SourceRepo
+		if sourceRepo == "" && mf != nil && mf.Source != nil {
+			sourceRepo = mf.Source.URL
+		}
+		assets, ok := matchPluginMeta(opts, engine, p.DisplayName, p.Description, p.Tags, sourceRepo, p.PublisherKey, &meta)
+		if !ok {
+			continue
+		}
+		latest := meta.Version
+		if latest == "" {
+			latest = latestCatalogVersion(&p, m.Version)
+		}
+		entry := SearchEntry{
 			Engine: engine, DisplayName: p.DisplayName, Description: p.Description,
 			Tags: append([]string(nil), p.Tags...), LatestVersion: latest,
 			Installed: cls.Installed, Managed: cls.Managed, Status: cls.Status,
 			InstalledVersion: cls.Version,
 			UpgradeAvailable: upgradeAvailable(cls.Version, latest),
 			SourceRepo:       p.SourceRepo, PublisherKey: p.PublisherKey,
-		})
+			License: meta.License, LicenseURL: meta.LicenseURL, LicenseClass: meta.LicenseClass,
+			SourceURL: meta.SourceURL, SourceRevision: meta.SourceRevision, BuildRecipe: meta.BuildRecipe,
+			Size: meta.Size, HostRequirements: cloneHostRequirements(meta.HostRequirements),
+			Compatible: meta.Compatible, CompatibilityKnown: meta.CompatibilityKnown,
+			Unmet: meta.Unmet, Rejected: meta.Rejected,
+			Voices: meta.Voices, Assets: assets, AssetCount: len(assets),
+		}
+		res.Plugins = append(res.Plugins, entry)
 	}
 	sort.Slice(res.Plugins, func(i, j int) bool { return res.Plugins[i].Engine < res.Plugins[j].Engine })
 	return res, nil
@@ -903,6 +1006,46 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 		journalEngine = j.Engine
 	}
 
+	host, hostErr := m.hostProfile()
+	if hostErr != nil {
+		return nil, hostErr
+	}
+	var idx *IndexResult
+	var catErr error
+	if opts.Available {
+		idx, catErr = m.loadCatalogWithOffline(ctx, opts.Offline)
+		if catErr != nil {
+			if opts.Installed {
+				res.Warnings = append(res.Warnings, "catalog unavailable: "+catErr.Error())
+				idx = nil
+			} else {
+				return nil, catErr
+			}
+		} else {
+			res.Catalog = catalogStatusWithWarnings(idx)
+			res.Warnings = append(res.Warnings, idx.Warnings...)
+		}
+	} else {
+		// Best-effort silent enrichment for installed entries.
+		idx, _ = m.loadCatalogWithOffline(ctx, opts.Offline)
+	}
+	metas := map[string]pluginViewMeta{}
+	metaFor := func(engine, key string, p *CatalogPlugin, mf *Manifest, manifestVersion, installedVersion, versionDir string, installed bool) pluginViewMeta {
+		if p == nil && idx != nil && idx.Catalog != nil {
+			if k, cp, ok := findCatalogPluginLoose(idx.Catalog, engine, key); ok {
+				if key == "" {
+					key = k
+				}
+				p = cp
+			}
+		}
+		if key == "" {
+			key = engine
+		}
+		meta := buildPluginViewMeta(m, host, idx, rootState, engine, key, p, mf, manifestVersion, installedVersion, versionDir, installed)
+		metas[engine] = meta
+		return meta
+	}
 	byEngine := map[string]*PluginSummary{}
 	order := []string{}
 	add := func(s *PluginSummary) *PluginSummary {
@@ -991,6 +1134,16 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 			}
 		}
 		summary.RestartPending = rt != nil && rt.RestartPending
+		mf := ins.Manifest
+		if mf == nil && summary.VersionDir != "" {
+			mf, _ = m.viewManifest(name, l, enginehost.Discovered{}, false)
+		}
+		manifestVersion := l.Active
+		if mf != nil && mf.PluginVersion != "" {
+			manifestVersion = mf.PluginVersion
+		}
+		meta := metaFor(name, "", nil, mf, manifestVersion, summary.Version, summary.VersionDir, summary.Installed)
+		applySummaryMeta(summary, meta, meta.Assets)
 		add(summary)
 	}
 
@@ -1025,7 +1178,9 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 		}
 		summary.Config = readDropInState(m, name, nil, rootState)
 		summary.Configured = summary.Config.RootEntry || summary.Config.DropInExists
+		var mf *Manifest
 		if ins := m.inspectUnmanagedManifest(name, d, false); ins != nil && ins.Manifest != nil {
+			mf = ins.Manifest
 			summary.DisplayName = ins.Manifest.DisplayName
 			summary.Description = ins.Manifest.Description
 			summary.Tags = append([]string(nil), ins.Manifest.Tags...)
@@ -1033,6 +1188,12 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 				summary.Version = ins.Manifest.PluginVersion
 			}
 		}
+		manifestVersion := ""
+		if mf != nil {
+			manifestVersion = mf.PluginVersion
+		}
+		meta := metaFor(name, "", nil, mf, manifestVersion, summary.Version, summary.VersionDir, summary.Installed)
+		applySummaryMeta(summary, meta, meta.Assets)
 		summary.RestartPending = rt != nil && rt.RestartPending
 		add(summary)
 	}
@@ -1057,69 +1218,103 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (*ListResult, erro
 		}
 		summary.Config = readDropInState(m, name, nil, rootState)
 		summary.Configured = true
+		meta := metaFor(name, "", nil, nil, "", summary.Version, "", false)
+		applySummaryMeta(summary, meta, meta.Assets)
 		summary.RestartPending = rt != nil && rt.RestartPending
 		add(summary)
 	}
 
-	// Catalog entries when --available is requested.
-	if opts.Available {
-		idx, cerr := m.loadCatalogWithOffline(ctx, opts.Offline)
-		if cerr != nil {
-			if opts.Installed {
-				res.Warnings = append(res.Warnings, "catalog unavailable: "+cerr.Error())
-			} else {
-				return nil, cerr
+	// Catalog entries when --available is requested, plus catalog metadata
+	// enrichment for existing entries.
+	if idx != nil && idx.Catalog != nil {
+		keys := make([]string, 0, len(idx.Catalog.Plugins))
+		for k := range idx.Catalog.Plugins {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			p := idx.Catalog.Plugins[key]
+			engine := p.Engine
+			if engine == "" {
+				engine = key
 			}
-		} else {
-			res.Catalog = catalogStatusWithWarnings(idx)
-			res.Warnings = append(res.Warnings, idx.Warnings...)
-			keys := make([]string, 0, len(idx.Catalog.Plugins))
-			for k := range idx.Catalog.Plugins {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, key := range keys {
-				p := idx.Catalog.Plugins[key]
-				engine := p.Engine
-				if engine == "" {
-					engine = key
+			summary, exists := byEngine[engine]
+			if !exists {
+				if !opts.Available {
+					continue
 				}
-				summary, exists := byEngine[engine]
-				if !exists {
-					cls := m.classifyInstalled(installClassInput{Engine: engine})
-					summary = &PluginSummary{
-						Engine: engine, Installed: cls.Installed,
-						Managed: cls.Managed, Status: cls.Status,
+				cls := m.classifyInstalled(installClassInput{Engine: engine})
+				summary = &PluginSummary{
+					Engine: engine, Installed: cls.Installed,
+					Managed: cls.Managed, Status: cls.Status,
+				}
+				add(summary)
+			}
+			if summary.DisplayName == "" {
+				summary.DisplayName = p.DisplayName
+			}
+			if summary.Description == "" {
+				summary.Description = p.Description
+			}
+			if len(summary.Tags) == 0 {
+				summary.Tags = append([]string(nil), p.Tags...)
+			}
+			meta, haveMeta := metas[engine]
+			if !haveMeta {
+				var mf *Manifest
+				manifestVersion := ""
+				versionDir := summary.VersionDir
+				if summary.Installed {
+					if l, ok, lerr := LoadLedger(m.Paths, engine); lerr == nil && ok {
+						mf, versionDir = m.viewManifest(engine, l, enginehost.Discovered{}, false)
+						manifestVersion = l.Active
 					}
-					add(summary)
 				}
-				if summary.DisplayName == "" {
-					summary.DisplayName = p.DisplayName
-				}
-				if summary.Description == "" {
-					summary.Description = p.Description
-				}
-				if len(summary.Tags) == 0 {
-					summary.Tags = append([]string(nil), p.Tags...)
-				}
-				summary.AvailableVersion = latestCatalogVersion(&p, m.Version)
-				summary.UpgradeAvailable = upgradeAvailable(summary.ActiveVersion, summary.AvailableVersion)
-				summary.RestartPending = rt != nil && rt.RestartPending
+				meta = metaFor(engine, key, &p, mf, manifestVersion, summary.Version, versionDir, summary.Installed)
 			}
+			if opts.Available && meta.Version != "" {
+				summary.AvailableVersion = meta.Version
+				summary.UpgradeAvailable = upgradeAvailable(summary.ActiveVersion, summary.AvailableVersion)
+			}
+			summary.RestartPending = rt != nil && rt.RestartPending
 		}
 	}
 
 	sort.Strings(order)
 	seen := map[string]bool{}
+	filterOpts := listOptionsAsSearch(opts)
+	res.Plugins = []PluginSummary{}
 	for _, engine := range order {
 		if seen[engine] {
 			continue
 		}
 		seen[engine] = true
-		res.Plugins = append(res.Plugins, *byEngine[engine])
-	}
-	if res.Plugins == nil {
-		res.Plugins = []PluginSummary{}
+		summary := *byEngine[engine]
+		meta, ok := metas[engine]
+		if !ok {
+			meta = metaFor(summary.Engine, "", nil, nil, "", summary.Version, summary.VersionDir, summary.Installed)
+		}
+		sourceRepo := ""
+		publisher := summary.KeyID
+		if summary.Source != nil {
+			sourceRepo = summary.Source.Repo
+		}
+		if idx != nil && idx.Catalog != nil {
+			if _, p, found := findCatalogPluginLoose(idx.Catalog, summary.Engine); found && p != nil {
+				if p.SourceRepo != "" {
+					sourceRepo = p.SourceRepo
+				}
+				if p.PublisherKey != "" {
+					publisher = p.PublisherKey
+				}
+			}
+		}
+		assets, matched := matchPluginMeta(filterOpts, summary.Engine, summary.DisplayName, summary.Description, summary.Tags, sourceRepo, publisher, &meta)
+		if !matched {
+			continue
+		}
+		applySummaryMeta(&summary, meta, assets)
+		res.Plugins = append(res.Plugins, summary)
 	}
 	return res, nil
 }
@@ -1189,7 +1384,7 @@ func findCatalogPluginLoose(c *Catalog, names ...string) (string, *CatalogPlugin
 	return "", nil, false
 }
 
-func buildInfoCatalog(idx *IndexResult, key string, p *CatalogPlugin, host string) *InfoCatalog {
+func buildInfoCatalog(m *Manager, idx *IndexResult, key string, p *CatalogPlugin, host hostcompat.HostProfile) *InfoCatalog {
 	if idx == nil || p == nil {
 		return nil
 	}
@@ -1198,31 +1393,38 @@ func buildInfoCatalog(idx *IndexResult, key string, p *CatalogPlugin, host strin
 		SignedKeyID: idx.SignedKeyID, Unsigned: idx.Unsigned,
 		PublisherKey: p.PublisherKey, SourceRepo: p.SourceRepo,
 	}
-	vers := make([]string, 0, len(p.Versions))
-	for v := range p.Versions {
-		vers = append(vers, v)
+	vers := sortedCatalogVersions(p)
+	hostVersion := ""
+	if m != nil {
+		hostVersion = m.Version
 	}
-	sort.Slice(vers, func(i, j int) bool {
-		pi, ei := ParseSemVer(vers[i])
-		pj, ej := ParseSemVer(vers[j])
-		if ei == nil && ej == nil {
-			if c := CompareSemVer(pi, pj); c != 0 {
-				return c > 0
-			}
-		}
-		return vers[i] > vers[j]
-	})
 	for _, vstr := range vers {
 		cv := p.Versions[vstr]
+		va := versionAssetView(host, key, vstr, &cv, p.DisplayName, p.Description)
+		policyUnmet := versionPolicyUnmet(&cv, hostVersion)
+		compat := VersionCompatible(&cv, hostVersion) && va.Compatible
+		unmet := append([]hostcompat.Rejection(nil), va.Unmet...)
+		rejected := append([]hostcompat.Rejection(nil), va.Rejected...)
+		if len(policyUnmet) > 0 {
+			pr := hostcompat.Rejection{Variant: "policy", Order: len(cv.Assets) + 1, Unmet: policyUnmet}
+			unmet = append(unmet, pr)
+			rejected = append(rejected, pr)
+		}
 		ic.Versions = append(ic.Versions, InfoCatalogVersion{
-			Version: vstr, Compatible: VersionCompatible(&cv, host),
+			Version: vstr, Compatible: compat,
 			MinVoicego: cv.MinVoicego, EngineProtocol: cv.EngineProtocol,
 			Voices: cv.Voices, ConfigSchema: cv.ConfigSchema,
-			Assets: append([]CatalogAsset(nil), cv.Assets...),
+			Assets:  append([]CatalogAsset(nil), cv.Assets...),
+			License: cv.License, LicenseURL: cv.LicenseURL, LicenseClass: cv.LicenseClass,
+			SourceURL: cv.SourceURL, SourceRevision: cv.SourceRevision, BuildRecipe: cv.BuildRecipe,
+			Size: va.Size, HostRequirements: cloneHostRequirements(va.HostRequirements),
+			Unmet: unmet, Rejected: rejected,
 		})
 	}
-	if ic.LatestCompatible = latestCatalogVersion(p, host); ic.LatestCompatible != "" {
-		cp := p.Versions[ic.LatestCompatible]
+	vstr, cv, va := selectPluginVersionForView(m, host, key, p)
+	if cv != nil && va.Compatible && VersionCompatible(cv, hostVersion) {
+		ic.LatestCompatible = vstr
+		cp := *cv
 		ic.Selected = &cp
 	}
 	return ic
@@ -1330,10 +1532,13 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 	}
 
 	res.Engine = engine
-	if cp != nil && res.Catalog == nil && idx != nil {
-		res.Catalog = buildInfoCatalog(idx, key, cp, m.Version)
-	} else if idx != nil && cp != nil {
-		res.Catalog = buildInfoCatalog(idx, key, cp, m.Version)
+	host, hostErr := m.hostProfile()
+	if hostErr != nil {
+		res.Warnings = append(res.Warnings, "host profile: "+hostErr.Error())
+	}
+	res.Host = &host
+	if cp != nil && idx != nil {
+		res.Catalog = buildInfoCatalog(m, idx, key, cp, host)
 	}
 	if cp != nil {
 		res.DisplayName, res.Description = cp.DisplayName, cp.Description
@@ -1466,6 +1671,22 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 		res.Warnings = append(res.Warnings, ins.Warnings...)
 		res.BrokenReasons = append(res.BrokenReasons, ins.BrokenReasons...)
 	}
+	var assetMF *Manifest
+	if ins != nil {
+		assetMF = ins.Manifest
+	}
+	pluginVer := res.Version
+	if res.Manifest != nil && res.Manifest.PluginVersion != "" {
+		pluginVer = res.Manifest.PluginVersion
+	}
+	metaKey := key
+	if metaKey == "" {
+		metaKey = engine
+	}
+	meta := buildPluginViewMeta(m, host, idx, rootState, engine, metaKey, cp, assetMF, pluginVer, res.Version, manifestDir, res.Installed)
+	if res.Voices == nil {
+		res.Voices = meta.Voices
+	}
 	if res.Voices == nil && res.Catalog != nil && res.Catalog.Selected != nil && len(res.Catalog.Selected.Voices) > 0 {
 		var v ManifestVoices
 		if json.Unmarshal(res.Catalog.Selected.Voices, &v) == nil {
@@ -1492,23 +1713,16 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			res.Status = LedgerStatusBroken
 		}
 	}
-	var assetMF *Manifest
-	if ins != nil {
-		assetMF = ins.Manifest
-	}
-	pluginVer := res.Version
-	if res.Manifest != nil && res.Manifest.PluginVersion != "" {
-		pluginVer = res.Manifest.PluginVersion
-	}
-	if assetMF != nil && assetMF.SchemaVersion >= 2 && assetMF.Assets != nil {
-		if host, views, aerr := m.infoAssetViews(engine, idx, assetMF, pluginVer); aerr != nil {
-			res.Warnings = append(res.Warnings, "assets: "+aerr.Error())
-		} else {
-			h := host
-			res.Host = &h
-			res.Assets = views
-		}
-	}
+	res.License, res.LicenseURL, res.LicenseClass = meta.License, meta.LicenseURL, meta.LicenseClass
+	res.SourceURL, res.SourceRevision, res.BuildRecipe = meta.SourceURL, meta.SourceRevision, meta.BuildRecipe
+	res.Size = meta.Size
+	res.HostRequirements = cloneHostRequirements(meta.HostRequirements)
+	res.Compatible = meta.Compatible
+	res.CompatibilityKnown = meta.CompatibilityKnown
+	res.Unmet = meta.Unmet
+	res.Rejected = meta.Rejected
+	res.Assets = meta.Assets
+	res.AssetCount = len(meta.Assets)
 	res.Ledger = l
 	res.Paths = &InfoPaths{
 		PluginsRoot: m.pluginsRoot(), VersionDir: res.VersionDir, Binary: res.BinaryPath,

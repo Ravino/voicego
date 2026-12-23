@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "contract": "voicego-plugin-smoke-images-v1",
+  "arch": "amd64",
+  "os": "linux",
+  "source": "contrib/build/smoke/Dockerfile.smoke",
+  "images": [
+    {
+      "id": "debian-10",
+      "image": "debian:10-slim",
+      "digest": "sha256:32220ea48be72979c9f0810d69f3de9145c9584c2ee966c6ec26edbcf4640c0b",
+      "glibc": "2.28",
+      "role": "negative",
+      "expect": "reject-unmet-glibc"
+    },
+    {
+      "id": "debian-11",
+      "image": "debian:11-slim",
+      "digest": "sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba",
+      "glibc": "2.31",
+      "role": "positive"
+    },
+    {
+      "id": "debian-12",
+      "image": "debian:12-slim",
+      "digest": "sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+      "glibc": "2.36",
+      "role": "positive"
+    },
+    {
+      "id": "debian-13",
+      "image": "debian:13-slim",
+      "digest": "sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea",
+      "glibc": "2.41",
+      "role": "positive"
+    },
+    {
+      "id": "ubuntu-20-04",
+      "image": "ubuntu:20.04",
+      "digest": "sha256:c664f8f86ed5a386b0a340d981b8f81714e21a8b9c73f658c4bea56aa179d54a",
+      "glibc": "2.31",
+      "role": "positive"
+    },
+    {
+      "id": "ubuntu-22-04",
+      "image": "ubuntu:22.04",
+      "digest": "sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591",
+      "glibc": "2.35",
+      "role": "positive"
+    },
+    {
+      "id": "ubuntu-24-04",
+      "image": "ubuntu:24.04",
+      "digest": "sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a",
+      "glibc": "2.39",
+      "role": "positive"
+    },
+    {
+      "id": "mint-21",
+      "image": "linuxmintd/mint21-amd64",
+      "digest": "sha256:374ac3b6535d0568db5717f930ed6a8ee76b0f919d4a45d9093ccbfc13335384",
+      "glibc": "2.35",
+      "role": "positive"
+    },
+    {
+      "id": "mint-22",
+      "image": "linuxmintd/mint22-amd64",
+      "digest": "sha256:34ff53d1dca48a73486c3051425306421278225ae02b6d5066a3c940183cae1f",
+      "glibc": "2.39",
+      "role": "positive"
+    },
+    {
+      "id": "arch",
+      "image": "archlinux:latest",
+      "digest": "sha256:4d20337386fe97f8da4f9815250ea19adbb813db31a8e2cf47d9c8dceefd6c7b",
+      "glibc": "rolling",
+      "role": "positive"
+    }
+  ]
+}

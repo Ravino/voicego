@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -27,10 +28,26 @@ import plugin_catalog_metadata as metadata  # noqa: E402
 
 
 def _files(engine: str) -> dict[str, dict[str, object]]:
-    return {
+    files: dict[str, dict[str, object]] = {
         f"voicego-engine-{engine}": {"sha256": "1" * 64, "size": 1, "mode": "0755"},
         f"{engine}.example.toml": {"sha256": "2" * 64, "size": 1, "mode": "0644"},
         "LICENSE.txt": {"sha256": "3" * 64, "size": 1, "mode": "0644"},
+    }
+    if engine == "rhvoice":
+        files["lib/libRHVoice.so.5"] = {"sha256": "4" * 64, "size": 1, "mode": "0644"}
+    if engine == "espeak":
+        files["lib/libespeak.so.1"] = {"sha256": "5" * 64, "size": 1, "mode": "0644"}
+    return files
+
+
+def _host_requirements() -> dict[str, object]:
+    return {
+        "os": "linux",
+        "arch": "amd64",
+        "libc": {"type": "glibc", "min_version": "2.31"},
+        "glibcxx_max": "3.4.30",
+        "kernel_min": "5.10",
+        "bundled_libs": ["libstdc++.so.6"],
     }
 
 
@@ -61,6 +78,7 @@ def _result(
         "sha256": digest,
         "size": bundle_path.stat().st_size,
         "catalog_tags": list(metadata.ENGINE_META[engine]["catalog_tags"]),
+        "host_requirements": _host_requirements(),
     }
     if data_artifacts is not None:
         result["data_artifacts"] = data_artifacts
@@ -71,10 +89,11 @@ def _catalog_for(
     engine: str,
     specifications: dict[str, dict[str, object]],
     *,
+    version: str = "1.0.0",
     url_base: str = "https://example.com/plugin-catalog",
 ) -> dict[str, object]:
     return builder.build_catalog_doc(
-        [_result(engine, data_artifacts=specifications)],
+        [_result(engine, version=version, data_artifacts=specifications)],
         arch="amd64",
         url_base=url_base,
         signer=None,
@@ -218,7 +237,7 @@ def _publish_fixture(root: Path) -> tuple[list[Path], str]:
     """Create a valid signed schema-2 catalog file set plus SHA256SUMS."""
     manifest_path, _, _ = _write_data_fixture(root, "espeak")
     specs = builder.load_data_manifest(manifest_path, "espeak")
-    catalog = _catalog_for("espeak", specs)
+    catalog = _catalog_for("espeak", specs, version="1.0.1")
     common.validate_catalog(catalog)
     index_bytes = common.canonical_json(catalog)
     sig_bytes = json.dumps(
@@ -229,9 +248,9 @@ def _publish_fixture(root: Path) -> tuple[list[Path], str]:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")
-    archive = root / "espeak-1.0.0-linux-amd64.tar.gz"
+    archive = root / "espeak-1.0.1-linux-amd64.tar.gz"
     archive.write_bytes(b"bundle-archive-bytes")
-    sidecar = root / "espeak-1.0.0-linux-amd64.tar.gz.sha256"
+    sidecar = root / "espeak-1.0.1-linux-amd64.tar.gz.sha256"
     sidecar.write_text(
         f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n",
         encoding="ascii",
@@ -263,6 +282,21 @@ def _existing_from_paths(paths: list[Path]) -> dict[str, dict[str, object]]:
         for path in paths
     }
 
+
+def _legacy_release_existing() -> dict[str, dict[str, object]]:
+    """Model the live 10-asset schema-1 plugin-catalog release."""
+    return {
+        name: {
+            "name": name,
+            "size": entry["size"],
+            "digest": "sha256:" + entry["sha256"],
+            "id": 200 + index,
+        }
+        for index, (name, entry) in enumerate(
+            sorted(builder.FROZEN_LEGACY_RELEASE_ASSETS.items())
+        )
+    }
+
 class RhvoiceMetadataTest(unittest.TestCase):
     def test_schema2_manifest_requirements_and_runtime_config(self) -> None:
         manifest = _manifest("rhvoice")
@@ -282,6 +316,10 @@ class RhvoiceMetadataTest(unittest.TestCase):
         library = reqs["rhvoice_library"]
         self.assertEqual(library["kind"], "library")
         self.assertEqual(library["soname"], "libRHVoice.so.5")
+        self.assertEqual(library["provided_by"], ["bundled"])
+        self.assertEqual(library["bundled_path"], "lib/libRHVoice.so.5")
+        self.assertEqual(library["optional"], False)
+        self.assertNotIn("system_packages", library)
         data = reqs["rhvoice_data"]
         self.assertEqual(data["kind"], "voice_data")
         self.assertEqual(data["config_key"], "data_path")
@@ -405,6 +443,7 @@ class RhvoiceMetadataTest(unittest.TestCase):
         self.assertTrue(language["recommended"])
         self.assertNotIn("voice", language)
         self.assertEqual(language["license_class"], "unknown")
+        self.assertEqual(language["license"], "Unknown (see upstream RHVoice 1.18.5 data metadata)")
         profiles = {asset["voice"]: asset["id"] for asset in voices}
         self.assertEqual(
             profiles,
@@ -423,9 +462,19 @@ class RhvoiceMetadataTest(unittest.TestCase):
             self.assertEqual(voice["requires"], ["rhvoice-lang-ru"])
             self.assertEqual(voice["language"], "ru")
             self.assertTrue(voice["install_path"].startswith("voices/"))
-            if voice["id"] != "rhvoice-voice-irina":
+            slug = voice["id"].removeprefix("rhvoice-voice-")
+            expected_license = metadata.RHVOICE_VOICE_LICENSES.get(slug)
+            if expected_license is None:
+                self.assertEqual(
+                    voice["license"],
+                    "Unknown (see pinned RHVoice 1.18.5 voice metadata)",
+                )
                 self.assertEqual(voice["license_class"], "unknown")
-                self.assertEqual(voice["recommended"], False)
+            else:
+                self.assertEqual(voice["license"], expected_license["license"])
+                self.assertEqual(voice["license_class"], expected_license["license_class"])
+                self.assertEqual(voice["license_url"], expected_license["license_url"])
+            self.assertEqual(voice["recommended"], voice["id"] == "rhvoice-voice-irina")
         # The default URL base (trailing slash) is normalized.
         default_assets = metadata.plugin_assets("rhvoice", artifact_specs=specs)
         self.assertTrue(
@@ -679,6 +728,10 @@ class EspeakMetadataTest(unittest.TestCase):
         self.assertEqual(set(reqs), {"libespeak", "espeak_data"})
         self.assertEqual(reqs["libespeak"]["kind"], "library")
         self.assertEqual(reqs["libespeak"]["soname"], "libespeak.so.1")
+        self.assertEqual(reqs["libespeak"]["provided_by"], ["bundled"])
+        self.assertEqual(reqs["libespeak"]["bundled_path"], "lib/libespeak.so.1")
+        self.assertEqual(reqs["libespeak"]["optional"], False)
+        self.assertNotIn("system_packages", reqs["libespeak"])
         data = reqs["espeak_data"]
         self.assertEqual(data["kind"], "voice_data")
         self.assertEqual(data["config_key"], "voice_data_path")
@@ -721,8 +774,11 @@ class EspeakMetadataTest(unittest.TestCase):
         self.assertEqual(template["kind"], "data")
         self.assertEqual(template["install_path"], "espeak-data")
         self.assertEqual(template["build_recipe"], "espeak-classic-data-build-v1")
-        self.assertEqual(template["source_revision"], "1.48.04")
-        self.assertEqual(template["source_url"], "https://tracker.debian.org/pkg/espeak")
+        self.assertEqual(template["source_revision"], "1.48.04+dfsg-9")
+        self.assertEqual(
+            template["source_url"],
+            "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
+        )
         self.assertEqual(template["license"], "GPL-3.0-or-later")
         self.assertEqual(template["license_class"], "free")
         self.assertTrue(template["recommended"])
@@ -874,11 +930,12 @@ class EspeakMetadataTest(unittest.TestCase):
             repo = tmp / "repo"
             repo.mkdir()
             bundle = tmp / "legacy"
-            bundle.mkdir()
+            (bundle / "lib").mkdir(parents=True)
             files: dict[str, tuple[bytes, str]] = {
                 "voicego-engine-espeak": (b"#!/bin/sh\nexit 0\n", "0755"),
                 "espeak.example.toml": (b"# classic template\n", "0644"),
                 "espeak-LICENSE.txt": (b"GPLv3 text\n", "0644"),
+                "lib/libespeak.so.1": (b"fake libespeak\n", "0644"),
             }
             manifest_files: dict[str, object] = {}
             for name, (content, mode) in files.items():
@@ -1069,6 +1126,34 @@ class DataManifestLoaderTest(unittest.TestCase):
             with self.assertRaises(common.CatalogError):
                 builder.load_data_manifest(missing_manifest, "espeak")
 
+    def test_rejects_unknown_null_and_unpinned_fields(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-data-test-") as raw:
+            root = Path(raw)
+            manifest_path, _, _ = _write_data_fixture(root, "espeak")
+            original = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            def check(mutator, name: str) -> None:
+                doc = copy.deepcopy(original)
+                mutator(doc)
+                path = _write_manifest(root, name, doc)
+                with self.subTest(name=name), self.assertRaises(common.CatalogError):
+                    builder.load_data_manifest(path, "espeak")
+
+            check(lambda d: d.__setitem__("unknown", True), "top-unknown.json")
+            check(lambda d: d.__setitem__("needs_pin", True), "top-needs-pin.json")
+            check(lambda d: d["assets"][0].__setitem__("unknown", True), "entry-unknown.json")
+            check(lambda d: d["assets"][0].__setitem__("needs_pin", True), "entry-needs-pin.json")
+            check(
+                lambda d: d["assets"][0].__setitem__("metadata", {"unknown": "x"}),
+                "metadata-unknown.json",
+            )
+            check(lambda d: d["assets"][0].__setitem__("sha256", None), "sha-null.json")
+            check(lambda d: d["assets"][0].__setitem__("size", None), "size-null.json")
+            check(
+                lambda d: d["assets"][0].__setitem__("sha256", "needs_pin"),
+                "sha-unpinned.json",
+            )
+
     def test_parse_data_manifests_cli_format(self) -> None:
         parsed = builder.parse_data_manifests(["rhvoice=/tmp/a.json", "espeak=/tmp/b.json"])
         self.assertEqual(parsed, {"rhvoice": Path("/tmp/a.json"), "espeak": Path("/tmp/b.json")})
@@ -1081,6 +1166,119 @@ class DataManifestLoaderTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 builder.parse_data_manifests(values)
             self.assertEqual(ctx.exception.code, 2)
+
+
+class HostRequirementsSidecarTest(unittest.TestCase):
+    def test_sidecar_loader_and_cli_format(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-sidecar-test-") as raw:
+            root = Path(raw)
+            good = root / "piper.host-requirements.json"
+            good.write_text(json.dumps(_host_requirements()), encoding="utf-8")
+            self.assertEqual(
+                builder.load_host_requirements_sidecar(good, engine="piper", arch="amd64"),
+                _host_requirements(),
+            )
+            arbitrary = root / "sidecar.json"
+            arbitrary.write_text(json.dumps(_host_requirements()), encoding="utf-8")
+            self.assertEqual(
+                builder.load_host_requirements_sidecar(arbitrary, engine="piper", arch="amd64"),
+                _host_requirements(),
+            )
+
+            missing = root / "missing.host-requirements.json"
+            with self.assertRaises(common.CatalogError):
+                builder.load_host_requirements_sidecar(missing, engine="piper", arch="amd64")
+            link = root / "link.host-requirements.json"
+            link.symlink_to(good)
+            with self.assertRaises(common.CatalogError):
+                builder.load_host_requirements_sidecar(link, engine="piper", arch="amd64")
+            wrong_engine = root / "espeak.host-requirements.json"
+            wrong_engine.write_text(json.dumps(_host_requirements()), encoding="utf-8")
+            with self.assertRaises(common.CatalogError):
+                builder.load_host_requirements_sidecar(
+                    wrong_engine, engine="piper", arch="amd64"
+                )
+            for name, payload in [
+                ("badjson.host-requirements.json", "{"),
+                ("unknown.host-requirements.json", json.dumps({**_host_requirements(), "extra": 1})),
+                ("any.host-requirements.json", json.dumps({"os": "any", "arch": "any"})),
+                ("windows.host-requirements.json", json.dumps({**_host_requirements(), "os": "windows"})),
+                ("arm64.host-requirements.json", json.dumps({**_host_requirements(), "arch": "arm64"})),
+                ("badglibc.host-requirements.json", json.dumps({**_host_requirements(), "glibcxx_max": "bad"})),
+                ("list.host-requirements.json", "[]"),
+            ]:
+                path = root / name
+                path.write_text(payload, encoding="utf-8")
+                with self.subTest(name=name), self.assertRaises(common.CatalogError):
+                    builder.load_host_requirements_sidecar(path, engine="piper", arch="amd64")
+
+        self.assertEqual(
+            builder.parse_host_requirement_paths(["piper=/tmp/a.json", "rhvoice=/tmp/b.json"]),
+            {"piper": Path("/tmp/a.json"), "rhvoice": Path("/tmp/b.json")},
+        )
+        for values in (
+            ["piper"],
+            ["unknown=/tmp/a.json"],
+            ["piper=/tmp/a.json", "piper=/tmp/b.json"],
+            ["piper="],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                builder.parse_host_requirement_paths(values)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_catalog_builder_requires_verified_host_requirements(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-hr-build-test-") as raw:
+            root = Path(raw)
+            manifest_path, specs, _ = _write_data_fixture(root, "espeak")
+            loaded = builder.load_data_manifest(manifest_path, "espeak")
+            base = _result("espeak", data_artifacts=loaded)
+            for mutate in [
+                lambda r: r.pop("host_requirements"),
+                lambda r: r.__setitem__("host_requirements", None),
+                lambda r: r.__setitem__("host_requirements", []),
+                lambda r: r.__setitem__("host_requirements", {"os": "any", "arch": "any"}),
+                lambda r: r.__setitem__("host_requirements", {**_host_requirements(), "arch": "arm64"}),
+                lambda r: r.__setitem__("host_requirements", {**_host_requirements(), "os": "windows"}),
+                lambda r: r.__setitem__("host_requirements", {**_host_requirements(), "unknown": 1}),
+            ]:
+                result = copy.deepcopy(base)
+                mutate(result)
+                with self.subTest(mutate=mutate), self.assertRaises(common.CatalogError):
+                    builder.build_catalog_doc(
+                        [result],
+                        arch="amd64",
+                        url_base="https://mirror.example.invalid/catalog",
+                        signer=None,
+                        generated_at=None,
+                    )
+
+    def test_v1_frozen_and_deterministic_catalog(self) -> None:
+        self.assertEqual(builder.PUBLISH_FROZEN_V1, ("plugin-index.json", "plugin-index.json.sig"))
+        self.assertEqual(builder.INDEX_FILENAME, "plugin-index-v2.json")
+        with tempfile.TemporaryDirectory(prefix="voicego-determinism-test-") as raw:
+            root = Path(raw)
+            manifest_path, _, _ = _write_data_fixture(root, "espeak")
+            specs = builder.load_data_manifest(manifest_path, "espeak")
+            result = _result("espeak", data_artifacts=specs)
+            first = builder.build_catalog_doc(
+                [result],
+                arch="amd64",
+                url_base="https://mirror.example.invalid/catalog",
+                signer=None,
+                generated_at="2026-12-23T00:00:00Z",
+            )
+            second = builder.build_catalog_doc(
+                [copy.deepcopy(result)],
+                arch="amd64",
+                url_base="https://mirror.example.invalid/catalog",
+                signer=None,
+                generated_at="2026-12-23T00:00:00Z",
+            )
+            self.assertEqual(first, second)
+            self.assertEqual(
+                json.dumps(first, sort_keys=True, separators=(",", ":")),
+                json.dumps(second, sort_keys=True, separators=(",", ":")),
+            )
 
 
 class CatalogAndStagingTest(unittest.TestCase):
@@ -1326,9 +1524,33 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
             paths, public_key = _publish_fixture(Path(raw))
             existing = _existing_from_paths(paths)
-            existing["espeak-1.0.0-linux-amd64.tar.gz"]["digest"] = "sha256:" + "f" * 64
+            archive_path = next(path for path in paths if path.name == "espeak-1.0.1-linux-amd64.tar.gz")
+            bad_digest = "f" * 64
+            existing[archive_path.name]["digest"] = "sha256:" + bad_digest
+            remote_sums = (
+                f"{bad_digest}  {archive_path.name}\n"
+                f"{hashlib.sha256(archive_path.with_name(archive_path.name + '.sha256').read_bytes()).hexdigest()}  espeak-1.0.1-linux-amd64.tar.gz.sha256\n"
+            )
+            remaining = [
+                path
+                for path in paths
+                if path.name
+                not in {archive_path.name, "espeak-1.0.1-linux-amd64.tar.gz.sha256", "SHA256SUMS"}
+            ]
+            for path in sorted(remaining, key=lambda item: item.name):
+                remote_sums += f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+            remote_sums_bytes = remote_sums.encode("ascii")
+            existing["SHA256SUMS"] = {
+                "name": "SHA256SUMS",
+                "size": len(remote_sums_bytes),
+                "digest": "sha256:" + hashlib.sha256(remote_sums_bytes).hexdigest(),
+                "id": 99,
+            }
             fake = _FakeGH(
-                builder.DEFAULT_RELEASE_REPO, builder.CATALOG_TAG, existing
+                builder.DEFAULT_RELEASE_REPO,
+                builder.CATALOG_TAG,
+                existing,
+                downloads={"SHA256SUMS": remote_sums_bytes},
             )
             with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
                  mock.patch.object(builder, "_run_gh", side_effect=fake), \
@@ -1346,7 +1568,7 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
             )
 
             existing2 = _existing_from_paths(paths)
-            existing2["espeak-1.0.0-linux-amd64.tar.gz"]["size"] += 1
+            existing2["espeak-1.0.1-linux-amd64.tar.gz"]["size"] += 1
             fake2 = _FakeGH(
                 builder.DEFAULT_RELEASE_REPO, builder.CATALOG_TAG, existing2
             )
@@ -1367,21 +1589,42 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
 
     def test_publish_downloads_when_digest_missing_and_replaces_only_metadata(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
-            paths, public_key = _publish_fixture(Path(raw))
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
             archive = next(
-                path for path in paths if path.name == "espeak-1.0.0-linux-amd64.tar.gz"
+                path for path in paths if path.name == "espeak-1.0.1-linux-amd64.tar.gz"
             )
-            existing = _existing_from_paths(paths)
+            sidecar = archive.with_name(archive.name + ".sha256")
+            old_index = b"old index bytes"
+            old_sig = b"old signature bytes"
+            old_lines = [
+                f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}",
+                f"{hashlib.sha256(sidecar.read_bytes()).hexdigest()}  {sidecar.name}",
+                f"{hashlib.sha256(old_index).hexdigest()}  {builder.INDEX_FILENAME}",
+                f"{hashlib.sha256(old_sig).hexdigest()}  {builder.INDEX_SIG_FILENAME}",
+            ]
+            old_sums = ("\n".join(sorted(old_lines)) + "\n").encode("ascii")
+            existing = _existing_from_paths([archive, sidecar])
             existing[archive.name]["digest"] = None
-            # Mutable metadata differs from local; immutable bytes are verified
-            # through the download fallback.
-            for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
-                existing[name]["digest"] = "sha256:" + "e" * 64
+            for name, data in (
+                (builder.INDEX_FILENAME, old_index),
+                (builder.INDEX_SIG_FILENAME, old_sig),
+                ("SHA256SUMS", old_sums),
+            ):
+                existing[name] = {
+                    "name": name,
+                    "size": len(data),
+                    "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                    "id": 90 + len(name),
+                }
             fake = _FakeGH(
                 builder.DEFAULT_RELEASE_REPO,
                 builder.CATALOG_TAG,
                 existing,
-                downloads={archive.name: archive.read_bytes()},
+                downloads={
+                    archive.name: archive.read_bytes(),
+                    "SHA256SUMS": old_sums,
+                },
             )
             with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
                  mock.patch.object(builder, "_run_gh", side_effect=fake), \
@@ -1393,8 +1636,9 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
                     public_key_b64=public_key,
                 )
             downloads = [call for call in fake.calls if call[:2] == ["release", "download"]]
-            self.assertEqual(len(downloads), 1)
-            self.assertIn(archive.name, downloads[0])
+            download_names = [call[call.index("--pattern") + 1] for call in downloads]
+            self.assertIn(archive.name, download_names)
+            self.assertIn("SHA256SUMS", download_names)
             uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
             self.assertEqual(len(uploads), 1)
             self.assertIn("--clobber", uploads[0])
@@ -1437,7 +1681,7 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
             sums = root / "SHA256SUMS"
             original_sums = sums.read_text(encoding="ascii")
             sums.write_text(
-                "0" * 64 + "  espeak-1.0.0-linux-amd64.tar.gz\n",
+                "0" * 64 + "  espeak-1.0.1-linux-amd64.tar.gz\n",
                 encoding="ascii",
             )
             with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
@@ -1480,6 +1724,605 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
                     )
             self.assertIn("frozen schema-1", str(ctx.exception))
             self.assertEqual(fake.calls, [])
+
+
+
+class ChecksumGenerationAndVerificationTest(unittest.TestCase):
+    def _signed_write_outputs(
+        self, root: Path, *, generate_checksums: bool = True
+    ) -> tuple[Path, list[Path], list[Path], list[str]]:
+        manifest_path, _, _ = _write_data_fixture(root, "espeak")
+        specs = builder.load_data_manifest(manifest_path, "espeak")
+        result = _result("espeak", data_artifacts=specs)
+        out_dir = root / "out"
+        index_bytes = b'{"plugins":{},"schema_version":2}\n'
+        index_sig = b'{"key_id":"test","sig":"' + b"A" * 86 + b'=="}\n'
+        order: list[str] = []
+        real_replace = builder.os.replace
+
+        def recording_replace(src: object, dst: object) -> None:
+            order.append(Path(dst).name)
+            real_replace(src, dst)
+
+        with mock.patch.object(builder.os, "replace", side_effect=recording_replace):
+            assets, metadata_paths = builder.write_outputs(
+                out_dir=out_dir,
+                results=[result],
+                index_bytes=index_bytes,
+                index_sig=index_sig,
+                force=False,
+                generate_checksums=generate_checksums,
+            )
+        return out_dir, assets, metadata_paths, order
+
+    def test_write_outputs_generates_complete_sums_and_commits_it_last(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-sums-test-") as raw:
+            root = Path(raw)
+            out_dir, assets, metadata_paths, order = self._signed_write_outputs(root)
+            sums_path = out_dir / "SHA256SUMS"
+            self.assertTrue(sums_path.is_file())
+            self.assertIn(sums_path, metadata_paths)
+            self.assertEqual(order[-1], "SHA256SUMS")
+            expected_files = {
+                path.name for path in out_dir.iterdir() if path.name != "SHA256SUMS"
+            }
+            actual_files = {path.name for path in assets} | {
+                builder.INDEX_FILENAME,
+                builder.INDEX_SIG_FILENAME,
+            }
+            self.assertEqual(actual_files, expected_files)
+            recorded = builder._parse_sha256sums(
+                sums_path.read_text(encoding="ascii"), context="SHA256SUMS"
+            )
+            self.assertEqual(set(recorded), expected_files)
+            for name, digest in recorded.items():
+                self.assertEqual(
+                    digest,
+                    hashlib.sha256((out_dir / name).read_bytes()).hexdigest(),
+                )
+            for name in expected_files:
+                if not name.endswith(".sha256"):
+                    continue
+                archive_name = name[:-7]
+                self.assertIn(archive_name, recorded)
+                self.assertEqual(
+                    (out_dir / name).read_text(encoding="ascii"),
+                    f"{recorded[archive_name]}  {archive_name}\n",
+                )
+
+    def test_write_outputs_can_opt_out_for_workflow_staging(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-sums-test-") as raw:
+            out_dir, _, metadata_paths, _ = self._signed_write_outputs(
+                Path(raw), generate_checksums=False
+            )
+            self.assertFalse((out_dir / "SHA256SUMS").exists())
+            self.assertNotIn(out_dir / "SHA256SUMS", metadata_paths)
+
+    def test_unsigned_write_outputs_removes_stale_checksum_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-sums-test-") as raw:
+            root = Path(raw)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            stale = out_dir / "SHA256SUMS"
+            stale.write_text("stale", encoding="ascii")
+            result = _result("espeak")
+            builder.write_outputs(
+                out_dir=out_dir,
+                results=[result],
+                index_bytes=b'{"schema_version":2}\n',
+                index_sig=None,
+                force=True,
+            )
+            self.assertFalse(stale.exists())
+
+    def test_local_checksum_coverage_missing_extra_stale_and_absent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            sums = root / "SHA256SUMS"
+            original = sums.read_text(encoding="ascii")
+            fake = _FakeGH(builder.DEFAULT_RELEASE_REPO, builder.CATALOG_TAG, {})
+            cases = [
+                (
+                    [p for p in paths if p.name != "SHA256SUMS"],
+                    original,
+                    "without SHA256SUMS",
+                ),
+                (
+                    paths,
+                    "\n".join(original.splitlines()[1:]) + "\n",
+                    "coverage mismatch",
+                ),
+                (
+                    paths,
+                    original + "a" * 64 + "  ghost.tar.gz\n",
+                    "coverage mismatch",
+                ),
+                (
+                    paths,
+                    "0" * 64 + "  " + original.split("  ", 1)[1],
+                    "digest mismatch",
+                ),
+            ]
+            for assets, content, expected in cases:
+                sums.write_text(content, encoding="ascii")
+                with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+                     mock.patch.object(builder, "_run_gh", side_effect=fake), \
+                     mock.patch.object(builder, "verify_ed25519", return_value=True):
+                    with self.assertRaises(common.CatalogError) as ctx:
+                        builder.publish_catalog(
+                            release_repo=builder.DEFAULT_RELEASE_REPO,
+                            tag=builder.CATALOG_TAG,
+                            assets=assets,
+                            public_key_b64=public_key,
+                        )
+                self.assertIn(expected, str(ctx.exception))
+                self.assertIn("SHA256SUMS", str(ctx.exception))
+            self.assertEqual(fake.calls, [])
+
+    def _publish_with_existing(
+        self, paths: list[Path], public_key: str, existing: dict[str, dict[str, object]],
+        downloads: dict[str, bytes] | None = None
+    ) -> tuple[_FakeGH, common.CatalogError | None]:
+        fake = _FakeGH(
+            builder.DEFAULT_RELEASE_REPO,
+            builder.CATALOG_TAG,
+            existing,
+            downloads=downloads,
+        )
+        error: common.CatalogError | None = None
+        with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(builder, "_run_gh", side_effect=fake), \
+             mock.patch.object(builder, "verify_ed25519", return_value=True):
+            try:
+                builder.publish_catalog(
+                    release_repo=builder.DEFAULT_RELEASE_REPO,
+                    tag=builder.CATALOG_TAG,
+                    assets=paths,
+                    public_key_b64=public_key,
+                )
+            except common.CatalogError as exc:
+                error = exc
+        return fake, error
+
+    def test_remote_missing_stale_and_extra_checksum_coverage_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            archive = next(
+                path for path in paths if path.name == "espeak-1.0.1-linux-amd64.tar.gz"
+            )
+
+            existing = _existing_from_paths(paths)
+            existing.pop("SHA256SUMS")
+            fake, error = self._publish_with_existing(paths, public_key, existing)
+            self.assertIsNotNone(error)
+            self.assertIn("missing SHA256SUMS", str(error))
+            self.assertFalse(any(c[:2] == ["release", "upload"] for c in fake.calls))
+
+            existing = _existing_from_paths(paths)
+            existing[archive.name]["digest"] = "sha256:" + "f" * 64
+            fake, error = self._publish_with_existing(paths, public_key, existing)
+            self.assertIsNotNone(error)
+            self.assertIn("stale remote SHA256SUMS", str(error))
+            self.assertFalse(any(c[:2] == ["release", "upload"] for c in fake.calls))
+
+            local_sums = (root / "SHA256SUMS").read_text(encoding="ascii")
+            missing_index = "\n".join(
+                line for line in local_sums.splitlines()
+                if not line.endswith("  " + builder.INDEX_FILENAME)
+            ) + "\n"
+            for custom, expected in (
+                (missing_index, "missing coverage for ['plugin-index-v2.json']"),
+                (local_sums + "a" * 64 + "  ghost.tar.gz\n", "unknown remote file"),
+            ):
+                custom_bytes = custom.encode("ascii")
+                existing = _existing_from_paths(paths)
+                existing["SHA256SUMS"] = {
+                    "name": "SHA256SUMS",
+                    "size": len(custom_bytes),
+                    "digest": "sha256:" + hashlib.sha256(custom_bytes).hexdigest(),
+                    "id": 99,
+                }
+                fake, error = self._publish_with_existing(
+                    paths,
+                    public_key,
+                    existing,
+                    downloads={"SHA256SUMS": custom_bytes},
+                )
+                self.assertIsNotNone(error)
+                self.assertIn(expected, str(error))
+                self.assertFalse(
+                    any(c[:2] == ["release", "upload"] for c in fake.calls)
+                )
+
+    def test_replacement_uploads_immutable_before_mutable_clobber(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            old_index = b"old index"
+            old_sig = b"old sig"
+            old_sums = (
+                f"{hashlib.sha256(old_index).hexdigest()}  {builder.INDEX_FILENAME}\n"
+                f"{hashlib.sha256(old_sig).hexdigest()}  {builder.INDEX_SIG_FILENAME}\n"
+            ).encode("ascii")
+            existing = {}
+            for name, data in (
+                (builder.INDEX_FILENAME, old_index),
+                (builder.INDEX_SIG_FILENAME, old_sig),
+                ("SHA256SUMS", old_sums),
+            ):
+                existing[name] = {
+                    "name": name,
+                    "size": len(data),
+                    "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                    "id": 80 + len(name),
+                }
+            fake, error = self._publish_with_existing(
+                paths,
+                public_key,
+                existing,
+                downloads={"SHA256SUMS": old_sums},
+            )
+            self.assertIsNone(error)
+            uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(len(uploads), 2)
+            self.assertNotIn("--clobber", uploads[0])
+            first_names = {Path(value).name for value in uploads[0][5:]}
+            self.assertEqual(
+                first_names,
+                {
+                    "espeak-1.0.1-linux-amd64.tar.gz",
+                    "espeak-1.0.1-linux-amd64.tar.gz.sha256",
+                },
+            )
+            self.assertIn("--clobber", uploads[1])
+            clobber_names = [
+                Path(value).name
+                for value in uploads[1][uploads[1].index("--clobber") + 1 :]
+            ]
+            self.assertEqual(clobber_names, sorted(builder.PUBLISH_MUTABLE_METADATA))
+
+
+class LegacySchema1ReleaseMigrationTest(unittest.TestCase):
+    def _publish(
+        self,
+        paths: list[Path],
+        public_key: str,
+        existing: dict[str, dict[str, object]] | None,
+        downloads: dict[str, bytes] | None = None,
+    ) -> tuple[_FakeGH, common.CatalogError | None]:
+        fake = _FakeGH(
+            builder.DEFAULT_RELEASE_REPO,
+            builder.CATALOG_TAG,
+            existing,
+            downloads=downloads,
+        )
+        error: common.CatalogError | None = None
+        with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(builder, "_run_gh", side_effect=fake), \
+             mock.patch.object(builder, "verify_ed25519", return_value=True):
+            try:
+                builder.publish_catalog(
+                    release_repo=builder.DEFAULT_RELEASE_REPO,
+                    tag=builder.CATALOG_TAG,
+                    assets=paths,
+                    public_key_b64=public_key,
+                )
+            except common.CatalogError as exc:
+                error = exc
+        return fake, error
+
+    def test_frozen_legacy_inventory_matches_live_release(self) -> None:
+        inventory = builder.frozen_legacy_release_inventory()
+        self.assertEqual(len(inventory), 10)
+        self.assertEqual(set(inventory), {
+            "plugin-index.json",
+            "plugin-index.json.sig",
+            "espeak-1.0.0-linux-amd64.tar.gz",
+            "espeak-1.0.0-linux-amd64.tar.gz.sha256",
+            "newfon-0.3.0-linux-amd64.tar.gz",
+            "newfon-0.3.0-linux-amd64.tar.gz.sha256",
+            "piper-1.0.0-linux-amd64.tar.gz",
+            "piper-1.0.0-linux-amd64.tar.gz.sha256",
+            "rhvoice-1.0.1-linux-amd64.tar.gz",
+            "rhvoice-1.0.1-linux-amd64.tar.gz.sha256",
+        })
+        self.assertEqual(
+            builder.PUBLISH_FROZEN_LEGACY_NAMES,
+            frozenset(inventory),
+        )
+        for archive_name in (
+            "espeak-1.0.0-linux-amd64.tar.gz",
+            "newfon-0.3.0-linux-amd64.tar.gz",
+            "piper-1.0.0-linux-amd64.tar.gz",
+            "rhvoice-1.0.1-linux-amd64.tar.gz",
+        ):
+            archive = inventory[archive_name]
+            sidecar = archive_name + ".sha256"
+            content = f"{archive['sha256']}  {archive_name}\n".encode("ascii")
+            self.assertEqual(inventory[sidecar]["size"], len(content))
+            self.assertEqual(
+                inventory[sidecar]["sha256"],
+                hashlib.sha256(content).hexdigest(),
+            )
+            self.assertEqual(builder.frozen_legacy_asset(archive_name), archive)
+        self.assertIsNone(builder.frozen_legacy_asset("espeak-1.0.1-linux-amd64.tar.gz"))
+        inventory["plugin-index.json"]["size"] = 0
+        self.assertEqual(
+            builder.FROZEN_LEGACY_RELEASE_ASSETS["plugin-index.json"]["size"],
+            21880,
+        )
+
+    def test_first_schema2_publish_preserves_all_legacy_assets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-legacy-migration-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            existing = _legacy_release_existing()
+            before = copy.deepcopy(existing)
+            fake, error = self._publish(paths, public_key, existing)
+            self.assertIsNone(error)
+            for name, asset in before.items():
+                self.assertEqual(fake.existing[name], asset)
+            uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(len(uploads), 1)
+            self.assertNotIn("--clobber", uploads[0])
+            uploaded = {Path(value).name for value in uploads[0][5:]}
+            expected_uploads = {
+                "espeak-1.0.1-linux-amd64.tar.gz",
+                "espeak-1.0.1-linux-amd64.tar.gz.sha256",
+                builder.INDEX_FILENAME,
+                builder.INDEX_SIG_FILENAME,
+                "SHA256SUMS",
+            }
+            self.assertEqual(uploaded, expected_uploads)
+            self.assertTrue(uploaded.isdisjoint(before))
+            self.assertEqual(set(fake.existing), set(before) | expected_uploads)
+            recorded = builder._parse_sha256sums(
+                (root / "SHA256SUMS").read_text(encoding="ascii"),
+                context="SHA256SUMS",
+            )
+            self.assertEqual(set(recorded), expected_uploads - {"SHA256SUMS"})
+            self.assertTrue(set(recorded).isdisjoint(builder.FROZEN_LEGACY_RELEASE_ASSETS))
+
+    def test_tampered_frozen_legacy_asset_fails_before_upload(self) -> None:
+        cases = [
+            (
+                "espeak-1.0.0-linux-amd64.tar.gz",
+                lambda asset: asset.__setitem__("size", int(asset["size"]) + 1),
+                "size",
+            ),
+            (
+                "piper-1.0.0-linux-amd64.tar.gz",
+                lambda asset: asset.__setitem__("digest", "sha256:" + "f" * 64),
+                "sha256",
+            ),
+            (
+                "newfon-0.3.0-linux-amd64.tar.gz.sha256",
+                lambda asset: asset.__setitem__("digest", "sha256:" + "0" * 64),
+                "sha256",
+            ),
+            (
+                "plugin-index.json",
+                lambda asset: asset.__setitem__("digest", "sha256:" + "e" * 64),
+                "sha256",
+            ),
+        ]
+        for name, mutate, expected in cases:
+            with self.subTest(name=name, expected=expected), \
+                 tempfile.TemporaryDirectory(prefix="voicego-legacy-tamper-") as raw:
+                root = Path(raw)
+                paths, public_key = _publish_fixture(root)
+                existing = _legacy_release_existing()
+                mutate(existing[name])
+                fake, error = self._publish(paths, public_key, existing)
+                self.assertIsNotNone(error)
+                self.assertIn("frozen legacy schema-1 asset", str(error))
+                self.assertIn(expected, str(error))
+                self.assertFalse(
+                    any(call[:2] == ["release", "upload"] for call in fake.calls)
+                )
+
+    def test_local_asset_colliding_with_frozen_legacy_name_fails_closed(self) -> None:
+        for name in (
+            "rhvoice-1.0.1-linux-amd64.tar.gz",
+            "newfon-0.3.0-linux-amd64.tar.gz.sha256",
+        ):
+            with self.subTest(name=name), \
+                 tempfile.TemporaryDirectory(prefix="voicego-legacy-collision-") as raw:
+                root = Path(raw)
+                paths, public_key = _publish_fixture(root)
+                collision = root / name
+                collision.write_bytes(b"new schema-2 bytes under frozen legacy name")
+                fake, error = self._publish(
+                    paths + [collision],
+                    public_key,
+                    _legacy_release_existing(),
+                )
+                self.assertIsNotNone(error)
+                self.assertIn("frozen legacy schema-1 release inventory", str(error))
+                self.assertIn("collides", str(error))
+                self.assertEqual(fake.calls, [])
+
+
+class _FakeSigner:
+    key_id = "test-key"
+    public_key_b64 = base64.b64encode(b"k" * 32).decode("ascii")
+
+    def sign(self, domain: str, data: bytes) -> bytes:
+        envelope = {
+            "key_id": self.key_id,
+            "sig": base64.b64encode(b"0" * 64).decode("ascii"),
+        }
+        return json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode(
+            "ascii"
+        )
+
+
+class MainPublishTest(unittest.TestCase):
+    archive_bytes = b"bundle-archive-bytes-main"
+
+    def _invoke_main(
+        self,
+        root: Path,
+        fake: _FakeGH,
+        *,
+        out_name: str,
+        doc: dict[str, object] | None = None,
+    ) -> None:
+        out_dir = root / out_name
+        work_dir = root / ("work-" + out_name)
+        sidecar = root / "newfon.host-requirements.json"
+        sidecar.write_text("{}", encoding="utf-8")
+        key = root / "signing-key.pem"
+        key.write_text("dummy", encoding="utf-8")
+        archive_bytes = self.archive_bytes
+
+        def fake_build(
+            engine: str,
+            bundle_dir: Path,
+            *,
+            revision: str,
+            arch: str,
+            signer: object,
+            staging_dir: Path,
+            host_requirements_path: Path | None = None,
+        ) -> dict[str, object]:
+            staged = Path(staging_dir) / f"{engine}-1.0.0-linux-amd64.tar.gz"
+            staged.write_bytes(archive_bytes)
+            return {
+                "engine": engine,
+                "version": "1.0.0",
+                "manifest": {"engine": engine},
+                "archive_name": staged.name,
+                "staged_path": staged,
+                "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "size": len(archive_bytes),
+                "catalog_tags": [],
+                "host_requirements": {},
+            }
+
+        with mock.patch.dict(os.environ, {"VOICEGO_CATALOG_PUBLIC_KEY": ""}, clear=False), \
+             mock.patch.object(builder, "Ed25519Signer", return_value=_FakeSigner()), \
+             mock.patch.object(builder, "build_legacy_engine", side_effect=fake_build), \
+             mock.patch.object(
+                 builder,
+                 "build_catalog_doc",
+                 return_value=doc or {"plugins": {}, "schema_version": 2},
+             ), \
+             mock.patch.object(builder, "validate_catalog", return_value=None), \
+             mock.patch.object(builder, "verify_ed25519", return_value=True), \
+             mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(builder, "_run_gh", side_effect=fake):
+            builder.main(
+                [
+                    "--repo",
+                    str(root),
+                    "--engines",
+                    "newfon",
+                    "--bundle",
+                    f"newfon={root / 'bundle'}",
+                    "--host-requirements",
+                    f"newfon={sidecar}",
+                    "--arch",
+                    "amd64",
+                    "--revision",
+                    "test-revision",
+                    "--signing-key",
+                    str(key),
+                    "--out-dir",
+                    str(out_dir),
+                    "--work-dir",
+                    str(work_dir),
+                    "--force",
+                    "--publish",
+                    "--release-repo",
+                    builder.DEFAULT_RELEASE_REPO,
+                ]
+            )
+
+    def test_main_publish_generates_uploads_and_rejects_stale_remote(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-main-publish-") as raw:
+            root = Path(raw)
+            fake = _FakeGH(builder.DEFAULT_RELEASE_REPO, builder.CATALOG_TAG, None)
+            self._invoke_main(root, fake, out_name="out")
+            out_dir = root / "out"
+            sums_path = out_dir / "SHA256SUMS"
+            self.assertTrue(sums_path.is_file())
+            recorded = builder._parse_sha256sums(
+                sums_path.read_text(encoding="ascii"), context="SHA256SUMS"
+            )
+            self.assertEqual(
+                set(recorded),
+                {path.name for path in out_dir.iterdir() if path.name != "SHA256SUMS"},
+            )
+            self.assertIn(builder.INDEX_FILENAME, recorded)
+            self.assertIn(builder.INDEX_SIG_FILENAME, recorded)
+            uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(len(uploads), 1)
+            self.assertNotIn("--clobber", uploads[0])
+            uploaded = {Path(value).name for value in uploads[0][5:]}
+            self.assertIn("SHA256SUMS", uploaded)
+
+            archive_name = "newfon-1.0.0-linux-amd64.tar.gz"
+            self.assertIn(archive_name, fake.existing)
+            fake.existing[archive_name]["digest"] = "sha256:" + "f" * 64
+            before_uploads = len(
+                [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            )
+            with self.assertRaises(common.CatalogError) as ctx:
+                self._invoke_main(root, fake, out_name="out-stale")
+            self.assertIn("stale remote SHA256SUMS", str(ctx.exception))
+            after_uploads = len(
+                [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            )
+            self.assertEqual(before_uploads, after_uploads)
+
+    def test_main_publish_replaces_metadata_after_immutable_upload(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-main-publish-") as raw:
+            root = Path(raw)
+            old_index = b"old index"
+            old_sig = b"old sig"
+            old_sums = (
+                f"{hashlib.sha256(old_index).hexdigest()}  {builder.INDEX_FILENAME}\n"
+                f"{hashlib.sha256(old_sig).hexdigest()}  {builder.INDEX_SIG_FILENAME}\n"
+            ).encode("ascii")
+            existing = {}
+            for name, data in (
+                (builder.INDEX_FILENAME, old_index),
+                (builder.INDEX_SIG_FILENAME, old_sig),
+                ("SHA256SUMS", old_sums),
+            ):
+                existing[name] = {
+                    "name": name,
+                    "size": len(data),
+                    "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                    "id": 70 + len(name),
+                }
+            fake = _FakeGH(
+                builder.DEFAULT_RELEASE_REPO,
+                builder.CATALOG_TAG,
+                existing,
+                downloads={"SHA256SUMS": old_sums},
+            )
+            self._invoke_main(root, fake, out_name="out")
+            uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(len(uploads), 2)
+            self.assertNotIn("--clobber", uploads[0])
+            self.assertEqual(
+                {Path(value).name for value in uploads[0][5:]},
+                {
+                    "newfon-1.0.0-linux-amd64.tar.gz",
+                    "newfon-1.0.0-linux-amd64.tar.gz.sha256",
+                },
+            )
+            self.assertIn("--clobber", uploads[1])
+            clobber_names = [
+                Path(value).name
+                for value in uploads[1][uploads[1].index("--clobber") + 1 :]
+            ]
+            self.assertEqual(clobber_names, sorted(builder.PUBLISH_MUTABLE_METADATA))
+
 
 
 if __name__ == "__main__":

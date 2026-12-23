@@ -18,12 +18,19 @@ import (
 	"voicego/internal/testutil/failpoint"
 )
 
-// AssetListRequest lists catalog and installed assets for one engine.
+// AssetListRequest lists catalog and installed assets. Engine may be empty to
+// list every installed plugin and known catalog engine.
 type AssetListRequest struct {
-	Engine        string
-	Kind          string
-	InstalledOnly bool
-	Offline       bool
+	Engine          string
+	Kind            string
+	InstalledOnly   bool
+	Offline         bool
+	CompatibleOnly  bool
+	RecommendedOnly bool
+	Language        string
+	Voice           string
+	Query           string
+	AllowUnsigned   bool
 }
 
 // AssetInstallRequest installs one or more catalog assets.
@@ -34,6 +41,8 @@ type AssetInstallRequest struct {
 	AllOfKind       bool
 	Kind            string
 	RecommendedOnly bool
+	Language        string
+	Voice           string
 	InstallOptions  map[string]string
 	DryRun          bool
 	Yes             bool
@@ -113,42 +122,219 @@ type AssetVerifyResult struct {
 }
 
 // ListAssets returns catalog asset views and installed-only ledger entries.
+// Engine may be empty to aggregate every installed plugin and every plugin
+// known to the catalog.
 func ListAssets(ctx context.Context, m *Manager, req AssetListRequest) (*AssetListResult, error) {
 	if m == nil {
 		return nil, operationalf("nil plugin manager")
 	}
-	env, err := newAssetEnvStandalone(ctx, m, req.Engine, req.Offline, false)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req.Engine = strings.TrimSpace(req.Engine)
+	host, err := m.hostProfile()
 	if err != nil {
 		return nil, err
 	}
-	if req.Kind != "" {
-		if env.manifest == nil || env.manifest.Assets == nil {
-			return nil, validationf("engine %s has no asset kinds", env.engine)
+	kinds := parseAssetKinds(req.Kind)
+	res := &AssetListResult{SchemaVersion: 1, Host: host, Assets: []AssetView{}}
+	if req.Engine != "" {
+		if !validEngineName(req.Engine) {
+			return nil, validationf("invalid engine name %q", req.Engine)
 		}
-		if _, ok := env.manifest.Assets.Kinds[req.Kind]; !ok {
-			return nil, validationf("engine %s has no asset kind %q", env.engine, req.Kind)
-		}
-	}
-	res := &AssetListResult{SchemaVersion: 1, Engine: env.engine, Host: env.host, Assets: []AssetView{}}
-	descs := sortDescriptors(env.descriptors)
-	seen := map[string]bool{}
-	for _, desc := range descs {
-		if req.Kind != "" && desc.Kind != req.Kind {
-			continue
-		}
-		v := env.assetViewForDescriptor(desc)
-		// An installed asset remains installed even if the current catalog
-		// cannot select an artifact for this host.
-		if entry, ok := env.assetLedger.Assets[desc.ID]; ok && entry != nil {
-			if st, ierr := inspectAssetDirState(entry.Path, env.assetLedger, env.engine, entry.InstallPath); ierr == nil {
-				if st.Managed && st.Valid {
-					v.Installed = true
-					v.State = AssetStateInstalled
-					v.Message = ""
+		env, envErr := newAssetEnvStandalone(ctx, m, req.Engine, req.Offline, req.AllowUnsigned)
+		if envErr != nil {
+			// A catalog-known engine that is not installed can still list its
+			// catalog descriptors with host compatibility.
+			idx, idxErr := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
+			if idxErr == nil && idx != nil && idx.Catalog != nil {
+				if _, p, ok := findCatalogPluginLoose(idx.Catalog, req.Engine); ok {
+					res.Engine = req.Engine
+					if idx.Warnings != nil {
+						res.Warnings = append(res.Warnings, idx.Warnings...)
+					}
+					descs, _ := catalogPluginDescriptorsForList(m, idx, p, req.Engine, "")
+					for _, d := range descs {
+						v := descriptorSelectionView(m, host, idx, req.Engine, d)
+						if assetViewMatches(v, req, kinds) {
+							res.Assets = append(res.Assets, v)
+						}
+					}
+					return res, nil
 				}
 			}
+			return nil, envErr
 		}
-		if req.InstalledOnly && !v.Installed {
+		res.Engine = env.engine
+		if err := validateListKinds(env, kinds); err != nil {
+			return nil, err
+		}
+		if err := appendEngineAssetViews(m, env, res, req, kinds, false); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+
+	// Aggregate mode: installed ledgers plus catalog-known engines.
+	idx, idxErr := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
+	if idxErr != nil {
+		res.Warnings = append(res.Warnings, "catalog unavailable: "+idxErr.Error())
+	} else if idx != nil {
+		res.Warnings = append(res.Warnings, idx.Warnings...)
+	}
+	names, lerr := ListLedgerNames(m.Paths)
+	if lerr != nil {
+		res.Warnings = append(res.Warnings, "ledger: "+lerr.Error())
+	}
+	installed := map[string]bool{}
+	for _, n := range names {
+		installed[n] = true
+	}
+	engineSet := map[string]bool{}
+	for _, n := range names {
+		engineSet[n] = true
+	}
+	if idx != nil && idx.Catalog != nil {
+		keys := make([]string, 0, len(idx.Catalog.Plugins))
+		for k := range idx.Catalog.Plugins {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			p := idx.Catalog.Plugins[k]
+			engine := p.Engine
+			if engine == "" {
+				engine = k
+			}
+			if validEngineName(engine) {
+				engineSet[engine] = true
+			}
+		}
+	}
+	engines := make([]string, 0, len(engineSet))
+	for e := range engineSet {
+		engines = append(engines, e)
+	}
+	sort.Strings(engines)
+	for _, engine := range engines {
+		if installed[engine] {
+			env, envErr := newAssetEnvStandalone(ctx, m, engine, req.Offline, req.AllowUnsigned)
+			if envErr == nil {
+				// Aggregate listing cannot fail because one engine has an
+				// unrelated kind or ledger issue.
+				for _, d := range sortDescriptors(env.descriptors) {
+					v := env.assetViewForDescriptor(d)
+					if assetViewMatches(v, req, kinds) {
+						if v.Engine == "" {
+							v.Engine = engine
+						}
+						res.Assets = append(res.Assets, v)
+					}
+				}
+				seen := map[string]bool{}
+				for _, d := range env.descriptors {
+					seen[d.ID] = true
+				}
+				var extra []AssetView
+				for id, entry := range env.assetLedger.Assets {
+					if entry == nil || seen[id] {
+						continue
+					}
+					v := env.ledgerOnlyView(id, entry)
+					if assetViewMatches(v, req, kinds) {
+						v.Engine = engine
+						extra = append(extra, v)
+					}
+				}
+				sort.SliceStable(extra, func(i, j int) bool { return extra[i].ID < extra[j].ID })
+				res.Assets = append(res.Assets, extra...)
+				continue
+			}
+			res.Warnings = append(res.Warnings, "engine "+engine+": "+envErr.Error())
+			// Best-effort ledger-only fallback for a broken installed plugin.
+			if al, lerr := LoadAssetLedger(m.Paths, engine); lerr == nil && al != nil {
+				lenv := &assetEnv{m: m, engine: engine, host: host, catalog: idx, assetLedger: al}
+				var extra []AssetView
+				for id, entry := range al.Assets {
+					if entry == nil {
+						continue
+					}
+					v := lenv.ledgerOnlyView(id, entry)
+					if assetViewMatches(v, req, kinds) {
+						v.Engine = engine
+						extra = append(extra, v)
+					}
+				}
+				sort.SliceStable(extra, func(i, j int) bool { return extra[i].ID < extra[j].ID })
+				res.Assets = append(res.Assets, extra...)
+			}
+			continue
+		}
+		if idx == nil || idx.Catalog == nil {
+			continue
+		}
+		key, p, ok := findCatalogPluginLoose(idx.Catalog, engine)
+		if !ok {
+			continue
+		}
+		descs, _ := catalogPluginDescriptorsForList(m, idx, p, key, "")
+		for _, d := range descs {
+			v := descriptorSelectionView(m, host, idx, engine, d)
+			if assetViewMatches(v, req, kinds) {
+				v.Engine = engine
+				res.Assets = append(res.Assets, v)
+			}
+		}
+	}
+	return res, nil
+}
+
+func parseAssetKinds(raw string) map[string]bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.ToLower(strings.TrimSpace(part))
+		if part != "" {
+			out[part] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func validateListKinds(env *assetEnv, kinds map[string]bool) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	for kind := range kinds {
+		if env.manifest == nil || env.manifest.Assets == nil {
+			return validationf("engine %s has no asset kinds", env.engine)
+		}
+		found := false
+		for declared := range env.manifest.Assets.Kinds {
+			if strings.EqualFold(declared, kind) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return validationf("engine %s has no asset kind %q", env.engine, kind)
+		}
+	}
+	return nil
+}
+
+func appendEngineAssetViews(m *Manager, env *assetEnv, res *AssetListResult, req AssetListRequest, kinds map[string]bool, perEngine bool) error {
+	// Installed catalog assets.
+	seen := map[string]bool{}
+	for _, desc := range sortDescriptors(env.descriptors) {
+		v := env.assetViewForDescriptor(desc)
+		if !assetViewMatches(v, req, kinds) {
 			continue
 		}
 		seen[desc.ID] = true
@@ -161,18 +347,91 @@ func ListAssets(ctx context.Context, m *Manager, req AssetListRequest) (*AssetLi
 		if entry == nil || seen[id] {
 			continue
 		}
-		if req.Kind != "" && entry.Kind != req.Kind {
-			continue
-		}
 		v := env.ledgerOnlyView(id, entry)
-		if req.InstalledOnly && !v.Installed {
+		if !assetViewMatches(v, req, kinds) {
 			continue
 		}
 		extra = append(extra, v)
 	}
 	sort.SliceStable(extra, func(i, j int) bool { return extra[i].ID < extra[j].ID })
 	res.Assets = append(res.Assets, extra...)
-	return res, nil
+	return nil
+}
+
+func assetViewMatches(v AssetView, req AssetListRequest, kinds map[string]bool) bool {
+	if len(kinds) > 0 && !kinds[strings.ToLower(v.Kind)] {
+		return false
+	}
+	if req.InstalledOnly && !v.Installed {
+		return false
+	}
+	if req.CompatibleOnly && !v.Compatible {
+		return false
+	}
+	if req.RecommendedOnly && !v.Recommended {
+		return false
+	}
+	if lang := strings.TrimSpace(req.Language); lang != "" && !strings.EqualFold(strings.TrimSpace(v.Language), lang) {
+		return false
+	}
+	if voice := strings.TrimSpace(req.Voice); voice != "" && !strings.EqualFold(strings.TrimSpace(v.Voice), voice) {
+		return false
+	}
+	if q := strings.ToLower(strings.TrimSpace(req.Query)); q != "" {
+		hay := []string{v.ID, v.Kind, v.DisplayName, v.Description, v.Language, v.Voice,
+			v.AssetVersion, v.PluginVersion, v.License, v.LicenseClass, v.SourceURL, v.SourceRevision}
+		hay = append(hay, v.Tags...)
+		matched := false
+		for _, s := range hay {
+			if strings.Contains(strings.ToLower(s), q) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// catalogPluginDescriptorsForList returns descriptors applicable to the
+// plugin's selected catalog version (or all descriptors when no version can be
+// resolved) for catalog-only search/list views.
+func catalogPluginDescriptorsForList(m *Manager, idx *IndexResult, p *CatalogPlugin, engine, installedVersion string) ([]CatalogAssetDescriptor, string) {
+	if p == nil {
+		return nil, ""
+	}
+	host := m.Version
+	if m != nil && m.Host != nil {
+		host = m.Version
+	}
+	version := ""
+	if installedVersion != "" && p.Versions != nil {
+		if _, ok := p.Versions[installedVersion]; ok {
+			version = installedVersion
+		}
+	}
+	if version == "" {
+		if hp, err := m.hostProfile(); err == nil {
+			if vstr, _, _ := selectPluginVersionForView(m, hp, engine, p); vstr != "" {
+				version = vstr
+			}
+		}
+	}
+	if version == "" {
+		version = latestCatalogVersion(p, host)
+	}
+	if version == "" && len(p.Versions) > 0 {
+		vs := make([]string, 0, len(p.Versions))
+		for v := range p.Versions {
+			vs = append(vs, v)
+		}
+		sort.Strings(vs)
+		version = vs[len(vs)-1]
+	}
+	manifest := &Manifest{SchemaVersion: ManifestSchemaVersion, Engine: engine, PluginVersion: version}
+	return applicableAssetDescriptors(p.Assets, manifest, host), version
 }
 
 // VerifyAssets checks marker and tree digests for installed assets without
@@ -403,6 +662,8 @@ func assetRootFromEntryPath(entryPath, installPath string) string {
 // ledgerOnlyView builds a view for an installed ledger entry that is not in
 // the current catalog.
 func (env *assetEnv) ledgerOnlyView(id string, e *AssetLedgerEntry) AssetView {
+	req := e.Artifact.HostRequirements
+	reqPtr := cloneHostRequirements(&req)
 	v := AssetView{
 		ID: id, Kind: e.Kind, DisplayName: e.DisplayName, AssetVersion: e.AssetVersion,
 		PluginVersion: e.PluginVersion,
@@ -413,7 +674,30 @@ func (env *assetEnv) ledgerOnlyView(id string, e *AssetLedgerEntry) AssetView {
 		InstallPath: e.InstallPath, Destination: e.Path, Path: e.Path,
 		BindingRoot: e.Binding.Root, RuntimeKey: e.Binding.RuntimeKey,
 		Size: e.Artifact.Size, Format: e.Artifact.Format, Variant: e.Artifact.Variant,
-		InstallOptions: cloneAnyMap(e.InstallOptions),
+		HostRequirements: reqPtr,
+		InstallOptions:   cloneAnyMap(e.InstallOptions),
+	}
+	if err := hostcompat.ValidateHostRequirements(req); err != nil {
+		v.Compatible = false
+		unmet := []string{"invalid host_requirements: " + err.Error()}
+		v.Unmet = []hostcompat.Rejection{{Variant: e.Artifact.Variant, Order: 1, Unmet: unmet}}
+	} else if unmet := hostcompat.UnmetConstraints(env.host, req); len(unmet) > 0 {
+		v.Compatible = false
+		v.Unmet = []hostcompat.Rejection{{Variant: e.Artifact.Variant, Order: 1, Unmet: unmet}}
+	} else {
+		v.Compatible = true
+	}
+	if len(v.Unmet) > 0 {
+		v.Rejected = append([]hostcompat.Rejection(nil), v.Unmet...)
+	} else {
+		v.Rejected = []hostcompat.Rejection{{Variant: e.Artifact.Variant, Order: 1, Selected: true}}
+	}
+	if v.Compatible {
+		v.Chosen = artifactView(CatalogArtifact{
+			Variant: e.Artifact.Variant, OS: e.Artifact.OS, Arch: e.Artifact.Arch,
+			URL: e.Artifact.URL, SHA256: e.Artifact.SHA256, Size: e.Artifact.Size,
+			Format: e.Artifact.Format, HostRequirements: req,
+		})
 	}
 	st, _ := inspectAssetDirState(e.Path, env.assetLedger, env.engine, e.InstallPath)
 	v.Installed = st.Managed
@@ -431,29 +715,33 @@ func (env *assetEnv) ledgerOnlyView(id string, e *AssetLedgerEntry) AssetView {
 	return v
 }
 
-// selectionForInstall resolves explicit ids or --all/--kind --all-of-kind.
+// selectionForInstall resolves explicit ids, selectors and recommended sets.
+// Recommended sets filter host-incompatible descriptors; explicit or filtered
+// selections keep them so planning fails with actionable unmet reasons before
+// any download.
 func selectionForInstall(env *assetEnv, req AssetInstallRequest, dry bool) ([]CatalogAssetDescriptor, error) {
-	if req.All && req.AllOfKind {
+	lang := strings.TrimSpace(req.Language)
+	voice := strings.TrimSpace(req.Voice)
+	kind := strings.TrimSpace(req.Kind)
+	hasIDs := len(req.Assets) > 0
+	if req.All && (req.AllOfKind || kind != "") {
 		return nil, usagef("--all and --all-of-kind are mutually exclusive")
 	}
-	if req.Kind != "" && !req.AllOfKind {
-		return nil, usagef("--kind requires --all-of-kind")
-	}
-	if req.AllOfKind && strings.TrimSpace(req.Kind) == "" {
+	if req.AllOfKind && kind == "" {
 		return nil, usagef("--all-of-kind requires --kind")
 	}
-	if len(req.Assets) > 0 && (req.All || req.AllOfKind) {
-		return nil, usagef("explicit asset ids cannot be combined with --all or --all-of-kind")
-	}
-	if len(req.Assets) == 0 && !req.All && !req.AllOfKind && !req.RecommendedOnly {
-		return nil, usagef("asset install requires asset ids, --all, or --kind K --all-of-kind")
+	if hasIDs && (req.All || req.AllOfKind || kind != "" || lang != "" || voice != "" || req.RecommendedOnly) {
+		return nil, usagef("explicit asset ids cannot be combined with --all, --kind, selectors or --recommended")
 	}
 	if req.RecommendedOnly && (req.All || req.AllOfKind) {
 		return nil, usagef("recommended selection cannot be combined with --all or --all-of-kind")
 	}
+	if len(req.Assets) == 0 && !req.All && !req.AllOfKind && kind == "" && !req.RecommendedOnly && lang == "" && voice == "" {
+		return nil, usagef("asset install requires asset ids, --all, --kind K, --language, --voice, or --recommended")
+	}
 	var out []CatalogAssetDescriptor
 	switch {
-	case len(req.Assets) > 0:
+	case hasIDs:
 		seen := map[string]bool{}
 		for _, raw := range req.Assets {
 			id, ver, perr := descriptorParseID(raw)
@@ -473,34 +761,95 @@ func selectionForInstall(env *assetEnv, req AssetInstallRequest, dry bool) ([]Ca
 			}
 			out = append(out, desc)
 		}
-	case req.All:
-		out = append(out, env.descriptors...)
-	case req.AllOfKind:
-		if env.manifest == nil || env.manifest.Assets == nil {
-			return nil, validationf("engine %s has no asset kinds", env.engine)
-		}
-		if _, ok := env.manifest.Assets.Kinds[req.Kind]; !ok {
-			return nil, validationf("engine %s has no asset kind %q", env.engine, req.Kind)
-		}
-		for _, d := range env.descriptors {
-			if d.Kind == req.Kind {
-				out = append(out, d)
+	default:
+		if kind != "" {
+			if err := env.validateKindFilter(kind); err != nil {
+				return nil, err
 			}
 		}
-	case req.RecommendedOnly:
 		for _, d := range env.descriptors {
-			if d.Recommended {
-				out = append(out, d)
+			if req.RecommendedOnly && !d.Recommended {
+				continue
 			}
+			if kind != "" && d.Kind != kind {
+				continue
+			}
+			if lang != "" && !strings.EqualFold(strings.TrimSpace(d.Language), lang) {
+				continue
+			}
+			if voice != "" && !strings.EqualFold(strings.TrimSpace(d.Voice), voice) {
+				continue
+			}
+			if req.RecommendedOnly {
+				compatible, cerr := env.descriptorCompatible(d, req.InstallOptions)
+				if cerr != nil {
+					return nil, cerr
+				}
+				if !compatible {
+					continue
+				}
+			}
+			out = append(out, d)
 		}
 	}
-	if (req.All || req.AllOfKind || req.RecommendedOnly) && len(out) > 0 && !dry && !req.Yes {
-		return nil, usagef("non-interactive asset selection requires --yes")
-	}
+	_ = dry
 	if len(out) == 0 && !req.RecommendedOnly {
 		return nil, validationf("no assets selected")
 	}
 	return sortDescriptors(out), nil
+}
+
+func (env *assetEnv) validateKindFilter(kind string) error {
+	if env.manifest != nil && env.manifest.Assets != nil {
+		if _, ok := env.manifest.Assets.Kinds[kind]; !ok {
+			return validationf("engine %s has no asset kind %q", env.engine, kind)
+		}
+		return nil
+	}
+	for _, d := range env.descriptors {
+		if d.Kind == kind {
+			return nil
+		}
+	}
+	if len(env.descriptors) == 0 {
+		if env.manifest == nil || env.manifest.Assets == nil {
+			return validationf("engine %s has no asset kinds", env.engine)
+		}
+	}
+	return validationf("engine %s has no asset kind %q", env.engine, kind)
+}
+
+// descriptorCompatible reports whether a recommended descriptor resolves its
+// install options and has a host-compatible artifact. Option/kind errors are
+// returned so malformed catalog metadata never silently hides a recommended
+// asset; host incompatibility alone is reported as (false, nil).
+func (env *assetEnv) descriptorCompatible(desc CatalogAssetDescriptor, provided map[string]string) (bool, error) {
+	opts := map[string]any{}
+	if env.manifest != nil && env.manifest.Assets != nil {
+		k, err := env.kind(desc)
+		if err != nil {
+			return false, validationf("asset %s: %v", desc.ID, err)
+		}
+		opts, err = resolveInstallOptions(k, desc, provided)
+		if err != nil {
+			return false, validationf("asset %s: %v", desc.ID, err)
+		}
+	} else if len(provided) > 0 && !env.deferOptionValidation {
+		return false, validationf("asset %s: engine %s has no asset kinds for install options", desc.ID, env.engine)
+	} else {
+		for k, v := range provided {
+			opts[k] = v
+		}
+	}
+	_, _, _, err := env.selectArtifact(desc, opts)
+	if err == nil {
+		return true, nil
+	}
+	var se *hostcompat.SelectionError
+	if errors.As(err, &se) {
+		return false, nil
+	}
+	return false, validationf("asset %s: %v", desc.ID, err)
 }
 
 type assetAction struct {
@@ -631,7 +980,7 @@ func (env *assetEnv) planInstallAction(desc CatalogAssetDescriptor, req AssetIns
 	view.Destination = target
 	a.view = view
 	if existing != nil {
-		optsEqual := canonicalRaw(mustMarshal(existing.InstallOptions)) == canonicalRaw(mustMarshal(opts))
+		optsEqual := installOptionsEqual(existing.InstallOptions, opts)
 		sameArtifact := existingArtifactEqual(existing, art) && existing.AssetVersion == desc.AssetVersion
 		switch {
 		case st.Valid && st.Exists && sameArtifact && optsEqual:
@@ -662,6 +1011,16 @@ func (env *assetEnv) planInstallAction(desc CatalogAssetDescriptor, req AssetIns
 	}
 	_ = dry
 	return a, nil
+}
+
+// installOptionsEqual compares resolved install options while treating a
+// nil map (as loaded from ledger entries without install_options) and an empty
+// map (as resolved for kinds without options) as equivalent.
+func installOptionsEqual(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return canonicalRaw(mustMarshal(a)) == canonicalRaw(mustMarshal(b))
 }
 
 func applySeedViewsToView(v *AssetView, evals []assetSeedEval) {
@@ -984,12 +1343,22 @@ func (env *assetEnv) descriptorExists(id string) bool {
 }
 
 // InstallAssets installs selected catalog assets in one journaled transaction.
+// Engine may be omitted only when explicit asset ids unambiguously identify
+// one installed engine.
 func InstallAssets(ctx context.Context, m *Manager, req AssetInstallRequest) (*AssetResult, error) {
 	if m == nil {
 		return nil, operationalf("nil plugin manager")
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	req.Engine = strings.TrimSpace(req.Engine)
+	if req.Engine == "" {
+		var rerr error
+		req.Engine, rerr = resolveUnambiguousAssetEngine(ctx, m, req)
+		if rerr != nil {
+			return nil, rerr
+		}
 	}
 	var res *AssetResult
 	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
@@ -1012,6 +1381,54 @@ func installAssetsLocked(ctx context.Context, m *Manager, svc *configedit.Servic
 		return nil, err
 	}
 	return installAssetsWithEnv(ctx, m, svc, env, req)
+}
+
+func resolveUnambiguousAssetEngine(ctx context.Context, m *Manager, req AssetInstallRequest) (string, error) {
+	if len(req.Assets) == 0 {
+		return "", usagef("asset install requires an engine unless explicit asset ids are supplied")
+	}
+	if req.All || req.AllOfKind || strings.TrimSpace(req.Kind) != "" ||
+		strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.RecommendedOnly {
+		return "", usagef("asset install selectors require an engine")
+	}
+	want := make([]string, 0, len(req.Assets))
+	for _, raw := range req.Assets {
+		id, _, perr := descriptorParseID(raw)
+		if perr != nil {
+			return "", perr
+		}
+		want = append(want, id)
+	}
+	names, err := ListLedgerNames(m.Paths)
+	if err != nil {
+		return "", wrapErr(configedit.ExitOperational, "asset", err, "list installed plugins")
+	}
+	var matches []string
+	for _, engine := range names {
+		env, envErr := newAssetEnvStandalone(ctx, m, engine, req.Offline, req.AllowUnsigned)
+		if envErr != nil {
+			continue
+		}
+		ok := true
+		for _, id := range want {
+			if !env.descriptorExists(id) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matches = append(matches, engine)
+		}
+	}
+	sort.Strings(matches)
+	switch len(matches) {
+	case 0:
+		return "", validationf("asset %q is not in the catalog for any installed engine", want[0])
+	case 1:
+		return matches[0], nil
+	default:
+		return "", usagef("asset ids match multiple engines (%s); specify the engine", strings.Join(matches, ", "))
+	}
 }
 
 func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Service, env *assetEnv, req AssetInstallRequest) (*AssetResult, error) {
@@ -1054,7 +1471,7 @@ func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Servi
 	}
 	var preflightReport *RequirementReport
 	if env.manifest != nil && env.manifest.Runtime != nil {
-		report, perr := PreflightRequirementsWithOptions(env.manifest, "", env.cfgData, m.Getenv, PreflightOptions{CatalogProviders: providers})
+		report, perr := PreflightRequirementsWithOptions(env.manifest, env.pluginDir, env.cfgData, m.Getenv, PreflightOptions{CatalogProviders: providers})
 		if perr != nil {
 			return nil, perr
 		}
@@ -1083,11 +1500,13 @@ func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Servi
 }
 
 // previewInstallAssets produces a dry-run plan for a plugin install that is
-// not yet on disk. A local bundle supplies the manifest; catalog-only plans
-// show catalog selection/licensing without manifest-derived destinations.
-func previewInstallAssets(ctx context.Context, m *Manager, engine string, manifest *Manifest, pluginVersion string, template []byte, req AssetInstallRequest) (*AssetResult, error) {
+// not yet on disk. A resolved bundle supplies the manifest and template so the
+// preview validates install options and evaluates seeds identically to a real
+// install. Only when bundle metadata is genuinely unavailable does a fallback
+// catalog-only plan defer option and seed validation with an explicit warning.
+func previewInstallAssets(ctx context.Context, m *Manager, engine string, manifest *Manifest, pluginVersion string, template []byte, deferReason string, req AssetInstallRequest) (*AssetResult, error) {
 	req.DryRun = true
-	if manifest == nil || manifest.Assets == nil {
+	if manifest == nil {
 		idx, err := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
 		if err != nil {
 			return nil, err
@@ -1107,7 +1526,7 @@ func previewInstallAssets(ctx context.Context, m *Manager, engine string, manife
 				descs = applicableAssetDescriptors(p.Assets, filterManifest, m.Version)
 			}
 		}
-		env := &assetEnv{m: m, engine: engine, descriptors: descs, host: host}
+		env := &assetEnv{m: m, engine: engine, descriptors: descs, host: host, deferOptionValidation: true}
 		selected, err := selectionForInstall(env, req, true)
 		if err != nil {
 			return nil, err
@@ -1126,21 +1545,18 @@ func previewInstallAssets(ctx context.Context, m *Manager, engine string, manife
 				return nil, aerr
 			}
 			state, cached, _ := cacheStateFor(m, art)
-			v := AssetView{
-				ID: desc.ID, Kind: desc.Kind, DisplayName: desc.DisplayName,
-				AssetVersion: desc.AssetVersion, PluginVersion: desc.RequiresPlugin,
-				Recommended: desc.Recommended, Description: desc.Description,
-				Language: desc.Language, Voice: desc.Voice, Tags: append([]string(nil), desc.Tags...),
-				License: desc.License, LicenseURL: desc.LicenseURL, LicenseClass: desc.LicenseClass,
-				SourceURL: desc.SourceURL, SourceRevision: desc.SourceRevision, BuildRecipe: desc.BuildRecipe,
-				Requires:    append([]string(nil), desc.Requires...),
-				Conflicts:   append([]string(nil), desc.Conflicts...),
-				Replaces:    append([]string(nil), desc.Replaces...),
-				InstallPath: desc.InstallPath,
-				Size:        art.Size, Format: art.Format, Variant: art.Variant,
-				Chosen: artifactView(art), CacheState: state, Cached: cached,
-				State: state, Message: "would install",
+			v := baseDescriptorView(desc)
+			artCompat, compatible, _ := applyDescriptorCompatibility(env, &v, desc, opts)
+			if compatible {
+				_ = artCompat
+				state, cached, _ = cacheStateFor(m, artCompat)
+				applyCacheState(m, &v, artCompat)
 			}
+			v.Size, v.Format, v.Variant = art.Size, art.Format, art.Variant
+			v.Chosen = artifactView(art)
+			v.CacheState, v.Cached = state, cached
+			v.State = state
+			v.Message = "would install"
 			if len(opts) > 0 && len(req.InstallOptions) > 0 {
 				v.InstallOptions = map[string]any{}
 				for k := range req.InstallOptions {
@@ -1150,9 +1566,19 @@ func previewInstallAssets(ctx context.Context, m *Manager, engine string, manife
 			if sel != nil {
 				v.Rejected = sel.Rejected
 			}
+			if v.Unmet != nil {
+				v.Rejected = append([]hostcompat.Rejection(nil), v.Unmet...)
+			}
 			res.Assets = append(res.Assets, AssetActionView{AssetView: v, Action: "install"})
 		}
 		res.Message = dryRunMessage("install", len(res.Assets))
+		// Only show raw options when the manifest was unavailable to resolve
+		// defaults, required fields and enum rules; the caller's warning
+		// states that validation was deferred.
+		if strings.TrimSpace(deferReason) == "" {
+			deferReason = "bundle manifest was unavailable"
+		}
+		res.Warnings = append(res.Warnings, "dry-run preview: "+deferReason+"; install option validation, defaults, required options and seed evaluation were deferred")
 		return res, nil
 	}
 	env, err := buildAssetEnv(ctx, m, engine, manifest, pluginVersion, template, req.Offline, req.AllowUnsigned)

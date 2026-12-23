@@ -1,6 +1,6 @@
 # voicego — Changelog
 
-## Unreleased — post-v2.7.3
+## v2.8.0 — 2026-12-23
 
 - **Plugin data assets (ADR-0019 Phase 2) and catalog automation (Phase 4).**
   Schema-2 catalog metadata now includes RHVoice Russian language data
@@ -28,12 +28,101 @@
   `plugin-catalog-publish.yml` (protected sign-publish environment, immutable
   versioned-asset upload checks, schema-2 index rewrite only), and
   [`docs/PLUGIN_CATALOG_AUTOMATION.md`](docs/PLUGIN_CATALOG_AUTOMATION.md).
-  Publication is **blocked** until a human pins the real RHVoice/eSpeak data
-  archive SHA-256/size values in the lock (currently `needs_pin` with null
-  hashes) and decides the RHVoice native library and non-Irina voice license
-  questions; `--require-pinned` fails today. The workflows were validated
-  locally as YAML/shell only and have not run on GitHub runners; no catalog
-  was released or pushed.
+  The checked-in `plugin-catalog-publish.yml` now implements the five-stage
+  chain `verify-lock` → `build-native` → `build-data-and-catalog` → `smoke` →
+  `sign-publish` (protected `plugin-catalog` environment), with
+  `contrib/build/smoke-images.lock` pinning 10 images (Debian 10 negative,
+  Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Mint 21/22, Arch positive).
+  The smoke matrix was verified locally in isolated `--network none`
+  containers: all nine positive distros passed install, config seed, SSIP and
+  PCM checks (including piper) and Debian 10 refused before download for the
+  unmet glibc requirement; the workflows have not run on GitHub-hosted runners.
+  Fixes included portability of symlinked host libc probes, piper's distributed
+  template leaving `default_voice`/`default_language` to absent-key catalog
+  seeding, the piper install-test schema-2 `plugin.json`, non-purge
+  remove/reinstall asset-option comparison and staging, and the schema-2
+  legacy installer layout: piper, RHVoice and classic espeak installers now
+  stage each engine under its own private `plugins/<engine>/` directory with a
+  private `lib/` and a flat activation symlink, removing the shared
+  `plugins/lib` overwrite; `make plugin-coexistence-test` verifies side-by-side
+  installation of those bundles alongside the four `*-install-test` installer
+  contract targets. The 2.8 catalog bundles use bumped versions to avoid
+  collisions
+  with the frozen legacy schema-1 release inventory (`espeak-1.0.0`,
+  `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0`, their `.sha256` sidecars and
+  `plugin-index.json(.sig)`): classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0
+  and newfon 0.4.0. The first schema-2 publish verifies those legacy bytes,
+  adds schema-2 assets/index-v2/`SHA256SUMS`, rejects colliding names and
+  never overwrites them. No 2.8 catalog was released or pushed, and license
+  metadata is display-only (no license gate).
+
+- **Bundled native plugin libraries and cross-distro host selection
+  (ADR-0019 Phase 3).** Native engine bundles now ship private libraries under
+  `lib/` at the bundle root (`$ORIGIN/lib:$ORIGIN` engine RUNPATH, `$ORIGIN`
+  for bundled libraries; no RPATH, absolute paths, system libstdc++/libgcc_s
+  or bundled glibc). `scripts/elf_audit.py` enforces the allowed external
+  glibc-only DT_NEEDED set and emits `host-requirements.json`;
+  `scripts/build_rhvoice_native.sh` and `scripts/build_espeak_native.sh` build
+  deterministic, stripped engines, and
+  `scripts/build_native_bundles_container.sh` builds inside a digest-pinned
+  Debian 11 (glibc 2.31) image with `SOURCE_DATE_EPOCH`, `--network none`,
+  read-only root and only `/work` mounted. Makefile bundle targets default to
+  container mode (`NATIVE_BUNDLE_MODE=container`, local legacy mode `local`)
+  for `espeak`, `rhvoice`, `piper` and `newfon`. Built bundles: classic eSpeak
+  1.0.1 (glibc 2.29, bundled `libespeak.so.1`), RHVoice 1.0.2 (glibc 2.29,
+  bundled `libRHVoice` plus libstdc++/libgcc_s), piper 1.1.0 (glibc 2.18,
+  bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s) and Newfon 0.4.0
+  (glibc 2.27, bundled `librulexdb-newfon.so.2`, schema-1 manifest), each with
+  byte-identical repeated builds. Host compatibility selection is
+  deterministic and fail-closed: the pure-Go probe reports arch, glibc,
+  GLIBCXX max and kernel, the oldest compatible artifact wins, incompatible
+  selections fail before download with `unmet` reasons, and `info`/views show
+  chosen and rejected artifacts.
+- **Plugin CLI install flow, filters and apt-style views.** `plugin install`
+  installs recommended compatible assets by default (piper
+  `ru_RU-irina-medium`; RHVoice Russian language + `irina`; classic eSpeak
+  `espeak-data`): in a TTY it previews the asset plan and asks `Install
+  recommended assets?` `[Y/n]` (Enter accepts; declining installs the engine
+  only and prints the follow-up `voicego plugin asset install <engine>
+  --recommended` command), non-TTY auto-installs them, and `--json` never
+  prompts. New selectors `--recommended`, `--language LANG`, `--voice NAME`
+  join `--asset`, `--all-assets`, `--asset-kind`, `--install-option` and
+  `--no-assets`; explicit selection replaces the recommended set and conflicts
+  are usage errors (exit 2). Fresh plugin+asset install is one journaled
+  transaction with a single daemon reload; seeds write only absent keys and
+  skipped seeds are reported (`Seeds skipped:` / `seeds_skipped`); asset update
+  never reseeds. `plugin asset list` makes `[engine]` optional and accepts
+  `--kind`, `--installed`, `--compatible`, `--recommended`, `--language`,
+  `--voice`, `--query`, `--offline`; `asset install` adds `--language` and
+  `--voice` selectors, prompts `Install the selected assets?` `[y/N]` in a TTY
+  (default No; decline is `aborted`, exit 1) and requires explicit ids or
+  `--yes` non-interactively. `plugin search` and `plugin list` add `--kind`,
+  `--language`, `--voice`, `--compatible`, `--assets`, `--query`; views show
+  descriptions, voices, assets, license and provenance, size, host
+  requirements, compatibility/unmet and rejected artifacts. JSON stays
+  additive (existing fields kept; `host_requirements`, `license*`, `source_*`,
+  `build_recipe`, `size`, `compatible`, `unmet`, `rejected`, `chosen`,
+  `asset_count`, `voices`, host and warnings added). Asset commands manage
+  only install-time trees/ledger/absent-key seeds and never edit existing
+  runtime config.
+- **Real upstream pins, resolver and catalog builder inputs.** The lock file
+  now pins all upstream inputs (6 entries, 27 inputs, 23 expected outputs,
+  0 `needs_pin`; `scripts/plugin_upstreams.py validate --require-pinned`
+  passes). Adds `scripts/pin_plugin_inputs.py` and
+  `scripts/resolve_plugin_inputs.py data|native` (fail-closed on missing,
+  unpinned, tampered or unsafe inputs; optional `resolution.json`), and catalog
+  builder `--host-requirements ENGINE=PATH` and `--data-manifest ENGINE=PATH`
+  support with `min_voicego` 2.8.0 for schema-2 catalogs. Frozen v1
+  `plugin-index.json(.sig)` remains untouched; 2.8 artifacts are distributed
+  from the fixed `plugin-catalog` GitHub Release with signature and SHA-256.
+- **2.8 e2e checks and documentation.** `scripts/test_plugin_2_8_e2e.py`
+  covers ELF-audit negatives, lock fail-closed resolution, archive/catalog
+  determinism and frozen legacy schema-1 byte preservation. Updated
+  [`docs/CLI.md`](docs/CLI.md),
+  [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md),
+  [`docs/PLUGIN_CATALOG_AUTOMATION.md`](docs/PLUGIN_CATALOG_AUTOMATION.md),
+  [`docs/ROADMAP.md`](docs/ROADMAP.md) and the ADR-0019 implementation note
+  for the 2.8 flow and bundle/publish contracts.
 - **Unified plugin assets contract, Phase 1 (ADR-0019).** Schema-2
   `plugin.json` manifests (`runtime_config`, asset kinds, binding, layout
   validators, install options, seeds) and a schema-2 catalog
@@ -58,9 +147,10 @@
   unless forced. Install-time selections and seeds are separate from runtime
   config: seeds apply once through configedit only to absent keys and never
   overwrite user values; asset remove/purge warns and requires `--force` when
-  a seeded value still references the removed tree. Legacy piper
-  `build_bundle.py` local builds and `install-linux.sh` scripts still use
-  schema-1 bundles and remain for the old flow until a later phase.
+  a seeded value still references the removed tree. Legacy `build_bundle.py`
+  local builds and `install-linux.sh` scripts for piper, RHVoice and classic
+  espeak use schema-2 bundles and remain for the local source flow (see the
+  v2.8.0 installer layout fix above); Newfon keeps a schema-1 manifest.
 - **Installed-state parity in plugin views.** `voicego plugin
   search`/`list`/`info` share one classifier: `installed` is true for both
   ledger-managed and discovered binaries; JSON adds `managed` and `status`
@@ -83,7 +173,7 @@
   [`docs/ROADMAP.md`](docs/ROADMAP.md) and
   [`docs/adr/0019-plugin-assets-contract.md`](docs/adr/0019-plugin-assets-contract.md)
   for plugin assets (ADR-0019), installed-state parity, Orca validation and
-  the Phase 1 legacy-builder caveat.
+  the schema-2 legacy installer layout/coexistence fixes.
 
 ## v2.7.3 — 2026-12-23
 
@@ -254,6 +344,12 @@
   Optional installer contract target `espeak-install-test` stays outside
   `make gate`; see `docs/INSTALL.md` and `docs/ENGINES.md`.
 
+  > Later note (v2.8.0): the classic espeak installer uses a schema-2
+  > `plugin.json` bundle, stages the engine in private `plugins/espeak/` with
+  > bundled `lib/libespeak.so.1` and a flat activation symlink (no shared
+  > `plugins/lib`), requires only voice data (no system `libespeak1`), and is
+  > covered by `make plugin-coexistence-test` and `espeak-install-test`.
+
 ## v2.6.0 — 2026-12-22
 
 - **RHVoice and piper moved out of the core release (optional per-user
@@ -272,6 +368,14 @@
   names, and reports unknown voices with available-name hints. Optional
   installer contract targets `rhvoice-install-test`/`piper-install-test` stay
   outside `make gate`; see `docs/INSTALL.md` and `docs/ENGINES.md`.
+
+  > Later note (v2.8.0): schema-2 bundles and installers for piper and RHVoice
+  > (and classic espeak) now use schema-2 `plugin.json`, install into private
+  > `plugins/<engine>/` directories with private `lib/` directories and flat
+  > activation symlinks (no shared `plugins/lib`), and bundle `libRHVoice.so.5`
+  > in the engine's private library directory so only voice data is required
+  > (no system `librhvoice5`). `make plugin-coexistence-test` and the
+  > `*-install-test` targets check the schema-2 installers in scratch trees.
 - **ADR-0016 phase 1 — output endpoints and concurrent streams.** Adds the
   additive `pkg/api/sink` `Endpoint`/`Stream` contract and concurrency
   capabilities (`ConcurrencyExclusive`/`ConcurrencyShared`, `MaxStreams`),

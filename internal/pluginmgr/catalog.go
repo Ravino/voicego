@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"voicego/internal/configedit"
+	"voicego/internal/hostcompat"
 )
 
 const (
@@ -653,71 +654,258 @@ func selectCatalogVersion(p *CatalogPlugin, pluginKey, requested, hostVersion st
 	return target, cv, nil
 }
 
-// SelectAsset chooses the best artifact for goos/goarch. An explicit variant
-// overrides the default bundled > distro > native > other preference.
+// SelectAsset chooses the best artifact for goos/goarch on the probed host.
+// It is a compatibility wrapper around SelectAssetForHost; production callers
+// with an explicit manager host profile should use SelectAssetForHost.
 func SelectAsset(v *CatalogVersion, goos, goarch, variantOverride string) (*CatalogAsset, []string, error) {
-	if v == nil {
-		return nil, nil, runtimef("no version selected")
-	}
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
-	var warnings []string
-	type cand struct {
-		asset   CatalogAsset
-		prio    int
-		skipMsg string
-	}
-	var candidates []cand
-	for _, a := range v.Assets {
-		if a.OS != goos || a.Arch != goarch {
-			continue
+	host := hostcompat.HostProfile{OS: goos, Arch: goarch}
+	if p, err := hostcompat.Probe(); err == nil && p != nil {
+		host = *p
+		if goos != "" {
+			host.OS = goos
 		}
+		if goarch != "" {
+			host.Arch = goarch
+		}
+	}
+	asset, _, warns, err := SelectAssetForHost(v, host, variantOverride)
+	if err != nil {
+		var se *hostcompat.SelectionError
+		if errors.As(err, &se) {
+			return nil, warns, wrapErr(configedit.ExitValidation, "asset", se, "select asset for %s", se.AssetID)
+		}
+		return nil, warns, err
+	}
+	return asset, warns, nil
+}
+
+// versionAssetsForHost filters version bundle assets by the optional variant
+// override and orders them identically to SelectAssetForHost candidate order:
+// bundled=0, distro=1, native=2, other=3, then variant/OS/arch/URL. Views use
+// the same ordering to map rejection Order values back to real asset metadata.
+func versionAssetsForHost(v *CatalogVersion, variantOverride string) []CatalogAsset {
+	if v == nil {
+		return nil
+	}
+	out := make([]CatalogAsset, 0, len(v.Assets))
+	for _, a := range v.Assets {
 		if variantOverride != "" && a.Variant != variantOverride {
 			continue
 		}
-		prio := 3
-		switch a.Variant {
+		out = append(out, a)
+	}
+	prioOf := func(variant string) int {
+		switch variant {
 		case "bundled":
-			prio = 0
+			return 0
 		case "distro":
-			prio = 1
+			return 1
 		case "native":
-			prio = 2
+			return 2
+		default:
+			return 3
 		}
-		c := cand{asset: a, prio: prio}
-		if !strings.HasSuffix(assetURLPath(a.URL), ".tar.gz") {
-			c.skipMsg = fmt.Sprintf("skipping asset %s/%s/%s (%s): unsupported archive format (only .tar.gz is supported)", a.Variant, a.OS, a.Arch, a.URL)
-		}
-		candidates = append(candidates, c)
 	}
-	if len(candidates) == 0 {
-		if variantOverride != "" {
-			return nil, nil, runtimef("plugin has no %s asset for %s/%s", variantOverride, goos, goarch)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if pa, pb := prioOf(a.Variant), prioOf(b.Variant); pa != pb {
+			return pa < pb
 		}
-		return nil, nil, runtimef("plugin has no artifact for %s/%s", goos, goarch)
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].prio != candidates[j].prio {
-			return candidates[i].prio < candidates[j].prio
+		if a.Variant != b.Variant {
+			return a.Variant < b.Variant
 		}
-		if candidates[i].asset.Variant != candidates[j].asset.Variant {
-			return candidates[i].asset.Variant < candidates[j].asset.Variant
+		if a.OS != b.OS {
+			return a.OS < b.OS
 		}
-		return candidates[i].asset.URL < candidates[j].asset.URL
+		if a.Arch != b.Arch {
+			return a.Arch < b.Arch
+		}
+		return a.URL < b.URL
 	})
-	for _, c := range candidates {
-		if c.skipMsg != "" {
-			warnings = append(warnings, c.skipMsg)
+	return out
+}
+
+// SelectAssetForHost chooses the oldest compatible version bundle artifact for
+// host. OS/arch filtering happens first (asset platform plus requirements), then
+// hostcompat.SelectArtifact selects by lowest libc/kernel/glibcxx requirement
+// with deterministic bundled=0, distro=1, native=2 variant priority and
+// variant/URL tie-break. Assets without host_requirements are rejected fail
+// closed. The returned Selection records every rejected variant with its unmet
+// constraints; when nothing is compatible a typed *hostcompat.SelectionError is
+// returned before any download.
+func SelectAssetForHost(v *CatalogVersion, host hostcompat.HostProfile, variantOverride string) (*CatalogAsset, *hostcompat.Selection, []string, error) {
+	if v == nil {
+		return nil, nil, nil, runtimef("no version selected")
+	}
+	if host.OS == "" {
+		host.OS = runtime.GOOS
+	}
+	if host.Arch == "" {
+		host.Arch = runtime.GOARCH
+	}
+	assetID := "plugin"
+	if strings.TrimSpace(v.PluginVersion) != "" {
+		assetID = "plugin@" + v.PluginVersion
+	}
+	type ranked struct {
+		asset CatalogAsset
+		order int
+	}
+	orderedAssets := versionAssetsForHost(v, variantOverride)
+	if len(orderedAssets) == 0 {
+		if variantOverride != "" {
+			return nil, nil, nil, runtimef("plugin has no %s asset for %s/%s", variantOverride, host.OS, host.Arch)
+		}
+		return nil, nil, nil, runtimef("plugin has no artifact for %s/%s", host.OS, host.Arch)
+	}
+	matched := make([]ranked, len(orderedAssets))
+	for i, a := range orderedAssets {
+		matched[i] = ranked{asset: a}
+	}
+	var warnings []string
+	var custom []hostcompat.Rejection
+	candidates := make([]hostcompat.ArtifactCandidate, 0, len(matched))
+	byOrder := map[int]*CatalogAsset{}
+	unsupportedOnly := true
+	for i := range matched {
+		a := matched[i].asset
+		order := i + 1
+		matched[i].order = order
+		addReject := func(unmet ...string) {
+			custom = append(custom, hostcompat.Rejection{Variant: a.Variant, Order: order, Unmet: unmet})
+		}
+		if !strings.HasSuffix(assetURLPath(a.URL), ".tar.gz") {
+			unsupportedOnly = unsupportedOnly && true
+			warnings = append(warnings, fmt.Sprintf("skipping asset %s/%s/%s (%s): unsupported archive format (only .tar.gz is supported)", a.Variant, a.OS, a.Arch, a.URL))
+			addReject("unsupported archive format (only .tar.gz is supported)")
 			continue
 		}
-		a := c.asset
-		return &a, warnings, nil
+		unsupportedOnly = false
+		if a.OS != host.OS || a.Arch != host.Arch {
+			var unmet []string
+			if a.OS != host.OS {
+				unmet = append(unmet, fmt.Sprintf("os: requires %s, host is %s", a.OS, describeHostValue(host.OS)))
+			}
+			if a.Arch != host.Arch {
+				unmet = append(unmet, fmt.Sprintf("arch: requires %s, host is %s", a.Arch, describeHostValue(host.Arch)))
+			}
+			addReject(unmet...)
+			continue
+		}
+		if a.HostRequirements == nil {
+			addReject("host_requirements is missing")
+			continue
+		}
+		req := *a.HostRequirements
+		if err := hostcompat.ValidateHostRequirements(req); err != nil {
+			addReject("invalid host_requirements: " + err.Error())
+			continue
+		}
+		if req.OS == "any" || req.Arch == "any" || req.OS != a.OS || req.Arch != a.Arch {
+			addReject(fmt.Sprintf("host_requirements os/arch %s/%s does not match asset %s/%s", req.OS, req.Arch, a.OS, a.Arch))
+			continue
+		}
+		c := hostcompat.ArtifactCandidate{Variant: a.Variant, HostRequirements: req, Order: order}
+		candidates = append(candidates, c)
+		ac := a
+		byOrder[order] = &ac
 	}
-	return nil, warnings, runtimef("plugin has no supported .tar.gz artifact for %s/%s", goos, goarch)
+	sortRejections := func(rs []hostcompat.Rejection) {
+		sort.SliceStable(rs, func(i, j int) bool {
+			if rs[i].Selected != rs[j].Selected {
+				return rs[i].Selected
+			}
+			if rs[i].Order != rs[j].Order {
+				return rs[i].Order < rs[j].Order
+			}
+			return rs[i].Variant < rs[j].Variant
+		})
+	}
+	if len(candidates) == 0 {
+		sortRejections(custom)
+		if unsupportedOnly && len(custom) > 0 && len(warnings) > 0 {
+			return nil, nil, warnings, runtimef("plugin has no supported .tar.gz artifact for %s/%s", host.OS, host.Arch)
+		}
+		sel := &hostcompat.Selection{Host: host, Rejected: custom}
+		return nil, sel, warnings, &hostcompat.SelectionError{AssetID: assetID, Host: host, Rejected: custom}
+	}
+	sel, err := hostcompat.SelectArtifact(assetID, host, candidates)
+	if err != nil {
+		if sel != nil {
+			sel.Host = host
+			sel.Rejected = append(sel.Rejected, custom...)
+			sortRejections(sel.Rejected)
+		}
+		var se *hostcompat.SelectionError
+		if errors.As(err, &se) {
+			if sel != nil {
+				se.Rejected = append([]hostcompat.Rejection(nil), sel.Rejected...)
+			}
+			return nil, sel, warnings, se
+		}
+		return nil, sel, warnings, err
+	}
+	if sel == nil || sel.Chosen == nil {
+		return nil, sel, warnings, runtimef("plugin has no compatible artifact for %s/%s", host.OS, host.Arch)
+	}
+	chosen := byOrder[sel.Chosen.Order]
+	if chosen == nil {
+		return nil, sel, warnings, runtimef("plugin artifact selection returned unknown order %d", sel.Chosen.Order)
+	}
+	sel.Rejected = append(sel.Rejected, custom...)
+	sortRejections(sel.Rejected)
+	cp := *chosen
+	return &cp, sel, warnings, nil
+}
+
+// verifyStagedVersionAsset re-checks the selected bundle asset after download
+// or staging, before activation. The staged archive must still satisfy the
+// selected host requirements and match the catalog sha256 and size.
+func verifyStagedVersionAsset(host hostcompat.HostProfile, asset *CatalogAsset, path string) error {
+	if asset == nil {
+		return validationf("selected version asset is missing")
+	}
+	if asset.HostRequirements == nil {
+		return validationf("selected version asset %s/%s is missing host_requirements", asset.Variant, asset.URL)
+	}
+	if err := hostcompat.ValidateHostRequirements(*asset.HostRequirements); err != nil {
+		return wrapErr(configedit.ExitValidation, "asset", err, "validate host_requirements for %s", asset.Variant)
+	}
+	if unmet := hostcompat.UnmetConstraints(host, *asset.HostRequirements); len(unmet) > 0 {
+		se := &hostcompat.SelectionError{
+			AssetID: asset.Variant,
+			Host:    host,
+			Rejected: []hostcompat.Rejection{{
+				Variant: asset.Variant, Order: 1, Unmet: unmet,
+			}},
+		}
+		return wrapErr(configedit.ExitValidation, "asset", se, "re-check host compatibility for %s", asset.Variant)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return wrapErr(configedit.ExitOperational, "install", err, "stat staged asset %s", path)
+	}
+	if !fi.Mode().IsRegular() {
+		return validationf("staged asset %s is not a regular file", path)
+	}
+	if asset.Size > 0 && fi.Size() != asset.Size {
+		return validationf("staged asset %s size %d does not match catalog size %d", asset.Variant, fi.Size(), asset.Size)
+	}
+	sum, exists, err := fileSHA256Hex(path)
+	if err != nil {
+		return wrapErr(configedit.ExitOperational, "install", err, "hash staged asset %s", path)
+	}
+	if !exists || !strings.EqualFold(sum, asset.SHA256) {
+		return validationf("staged asset %s sha256 %s does not match catalog sha256 %s", asset.Variant, sum, asset.SHA256)
+	}
+	return nil
+}
+
+func describeHostValue(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return v
 }
 
 func assetURLPath(raw string) string {

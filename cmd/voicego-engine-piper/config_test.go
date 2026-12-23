@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestConfigDefaults(t *testing.T) {
@@ -156,5 +158,52 @@ func TestConfigBrokenTOML(t *testing.T) {
 	}
 	if !errors.Is(err, ErrConfig) {
 		t.Errorf("err = %v, want ErrConfig", err)
+	}
+}
+
+// TestExampleConfigParses guards that the shipped example config is valid.
+func TestExampleConfigParses(t *testing.T) {
+	if _, err := loadConfig("piper.example.toml"); err != nil {
+		t.Fatalf("example config does not parse: %v", err)
+	}
+}
+
+// TestExampleConfigSeedKeysAbsent guards ADR-0019 Phase 2 G5: the template must
+// not set active values for the keys seeded by catalog model assets
+// (default_voice, default_language). Kept as comments so absent-key seeds fire,
+// while models_path and the latency/runtime defaults remain active.
+func TestExampleConfigSeedKeysAbsent(t *testing.T) {
+	const path = "piper.example.toml"
+	var raw map[string]any
+	md, err := toml.DecodeFile(path, &raw)
+	if err != nil {
+		t.Fatalf("example template is not valid TOML: %v", err)
+	}
+	for _, key := range []string{"default_voice", "default_language"} {
+		if md.IsDefined(key) {
+			t.Errorf("example template must leave %q absent/commented, got %v", key, raw[key])
+		}
+		if _, ok := raw[key]; ok {
+			t.Errorf("example template map unexpectedly contains %q", key)
+		}
+	}
+	for _, key := range []string{"models_path", "num_threads", "max_num_sentences", "voice_lru_cap", "provider"} {
+		if !md.IsDefined(key) {
+			t.Errorf("example template should keep %q an active default", key)
+		}
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig(example): %v", err)
+	}
+	if p.defaultVoice != "" || p.defaultLanguage != "" {
+		t.Errorf("example template parsed seeded keys non-empty: %+v", p)
+	}
+	if p.modelsPath != "" {
+		t.Errorf("example template models_path = %q, want empty default", p.modelsPath)
+	}
+	if p.numThreads != defaultNumThreads || p.maxNumSentences != defaultMaxNumSentences ||
+		p.voiceLRUCap != defaultVoiceLRUCap || p.provider != defaultProvider {
+		t.Errorf("example template defaults = %+v", p)
 	}
 }

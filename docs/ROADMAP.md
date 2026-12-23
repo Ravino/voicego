@@ -146,10 +146,15 @@ Phase-5 work follows.
   user with `install-linux.sh` (XDG plugin directory, generated
   `engines/<name>.toml`, backed-up config append, validation with
   `voicego-plugin check` and `voicegod -lint`, no service/audio actions).
-  Piper shared libraries install under `.../voicego/plugins/lib` and models
+  Piper shared libraries installed under `.../voicego/plugins/lib` and models
   stayed user-supplied in v2.6 (curated piper models became schema-2 assets
-  post-v2.7.3, ADR-0019); RHVoice uses `librhvoice5` plus `rhvoice-*` voice
-  packages and reports unknown voices with available-name hints.
+  post-v2.7.3, ADR-0019); RHVoice used `librhvoice5` plus `rhvoice-*` voice
+  packages and reports unknown voices with available-name hints. Superseded in
+  2.8: schema-2 bundles and legacy installers place libraries in private
+  per-engine `plugins/<engine>/lib/` directories (no shared `plugins/lib`
+  overwrite), and RHVoice bundles `libRHVoice.so.5` privately so only voice
+  data comes from packages or assets (no system `librhvoice5` runtime
+  requirement).
 - **Classic espeak moved out of the core release (v2.6.1):** core release
   artifacts and configs ship only `espeak-ng`; classic espeak (`espeak`,
   `voicego-engine-espeak`, `espeak_real`, vanilla `libespeak.so.1`) is an
@@ -224,14 +229,46 @@ Phase-5 work follows.
 - **RHVoice plugin 1.0.1 (v2.7.3):** repeated `Cancel` for an already-cancelled
   utterance now returns `accepted=false` instead of failing intermittently;
   the rebuilt bundle is published in the `plugin-catalog` release.
-- **Post-v2.7.3 work (unreleased):**
+- **v2.8.0 — plugin assets, native bundles and install flow (ADR-0019):**
+  Phase 2 adds generic data assets (RHVoice 1 language + 18 voices and classic
+  eSpeak data), build recipes/manifests, and real pinned upstream inputs
+  (6 lock entries, 27 inputs, 23 expected outputs, 0 `needs_pin`). Phase 3
+  adds deterministic native bundles with private `$ORIGIN/lib` libraries, ELF
+  audit and host-requirements sidecars, digest-pinned Debian 11 (glibc 2.31)
+  container builds, oldest-compatible deterministic host selection, default
+  recommended asset installation with TTY/non-TTY/JSON behavior, asset
+  selectors and conflict checks, `list`/`search`/`info`/`asset list` filters
+  and apt-style views, additive JSON fields, one-time absent-key seeds and
+  single-reload transactions. Phase 4 adds `pin_plugin_inputs.py`,
+  `resolve_plugin_inputs.py`, additive catalog builder `--data-manifest` /
+  `--host-requirements`, and immutable versioned-asset publication with a
+  frozen legacy schema-1 inventory: `espeak-1.0.0`, `rhvoice-1.0.1`,
+  `piper-1.0.0` and `newfon-0.3.0` bundles, their `.sha256` sidecars and
+  `plugin-index.json(.sig)` stay byte-for-byte untouched, while schema-2
+  bundles use non-colliding versions (classic espeak 1.0.1, RHVoice 1.0.2,
+  piper 1.1.0, newfon 0.4.0, which remains schema-1 in the catalog) and
+  publish refuses colliding names. The checked-in publish workflow implements
+  the five-stage `verify-lock`/`build-native`/`build-data-and-catalog`/`smoke`/
+  `sign-publish` chain with a 10-image `contrib/build/smoke-images.lock` (nine
+  positive distros plus Debian 10 negative). The smoke matrix was verified
+  locally (all nine positive distros passed, Debian 10 refused for unmet
+  glibc), including the piper template seeding fix, the piper schema-2
+  install-test fix, the reinstall option/staging fix and the schema-2 legacy
+  installer private per-engine layout/coexistence fix; the workflow has not
+  run on hosted runners and no catalog with 2.8 data assets is published yet.
+  Explicitly deferred: espeak-ng plugin/data bundles, newfon
+  schema-2 manifest migration, network voices, arm64 builds/publish, catalog
+  `library` assets, v1 retirement (Phase 5), runtime overrides as install
+  flags, contract rewrites/dual-write, bundled glibc,
+  static-libc workarounds and distro package builds.
+- **Plugin assets Phase 1 and Orca parity (v2.8.0):**
   - **Plugin assets Phase 1 (ADR-0019):** schema-2 `plugin.json` (strict,
     `runtime_config` + `assets` kinds, metadata catalog descriptors with host
     requirements and license metadata) and schema-2 catalog
     `plugin-index-v2.json` signed over `voicego-plugin-index-v2\n`; the
-    legacy schema-1 `plugin-index.json` is frozen for 2.7.x clients and the
-    current CLI has no v1 reader. New `voicego plugin asset
-    list|install|update|remove|verify <engine>` commands and asset flags
+    legacy schema-1 `plugin-index.json` and legacy schema-1 bundle assets are
+    frozen for 2.7.x clients and the current CLI has no v1 reader. New `voicego plugin asset
+    list|install|update|remove|verify [engine]` commands and asset flags
     (`--asset`, `--all-assets`, `--no-assets`, `--asset-kind`,
     `--install-option`, `--refresh-assets` on update); `plugin model` commands
     and `--model`/`--all-models`/`--no-models` flags removed with no backward
@@ -241,8 +278,13 @@ Phase-5 work follows.
     host compatibility selection, `tar.gz`/`tar.bz2` asset extraction, and
     piper catalog models `ru_RU-irina-medium`/`en_US-amy-low` delivered as
     assets (piper plugin 1.1.0); 2.7.x local piper model trees are `unmanaged`.
-    Legacy piper `build_bundle.py` and `install-linux.sh` scripts still use
-    schema-1 bundles and remain for the old flow.
+    The legacy `build_bundle.py` and `install-linux.sh` scripts for piper,
+    RHVoice and classic espeak use schema-2 `plugin.json` and a private
+    per-engine `plugins/<engine>/` layout (`plugins/<engine>/lib/` plus a flat
+    relative activation symlink), so they coexist without overwriting a
+    shared `plugins/lib/`; `make plugin-coexistence-test` and the per-engine
+    `*-install-test` targets verify this in scratch trees (`newfon` remains
+    schema-1).
   - Installed-state parity in `plugin search`/`list`/`info` (managed vs
     discovered unmanaged, shared status labels and JSON fields);
     `SET OUTPUT_MODULE default` resetting to the configured default engine for
@@ -525,20 +567,24 @@ Newfon engine plugin and per-user bundle builders/installers for RHVoice,
 piper and classic espeak. Landed in v2.7: `voicego plugin` manager, schema-1
 manifests and signed catalog, `voicego-plugin check --json` conformance, the
 published `plugin-catalog` release (classic espeak, RHVoice, Piper, Newfon) and
-the catalog build/sign/publish script. Landed after v2.7.3 (unreleased):
-plugin assets Phase 1 (ADR-0019: schema-2 manifests and
-`plugin-index-v2.json`, `voicego plugin asset` commands, per-engine asset
-ledger, seeds and piper catalog model assets; legacy `plugin model` commands
-removed without compatibility shims) and installed-state parity across
-`plugin search`/`list`/`info`. Remaining ideas:
+the catalog build/sign/publish script. Landed in v2.8.0: ADR-0019 Phases 1–4
+in the tree — schema-2 manifests and `plugin-index-v2.json`, asset commands
+and ledger, piper/rhvoice/espeak data assets from real pinned inputs, native
+bundles with private libraries and Debian 11 container builds, host-compatible
+selection, apt-style CLI views and default recommended installation, pin/watch
+tooling and the 2.8 e2e checks; installed-state parity across `plugin
+search`/`list`/`info`. Remaining ideas:
 
-- Plugin distribution follow-ups (ADR-0019 later phases): RHVoice
-  voice/language and eSpeak data assets, bundled native libraries and CI
-  baseline matrix, CI catalog watch/sign/publish automation, reserved
-  `voicego plugin ext` extension commands, network voices, broader asset
-  coverage beyond curated piper models, legacy piper/espeak schema-1 builder
-  and installer cleanup, and third-party catalog submission/key-management
-  policy on top of the existing build/sign/publish tooling.
+- Plugin distribution follow-ups (ADR-0019 later phases): run and verify the
+  implemented 2.8 five-stage publish workflow and smoke matrix on hosted
+  runners, publish the schema-2 catalog, `espeak-ng` plugin/data bundles,
+  `newfon` schema-2 migration, reserved `voicego plugin ext` extension
+  commands, network voices, catalog `library` assets, arm64 build/publish,
+  broader asset coverage beyond curated piper models, replacing or retiring
+  the legacy source builders/installers, v1 catalog retirement
+  (Phase 5), runtime overrides as install flags, and third-party catalog
+  submission/key-management policy on top of the existing build/sign/publish
+  tooling.
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.
@@ -571,8 +617,10 @@ plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 - Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
   tests; arm64 release builds/UPX verification (release CI currently builds
   amd64 only); Arch source-build validation job if binary ABI drift appears;
-  AUR and `plugin-catalog` publication are manual; automatic CI catalog
-  publication remains open.
+  AUR publication is manual; `plugin-catalog` publication uses the implemented
+  2.8 protected CI pipeline once it is verified on hosted runners, or the
+  manual `--publish` path; the smoke matrix passed locally, but no catalog with
+  2.8 data assets is published yet.
   `install.sh --system` custom-prefix handling remains tracked in
   `docs/reports/2026-12-20-reviewer-release-packaging.md`.
 - CI hardening: run `.github/workflows/ci.yml` and

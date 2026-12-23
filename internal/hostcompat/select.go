@@ -67,6 +67,13 @@ func SelectArtifact(assetID string, host HostProfile, candidates []ArtifactCandi
 	}
 	var ok []scored
 	for i, c := range candidates {
+		if verr := ValidateHostRequirements(c.HostRequirements); verr != nil {
+			sel.Rejected = append(sel.Rejected, Rejection{
+				Variant: c.Variant, Order: candidateOrder(c, i),
+				Unmet: []string{"invalid host_requirements: " + verr.Error()},
+			})
+			continue
+		}
 		unmet := UnmetConstraints(host, c.HostRequirements)
 		if len(unmet) > 0 {
 			sel.Rejected = append(sel.Rejected, Rejection{Variant: c.Variant, Order: candidateOrder(c, i), Unmet: unmet})

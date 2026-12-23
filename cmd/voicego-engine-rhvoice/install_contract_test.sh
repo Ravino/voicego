@@ -79,7 +79,11 @@ fail_test() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_eq() { local got=$1 want=$2 label=${3:-equality}; [[ $got == "$want" ]] || fail_test "$label: got [$got], want [$want]"; }
 assert_contains() { local hay=$1 needle=$2 label=${3:-contains}; [[ $hay == *"$needle"* ]] || fail_test "$label: output does not contain [$needle]"; }
 assert_not_contains() { local hay=$1 needle=$2 label=${3:-not-contains}; [[ $hay != *"$needle"* ]] || fail_test "$label: output unexpectedly contains [$needle]"; }
-assert_file() { [[ -f $1 ]] || fail_test "expected regular file: $1"; }
+assert_file() { [[ -f $1 && ! -L $1 ]] || fail_test "expected regular file: $1"; }
+assert_symlink() {
+  [[ -L $1 ]] || fail_test "expected symlink: $1"
+  [[ $(readlink -- "$1") == "$2" ]] || fail_test "symlink $1 points to [$(readlink -- "$1")], want [$2]"
+}
 assert_dir() { [[ -d $1 ]] || fail_test "expected directory: $1"; }
 assert_not_exists() { [[ ! -e $1 && ! -L $1 ]] || fail_test "expected absent: $1"; }
 assert_mode() { local got; got=$(stat -c '%a' -- "$1"); assert_eq "$got" "$2" "mode of $1"; }
@@ -217,6 +221,20 @@ EOF
   chmod 0755 -- "$CASE_DIR/bin/go"
 }
 
+allow_real_git() {
+  # The real bundle builder records source.revision via a read-only local
+  # `git rev-parse` when present; replace the forbidden-tool spy only in
+  # tests that exercise build_bundle.py.
+  local real_git
+  real_git=$(PATH=/usr/bin:/bin command -v git 2>/dev/null || true)
+  [[ -n $real_git ]] || fail_test "real git is required for actual source build metadata"
+  cat > "$CASE_DIR/bin/git" <<EOF
+#!/bin/sh
+exec "$real_git" "\$@"
+EOF
+  chmod 0755 -- "$CASE_DIR/bin/git"
+}
+
 write_seed() {
   local file=$1
   cat > "$file" <<'EOF'
@@ -246,21 +264,33 @@ for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
     for name in sorted(filenames):
         p = Path(dirpath) / name
         rel = p.relative_to(root).as_posix()
-        if rel == "manifest.json":
+        if rel in ("plugin.json", "plugin.json.sig"):
             continue
         if p.is_symlink() or not p.is_file():
             continue
         digest = hashlib.sha256(p.read_bytes()).hexdigest()
         files[rel] = {
             "sha256": digest,
+            "size": p.stat().st_size,
             "mode": f"{stat.S_IMODE(p.stat().st_mode):04o}",
         }
 manifest = {
-    "schema_version": 1,
+    "schema_version": 2,
     "engine": engine,
+    "plugin_version": "1.1.0",
+    "display_name": "RHVoice",
+    "description": "Contract-test fixture rhvoice bundle.",
+    "source": {"url": "https://example.invalid/voicego"},
+    "engine_defaults": {"load": "eager", "config_template": "rhvoice.example.toml"},
+    "compatibility": {
+        "engine_protocol": {"major": 1, "min_minor": 0},
+        "min_voicego": "2.8.0",
+    },
     "files": dict(sorted(files.items())),
+    "runtime_config": {"additional_keys": False, "fields": []},
+    "assets": {"contract_version": 1, "kinds": {}},
 }
-path = root / "manifest.json"
+path = root / "plugin.json"
 path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 os.chmod(path, 0o644)
 PY
@@ -298,7 +328,7 @@ extern int rhvoice_contract_marker(void);
 int main(void) { return rhvoice_contract_marker() == 7 ? 0 : 1; }
 EOF
   cc -o "$fdir/plugin" "$fdir/plugin.c" -L"$fdir/lib" -lRHVoice \
-    -Wl,--enable-new-dtags -Wl,-rpath,"$fdir/lib"
+    -Wl,--enable-new-dtags -Wl,-rpath,'$ORIGIN/lib:$ORIGIN'
   chmod 0755 -- "$fdir/plugin"
   # Same plugin without RUNPATH plus an extra dependency available only through
   # LD_LIBRARY_PATH; the installer preflight must ignore LD_LIBRARY_PATH
@@ -319,7 +349,10 @@ make_bundle() {
   rm -rf -- "$dir"
   mkdir -p -- "$dir"
   chmod 0755 -- "$dir"
+  mkdir -p -- "$dir/lib"
+  chmod 0755 -- "$dir/lib"
   install -m 0755 -- "$SCRATCH/fixtures/$ENGINE/plugin" "$dir/$PLUGIN"
+  install -m 0644 -- "$SCRATCH/fixtures/$ENGINE/lib/libRHVoice.so.5" "$dir/lib/libRHVoice.so.5"
   install -m 0644 -- "$EXAMPLE" "$dir/rhvoice.example.toml"
   printf 'GNU GPL fixture license text\n' > "$dir/RHVoice-LICENSE.txt"
   chmod 0644 -- "$dir/RHVoice-LICENSE.txt"
@@ -518,7 +551,9 @@ test_home_validation_and_xdg_fallback() {
   assert_contains "$LAST_ERR" "ignoring non-absolute or root XDG_CONFIG_HOME" "XDG config warning"
   assert_contains "$LAST_ERR" "ignoring non-absolute or root XDG_DATA_HOME" "XDG data warning"
   assert_file "$HOME/.config/voicego/engines/rhvoice.toml"
-  assert_file "$HOME/.local/share/voicego/plugins/$PLUGIN"
+  assert_file "$HOME/.local/share/voicego/plugins/rhvoice/$PLUGIN"
+  assert_symlink "$HOME/.local/share/voicego/plugins/$PLUGIN" "rhvoice/$PLUGIN"
+  assert_file "$HOME/.local/share/voicego/plugins/rhvoice/lib/libRHVoice.so.5"
   assert_no_forbidden
 }
 
@@ -544,36 +579,45 @@ test_bundle_verification_matrix() {
     chmod -R u+w -- "$bad"
   }
 
-  copy_bad missing_manifest; rm -f "$bad/manifest.json"; check_bad missing_manifest "missing manifest.json"
-  copy_bad short_manifest; printf '{}' > "$bad/manifest.json"; chmod 0644 "$bad/manifest.json"; check_bad short_manifest "too short"
-  copy_bad invalid_json; printf '{"schema_version": oops}\n' > "$bad/manifest.json"; chmod 0644 "$bad/manifest.json"; check_bad invalid_json "invalid manifest.json"
-  copy_bad manifest_mode; chmod 0600 "$bad/manifest.json"; check_bad manifest_mode "manifest.json mode must be 0644"
-  copy_bad schema; manifest_python "$bad/manifest.json" 'doc["schema_version"] = 2'; check_bad schema "unexpected manifest schema_version"
-  copy_bad engine; manifest_python "$bad/manifest.json" 'doc["engine"] = "piper"'; check_bad engine "manifest engine is not rhvoice"
-  copy_bad files_type; manifest_python "$bad/manifest.json" 'doc["files"] = []'; check_bad files_type "files mapping"
-  copy_bad traversal; manifest_python "$bad/manifest.json" 'doc["files"]["../escape"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad traversal "unsafe path in manifest"
-  copy_bad absolute; manifest_python "$bad/manifest.json" 'doc["files"]["/tmp/escape"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad absolute "unsafe path in manifest"
-  copy_bad self; manifest_python "$bad/manifest.json" 'doc["files"]["manifest.json"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad self "must not list itself"
-  copy_bad bad_sha; manifest_python "$bad/manifest.json" 'doc["files"]["rhvoice.example.toml"]["sha256"] = "0"*64'; check_bad bad_sha "sha256 mismatch"
-  copy_bad bad_mode; manifest_python "$bad/manifest.json" 'doc["files"]["rhvoice.example.toml"]["mode"] = "0600"'; check_bad bad_mode "mode mismatch"
-  copy_bad bad_digest_format; manifest_python "$bad/manifest.json" 'doc["files"]["rhvoice.example.toml"]["sha256"] = "XYZ"'; check_bad bad_digest_format "invalid sha256"
-  copy_bad missing_mode; manifest_python "$bad/manifest.json" 'del doc["files"]["rhvoice.example.toml"]["mode"]'; check_bad missing_mode "missing mode"
+  copy_bad missing_manifest; rm -f "$bad/plugin.json"; check_bad missing_manifest "missing plugin.json"
+  copy_bad short_manifest; printf '{}' > "$bad/plugin.json"; chmod 0644 "$bad/plugin.json"; check_bad short_manifest "plugin.json is too short"
+  copy_bad invalid_json; printf '{"schema_version": oops}\n' > "$bad/plugin.json"; chmod 0644 "$bad/plugin.json"; check_bad invalid_json "invalid plugin.json"
+  copy_bad manifest_mode; chmod 0600 "$bad/plugin.json"; check_bad manifest_mode "plugin.json mode must be 0644"
+  copy_bad schema; manifest_python "$bad/plugin.json" 'doc["schema_version"] = 1'; check_bad schema "unexpected manifest schema_version"
+  copy_bad engine; manifest_python "$bad/plugin.json" 'doc["engine"] = "piper"'; check_bad engine "manifest engine is not rhvoice"
+  copy_bad files_type; manifest_python "$bad/plugin.json" 'doc["files"] = []'; check_bad files_type "plugin.json must contain a files mapping"
+  copy_bad files_empty; manifest_python "$bad/plugin.json" 'doc["files"] = {}'; check_bad files_empty "plugin.json must contain a files mapping"
+  copy_bad traversal; manifest_python "$bad/plugin.json" 'doc["files"]["../escape"] = {"sha256": "0"*64, "size": 1, "mode": "0644"}'; check_bad traversal "unsafe path in manifest"
+  copy_bad absolute; manifest_python "$bad/plugin.json" 'doc["files"]["/tmp/escape"] = {"sha256": "0"*64, "size": 1, "mode": "0644"}'; check_bad absolute "unsafe path in manifest"
+  copy_bad self; manifest_python "$bad/plugin.json" 'doc["files"]["plugin.json"] = {"sha256": "0"*64, "size": 1, "mode": "0644"}'; check_bad self "must not list itself"
+  copy_bad listed_signature; manifest_python "$bad/plugin.json" 'doc["files"]["plugin.json.sig"] = {"sha256": "0"*64, "size": 1, "mode": "0644"}'; check_bad listed_signature "plugin.json.sig must not be listed"
+  copy_bad bad_sha; manifest_python "$bad/plugin.json" 'doc["files"]["rhvoice.example.toml"]["sha256"] = "0"*64'; check_bad bad_sha "sha256 mismatch"
+  copy_bad bad_mode; manifest_python "$bad/plugin.json" 'doc["files"]["rhvoice.example.toml"]["mode"] = "0755"'; check_bad bad_mode "mode mismatch"
+  copy_bad bad_digest_format; manifest_python "$bad/plugin.json" 'doc["files"]["rhvoice.example.toml"]["sha256"] = "XYZ"'; check_bad bad_digest_format "invalid sha256"
+  copy_bad missing_mode; manifest_python "$bad/plugin.json" 'del doc["files"]["rhvoice.example.toml"]["mode"]'; check_bad missing_mode "missing mode"
+  copy_bad missing_size; manifest_python "$bad/plugin.json" 'del doc["files"]["rhvoice.example.toml"]["size"]'; check_bad missing_size "missing size"
+  copy_bad bad_size; manifest_python "$bad/plugin.json" 'doc["files"]["rhvoice.example.toml"]["size"] = -1'; check_bad bad_size "invalid size"
+  copy_bad size_mismatch; manifest_python "$bad/plugin.json" 'doc["files"]["rhvoice.example.toml"]["size"] += 1'; check_bad size_mismatch "size mismatch"
+  copy_bad signature_mode; printf 'signature fixture\n' > "$bad/plugin.json.sig"; chmod 0600 "$bad/plugin.json.sig"; check_bad signature_mode "plugin.json.sig mode must be 0644"
+  copy_bad signature_symlink; ln -s "$base/plugin.json" "$bad/plugin.json.sig"; check_bad signature_symlink "plugin.json.sig is not a regular file"
 
   copy_bad root_writable; chmod 0775 "$bad"; check_bad root_writable "bundle directory is group/world writable"
   copy_bad dir_writable; mkdir -p "$bad/sub"; chmod 0775 "$bad/sub"; check_bad dir_writable "bundle directory is group/world writable: sub"
   copy_bad file_writable; chmod 0664 "$bad/rhvoice.example.toml"; check_bad file_writable "group/world writable"
-  copy_bad extra_file; printf 'extra\n' > "$bad/extra.txt"; chmod 0644 "$bad/extra.txt"; check_bad extra_file "file not listed in manifest.json"
-  copy_bad missing_file; rm -f "$bad/rhvoice.example.toml"; check_bad missing_file "missing file listed in manifest.json"
+  copy_bad extra_file; printf 'extra\n' > "$bad/extra.txt"; chmod 0644 "$bad/extra.txt"; check_bad extra_file "file not listed in plugin.json"
+  copy_bad missing_file; rm -f "$bad/rhvoice.example.toml"; check_bad missing_file "missing file listed in plugin.json"
   copy_bad fifo; mkfifo "$bad/pipe"; check_bad fifo "non-regular file"
   copy_bad symlink_file; ln -sf "$base/rhvoice.example.toml" "$bad/rhvoice.example.toml"; check_bad symlink_file "symlink not allowed in bundle"
   copy_bad symlink_dir; ln -s "$base" "$bad/linkdir"; check_bad symlink_dir "symlink not allowed in bundle"
-  copy_bad non_exec; chmod 0644 "$bad/$PLUGIN"; manifest_python "$bad/manifest.json" 'doc["files"]["voicego-engine-rhvoice"]["mode"] = "0644"'; check_bad non_exec "must be executable"
+  copy_bad non_exec; chmod 0644 "$bad/$PLUGIN"; manifest_python "$bad/plugin.json" 'doc["files"]["voicego-engine-rhvoice"]["mode"] = "0644"'; check_bad non_exec "must be executable"
   copy_bad empty_plugin; : > "$bad/$PLUGIN"; chmod 0755 "$bad/$PLUGIN"; write_manifest "$bad" "$ENGINE"; check_bad empty_plugin "required bundle file is empty"
 
-  copy_bad no_required_plugin; rm -f "$bad/$PLUGIN"; manifest_python "$bad/manifest.json" 'del doc["files"]["voicego-engine-rhvoice"]'; check_bad no_required_plugin "required bundle file missing"
-  copy_bad no_required_example; rm -f "$bad/rhvoice.example.toml"; manifest_python "$bad/manifest.json" 'del doc["files"]["rhvoice.example.toml"]'; check_bad no_required_example "required bundle file missing"
-  copy_bad no_license; rm -f "$bad/RHVoice-LICENSE.txt"; manifest_python "$bad/manifest.json" 'del doc["files"]["RHVoice-LICENSE.txt"]'; check_bad no_license "contains no *-LICENSE.txt"
-  copy_bad empty_license; : > "$bad/RHVoice-LICENSE.txt"; write_manifest "$bad" "$ENGINE"; check_bad empty_license "license file is empty"
+  copy_bad no_required_plugin; rm -f "$bad/$PLUGIN"; manifest_python "$bad/plugin.json" 'del doc["files"]["voicego-engine-rhvoice"]'; check_bad no_required_plugin "required bundle file missing"
+  copy_bad no_required_example; rm -f "$bad/rhvoice.example.toml"; manifest_python "$bad/plugin.json" 'del doc["files"]["rhvoice.example.toml"]'; check_bad no_required_example "required bundle file missing"
+  copy_bad no_required_lib; rm -f "$bad/lib/libRHVoice.so.5"; manifest_python "$bad/plugin.json" 'del doc["files"]["lib/libRHVoice.so.5"]'; check_bad no_required_lib "required bundle file missing"
+  copy_bad empty_lib; : > "$bad/lib/libRHVoice.so.5"; write_manifest "$bad" "$ENGINE"; check_bad empty_lib "required bundle file is empty"
+  copy_bad no_license; rm -f "$bad/RHVoice-LICENSE.txt"; manifest_python "$bad/plugin.json" 'del doc["files"]["RHVoice-LICENSE.txt"]'; check_bad no_license "contains no *-LICENSE.txt"
+  copy_bad empty_license; : > "$bad/RHVoice-LICENSE.txt"; write_manifest "$bad" "$ENGINE"; check_bad empty_license "required bundle file is empty"
 
   # A bundle directory that is itself a symlink must be rejected.
   ln -s "$base" "$CASE_DIR/bad-link-bundle"
@@ -595,7 +639,16 @@ test_runtime_deps_and_data_diagnostics() {
   unset LD_LIBRARY_PATH || true
   run_install_ok with_rpath --bundle "$bundle" --data-path "$data" --from-config "$seed" \
     --default-voice Irina --default-language ru
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugins_dir="$XDG_DATA_HOME/voicego/plugins"
+  local plugin_dir="$plugins_dir/rhvoice"
+  local plugin_file="$plugin_dir/$PLUGIN"
+  assert_file "$plugin_file"
+  assert_symlink "$plugins_dir/$PLUGIN" "rhvoice/$PLUGIN"
+  assert_file "$plugin_dir/lib/libRHVoice.so.5"
+  assert_mode "$plugin_dir/lib/libRHVoice.so.5" 644
+  local installed_ldd
+  installed_ldd=$(env -u LD_LIBRARY_PATH ldd -- "$plugin_file" 2>&1) || true
+  assert_contains "$installed_ldd" "libRHVoice.so.5 => $plugin_dir/lib/libRHVoice.so.5" "installed plugin resolves bundled lib"
 
   # A plugin without RUNPATH must NOT be accepted via LD_LIBRARY_PATH: the
   # preflight is isolated like the systemd user service and reports missing libs.
@@ -609,7 +662,9 @@ test_runtime_deps_and_data_diagnostics() {
   run_install_fail missing_lib --bundle "$CASE_DIR/bundle" \
     --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml" --default-voice Irina --default-language ru
   assert_contains "$LAST_ERR" "RHVoice runtime dependencies are missing" "missing lib failure"
-  assert_contains "$LAST_ERR" "librhvoice5" "missing lib package hint"
+  assert_contains "$LAST_ERR" "schema-2 bundle supplies lib/libRHVoice.so.5" "bundled library hint"
+  assert_contains "$LAST_ERR" "private lib/" "private lib hint"
+  assert_not_contains "$LAST_ERR" "librhvoice5" "no stale librhvoice5 claim"
   assert_contains "$LAST_ERR" "apt-get download" "rootless data hint"
   assert_contains "$LAST_ERR" "without" "systemd runtime hint"
   assert_contains "$LAST_ERR" "LD_LIBRARY_PATH" "LD_LIBRARY_PATH isolation hint"
@@ -734,9 +789,13 @@ test_fresh_install_seed_backup_idempotent() {
     --default-voice Irina --default-language ru
   local engine_conf="$XDG_CONFIG_HOME/voicego/engines/rhvoice.toml"
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
-  local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugin_link="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugin_file="$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  local plugin_lib_dir="$XDG_DATA_HOME/voicego/plugins/rhvoice/lib"
   local license_file="$XDG_DATA_HOME/voicego/rhvoice/RHVoice-LICENSE.txt"
   assert_file "$plugin_file"; assert_mode "$plugin_file" 755
+  assert_symlink "$plugin_link" "rhvoice/$PLUGIN"
+  assert_file "$plugin_lib_dir/libRHVoice.so.5"; assert_mode "$plugin_lib_dir/libRHVoice.so.5" 644
   assert_file "$license_file"; assert_mode "$license_file" 644
   assert_file "$engine_conf"; assert_mode "$engine_conf" 644
   assert_file "$root_conf"; assert_mode "$root_conf" 644
@@ -770,8 +829,8 @@ assert entry["config"] == "'"$engine_conf"'", entry
   assert_contains "$(cat "$SPY_LOG")" "arg=$engine_conf" "plugin check config path"
   assert_contains "$(cat "$SPY_LOG")" "arg=-lint" "lint invocation"
 
-  ldd_out=$(LD_LIBRARY_PATH="$SCRATCH/fixtures/$ENGINE/lib" ldd -- "$plugin_file" 2>&1)
-  assert_contains "$ldd_out" "libRHVoice.so.5 =>" "installed plugin ldd"
+  ldd_out=$(env -u LD_LIBRARY_PATH ldd -- "$plugin_file" 2>&1)
+  assert_contains "$ldd_out" "libRHVoice.so.5 => $plugin_lib_dir/libRHVoice.so.5" "installed plugin ldd"
 
   local backups_dir="$XDG_STATE_HOME/voicego/backups"
   assert_dir "$backups_dir"
@@ -797,6 +856,7 @@ assert entry["config"] == "'"$engine_conf"'", entry
   assert_contains "$LAST_ERR" "engine config already exists; leaving byte-for-byte untouched" "existing engine warning"
   assert_contains "$LAST_ERR" "existing user config" "existing root warning"
   assert_contains "$LAST_OUT" "unchanged: $plugin_file" "plugin unchanged"
+  assert_contains "$LAST_OUT" "unchanged: $plugin_link" "plugin activation link unchanged"
   assert_contains "$LAST_OUT" "unchanged: $root_conf" "root unchanged"
   assert_contains "$LAST_OUT" "No files changed." "no changes reported"
   assert_eq "$(sha256sum "$root_conf" | cut -d' ' -f1)" "$root_before" "root config unchanged on rerun"
@@ -861,6 +921,9 @@ assert matching[0]["config"] == "'"$engine_conf"'", matching
 '
   assert_mode "$root_conf" 600
   assert_contains "$(cat "$root_conf")" "# existing user config" "existing root prefix preserved"
+  assert_symlink "$plugin_file" "rhvoice/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/lib/libRHVoice.so.5"
   assert_eq "$(sha256sum "$plugin_file" | cut -d' ' -f1)" "$(sha256sum "$SCRATCH/fixtures/$ENGINE/plugin" | cut -d' ' -f1)" "plugin updated"
   grep -q 'GNU GPL fixture license text' "$license_file" || fail_test "license updated"
 
@@ -1101,7 +1164,7 @@ test_dry_run_bundle_and_source_write_nothing() {
   make_data "$CASE_DIR/data"
   write_seed "$CASE_DIR/seed.toml"
   add_forbidden_go_spy
-  # Deliberately do not provide the runtime library: dry-run must not run ldd.
+  # Dry-run must not run ldd even though the bundle contains runtime libs.
   run_install_ok dry_bundle --bundle "$CASE_DIR/bundle" --data-path "$CASE_DIR/data" \
     --from-config "$CASE_DIR/seed.toml" --default-voice Irina --default-language ru --dry-run
   assert_contains "$LAST_OUT" "Dry run: no files will be written and no validation/build commands will be run." "dry run notice"
@@ -1145,8 +1208,10 @@ test_dry_run_bundle_and_source_write_nothing() {
 test_source_mode_installer_flow() {
   local base_bundle="$SCRATCH/fixtures/source-bundle"
   local fdir="$SCRATCH/fixtures/$ENGINE"
-  mkdir -p -- "$base_bundle"
+  mkdir -p -- "$base_bundle/lib"
+  chmod 0755 -- "$base_bundle" "$base_bundle/lib"
   install -m 0755 -- "$fdir/plugin" "$base_bundle/$PLUGIN"
+  install -m 0644 -- "$fdir/lib/libRHVoice.so.5" "$base_bundle/lib/libRHVoice.so.5"
   install -m 0644 -- "$EXAMPLE" "$base_bundle/rhvoice.example.toml"
   printf 'GNU GPL fixture license text\n' > "$base_bundle/RHVoice-LICENSE.txt"
   chmod 0644 -- "$base_bundle/RHVoice-LICENSE.txt"
@@ -1162,8 +1227,10 @@ test_source_mode_installer_flow() {
   run_install_ok build_only --voicego-repo "$fake" --build-only --out "$CASE_DIR/out" \
     --rhvoice-root "$CASE_DIR/rroot" --include-dir "$CASE_DIR/rroot/include" \
     --lib-dir "$CASE_DIR/rroot/lib" --license "$CASE_DIR/license.txt"
-  assert_file "$CASE_DIR/out/manifest.json"
+  assert_file "$CASE_DIR/out/plugin.json"
   assert_file "$CASE_DIR/out/$PLUGIN"
+  assert_file "$CASE_DIR/out/lib/libRHVoice.so.5"
+  assert_contains "$(cat "$CASE_DIR/out/plugin.json")" '"schema_version": 2' "source bundle schema 2"
   assert_contains "$LAST_OUT" "Built bundle: $CASE_DIR/out" "built bundle message"
   assert_no_voicego_tree
   assert_no_forbidden
@@ -1193,8 +1260,11 @@ PY
   run_install_ok source_workdir --voicego-repo "$fake" --work-dir "$CASE_DIR/work" \
     --rhvoice-root "$CASE_DIR/rroot" --data-path "$CASE_DIR/data" \
     --from-config "$CASE_DIR/seed.toml" --default-voice Irina --default-language ru
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  assert_file "$CASE_DIR/work/bundle/manifest.json"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "rhvoice/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/lib/libRHVoice.so.5"
+  assert_file "$CASE_DIR/work/bundle/plugin.json"
+  assert_file "$CASE_DIR/work/bundle/lib/libRHVoice.so.5"
   assert_contains "$LAST_OUT" "Installation complete." "source full install complete"
   assert_contains "$(cat "$STUB_LOG")" "--out" "builder logged"
   assert_spy_count voicegod 1
@@ -1212,7 +1282,8 @@ PY
   export STUB_BUNDLE="$base_bundle"
   run_install_ok source_owned --voicego-repo "$fake" --data-path "$CASE_DIR/data" \
     --from-config "$CASE_DIR/seed.toml" --default-voice Irina --default-language ru
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "rhvoice/$PLUGIN"
   if find "$XDG_CACHE_HOME/voicego" -maxdepth 1 -name 'rhvoice-work.*' -print -quit 2>/dev/null | grep -q .; then
     fail_test "owned source work directory was not removed"
   fi
@@ -1271,7 +1342,8 @@ test_standalone_and_custom_xdg() {
     cat -- "$err" >&2
     fail_test "standalone copied installer failed"
   fi
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "rhvoice/$PLUGIN"
   assert_file "$XDG_CONFIG_HOME/voicego/engines/rhvoice.toml"
   assert_no_forbidden
 
@@ -1286,7 +1358,9 @@ test_standalone_and_custom_xdg() {
   export LD_LIBRARY_PATH="$SCRATCH/fixtures/$ENGINE/lib"
   run_install_ok custom --bundle "$CASE_DIR/bundle" --data-path "$CASE_DIR/data" \
     --from-config "$CASE_DIR/seed.toml" --default-voice Irina --default-language ru
-  assert_file "$CASE_DIR/custom/data/voicego/plugins/$PLUGIN"
+  assert_file "$CASE_DIR/custom/data/voicego/plugins/rhvoice/$PLUGIN"
+  assert_symlink "$CASE_DIR/custom/data/voicego/plugins/$PLUGIN" "rhvoice/$PLUGIN"
+  assert_file "$CASE_DIR/custom/data/voicego/plugins/rhvoice/lib/libRHVoice.so.5"
   assert_file "$CASE_DIR/custom/config/voicego/engines/rhvoice.toml"
   assert_file "$CASE_DIR/custom/config/voicego/voicego.toml"
   assert_dir "$CASE_DIR/custom/state/voicego/backups"
@@ -1384,43 +1458,52 @@ test_actual_source_build_and_install() {
 
   new_case actual_build_only
   install_go_wrapper
+  allow_real_git
   run_install_ok actual_build --voicego-repo "$REPO_ROOT" --build-only --out "$CASE_DIR/out" \
     --rhvoice-root "$rh_root"
-  assert_file "$CASE_DIR/out/manifest.json"
+  assert_file "$CASE_DIR/out/plugin.json"
   assert_file "$CASE_DIR/out/$PLUGIN"
+  assert_file "$CASE_DIR/out/lib/libRHVoice.so.5"
+  local out_runpath
+  out_runpath=$(readelf -d "$CASE_DIR/out/$PLUGIN" | grep -E 'RUNPATH|RPATH')
+  assert_contains "$out_runpath" '$ORIGIN/lib' "actual plugin RUNPATH uses bundled libs"
   local needed
   needed=$(readelf -d "$CASE_DIR/out/$PLUGIN" | grep NEEDED)
   assert_contains "$needed" "libRHVoice.so.5" "actual plugin links libRHVoice.so.5"
   assert_not_contains "$needed" "libespeak" "no espeak link"
-  assert_contains "$(cat "$CASE_DIR/out/manifest.json")" '"engine": "rhvoice"' "actual manifest engine"
+  assert_contains "$(cat "$CASE_DIR/out/plugin.json")" '"schema_version": 2' "actual plugin schema 2"
+  assert_contains "$(cat "$CASE_DIR/out/plugin.json")" '"engine": "rhvoice"' "actual plugin engine"
   assert_no_voicego_tree
   assert_no_forbidden
 
   local actual_bundle="$CASE_DIR/out"
   local probe_ldd
-  probe_ldd=$(env -u LD_LIBRARY_PATH ldd -- "$actual_bundle/$PLUGIN" 2>&1) || true
+  probe_ldd=$(env -u LD_LIBRARY_PATH ldd -- "$actual_bundle/$PLUGIN" 2>&1 || true)
+  assert_contains "$probe_ldd" "libRHVoice.so.5 => $actual_bundle/lib/libRHVoice.so.5" "actual plugin resolves bundled lib via RUNPATH"
+  local actual_lib_names=()
+  mapfile -t actual_lib_names < <(find "$actual_bundle/lib" -maxdepth 1 -type f -printf '%f\n' | sort)
 
   new_case actual_full_install
   install_go_wrapper
+  allow_real_git
   make_data "$CASE_DIR/data"
   write_seed "$CASE_DIR/seed.toml"
-  if [[ $probe_ldd != *"libRHVoice.so.5 =>"* || $probe_ldd == *"libRHVoice.so.5 => not found"* ]]; then
-    # No system librhvoice5: the actual plugin must fail preflight even when
-    # LD_LIBRARY_PATH points at the extracted dev tree.
-    export LD_LIBRARY_PATH="$rh_lib"
-    run_install_fail actual_missing_system_lib --bundle "$actual_bundle" \
-      --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml" \
-      --default-voice Irina --default-language ru
-    assert_contains "$LAST_ERR" "RHVoice runtime dependencies are missing" "actual plugin requires system librhvoice5"
-    assert_no_voicego_tree
-    skip "actual_full_install" "system librhvoice5 not installed; preflight correctly requires loader resolution without LD_LIBRARY_PATH"
-    SKIPPED=$((SKIPPED + 1))
-    return 0
-  fi
   run_install_ok actual_full --voicego-repo "$REPO_ROOT" --rhvoice-root "$rh_root" \
     --data-path "$CASE_DIR/data" --from-config "$CASE_DIR/seed.toml"
-  local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugin_file="$XDG_DATA_HOME/voicego/plugins/rhvoice/$PLUGIN"
+  local plugin_link="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugin_lib_dir="$XDG_DATA_HOME/voicego/plugins/rhvoice/lib"
   assert_file "$plugin_file"; assert_mode "$plugin_file" 755
+  assert_symlink "$plugin_link" "rhvoice/$PLUGIN"
+  assert_dir "$plugin_lib_dir"
+  local lib_name
+  for lib_name in "${actual_lib_names[@]}"; do
+    assert_file "$plugin_lib_dir/$lib_name"
+    assert_mode "$plugin_lib_dir/$lib_name" 644
+  done
+  local installed_ldd
+  installed_ldd=$(env -u LD_LIBRARY_PATH ldd -- "$plugin_file" 2>&1 || true)
+  assert_contains "$installed_ldd" "libRHVoice.so.5 => $plugin_lib_dir/libRHVoice.so.5" "actual installed plugin resolves staged lib"
   assert_file "$XDG_CONFIG_HOME/voicego/engines/rhvoice.toml"
   assert_file "$XDG_CONFIG_HOME/voicego/voicego.toml"
   assert_spy_count voicegod 1

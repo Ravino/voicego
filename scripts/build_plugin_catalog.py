@@ -104,6 +104,7 @@ from plugin_catalog_common import (  # noqa: E402
     sha256_bytes,
     usage_error,
     validate_catalog,
+    validate_host_requirements,
     validate_legacy_bundle,
     validate_manifest,
     validate_plugin_assets_against_manifest,
@@ -135,8 +136,73 @@ DEFAULT_SIGNING_KEY_EXAMPLE = (
 # Only these catalog pointers may be replaced on an existing release after
 # local verification.  Every versioned plugin bundle, data archive and sidecar
 # is immutable and is never uploaded with --clobber.
-PUBLISH_MUTABLE_METADATA = (INDEX_FILENAME, INDEX_SIG_FILENAME, "SHA256SUMS")
+SHA256SUMS_FILENAME = "SHA256SUMS"
+PUBLISH_MUTABLE_METADATA = (INDEX_FILENAME, INDEX_SIG_FILENAME, SHA256SUMS_FILENAME)
 PUBLISH_FROZEN_V1 = ("plugin-index.json", "plugin-index.json.sig")
+
+# Frozen schema-1 assets on the live plugin-catalog release before the first
+# schema-2 publish.  Publish verification requires any present frozen asset to
+# match this inventory, exempts it from schema-2 SHA256SUMS coverage and never
+# uploads, replaces or deletes it.  Names are therefore reserved: a local
+# schema-2 output must use a bumped version instead of colliding here.
+# Sidecar entries are the exact ``<bundle sha256>  <bundle name>\n`` files.
+FROZEN_LEGACY_RELEASE_ASSETS: dict[str, dict[str, Any]] = {
+    "plugin-index.json": {
+        "size": 21880,
+        "sha256": "5623655bc0d4c1bb4c1092b3de61d8359a176dcd941f2915da5049e597bbbfb5",
+    },
+    "plugin-index.json.sig": {
+        "size": 140,
+        "sha256": "9bfcca7d465ca07a0570cb402161f063824edda60e25c4c9f9ca7a9feb8ed76e",
+    },
+    "espeak-1.0.0-linux-amd64.tar.gz": {
+        "size": 9768855,
+        "sha256": "99763b67cc7cccafe6c09205de563b715bdba304cb7e5882339cc708c6bbd610",
+    },
+    "espeak-1.0.0-linux-amd64.tar.gz.sha256": {
+        "size": 98,
+        "sha256": "6b80d3dc294d8227ec9a89b4b35a31484d97f437a945d7b0fcde2d79dae2003b",
+    },
+    "newfon-0.3.0-linux-amd64.tar.gz": {
+        "size": 10613773,
+        "sha256": "d17b494b50df763d82e6295c4c27cb6ed97bc7be60b3aeb5dda914bb83c6d125",
+    },
+    "newfon-0.3.0-linux-amd64.tar.gz.sha256": {
+        "size": 98,
+        "sha256": "76374d82318b11da56d5430393dc7717707d1a4138fd3172d48a73519d3f039f",
+    },
+    "piper-1.0.0-linux-amd64.tar.gz": {
+        "size": 19555573,
+        "sha256": "4687ab5802e016809615a197b761d9f4f8451052e9c751a8c4f327c8470e90be",
+    },
+    "piper-1.0.0-linux-amd64.tar.gz.sha256": {
+        "size": 97,
+        "sha256": "655df775185a6cf0e63d878127e4c492cf17da824a1b44979ef45a431d8aa66e",
+    },
+    "rhvoice-1.0.1-linux-amd64.tar.gz": {
+        "size": 9743050,
+        "sha256": "179b838596bcd3ced6326786d03618965b9a93f50471c03cdb3d78a384d86201",
+    },
+    "rhvoice-1.0.1-linux-amd64.tar.gz.sha256": {
+        "size": 99,
+        "sha256": "ed56e600b952bddee5511dbcdf8842f9b51dc5528f6fc77ea6f9e3fcee66d59f",
+    },
+}
+PUBLISH_FROZEN_LEGACY_NAMES = frozenset(FROZEN_LEGACY_RELEASE_ASSETS)
+
+
+def frozen_legacy_release_inventory() -> dict[str, dict[str, Any]]:
+    """Return a copy of the frozen legacy schema-1 release inventory."""
+    return {
+        name: dict(entry)
+        for name, entry in FROZEN_LEGACY_RELEASE_ASSETS.items()
+    }
+
+
+def frozen_legacy_asset(name: str) -> Optional[dict[str, Any]]:
+    """Return the frozen legacy inventory entry for ``name``, if any."""
+    entry = FROZEN_LEGACY_RELEASE_ASSETS.get(name)
+    return dict(entry) if entry is not None else None
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -196,6 +262,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="path to build_espeak_plugin_bundle.py (default: scripts/build_espeak_plugin_bundle.py)",
+    )
+    parser.add_argument(
+        "--host-requirements",
+        action="append",
+        default=[],
+        metavar="ENGINE=PATH",
+        help=(
+            "host-requirements sidecar for a native plugin bundle (repeatable; "
+            "defaults to <bundle-parent>/<engine>.host-requirements.json)"
+        ),
     )
     parser.add_argument(
         "--data-manifest",
@@ -292,6 +368,18 @@ DATA_ARTIFACT_OVERRIDE_FIELDS = (
     "display_name",
     "description",
 )
+DATA_MANIFEST_ALLOWED_TOP = {
+    "schema_version", "engine", "recipe", "build_recipe", "assets", "artifacts",
+    "language", "language_tag", "source_input_sha256", "source_revision", "source_url",
+}
+DATA_MANIFEST_ALLOWED_ENTRY = {
+    "id", "kind", "asset_version", "archive", "archive_name", "filename", "path",
+    "archive_path", "sha256", "size", "bytes", "format", "files", "install_path",
+    "language", "voice", "upstream_language", "upstream_voice", "recommended",
+    "tags", "requires", "conflicts", "replaces", "license", "license_url",
+    "license_class", "source_url", "source_revision", "build_recipe",
+    "display_name", "description", "metadata",
+}
 
 
 def parse_data_manifests(values: list[str]) -> dict[str, Path]:
@@ -312,6 +400,81 @@ def parse_data_manifests(values: list[str]) -> dict[str, Path]:
             usage_error(f"--data-manifest {engine} given more than once")
         manifests[engine] = Path(raw_path).expanduser()
     return manifests
+
+
+def parse_host_requirement_paths(values: list[str]) -> dict[str, Path]:
+    paths: dict[str, Path] = {}
+    for value in values:
+        if "=" not in value:
+            usage_error(f"--host-requirements expects ENGINE=PATH, got {value!r}")
+        engine, raw_path = value.split("=", 1)
+        engine = engine.strip()
+        if engine not in ALL_ENGINES:
+            usage_error(
+                f"--host-requirements engine must be one of "
+                f"{', '.join(ALL_ENGINES)}, got {engine!r}"
+            )
+        if not raw_path.strip():
+            usage_error(f"--host-requirements {engine}= requires a file path")
+        if engine in paths:
+            usage_error(f"--host-requirements {engine} given more than once")
+        paths[engine] = Path(raw_path).expanduser()
+    return paths
+
+
+def _find_host_requirements_sidecar(
+    engine: str,
+    candidates: list[Path],
+    explicit: Optional[Path],
+) -> Path:
+    if explicit is not None:
+        path = explicit.resolve()
+        if not path.is_file():
+            fail(f"{engine} host-requirements sidecar not found: {path}")
+        return path
+    for candidate in candidates:
+        if candidate.exists() or candidate.is_symlink():
+            return candidate.resolve()
+    fail(
+        f"{engine} bundle requires a host-requirements sidecar; pass "
+        f"--host-requirements {engine}=PATH or place {engine}.host-requirements.json "
+        f"at one of: {', '.join(str(p) for p in candidates)}"
+    )
+
+
+def load_host_requirements_sidecar(
+    path: Path,
+    *,
+    engine: str,
+    arch: str,
+) -> dict[str, Any]:
+    """Load, strictly validate and identity-check a native bundle sidecar."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        fail(f"{engine} host-requirements sidecar is not a regular file: {path}")
+    raw = read_regular(path, f"{engine} host-requirements sidecar", max_bytes=1 << 20)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"{engine} host-requirements sidecar {path}: invalid JSON: {exc}")
+    validate_host_requirements(doc, f"{engine} host-requirements sidecar {path}")
+    if doc.get("os") != "linux":
+        fail(f"{engine} host-requirements sidecar {path}: os must be linux")
+    if doc.get("arch") != arch:
+        fail(
+            f"{engine} host-requirements sidecar {path}: arch {doc.get('arch')!r} "
+            f"!= target arch {arch!r}"
+        )
+    name = path.name
+    suffix = ".host-requirements.json"
+    if name.endswith(suffix):
+        declared_engine = name[: -len(suffix)]
+        if declared_engine != engine:
+            fail(
+                f"{engine} host-requirements sidecar {path}: filename engine "
+                f"{declared_engine!r} != {engine!r}"
+            )
+    return doc
 
 
 def sha256_file(path: Path, what: str) -> tuple[str, int]:
@@ -366,6 +529,12 @@ def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
         fail(f"invalid data build manifest JSON {manifest_path}: {exc}")
     if not isinstance(doc, dict):
         fail(f"data build manifest {manifest_path} must be a JSON object")
+    unknown = set(doc) - DATA_MANIFEST_ALLOWED_TOP
+    if unknown:
+        fail(
+            f"data build manifest {manifest_path} has unknown field(s): "
+            + ", ".join(sorted(unknown))
+        )
     schema_version = doc.get("schema_version", 1)
     if schema_version != 1:
         fail(f"data build manifest {manifest_path}: schema_version must be 1")
@@ -394,6 +563,11 @@ def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
         label = f"data build manifest {manifest_path} assets[{idx}]"
         if not isinstance(entry, dict):
             fail(f"{label} must be an object")
+        unknown = set(entry) - DATA_MANIFEST_ALLOWED_ENTRY
+        if unknown:
+            fail(f"{label} has unknown field(s): {', '.join(sorted(unknown))}")
+        if "needs_pin" in entry or "needs_pin" in doc:
+            fail(f"{label} must be pinned (needs_pin is not allowed)")
         asset_id = entry.get("id")
         if not isinstance(asset_id, str) or asset_id not in templates:
             fail(f"{label} references unknown {engine} data asset id {asset_id!r}")
@@ -461,8 +635,15 @@ def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
             "size": size,
         }
         metadata_section = entry.get("metadata")
-        if metadata_section is not None and not isinstance(metadata_section, dict):
-            fail(f"{label} metadata must be an object when present")
+        if metadata_section is not None:
+            if not isinstance(metadata_section, dict):
+                fail(f"{label} metadata must be an object when present")
+            unknown_meta = set(metadata_section) - set(DATA_ARTIFACT_OVERRIDE_FIELDS)
+            if unknown_meta:
+                fail(
+                    f"{label} metadata has unknown field(s): "
+                    + ", ".join(sorted(unknown_meta))
+                )
         for field in DATA_ARTIFACT_OVERRIDE_FIELDS:
             value = entry.get(field)
             if value is None and isinstance(metadata_section, dict):
@@ -573,6 +754,7 @@ def build_legacy_engine(
     arch: str,
     signer: Optional[Ed25519Signer],
     staging_dir: Path,
+    host_requirements_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     legacy, contents = validate_legacy_bundle(bundle_dir, engine)
     validate_semver(str(legacy.get("plugin_version", "")), f"{engine} plugin_version")
@@ -581,8 +763,19 @@ def build_legacy_engine(
         fail(f"legacy {engine} bundle is missing {template}")
     if legacy["files"][template].get("mode") != "0644":
         fail(f"legacy {engine} bundle {template} must have mode 0644")
+    if host_requirements_path is None:
+        fail(f"{engine} bundle requires a host-requirements sidecar")
+    host_requirements = load_host_requirements_sidecar(
+        Path(host_requirements_path), engine=engine, arch=arch
+    )
     files = manifest_files_from_contents(contents, legacy)
-    manifest = manifest_metadata(engine, legacy["plugin_version"], revision, files)
+    manifest = manifest_metadata(
+        engine,
+        legacy["plugin_version"],
+        revision,
+        files,
+        host_requirements=host_requirements,
+    )
     validate_manifest(manifest)
     manifest_bytes = canonical_json(manifest)
     entries: list[tuple[str, bytes, int]] = []
@@ -615,6 +808,7 @@ def build_legacy_engine(
         "sha256": digest,
         "size": size,
         "catalog_tags": list(ENGINE_META[engine]["catalog_tags"]),
+        "host_requirements": host_requirements,
     }
 
 
@@ -669,6 +863,7 @@ def import_espeak_engine(
     revision: str,
     signer: Optional[Ed25519Signer],
     staging_dir: Path,
+    host_requirements_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     if args.espeak_bundle:
         source_archive = Path(args.espeak_bundle).resolve()
@@ -704,6 +899,16 @@ def import_espeak_engine(
     expected_name = f"espeak-{version}-linux-{arch}.tar.gz"
     if source_archive.name != expected_name:
         fail(f"espeak bundle filename {source_archive.name!r} does not match expected {expected_name!r}")
+    sidecar_path = _find_host_requirements_sidecar(
+        "espeak",
+        [
+            source_archive.parent / "espeak.host-requirements.json",
+        ],
+        host_requirements_path,
+    )
+    host_requirements = load_host_requirements_sidecar(
+        sidecar_path, engine="espeak", arch=arch
+    )
     staged_archive = staging_dir / expected_name
     data, modes = read_archive(source_archive)
     if signer is not None and SIGNATURE_NAME not in data:
@@ -735,6 +940,7 @@ def import_espeak_engine(
         "sha256": digest,
         "size": staged_archive.stat().st_size,
         "catalog_tags": ["espeak", "classic"],
+        "host_requirements": host_requirements,
     }
 
 
@@ -752,6 +958,34 @@ def build_catalog_doc(
         version = result["version"]
         manifest = result["manifest"]
         filename = result["archive_name"]
+        if not isinstance(manifest, dict) or manifest.get("engine") != engine:
+            fail(f"{engine} catalog result manifest engine mismatch")
+        if manifest.get("plugin_version") != version:
+            fail(
+                f"{engine} catalog result version {version!r} != manifest "
+                f"plugin_version {manifest.get('plugin_version')!r}"
+            )
+        expected_filename = f"{engine}-{version}-linux-{arch}.tar.gz"
+        if filename != expected_filename:
+            fail(
+                f"{engine} catalog bundle filename {filename!r} != expected "
+                f"{expected_filename!r}"
+            )
+        host_requirements = result.get("host_requirements")
+        if not isinstance(host_requirements, dict):
+            fail(
+                f"{engine}@{version} bundle asset requires host_requirements "
+                "from a verified ELF audit sidecar"
+            )
+        validate_host_requirements(
+            host_requirements, f"{engine}@{version} bundle host_requirements"
+        )
+        if host_requirements.get("os") != "linux" or host_requirements.get("arch") != arch:
+            fail(
+                f"{engine}@{version} host_requirements os/arch "
+                f"{host_requirements.get('os')}/{host_requirements.get('arch')} "
+                f"!= linux/{arch}"
+            )
         asset = {
             "variant": "bundled",
             "os": "linux",
@@ -760,6 +994,7 @@ def build_catalog_doc(
             "sha256": result["sha256"],
             "size": result["size"],
             "format": "tar.gz",
+            "host_requirements": json.loads(json.dumps(host_requirements)),
         }
         data_specs = result.get("data_artifacts")
         plugin = catalog_plugin(
@@ -934,6 +1169,74 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _format_sha256sums(entries: dict[str, str]) -> bytes:
+    """Render deterministic sha256sum output for ``entries`` (name -> digest)."""
+    lines: list[str] = []
+    for name in sorted(entries, key=lambda item: item.encode("utf-8")):
+        digest = entries[name]
+        if (
+            not isinstance(name, str)
+            or not name
+            or "/" in name
+            or name in {".", ".."}
+            or name == SHA256SUMS_FILENAME
+            or not name.isascii()
+            or any(ch.isspace() for ch in name)
+        ):
+            fail(f"invalid checksum entry name {name!r}")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            fail(f"invalid checksum digest for {name!r}")
+        lines.append(f"{digest}  {name}\n")
+    return "".join(lines).encode("ascii")
+
+
+def _parse_sha256sums(text: str, *, context: str) -> dict[str, str]:
+    recorded: dict[str, str] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            fail(f"{context} line {lineno} has invalid format")
+        digest, name = parts
+        if (
+            len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or not name
+            or "/" in name
+            or name in {".", ".."}
+            or not name.isascii()
+            or any(ch.isspace() for ch in name)
+        ):
+            fail(f"{context} line {lineno} has invalid format")
+        if name in recorded:
+            fail(f"{context} lists {name!r} more than once")
+        if name == SHA256SUMS_FILENAME:
+            fail(f"{context} must not list itself")
+        recorded[name] = digest
+    return recorded
+
+
+def _verify_sha256sums_coverage(
+    recorded: dict[str, str],
+    expected_digests: dict[str, str],
+    *,
+    context: str,
+) -> None:
+    missing = sorted(set(expected_digests) - set(recorded))
+    extra = sorted(set(recorded) - set(expected_digests))
+    if missing or extra:
+        fail(
+            f"{context} coverage mismatch: "
+            f"missing={missing} extra={extra}"
+        )
+    for name in sorted(recorded):
+        if recorded[name] != expected_digests[name]:
+            fail(f"{context} digest mismatch for {name!r}")
+
+
 def write_outputs(
     *,
     out_dir: Path,
@@ -941,8 +1244,14 @@ def write_outputs(
     index_bytes: bytes,
     index_sig: Optional[bytes],
     force: bool,
+    generate_checksums: bool = True,
 ) -> tuple[list[Path], list[Path]]:
     out_dir = out_dir.resolve()
+    # Signed catalog outputs include SHA256SUMS covering every produced file.
+    # Unsigned local dry runs never create it (matching the published
+    # contract), and the workflow's pre-publish staging step opts out because
+    # it computes the same checksums itself before the final signed publish.
+    write_sums = index_sig is not None and generate_checksums
     # Each plan is one destination file.  ``action`` is "write" (new or
     # replaceable), "keep" (immutable byte-identical file) or "remove" (stale
     # signature when signing is disabled).
@@ -1020,7 +1329,10 @@ def write_outputs(
 
     index_path = out_dir / INDEX_FILENAME
     sig_path = out_dir / INDEX_SIG_FILENAME
+    checksum_path = out_dir / SHA256SUMS_FILENAME
     planned_paths = [plan["dest"] for plan in plans] + [index_path, sig_path]
+    if write_sums:
+        planned_paths.append(checksum_path)
     if not force:
         existing = [p for p in planned_paths if p.exists() or p.is_symlink()]
         if existing:
@@ -1053,6 +1365,19 @@ def write_outputs(
             {
                 "dest": sig_path,
                 "kind": "stale-signature",
+                "source": None,
+                "data": None,
+                "expected_sha256": None,
+                "expected_size": None,
+                "action": "remove",
+                "existed": True,
+            }
+        )
+    if not write_sums and (checksum_path.exists() or checksum_path.is_symlink()):
+        plans.append(
+            {
+                "dest": checksum_path,
+                "kind": "stale-checksums",
                 "source": None,
                 "data": None,
                 "expected_sha256": None,
@@ -1127,6 +1452,32 @@ def write_outputs(
             }
         )
 
+    if write_sums:
+        if checksum_path in seen_paths:
+            fail(f"duplicate catalog checksum output path {checksum_path}")
+        seen_paths.add(checksum_path)
+        checksum_entries: dict[str, str] = {}
+        for plan in plans:
+            if plan["action"] == "remove":
+                continue
+            digest = plan.get("expected_sha256")
+            if not isinstance(digest, str):
+                fail(f"missing digest for catalog output {plan['dest'].name!r}")
+            checksum_entries[plan["dest"].name] = digest
+        for plan in data_actions:
+            digest = plan.get("expected_sha256")
+            if not isinstance(digest, str):
+                fail(f"missing digest for catalog output {plan['dest'].name!r}")
+            checksum_entries[plan["dest"].name] = digest
+        sums_bytes = _format_sha256sums(checksum_entries)
+        add_plan(
+            checksum_path,
+            kind="checksums",
+            data=sums_bytes,
+            expected_sha256=sha256_bytes(sums_bytes),
+            expected_size=len(sums_bytes),
+        )
+
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1135,11 +1486,19 @@ def write_outputs(
     staged: list[tuple[Path, Path, bool]] = []  # (temp, dest, existed)
     committed_new: list[Path] = []
     try:
+        all_plans = plans + data_actions
         write_plans = [
             plan
-            for plan in plans + data_actions
-            if plan["action"] == "write"
+            for plan in all_plans
+            if plan["action"] == "write" and plan["kind"] != "checksums"
         ]
+        # Commit the checksum pointer last, after every file it covers has
+        # been staged and verified.
+        write_plans.extend(
+            plan
+            for plan in all_plans
+            if plan["action"] == "write" and plan["kind"] == "checksums"
+        )
         for plan in write_plans:
             dest = plan["dest"]
             if plan["source"] is not None:
@@ -1199,7 +1558,10 @@ def write_outputs(
     index_plans = [plan for plan in plans if plan["kind"] == "index"]
     if len(index_plans) != 1:
         fail("internal error: missing index output plan")
-    return final_assets, [index_path] + ([sig_path] if index_sig is not None else [])
+    metadata_paths = [index_path] + ([sig_path] if index_sig is not None else [])
+    if write_sums:
+        metadata_paths.append(checksum_path)
+    return final_assets, metadata_paths
 
 def _run_gh(args: list[str]) -> subprocess.CompletedProcess[str]:
     try:
@@ -1388,35 +1750,199 @@ def _verify_publish_metadata(
             public_key_b64,
         ):
             fail("refusing to replace index/signature: local signature verification failed")
-    if "SHA256SUMS" in local:
+    if SHA256SUMS_FILENAME not in local:
+        fail(
+            "refusing to publish without SHA256SUMS: publish assets must include "
+            "verified checksum coverage"
+        )
+    try:
+        text = local[SHA256SUMS_FILENAME]["path"].read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        fail(f"refusing to publish invalid SHA256SUMS: {exc}")
+    recorded = _parse_sha256sums(text, context="SHA256SUMS")
+    expected_digests = {
+        name: info["sha256"]
+        for name, info in local.items()
+        if name != SHA256SUMS_FILENAME
+    }
+    _verify_sha256sums_coverage(recorded, expected_digests, context="SHA256SUMS")
+
+
+def _download_release_asset(
+    name: str,
+    *,
+    release_repo: str,
+    tag: str,
+    expected_size: Optional[int] = None,
+) -> bytes:
+    temp_dir = Path(tempfile.mkdtemp(prefix="voicego-release-check-"))
+    try:
+        proc = _run_gh(
+            [
+                "release",
+                "download",
+                tag,
+                "--repo",
+                release_repo,
+                "--pattern",
+                name,
+                "--dir",
+                str(temp_dir),
+            ]
+        )
+        if proc.returncode != 0:
+            fail(f"gh release download {name} failed: {_gh_error(proc)}")
+        downloaded = temp_dir / name
+        if downloaded.is_symlink() or not downloaded.is_file():
+            fail(f"downloaded release asset is not a regular file: {name}")
+        actual_size = downloaded.stat().st_size
+        if expected_size is not None and actual_size != expected_size:
+            fail(
+                f"downloaded release asset {name} size {actual_size} "
+                f"!= expected size {expected_size}"
+            )
         try:
-            text = local["SHA256SUMS"]["path"].read_text(encoding="ascii")
+            return downloaded.read_bytes()
+        except OSError as exc:
+            fail(f"cannot read downloaded release asset {name}: {exc}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _remote_sha256sums_text(
+    local: dict[str, dict[str, Any]],
+    remote_asset: dict[str, Any],
+    *,
+    release_repo: str,
+    tag: str,
+) -> str:
+    local_info = local[SHA256SUMS_FILENAME]
+    remote_size = remote_asset["size"]
+    remote_digest = remote_asset["digest"]
+    if (
+        remote_digest is not None
+        and remote_size == local_info["size"]
+        and remote_digest == local_info["sha256"]
+    ):
+        try:
+            return local_info["path"].read_text(encoding="ascii")
         except (OSError, UnicodeDecodeError) as exc:
             fail(f"refusing to publish invalid SHA256SUMS: {exc}")
-        recorded: dict[str, str] = {}
-        for lineno, line in enumerate(text.splitlines(), 1):
-            parts = line.split("  ", 1)
-            if len(parts) != 2:
-                fail(f"SHA256SUMS line {lineno} has invalid format")
-            digest, name = parts
-            if (
-                len(digest) != 64
-                or any(ch not in "0123456789abcdef" for ch in digest)
-                or not name
-                or "/" in name
-                or name in {".", ".."}
-            ):
-                fail(f"SHA256SUMS line {lineno} has invalid format")
-            if name in recorded:
-                fail(f"SHA256SUMS lists {name!r} more than once")
-            if name == "SHA256SUMS" or name not in local:
-                fail(f"SHA256SUMS references unknown file {name!r}")
-            if local[name]["sha256"] != digest:
-                fail(f"SHA256SUMS digest mismatch for {name!r}")
-            recorded[name] = digest
-        expected_names = set(local) - {"SHA256SUMS"}
-        if set(recorded) != expected_names:
-            fail("SHA256SUMS does not cover exactly the catalog assets being published")
+    data = _download_release_asset(
+        SHA256SUMS_FILENAME,
+        release_repo=release_repo,
+        tag=tag,
+        expected_size=remote_size,
+    )
+    if remote_digest is not None and sha256_bytes(data) != remote_digest:
+        fail("downloaded remote SHA256SUMS does not match release asset digest")
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError as exc:
+        fail(f"refusing to publish: remote SHA256SUMS is not ASCII: {exc}")
+
+
+def _verify_frozen_legacy_assets(
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+) -> None:
+    """Require every present frozen legacy asset to match its frozen bytes."""
+    for name in sorted(FROZEN_LEGACY_RELEASE_ASSETS):
+        asset = existing.get(name)
+        if asset is None:
+            continue
+        frozen = FROZEN_LEGACY_RELEASE_ASSETS[name]
+        actual_size = asset["size"]
+        if actual_size != frozen["size"]:
+            fail(
+                "refusing to publish: frozen legacy schema-1 asset "
+                f"{name!r} size {actual_size} != frozen inventory size "
+                f"{frozen['size']}"
+            )
+        remote_sha = _remote_asset_sha256(
+            asset,
+            release_repo=release_repo,
+            tag=tag,
+            expected_size=frozen["size"],
+        )
+        if remote_sha != frozen["sha256"]:
+            fail(
+                "refusing to publish: frozen legacy schema-1 asset "
+                f"{name!r} sha256 {remote_sha} != frozen inventory sha256 "
+                f"{frozen['sha256']}"
+            )
+
+
+def _verify_remote_publish_metadata(
+    local: dict[str, dict[str, Any]],
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+) -> None:
+    """Fail closed unless an existing release's metadata is self-consistent.
+
+    Frozen legacy schema-1 assets are verified byte-for-byte against the
+    frozen inventory and exempted from schema-2 SHA256SUMS coverage checks.
+    A release with schema-2 assets but no checksum file, or whose checksum
+    file has stale, missing or extra coverage relative to the existing release
+    assets, is refused before any upload.  A consistent older checksum file is
+    allowed to be replaced later together with the signed index pointers.
+    """
+    _verify_frozen_legacy_assets(existing, release_repo=release_repo, tag=tag)
+    remote_sums = existing.get(SHA256SUMS_FILENAME)
+    if remote_sums is None:
+        schema2_assets = sorted(
+            name for name in existing if name not in PUBLISH_FROZEN_LEGACY_NAMES
+        )
+        if schema2_assets:
+            fail(
+                "refusing to publish: existing release has catalog assets but is "
+                f"missing SHA256SUMS: {schema2_assets[:4]}"
+            )
+        return
+    text = _remote_sha256sums_text(
+        local, remote_sums, release_repo=release_repo, tag=tag
+    )
+    recorded = _parse_sha256sums(text, context="remote SHA256SUMS")
+    required_remote = {
+        name
+        for name in existing
+        if name != SHA256SUMS_FILENAME
+        and name not in PUBLISH_FROZEN_LEGACY_NAMES
+        and name in local
+    }
+    required_remote.update(
+        name
+        for name in (INDEX_FILENAME, INDEX_SIG_FILENAME)
+        if name in existing
+    )
+    missing = sorted(required_remote - set(recorded))
+    if missing:
+        fail(
+            "refusing to publish: remote SHA256SUMS is missing coverage for "
+            f"{missing}"
+        )
+    for name in sorted(recorded):
+        if name not in existing:
+            fail(
+                "refusing to publish: remote SHA256SUMS references unknown remote "
+                f"file {name!r}"
+            )
+        asset = existing[name]
+        remote_sha = _remote_asset_sha256(
+            asset,
+            release_repo=release_repo,
+            tag=tag,
+            expected_size=asset["size"],
+        )
+        if remote_sha != recorded[name]:
+            fail(
+                "refusing to publish: stale remote SHA256SUMS digest for "
+                f"{name!r}"
+            )
 
 
 def publish_catalog(
@@ -1433,7 +1959,9 @@ def publish_catalog(
     local file and is skipped otherwise; any difference aborts before upload.
     Only ``plugin-index-v2.json``, its ``.sig`` and ``SHA256SUMS`` may replace
     existing release assets, and only after local schema, Ed25519 signature and
-    checksum verification.  Frozen schema-1 index names are rejected.
+    checksum verification.  Frozen legacy schema-1 assets are verified against
+    the frozen inventory and never modified; local assets colliding with their
+    names are rejected.
     """
     if shutil.which("gh") is None:
         fail("--publish requires the GitHub CLI (gh) on PATH")
@@ -1449,6 +1977,11 @@ def publish_catalog(
         name = path.name
         if name in PUBLISH_FROZEN_V1:
             fail(f"refusing to publish frozen schema-1 index file {name}")
+        if name in FROZEN_LEGACY_RELEASE_ASSETS:
+            fail(
+                f"refusing to publish local asset {name!r}: name collides with "
+                "frozen legacy schema-1 release inventory"
+            )
         if not name or "/" in name or name in {".", ".."}:
             fail(f"invalid publish asset name {name!r}")
         if name in local:
@@ -1480,6 +2013,10 @@ def publish_catalog(
         existing = {}
     else:
         print(f"release: updating {release_repo}@{tag}")
+
+    _verify_remote_publish_metadata(
+        local, existing, release_repo=release_repo, tag=tag
+    )
 
     # Preflight every immutable asset before uploading anything.  A mismatch
     # must fail closed rather than rely on gh --clobber.
@@ -1582,6 +2119,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     for engine in overrides:
         if engine not in selected_engines:
             usage_error(f"--bundle {engine}= given but engine {engine} is not selected")
+    host_requirement_paths = parse_host_requirement_paths(args.host_requirements)
+    for engine in host_requirement_paths:
+        if engine not in selected_engines:
+            usage_error(
+                f"--host-requirements {engine}= given but engine {engine} is not selected"
+            )
     data_manifests = parse_data_manifests(args.data_manifest)
     for engine in data_manifests:
         if engine not in selected_engines:
@@ -1631,9 +2174,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     revision=revision,
                     signer=signer,
                     staging_dir=scratch,
+                    host_requirements_path=host_requirement_paths.get("espeak"),
                 )
             else:
                 bundle_dir = legacy_dir_for(engine, args, overrides)
+                sidecar_path = _find_host_requirements_sidecar(
+                    engine,
+                    [
+                        bundle_dir.parent / f"{engine}.host-requirements.json",
+                        bundle_dir / f"{engine}.host-requirements.json",
+                    ],
+                    host_requirement_paths.get(engine),
+                )
                 result = build_legacy_engine(
                     engine,
                     bundle_dir,
@@ -1641,6 +2193,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     arch=arch,
                     signer=signer,
                     staging_dir=scratch,
+                    host_requirements_path=sidecar_path,
                 )
             if engine in loaded_data:
                 result["data_artifacts"] = loaded_data[engine]
@@ -1669,6 +2222,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             index_bytes=index_bytes,
             index_sig=index_sig,
             force=args.force,
+            generate_checksums=args.publish,
         )
         for result in results:
             print(

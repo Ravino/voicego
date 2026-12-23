@@ -2,18 +2,16 @@
 """Build a self-contained voicego-engine-rhvoice release bundle.
 
 The bundle contains the plugin binary linked with the rhvoice_real tag, the
-example engine config, the RHVoice license and a manifest.json (schema v1).
-RHVoice runtime libraries and voice data stay system-provided (or user-
-supplied); the plugin links dynamically to librhvoice and the installer
-preflights those runtime dependencies before writing anything.
+bundled RHVoice runtime libraries in lib/, the example engine config, the
+RHVoice license, and a schema-2 plugin.json manifest.  Only the glibc family
+may resolve from the host; all other runtime libraries (including
+libstdc++/libgcc_s when needed) are bundled under lib/.
 
 The output directory must be absent or empty unless --force is given.
 """
-
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -25,16 +23,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-MANIFEST_NAME = "manifest.json"
-MANIFEST_SCHEMA_VERSION = 1
+SCRIPT_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import native_bundle_common as native  # noqa: E402
+
 ENGINE = "rhvoice"
 PLUGIN_BIN = "voicego-engine-rhvoice"
 EXAMPLE_CONFIG = "rhvoice.example.toml"
 LICENSE_BUNDLE_NAME = "RHVoice-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-rhvoice"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-rhvoice/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.0"
+PLUGIN_VERSION_FALLBACK = "1.0.2"
 RUNTIME_SONAME = "libRHVoice.so.5"
+CORE_SONAME = "libRHVoice_core.so.10"
 
 
 class BuildError(Exception):
@@ -84,7 +87,18 @@ def find_go(repo_root: Path, override: str | None) -> Path:
     )
 
 
-def build_env(repo_root: Path, go_path: Path, tmp_dir: Path, include_dir: Path, lib_dir: Path) -> dict[str, str]:
+def _valid_goroot(path: Path) -> bool:
+    return (path / "src/runtime").is_dir() and (path / "pkg/tool").is_dir()
+
+
+def build_env(
+    repo_root: Path,
+    go_path: Path,
+    tmp_dir: Path,
+    include_dir: Path,
+    lib_dir: Path,
+    link_dir: Path,
+) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
@@ -93,7 +107,7 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path, include_dir: Path, 
     env["TMPDIR"] = str(tmp_dir)
     env["CGO_ENABLED"] = "1"
     goroot = env.get("GOROOT")
-    if goroot and not Path(goroot).is_dir():
+    if goroot and not _valid_goroot(Path(goroot)):
         env.pop("GOROOT", None)
     env["GOTOOLCHAIN"] = "local"
     env["GOPROXY"] = "off"
@@ -103,8 +117,10 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path, include_dir: Path, 
             env["GOPATH"] = str(toolchain / "gopath")
         if not env.get("GOCACHE") and (toolchain / "gocache").is_dir():
             env["GOCACHE"] = str(toolchain / "gocache")
-        if go_path == toolchain / "go/bin/go" and not env.get("GOROOT") and (toolchain / "go").is_dir():
-            env["GOROOT"] = str(toolchain / "go")
+    if not env.get("GOROOT"):
+        derived = go_path.resolve().parent.parent
+        if _valid_goroot(derived):
+            env["GOROOT"] = str(derived)
     go_bin = str(go_path.parent)
     env["PATH"] = go_bin + os.pathsep + env.get("PATH", "")
 
@@ -114,7 +130,11 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path, include_dir: Path, 
         cflags.insert(0, existing_cflags)
     env["CGO_CFLAGS"] = " ".join(cflags)
 
-    ldflags = [f"-L{lib_dir}", f"-Wl,-rpath-link,{lib_dir}"]
+    ldflags = [
+        f"-L{link_dir}",
+        f"-L{lib_dir}",
+        f"-Wl,-rpath-link,{lib_dir}",
+    ]
     existing_ldflags = env.get("CGO_LDFLAGS", "").strip()
     if existing_ldflags:
         ldflags.insert(0, existing_ldflags)
@@ -185,30 +205,25 @@ def locate_rhvoice(
     if include_dir is None:
         raise BuildError(
             "RHVoice development headers not found (RHVoice.h).\n"
-            "Install librhvoice-dev (Debian/Ubuntu: sudo apt install librhvoice-dev) "
-            "or pass --rhvoice-root PREFIX / --include-dir DIR.\n"
-            "For a rootless extracted-package build, unpack librhvoice-dev (and its "
-            "runtime packages) under a prefix and pass --rhvoice-root PREFIX together "
-            "with --lib-dir PREFIX/usr/lib/<multiarch>."
+            "Install librhvoice-dev or pass --rhvoice-root PREFIX / --include-dir DIR."
         )
 
     lib_dir = None
     for candidate in lib_candidates:
         if not candidate.is_dir():
             continue
-        if (candidate / "libRHVoice.so").exists() or (candidate / "libRHVoice.so.5").exists():
+        if (candidate / "libRHVoice.so").exists() or (candidate / RUNTIME_SONAME).exists():
             lib_dir = candidate
             break
     if lib_dir is None:
         raise BuildError(
-            "librhvoice linker library not found (libRHVoice.so / libRHVoice.so.5).\n"
-            "Install librhvoice-dev or pass --lib-dir DIR / --rhvoice-root PREFIX."
+            "RHVoice libraries not found (libRHVoice.so / libRHVoice.so.5).\n"
+            "Build them with scripts/build_rhvoice_native.sh or pass --lib-dir DIR / --rhvoice-root PREFIX."
         )
-    if not (lib_dir / "libRHVoice.so").exists():
+    if not ((lib_dir / RUNTIME_SONAME).is_file() or (lib_dir / RUNTIME_SONAME).is_symlink()):
         raise BuildError(
-            f"linker-visible libRHVoice.so is missing in {lib_dir}; "
-            "install librhvoice-dev or point --lib-dir at a directory containing the "
-            "development symlink (the runtime package alone ships only libRHVoice.so.5)."
+            f"runtime library {RUNTIME_SONAME} is missing in {lib_dir}; "
+            "stage the RHVoice runtime libraries in that directory."
         )
     return include_dir, lib_dir
 
@@ -254,104 +269,31 @@ def detect_plugin_version(repo_root: Path) -> str:
     return match.group(1) if match else PLUGIN_VERSION_FALLBACK
 
 
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def check_bundle_linkage(plugin: Path, readelf: Path) -> None:
-    proc = subprocess.run(
-        [str(readelf), "-d", str(plugin)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise BuildError(f"readelf -d failed on {plugin}:\n{proc.stdout}")
-    needed: list[str] = []
-    rpaths: list[str] = []
-    for line in (proc.stdout or "").splitlines():
-        if "(NEEDED)" in line:
-            match = re.search(r"\[([^\]]+)\]", line)
-            if match:
-                needed.append(match.group(1))
-        elif "(RPATH)" in line or "(RUNPATH)" in line:
-            match = re.search(r"\[([^\]]+)\]", line)
-            if match:
-                rpaths.extend(part for part in match.group(1).split(":") if part)
-    if RUNTIME_SONAME not in needed:
-        raise BuildError(
-            f"{PLUGIN_BIN} does not link {RUNTIME_SONAME}; DT_NEEDED={needed}"
+def detect_revision(repo_root: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
         )
-    for name in needed:
-        if name.startswith(("libespeak", "libsherpa", "libonnxruntime")):
-            raise BuildError(f"{PLUGIN_BIN} unexpectedly links forbidden library {name}")
-    for rpath in rpaths:
-        if not (rpath == "$ORIGIN" or rpath.startswith("$ORIGIN/")):
-            raise BuildError(f"{PLUGIN_BIN} embeds a non-relocatable RPATH/RUNPATH: {rpath}")
+        rev = out.decode("ascii", "strict").strip()
+        if re.match(r"^[0-9a-f]{7,40}$", rev):
+            return rev
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        pass
+    return "source"
 
 
-def manifest_files(bundle_root: Path) -> dict[str, dict[str, str]]:
-    files: dict[str, dict[str, str]] = {}
-    for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
-        for name in sorted(dirnames):
-            candidate = Path(dirpath) / name
-            if candidate.is_symlink():
-                raise BuildError(f"symlink not allowed in bundle: {candidate.relative_to(bundle_root)}")
-        for name in sorted(filenames):
-            candidate = Path(dirpath) / name
-            rel = candidate.relative_to(bundle_root).as_posix()
-            if rel == MANIFEST_NAME:
-                continue
-            if candidate.is_symlink():
-                raise BuildError(f"symlink not allowed in bundle: {rel}")
-            st = candidate.lstat()
-            if not stat.S_ISREG(st.st_mode):
-                raise BuildError(f"non-regular file in bundle: {rel}")
-            files[rel] = {
-                "sha256": file_sha256(candidate),
-                "mode": f"{stat.S_IMODE(st.st_mode):04o}",
-            }
-    return dict(sorted(files.items()))
-
-
-def write_manifest(bundle_root: Path, metadata: dict[str, object]) -> None:
-    files = manifest_files(bundle_root)
-    manifest = dict(metadata)
-    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
-    manifest["files"] = files
-    data = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    manifest_path = bundle_root / MANIFEST_NAME
-    manifest_path.write_text(data, encoding="utf-8")
-    os.chmod(manifest_path, 0o644)
-
-
-def validate_bundle(bundle_root: Path) -> None:
-    manifest_path = bundle_root / MANIFEST_NAME
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise BuildError("manifest.json missing after write")
-    if stat.S_IMODE(manifest_path.stat().st_mode) != 0o644:
-        raise BuildError("manifest.json mode is not 0644")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
-        raise BuildError("manifest schema is invalid")
-    files = manifest.get("files")
-    if not isinstance(files, dict) or not files:
-        raise BuildError("manifest files mapping is empty")
-    for required in (PLUGIN_BIN, EXAMPLE_CONFIG, LICENSE_BUNDLE_NAME):
-        if required not in files:
-            raise BuildError(f"required bundle file missing from manifest: {required}")
-    if not any(name.endswith("-LICENSE.txt") for name in files):
-        raise BuildError("bundle contains no *-LICENSE.txt license")
-    if not (int(files[PLUGIN_BIN]["mode"], 8) & 0o111):
-        raise BuildError(f"{PLUGIN_BIN} is not executable in manifest")
-    actual = manifest_files(bundle_root)
-    if actual != files:
-        raise BuildError("bundle contents do not match manifest.json")
+def make_link_dir(lib_dir: Path, link_dir: Path, seeds: tuple[str, ...]) -> None:
+    """Create linker-visible lib*.so symlinks for versioned runtime libs."""
+    link_dir.mkdir(parents=True, exist_ok=True)
+    for soname in seeds:
+        if (lib_dir / soname).exists() and not (link_dir / soname).exists():
+            os.symlink(lib_dir / soname, link_dir / soname)
+        if ".so." in soname:
+            base = soname.split(".so.", 1)[0] + ".so"
+            if not (link_dir / base).exists() and (lib_dir / soname).exists():
+                os.symlink(lib_dir / soname, link_dir / base)
 
 
 def validate_out_dir(out: Path, force: bool) -> Path:
@@ -397,9 +339,18 @@ def build(args: argparse.Namespace) -> Path:
     out = validate_out_dir(out, args.force)
 
     go_path = find_go(repo_root, args.go)
-    readelf_path = shutil.which("readelf")
-    if not readelf_path:
-        raise BuildError("required tool not found on PATH: readelf (binutils)")
+    readelf_path = args.readelf or (shutil.which("readelf") or "")
+    ldd_path = args.ldd or (shutil.which("ldd") or "")
+    if not readelf_path or not os.access(readelf_path, os.X_OK):
+        raise BuildError("required tool not found: readelf (binutils) or --readelf")
+    if not ldd_path or not os.access(ldd_path, os.X_OK):
+        raise BuildError("required tool not found: ldd or --ldd")
+    maybe_patchelf = args.patchelf or os.environ.get("PATCHELF")
+    try:
+        native.patchelf_binary(maybe_patchelf)
+    except native.BundleError as exc:
+        raise BuildError(str(exc)) from exc
+
     include_dir, lib_dir = locate_rhvoice(args.rhvoice_root, args.include_dir, args.lib_dir)
     license_path = locate_license(repo_root, args.license)
     example_path = repo_root / "cmd/voicego-engine-rhvoice/rhvoice.example.toml"
@@ -411,14 +362,16 @@ def build(args: argparse.Namespace) -> Path:
     os.chmod(stage, 0o755)
     tmp_dir = stage / ".tmp"
     tmp_dir.mkdir()
+    audit_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.audit-", dir=out.parent))
     try:
-        env = build_env(repo_root, go_path, tmp_dir, include_dir, lib_dir)
-        # Compile first into a build subdirectory so no temp artifacts land in
-        # the final bundle layout.
+        link_dir = tmp_dir / "link"
+        make_link_dir(lib_dir, link_dir, (RUNTIME_SONAME, CORE_SONAME))
+        env = build_env(repo_root, go_path, tmp_dir, include_dir, lib_dir, link_dir)
         build_bin = stage / PLUGIN_BIN
         run_checked(
             [
                 str(go_path), "build", "-trimpath", "-buildvcs=false", "-mod=readonly",
+                "-ldflags=-buildid= -s -w",
                 "-tags", "rhvoice_real", "-o", str(build_bin), PACKAGE,
             ],
             cwd=repo_root,
@@ -431,38 +384,59 @@ def build(args: argparse.Namespace) -> Path:
         if build_bin.stat().st_size == 0:
             raise BuildError(f"go build produced an empty binary: {build_bin}")
         os.chmod(build_bin, 0o755)
-        check_bundle_linkage(build_bin, Path(readelf_path))
 
         copy_regular_file(example_path, stage / EXAMPLE_CONFIG, 0o644, "example config")
         copy_regular_file(license_path, stage / LICENSE_BUNDLE_NAME, 0o644, "RHVoice license")
 
-        write_manifest(
-            stage,
-            {
-                "engine": ENGINE,
-                "plugin_version": detect_plugin_version(repo_root),
-                "tags": ["rhvoice_real"],
-                "runtime_requirements": {
-                    "libraries": [RUNTIME_SONAME],
-                    "data_path_default": "/usr/share/RHVoice",
-                    "note": "system distro packages (librhvoice5 + rhvoice-* voice data), "
-                            "resolved by the system dynamic loader without LD_LIBRARY_PATH; "
-                            "rootless voice data goes in a user prefix passed as data_path",
-                },
-                "build": {
-                    "go": "trimpath buildvcs=false",
-                    "rhvoice_include": include_dir.name,
-                    "rhvoice_lib": lib_dir.name,
-                },
-            },
-        )
-        validate_bundle(stage)
+        runtime_sources = [lib_dir] + [_absolute(p) for p in (args.runtime_lib_dir or [])]
+        try:
+            native.collect_runtime_libraries(
+                runtime_sources,
+                (RUNTIME_SONAME, CORE_SONAME),
+                stage / "lib",
+                search_dirs=native.default_runtime_search_dirs(),
+                readelf=readelf_path,
+            )
+            native.configure_runpaths(stage, ENGINE, patchelf=maybe_patchelf, readelf=readelf_path)
+            files = native.collect_staged_files(stage)
+            report, hr = native.audit_bundle_or_raise(
+                stage,
+                ENGINE,
+                arch=args.arch,
+                existing_sidecar=_absolute(args.host_requirements) if args.host_requirements else None,
+                readelf=readelf_path,
+                ldd=ldd_path,
+            )
+            manifest = native.build_schema_manifest(
+                ENGINE,
+                args.version or detect_plugin_version(repo_root),
+                args.revision or detect_revision(repo_root),
+                files,
+                host_requirements=hr,
+            )
+            native.write_manifest(stage, manifest)
+        except native.BundleError as exc:
+            raise BuildError(str(exc)) from exc
+
         finalize_bundle(stage, out, args.force)
         stage = None  # type: ignore[assignment]
+        sidecar_out = _absolute(args.sidecar_out) if args.sidecar_out else out.parent / native.sidecar_name(ENGINE)
+        report_out = _absolute(args.report) if args.report else out.parent / native.report_name(ENGINE)
+        native.write_audit_sidecars(report, hr, sidecar_path=sidecar_out, report_path=report_out)
+        if args.archive_out:
+            archive_out = _absolute(args.archive_out)
+            if archive_out.exists() and not args.force:
+                raise BuildError(f"refusing to overwrite existing archive {archive_out} (use --force)")
+            try:
+                native.pack_bundle_archive(out, archive_out, manifest_name="plugin.json")
+                native.write_sha256_file(archive_out)
+            except native.BundleError as exc:
+                raise BuildError(str(exc)) from exc
         return out
     finally:
         if stage is not None and stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(audit_dir, ignore_errors=True)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -471,10 +445,21 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="output bundle directory (default: <repo>/build/rhvoice-bundle)")
     p.add_argument("--force", action="store_true", help="replace an existing output directory")
     p.add_argument("--go", default=None, help="go binary to use")
-    p.add_argument("--rhvoice-root", default=None, help="extracted/system prefix containing RHVoice headers/libs")
+    p.add_argument("--rhvoice-root", default=None, help="staged/system prefix containing RHVoice headers/libs")
     p.add_argument("--include-dir", default=None, help="directory containing RHVoice.h")
-    p.add_argument("--lib-dir", default=None, help="directory containing libRHVoice.so")
+    p.add_argument("--lib-dir", default=None, help="directory containing the RHVoice runtime libraries")
+    p.add_argument("--runtime-lib-dir", action="append", default=[], help="extra directory searched for runtime deps")
     p.add_argument("--license", default=None, help="RHVoice license text file")
+    p.add_argument("--version", default=None, help="plugin version override")
+    p.add_argument("--revision", default=None, help="manifest source.revision override")
+    p.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="target architecture")
+    p.add_argument("--patchelf", default=None, help="patchelf binary (default: PATH/PATCHELF)")
+    p.add_argument("--readelf", default=None, help="readelf binary (default: PATH)")
+    p.add_argument("--ldd", default=None, help="ldd binary (default: PATH)")
+    p.add_argument("--host-requirements", default=None, help="existing sidecar to verify against fresh audit")
+    p.add_argument("--sidecar-out", default=None, help="host-requirements sidecar output path")
+    p.add_argument("--report", default=None, help="ELF audit report output path")
+    p.add_argument("--archive-out", default=None, help="optional deterministic bundle .tar.gz output")
     return p
 
 

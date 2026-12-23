@@ -98,7 +98,7 @@ func (e *newfon) Info(context.Context) (*enginev1.EngineInfo, error) {
 	b := e.getBackend()
 	return &enginev1.EngineInfo{
 		Name:            engineName,
-		PluginVersion:   "0.3.0",
+		PluginVersion:   "0.4.0",
 		LibraryVersion:  b.libraryVersion(),
 		DefaultFormat:   pcmFormat,
 		DefaultVoice:    e.cfg.DefaultVoice,

@@ -22,16 +22,23 @@ ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
 examples. Optional out-of-core plugins (classic espeak, RHVoice, piper,
 newfon) are installed per user from the signed schema-2 plugin catalog
 (`voicego plugin install <engine>`), which verifies the manifest and Ed25519
-signature, runs the runtime preflight, places the binary under
-`$XDG_DATA_HOME/voicego/plugins`, seeds
+signature, runs the runtime preflight, places the binary in
+`$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with a flat activation
+symlink `$XDG_DATA_HOME/voicego/plugins/voicego-engine-<engine>`, seeds
 `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<engine>.toml` when absent, and
 writes a managed drop-in `engines.d/<engine>.toml`; schema-2 plugins also
 install assets such as piper models. A root `[[engines.engine]]` stanza with
 the same name overrides the drop-in. Legacy `build_bundle.py` +
-`install-linux.sh` installers (schema-1 bundles) remain available for the old
-flow, generate the config and append enabled stanzas to the user
-`voicego.toml` directly; they will be removed or replaced in a later phase.
-The same per-user plugin directory holds `newfon`. `voicegod` searches the per-user directory
+`install-linux.sh` installers remain available for local source builds:
+classic espeak, RHVoice and piper use schema-2 `plugin.json` and stage into
+private `plugins/<engine>/` directories with libraries in
+`plugins/<engine>/lib/` and a flat relative activation symlink
+`plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`
+(`newfon` remains a schema-1 bundle); they generate the config and append
+enabled stanzas to the user `voicego.toml` directly and will be removed or
+replaced in a later phase. `make plugin-coexistence-test` checks cross-engine
+coexistence in a scratch tree. The same per-user plugin directory holds
+`newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
 `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
 `/usr/libexec/voicego`, in that order after an optional
@@ -112,12 +119,18 @@ tags).
 
 ## 2. `rhvoice` — optional out-of-core Russian-native engine
 
-- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-rhvoice`
-  (per-user bundle installer; not in core release packages)
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/rhvoice/<version>/voicego-engine-rhvoice`
+  with flat activation symlink `.../plugins/voicego-engine-rhvoice` (managed
+  catalog install); the legacy schema-2 installer stages
+  `.../plugins/rhvoice/voicego-engine-rhvoice` with private libs in
+  `.../plugins/rhvoice/lib/` and the same flat activation symlink (not in core
+  release packages)
 - **Build tag:** `rhvoice_real` (default build links a stub for CI)
-- **Links:** `libRHVoice.so.5` — runtime package `librhvoice5` plus at least
-  one `rhvoice-*` voice package (Debian non-free / Ubuntu multiverse); data
-  under `/usr/share/RHVoice`
+- **Links:** `libRHVoice.so.5` is bundled privately in schema-2 catalog and
+  legacy bundles (no system `librhvoice5` runtime requirement); voice data is
+  still required — at least one `rhvoice-*` voice package (Debian non-free /
+  Ubuntu multiverse) or catalog language/voice assets, with data under
+  `/usr/share/RHVoice` or `--data-path`
 - **Source:** `cmd/voicego-engine-rhvoice/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-rhvoice/rhvoice.example.toml`
   (installer generates `~/.config/voicego/engines/rhvoice.toml`)
@@ -174,19 +187,24 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 
 ## 3. `piper` — optional out-of-core QUALITY TIER (carved out of SPEC §13 by design)
 
-- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper/voicego-engine-piper`
-  (managed plugin install; per-user bundle installer; not in core release
-  packages)
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper/<version>/voicego-engine-piper`
+  with flat activation symlink `.../plugins/voicego-engine-piper` (managed
+  catalog install); the legacy schema-2 installer stages
+  `.../plugins/piper/voicego-engine-piper` with private libs in
+  `.../plugins/piper/lib/` and the same flat activation symlink (not in core
+  release packages)
 - **Build tag:** `piper_real` (default build links a stub for CI)
-- **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (bundled with
-  the plugin under `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/lib/`;
-  no system install needed)
+- **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (and bundled
+  runtime libs as needed) ship privately with the plugin — inside the managed
+  version directory's `lib/`, or `plugins/piper/lib/` for the legacy schema-2
+  installer; no system install needed)
 - **Source:** `cmd/voicego-engine-piper/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
-  (legacy installer generates `~/.config/voicego/engines/piper.toml` with an
-  absolute `models_path`, default `~/.local/share/voicego/models`; schema-2
-  asset seeds only fill keys absent from the config, and the bundled template
-  already defines `models_path`, `default_voice` and `default_language`)
+  (the legacy installer generates `~/.config/voicego/engines/piper.toml` with
+  an absolute `models_path`, default `~/.local/share/voicego/models`;
+  schema-2 asset seeds only fill keys absent from the config, and the bundled
+  template defines `models_path = ""` while leaving `default_voice` and
+  `default_language` commented out so model-asset seeds can set them)
 
 ### Latency
 
@@ -241,9 +259,9 @@ k2-fsa/sherpa-onnx `tts-models` tag; each descriptor carries upstream
 Archives are cached and verified by SHA-256; asset state is tracked in
 `$XDG_STATE_HOME/voicego/assets/piper.json`. `--offline` uses verified cached
 archives/catalog only. Local model trees created by 2.7.x are reported
-`unmanaged` and left alone; legacy `cmd/voicego-engine-piper/build_bundle.py`
-still emits schema-1 local bundles while the published catalog piper bundles
-are schema-2. You can still place your own VITS bundles (`.onnx` plus
+`unmanaged` and left alone; `cmd/voicego-engine-piper/build_bundle.py` now
+emits schema-2 local bundles like the catalog piper bundles. You can still
+place your own VITS bundles (`.onnx` plus
 `tokens.txt` and `espeak-ng-data/`) under `models_path` manually (see
 [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 
@@ -289,14 +307,21 @@ are schema-2. You can still place your own VITS bundles (`.onnx` plus
 
 ## 4. `espeak` — optional out-of-core classic libespeak (legacy compatibility)
 
-- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/voicego-engine-espeak`
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/espeak/<version>/voicego-engine-espeak`
+  with flat activation symlink `.../plugins/voicego-engine-espeak` (managed
+  catalog install); the legacy schema-2 installer stages
+  `.../plugins/espeak/voicego-engine-espeak` with private libs in
+  `.../plugins/espeak/lib/` and the same flat activation symlink
 - **Build tag:** `espeak_real` (default build links a stub for CI); build the
-  signed v2.7 plugin bundle with `scripts/build_espeak_plugin_bundle.py` (Make
-  target `espeak-plugin-bundle`) or the legacy
+  signed schema-2 plugin bundle with `scripts/build_espeak_plugin_bundle.py`
+  (Make target `espeak-plugin-bundle`) or the legacy schema-2
   `cmd/voicego-engine-espeak/build_bundle.py` (Make target `espeak-bundle`;
   both optional outside `make gate`)
-- **Links:** `libespeak.so.1` (`apt install libespeak1`, data `espeak-data`;
-  building the bundle needs `libespeak-dev`) — CLASSIC, NOT espeak-ng
+- **Links:** `libespeak.so.1` is bundled privately in schema-2 bundles (no
+  system `libespeak1` runtime requirement); voice data `espeak-data` is still
+  needed (catalog asset, Debian/Ubuntu `espeak-data` package, Arch/Fedora
+  `espeak`, or user `--data-path`). Building the bundle needs `libespeak-dev`;
+  CLASSIC, NOT espeak-ng
 - **Source:** `cmd/voicego-engine-espeak/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-espeak/espeak.example.toml`
   (per-user installer generates `~/.config/voicego/engines/espeak.toml`)
@@ -315,17 +340,19 @@ best-of-N reporting had masked. Not a plugin bug; the C library's price.
 ### Tier positioning — legacy compatibility, optional out-of-core plugin
 
 Not shipped in core release artifacts or configs: classic espeak is an
-optional out-of-core plugin. The release path is a signed v2.7 plugin bundle
-installed per user with `voicego plugin install`
+optional out-of-core plugin. The release path is a signed schema-2 plugin
+bundle installed per user with `voicego plugin install`
 (`docs/INSTALL.md` §5), which verifies the manifest/signature and runtime
 preflight, installs the versioned plugin binary, seeds
 `~/.config/voicego/engines/espeak.toml`, and writes a managed drop-in
 `~/.config/voicego/engines.d/espeak.toml`. The legacy
-`cmd/voicego-engine-espeak/install-linux.sh` remains available for the old
-schema-1 flow (to be removed/replaced later): it verifies the legacy bundle,
-preflights `libespeak.so.1`, installs the plugin, generates
-the user config, and appends an enabled `espeak` stanza (backup/rollback;
-never controls services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
+`cmd/voicego-engine-espeak/install-linux.sh` remains available for local
+schema-2 source builds (to be removed/replaced later): it verifies the
+schema-2 bundle, stages the binary and private `plugins/espeak/lib/` with the
+flat activation symlink, preflights that the bundled `libespeak.so.1` resolves
+from that private directory and that `espeak-data` exists, generates the user
+config, and appends an enabled `espeak` stanza (backup/rollback; never controls
+services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
 both export the SAME 22 `espeak_*` C symbols; in one process the loader binds
 them all to whichever lib is first on the link line. v2 dissolves this by
 giving each engine its OWN process: **both plugins can coexist now**, and an

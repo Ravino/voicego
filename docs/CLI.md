@@ -1,10 +1,11 @@
-# voicego CLI Reference (v2.7)
+# voicego CLI Reference (v2.8)
 
-Operator reference for the `voicego` command introduced in v2.7. The CLI is
-built with `CGO_ENABLED=0` and links no TTS or audio library. It manages
-configuration files, queries the daemon read-only over SSIP, requests verified
-reloads by `SIGHUP`, and installs signed engine plugins via the plugin manager
-described in [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
+Operator reference for the `voicego` command introduced in v2.7 and extended
+in v2.8 with default recommended plugin assets, asset selectors and apt-style
+catalog views. The CLI is built with `CGO_ENABLED=0` and links no TTS or audio
+library. It manages configuration files, queries the daemon read-only over
+SSIP, requests verified reloads by `SIGHUP`, and installs signed engine plugins
+via the plugin manager described in [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
 
 `voicegod` runs the server, `voicego` manages it, and `voicego-plugin` authors
 and checks engine binaries. See [`CONFIG.md`](CONFIG.md) for the configuration
@@ -464,11 +465,23 @@ options:
 
 `--index URL|PATH`, `--trust-key FILE`, `--allow-unsigned`, `--variant NAME`,
 `--asset ID` (repeatable), `--all-assets`, `--no-assets`, `--asset-kind K`,
-`--install-option k=v` (repeatable), `--refresh-assets` (update only),
-`--offline`, `--no-check`, `--dry-run`, `--check`, `--version V`,
-`--no-reload`, `--wait DURATION` (default `10s`), `--no-wait`, `--purge`,
-`--force`, `--yes`, `--json`, `--quiet`, `--color=MODE`, `--config PATH`,
-`-h, --help`.
+`--recommended`, `--language LANG`, `--voice NAME`, `--install-option k=v`
+(repeatable), `--refresh-assets` (update only), `--offline`, `--no-check`,
+`--dry-run`, `--check`, `--version V`, `--no-reload`, `--wait DURATION`
+(default `10s`), `--no-wait`, `--purge`, `--force`, `--yes`, `--json`,
+`--quiet`, `--color=MODE`, `--config PATH`, `-h, --help`.
+
+`plugin search` and `plugin list` also accept filters `--kind K`,
+`--language LANG`, `--voice NAME`, `--compatible`, `--assets` and
+`--query TEXT`; `plugin asset list` accepts `--kind`, `--installed`,
+`--compatible`, `--recommended`, `--language`, `--voice`, `--query` and
+`--offline`. Catalog and asset artifacts come from the fixed `plugin-catalog`
+GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
+`plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
+for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is built by
+the 2.8 catalog pipeline but has not been published yet; until it is, the
+default schema-2 catalog URL has no published index (use a locally built
+`--index PATH` with explicit trust for testing).
 
 The old `voicego plugin model` commands and the `--model`, `--all-models` and
 `--no-models` flags are removed with no backward compatibility; plugin data
@@ -495,22 +508,24 @@ Russian language data plus 18 voices (`rhvoice-lang-ru`,
 `rhvoice-voice-<slug>`), and classic eSpeak data (`espeak-data`). They are
 separate from runtime configuration: asset commands manage only asset trees,
 the per-engine asset ledger, and one-time absent-key config seeds. They never
-edit existing runtime settings; use `voicego ctl` or SSIP for those.
+edit existing runtime settings; use `voicego ctl` or SSIP for those. The
+default catalog requires voicego 2.8.0 for schema-2 metadata (`min_voicego`);
+a schema-1 catalog fixture may still be used locally for legacy tests.
 
 | Command | Usage and behavior |
 |---|---|
-| `asset list <engine>` | `voicego plugin asset list <engine> [--kind K] [--installed] [--offline] [--json]`. Lists catalog assets and their state (`available`, `cached`, `staged`, `installed`, `modified`, `missing`, `unmanaged`, `conflict`, `rolled_back`), kind, selected host artifact, license metadata, and any recorded seeds. |
-| `asset install <engine>` | `voicego plugin asset install <engine> <id...|--all|--kind K --all-of-kind> [--install-option k=v]... [--dry-run] [--yes] [--offline] [--json]`. Downloads verified artifacts selected for this host, extracts safely, validates the kind's layout, records the asset ledger (including artifact/layout pin) and marker, and applies absent-key seeds through configedit. Preflights requirements with installed catalog providers. Refuses unmanaged destinations; modified installs need `--force`. Non-interactive selection without explicit ids requires `--yes`. RHVoice voice assets require `rhvoice-lang-ru`; `--install-option initial_default=true` (default for RHVoice voices) seeds `default_voice`/`default_language` when those keys are absent. |
+| `asset list [engine]` | `voicego plugin asset list [engine] [--kind K] [--installed] [--compatible] [--recommended] [--language LANG] [--voice NAME] [--query TEXT] [--offline] [--index URL\|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. With no engine lists all catalog assets; otherwise that engine. Prints the probed `Host:` and apt-style asset rows: id and display name, kind/version/state/recommended/size, description, engine, language, voice, plugin version, destination, install path, runtime key, license, source, requires, host requirements, compatibility/unmet, install options, chosen and rejected artifacts, cache state and warnings. States: `available`, `cached`, `staged`, `installed`, `modified`, `missing`, `unmanaged`, `conflict`, `rolled_back`. |
+| `asset install [engine]` | `voicego plugin asset install [engine] <id...\|--all\|--kind K\|--kind K --all-of-kind\|--recommended\|--language LANG\|--voice NAME> [--install-option k=v]... [--dry-run] [--yes] [--offline] [--json]`. The engine is optional only for unambiguous explicit ids; selectors require the engine. Downloads verified artifacts selected for this host (deterministic oldest compatible; incompatible selections fail before download with `unmet` reasons), extracts safely, validates the kind's layout, records the ledger (artifact/layout pin) and marker, and applies absent-key seeds through configedit. Preflights requirements with installed catalog providers. Refuses unmanaged destinations; modified installs need `--force`. Selector conflicts: explicit ids cannot combine with `--all`, `--kind`, `--language`, `--voice` or `--recommended`; `--all` cannot combine with `--kind`/`--all-of-kind`; `--all-of-kind` requires `--kind`; `--recommended` cannot combine with `--all`/`--all-of-kind`. A TTY selector selection previews the plan and confirms `Install the selected assets?` with default No (`[y/N]`; decline prints `aborted`, exit 1); non-interactive selector selection without explicit ids or `--yes` exits 2. Explicit ids do not prompt. RHVoice voice assets require `rhvoice-lang-ru`; `--install-option initial_default=true` (default for RHVoice voices and piper models) seeds `default_voice`/`default_language` only when those keys are absent; skipped seeds are reported. Asset install never edits existing runtime config. |
 | `asset update <engine>` | `voicego plugin asset update <engine> [id...] [--all] [--check] [--dry-run] [--yes] [--offline] [--json]`. Updates installed assets to the catalog's asset version; never reapplies seeds or touches runtime config. Modified assets need `--force`; assets removed from the catalog stay installed with a warning. |
 | `asset remove <engine>` | `voicego plugin asset remove <engine> <id...> [--cascade] [--force] [--dry-run] [--yes] [--offline] [--json]`. Removes managed asset trees and ledger entries; `--cascade` removes dependents. Refuses unmanaged trees and warns/conflicts unless `--force` if a seeded runtime value still points into the removed tree or the asset is the last healthy catalog provider for a requirement with no usable fallback; runtime config is never changed. |
 | `asset verify <engine>` | `voicego plugin asset verify <engine> [id...] [--json]`. Verifies ledger ownership, marker, tree digest, file count/size, config binding, and the recorded artifact/layout pin against the installed manifest; exits nonzero (conflict) on failure, including a layout or binding mismatch. |
 
 | Command | Usage and behavior |
 |---|---|
-| `search [query]` | `voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. Searches the verified catalog (and optional query); `--offline` uses the verified cache only. JSON entries include `installed`, `managed`, `status`, and `installed_version`; found unmanaged binaries report `installed:true`. |
-| `list` | `voicego plugin list [--installed] [--available] [--offline] [--json]`. Lists installed plugins and/or catalog plugins, including the shared installed state (`installed`, `managed`, `status`). |
-| `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows metadata, versions, config, voices, runtime requirements, and installed state (`installed`, `managed`, `status`); for plugins with schema-2 assets it also lists catalog/managed assets with size, license metadata, destination, binding, and state (`assets` in JSON). |
-| `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--asset ID]... [--all-assets] [--asset-kind K] [--install-option k=v]... [--no-assets] [--offline] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--force] [--json]`. Installs the engine bundle from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, host requirements preflight (catalog assets satisfy `catalog`-provided requirements), config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds the engine config if absent, and updates the ledger/journal. After the engine, assets are planned and installed: without an explicit selection only recommended assets are considered (piper `ru_RU-irina-medium`, RHVoice language + `irina`, espeak `espeak-data`), and TTY runs show the plan and confirm (default No); non-interactive runs need `--yes` or explicit selection (exit 2 otherwise). Asset downloads require a verified catalog (`--allow-unsigned` rejects them); fresh plugin+asset install is one journaled transaction, an asset failure rolls back the plugin, and the daemon auto-reload runs once after the combined commit. `--no-assets` skips assets entirely. |
+| `search [query]` | `voicego plugin search [query] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--query TEXT] [--offline] [--index URL\|PATH] [--trust-key FILE] [--allow-unsigned] [--json]`. Searches the verified catalog; `--query` is an alternative to the positional query (differing values are a usage error). Query matches plugin names, descriptions, tags and asset/voice names, descriptions and languages; `--kind` (asset kind, comma-separated allowed), `--language` and `--voice` keep plugins with matching assets; `--compatible` keeps host-compatible plugins and assets. Human output shows description, voices/assets counts, license/provenance, size, host requirements and compatibility; `--assets` expands asset rows. JSON entries include `installed`, `managed`, `status`, `installed_version` and additive asset/host fields. |
+| `list` | `voicego plugin list [--installed] [--available] [--offline] [--query TEXT] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--json]`. Lists installed and/or available catalog plugins with the shared installed state and the same filters, apt-style metadata and `--assets` detail as search. |
+| `info <name>` | `voicego plugin info <name> [--offline] [--json]`. Shows engine, installed/available state, declared/catalog voices, config, description, license and provenance, size, host profile and requirements, compatibility/unmet, rejected artifacts and, for schema-2 plugins, catalog/managed assets with state, destination, binding, size and chosen artifact. JSON keeps legacy keys and adds `host_requirements`, `license*`, `source_*`, `build_recipe`, `size`, `compatible`, `unmet`, `rejected`, `asset_count` and per-version/per-asset fields. |
+| `install` | `voicego plugin install <name>[@version] [--file PATH] [--index URL\|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--asset ID]... [--all-assets] [--asset-kind K] [--recommended] [--language LANG] [--voice NAME] [--install-option k=v]... [--no-assets] [--offline] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--force] [--json]`. Installs the engine bundle from the catalog or a local signed bundle (`--file`, not combined with a name). Verifies signatures, archive safety, hashes/sizes/modes, host requirements (selecting the oldest compatible artifact and failing before download with unmet reasons when incompatible; catalog assets satisfy `catalog`-provided requirements), config schema/template, conformance (unless `--no-check`), writes the managed drop-in and seeds absent config keys, and updates the ledger/journal. After the engine, without an explicit selection only **recommended compatible** assets are selected (piper `ru_RU-irina-medium`; RHVoice Russian language + `irina`; classic eSpeak `espeak-data`): in a TTY a preview shows the asset plan, `Host:`, seeds and `runtime config: existing values untouched except absent-key seeds`, then prompts `Install recommended assets?` with default Yes (`[Y/n]`; Enter or EOF accepts). Declining installs the engine only and prints `Recommended assets were not installed. Run: voicego plugin asset install <engine> --recommended`. Non-TTY runs install recommended compatible assets automatically without prompting; `--json` never prompts. `--yes`/`--force` suppress the prompt; `--dry-run` only previews. Explicit selection (`--asset`, `--all-assets`, `--asset-kind`, `--install-option`, `--language`, `--voice`, `--recommended`) replaces the recommended set and skips the prompt; `--no-assets` selects none. Conflicts are usage errors (exit 2): `--no-assets` cannot combine with any asset selection; `--asset` cannot combine with `--all-assets`, `--asset-kind`, selectors or `--recommended`; `--all-assets` cannot combine with `--asset-kind` or `--recommended`. Asset downloads require a verified catalog (`--allow-unsigned` rejects them); fresh plugin+asset install is one journaled transaction, an asset failure rolls back the plugin, seeds apply once to absent keys (skipped seeds are reported), and the daemon auto-reload runs once after the combined commit. A local `--file` bundle without catalog asset descriptors installs the engine only. |
 | `update` | `voicego plugin update [<name>...] [--all] [--check] [--version V] [--refresh-assets [--asset ID]... [--all-assets] [--asset-kind K] [--install-option k=v]... [--no-assets]] [--index URL|PATH] [--trust-key FILE] [--offline] [--no-reload] [--dry-run] [--yes] [--json]`. Updates one or more installed plugins to the newest compatible catalog version. `--all` and explicit names are mutually exclusive; `--version` requires a single plugin name and is rejected with `--all` or multiple names (exit 2). `--check` reports available updates only. Batch failures continue and return the first nonzero code. By default update replaces the engine bundle only and leaves assets unchanged; `--refresh-assets` includes asset refresh (never reapplies seeds or edits runtime config; non-interactive refresh needs `--yes` or explicit `--asset` ids), and `--no-assets` skips assets. Asset selection without `--refresh-assets` is a usage error. |
 | `remove` / `uninstall` | `voicego plugin remove <name> [--purge [--asset ID]... [--all-assets] [--asset-kind K] [--no-assets] [--force]] [--offline] [--no-reload] [--dry-run] [--yes] [--json]`. Removes the managed drop-in and version directories (moves them to `.trash/`). Keeps the engine config and installed assets unless `--purge`, which removes plugin state and managed assets (or the filtered asset selection; `--no-assets` keeps them; `--install-option` is rejected). Schema-2 plugins and plugins with an asset ledger always keep their runtime engine config on `--purge` and print a warning; only an unchanged config of a legacy asset-less schema-1 plugin can be deleted (modified legacy config conflicts unless `--force`). Externally modified drop-ins conflict unless forced; purge warns/requires `--force` when a still-seeded value points into a removed tree or the asset is the last healthy catalog provider, without editing runtime config. Non-interactive `--purge` requires `--yes` or `--force`; TTY prompts default No. Unmanaged trees (including 2.7 local model trees) are left in place. |
 | `rollback` | `voicego plugin rollback <name> [--no-check] [--no-reload] [--dry-run] [--json]`. Verifies the active symlink, previous version directory, ledger hashes, config compatibility, and conformance (unless `--no-check`), then swaps `active`/`previous` atomically with journal compensation. |
@@ -518,6 +533,12 @@ edit existing runtime settings; use `voicego ctl` or SSIP for those.
 
 Text views share the same state labels: `installed <version> (unmanaged)` for
 discovered binaries, and broken, pending, root-config, or available otherwise.
+The apt-style metadata blocks show `license` (with URL and class when known),
+`source` (URL, revision, recipe), `size`, `host requirements` (`os`, `arch`,
+`libc`, `glibcxx<=`, `kernel>=`, `bundled_libs`, or `missing`), and
+`compatible: yes` or `compatible: no (unmet: <variant>: <reasons>)`; rejected
+artifacts are listed per asset. License metadata is displayed for transparency
+only and never blocks selection, installation or recommendation.
 
 After a committed install/update/remove/rollback, the plugin manager
 auto-reloads only a verified daemon on the same root config whose loaded
@@ -525,9 +546,10 @@ drop-in dirs/search dirs/engine config paths are affected. `--no-reload`
 skips the attempt; a different or absent daemon is skipped with a notice.
 Auto-reload never fails or rolls back a committed plugin change. Results
 report `reloaded`/attempt details including whether reload was attempted,
-skipped, relevant, the outcome, error, and exit code. A reload rejection or
-timeout can make the command exit nonzero (3/4) after reporting the committed
-change; check `voicego plugin info` and `voicego ctl status`.
+skipped, relevant, the outcome, error, and exit code. A fresh plugin+asset
+install reloads once after the combined commit. A reload rejection or timeout
+can make the command exit nonzero (3/4) after reporting the committed change;
+check `voicego plugin info` and `voicego ctl status`.
 
 ---
 
@@ -551,13 +573,29 @@ errors still exit nonzero. Stable top-level shapes include:
 - `ctl voices` / `ctl live show`: SSIP snapshot.
 - `plugin` commands: typed result objects for search, list, info, install,
   update, remove, rollback, and asset commands, including `reloaded` outcome,
-  requirements, host profile, and diagnostics. Plugin views carry
-  `installed`, `managed`, and `status` (search entries also
-  `installed_version`); `info` exposes `assets` for schema-2 plugins, and
-  `install`/asset results carry `schema_version`, `engine`, `action`,
-  `changed`, `host`, `assets` (state, chosen/rejected artifacts, license
-  metadata, install options, seeds/seeds_skipped), `warnings`, and optional
-  `reload`.
+  requirements, host profile, and diagnostics. Plugin views carry the v2.7
+  keys `installed`, `managed`, and `status` (search entries also
+  `installed_version`) and 2.8 **additive** keys: `license`, `license_url`,
+  `license_class`, `source_url`, `source_revision`, `build_recipe`, `size`,
+  `host_requirements`, `compatible`, `unmet`, `rejected`, `asset_count`,
+  `assets`, `voices`. `info` exposes `assets` for schema-2 plugins and keeps
+  its existing top-level keys; `search` returns `query`, `catalog`, `plugins`
+  and `warnings`; `list` returns `plugins`, `warnings`, `catalog` and
+  `runtime`.
+- Asset results: `AssetListResult` has `schema_version` (1), optional
+  `engine` (omitted in aggregate listing), `host`, `assets` and `warnings`.
+  `AssetView` carries `host_requirements`, `compatible`, `unmet`, `license*`,
+  `source_*`, `build_recipe`, `size`, `format`, `variant`, `chosen`,
+  `rejected` and state/seeds. `AssetArtifactView` adds `host_requirements`.
+  `install`/asset operations carry `schema_version`, `engine`, `action`,
+  `changed`, `dry_run`, `host`, `assets` (state, chosen/rejected artifacts,
+  license metadata, install options, seeds/seeds_skipped), `warnings`,
+  `message`, `requirements`, `catalog_providers` and optional `reload`;
+  `seeds_skipped` reports seeds whose key already exists (never overwritten).
+  Catalog schema-2 descriptors add `host_requirements`; version entries add
+  optional `license`, `license_url`, `license_class`, `source_url`,
+  `source_revision`, `build_recipe` and `size`. No existing JSON key was
+  removed or renamed in 2.8.
 
 Fields not applicable to the current state are omitted. Do not parse human
 messages; use the JSON fields and exit codes.
@@ -592,19 +630,23 @@ voicego ctl revert --yes
 
 # Plugin catalog and installation
 voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
-voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz \
+voicego plugin install --file ./espeak-1.0.1-linux-amd64.tar.gz \
   --trust-key ~/.config/voicego/trust-keys.json
 voicego plugin info espeak --json
-voicego plugin install piper --yes             # engine + recommended model
-voicego plugin asset list piper
-voicego plugin asset install piper en_US-amy-low --yes
-voicego plugin asset verify piper
-voicego plugin install rhvoice --yes           # engine + Russian language + Irina
-voicego plugin asset list rhvoice
-voicego plugin asset install rhvoice --kind voice --all-of-kind --yes
-voicego plugin install espeak --yes            # engine + espeak-data
-voicego plugin asset verify espeak
+voicego plugin install espeak                  # engine + recommended espeak-data (TTY confirms [Y/n])
+voicego plugin install rhvoice --yes           # engine + Russian language + Irina, no prompt
 voicego plugin install piper --no-assets       # engine only
+voicego plugin install piper --language ru-RU --voice ru_RU-irina-medium --yes
+voicego plugin install piper --recommended --yes
+voicego plugin asset list piper --compatible --recommended
+voicego plugin asset list --language ru --voice irina
+voicego plugin asset install piper en_US-amy-low --yes
+voicego plugin asset install rhvoice --language ru --yes
+voicego plugin asset verify piper
+voicego plugin search --language ru --voice irina --compatible
+voicego plugin search --language ru-RU --voice ru_RU-irina-medium --compatible
+voicego plugin list --assets --kind voice
+voicego plugin info piper --json
 voicego plugin update --all --no-reload        # engine bundles only
 voicego plugin update piper --refresh-assets --yes
 voicego plugin rollback espeak

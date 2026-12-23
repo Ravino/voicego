@@ -3,9 +3,9 @@ package pluginmgr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"voicego/internal/configedit"
@@ -31,6 +31,11 @@ type InstallRequest struct {
 	Interactive   bool
 	Offline       bool
 	Force         bool
+	// Asset selectors accepted by plugin install. Explicit flags override the
+	// default recommended set; Recommended restricts to recommended assets.
+	Language    string
+	Voice       string
+	Recommended bool
 }
 
 // DryRunPlan describes changes a dry-run would make.
@@ -116,6 +121,12 @@ type resolvedBundle struct {
 	FileSize    int64
 	CatalogKey  string
 	CatalogOnly bool
+	// Template is the validated config template read from the bundle during
+	// dry-run preview; real installs read it from the staging tree.
+	Template []byte
+	// PreviewDeferral explains why bundle metadata was unavailable for a
+	// catalog-only dry-run preview, or is empty when the bundle was read.
+	PreviewDeferral string
 }
 
 func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) (*resolvedBundle, error) {
@@ -191,8 +202,16 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 	if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
 		res.CatalogKey = idx.SignedKeyID
 	}
-	asset, awarn, err := SelectAsset(cv, runtime.GOOS, runtime.GOARCH, m.Variant)
+	host, herr := m.hostProfile()
+	if herr != nil {
+		return nil, herr
+	}
+	asset, _, awarn, err := SelectAssetForHost(cv, host, m.Variant)
 	if err != nil {
+		var se *hostcompat.SelectionError
+		if errors.As(err, &se) {
+			return nil, wrapErr(configedit.ExitValidation, "asset", se, "select asset for %s", se.AssetID)
+		}
 		return nil, err
 	}
 	res.Warnings = append(res.Warnings, awarn...)
@@ -215,6 +234,24 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 			Kind: "catalog", URL: asset.URL, SHA256: asset.SHA256, Size: asset.Size,
 		}
 		res.DisplayName = p.DisplayName
+		if !req.NoAssets {
+			vb, template, warnings, deferral, werr := m.previewCatalogBundle(ctx, host, p, key, target, cv, asset, req.Offline, allowUnsigned)
+			if werr != nil {
+				return nil, werr
+			}
+			res.Warnings = append(res.Warnings, warnings...)
+			if vb != nil {
+				res.Bundle = vb
+				res.Template = template
+				res.Resolved.SHA256Sig = vb.SignatureKeyID
+				if vb.Manifest.DisplayName != "" {
+					res.DisplayName = vb.Manifest.DisplayName
+				}
+				res.Warnings = append(res.Warnings, vb.Warnings...)
+			} else {
+				res.PreviewDeferral = deferral
+			}
+		}
 		return res, nil
 	}
 	path, hit, err := DownloadAsset(ctx, *asset, m.downloadOptions())
@@ -223,6 +260,9 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 	}
 	if hit {
 		res.Warnings = append(res.Warnings, "using cached download for "+DescribeAssetShort(asset.SHA256))
+	}
+	if err := verifyStagedVersionAsset(host, asset, path); err != nil {
+		return nil, err
 	}
 	var ring *KeyRing
 	if strings.TrimSpace(p.PublisherKey) != "" {
@@ -237,18 +277,8 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 	if err != nil {
 		return nil, err
 	}
-	wantEngine := p.Engine
-	if wantEngine == "" {
-		wantEngine = key
-	}
-	if vb.Manifest.Engine != wantEngine {
-		return nil, validationf("catalog plugin %s provides engine %q but bundle declares engine %q", key, wantEngine, vb.Manifest.Engine)
-	}
-	if !SameSemVer(target, vb.Manifest.PluginVersion) {
-		return nil, validationf("catalog version %s does not match bundle manifest version %s", target, vb.Manifest.PluginVersion)
-	}
-	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, vb.Manifest.PluginVersion) {
-		return nil, validationf("catalog version %s plugin_version %s does not match bundle manifest version %s", target, cv.PluginVersion, vb.Manifest.PluginVersion)
+	if err := verifyCatalogBundle(vb, p, key, target, cv); err != nil {
+		return nil, err
 	}
 	res.Bundle = vb
 	res.Asset = asset
@@ -271,6 +301,108 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 	res.DisplayName = vb.Manifest.DisplayName
 	res.Warnings = append(res.Warnings, vb.Warnings...)
 	return res, nil
+}
+
+func verifyCatalogBundle(vb *VerifiedBundle, p *CatalogPlugin, key, target string, cv *CatalogVersion) error {
+	wantEngine := p.Engine
+	if wantEngine == "" {
+		wantEngine = key
+	}
+	if vb.Manifest.Engine != wantEngine {
+		return validationf("catalog plugin %s provides engine %q but bundle declares engine %q", key, wantEngine, vb.Manifest.Engine)
+	}
+	if !SameSemVer(target, vb.Manifest.PluginVersion) {
+		return validationf("catalog version %s does not match bundle manifest version %s", target, vb.Manifest.PluginVersion)
+	}
+	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, vb.Manifest.PluginVersion) {
+		return validationf("catalog version %s plugin_version %s does not match bundle manifest version %s", target, cv.PluginVersion, vb.Manifest.PluginVersion)
+	}
+	return nil
+}
+
+// previewCatalogBundle obtains catalog bundle metadata for a dry-run preview
+// without writing the download cache, plugin state or runtime config. A valid
+// cached download is reused; local or remote bundles are fetched into a
+// private temporary directory and removed before returning. When metadata is
+// genuinely unavailable (for example an offline cache miss or fetch failure)
+// it returns a warning rather than failing the preview; the caller then
+// reports option/seed validation as deferred. Validation failures from a
+// bundle that was obtained are propagated so preview matches real install.
+func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.HostProfile, p *CatalogPlugin, key, target string, cv *CatalogVersion, asset *CatalogAsset, offline, allowUnsigned bool) (*VerifiedBundle, []byte, []string, string, error) {
+	var ring *KeyRing
+	var err error
+	if strings.TrimSpace(p.PublisherKey) != "" {
+		ring, err = PublisherKeyRing(p.PublisherKey)
+	} else {
+		ring, err = m.localTrustRing()
+	}
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	if asset == nil {
+		return nil, nil, nil, "", validationf("selected version asset is missing")
+	}
+	hash := strings.ToLower(strings.TrimSpace(asset.SHA256))
+	cachePath := filepath.Join(m.Paths.DownloadsDir(), hash)
+	path := ""
+	cached, verr := verifyCachedDownload(cachePath, asset.SHA256, asset.Size)
+	if verr != nil {
+		return nil, nil, nil, "bundle metadata unavailable from the download cache (" + verr.Error() + ")", nil
+	}
+	if cached {
+		path = cachePath
+	} else {
+		if offline || m.Offline {
+			return nil, nil, nil, "asset is not in the offline download cache", nil
+		}
+		tmpDir, terr := os.MkdirTemp("", "voicego-preview-bundle-")
+		if terr != nil {
+			return nil, nil, nil, "preview temp directory: " + terr.Error(), nil
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		downloaded, _, derr := DownloadAsset(ctx, *asset, DownloadOptions{
+			HTTPClient: m.HTTPClient, Dir: tmpDir, Offline: false, Getenv: m.Getenv,
+		})
+		if derr != nil {
+			if configedit.IsCode(derr, configedit.ExitValidation) {
+				return nil, nil, nil, "", derr
+			}
+			return nil, nil, nil, derr.Error(), nil
+		}
+		if verr := verifyStagedVersionAsset(host, asset, downloaded); verr != nil {
+			if configedit.IsCode(verr, configedit.ExitValidation) {
+				return nil, nil, nil, "", verr
+			}
+			return nil, nil, nil, verr.Error(), nil
+		}
+		path = downloaded
+	}
+	vb, err := InspectBundle(path, ring, m.AllowUnsigned || allowUnsigned, m.Version)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	if err := verifyCatalogBundle(vb, p, key, target, cv); err != nil {
+		return nil, nil, nil, "", err
+	}
+	var template []byte
+	var warnings []string
+	if vb.TemplateRelPath() != "" {
+		tplDir, terr := os.MkdirTemp("", "voicego-preview-template-")
+		if terr != nil {
+			return nil, nil, nil, "", wrapErr(configedit.ExitOperational, "preview", terr, "create preview template directory")
+		}
+		defer func() { _ = os.RemoveAll(tplDir) }()
+		if eerr := vb.ExtractTo(tplDir); eerr != nil {
+			return nil, nil, nil, "", eerr
+		}
+		tpl, twarn, rerr := readStagedTemplate(tplDir, vb)
+		if rerr != nil {
+			return nil, nil, nil, "", rerr
+		}
+		template = tpl
+		warnings = append(warnings, twarn...)
+	}
+	return vb, template, warnings, "", nil
 }
 
 func versionRecordFromStaged(vb *VerifiedBundle, stagedDir string, asset *CatalogAsset, repo string, source LedgerSource, nowStamp string) (*VersionRecord, error) {
@@ -351,14 +483,19 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 	if req.File == "" && strings.TrimSpace(req.Name) == "" {
 		return nil, usagef("install requires a plugin name or --file PATH")
 	}
-	if req.NoAssets && (len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0) {
+	if req.NoAssets && (len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0 ||
+		strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended) {
 		return nil, usagef("--no-assets cannot be combined with asset selection options")
 	}
-	if len(req.Assets) > 0 && (req.AllAssets || req.AssetKind != "") {
-		return nil, usagef("--asset cannot be combined with --all-assets or --asset-kind")
+	if len(req.Assets) > 0 && (req.AllAssets || req.AssetKind != "" ||
+		strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended) {
+		return nil, usagef("--asset cannot be combined with --all-assets, --asset-kind, asset selectors or --recommended")
 	}
 	if req.AllAssets && req.AssetKind != "" {
 		return nil, usagef("--all-assets cannot be combined with --asset-kind")
+	}
+	if req.AllAssets && req.Recommended {
+		return nil, usagef("--all-assets cannot be combined with --recommended")
 	}
 	var res *OperationResult
 	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
@@ -366,10 +503,20 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		if err != nil {
 			return err
 		}
-		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0 ||
+			strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended
 		assetsPlanned := false
 		if !req.NoAssets {
-			assetsPlanned = explicit || m.hasRecommendedInstallAssets(ctx, rb.engineName(), rb, req)
+			if explicit {
+				assetsPlanned = true
+			} else {
+				has, warns, rerr := m.autoRecommendedInstallAssets(ctx, rb.engineName(), rb, req)
+				if rerr != nil {
+					return rerr
+				}
+				assetsPlanned = has
+				rb.Warnings = uniqueStrings(append(rb.Warnings, warns...))
+			}
 		}
 		r, pluginJournal, err := m.installLocked(ctx, svc, req, rb, rec, assetsPlanned)
 		if err != nil {
@@ -385,24 +532,22 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		}
 		ireq := AssetInstallRequest{
 			Engine: r.Engine, Assets: req.Assets, All: req.AllAssets,
-			AllOfKind: req.AssetKind != "", Kind: req.AssetKind,
-			InstallOptions: req.AssetOptions, DryRun: req.DryRun,
+			Kind: req.AssetKind, Language: req.Language, Voice: req.Voice,
+			RecommendedOnly: req.Recommended || !explicit,
+			InstallOptions:  req.AssetOptions, DryRun: req.DryRun,
 			Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
 			NoReload: req.NoReload, Force: req.Force,
 			freshJoin: join,
 		}
-		if !explicit {
-			ireq.RecommendedOnly = true
-			if !assetsPlanned {
-				return nil
-			}
+		if !explicit && !assetsPlanned {
+			return nil
 		}
 		if req.DryRun {
 			var manifest *Manifest
 			if rb.Bundle != nil {
 				manifest = rb.Bundle.Manifest
 			}
-			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), nil, ireq)
+			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), rb.Template, rb.PreviewDeferral, ireq)
 			if aerr != nil {
 				return aerr
 			}
@@ -502,17 +647,25 @@ func (m *Manager) rollbackHeldFreshInstall(ctx context.Context, svc *configedit.
 	return cause
 }
 
-func (m *Manager) hasRecommendedInstallAssets(ctx context.Context, engine string, rb *resolvedBundle, req InstallRequest) bool {
+func (m *Manager) autoRecommendedInstallAssets(ctx context.Context, engine string, rb *resolvedBundle, req InstallRequest) (bool, []string, error) {
 	idx := rb.CatalogRes
+	var warnings []string
 	if idx == nil {
 		loaded, err := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
 		if err != nil || loaded == nil {
-			return false
+			msg := "catalog unavailable; installing plugin without catalog assets"
+			if err != nil {
+				msg = "catalog unavailable (" + err.Error() + "); installing plugin without catalog assets"
+			}
+			return false, []string{msg}, nil
 		}
 		idx = loaded
 	}
 	if idx.Catalog == nil {
-		return false
+		if req.File != "" {
+			return false, []string{fmt.Sprintf("no catalog asset descriptors for %s; installing plugin without assets", engine)}, nil
+		}
+		return false, warnings, nil
 	}
 	key := rb.PluginKey
 	if key == "" {
@@ -523,7 +676,10 @@ func (m *Manager) hasRecommendedInstallAssets(ctx context.Context, engine string
 	}
 	_, p, ok := findCatalogPluginLoose(idx.Catalog, key)
 	if !ok {
-		return false
+		if req.File != "" {
+			warnings = append(warnings, fmt.Sprintf("catalog has no asset descriptors for %s; installing plugin without assets", engine))
+		}
+		return false, warnings, nil
 	}
 	var manifest *Manifest
 	if rb.Bundle != nil {
@@ -534,12 +690,34 @@ func (m *Manager) hasRecommendedInstallAssets(ctx context.Context, engine string
 		// plugin version so applicable descriptors can be previewed.
 		manifest = &Manifest{SchemaVersion: ManifestSchemaVersion, PluginVersion: rb.pluginVersion()}
 	}
-	for _, a := range applicableAssetDescriptors(p.Assets, manifest, m.Version) {
-		if a.Recommended {
-			return true
+	descs := applicableAssetDescriptors(p.Assets, manifest, m.Version)
+	if len(descs) == 0 {
+		if req.File != "" {
+			warnings = append(warnings, fmt.Sprintf("no catalog asset descriptors for %s; installing plugin without assets", engine))
+		}
+		return false, warnings, nil
+	}
+	host, herr := m.hostProfile()
+	if herr != nil {
+		return false, warnings, herr
+	}
+	env := &assetEnv{
+		m: m, engine: engine, manifest: manifest, pluginVersion: rb.pluginVersion(),
+		host: host, catalog: idx, pluginCatalog: p, descriptors: descs,
+	}
+	for _, a := range descs {
+		if !a.Recommended {
+			continue
+		}
+		ok, err := env.descriptorCompatible(a, req.AssetOptions)
+		if err != nil {
+			return false, warnings, err
+		}
+		if ok {
+			return true, warnings, nil
 		}
 	}
-	return false
+	return false, warnings, nil
 }
 
 func (rb *resolvedBundle) engineName() string {
@@ -759,16 +937,15 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		preflightOpts := PreflightOptions{}
 		holdForAssets := !req.NoAssets && assetsPlanned
 		if holdForAssets {
-			explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+			explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0 ||
+				strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended
 			ireq := AssetInstallRequest{
 				Engine: engine, Assets: req.Assets, All: req.AllAssets,
-				AllOfKind: req.AssetKind != "", Kind: req.AssetKind,
-				InstallOptions: req.AssetOptions, DryRun: false,
+				Kind: req.AssetKind, Language: req.Language, Voice: req.Voice,
+				RecommendedOnly: req.Recommended || !explicit,
+				InstallOptions:  req.AssetOptions, DryRun: false,
 				Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
 				NoReload: req.NoReload, Force: req.Force,
-			}
-			if !explicit {
-				ireq.RecommendedOnly = true
 			}
 			stage, serr := prepareFreshInstallAssets(ctx, m, engine, vb.Manifest, rb.pluginVersion(), template, preflightConfig, ireq)
 			if serr != nil {

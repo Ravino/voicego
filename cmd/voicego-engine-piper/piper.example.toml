@@ -69,7 +69,11 @@ models_path = ""
 # the speed/fidelity sweet spot (en_US-amy-low if you have it; per-language
 # voice selection is driven by SSIP SET LANGUAGE on the wire — the catalogue
 # just needs to hold a low-tier model for every language you care about).
-default_voice = "en_US-amy-low"
+# Left commented out in the distributed template so catalog model asset
+# installation can seed default_voice = <installed .onnx stem> when the key
+# is absent (seeds never overwrite an active value). Uncomment only to pin an
+# explicit voice; a name not present in the catalogue fails init.
+# default_voice = "en_US-amy-low"
 
 # Install lower-tier models for faster inference. Models live at sherpa-onnx
 # tts-models releases (github.com/k2-fsa/sherpa-onnx/releases, tag tts-models).
@@ -102,8 +106,9 @@ default_voice = "en_US-amy-low"
 
 # Fallback wire language (BCP-47-ish) when a request omits both voice and
 # language. en_US converts to "en-US" on the wire (the catalogue normalisation
-# matches).
-default_language = "en-US"
+# matches). Left commented out for the same absent-key seeding by catalog model
+# assets (default_language = <installed model language>); uncomment to pin one.
+# default_language = "en-US"
 
 # onnxruntime intra-op thread count for VITS inference. 8 is the documented
 # default for hybrid CPUs (the owner's i7-1355U is 4P+8E — empirical first-

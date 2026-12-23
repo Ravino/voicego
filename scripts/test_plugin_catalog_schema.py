@@ -30,6 +30,10 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
         "rulex.db": ("0644", 1),
         "locale/ru_RU.KOI8-R/LC_CTYPE": ("0644", 1),
     }
+    if engine == "rhvoice":
+        names["lib/libRHVoice.so.5"] = ("0644", 1)
+    if engine == "espeak":
+        names["lib/libespeak.so.1"] = ("0644", 1)
     return {
         name: {"sha256": "0" * 64, "size": size, "mode": mode}
         for name, (mode, size) in names.items()
@@ -45,6 +49,7 @@ def _legacy_espeak_schema1_manifest() -> dict[str, object]:
     files.pop("librulexdb-newfon.so.2")
     files.pop("rulex.db")
     files.pop("locale/ru_RU.KOI8-R/LC_CTYPE")
+    files.pop("lib/libespeak.so.1")
     return {
         "schema_version": 1,
         "engine": "espeak",
@@ -86,6 +91,17 @@ def _data_specs(engine: str, seed: int = 0) -> dict[str, dict[str, object]]:
     return specs
 
 
+def _host_requirements() -> dict[str, object]:
+    return {
+        "os": "linux",
+        "arch": "amd64",
+        "libc": {"type": "glibc", "min_version": "2.31"},
+        "glibcxx_max": "3.4.30",
+        "kernel_min": "5.10",
+        "bundled_libs": ["libstdc++.so.6"],
+    }
+
+
 def _result(
     engine: str,
     manifest: dict[str, object],
@@ -103,6 +119,7 @@ def _result(
         "sha256": "a" * 64,
         "size": 123,
         "catalog_tags": tags,
+        "host_requirements": _host_requirements(),
     }
     if data_artifacts is not None:
         result["data_artifacts"] = data_artifacts
@@ -280,7 +297,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(kind["layout"]["validator"], "piper_vits")
         self.assertEqual(set(kind["layout"]["required"]), {"*.onnx", "tokens.txt", "espeak-ng-data/"})
         self.assertEqual(kind["install_options"]["properties"]["variant"]["enum_source"], "artifacts.variant")
-        self.assertEqual(kind["install_options"]["properties"]["initial_default"]["default"], False)
+        self.assertEqual(kind["install_options"]["properties"]["initial_default"]["default"], True)
         common.validate_manifest(manifest)
         common.validate_plugin_assets_against_manifest(metadata.plugin_assets("piper"), manifest, "piper")
 
@@ -331,6 +348,76 @@ class ManifestTest(unittest.TestCase):
             )],
             [host_desc["id"]],
         )
+
+    def test_min_voicego_and_host_requirements_association(self) -> None:
+        self.assertEqual(metadata.MIN_VOICEGO, "2.8.0")
+        self.assertEqual(common.MIN_VOICEGO, "2.8.0")
+        hr = _host_requirements()
+        for engine in ("piper", "rhvoice", "espeak", "newfon"):
+            manifest = metadata.manifest_metadata(
+                engine, "1.0.0", "testrev", _files(engine), host_requirements=hr
+            )
+            self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.0")
+            self.assertNotIn("host_requirements", manifest)
+            self.assertFalse(_contains_key(manifest, {"host_requirements"}))
+            common.validate_manifest(manifest)
+
+        for bad in [
+            {"os": "any", "arch": "any"},
+            {"os": "linux", "arch": "any"},
+            {"os": "any", "arch": "amd64"},
+            {**_host_requirements(), "unknown": True},
+            {**_host_requirements(), "glibcxx_max": "bad"},
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(common.CatalogError):
+                metadata.manifest_metadata(
+                    "piper", "1.1.0", "testrev", _files("piper"), host_requirements=bad
+                )
+
+    def test_version_provenance(self) -> None:
+        catalog = CatalogTest()._catalog()
+        for engine in catalog["plugins"]:
+            expected = metadata.ENGINE_VERSION_PROVENANCE[engine]
+            version = catalog["plugins"][engine]["versions"]["1.1.0" if engine == "piper" else "1.0.0"]
+            for field in common.VERSION_PROVENANCE_FIELDS:
+                self.assertEqual(version[field], expected[field], (engine, field))
+            self.assertEqual(version["source_revision"], expected["source_revision"])
+        common.validate_catalog(catalog)
+        newfon_manifest = metadata.manifest_metadata(
+            "newfon", "1.0.0", "testrev", _files("newfon")
+        )
+        newfon_version = metadata.catalog_version("newfon", "1.0.0", newfon_manifest, {})
+        for field in common.VERSION_PROVENANCE_FIELDS:
+            self.assertEqual(
+                newfon_version[field],
+                metadata.ENGINE_VERSION_PROVENANCE["newfon"][field],
+                field,
+            )
+
+        # Provenance fields are additive: a version may omit any of them.
+        partial = copy.deepcopy(catalog)
+        for field in common.VERSION_PROVENANCE_FIELDS:
+            partial["plugins"]["piper"]["versions"]["1.1.0"].pop(field)
+        common.validate_catalog(partial)
+        partial["plugins"]["piper"]["versions"]["1.1.0"]["license"] = "MIT"
+        common.validate_catalog(partial)
+
+        for field, value in [
+            ("license", ""),
+            ("license", None),
+            ("license_url", "http://example.com/license"),
+            ("source_url", "file:///etc/passwd"),
+            ("build_recipe", "   "),
+            ("license_class", "proprietary"),
+        ]:
+            bad = copy.deepcopy(catalog)
+            bad["plugins"]["piper"]["versions"]["1.1.0"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(common.CatalogError):
+                common.validate_catalog(bad)
+        bad = copy.deepcopy(catalog)
+        bad["plugins"]["piper"]["versions"]["1.1.0"]["provenance_extra"] = "x"
+        with self.assertRaises(common.CatalogError):
+            common.validate_catalog(bad)
 
     def test_rejects_legacy_and_cross_schema_fields(self) -> None:
         schema1 = _legacy_espeak_schema1_manifest()
@@ -498,6 +585,66 @@ class CatalogTest(unittest.TestCase):
             mutate(catalog)
             with self.assertRaises(common.CatalogError):
                 common.validate_catalog(catalog)
+
+    def test_host_requirements_required_and_strict(self) -> None:
+        def results() -> list[dict[str, object]]:
+            piper = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
+            rhvoice = metadata.manifest_metadata("rhvoice", "1.0.0", "testrev", _files("rhvoice"))
+            return [
+                _result("piper", piper, metadata.ENGINE_META["piper"]["catalog_tags"]),
+                _result(
+                    "rhvoice",
+                    rhvoice,
+                    metadata.ENGINE_META["rhvoice"]["catalog_tags"],
+                    data_artifacts=_data_specs("rhvoice"),
+                ),
+            ]
+
+        def build(items: list[dict[str, object]]) -> dict[str, object]:
+            return builder.build_catalog_doc(
+                items,
+                arch="amd64",
+                url_base="https://example.com/plugin-catalog",
+                signer=None,
+                generated_at="2026-12-23T00:00:00Z",
+            )
+
+        for mutate in [
+            lambda r: r.pop("host_requirements"),
+            lambda r: r.__setitem__("host_requirements", None),
+            lambda r: r.__setitem__("host_requirements", {"os": "any", "arch": "any"}),
+            lambda r: r.__setitem__("host_requirements", {**_host_requirements(), "arch": "arm64"}),
+            lambda r: r.__setitem__("host_requirements", {**_host_requirements(), "os": "windows"}),
+            lambda r: r["host_requirements"].__setitem__("unknown", True),
+            lambda r: r["host_requirements"].__setitem__("glibcxx_max", "bad"),
+        ]:
+            items = results()
+            mutate(items[0])
+            with self.subTest(mutate=mutate), self.assertRaises(common.CatalogError):
+                build(items)
+
+        catalog = self._catalog()
+        for mutate in [
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].pop("host_requirements"),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__(
+                "host_requirements", {"os": "linux", "arch": "arm64", "libc": None, "glibcxx_max": None, "bundled_libs": []}
+            ),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__(
+                "host_requirements", {"os": "any", "arch": "any"}
+            ),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0]["host_requirements"].__setitem__("extra", 1),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__("unknown", "x"),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__("format", "tar.xz"),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__("sha256", "0" * 63),
+            lambda c: c["plugins"]["piper"]["versions"]["1.1.0"]["assets"][0].__setitem__("size", 0),
+        ]:
+            bad = copy.deepcopy(catalog)
+            mutate(bad)
+            with self.subTest(mutate=mutate), self.assertRaises(common.CatalogError):
+                common.validate_catalog(bad)
+
+        self.assertEqual(builder.PUBLISH_FROZEN_V1, ("plugin-index.json", "plugin-index.json.sig"))
+        self.assertEqual(builder.INDEX_FILENAME, "plugin-index-v2.json")
 
     def test_index_filename_and_sig_domain(self) -> None:
         self.assertEqual(builder.INDEX_FILENAME, "plugin-index-v2.json")

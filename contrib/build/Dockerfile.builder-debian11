@@ -1,0 +1,57 @@
+# Digest-pinned reproducible builder for voicego native engine bundles.
+# Baseline: Debian 11 (glibc 2.31), Go toolchain pinned by checksum.
+# Build context is empty; all sources and Go module caches are mounted read-only
+# or copied into the scratch workdir by scripts/build_native_bundles_container.sh.
+FROM debian:11-slim@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+
+LABEL org.opencontainers.image.title="voicego-native-builder-debian11" \
+      org.opencontainers.image.description="Debian 11 glibc 2.31 native TTS bundle builder" \
+      org.opencontainers.image.version="2.8.0" \
+      voicego.builder.base.digest="sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba" \
+      voicego.builder.go.version="1.26.12"
+
+ARG GO_VERSION=1.26.12
+ARG GO_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+ARG GO_SIZE=67114759
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8 \
+    TZ=UTC \
+    SOURCE_DATE_EPOCH=0 \
+    GOROOT=/usr/local/go \
+    GOTOOLCHAIN=local \
+    CGO_ENABLED=1 \
+    HOME=/nonexistent
+
+# Debian 11 main is still on deb.debian.org; bullseye-security moved to archive.debian.org.
+RUN printf '%s\n' \
+        'deb http://deb.debian.org/debian bullseye main' \
+        'deb http://archive.debian.org/debian-security bullseye-security main' \
+        > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get -o Acquire::Check-Valid-Until=false install -y --no-install-recommends \
+        build-essential \
+        binutils \
+        ca-certificates \
+        cmake \
+        git \
+        libicu-dev \
+        locales \
+        make \
+        patch \
+        patchelf \
+        pkg-config \
+        python3 \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Go toolchain tarball, checksum-verified by ADD and checked for expected size.
+ADD --checksum=sha256:${GO_SHA256} https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz /tmp/go.tar.gz
+RUN test "$(stat -c%s /tmp/go.tar.gz)" = "${GO_SIZE}" \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && rm -f /tmp/go.tar.gz \
+    && /usr/local/go/bin/go version
+
+ENV PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

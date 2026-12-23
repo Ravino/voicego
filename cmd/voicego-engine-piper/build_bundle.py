@@ -2,31 +2,32 @@
 """Build a self-contained voicego-engine-piper release bundle.
 
 The bundle contains the plugin binary linked with the piper_real tag, its
-sherpa-onnx/onnxruntime shared libraries under lib/ (resolved through
-$ORIGIN/lib), the example engine config, both third-party licenses and a
-manifest.json (schema v1). Voice models are NOT bundled: they are supplied by
-the user and referenced from the generated engine config.
+sherpa-onnx/onnxruntime shared libraries and their non-glibc closure under
+lib/ (resolved through $ORIGIN/lib), the example engine config, both
+third-party licenses and a schema-2 plugin.json manifest. Voice models are NOT
+bundled: they are supplied by the user and referenced from the generated
+engine config.
 
 The output directory must be absent or empty unless --force is given.
 """
-
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import os
 import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-MANIFEST_NAME = "manifest.json"
-MANIFEST_SCHEMA_VERSION = 1
+SCRIPT_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import native_bundle_common as native  # noqa: E402
+
 ENGINE = "piper"
 PLUGIN_BIN = "voicego-engine-piper"
 EXAMPLE_CONFIG = "piper.example.toml"
@@ -35,14 +36,13 @@ SHERPA_LICENSE = "sherpa-onnx-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-piper"
 SHERPA_MODULE = "github.com/k2-fsa/sherpa-onnx-go-linux"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-piper/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.0"
+PLUGIN_VERSION_FALLBACK = "1.1.0"
 LIB_FILES = (
     "libsherpa-onnx-c-api.so",
     "libsherpa-onnx-cxx-api.so",
     "libonnxruntime.so",
 )
 MAIN_LIBS = ("libsherpa-onnx-c-api.so", "libonnxruntime.so")
-WANTED_RUNPATH = "$ORIGIN/lib:$ORIGIN"
 
 
 class BuildError(Exception):
@@ -92,6 +92,10 @@ def find_go(repo_root: Path, override: str | None) -> Path:
     )
 
 
+def _valid_goroot(path: Path) -> bool:
+    return (path / "src/runtime").is_dir() and (path / "pkg/tool").is_dir()
+
+
 def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -101,7 +105,7 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
     env["TMPDIR"] = str(tmp_dir)
     env["CGO_ENABLED"] = "1"
     goroot = env.get("GOROOT")
-    if goroot and not Path(goroot).is_dir():
+    if goroot and not _valid_goroot(Path(goroot)):
         env.pop("GOROOT", None)
     env["GOTOOLCHAIN"] = "local"
     env["GOPROXY"] = "off"
@@ -111,8 +115,10 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
             env["GOPATH"] = str(toolchain / "gopath")
         if not env.get("GOCACHE") and (toolchain / "gocache").is_dir():
             env["GOCACHE"] = str(toolchain / "gocache")
-        if go_path == toolchain / "go/bin/go" and not env.get("GOROOT") and (toolchain / "go").is_dir():
-            env["GOROOT"] = str(toolchain / "go")
+    if not env.get("GOROOT"):
+        derived = go_path.resolve().parent.parent
+        if _valid_goroot(derived):
+            env["GOROOT"] = str(derived)
     env["PATH"] = str(go_path.parent) + os.pathsep + env.get("PATH", "")
     return env
 
@@ -178,7 +184,11 @@ def locate_sherpa_libs(repo_root: Path, go_path: Path, env: dict[str, str], over
     version = module_version(repo_root)
     if override:
         lib_dir = _absolute(override)
-        module_dir = lib_dir.parents[1] if lib_dir.parent.name.endswith("-linux-gnu") or "gnueabihf" in lib_dir.parent.name else lib_dir
+        module_dir = (
+            lib_dir.parents[1]
+            if lib_dir.parent.name.endswith("-linux-gnu") or "gnueabihf" in lib_dir.parent.name
+            else lib_dir
+        )
     else:
         module_dir = None
         for cache in gomodcache_candidates(repo_root, go_path, env):
@@ -236,186 +246,19 @@ def detect_plugin_version(repo_root: Path) -> str:
     return match.group(1) if match else PLUGIN_VERSION_FALLBACK
 
 
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def readelf_dynamic(readelf: Path, path: Path) -> tuple[list[str], list[str]]:
-    proc = subprocess.run(
-        [str(readelf), "-d", str(path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise BuildError(f"readelf -d failed on {path}:\n{proc.stdout}")
-    needed: list[str] = []
-    rpaths: list[str] = []
-    for line in (proc.stdout or "").splitlines():
-        if "(NEEDED)" in line:
-            match = re.search(r"\[([^\]]+)\]", line)
-            if match:
-                needed.append(match.group(1))
-        elif "(RPATH)" in line or "(RUNPATH)" in line:
-            match = re.search(r"\[([^\]]+)\]", line)
-            if match:
-                rpaths.extend(part for part in match.group(1).split(":") if part)
-    return needed, rpaths
-
-
-def configure_runpath(plugin: Path, readelf: Path, patchelf: Path | None) -> None:
-    if patchelf is not None:
-        proc = subprocess.run(
-            [str(patchelf), "--set-rpath", WANTED_RUNPATH, str(plugin)],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
+def detect_revision(repo_root: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
         )
-        if proc.returncode != 0:
-            raise BuildError(f"patchelf --set-rpath failed:\n{proc.stdout}")
-    needed, rpaths = readelf_dynamic(readelf, plugin)
-    if "libsherpa-onnx-c-api.so" not in needed:
-        raise BuildError(
-            f"{PLUGIN_BIN} does not link libsherpa-onnx-c-api.so; DT_NEEDED={needed}"
-        )
-    c_api_needed, _ = readelf_dynamic(readelf, plugin.parent / "lib" / "libsherpa-onnx-c-api.so")
-    if "libonnxruntime.so" not in c_api_needed:
-        raise BuildError(
-            "libsherpa-onnx-c-api.so does not link libonnxruntime.so; "
-            f"DT_NEEDED={c_api_needed}"
-        )
-    origin = ("$ORIGIN/lib", "$ORIGIN")
-    if not any(entry in rpaths for entry in origin):
-        raise BuildError(
-            f"{PLUGIN_BIN} has no $ORIGIN RUNPATH ({rpaths}); install patchelf or pass "
-            f"--patchelf PATH and rebuild so it rewrites the RUNPATH to {WANTED_RUNPATH}"
-        )
-    first = rpaths[0]
-    if first not in origin:
-        raise BuildError(
-            f"{PLUGIN_BIN} RUNPATH starts with {first!r}, not $ORIGIN/lib ($ORIGIN); "
-            f"install patchelf or pass --patchelf PATH and rebuild to set {WANTED_RUNPATH}"
-        )
-    for entry in rpaths:
-        if not (entry == "$ORIGIN" or entry.startswith("$ORIGIN/")):
-            raise BuildError(
-                f"{PLUGIN_BIN} RUNPATH still contains a build-host path ({entry}); "
-                f"install patchelf or pass --patchelf PATH and rebuild to rewrite it to {WANTED_RUNPATH}"
-            )
-
-
-def verify_ldd(plugin: Path, lib_dir: Path) -> None:
-    ldd = shutil.which("ldd")
-    if not ldd:
-        raise BuildError("required tool not found on PATH: ldd (libc-bin)")
-    env = dict(os.environ)
-    env.pop("LD_LIBRARY_PATH", None)
-    proc = subprocess.run(
-        [ldd, str(plugin)],
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise BuildError(f"ldd failed on {plugin}:\n{proc.stdout}")
-    resolved: dict[str, str] = {}
-    for line in (proc.stdout or "").splitlines():
-        line = line.strip()
-        if "=>" in line:
-            name, rest = line.split("=>", 1)
-            target = rest.strip().split(" ", 1)[0]
-            resolved[name.strip()] = target
-        elif line.startswith("lib") and line.endswith(".so"):
-            resolved[line] = line
-    lib_real = lib_dir.resolve()
-    for name in MAIN_LIBS:
-        target = resolved.get(name)
-        if not target or target == "not":
-            raise BuildError(f"ldd could not resolve {name} for {plugin}:\n{proc.stdout}")
-        target_path = Path(target)
-        try:
-            target_real = target_path.resolve()
-        except OSError:
-            target_real = target_path
-        if lib_real not in target_real.parents:
-            raise BuildError(
-                f"ldd resolved {name} outside the bundle lib directory "
-                f"({target}), expected under {lib_real};\n{proc.stdout}"
-            )
-
-
-def manifest_files(bundle_root: Path) -> dict[str, dict[str, str]]:
-    files: dict[str, dict[str, str]] = {}
-    for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
-        for name in sorted(dirnames):
-            candidate = Path(dirpath) / name
-            if candidate.is_symlink():
-                raise BuildError(f"symlink not allowed in bundle: {candidate.relative_to(bundle_root)}")
-        for name in sorted(filenames):
-            candidate = Path(dirpath) / name
-            rel = candidate.relative_to(bundle_root).as_posix()
-            if rel == MANIFEST_NAME:
-                continue
-            if candidate.is_symlink():
-                raise BuildError(f"symlink not allowed in bundle: {rel}")
-            st = candidate.lstat()
-            if not stat.S_ISREG(st.st_mode):
-                raise BuildError(f"non-regular file in bundle: {rel}")
-            if st.st_size == 0:
-                raise BuildError(f"empty file in bundle: {rel}")
-            files[rel] = {
-                "sha256": file_sha256(candidate),
-                "mode": f"{stat.S_IMODE(st.st_mode):04o}",
-            }
-    return dict(sorted(files.items()))
-
-
-def write_manifest(bundle_root: Path, metadata: dict[str, object]) -> None:
-    files = manifest_files(bundle_root)
-    manifest = dict(metadata)
-    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
-    manifest["files"] = files
-    data = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    manifest_path = bundle_root / MANIFEST_NAME
-    manifest_path.write_text(data, encoding="utf-8")
-    os.chmod(manifest_path, 0o644)
-
-
-def validate_bundle(bundle_root: Path) -> None:
-    manifest_path = bundle_root / MANIFEST_NAME
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise BuildError("manifest.json missing after write")
-    if stat.S_IMODE(manifest_path.stat().st_mode) != 0o644:
-        raise BuildError("manifest.json mode is not 0644")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
-        raise BuildError("manifest schema is invalid")
-    files = manifest.get("files")
-    if not isinstance(files, dict) or not files:
-        raise BuildError("manifest files mapping is empty")
-    required = (PLUGIN_BIN, EXAMPLE_CONFIG, ONNXRUNTIME_LICENSE, SHERPA_LICENSE)
-    required += tuple(f"lib/{name}" for name in LIB_FILES)
-    for name in required:
-        if name not in files:
-            raise BuildError(f"required bundle file missing from manifest: {name}")
-    if not any(name.endswith("-LICENSE.txt") for name in files):
-        raise BuildError("bundle contains no *-LICENSE.txt license")
-    if not (int(files[PLUGIN_BIN]["mode"], 8) & 0o111):
-        raise BuildError(f"{PLUGIN_BIN} is not executable in manifest")
-    for name, info in files.items():
-        if name.startswith("lib/") and int(info["mode"], 8) & 0o022:
-            raise BuildError(f"shared library mode is group/world writable: {name} ({info['mode']})")
-    actual = manifest_files(bundle_root)
-    if actual != files:
-        raise BuildError("bundle contents do not match manifest.json")
+        rev = out.decode("ascii", "strict").strip()
+        if re.match(r"^[0-9a-f]{7,40}$", rev):
+            return rev
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        pass
+    return "source"
 
 
 def validate_out_dir(out: Path, force: bool) -> Path:
@@ -461,18 +304,20 @@ def build(args: argparse.Namespace) -> Path:
     out = validate_out_dir(out, args.force)
 
     go_path = find_go(repo_root, args.go)
-    readelf_path = shutil.which("readelf")
-    if not readelf_path:
-        raise BuildError("required tool not found on PATH: readelf (binutils)")
+    readelf_path = args.readelf or (shutil.which("readelf") or "")
+    ldd_path = args.ldd or (shutil.which("ldd") or "")
+    if not readelf_path or not os.access(readelf_path, os.X_OK):
+        raise BuildError("required tool not found: readelf (binutils) or --readelf")
+    if not ldd_path or not os.access(ldd_path, os.X_OK):
+        raise BuildError("required tool not found: ldd or --ldd")
+    maybe_patchelf = args.patchelf or os.environ.get("PATCHELF")
+    try:
+        native.patchelf_binary(maybe_patchelf)
+    except native.BundleError as exc:
+        raise BuildError(str(exc)) from exc
+
     env = build_env(repo_root, go_path, Path(tempfile.gettempdir()))
     lib_source, module_dir = locate_sherpa_libs(repo_root, go_path, env, args.sherpa_lib_dir)
-    if args.patchelf:
-        patchelf = _absolute(args.patchelf)
-        if not (patchelf.is_file() and os.access(patchelf, os.X_OK)):
-            raise BuildError(f"--patchelf is not an executable file: {patchelf}")
-    else:
-        found = shutil.which("patchelf")
-        patchelf = Path(found) if found else None
     onnx_license = locate_license(
         repo_root, module_dir, (ONNXRUNTIME_LICENSE,), args.onnxruntime_license, "onnxruntime"
     )
@@ -494,6 +339,7 @@ def build(args: argparse.Namespace) -> Path:
         run_checked(
             [
                 str(go_path), "build", "-trimpath", "-buildvcs=false", "-mod=readonly",
+                "-ldflags=-buildid= -s -w",
                 "-tags", "piper_real", "-o", str(plugin_path), PACKAGE,
             ],
             cwd=repo_root,
@@ -510,38 +356,64 @@ def build(args: argparse.Namespace) -> Path:
         bundled_lib_dir = stage / "lib"
         bundled_lib_dir.mkdir(mode=0o755)
         os.chmod(bundled_lib_dir, 0o755)
-        for name in LIB_FILES:
-            copy_regular_file(lib_source / name, bundled_lib_dir / name, 0o644, f"sherpa library {name}")
-
-        configure_runpath(plugin_path, Path(readelf_path), patchelf)
-        verify_ldd(plugin_path, bundled_lib_dir)
+        try:
+            runtime_sources = [_absolute(lib_source)] + [_absolute(p) for p in (args.runtime_lib_dir or [])]
+            native.collect_runtime_libraries(
+                runtime_sources,
+                LIB_FILES,
+                bundled_lib_dir,
+                search_dirs=native.default_runtime_search_dirs(),
+                readelf=readelf_path,
+            )
+            native.configure_runpaths(stage, ENGINE, patchelf=maybe_patchelf, readelf=readelf_path)
+        except native.BundleError as exc:
+            raise BuildError(str(exc)) from exc
 
         copy_regular_file(example_path, stage / EXAMPLE_CONFIG, 0o644, "example config")
         copy_regular_file(onnx_license, stage / ONNXRUNTIME_LICENSE, 0o644, "onnxruntime license")
         copy_regular_file(sherpa_license, stage / SHERPA_LICENSE, 0o644, "sherpa-onnx license")
 
-        write_manifest(
-            stage,
-            {
-                "engine": ENGINE,
-                "plugin_version": detect_plugin_version(repo_root),
-                "tags": ["piper_real"],
-                "runtime_requirements": {
-                    "libraries": list(LIB_FILES),
-                    "library_subdir": "lib",
-                    "runpath": WANTED_RUNPATH if patchelf is not None else "(see readelf -d)",
-                    "models": "user-supplied VITS bundles (not included); see piper.example.toml",
-                },
-                "build": {
-                    "go": "trimpath buildvcs=false",
-                    "sherpa_onnx": module_version(repo_root),
-                    "patchelf": bool(patchelf),
-                },
-            },
-        )
-        validate_bundle(stage)
+        files = native.collect_staged_files(stage)
+        try:
+            for required in (PLUGIN_BIN, EXAMPLE_CONFIG, ONNXRUNTIME_LICENSE, SHERPA_LICENSE):
+                if required not in files:
+                    raise native.BundleError(f"required bundle file missing: {required}")
+            for name in LIB_FILES:
+                if f"lib/{name}" not in files:
+                    raise native.BundleError(f"required bundled library missing: lib/{name}")
+            report, hr = native.audit_bundle_or_raise(
+                stage,
+                ENGINE,
+                arch=args.arch,
+                existing_sidecar=_absolute(args.host_requirements) if args.host_requirements else None,
+                readelf=readelf_path,
+                ldd=ldd_path,
+            )
+            manifest = native.build_schema_manifest(
+                ENGINE,
+                args.version or detect_plugin_version(repo_root),
+                args.revision or detect_revision(repo_root),
+                files,
+                host_requirements=hr,
+            )
+            native.write_manifest(stage, manifest)
+        except native.BundleError as exc:
+            raise BuildError(str(exc)) from exc
+
         finalize_bundle(stage, out, args.force)
         stage = None  # type: ignore[assignment]
+        sidecar_out = _absolute(args.sidecar_out) if args.sidecar_out else out.parent / native.sidecar_name(ENGINE)
+        report_out = _absolute(args.report) if args.report else out.parent / native.report_name(ENGINE)
+        native.write_audit_sidecars(report, hr, sidecar_path=sidecar_out, report_path=report_out)
+        if args.archive_out:
+            archive_out = _absolute(args.archive_out)
+            if archive_out.exists() and not args.force:
+                raise BuildError(f"refusing to overwrite existing archive {archive_out} (use --force)")
+            try:
+                native.pack_bundle_archive(out, archive_out, manifest_name="plugin.json")
+                native.write_sha256_file(archive_out)
+            except native.BundleError as exc:
+                raise BuildError(str(exc)) from exc
         return out
     finally:
         if stage is not None and stage.exists():
@@ -556,8 +428,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--go", default=None, help="go binary to use")
     p.add_argument("--patchelf", default=None, help="patchelf binary to use (default: PATH)")
     p.add_argument("--sherpa-lib-dir", default=None, help="directory containing the arch sherpa/onnxruntime .so files")
+    p.add_argument("--runtime-lib-dir", action="append", default=[], help="extra directory searched for runtime deps")
     p.add_argument("--onnxruntime-license", default=None, help="onnxruntime license text file")
     p.add_argument("--sherpa-license", default=None, help="sherpa-onnx license text file")
+    p.add_argument("--version", default=None, help="plugin version override")
+    p.add_argument("--revision", default=None, help="manifest source.revision override")
+    p.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="target architecture")
+    p.add_argument("--readelf", default=None, help="readelf binary (default: PATH)")
+    p.add_argument("--ldd", default=None, help="ldd binary (default: PATH)")
+    p.add_argument("--host-requirements", default=None, help="existing sidecar to verify against fresh audit")
+    p.add_argument("--sidecar-out", default=None, help="host-requirements sidecar output path")
+    p.add_argument("--report", default=None, help="ELF audit report output path")
+    p.add_argument("--archive-out", default=None, help="optional deterministic bundle .tar.gz output")
     return p
 
 

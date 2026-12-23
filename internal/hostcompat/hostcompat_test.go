@@ -203,6 +203,145 @@ func TestProbeGLIBCXXFollowsTrustedCandidateSymlink(t *testing.T) {
 	}
 }
 
+func TestProbeLibcFollowsTrustedCandidateSymlinkChain(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "usr/lib/x86_64-linux-gnu/libc-2.31.so", testELF(t, "amd64", "GNU C Library (Debian GLIBC 2.31-13) release version 2.31"))
+	writeFixture(t, root, "usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.30", testELF(t, "amd64", "", "GLIBCXX_3.4", "GLIBCXX_3.4.30"))
+	if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "lib/x86_64-linux-gnu")
+	if err := os.Symlink("libc-2.31.so", filepath.Join(dir, "libc.so.6.real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("libc.so.6.real", filepath.Join(dir, "libc.so.6")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("libstdc++.so.6.0.30", filepath.Join(dir, "libstdc++.so.6")); err != nil {
+		t.Fatal(err)
+	}
+	libcLink := filepath.Join(dir, "libc.so.6")
+	if got, err := ProbeLibcFile(libcLink, "amd64"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("direct symlink probe = %q, %v", got, err)
+	}
+	p, err := ProbeWithOptions(Options{
+		Root: root, GOOS: "linux", GOARCH: "amd64", KernelRelease: "6.6.12",
+		LibcPaths:     []string{"/lib/x86_64-linux-gnu/libc.so.6"},
+		GLIBCXXPaths:  []string{"/lib/x86_64-linux-gnu/libstdc++.so.6"},
+		OSReleasePath: "missing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LibcType != "glibc" || p.LibcVersion != "2.31" {
+		t.Fatalf("libc = %q %q, issues = %+v", p.LibcType, p.LibcVersion, p.Issues)
+	}
+	if p.GLIBCXXMax != "3.4.30" {
+		t.Fatalf("glibcxx = %q, issues = %+v", p.GLIBCXXMax, p.Issues)
+	}
+}
+
+func TestProbeEmptyRootAllowsStockAbsoluteSymlinks(t *testing.T) {
+	// With an empty Root the probe must treat the host filesystem root as
+	// "/", not the process working directory. Stock distributions ship
+	// /lib/<triple>/libc.so.6 as a symlink into /usr/lib/<triple>/; the
+	// resolved target must not be rejected as escaping a "." root.
+	base := t.TempDir()
+	dir := filepath.Join(base, "lib", "x86_64-linux-gnu")
+	writeFixture(t, base, "lib/x86_64-linux-gnu/libc.so.6.real", testELF(t, "amd64", "GNU C Library release version 2.36"))
+	writeFixture(t, base, "lib/x86_64-linux-gnu/libstdc++.so.6.0.30", testELF(t, "amd64", "", "GLIBCXX_3.4", "GLIBCXX_3.4.30"))
+	if err := os.Symlink(filepath.Join(base, "lib/x86_64-linux-gnu/libc.so.6.real"), filepath.Join(dir, "libc.so.6")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "lib/x86_64-linux-gnu/libstdc++.so.6.0.30"), filepath.Join(dir, "libstdc++.so.6")); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ProbeWithOptions(Options{
+		GOOS: "linux", GOARCH: "amd64", KernelRelease: "6.6.12",
+		LibcPaths:     []string{filepath.Join(dir, "libc.so.6")},
+		GLIBCXXPaths:  []string{filepath.Join(dir, "libstdc++.so.6")},
+		MuslDirs:      []string{filepath.Join(base, "none")},
+		OSReleasePath: filepath.Join(base, "missing"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LibcType != "glibc" || p.LibcVersion != "2.36" {
+		t.Fatalf("libc = %q %q, issues = %+v", p.LibcType, p.LibcVersion, p.Issues)
+	}
+	if p.GLIBCXXMax != "3.4.30" {
+		t.Fatalf("glibcxx = %q, issues = %+v", p.GLIBCXXMax, p.Issues)
+	}
+}
+
+func TestProbeLibcRejectsUnsafeSymlinkTargets(t *testing.T) {
+	const rel = "lib/x86_64-linux-gnu/libc.so.6"
+	probe := func(t *testing.T, root string) *HostProfile {
+		t.Helper()
+		p, err := ProbeWithOptions(Options{
+			Root: root, GOOS: "linux", GOARCH: "amd64", KernelRelease: "6.6.12",
+			LibcPaths: []string{"/" + rel}, MuslDirs: []string{"none"}, OSReleasePath: "missing",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.LibcType != "unknown" {
+			t.Fatalf("libc = %q %q", p.LibcType, p.LibcVersion)
+		}
+		return p
+	}
+
+	t.Run("escapes root", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		real := writeFixture(t, outside, "libc.so.6", testELF(t, "amd64", "GNU C Library release version 2.31"))
+		link := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		p := probe(t, root)
+		issue, ok := p.Unresolved[FieldLibc]
+		if !ok || !strings.Contains(issue.Reason, "escapes probe root") {
+			t.Fatalf("missing escape issue: %+v", p.Issues)
+		}
+	})
+
+	t.Run("symlink loop", func(t *testing.T) {
+		root := t.TempDir()
+		link := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("libc.so.6", link); err != nil {
+			t.Fatal(err)
+		}
+		p := probe(t, root)
+		issue, ok := p.Unresolved[FieldLibc]
+		if !ok || !strings.Contains(issue.Reason, "too many links") {
+			t.Fatalf("missing loop issue: %+v", p.Issues)
+		}
+	})
+
+	t.Run("oversized target", func(t *testing.T) {
+		root := t.TempDir()
+		real := writeFixture(t, root, "lib/x86_64-linux-gnu/libc-2.31.so", []byte{0})
+		if err := os.Truncate(real, (256<<20)+1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("libc-2.31.so", filepath.Join(root, rel)); err != nil {
+			t.Fatal(err)
+		}
+		p := probe(t, root)
+		issue, ok := p.Unresolved[FieldLibc]
+		if !ok || !strings.Contains(issue.Reason, "unreasonable ELF size") {
+			t.Fatalf("missing size issue: %+v", p.Issues)
+		}
+	})
+}
+
 func TestProbeMissingFieldsAreIssues(t *testing.T) {
 	root := t.TempDir()
 	p, err := ProbeWithOptions(Options{Root: root, KernelRelease: "not-a-kernel", LibcPaths: []string{"nope.so"}, MuslDirs: []string{"none"}, OSReleasePath: "missing"})
@@ -455,5 +594,55 @@ func TestUnmetConstraintsUnknownHostFieldsFailClosed(t *testing.T) {
 	}
 	if !bytes.Contains([]byte(native.OS), []byte("linux")) {
 		t.Fatal("unreachable")
+	}
+}
+
+func TestValidateAndSelectRejectIncompleteStructLiterals(t *testing.T) {
+	// Data literals need no mandatory presence fields.
+	if err := ValidateHostRequirements(HostRequirements{OS: "any", Arch: "any"}); err != nil {
+		t.Fatalf("data literal rejected: %v", err)
+	}
+	// A data literal with extra non-nil values is rejected.
+	if err := ValidateHostRequirements(HostRequirements{OS: "any", Arch: "any", BundledLibs: []string{}}); err == nil ||
+		!strings.Contains(err.Error(), "only os and arch") {
+		t.Fatalf("data literal extra fields error = %v", err)
+	}
+	// Native literals cannot bypass mandatory glibcxx_max/bundled_libs.
+	if err := ValidateHostRequirements(HostRequirements{OS: "linux", Arch: "amd64"}); err == nil ||
+		!strings.Contains(err.Error(), "glibcxx_max is required") {
+		t.Fatalf("native literal missing both error = %v", err)
+	}
+	if err := ValidateHostRequirements(HostRequirements{OS: "linux", Arch: "amd64", BundledLibs: []string{}}); err == nil ||
+		!strings.Contains(err.Error(), "glibcxx_max is required") {
+		t.Fatalf("native literal missing glibcxx error = %v", err)
+	}
+	gx := "3.4.29"
+	if err := ValidateHostRequirements(HostRequirements{OS: "linux", Arch: "amd64", GLIBCXXMax: &gx}); err == nil ||
+		!strings.Contains(err.Error(), "bundled_libs is required") {
+		t.Fatalf("native literal missing bundled error = %v", err)
+	}
+	// A literal with explicit mandatory values is accepted; an empty pointer
+	// represents glibcxx_max null without requiring a field-presence map.
+	valid := HostRequirements{OS: "linux", Arch: "amd64", GLIBCXXMax: &gx, BundledLibs: []string{}}
+	if err := ValidateHostRequirements(valid); err != nil {
+		t.Fatalf("valid native literal rejected: %v", err)
+	}
+
+	host := HostProfile{OS: "linux", Arch: "amd64", LibcType: "glibc", LibcVersion: "2.36", GLIBCXXMax: "3.4.30", Kernel: "6.6.12"}
+	// Mutable slice ensures the literal path, not a parsed field map, is used.
+	badCand := ArtifactCandidate{Variant: "literal-missing", HostRequirements: HostRequirements{OS: "linux", Arch: "amd64"}}
+	sel, err := SelectArtifact("model", host, []ArtifactCandidate{badCand})
+	if err == nil || !errors.Is(err, ErrNoCompatibleArtifact) || sel.Chosen != nil {
+		t.Fatalf("incomplete literal selected: sel=%+v err=%v", sel, err)
+	}
+	var se *SelectionError
+	if !errors.As(err, &se) || len(se.Rejected) != 1 || len(se.Rejected[0].Unmet) != 1 ||
+		!strings.Contains(se.Rejected[0].Unmet[0], "invalid host_requirements") ||
+		!strings.Contains(se.Rejected[0].Unmet[0], "glibcxx_max is required") {
+		t.Fatalf("incomplete literal rejection = %+v err=%v", se, err)
+	}
+	sel, err = SelectArtifact("model", host, []ArtifactCandidate{badCand, {Variant: "valid", HostRequirements: valid}})
+	if err != nil || sel.Chosen == nil || sel.Chosen.Variant != "valid" {
+		t.Fatalf("valid literal not chosen: sel=%+v err=%v", sel, err)
 	}
 }

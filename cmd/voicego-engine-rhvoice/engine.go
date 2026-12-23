@@ -21,7 +21,7 @@ import (
 const engineName = "rhvoice"
 
 // pluginVersion is the semver of this plugin BINARY.
-const pluginVersion = "1.0.1"
+const pluginVersion = "1.0.2"
 
 // defaultSampleRate is the rate advertised in EngineInfo/the catalogue BEFORE a
 // synth's set_sample_rate callback reports the real rate. RHVoice emits 24000 Hz

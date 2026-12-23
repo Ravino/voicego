@@ -61,14 +61,32 @@ LANGUAGE_FORBIDDEN_ROOT = ("voice.info", "voice.params", "16000", "24000")
 VOICE_FORBIDDEN_ROOT = ("language.info", "phonemes.xml")
 VOICE_RATE_DIRS = ("16000", "24000")
 
-# Verified upstream/Debian metadata default: Irina is recorded as
-# CC-BY-NC-ND-4.0 (nonfree) per plan §3.1; every other asset stays "unknown"
-# until the pinned source metadata is reviewed and supplied via --license-map.
+# Verified from the pinned RHVoice 1.18.5 data submodule README/license files.
+# Unverified assets stay "unknown" and may be overridden via --license-map.
+_CC_BY_NC_ND_4 = {
+    "license": "CC-BY-NC-ND-4.0",
+    "license_class": "nonfree",
+    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+}
 BUILTIN_VOICE_LICENSES = {
-    "rhvoice-voice-irina": {
-        "license": "CC-BY-NC-ND-4.0",
-        "license_class": "nonfree",
-        "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    "rhvoice-voice-irina": dict(_CC_BY_NC_ND_4),
+    "rhvoice-voice-aleksandr-hq": {
+        "license": "CC-BY-SA-4.0",
+        "license_class": "free",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    },
+    "rhvoice-voice-elena": {
+        "license": "GPL-3.0-only",
+        "license_class": "free",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+    },
+    **{
+        f"rhvoice-voice-{slug}": dict(_CC_BY_NC_ND_4)
+        for slug in (
+            "arina", "artemiy", "evgeniy-rus", "mikhail", "pavel", "tatiana",
+            "timofey", "umka", "victoria", "vitaliy", "vitaliy-ng",
+            "vsevolod", "yuriy",
+        )
     },
 }
 

@@ -7,31 +7,93 @@
         {
           "archive": "espeak-data-1.0.0.tar.gz",
           "id": "espeak-data",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "b4ac9389dcc5044e0f0f4345e05e3cf7e0c5ff7546c70f35a2aadc2a741b8ae4",
+          "size": 1076289
         }
       ],
       "id": "espeak-data",
+      "inputs": [
+        {
+          "commit": "d48606ceebe9e223b2d751c1dadbaff8d86dc9e8",
+          "id": "espeak-debian",
+          "repo": "debian/espeak",
+          "sha256": "470309d5f277176705961328f3b0900aca96ffd72676fdc682e9757a624e2fb6",
+          "size": 40492,
+          "target": "source/debian",
+          "url": "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg-9.debian.tar.xz"
+        },
+        {
+          "commit": "35e924aa4ea95d22f6527e2ad99052d1009be094",
+          "id": "espeak-orig",
+          "repo": "debian/espeak",
+          "sha256": "670693b02cda04b915cd8e0662192688d42b4fd48c930f155e79c554dc0f91b9",
+          "size": 1980468,
+          "target": "source",
+          "url": "https://snapshot.debian.org/archive/debian/20140711T163208Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg.orig.tar.xz"
+        }
+      ],
       "kind": "data",
       "license": "GPL-3.0-or-later (classic espeak data; metadata only, no gate)",
-      "notes": "Shipped classic eSpeak data (espeak-data) built by espeak-classic-data-build-v1 from Debian espeak 1.48.04; watched through the Debian Sources API because upstream espeak has no GitHub release feed. CI must pin sha256/size of espeak-data-1.0.0.tar.gz after the first reproducible build (never invent hashes); pending until then.",
+      "notes": "Shipped classic eSpeak data (espeak-data) built by espeak-classic-data-build-v1 from Debian snapshot source 1.48.04+dfsg-9 (orig + debian tar); double-built deterministically and output pinned in expected_artifacts.",
       "ref": "1.48.04",
       "repo": "debian/espeak",
-      "source_url": "https://tracker.debian.org/pkg/espeak",
+      "source_url": "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
+      "watched": "debian"
+    },
+    {
+      "build_recipe_id": "espeak-native-source-build-v1",
+      "expected_artifacts": [],
+      "id": "espeak-native-source",
+      "inputs": [
+        {
+          "commit": "d48606ceebe9e223b2d751c1dadbaff8d86dc9e8",
+          "id": "espeak-debian",
+          "repo": "debian/espeak",
+          "sha256": "470309d5f277176705961328f3b0900aca96ffd72676fdc682e9757a624e2fb6",
+          "size": 40492,
+          "target": "espeak/debian",
+          "url": "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg-9.debian.tar.xz"
+        },
+        {
+          "commit": "35e924aa4ea95d22f6527e2ad99052d1009be094",
+          "id": "espeak-orig",
+          "repo": "debian/espeak",
+          "sha256": "670693b02cda04b915cd8e0662192688d42b4fd48c930f155e79c554dc0f91b9",
+          "size": 1980468,
+          "target": "espeak",
+          "url": "https://snapshot.debian.org/archive/debian/20140711T163208Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg.orig.tar.xz"
+        }
+      ],
+      "kind": "source",
+      "license": "GPL-3.0-or-later (classic espeak source per Debian copyright; metadata only, no gate)",
+      "notes": "Native classic espeak source inputs for Debian snapshot 1.48.04+dfsg-9 (orig + debian tar); used to build libespeak for the espeak engine.",
+      "ref": "1.48.04",
+      "repo": "debian/espeak",
+      "source_url": "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
       "watched": "debian"
     },
     {
       "build_recipe_id": "espeak-ng-data-build-v1",
+      "commit": "4870adfa25b1a32b4361592f1be8a40337c58d6c",
       "expected_artifacts": [],
       "id": "espeak-ng-data",
+      "inputs": [
+        {
+          "commit": "4870adfa25b1a32b4361592f1be8a40337c58d6c",
+          "id": "espeak-ng-source",
+          "repo": "espeak-ng/espeak-ng",
+          "sha256": "cd83f84c4e495f281ac14e919aecf2834306ec1ea1b498de8ef6000f3a0f90de",
+          "size": 17747711,
+          "target": "source",
+          "url": "https://github.com/espeak-ng/espeak-ng/archive/4870adfa25b1a32b4361592f1be8a40337c58d6c.tar.gz"
+        }
+      ],
       "kind": "data",
       "license": "GPL-3.0-or-later (espeak-ng data; metadata only, no gate)",
-      "needs_pin": true,
-      "notes": "Future/core espeak-ng-data entry, separate from shipped classic espeak-data. Repository docs record host espeak-ng 1.52, not a pinned upstream ref or commit. Pin an espeak-ng/espeak-ng release tag and source archive digest before CI builds it.",
-      "ref": null,
+      "notes": "Future/core espeak-ng-data entry, separate from shipped classic espeak-data. Pinned source tag/commit and archive input for future CI builds; no catalog output is built or published yet.",
+      "ref": "1.52.0",
       "repo": "espeak-ng/espeak-ng",
-      "source_url": "https://github.com/espeak-ng/espeak-ng",
+      "source_url": "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0",
       "watched": "tags"
     },
     {
@@ -67,141 +129,295 @@
         {
           "archive": "rhvoice-lang-ru-1.0.0.tar.gz",
           "id": "rhvoice-lang-ru",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "87a23f189c211676ed5fd1511cec9642ad3710ce860e215c8beb04ce6ac1d890",
+          "size": 1541774
         },
         {
           "archive": "rhvoice-voice-aleksandr-1.0.0.tar.gz",
           "id": "rhvoice-voice-aleksandr",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "ab57385c68e9697607cbe73c264b237c5f8e65461160e052be6d237b877934a8",
+          "size": 7062599
         },
         {
           "archive": "rhvoice-voice-aleksandr-hq-1.0.0.tar.gz",
           "id": "rhvoice-voice-aleksandr-hq",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "3de33fc23286799e2fc57adab72fbd15a8b481669c3e66d1d7c318d2b0e49496",
+          "size": 7328398
         },
         {
           "archive": "rhvoice-voice-anna-1.0.0.tar.gz",
           "id": "rhvoice-voice-anna",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "036e01c60579d0c7c206bc5001d9015642d7a23e3977fbf3b45b4c6b5c2cbce5",
+          "size": 6222625
         },
         {
           "archive": "rhvoice-voice-arina-1.0.0.tar.gz",
           "id": "rhvoice-voice-arina",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "59f84d384cd059798262149e2972edef40a808c015ddc28d74e2e82210f86abe",
+          "size": 7557075
         },
         {
           "archive": "rhvoice-voice-artemiy-1.0.0.tar.gz",
           "id": "rhvoice-voice-artemiy",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "8bf7d1c9afb796c910f9667c95638f606fd6088ea55ee069c9751d881b3aa36f",
+          "size": 6879993
         },
         {
           "archive": "rhvoice-voice-elena-1.0.0.tar.gz",
           "id": "rhvoice-voice-elena",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "689c00ec932c4f486649e84e21e6193211c6806d9e6f0a056c06008afc47f4c3",
+          "size": 4783334
         },
         {
           "archive": "rhvoice-voice-evgeniy-rus-1.0.0.tar.gz",
           "id": "rhvoice-voice-evgeniy-rus",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "efd1935cd0ec5f0b00146744d1b0827c5f8f3843727e8a7dec66f9e011c12c7c",
+          "size": 9908903
         },
         {
           "archive": "rhvoice-voice-irina-1.0.0.tar.gz",
           "id": "rhvoice-voice-irina",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "02389c8136dff396ae25e243d0effbef71a8aaa02e042dcc4baece0577c3be1f",
+          "size": 12252547
         },
         {
           "archive": "rhvoice-voice-mikhail-1.0.0.tar.gz",
           "id": "rhvoice-voice-mikhail",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "1ab47232bef8218303586550b5f592a905918f9d91fb14210edf482e85846876",
+          "size": 7958793
         },
         {
           "archive": "rhvoice-voice-pavel-1.0.0.tar.gz",
           "id": "rhvoice-voice-pavel",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "08245ecfa4ce799d6c99e68b1fddefdab6c920ae0ed3fb8b36f76add2de633ef",
+          "size": 9178963
         },
         {
           "archive": "rhvoice-voice-tatiana-1.0.0.tar.gz",
           "id": "rhvoice-voice-tatiana",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "36d6a57a5b685379a5fab8333de9f81af4ddc98022ed0305b549dc0894830840",
+          "size": 11082099
         },
         {
           "archive": "rhvoice-voice-timofey-1.0.0.tar.gz",
           "id": "rhvoice-voice-timofey",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "954593be74892dcb3f9870b28648167313358b1c1a53ef03f86c99625b5a062e",
+          "size": 13764060
         },
         {
           "archive": "rhvoice-voice-umka-1.0.0.tar.gz",
           "id": "rhvoice-voice-umka",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "e5d012f9a517643a6599293124b8a14e95f043f830c0500398814d3d4cd5626a",
+          "size": 14562624
         },
         {
           "archive": "rhvoice-voice-victoria-1.0.0.tar.gz",
           "id": "rhvoice-voice-victoria",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "7b20b3e3bc245f20f1d8aaff58daf01609ae6ebacc282cd47b53c27b5f941a3a",
+          "size": 7381567
         },
         {
           "archive": "rhvoice-voice-vitaliy-1.0.0.tar.gz",
           "id": "rhvoice-voice-vitaliy",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "d55a71b535cd04d24a565d17d30770cab20c71b2a18d11a7554e269554b34cc2",
+          "size": 5659319
         },
         {
           "archive": "rhvoice-voice-vitaliy-ng-1.0.0.tar.gz",
           "id": "rhvoice-voice-vitaliy-ng",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "1e4640b1912fd411ab2c54909ca4e86f9c5d197ae87e673f300edf52cbd099f4",
+          "size": 6133888
         },
         {
           "archive": "rhvoice-voice-vsevolod-1.0.0.tar.gz",
           "id": "rhvoice-voice-vsevolod",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "ea344faa75e4f42125926582b84a1b326e56bc2d9c09b0636bc25e73aa65f4d1",
+          "size": 7133757
         },
         {
           "archive": "rhvoice-voice-yuriy-1.0.0.tar.gz",
           "id": "rhvoice-voice-yuriy",
-          "needs_pin": true,
-          "sha256": null,
-          "size": null
+          "sha256": "7962b6e7e92adff6e6466feb86ce50f558b7a4f64cc9a452f4a0dfc8f4088396",
+          "size": 12666068
         }
       ],
       "id": "rhvoice-data",
+      "inputs": [
+        {
+          "commit": "3483d43d9365a668789712f0842ae726d9a2c0c5",
+          "id": "rhvoice-lang-ru",
+          "repo": "RHVoice/Russian",
+          "sha256": "fc122b44290b2cfc81193e4eb048813451c43c02744c2b33d88fe0bef23e7bca",
+          "size": 1590973,
+          "target": "languages/Russian",
+          "url": "https://github.com/RHVoice/Russian/archive/3483d43d9365a668789712f0842ae726d9a2c0c5.tar.gz"
+        },
+        {
+          "commit": "33c35a2a96dfd000b8ce69a4cc8adc125627e0bd",
+          "id": "rhvoice-voice-aleksandr",
+          "repo": "RHVoice/aleksandr-rus",
+          "sha256": "c521150889b980a01aa78c7ac84839d056c017bc1995985a36543968984ec730",
+          "size": 7101790,
+          "target": "voices/aleksandr",
+          "url": "https://github.com/RHVoice/aleksandr-rus/archive/33c35a2a96dfd000b8ce69a4cc8adc125627e0bd.tar.gz"
+        },
+        {
+          "commit": "313dfe35f1a63af2e4b60e00b38940dddb11c447",
+          "id": "rhvoice-voice-aleksandr-hq",
+          "repo": "RHVoice/aleksandr-hq-rus",
+          "sha256": "0ca16a75e41c623d8d41228490715cfa15d0ec081d6d031412cd6ffb261d2c76",
+          "size": 7366161,
+          "target": "voices/aleksandr-hq",
+          "url": "https://github.com/RHVoice/aleksandr-hq-rus/archive/313dfe35f1a63af2e4b60e00b38940dddb11c447.tar.gz"
+        },
+        {
+          "commit": "b8b0d901f9dca64413c83a37f2257b726e543c84",
+          "id": "rhvoice-voice-anna",
+          "repo": "RHVoice/anna-rus",
+          "sha256": "cc68f06e2f4c315603f2cde318dc4682d3acc2def506ea157ce7c11f7a7b5b88",
+          "size": 6247523,
+          "target": "voices/anna",
+          "url": "https://github.com/RHVoice/anna-rus/archive/b8b0d901f9dca64413c83a37f2257b726e543c84.tar.gz"
+        },
+        {
+          "commit": "4ca7c9b0574e618b63561ed63875e3fc8185e67e",
+          "id": "rhvoice-voice-arina",
+          "repo": "RHVoice/arina-rus",
+          "sha256": "80d36c517c4fa7cd5a4155dd927128b545d2838b5d0b862515e1c01628a158c3",
+          "size": 7608412,
+          "target": "voices/arina",
+          "url": "https://github.com/RHVoice/arina-rus/archive/4ca7c9b0574e618b63561ed63875e3fc8185e67e.tar.gz"
+        },
+        {
+          "commit": "0c6b00339d5b6cf26663aa81ef12132456bd3902",
+          "id": "rhvoice-voice-artemiy",
+          "repo": "RHVoice/artemiy-rus",
+          "sha256": "f6cfab83a6ce59cf916d4a7b554f644ade3e9c9613bd2574fe39622284396e56",
+          "size": 6918817,
+          "target": "voices/artemiy",
+          "url": "https://github.com/RHVoice/artemiy-rus/archive/0c6b00339d5b6cf26663aa81ef12132456bd3902.tar.gz"
+        },
+        {
+          "commit": "111ea945b03a995b4029c760c996bd35535dfca0",
+          "id": "rhvoice-voice-elena",
+          "repo": "RHVoice/elena-rus",
+          "sha256": "16bfae755854bd11ab7e0b94ec493f95a8bcb06af479721038dfdb5f036971de",
+          "size": 4807066,
+          "target": "voices/elena",
+          "url": "https://github.com/RHVoice/elena-rus/archive/111ea945b03a995b4029c760c996bd35535dfca0.tar.gz"
+        },
+        {
+          "commit": "dd971ee1edcca6393c44c4ec2adddb4a88745a89",
+          "id": "rhvoice-voice-evgeniy-rus",
+          "repo": "RHVoice/evgeniy-rus",
+          "sha256": "e5de68cf10073d59e77d1ff5c71612aecf1ec1ca21ef61f2e26274821c8f346f",
+          "size": 9962738,
+          "target": "voices/evgeniy-rus",
+          "url": "https://github.com/RHVoice/evgeniy-rus/archive/dd971ee1edcca6393c44c4ec2adddb4a88745a89.tar.gz"
+        },
+        {
+          "commit": "35438e4214d7d2c8da5f0623a2fff42968d659f3",
+          "id": "rhvoice-voice-irina",
+          "repo": "RHVoice/irina-rus",
+          "sha256": "58a84f469351d43d9ea2d78d650ced6ddd1b6f657dffb6cf4b975da63aa4e6a6",
+          "size": 12312211,
+          "target": "voices/irina",
+          "url": "https://github.com/RHVoice/irina-rus/archive/35438e4214d7d2c8da5f0623a2fff42968d659f3.tar.gz"
+        },
+        {
+          "commit": "cfe71943c17e0c0d68a9e167239ba8e024889b77",
+          "id": "rhvoice-voice-mikhail",
+          "repo": "RHVoice/mikhail-rus",
+          "sha256": "622a905b65e50a59ddb55f68444bfe6959d771800d35e0fe40ff706e1d3c2de1",
+          "size": 7996167,
+          "target": "voices/mikhail",
+          "url": "https://github.com/RHVoice/mikhail-rus/archive/cfe71943c17e0c0d68a9e167239ba8e024889b77.tar.gz"
+        },
+        {
+          "commit": "eaaa53189adb0d91e7bd2a5602f01926afad89fe",
+          "id": "rhvoice-voice-pavel",
+          "repo": "RHVoice/pavel-rus",
+          "sha256": "f7fb222977b18e9a860fc058e74ce138eb602dc30c2b4e670fccd391be102d92",
+          "size": 9233271,
+          "target": "voices/pavel",
+          "url": "https://github.com/RHVoice/pavel-rus/archive/eaaa53189adb0d91e7bd2a5602f01926afad89fe.tar.gz"
+        },
+        {
+          "commit": "4c3dc43c15c1fab8b6115a23b7834302e839f1a2",
+          "id": "rhvoice-voice-tatiana",
+          "repo": "RHVoice/tatiana-rus",
+          "sha256": "ed1166401818867ef78edc15686073b810410b5dde4c0f61b4a552730b2020d9",
+          "size": 11129936,
+          "target": "voices/tatiana",
+          "url": "https://github.com/RHVoice/tatiana-rus/archive/4c3dc43c15c1fab8b6115a23b7834302e839f1a2.tar.gz"
+        },
+        {
+          "commit": "ed3bd2af20f26e018553ccd0b324a8ea05b57a7a",
+          "id": "rhvoice-voice-timofey",
+          "repo": "RHVoice/timofey-rus",
+          "sha256": "fbd9b7b9bb1bf0c4a2aa467b72e9185e98f0f6628af2a34eba19be801321d08c",
+          "size": 13833956,
+          "target": "voices/timofey",
+          "url": "https://github.com/RHVoice/timofey-rus/archive/ed3bd2af20f26e018553ccd0b324a8ea05b57a7a.tar.gz"
+        },
+        {
+          "commit": "90cf47bbb92b744a1557f3c217a3d1748e857ed7",
+          "id": "rhvoice-voice-umka",
+          "repo": "RHVoice/umka-rus",
+          "sha256": "49f02547de8a78b76e1602693720807678e2fecb162d82969fdcaf2dfe5b0408",
+          "size": 14625559,
+          "target": "voices/umka",
+          "url": "https://github.com/RHVoice/umka-rus/archive/90cf47bbb92b744a1557f3c217a3d1748e857ed7.tar.gz"
+        },
+        {
+          "commit": "e57c82c3379882635e4a28caef16c11a76e868f7",
+          "id": "rhvoice-voice-victoria",
+          "repo": "RHVoice/victoria-rus",
+          "sha256": "53d255769210c23aac17d990d2985608bef92d545afdd3282e12715844647894",
+          "size": 7426937,
+          "target": "voices/victoria",
+          "url": "https://github.com/RHVoice/victoria-rus/archive/e57c82c3379882635e4a28caef16c11a76e868f7.tar.gz"
+        },
+        {
+          "commit": "e1992d9a559679f0b7fa6c36f56290afc345d781",
+          "id": "rhvoice-voice-vitaliy",
+          "repo": "RHVoice/vitaliy-rus",
+          "sha256": "1893cb6fb5d9e789326142043dc9a3b082f972e79f4fc2ab0721649d2c457f6c",
+          "size": 5683385,
+          "target": "voices/vitaliy",
+          "url": "https://github.com/RHVoice/vitaliy-rus/archive/e1992d9a559679f0b7fa6c36f56290afc345d781.tar.gz"
+        },
+        {
+          "commit": "b852b7e36698a4647264224937f70dfe9d160867",
+          "id": "rhvoice-voice-vitaliy-ng",
+          "repo": "RHVoice/vitaliy-ng-rus",
+          "sha256": "3d1300df8b4b6b2c33035c81d0d0027c9673b7f5c9be5d0e8c2f48e619dbf03d",
+          "size": 6162832,
+          "target": "voices/vitaliy-ng",
+          "url": "https://github.com/RHVoice/vitaliy-ng-rus/archive/b852b7e36698a4647264224937f70dfe9d160867.tar.gz"
+        },
+        {
+          "commit": "3d9094a872d193a44410deb0091727e5515fa125",
+          "id": "rhvoice-voice-vsevolod",
+          "repo": "RHVoice/vsevolod-rus",
+          "sha256": "572b06c5929f206a5748c34e722218a77b069858562e40b0f714435a4467247b",
+          "size": 7171889,
+          "target": "voices/vsevolod",
+          "url": "https://github.com/RHVoice/vsevolod-rus/archive/3d9094a872d193a44410deb0091727e5515fa125.tar.gz"
+        },
+        {
+          "commit": "f074e33c1bff865affd5cec5d6bc46ff4b073511",
+          "id": "rhvoice-voice-yuriy",
+          "repo": "RHVoice/yuriy-rus",
+          "sha256": "4db1ec3648fc60ddf896970ca9938e76bd8893943d9ff7a22ca44a9bb955cee3",
+          "size": 12734389,
+          "target": "voices/yuriy",
+          "url": "https://github.com/RHVoice/yuriy-rus/archive/f074e33c1bff865affd5cec5d6bc46ff4b073511.tar.gz"
+        }
+      ],
       "kind": "data",
       "license": "Heterogeneous per-voice directions from pinned RHVoice 1.18.5 data (Irina CC-BY-NC-ND-4.0 nonfree, others unknown; metadata only, no gate)",
-      "notes": "Shipped catalog-hosted RHVoice language and 18 Russian voice data assets built by rhvoice-data-build-v1 from pinned RHVoice 1.18.5; watcher checks the upstream release tag and reports pending built outputs separately. CI must pin sha256/size for each versioned archive after the first reproducible build (never invent hashes). Native RHVoice libraries are system-provided; rhvoice-source covers the source build recipe.",
+      "notes": "Shipped catalog-hosted RHVoice language and 18 Russian voice data assets built by rhvoice-data-build-v1 from pinned RHVoice 1.18.5 submodule archives (exact gitlink commits), double-built deterministically; outputs are versioned archives pinned in expected_artifacts.",
       "ref": "1.18.5",
       "repo": "RHVoice/RHVoice",
       "source_url": "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
@@ -218,9 +434,38 @@
         }
       ],
       "id": "rhvoice-source",
+      "inputs": [
+        {
+          "commit": "17084300aa02f338a9ddf9e0352426d59b3d6eec",
+          "id": "ccache-cmake",
+          "repo": "TheLartians/Ccache.cmake",
+          "sha256": "a595ed09df33b7c391da14baf8651b6da359f1b0d11c31a6290b52051e0192a5",
+          "size": 2452,
+          "target": "RHVoice/cmake/thirdParty/CCache",
+          "url": "https://github.com/TheLartians/Ccache.cmake/archive/17084300aa02f338a9ddf9e0352426d59b3d6eec.tar.gz"
+        },
+        {
+          "commit": "6929324d2f0486dc889aebe4e0a630d9ea30b143",
+          "id": "rhvoice-source",
+          "repo": "RHVoice/RHVoice",
+          "sha256": "faaf30f2512c91ac460f5fe6fefb1fcef847b8ff73255a31b7e6bd81caaecf38",
+          "size": 3130459,
+          "target": "RHVoice",
+          "url": "https://github.com/RHVoice/RHVoice/archive/6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
+        },
+        {
+          "commit": "99e159ec9bc8dd362b08d18436bd40ff0648417b",
+          "id": "sanitizers-cmake",
+          "repo": "arsenm/sanitizers-cmake",
+          "sha256": "f9cf386638f455c5d2e7a835b95941201387d2531b8682942d59827663b58341",
+          "size": 7339,
+          "target": "RHVoice/cmake/thirdParty/sanitizers",
+          "url": "https://github.com/arsenm/sanitizers-cmake/archive/99e159ec9bc8dd362b08d18436bd40ff0648417b.tar.gz"
+        }
+      ],
       "kind": "source",
       "license": "RHVoice library license unresolved (GPLv2 vs LGPL-2.1-or-later/GPLv3+, MAGE); voices/language data have heterogeneous per-asset licenses (metadata only, no gate)",
-      "notes": "Upstream 1.18.5 publishes only fdroid.txt and source archives; no Linux binaries or voice packages. Voices/language data and bundled native libraries are built in CI through the pinned baseline matrix; catalog data outputs are tracked by rhvoice-data.",
+      "notes": "Upstream 1.18.5 publishes only fdroid.txt and source archives; native source inputs pin the tag archive plus the CMake-required CCache and sanitizers submodules. Voices/language data and bundled native libraries are built in CI through the pinned baseline matrix; catalog data outputs are tracked by rhvoice-data.",
       "ref": "1.18.5",
       "repo": "RHVoice/RHVoice",
       "source_url": "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",

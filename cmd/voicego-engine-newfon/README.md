@@ -1,6 +1,6 @@
 # Newfon engine for VoiceGo
 
-`voicego-engine-newfon` (`PluginVersion` `0.3.0`) is an optional, out-of-tree
+`voicego-engine-newfon` (`PluginVersion` `0.4.0`) is an optional, out-of-tree
 Linux engine built only on the public `pkg/api` and `pkg/sdk` interfaces. It
 wraps the [Newfon C core](https://github.com/nikkov199525/Newfon_core/tree/a1ea7e1d3347e08a8d75f485a7c9235ea3998241)
 and the [Rulex pronunciation dictionary](https://github.com/poretsky/rulex/tree/3569d696088082da15f4c184da03041f83733fbb)

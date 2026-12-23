@@ -24,7 +24,7 @@ import (
 const engineName = "espeak"
 
 // pluginVersion is the semver of this plugin BINARY.
-const pluginVersion = "1.0.0"
+const pluginVersion = "1.0.1"
 
 // consumerPoll is the cadence at which the Synthesize goroutine polls the
 // per-request ringbuffer when it is momentarily empty (the producer is between

@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_plugin_catalog as catalog_builder  # noqa: E402
+import native_bundle_common as native  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
 
@@ -174,11 +175,70 @@ def validate_legacy_bundle(bundle: Path) -> tuple[dict, dict[str, bytes]]:
     return doc, contents
 
 
-def run_legacy_builder(args: argparse.Namespace, repo: Path, scratch: Path) -> Path:
+def validate_native_bundle(bundle: Path) -> tuple[dict, dict[str, bytes], bytes]:
+    """Validate a builder-produced schema-2 bundle directory."""
+    manifest_path = bundle / "plugin.json"
+    raw_manifest = read_regular(manifest_path, "plugin.json")
+    try:
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"plugin.json is not valid JSON: {exc}")
+    try:
+        common.validate_manifest(manifest)
+    except Exception as exc:
+        fail(f"plugin.json failed manifest validation: {exc}")
+    if manifest.get("schema_version") != 2:
+        fail(f"plugin.json schema_version={manifest.get('schema_version')!r}, want 2")
+    if manifest.get("engine") != "espeak":
+        fail(f"plugin.json engine={manifest.get('engine')!r}, want espeak")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        fail("plugin.json files must be a non-empty object")
+    contents: dict[str, bytes] = {}
+    for name, entry in files.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            fail(f"invalid plugin.json files entry: {name!r}")
+        if name in ("plugin.json", "plugin.json.sig", "manifest.json"):
+            fail(f"plugin.json must not list reserved file {name}")
+        path = bundle / name
+        data = read_regular(path, f"bundle file {name}")
+        if entry.get("sha256") != sha256_bytes(data):
+            fail(f"bundle {name}: sha256 mismatch with plugin.json")
+        if entry.get("size") != len(data):
+            fail(f"bundle {name}: size mismatch with plugin.json")
+        mode = f"{path.lstat().st_mode & 0o777:04o}"
+        if entry.get("mode") != mode:
+            fail(f"bundle {name}: mode {mode}, manifest says {entry.get('mode')}")
+        contents[name] = data
+    # Reject unlisted files and non-regular entries.
+    for child in sorted(bundle.rglob("*")):
+        if child.is_symlink():
+            fail(f"symlink not allowed in bundle: {child.relative_to(bundle)}")
+        if child.is_dir():
+            continue
+        rel = child.relative_to(bundle).as_posix()
+        if rel == "plugin.json":
+            continue
+        if rel not in contents:
+            fail(f"bundle contains unlisted file: {rel}")
+    if REQUIRED_BINARY not in contents:
+        fail(f"bundle missing binary {REQUIRED_BINARY}")
+    if "lib/libespeak.so.1" not in contents:
+        fail("bundle missing lib/libespeak.so.1")
+    if not any(n.endswith(REQUIRED_LICENSE_SUFFIX) for n in contents):
+        fail("bundle has no *-LICENSE.txt file")
+    return manifest, contents, raw_manifest
+
+
+def run_native_builder(
+    args: argparse.Namespace, repo: Path, scratch: Path, arch: str, revision: str
+) -> tuple[Path, Path]:
     builder = repo / LEGACY_BUILDER_REL
     if not builder.is_file():
-        fail(f"legacy builder not found: {builder}")
-    out = scratch / "legacy-bundle"
+        fail(f"espeak builder not found: {builder}")
+    out = scratch / "espeak-bundle"
+    sidecar = scratch / native.sidecar_name("espeak")
+    report = scratch / native.report_name("espeak")
     cmd = [
         sys.executable,
         str(builder),
@@ -186,26 +246,52 @@ def run_legacy_builder(args: argparse.Namespace, repo: Path, scratch: Path) -> P
         str(repo),
         "--out",
         str(out),
+        "--sidecar-out",
+        str(sidecar),
+        "--report",
+        str(report),
+        "--revision",
+        revision,
     ]
-    if args.go:
-        cmd += ["--go", args.go]
-    if args.espeak_root:
-        cmd += ["--espeak-root", args.espeak_root]
-    if args.include_dir:
-        cmd += ["--include-dir", args.include_dir]
-    if args.lib_dir:
-        cmd += ["--lib-dir", args.lib_dir]
-    if args.license:
-        cmd += ["--license", args.license]
+    if arch in ("amd64", "arm64"):
+        cmd += ["--arch", arch]
+    for flag, value in (
+        ("--go", args.go),
+        ("--espeak-root", args.espeak_root),
+        ("--include-dir", args.include_dir),
+        ("--lib-dir", args.lib_dir),
+        ("--license", args.license),
+        ("--version", args.version),
+        ("--patchelf", args.patchelf),
+    ):
+        if value:
+            cmd += [flag, value]
+    for value in args.runtime_lib_dir or []:
+        cmd += ["--runtime-lib-dir", value]
     env = os.environ.copy()
     env["TMPDIR"] = str(scratch)
     try:
         proc = subprocess.run(cmd, cwd=str(repo), env=env, check=False)
     except OSError as exc:
-        fail(f"cannot run legacy builder: {exc}")
+        fail(f"cannot run espeak builder: {exc}")
     if proc.returncode != 0:
-        fail(f"legacy builder failed with exit {proc.returncode}")
-    return out
+        fail(f"espeak builder failed with exit {proc.returncode}")
+    if not sidecar.is_file():
+        fail(f"espeak builder did not produce host-requirements sidecar {sidecar}")
+    return out, sidecar
+
+
+def validate_host_sidecar(path: Path) -> dict:
+    raw = read_regular(path, "host requirements sidecar")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"host requirements sidecar is not valid JSON: {exc}")
+    try:
+        common.validate_host_requirements(doc, "espeak host requirements")
+    except Exception as exc:
+        fail(f"invalid host requirements sidecar: {exc}")
+    return doc
 
 
 def detect_arch(value: str | None) -> str:
@@ -358,11 +444,15 @@ def main() -> int:
         "--espeak-data-manifest",
         help="pinned classic espeak-data build manifest (required with --catalog-out)",
     )
-    parser.add_argument("--go", help="go command forwarded to the legacy builder")
-    parser.add_argument("--espeak-root", help="classic espeak prefix forwarded to the legacy builder")
-    parser.add_argument("--include-dir", help="classic espeak include dir forwarded to the legacy builder")
-    parser.add_argument("--lib-dir", help="classic espeak lib dir forwarded to the legacy builder")
-    parser.add_argument("--license", help="license file forwarded to the legacy builder")
+    parser.add_argument("--go", help="go command forwarded to the espeak builder")
+    parser.add_argument("--espeak-root", help="classic espeak prefix forwarded to the espeak builder")
+    parser.add_argument("--include-dir", help="classic espeak include dir forwarded to the espeak builder")
+    parser.add_argument("--lib-dir", help="classic espeak lib dir forwarded to the espeak builder")
+    parser.add_argument("--runtime-lib-dir", action="append", default=[], help="extra runtime library search dir forwarded to builder")
+    parser.add_argument("--license", help="license file forwarded to the espeak builder")
+    parser.add_argument("--version", help="plugin version override forwarded to the espeak builder")
+    parser.add_argument("--patchelf", help="patchelf binary forwarded to the espeak builder")
+    parser.add_argument("--host-requirements", help="host-requirements sidecar for --input-dir audit verification")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -390,32 +480,73 @@ def main() -> int:
     scratch_parent.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix=".espeak-w6-", dir=str(scratch_parent)))
     try:
+        sidecar_source: Path | None = None
+        native_bundle = False
         if args.input_dir:
             bundle_dir = Path(args.input_dir).resolve()
             if not bundle_dir.is_dir():
                 usage_error(f"--input-dir is not a directory: {bundle_dir}")
+            if (bundle_dir / "plugin.json").is_file():
+                native_bundle = True
         else:
-            bundle_dir = run_legacy_builder(args, repo, scratch)
+            bundle_dir, sidecar_source = run_native_builder(args, repo, scratch, arch, revision)
+            native_bundle = True
 
-        legacy, contents = validate_legacy_bundle(bundle_dir)
-        version = legacy["plugin_version"]
-
-        manifest_files: dict[str, dict] = {}
         archive_entries: list[tuple[str, bytes, int]] = []
-        for name, data in sorted(contents.items()):
-            mode_str = legacy["files"][name]["mode"]
-            mode_bits = 0o755 if mode_str == "0755" else 0o644
-            manifest_files[name] = {
-                "sha256": sha256_bytes(data),
-                "size": len(data),
-                "mode": mode_str,
-            }
-            archive_entries.append((name, data, mode_bits))
-
-        manifest = metadata.manifest_metadata("espeak", version, revision, manifest_files)
-        common.validate_manifest(manifest)
-        manifest_bytes = canonical_json(manifest)
-        archive_entries.append(("plugin.json", manifest_bytes, 0o644))
+        if native_bundle:
+            manifest, contents, manifest_bytes = validate_native_bundle(bundle_dir)
+            version = manifest.get("plugin_version")
+            if not isinstance(version, str) or not SEMVER_RE.match(version):
+                fail(f"plugin.json plugin_version={version!r} is not strict SemVer")
+            if sidecar_source is None and args.host_requirements:
+                sidecar_source = Path(args.host_requirements).resolve()
+            if sidecar_source is None:
+                for candidate in (
+                    bundle_dir.parent / native.sidecar_name("espeak"),
+                    bundle_dir / native.sidecar_name("espeak"),
+                ):
+                    if candidate.is_file():
+                        sidecar_source = candidate
+                        break
+            if sidecar_source is None or not sidecar_source.is_file():
+                fail(
+                    "native espeak bundle requires its host-requirements sidecar "
+                    f"({native.sidecar_name('espeak')}); pass --host-requirements"
+                )
+            validate_host_sidecar(sidecar_source)
+            try:
+                native.audit_bundle_or_raise(
+                    bundle_dir,
+                    "espeak",
+                    arch=arch if arch in ("amd64", "arm64") else "amd64",
+                    existing_sidecar=sidecar_source,
+                )
+            except native.BundleError as exc:
+                fail(f"bundle failed verification audit: {exc}")
+            for name, data in sorted(contents.items()):
+                mode = manifest["files"][name]["mode"]
+                archive_entries.append((name, data, 0o755 if mode == "0755" else 0o644))
+            archive_entries.append(("plugin.json", manifest_bytes, 0o644))
+        else:
+            legacy, contents = validate_legacy_bundle(bundle_dir)
+            version = legacy["plugin_version"]
+            manifest_files: dict[str, dict] = {}
+            for name, data in sorted(contents.items()):
+                mode_str = legacy["files"][name]["mode"]
+                mode_bits = 0o755 if mode_str == "0755" else 0o644
+                manifest_files[name] = {
+                    "sha256": sha256_bytes(data),
+                    "size": len(data),
+                    "mode": mode_str,
+                }
+                archive_entries.append((name, data, mode_bits))
+            try:
+                manifest = native.build_schema_manifest("espeak", version, revision, manifest_files)
+            except native.BundleError as exc:
+                fail(str(exc))
+            manifest_bytes = canonical_json(manifest)
+            common.validate_manifest(manifest)
+            archive_entries.append(("plugin.json", manifest_bytes, 0o644))
 
         public_key_b64 = ""
         signature_bytes = b""
@@ -443,6 +574,12 @@ def main() -> int:
             os.chmod(archive_path, 0o644)
             sidecar_path.write_text(f"{archive_hash}  {archive_name}\n", encoding="ascii")
             os.chmod(sidecar_path, 0o644)
+            if native_bundle and sidecar_source is not None:
+                host_out = out_dir / native.sidecar_name("espeak")
+                if host_out.exists() and not args.force:
+                    fail(f"refusing to overwrite existing output {host_out} (use --force)")
+                shutil.copyfile(sidecar_source, host_out)
+                os.chmod(host_out, 0o644)
         except OSError as exc:
             fail(f"cannot write bundle outputs: {exc}")
         print(f"built: {archive_path}")

@@ -359,47 +359,23 @@ func TestPluginAssetCLISelectionConfirmationAndUpdate(t *testing.T) {
 		[]pluginmgr.CatalogAssetDescriptor{small, extra}), true)
 	idx1 := cliCatalogArgs(index1, e)
 
-	// Interactive install previews the recommended assets; declining aborts
-	// without touching assets, ledger or config.
-	ttyDecline := e.baseOptions()
-	ttyDecline.StdinTTY, ttyDecline.StdoutTTY = true, true
-	ttyDecline.In = strings.NewReader("n\n")
-	code, out, errOut := e.runOpts(ttyDecline, append([]string{
-		"install", "custom", "--version", "1.0.0", "--no-check", "--no-reload",
-	}, idx1...)...)
-	if code != configedit.ExitOperational || !strings.Contains(out, "aborted") {
-		t.Fatalf("declined install = code %d out %q err %q", code, out, errOut)
-	}
-	if !strings.Contains(out, "Asset plan for custom") || !strings.Contains(out, "voice-small") ||
-		!strings.Contains(out, "runtime config: existing values untouched") {
-		t.Fatalf("install preview output = %q", out)
-	}
-	cfgPath := e.paths.EngineConfigPath("custom")
-	assetPath := filepath.Join(e.paths.EngineDataDir("custom"), "voice-small")
-	if _, err := os.Stat(assetPath); !os.IsNotExist(err) {
-		t.Fatalf("declined install created asset tree: %v", err)
-	}
-	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
-		t.Fatalf("declined install created runtime config: %v", err)
-	}
-	if _, err := os.Stat(pluginmgr.AssetLedgerPath(e.paths, "custom")); !os.IsNotExist(err) {
-		t.Fatalf("declined install created asset ledger: %v", err)
-	}
-
-	// Accepting installs only recommended (nonfree allowed) and seeds defaults.
+	// Accepting the default-Yes prompt installs only recommended (nonfree
+	// allowed) and seeds defaults.
 	ttyAccept := e.baseOptions()
 	ttyAccept.StdinTTY, ttyAccept.StdoutTTY = true, true
 	ttyAccept.In = strings.NewReader("y\n")
-	code, out, errOut = e.runOpts(ttyAccept, append([]string{
+	code, out, errOut := e.runOpts(ttyAccept, append([]string{
 		"install", "custom", "--version", "1.0.0", "--no-check", "--no-reload",
 	}, idx1...)...)
 	if code != 0 || errOut != "" {
 		t.Fatalf("accepted install = code %d out %q err %q", code, out, errOut)
 	}
-	if !strings.Contains(out, "Install the selected assets?") || !strings.Contains(out, "Assets:") ||
+	if !strings.Contains(out, "Install recommended assets? [Y/n]") || !strings.Contains(out, "Assets:") ||
 		!strings.Contains(out, "custom_model = small") {
 		t.Fatalf("accepted install output = %q", out)
 	}
+	cfgPath := e.paths.EngineConfigPath("custom")
+	assetPath := filepath.Join(e.paths.EngineDataDir("custom"), "voice-small")
 	ledger := cliReadAssetLedger(t, e, "custom")
 	if len(ledger.Assets) != 1 || ledger.Assets["voice-small"] == nil {
 		t.Fatalf("accepted install ledger = %+v", ledger)

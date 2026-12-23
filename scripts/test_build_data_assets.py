@@ -158,8 +158,9 @@ class RhvoiceBuildTest(unittest.TestCase):
             evgeniy = by_id["rhvoice-voice-evgeniy-rus"]
             self.assertEqual(evgeniy["voice"], "Evgeniy-Rus")
             self.assertFalse(evgeniy["recommended"])
-            self.assertEqual(evgeniy["license"], "unknown")
-            self.assertEqual(evgeniy["license_class"], "unknown")
+            self.assertEqual(evgeniy["license"], "CC-BY-NC-ND-4.0")
+            self.assertEqual(evgeniy["license_class"], "nonfree")
+            self.assertEqual(evgeniy["license_url"], "https://creativecommons.org/licenses/by-nc-nd/4.0/")
             self.assertNotIn("rhvoice-voice-alan", by_id)
 
             for asset in m1["assets"]:
@@ -420,7 +421,7 @@ class EspeakBuildTest(unittest.TestCase):
             self.assertEqual(asset["archive"], "espeak-data-1.0.0.tar.gz")
             self.assertEqual(asset["format"], "tar.gz")
             self.assertEqual(asset["build_recipe"], "espeak-classic-data-build-v1")
-            self.assertEqual(asset["source_revision"], "1.48.04")
+            self.assertEqual(asset["source_revision"], "1.48.04+dfsg-9")
             self.assertEqual(asset["license"], "GPL-3.0-or-later")
             self.assertEqual(asset["license_class"], "free")
             self.assertEqual(asset["requires"], [])

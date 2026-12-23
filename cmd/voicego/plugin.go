@@ -23,6 +23,16 @@ import (
 func init() {
 	registerCommand("plugin", pluginHandler)
 	registerCompletionNode("plugin", pluginCompletionNode)
+	for name, presentation := range map[string]pluginCompletionPresentation{
+		"language":    {description: "Filter or select assets by language", kind: pluginCompletionString},
+		"voice":       {description: "Filter or select assets by voice", kind: pluginCompletionString},
+		"query":       {description: "Match plugins, assets and voices by text", kind: pluginCompletionString},
+		"compatible":  {description: "Show only host-compatible plugins or assets", kind: pluginCompletionBool},
+		"assets":      {description: "Show per-asset detail rows", kind: pluginCompletionBool},
+		"recommended": {description: "Select only recommended assets", kind: pluginCompletionBool},
+	} {
+		pluginCompletionPresentations[name] = presentation
+	}
 }
 
 // Plugin parser flag specs. Completion builds its plugin flag list from these
@@ -30,10 +40,14 @@ func init() {
 var (
 	pluginSearchSpec = pluginAddSpec(pluginFlagSpec{
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"kind": true, "language": true, "voice": true, "query": true,
+		"compatible": false, "assets": false,
 	})
 	pluginListSpec = pluginAddSpec(pluginFlagSpec{
 		"installed": false, "available": false, "offline": false,
 		"index": true, "trust-key": true, "allow-unsigned": false,
+		"kind": true, "language": true, "voice": true, "query": true,
+		"compatible": false, "assets": false,
 	})
 	pluginInfoSpec = pluginAddSpec(pluginFlagSpec{
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
@@ -43,6 +57,7 @@ var (
 		"no-reload": false, "dry-run": false, "yes": false, "force": false,
 		"asset": true, "all-assets": false, "no-assets": false,
 		"asset-kind": true, "install-option": true,
+		"recommended": false, "language": true, "voice": true,
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"wait": true, "no-wait": false,
 	})
@@ -64,9 +79,12 @@ var (
 	pluginAssetListSpec = pluginAddSpec(pluginFlagSpec{
 		"kind": true, "installed": false, "offline": false,
 		"index": true, "trust-key": true, "allow-unsigned": false,
+		"compatible": false, "recommended": false,
+		"language": true, "voice": true, "query": true,
 	})
 	pluginAssetInstallSpec = pluginAddSpec(pluginFlagSpec{
 		"all": false, "all-of-kind": false, "kind": true, "install-option": true,
+		"recommended": false, "language": true, "voice": true,
 		"dry-run": false, "yes": false, "force": false,
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"no-reload": false, "wait": true, "no-wait": false,
@@ -456,6 +474,22 @@ func (c *pluginCLI) confirm(prompt string, yes bool) bool {
 	return ans == "y" || ans == "yes"
 }
 
+func (c *pluginCLI) confirmRecommended(prompt string) bool {
+	if !c.opts.StdinTTY || !c.opts.StdoutTTY || c.opts.Global.JSON {
+		return true
+	}
+	fmt.Fprintf(c.opts.Out, "%s [Y/n] ", sanitizeTerminalText(prompt))
+	line, ok := pluginReadLine(c.opts.In)
+	if !ok {
+		return true
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" {
+		return true
+	}
+	return ans == "y" || ans == "yes"
+}
+
 func pluginReadLine(in io.Reader) (string, bool) {
 	if in == nil {
 		return "", false
@@ -497,12 +531,12 @@ func (c *pluginCLI) checkEUID() error {
 func pluginHostVersion(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return "2.7.0"
+		return "2.8.0"
 	}
 	if _, err := pluginmgr.ParseSemVer(v); err != nil {
 		// Development builds report "dev"; plugin compatibility checks need a
 		// semantic host version.
-		return "2.7.0"
+		return "2.8.0"
 	}
 	return v
 }
@@ -664,6 +698,116 @@ Exit codes: 0 ok, 1 operational, 2 usage/policy, 3 validation, 4 runtime, 5 conf
 `)
 }
 
+func pluginVoiceLabels(voices *pluginmgr.ManifestVoices) []string {
+	if voices == nil {
+		return nil
+	}
+	out := make([]string, 0, len(voices.Items))
+	for _, v := range voices.Items {
+		s := v.Name
+		if v.Language != "" {
+			s += " [" + v.Language + "]"
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func pluginAssetLabels(assets []pluginmgr.AssetView, count int) (string, int) {
+	n := count
+	if len(assets) > n {
+		n = len(assets)
+	}
+	if n == 0 {
+		return "", 0
+	}
+	labels := make([]string, 0, len(assets))
+	for _, av := range assets {
+		label := av.DisplayName
+		if label == "" {
+			label = av.ID
+		}
+		if av.Language != "" {
+			label += " [" + av.Language + "]"
+		}
+		labels = append(labels, sanitizeTerminalText(label))
+	}
+	return strings.Join(labels, ", "), n
+}
+
+func (c *pluginCLI) printPluginMetaDetails(description string, voices *pluginmgr.ManifestVoices, assets []pluginmgr.AssetView, assetCount int, license, licenseURL, licenseClass, sourceURL, sourceRevision, buildRecipe string, size int64, hostReq *hostcompat.HostRequirements, compatible, compatibilityKnown bool, unmet []hostcompat.Rejection, showAssets bool) {
+	if description != "" {
+		c.printf("  description: %s\n", sanitizeTerminalText(description))
+	}
+	if labels := pluginVoiceLabels(voices); len(labels) > 0 {
+		for i := range labels {
+			labels[i] = sanitizeTerminalText(labels[i])
+		}
+		c.printf("  voices (%d): %s\n", len(labels), strings.Join(labels, ", "))
+	}
+	if labels, n := pluginAssetLabels(assets, assetCount); n > 0 {
+		line := fmt.Sprintf("  assets (%d)", n)
+		if labels != "" {
+			line += ": " + labels
+		}
+		c.printf("%s\n", line)
+	}
+	if license != "" || licenseURL != "" || licenseClass != "" {
+		lic := sanitizeTerminalText(license)
+		if licenseURL != "" {
+			if lic != "" {
+				lic += " — "
+			}
+			lic += sanitizeTerminalText(licenseURL)
+		}
+		if licenseClass != "" {
+			if lic != "" {
+				lic += " "
+			}
+			lic += "[" + sanitizeTerminalText(licenseClass) + "]"
+		}
+		c.printf("  license: %s\n", lic)
+	}
+	if sourceURL != "" || sourceRevision != "" || buildRecipe != "" {
+		src := sanitizeTerminalText(sourceURL)
+		if sourceRevision != "" {
+			if src != "" {
+				src += " @ "
+			}
+			src += sanitizeTerminalText(sourceRevision)
+		}
+		if buildRecipe != "" {
+			if src != "" {
+				src += " (" + sanitizeTerminalText(buildRecipe) + ")"
+			} else {
+				src = sanitizeTerminalText(buildRecipe)
+			}
+		}
+		c.printf("  source: %s\n", src)
+	}
+	if size > 0 {
+		c.printf("  size: %s\n", pluginHumanBytes(size))
+	}
+	if !compatibilityKnown {
+		c.printf("  host requirements: unknown\n")
+		c.printf("  compatible: unknown\n")
+	} else if hostReq != nil || len(unmet) > 0 || compatible {
+		c.printf("  host requirements: %s\n", sanitizeTerminalText(pluginHostReqSummary(hostReq)))
+		if compatible {
+			c.printf("  compatible: yes\n")
+		} else if reason := pluginRejectionReasons(unmet); reason != "" {
+			c.printf("  compatible: no (unmet: %s)\n", sanitizeTerminalText(reason))
+		} else {
+			c.printf("  compatible: no\n")
+		}
+	}
+	if showAssets {
+		for _, av := range assets {
+			c.printAssetView(av, "")
+		}
+	}
+}
+
 func (c *pluginCLI) cmdSearch(args []string) error {
 	p, err := parsePluginArgs(args, pluginSearchSpec)
 	if err != nil {
@@ -673,21 +817,31 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin search [query] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin search [query] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--offline] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--json]")
 		return nil
 	}
 	if len(p.positionals) > 1 {
-		return pluginUsagef("usage: voicego plugin search [query] [--offline] [--json]")
+		return pluginUsagef("usage: voicego plugin search [query] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--offline] [--json]")
 	}
 	query := ""
 	if len(p.positionals) == 1 {
 		query = p.positionals[0]
 	}
+	if q := p.str("query"); q != "" {
+		if query != "" && query != q {
+			return pluginUsagef("query specified both as an argument and with --query")
+		}
+		query = q
+	}
 	m, err := c.manager(p)
 	if err != nil {
 		return err
 	}
-	res, err := m.Search(c.ctx, pluginmgr.SearchOptions{Query: query, Offline: p.bool("offline")})
+	res, err := m.Search(c.ctx, pluginmgr.SearchOptions{
+		Query: query, Offline: p.bool("offline"),
+		Kind: p.str("kind"), Language: p.str("language"), Voice: p.str("voice"),
+		Compatible: p.bool("compatible"), Assets: p.bool("assets"),
+	})
 	if err != nil {
 		return err
 	}
@@ -699,6 +853,7 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 		fmt.Fprintln(c.out(), "No plugins found.")
 		return nil
 	}
+	showAssets := p.bool("assets")
 	for _, e := range res.Plugins {
 		status := pluginStateLabel(e.Installed, e.Managed, e.InstalledVersion, e.Status)
 		if e.Installed && e.UpgradeAvailable {
@@ -708,7 +863,10 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 		if name == "" {
 			name = e.Engine
 		}
-		c.printf("%s\t%s\t%s\t%s\n", e.Engine, name, e.LatestVersion, status)
+		c.printf("%s\t%s\t%s\t%s\n", sanitizeTerminalText(e.Engine), sanitizeTerminalText(name), sanitizeTerminalText(e.LatestVersion), sanitizeTerminalText(status))
+		c.printPluginMetaDetails(e.Description, e.Voices, e.Assets, e.AssetCount,
+			e.License, e.LicenseURL, e.LicenseClass, e.SourceURL, e.SourceRevision, e.BuildRecipe,
+			e.Size, e.HostRequirements, e.Compatible, e.CompatibilityKnown, e.Unmet, showAssets)
 	}
 	return nil
 }
@@ -722,11 +880,11 @@ func (c *pluginCLI) cmdList(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin list [--installed] [--available] [--offline] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin list [--installed] [--available] [--offline] [--query TEXT] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--json]")
 		return nil
 	}
 	if len(p.positionals) > 0 {
-		return pluginUsagef("usage: voicego plugin list [--installed] [--available] [--offline] [--json]")
+		return pluginUsagef("usage: voicego plugin list [--installed] [--available] [--offline] [--query TEXT] [--kind K] [--language LANG] [--voice NAME] [--compatible] [--assets] [--json]")
 	}
 	m, err := c.manager(p)
 	if err != nil {
@@ -734,6 +892,8 @@ func (c *pluginCLI) cmdList(args []string) error {
 	}
 	res, err := m.List(c.ctx, pluginmgr.ListOptions{
 		Installed: p.bool("installed"), Available: p.bool("available"), Offline: p.bool("offline"),
+		Query: p.str("query"), Kind: p.str("kind"), Language: p.str("language"), Voice: p.str("voice"),
+		Compatible: p.bool("compatible"), Assets: p.bool("assets"),
 	})
 	if err != nil {
 		return err
@@ -751,6 +911,7 @@ func (c *pluginCLI) cmdList(args []string) error {
 		fmt.Fprintln(c.out(), "No plugins.")
 		return nil
 	}
+	showAssets := p.bool("assets")
 	for _, pl := range res.Plugins {
 		ver := pl.ActiveVersion
 		if ver == "" {
@@ -769,6 +930,9 @@ func (c *pluginCLI) cmdList(args []string) error {
 			line += "\trestart pending"
 		}
 		fmt.Fprintln(c.out(), line)
+		c.printPluginMetaDetails(pl.Description, pl.Voices, pl.Assets, pl.AssetCount,
+			pl.License, pl.LicenseURL, pl.LicenseClass, pl.SourceURL, pl.SourceRevision, pl.BuildRecipe,
+			pl.Size, pl.HostRequirements, pl.Compatible, pl.CompatibilityKnown, pl.Unmet, showAssets)
 	}
 	return nil
 }
@@ -812,7 +976,7 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--asset ID]... [--all-assets] [--asset-kind K] [--install-option k=v]... [--no-assets] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--force] [--offline] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--asset ID]... [--all-assets] [--asset-kind K] [--recommended] [--language LANG] [--voice NAME] [--install-option k=v]... [--no-assets] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--force] [--offline] [--json]")
 		return nil
 	}
 	if len(p.positionals) > 1 {
@@ -872,10 +1036,14 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		Assets: p.strs("asset"), AllAssets: p.bool("all-assets"),
 		NoAssets: p.bool("no-assets"), AssetKind: p.str("asset-kind"),
 		AssetOptions: assetOpts,
-		Offline:      p.bool("offline"), Force: p.bool("force"),
+		Language:     p.str("language"), Voice: p.str("voice"), Recommended: p.bool("recommended"),
+		Offline: p.bool("offline"), Force: p.bool("force"),
 		Yes: yes, Interactive: interactive,
 	}
-	if interactive && !dryRun && !yes && !req.NoAssets && len(req.Assets) == 0 {
+	explicitSelection := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" ||
+		len(req.AssetOptions) > 0 || req.Language != "" || req.Voice != "" || req.Recommended
+	declinedRecommended := false
+	if interactive && !dryRun && !yes && !req.NoAssets && !explicitSelection {
 		preview := req
 		preview.DryRun, preview.Yes, preview.Interactive = true, true, false
 		plan, perr := m.Install(c.ctx, preview)
@@ -884,25 +1052,61 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		}
 		assets, seeds, skipped, host := installPlanAssets(plan)
 		if len(assets) > 0 {
+			printPlanWarnings(c, plan)
 			c.printf("Asset plan for %s\n", plan.Engine)
 			if host != nil {
 				c.printf("Host: %s\n", host.Describe())
 			}
 			c.printAssetActions(assets, true)
-			c.printAssetSeeds(seeds, skipped)
-			c.printf("runtime config: existing values untouched except absent-key seeds\n")
-			if !c.confirm("Install the selected assets?", false) {
-				fmt.Fprintln(c.out(), "aborted")
-				return &pluginSilentExit{Code: configedit.ExitOperational}
+			if plan.Plan != nil {
+				if plan.Plan.ConfigSeed {
+					c.printf("Plugin config: would create %s from the plugin template\n", plan.Plan.ConfigPath)
+				} else if plan.Plan.ConfigPath != "" {
+					c.printf("Plugin config: keep existing %s\n", plan.Plan.ConfigPath)
+				}
 			}
-			req.Yes = true
+			c.printAssetSeeds(seeds, skipped)
+			if plan.Plan != nil && plan.Plan.ConfigSeed {
+				c.printf("runtime config: new template plus absent-key seeds\n")
+			} else {
+				c.printf("runtime config: existing values untouched except absent-key seeds\n")
+			}
+			if c.confirmRecommended("Install recommended assets?") {
+				req.Yes = true
+			} else {
+				req.NoAssets = true
+				declinedRecommended = true
+			}
 		}
 	}
 	res, err := m.Install(c.ctx, req)
 	if err != nil {
 		return err
 	}
-	return c.emitOperation(res)
+	emitErr := c.emitOperation(res)
+	if declinedRecommended && !c.opts.Global.JSON {
+		engine := res.Engine
+		if engine == "" {
+			engine = name
+		}
+		c.printf("Recommended assets were not installed. Run: voicego plugin asset install %s --recommended\n", sanitizeTerminalText(engine))
+	}
+	return emitErr
+}
+
+func printPlanWarnings(c *pluginCLI, res *pluginmgr.OperationResult) {
+	if c == nil || res == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, w := range res.Warnings {
+		w = strings.TrimSpace(w)
+		if w == "" || seen[w] {
+			continue
+		}
+		seen[w] = true
+		c.printf("warning: %s\n", w)
+	}
 }
 
 // installPlanAssets extracts asset action and seed views from a dry-run
@@ -994,6 +1198,7 @@ func (c *pluginCLI) cmdUpdate(args []string) int {
 			}
 			assets, seeds, skipped, host := installPlanAssets(plan)
 			if len(assets) > 0 {
+				printPlanWarnings(c, plan)
 				c.printf("Asset refresh plan for %s\n", plan.Engine)
 				if host != nil {
 					c.printf("Host: %s\n", host.Describe())
@@ -1354,6 +1559,41 @@ func parsePluginInstallOptions(raw []string) (map[string]string, error) {
 	return out, nil
 }
 
+func pluginHostReqSummary(req *hostcompat.HostRequirements) string {
+	if req == nil {
+		return "unknown"
+	}
+	parts := []string{"os=" + req.OS, "arch=" + req.Arch}
+	if req.Libc != nil {
+		parts = append(parts, "libc="+req.Libc.Type+">="+req.Libc.MinVersion)
+	}
+	if req.GLIBCXXMax != nil {
+		parts = append(parts, "glibcxx>="+*req.GLIBCXXMax)
+	}
+	if req.KernelMin != "" {
+		parts = append(parts, "kernel>="+req.KernelMin)
+	}
+	if len(req.BundledLibs) > 0 {
+		parts = append(parts, "bundled_libs="+strings.Join(req.BundledLibs, ","))
+	}
+	return strings.Join(parts, " ")
+}
+
+func pluginRejectionReasons(rejections []hostcompat.Rejection) string {
+	var parts []string
+	for _, rej := range rejections {
+		if len(rej.Unmet) == 0 {
+			continue
+		}
+		reason := strings.Join(rej.Unmet, ", ")
+		if rej.Variant != "" {
+			reason = rej.Variant + ": " + reason
+		}
+		parts = append(parts, reason)
+	}
+	return strings.Join(parts, "; ")
+}
+
 func (c *pluginCLI) printAssetView(v pluginmgr.AssetView, action string) {
 	line := "  " + sanitizeTerminalText(v.ID)
 	if v.DisplayName != "" {
@@ -1383,7 +1623,19 @@ func (c *pluginCLI) printAssetView(v pluginmgr.AssetView, action string) {
 	}
 	c.printf("%s\n", line)
 	if v.Description != "" {
-		c.printf("    description: %s\n", v.Description)
+		c.printf("    description: %s\n", sanitizeTerminalText(v.Description))
+	}
+	if v.Engine != "" {
+		c.printf("    engine: %s\n", sanitizeTerminalText(v.Engine))
+	}
+	if v.Language != "" {
+		c.printf("    language: %s\n", sanitizeTerminalText(v.Language))
+	}
+	if v.Voice != "" {
+		c.printf("    voice: %s\n", sanitizeTerminalText(v.Voice))
+	}
+	if v.PluginVersion != "" {
+		c.printf("    plugin version: %s\n", sanitizeTerminalText(v.PluginVersion))
 	}
 	if v.Destination != "" {
 		c.printf("    destination: %s\n", v.Destination)
@@ -1430,6 +1682,14 @@ func (c *pluginCLI) printAssetView(v pluginmgr.AssetView, action string) {
 	if len(v.Requires) > 0 {
 		c.printf("    requires: %s\n", strings.Join(v.Requires, ", "))
 	}
+	c.printf("    host requirements: %s\n", sanitizeTerminalText(pluginHostReqSummary(v.HostRequirements)))
+	if v.Compatible {
+		c.printf("    compatible: yes\n")
+	} else if reason := pluginRejectionReasons(v.Unmet); reason != "" {
+		c.printf("    compatible: no (unmet: %s)\n", sanitizeTerminalText(reason))
+	} else {
+		c.printf("    compatible: no\n")
+	}
 	if len(v.InstallOptions) > 0 {
 		keys := make([]string, 0, len(v.InstallOptions))
 		for k := range v.InstallOptions {
@@ -1459,6 +1719,9 @@ func (c *pluginCLI) printAssetView(v pluginmgr.AssetView, action string) {
 			art += " " + sum
 		}
 		c.printf("    chosen: %s\n", art)
+		if ch.HostRequirements != nil {
+			c.printf("    chosen host requirements: %s\n", sanitizeTerminalText(pluginHostReqSummary(ch.HostRequirements)))
+		}
 	}
 	for _, rej := range v.Rejected {
 		if rej.Selected {
@@ -1575,8 +1838,8 @@ func (c *pluginCLI) assetHelp() {
 	fmt.Fprint(c.out(), `Usage: voicego plugin asset <subcommand> <engine> [args]
 
 Subcommands:
-  list    <engine> [--kind K] [--installed] [--offline]
-  install <engine> <id...|--all|--kind K --all-of-kind> [--install-option k=v]... [--dry-run] [--yes]
+  list    [engine] [--kind K] [--installed] [--compatible] [--recommended] [--language LANG] [--voice NAME] [--query TEXT] [--offline]
+  install [engine] <id...|--all|--kind K|--kind K --all-of-kind|--recommended|--language LANG|--voice NAME> [--install-option k=v]... [--dry-run] [--yes]
   update  <engine> [id...] [--all] [--check] [--dry-run]
   remove  <engine> <id...> [--cascade] [--force] [--dry-run] [--yes]
   verify  <engine> [id...]
@@ -1622,19 +1885,26 @@ func (c *pluginCLI) cmdAssetList(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin asset list <engine> [--kind K] [--installed] [--offline] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset list [engine] [--kind K] [--installed] [--compatible] [--recommended] [--language LANG] [--voice NAME] [--query TEXT] [--offline] [--json]")
 		return nil
 	}
-	if len(p.positionals) != 1 {
-		return pluginUsagef("usage: voicego plugin asset list <engine> [--kind K] [--installed]")
+	if len(p.positionals) > 1 {
+		return pluginUsagef("usage: voicego plugin asset list [engine] [--kind K] [--installed] [--compatible] [--recommended] [--language LANG] [--voice NAME] [--query TEXT]")
+	}
+	engine := ""
+	if len(p.positionals) == 1 {
+		engine = p.positionals[0]
 	}
 	m, err := c.manager(p)
 	if err != nil {
 		return err
 	}
 	res, err := pluginmgr.ListAssets(c.ctx, m, pluginmgr.AssetListRequest{
-		Engine: p.positionals[0], Kind: p.str("kind"),
+		Engine: engine, Kind: p.str("kind"),
 		InstalledOnly: p.bool("installed"), Offline: p.bool("offline"),
+		CompatibleOnly: p.bool("compatible"), RecommendedOnly: p.bool("recommended"),
+		Language: p.str("language"), Voice: p.str("voice"), Query: p.str("query"),
+		AllowUnsigned: p.bool("allow-unsigned"),
 	})
 	if err != nil {
 		return err
@@ -1658,7 +1928,7 @@ func (c *pluginCLI) assetSelectionNeedsConfirm(what string, ids []string, dry, y
 	if dry || yes || len(ids) > 0 {
 		return false, nil
 	}
-	if !c.opts.StdinTTY || !c.opts.StdoutTTY {
+	if !c.opts.StdinTTY || !c.opts.StdoutTTY || c.opts.Global.JSON {
 		return false, pluginUsagef("non-interactive asset %s selection requires explicit ids or --yes", what)
 	}
 	return true, nil
@@ -1673,27 +1943,52 @@ func (c *pluginCLI) cmdAssetInstall(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin asset install <engine> <id...|--all|--kind K --all-of-kind> [--install-option k=v]... [--dry-run] [--yes] [--offline] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset install [engine] <id...|--all|--kind K|--kind K --all-of-kind|--recommended|--language LANG|--voice NAME> [--install-option k=v]... [--dry-run] [--yes] [--offline] [--json]")
 		return nil
 	}
-	if len(p.positionals) < 1 {
-		return pluginUsagef("usage: voicego plugin asset install <engine> <id...|--all|--kind K --all-of-kind>")
+	m, err := c.manager(p)
+	if err != nil {
+		return err
 	}
-	engine, ids := p.positionals[0], p.positionals[1:]
 	all := p.bool("all")
 	kind := p.str("kind")
 	allOfKind := p.bool("all-of-kind")
-	if len(ids) > 0 && (all || allOfKind || kind != "") {
-		return pluginUsagef("explicit asset ids cannot be combined with --all, --kind or --all-of-kind")
+	language := p.str("language")
+	voice := p.str("voice")
+	recommended := p.bool("recommended")
+	selectorActive := all || allOfKind || kind != "" || language != "" || voice != "" || recommended
+	positionals := p.positionals
+	if len(positionals) == 0 {
+		return pluginUsagef("asset install requires asset ids, --all, --kind K, --language, --voice, or --recommended")
+	}
+	engine := ""
+	ids := positionals
+	if selectorActive {
+		engine, ids = positionals[0], positionals[1:]
+	} else if len(positionals) > 1 {
+		if names, lerr := pluginmgr.ListLedgerNames(m.Paths); lerr == nil {
+			for _, name := range names {
+				if name == positionals[0] {
+					engine, ids = positionals[0], positionals[1:]
+					break
+				}
+			}
+		}
+	}
+	if len(ids) > 0 && (all || allOfKind || kind != "" || language != "" || voice != "" || recommended) {
+		return pluginUsagef("explicit asset ids cannot be combined with --all, --kind, selectors or --recommended")
 	}
 	if all && (allOfKind || kind != "") {
 		return pluginUsagef("--all cannot be combined with --kind or --all-of-kind")
 	}
-	if allOfKind != (kind != "") {
-		return pluginUsagef("--kind requires --all-of-kind, and --all-of-kind requires --kind")
+	if allOfKind && kind == "" {
+		return pluginUsagef("--all-of-kind requires --kind")
 	}
-	if len(ids) == 0 && !all && !allOfKind {
-		return pluginUsagef("asset install requires asset ids, --all, or --kind K --all-of-kind")
+	if recommended && (all || allOfKind) {
+		return pluginUsagef("recommended selection cannot be combined with --all or --all-of-kind")
+	}
+	if len(ids) == 0 && !all && !allOfKind && kind == "" && language == "" && voice == "" && !recommended {
+		return pluginUsagef("asset install requires asset ids, --all, --kind K, --language, --voice, or --recommended")
 	}
 	opts, oerr := parsePluginInstallOptions(p.strs("install-option"))
 	if oerr != nil {
@@ -1705,12 +2000,9 @@ func (c *pluginCLI) cmdAssetInstall(args []string) error {
 	if cerr != nil {
 		return cerr
 	}
-	m, err := c.manager(p)
-	if err != nil {
-		return err
-	}
 	req := pluginmgr.AssetInstallRequest{
 		Engine: engine, Assets: ids, All: all, AllOfKind: allOfKind, Kind: kind,
+		RecommendedOnly: recommended, Language: language, Voice: voice,
 		InstallOptions: opts, DryRun: dry, Yes: yes || len(ids) > 0,
 		Offline: p.bool("offline"), AllowUnsigned: p.bool("allow-unsigned"),
 		NoReload: p.bool("no-reload"), Force: p.bool("force"),
@@ -1728,8 +2020,12 @@ func (c *pluginCLI) cmdAssetInstall(args []string) error {
 	if perr != nil {
 		return perr
 	}
+	planEngine := plan.Engine
+	if planEngine == "" {
+		planEngine = engine
+	}
 	if !c.opts.Global.JSON {
-		c.printf("Asset install plan for %s\n", engine)
+		c.printf("Asset install plan for %s\n", sanitizeTerminalText(planEngine))
 		c.printf("Host: %s\n", plan.Host.Describe())
 		c.printAssetActions(plan.Assets, true)
 		c.printAssetSeeds(plan.Seeds, plan.SeedsSkipped)
@@ -1912,6 +2208,20 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 	} else {
 		fmt.Fprintln(c.out(), "Installed: no")
 	}
+	available := ""
+	if res.Catalog != nil {
+		if res.Catalog.Selected != nil && res.Catalog.Selected.PluginVersion != "" {
+			available = res.Catalog.Selected.PluginVersion
+		} else if res.Catalog.LatestCompatible != "" {
+			available = res.Catalog.LatestCompatible
+		} else if len(res.Catalog.Versions) > 0 {
+			available = res.Catalog.Versions[0].Version
+		}
+	}
+	if available == "" {
+		available = "none"
+	}
+	c.printf("Available: %s\n", sanitizeTerminalText(available))
 	if res.Managed {
 		fmt.Fprintln(c.out(), "Managed: yes")
 	}
@@ -1959,6 +2269,7 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 		}
 	}
 	if res.Voices != nil && len(res.Voices.Items) > 0 {
+		fmt.Fprintln(c.out(), "Voices:")
 		names := make([]string, 0, len(res.Voices.Items))
 		for _, v := range res.Voices.Items {
 			s := v.Name
@@ -1995,15 +2306,91 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 	if res.Host != nil {
 		c.printf("Host: %s\n", res.Host.Describe())
 	}
+	if !res.CompatibilityKnown {
+		c.printf("Host requirements: unknown\n")
+		c.printf("Compatible: unknown\n")
+	} else if res.HostRequirements != nil || len(res.Unmet) > 0 || res.Compatible {
+		c.printf("Host requirements: %s\n", sanitizeTerminalText(pluginHostReqSummary(res.HostRequirements)))
+		if res.Compatible {
+			c.printf("Compatible: yes\n")
+		} else if reason := pluginRejectionReasons(res.Unmet); reason != "" {
+			c.printf("Compatible: no (unmet: %s)\n", sanitizeTerminalText(reason))
+		} else {
+			c.printf("Compatible: no\n")
+		}
+	}
 	if len(res.Assets) > 0 {
 		fmt.Fprintln(c.out(), "Assets:")
 		for _, av := range res.Assets {
 			c.printAssetView(av, "")
 		}
+	} else if res.AssetCount == 0 && res.Catalog != nil {
+		fmt.Fprintln(c.out(), "Assets: none")
+	}
+	if res.License != "" || res.LicenseURL != "" || res.LicenseClass != "" ||
+		res.SourceURL != "" || res.SourceRevision != "" || res.BuildRecipe != "" || res.Size > 0 {
+		fmt.Fprintln(c.out(), "License & provenance:")
+		if res.License != "" || res.LicenseURL != "" || res.LicenseClass != "" {
+			lic := sanitizeTerminalText(res.License)
+			if res.LicenseURL != "" {
+				if lic != "" {
+					lic += " — "
+				}
+				lic += sanitizeTerminalText(res.LicenseURL)
+			}
+			if res.LicenseClass != "" {
+				if lic != "" {
+					lic += " "
+				}
+				lic += "[" + sanitizeTerminalText(res.LicenseClass) + "]"
+			}
+			c.printf("  License: %s\n", lic)
+		}
+		if res.SourceURL != "" || res.SourceRevision != "" || res.BuildRecipe != "" {
+			src := sanitizeTerminalText(res.SourceURL)
+			if res.SourceRevision != "" {
+				if src != "" {
+					src += " @ "
+				}
+				src += sanitizeTerminalText(res.SourceRevision)
+			}
+			if res.BuildRecipe != "" {
+				if src != "" {
+					src += " (" + sanitizeTerminalText(res.BuildRecipe) + ")"
+				} else {
+					src = sanitizeTerminalText(res.BuildRecipe)
+				}
+			}
+			c.printf("  Source: %s\n", src)
+		}
+		if res.Size > 0 {
+			c.printf("  Size: %s\n", pluginHumanBytes(res.Size))
+		}
 	}
 	if len(res.Licenses) > 0 {
 		for _, lic := range res.Licenses {
 			c.printf("License file: %s\n", lic.Path)
+		}
+	}
+	if len(res.Rejected) > 0 || len(res.Unmet) > 0 {
+		fmt.Fprintln(c.out(), "Rejected artifacts:")
+		printed := map[string]bool{}
+		for _, group := range [][]hostcompat.Rejection{res.Unmet, res.Rejected} {
+			for _, rej := range group {
+				if rej.Selected {
+					continue
+				}
+				reason := "not selected"
+				if len(rej.Unmet) > 0 {
+					reason = strings.Join(rej.Unmet, "; ")
+				}
+				key := rej.Variant + "\x00" + reason
+				if printed[key] {
+					continue
+				}
+				printed[key] = true
+				c.printf("  %s: %s\n", sanitizeTerminalText(rej.Variant), sanitizeTerminalText(reason))
+			}
 		}
 	}
 	if res.Catalog != nil {

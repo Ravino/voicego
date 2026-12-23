@@ -20,6 +20,7 @@ from plugin_catalog_common import (
     PUBLISHER,
     SOURCE_URL,
     CatalogError,
+    validate_host_requirements,
 )
 
 ENGINE_ORDER = ("rhvoice", "piper", "newfon")
@@ -201,14 +202,32 @@ RHVOICE_RUSSIAN_VOICES: list[tuple[str, str]] = [
     ("vsevolod", "Vsevolod"),
     ("yuriy", "Yuriy"),
 ]
-# Per-voice licence metadata verified from the pinned upstream data.  Irina is
-# the documented CC-BY-NC-ND-4.0 example; every unverified entry stays unknown
-# and may be filled from pinned source/package metadata by the data recipe.
+# Per-voice licence metadata verified from the pinned RHVoice 1.18.5 data
+# submodule README/license files.  Unverified entries stay unknown.
+_CC_BY_NC_ND_4 = {
+    "license": "CC-BY-NC-ND-4.0",
+    "license_class": "nonfree",
+    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+}
 RHVOICE_VOICE_LICENSES: dict[str, dict[str, str]] = {
-    "irina": {
-        "license": "CC-BY-NC-ND-4.0",
-        "license_class": "nonfree",
-        "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    "irina": dict(_CC_BY_NC_ND_4),
+    "aleksandr-hq": {
+        "license": "CC-BY-SA-4.0",
+        "license_class": "free",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    },
+    "elena": {
+        "license": "GPL-3.0-only",
+        "license_class": "free",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+    },
+    **{
+        slug: dict(_CC_BY_NC_ND_4)
+        for slug in (
+            "arina", "artemiy", "evgeniy-rus", "mikhail", "pavel", "tatiana",
+            "timofey", "umka", "victoria", "vitaliy", "vitaliy-ng",
+            "vsevolod", "yuriy",
+        )
     },
 }
 RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
@@ -216,12 +235,60 @@ RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
     "license_class": "unknown",
     "license_url": RHVOICE_SOURCE_URL,
 }
-ESPEAK_SOURCE_URL = "https://tracker.debian.org/pkg/espeak"
-ESPEAK_SOURCE_REVISION = "1.48.04"
+ESPEAK_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/"
+ESPEAK_SOURCE_REVISION = "1.48.04+dfsg-9"
 ESPEAK_DATA_BUILD_RECIPE = "espeak-classic-data-build-v1"
+ESPEAK_NATIVE_BUILD_RECIPE = "espeak-native-source-build-v1"
 ESPEAK_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
 ESPEAK_ASSET_VERSION = "1.0.0"
 ESPEAK_DATA_ASSET_ID = "espeak-data"
+RHVOICE_SOURCE_PINNED_URL = (
+    "https://github.com/RHVoice/RHVoice/archive/"
+    "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
+)
+RHVOICE_SOURCE_COMMIT = "6929324d2f0486dc889aebe4e0a630d9ea30b143"
+PIPER_SOURCE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.2"
+PIPER_SOURCE_REVISION = "v1.13.2"
+PIPER_NATIVE_BUILD_RECIPE = "piper-source-build-v1"
+NEWFON_SOURCE_URL = "https://github.com/nikkov199525/newfon"
+NEWFON_SOURCE_REVISION = "d3e37c282ae8ce87e7008db9d74a4a252faa19a3"
+NEWFON_NATIVE_BUILD_RECIPE = "newfon-source-build-v1"
+# Display-only per-engine license and provenance metadata.  Each value comes
+# from the license/provenance files actually present in the built artifact.
+ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
+    "rhvoice": {
+        "license": "GPL-2.0-only",
+        "license_url": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+        "license_class": "free",
+        "source_url": RHVOICE_SOURCE_PINNED_URL,
+        "source_revision": RHVOICE_SOURCE_COMMIT,
+        "build_recipe": RHVOICE_NATIVE_BUILD_RECIPE,
+    },
+    "espeak": {
+        "license": "GPL-3.0-or-later",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "license_class": "free",
+        "source_url": ESPEAK_SOURCE_URL,
+        "source_revision": ESPEAK_SOURCE_REVISION,
+        "build_recipe": ESPEAK_NATIVE_BUILD_RECIPE,
+    },
+    "piper": {
+        "license": "Apache-2.0 AND MIT",
+        "license_url": "https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.2/LICENSE",
+        "license_class": "free",
+        "source_url": PIPER_SOURCE_URL,
+        "source_revision": PIPER_SOURCE_REVISION,
+        "build_recipe": PIPER_NATIVE_BUILD_RECIPE,
+    },
+    "newfon": {
+        "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8",
+        "license_url": NEWFON_SOURCE_URL,
+        "license_class": "free",
+        "source_url": NEWFON_SOURCE_URL,
+        "source_revision": NEWFON_SOURCE_REVISION,
+        "build_recipe": NEWFON_NATIVE_BUILD_RECIPE,
+    },
+}
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -612,18 +679,9 @@ def _bundled_library(req_id: str, soname: str, rel: str) -> dict[str, Any]:
 
 REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "rhvoice": [
-        {"entry": {
-            "id": "rhvoice_library",
-            "kind": "library",
-            "soname": RHVOICE_LIBRARY_SONAME,
-            "provided_by": ["system"],
-            "system_packages": {
-                "debian": "librhvoice5",
-                "arch": "rhvoice",
-                "fedora": "RHVoice",
-            },
-            "optional": False,
-        }},
+        {"entry": _bundled_library(
+            "rhvoice_library", RHVOICE_LIBRARY_SONAME, f"lib/{RHVOICE_LIBRARY_SONAME}"
+        )},
         {"entry": {
             "id": "rhvoice_data",
             "kind": "voice_data",
@@ -671,18 +729,9 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         }},
     ],
     "espeak": [
-        {"entry": {
-            "id": "libespeak",
-            "kind": "library",
-            "soname": "libespeak.so.1",
-            "provided_by": ["system"],
-            "system_packages": {
-                "debian": "libespeak1",
-                "arch": "espeak",
-                "fedora": "espeak",
-            },
-            "optional": False,
-        }},
+        {"entry": _bundled_library(
+            "libespeak", "libespeak.so.1", "lib/libespeak.so.1"
+        )},
         {"entry": {
             "id": "espeak_data",
             "kind": "voice_data",
@@ -918,7 +967,7 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
                     "additionalProperties": False,
                     "properties": {
                         "variant": {"type": "string", "enum_source": "artifacts.variant"},
-                        "initial_default": {"type": "bool", "default": False},
+                        "initial_default": {"type": "bool", "default": True},
                     },
                 },
                 "seeds": [
@@ -1127,9 +1176,22 @@ def plugin_assets(
     return result
 
 
-def manifest_metadata(engine: str, plugin_version: str, revision: str, files: dict[str, Any]) -> dict[str, Any]:
+def manifest_metadata(
+    engine: str,
+    plugin_version: str,
+    revision: str,
+    files: dict[str, Any],
+    *,
+    host_requirements: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     if engine not in ENGINE_META:
         raise KeyError(f"no manifest metadata for engine {engine!r}")
+    if host_requirements is not None:
+        validate_host_requirements(host_requirements, f"manifest {engine}")
+        if host_requirements.get("os") == "any" or host_requirements.get("arch") == "any":
+            raise CatalogError(
+                f"manifest {engine} host_requirements must describe a native bundle"
+            )
     meta = ENGINE_META[engine]
     template = f"{engine}.example.toml"
     schema_version = MANIFEST_SCHEMA_VERSIONS[engine]
@@ -1192,6 +1254,7 @@ def catalog_version(engine: str, plugin_version: str, manifest: dict[str, Any], 
         "min_voicego": manifest["compatibility"]["min_voicego"],
         "assets": [asset],
     }
+    version.update(_copy_json(ENGINE_VERSION_PROVENANCE[engine]))
     if manifest.get("voices") is not None:
         version["voices"] = _copy_json(manifest["voices"])
     if runtime_schema is not None:

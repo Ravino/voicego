@@ -162,7 +162,11 @@ func probe(opts Options, injected bool) (*HostProfile, error) {
 	}
 	root := opts.Root
 	if injected && root == "" {
-		root = "."
+		// An empty Root means the production filesystem root "/", not the
+		// process working directory. Using "." here would reject stock
+		// absolute symlinks (for example /lib/.../libc.so.6 ->
+		// /usr/lib/...) in the probe-root containment check.
+		root = string(filepath.Separator)
 	}
 	multi := "x86_64-linux-gnu"
 	if goarch == "arm64" {
@@ -288,7 +292,7 @@ func probeLibcCandidates(root string, paths []string, arch string) (libcInfo, []
 	var issues []string
 	for _, cand := range paths {
 		path := resolveRooted(root, cand)
-		info, err := ProbeLibcFile(path, arch)
+		info, err := probeLibcCandidate(path, root, arch)
 		if err == nil {
 			return info, nil
 		}
@@ -297,6 +301,17 @@ func probeLibcCandidates(root string, paths []string, arch string) (libcInfo, []
 		}
 	}
 	return libcInfo{}, issues
+}
+
+// probeLibcCandidate resolves a trusted system candidate path (stock
+// Debian/Ubuntu ship libc.so.6 as a relative symlink) before opening the
+// final regular file with O_NOFOLLOW and reading from that descriptor.
+func probeLibcCandidate(path, root, goarch string) (libcInfo, error) {
+	resolved, err := resolveTrustedCandidate(path, root)
+	if err != nil {
+		return libcInfo{}, err
+	}
+	return probeLibcFileResolved(path, resolved, goarch)
 }
 
 func probeGLIBCXXCandidates(root string, paths []string, arch string) (string, []string) {
@@ -350,14 +365,29 @@ func resolveTrustedCandidate(path, root string) (string, error) {
 }
 
 // ProbeLibcFile parses one libc.so.6 candidate and validates its ELF machine.
-// A glibc banner is preferred; maximum GLIBC_2.N version definitions are the
-// fallback. Musl files are identified by their path if no glibc markers exist.
+// Symlinks are rejected; system candidate probing resolves trusted distribution
+// symlinks separately. A glibc banner is preferred; maximum GLIBC_2.N version
+// definitions are the fallback. Musl files are identified by their path if no
+// glibc markers exist.
 func ProbeLibcFile(path, goarch string) (libcInfo, error) {
 	data, f, err := openELF(path, goarch)
 	if err != nil {
 		return libcInfo{}, err
 	}
 	defer f.Close()
+	return parseLibcELF(data, f, path)
+}
+
+func probeLibcFileResolved(originalPath, resolvedPath, goarch string) (libcInfo, error) {
+	data, f, err := openELFResolved(resolvedPath, goarch)
+	if err != nil {
+		return libcInfo{}, err
+	}
+	defer f.Close()
+	return parseLibcELF(data, f, originalPath)
+}
+
+func parseLibcELF(data []byte, f *elf.File, path string) (libcInfo, error) {
 	if banner := glibcBannerVersion(data); banner != "" {
 		return libcInfo{Type: "glibc", Version: banner}, nil
 	}

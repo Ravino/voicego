@@ -29,6 +29,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import native_bundle_common as native  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Pins (single source of truth for build.py and its tests)
@@ -70,7 +76,7 @@ RULEX_DB = "rulex.db"
 EXAMPLE_CONFIG = "newfon.example.toml"
 MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
-PLUGIN_VERSION_FALLBACK = "0.3.0"
+PLUGIN_VERSION_FALLBACK = "0.4.0"
 LOCALE_NAME = "ru_RU.KOI8-R"
 LOCALE_CHARSET_NAME = "ru_RU.koi8r"  # what upstream lexholder.c asks glibc for
 EXPECTED_CHARMAP = "KOI8-R"
@@ -117,7 +123,7 @@ REQUIRED_BUNDLE_FILES = (
 )
 
 _ALLOWED_NEEDED_RE = re.compile(
-    r"^(?:librulexdb-newfon\.so\.2|lib(?:c|m|pthread|dl|rt|gcc_s)\.so(?:\.[0-9]+)*)$"
+    r"^(?:librulexdb-newfon\.so\.2|lib(?:c|m|pthread|dl|rt|resolv|gcc_s)\.so(?:\.[0-9]+)*)$"
 )
 _FORBIDDEN_NEEDED_RE = re.compile(
     r"libespeak|libespeak-ng|librhvoice|sherpa|onnxruntime"
@@ -1314,6 +1320,8 @@ def _compile_rulex_library(
         "-pthread",
         *prefix_flags,
         "-Wl,-soname," + RULEX_LIB,
+        "-Wl,--enable-new-dtags",
+        "-Wl,-rpath,$ORIGIN",
         "-I",
         "external/rulex/src",
         "-I",
@@ -1468,7 +1476,8 @@ def _go_env(
     go_env["CGO_CFLAGS"] = " ".join(cflags)
 
     ldflags = [
-        "-Wl,-rpath,$ORIGIN",
+        "-Wl,--enable-new-dtags",
+        "-Wl,-rpath,$ORIGIN/lib:$ORIGIN",
         "-lnewfon_core",
         "-l:" + RULEX_LIB,
         "-lm",
@@ -2604,8 +2613,22 @@ def build(
                 env=env,
                 example_config=example_config,
             )
+            # Audit the assembled tree before publishing so a violation leaves
+            # no bundle and no sidecar behind.
+            report, host_requirements = native.audit_bundle_or_raise(
+                final_stage,
+                "newfon",
+                readelf=tools.readelf_path,
+                ldd=tools.ldd_path,
+            )
             finalize_bundle(final_stage, out_path)
             final_stage = None
+            native.write_audit_sidecars(
+                report,
+                host_requirements,
+                sidecar_path=out_path.parent / native.sidecar_name("newfon"),
+                report_path=out_path.parent / native.report_name("newfon"),
+            )
             return out_path
     except BuildError:
         if final_stage is not None and final_stage.exists():

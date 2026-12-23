@@ -1,0 +1,9 @@
+# Parameterized plugin smoke-test image: the distro under test is the base image.
+# Build with --build-arg BASE_IMAGE=<repo>@sha256:<digest> from smoke-images.lock.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+# No package installation or network access is needed: the smoke scripts only
+# use POSIX/coreutils tools present in the base image and mounted static helpers.
+ENV LC_ALL=C
+WORKDIR /work

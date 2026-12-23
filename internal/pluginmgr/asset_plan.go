@@ -25,6 +25,7 @@ import (
 type assetEnv struct {
 	m                 *Manager
 	engine            string
+	pluginDir         string
 	manifest          *Manifest
 	pluginVersion     string
 	template          []byte
@@ -40,6 +41,11 @@ type assetEnv struct {
 	assetLedger       *AssetLedger
 	assetLedgerExists bool
 	trust             AssetTrustProof
+	// deferOptionValidation marks a dry-run preview where the bundle
+	// manifest could not be obtained, so install option schemas and seeds
+	// are unknown. The preview warns and defers validation instead of
+	// failing on options that cannot be checked.
+	deferOptionValidation bool
 }
 
 func (m *Manager) hostProfile() (hostcompat.HostProfile, error) {
@@ -106,7 +112,12 @@ func newAssetEnvStandalone(ctx context.Context, m *Manager, engine string, offli
 	if err != nil {
 		return nil, wrapErr(configedit.ExitOperational, "asset", err, "read installed config template for %s", engine)
 	}
-	return buildAssetEnv(ctx, m, engine, manifest, manifest.PluginVersion, template, offline, allowUnsigned)
+	env, err := buildAssetEnv(ctx, m, engine, manifest, manifest.PluginVersion, template, offline, allowUnsigned)
+	if err != nil {
+		return nil, err
+	}
+	env.pluginDir = activeDir
+	return env, nil
 }
 
 func buildAssetEnv(ctx context.Context, m *Manager, engine string, manifest *Manifest, pluginVersion string, template []byte, offline, allowUnsigned bool) (*assetEnv, error) {
@@ -444,40 +455,89 @@ func optionStringValue(opts map[string]any, key string) string {
 	return ""
 }
 
+func assetVariantPriority(variant string) int {
+	switch variant {
+	case "bundled":
+		return 0
+	case "distro":
+		return 1
+	case "native":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func sortCatalogArtifacts(artifacts []CatalogArtifact) []CatalogArtifact {
+	out := append([]CatalogArtifact(nil), artifacts...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if pa, pb := assetVariantPriority(a.Variant), assetVariantPriority(b.Variant); pa != pb {
+			return pa < pb
+		}
+		if a.Variant != b.Variant {
+			return a.Variant < b.Variant
+		}
+		if a.OS != b.OS {
+			return a.OS < b.OS
+		}
+		if a.Arch != b.Arch {
+			return a.Arch < b.Arch
+		}
+		return a.URL < b.URL
+	})
+	return out
+}
+
 func (env *assetEnv) selectArtifact(desc CatalogAssetDescriptor, opts map[string]any) (CatalogArtifact, *hostcompat.Selection, *CatalogArtifact, error) {
 	if len(desc.Artifacts) == 0 {
 		return CatalogArtifact{}, nil, nil, validationf("asset %s has no artifacts", desc.ID)
 	}
-	candidates := make([]hostcompat.ArtifactCandidate, 0, len(desc.Artifacts))
-	for i, a := range desc.Artifacts {
+	ordered := sortCatalogArtifacts(desc.Artifacts)
+	candidates := make([]hostcompat.ArtifactCandidate, 0, len(ordered))
+	for i, a := range ordered {
 		candidates = append(candidates, hostcompat.ArtifactCandidate{
 			Variant: a.Variant, HostRequirements: a.HostRequirements, Order: i + 1,
 		})
 	}
 	if want := optionStringValue(opts, "variant"); want != "" {
-		for i := range desc.Artifacts {
-			if desc.Artifacts[i].Variant != want {
+		for i := range ordered {
+			if ordered[i].Variant != want {
 				continue
 			}
-			sel := &hostcompat.Selection{}
-			if unmet := hostcompat.UnmetConstraints(env.host, desc.Artifacts[i].HostRequirements); len(unmet) > 0 {
-				for j, a := range desc.Artifacts {
+			if verr := hostcompat.ValidateHostRequirements(ordered[i].HostRequirements); verr != nil {
+				return CatalogArtifact{}, nil, nil, validationf("asset %s artifact %s invalid host_requirements: %v", desc.ID, ordered[i].Variant, verr)
+			}
+			sel := &hostcompat.Selection{Host: env.host}
+			if unmet := hostcompat.UnmetConstraints(env.host, ordered[i].HostRequirements); len(unmet) > 0 {
+				for j, a := range ordered {
 					var u []string
 					if a.Variant == want {
 						u = unmet
+					} else {
+						u = []string{"not selected (variant override " + want + ")"}
 					}
 					sel.Rejected = append(sel.Rejected, hostcompat.Rejection{Variant: a.Variant, Order: j + 1, Unmet: u})
 				}
-				return CatalogArtifact{}, nil, nil, &hostcompat.SelectionError{AssetID: desc.ID, Host: env.host, Rejected: sel.Rejected}
+				sel.Rejected = append([]hostcompat.Rejection(nil), sel.Rejected...)
+				return CatalogArtifact{}, sel, nil, &hostcompat.SelectionError{AssetID: desc.ID, Host: env.host, Rejected: sel.Rejected}
 			}
 			c := candidates[i]
 			sel.Chosen = &c
 			sel.ChosenID = want
-			for j, a := range desc.Artifacts {
-				sel.Rejected = append(sel.Rejected, hostcompat.Rejection{Variant: a.Variant, Order: j + 1, Selected: a.Variant == want})
+			for j, a := range ordered {
+				if a.Variant == want {
+					sel.Rejected = append(sel.Rejected, hostcompat.Rejection{Variant: a.Variant, Order: j + 1, Selected: true})
+				} else {
+					sel.Rejected = append(sel.Rejected, hostcompat.Rejection{
+						Variant: a.Variant, Order: j + 1,
+						Unmet: []string{"not selected (variant override " + want + ")"},
+					})
+				}
 			}
 			sel.Rejected = append([]hostcompat.Rejection(nil), sel.Rejected...)
-			return desc.Artifacts[i], sel, &desc.Artifacts[i], nil
+			chosen := ordered[i]
+			return chosen, sel, &chosen, nil
 		}
 		return CatalogArtifact{}, nil, nil, validationf("asset %s has no artifact variant %q", desc.ID, want)
 	}
@@ -485,14 +545,17 @@ func (env *assetEnv) selectArtifact(desc CatalogAssetDescriptor, opts map[string
 	if err != nil {
 		var se *hostcompat.SelectionError
 		if errors.As(err, &se) {
-			return CatalogArtifact{}, nil, nil, se
+			if sel != nil {
+				se.Rejected = append([]hostcompat.Rejection(nil), sel.Rejected...)
+			}
+			return CatalogArtifact{}, sel, nil, se
 		}
-		return CatalogArtifact{}, nil, nil, validationf("select artifact for %s: %v", desc.ID, err)
+		return CatalogArtifact{}, sel, nil, validationf("select artifact for %s: %v", desc.ID, err)
 	}
 	if sel == nil || sel.Chosen == nil {
-		return CatalogArtifact{}, nil, nil, validationf("select artifact for %s: no compatible artifact", desc.ID)
+		return CatalogArtifact{}, sel, nil, validationf("select artifact for %s: no compatible artifact", desc.ID)
 	}
-	chosen := desc.Artifacts[sel.Chosen.Order-1]
+	chosen := ordered[sel.Chosen.Order-1]
 	return chosen, sel, &chosen, nil
 }
 
@@ -673,6 +736,7 @@ func artifactView(a CatalogArtifact) *AssetArtifactView {
 	return &AssetArtifactView{
 		Variant: a.Variant, OS: a.OS, Arch: a.Arch, URL: a.URL,
 		SHA256: a.SHA256, Size: a.Size, Format: a.Format,
+		HostRequirements: cloneHostRequirements(&a.HostRequirements),
 	}
 }
 
@@ -694,53 +758,62 @@ func catalogAssetFromArtifact(a CatalogArtifact) CatalogAsset {
 	return CatalogAsset{
 		Variant: a.Variant, OS: a.OS, Arch: a.Arch, URL: a.URL,
 		SHA256: a.SHA256, Size: a.Size, Format: a.Format,
+		HostRequirements: cloneHostRequirements(&a.HostRequirements),
 	}
 }
 
 // assetViewForDescriptor builds a list/info view without side effects.
 func (env *assetEnv) assetViewForDescriptor(desc CatalogAssetDescriptor) AssetView {
-	v := AssetView{
-		ID: desc.ID, Kind: desc.Kind, DisplayName: desc.DisplayName,
-		AssetVersion: desc.AssetVersion, PluginVersion: desc.RequiresPlugin,
-		Recommended: desc.Recommended, Description: desc.Description,
-		Language: desc.Language, Voice: desc.Voice, Tags: append([]string(nil), desc.Tags...),
-		License: desc.License, LicenseURL: desc.LicenseURL, LicenseClass: desc.LicenseClass,
-		SourceURL: desc.SourceURL, SourceRevision: desc.SourceRevision, BuildRecipe: desc.BuildRecipe,
-		Requires:    append([]string(nil), desc.Requires...),
-		Conflicts:   append([]string(nil), desc.Conflicts...),
-		Replaces:    append([]string(nil), desc.Replaces...),
-		InstallPath: desc.InstallPath,
+	v := baseDescriptorView(desc)
+	opts := map[string]any{}
+	var entry *AssetLedgerEntry
+	if env.assetLedger != nil {
+		entry = env.assetLedger.Assets[desc.ID]
+		if entry != nil && len(entry.InstallOptions) > 0 {
+			opts = cloneAnyMap(entry.InstallOptions)
+			if opts == nil {
+				opts = map[string]any{}
+			}
+		}
 	}
 	k, kerr := env.kind(desc)
+	if kerr == nil && len(opts) == 0 {
+		if resolved, oerr := resolveInstallOptions(k, desc, nil); oerr == nil {
+			opts = resolved
+		}
+	}
+	var st assetDirState
 	if kerr != nil {
 		v.State = AssetStateConflict
 		v.Message = kerr.Error()
-		return v
+	} else {
+		v.BindingRoot = k.Binding.Root
+		v.RuntimeKey = k.Binding.RuntimeKey
+		if root, _, rerr := env.assetRoot(k); rerr != nil {
+			v.State = AssetStateConflict
+			v.Message = rerr.Error()
+		} else if target, terr := AssetInstallTarget(root, desc.InstallPath); terr != nil {
+			v.State = AssetStateConflict
+			v.Message = terr.Error()
+		} else {
+			v.Destination = target
+			var ierr error
+			st, ierr = inspectAssetDirState(target, env.assetLedger, env.engine, desc.InstallPath)
+			if ierr != nil {
+				v.State = AssetStateConflict
+				v.Message = ierr.Error()
+			} else {
+				v.State = assetDirStateStatus(st)
+			}
+		}
 	}
-	v.BindingRoot = k.Binding.Root
-	v.RuntimeKey = k.Binding.RuntimeKey
-	root, _, rerr := env.assetRoot(k)
-	if rerr != nil {
-		v.State = AssetStateConflict
-		v.Message = rerr.Error()
-		return v
+	art, compatible, aerr := applyDescriptorCompatibility(env, &v, desc, opts)
+	if compatible {
+		applyCacheState(env.m, &v, art)
+	} else if aerr != nil && v.Message == "" {
+		v.Message = aerr.Error()
 	}
-	target, terr := AssetInstallTarget(root, desc.InstallPath)
-	if terr != nil {
-		v.State = AssetStateConflict
-		v.Message = terr.Error()
-		return v
-	}
-	v.Destination = target
-	st, ierr := inspectAssetDirState(target, env.assetLedger, env.engine, desc.InstallPath)
-	if ierr != nil {
-		v.State = AssetStateConflict
-		v.Message = ierr.Error()
-		return v
-	}
-	v.State = assetDirStateStatus(st)
-	v.Size = 0
-	if entry, ok := env.assetLedger.Assets[desc.ID]; ok && entry != nil {
+	if entry != nil {
 		v.Installed = st.Managed
 		if st.Exists && st.Valid {
 			v.State = AssetStateInstalled
@@ -749,10 +822,12 @@ func (env *assetEnv) assetViewForDescriptor(desc CatalogAssetDescriptor) AssetVi
 			v.AssetVersion = entry.AssetVersion
 		}
 		v.Path = entry.Path
-		v.Size = entry.Artifact.Size
-		v.Variant = entry.Artifact.Variant
-		if entry.Artifact.Format != "" {
-			v.Format = entry.Artifact.Format
+		if !compatible {
+			v.Size = entry.Artifact.Size
+			v.Variant = entry.Artifact.Variant
+			if entry.Artifact.Format != "" {
+				v.Format = entry.Artifact.Format
+			}
 		}
 	}
 	if v.Installed {
@@ -765,56 +840,25 @@ func (env *assetEnv) assetViewForDescriptor(desc CatalogAssetDescriptor) AssetVi
 		} else if !st.Exists {
 			v.State = AssetStateMissing
 		}
+	} else if !compatible && v.State != AssetStateConflict {
+		v.State = AssetStateConflict
 	}
-	// Choose artifact using default options for display, unless an installed
-	// entry records explicit options.
-	opts := map[string]any{}
-	if entry, ok := env.assetLedger.Assets[desc.ID]; ok && entry != nil && len(entry.InstallOptions) > 0 {
-		opts = cloneAnyMap(entry.InstallOptions)
-	} else if resolved, oerr := resolveInstallOptions(k, desc, nil); oerr == nil {
-		opts = resolved
-	}
-	art, sel, _, aerr := env.selectArtifact(desc, opts)
-	if aerr != nil {
-		var se *hostcompat.SelectionError
-		if errors.As(aerr, &se) {
-			v.Rejected = se.Rejected
-			v.Message = se.Error()
-			if !v.Installed {
-				v.State = AssetStateConflict
-			}
-		} else {
-			v.Message = aerr.Error()
-			if !v.Installed {
-				v.State = AssetStateConflict
-			}
-		}
-	} else {
-		v.Chosen = artifactView(art)
-		v.Rejected = sel.Rejected
-		v.Size = art.Size
-		v.Variant = art.Variant
-		v.Format = art.Format
-		cs, _, cerr := cacheStateFor(env.m, art)
-		if cerr == nil && cs != "" {
-			v.CacheState = cs
-			v.Cached = cs == AssetStateCached
-		}
-		if !v.Installed {
-			if v.State == "" || v.State == AssetStateAvailable {
-				if v.Cached {
-					v.State = AssetStateCached
-				} else {
-					v.State = AssetStateAvailable
-				}
+	if compatible && !v.Installed {
+		if v.State == "" || v.State == AssetStateAvailable {
+			if v.Cached {
+				v.State = AssetStateCached
+			} else {
+				v.State = AssetStateAvailable
 			}
 		}
 	}
 	v.InstallOptions = opts
-	seeds := env.evaluateSeeds(desc, k, opts, false)
-	pending, skipped := splitSeedViews(seeds)
-	v.Seeds = pending
-	v.SeedsSkipped = skipped
+	if kerr == nil {
+		seeds := env.evaluateSeeds(desc, k, opts, false)
+		pending, skipped := splitSeedViews(seeds)
+		v.Seeds = pending
+		v.SeedsSkipped = skipped
+	}
 	if st.Reason != "" && (st.Modified || st.Conflict) {
 		v.Warnings = append(v.Warnings, st.Reason)
 	}

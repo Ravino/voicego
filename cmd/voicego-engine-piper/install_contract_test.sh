@@ -79,7 +79,11 @@ fail_test() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_eq() { local got=$1 want=$2 label=${3:-equality}; [[ $got == "$want" ]] || fail_test "$label: got [$got], want [$want]"; }
 assert_contains() { local hay=$1 needle=$2 label=${3:-contains}; [[ $hay == *"$needle"* ]] || fail_test "$label: output does not contain [$needle]"; }
 assert_not_contains() { local hay=$1 needle=$2 label=${3:-not-contains}; [[ $hay != *"$needle"* ]] || fail_test "$label: output unexpectedly contains [$needle]"; }
-assert_file() { [[ -f $1 ]] || fail_test "expected regular file: $1"; }
+assert_file() { [[ -f $1 && ! -L $1 ]] || fail_test "expected regular file: $1"; }
+assert_symlink() {
+  [[ -L $1 ]] || fail_test "expected symlink: $1"
+  [[ $(readlink -- "$1") == "$2" ]] || fail_test "symlink $1 points to [$(readlink -- "$1")], want [$2]"
+}
 assert_dir() { [[ -d $1 ]] || fail_test "expected directory: $1"; }
 assert_not_exists() { [[ ! -e $1 && ! -L $1 ]] || fail_test "expected absent: $1"; }
 assert_mode() { local got; got=$(stat -c '%a' -- "$1"); assert_eq "$got" "$2" "mode of $1"; }
@@ -218,6 +222,20 @@ EOF
   chmod 0755 -- "$CASE_DIR/bin/$tool"
 }
 
+allow_real_git() {
+  # The real bundle builder records source.revision via a read-only local
+  # `git rev-parse` when present; replace the forbidden-tool spy only in
+  # tests that exercise build_bundle.py.
+  local real_git
+  real_git=$(PATH=/usr/bin:/bin command -v git 2>/dev/null || true)
+  [[ -n $real_git ]] || fail_test "real git is required for actual source build metadata"
+  cat > "$CASE_DIR/bin/git" <<EOF
+#!/bin/sh
+exec "$real_git" "\$@"
+EOF
+  chmod 0755 -- "$CASE_DIR/bin/git"
+}
+
 write_seed() {
   local file=$1
   cat > "$file" <<'EOF'
@@ -247,21 +265,33 @@ for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
     for name in sorted(filenames):
         p = Path(dirpath) / name
         rel = p.relative_to(root).as_posix()
-        if rel == "manifest.json":
+        if rel in ("plugin.json", "plugin.json.sig"):
             continue
         if p.is_symlink() or not p.is_file():
             continue
         digest = hashlib.sha256(p.read_bytes()).hexdigest()
         files[rel] = {
             "sha256": digest,
+            "size": p.stat().st_size,
             "mode": f"{stat.S_IMODE(p.stat().st_mode):04o}",
         }
 manifest = {
-    "schema_version": 1,
+    "schema_version": 2,
     "engine": engine,
+    "plugin_version": "1.1.0",
+    "display_name": "Piper (sherpa-onnx)",
+    "description": "Contract-test fixture piper bundle.",
+    "source": {"url": "https://example.invalid/voicego"},
+    "engine_defaults": {"load": "eager", "config_template": "piper.example.toml"},
+    "compatibility": {
+        "engine_protocol": {"major": 1, "min_minor": 0},
+        "min_voicego": "2.8.0",
+    },
     "files": dict(sorted(files.items())),
+    "runtime_config": {"additional_keys": False, "fields": []},
+    "assets": {"contract_version": 1, "kinds": {}},
 }
-path = root / "manifest.json"
+path = root / "plugin.json"
 path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 os.chmod(path, 0o644)
 PY
@@ -518,8 +548,9 @@ test_home_validation_and_xdg_fallback() {
   assert_contains "$LAST_ERR" "ignoring non-absolute or root XDG_CONFIG_HOME" "XDG config warning"
   assert_contains "$LAST_ERR" "ignoring non-absolute or root XDG_DATA_HOME" "XDG data warning"
   assert_file "$HOME/.config/voicego/engines/piper.toml"
-  assert_file "$HOME/.local/share/voicego/plugins/$PLUGIN"
-  assert_file "$HOME/.local/share/voicego/plugins/lib/libsherpa-onnx-c-api.so"
+  assert_file "$HOME/.local/share/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$HOME/.local/share/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
+  assert_file "$HOME/.local/share/voicego/plugins/piper/lib/libsherpa-onnx-c-api.so"
   assert_no_forbidden
 }
 
@@ -545,39 +576,45 @@ test_bundle_verification_matrix() {
     chmod -R u+w -- "$bad"
   }
 
-  copy_bad missing_manifest; rm -f "$bad/manifest.json"; check_bad missing_manifest "missing manifest.json"
-  copy_bad short_manifest; printf '{}' > "$bad/manifest.json"; chmod 0644 "$bad/manifest.json"; check_bad short_manifest "too short"
-  copy_bad invalid_json; printf '{"schema_version": oops}\n' > "$bad/manifest.json"; chmod 0644 "$bad/manifest.json"; check_bad invalid_json "invalid manifest.json"
-  copy_bad manifest_mode; chmod 0600 "$bad/manifest.json"; check_bad manifest_mode "manifest.json mode must be 0644"
-  copy_bad schema; manifest_python "$bad/manifest.json" 'doc["schema_version"] = 2'; check_bad schema "unexpected manifest schema_version"
-  copy_bad engine; manifest_python "$bad/manifest.json" 'doc["engine"] = "rhvoice"'; check_bad engine "manifest engine is not piper"
-  copy_bad files_type; manifest_python "$bad/manifest.json" 'doc["files"] = []'; check_bad files_type "files mapping"
-  copy_bad traversal; manifest_python "$bad/manifest.json" 'doc["files"]["../escape"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad traversal "unsafe path in manifest"
-  copy_bad absolute; manifest_python "$bad/manifest.json" 'doc["files"]["/tmp/escape"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad absolute "unsafe path in manifest"
-  copy_bad self; manifest_python "$bad/manifest.json" 'doc["files"]["manifest.json"] = {"sha256": "0"*64, "mode": "0644"}'; check_bad self "must not list itself"
-  copy_bad bad_sha; manifest_python "$bad/manifest.json" 'doc["files"]["piper.example.toml"]["sha256"] = "0"*64'; check_bad bad_sha "sha256 mismatch"
-  copy_bad bad_mode; manifest_python "$bad/manifest.json" 'doc["files"]["piper.example.toml"]["mode"] = "0600"'; check_bad bad_mode "mode mismatch"
-  copy_bad bad_digest_format; manifest_python "$bad/manifest.json" 'doc["files"]["piper.example.toml"]["sha256"] = "XYZ"'; check_bad bad_digest_format "invalid sha256"
-  copy_bad missing_mode; manifest_python "$bad/manifest.json" 'del doc["files"]["piper.example.toml"]["mode"]'; check_bad missing_mode "missing mode"
+  copy_bad missing_manifest; rm -f "$bad/plugin.json"; check_bad missing_manifest "missing plugin.json"
+  copy_bad short_manifest; printf '{}' > "$bad/plugin.json"; chmod 0644 "$bad/plugin.json"; check_bad short_manifest "too short"
+  copy_bad invalid_json; printf '{"schema_version": oops}\n' > "$bad/plugin.json"; chmod 0644 "$bad/plugin.json"; check_bad invalid_json "invalid plugin.json"
+  copy_bad manifest_mode; chmod 0600 "$bad/plugin.json"; check_bad manifest_mode "plugin.json mode must be 0644"
+  copy_bad schema; manifest_python "$bad/plugin.json" 'doc["schema_version"] = 1'; check_bad schema "unexpected manifest schema_version"
+  copy_bad engine; manifest_python "$bad/plugin.json" 'doc["engine"] = "rhvoice"'; check_bad engine "manifest engine is not piper"
+  copy_bad files_type; manifest_python "$bad/plugin.json" 'doc["files"] = []'; check_bad files_type "files mapping"
+  copy_bad traversal; manifest_python "$bad/plugin.json" 'doc["files"]["../escape"] = {"sha256": "0"*64, "size": 0, "mode": "0644"}'; check_bad traversal "unsafe path in manifest"
+  copy_bad absolute; manifest_python "$bad/plugin.json" 'doc["files"]["/tmp/escape"] = {"sha256": "0"*64, "size": 0, "mode": "0644"}'; check_bad absolute "unsafe path in manifest"
+  copy_bad self; manifest_python "$bad/plugin.json" 'doc["files"]["plugin.json"] = {"sha256": "0"*64, "size": 0, "mode": "0644"}'; check_bad self "must not list itself"
+  copy_bad listed_signature; manifest_python "$bad/plugin.json" 'doc["files"]["plugin.json.sig"] = {"sha256": "0"*64, "size": 1, "mode": "0644"}'; check_bad listed_signature "plugin.json.sig must not be listed"
+  copy_bad bad_sha; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["sha256"] = "0"*64'; check_bad bad_sha "sha256 mismatch"
+  copy_bad bad_mode; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["mode"] = "0755"'; check_bad bad_mode "mode mismatch"
+  copy_bad unsupported_mode; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["mode"] = "0600"'; check_bad unsupported_mode "unsupported manifest mode"
+  copy_bad bad_digest_format; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["sha256"] = "XYZ"'; check_bad bad_digest_format "invalid sha256"
+  copy_bad missing_mode; manifest_python "$bad/plugin.json" 'del doc["files"]["piper.example.toml"]["mode"]'; check_bad missing_mode "missing mode"
+  copy_bad missing_size; manifest_python "$bad/plugin.json" 'del doc["files"]["piper.example.toml"]["size"]'; check_bad missing_size "missing size"
+  copy_bad bad_size; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["size"] = "large"'; check_bad bad_size "invalid size"
+  copy_bad size_mismatch; manifest_python "$bad/plugin.json" 'doc["files"]["piper.example.toml"]["size"] += 1'; check_bad size_mismatch "size mismatch"
+  copy_bad bad_signature_mode; printf 'fixture signature\n' > "$bad/plugin.json.sig"; chmod 0600 "$bad/plugin.json.sig"; check_bad bad_signature_mode "plugin.json.sig mode must be 0644"
 
   copy_bad root_writable; chmod 0775 "$bad"; check_bad root_writable "bundle directory is group/world writable"
   copy_bad dir_writable; mkdir -p "$bad/sub"; chmod 0775 "$bad/sub"; check_bad dir_writable "bundle directory is group/world writable: sub"
   copy_bad file_writable; chmod 0664 "$bad/piper.example.toml"; check_bad file_writable "group/world writable"
-  copy_bad extra_file; printf 'extra\n' > "$bad/extra.txt"; chmod 0644 "$bad/extra.txt"; check_bad extra_file "file not listed in manifest.json"
-  copy_bad missing_file; rm -f "$bad/piper.example.toml"; check_bad missing_file "missing file listed in manifest.json"
+  copy_bad extra_file; printf 'extra\n' > "$bad/extra.txt"; chmod 0644 "$bad/extra.txt"; check_bad extra_file "file not listed in plugin.json"
+  copy_bad missing_file; rm -f "$bad/piper.example.toml"; check_bad missing_file "missing file listed in plugin.json"
   copy_bad fifo; mkfifo "$bad/pipe"; check_bad fifo "non-regular file"
   copy_bad symlink_file; ln -sf "$base/piper.example.toml" "$bad/piper.example.toml"; check_bad symlink_file "symlink not allowed in bundle"
   copy_bad symlink_dir; ln -s "$base" "$bad/linkdir"; check_bad symlink_dir "symlink not allowed in bundle"
-  copy_bad non_exec; chmod 0644 "$bad/$PLUGIN"; manifest_python "$bad/manifest.json" 'doc["files"]["voicego-engine-piper"]["mode"] = "0644"'; check_bad non_exec "must be executable"
+  copy_bad non_exec; chmod 0644 "$bad/$PLUGIN"; manifest_python "$bad/plugin.json" 'doc["files"]["voicego-engine-piper"]["mode"] = "0644"'; check_bad non_exec "must be executable"
   copy_bad empty_plugin; : > "$bad/$PLUGIN"; chmod 0755 -- "$bad/$PLUGIN"; write_manifest "$bad" "$ENGINE"; check_bad empty_plugin "required bundle file is empty"
 
-  copy_bad no_required_plugin; rm -f "$bad/$PLUGIN"; manifest_python "$bad/manifest.json" 'del doc["files"]["voicego-engine-piper"]'; check_bad no_required_plugin "required bundle file missing"
-  copy_bad no_required_example; rm -f "$bad/piper.example.toml"; manifest_python "$bad/manifest.json" 'del doc["files"]["piper.example.toml"]'; check_bad no_required_example "required bundle file missing"
-  copy_bad no_capi; rm -f "$bad/lib/libsherpa-onnx-c-api.so"; manifest_python "$bad/manifest.json" 'del doc["files"]["lib/libsherpa-onnx-c-api.so"]'; check_bad no_capi "required bundle file missing"
-  copy_bad no_cxxapi; rm -f "$bad/lib/libsherpa-onnx-cxx-api.so"; manifest_python "$bad/manifest.json" 'del doc["files"]["lib/libsherpa-onnx-cxx-api.so"]'; check_bad no_cxxapi "required bundle file missing"
-  copy_bad no_onnx; rm -f "$bad/lib/libonnxruntime.so"; manifest_python "$bad/manifest.json" 'del doc["files"]["lib/libonnxruntime.so"]'; check_bad no_onnx "required bundle file missing"
-  copy_bad no_onnx_license; rm -f "$bad/onnxruntime-LICENSE.txt"; manifest_python "$bad/manifest.json" 'del doc["files"]["onnxruntime-LICENSE.txt"]'; check_bad no_onnx_license "required bundle license missing from manifest"
-  copy_bad no_sherpa_license; rm -f "$bad/sherpa-onnx-LICENSE.txt"; manifest_python "$bad/manifest.json" 'del doc["files"]["sherpa-onnx-LICENSE.txt"]'; check_bad no_sherpa_license "required bundle license missing from manifest"
+  copy_bad no_required_plugin; rm -f "$bad/$PLUGIN"; manifest_python "$bad/plugin.json" 'del doc["files"]["voicego-engine-piper"]'; check_bad no_required_plugin "required bundle file missing"
+  copy_bad no_required_example; rm -f "$bad/piper.example.toml"; manifest_python "$bad/plugin.json" 'del doc["files"]["piper.example.toml"]'; check_bad no_required_example "required bundle file missing"
+  copy_bad no_capi; rm -f "$bad/lib/libsherpa-onnx-c-api.so"; manifest_python "$bad/plugin.json" 'del doc["files"]["lib/libsherpa-onnx-c-api.so"]'; check_bad no_capi "required bundle file missing"
+  copy_bad no_cxxapi; rm -f "$bad/lib/libsherpa-onnx-cxx-api.so"; manifest_python "$bad/plugin.json" 'del doc["files"]["lib/libsherpa-onnx-cxx-api.so"]'; check_bad no_cxxapi "required bundle file missing"
+  copy_bad no_onnx; rm -f "$bad/lib/libonnxruntime.so"; manifest_python "$bad/plugin.json" 'del doc["files"]["lib/libonnxruntime.so"]'; check_bad no_onnx "required bundle file missing"
+  copy_bad no_onnx_license; rm -f "$bad/onnxruntime-LICENSE.txt"; manifest_python "$bad/plugin.json" 'del doc["files"]["onnxruntime-LICENSE.txt"]'; check_bad no_onnx_license "required bundle license missing from manifest"
+  copy_bad no_sherpa_license; rm -f "$bad/sherpa-onnx-LICENSE.txt"; manifest_python "$bad/plugin.json" 'del doc["files"]["sherpa-onnx-LICENSE.txt"]'; check_bad no_sherpa_license "required bundle license missing from manifest"
   copy_bad empty_license; : > "$bad/onnxruntime-LICENSE.txt"; write_manifest "$bad" "$ENGINE"; check_bad empty_license "required bundle file is empty"
 
   ln -s "$base" "$CASE_DIR/bad-link-bundle"
@@ -597,9 +634,11 @@ test_runtime_preflight_diagnostics() {
   # Clean ldd/RUNPATH path: no LD_LIBRARY_PATH is needed.
   run_install_ok valid --bundle "$bundle" --models-dir "$models" --from-config "$seed" \
     --default-voice en_US-amy-low --default-language en-US
-  assert_file "$XDG_DATA_HOME/voicego/plugins/lib/libsherpa-onnx-c-api.so"
-  assert_file "$XDG_DATA_HOME/voicego/plugins/lib/libonnxruntime.so"
-  assert_file "$XDG_DATA_HOME/voicego/plugins/lib/libsherpa-onnx-cxx-api.so"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/lib/libsherpa-onnx-c-api.so"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/lib/libonnxruntime.so"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/lib/libsherpa-onnx-cxx-api.so"
 
   # A non-dynamic plugin fails ldd with actionable remediation.
   new_case non_dynamic_plugin
@@ -794,7 +833,8 @@ EOF
     --models-dir "$CASE_DIR/elsewhere" --default-voice ru_RU-denis-medium
   assert_contains "$LAST_ERR" "engine config already exists; ignoring --models-dir/--default-voice/--default-language" "ignored flags warning"
   assert_eq "$(sha256sum "$XDG_CONFIG_HOME/voicego/engines/piper.toml" | cut -d' ' -f1)" "$engine_before" "existing empty config untouched"
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
   assert_no_forbidden
 
   # Existing config with unknown voice fails with available voices.
@@ -825,10 +865,12 @@ test_fresh_install_seed_backup_idempotent() {
     --default-voice en_US-amy-low --default-language en-US
   local engine_conf="$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
-  local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  local lib_dir="$XDG_DATA_HOME/voicego/plugins/lib"
+  local plugin_link="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local plugin_file="$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  local lib_dir="$XDG_DATA_HOME/voicego/plugins/piper/lib"
   local data_dir="$XDG_DATA_HOME/voicego/piper"
   assert_file "$plugin_file"; assert_mode "$plugin_file" 755
+  assert_symlink "$plugin_link" "piper/$PLUGIN"
   assert_dir "$lib_dir"
   local lib
   for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
@@ -900,6 +942,7 @@ assert entry["config"] == "'"$engine_conf"'", entry
   assert_contains "$LAST_ERR" "engine config already exists; leaving byte-for-byte untouched" "existing engine warning"
   assert_contains "$LAST_ERR" "existing user config" "existing root warning"
   assert_contains "$LAST_OUT" "unchanged: $plugin_file" "plugin unchanged"
+  assert_contains "$LAST_OUT" "unchanged: $plugin_link" "plugin activation link unchanged"
   assert_contains "$LAST_OUT" "unchanged: $root_conf" "root unchanged"
   assert_contains "$LAST_OUT" "No files changed." "no changes reported"
   assert_eq "$(sha256sum "$root_conf" | cut -d' ' -f1)" "$root_before" "root config unchanged on rerun"
@@ -922,7 +965,7 @@ test_existing_config_append_and_untouched() {
   local engine_conf="$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
   local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  local lib_dir="$XDG_DATA_HOME/voicego/plugins/lib"
+  local lib_dir="$XDG_DATA_HOME/voicego/plugins/piper/lib"
   local data_dir="$XDG_DATA_HOME/voicego/piper"
   mkdir -p -- "$(dirname "$engine_conf")" "$(dirname "$root_conf")" "$lib_dir" "$data_dir"
   cat > "$engine_conf" <<EOF
@@ -961,6 +1004,8 @@ assert matching[0]["config"] == "'"$engine_conf"'", matching
 '
   assert_mode "$root_conf" 600
   assert_contains "$(cat "$root_conf")" "# existing user config" "existing root prefix preserved"
+  assert_symlink "$plugin_file" "piper/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
   assert_eq "$(sha256sum "$plugin_file" | cut -d' ' -f1)" "$(sha256sum "$SCRATCH/fixtures/$ENGINE/plugin" | cut -d' ' -f1)" "plugin updated"
   grep -q 'MIT fixture onnxruntime' "$data_dir/onnxruntime-LICENSE.txt" || fail_test "license updated"
   assert_file "$lib_dir/libsherpa-onnx-cxx-api.so"
@@ -1054,13 +1099,14 @@ test_no_seed_invalid_config_and_conflicts() {
   assert_not_exists "$XDG_CONFIG_HOME/voicego/engines/piper.toml"
 
   chmod 0755 -- "$XDG_DATA_HOME/voicego/plugins"
-  printf 'not a directory\n' > "$XDG_DATA_HOME/voicego/plugins/lib"
+  mkdir -p -- "$XDG_DATA_HOME/voicego/plugins/piper"
+  printf 'not a directory\n' > "$XDG_DATA_HOME/voicego/plugins/piper/lib"
   run_install_fail plugin_lib_file --bundle "$CASE_DIR/bundle" --models-dir "$CASE_DIR/models" \
     --from-config "$CASE_DIR/seed.toml" --default-voice en_US-amy-low --default-language en-US
-  assert_contains "$LAST_ERR" "target path exists and is not a directory: $XDG_DATA_HOME/voicego/plugins/lib" "plugin lib file conflict"
+  assert_contains "$LAST_ERR" "target path exists and is not a directory: $XDG_DATA_HOME/voicego/plugins/piper/lib" "plugin lib file conflict"
   assert_not_exists "$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   assert_not_exists "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  rm -f -- "$XDG_DATA_HOME/voicego/plugins/lib"
+  rm -f -- "$XDG_DATA_HOME/voicego/plugins/piper/lib"
 
   # Existing engine config invalid TOML fails before writing anything new.
   new_case invalid_existing
@@ -1100,7 +1146,7 @@ test_rollback_lint_failure() {
   local engine_conf="$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
   local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  local lib_dir="$XDG_DATA_HOME/voicego/plugins/lib"
+  local lib_dir="$XDG_DATA_HOME/voicego/plugins/piper/lib"
   local data_dir="$XDG_DATA_HOME/voicego/piper"
   mkdir -p -- "$(dirname "$engine_conf")" "$(dirname "$root_conf")" "$lib_dir" "$data_dir"
   cat > "$engine_conf" <<EOF
@@ -1163,7 +1209,7 @@ test_rollback_plugin_check_failure() {
   local engine_conf="$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
   local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  local lib_dir="$XDG_DATA_HOME/voicego/plugins/lib"
+  local lib_dir="$XDG_DATA_HOME/voicego/plugins/piper/lib"
   local data_dir="$XDG_DATA_HOME/voicego/piper"
   mkdir -p -- "$(dirname "$engine_conf")" "$(dirname "$root_conf")" "$lib_dir" "$data_dir"
   cat > "$engine_conf" <<EOF
@@ -1276,7 +1322,7 @@ test_source_mode_installer_flow() {
   run_install_ok build_only --voicego-repo "$fake" --build-only --out "$CASE_DIR/out" \
     --patchelf "$CASE_DIR/patchelf-stub" --sherpa-lib-dir "$CASE_DIR/sh-libs" \
     --onnxruntime-license "$CASE_DIR/onnx-license.txt" --sherpa-license "$CASE_DIR/sherpa-license.txt"
-  assert_file "$CASE_DIR/out/manifest.json"
+  assert_file "$CASE_DIR/out/plugin.json"
   assert_file "$CASE_DIR/out/$PLUGIN"
   assert_contains "$LAST_OUT" "Built bundle: $CASE_DIR/out" "built bundle message"
   assert_no_voicego_tree
@@ -1306,8 +1352,9 @@ PY
   run_install_ok source_workdir --voicego-repo "$fake" --work-dir "$CASE_DIR/work" \
     --models-dir "$CASE_DIR/models" --from-config "$CASE_DIR/seed.toml" \
     --default-voice en_US-amy-low --default-language en-US
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  assert_file "$CASE_DIR/work/bundle/manifest.json"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
+  assert_file "$CASE_DIR/work/bundle/plugin.json"
   assert_contains "$LAST_OUT" "Installation complete." "source full install complete"
   assert_contains "$(cat "$STUB_LOG")" "--out" "builder logged"
   assert_spy_count voicegod 1
@@ -1324,7 +1371,8 @@ PY
   export STUB_BUNDLE="$base_bundle"
   run_install_ok source_owned --voicego-repo "$fake" --models-dir "$CASE_DIR/models" \
     --from-config "$CASE_DIR/seed.toml" --default-voice en_US-amy-low --default-language en-US
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
   if find "$XDG_CACHE_HOME/voicego" -maxdepth 1 -name 'piper-work.*' -print -quit 2>/dev/null | grep -q .; then
     fail_test "owned source work directory was not removed"
   fi
@@ -1382,8 +1430,9 @@ test_standalone_and_custom_xdg() {
     cat -- "$err" >&2
     fail_test "standalone copied installer failed"
   fi
-  assert_file "$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  assert_file "$XDG_DATA_HOME/voicego/plugins/lib/libsherpa-onnx-c-api.so"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$XDG_DATA_HOME/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
+  assert_file "$XDG_DATA_HOME/voicego/plugins/piper/lib/libsherpa-onnx-c-api.so"
   assert_file "$XDG_CONFIG_HOME/voicego/engines/piper.toml"
   assert_no_forbidden
 
@@ -1397,8 +1446,9 @@ test_standalone_and_custom_xdg() {
   export XDG_CACHE_HOME="$CASE_DIR/custom/cache"
   run_install_ok custom --bundle "$CASE_DIR/bundle" --models-dir "$CASE_DIR/models" \
     --from-config "$CASE_DIR/seed.toml" --default-voice en_US-amy-low --default-language en-US
-  assert_file "$CASE_DIR/custom/data/voicego/plugins/$PLUGIN"
-  assert_file "$CASE_DIR/custom/data/voicego/plugins/lib/libonnxruntime.so"
+  assert_file "$CASE_DIR/custom/data/voicego/plugins/piper/$PLUGIN"
+  assert_symlink "$CASE_DIR/custom/data/voicego/plugins/$PLUGIN" "piper/$PLUGIN"
+  assert_file "$CASE_DIR/custom/data/voicego/plugins/piper/lib/libonnxruntime.so"
   assert_file "$CASE_DIR/custom/config/voicego/engines/piper.toml"
   assert_file "$CASE_DIR/custom/config/voicego/voicego.toml"
   assert_dir "$CASE_DIR/custom/state/voicego/backups"
@@ -1486,8 +1536,9 @@ test_actual_source_build_and_install() {
 
   new_case actual_build_only
   install_go_wrapper
+  allow_real_git
   run_install_ok actual_build --voicego-repo "$REPO_ROOT" --build-only --out "$CASE_DIR/out"
-  assert_file "$CASE_DIR/out/manifest.json"
+  assert_file "$CASE_DIR/out/plugin.json"
   assert_file "$CASE_DIR/out/$PLUGIN"
   assert_file "$CASE_DIR/out/lib/libsherpa-onnx-c-api.so"
   assert_file "$CASE_DIR/out/lib/libonnxruntime.so"
@@ -1502,21 +1553,33 @@ test_actual_source_build_and_install() {
   assert_contains "$actual_dynamic" 'Library runpath: [$ORIGIN/lib:$ORIGIN]' 'actual plugin RUNPATH is exactly $ORIGIN/lib:$ORIGIN'
   assert_not_contains "$actual_dynamic" "$REPO_ROOT" "actual plugin RUNPATH has no repo path"
   assert_not_contains "$actual_dynamic" "/pkg/mod/" "actual plugin RUNPATH has no module cache path"
-  assert_contains "$(cat "$CASE_DIR/out/manifest.json")" '"engine": "piper"' "actual manifest engine"
+  assert_contains "$(cat "$CASE_DIR/out/plugin.json")" '"engine": "piper"' "actual manifest engine"
+  assert_contains "$(cat "$CASE_DIR/out/plugin.json")" '"schema_version": 2' "actual manifest schema 2"
+  local built_libs=()
+  local built_lib
+  for built_lib in "$CASE_DIR/out/lib/"*; do
+    built_libs+=("${built_lib##*/}")
+  done
   assert_no_voicego_tree
   assert_no_forbidden
 
   new_case actual_full_install
   install_go_wrapper
+  allow_real_git
   make_models "$CASE_DIR/models"
   write_seed "$CASE_DIR/seed.toml"
   run_install_ok actual_full --voicego-repo "$REPO_ROOT" --models-dir "$CASE_DIR/models" \
     --from-config "$CASE_DIR/seed.toml" --default-voice en_US-amy-low --default-language en-US
-  local plugin_file="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
-  local lib_dir="$XDG_DATA_HOME/voicego/plugins/lib"
+  local plugin_file="$XDG_DATA_HOME/voicego/plugins/piper/$PLUGIN"
+  local plugin_link="$XDG_DATA_HOME/voicego/plugins/$PLUGIN"
+  local lib_dir="$XDG_DATA_HOME/voicego/plugins/piper/lib"
   assert_file "$plugin_file"; assert_mode "$plugin_file" 755
+  assert_symlink "$plugin_link" "piper/$PLUGIN"
   local lib
   for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
+    assert_file "$lib_dir/$lib"; assert_mode "$lib_dir/$lib" 644
+  done
+  for lib in "${built_libs[@]}"; do
     assert_file "$lib_dir/$lib"; assert_mode "$lib_dir/$lib" 644
   done
   assert_file "$XDG_CONFIG_HOME/voicego/engines/piper.toml"

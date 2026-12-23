@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"voicego/internal/configedit"
+	"voicego/internal/hostcompat"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/testutil"
 )
@@ -558,6 +559,9 @@ func buildCatalogFixture(t *testing.T, plugins ...catalogPluginSpec) *Catalog {
 					SHA256:  sha256HexBytes(data),
 					Size:    int64(len(data)),
 					Format:  "tar.gz",
+					HostRequirements: &hostcompat.HostRequirements{
+						OS: runtime.GOOS, Arch: runtime.GOARCH,
+					},
 				}},
 			}
 			cp.Versions[ver] = cv

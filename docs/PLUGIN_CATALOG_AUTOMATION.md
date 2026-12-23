@@ -1,22 +1,34 @@
 # Plugin catalog CI automation and release runbook
 
-This runbook covers the ADR-0019 Phase 4 automation for the voicego plugin
-catalog:
+This runbook covers the ADR-0019 automation for the voicego plugin catalog:
 
 - `.github/workflows/plugin-catalog-watch.yml` — read-only upstream watch and
   single-issue tracking;
-- `.github/workflows/plugin-catalog-publish.yml` — manual, protected build,
-  sign, verify and publish of the schema-2 catalog.
+- `.github/workflows/plugin-catalog-publish.yml` — manual publish pipeline
+  implemented for 2.8.0 with `verify-lock`, `build-native`,
+  `build-data-and-catalog`, `smoke`, and protected `sign-publish` jobs on
+  `ubuntu-24.04` runners.
 
-Both workflows are authored and YAML/shell-syntax validated, but have not yet
-run on GitHub-hosted runners. The Phase 3 reproducible baseline container and
-smoke-container matrix is not implemented yet (see
-[Phase 3 gaps](#phase-3-gaps-and-first-run-checklist)); the workflows currently
-use an `ubuntu-24.04` runner placeholder.
+**Checked-in status:** the five-stage workflow is implemented in the tree,
+along with `contrib/build/builder-images.lock`, `contrib/build/smoke-images.lock`
+(10 digest-pinned images), the `contrib/build/smoke/` helpers and
+`scripts/smoke_plugin_bundle.sh` / `scripts/smoke_install_2_8.sh`. The smoke
+matrix was verified locally in isolated containers (all nine positive distros
+passed, Debian 10 negative refused before download; see §"Status and first-run
+checklist"), but none of these workflows has run on GitHub-hosted runners. No
+catalog with 2.8 data assets has been published by these workflows; the
+published `plugin-catalog` release still serves the frozen schema-1 catalog for
+2.7.x clients.
 
-The frozen schema-1 catalog (`plugin-index.json` and
-`plugin-index.json.sig`) is retained unchanged for shipped 2.7.x clients.
-Nothing in these workflows builds, replaces, deletes or uploads those files.
+The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
+`plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
+and `newfon-0.3.0` `linux-amd64` bundles with their `.sha256` sidecars — is
+retained byte-for-byte unchanged for shipped 2.7.x clients. Nothing in these
+workflows builds, replaces, deletes or uploads those files; publish verifies
+that every frozen asset is present and matches its recorded digest/size, and
+rejects any colliding upload name. The 2.8 schema-2 bundles therefore use
+bumped versions: classic espeak `1.0.1`, RHVoice `1.0.2`, piper `1.1.0` and
+newfon `0.4.0` (newfon remains schema-1 inside the schema-2 catalog).
 
 ## Prerequisites and one-time setup
 
@@ -80,38 +92,38 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. Both publish jobs run the lock validator before any build or data
-  fetch, and the watch workflow validates its lock as well:
+  valid. The 2.8 lock is fully pinned: 6 entries, 27 inputs, 23 expected
+  outputs, 0 `needs_pin`; validation with `--require-pinned` passes:
 
   ```sh
-  python3 scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
+  python3 -I scripts/plugin_upstreams.py validate \
+    --lock plugins/upstreams.lock.json --require-pinned
   ```
 
-- The lock must also pin the upstream data inputs used to build the catalog
-  data assets. The RHVoice entry uses recipe `rhvoice-data-build-v1` or id
-  `rhvoice-data`/`rhvoice-source`; the classic eSpeak entry uses recipe
-  `espeak-classic-data-build-v1` or id `espeak-data` (not the separate
-  `espeak-ng-data` entry). Each needs exactly one non-output `expected_artifacts`
-  entry pointing at a combined tar archive (`.tar`, `.tar.gz`/`.tgz`,
-  `.tar.bz2`/`.tbz2` or `.tar.xz`/`.txz`; not zip) with an HTTPS `url`, a
-  lowercase 64-hex `sha256` and a positive `size`. The entry's `source_url`
-  and `ref`/`commit` are recorded in the generated data manifests.
-- `artifact_source: "built"` entries describe CI-built catalog outputs in
-  `expected_artifacts`, not upstream inputs. Each output names its `archive`
-  (and/or `url`) and either pins `sha256`/`size` or is explicitly
-  `needs_pin: true` with `sha256: null` and `size: null`. The publish
-  workflow accepts the pending shape, verifies that every lock-declared output
-  name is produced by the deterministic data build, and enforces digest/size
-  whenever a pin is present. A lock output that is missing from the build, or
-  a built archive not declared in the lock, fails closed. `--require-pinned`
-  is suitable only once all pending output and input pins are filled.
-- Missing, unpinned, ambiguous or failed input downloads fail closed in both
-  publish jobs; the workflow never invents a hash or fabricates an upstream
-  pin. The current lock declares built `espeak-data` and `rhvoice-data` output
-  names as pending (`needs_pin: true`) but does not yet contain the combined
-  pinned input archives for either engine. Until those input pins are added
-  under the matching engine entries, the publish workflow stops during input
-  resolution before building data assets.
+  The secret-free `verify-lock` stage runs this check and verifies every frozen
+  legacy schema-1 asset (v1 index/`.sig` and the four legacy bundle/sidecar
+  pairs) against the frozen inventory; the watch workflow validates its lock as
+  well. The first schema-2 publish adds the new-version bundles/data assets,
+  `plugin-index-v2.json(.sig)` and `SHA256SUMS` while leaving that inventory
+  untouched.
+- The lock pins the upstream inputs and expected outputs used to build all
+  catalog artifacts, including the RHVoice data inputs (Russian language + 18
+  voice outputs, recipe `rhvoice-data-build-v1`), classic eSpeak data (recipe
+  `espeak-classic-data-build-v1`), native sources for the Debian 11 bundle
+  builds, and piper model digests. Pinned outputs carry real SHA-256/size
+  values computed from reproducible builds; `needs_pin` is not accepted by the
+  resolver or catalog builder in the 2.8 pipeline. Pin refresh uses
+  `scripts/pin_plugin_inputs.py --write-lock` only after reviewing the diff;
+  never invent a hash or fabricate an upstream pin.
+- Missing, unpinned, tampered, ambiguous or unsafe input downloads fail closed
+  in every stage. Resolution uses
+  `scripts/resolve_plugin_inputs.py data|native` into a content-addressed cache
+  and writes `resolution.json` only with `--metadata-out`; every stage that
+  needs resolved inputs resolves or re-verifies them itself from the same lock.
+- License metadata in the catalog and lock (for example `CC-BY-NC-ND-4.0`
+  `nonfree` for `rhvoice-voice-irina` and `unknown` for other RHVoice voices
+  and language data) is displayed by the CLI only. It does not gate building,
+  smoke testing, signing, publishing or installation.
 
 The workflows deliberately do not run on `pull_request`, `push` or fork refs.
 They are guarded on `github.repository == 'Ravino/voicego'` and on the
@@ -181,110 +193,91 @@ never signs and never publishes catalog assets.
 
 ### Trigger and approval flow
 
-`plugin-catalog-publish.yml` is `workflow_dispatch` only, with concurrency
-group `plugin-catalog-publish` and `cancel-in-progress: false`. Dispatch it
-from the protected default branch or a tag in `Ravino/voicego`.
+The 2.8 `plugin-catalog-publish.yml` pipeline is `workflow_dispatch` only,
+guarded on `github.repository == 'Ravino/voicego'` and the protected default
+branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
+`cancel-in-progress: false`. Its stages are:
 
-1. **`build` job** — permissions are `contents: read` only and no secrets are
-   referenced. It checks out the exact commit, validates
-   `plugins/upstreams.lock.json`, resolves and downloads the lock-pinned
-   RHVoice and classic eSpeak upstream tar inputs (HTTPS only, streaming
-   SHA-256/size check, fail closed), and builds deterministic data assets with
-   `scripts/build_rhvoice_data_assets.py` and
-   `scripts/build_espeak_data_asset.py`. It verifies every manifest/archive
-   digest and size, required asset ids, directory contents and any pinned
-   output `expected_artifacts`, then stages the results under
-   `build/plugin-catalog-build/data-assets/{rhvoice,espeak}`. It installs Go
-   `1.26.12` and native prerequisites, verifies Go modules, runs the full
-   quality gate (`make gate`), builds the `voicego` CLI with the public trust
-   key/key id, and builds the classic-espeak (unsigned), RHVoice, piper and
-   newfon bundles. It builds an unsigned schema-2 catalog with
-   `scripts/build_plugin_catalog.py --allow-unsigned` and explicit
-   `--data-manifest rhvoice=... --data-manifest espeak=...` arguments for
-   both manifests, then checks the output has `plugin-index-v2.json`, no
-   signature, no schema-1 index files, and every data archive matches its
-   manifest digest/size with an exact `.sha256` sidecar. The unsigned catalog,
-   bundle inputs, CLI and staged data assets are uploaded as the
-   `plugin-catalog-build` artifact (14 days).
-2. **`sign-publish` job** — depends on `build`, runs in the protected
-   `plugin-catalog` environment, and needs reviewer approval before it starts.
-   It has `contents: write`; checkout does not persist credentials. It
-   downloads the build artifact into `build/plugin-catalog-build`.
-   - It again validates the lock independently, downloads the same pinned
-     upstream inputs, rebuilds the deterministic data assets into
-     `build/data-assets`, verifies their manifests/hashes/sizes and lock
-     output pins, and requires the staged and rebuilt data sets to be
-     byte-identical. It then reproduces the unsigned schema-2 catalog from the
-     staged inputs and manifests with `--allow-unsigned` into
-     `build/catalog-repro-unsigned` and requires it to be byte-identical to
-     the staged unsigned catalog. Signing happens only after those comparisons
-     pass.
-   - The signing step does not receive the secret until it runs. It reads
-     `VOICEGO_PLUGIN_SIGNING_KEY_PEM` from the environment secret into a
-     `0600` file in a private directory under `$RUNNER_TEMP` (outside the
-     workspace). It derives the public key and requires it to match
-     `VOICEGO_PLUGIN_TRUST_KEY_B64` (or the documented fallback). It exports
-     `VOICEGO_CATALOG_PUBLIC_KEY` so the builder checks it again, runs
-     `build_plugin_catalog.py` with `--data-manifest rhvoice=...
-     --data-manifest espeak=...`, `--signing-key`, `--key-id`,
-     `--out-dir build/catalog-signed` (without `--publish` yet), and
-     shreds/removes the key immediately afterward; a trap covers failure and
-     signals.
-   - The verification step does not receive the secret. It compares every
-     signed output except `plugin-index-v2.json`/`.sig` byte-for-byte with the
-     reproduced unsigned catalog and requires identical file sets. It checks
-     every data archive against its staged manifest digest/size and exact
-     `.sha256` sidecar, rejects any schema-1 index file, writes a public
-     trust-key JSON from the expected key and key id, and verifies the signed
-     `plugin-index-v2.json` with the built CLI:
-     `voicego plugin search --index ... --trust-key ... --json` and
-     `voicego plugin info <engine> --index ... --trust-key ...` for
-     `rhvoice`, `piper`, `newfon` and `espeak`. It writes `SHA256SUMS` over
-     all files in `build/catalog-signed` (except `SHA256SUMS` itself), then
-     independently verifies every line, full file coverage, and that every
-     `.sha256` sidecar matches its archive digest. The signed catalog is
-     uploaded as `plugin-catalog-signed` (30 days).
-   - The preflight step has no secret. It independently re-verifies local
-     catalog layout, allowlisted file names (engine `*-linux-amd64.tar.gz`
-     archives and `.sha256` sidecars, exact data archives/sidecars from the
-     manifests, `plugin-index-v2.json`, `plugin-index-v2.json.sig` and
-     `SHA256SUMS`), data manifest digests/sizes/sidecars, and `SHA256SUMS`
-     coverage before touching the release. It queries the GitHub API and
-     requires the existing fixed `plugin-catalog` release (it must not be
-     draft or prerelease; the workflow does not create a release), rejects
-     schema-1 names locally, records the frozen
-     `plugin-index.json`/`plugin-index.json.sig` fingerprints, and compares
-     every existing versioned asset by size and SHA-256 (release API digest
-     when available, otherwise downloading and hashing). An identical existing
-     versioned asset is accepted; any difference fails closed before upload.
-     Preflight state is saved for post-verification.
-   - The publish step runs in the protected environment with the GitHub token
-     and signing secret. It writes a fresh `0600` temporary signing key
-     outside the workspace, unsets the PEM environment variable, derives the
-     public key and compares it with the configured trust key, exports
-     `VOICEGO_CATALOG_PUBLIC_KEY`, and invokes the documented builder publish
-     contract:
-     `scripts/build_plugin_catalog.py --data-manifest rhvoice=...
-     --data-manifest espeak=... --signing-key PATH --key-id ... --out-dir
-     build/catalog-signed --force --release-repo Ravino/voicego --publish`.
-     The builder re-verifies the signed schema-2 index locally, then uploads
-     new versioned engine bundles, data archives and `.sha256` sidecars with
-     `gh release upload` **without** `--clobber`, skips byte-identical
-     immutable assets, refuses differing immutable assets, and replaces only
-     the verified mutable `plugin-index-v2.json` and
-     `plugin-index-v2.json.sig` pointers with `--clobber`. The temporary key
-     is shredded immediately after the builder returns; a trap covers failure
-     and signals. The step then confirms the local file set and digests still
-     match preflight state and ensures the verified `SHA256SUMS` pointer is
-     present: this is skipped when identical, uploaded without `--clobber` if
-     absent, and replaced with `--clobber` only if it exists and differs.
-     (The current builder publish asset list does not include `SHA256SUMS`, so
-     the workflow performs this single verified-pointer upload itself.)
-   - The post-verification step has no secret. It re-lists release assets and
-     verifies every expected local file is present with matching size/SHA-256,
-     no previously present asset disappeared, and the frozen schema-1
-     fingerprints are unchanged. Older versioned archives on the release are
-     never deleted.
+1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
+   commit, validates `plugins/upstreams.lock.json` with
+   `scripts/plugin_upstreams.py validate --require-pinned` (6 entries, 27
+   inputs, 23 expected outputs, 0 `needs_pin`), and checks that every frozen
+   legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
+   the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundles
+   with `.sha256` sidecars) is present and matches the frozen inventory
+   byte-for-byte. No secret is available at this stage.
+2. **`build-native` (secret-free, matrix over engines):** resolves each
+   engine's pinned native source tree with
+   `scripts/resolve_plugin_inputs.py native` and builds RHVoice, classic
+   eSpeak, piper and newfon inside the digest-pinned Debian 11 (glibc 2.31)
+   container (`contrib/build/builder-images.lock`, `--network none`,
+   `--read-only` workdir mount). It builds the native libraries and cgo engine
+   plugins, emits schema-2 bundles (classic espeak 1.0.1, RHVoice 1.0.2, piper
+   1.1.0; newfon 0.4.0 remains schema-1 inside the schema-2 catalog), runs
+   `scripts/elf_audit.py` to produce
+   `*.host-requirements.json` and ELF audit reports, and performs a
+   reproducibility double build that must be byte-identical. Only unsigned
+   bundles, sidecars and audit reports are uploaded as artifacts; no signing
+   key reaches this stage.
+3. **`build-data-and-catalog` (secret-free):** resolves the pinned 19+1 data
+   inputs (RHVoice language + 18 voice assets and classic eSpeak data),
+   runs the deterministic data recipes (`rhvoice-data-build-v1`,
+   `espeak-classic-data-build-v1`), validates every data manifest and archive
+   digest/size, and assembles the unsigned schema-2 catalog with
+   `scripts/build_plugin_catalog.py --engines rhvoice,piper,newfon,espeak
+   --data-manifest rhvoice=... --data-manifest espeak=...`, passing or
+   resolving the mandatory bundle `host_requirements` sidecars. Every version
+   bundle asset must carry `host_requirements`; a missing sidecar or
+   `needs_pin` fails closed. It also runs `make gate`, builds the `voicego`
+   CLI with the configured public trust key/key id, and uploads the unsigned
+   catalog, data archives, CLI and staged inputs for later stages.
+4. **`smoke` (secret-free, distro matrix, fail blocks publish):** runs the
+   lock-pinned images from `contrib/build/smoke-images.lock` in isolated
+   containers with `--network none`, read-only root, a `2g` exec-allowed
+   `/tmp` tmpfs, a scratch home under `/tmp/vg-smoke`, no audio
+   devices/host D-Bus/production paths, and an ephemeral signed local catalog
+   generated under `$RUNNER_TEMP` (the private test key is shredded by trap;
+   asset installs refuse unsigned catalogs). It checks installed engine
+   binaries resolve only bundle `$ORIGIN/lib` libraries, installs staged
+   bundles/assets through a loopback asset server, and runs short null-sink
+   synthesis checks (including absent-key seeds, default voice/language and a
+   single reload). The matrix is Debian 11/12/13, Ubuntu 20.04/22.04/24.04,
+   Mint 21/22 and Arch on amd64; all positive distros exercise piper fresh
+   install when lock-verified model archives are mounted. A negative job on
+   Debian 10 (glibc 2.28) verifies that incompatible bundles are listed as
+   incompatible with unmet reasons and installation refuses before download.
+   Any smoke failure blocks signing and publication.
+5. **`sign-publish` (protected `plugin-catalog` environment, `contents: write`):**
+   requires human reviewer approval and the environment secret. It downloads
+   the staged artifacts, resolves the pinned inputs again, reproduces the data
+   assets and unsigned catalog, and re-verifies the staged contract (bundle
+   hashes/signatures, data asset equality, frozen legacy inventory handling)
+   before signing.
+   It writes the PKCS#8
+   Ed25519 private key from `VOICEGO_PLUGIN_SIGNING_KEY_PEM` to a fresh `0600`
+   file outside the workspace, derives the public key and compares it with
+   `VOICEGO_PLUGIN_TRUST_KEY_B64` (and `VOICEGO_PLUGIN_TRUST_KEY_ID`, default
+   `voicego-catalog-2026`), then signs `plugin-index-v2.json` over
+   `voicego-plugin-index-v2\n` (and each unsigned inner manifest) with
+   `scripts/build_plugin_catalog.py --publish`. It independently verifies the
+   signed catalog with the public key and built CLI, uploads new versioned
+   bundles/archives and `.sha256` sidecars without `--clobber` (byte-identical
+   existing assets skipped, differing ones refused), replaces only the
+   mutable `plugin-index-v2.json`, `plugin-index-v2.json.sig` and
+   `SHA256SUMS` pointers, and shreds the temporary key immediately afterwards.
+   Post-upload verification re-checks every release digest/size and confirms
+   the frozen legacy inventory bytes are unchanged. The stage refuses frozen
+   schema-1 or colliding upload names, verifies the frozen assets against the
+   recorded inventory and never deletes older versioned archives.
+
+The checked-in workflow implements all five jobs. Local verification covered
+what does not need hosted runners: YAML parsing and shell syntax of all `run:`
+blocks, the ephemeral signed smoke catalog (`SMOKE_CATALOG_OK key_id=smoke-ephemeral
+engines=4 urls=26 rewritten_models=2`), a staged signed/unsigned contract check
+with real artifacts (`STAGE_OK engines=rhvoice,espeak,piper,newfon signed=true
+native_root=yes`), and the full 10-image smoke matrix (see "Status and
+first-run checklist"). Hosted-runner behavior (image pulls, artifact passing,
+environment approval, release upload) is still unverified.
 
 ### Manual publish procedure
 
@@ -292,8 +285,9 @@ from the protected default branch or a tag in `Ravino/voicego`.
    default branch, the release `plugin-catalog` exists, the environment
    protection and secret are configured, and the repository variables point
    to the intended public key/key id. Check that the release still has its
-   frozen `plugin-index.json` and `plugin-index.json.sig` assets if 2.7.x
-   clients are still supported.
+   frozen legacy schema-1 assets (v1 `plugin-index.json`/`.sig` and the four
+   `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundle/sidecar
+   pairs); publish fails if any is missing or changed.
 2. Dispatch `plugin-catalog-publish` on the intended commit/ref:
 
    ```sh
@@ -302,9 +296,11 @@ from the protected default branch or a tag in `Ravino/voicego`.
 
    (Use the intended protected tag ref when publishing from a tag.) Follow the
    run in Actions. Do not approve the `plugin-catalog` environment deployment
-   until you have inspected the `build` job result, its artifact, the commit
-   SHA, the pinned lock inputs and generated data manifests, and the generated
-   bundle inputs.
+   until you have inspected all secret-free stage results, their artifacts,
+   the commit SHA, the pinned lock inputs and generated data manifests, and the
+   generated bundle inputs (currently the checked-in workflow has a single
+   `build` job; the 2.8 pipeline splits these into `verify-lock`,
+   `build-native`, `build-data-and-catalog` and `smoke`).
 3. After approval, confirm all steps pass and download/retain the
    `plugin-catalog-signed` artifact and `SHA256SUMS`. Verify independently
    from the published release using a release CLI and the public trust key:
@@ -325,8 +321,9 @@ from the protected default branch or a tag in `Ravino/voicego`.
    ```
 
    Confirm `plugin-index-v2.json.sig`, all engine and data archives, their
-   `.sha256` sidecars and `SHA256SUMS` are present, and that
-   `plugin-index.json`/`plugin-index.json.sig` were not modified. Keep the
+   `.sha256` sidecars and `SHA256SUMS` are present, and that the frozen legacy
+   inventory (`plugin-index.json`, `plugin-index.json.sig`, the four legacy
+   bundles and their `.sha256` sidecars) was not modified. Keep the
    workflow artifact, data manifests and `SHA256SUMS` with the release record.
 
 ### Rollback and incident notes
@@ -358,12 +355,14 @@ from the protected default branch or a tag in `Ravino/voicego`.
   trust-key variables and the released CLI trust embedding, and publish a new
   signed catalog. The workflow fails closed if the derived key does not match
   the configured public key.
-- **Frozen schema-1 impact:** if any schema-1 asset is unexpectedly changed or
+- **Frozen schema-1 impact:** if any frozen legacy schema-1 asset (v1
+  `plugin-index.json`/`.sig` or the `espeak-1.0.0`, `rhvoice-1.0.1`,
+  `piper-1.0.0`, `newfon-0.3.0` bundles/sidecars) is unexpectedly changed or
   missing, treat it as an incident with the owner. Restore the exact original
-  bytes from a known backup/checksum; never regenerate or replace
-  `plugin-index.json`/`plugin-index.json.sig` as part of normal catalog
-  publishing. V1 retirement is a separate explicit release decision after the
-  2.7.x upgrade window.
+  bytes from a known backup/checksum; never regenerate or replace them as part
+  of normal catalog publishing, and bump a schema-2 bundle version instead of
+  colliding with a frozen name. V1 retirement is a separate explicit release
+  decision after the 2.7.x upgrade window.
 - **Watch issue stuck open:** the report job edits the lowest-numbered open
   issue and closes duplicates. If the API call fails, the workflow run fails
   and the previous issue remains; fix token/permissions or API rate limiting
@@ -384,8 +383,10 @@ Default policy for this phase:
   alongside the schema-2 catalog `plugin-index-v2.json`, its `.sig`, and
   `SHA256SUMS`. Versioned archive and sidecar names are immutable; existing
   assets are only accepted when byte-identical, and old archives remain for
-  pinned installs. Only `plugin-index-v2.json`, `plugin-index-v2.json.sig`
-  and `SHA256SUMS` are mutable catalog pointers.
+  pinned installs. The frozen legacy schema-1 inventory is exempt from
+  schema-2 `SHA256SUMS` coverage, must remain byte-identical, and its names
+  cannot be reused by schema-2 output. Only `plugin-index-v2.json`,
+  `plugin-index-v2.json.sig` and `SHA256SUMS` are mutable catalog pointers.
 - Mirroring upstream assets to `plugin-catalog` (or another controlled host)
   is optional and deferred. Any future mirror must preserve byte-identical
   checksums, record provenance/license metadata, keep old URLs working or
@@ -393,36 +394,65 @@ Default policy for this phase:
   entries must continue to point at immutable URLs rather than mutable
   branch/head URLs.
 
-## Phase 3 gaps and first-run checklist
+## Status and first-run checklist
 
-The following are not yet implemented and are tracked as follow-up work:
+As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
+Debian 11 (glibc 2.31) container builds and builder-image lock, native
+`$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
+deterministic archives, real fully pinned upstream lock entries (6 entries, 27
+inputs, 23 expected outputs, 0 `needs_pin`),
+`pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
+the CLI install/filter/asset-view flow, and the five-stage
+`plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the
+`contrib/build/smoke/` helpers and the smoke scripts. Local 2.8 e2e checks
+cover ELF audit negatives, lock fail-closed behavior, archive/catalog
+determinism and frozen legacy schema-1 inventory bytes and collision checks.
 
-- The reproducible baseline build matrix and pinned smoke containers (Debian
-  11/12/13, Ubuntu 20.04/22.04/24.04, Mint, Arch; amd64 now with arm64 hooks)
-  from ADR-0019 Phase 3 do not exist yet. These workflows use `ubuntu-24.04`
-  only as a placeholder; no artifact is yet claimed to carry baseline
-  `host_requirements` or to have been smoke-tested in containers.
-- The current bundle builders are invoked directly on the hosted runner.
-  Verify on the first real run that the runner image has multiverse enabled
-  and provides `librhvoice-dev`, `libespeak-dev`, `libespeak-ng-dev`,
-  `patchelf`, `locales`/`localedef`, binutils and compilers; the newfon build
-  clones its pinned upstream sources (network required), while piper uses the
-  Go module cache populated by `go mod download`.
+Verified locally (not on GitHub-hosted runners):
+
+- The isolated smoke matrix was run against the ten digest-pinned images with
+  `--network none`, container-local asset server, ephemeral signed catalog and
+  scratch under `build/smoke`. All nine positive distros (Debian 11/12/13,
+  Ubuntu 20.04/22.04/24.04, Mint 21/22, Arch) passed `SMOKE_OK` with piper
+  fresh install, catalog-seeded `default_voice`/`default_language` (empty
+  default `models_path`), SSIP synthesis and PCM (`piper=tested`); Debian 10
+  (glibc 2.28) returned `NEGATIVE_OK`, refusing before download for unmet
+  glibc. One initial Debian 12 piper conformance probe hit the 10 s
+  first-chunk bound under heavy host load; the preserved failing log and the
+  passing rerun are recorded in `docs/reports/2026-12-23-linux-2.8-smoke.md`.
+- Host libc probing now resolves symlinked libc paths (needed on Debian
+  11/12, Ubuntu and Mint); piper's distributed `piper.example.toml` leaves
+  `default_voice`/`default_language` commented so absent-key seeds apply (and
+  the piper install-test fixture uses schema-2 `plugin.json`); the non-purge
+  remove + reinstall asset overlay fix was re-verified with a signed local
+  catalog and isolated null-sink daemon
+  (`docs/reports/2026-12-23-test-2.8-e2e.md`).
+
+Still unverified or pending:
+
+- No workflow has run on GitHub-hosted runners, and no schema-2 catalog with
+  2.8 data assets has been published; the `plugin-catalog` release still
+  serves the frozen schema-1 catalog for 2.7.x clients. Verify on the first
+  real run that the pinned smoke images and native container image are
+  pullable and that the runner has outbound HTTPS access to the pinned upstream
+  URLs (and to the newfon clone) during secret-free builds.
+- The first real publish needs the fixed `plugin-catalog` release, environment
+  protection and reviewer, the environment secret
+  `VOICEGO_PLUGIN_SIGNING_KEY_PEM`, matching repository variables
+  `VOICEGO_PLUGIN_TRUST_KEY_ID`/`VOICEGO_PLUGIN_TRUST_KEY_B64`, and the frozen
+  legacy schema-1 inventory left untouched on the release. Build and smoke stages never
+  receive the signing secret; only the protected `sign-publish` stage does.
+  Verify independently from the published release with the built CLI and
+  public trust key after upload.
 - `make gate` runs with `TEST_TMP_ROOT=/tmp/vg` on hosted runners because the
   checkout workspace path is too long for the short AF_UNIX test-socket root
   required by `scripts/with_test_tmp.sh`. The canonical checkout-local form is
   `make gate TEST_TMP_ROOT=build/.rt`; use that on a short local checkout.
-- Verification in the workflow covers deterministic data-asset rebuild and
-  manifest/hash/size checks, reproduction of the unsigned catalog,
-  byte-compare before signing, catalog signature verification, data sidecars
-  and `SHA256SUMS`, and engine search/info via the built CLI, not an
-  end-to-end install, engine load, audio synthesis or smoke-container
-  conformance run. Add those when the Phase 3 matrix lands.
-- The first real publish run requires the lock to contain the pinned combined
-  RHVoice and classic eSpeak input archives described above; without them the
-  build job fails closed during input resolution. The hosted runner needs
-  outbound HTTPS access to those pinned upstream URLs (and to the newfon
-  clone) during the build.
+- The conformance 10 s first-chunk bound in the piper smoke check remains a
+  potential flake source under heavy host load; each CI smoke matrix job runs
+  on a dedicated runner. Catalog license metadata remains display-only;
+  `unknown` or `nonfree` values do not gate build, smoke, signing or
+  publishing.
 - Watch change detection depends on the top-level boolean `changed` in
   `scripts/plugin_upstreams.py watch` JSON; if the script schema changes,
   update the workflow and the fail-closed check together.

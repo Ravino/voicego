@@ -549,10 +549,11 @@ func TestCatalogSelectionHelpers(t *testing.T) {
 
 	// Asset selection: bundled preferred, variant override, unsupported
 	// archives skipped with warning, missing arch error exit 4.
-	baseAsset := CatalogAsset{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10}
+	req := mustHostReq(t, `{"os":"linux","arch":"amd64","glibcxx_max":null,"bundled_libs":[]}`)
+	baseAsset := CatalogAsset{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10, HostRequirements: req}
 	cv := &CatalogVersion{Assets: []CatalogAsset{
-		{Variant: "native", OS: "linux", Arch: "amd64", URL: "https://example.test/n.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10},
-		{Variant: "distro", OS: "linux", Arch: "amd64", URL: "https://example.test/d.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10},
+		{Variant: "native", OS: "linux", Arch: "amd64", URL: "https://example.test/n.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10, HostRequirements: req},
+		{Variant: "distro", OS: "linux", Arch: "amd64", URL: "https://example.test/d.tar.gz", SHA256: strings.Repeat("a", 64), Size: 10, HostRequirements: req},
 		baseAsset,
 	}}
 	got, _, err := SelectAsset(cv, "linux", "amd64", "")
@@ -567,7 +568,7 @@ func TestCatalogSelectionHelpers(t *testing.T) {
 	}
 	_, _, err = SelectAsset(cv, "linux", "amd64", "missing")
 	assertExitCode(t, err, configedit.ExitRuntime)
-	cv2 := &CatalogVersion{Assets: []CatalogAsset{{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.zip", SHA256: strings.Repeat("a", 64), Size: 10}}}
+	cv2 := &CatalogVersion{Assets: []CatalogAsset{{Variant: "bundled", OS: "linux", Arch: "amd64", URL: "https://example.test/a.zip", SHA256: strings.Repeat("a", 64), Size: 10, HostRequirements: req}}}
 	_, warns, err := SelectAsset(cv2, "linux", "amd64", "")
 	assertExitCode(t, err, configedit.ExitRuntime)
 	if len(warns) != 1 || !strings.Contains(warns[0], "unsupported archive format") {

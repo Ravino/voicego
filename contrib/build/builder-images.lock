@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "builder": {
+    "tag": "voicego-builder-debian11:2.8.0",
+    "dockerfile": "contrib/build/Dockerfile.builder-debian11",
+    "distro": "debian11",
+    "arch": "amd64",
+    "platform": "linux/amd64",
+    "glibc": "2.31",
+    "base_image": "debian:11-slim",
+    "base_digest": "sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba"
+  },
+  "go": {
+    "version": "1.26.12",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz",
+    "sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+    "size": 67114759
+  },
+  "environment": {
+    "LC_ALL": "C.UTF-8",
+    "TZ": "UTC",
+    "SOURCE_DATE_EPOCH": "0",
+    "GOTOOLCHAIN": "local",
+    "CGO_ENABLED": "1"
+  }
+}

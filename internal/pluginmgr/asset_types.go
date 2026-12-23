@@ -112,60 +112,66 @@ type AssetMarker struct {
 // AssetLedgerPlan / Result JSON envelopes (schema_version 1 handled by CLI).
 type AssetListResult struct {
 	SchemaVersion int                    `json:"schema_version"`
-	Engine        string                 `json:"engine"`
+	Engine        string                 `json:"engine,omitempty"`
 	Host          hostcompat.HostProfile `json:"host"`
 	Assets        []AssetView            `json:"assets"`
+	Warnings      []string               `json:"warnings,omitempty"`
 }
 
 type AssetView struct {
-	ID             string                 `json:"id"`
-	Kind           string                 `json:"kind"`
-	DisplayName    string                 `json:"display_name,omitempty"`
-	AssetVersion   string                 `json:"asset_version,omitempty"`
-	PluginVersion  string                 `json:"plugin_version,omitempty"`
-	State          string                 `json:"state"`
-	Installed      bool                   `json:"installed"`
-	Recommended    bool                   `json:"recommended,omitempty"`
-	Description    string                 `json:"description,omitempty"`
-	Language       string                 `json:"language,omitempty"`
-	Voice          string                 `json:"voice,omitempty"`
-	Tags           []string               `json:"tags,omitempty"`
-	License        string                 `json:"license,omitempty"`
-	LicenseURL     string                 `json:"license_url,omitempty"`
-	LicenseClass   string                 `json:"license_class,omitempty"`
-	SourceURL      string                 `json:"source_url,omitempty"`
-	SourceRevision string                 `json:"source_revision,omitempty"`
-	BuildRecipe    string                 `json:"build_recipe,omitempty"`
-	Requires       []string               `json:"requires,omitempty"`
-	Conflicts      []string               `json:"conflicts,omitempty"`
-	Replaces       []string               `json:"replaces,omitempty"`
-	InstallPath    string                 `json:"install_path,omitempty"`
-	Destination    string                 `json:"destination,omitempty"`
-	BindingRoot    string                 `json:"binding_root,omitempty"`
-	RuntimeKey     string                 `json:"runtime_key,omitempty"`
-	Path           string                 `json:"path,omitempty"`
-	Size           int64                  `json:"size,omitempty"`
-	Format         string                 `json:"format,omitempty"`
-	Variant        string                 `json:"variant,omitempty"`
-	Chosen         *AssetArtifactView     `json:"chosen,omitempty"`
-	Rejected       []hostcompat.Rejection `json:"rejected,omitempty"`
-	CacheState     string                 `json:"cache_state,omitempty"`
-	Cached         bool                   `json:"cached,omitempty"`
-	InstallOptions map[string]any         `json:"install_options,omitempty"`
-	Seeds          []AssetSeedView        `json:"seeds,omitempty"`
-	SeedsSkipped   []AssetSeedView        `json:"seeds_skipped,omitempty"`
-	Message        string                 `json:"message,omitempty"`
-	Warnings       []string               `json:"warnings,omitempty"`
+	Engine           string                       `json:"engine,omitempty"`
+	ID               string                       `json:"id"`
+	Kind             string                       `json:"kind"`
+	DisplayName      string                       `json:"display_name,omitempty"`
+	AssetVersion     string                       `json:"asset_version,omitempty"`
+	PluginVersion    string                       `json:"plugin_version,omitempty"`
+	State            string                       `json:"state"`
+	Installed        bool                         `json:"installed"`
+	Recommended      bool                         `json:"recommended,omitempty"`
+	Description      string                       `json:"description,omitempty"`
+	Language         string                       `json:"language,omitempty"`
+	Voice            string                       `json:"voice,omitempty"`
+	Tags             []string                     `json:"tags,omitempty"`
+	License          string                       `json:"license,omitempty"`
+	LicenseURL       string                       `json:"license_url,omitempty"`
+	LicenseClass     string                       `json:"license_class,omitempty"`
+	SourceURL        string                       `json:"source_url,omitempty"`
+	SourceRevision   string                       `json:"source_revision,omitempty"`
+	BuildRecipe      string                       `json:"build_recipe,omitempty"`
+	Requires         []string                     `json:"requires,omitempty"`
+	Conflicts        []string                     `json:"conflicts,omitempty"`
+	Replaces         []string                     `json:"replaces,omitempty"`
+	InstallPath      string                       `json:"install_path,omitempty"`
+	Destination      string                       `json:"destination,omitempty"`
+	BindingRoot      string                       `json:"binding_root,omitempty"`
+	RuntimeKey       string                       `json:"runtime_key,omitempty"`
+	Path             string                       `json:"path,omitempty"`
+	Size             int64                        `json:"size,omitempty"`
+	Format           string                       `json:"format,omitempty"`
+	Variant          string                       `json:"variant,omitempty"`
+	HostRequirements *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
+	Compatible       bool                         `json:"compatible"`
+	Unmet            []hostcompat.Rejection       `json:"unmet,omitempty"`
+	Chosen           *AssetArtifactView           `json:"chosen,omitempty"`
+	Rejected         []hostcompat.Rejection       `json:"rejected,omitempty"`
+	CacheState       string                       `json:"cache_state,omitempty"`
+	Cached           bool                         `json:"cached,omitempty"`
+	InstallOptions   map[string]any               `json:"install_options,omitempty"`
+	Seeds            []AssetSeedView              `json:"seeds,omitempty"`
+	SeedsSkipped     []AssetSeedView              `json:"seeds_skipped,omitempty"`
+	Message          string                       `json:"message,omitempty"`
+	Warnings         []string                     `json:"warnings,omitempty"`
 }
 
 type AssetArtifactView struct {
-	Variant string `json:"variant,omitempty"`
-	OS      string `json:"os"`
-	Arch    string `json:"arch"`
-	URL     string `json:"url,omitempty"`
-	SHA256  string `json:"sha256,omitempty"`
-	Size    int64  `json:"size,omitempty"`
-	Format  string `json:"format,omitempty"`
+	Variant          string                       `json:"variant,omitempty"`
+	OS               string                       `json:"os"`
+	Arch             string                       `json:"arch"`
+	URL              string                       `json:"url,omitempty"`
+	SHA256           string                       `json:"sha256,omitempty"`
+	Size             int64                        `json:"size,omitempty"`
+	Format           string                       `json:"format,omitempty"`
+	HostRequirements *hostcompat.HostRequirements `json:"host_requirements,omitempty"`
 }
 
 type AssetSeedView struct {

@@ -6,11 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
 	"voicego/internal/configedit"
+	"voicego/internal/hostcompat"
 	"voicego/internal/testutil/failpoint"
 )
 
@@ -446,8 +446,16 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			return nil
 		}
 
-		asset, awarn, aerr := SelectAsset(cv, runtime.GOOS, runtime.GOARCH, m.Variant)
+		host, herr := m.hostProfile()
+		if herr != nil {
+			return herr
+		}
+		asset, _, awarn, aerr := SelectAssetForHost(cv, host, m.Variant)
 		if aerr != nil {
+			var se *hostcompat.SelectionError
+			if errors.As(aerr, &se) {
+				return wrapErr(configedit.ExitValidation, "asset", se, "select asset for %s", se.AssetID)
+			}
 			return aerr
 		}
 		res.Warnings = append(res.Warnings, awarn...)
@@ -457,6 +465,9 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 		}
 		if hit {
 			res.Warnings = append(res.Warnings, "using cached download for "+DescribeAssetShort(asset.SHA256))
+		}
+		if verr := verifyStagedVersionAsset(host, asset, bundlePath); verr != nil {
+			return verr
 		}
 		var ring *KeyRing
 		var ringErr error

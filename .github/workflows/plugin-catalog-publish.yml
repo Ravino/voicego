@@ -1,44 +1,21 @@
-# voicego plugin catalog publish — GitHub Actions (ADR-0019 Phase 4).
+# voicego plugin catalog publish — GitHub Actions (ADR-0019 Phase 4 / 2.8).
 #
-# Status: authored and YAML/shell validated only; never executed on
-# GitHub-hosted runners yet. The workflow deliberately has no pull_request /
-# push / fork trigger: only workflow_dispatch on the canonical repository and
-# on the default branch or a tag. Publishing additionally requires manual
-# approval through the `plugin-catalog` GitHub environment; configure required
-# reviewers there and store VOICEGO_PLUGIN_SIGNING_KEY_PEM as an environment
-# secret (never in the repository or logs).
-#
-# The workflow is split so the build job has no secrets and read-only
-# contents permission. Both jobs validate the upstream lock and independently
-# download the lock-pinned upstream data inputs, verify their SHA-256/size, and
-# build the deterministic RHVoice and classic eSpeak data assets with
-# scripts/build_rhvoice_data_assets.py and scripts/build_espeak_data_asset.py.
-# Missing, unpinned or ambiguous inputs fail closed; no upstream digest is
-# invented in the workflow. The build job runs the full quality gate, rebuilds
-# all engine bundles and an unsigned schema-2 catalog with explicit
-# --data-manifest arguments, and uploads those inputs and data assets as an
-# artifact. The sign-publish job runs in the protected environment, reproduces
-# the data assets and unsigned catalog byte-for-byte before signing, signs
-# with a 0600 temporary key outside the workspace that is shredded by a trap,
-# verifies the signed catalog with the built voicego CLI and public trust key.
-# A secret-free preflight checks local layout/checksums, requires the existing
-# non-draft fixed `plugin-catalog` release, and refuses any differing immutable
-# release asset. The protected publish step then runs the builder contract
-# `build_plugin_catalog.py --data-manifest ... --force --signing-key PATH
-# --publish` from an isolated temporary key; the builder uploads new versioned
-# archives/sidecars without --clobber, skips identical immutable assets, and
-# replaces only verified plugin-index-v2.json(.sig) with --clobber. Because
-# the current builder does not include SHA256SUMS in its publish asset list,
-# the workflow separately uploads the already-verified SHA256SUMS pointer
-# (with --clobber only if it already exists and differs), then a secret-free
-# post-verification step re-checks every published digest and the frozen
-# schema-1 fingerprints. Existing versioned archives and sidecars are never
-# overwritten. The frozen schema-1 plugin-index.json(.sig) assets for shipped
-# 2.7.x clients are never built, passed to the publisher, or touched.
-#
-# TODO(ADR-0019 Phase 3): the baseline container / smoke matrix is not
-# implemented yet. This workflow uses ubuntu-24.04 as the current runner
-# placeholder; replace or extend it when the baseline image/matrix lands.
+# Only workflow_dispatch on the canonical repository, default branch or a tag.
+# Secret-free chain: verify-lock -> build-native (Debian 11 builder matrix,
+# deterministic double build) -> build-data-and-catalog (pinned resolver data
+# recipes, host-requirements sidecars, unsigned schema-2 catalog, static smoke
+# CLI/daemon) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
+# --network none and no host audio/session). Any smoke failure blocks publish.
+# The protected `plugin-catalog` environment then runs sign-publish: it
+# reconstructs the staging tree from pinned inputs/artifacts, verifies hashes
+# and the staged contract, reproduces the unsigned catalog byte-for-byte, signs
+# with a 0600 temporary key shredded by trap, verifies with the built CLI,
+# uploads immutable versioned assets without clobber, and re-verifies published
+# digests and the frozen schema-1 fingerprint. Configure environment secret
+# VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables VOICEGO_PLUGIN_TRUST_KEY_ID /
+# VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch. Human ordering for a release:
+# merge 2.8.0, dispatch this workflow, wait for green sign-publish and verify
+# the served v2 catalog, then tag and publish voicego-v2.8.0.
 name: plugin-catalog-publish
 
 on:
@@ -48,7 +25,6 @@ permissions:
   contents: read
 
 concurrency:
-  # Serialize all publish runs; never cancel an in-progress sign/publish.
   group: plugin-catalog-publish
   cancel-in-progress: false
 
@@ -56,14 +32,8 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
   GOTOOLCHAIN: local
   GOMAXPROCS: "6"
-  # scripts/with_test_tmp.sh rejects TMPDIR >31 chars so test AF_UNIX sockets
-  # stay below sun_path limits. The checkout-local canonical form is
-  # `make gate TEST_TMP_ROOT=build/.rt`, but the hosted workspace prefix is
-  # too long; use /tmp/vg like ci.yml and release.yml.
   TEST_TMP_ROOT: /tmp/vg
   VOICEGO_TEST_TMP_ROOT: /tmp/vg
-  # Canonical repository variables shared with release.yml. Keep the key id
-  # and base64 public key names identical across release and catalog builds.
   CATALOG_KEY_ID: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_ID || 'voicego-catalog-2026' }}
   CATALOG_PUBLIC_KEY_B64: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_B64 || 'Nx/+D9fYbCJf9whKJ1+xv1q1eCc7awTq4cHGW/Z0q0c=' }}
   CATALOG_URL_BASE: https://github.com/Ravino/voicego/releases/download/plugin-catalog/
@@ -71,8 +41,357 @@ env:
   CATALOG_RELEASE_REPO: Ravino/voicego
 
 jobs:
-  build:
-    name: gate / bundles / unsigned catalog
+  verify-lock:
+    name: lock pins / smoke image matrix
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      smoke_matrix: ${{ steps.smoke_lock.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate pinned upstream lock
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin_upstreams.py validate \
+            --lock plugins/upstreams.lock.json \
+            --require-pinned
+
+      - name: Validate smoke image lock and emit matrix
+        id: smoke_lock
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path("contrib/build/smoke-images.lock")
+          lock = json.loads(path.read_text(encoding="utf-8"))
+          if lock.get("schema_version") != 1:
+              raise SystemExit("smoke image lock schema_version must be 1")
+          if lock.get("contract") != "voicego-plugin-smoke-images-v1":
+              raise SystemExit("smoke image lock contract mismatch")
+          if lock.get("arch") != "amd64" or lock.get("os") != "linux":
+              raise SystemExit("smoke image lock arch/os must be amd64/linux")
+          if lock.get("source") != "contrib/build/smoke/Dockerfile.smoke":
+              raise SystemExit("smoke image lock source mismatch")
+          images = lock.get("images")
+          if not isinstance(images, list) or len(images) != 10:
+              raise SystemExit("smoke image lock must list 10 images")
+          seen_ids = set()
+          rows = []
+          negatives = []
+          for item in images:
+              if not isinstance(item, dict):
+                  raise SystemExit("smoke image entry is not an object")
+              image_id = item.get("id")
+              image = item.get("image")
+              digest = item.get("digest")
+              glibc = item.get("glibc")
+              role = item.get("role")
+              if not all(isinstance(v, str) and v for v in (image_id, image, digest, glibc, role)):
+                  raise SystemExit(f"smoke image entry missing field: {item!r}")
+              if image_id in seen_ids:
+                  raise SystemExit(f"duplicate smoke image id: {image_id}")
+              seen_ids.add(image_id)
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                  raise SystemExit(f"unpinned smoke image digest: {image_id}")
+              if role not in ("positive", "negative"):
+                  raise SystemExit(f"invalid smoke image role: {image_id}")
+              if role == "negative":
+                  negatives.append(item)
+              rows.append({"id": image_id, "image": image, "digest": digest,
+                           "glibc": glibc, "role": role})
+          if len(negatives) != 1:
+              raise SystemExit("smoke image lock must have exactly one negative image")
+          neg = negatives[0]
+          if (neg.get("id") != "debian-10" or neg.get("glibc") != "2.28"
+                  or neg.get("expect") != "reject-unmet-glibc"):
+              raise SystemExit("negative smoke image must be debian-10 glibc 2.28")
+          expected_ids = {"debian-10", "debian-11", "debian-12", "debian-13",
+                          "ubuntu-20-04", "ubuntu-22-04", "ubuntu-24-04",
+                          "mint-21", "mint-22", "arch"}
+          if seen_ids != expected_ids:
+              raise SystemExit(f"smoke image ids mismatch: {sorted(seen_ids)}")
+          matrix = json.dumps({"include": rows}, separators=(",", ":"))
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix}\n")
+          print(f"smoke image lock valid: {len(rows)} images")
+          PY
+
+      - name: Verify frozen schema-1 release fingerprints
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          REPO = "Ravino/voicego"
+          TAG = "plugin-catalog"
+          EXPECTED_RELEASE_ID = 494053678
+          EXPECTED = {
+              "plugin-index.json": {
+                  "id": 927582617,
+                  "size": 21880,
+                  "digest": "sha256:5623655bc0d4c1bb4c1092b3de61d8359a176dcd941f2915da5049e597bbbfb5",
+                  "updated_at": "2026-12-23T11:19:25Z",
+              },
+              "plugin-index.json.sig": {
+                  "id": 927582607,
+                  "size": 140,
+                  "digest": "sha256:9bfcca7d465ca07a0570cb402161f063824edda60e25c4c9f9ca7a9feb8ed76e",
+                  "updated_at": "2026-12-23T11:19:25Z",
+              },
+          }
+
+          def fail(message):
+              print(f"frozen v1 verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          sys.path.insert(0, "scripts")
+          try:
+              import plugin_catalog_legacy_release as legacy
+              FROZEN_LEGACY = legacy.load_frozen_legacy_inventory()
+          except Exception as exc:
+              fail(f"frozen legacy schema-1 inventory unavailable: {exc}")
+
+          def gh_api(*args):
+              proc = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  fail(f"gh api failed: {proc.stderr.strip()[-300:]}")
+              return json.loads(proc.stdout)
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def remote_sha(asset, name, expected_size):
+              size = asset.get("size")
+              if isinstance(size, bool) or not isinstance(size, int) or size != expected_size:
+                  fail(
+                      f"frozen legacy asset {name} size {size!r} != "
+                      f"frozen inventory size {expected_size}"
+                  )
+              digest = asset.get("digest")
+              if digest is not None:
+                  if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
+                      fail(f"frozen legacy asset {name} has malformed digest {digest!r}")
+                  remote = digest.split(":", 1)[1].lower()
+                  if not re.fullmatch(r"[0-9a-f]{64}", remote):
+                      fail(f"frozen legacy asset {name} has malformed sha256 digest")
+                  return remote
+              asset_id = asset.get("id")
+              if isinstance(asset_id, bool) or not isinstance(asset_id, int):
+                  fail(f"frozen legacy asset {name} has no downloadable id")
+              tmpdir = tempfile.mkdtemp(prefix="voicego-legacy-check-")
+              try:
+                  proc = subprocess.run(
+                      [
+                          "gh", "release", "download", TAG,
+                          "--repo", REPO, "--pattern", name, "--dir", tmpdir,
+                      ],
+                      capture_output=True, text=True,
+                  )
+                  if proc.returncode != 0:
+                      fail(
+                          f"gh release download failed for {name}: "
+                          f"{proc.stderr.strip()[-300:]}"
+                      )
+                  downloaded = Path(tmpdir) / name
+                  if downloaded.is_symlink() or not downloaded.is_file():
+                      fail(f"downloaded frozen legacy asset is not a regular file: {name}")
+                  if downloaded.stat().st_size != expected_size:
+                      fail(f"downloaded frozen legacy asset {name} size mismatch")
+                  return sha256_file(downloaded)
+              finally:
+                  shutil.rmtree(tmpdir, ignore_errors=True)
+
+          rel = gh_api(f"repos/{REPO}/releases/tags/{TAG}")
+          if not isinstance(rel, dict) or rel.get("id") != EXPECTED_RELEASE_ID:
+              fail(f"release id mismatch: {rel.get('id') if isinstance(rel, dict) else rel!r}")
+          if rel.get("tag_name") != TAG or rel.get("draft") or rel.get("prerelease"):
+              fail("catalog release is not the fixed published non-draft release")
+          by_name = {}
+          page = 1
+          while True:
+              batch = gh_api(f"repos/{REPO}/releases/{EXPECTED_RELEASE_ID}/assets?per_page=100&page={page}")
+              if not isinstance(batch, list):
+                  fail("release assets response is not a list")
+              for item in batch:
+                  if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                      fail("release asset response is malformed")
+                  if item["name"] in by_name:
+                      fail(f"duplicate release asset {item['name']}")
+                  by_name[item["name"]] = item
+              if len(batch) < 100:
+                  break
+              page += 1
+              if page > 50:
+                  fail("release assets pagination exceeded limit")
+          for name, expected in EXPECTED.items():
+              item = by_name.get(name)
+              if item is None:
+                  fail(f"missing frozen asset {name}")
+              actual = {k: item.get(k) for k in ("id", "size", "digest", "updated_at")}
+              if actual != expected:
+                  fail(f"frozen asset {name} changed: {actual!r} != {expected!r}")
+          try:
+              legacy.verify_frozen_assets(
+                  by_name,
+                  FROZEN_LEGACY,
+                  remote_sha,
+                  require_all=True,
+                  context="catalog release",
+              )
+          except legacy.FrozenLegacyError as exc:
+              fail(str(exc))
+          print(
+              f"frozen schema-1 release fingerprints verified "
+              f"({len(FROZEN_LEGACY)} legacy assets)"
+          )
+          PY
+
+  build-native:
+    name: native bundle / ${{ matrix.engine }}
+    needs: verify-lock
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [rhvoice, espeak, piper, newfon]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+
+      - name: Download Go modules for host toolchain
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+
+      - name: Prepare pinned native inputs
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          rm -rf "build/native-inputs/${ENGINE}"
+          mkdir -p "build/native-inputs/${ENGINE}"
+          case "${ENGINE}" in
+            rhvoice|espeak)
+              python3 -B scripts/resolve_plugin_inputs.py native \
+                --lock plugins/upstreams.lock.json \
+                --engine "${ENGINE}" \
+                --out "build/native-inputs/${ENGINE}" \
+                --cache-dir build/pins/cache
+              ;;
+            piper)
+              src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/x86_64-unknown-linux-gnu"
+              test -d "${src}"
+              cp -a "${src}/." "build/native-inputs/piper/"
+              for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
+                test -s "build/native-inputs/piper/${lib}"
+              done
+              ;;
+            newfon)
+              python3 -B contrib/build/smoke/prepare_native_inputs.py \
+                --engine newfon \
+                --out build/native-inputs/newfon
+              ;;
+          esac
+
+      - name: Build native bundle twice and compare determinism
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          for run in run1 run2; do
+            dir="build/native-runs/${ENGINE}/${run}"
+            out="${dir}/${ENGINE}-bundle"
+            rm -rf "${dir}"
+            mkdir -p "${dir}"
+            bash scripts/build_native_bundles_container.sh \
+              --engine "${ENGINE}" \
+              --arch amd64 \
+              --distro debian11 \
+              --inputs "build/native-inputs/${ENGINE}" \
+              --out "${out}" \
+              --go-version 1.26.12 \
+              --revision "${GITHUB_SHA}" \
+              --source-date-epoch 0 \
+              --jobs 4 \
+              --force
+          done
+          python3 -B contrib/build/smoke/compare_native_builds.py \
+            --engine "${ENGINE}" \
+            --first "build/native-runs/${ENGINE}/run1" \
+            --second "build/native-runs/${ENGINE}/run2"
+
+      - name: Collect first build artifacts
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          src="build/native-runs/${ENGINE}/run1"
+          dest="build/native-artifacts/native-${ENGINE}"
+          rm -rf "${dest}"
+          mkdir -p "${dest}"
+          cp -a "${src}/${ENGINE}-bundle" "${dest}/${ENGINE}-bundle"
+          archive="$(find "${src}" -maxdepth 1 -name "${ENGINE}-*-linux-amd64.tar.gz" -type f | head -n1)"
+          test -n "${archive}"
+          test -f "${archive}.sha256"
+          cp -a "${archive}" "${archive}.sha256" \
+            "${src}/${ENGINE}.host-requirements.json" \
+            "${src}/${ENGINE}.elf-report.json" \
+            "${src}/${ENGINE}.smoke.txt" \
+            "${dest}/"
+
+      - name: Upload native build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.engine }}
+          path: build/native-artifacts/native-${{ matrix.engine }}/
+          retention-days: 14
+          if-no-files-found: error
+
+  build-data-and-catalog:
+    name: gate / data assets / unsigned catalog
+    needs: build-native
     if: >-
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
@@ -86,291 +405,36 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate upstream lock
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: build/native-artifacts
+          merge-multiple: true
+
+      - name: Validate pinned upstream lock
         run: |
           set -euo pipefail
           python3 scripts/plugin_upstreams.py validate \
-            --lock plugins/upstreams.lock.json
+            --lock plugins/upstreams.lock.json \
+            --require-pinned
 
       - name: Resolve and download pinned upstream data inputs
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
-          import json
-          import re
-          import shlex
-          import shutil
-          import sys
-          import urllib.parse
-          import urllib.request
-          from pathlib import Path
-
-          LOCK = Path("plugins/upstreams.lock.json")
-          OUT = Path("build/data-inputs")
-          MAX_BYTES = 1024 * 1024 * 1024
-          ARCHIVE_SUFFIXES = (
-              ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar",
-          )
-          ENGINES = {
-              "rhvoice": {
-                  "output_re": re.compile(
-                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
-                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-              },
-              "espeak": {
-                  "output_re": re.compile(
-                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-              },
-          }
-
-          def fail(message: str) -> None:
-              print(f"data input resolution failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def entry_matches(engine: str, entry: dict) -> bool:
-              entry_id = entry.get("id")
-              recipe = entry.get("build_recipe_id")
-              repo = entry.get("repo")
-              source_url = entry.get("source_url")
-              if engine == "rhvoice":
-                  return (
-                      (isinstance(entry_id, str) and entry_id.startswith("rhvoice-"))
-                      or (isinstance(recipe, str) and recipe.startswith("rhvoice-"))
-                      or (isinstance(repo, str) and "rhvoice" in repo.lower())
-                  )
-              # Classic eSpeak data only: never treat espeak-ng entries as inputs.
-              if isinstance(repo, str) and "espeak-ng" in repo.lower():
-                  return False
-              if isinstance(recipe, str) and recipe.startswith("espeak-ng"):
-                  return False
-              return (
-                  (
-                      isinstance(entry_id, str)
-                      and (
-                          entry_id.startswith("espeak-classic")
-                          or entry_id in {"espeak-data", "espeak-source"}
-                      )
-                  )
-                  or (isinstance(recipe, str) and recipe.startswith("espeak-classic"))
-                  or (isinstance(repo, str) and repo.lower() == "debian/espeak")
-                  or (
-                      isinstance(source_url, str)
-                      and "tracker.debian.org/pkg/espeak" in source_url
-                  )
-              )
-
-          def safe_name(url: str, where: str) -> str:
-              parsed = urllib.parse.urlparse(url)
-              if parsed.scheme != "https" or not parsed.netloc:
-                  fail(f"{where}: url must be https")
-              raw = parsed.path.rsplit("/", 1)[-1]
-              name = urllib.parse.unquote(raw)
-              if (
-                  not name
-                  or "/" in name
-                  or "\\" in name
-                  or name in {".", ".."}
-                  or any(ord(c) < 32 or ord(c) == 127 for c in name)
-              ):
-                  fail(f"{where}: unsafe artifact file name {name!r}")
-              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
-                  fail(f"{where}: artifact file name uses unsafe characters: {name!r}")
-              return name
-
-          def is_output(engine: str, artifact: dict, name: str | None) -> bool:
-              names = {name} if isinstance(name, str) and name else set()
-              archive = artifact.get("archive")
-              if isinstance(archive, str) and archive:
-                  names.add(archive)
-              if any(ENGINES[engine]["output_re"].match(item) for item in names):
-                  return True
-              artifact_id = artifact.get("id")
-              if not isinstance(artifact_id, str):
-                  return False
-              if engine == "rhvoice":
-                  return artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-"))
-              return artifact_id == "espeak-data"
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          def download(url: str, dest: Path, expected_sha: str, expected_size: int, label: str) -> None:
-              if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-                  fail(f"{label}: lock entry must pin a lowercase 64-hex sha256")
-              if (
-                  isinstance(expected_size, bool)
-                  or not isinstance(expected_size, int)
-                  or expected_size <= 0
-                  or expected_size > MAX_BYTES
-              ):
-                  fail(f"{label}: lock entry must pin a positive size <= {MAX_BYTES} bytes")
-              parsed = urllib.parse.urlparse(url)
-              if parsed.scheme != "https" or not parsed.netloc:
-                  fail(f"{label}: url must be https")
-              print(f"downloading {label} ({expected_size} bytes) from {url}", flush=True)
-              request = urllib.request.Request(
-                  url,
-                  headers={
-                      "User-Agent": "voicego-plugin-catalog-publish",
-                      "Accept": "application/octet-stream",
-                  },
-              )
-              digest = hashlib.sha256()
-              total = 0
-              try:
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      final = urllib.parse.urlparse(response.geturl())
-                      if final.scheme != "https":
-                          fail(f"{label}: download redirected to non-https URL")
-                      if response.status != 200:
-                          fail(f"{label}: unexpected HTTP status {response.status}")
-                      with dest.open("wb") as out:
-                          while True:
-                              chunk = response.read(1 << 20)
-                              if not chunk:
-                                  break
-                              total += len(chunk)
-                              if total > expected_size or total > MAX_BYTES:
-                                  fail(f"{label}: download exceeds pinned size {expected_size}")
-                              digest.update(chunk)
-                              out.write(chunk)
-              except SystemExit:
-                  dest.unlink(missing_ok=True)
-                  raise
-              except Exception as exc:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: download failed: {exc}")
-              actual = digest.hexdigest()
-              if total != expected_size:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: size mismatch (pinned {expected_size}, got {total})")
-              if actual != expected_sha:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: sha256 mismatch (pinned {expected_sha}, got {actual})")
-              print(f"verified {label}: sha256={actual} size={total}", flush=True)
-
-          try:
-              lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
-          except Exception as exc:
-              fail(f"cannot read {LOCK}: {exc}")
-          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("entries"), list):
-              fail(f"{LOCK} has an unexpected schema")
-          entries = [entry for entry in lock_doc["entries"] if isinstance(entry, dict)]
-
-          if OUT.is_symlink() or (OUT.exists() and not OUT.is_dir()):
-              OUT.unlink()
-          elif OUT.exists():
-              shutil.rmtree(OUT)
-          OUT.mkdir(parents=True, exist_ok=True)
-
-          selection: dict[str, dict[str, str]] = {}
-          for engine in ENGINES:
-              matching = [entry for entry in entries if entry_matches(engine, entry)]
-              candidates: list[tuple[dict, dict, str, str]] = []
-              for entry in matching:
-                  artifacts = entry.get("expected_artifacts")
-                  if not isinstance(artifacts, list):
-                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
-                  for index, artifact in enumerate(artifacts):
-                      where = f"{entry.get('id')}.expected_artifacts[{index}]"
-                      if not isinstance(artifact, dict):
-                          fail(f"{where}: must be an object")
-                      archive = artifact.get("archive")
-                      name = archive if isinstance(archive, str) and archive else None
-                      url = artifact.get("url")
-                      if isinstance(url, str):
-                          url_name = safe_name(url, where)
-                          if name is not None and name != url_name:
-                              fail(
-                                  f"{where}: archive {name!r} does not match url "
-                                  f"file name {url_name!r}"
-                              )
-                          name = url_name
-                      if is_output(engine, artifact, name):
-                          continue
-                      if artifact.get("needs_pin") is True:
-                          continue
-                      if not isinstance(url, str):
-                          continue
-                      if name is None or not name.endswith(ARCHIVE_SUFFIXES):
-                          continue
-                      candidates.append((entry, artifact, name, where))
-              if not matching:
-                  fail(
-                      f"no lock entry for {engine} "
-                      "(expected rhvoice-* or classic espeak / debian/espeak entries)"
-                  )
-              if len(candidates) != 1:
-                  detail = ", ".join(
-                      f"{entry.get('id')}:{artifact.get('id')}={name}"
-                      for entry, artifact, name, _ in candidates
-                  ) or "none"
-                  fail(
-                      f"{engine} needs exactly one pinned upstream tar archive in "
-                      f"expected_artifacts (found {len(candidates)}: {detail}); "
-                      "pin one combined input archive with url, sha256 and size"
-                  )
-              entry, artifact, name, where = candidates[0]
-              sha = artifact.get("sha256")
-              size = artifact.get("size")
-              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                  fail(f"{where}: lock entry must pin a lowercase 64-hex sha256")
-              if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                  fail(f"{where}: lock entry must pin a positive size")
-              source_url = entry.get("source_url")
-              if not isinstance(source_url, str) or urllib.parse.urlparse(source_url).scheme != "https":
-                  fail(f"lock entry {entry.get('id')!r}: source_url must be https")
-              revision = entry.get("commit") or entry.get("ref")
-              if (
-                  not isinstance(revision, str)
-                  or not revision
-                  or revision != revision.strip()
-                  or any(ord(c) < 32 or ord(c) == 127 for c in revision)
-              ):
-                  fail(f"lock entry {entry.get('id')!r}: missing valid ref/commit revision")
-              dest_dir = OUT / engine
-              dest_dir.mkdir(parents=True, exist_ok=True)
-              dest = dest_dir / name
-              download(
-                  artifact["url"],
-                  dest,
-                  sha,
-                  size,
-                  f"{engine}:{entry.get('id')}:{artifact.get('id')}",
-              )
-              selection[engine] = {
-                  "input": str(dest.resolve()),
-                  "source_url": source_url,
-                  "source_revision": revision,
-                  "input_sha256": sha,
-                  "input_size": str(size),
-              }
-
-          selection_path = OUT / "selection.json"
-          selection_path.write_text(
-              json.dumps(selection, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-          )
-          env_lines: list[str] = []
-          for engine in ("rhvoice", "espeak"):
-              prefix = engine.upper()
-              item = selection[engine]
-              env_lines.extend(
-                  [
-                      f"export {prefix}_DATA_INPUT={shlex.quote(item['input'])}",
-                      f"export {prefix}_SOURCE_URL={shlex.quote(item['source_url'])}",
-                      f"export {prefix}_SOURCE_REVISION={shlex.quote(item['source_revision'])}",
-                  ]
-              )
-          (OUT / "selection.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-          PY
+          rm -rf build/data-inputs
+          mkdir -p build/data-inputs
+          for engine in rhvoice espeak; do
+            python3 -B scripts/resolve_plugin_inputs.py data \
+              --lock plugins/upstreams.lock.json \
+              --engine "${engine}" \
+              --out "build/data-inputs/${engine}" \
+              --cache-dir build/pins/cache \
+              --metadata-out "build/data-inputs/${engine}.resolution.json"
+          done
+          python3 -B contrib/build/smoke/write_selection_env.py \
+            --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
+            --metadata espeak=build/data-inputs/espeak.resolution.json \
+            --out build/data-inputs/selection.env
 
       - name: Build deterministic data assets
         run: |
@@ -670,10 +734,10 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          go-version: "1.26.12"
           cache: true
 
-      - name: Install native build prerequisites
+      - name: Install catalog build prerequisites
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -692,8 +756,6 @@ jobs:
       - name: Run quality gate
         run: |
           set -euo pipefail
-          # Canonical local invocation: `make gate TEST_TMP_ROOT=build/.rt`.
-          # Hosted workspace length requires the short /tmp/vg root.
           make gate TEST_TMP_ROOT=/tmp/vg
 
       - name: Build voicego CLI
@@ -705,46 +767,44 @@ jobs:
             PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
             CLI_VERSION="${GITHUB_SHA}"
 
-      - name: Build engine plugin bundles
-        run: |
-          set -euo pipefail
-          make espeak-plugin-bundle \
-            ESPEAK_PLUGIN_OUT=build/espeak-plugin-bundles \
-            ESPEAK_URL_BASE="${CATALOG_URL_BASE}" \
-            ESPEAK_W6_FLAGS="--allow-unsigned --force"
-          make rhvoice-bundle \
-            RHVOICE_OUT=build/rhvoice-bundle \
-            RHVOICE_FLAGS=--force
-          make piper-bundle \
-            PIPER_OUT=build/piper-bundle \
-            PIPER_FLAGS=--force
-          make newfon-bundle \
-            NEWFON_OUT=build/newfon-bundle
-
-      - name: Assemble inputs and build unsigned schema-2 catalog
+      - name: Assemble staging tree and build unsigned catalog
         run: |
           set -euo pipefail
           stage="build/plugin-catalog-build"
           rm -rf "${stage}"
           mkdir -p \
-            "${stage}/catalog" \
             "${stage}/bundles" \
             "${stage}/espeak" \
+            "${stage}/host-requirements" \
             "${stage}/cli" \
-            "${stage}/data-assets"
-          cp -a build/rhvoice-bundle "${stage}/bundles/rhvoice"
-          cp -a build/piper-bundle "${stage}/bundles/piper"
-          cp -a build/newfon-bundle "${stage}/bundles/newfon"
+            "${stage}/data-assets" \
+            "${stage}/smoke-assets/piper" \
+            "${stage}/catalog"
+          python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
+            --native-root build/native-artifacts \
+            --engines rhvoice,piper,newfon \
+            --out build/prepared-native
+          for engine in rhvoice piper newfon; do
+            cp -a "build/prepared-native/${engine}" "${stage}/bundles/${engine}"
+            cp -a "build/prepared-native/host-requirements/${engine}.host-requirements.json" \
+              "${stage}/host-requirements/${engine}.host-requirements.json"
+          done
+          cp -a build/native-artifacts/native-espeak/espeak.host-requirements.json \
+            "${stage}/host-requirements/espeak.host-requirements.json"
+          espeak_archive="$(find build/native-artifacts/native-espeak -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -type f | head -n1)"
+          test -n "${espeak_archive}"
+          cp -a "${espeak_archive}" "${espeak_archive}.sha256" "${stage}/espeak/"
           cp -a build/data-assets/. "${stage}/data-assets/"
-          espeak_archives=(build/espeak-plugin-bundles/espeak-*-linux-amd64.tar.gz)
-          if [ "${#espeak_archives[@]}" -ne 1 ] || [ ! -f "${espeak_archives[0]}" ]; then
-            echo "expected exactly one espeak archive under build/espeak-plugin-bundles" >&2
-            exit 1
-          fi
-          espeak_archive="${espeak_archives[0]}"
-          cp -a "${espeak_archive}" "${stage}/espeak/"
-          cp -a "${espeak_archive}.sha256" "${stage}/espeak/"
           install -m 0755 voicego "${stage}/cli/voicego"
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${stage}/cli/voicegod" ./cmd/voicegod
+          mkdir -p build/smoke-tools/bin
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/ssip-probe ./contrib/build/smoke/ssip_probe
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-asset-server ./contrib/build/smoke/asset_server
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-elfcheck ./contrib/build/smoke/elfcheck
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-runtime-check ./contrib/build/smoke/runtime_check
+          python3 -B contrib/build/smoke/fetch_piper_models.py \
+            --lock plugins/upstreams.lock.json \
+            --out "${stage}/smoke-assets/piper"
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           test -s "${rhvoice_manifest}"
@@ -757,6 +817,10 @@ jobs:
             --espeak-bundle "${stage}/espeak/$(basename "${espeak_archive}")" \
             --data-manifest rhvoice="${rhvoice_manifest}" \
             --data-manifest espeak="${espeak_manifest}" \
+            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
+            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
+            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
+            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
             --arch amd64 \
             --revision "${GITHUB_SHA}" \
             --url-base "${CATALOG_URL_BASE}" \
@@ -773,52 +837,70 @@ jobs:
             echo "unsigned catalog unexpectedly contains frozen v1 index files" >&2
             exit 1
           fi
-          python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
-          import json
-          import sys
-          from pathlib import Path
+          python3 -B contrib/build/smoke/verify_stage.py \
+            --stage "${stage}" \
+            --lock plugins/upstreams.lock.json
 
-          stage = Path("build/plugin-catalog-build")
-          catalog = stage / "catalog"
+      - name: Build ephemeral signed smoke catalog
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          key="${RUNNER_TEMP}/voicego-smoke-ed25519-${GITHUB_RUN_ID:-local}.pem"
+          cleanup_smoke_key() {
+            if [ -e "${key}" ]; then
+              shred -u "${key}" 2>/dev/null || rm -f "${key}"
+            fi
+            rm -rf build/catalog-smoke-signed build/catalog-work-smoke
+          }
+          trap cleanup_smoke_key EXIT
+          (umask 077; openssl genpkey -algorithm Ed25519 -out "${key}")
+          chmod 600 "${key}"
+          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
+          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          espeak_archive="$(find build/native-artifacts/native-espeak -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -type f | head -n1)"
+          test -s "${rhvoice_manifest}"
+          test -s "${espeak_manifest}"
+          test -n "${espeak_archive}"
+          python3 scripts/build_plugin_catalog.py \
+            --engines rhvoice,piper,newfon,espeak \
+            --bundle rhvoice="${stage}/bundles/rhvoice" \
+            --bundle piper="${stage}/bundles/piper" \
+            --bundle newfon="${stage}/bundles/newfon" \
+            --espeak-bundle "${stage}/espeak/$(basename "${espeak_archive}")" \
+            --data-manifest rhvoice="${rhvoice_manifest}" \
+            --data-manifest espeak="${espeak_manifest}" \
+            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
+            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
+            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
+            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
+            --arch amd64 \
+            --revision "${GITHUB_SHA}" \
+            --url-base http://127.0.0.1:18080/ \
+            --out-dir build/catalog-smoke-signed \
+            --work-dir build/catalog-work-smoke \
+            --force \
+            --signing-key "${key}" \
+            --key-id smoke-ephemeral
+          python3 -B contrib/build/smoke/rewrite_smoke_catalog.py \
+            --signed-dir build/catalog-smoke-signed \
+            --stage "${stage}" \
+            --out "${stage}/smoke-catalog" \
+            --key "${key}" \
+            --key-id smoke-ephemeral \
+            --url-base http://127.0.0.1:18080/
+          test -f "${stage}/smoke-catalog/plugin-index-v2.json"
+          test -f "${stage}/smoke-catalog/plugin-index-v2.json.sig"
+          test -f "${stage}/smoke-catalog/trust-key.json"
+          if grep -q 'BEGIN .*PRIVATE KEY' "${stage}/smoke-catalog/trust-key.json"; then
+            echo "smoke catalog unexpectedly contains private key material" >&2
+            exit 1
+          fi
+          rm -rf build/catalog-smoke-signed build/catalog-work-smoke
+          if [ -e "${key}" ]; then
+            shred -u "${key}" 2>/dev/null || rm -f "${key}"
+          fi
 
-          def fail(message: str) -> None:
-              print(f"unsigned catalog data verification failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          for engine, name in (
-              ("rhvoice", "rhvoice-data-manifest.json"),
-              ("espeak", "espeak-data-manifest.json"),
-          ):
-              manifest = stage / "data-assets" / engine / name
-              doc = json.loads(manifest.read_text(encoding="utf-8"))
-              for asset in doc.get("assets", []):
-                  archive = asset["archive"]
-                  sha = asset["sha256"]
-                  size = asset["size"]
-                  archive_path = catalog / archive
-                  if archive_path.is_symlink() or not archive_path.is_file():
-                      fail(f"missing data archive in unsigned catalog: {archive}")
-                  actual_size = archive_path.stat().st_size
-                  actual_sha = sha256_file(archive_path)
-                  if actual_sha != sha or actual_size != size:
-                      fail(f"data archive mismatch in unsigned catalog: {archive}")
-                  sidecar = catalog / (archive + ".sha256")
-                  if sidecar.is_symlink() or not sidecar.is_file():
-                      fail(f"missing data sidecar in unsigned catalog: {archive}.sha256")
-                  if sidecar.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
-                      fail(f"data sidecar mismatch in unsigned catalog: {archive}.sha256")
-          PY
-
-      - name: Upload build inputs
+      - name: Upload catalog staging tree
         uses: actions/upload-artifact@v4
         with:
           name: plugin-catalog-build
@@ -826,9 +908,98 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Upload smoke tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-smoke-tools
+          path: build/smoke-tools/
+          retention-days: 14
+          if-no-files-found: error
+
+  smoke:
+    name: smoke / ${{ matrix.id }}
+    needs: [verify-lock, build-data-and-catalog]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-build
+          path: build/plugin-catalog-build
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-smoke-tools
+          path: build/smoke-tools
+
+      - name: Build smoke image from pinned base
+        env:
+          SMOKE_ID: ${{ matrix.id }}
+          SMOKE_IMAGE: ${{ matrix.image }}
+          SMOKE_DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          base="${SMOKE_IMAGE}@${SMOKE_DIGEST}"
+          docker build \
+            --build-arg "BASE_IMAGE=${base}" \
+            -f contrib/build/smoke/Dockerfile.smoke \
+            -t "voicego-smoke-${SMOKE_ID}:ci" \
+            contrib/build/smoke
+
+      - name: Run isolated smoke container
+        env:
+          SMOKE_ID: ${{ matrix.id }}
+          SMOKE_ROLE: ${{ matrix.role }}
+          SMOKE_GLIBC: ${{ matrix.glibc }}
+        run: |
+          set -euo pipefail
+          uid="$(id -u)"
+          gid="$(id -g)"
+          extra=()
+          if [ "${SMOKE_ROLE}" = "positive" ]; then
+            extra+=(--piper-models-dir /smoke/stage/smoke-assets/piper)
+          fi
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,exec,size=2g,mode=1777 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --pids-limit 2048 \
+            --user "${uid}:${gid}" \
+            -e HOME=/tmp/vg-smoke \
+            -e XDG_RUNTIME_DIR=/tmp/vg-smoke/run \
+            -v "${PWD}/build/plugin-catalog-build:/smoke/stage:ro" \
+            -v "${PWD}/build/smoke-tools/bin:/smoke/bin:ro" \
+            -v "${PWD}/scripts/smoke_plugin_bundle.sh:/smoke/scripts/smoke_plugin_bundle.sh:ro" \
+            -v "${PWD}/scripts/smoke_install_2_8.sh:/smoke/scripts/smoke_install_2_8.sh:ro" \
+            "voicego-smoke-${SMOKE_ID}:ci" \
+            bash /smoke/scripts/smoke_install_2_8.sh \
+              --stage /smoke/stage \
+              --bin /smoke/bin \
+              --scripts /smoke/scripts \
+              --image-id "${SMOKE_ID}" \
+              --role "${SMOKE_ROLE}" \
+              --glibc "${SMOKE_GLIBC}" \
+              "${extra[@]}"
+
   sign-publish:
     name: sign / verify / publish
-    needs: build
+    needs: [verify-lock, build-native, build-data-and-catalog, smoke]
     if: >-
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
@@ -848,291 +1019,36 @@ jobs:
           name: plugin-catalog-build
           path: build/plugin-catalog-build
 
-      - name: Validate upstream lock
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: build/native-artifacts
+          merge-multiple: true
+
+      - name: Validate pinned upstream lock
         run: |
           set -euo pipefail
           python3 scripts/plugin_upstreams.py validate \
-            --lock plugins/upstreams.lock.json
+            --lock plugins/upstreams.lock.json \
+            --require-pinned
 
       - name: Resolve and download pinned upstream data inputs
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
-          import json
-          import re
-          import shlex
-          import shutil
-          import sys
-          import urllib.parse
-          import urllib.request
-          from pathlib import Path
-
-          LOCK = Path("plugins/upstreams.lock.json")
-          OUT = Path("build/data-inputs")
-          MAX_BYTES = 1024 * 1024 * 1024
-          ARCHIVE_SUFFIXES = (
-              ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar",
-          )
-          ENGINES = {
-              "rhvoice": {
-                  "output_re": re.compile(
-                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
-                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-              },
-              "espeak": {
-                  "output_re": re.compile(
-                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-              },
-          }
-
-          def fail(message: str) -> None:
-              print(f"data input resolution failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def entry_matches(engine: str, entry: dict) -> bool:
-              entry_id = entry.get("id")
-              recipe = entry.get("build_recipe_id")
-              repo = entry.get("repo")
-              source_url = entry.get("source_url")
-              if engine == "rhvoice":
-                  return (
-                      (isinstance(entry_id, str) and entry_id.startswith("rhvoice-"))
-                      or (isinstance(recipe, str) and recipe.startswith("rhvoice-"))
-                      or (isinstance(repo, str) and "rhvoice" in repo.lower())
-                  )
-              # Classic eSpeak data only: never treat espeak-ng entries as inputs.
-              if isinstance(repo, str) and "espeak-ng" in repo.lower():
-                  return False
-              if isinstance(recipe, str) and recipe.startswith("espeak-ng"):
-                  return False
-              return (
-                  (
-                      isinstance(entry_id, str)
-                      and (
-                          entry_id.startswith("espeak-classic")
-                          or entry_id in {"espeak-data", "espeak-source"}
-                      )
-                  )
-                  or (isinstance(recipe, str) and recipe.startswith("espeak-classic"))
-                  or (isinstance(repo, str) and repo.lower() == "debian/espeak")
-                  or (
-                      isinstance(source_url, str)
-                      and "tracker.debian.org/pkg/espeak" in source_url
-                  )
-              )
-
-          def safe_name(url: str, where: str) -> str:
-              parsed = urllib.parse.urlparse(url)
-              if parsed.scheme != "https" or not parsed.netloc:
-                  fail(f"{where}: url must be https")
-              raw = parsed.path.rsplit("/", 1)[-1]
-              name = urllib.parse.unquote(raw)
-              if (
-                  not name
-                  or "/" in name
-                  or "\\" in name
-                  or name in {".", ".."}
-                  or any(ord(c) < 32 or ord(c) == 127 for c in name)
-              ):
-                  fail(f"{where}: unsafe artifact file name {name!r}")
-              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
-                  fail(f"{where}: artifact file name uses unsafe characters: {name!r}")
-              return name
-
-          def is_output(engine: str, artifact: dict, name: str | None) -> bool:
-              names = {name} if isinstance(name, str) and name else set()
-              archive = artifact.get("archive")
-              if isinstance(archive, str) and archive:
-                  names.add(archive)
-              if any(ENGINES[engine]["output_re"].match(item) for item in names):
-                  return True
-              artifact_id = artifact.get("id")
-              if not isinstance(artifact_id, str):
-                  return False
-              if engine == "rhvoice":
-                  return artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-"))
-              return artifact_id == "espeak-data"
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          def download(url: str, dest: Path, expected_sha: str, expected_size: int, label: str) -> None:
-              if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-                  fail(f"{label}: lock entry must pin a lowercase 64-hex sha256")
-              if (
-                  isinstance(expected_size, bool)
-                  or not isinstance(expected_size, int)
-                  or expected_size <= 0
-                  or expected_size > MAX_BYTES
-              ):
-                  fail(f"{label}: lock entry must pin a positive size <= {MAX_BYTES} bytes")
-              parsed = urllib.parse.urlparse(url)
-              if parsed.scheme != "https" or not parsed.netloc:
-                  fail(f"{label}: url must be https")
-              print(f"downloading {label} ({expected_size} bytes) from {url}", flush=True)
-              request = urllib.request.Request(
-                  url,
-                  headers={
-                      "User-Agent": "voicego-plugin-catalog-publish",
-                      "Accept": "application/octet-stream",
-                  },
-              )
-              digest = hashlib.sha256()
-              total = 0
-              try:
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      final = urllib.parse.urlparse(response.geturl())
-                      if final.scheme != "https":
-                          fail(f"{label}: download redirected to non-https URL")
-                      if response.status != 200:
-                          fail(f"{label}: unexpected HTTP status {response.status}")
-                      with dest.open("wb") as out:
-                          while True:
-                              chunk = response.read(1 << 20)
-                              if not chunk:
-                                  break
-                              total += len(chunk)
-                              if total > expected_size or total > MAX_BYTES:
-                                  fail(f"{label}: download exceeds pinned size {expected_size}")
-                              digest.update(chunk)
-                              out.write(chunk)
-              except SystemExit:
-                  dest.unlink(missing_ok=True)
-                  raise
-              except Exception as exc:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: download failed: {exc}")
-              actual = digest.hexdigest()
-              if total != expected_size:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: size mismatch (pinned {expected_size}, got {total})")
-              if actual != expected_sha:
-                  dest.unlink(missing_ok=True)
-                  fail(f"{label}: sha256 mismatch (pinned {expected_sha}, got {actual})")
-              print(f"verified {label}: sha256={actual} size={total}", flush=True)
-
-          try:
-              lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
-          except Exception as exc:
-              fail(f"cannot read {LOCK}: {exc}")
-          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("entries"), list):
-              fail(f"{LOCK} has an unexpected schema")
-          entries = [entry for entry in lock_doc["entries"] if isinstance(entry, dict)]
-
-          if OUT.is_symlink() or (OUT.exists() and not OUT.is_dir()):
-              OUT.unlink()
-          elif OUT.exists():
-              shutil.rmtree(OUT)
-          OUT.mkdir(parents=True, exist_ok=True)
-
-          selection: dict[str, dict[str, str]] = {}
-          for engine in ENGINES:
-              matching = [entry for entry in entries if entry_matches(engine, entry)]
-              candidates: list[tuple[dict, dict, str, str]] = []
-              for entry in matching:
-                  artifacts = entry.get("expected_artifacts")
-                  if not isinstance(artifacts, list):
-                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
-                  for index, artifact in enumerate(artifacts):
-                      where = f"{entry.get('id')}.expected_artifacts[{index}]"
-                      if not isinstance(artifact, dict):
-                          fail(f"{where}: must be an object")
-                      archive = artifact.get("archive")
-                      name = archive if isinstance(archive, str) and archive else None
-                      url = artifact.get("url")
-                      if isinstance(url, str):
-                          url_name = safe_name(url, where)
-                          if name is not None and name != url_name:
-                              fail(
-                                  f"{where}: archive {name!r} does not match url "
-                                  f"file name {url_name!r}"
-                              )
-                          name = url_name
-                      if is_output(engine, artifact, name):
-                          continue
-                      if artifact.get("needs_pin") is True:
-                          continue
-                      if not isinstance(url, str):
-                          continue
-                      if name is None or not name.endswith(ARCHIVE_SUFFIXES):
-                          continue
-                      candidates.append((entry, artifact, name, where))
-              if not matching:
-                  fail(
-                      f"no lock entry for {engine} "
-                      "(expected rhvoice-* or classic espeak / debian/espeak entries)"
-                  )
-              if len(candidates) != 1:
-                  detail = ", ".join(
-                      f"{entry.get('id')}:{artifact.get('id')}={name}"
-                      for entry, artifact, name, _ in candidates
-                  ) or "none"
-                  fail(
-                      f"{engine} needs exactly one pinned upstream tar archive in "
-                      f"expected_artifacts (found {len(candidates)}: {detail}); "
-                      "pin one combined input archive with url, sha256 and size"
-                  )
-              entry, artifact, name, where = candidates[0]
-              sha = artifact.get("sha256")
-              size = artifact.get("size")
-              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                  fail(f"{where}: lock entry must pin a lowercase 64-hex sha256")
-              if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                  fail(f"{where}: lock entry must pin a positive size")
-              source_url = entry.get("source_url")
-              if not isinstance(source_url, str) or urllib.parse.urlparse(source_url).scheme != "https":
-                  fail(f"lock entry {entry.get('id')!r}: source_url must be https")
-              revision = entry.get("commit") or entry.get("ref")
-              if (
-                  not isinstance(revision, str)
-                  or not revision
-                  or revision != revision.strip()
-                  or any(ord(c) < 32 or ord(c) == 127 for c in revision)
-              ):
-                  fail(f"lock entry {entry.get('id')!r}: missing valid ref/commit revision")
-              dest_dir = OUT / engine
-              dest_dir.mkdir(parents=True, exist_ok=True)
-              dest = dest_dir / name
-              download(
-                  artifact["url"],
-                  dest,
-                  sha,
-                  size,
-                  f"{engine}:{entry.get('id')}:{artifact.get('id')}",
-              )
-              selection[engine] = {
-                  "input": str(dest.resolve()),
-                  "source_url": source_url,
-                  "source_revision": revision,
-                  "input_sha256": sha,
-                  "input_size": str(size),
-              }
-
-          selection_path = OUT / "selection.json"
-          selection_path.write_text(
-              json.dumps(selection, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-          )
-          env_lines: list[str] = []
-          for engine in ("rhvoice", "espeak"):
-              prefix = engine.upper()
-              item = selection[engine]
-              env_lines.extend(
-                  [
-                      f"export {prefix}_DATA_INPUT={shlex.quote(item['input'])}",
-                      f"export {prefix}_SOURCE_URL={shlex.quote(item['source_url'])}",
-                      f"export {prefix}_SOURCE_REVISION={shlex.quote(item['source_revision'])}",
-                  ]
-              )
-          (OUT / "selection.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-          PY
+          rm -rf build/data-inputs
+          mkdir -p build/data-inputs
+          for engine in rhvoice espeak; do
+            python3 -B scripts/resolve_plugin_inputs.py data \
+              --lock plugins/upstreams.lock.json \
+              --engine "${engine}" \
+              --out "build/data-inputs/${engine}" \
+              --cache-dir build/pins/cache \
+              --metadata-out "build/data-inputs/${engine}.resolution.json"
+          done
+          python3 -B contrib/build/smoke/write_selection_env.py \
+            --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
+            --metadata espeak=build/data-inputs/espeak.resolution.json \
+            --out build/data-inputs/selection.env
 
       - name: Build deterministic data assets for reproduction
         run: |
@@ -1462,6 +1378,29 @@ jobs:
           )
           PY
 
+      - name: Reconstruct native inputs and verify staged contract
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf build/reconstructed-native
+          python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
+            --native-root build/native-artifacts \
+            --engines rhvoice,piper,newfon \
+            --out build/reconstructed-native
+          for engine in rhvoice piper newfon; do
+            diff -rq --no-dereference \
+              "build/reconstructed-native/${engine}" \
+              "${stage}/bundles/${engine}"
+            cmp "build/reconstructed-native/host-requirements/${engine}.host-requirements.json" \
+              "${stage}/host-requirements/${engine}.host-requirements.json"
+          done
+          cmp build/native-artifacts/native-espeak/espeak.host-requirements.json \
+            "${stage}/host-requirements/espeak.host-requirements.json"
+          python3 -B contrib/build/smoke/verify_stage.py \
+            --stage "${stage}" \
+            --native-root build/native-artifacts \
+            --lock plugins/upstreams.lock.json
+
       - name: Reproduce unsigned catalog from staged inputs
         run: |
           set -euo pipefail
@@ -1486,6 +1425,10 @@ jobs:
             --espeak-bundle "${espeak_archive}" \
             --data-manifest rhvoice="${rhvoice_manifest}" \
             --data-manifest espeak="${espeak_manifest}" \
+            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
+            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
+            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
+            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
             --arch amd64 \
             --revision "${GITHUB_SHA}" \
             --url-base "${CATALOG_URL_BASE}" \
@@ -1503,6 +1446,11 @@ jobs:
             exit 1
           fi
           diff -rq --no-dereference "${stage}/catalog" "${out_dir}"
+          python3 -B contrib/build/smoke/verify_stage.py \
+            --stage "${stage}" \
+            --catalog-dir "${out_dir}" \
+            --native-root build/native-artifacts \
+            --lock plugins/upstreams.lock.json
 
       - name: Sign schema-2 catalog with isolated temporary key
         env:
@@ -1556,6 +1504,10 @@ jobs:
             --espeak-bundle "${espeak_archive}" \
             --data-manifest rhvoice="${rhvoice_manifest}" \
             --data-manifest espeak="${espeak_manifest}" \
+            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
+            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
+            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
+            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
             --arch amd64 \
             --revision "${GITHUB_SHA}" \
             --url-base "${CATALOG_URL_BASE}" \
@@ -1586,14 +1538,19 @@ jobs:
           from __future__ import annotations
           import hashlib
           import json
+          import re
           import stat
           import sys
+          import tarfile
           from pathlib import Path
 
           stage = Path("build/plugin-catalog-build")
           signed = Path("build/catalog-signed")
           unsigned = Path("build/catalog-repro-unsigned")
           index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
+          engine_asset_re = re.compile(
+              r"^(?:rhvoice|piper|newfon|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-amd64\.tar\.gz(?:\.sha256)?$"
+          )
 
           def fail(message: str) -> None:
               print(f"signed catalog verification failed: {message}", file=sys.stderr)
@@ -1617,6 +1574,20 @@ jobs:
           if (unsigned / "plugin-index-v2.json.sig").exists():
               fail("reproduced unsigned catalog unexpectedly contains a signature")
 
+          def check_engine_archive(path: Path, what: str, *, want_signature: bool) -> None:
+              try:
+                  with tarfile.open(path, "r:gz") as tf:
+                      names = tf.getnames()
+              except (OSError, tarfile.TarError) as exc:
+                  fail(f"cannot inspect {what}: {exc}")
+              if names.count("plugin.json") != 1:
+                  fail(f"{what} must contain one plugin.json")
+              has_sig = names.count("plugin.json.sig")
+              if want_signature and has_sig != 1:
+                  fail(f"{what} is missing plugin.json.sig")
+              if not want_signature and has_sig != 0:
+                  fail(f"{what} unexpectedly contains plugin.json.sig")
+
           signed_non_index = set()
           for child in sorted(signed.iterdir()):
               check_regular(child, "signed catalog entry")
@@ -1625,8 +1596,30 @@ jobs:
               signed_non_index.add(child.name)
               other = unsigned / child.name
               check_regular(other, "reproduced unsigned catalog entry")
+              if engine_asset_re.fullmatch(child.name):
+                  # The signed builder embeds plugin.json.sig into every engine
+                  # archive and rebuilds the archive and its sidecar, so these
+                  # bytes are expected to differ from the unsigned build.
+                  if child.name.endswith(".tar.gz"):
+                      check_engine_archive(child, f"signed engine archive {child.name}", want_signature=True)
+                      check_engine_archive(other, f"unsigned engine archive {child.name}", want_signature=False)
+                  continue
               if child.stat().st_size != other.stat().st_size or sha256_file(child) != sha256_file(other):
                   fail(f"signed catalog file differs from unsigned output: {child.name}")
+          for name in sorted(signed_non_index):
+              if not name.endswith(".sha256"):
+                  continue
+              archive_name = name[:-7]
+              if not engine_asset_re.fullmatch(archive_name):
+                  continue
+              for label, directory in (("signed", signed), ("unsigned", unsigned)):
+                  archive = directory / archive_name
+                  sidecar = directory / name
+                  check_regular(archive, f"{label} engine archive {archive_name}")
+                  check_regular(sidecar, f"{label} engine sidecar {name}")
+                  digest = sha256_file(archive)
+                  if sidecar.read_bytes() != f"{digest}  {archive_name}\n".encode("ascii"):
+                      fail(f"{label} engine sidecar does not match archive: {name}")
           unsigned_non_index = set()
           for child in sorted(unsigned.iterdir()):
               check_regular(child, "reproduced unsigned catalog entry")
@@ -1744,6 +1737,16 @@ jobs:
                   fail(f"sidecar {name} content does not match archive digest")
           PY
 
+      - name: Verify signed catalog against staged contract
+        run: |
+          set -euo pipefail
+          python3 -B contrib/build/smoke/verify_stage.py \
+            --stage build/plugin-catalog-build \
+            --catalog-dir build/catalog-signed \
+            --native-root build/native-artifacts \
+            --lock plugins/upstreams.lock.json \
+            --signed
+
       - name: Upload signed catalog artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1787,6 +1790,15 @@ jobs:
               print(f"publish preflight failed: {message}", file=sys.stderr)
               raise SystemExit(1)
 
+          sys.path.insert(0, "scripts")
+          try:
+              import plugin_catalog_legacy_release as legacy
+              FROZEN_LEGACY = legacy.load_frozen_legacy_inventory()
+          except Exception as exc:
+              fail(f"frozen legacy schema-1 inventory unavailable: {exc}")
+          if not V1_NAMES.issubset(FROZEN_LEGACY):
+              fail("frozen legacy inventory does not cover frozen schema-1 index files")
+
           def check_regular(path: Path, what: str) -> None:
               try:
                   mode = path.lstat().st_mode
@@ -1827,6 +1839,11 @@ jobs:
           files: dict[str, Path] = {}
           for child in sorted(SIGNED.iterdir()):
               check_regular(child, "signed catalog entry")
+              if child.name in FROZEN_LEGACY:
+                  fail(
+                      f"refusing to publish local asset {child.name!r}: name "
+                      "collides with frozen legacy schema-1 release inventory"
+                  )
               files[child.name] = child
           for required in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
               if required not in files:
@@ -2040,10 +2057,27 @@ jobs:
                   shutil.rmtree(tmpdir, ignore_errors=True)
 
           before = list_assets()
-          v1_before = {name: fingerprint(before[name]) for name in V1_NAMES if name in before}
+          try:
+              frozen_legacy_before = legacy.verify_frozen_assets(
+                  before,
+                  FROZEN_LEGACY,
+                  remote_sha,
+                  require_all=True,
+                  context="existing release",
+              )
+          except legacy.FrozenLegacyError as exc:
+              fail(str(exc))
+          v1_before = {
+              name: fingerprint(before[name]) for name in V1_NAMES if name in before
+          }
           for name, info in sorted(local_info.items()):
               if name in MUTABLE:
                   continue
+              if name in FROZEN_LEGACY:
+                  fail(
+                      f"refusing to publish local asset {name!r} colliding with "
+                      "frozen legacy schema-1 release inventory"
+                  )
               if name in before:
                   existing = before[name]
                   existing_size = existing.get("size")
@@ -2069,6 +2103,7 @@ jobs:
               "release_id": release_id,
               "before_names": sorted(before),
               "v1_before": v1_before,
+              "frozen_legacy_before": frozen_legacy_before,
               "local": {
                   name: {"sha256": info["sha256"], "size": info["size"]}
                   for name, info in local_info.items()
@@ -2132,6 +2167,10 @@ jobs:
             --espeak-bundle "${espeak_archive}" \
             --data-manifest rhvoice="${rhvoice_manifest}" \
             --data-manifest espeak="${espeak_manifest}" \
+            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
+            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
+            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
+            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
             --arch amd64 \
             --revision "${GITHUB_SHA}" \
             --url-base "${CATALOG_URL_BASE}" \
@@ -2167,6 +2206,13 @@ jobs:
               print(f"publish step failed: {message}", file=sys.stderr)
               raise SystemExit(1)
 
+          sys.path.insert(0, "scripts")
+          try:
+              import plugin_catalog_legacy_release as legacy
+              FROZEN_LEGACY = legacy.load_frozen_legacy_inventory()
+          except Exception as exc:
+              fail(f"frozen legacy schema-1 inventory unavailable: {exc}")
+
           def sha256_file(path: Path) -> str:
               digest = hashlib.sha256()
               with path.open("rb") as fh:
@@ -2200,6 +2246,17 @@ jobs:
           expected_local = state.get("local")
           if not isinstance(expected_local, dict) or not expected_local:
               fail("publish preflight state has no local assets")
+          try:
+              frozen_legacy_before = legacy.verify_frozen_state(
+                  state.get("frozen_legacy_before"), FROZEN_LEGACY
+              )
+          except legacy.FrozenLegacyError as exc:
+              fail(str(exc))
+          if set(expected_local) & set(FROZEN_LEGACY):
+              fail(
+                  "publish preflight state has schema-2 outputs colliding with "
+                  "frozen legacy schema-1 release inventory"
+              )
           files: dict[str, Path] = {}
           for child in sorted(SIGNED.iterdir()):
               try:
@@ -2305,11 +2362,30 @@ jobs:
                   shutil.rmtree(tmpdir, ignore_errors=True)
 
           sha_path = files["SHA256SUMS"]
+          if sha_path.name in FROZEN_LEGACY:
+              fail("refusing to upload an asset colliding with frozen legacy inventory")
           expected_sha = expected_local["SHA256SUMS"]["sha256"]
           expected_size = expected_local["SHA256SUMS"]["size"]
           after = list_assets()
+          try:
+              frozen_legacy_after = legacy.verify_frozen_assets(
+                  after,
+                  FROZEN_LEGACY,
+                  remote_sha,
+                  require_all=True,
+                  context="release after builder publish",
+              )
+          except legacy.FrozenLegacyError as exc:
+              fail(str(exc))
+          for name in sorted(FROZEN_LEGACY):
+              if frozen_legacy_after.get(name) != frozen_legacy_before.get(name):
+                  fail(
+                      f"frozen legacy schema-1 release asset changed during "
+                      f"builder publish: {name}"
+                  )
           existing = after.get("SHA256SUMS")
           upload_clobber = False
+          needs_upload = True
           if existing is not None:
               existing_size = existing.get("size")
               if (
@@ -2319,17 +2395,19 @@ jobs:
                   and remote_sha(existing, "SHA256SUMS", expected_size) == expected_sha
               ):
                   print("SHA256SUMS already present and identical")
+                  needs_upload = False
               else:
                   upload_clobber = True
-          args = ["release", "upload", tag, "--repo", repo]
-          if upload_clobber:
-              args.append("--clobber")
-          args.append(str(sha_path))
-          run_gh(args)
-          print(
-              "verified SHA256SUMS pointer "
-              + ("replaced" if upload_clobber else "uploaded")
-          )
+          if needs_upload:
+              args = ["release", "upload", tag, "--repo", repo]
+              if upload_clobber:
+                  args.append("--clobber")
+              args.append(str(sha_path))
+              run_gh(args)
+              print(
+                  "verified SHA256SUMS pointer "
+                  + ("replaced" if upload_clobber else "uploaded")
+              )
           PY
 
       - name: Post-verify published release
@@ -2359,6 +2437,15 @@ jobs:
           def fail(message: str) -> None:
               print(f"publish post-verification failed: {message}", file=sys.stderr)
               raise SystemExit(1)
+
+          sys.path.insert(0, "scripts")
+          try:
+              import plugin_catalog_legacy_release as legacy
+              FROZEN_LEGACY = legacy.load_frozen_legacy_inventory()
+          except Exception as exc:
+              fail(f"frozen legacy schema-1 inventory unavailable: {exc}")
+          if not V1_NAMES.issubset(FROZEN_LEGACY):
+              fail("frozen legacy inventory does not cover frozen schema-1 index files")
 
           def sha256_file(path: Path) -> str:
               digest = hashlib.sha256()
@@ -2472,6 +2559,24 @@ jobs:
                   shutil.rmtree(tmpdir, ignore_errors=True)
 
           after = list_assets()
+          try:
+              frozen_legacy_before = legacy.verify_frozen_state(
+                  state.get("frozen_legacy_before"), FROZEN_LEGACY
+              )
+              frozen_legacy_after = legacy.verify_frozen_assets(
+                  after,
+                  FROZEN_LEGACY,
+                  remote_sha,
+                  require_all=True,
+                  context="published release",
+              )
+          except legacy.FrozenLegacyError as exc:
+              fail(str(exc))
+          for name in sorted(FROZEN_LEGACY):
+              if frozen_legacy_after.get(name) != frozen_legacy_before.get(name):
+                  fail(
+                      f"frozen legacy schema-1 release asset changed unexpectedly: {name}"
+                  )
           v1_before = state.get("v1_before")
           if not isinstance(v1_before, dict):
               fail("publish state has invalid v1 fingerprints")
@@ -2489,6 +2594,11 @@ jobs:
           expected_local = state.get("local")
           if not isinstance(expected_local, dict) or not expected_local:
               fail("publish state has no local assets")
+          if set(expected_local) & set(FROZEN_LEGACY):
+              fail(
+                  "published schema-2 outputs collide with frozen legacy "
+                  "schema-1 release inventory"
+              )
           for name, expected in sorted(expected_local.items()):
               if name not in after:
                   fail(f"published asset is missing from release: {name}")
@@ -2499,6 +2609,6 @@ jobs:
                   fail(f"published asset digest differs from verified local file: {name}")
           print(
               f"post-verified {len(expected_local)} catalog asset(s) on {repo}@{tag}; "
-              "frozen schema-1 assets unchanged"
+              f"frozen schema-1 assets unchanged ({len(FROZEN_LEGACY)} legacy)"
           )
           PY

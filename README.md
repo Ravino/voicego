@@ -404,12 +404,13 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 `configs/release/voicego.toml`; classic espeak, RHVoice and piper are
 **optional out-of-core plugins** installed per user (no root) from native
 plugin bundles, and their binaries, configs and libraries are not in release
-packages. Classic espeak ships as a signed v2.7 plugin bundle
-(`espeak-<version>-linux-<arch>.tar.gz`) installed with
+packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
+(so no system TTS library is needed), and catalog voice/data assets are
+installed alongside the engine. Classic espeak ships as a signed v2.8 plugin
+bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed with
 `voicego plugin install`, which writes a managed user drop-in under
 `$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the legacy
-installer remains available. Engine runtime libraries and voice data come from
-system packages; an enabled engine whose binary, runtime library, voice data or
+installer remains available. An enabled engine whose binary, data asset or
 model directory is missing is excluded with a warning at startup and the
 daemon keeps serving the rest (boot fails only with zero available engines; if
 the configured default engine is excluded, voicego falls back to the first
@@ -417,9 +418,10 @@ available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for
 prerequisites and voice/model setup, and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
 for installing classic espeak, RHVoice, piper and Newfon from the default
-signed plugin catalog (`voicego plugin search`/`info`/`install`; Linux `amd64`
-only) or from local bundles; the catalog and bundle build/sign/publish runbook
-is in [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8. Newfon
+signed plugin catalog (`voicego plugin search`/`info`/`install`; schema-2
+catalog requires voicego 2.8+, Linux `amd64` only) or from local bundles; the
+catalog and bundle build/sign/publish runbook is in
+[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8. Newfon
 (`voicego-engine-newfon` under
 [`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md)) remains
 buildable and installable from the source tree with its `install-linux.sh`,
@@ -431,10 +433,28 @@ and the default build is a synthetic stub ("not for production speech").
 assets from the signed catalog (`ru_RU-irina-medium` recommended,
 `en_US-amy-low`; see [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md)
 §0.2) into `models_path`; `voicego plugin asset` manages them afterwards, and
-user-supplied models still work. Local/legacy piper bundle builders still emit
-schema-1 bundles while the published catalog assembles schema-2 piper bundles.
-See
-[`docs/INSTALL.md`](docs/INSTALL.md) §5 and
+user-supplied models still work. `install` installs recommended compatible
+assets by default: interactive terminals show a preview and `[Y/n]` prompt
+(default Yes; declining prints the follow-up command), non-interactive runs
+auto-install them, JSON output never prompts, and explicit selections replace
+the recommended set. Use `--no-assets` for the engine only,
+`--language`/`--voice`/`--recommended` or `--asset`/`--all-assets`/
+`--asset-kind` for explicit choices; `plugin list`/`search`/`info` and
+`plugin asset list` show host compatibility, sizes, licenses/provenance and
+apt-style asset detail. The per-engine `build_bundle.py` builders and legacy
+`install-linux.sh` scripts use schema-2 `plugin.json` bundles for piper, RHVoice
+and classic espeak; each installer stages the engine under its own private
+`plugins/<engine>/` directory with a private `lib/` and a flat activation
+symlink, so the engines coexist without overwriting a shared `plugins/lib/`.
+Bundled libraries replace the system runtime dependencies (`libespeak1`,
+`librhvoice5`); voice data is still required. Newfon keeps a schema-1
+`manifest.json` bundle. The 2.8 catalog build assembles schema-2 bundles for
+piper, RHVoice and classic espeak (newfon remains schema-1). `make
+plugin-coexistence-test` checks side-by-side installation of the schema-2
+legacy bundles, and `make espeak-install-test`, `rhvoice-install-test` and
+`piper-install-test` run each installer contract test in scratch trees. The distributed piper template leaves `default_voice`
+and `default_language` unset so catalog asset installs can seed them once for
+the installed model. See [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
 [`docs/ENGINES.md`](docs/ENGINES.md) for piper details.
 
 **UPX note.** Release executables (`voicegod`, `voicego`, `voicego-plugin`
@@ -462,17 +482,18 @@ binaries; `ldd`/`go version -m` do not work on packed binaries, while
 - Core engine (built by `make install`):
   - espeak-ng: `libespeak-ng-dev`
 - Optional out-of-core plugins (installed separately, not by `make install`):
-  - classic espeak: runtime `libespeak1` and voice data (`espeak-data`);
-    building its bundle also needs `libespeak-dev` (headers/libs) plus Go, a C
-    compiler and `readelf`
-  - RHVoice: runtime `librhvoice5` + an `rhvoice-*` voice package and data
-    under `/usr/share/RHVoice`; building its bundle also needs `librhvoice-dev`
+  - classic espeak: catalog install brings the bundled `libespeak.so.1` and
+    recommended `espeak-data` asset; local source builds need `libespeak-dev`
     (headers/libs) plus Go, a C compiler and `readelf`
-  - piper: building its bundle needs Go, a C compiler, `readelf`, `ldd` and
-    the sherpa-onnx Go module (or `--sherpa-lib-dir`); its `sherpa-onnx`/ONNX
-    Runtime shared libraries are bundled into the plugin directory; VITS
-    voice models are either provisioned by `voicego plugin install piper`
-    from the signed catalog or supplied manually under `models_path`
+  - RHVoice: catalog install brings bundled libraries and the recommended
+    Russian language + Irina voice assets; local source builds need
+    `librhvoice-dev` (headers/libs) plus Go, a C compiler and `readelf`
+  - piper: catalog bundles `sherpa-onnx`/ONNX Runtime libraries and
+    `voicego plugin install piper` provisions the recommended VITS model from
+    the signed catalog; you can also supply models under `models_path`.
+    Local source builds need Go, a C compiler, `readelf`, `ldd` and the
+    sherpa-onnx Go module (or `--sherpa-lib-dir`); release bundles build with
+    `make piper-bundle` in the digest-pinned Debian 11 container
 
 ### One-shot real build + install (recommended)
 
@@ -494,14 +515,19 @@ This installs:
 - example engine configs alongside the plugins
 
 Optional classic espeak, RHVoice and piper plugins are not installed by
-`make install`. Classic espeak can be installed from a signed v2.7 plugin bundle
-with `make espeak-plugin-bundle` (or the released bundle) plus
-`voicego plugin install --file ... --trust-key ...`; the legacy
-`make espeak-bundle` / `cmd/voicego-engine-espeak/install-linux.sh` remains
-available. RHVoice and piper use `make rhvoice-bundle` /
-`cmd/voicego-engine-rhvoice/install-linux.sh` and `make piper-bundle` /
-`cmd/voicego-engine-piper/install-linux.sh` (see
-[`docs/INSTALL.md`](docs/INSTALL.md) §5).
+`make install`. Install them per user from the default catalog with
+`voicego plugin install espeak`, `voicego plugin install rhvoice` or
+`voicego plugin install piper` (recommended compatible assets are installed by
+default; see the install flow above), or from local bundles with
+`voicego plugin install --file ... --trust-key ...`. Classic espeak can also
+be built into a signed bundle with `make espeak-plugin-bundle`; RHVoice, piper
+and newfon have `make rhvoice-bundle`, `make piper-bundle` and
+`make newfon-bundle` (all default to the Debian 11 container with staged
+`*_INPUTS`; `NATIVE_BUNDLE_MODE=local` keeps host builds for development).
+Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain for the local
+source flow: schema-2 installers for piper, RHVoice and classic espeak (private
+per-engine layout, activated by a flat symlink) and a schema-1 installer for
+Newfon (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
 
 ### Building pieces individually
 
@@ -509,14 +535,19 @@ available. RHVoice and piper use `make rhvoice-bundle` /
 make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
 make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
-make espeak-plugin-bundle     # optional classic espeak v2.7 plugin bundle (+ sign/catalog)
-make espeak-bundle            # optional out-of-core classic espeak legacy bundle
-make rhvoice-bundle           # optional out-of-core RHVoice plugin bundle
-make piper-bundle             # optional out-of-core piper plugin bundle
+make espeak-plugin-bundle     # optional classic espeak v2.8 bundle (+ sign/catalog)
+make espeak-bundle            # optional out-of-core classic espeak bundle
+make rhvoice-bundle           # optional out-of-core RHVoice bundle
+make piper-bundle             # optional out-of-core piper bundle
+make newfon-bundle            # optional out-of-core Newfon bundle
 ```
 
-Optional bundle targets are outside `make gate`; install the resulting bundles
-per user as described in [`docs/INSTALL.md`](docs/INSTALL.md) §5. Each
+Optional bundle targets are outside `make gate`; they build in the
+digest-pinned Debian 11 container by default from staged `RHVOICE_INPUTS`,
+`ESPEAK_INPUTS`, `PIPER_INPUTS` and `NEWFON_INPUTS`, and emit bundles with
+`*.host-requirements.json` sidecars and ELF audit reports. Install the
+resulting bundles per user as described in
+[`docs/INSTALL.md`](docs/INSTALL.md) §5. Each
 `*-real` target sets the correct CGO build tags. The equivalent manual command
 for the daemon is:
 
@@ -633,49 +664,78 @@ voicego plugin search rhvoice
 voicego plugin info piper
 voicego plugin install rhvoice
 voicego plugin list --installed
+voicego plugin install piper --language ru-RU --voice ru_RU-irina-medium
+voicego plugin asset list rhvoice --kind voice --recommended --compatible
 voicego plugin install --file ./espeak-<version>-linux-amd64.tar.gz --trust-key keys.json
 ```
 
-`voicego plugin` installs signed bundles (schema 1 or 2) from the default
+`voicego plugin` installs signed bundles (schema 1 or 2) from the schema-2
 plugin catalog at the fixed `plugin-catalog` GitHub release tag (or a local
-`--file`), verifies ed25519 signatures and archive safety, seeds the engine
-config without overwriting existing files, writes a managed
+`--file`), verifies ed25519 signatures and SHA-256 digests, seeds the engine
+config without overwriting existing keys, writes a managed
 `engines.d/<engine>.toml` drop-in, records a ledger/journal for
-update/rollback/remove, and notifies a matching running daemon unless
-`--no-reload`. The published catalog is the schema-2 `plugin-index-v2.json`
-(Linux `amd64` only, voicego 2.7+); it lists `espeak` (classic), `rhvoice`,
-`piper` and `newfon`. Release builds embed the project Ed25519 public key (key
-id `voicego-catalog-2026`), so the catalog commands need no `--trust-key`.
-Builds without an embedded project key fail on the default catalog with exit 2;
-pass `--trust-key FILE` (a JSON public-key file), set a trust-key environment
-variable, use a custom `--index` with explicit trust, or opt in to
-`--allow-unsigned` for local tests only. The legacy schema-1
-`plugin-index.json` remains frozen for already shipped 2.7.x clients; the
-current CLI never reads it.
+asset/update/rollback/remove, and notifies a matching running daemon unless
+`--no-reload`. A plugin plus recommended assets commits in one journaled
+transaction with a single deferred reload; absent-key seeds are skipped and
+reported when the key already exists. The schema-2 `plugin-index-v2.json`
+(Linux `amd64` only, voicego 2.8+) lists `espeak` (classic), `rhvoice`, `piper`
+and `newfon`; it is produced by the 2.8 catalog pipeline but has not yet been
+published — the frozen schema-1 `plugin-index.json` and its legacy schema-1
+bundle assets remain the published catalog for already shipped 2.7.x clients,
+and the current CLI never reads it.
+Release builds embed the project Ed25519 public key (key id
+`voicego-catalog-2026`), so the catalog commands need no `--trust-key`. Builds
+without an embedded project key fail on the default catalog with exit 2; pass
+`--trust-key FILE` (a JSON public-key file),
+set a trust-key environment variable, use a custom `--index` with explicit
+trust, or opt in to `--allow-unsigned` for local tests only.
+
+`plugin install ENGINE` installs the host-compatible bundle plus its
+recommended compatible assets: an interactive terminal previews the asset plan
+and asks `Install recommended assets? [Y/n]` (Enter accepts; declining installs
+the engine only and prints `voicego plugin asset install ENGINE --recommended`);
+non-interactive stdin auto-installs recommended assets; `--json` never prompts;
+`--yes`/`--force` suppress the prompt. `--no-assets` installs only the engine.
+Explicit selection (`--asset`, `--all-assets`, `--asset-kind`, `--language`,
+`--voice`, `--recommended`, `--install-option`) replaces the recommended set,
+and conflicting selectors exit 2. Incompatible requested assets fail before
+download with the unmet reason. `plugin list` filters by `--installed`,
+`--available`, `--offline`, `--query`, `--kind`, `--language`, `--voice`,
+`--compatible` and `--assets`; `plugin search` filters by `--kind`,
+`--language`, `--voice`, `--compatible`, `--assets`, `--query` and `--offline`.
+All three views show descriptions, versions, sizes, licenses/provenance, host
+requirements and compatible/unmet/rejected variants.
 
 Schema-2 plugins declare **assets** (downloadable data such as piper VITS
-models) separately from runtime config. `voicego plugin asset
-list|install|update|remove|verify <engine>` manages them; `install`, `update`
-and `remove` accept `--asset`, `--all-assets`, `--no-assets`, `--asset-kind`
-and `--install-option`, and `plugin update` adds `--refresh-assets`. Asset
-selections and install options apply only at install/asset time; runtime
-parameters stay in the engine TOML, `voicego ctl` and SSIP, and config seeds
-apply once without overwriting user values. The old `plugin model` commands and
+models, Russian language/voices and espeak-data) separately from runtime
+config. `voicego plugin asset list [engine]` shows apt-style rows and supports
+`--kind`, `--language`, `--voice`, `--installed`, `--compatible`,
+`--recommended`, `--query`, `--offline` and `--json`.
+`voicego plugin asset list|install|update|remove|verify [engine]` manages them
+(`asset install` adds `--language`/`--voice` selectors). At plugin level
+`plugin install`/`update`/`remove` accept `--asset`, `--all-assets`,
+`--no-assets` and `--asset-kind`; `plugin install` also takes
+`--install-option`, `plugin update` adds `--refresh-assets`/`--install-option`
+and `plugin remove` requires `--purge` for asset selection and rejects
+`--install-option`. Promptless `plugin asset install` with a selector needs
+explicit ids or `--yes`; interactive selection asks `[y/N]` (default No) and
+declining aborts with exit 1. Asset selections and install options apply only
+at install/asset time; runtime parameters stay in the engine TOML,
+`voicego ctl` and SSIP, and config seeds apply once without overwriting user
+values (asset updates never reseed). The old `plugin model` commands and
 `--model`/`--all-models`/`--no-models` flags are removed with no
 backward-compatibility shim; piper models are assets. Asset state lives in
 `$XDG_STATE_HOME/voicego/assets/<engine>.json`; local piper model trees from
 2.7.x are reported `unmanaged` and left alone. `voicego plugin ext` is reserved
 and not implemented.
 
-Runtime prerequisites still apply: RHVoice needs the system `libRHVoice.so.5`
-and `/usr/share/RHVoice` voice data; Piper needs VITS models under
-`models_path` (default `~/.local/share/voicego/models`): `plugin install piper`
-downloads the recommended catalog model on consent (`--yes`, or `--no-assets`
-for the engine only; see `--asset` for explicit selection), or you can supply
-your own; classic espeak needs `libespeak.so.1` and its data package; Newfon's
-libraries and data are bundled with the plugin. `plugin search`/`list`/`info`
-share one installed state and report discovered but unmanaged binaries
-distinctly.
+Runtime prerequisites in 2.8 are mostly handled by the bundles and catalog
+assets: RHVoice and classic espeak bundles carry their own libraries and the
+recommended data/voice assets; Piper downloads the recommended catalog VITS
+model (or you can supply your own under `models_path`, default
+`~/.local/share/voicego/models`); Newfon's libraries and data are bundled with
+the plugin (asset-less schema-1 bundle). `plugin search`/`list`/`info` share
+one installed state and report discovered but unmanaged binaries distinctly.
 
 Full reference: [`docs/CLI.md`](docs/CLI.md) and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)

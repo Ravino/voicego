@@ -158,6 +158,17 @@ func ValidateHostRequirements(req HostRequirements) error {
 			if !req.fields["bundled_libs"] {
 				return validationf("host_requirements.bundled_libs is required for native artifacts (use [] when none are bundled)")
 			}
+		} else {
+			// Struct literals have no field-presence map. Fail closed: a native
+			// requirement must explicitly carry both mandatory fields rather
+			// than silently omitting them. Callers that need an explicit null
+			// glibcxx_max must decode through ParseHostRequirements.
+			if req.GLIBCXXMax == nil {
+				return validationf("host_requirements.glibcxx_max is required for native artifacts (use null when host libstdc++ is unused)")
+			}
+			if req.BundledLibs == nil {
+				return validationf("host_requirements.bundled_libs is required for native artifacts (use [] when none are bundled)")
+			}
 		}
 	}
 	if req.Libc != nil {

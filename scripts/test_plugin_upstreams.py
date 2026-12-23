@@ -36,6 +36,30 @@ def artifact(art_id: str, filename: str, sha256: str = SHA_A, size: int = 100) -
     }
 
 
+def make_input(
+    input_id: str,
+    *,
+    target: str = "languages/Russian",
+    repo: str = "RHVoice/Russian",
+    commit: str = COMMIT_A,
+    url: str = "https://github.com/RHVoice/Russian/archive/1111111111111111111111111111111111111111.tar.gz",
+    sha256: object = SHA_A,
+    size: object = 321,
+    **overrides: object,
+) -> dict:
+    item = {
+        "id": input_id,
+        "repo": repo,
+        "commit": commit,
+        "target": target,
+        "url": url,
+        "sha256": sha256,
+        "size": size,
+    }
+    item.update(overrides)
+    return item
+
+
 def make_entry(**overrides: object) -> dict:
     entry = {
         "id": "piper-models",
@@ -109,6 +133,7 @@ class ValidateTests(unittest.TestCase):
             ids,
             [
                 "espeak-data",
+                "espeak-native-source",
                 "espeak-ng-data",
                 "piper-models",
                 "rhvoice-data",
@@ -116,12 +141,22 @@ class ValidateTests(unittest.TestCase):
             ],
         )
         by_id = {entry["id"]: entry for entry in data["entries"]}
+        for entry in data["entries"]:
+            self.assertFalse(entry.get("needs_pin", False), entry["id"])
+            for art in entry.get("expected_artifacts", []):
+                self.assertFalse(art.get("needs_pin", False), (entry["id"], art))
+                self.assertRegex(art["sha256"], pu.SHA256_RE)
+                self.assertGreater(art["size"], 0)
+            for inp in entry.get("inputs", []):
+                self.assertFalse(inp.get("needs_pin", False), (entry["id"], inp))
+                self.assertRegex(inp["sha256"], pu.SHA256_RE)
+                self.assertGreater(inp["size"], 0)
         self.assertEqual(by_id["rhvoice-source"]["repo"], "RHVoice/RHVoice")
         self.assertEqual(by_id["rhvoice-source"]["ref"], "1.18.5")
         self.assertEqual(by_id["piper-models"]["repo"], "k2-fsa/sherpa-onnx")
         self.assertEqual(by_id["piper-models"]["ref"], "tts-models")
-        self.assertTrue(by_id["espeak-ng-data"]["needs_pin"])
-        self.assertIsNone(by_id["espeak-ng-data"]["ref"])
+        self.assertEqual(by_id["espeak-ng-data"]["ref"], "1.52.0")
+        self.assertFalse(by_id["espeak-ng-data"].get("needs_pin", False))
         self.assertEqual(by_id["espeak-ng-data"]["build_recipe_id"], "espeak-ng-data-build-v1")
         classic = by_id["espeak-data"]
         self.assertEqual(classic["build_recipe_id"], "espeak-classic-data-build-v1")
@@ -129,24 +164,35 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(classic["repo"], "debian/espeak")
         self.assertEqual(classic["ref"], "1.48.04")
         self.assertEqual(classic["artifact_source"], "built")
+        self.assertEqual(len(classic["expected_artifacts"]), 1)
+        classic_art = classic["expected_artifacts"][0]
+        self.assertEqual(classic_art["id"], "espeak-data")
+        self.assertEqual(classic_art["archive"], "espeak-data-1.0.0.tar.gz")
+        self.assertNotIn("needs_pin", classic_art)
         self.assertEqual(
-            classic["expected_artifacts"],
-            [
-                {
-                    "id": "espeak-data",
-                    "archive": "espeak-data-1.0.0.tar.gz",
-                    "sha256": None,
-                    "size": None,
-                    "needs_pin": True,
-                }
-            ],
+            [inp["id"] for inp in classic["inputs"]],
+            ["espeak-debian", "espeak-orig"],
         )
+        self.assertEqual(
+            [inp["target"] for inp in classic["inputs"]],
+            ["source/debian", "source"],
+        )
+        native = by_id["espeak-native-source"]
+        self.assertEqual(native["kind"], "source")
+        self.assertEqual(native["ref"], "1.48.04")
+        self.assertEqual(native["watched"], "debian")
+        self.assertEqual(
+            [inp["id"] for inp in native["inputs"]],
+            ["espeak-debian", "espeak-orig"],
+        )
+        self.assertEqual(native["expected_artifacts"], [])
         rhvoice = by_id["rhvoice-data"]
         self.assertEqual(rhvoice["repo"], "RHVoice/RHVoice")
         self.assertEqual(rhvoice["ref"], "1.18.5")
         self.assertEqual(rhvoice["build_recipe_id"], "rhvoice-data-build-v1")
         self.assertEqual(rhvoice["artifact_source"], "built")
         self.assertEqual(len(rhvoice["expected_artifacts"]), 19)
+        self.assertEqual(len(rhvoice["inputs"]), 19)
         self.assertEqual(
             [art["id"] for art in rhvoice["expected_artifacts"]],
             sorted(art["id"] for art in rhvoice["expected_artifacts"]),
@@ -154,13 +200,15 @@ class ValidateTests(unittest.TestCase):
         self.assertIn("rhvoice-lang-ru", [art["id"] for art in rhvoice["expected_artifacts"]])
         self.assertIn("rhvoice-voice-irina", [art["id"] for art in rhvoice["expected_artifacts"]])
         for art in rhvoice["expected_artifacts"] + classic["expected_artifacts"]:
-            self.assertIsNone(art["sha256"])
-            self.assertIsNone(art["size"])
-            self.assertTrue(art["needs_pin"])
+            self.assertNotIn("needs_pin", art)
             self.assertTrue(art["archive"].endswith("-1.0.0.tar.gz"))
         source_art = by_id["rhvoice-source"]["expected_artifacts"][0]
         self.assertEqual(source_art["size"], 40)
         self.assertEqual(len(source_art["sha256"]), 64)
+        self.assertEqual(
+            [inp["id"] for inp in by_id["rhvoice-source"]["inputs"]],
+            ["ccache-cmake", "rhvoice-source", "sanitizers-cmake"],
+        )
 
     def test_built_artifacts_and_debian_watch_validation(self) -> None:
         built = make_entry(
@@ -281,6 +329,189 @@ class ValidateTests(unittest.TestCase):
                 errors = pu.validate_lock(document)
                 self.assertTrue(errors, name)
                 self.assertIn(needle, "\n".join(errors), name)
+
+    def test_inputs_validation(self) -> None:
+        pinned = make_entry(inputs=[make_input("aleksandr", target="voices/aleksandr")])
+        self.assertEqual(pu.validate_lock(make_lock(pinned)), [])
+        pending_input = make_entry(
+            inputs=[
+                make_input(
+                    "aleksandr",
+                    target="voices/aleksandr",
+                    sha256=None,
+                    size=None,
+                    needs_pin=True,
+                )
+            ]
+        )
+        self.assertEqual(pu.validate_lock(make_lock(pending_input)), [])
+        good = make_input("aleksandr", target="voices/aleksandr")
+        cases = [
+            (
+                "inputs not list",
+                make_lock({**pending_input, "inputs": {}}),
+                "must be a list",
+            ),
+            (
+                "input unknown field",
+                make_lock(make_entry(inputs=[{**good, "archive": "x.tar.gz"}])),
+                "unknown field 'archive'",
+            ),
+            (
+                "input missing target",
+                make_lock(make_entry(inputs=[{k: v for k, v in good.items() if k != "target"}])),
+                "missing required field 'target'",
+            ),
+            (
+                "input bad id",
+                make_lock(make_entry(inputs=[{**good, "id": "Bad Id"}])),
+                "id:",
+            ),
+            (
+                "input bad repo",
+                make_lock(make_entry(inputs=[{**good, "repo": "../bad"}])),
+                "repo:",
+            ),
+            (
+                "input bad commit",
+                make_lock(make_entry(inputs=[{**good, "commit": "abc"}])),
+                "commit:",
+            ),
+            (
+                "input absolute target",
+                make_lock(make_entry(inputs=[{**good, "target": "/etc/passwd"}])),
+                "normalized relative",
+            ),
+            (
+                "input traversal target",
+                make_lock(make_entry(inputs=[{**good, "target": "../escape"}])),
+                "must not contain '.' or '..' components",
+            ),
+            (
+                "input dot target",
+                make_lock(make_entry(inputs=[{**good, "target": "./a"}])),
+                "must not contain '.' or '..' components",
+            ),
+            (
+                "input backslash target",
+                make_lock(make_entry(inputs=[{**good, "target": "a\\b"}])),
+                "normalized relative",
+            ),
+            (
+                "input empty target segment",
+                make_lock(make_entry(inputs=[{**good, "target": "voices//a"}])),
+                "normalized relative",
+            ),
+            (
+                "input non https url",
+                make_lock(
+                    make_entry(inputs=[{**good, "url": "http://example.invalid/a.tar.gz"}])
+                ),
+                "https URL",
+            ),
+            (
+                "input unsafe url basename",
+                make_lock(
+                    make_entry(inputs=[{**good, "url": "https://example.invalid/..%2Fa.tar.gz"}])
+                ),
+                "basename",
+            ),
+            (
+                "input pending sha",
+                make_lock(
+                    make_entry(
+                        inputs=[{**good, "size": None, "needs_pin": True}]
+                    )
+                ),
+                "must be null or omitted",
+            ),
+            (
+                "input pinned missing sha",
+                make_lock(
+                    make_entry(inputs=[{**good, "sha256": None, "size": None}])
+                ),
+                "sha256",
+            ),
+            (
+                "input pinned missing size",
+                make_lock(
+                    make_entry(inputs=[{**good, "size": None}])
+                ),
+                "size",
+            ),
+            (
+                "input pending non bool",
+                make_lock(make_entry(inputs=[{**good, "needs_pin": "yes"}])),
+                "needs_pin: must be a boolean",
+            ),
+            (
+                "input duplicate ids",
+                make_lock(
+                    make_entry(
+                        inputs=[
+                            make_input("a", target="voices/a"),
+                            make_input("a", target="voices/b"),
+                        ]
+                    )
+                ),
+                "duplicate input ids",
+            ),
+            (
+                "input duplicate targets",
+                make_lock(
+                    make_entry(
+                        inputs=[
+                            make_input("a", target="voices/x"),
+                            make_input("b", target="voices/x"),
+                        ]
+                    )
+                ),
+                "duplicate input targets",
+            ),
+            (
+                "input unsorted",
+                make_lock(
+                    make_entry(
+                        inputs=[
+                            make_input("b", target="voices/b"),
+                            make_input("a", target="voices/a"),
+                        ]
+                    )
+                ),
+                "sorted by id",
+            ),
+        ]
+        for name, document, needle in cases:
+            with self.subTest(name=name):
+                errors = pu.validate_lock(document)
+                self.assertTrue(errors, name)
+                self.assertIn(needle, "\n".join(errors), name)
+
+    def test_validate_cli_require_pinned_input(self) -> None:
+        document = make_lock(
+            make_entry(
+                inputs=[
+                    make_input(
+                        "aleksandr",
+                        target="voices/aleksandr",
+                        sha256=None,
+                        size=None,
+                        needs_pin=True,
+                    )
+                ]
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock.json"
+            path.write_text(
+                json.dumps(document, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(["validate", "--lock", str(path), "--require-pinned"])
+            self.assertEqual(code, 1)
+            self.assertIn("input needs pin: piper-models:aleksandr", stderr.getvalue())
 
     def test_validate_cli_require_pinned(self) -> None:
         pending_doc = make_lock(

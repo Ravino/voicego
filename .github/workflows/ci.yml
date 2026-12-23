@@ -12,6 +12,12 @@
 #   plugin-contract     make plugin-contract: public import boundary, enginetest/
 #                       CLI/lint tests, nested examples/external-engine module
 #                       offline (GOPROXY=off), voicego-plugin check smoke
+#   python-stdlib-tests offline stdlib unittest suites under scripts/test_*.py
+#                       run one by one; apt installs patchelf (plus ELF fixture
+#                       tools) so the ELF suites never skip silently
+#   installer-contracts scratch-HOME installer contract tests for classic
+#                       espeak/RHVoice/piper plus cross-engine coexistence;
+#                       no network, privileged tools, live paths or audio
 #   newfon-native       optional Newfon/Rulex native lane via scripts/newfon_ci.sh:
 #                       pinned upstream build, native tests, Rulex ASan harness,
 #                       plugin checks (bundled and graceful negative), installer
@@ -31,6 +37,9 @@
 #                       when a client is absent
 #
 # Native prerequisite packages (Debian/Ubuntu names) installed via apt below:
+#   python-stdlib-tests: gcc g++ binutils libc-bin patchelf (the ELF suites
+#                        compile tiny C fixtures and patch RUNPATH; tools are
+#                        verified before running so skips cannot hide failures)
 #   ctest:               pkg-config libespeak-ng-dev
 #                        libasound2-dev libjack-jackd2-dev
 #                        libsamplerate0-dev libpipewire-0.3-dev
@@ -155,6 +164,94 @@ jobs:
         run: go mod download
       - name: Plugin contract (boundary, enginetest, external module, CLI)
         run: make plugin-contract
+
+  python-stdlib-tests:
+    name: python stdlib tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ELF fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ binutils libc-bin patchelf
+      # test_elf_audit.py and test_plugin_2_8_e2e.py skip their ELF fixture
+      # suites when gcc/patchelf/readelf/ldd are absent. Verify the tools and
+      # Python version (tomllib) explicitly so a lean image fails loudly.
+      - name: Verify test tools
+        run: |
+          for tool in python3 gcc g++ patchelf readelf ldd; do
+            command -v "$tool" >/dev/null || {
+              echo "missing required tool: $tool" >&2
+              exit 1
+            }
+          done
+          python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
+      - name: Run scripts/test_*.py (offline, stdlib)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(scripts/test_*.py)
+          if (( ${#tests[@]} == 0 )); then
+            echo "no scripts/test_*.py found" >&2
+            exit 1
+          fi
+          failed=0
+          for test in "${tests[@]}"; do
+            echo "::group::$test"
+            if python3 -B "$test"; then
+              echo "PASS $test"
+            else
+              rc=$?
+              echo "FAIL $test (exit $rc)"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          if (( failed )); then
+            echo "one or more stdlib python suites failed" >&2
+            exit 1
+          fi
+
+  installer-contracts:
+    name: installer contracts / coexistence
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      # Contract tests compile tiny ELF fixtures with cc, inspect them with
+      # readelf/ldd, and run the installers with stub validators against
+      # scratch HOME/XDG trees. No network, privileged tools, audio stack or
+      # live voicego paths are used. Actual source-build branches skip when
+      # native TTS dev headers/module caches are absent.
+      - name: Verify contract test tools
+        run: |
+          for tool in bash python3 make cc gcc readelf ldd sha256sum git; do
+            command -v "$tool" >/dev/null || {
+              echo "missing required tool: $tool" >&2
+              exit 1
+            }
+          done
+      - name: Installer contract and coexistence targets
+        run: |
+          set -euo pipefail
+          failed=0
+          for target in espeak-install-test rhvoice-install-test piper-install-test plugin-coexistence-test; do
+            echo "::group::make $target"
+            if make "$target"; then
+              echo "PASS $target"
+            else
+              rc=$?
+              echo "FAIL $target (exit $rc)"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          if (( failed )); then
+            echo "one or more installer contract targets failed" >&2
+            exit 1
+          fi
 
   newfon-native:
     name: newfon native

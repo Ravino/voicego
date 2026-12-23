@@ -1,6 +1,6 @@
 # ADR-0019: Unified plugin assets contract, clean schema-2 cutover, and install/runtime separation
 
-- **Status:** Proposed (owner approved direction 2026-12-23 with two corrections: no legacy compatibility layer; strict install-time vs runtime separation)
+- **Status:** Implemented in v2.8.0, additively (owner approved direction 2026-12-23 with two corrections: no legacy compatibility layer; strict install-time vs runtime separation)
 - **Date:** 2026-12-23
 - **Deciders:** owner, architect
 - **Supersedes:** None. **Amends** ADR-0017 §2.9 (`runtime.requirements` model extension point, per-version catalog `model_assets`, `config_schema` metadata) and the plugin manifest/catalog extension points it reserved.
@@ -12,34 +12,54 @@
 - 2026-12-23 — Owner requirements added. (a) Licenses are transparency metadata, not a gate: mandatory license/provenance fields remain and are displayed, but nonfree/unknown assets are selectable/recommended like any other and no license-class consent/exclusion policy exists. (b) Cross-distro portability: static no-cgo host probe (arch, glibc version, libstdc++ GLIBCXX max, kernel; distro informational), per-artifact `host_requirements` in schema 2, deterministic oldest-compatible selection with clear rejection diagnostics, private bundled native libs under `$ORIGIN/lib` RPATH, and a pinned-baseline build/smoke CI matrix (glibc 2.31, 2.36, newer as needed; amd64 now, arm64 hooks).
 - 2026-12-23 — Boundary clarifications added. (c) Future plugin extension commands: manifest-declared, core-mediated `voicego plugin ext <engine> <command>` namespace, executed as the installed/activated/trusted plugin binary after activation (never during install), versioned JSON/text request-response protocol with shared exit codes, no shell/templates, no direct core-config/ledger writes; asset operations reuse the common asset contract. (d) Explicit settings-ownership map (core vs engine `runtime_config` vs install options/seeds vs pluginmgr state vs catalog metadata); existing v2.7 `voicego ctl`/engine override behavior unchanged. (e) Non-breaking catalog cutover: frozen schema-1 `plugin-index.json(.sig)` stays published for 2.7.x clients; new schema-2 index is published at a distinct path/name (`plugin-index-v2.json(.sig)`, signed over `voicego-plugin-index-v2\n`); no schema-1 reader or dual-write in new code.
 
-> **Implementation status (2026-12-23):** Phase 1 (§2.8 item 1) is
+> **Implementation status (2026-12-23, v2.8.0):** Phase 1 (§2.8 item 1) is
 > implemented: schema-2 manifest/catalog, catalog `plugin-index-v2.json(.sig)`
 > over `voicego-plugin-index-v2\n` with the legacy schema-1 index frozen,
 > `voicego plugin asset` commands and asset flags, per-engine asset ledger,
-> host compatibility selection, license metadata display, one-time absent-key
-> seeds, and piper catalog models delivered as assets. Phase 2 is implemented
-> in the tree: generic structured layout validators, catalog-provider
+> host compatibility selection, license metadata displayed only, one-time
+> absent-key seeds, and piper catalog models delivered as assets. Phase 2 is
+> implemented: generic structured layout validators, catalog-provider
 > preflight/seeding, RHVoice Russian language + 18 voice assets and classic
 > `espeak-data` descriptors, data build recipes/manifests, schema-2 catalog
 > emission for `rhvoice`/`piper`/classic `espeak` and the schema-2 espeak
-> wrapper; however, `plugins/upstreams.lock.json` still marks the real
-> RHVoice/eSpeak data archives `needs_pin` (null SHA-256/size), so data assets
-> are not published and publish is not ready until a human pins reproducible
-> builds and reviews the RHVoice library/voice license decisions. Phase 3
-> (bundled native libraries, catalog `library` assets, baseline build/smoke
-> container matrix) is still pending. Phase 4 is implemented as
-> `plugins/upstreams.lock.json`, `scripts/plugin_upstreams.py
-> validate|watch`, the catalog watch/publish workflows, immutable
-> versioned-asset checks and the runbook in
-> `docs/PLUGIN_CATALOG_AUTOMATION.md`; these were YAML/shell-validated locally
-> and have not run on GitHub runners, and publication is blocked on the
-> pending pins and license decisions. Phase 5 (`plugin ext` extension commands,
-> network voices) remains pending. Caveat: legacy
-> `cmd/voicego-engine-piper/build_bundle.py` local builds and the
-> `install-linux.sh` scripts still emit/expect schema-1 bundle manifests; the
-> catalog builder emits schema-2 manifests for `piper`, `rhvoice` and classic
-> `espeak` (schema-1 for `newfon`), and the legacy builders/installers remain
-> for the old flow until a later phase.
+> wrapper; `plugins/upstreams.lock.json` is fully pinned (6 entries, 27 inputs,
+> 23 expected outputs, 0 `needs_pin`; `validate --require-pinned` passes) and
+> license metadata is display-only. Phase 3 is implemented in 2.8.0: native
+> bundles with bundled-only libraries under `$ORIGIN/lib`, `scripts/elf_audit.py`
+> and host-requirements sidecars, deterministic archives, digest-pinned
+> Debian 11 (glibc 2.31) container builds and Makefile targets,
+> oldest-compatible deterministic host selection, default recommended asset
+> installation with TTY/non-TTY/JSON behavior and selectors, filters and
+> apt-style CLI views with additive JSON fields. Catalog `library` assets
+> remain rejected and non-amd64 builds are hooks only. Phase 4 tooling is
+> implemented:
+> `plugins/upstreams.lock.json`, `scripts/plugin_upstreams.py validate|watch`,
+> `pin_plugin_inputs.py`, `resolve_plugin_inputs.py`, catalog builder
+> `--data-manifest`/`--host-requirements`, immutable versioned-asset checks,
+> frozen-v1 handling, 2.8 e2e checks and the runbook in
+> `docs/PLUGIN_CATALOG_AUTOMATION.md`. The checked-in publish workflow
+> implements the five stages
+> (`verify-lock` → `build-native` → `build-data-and-catalog` → `smoke` →
+> `sign-publish`) with a 10-image `contrib/build/smoke-images.lock` (Debian 10
+> negative, nine positive distros); the smoke matrix was verified locally (all
+> nine positive distros passed, including piper, and Debian 10 refused for
+> unmet glibc), but the workflow has not run on GitHub-hosted runners and no
+> catalog with 2.8 data assets has been published. License metadata remains
+> display-only. Phase 5 (`plugin ext` extension commands, network voices,
+> catalog `library` class, v1 retirement) remains pending. The legacy
+> `build_bundle.py` and `install-linux.sh` scripts for piper, RHVoice and
+> classic `espeak` all use schema-2 `plugin.json`; their installers stage each
+> engine into its own private `plugins/<engine>/` directory with bundled
+> libraries in `plugins/<engine>/lib/` and a relative flat activation symlink
+> `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>` (no
+> shared `plugins/lib` overwrite). `scripts/plugin_coexistence_test.sh`
+> (`make plugin-coexistence-test`) verifies cross-engine coexistence in a
+> scratch XDG tree, and `make espeak-install-test`,
+> `make rhvoice-install-test`, `make piper-install-test` and
+> `make newfon-install-test` run installer contract tests. The catalog builder
+> emits schema-2 manifests for `piper`, `rhvoice` and classic `espeak`
+> (schema-1 for `newfon`); the legacy builders/installers remain for the local
+> source flow until a later phase.
 
 ## 1. Context
 
@@ -47,7 +67,7 @@
 - **Runtime configuration already has a home.** ADR-0017 defines engine TOML files (`engines/<name>.toml`, `engines.d/`), the shared config service (`internal/configedit`), typed plugin schema (`config_schema`), SIGHUP reconcile and read-only SSIP discovery; SSIP `SET` is per-client session state. Current model install already seeds `models_path` and a fresh template's `default_voice` (`model_install.go:747-852,952-993`).
 - **The earlier proposal conflated the two layers.** It let asset `options` contain `secret: true` and `outputs` write engine config, which would turn install metadata into a backdoor for runtime parameters with conflicting ownership and precedence.
 - **Compatibility complexity is not wanted.** The owner directed a clean contract: no dual-write of `model_assets`, no migration/legacy-reader layer unless strictly required for published artifacts, breaking changes signalled by schema/contract versions and `min_voicego`. Schema-1 hosts already reject unknown catalog `schema_version` (`catalog.go:574`) and manifest schema (`manifest.go:145`).
-- **Trust and automation are manual.** Catalog publication is a manual script (`build_plugin_catalog.py --publish`); CI holds public trust-key variables only (`release.yml:24-28`). Native libraries (RHVoice, espeak) are redistributed with licensing/ABI constraints; linked libraries must stay in bundles for now.
+- **Trust and automation start manual.** Catalog publication is a manual script (`build_plugin_catalog.py --publish`) and the core release CI holds public trust-key variables only (`release.yml:24-28`); the 2.8 catalog workflow adds a protected `sign-publish` job that holds the signing key as a repository secret and publishes only in the `plugin-catalog` environment (see implementation status). Native libraries (RHVoice, espeak) are redistributed with licensing/ABI constraints; linked libraries must stay in bundles for now.
 - **Hosts vary across distros and ABI baselines.** Users run Ubuntu (20.04/22.04/24.04 and derivatives), Debian 11/12/13, Mint and Arch with different glibc versions (2.31 to 2.41+), host libstdc++/GLIBCXX versions, kernels and architectures. A single hardcoded native build either fails with symbol-version errors on older distros or unnecessarily excludes them. The static `voicego` binary cannot use cgo and must detect compatibility itself, without shelling out to `ldd`, `ldconfig` or `getconf`.
 - **Owner policy:** license data is recorded and displayed for transparency but does not block installation or recommendation; cross-distro artifact selection is a first-class contract requirement.
 

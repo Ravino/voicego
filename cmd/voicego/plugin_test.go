@@ -31,6 +31,7 @@ import (
 	"voicego/internal/configedit"
 	"voicego/internal/ctl"
 	"voicego/internal/ctlrt"
+	"voicego/internal/hostcompat"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/pluginmgr"
 	vgruntime "voicego/internal/runtime"
@@ -496,6 +497,9 @@ func buildPluginCatalog(t *testing.T, key, pubB64 string, versions map[string]st
 				SHA256:  sha256HexBytes(data),
 				Size:    int64(len(data)),
 				Format:  "tar.gz",
+				HostRequirements: &hostcompat.HostRequirements{
+					OS: runtime.GOOS, Arch: runtime.GOARCH,
+				},
 			}},
 		}
 	}
@@ -1357,6 +1361,7 @@ func TestPluginCLIReloadWithFakeRuntime(t *testing.T) {
 		Assets: []pluginmgr.CatalogAsset{{
 			Variant: "bundled", OS: runtime.GOOS, Arch: runtime.GOARCH,
 			URL: "file://" + beta2, SHA256: sha256HexBytes(mustReadFile(t, beta2)), Size: int64(len(mustReadFile(t, beta2))), Format: "tar.gz",
+			HostRequirements: &hostcompat.HostRequirements{OS: runtime.GOOS, Arch: runtime.GOARCH},
 		}},
 	}
 	index2 := e.catalog(cat, true)
@@ -1459,7 +1464,8 @@ func TestPluginCLITextSanitizesUntrustedMetadata(t *testing.T) {
 	if hasRawTerminalControl(out, true) {
 		t.Fatalf("search text leaked raw controls: %q", out)
 	}
-	if strings.Count(out, "\t") != 3 || strings.Count(out, "\n") != 1 {
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) < 2 || strings.Count(lines[0], "\t") != 3 {
 		t.Fatalf("search output layout changed: %q", out)
 	}
 	if !strings.Contains(out, `\x1b[31mRed\x1b[0m\u202eRLO\u2066LRI\u2069PDI\tTAIL\nFAKE\u200b`) {
