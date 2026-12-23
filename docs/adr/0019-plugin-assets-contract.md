@@ -17,14 +17,29 @@
 > over `voicego-plugin-index-v2\n` with the legacy schema-1 index frozen,
 > `voicego plugin asset` commands and asset flags, per-engine asset ledger,
 > host compatibility selection, license metadata display, one-time absent-key
-> seeds, and piper catalog models delivered as assets. Caveat: legacy
-> `cmd/voicego-engine-piper/build_bundle.py` local builds still emit schema-1
-> bundle manifests and the `install-linux.sh` scripts still expect schema-1
-> bundles; published catalog piper bundles are schema-2, and the legacy
-> builders/installers remain for the old flow until a later phase. Phases 2–5
-> (RHVoice/eSpeak data assets, bundled native libraries and CI baseline matrix,
-> CI automation, `plugin ext` extension commands, network voices, catalog
-> `library` assets) are planned and not implemented.
+> seeds, and piper catalog models delivered as assets. Phase 2 is implemented
+> in the tree: generic structured layout validators, catalog-provider
+> preflight/seeding, RHVoice Russian language + 18 voice assets and classic
+> `espeak-data` descriptors, data build recipes/manifests, schema-2 catalog
+> emission for `rhvoice`/`piper`/classic `espeak` and the schema-2 espeak
+> wrapper; however, `plugins/upstreams.lock.json` still marks the real
+> RHVoice/eSpeak data archives `needs_pin` (null SHA-256/size), so data assets
+> are not published and publish is not ready until a human pins reproducible
+> builds and reviews the RHVoice library/voice license decisions. Phase 3
+> (bundled native libraries, catalog `library` assets, baseline build/smoke
+> container matrix) is still pending. Phase 4 is implemented as
+> `plugins/upstreams.lock.json`, `scripts/plugin_upstreams.py
+> validate|watch`, the catalog watch/publish workflows, immutable
+> versioned-asset checks and the runbook in
+> `docs/PLUGIN_CATALOG_AUTOMATION.md`; these were YAML/shell-validated locally
+> and have not run on GitHub runners, and publication is blocked on the
+> pending pins and license decisions. Phase 5 (`plugin ext` extension commands,
+> network voices) remains pending. Caveat: legacy
+> `cmd/voicego-engine-piper/build_bundle.py` local builds and the
+> `install-linux.sh` scripts still emit/expect schema-1 bundle manifests; the
+> catalog builder emits schema-2 manifests for `piper`, `rhvoice` and classic
+> `espeak` (schema-1 for `newfon`), and the legacy builders/installers remain
+> for the old flow until a later phase.
 
 ## 1. Context
 

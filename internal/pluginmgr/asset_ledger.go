@@ -133,11 +133,7 @@ func cloneAssetLedger(l *AssetLedger, engine string) *AssetLedger {
 		if e == nil {
 			continue
 		}
-		cp := *e
-		cp.InstallOptions = cloneAnyMap(e.InstallOptions)
-		cp.Requires = append([]string(nil), e.Requires...)
-		cp.Seeded = append([]AssetSeedRecord(nil), e.Seeded...)
-		out.Assets[id] = &cp
+		out.Assets[id] = cloneAssetEntry(e)
 	}
 	return out
 }
@@ -161,6 +157,7 @@ func cloneAssetEntry(e *AssetLedgerEntry) *AssetLedgerEntry {
 	cp.InstallOptions = cloneAnyMap(e.InstallOptions)
 	cp.Requires = append([]string(nil), e.Requires...)
 	cp.Seeded = append([]AssetSeedRecord(nil), e.Seeded...)
+	cp.Artifact.Layout = append(json.RawMessage(nil), e.Artifact.Layout...)
 	return &cp
 }
 
@@ -178,6 +175,7 @@ func normalizeAssetEntry(e *AssetLedgerEntry) *AssetLedgerEntry {
 	if cp.InstallOptions == nil {
 		cp.InstallOptions = map[string]any{}
 	}
+	cp.Artifact.Layout = normalizeArtifactLayoutPin(cp.Artifact.Layout)
 	return cp
 }
 

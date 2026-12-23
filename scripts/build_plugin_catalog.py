@@ -5,8 +5,36 @@ Converts legacy schema-1 engine bundles (manifest.json + engine binary +
 example config + licenses + bundled libraries) into deterministic ``.tar.gz``
 bundles, writes a signed schema-2 ``plugin-index-v2.json`` (signed over
 ``voicego-plugin-index-v2\n``), and copies everything into ``build/catalog``
-by default.  Non-piper manifests stay asset-less schema 1; the piper manifest
-is emitted as schema 2 with catalog model descriptors.
+by default.  RHVoice, Piper and classic eSpeak manifests are emitted as schema
+2 with catalog asset descriptors; Newfon stays asset-less schema 1.
+
+Catalog-hosted data archives (RHVoice language/voice packs, classic
+``espeak-data``) are supplied by a pinned data build manifest passed with
+``--data-manifest ENGINE=PATH``.  The manifest JSON contract is::
+
+    {
+      "schema_version": 1,
+      "engine": "rhvoice" | "espeak",
+      "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1",
+      "assets": [
+        {
+          "id": "rhvoice-lang-ru",
+          "asset_version": "1.0.0",
+          "archive": "rhvoice-lang-ru-1.0.0.tar.gz",
+          "path": "relative/or/absolute/path/to/archive.tar.gz",
+          "sha256": "<64 lowercase hex>",
+          "size": 12345,
+          "license": "...", "license_url": "...", "license_class": "free|nonfree|unknown"
+        }
+      ]
+    }
+
+``archive`` is optional when the source filename already matches
+``<id>-<asset_version>.tar.gz``; the descriptor version is fixed by the catalog
+metadata.  The builder verifies each archive's SHA-256 and size before
+assembling descriptors, stages archives and ``.sha256`` sidecars beside the
+plugin bundles, refuses to overwrite an immutable data archive whose digest
+differs, and uploads them only with the explicit ``--publish`` flag.
 
 Examples:
   # Local signed dry run using existing W6 espeak bundle and legacy snapshots:
@@ -25,11 +53,21 @@ Examples:
       --out-dir build/catalog-work/test-unsigned
 
 Never copy the signing key into the repository.  Publication is opt-in via
-``--publish`` and uses the GitHub CLI (``gh release``).
+``--publish`` and uses the GitHub CLI (``gh``).  ``--publish`` first queries
+the existing ``plugin-catalog`` release asset list/digests and refuses to
+overwrite any versioned bundle, data archive or sidecar whose bytes differ;
+identical immutable assets are skipped and new ones are uploaded without
+``--clobber``.  Only ``plugin-index-v2.json``, ``plugin-index-v2.json.sig``
+and ``SHA256SUMS`` may be replaced (with ``--clobber``) after local schema,
+Ed25519 signature and checksum verification.  Frozen schema-1 index names are
+rejected.  Before CI publish jobs run, call
+``python3 scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json``
+(optionally with ``--require-pinned`` once all pending data pins are filled).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -77,8 +115,13 @@ from plugin_catalog_common import (  # noqa: E402
 from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_META,
     ENGINE_ORDER,
+    ESPEAK_DATA_BUILD_RECIPE,
+    RHVOICE_DATA_BUILD_RECIPE,
+    asset_template_ids,
+    asset_templates,
     catalog_plugin,
     catalog_version,
+    data_archive_name,
     manifest_metadata,
     manifest_tags,
 )
@@ -89,6 +132,11 @@ INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 DEFAULT_SIGNING_KEY_EXAMPLE = (
     "$HOME/.config/voicego/signing/plugin-catalog-ed25519.pem"
 )
+# Only these catalog pointers may be replaced on an existing release after
+# local verification.  Every versioned plugin bundle, data archive and sidecar
+# is immutable and is never uploaded with --clobber.
+PUBLISH_MUTABLE_METADATA = (INDEX_FILENAME, INDEX_SIG_FILENAME, "SHA256SUMS")
+PUBLISH_FROZEN_V1 = ("plugin-index.json", "plugin-index.json.sig")
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -149,6 +197,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=None,
         help="path to build_espeak_plugin_bundle.py (default: scripts/build_espeak_plugin_bundle.py)",
     )
+    parser.add_argument(
+        "--data-manifest",
+        action="append",
+        default=[],
+        metavar="ENGINE=PATH",
+        help=(
+            "pinned data build manifest for schema-2 data assets (repeatable; "
+            "required for rhvoice and espeak)"
+        ),
+    )
     parser.add_argument("--arch", default=None, help="target architecture (amd64, arm64, arm, 386, riscv64)")
     parser.add_argument("--revision", default=None, help="manifest source revision (default: git HEAD)")
     parser.add_argument(
@@ -166,13 +224,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--key-id", default=DEFAULT_KEY_ID, help=f"signature key_id (default: {DEFAULT_KEY_ID})")
     parser.add_argument("--allow-unsigned", action="store_true", help="build without signatures for local dry runs")
-    parser.add_argument("--force", action="store_true", help="overwrite existing catalog outputs")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "replace existing mutable catalog outputs; immutable data archives "
+            "with different content are still refused"
+        ),
+    )
     parser.add_argument(
         "--generated-at",
         default=None,
         help="optional catalog generated_at timestamp (omitted by default for deterministic output)",
     )
-    parser.add_argument("--publish", action="store_true", help="upload outputs to GitHub release plugin-catalog")
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help=(
+            "upload outputs to the GitHub release plugin-catalog; immutable "
+            "versioned assets are never clobbered and existing bytes must match, "
+            "only verified index/signature/SHA256SUMS metadata may be replaced"
+        ),
+    )
     parser.add_argument(
         "--release-repo",
         default=DEFAULT_RELEASE_REPO,
@@ -206,6 +279,209 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
     if "espeak" in seen and not (args.espeak_bundle or args.espeak_legacy_dir):
         usage_error("engine espeak requires --espeak-bundle or --espeak-legacy-dir")
     return selected
+
+
+DATA_MANIFEST_RECIPES = {
+    "rhvoice": RHVOICE_DATA_BUILD_RECIPE,
+    "espeak": ESPEAK_DATA_BUILD_RECIPE,
+}
+DATA_ARTIFACT_OVERRIDE_FIELDS = (
+    "license",
+    "license_url",
+    "license_class",
+    "display_name",
+    "description",
+)
+
+
+def parse_data_manifests(values: list[str]) -> dict[str, Path]:
+    manifests: dict[str, Path] = {}
+    for value in values:
+        if "=" not in value:
+            usage_error(f"--data-manifest expects ENGINE=PATH, got {value!r}")
+        engine, raw_path = value.split("=", 1)
+        engine = engine.strip()
+        if engine not in DATA_MANIFEST_RECIPES:
+            usage_error(
+                f"--data-manifest engine must be one of "
+                f"{', '.join(sorted(DATA_MANIFEST_RECIPES))}, got {engine!r}"
+            )
+        if not raw_path.strip():
+            usage_error(f"--data-manifest {engine}= requires a file path")
+        if engine in manifests:
+            usage_error(f"--data-manifest {engine} given more than once")
+        manifests[engine] = Path(raw_path).expanduser()
+    return manifests
+
+
+def sha256_file(path: Path, what: str) -> tuple[str, int]:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        fail(f"cannot stat {what} {path}: {exc}")
+    if path.is_symlink() or not path.is_file():
+        fail(f"{what} is not a regular file: {path}")
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+    except OSError as exc:
+        fail(f"cannot read {what} {path}: {exc}")
+    if total != st.st_size:
+        fail(f"{what} {path} size changed while hashing ({st.st_size} -> {total})")
+    return digest.hexdigest(), total
+
+
+def verify_staged_data_artifact(spec: dict[str, Any], label: str) -> None:
+    path = spec.get("staged_path")
+    if not isinstance(path, Path):
+        fail(f"{label} is missing staged_path")
+    digest, size = sha256_file(path, f"data artifact {spec['id']}")
+    if digest != spec.get("sha256") or size != spec.get("size"):
+        fail(
+            f"{label} file {path} does not match declared sha256/size "
+            f"(declared {spec.get('sha256')}/{spec.get('size')}, actual {digest}/{size})"
+        )
+
+
+def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
+    """Load and verify a pinned data build manifest for *engine*.
+
+    Returns a mapping asset id -> normalized spec with ``staged_path``,
+    ``archive_name``, ``sha256``, ``size`` and optional license overrides.
+    """
+    if engine not in DATA_MANIFEST_RECIPES:
+        fail(f"engine {engine!r} does not use catalog-hosted data artifacts")
+    manifest_path = Path(path).expanduser().resolve()
+    raw = read_regular(manifest_path, "data build manifest", max_bytes=1 << 20)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"invalid data build manifest JSON {manifest_path}: {exc}")
+    if not isinstance(doc, dict):
+        fail(f"data build manifest {manifest_path} must be a JSON object")
+    schema_version = doc.get("schema_version", 1)
+    if schema_version != 1:
+        fail(f"data build manifest {manifest_path}: schema_version must be 1")
+    declared_engine = doc.get("engine")
+    if declared_engine is not None and declared_engine != engine:
+        fail(
+            f"data build manifest {manifest_path}: engine {declared_engine!r} "
+            f"does not match {engine!r}"
+        )
+    recipe = doc.get("recipe", doc.get("build_recipe"))
+    if recipe is not None and recipe != DATA_MANIFEST_RECIPES[engine]:
+        fail(
+            f"data build manifest {manifest_path}: recipe {recipe!r} != "
+            f"{DATA_MANIFEST_RECIPES[engine]!r}"
+        )
+    entries = doc.get("assets")
+    if entries is None:
+        entries = doc.get("artifacts")
+    if not isinstance(entries, list) or not entries:
+        fail(f"data build manifest {manifest_path}: assets must be a non-empty list")
+
+    templates = {asset["id"]: asset for asset in asset_templates(engine)}
+    expected_ids = set(templates)
+    specs: dict[str, dict[str, Any]] = {}
+    for idx, entry in enumerate(entries):
+        label = f"data build manifest {manifest_path} assets[{idx}]"
+        if not isinstance(entry, dict):
+            fail(f"{label} must be an object")
+        asset_id = entry.get("id")
+        if not isinstance(asset_id, str) or asset_id not in templates:
+            fail(f"{label} references unknown {engine} data asset id {asset_id!r}")
+        if asset_id in specs:
+            fail(f"data build manifest {manifest_path} duplicates asset {asset_id!r}")
+        template_version = templates[asset_id]["asset_version"]
+        asset_version = entry.get("asset_version", template_version)
+        if asset_version != template_version:
+            fail(
+                f"{label} asset_version {asset_version!r} != catalog metadata "
+                f"version {template_version!r}"
+            )
+        expected_archive = data_archive_name(asset_id, template_version)
+        declared_archive = None
+        for key in ("archive", "archive_name", "filename"):
+            if key in entry:
+                if not isinstance(entry[key], str) or not entry[key].strip():
+                    fail(f"{label} {key} must be a non-empty string")
+                if declared_archive is not None and declared_archive != entry[key]:
+                    fail(f"{label} has conflicting archive names")
+                declared_archive = entry[key]
+        if declared_archive is not None and declared_archive != expected_archive:
+            fail(
+                f"{label} archive {declared_archive!r} != expected {expected_archive!r}"
+            )
+        raw_source_path = entry.get("path", entry.get("archive_path"))
+        if raw_source_path is None:
+            # Data builders place archives beside the manifest and identify
+            # them by ``archive``; accept that layout without inventing a path.
+            raw_source_path = declared_archive or expected_archive
+        if not isinstance(raw_source_path, str) or not raw_source_path.strip():
+            fail(f"{label} requires a path or archive name for the built data archive")
+        source_path = Path(raw_source_path).expanduser()
+        if not source_path.is_absolute():
+            source_path = manifest_path.parent / source_path
+        if source_path.is_symlink():
+            fail(f"{label} data archive must not be a symlink: {source_path}")
+        source_path = source_path.resolve()
+        if declared_archive is None and source_path.name != expected_archive:
+            fail(
+                f"{label} archive filename {source_path.name!r} != expected "
+                f"{expected_archive!r} (name the archive or pass archive)"
+            )
+        sha = entry.get("sha256")
+        if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+            fail(f"{label} has an invalid sha256")
+        size = entry.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            fail(f"{label} has an invalid size")
+        actual_sha, actual_size = sha256_file(source_path, f"data artifact {asset_id}")
+        if actual_size != size:
+            fail(
+                f"{label} {source_path} size mismatch: declared {size}, actual {actual_size}"
+            )
+        if actual_sha != sha:
+            fail(
+                f"{label} {source_path} sha256 mismatch: declared {sha}, actual {actual_sha}"
+            )
+        spec: dict[str, Any] = {
+            "id": asset_id,
+            "asset_version": asset_version,
+            "archive_name": expected_archive,
+            "staged_path": source_path,
+            "sha256": sha,
+            "size": size,
+        }
+        metadata_section = entry.get("metadata")
+        if metadata_section is not None and not isinstance(metadata_section, dict):
+            fail(f"{label} metadata must be an object when present")
+        for field in DATA_ARTIFACT_OVERRIDE_FIELDS:
+            value = entry.get(field)
+            if value is None and isinstance(metadata_section, dict):
+                value = metadata_section.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                fail(f"{label} {field} must be a non-empty string")
+            if field == "license_class" and value not in ("free", "nonfree", "unknown"):
+                fail(f"{label} license_class {value!r} must be free, nonfree or unknown")
+            spec[field] = value
+        specs[asset_id] = spec
+    missing = sorted(expected_ids - set(specs))
+    if missing:
+        fail(
+            f"data build manifest {manifest_path} is missing {engine} data asset(s): "
+            + ", ".join(missing)
+        )
+    return specs
 
 
 def parse_bundle_overrides(values: list[str]) -> dict[str, Path]:
@@ -418,6 +694,11 @@ def import_espeak_engine(
         signer=signer,
         require_signature=False,
     )
+    if manifest.get("schema_version") != 2:
+        fail(
+            f"espeak bundle {source_archive} must use a schema-2 manifest with "
+            "runtime_config and assets (rebuild with scripts/build_espeak_plugin_bundle.py)"
+        )
     version = manifest["plugin_version"]
     validate_semver(str(version), "espeak plugin_version")
     expected_name = f"espeak-{version}-linux-{arch}.tar.gz"
@@ -480,24 +761,51 @@ def build_catalog_doc(
             "size": result["size"],
             "format": "tar.gz",
         }
-        if engine == "espeak":
-            plugin = {
-                "engine": engine,
-                "display_name": manifest.get("display_name") or "eSpeak (classic)",
-                "description": manifest.get("description") or "",
-                "source_repo": (manifest.get("source") or {}).get("url") or SOURCE_URL,
-                "tags": list(result["catalog_tags"]),
-                "versions": {version: catalog_version(engine, version, manifest, asset)},
-                "assets": [],
-            }
-        else:
-            plugin = catalog_plugin(engine, signer.public_key_b64 if signer is not None else "")
-            plugin["versions"] = {version: catalog_version(engine, version, manifest, asset)}
-        validate_plugin_assets_against_manifest(plugin["assets"], manifest, engine)
-        if signer is not None:
-            plugin["publisher_key"] = signer.public_key_b64
-        elif "publisher_key" in plugin:
+        data_specs = result.get("data_artifacts")
+        plugin = catalog_plugin(
+            engine,
+            signer.public_key_b64 if signer is not None else "",
+            url_base=url_base,
+            artifact_specs=data_specs,
+        )
+        plugin["versions"] = {version: catalog_version(engine, version, manifest, asset)}
+        # Verify the materialized data descriptors still match the staged
+        # archives (URL base, archive name, SHA-256 and size).
+        specs = data_specs or {}
+        base = url_base.rstrip("/")
+        for desc in plugin["assets"]:
+            artifacts = desc.get("artifacts") or []
+            data_artifacts = [a for a in artifacts if a.get("variant") == "data"]
+            if not data_artifacts:
+                continue
+            if len(data_artifacts) != 1:
+                fail(f"{engine} asset {desc['id']!r} must have exactly one data artifact")
+            art = data_artifacts[0]
+            expected_archive = data_archive_name(desc["id"], desc["asset_version"])
+            expected_url = f"{base}/{expected_archive}"
+            if art.get("url") != expected_url:
+                fail(
+                    f"{engine} asset {desc['id']!r} data URL {art.get('url')!r} "
+                    f"!= expected {expected_url!r}"
+                )
+            spec = specs.get(desc["id"])
+            if not isinstance(spec, dict):
+                fail(f"{engine} asset {desc['id']!r} has no staged data artifact spec")
+            if art.get("sha256") != spec.get("sha256") or art.get("size") != spec.get("size"):
+                fail(
+                    f"{engine} asset {desc['id']!r} descriptor sha256/size mismatch "
+                    "against staged data artifact"
+                )
+            if "staged_path" in spec:
+                if spec.get("archive_name") not in (None, expected_archive):
+                    fail(
+                        f"{engine} asset {desc['id']!r} archive name "
+                        f"{spec.get('archive_name')!r} != {expected_archive!r}"
+                    )
+                verify_staged_data_artifact(spec, f"{engine} asset {desc['id']!r}")
+        if signer is None and "publisher_key" in plugin:
             del plugin["publisher_key"]
+        validate_plugin_assets_against_manifest(plugin["assets"], manifest, engine)
         plugins[engine] = plugin
     catalog: dict[str, Any] = {
         "schema_version": 2,
@@ -509,9 +817,121 @@ def build_catalog_doc(
     catalog["plugins"] = plugins
     return catalog
 
-
 def write_sidecar(path: Path, archive_name: str, digest: str) -> None:
     write_file_checked(path, f"{digest}  {archive_name}\n".encode("ascii"))
+
+
+def _rehash_file(path: Path) -> tuple[str, int]:
+    """Read a staged file back from disk and return (sha256, size)."""
+    hasher = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+    return hasher.hexdigest(), size
+
+
+def _copy_to_temp_file(source: Path, temp_path: Path, mode: int) -> tuple[str, int]:
+    """Copy source bytes into temp_path, fsync it and return (sha256, size)."""
+    hasher = hashlib.sha256()
+    size = 0
+    with source.open("rb") as src, temp_path.open("wb") as dst:
+        while True:
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+            dst.write(chunk)
+        dst.flush()
+        os.fsync(dst.fileno())
+    os.chmod(temp_path, mode)
+    return hasher.hexdigest(), size
+
+
+def _stage_bytes(
+    out_dir: Path,
+    dest_name: str,
+    data: bytes,
+    *,
+    mode: int = 0o644,
+) -> Path:
+    fd, raw_temp = tempfile.mkstemp(prefix=f".{dest_name}.", suffix=".tmp", dir=out_dir)
+    temp_path = Path(raw_temp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, mode)
+        expected_sha = sha256_bytes(data)
+        actual_sha, actual_size = _rehash_file(temp_path)
+        if actual_sha != expected_sha or actual_size != len(data):
+            fail(
+                f"staged bytes for {dest_name} changed during write: "
+                f"{actual_sha}/{actual_size} != {expected_sha}/{len(data)}"
+            )
+        return temp_path
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _stage_copy(
+    out_dir: Path,
+    dest_name: str,
+    source: Path,
+    expected_sha256: str,
+    expected_size: int,
+    *,
+    mode: int = 0o644,
+) -> Path:
+    fd, raw_temp = tempfile.mkstemp(prefix=f".{dest_name}.", suffix=".tmp", dir=out_dir)
+    os.close(fd)
+    temp_path = Path(raw_temp)
+    try:
+        copied_sha, copied_size = _copy_to_temp_file(source, temp_path, mode)
+        # Re-read the staged copy from disk to close any TOCTOU window between
+        # the source read and rename into the output directory.
+        actual_sha, actual_size = _rehash_file(temp_path)
+        if (
+            copied_sha != expected_sha256
+            or copied_size != expected_size
+            or actual_sha != expected_sha256
+            or actual_size != expected_size
+        ):
+            fail(
+                f"staged copy for {dest_name} mismatch: copied "
+                f"{copied_sha}/{copied_size}, rehashed {actual_sha}/{actual_size}, "
+                f"expected {expected_sha256}/{expected_size}"
+            )
+        return temp_path
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _fsync_directory(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def write_outputs(
@@ -523,18 +943,84 @@ def write_outputs(
     force: bool,
 ) -> tuple[list[Path], list[Path]]:
     out_dir = out_dir.resolve()
-    outputs: list[tuple[Path, Path, str]] = []  # (dest, staged, kind)
+    # Each plan is one destination file.  ``action`` is "write" (new or
+    # replaceable), "keep" (immutable byte-identical file) or "remove" (stale
+    # signature when signing is disabled).
+    plans: list[dict[str, Any]] = []
+    data_plans: list[dict[str, Any]] = []
+
+    def add_plan(
+        dest: Path,
+        *,
+        kind: str,
+        source: Optional[Path] = None,
+        data: Optional[bytes] = None,
+        expected_sha256: Optional[str] = None,
+        expected_size: Optional[int] = None,
+        action: str = "write",
+    ) -> None:
+        plans.append(
+            {
+                "dest": dest,
+                "kind": kind,
+                "source": source,
+                "data": data,
+                "expected_sha256": expected_sha256,
+                "expected_size": expected_size,
+                "action": action,
+                "existed": dest.exists() or dest.is_symlink(),
+            }
+        )
+
     for result in results:
         archive_name = result["archive_name"]
-        outputs.append((out_dir / archive_name, result["staged_path"], "archive"))
-        outputs.append((out_dir / (archive_name + ".sha256"), Path(""), "sidecar"))
+        staged = result.get("staged_path")
+        if not isinstance(staged, Path):
+            fail(f"bundle {archive_name!r} is missing staged_path")
+        expected_sha = result.get("sha256")
+        expected_size = result.get("size")
+        if not isinstance(expected_sha, str) or not isinstance(expected_size, int):
+            fail(f"bundle {archive_name!r} is missing sha256/size")
+        add_plan(
+            out_dir / archive_name,
+            kind="archive",
+            source=staged,
+            expected_sha256=expected_sha,
+            expected_size=expected_size,
+        )
+        sidecar_bytes = f"{expected_sha}  {archive_name}\n".encode("ascii")
+        add_plan(
+            out_dir / (archive_name + ".sha256"),
+            kind="sidecar",
+            data=sidecar_bytes,
+            expected_sha256=sha256_bytes(sidecar_bytes),
+            expected_size=len(sidecar_bytes),
+        )
+        for asset_id in sorted(result.get("data_artifacts") or {}):
+            spec = result["data_artifacts"][asset_id]
+            data_name = spec.get("archive_name") or data_archive_name(
+                asset_id, spec.get("asset_version", "1.0.0")
+            )
+            staged_path = spec.get("staged_path")
+            if not isinstance(staged_path, Path):
+                fail(f"data artifact {asset_id!r} is missing staged_path")
+            data_plans.append(
+                {
+                    "dest": out_dir / data_name,
+                    "kind": "data",
+                    "source": staged_path,
+                    "expected_sha256": spec.get("sha256"),
+                    "expected_size": spec.get("size"),
+                    "spec": spec,
+                    "asset_id": asset_id,
+                    "existed": (out_dir / data_name).exists()
+                    or (out_dir / data_name).is_symlink(),
+                }
+            )
+
     index_path = out_dir / INDEX_FILENAME
     sig_path = out_dir / INDEX_SIG_FILENAME
-    planned_paths = [dest for dest, _, _ in outputs] + [index_path]
-    if index_sig is not None:
-        planned_paths.append(sig_path)
-    else:
-        planned_paths.append(sig_path)  # stale signature conflicts without --force too
+    planned_paths = [plan["dest"] for plan in plans] + [index_path, sig_path]
     if not force:
         existing = [p for p in planned_paths if p.exists() or p.is_symlink()]
         if existing:
@@ -543,42 +1029,439 @@ def write_outputs(
                 + ", ".join(str(p) for p in existing[:4])
                 + (" ..." if len(existing) > 4 else "")
             )
+    for dest in planned_paths:
+        if dest.is_symlink():
+            fail(f"refusing to write through symlink output path: {dest}")
+
+    add_plan(
+        index_path,
+        kind="index",
+        data=index_bytes,
+        expected_sha256=sha256_bytes(index_bytes),
+        expected_size=len(index_bytes),
+    )
+    if index_sig is not None:
+        add_plan(
+            sig_path,
+            kind="signature",
+            data=index_sig,
+            expected_sha256=sha256_bytes(index_sig),
+            expected_size=len(index_sig),
+        )
+    elif sig_path.exists():
+        plans.append(
+            {
+                "dest": sig_path,
+                "kind": "stale-signature",
+                "source": None,
+                "data": None,
+                "expected_sha256": None,
+                "expected_size": None,
+                "action": "remove",
+                "existed": True,
+            }
+        )
+
+    # Data archives are immutable: reject any digest/size mismatch even with
+    # --force, and skip byte-identical files for idempotent rebuilds.
+    data_actions: list[dict[str, Any]] = []
+    seen_paths: set[Path] = set()
+    for plan in plans:
+        if plan["dest"] in seen_paths:
+            fail(f"duplicate catalog output path {plan['dest']}")
+        seen_paths.add(plan["dest"])
+    for plan in data_plans:
+        dest = plan["dest"]
+        if dest in seen_paths:
+            fail(f"duplicate data artifact output path {dest}")
+        seen_paths.add(dest)
+        spec = plan["spec"]
+        verify_staged_data_artifact(spec, f"data asset {spec.get('id')!r}")
+        digest = spec["sha256"]
+        size = spec["size"]
+        action = "write"
+        if dest.exists() or dest.is_symlink():
+            if dest.is_symlink() or not dest.is_file():
+                fail(f"immutable data asset path is not a regular file: {dest}")
+            existing_digest, existing_size = sha256_file(
+                dest, f"existing data asset {dest.name}"
+            )
+            if existing_digest != digest or existing_size != size:
+                fail(
+                    f"refusing to overwrite immutable data asset {dest}: existing "
+                    f"{existing_digest}/{existing_size} != expected {digest}/{size}"
+                )
+            action = "keep"
+        data_actions.append({**plan, "action": action})
+        sidecar_path = dest.with_name(dest.name + ".sha256")
+        if sidecar_path in seen_paths:
+            fail(f"duplicate data artifact sidecar output path {sidecar_path}")
+        seen_paths.add(sidecar_path)
+        expected_sidecar = f"{digest}  {dest.name}\n".encode("ascii")
+        sidecar_action = "write"
+        if sidecar_path.exists() or sidecar_path.is_symlink():
+            if sidecar_path.is_symlink() or not sidecar_path.is_file():
+                fail(
+                    f"immutable data asset sidecar is not a regular file: {sidecar_path}"
+                )
+            try:
+                existing_sidecar = sidecar_path.read_bytes()
+            except OSError as exc:
+                fail(f"cannot read existing data sidecar {sidecar_path}: {exc}")
+            if existing_sidecar != expected_sidecar:
+                fail(
+                    f"refusing to overwrite immutable data asset sidecar {sidecar_path} "
+                    "with different content"
+                )
+            sidecar_action = "keep"
+        data_actions.append(
+            {
+                "dest": sidecar_path,
+                "kind": "data-sidecar",
+                "source": None,
+                "data": expected_sidecar,
+                "expected_sha256": sha256_bytes(expected_sidecar),
+                "expected_size": len(expected_sidecar),
+                "action": sidecar_action,
+                "existed": sidecar_path.exists() or sidecar_path.is_symlink(),
+            }
+        )
+
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        for dest, staged, kind in outputs:
-            if kind == "archive":
-                shutil.copyfile(staged, dest)
-                os.chmod(dest, 0o644)
-            else:
-                result = next(r for r in results if dest.name == r["archive_name"] + ".sha256")
-                write_sidecar(dest, result["archive_name"], result["sha256"])
-        write_file_checked(index_path, index_bytes)
-        if index_sig is not None:
-            write_file_checked(sig_path, index_sig)
-        elif sig_path.exists() or sig_path.is_symlink():
-            sig_path.unlink()
     except OSError as exc:
+        fail(f"cannot create output directory {out_dir}: {exc}")
+
+    staged: list[tuple[Path, Path, bool]] = []  # (temp, dest, existed)
+    committed_new: list[Path] = []
+    try:
+        write_plans = [
+            plan
+            for plan in plans + data_actions
+            if plan["action"] == "write"
+        ]
+        for plan in write_plans:
+            dest = plan["dest"]
+            if plan["source"] is not None:
+                temp_path = _stage_copy(
+                    out_dir,
+                    dest.name,
+                    plan["source"],
+                    plan["expected_sha256"],
+                    plan["expected_size"],
+                )
+            else:
+                temp_path = _stage_bytes(out_dir, dest.name, plan["data"])
+            staged.append((temp_path, dest, bool(plan["existed"])))
+
+        for temp_path, dest, existed in staged:
+            os.replace(temp_path, dest)
+            if not existed:
+                committed_new.append(dest)
+        stale_sigs = [
+            plan for plan in plans if plan["action"] == "remove"
+        ]
+        for plan in stale_sigs:
+            if plan["dest"].exists() or plan["dest"].is_symlink():
+                plan["dest"].unlink()
+        _fsync_directory(out_dir)
+    except CatalogError:
+        for temp_path, _, _ in staged:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        for dest in committed_new:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        raise
+    except OSError as exc:
+        for temp_path, _, _ in staged:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        for dest in committed_new:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
         fail(f"cannot write catalog outputs: {exc}")
+
     final_assets: list[Path] = []
-    for dest, _, _ in outputs:
-        final_assets.append(dest)
+    for plan in plans:
+        if plan["kind"] in {"archive", "sidecar"}:
+            final_assets.append(plan["dest"])
+    for plan in data_actions:
+        final_assets.append(plan["dest"])
+    index_plans = [plan for plan in plans if plan["kind"] == "index"]
+    if len(index_plans) != 1:
+        fail("internal error: missing index output plan")
     return final_assets, [index_path] + ([sig_path] if index_sig is not None else [])
 
+def _run_gh(args: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["gh", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        fail(f"cannot run GitHub CLI (gh): {exc}")
 
-def publish_catalog(*, release_repo: str, tag: str, assets: list[Path]) -> None:
+
+def _gh_error(proc: subprocess.CompletedProcess[str]) -> str:
+    return " ".join((proc.stderr or proc.stdout or "").split())[-300:]
+
+
+def _parse_sha256_digest(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    if not lowered.startswith("sha256:"):
+        return None
+    digest = lowered.split(":", 1)[1]
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        return None
+    return digest
+
+
+def _normalize_release_asset(raw: Any, where: str, repo: str, tag: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        fail(f"{where}: release asset is not an object")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name or "/" in name or name in {".", ".."}:
+        fail(f"{where}: release asset has invalid name {name!r}")
+    size = raw.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        fail(f"{where}: release asset {name!r} has invalid size")
+    digest_raw = raw.get("digest")
+    digest = _parse_sha256_digest(digest_raw)
+    if digest_raw is not None and digest is None:
+        fail(f"{where}: release asset {name!r} has malformed digest {digest_raw!r}")
+    asset_id = raw.get("id")
+    return {
+        "name": name,
+        "size": size,
+        "digest": digest,
+        "id": asset_id if isinstance(asset_id, int) and not isinstance(asset_id, bool) else None,
+    }
+
+
+def _release_assets_from_api(
+    release_repo: str, tag: str
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return existing release assets by name, or None when release is absent."""
+    view = _run_gh(["api", f"repos/{release_repo}/releases/tags/{tag}"])
+    if view.returncode != 0:
+        text = f"{view.stderr or ''}\n{view.stdout or ''}"
+        if "HTTP 404" in text or "Not Found" in text:
+            return None
+        fail(f"gh api release lookup {tag} failed: {_gh_error(view)}")
+    try:
+        release = json.loads(view.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"gh api release lookup {tag} returned invalid JSON: {exc}")
+    if not isinstance(release, dict):
+        fail(f"gh api release lookup {tag}: expected an object")
+    assets: list[Any]
+    release_id = release.get("id")
+    if isinstance(release_id, int) and not isinstance(release_id, bool):
+        assets = []
+        page = 1
+        while True:
+            proc = _run_gh(
+                [
+                    "api",
+                    f"repos/{release_repo}/releases/{release_id}/assets"
+                    f"?per_page=100&page={page}",
+                ]
+            )
+            if proc.returncode != 0:
+                fail(f"gh api release assets {tag} failed: {_gh_error(proc)}")
+            try:
+                batch = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                fail(f"gh api release assets {tag} returned invalid JSON: {exc}")
+            if not isinstance(batch, list):
+                fail(f"gh api release assets {tag}: expected a list")
+            assets.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+            if page > 50:
+                fail("gh api release assets pagination exceeded safety limit")
+    else:
+        raw_assets = release.get("assets", [])
+        if not isinstance(raw_assets, list):
+            fail(f"gh api release lookup {tag}: assets is not a list")
+        assets = raw_assets
+    result: dict[str, dict[str, Any]] = {}
+    for index, raw in enumerate(assets):
+        asset = _normalize_release_asset(
+            raw, f"release {tag} assets[{index}]", release_repo, tag
+        )
+        if asset["name"] in result:
+            fail(f"release {tag} has duplicate asset name {asset['name']!r}")
+        result[asset["name"]] = asset
+    return result
+
+
+def _remote_asset_sha256(
+    asset: dict[str, Any],
+    *,
+    release_repo: str,
+    tag: str,
+    expected_size: int,
+) -> str:
+    """Return the remote asset SHA-256, downloading it only when API digest is absent."""
+    if asset["size"] != expected_size:
+        fail(
+            f"refusing to overwrite immutable release asset {asset['name']}: "
+            f"existing size {asset['size']} != local size {expected_size}"
+        )
+    if asset["digest"] is not None:
+        return str(asset["digest"])
+    temp_dir = Path(tempfile.mkdtemp(prefix="voicego-release-check-"))
+    try:
+        proc = _run_gh(
+            [
+                "release",
+                "download",
+                tag,
+                "--repo",
+                release_repo,
+                "--pattern",
+                asset["name"],
+                "--dir",
+                str(temp_dir),
+            ]
+        )
+        if proc.returncode != 0:
+            fail(f"gh release download {asset['name']} failed: {_gh_error(proc)}")
+        downloaded = temp_dir / asset["name"]
+        if downloaded.is_symlink() or not downloaded.is_file():
+            fail(f"downloaded release asset is not a regular file: {asset['name']}")
+        actual_size = downloaded.stat().st_size
+        if actual_size != expected_size:
+            fail(
+                f"downloaded release asset {asset['name']} size {actual_size} "
+                f"!= local size {expected_size}"
+            )
+        digest, _ = sha256_file(downloaded, f"downloaded release asset {asset['name']}")
+        return digest
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _verify_publish_metadata(
+    local: dict[str, dict[str, Any]], public_key_b64: Optional[str]
+) -> None:
+    index_present = INDEX_FILENAME in local
+    sig_present = INDEX_SIG_FILENAME in local
+    if index_present != sig_present:
+        fail(
+            "publishing must include both plugin-index-v2.json and "
+            "plugin-index-v2.json.sig"
+        )
+    if index_present:
+        try:
+            catalog = json.loads(local[INDEX_FILENAME]["path"].read_bytes())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            fail(f"refusing to publish invalid schema-2 index JSON: {exc}")
+        if not isinstance(catalog, dict) or catalog.get("schema_version") != 2:
+            fail("refusing to publish a non-schema-2 plugin index")
+        validate_catalog(catalog)
+        if not public_key_b64:
+            fail("refusing to publish plugin index signature without a public key")
+        sig_bytes, _ = parse_signature_envelope(
+            local[INDEX_SIG_FILENAME]["path"].read_bytes()
+        )
+        if not verify_ed25519(
+            INDEX_SIG_DOMAIN,
+            local[INDEX_FILENAME]["path"].read_bytes(),
+            sig_bytes,
+            public_key_b64,
+        ):
+            fail("refusing to replace index/signature: local signature verification failed")
+    if "SHA256SUMS" in local:
+        try:
+            text = local["SHA256SUMS"]["path"].read_text(encoding="ascii")
+        except (OSError, UnicodeDecodeError) as exc:
+            fail(f"refusing to publish invalid SHA256SUMS: {exc}")
+        recorded: dict[str, str] = {}
+        for lineno, line in enumerate(text.splitlines(), 1):
+            parts = line.split("  ", 1)
+            if len(parts) != 2:
+                fail(f"SHA256SUMS line {lineno} has invalid format")
+            digest, name = parts
+            if (
+                len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+                or not name
+                or "/" in name
+                or name in {".", ".."}
+            ):
+                fail(f"SHA256SUMS line {lineno} has invalid format")
+            if name in recorded:
+                fail(f"SHA256SUMS lists {name!r} more than once")
+            if name == "SHA256SUMS" or name not in local:
+                fail(f"SHA256SUMS references unknown file {name!r}")
+            if local[name]["sha256"] != digest:
+                fail(f"SHA256SUMS digest mismatch for {name!r}")
+            recorded[name] = digest
+        expected_names = set(local) - {"SHA256SUMS"}
+        if set(recorded) != expected_names:
+            fail("SHA256SUMS does not cover exactly the catalog assets being published")
+
+
+def publish_catalog(
+    *,
+    release_repo: str,
+    tag: str,
+    assets: list[Path],
+    public_key_b64: Optional[str] = None,
+) -> None:
+    """Publish immutable versioned assets and verified mutable catalog metadata.
+
+    Versioned plugin bundles, data archives and sidecars are immutable: an
+    existing release asset is accepted only when its size and SHA-256 match the
+    local file and is skipped otherwise; any difference aborts before upload.
+    Only ``plugin-index-v2.json``, its ``.sig`` and ``SHA256SUMS`` may replace
+    existing release assets, and only after local schema, Ed25519 signature and
+    checksum verification.  Frozen schema-1 index names are rejected.
+    """
     if shutil.which("gh") is None:
         fail("--publish requires the GitHub CLI (gh) on PATH")
-    view = subprocess.run(
-        ["gh", "release", "view", tag, "--repo", release_repo],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if view.returncode != 0:
-        create = subprocess.run(
+
+    local: dict[str, dict[str, Any]] = {}
+    for path in assets:
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            fail(f"cannot stat publish asset {path}: {exc}")
+        if path.is_symlink() or not path.is_file():
+            fail(f"publish asset must be a regular non-symlink file: {path}")
+        name = path.name
+        if name in PUBLISH_FROZEN_V1:
+            fail(f"refusing to publish frozen schema-1 index file {name}")
+        if not name or "/" in name or name in {".", ".."}:
+            fail(f"invalid publish asset name {name!r}")
+        if name in local:
+            fail(f"duplicate publish asset name {name!r}")
+        digest, size = sha256_file(path, f"publish asset {name}")
+        local[name] = {"path": path, "sha256": digest, "size": size}
+
+    _verify_publish_metadata(local, public_key_b64)
+
+    existing = _release_assets_from_api(release_repo, tag)
+    if existing is None:
+        create = _run_gh(
             [
-                "gh",
                 "release",
                 "create",
                 tag,
@@ -589,37 +1472,91 @@ def publish_catalog(*, release_repo: str, tag: str, assets: list[Path]) -> None:
                 "--notes",
                 "Signed voicego plugin catalog index and plugin bundles.",
                 "--latest=false",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
+            ]
         )
         if create.returncode != 0:
-            tail = " ".join((create.stderr or create.stdout or "").split())[-300:]
-            fail(f"gh release create {tag} failed: {tail}")
+            fail(f"gh release create {tag} failed: {_gh_error(create)}")
         print(f"release: created {release_repo}@{tag}")
+        existing = {}
     else:
         print(f"release: updating {release_repo}@{tag}")
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for path in assets:
-        raw = str(path)
-        if raw not in seen:
-            seen.add(raw)
-            ordered.append(raw)
-    upload = subprocess.run(
-        ["gh", "release", "upload", tag, "--repo", release_repo, "--clobber", *ordered],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if upload.returncode != 0:
-        tail = " ".join((upload.stderr or upload.stdout or "").split())[-300:]
-        fail(f"gh release upload {tag} failed: {tail}")
-    print(f"published: {len(ordered)} asset(s) to {release_repo}@{tag}")
 
+    # Preflight every immutable asset before uploading anything.  A mismatch
+    # must fail closed rather than rely on gh --clobber.
+    upload_new: list[Path] = []
+    replace_mutable: list[Path] = []
+    for name in sorted(local):
+        info = local[name]
+        path = info["path"]
+        if name in PUBLISH_MUTABLE_METADATA:
+            if name in existing:
+                remote = existing[name]
+                remote_digest = remote["digest"]
+                if remote_digest == info["sha256"] and remote["size"] == info["size"]:
+                    print(f"unchanged: {name} (mutable metadata already matches)")
+                    continue
+                replace_mutable.append(path)
+            else:
+                upload_new.append(path)
+            continue
+        if name in existing:
+            remote_sha = _remote_asset_sha256(
+                existing[name],
+                release_repo=release_repo,
+                tag=tag,
+                expected_size=info["size"],
+            )
+            if remote_sha != info["sha256"]:
+                fail(
+                    f"refusing to overwrite immutable release asset {name}: "
+                    f"existing sha256 {remote_sha} != local {info['sha256']}"
+                )
+            print(f"unchanged: {name} (immutable asset already matches)")
+        else:
+            upload_new.append(path)
+
+    # Immutable and new assets are uploaded WITHOUT --clobber: a concurrent
+    # change makes gh fail instead of overwriting versioned bytes.
+    if upload_new:
+        proc = _run_gh(
+            [
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                release_repo,
+                *[str(path) for path in upload_new],
+            ]
+        )
+        if proc.returncode != 0:
+            fail(f"gh release upload {tag} failed: {_gh_error(proc)}")
+
+    if replace_mutable:
+        names = [path.name for path in replace_mutable]
+        if any(name not in PUBLISH_MUTABLE_METADATA for name in names):
+            fail("internal error: refusing to clobber a non-metadata release asset")
+        proc = _run_gh(
+            [
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                release_repo,
+                "--clobber",
+                *[str(path) for path in replace_mutable],
+            ]
+        )
+        if proc.returncode != 0:
+            fail(f"gh release upload --clobber metadata {tag} failed: {_gh_error(proc)}")
+
+    if upload_new or replace_mutable:
+        print(
+            f"published: {len(upload_new)} new asset(s), "
+            f"{len(replace_mutable)} verified mutable metadata replacement(s) to "
+            f"{release_repo}@{tag}"
+        )
+    else:
+        print(f"published: nothing to upload for {release_repo}@{tag}")
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
@@ -645,6 +1582,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     for engine in overrides:
         if engine not in selected_engines:
             usage_error(f"--bundle {engine}= given but engine {engine} is not selected")
+    data_manifests = parse_data_manifests(args.data_manifest)
+    for engine in data_manifests:
+        if engine not in selected_engines:
+            usage_error(f"--data-manifest {engine}= given but engine {engine} is not selected")
+    for engine in selected_engines:
+        if engine in DATA_MANIFEST_RECIPES and engine not in data_manifests:
+            usage_error(
+                f"engine {engine} requires --data-manifest {engine}=PATH pointing at "
+                "the pinned data build manifest (see script docstring)"
+            )
+    loaded_data: dict[str, dict[str, dict[str, Any]]] = {}
+    for engine, manifest_path in data_manifests.items():
+        loaded_data[engine] = load_data_manifest(manifest_path, engine)
 
     arch = detect_arch(args.arch)
     revision = args.revision if args.revision is not None else detect_revision(repo)
@@ -692,6 +1642,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     signer=signer,
                     staging_dir=scratch,
                 )
+            if engine in loaded_data:
+                result["data_artifacts"] = loaded_data[engine]
             results.append(result)
 
         catalog = build_catalog_doc(
@@ -723,6 +1675,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"built: {out_dir / result['archive_name']} "
                 f"({result['size']} bytes, sha256 {result['sha256']})"
             )
+            for asset_id in sorted(result.get("data_artifacts") or {}):
+                spec = result["data_artifacts"][asset_id]
+                print(
+                    f"data: {out_dir / spec['archive_name']} "
+                    f"({spec['size']} bytes, sha256 {spec['sha256']}, asset {asset_id})"
+                )
         print(f"index: {out_dir / INDEX_FILENAME}")
         if signer is not None:
             print(f"signature: {out_dir / INDEX_SIG_FILENAME} (key_id {signer.key_id})")
@@ -734,6 +1692,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 release_repo=args.release_repo,
                 tag=CATALOG_TAG,
                 assets=produced_assets + index_paths,
+                public_key_b64=signer.public_key_b64 if signer is not None else None,
             )
     return 0
 

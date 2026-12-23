@@ -43,12 +43,18 @@ func attachAssetResult(res *OperationResult, ar *AssetResult) bool {
 	res.Assets = ar.Assets
 	res.AssetSeeds = ar.Seeds
 	res.AssetSkipped = ar.SeedsSkipped
+	if ar.Requirements != nil && res.Requirements == nil {
+		res.Requirements = ar.Requirements
+	}
+	if len(ar.CatalogProviders) > 0 {
+		res.CatalogProviders = ar.CatalogProviders
+	}
 	res.Warnings = append(res.Warnings, ar.Warnings...)
 	if ar.Host.OS != "" {
 		h := ar.Host
 		res.Host = &h
 	}
-	if ar.Reload != nil && (res.Reload == nil || ar.Reload.Attempted) {
+	if ar.Reload != nil && (res.Reload == nil || (!res.Reload.Attempted && ar.Reload.Attempted)) {
 		res.Reload = ar.Reload
 	}
 	for _, a := range ar.Assets {
@@ -67,6 +73,12 @@ func fillPlanAssetResult(plan *DryRunPlan, ar *AssetResult) {
 	plan.Assets = ar.Assets
 	plan.AssetSeeds = ar.Seeds
 	plan.AssetSkipped = ar.SeedsSkipped
+	if ar.Requirements != nil {
+		plan.Requirements = ar.Requirements
+	}
+	if len(ar.CatalogProviders) > 0 {
+		plan.CatalogProviders = ar.CatalogProviders
+	}
 	if ar.Host.OS != "" {
 		h := ar.Host
 		plan.Host = &h
@@ -564,7 +576,11 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			}
 		}
 		effectiveConfig := confConfigData(existingData, template)
-		reqReport, rerr := PreflightRequirements(vb.Manifest, dirUsed, effectiveConfig, m.Getenv)
+		providers, perr := installedCatalogProvidersFromState(m, engine, vb.Manifest, effectiveConfig)
+		if perr != nil {
+			return perr
+		}
+		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, dirUsed, effectiveConfig, m.Getenv, PreflightOptions{CatalogProviders: providers})
 		if reqReport != nil && (len(reqReport.Requirements) > 0 || len(reqReport.Missing) > 0) {
 			res.Requirements = reqReport
 			res.Warnings = append(res.Warnings, requirementWarnings(reqReport)...)
@@ -700,7 +716,7 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			if ar.Changed {
 				res.Changed = true
 			}
-			if ar.Reload != nil && (res.Reload == nil || ar.Reload.Attempted) {
+			if ar.Reload != nil && (res.Reload == nil || (!res.Reload.Attempted && ar.Reload.Attempted)) {
 				res.Reload = ar.Reload
 			}
 		}

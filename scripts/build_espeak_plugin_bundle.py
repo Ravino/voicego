@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Build the classic espeak signed plugin bundle (W6 schema 1) for v2.7.
+"""Build the classic espeak signed plugin bundle (schema 2) for v2.7.
 
 This is a release/packaging wrapper around the legacy
 cmd/voicego-engine-espeak/build_bundle.py builder. It consumes a legacy
 classic-espeak bundle (or runs build_bundle.py into a scratch dir under
-build/), validates its files, emits a W6 manifest (plugin.json, schema 1) with
-the classic espeak config_schema, packs a deterministic .tar.gz archive,
-optionally signs plugin.json with an external ed25519 release key, and
-optionally writes a plugin-catalog entry (+ signature) for the bundle.
+build/), validates its files, emits a schema-2 manifest (plugin.json) with the
+classic espeak runtime_config, requirements and the catalog-owned espeak-data
+asset descriptor, packs a deterministic .tar.gz archive, optionally signs
+plugin.json with an external ed25519 release key, and optionally writes a
+plugin-catalog entry (+ signature) for the bundle. Catalog generation requires
+a pinned espeak-data build manifest (--espeak-data-manifest).
 
 The signing key is intentionally NOT stored in the repository. Pass
 --signing-key with a PKCS#8 PEM Ed25519 private key and --key-id; use
@@ -33,6 +35,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import build_plugin_catalog as catalog_builder  # noqa: E402
+import plugin_catalog_common as common  # noqa: E402
+import plugin_catalog_metadata as metadata  # noqa: E402
+
 REPO_DEFAULT = Path(__file__).resolve().parent.parent
 LEGACY_BUILDER_REL = "cmd/voicego-engine-espeak/build_bundle.py"
 REQUIRED_BINARY = "voicego-engine-espeak"
@@ -42,13 +52,9 @@ SEMVER_RE = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
-PROTOCOL_MAJOR = 1
-PROTOCOL_MIN_MINOR = 0
-MIN_VOICEGO = "2.7.0"
-MANIFEST_SIG_DOMAIN = b"voicego-plugin-manifest-v1\n"
-INDEX_SIG_DOMAIN = b"voicego-plugin-index-v2\n"
-DEFAULT_URL_BASE = "https://github.com/Ravino/voicego/releases/download/plugin-catalog"
-SOURCE_URL = "https://github.com/Ravino/voicego"
+MANIFEST_SIG_DOMAIN = common.MANIFEST_SIG_DOMAIN
+INDEX_SIG_DOMAIN = common.INDEX_SIG_DOMAIN
+DEFAULT_URL_BASE = common.DEFAULT_URL_BASE
 
 
 def fail(msg: str) -> None:
@@ -62,114 +68,8 @@ def usage_error(msg: str) -> None:
 
 
 def classic_config_schema() -> dict:
-    fields = [
-        {
-            "key": "voice_data_path",
-            "type": "path",
-            "default": "",
-            "description": "Parent directory containing classic espeak-data passed to espeak_Initialize; empty uses libespeak's compiled-in default.",
-            "group": "data",
-        },
-        {
-            "key": "default_voice",
-            "type": "string",
-            "default": "default",
-            "description": "Classic espeak voice name loaded when a request omits the voice; empty keeps libespeak's default.",
-            "group": "voices",
-        },
-        {
-            "key": "default_language",
-            "type": "string",
-            "default": "en",
-            "description": "Fallback wire language (BCP-47) used when a request omits both voice and language.",
-            "group": "voices",
-        },
-        {
-            "key": "buflen_ms",
-            "type": "integer",
-            "default": 0,
-            "min": 0,
-            "description": "Internal synthesis chunk size in milliseconds passed to espeak_Initialize; 0 uses the engine default.",
-            "group": "latency",
-        },
-        {
-            "key": "word_gap",
-            "type": "integer",
-            "default": 0,
-            "min": 0,
-            "description": "Inter-word gap in units of 10 ms (espeakWORDGAP); 0 disables the extra gap.",
-            "group": "prosody",
-        },
-        {
-            "key": "punctuation",
-            "type": "string",
-            "default": "none",
-            "enum": ["none", "some", "all"],
-            "description": "Default punctuation announcement when a client has not issued SET PUNCTUATION.",
-            "group": "prosody",
-        },
-        {
-            "key": "capitals",
-            "type": "integer",
-            "default": 0,
-            "min": 0,
-            "description": "Default capital-letter mode (0 none, 1 sound, 2 spell, >2 pitch rise in Hz) when a client has not issued SET CAP_LET_RECOGN.",
-            "group": "prosody",
-        },
-        {
-            "key": "capital_pitch_rise",
-            "type": "integer",
-            "default": 800,
-            "min": 0,
-            "description": "Pitch-rise value (Hz) used for SET CAP_LET_RECOGN none; values 1 and 2 are coerced to 0.",
-            "group": "prosody",
-        },
-        {
-            "key": "pitch_range_baseline",
-            "type": "integer",
-            "default": 50,
-            "min": 0,
-            "max": 100,
-            "description": "Native espeakRANGE baseline mapped from SSIP PITCH_RANGE wire 0.",
-            "group": "prosody",
-        },
-        {
-            "key": "sound_icons_dir",
-            "type": "path",
-            "default": "",
-            "description": "Optional directory of SOUND_ICON clips (<name>.wav or .ogg); empty or missing disables clip lookup.",
-            "group": "data",
-        },
-        {
-            "key": "rate_min",
-            "type": "integer",
-            "default": 80,
-            "min": 1,
-            "max": 3000,
-            "description": "Minimum words-per-minute bound for the SSIP rate axis (wire -100).",
-            "group": "rate",
-        },
-        {
-            "key": "rate_normal",
-            "type": "integer",
-            "default": 175,
-            "min": 1,
-            "max": 3000,
-            "description": "Words-per-minute at SSIP rate wire 0.",
-            "group": "rate",
-        },
-        {
-            "key": "rate_max",
-            "type": "integer",
-            "default": 450,
-            "min": 1,
-            "max": 3000,
-            "description": "Maximum words-per-minute bound for the SSIP rate axis (wire +100).",
-            "group": "rate",
-        },
-    ]
-    return {"schema": 1, "additional_keys": False, "fields": fields}
-
+    """Return the classic eSpeak config schema from the central metadata."""
+    return metadata.config_schema("espeak")
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -246,7 +146,7 @@ def validate_legacy_bundle(bundle: Path) -> tuple[dict, dict[str, bytes]]:
             fail(f"legacy bundle {name}: mode {actual_mode}, manifest says {mode}")
         contents[name] = data
 
-    # Reject unlisted files (except manifest.json) so the W6 archive is exact.
+    # Reject unlisted files (except manifest.json) so the bundle archive is exact.
     for child in sorted(bundle.rglob("*")):
         if child.is_dir() and not child.is_symlink():
             continue
@@ -441,7 +341,7 @@ def write_tar_gz(path: Path, entries: list[tuple[str, bytes, int]]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build the classic espeak signed W6 plugin bundle (v2.7).",
+        description="Build the classic espeak signed schema-2 plugin bundle (v2.7).",
     )
     parser.add_argument("--repo", default=str(REPO_DEFAULT), help="repository root")
     parser.add_argument("--input-dir", help="existing legacy bundle directory (skips build_bundle.py)")
@@ -454,6 +354,10 @@ def main() -> int:
     parser.add_argument("--key-id", default="", help="signature key_id matching the trust key ring")
     parser.add_argument("--allow-unsigned", action="store_true", help="build an unsigned test bundle")
     parser.add_argument("--catalog-out", help="write a plugin-catalog JSON fragment for this bundle")
+    parser.add_argument(
+        "--espeak-data-manifest",
+        help="pinned classic espeak-data build manifest (required with --catalog-out)",
+    )
     parser.add_argument("--go", help="go command forwarded to the legacy builder")
     parser.add_argument("--espeak-root", help="classic espeak prefix forwarded to the legacy builder")
     parser.add_argument("--include-dir", help="classic espeak include dir forwarded to the legacy builder")
@@ -474,6 +378,10 @@ def main() -> int:
         usage_error("--key-id is required with --signing-key")
     if args.catalog_out and not signed:
         usage_error("--catalog-out requires --signing-key (catalog entries need publisher_key and a signature)")
+    if args.catalog_out and not args.espeak_data_manifest:
+        usage_error("--catalog-out requires --espeak-data-manifest PATH (pinned espeak-data SHA-256/size)")
+    if args.espeak_data_manifest and not args.catalog_out:
+        usage_error("--espeak-data-manifest requires --catalog-out")
 
     arch = detect_arch(args.arch)
     revision = args.revision or detect_revision(repo)
@@ -504,40 +412,8 @@ def main() -> int:
             }
             archive_entries.append((name, data, mode_bits))
 
-        manifest = {
-            "schema_version": 1,
-            "engine": "espeak",
-            "plugin_version": version,
-            "display_name": "eSpeak (classic)",
-            "description": "Optional classic libespeak compatibility engine with the legacy eSpeak voice catalogue.",
-            "publisher": "voicego",
-            "source": {"url": SOURCE_URL, "revision": revision},
-            "tags": ["espeak", "classic", "espeak_real"],
-            "engine_defaults": {"load": "eager", "config_template": REQUIRED_EXAMPLE},
-            "compatibility": {
-                "engine_protocol": {"major": PROTOCOL_MAJOR, "min_minor": PROTOCOL_MIN_MINOR},
-                "min_voicego": MIN_VOICEGO,
-            },
-            "runtime": {
-                "requirements": [
-                    {
-                        "id": "libespeak",
-                        "kind": "library",
-                        "soname": "libespeak.so.1",
-                        "provided_by": ["system"],
-                        "system_packages": {
-                            "debian": "libespeak1 espeak-data",
-                            "arch": "espeak",
-                            "fedora": "espeak",
-                        },
-                        "optional": False,
-                    }
-                ]
-            },
-            "voices": {"mode": "dynamic"},
-            "config_schema": classic_config_schema(),
-            "files": manifest_files,
-        }
+        manifest = metadata.manifest_metadata("espeak", version, revision, manifest_files)
+        common.validate_manifest(manifest)
         manifest_bytes = canonical_json(manifest)
         archive_entries.append(("plugin.json", manifest_bytes, 0o644))
 
@@ -573,46 +449,29 @@ def main() -> int:
         print(f"sha256: {archive_hash}  {archive_name}")
 
         if args.catalog_out:
-            url = args.url_base.rstrip("/") + "/" + archive_name
-            catalog = {
-                "schema_version": 2,
-                "asset_contract_version": 1,
-                "requires_manifest_schema": 2,
-                "plugins": {
-                    "espeak": {
-                        "engine": "espeak",
-                        "display_name": manifest["display_name"],
-                        "description": manifest["description"],
-                        "source_repo": SOURCE_URL,
-                        "publisher_key": public_key_b64,
-                        "tags": ["espeak", "classic"],
-                        "assets": [],
-                        "versions": {
-                            version: {
-                                "plugin_version": version,
-                                "engine_protocol": {
-                                    "major": PROTOCOL_MAJOR,
-                                    "min_minor": PROTOCOL_MIN_MINOR,
-                                },
-                                "min_voicego": MIN_VOICEGO,
-                                "voices": manifest["voices"],
-                                "config_schema": manifest["config_schema"],
-                                "assets": [
-                                    {
-                                        "variant": "bundled",
-                                        "os": "linux",
-                                        "arch": arch,
-                                        "url": url,
-                                        "sha256": archive_hash,
-                                        "size": len(archive_data),
-                                        "format": "tar.gz",
-                                    }
-                                ],
-                            }
-                        },
-                    }
-                },
+            specs = catalog_builder.load_data_manifest(
+                Path(args.espeak_data_manifest).expanduser(), "espeak"
+            )
+            result = {
+                "engine": "espeak",
+                "version": version,
+                "manifest": manifest,
+                "archive_name": archive_name,
+                "sha256": archive_hash,
+                "size": len(archive_data),
+                "catalog_tags": list(metadata.ENGINE_META["espeak"]["catalog_tags"]),
+                "data_artifacts": specs,
             }
+            catalog = catalog_builder.build_catalog_doc(
+                [result],
+                arch=arch,
+                url_base=args.url_base,
+                signer=None,
+                generated_at=None,
+            )
+            plugin = catalog["plugins"]["espeak"]
+            plugin["publisher_key"] = public_key_b64
+            common.validate_catalog(catalog)
             catalog_bytes = canonical_json(catalog)
             catalog_path = Path(args.catalog_out).resolve()
             catalog_sig_path = Path(str(catalog_path) + ".sig")

@@ -39,8 +39,11 @@
 # parent is /usr/lib/x86_64-linux-gnu. (espeak-ng's InitializePath, by contrast,
 # takes the espeak-ng-data dir directly.) Empty (the default) lets libespeak
 # use its compiled-in default location, which is portable across multiarch
-# layouts and works on Debian 13.
-voice_data_path = ""
+# layouts and works on Debian 13. The distributed template leaves this key
+# commented out so catalog espeak-data installation can seed voice_data_path =
+# <engine-data root> (the parent) on first install; uncomment only to pin an
+# explicit parent directory.
+# voice_data_path = ""
 
 # classic espeak voice name loaded when a SPEAK request carries no voice.
 # VERIFIED on Debian 13 (libespeak 1.48.15): the classic catalogue names the

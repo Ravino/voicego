@@ -2,6 +2,38 @@
 
 ## Unreleased — post-v2.7.3
 
+- **Plugin data assets (ADR-0019 Phase 2) and catalog automation (Phase 4).**
+  Schema-2 catalog metadata now includes RHVoice Russian language data
+  (`rhvoice-lang-ru`) and 18 voices (`rhvoice-voice-<slug>`; `irina`
+  recommended with `CC-BY-NC-ND-4.0` nonfree metadata, others unknown) and
+  classic eSpeak data (`espeak-data`, `GPL-3.0-or-later`), alongside piper
+  models; `newfon` remains asset-less schema-1. Adds structured layout
+  validators (`generic_tree`, `piper_vits`, `rhvoice_data`, `espeak_data`),
+  catalog-provider preflight and binding-root seeding for `rhvoice_data`/
+  `espeak_data`, RHVoice `initial_default` voice seeding (absent keys only),
+  data build recipes `scripts/build_rhvoice_data_assets.py`
+  (`rhvoice-data-build-v1`) and `scripts/build_espeak_data_asset.py`
+  (`espeak-classic-data-build-v1`), schema-2 manifests from
+  `scripts/build_plugin_catalog.py` for `rhvoice`, `piper` and classic
+  `espeak` and from `scripts/build_espeak_plugin_bundle.py`, and repeatable
+  `--data-manifest ENGINE=PATH` required for `rhvoice`/`espeak`. Review fixes:
+  `--purge` keeps runtime config (with a warning) for schema-2 and
+  asset-ledger plugins, allowing deletion only of unchanged legacy asset-less
+  schema-1 config; purge guards cover still-seeded values and the last healthy
+  catalog provider; `asset verify` checks the recorded artifact/layout pin;
+  fresh plugin+asset installs join one journaled transaction and reload once;
+  catalog staging copies are atomic. License metadata remains display-only.
+  Phase 4 adds `plugins/upstreams.lock.json`, `scripts/plugin_upstreams.py
+  validate|watch`, `.github/workflows/plugin-catalog-watch.yml` and
+  `plugin-catalog-publish.yml` (protected sign-publish environment, immutable
+  versioned-asset upload checks, schema-2 index rewrite only), and
+  [`docs/PLUGIN_CATALOG_AUTOMATION.md`](docs/PLUGIN_CATALOG_AUTOMATION.md).
+  Publication is **blocked** until a human pins the real RHVoice/eSpeak data
+  archive SHA-256/size values in the lock (currently `needs_pin` with null
+  hashes) and decides the RHVoice native library and non-Irina voice license
+  questions; `--require-pinned` fails today. The workflows were validated
+  locally as YAML/shell only and have not run on GitHub runners; no catalog
+  was released or pushed.
 - **Unified plugin assets contract, Phase 1 (ADR-0019).** Schema-2
   `plugin.json` manifests (`runtime_config`, asset kinds, binding, layout
   validators, install options, seeds) and a schema-2 catalog

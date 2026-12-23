@@ -1,0 +1,183 @@
+# voicego plugin catalog upstream watch — GitHub Actions.
+#
+# Status: authored and YAML-validated only; not yet executed on GitHub-hosted
+# runners. This workflow is read-only with respect to the repository: it never
+# edits plugins/upstreams.lock.json, never commits, never signs and never
+# publishes catalog assets. Its only mutation is creating or updating a single
+# open tracking issue labeled `plugin-catalog-watch` when upstream differences
+# are reported.
+#
+# Triggers: weekly schedule on the repository default branch and manual
+# workflow_dispatch. It deliberately has no pull_request/push trigger, so fork
+# pull requests cannot run it or obtain issue-write credentials. The job guard
+# additionally requires the canonical repository and the default branch.
+#
+# Permissions: the workflow default declares contents: read + issues: write;
+# each job narrows to the minimum it needs. The watch job receives a
+# contents-read-only GITHUB_TOKEN and uses it only for read-only upstream API
+# calls; issue mutations happen in the separate report job.
+name: plugin-catalog-watch
+
+on:
+  schedule:
+    # Weekly, Monday 04:17 UTC.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: plugin-catalog-watch
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  WATCH_LOCK: plugins/upstreams.lock.json
+
+jobs:
+  watch:
+    name: validate lock / watch upstreams
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.watch.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate upstream lock
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 scripts/plugin_upstreams.py validate --lock "${WATCH_LOCK}"
+
+      - name: Watch upstreams (read-only API token)
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/upstreams-watch
+          out="build/upstreams-watch/upstreams-watch.json"
+          md="build/upstreams-watch/upstreams-watch.md"
+          python3 scripts/plugin_upstreams.py watch \
+            --lock "${WATCH_LOCK}" \
+            --out "${out}" \
+            --summary-md "${md}"
+          if [ ! -s "${out}" ] || [ ! -s "${md}" ]; then
+            echo "watch produced missing or empty output" >&2
+            exit 1
+          fi
+          # The script exits 0 for both "changed" and "unchanged" and reports
+          # the decision in the top-level boolean `changed` field. Fail closed
+          # if that field is missing so a schema drift cannot silently hide
+          # upstream changes.
+          changed="$(python3 - "${out}" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              report = json.load(fh)
+          if not isinstance(report, dict) or not isinstance(report.get("changed"), bool):
+              print("watch JSON has no top-level boolean 'changed' field", file=sys.stderr)
+              raise SystemExit(2)
+          print("true" if report["changed"] else "false")
+          PY
+          )"
+          printf 'changed=%s\n' "${changed}" >> "${GITHUB_OUTPUT}"
+          echo "watch changed=${changed}"
+
+      - name: Upload watch report
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-catalog-watch
+          path: build/upstreams-watch/
+          retention-days: 30
+          if-no-files-found: error
+
+  report:
+    name: update tracking issue
+    needs: watch
+    if: needs.watch.result == 'success' && needs.watch.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-watch
+          path: build/upstreams-watch
+
+      - name: Create or update single watch issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          md="build/upstreams-watch/upstreams-watch.md"
+          body="build/upstreams-watch/issue-body.md"
+          if [ ! -s "${md}" ]; then
+            echo "missing watch summary markdown" >&2
+            exit 1
+          fi
+          {
+            echo "Upstream watch detected differences against \`${WATCH_LOCK}\`."
+            echo
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Artifact: \`plugin-catalog-watch\` (deterministic JSON + Markdown summary, 30-day retention)"
+            echo
+            echo "---"
+            echo
+            cat "${md}"
+            echo
+            echo "---"
+            echo
+            echo "This tracking issue never modifies the lock file, commits, signs, or publishes anything. Follow the lock PR and manual publish runbook in \`docs/PLUGIN_CATALOG_AUTOMATION.md\`."
+          } > "${body}"
+
+          # Ensure the tracking label exists; failure here is non-fatal because
+          # the label may already exist.
+          gh label create plugin-catalog-watch \
+            --color "1d76db" \
+            --description "Automated plugin catalog upstream watch" >/dev/null 2>&1 || true
+
+          existing="$(gh issue list \
+            --label plugin-catalog-watch \
+            --state open \
+            --limit 100 \
+            --json number \
+            --jq '.[].number' | sort -n)"
+          if [ -z "${existing}" ]; then
+            gh issue create \
+              --title "plugin catalog upstream changes" \
+              --label plugin-catalog-watch \
+              --body-file "${body}"
+            exit 0
+          fi
+
+          primary="${existing%%$'\n'*}"
+          gh issue edit "${primary}" \
+            --title "plugin catalog upstream changes" \
+            --body-file "${body}"
+
+          rest=""
+          if [ "${existing}" != "${primary}" ]; then
+            rest="${existing#*$'\n'}"
+          fi
+          if [ -n "${rest}" ]; then
+            while IFS= read -r extra; do
+              [ -n "${extra}" ] || continue
+              gh issue close "${extra}" \
+                --comment "Duplicate watch issue; consolidated into #${primary}."
+            done <<< "${rest}"
+          fi

@@ -49,7 +49,7 @@ func genericWorldWith(t *testing.T, specs []genericAssetSpec) (*testEnv, *Manage
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: "1.0.0", Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	dir := filepath.Join(e.parent, "assets")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -214,9 +214,10 @@ func TestAssetUpdateLifecycleAndCatalogRemoval(t *testing.T) {
 	ledger, err := LoadAssetLedger(e.paths, "custom")
 	requireNoError(t, err, "load ledger after update")
 	seededAfterUpdate := ledger.Assets["voice-small"].Seeded
-	if ledger.Assets["voice-small"].AssetVersion != "2.0.0" || len(seededAfterUpdate) != 2 ||
+	if ledger.Assets["voice-small"].AssetVersion != "2.0.0" || len(seededAfterUpdate) != 3 ||
 		seededAfterUpdate[0].RuntimeKey != "custom_model" || seededAfterUpdate[0].Value != "large" ||
-		seededAfterUpdate[1].RuntimeKey != "custom_enabled" || seededAfterUpdate[1].Value != true {
+		seededAfterUpdate[1].RuntimeKey != "custom_enabled" || seededAfterUpdate[1].Value != true ||
+		seededAfterUpdate[2].RuntimeKey != "data_path" || seededAfterUpdate[2].Value != filepath.Join(e.paths.EngineDataDir("custom")) {
 		t.Fatalf("ledger after update = %+v", ledger.Assets["voice-small"])
 	}
 	cfgAfter, err := os.ReadFile(cfgPath)
@@ -276,14 +277,14 @@ func TestAssetGraphRequiresConflictsReplacesAndCascade(t *testing.T) {
 		} else {
 			assertExitCode(t, err, configedit.ExitValidation)
 		}
-		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"child-a"}}); err != nil {
+		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"child-a"}, Force: true}); err != nil {
 			t.Fatalf("remove leaf: %v", err)
 		}
 		ledger, _ = LoadAssetLedger(e.paths, "custom")
 		if ledger.Assets["base"] == nil || ledger.Assets["child-b"] == nil || ledger.Assets["child-a"] != nil {
 			t.Fatalf("after leaf removal = %+v", ledger.Assets)
 		}
-		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"base"}, Cascade: true}); err != nil {
+		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"base"}, Cascade: true, Force: true}); err != nil {
 			t.Fatalf("cascade remove dependency: %v", err)
 		}
 		if pathExists(AssetLedgerPath(e.paths, "custom")) || pathExists(filepath.Join(e.paths.EngineDataDir("custom"), "base")) ||
@@ -311,7 +312,7 @@ func TestAssetGraphRequiresConflictsReplacesAndCascade(t *testing.T) {
 		} else {
 			assertExitCode(t, err, configedit.ExitValidation)
 		}
-		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"alpha"}}); err != nil {
+		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"alpha"}, Force: true}); err != nil {
 			t.Fatalf("remove alpha: %v", err)
 		}
 		if _, err := InstallAssets(ctx, mgr, AssetInstallRequest{Engine: "custom", Assets: []string{"beta"}}); err != nil {
@@ -340,7 +341,7 @@ func TestAssetGraphRequiresConflictsReplacesAndCascade(t *testing.T) {
 		} else {
 			assertExitCode(t, err, configedit.ExitValidation)
 		}
-		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"consumer"}}); err != nil {
+		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"consumer"}, Force: true}); err != nil {
 			t.Fatalf("remove consumer: %v", err)
 		}
 		res, err := InstallAssets(ctx, mgr, AssetInstallRequest{Engine: "custom", Assets: []string{"new"}})
@@ -545,11 +546,11 @@ func TestSchema2CatalogFiltersMultiVersionAndNewerHostDescriptors(t *testing.T) 
 	e := newTestEnv(t)
 	bundle1, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: "1.0.0", Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	bundle2, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: "2.0.0", Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	dir := filepath.Join(e.parent, "assets")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -651,7 +652,7 @@ func TestAssetCommandsRespectSettingsOwnership(t *testing.T) {
 	if _, err := InstallAssets(ctx, mgr, AssetInstallRequest{Engine: "custom", Assets: []string{"voice-small"}, Force: true}); err != nil {
 		t.Fatalf("reinstall: %v", err)
 	}
-	if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}}); err != nil {
+	if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}, Force: true}); err != nil {
 		t.Fatalf("remove asset: %v", err)
 	}
 	if _, err := mgr.Remove(ctx, RemoveRequest{Name: "custom", Purge: true}); err != nil {
@@ -676,7 +677,7 @@ func TestAssetOfflineCacheTamperAndUnsignedRefusal(t *testing.T) {
 		e := newTestEnv(t)
 		bundle, _ := e.bundle(bundleSpec{
 			Engine: "custom", Version: "1.0.0", Sign: true,
-			Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+			Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 		})
 		dir := filepath.Join(e.parent, "assets")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -714,7 +715,7 @@ func TestAssetOfflineCacheTamperAndUnsignedRefusal(t *testing.T) {
 			t.Fatalf("cache install = %+v", res)
 		}
 		assetPath := filepath.Join(e.paths.EngineDataDir("custom"), "voice-small")
-		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}}); err != nil {
+		if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}, Force: true}); err != nil {
 			t.Fatalf("remove cached asset: %v", err)
 		}
 		// Corrupt cache: offline install must fail closed and leave no state.
@@ -744,7 +745,7 @@ func TestAssetOfflineCacheTamperAndUnsignedRefusal(t *testing.T) {
 		e := newTestEnv(t)
 		bundle, _ := e.bundle(bundleSpec{
 			Engine: "custom", Version: "1.0.0", Sign: true,
-			Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+			Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 		})
 		dir := filepath.Join(e.parent, "assets")
 		if err := os.MkdirAll(dir, 0o700); err != nil {

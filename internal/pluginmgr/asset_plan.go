@@ -235,7 +235,10 @@ func (env *assetEnv) assetRoot(k ManifestAssetKind) (root, source string, err er
 }
 
 func (env *assetEnv) bindingNeedsSeed(k ManifestAssetKind) (Requirement, bool) {
-	if k.Binding.Root != BindingRootReqs || env.manifest == nil || env.manifest.Runtime == nil {
+	if k.Binding.Root != BindingRootReqs && k.Binding.Root != BindingRootData {
+		return Requirement{}, false
+	}
+	if env.manifest == nil || env.manifest.Runtime == nil {
 		return Requirement{}, false
 	}
 	req, ok := env.requirement(k.Binding.Requirement)
@@ -250,8 +253,34 @@ func (env *assetEnv) bindingNeedsSeed(k ManifestAssetKind) (Requirement, bool) {
 	return Requirement{}, false
 }
 
+// bindingConfigConflict reports an explicit runtime config value for a
+// catalog-bound runtime key that points somewhere other than the binding root.
+// Catalog assets never override explicit user configuration; the caller turns
+// this into a validation error before any write or staging.
+func (env *assetEnv) bindingConfigConflict(k ManifestAssetKind) error {
+	if env.configKeyPresent(k.Binding.RuntimeKey) {
+		v, ok := lookupConfigValue(env.cfgDoc, k.Binding.RuntimeKey)
+		if !ok {
+			return nil
+		}
+		raw, ok := v.(string)
+		if !ok || strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		root, _, err := env.assetRoot(k)
+		if err != nil {
+			return err
+		}
+		expanded := filepath.Clean(expandUserPath(raw, env.m.Getenv))
+		if expanded != filepath.Clean(root) {
+			return validationf("binding conflict for runtime key %q: config value %q does not match binding root %q", k.Binding.RuntimeKey, raw, root)
+		}
+	}
+	return nil
+}
+
 func (env *assetEnv) configKeyPresent(key string) bool {
-	if !env.cfgExists {
+	if len(env.cfgDoc) == 0 {
 		return false
 	}
 	_, ok := lookupConfigValue(env.cfgDoc, key)
@@ -468,7 +497,13 @@ func (env *assetEnv) selectArtifact(desc CatalogAssetDescriptor, opts map[string
 }
 
 func (env *assetEnv) effectiveLayout(desc CatalogAssetDescriptor, k ManifestAssetKind, art CatalogArtifact) (assetLayoutSpec, error) {
-	spec := assetLayoutSpec{Validator: k.Layout.Validator, Required: append([]string(nil), k.Layout.Required...), Forbidden: append([]string(nil), k.Layout.Forbidden...)}
+	spec := assetLayoutSpec{
+		Validator:   k.Layout.Validator,
+		Kind:        desc.Kind,
+		InstallPath: desc.InstallPath,
+		Required:    append([]string(nil), k.Layout.Required...),
+		Forbidden:   append([]string(nil), k.Layout.Forbidden...),
+	}
 	if len(art.Layout) > 0 && string(art.Layout) != "null" {
 		pin, err := parseCatalogLayoutPin(art.Layout)
 		if err != nil {
@@ -537,63 +572,61 @@ func assetSeedTag(assetID, runtimeKey string) string {
 }
 
 // evaluateSeeds evaluates manifest seed rules for one asset and option set.
+// seedRuleValue resolves one manifest seed rule against descriptor metadata and
+// install options, without consulting the runtime config.
+func seedRuleValue(rule ManifestAssetSeed, desc CatalogAssetDescriptor, opts map[string]any) (any, bool, string) {
+	if rule.OnlyIfOption != "" {
+		optVal, present := opts[rule.OnlyIfOption]
+		if !present {
+			return nil, false, "condition_not_met"
+		}
+		if len(rule.OnlyIfValue) > 0 {
+			canon := canonicalRaw(mustMarshal(optionValueForCheck(optVal)))
+			if canon != canonicalRaw(rule.OnlyIfValue) {
+				return nil, false, "condition_not_met"
+			}
+		} else {
+			if b, isBool := optVal.(bool); !isBool || !b {
+				return nil, false, "condition_not_met"
+			}
+		}
+	}
+	vf := rule.ValueFrom
+	switch {
+	case strings.HasPrefix(vf, "asset."):
+		val, avail := assetFieldValue(desc, strings.TrimPrefix(vf, "asset."))
+		if !avail {
+			return nil, false, "value_unavailable"
+		}
+		return val, true, ""
+	case strings.HasPrefix(vf, "install_option."):
+		opt := strings.TrimPrefix(vf, "install_option.")
+		val, present := opts[opt]
+		if !present {
+			return nil, false, "option_absent"
+		}
+		return val, true, ""
+	case strings.HasPrefix(vf, "literal:"):
+		return strings.TrimPrefix(vf, "literal:"), true, ""
+	case strings.HasPrefix(vf, "literal."):
+		return strings.TrimPrefix(vf, "literal."), true, ""
+	default:
+		return nil, false, "unsupported_value_source"
+	}
+}
+
 func (env *assetEnv) evaluateSeeds(desc CatalogAssetDescriptor, k ManifestAssetKind, opts map[string]any, includeBinding bool) []assetSeedEval {
 	var out []assetSeedEval
 	for _, rule := range k.Seeds {
 		ev := assetSeedEval{tag: assetSeedTag(desc.ID, rule.RuntimeKey), view: AssetSeedView{RuntimeKey: rule.RuntimeKey}}
-		ok := true
-		if rule.OnlyIfOption != "" {
-			optVal, present := opts[rule.OnlyIfOption]
-			if !present {
-				ok = false
-				ev.reason = "condition_not_met"
-			} else if len(rule.OnlyIfValue) > 0 {
-				canon := canonicalRaw(mustMarshal(optionValueForCheck(optVal)))
-				if canon != canonicalRaw(rule.OnlyIfValue) {
-					ok = false
-					ev.reason = "condition_not_met"
-				}
-			} else {
-				if b, isBool := optVal.(bool); !isBool || !b {
-					ok = false
-					ev.reason = "condition_not_met"
-				}
-			}
-		}
-		if ok {
-			vf := rule.ValueFrom
-			switch {
-			case strings.HasPrefix(vf, "asset."):
-				val, avail := assetFieldValue(desc, strings.TrimPrefix(vf, "asset."))
-				if !avail {
-					ok = false
-					ev.reason = "value_unavailable"
-				} else {
-					ev.value = val
-				}
-			case strings.HasPrefix(vf, "install_option."):
-				opt := strings.TrimPrefix(vf, "install_option.")
-				val, present := opts[opt]
-				if !present {
-					ok = false
-					ev.reason = "option_absent"
-				} else {
-					ev.value = val
-				}
-			case strings.HasPrefix(vf, "literal:"):
-				ev.value = strings.TrimPrefix(vf, "literal:")
-			case strings.HasPrefix(vf, "literal."):
-				ev.value = strings.TrimPrefix(vf, "literal.")
-			default:
-				ok = false
-				ev.reason = "unsupported_value_source"
-			}
-		}
+		val, ok, reason := seedRuleValue(rule, desc, opts)
 		if !ok {
 			ev.skipped = true
-			ev.view.Reason = ev.reason
+			ev.reason = reason
+			ev.view.Reason = reason
 		} else {
-			ev.view.Value = ev.value
+			ev.value = val
+			ev.view.Value = val
 			if env.configKeyPresent(rule.RuntimeKey) {
 				ev.skipped = true
 				ev.reason = "key_present"

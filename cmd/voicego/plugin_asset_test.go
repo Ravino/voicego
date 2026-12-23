@@ -23,6 +23,7 @@ func cliAssetSchema() *enginehost.PluginConfigSchema {
 			{Key: "voice", Type: "string"},
 			{Key: "custom_model", Type: "string"},
 			{Key: "custom_enabled", Type: "boolean"},
+			{Key: "data_path", Type: "string"},
 		},
 	}
 }
@@ -36,7 +37,7 @@ func cliAssetManifest() *pluginmgr.ManifestAssets {
 				Class:   pluginmgr.AssetClassData,
 				Display: pluginmgr.ManifestAssetDisplay{Singular: "voice", Plural: "voices"},
 				Binding: pluginmgr.ManifestAssetBinding{
-					Requirement: "voices", RuntimeKey: "custom_model",
+					Requirement: "voices", RuntimeKey: "data_path",
 					Root: pluginmgr.BindingRootData, PathPolicy: pluginmgr.PathPolicyComp,
 				},
 				Layout: pluginmgr.ManifestAssetLayout{Validator: "generic_tree"},
@@ -67,7 +68,12 @@ func cliAssetBundle(t *testing.T, e *pluginTestEnv, version string) string {
 	path, _ := e.bundle(pluginBundleSpec{
 		Engine: "custom", Version: version, Sign: true,
 		Template: "voice = \"en\"\n",
-		Schema:   cliAssetSchema(), Assets: cliAssetManifest(),
+		Schema:   cliAssetSchema(),
+		Runtime: &pluginmgr.ManifestRuntime{Requirements: []pluginmgr.Requirement{{
+			ID: "voices", Kind: "data_dir", ConfigKey: "data_path",
+			ProvidedBy: []string{"system", "user", "catalog"},
+		}}},
+		Assets: cliAssetManifest(),
 	})
 	return path
 }
@@ -522,7 +528,7 @@ func TestPluginAssetCLISelectionConfirmationAndUpdate(t *testing.T) {
 
 	// Purge of a schema-2 plugin removes assets and plugin state but preserves
 	// runtime config.
-	code, out, errOut = e.run("remove", "custom", "--purge", "--yes", "--no-reload", "--json")
+	code, out, errOut = e.run("remove", "custom", "--purge", "--force", "--yes", "--no-reload", "--json")
 	if code != 0 || errOut != "" {
 		t.Fatalf("remove --purge = code %d out %q err %q", code, out, errOut)
 	}

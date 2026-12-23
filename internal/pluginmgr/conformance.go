@@ -1,12 +1,16 @@
 package pluginmgr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 
 	"voicego/internal/configedit"
 	"voicego/internal/lint"
@@ -47,6 +51,54 @@ func ValidateConfigBytes(engine string, data []byte, schema *enginehost.PluginCo
 // ValidateTemplate validates the staged config template bytes.
 func ValidateTemplate(engine string, vb *VerifiedBundle, template []byte) ([]string, error) {
 	return ValidateConfigBytes(engine, template, vb.Manifest.ConfigSchemaForHost())
+}
+
+// applyConfigOverlay returns a temporary runtime config with overlay keys
+// applied on top of base. It is used only for staged conformance/preflight and
+// never writes or replaces the persistent engine config. Keys are dotted TOML
+// paths; overlay values override base values in the returned copy.
+func applyConfigOverlay(base []byte, overlay map[string]any) ([]byte, error) {
+	if len(overlay) == 0 {
+		return base, nil
+	}
+	doc := map[string]any{}
+	if len(bytes.TrimSpace(base)) > 0 {
+		if _, err := toml.Decode(string(base), &doc); err != nil {
+			return nil, validationf("parse runtime config overlay base: %v", err)
+		}
+	}
+	keys := make([]string, 0, len(overlay))
+	for k := range overlay {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if strings.TrimSpace(key) == "" {
+			return nil, validationf("runtime config overlay key is empty")
+		}
+		parts := strings.Split(key, ".")
+		cur := doc
+		for i, part := range parts {
+			if part == "" {
+				return nil, validationf("runtime config overlay key %q has an empty component", key)
+			}
+			if i == len(parts)-1 {
+				cur[part] = overlay[key]
+				break
+			}
+			next, ok := cur[part].(map[string]any)
+			if !ok {
+				next = map[string]any{}
+				cur[part] = next
+			}
+			cur = next
+		}
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
+		return nil, validationf("encode runtime config overlay: %v", err)
+	}
+	return buf.Bytes(), nil
 }
 
 // RunConformance runs the W6a black-box suite against a staged engine binary

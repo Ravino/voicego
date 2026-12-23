@@ -206,7 +206,6 @@ func TestClassicEspeakConfigTemplates(t *testing.T) {
 			t.Fatalf("decode %s: %v", tc.rel, err)
 		}
 		wantActive := map[string]any{
-			"voice_data_path":  "",
 			"default_voice":    "default",
 			"default_language": "en",
 			"buflen_ms":        int64(0),

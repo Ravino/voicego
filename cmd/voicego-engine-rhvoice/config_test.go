@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestConfigDefaults(t *testing.T) {
@@ -85,6 +87,40 @@ func TestConfigMissingFile(t *testing.T) {
 func TestExampleConfigParses(t *testing.T) {
 	if _, err := loadConfig("rhvoice.example.toml"); err != nil {
 		t.Fatalf("example config does not parse: %v", err)
+	}
+}
+
+// TestExampleConfigSeedKeysAbsent guards ADR-0019 Phase 2 G5: the template must
+// not set active values for the keys seeded by catalog assets (data_path,
+// default_voice, default_language). Kept as comments so absent-key seeds fire,
+// while punctuation/capitals remain active defaults.
+func TestExampleConfigSeedKeysAbsent(t *testing.T) {
+	const path = "rhvoice.example.toml"
+	var raw map[string]any
+	md, err := toml.DecodeFile(path, &raw)
+	if err != nil {
+		t.Fatalf("example template is not valid TOML: %v", err)
+	}
+	for _, key := range []string{"data_path", "default_voice", "default_language"} {
+		if md.IsDefined(key) {
+			t.Errorf("example template must leave %q absent/commented, got %v", key, raw[key])
+		}
+		if _, ok := raw[key]; ok {
+			t.Errorf("example template map unexpectedly contains %q", key)
+		}
+	}
+	if !md.IsDefined("punctuation") || !md.IsDefined("capitals") {
+		t.Errorf("example template should keep punctuation/capitals active defaults")
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig(example): %v", err)
+	}
+	if p.dataPath != "" || p.defaultVoice != "" || p.defaultLanguage != "" {
+		t.Errorf("example template parsed seeded keys non-empty: %+v", p)
+	}
+	if p.punctuation != punctDefault || p.capitals != capsDefault {
+		t.Errorf("example template defaults = punctuation %d capitals %d, want default/default", p.punctuation, p.capitals)
 	}
 }
 

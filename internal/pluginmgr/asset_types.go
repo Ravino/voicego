@@ -1,6 +1,8 @@
 package pluginmgr
 
 import (
+	"encoding/json"
+
 	"voicego/internal/hostcompat"
 )
 
@@ -83,6 +85,10 @@ type AssetArtifactRecord struct {
 	Size             int64                       `json:"size"`
 	Format           string                      `json:"format"`
 	HostRequirements hostcompat.HostRequirements `json:"host_requirements"`
+	// Layout records the normalized artifact layout pin resolved at install
+	// or update time. Older ledger entries omit it and fall back to the
+	// manifest layout baseline.
+	Layout json.RawMessage `json:"layout,omitempty"`
 }
 
 type AssetBindingRecord struct {
@@ -185,16 +191,18 @@ type AssetActionView struct {
 }
 
 type AssetResult struct {
-	SchemaVersion int                    `json:"schema_version"`
-	Engine        string                 `json:"engine"`
-	Action        string                 `json:"action"`
-	Changed       bool                   `json:"changed"`
-	DryRun        bool                   `json:"dry_run,omitempty"`
-	Host          hostcompat.HostProfile `json:"host"`
-	Assets        []AssetActionView      `json:"assets"`
-	Seeds         []AssetSeedView        `json:"seeds,omitempty"`
-	SeedsSkipped  []AssetSeedView        `json:"seeds_skipped,omitempty"`
-	Warnings      []string               `json:"warnings,omitempty"`
-	Reload        *ReloadOutcome         `json:"reload,omitempty"`
-	Message       string                 `json:"message,omitempty"`
+	SchemaVersion    int                        `json:"schema_version"`
+	Engine           string                     `json:"engine"`
+	Action           string                     `json:"action"`
+	Changed          bool                       `json:"changed"`
+	DryRun           bool                       `json:"dry_run,omitempty"`
+	Host             hostcompat.HostProfile     `json:"host"`
+	Assets           []AssetActionView          `json:"assets"`
+	Seeds            []AssetSeedView            `json:"seeds,omitempty"`
+	SeedsSkipped     []AssetSeedView            `json:"seeds_skipped,omitempty"`
+	Warnings         []string                   `json:"warnings,omitempty"`
+	Reload           *ReloadOutcome             `json:"reload,omitempty"`
+	Message          string                     `json:"message,omitempty"`
+	Requirements     *RequirementReport         `json:"requirements,omitempty"`
+	CatalogProviders []PreflightCatalogProvider `json:"catalog_providers,omitempty"`
 }

@@ -1,0 +1,952 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/plugin_upstreams.py (no network access)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import plugin_upstreams as pu  # noqa: E402
+
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+COMMIT_A = "1" * 40
+COMMIT_B = "2" * 40
+
+
+def artifact(art_id: str, filename: str, sha256: str = SHA_A, size: int = 100) -> dict:
+    return {
+        "id": art_id,
+        "url": f"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{filename}",
+        "sha256": sha256,
+        "size": size,
+    }
+
+
+def make_entry(**overrides: object) -> dict:
+    entry = {
+        "id": "piper-models",
+        "kind": "models",
+        "repo": "k2-fsa/sherpa-onnx",
+        "ref": "tts-models",
+        "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+        "license": "metadata only",
+        "watched": "releases",
+        "expected_artifacts": [],
+        "build_recipe_id": "download-upstream-archive-v1",
+        "notes": "test entry",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def make_lock(*entries: dict) -> dict:
+    return {
+        "schema_version": 1,
+        "entries": sorted(entries, key=lambda item: item["id"]),
+    }
+
+
+def release_payload(tag: str, assets: list[dict] | None = None) -> dict:
+    return {"tag_name": tag, "assets": assets or []}
+
+
+def observed_asset(
+    name: str,
+    expected: dict,
+    *,
+    size: int | None = None,
+    digest: str | None = None,
+    url: str | None = None,
+) -> dict:
+    return {
+        "name": name,
+        "browser_download_url": expected["url"] if url is None else url,
+        "size": expected["size"] if size is None else size,
+        "digest": f"sha256:{expected['sha256']}" if digest is None else digest,
+    }
+
+
+class FakeFetcher:
+    def __init__(self, routes: dict[str, object]):
+        self.routes = routes
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def __call__(self, url: str, headers: dict[str, str]) -> object:
+        self.calls.append((url, dict(headers)))
+        if url not in self.routes:
+            raise AssertionError(f"unexpected URL: {url}")
+        value = self.routes[url]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+class ValidateTests(unittest.TestCase):
+    def test_repo_lock_is_valid_and_canonical(self) -> None:
+        lock_path = REPO_ROOT / "plugins" / "upstreams.lock.json"
+        text = lock_path.read_text(encoding="utf-8")
+        data = pu.load_lock(lock_path)
+        self.assertEqual(pu.validate_lock(data), [])
+        self.assertEqual(
+            text, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        )
+        ids = [entry["id"] for entry in data["entries"]]
+        self.assertEqual(
+            ids,
+            [
+                "espeak-data",
+                "espeak-ng-data",
+                "piper-models",
+                "rhvoice-data",
+                "rhvoice-source",
+            ],
+        )
+        by_id = {entry["id"]: entry for entry in data["entries"]}
+        self.assertEqual(by_id["rhvoice-source"]["repo"], "RHVoice/RHVoice")
+        self.assertEqual(by_id["rhvoice-source"]["ref"], "1.18.5")
+        self.assertEqual(by_id["piper-models"]["repo"], "k2-fsa/sherpa-onnx")
+        self.assertEqual(by_id["piper-models"]["ref"], "tts-models")
+        self.assertTrue(by_id["espeak-ng-data"]["needs_pin"])
+        self.assertIsNone(by_id["espeak-ng-data"]["ref"])
+        self.assertEqual(by_id["espeak-ng-data"]["build_recipe_id"], "espeak-ng-data-build-v1")
+        classic = by_id["espeak-data"]
+        self.assertEqual(classic["build_recipe_id"], "espeak-classic-data-build-v1")
+        self.assertEqual(classic["watched"], "debian")
+        self.assertEqual(classic["repo"], "debian/espeak")
+        self.assertEqual(classic["ref"], "1.48.04")
+        self.assertEqual(classic["artifact_source"], "built")
+        self.assertEqual(
+            classic["expected_artifacts"],
+            [
+                {
+                    "id": "espeak-data",
+                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "sha256": None,
+                    "size": None,
+                    "needs_pin": True,
+                }
+            ],
+        )
+        rhvoice = by_id["rhvoice-data"]
+        self.assertEqual(rhvoice["repo"], "RHVoice/RHVoice")
+        self.assertEqual(rhvoice["ref"], "1.18.5")
+        self.assertEqual(rhvoice["build_recipe_id"], "rhvoice-data-build-v1")
+        self.assertEqual(rhvoice["artifact_source"], "built")
+        self.assertEqual(len(rhvoice["expected_artifacts"]), 19)
+        self.assertEqual(
+            [art["id"] for art in rhvoice["expected_artifacts"]],
+            sorted(art["id"] for art in rhvoice["expected_artifacts"]),
+        )
+        self.assertIn("rhvoice-lang-ru", [art["id"] for art in rhvoice["expected_artifacts"]])
+        self.assertIn("rhvoice-voice-irina", [art["id"] for art in rhvoice["expected_artifacts"]])
+        for art in rhvoice["expected_artifacts"] + classic["expected_artifacts"]:
+            self.assertIsNone(art["sha256"])
+            self.assertIsNone(art["size"])
+            self.assertTrue(art["needs_pin"])
+            self.assertTrue(art["archive"].endswith("-1.0.0.tar.gz"))
+        source_art = by_id["rhvoice-source"]["expected_artifacts"][0]
+        self.assertEqual(source_art["size"], 40)
+        self.assertEqual(len(source_art["sha256"]), 64)
+
+    def test_built_artifacts_and_debian_watch_validation(self) -> None:
+        built = make_entry(
+            id="espeak-data",
+            kind="data",
+            repo="debian/espeak",
+            ref="1.48.04",
+            source_url="https://tracker.debian.org/pkg/espeak",
+            watched="debian",
+            artifact_source="built",
+            build_recipe_id="espeak-classic-data-build-v1",
+            expected_artifacts=[
+                {
+                    "id": "espeak-data",
+                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "sha256": None,
+                    "size": None,
+                    "needs_pin": True,
+                }
+            ],
+        )
+        self.assertEqual(pu.validate_lock(make_lock(built)), [])
+        cases = [
+            (
+                "debian repo",
+                make_lock({**built, "repo": "espeak/espeak"}),
+                "debian/<source-package>",
+            ),
+            (
+                "debian commit",
+                make_lock({**built, "commit": COMMIT_A}),
+                "not supported",
+            ),
+            (
+                "built empty artifacts",
+                make_lock({**built, "expected_artifacts": []}),
+                "must not be empty",
+            ),
+            (
+                "pending arch missing",
+                make_lock(
+                    {
+                        **built,
+                        "expected_artifacts": [
+                            {"id": "espeak-data", "needs_pin": True}
+                        ],
+                    }
+                ),
+                "url' or 'archive",
+            ),
+            (
+                "pending with sha",
+                make_lock(
+                    {
+                        **built,
+                        "expected_artifacts": [
+                            {
+                                "id": "espeak-data",
+                                "archive": "a.tar.gz",
+                                "sha256": SHA_A,
+                                "size": 1,
+                                "needs_pin": True,
+                            }
+                        ],
+                    }
+                ),
+                "must be null or omitted",
+            ),
+            (
+                "pending non-built",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            {"id": "a", "archive": "a.tar.gz", "needs_pin": True}
+                        ]
+                    )
+                ),
+                "artifact_source='built'",
+            ),
+            (
+                "built pinned missing sha",
+                make_lock(
+                    {
+                        **built,
+                        "expected_artifacts": [
+                            {"id": "espeak-data", "archive": "a.tar.gz", "size": 1}
+                        ],
+                    }
+                ),
+                "sha256",
+            ),
+            (
+                "archive url mismatch",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            {
+                                **artifact("a", "a.tar.bz2"),
+                                "archive": "b.tar.bz2",
+                            }
+                        ]
+                    )
+                ),
+                "must match the url file name",
+            ),
+            (
+                "bad archive",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[{"id": "a", "archive": "../a.tar.gz"}]
+                    )
+                ),
+                "archive",
+            ),
+        ]
+        for name, document, needle in cases:
+            with self.subTest(name=name):
+                errors = pu.validate_lock(document)
+                self.assertTrue(errors, name)
+                self.assertIn(needle, "\n".join(errors), name)
+
+    def test_validate_cli_require_pinned(self) -> None:
+        pending_doc = make_lock(
+            make_entry(
+                id="espeak-ng-data",
+                kind="data",
+                repo="espeak-ng/espeak-ng",
+                ref=None,
+                watched="tags",
+                needs_pin=True,
+                source_url="https://github.com/espeak-ng/espeak-ng",
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "pending.json"
+            path.write_text(
+                json.dumps(pending_doc, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pu.main(["validate", "--lock", str(path)])
+            self.assertEqual(code, 0)
+            self.assertIn("1 needs_pin", stdout.getvalue())
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(["validate", "--lock", str(path), "--require-pinned"])
+            self.assertEqual(code, 1)
+            self.assertIn("entry needs pin: espeak-ng-data", stderr.getvalue())
+
+            clean = root / "clean.json"
+            clean.write_text(
+                json.dumps(make_lock(make_entry()), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pu.main(["validate", "--lock", str(clean), "--require-pinned"])
+            self.assertEqual(code, 0)
+            self.assertIn("0 needs_pin", stdout.getvalue())
+
+    def test_invalid_lock_documents(self) -> None:
+        base = make_lock(make_entry(expected_artifacts=[artifact("a", "a.tar.bz2")]))
+        cases: list[tuple[str, object, str]] = [
+            ("not object", [], "top level"),
+            ("wrong version", {**base, "schema_version": 2}, "schema_version"),
+            ("bool version", {**base, "schema_version": True}, "schema_version"),
+            ("empty entries", {"schema_version": 1, "entries": []}, "non-empty"),
+            ("unknown top key", {**base, "extra": 1}, "unknown field 'extra'"),
+            ("missing top key", {"schema_version": 1}, "missing required field"),
+            (
+                "unsorted entries",
+                {"schema_version": 1, "entries": [make_entry(id="z"), make_entry(id="a")]},
+                "sorted by id",
+            ),
+            (
+                "duplicate entries",
+                {"schema_version": 1, "entries": [make_entry(id="a"), make_entry(id="a")]},
+                "duplicate entry ids",
+            ),
+            ("entry not object", {"schema_version": 1, "entries": ["x"]}, "must be an object"),
+            ("missing field", make_lock({k: v for k, v in make_entry().items() if k != "license"}), "missing required field 'license'"),
+            ("unknown field", make_lock(make_entry(extra=True)), "unknown field 'extra'"),
+            ("bad id", make_lock(make_entry(id="Bad")), "id: must match"),
+            ("bad kind", make_lock(make_entry(kind="binary")), "kind"),
+            ("bad repo", make_lock(make_entry(repo="no-slash")), "repo"),
+            ("bad watched", make_lock(make_entry(watched="commits")), "watched"),
+            ("http url", make_lock(make_entry(source_url="http://example.com")), "source_url"),
+            ("empty license", make_lock(make_entry(license="  ")), "license"),
+            ("bad recipe", make_lock(make_entry(build_recipe_id="Bad Recipe")), "build_recipe_id"),
+            ("notes type", make_lock(make_entry(notes=3)), "notes"),
+            ("null ref", make_lock(make_entry(ref=None)), "ref"),
+            ("empty ref", make_lock(make_entry(ref=" ")), "ref"),
+            (
+                "needs_pin ref set",
+                make_lock(make_entry(needs_pin=True)),
+                "must be null",
+            ),
+            (
+                "needs_pin commit set",
+                make_lock(make_entry(needs_pin=True, ref=None, commit=COMMIT_A)),
+                "commit: must be omitted",
+            ),
+            ("needs_pin type", make_lock(make_entry(needs_pin="yes")), "needs_pin"),
+            (
+                "track_latest type",
+                make_lock(make_entry(track_latest="no")),
+                "track_latest",
+            ),
+            (
+                "track_latest on tags",
+                make_lock(make_entry(id="data", watched="tags", track_latest=False)),
+                "only supported",
+            ),
+            ("bad commit", make_lock(make_entry(commit="abc")), "commit"),
+            (
+                "artifacts not list",
+                make_lock(make_entry(expected_artifacts={})),
+                "expected_artifacts",
+            ),
+            (
+                "artifact bad sha",
+                make_lock(make_entry(expected_artifacts=[artifact("a", "a.tar.bz2", sha256="X")])),
+                "sha256",
+            ),
+            (
+                "artifact bad size",
+                make_lock(make_entry(expected_artifacts=[artifact("a", "a.tar.bz2", size=0)])),
+                "size",
+            ),
+            (
+                "artifact bool size",
+                make_lock(make_entry(expected_artifacts=[artifact("a", "a.tar.bz2", size=True)])),
+                "size",
+            ),
+            (
+                "artifact http url",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            {"id": "a", "url": "http://example.com/a.tar.bz2"}
+                        ]
+                    )
+                ),
+                "expected_artifacts[0].url",
+            ),
+            (
+                "artifact unknown field",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            {**artifact("a", "a.tar.bz2"), "extra": 1}
+                        ]
+                    )
+                ),
+                "unknown field 'extra'",
+            ),
+            (
+                "artifact duplicate id",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            artifact("a", "a.tar.bz2"),
+                            artifact("a", "b.tar.bz2"),
+                        ]
+                    )
+                ),
+                "duplicate artifact ids",
+            ),
+            (
+                "artifact duplicate basename",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            artifact("a", "same.tar.bz2"),
+                            artifact("b", "same.tar.bz2"),
+                        ]
+                    )
+                ),
+                "duplicate artifact file names",
+            ),
+            (
+                "artifacts unsorted",
+                make_lock(
+                    make_entry(
+                        expected_artifacts=[
+                            artifact("b", "b.tar.bz2"),
+                            artifact("a", "a.tar.bz2"),
+                        ]
+                    )
+                ),
+                "sorted by id",
+            ),
+        ]
+        for name, document, needle in cases:
+            with self.subTest(name=name):
+                errors = pu.validate_lock(document)
+                self.assertTrue(errors, name)
+                self.assertIn(needle, "\n".join(errors), name)
+
+    def test_load_lock_rejects_bad_json_and_duplicate_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.json"
+            with self.assertRaises(pu.LockError):
+                pu.load_lock(missing)
+            bad = root / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(pu.LockError) as ctx:
+                pu.load_lock(bad)
+            self.assertIn("invalid lock JSON", str(ctx.exception))
+            dup = root / "dup.json"
+            dup.write_text('{"schema_version": 1, "schema_version": 1}', encoding="utf-8")
+            with self.assertRaises(pu.LockError) as ctx:
+                pu.load_lock(dup)
+            self.assertIn("duplicate key", str(ctx.exception))
+            array = root / "array.json"
+            array.write_text("[]", encoding="utf-8")
+            with self.assertRaises(pu.LockError) as ctx:
+                pu.load_lock(array)
+            self.assertIn("top level", str(ctx.exception))
+
+    def test_validate_cli_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "good.json"
+            good.write_text(
+                json.dumps(make_lock(make_entry()), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pu.main(["validate", "--lock", str(good)])
+            self.assertEqual(code, 0)
+            self.assertIn("schema_version 1", stdout.getvalue())
+
+            bad = root / "bad.json"
+            bad.write_text(
+                json.dumps(make_lock(make_entry(kind="bogus"))), encoding="utf-8"
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(["validate", "--lock", str(bad)])
+            self.assertEqual(code, 1)
+            self.assertIn("kind", stderr.getvalue())
+
+            broken = root / "broken.json"
+            broken.write_text("{", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(["validate", "--lock", str(broken)])
+            self.assertEqual(code, 1)
+            self.assertIn("invalid lock JSON", stderr.getvalue())
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.amy = artifact("en_US-amy-low", "vits-piper-en_US-amy-low.tar.bz2", SHA_A, 67095344)
+        self.irina = artifact(
+            "ru_RU-irina-medium",
+            "vits-piper-ru_RU-irina-medium.tar.bz2",
+            SHA_B,
+            67153308,
+        )
+        self.piper = make_entry(
+            expected_artifacts=[self.amy, self.irina], track_latest=False
+        )
+        self.piper_url = (
+            "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models"
+        )
+
+    def test_pinned_release_assets_unchanged_and_headers(self) -> None:
+        observed = [
+            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+        ]
+        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        report = pu.watch_lock(
+            make_lock(self.piper), token="secret-token", fetcher=fetcher
+        )
+        self.assertFalse(report["changed"])
+        entry = report["entries"][0]
+        self.assertEqual(entry["id"], "piper-models")
+        self.assertEqual(entry["locked_ref"], "tts-models")
+        self.assertEqual(entry["observed_ref"], "tts-models")
+        self.assertFalse(entry["changed"])
+        self.assertEqual(entry["assets_added"], [])
+        self.assertEqual(entry["assets_removed"], [])
+        self.assertEqual(entry["assets_changed"], [])
+        self.assertEqual(fetcher.calls[0][0], self.piper_url)
+        headers = fetcher.calls[0][1]
+        self.assertEqual(headers["Authorization"], "Bearer secret-token")
+        self.assertEqual(headers["Accept"], "application/vnd.github+json")
+        self.assertEqual(headers["User-Agent"], pu.USER_AGENT)
+        self.assertEqual(headers["X-GitHub-Api-Version"], "2022-11-28")
+
+    def test_release_latest_change_detection(self) -> None:
+        rhvoice = make_entry(
+            id="rhvoice-source",
+            kind="source",
+            repo="RHVoice/RHVoice",
+            ref="1.18.5",
+            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+        )
+        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        fetcher = FakeFetcher(
+            {
+                url: release_payload(
+                    "1.19.0",
+                    [
+                        {
+                            "name": "fdroid.txt",
+                            "browser_download_url": "https://github.com/x/fdroid.txt",
+                            "size": 10,
+                        }
+                    ],
+                )
+            }
+        )
+        report = pu.watch_lock(make_lock(rhvoice), fetcher=fetcher)
+        self.assertTrue(report["changed"])
+        entry = report["entries"][0]
+        self.assertEqual(entry["observed_ref"], "1.19.0")
+        self.assertTrue(entry["changed"])
+        self.assertEqual(entry["assets_added"], [])
+        self.assertEqual(fetcher.calls[0][0], url)
+
+        same = FakeFetcher({url: release_payload("1.18.5")})
+        report = pu.watch_lock(make_lock(rhvoice), fetcher=same)
+        self.assertFalse(report["changed"])
+        self.assertEqual(report["entries"][0]["observed_ref"], "1.18.5")
+
+    def test_pinned_release_asset_added_removed_changed(self) -> None:
+        observed = [
+            observed_asset(
+                "vits-piper-ru_RU-irina-medium.tar.bz2",
+                self.irina,
+                digest="sha256:" + "f" * 64,
+            ),
+            {
+                "name": "vits-piper-extra.tar.bz2",
+                "browser_download_url": "https://github.com/x/vits-piper-extra.tar.bz2",
+                "size": 5,
+                "digest": "sha256:" + "e" * 64,
+            },
+        ]
+        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        report = pu.watch_lock(make_lock(self.piper), fetcher=fetcher)
+        entry = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertTrue(entry["changed"])
+        self.assertEqual(entry["assets_added"], ["vits-piper-extra.tar.bz2"])
+        self.assertEqual(entry["assets_removed"], ["vits-piper-en_US-amy-low.tar.bz2"])
+        self.assertEqual(
+            entry["assets_changed"], ["vits-piper-ru_RU-irina-medium.tar.bz2"]
+        )
+
+        # Size and URL mutations are detected independently of the digest.
+        size_changed = [
+            observed_asset(
+                "vits-piper-en_US-amy-low.tar.bz2", self.amy, size=self.amy["size"] + 1
+            ),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+        ]
+        entry = pu.watch_lock(
+            make_lock(self.piper),
+            fetcher=FakeFetcher({self.piper_url: release_payload("tts-models", size_changed)}),
+        )["entries"][0]
+        self.assertEqual(entry["assets_changed"], ["vits-piper-en_US-amy-low.tar.bz2"])
+
+    def test_tags_watch_and_commit_comparison(self) -> None:
+        entry = make_entry(
+            id="espeak-ng-data",
+            kind="data",
+            repo="espeak-ng/espeak-ng",
+            ref="1.52.0",
+            watched="tags",
+            commit=COMMIT_A,
+            source_url="https://github.com/espeak-ng/espeak-ng",
+        )
+        url = "https://api.github.com/repos/espeak-ng/espeak-ng/tags?per_page=1"
+        changed = FakeFetcher(
+            {url: [{"name": "1.53.0", "commit": {"sha": COMMIT_B}}]}
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=changed)
+        result = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertEqual(result["observed_ref"], "1.53.0")
+        self.assertEqual(result["observed_commit"], COMMIT_B)
+        self.assertTrue(result["changed"])
+
+        same = FakeFetcher({url: [{"name": "1.52.0", "commit": {"sha": COMMIT_A}}]})
+        report = pu.watch_lock(make_lock(entry), fetcher=same)
+        self.assertFalse(report["changed"])
+        self.assertEqual(report["entries"][0]["observed_commit"], COMMIT_A)
+
+        commit_only = FakeFetcher(
+            {url: [{"name": "1.52.0", "commit": {"sha": COMMIT_B}}]}
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=commit_only)
+        self.assertTrue(report["changed"])
+
+    def test_needs_pin_entry_is_skipped_without_network(self) -> None:
+        needed = make_entry(
+            id="espeak-ng-data",
+            kind="data",
+            repo="espeak-ng/espeak-ng",
+            ref=None,
+            watched="tags",
+            needs_pin=True,
+            source_url="https://github.com/espeak-ng/espeak-ng",
+        )
+        fetcher = FakeFetcher({})
+        report = pu.watch_lock(make_lock(needed), fetcher=fetcher)
+        self.assertFalse(report["changed"])
+        result = report["entries"][0]
+        self.assertEqual(result["skipped"], "needs_pin")
+        self.assertIsNone(result["locked_ref"])
+        self.assertIsNone(result["observed_ref"])
+        self.assertEqual(fetcher.calls, [])
+
+    def test_debian_watch_selects_highest_upstream_version(self) -> None:
+        entry = make_entry(
+            id="espeak-data",
+            kind="data",
+            repo="debian/espeak",
+            ref="1.48.04",
+            source_url="https://tracker.debian.org/pkg/espeak",
+            watched="debian",
+            artifact_source="built",
+            build_recipe_id="espeak-classic-data-build-v1",
+            expected_artifacts=[
+                {
+                    "id": "espeak-data",
+                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "sha256": None,
+                    "size": None,
+                    "needs_pin": True,
+                }
+            ],
+        )
+        url = "https://sources.debian.org/api/src/espeak/"
+        payload = {
+            "package": "espeak",
+            "versions": [
+                {"version": "1.48.04+dfsg-5", "suites": ["oldoldstable"]},
+                {"version": "1.48.15+dfsg-4", "suites": ["sid"]},
+                {"version": "1.48.15+dfsg-3", "suites": ["trixie"]},
+                {"version": "1.48.9+dfsg-1", "suites": ["old"]},
+            ],
+        }
+        fetcher = FakeFetcher({url: payload})
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertEqual(result["observed_ref"], "1.48.15")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["needs_pin_artifacts"], ["espeak-data"])
+        self.assertEqual(fetcher.calls[0][0], url)
+
+        same = FakeFetcher(
+            {url: {"package": "espeak", "versions": [{"version": "1.48.04+dfsg-9"}]}}
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=same)
+        self.assertEqual(report["entries"][0]["observed_ref"], "1.48.04")
+        self.assertFalse(report["changed"])
+
+        bad = FakeFetcher({url: {"package": "espeak", "versions": [{"version": "dsfsg"}]}})
+        with self.assertRaises(pu.UpstreamError):
+            pu.watch_lock(make_lock(entry), fetcher=bad)
+
+    def test_built_entry_watches_ref_but_skips_asset_compare(self) -> None:
+        pending = {
+            "id": "rhvoice-lang-ru",
+            "archive": "rhvoice-lang-ru-1.0.0.tar.gz",
+            "sha256": None,
+            "size": None,
+            "needs_pin": True,
+        }
+        entry = make_entry(
+            id="rhvoice-data",
+            kind="data",
+            repo="RHVoice/RHVoice",
+            ref="1.18.5",
+            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            artifact_source="built",
+            build_recipe_id="rhvoice-data-build-v1",
+            expected_artifacts=[pending],
+        )
+        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        fetcher = FakeFetcher(
+            {
+                url: release_payload(
+                    "1.18.5",
+                    [
+                        {
+                            "name": "fdroid.txt",
+                            "browser_download_url": "https://github.com/x/fdroid.txt",
+                            "size": 40,
+                            "digest": "sha256:" + SHA_A,
+                        }
+                    ],
+                )
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertFalse(report["changed"])
+        self.assertEqual(result["assets_added"], [])
+        self.assertEqual(result["assets_removed"], [])
+        self.assertEqual(result["assets_changed"], [])
+        self.assertEqual(result["needs_pin_artifacts"], ["rhvoice-lang-ru"])
+
+        newer = FakeFetcher({url: release_payload("1.19.0")})
+        report = pu.watch_lock(make_lock(entry), fetcher=newer)
+        self.assertTrue(report["changed"])
+        self.assertEqual(report["entries"][0]["observed_ref"], "1.19.0")
+
+    def test_invalid_lock_is_rejected_before_network(self) -> None:
+        fetcher = FakeFetcher({})
+        with self.assertRaises(pu.LockError):
+            pu.watch_lock(make_lock(make_entry(kind="bad")), fetcher=fetcher)
+        self.assertEqual(fetcher.calls, [])
+
+    def test_api_and_parse_errors(self) -> None:
+        with self.assertRaises(pu.UpstreamError):
+            pu.watch_lock(
+                make_lock(self.piper),
+                fetcher=FakeFetcher(
+                    {self.piper_url: pu.UpstreamError("GitHub API HTTP 403 for x")}
+                ),
+            )
+        with self.assertRaises(pu.UpstreamError) as ctx:
+            pu.watch_lock(
+                make_lock(self.piper), fetcher=FakeFetcher({self.piper_url: RuntimeError("boom")})
+            )
+        self.assertIn("request failed", str(ctx.exception))
+
+        malformed_payloads: list[tuple[str, object]] = [
+            ("not object", []),
+            ("missing tag", {"assets": []}),
+            ("assets not list", {"tag_name": "tts-models", "assets": {}}),
+            ("asset not object", {"tag_name": "tts-models", "assets": ["x"]}),
+            (
+                "asset missing name",
+                {"tag_name": "tts-models", "assets": [{"browser_download_url": "x"}]},
+            ),
+        ]
+        for name, payload in malformed_payloads:
+            with self.subTest(name=name):
+                with self.assertRaises(pu.UpstreamError):
+                    pu.watch_lock(
+                        make_lock(self.piper),
+                        fetcher=FakeFetcher({self.piper_url: payload}),
+                    )
+
+        tag_entry = make_entry(
+            id="data", kind="data", ref="1.0.0", watched="tags", repo="espeak-ng/espeak-ng"
+        )
+        tag_url = "https://api.github.com/repos/espeak-ng/espeak-ng/tags?per_page=1"
+        for payload in ([], [{}], [{"name": ""}]):
+            with self.subTest(tag_payload=payload):
+                with self.assertRaises(pu.UpstreamError):
+                    pu.watch_lock(
+                        make_lock(tag_entry), fetcher=FakeFetcher({tag_url: payload})
+                    )
+        with self.assertRaises(pu.UpstreamError):
+            pu.watch_lock(
+                make_lock(self.piper),
+                api_url="http://api.github.com",
+                fetcher=FakeFetcher({}),
+            )
+
+    def test_default_fetcher_error_paths_offline(self) -> None:
+        headers = {"User-Agent": "test"}
+        http_error = urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", None, None
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_error):
+            with self.assertRaises(pu.UpstreamError) as ctx:
+                pu._fetch_json("https://api.github.com/x", headers)
+        self.assertIn("HTTP 403", str(ctx.exception))
+
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("dns")):
+            with self.assertRaises(pu.UpstreamError) as ctx:
+                pu._fetch_json("https://api.github.com/x", headers)
+        self.assertIn("request failed", str(ctx.exception))
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"{not-json"
+
+        with mock.patch("urllib.request.urlopen", return_value=Response()):
+            with self.assertRaises(pu.UpstreamError) as ctx:
+                pu._fetch_json("https://api.github.com/x", headers)
+        self.assertIn("invalid JSON", str(ctx.exception))
+
+    def test_output_is_deterministic_json_and_markdown(self) -> None:
+        observed = [
+            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            {
+                "name": "vits-piper-extra.tar.bz2",
+                "browser_download_url": "https://github.com/x/extra.tar.bz2",
+                "size": 1,
+            },
+        ]
+        lock = make_lock(self.piper)
+        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        report = pu.watch_lock(lock, fetcher=fetcher)
+        report2 = pu.watch_lock(
+            lock,
+            fetcher=FakeFetcher({self.piper_url: release_payload("tts-models", observed)}),
+        )
+        json_text = pu.render_watch_json(report)
+        self.assertEqual(json_text, pu.render_watch_json(report2))
+        self.assertTrue(json_text.endswith("\n"))
+        parsed = json.loads(json_text)
+        self.assertEqual(parsed["schema_version"], 1)
+        self.assertTrue(parsed["changed"])
+        self.assertEqual(list(parsed["entries"][0]["assets_added"]), ["vits-piper-extra.tar.bz2"])
+        md_text = pu.render_summary_md(report)
+        self.assertEqual(md_text, pu.render_summary_md(report2))
+        self.assertIn("# Plugin upstream watch", md_text)
+        self.assertIn("- Changed: yes", md_text)
+        self.assertIn("### piper-models", md_text)
+        self.assertIn('- assets_added: ["vits-piper-extra.tar.bz2"]', md_text)
+        self.assertIn('- observed_ref: "tts-models"', md_text)
+
+    def test_watch_cli_writes_outputs_and_handles_errors(self) -> None:
+        observed = [
+            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = root / "lock.json"
+            lock_path.write_text(
+                json.dumps(make_lock(self.piper), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            out_path = root / "diff.json"
+            md_path = root / "summary.md"
+            fetcher = FakeFetcher(
+                {self.piper_url: release_payload("tts-models", observed)}
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pu.main(
+                    [
+                        "watch",
+                        "--lock",
+                        str(lock_path),
+                        "--out",
+                        str(out_path),
+                        "--summary-md",
+                        str(md_path),
+                    ],
+                    fetcher=fetcher,
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("changed=no", stdout.getvalue())
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["changed"])
+            self.assertIn("# Plugin upstream watch", md_path.read_text(encoding="utf-8"))
+
+            error_out = root / "error.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(
+                    ["watch", "--lock", str(lock_path), "--out", str(error_out)],
+                    fetcher=FakeFetcher(
+                        {self.piper_url: pu.UpstreamError("GitHub API HTTP 500 for x")}
+                    ),
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("HTTP 500", stderr.getvalue())
+            self.assertFalse(error_out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

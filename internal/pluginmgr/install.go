@@ -35,52 +35,57 @@ type InstallRequest struct {
 
 // DryRunPlan describes changes a dry-run would make.
 type DryRunPlan struct {
-	Engine        string                  `json:"engine"`
-	Version       string                  `json:"version,omitempty"`
-	VersionDir    string                  `json:"version_dir,omitempty"`
-	SymlinkTarget string                  `json:"symlink_target,omitempty"`
-	DropInPath    string                  `json:"dropin_path,omitempty"`
-	DropInContent string                  `json:"dropin_content,omitempty"`
-	ConfigPath    string                  `json:"config_path,omitempty"`
-	ConfigSeed    bool                    `json:"config_seed,omitempty"`
-	RootEntry     bool                    `json:"root_entry,omitempty"`
-	RemoveDropIn  bool                    `json:"remove_dropin,omitempty"`
-	RemoveConfig  bool                    `json:"remove_config,omitempty"`
-	TrashDir      string                  `json:"trash_dir,omitempty"`
-	MoveVersions  []string                `json:"move_versions,omitempty"`
-	Assets        []AssetActionView       `json:"assets,omitempty"`
-	AssetSeeds    []AssetSeedView         `json:"seeds,omitempty"`
-	AssetSkipped  []AssetSeedView         `json:"seeds_skipped,omitempty"`
-	Host          *hostcompat.HostProfile `json:"host,omitempty"`
+	Engine              string                     `json:"engine"`
+	Version             string                     `json:"version,omitempty"`
+	VersionDir          string                     `json:"version_dir,omitempty"`
+	SymlinkTarget       string                     `json:"symlink_target,omitempty"`
+	DropInPath          string                     `json:"dropin_path,omitempty"`
+	DropInContent       string                     `json:"dropin_content,omitempty"`
+	ConfigPath          string                     `json:"config_path,omitempty"`
+	ConfigSeed          bool                       `json:"config_seed,omitempty"`
+	RootEntry           bool                       `json:"root_entry,omitempty"`
+	RemoveDropIn        bool                       `json:"remove_dropin,omitempty"`
+	RemoveConfig        bool                       `json:"remove_config,omitempty"`
+	TrashDir            string                     `json:"trash_dir,omitempty"`
+	MoveVersions        []string                   `json:"move_versions,omitempty"`
+	Assets              []AssetActionView          `json:"assets,omitempty"`
+	AssetSeeds          []AssetSeedView            `json:"seeds,omitempty"`
+	AssetSkipped        []AssetSeedView            `json:"seeds_skipped,omitempty"`
+	Host                *hostcompat.HostProfile    `json:"host,omitempty"`
+	ConformanceDeferred bool                       `json:"conformance_deferred,omitempty"`
+	ConformanceMessage  string                     `json:"conformance_message,omitempty"`
+	Requirements        *RequirementReport         `json:"requirements,omitempty"`
+	CatalogProviders    []PreflightCatalogProvider `json:"catalog_providers,omitempty"`
 }
 
 // OperationResult is the JSON result of install/update/remove/rollback.
 type OperationResult struct {
-	Action          string                  `json:"action"`
-	Engine          string                  `json:"engine"`
-	DisplayName     string                  `json:"display_name,omitempty"`
-	Version         string                  `json:"version,omitempty"`
-	PreviousVersion string                  `json:"previous_version,omitempty"`
-	Changed         bool                    `json:"changed"`
-	DryRun          bool                    `json:"dry_run,omitempty"`
-	Available       bool                    `json:"available,omitempty"`
-	VersionDir      string                  `json:"version_dir,omitempty"`
-	Symlink         string                  `json:"symlink,omitempty"`
-	DropInPath      string                  `json:"dropin_path,omitempty"`
-	ConfigPath      string                  `json:"config_path,omitempty"`
-	ConfigSeeded    bool                    `json:"config_seeded,omitempty"`
-	RootEntry       bool                    `json:"root_entry,omitempty"`
-	Message         string                  `json:"message,omitempty"`
-	Warnings        []string                `json:"warnings,omitempty"`
-	Requirements    *RequirementReport      `json:"requirements,omitempty"`
-	Reload          *ReloadOutcome          `json:"reload,omitempty"`
-	Recovery        []RecoveryEvent         `json:"recovery,omitempty"`
-	Plan            *DryRunPlan             `json:"plan,omitempty"`
-	Sources         *ResolvedSource         `json:"source,omitempty"`
-	Assets          []AssetActionView       `json:"assets,omitempty"`
-	AssetSeeds      []AssetSeedView         `json:"seeds,omitempty"`
-	AssetSkipped    []AssetSeedView         `json:"seeds_skipped,omitempty"`
-	Host            *hostcompat.HostProfile `json:"host,omitempty"`
+	Action           string                     `json:"action"`
+	Engine           string                     `json:"engine"`
+	DisplayName      string                     `json:"display_name,omitempty"`
+	Version          string                     `json:"version,omitempty"`
+	PreviousVersion  string                     `json:"previous_version,omitempty"`
+	Changed          bool                       `json:"changed"`
+	DryRun           bool                       `json:"dry_run,omitempty"`
+	Available        bool                       `json:"available,omitempty"`
+	VersionDir       string                     `json:"version_dir,omitempty"`
+	Symlink          string                     `json:"symlink,omitempty"`
+	DropInPath       string                     `json:"dropin_path,omitempty"`
+	ConfigPath       string                     `json:"config_path,omitempty"`
+	ConfigSeeded     bool                       `json:"config_seeded,omitempty"`
+	RootEntry        bool                       `json:"root_entry,omitempty"`
+	Message          string                     `json:"message,omitempty"`
+	Warnings         []string                   `json:"warnings,omitempty"`
+	Requirements     *RequirementReport         `json:"requirements,omitempty"`
+	Reload           *ReloadOutcome             `json:"reload,omitempty"`
+	Recovery         []RecoveryEvent            `json:"recovery,omitempty"`
+	Plan             *DryRunPlan                `json:"plan,omitempty"`
+	Sources          *ResolvedSource            `json:"source,omitempty"`
+	Assets           []AssetActionView          `json:"assets,omitempty"`
+	AssetSeeds       []AssetSeedView            `json:"seeds,omitempty"`
+	AssetSkipped     []AssetSeedView            `json:"seeds_skipped,omitempty"`
+	Host             *hostcompat.HostProfile    `json:"host,omitempty"`
+	CatalogProviders []PreflightCatalogProvider `json:"catalog_providers,omitempty"`
 }
 
 // ResolvedSource records where an install/update bundle came from.
@@ -361,7 +366,12 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		if err != nil {
 			return err
 		}
-		r, pluginJournal, err := m.installLocked(ctx, svc, req, rb, rec)
+		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+		assetsPlanned := false
+		if !req.NoAssets {
+			assetsPlanned = explicit || m.hasRecommendedInstallAssets(ctx, rb.engineName(), rb, req)
+		}
+		r, pluginJournal, err := m.installLocked(ctx, svc, req, rb, rec, assetsPlanned)
 		if err != nil {
 			return err
 		}
@@ -369,17 +379,21 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		if req.NoAssets {
 			return nil
 		}
+		join := &freshAssetJoin{}
+		if assetsPlanned && !req.DryRun {
+			join.journal = pluginJournal
+		}
 		ireq := AssetInstallRequest{
 			Engine: r.Engine, Assets: req.Assets, All: req.AllAssets,
 			AllOfKind: req.AssetKind != "", Kind: req.AssetKind,
 			InstallOptions: req.AssetOptions, DryRun: req.DryRun,
 			Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
 			NoReload: req.NoReload, Force: req.Force,
+			freshJoin: join,
 		}
-		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
 		if !explicit {
 			ireq.RecommendedOnly = true
-			if !m.hasRecommendedInstallAssets(ctx, r.Engine, rb, req) {
+			if !assetsPlanned {
 				return nil
 			}
 		}
@@ -394,19 +408,98 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 			}
 			attachAssetResult(r, ar)
 			fillPlanAssetResult(r.Plan, ar)
+			if len(ar.Assets) > 0 && hasMutatingInstallPlan(ar.Assets) {
+				msg := "staged conformance requires selected catalog data"
+				if r.Plan != nil {
+					r.Plan.ConformanceDeferred = true
+					r.Plan.ConformanceMessage = msg
+				}
+			}
 			return nil
 		}
 		ar, aerr := installAssetsLocked(ctx, m, svc, ireq)
 		if aerr != nil {
+			if join.rolledBack {
+				return aerr
+			}
+			if join.taken {
+				// The joined transaction failed and its compensation either left
+				// the combined journal for recovery or already rolled it back.
+				return aerr
+			}
+			if join.journal != nil {
+				return m.rollbackHeldFreshInstall(ctx, svc, join.journal, req.NoReload, aerr)
+			}
 			return m.rollbackPluginAfterAssetFailure(ctx, svc, pluginJournal, req.NoReload, aerr)
 		}
+		if join.journal != nil && !join.committed {
+			// No asset mutations were needed; finish the held plugin journal.
+			if ferr := m.finalizeHeldFreshInstall(svc, join.journal); ferr != nil {
+				return ferr
+			}
+		}
 		attachAssetResult(r, ar)
+		if assetsPlanned {
+			if r.Reload == nil || !r.Reload.Attempted {
+				reasons := pluginInstallReloadReasons(r)
+				if len(join.assetConfigPaths) > 0 {
+					reasons.ConfigPaths = uniqueStrings(append(reasons.ConfigPaths, join.assetConfigPaths...))
+				}
+				r.Reload = m.reloadIfNeeded(ctx, req.NoReload, reasons)
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func pluginInstallReloadReasons(res *OperationResult) ReloadReasons {
+	reasons := ReloadReasons{SymlinkChanged: true}
+	if res == nil {
+		return reasons
+	}
+	reasons.RootEntry = res.RootEntry
+	if res.DropInPath != "" {
+		reasons.DropInPaths = []string{res.DropInPath}
+	}
+	if res.ConfigSeeded && res.ConfigPath != "" {
+		reasons.ConfigPaths = []string{res.ConfigPath}
+	}
+	return reasons
+}
+
+// finalizeHeldFreshInstall commits a held fresh-install journal when the asset
+// phase produced no mutations.
+func (m *Manager) finalizeHeldFreshInstall(svc *configedit.Service, j *PluginJournal) error {
+	if j == nil {
+		return nil
+	}
+	j.AssetPending = false
+	j.AssetTxn = false
+	j.AssetOp = ""
+	j.State = JournalStateFinalizing
+	j.UpdatedAt = NowStamp(m.Now)
+	if err := writePluginJournal(m.Paths, j); err != nil {
+		return err
+	}
+	return removePluginJournal(m.Paths)
+}
+
+// rollbackHeldFreshInstall rolls back a held plugin journal when the asset
+// phase failed before taking ownership of the combined transaction.
+func (m *Manager) rollbackHeldFreshInstall(ctx context.Context, svc *configedit.Service, j *PluginJournal, noReload bool, cause error) error {
+	svc.IDs = newDefaultResolver(m.Paths)
+	if _, rerr := rollbackJournal(ctx, svc, m.Paths, j); rerr != nil {
+		return operationalf("asset operation failed (%v); plugin rollback failed (%v)", cause, rerr)
+	}
+	reasons := pluginInstallReloadReasons(&OperationResult{
+		DropInPath: j.DropInPath, ConfigPath: j.ConfigPath, ConfigSeeded: j.ConfigPath != "",
+	})
+	_ = m.reloadIfNeeded(ctx, noReload, reasons)
+	return cause
 }
 
 func (m *Manager) hasRecommendedInstallAssets(ctx context.Context, engine string, rb *resolvedBundle, req InstallRequest) bool {
@@ -475,7 +568,7 @@ func (rb *resolvedBundle) pluginVersion() string {
 	return rb.Version
 }
 
-func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult) (*OperationResult, *PluginJournal, error) {
+func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult, assetsPlanned bool) (*OperationResult, *PluginJournal, error) {
 	var installedJournal *PluginJournal
 	vb := rb.Bundle
 	engine := rb.engineName()
@@ -663,7 +756,32 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		} else {
 			configAtInstall = nil
 		}
-		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, stagingDir, preflightConfig, m.Getenv, PreflightOptions{})
+		preflightOpts := PreflightOptions{}
+		holdForAssets := !req.NoAssets && assetsPlanned
+		if holdForAssets {
+			explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+			ireq := AssetInstallRequest{
+				Engine: engine, Assets: req.Assets, All: req.AllAssets,
+				AllOfKind: req.AssetKind != "", Kind: req.AssetKind,
+				InstallOptions: req.AssetOptions, DryRun: false,
+				Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
+				NoReload: req.NoReload, Force: req.Force,
+			}
+			if !explicit {
+				ireq.RecommendedOnly = true
+			}
+			stage, serr := prepareFreshInstallAssets(ctx, m, engine, vb.Manifest, rb.pluginVersion(), template, preflightConfig, ireq)
+			if serr != nil {
+				return serr
+			}
+			defer stage.Cleanup()
+			if len(stage.Providers) > 0 {
+				preflightOpts.CatalogProviders = stage.Providers
+			}
+			preflightConfig = stage.OverlayConfig
+			conformanceConfig = stage.OverlayConfig
+		}
+		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, stagingDir, preflightConfig, m.Getenv, preflightOpts)
 		if reqReport != nil && (len(reqReport.Requirements) > 0 || len(reqReport.Missing) > 0) {
 			res.Requirements = reqReport
 			res.Warnings = append(res.Warnings, requirementWarnings(reqReport)...)
@@ -752,6 +870,10 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			DropInPath: dropInPath, DropInExisted: false, DropInBefore: nil,
 			DropInAfter: dropInContent, DropInAfterExisted: dropInPath != "",
 			ConfigPath: "", ConfigAfterExisted: false,
+			AssetTxn: holdForAssets, AssetOp: "", AssetPending: holdForAssets,
+		}
+		if holdForAssets {
+			j.AssetOp = OpAssetInstall
 		}
 		if seedConfig {
 			j.ConfigPath = configPath
@@ -851,12 +973,6 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		if err := failpoint.Hit("pluginmgr.FINALIZING"); err != nil {
 			return compensate(err)
 		}
-		if err := removePluginJournal(m.Paths); err != nil {
-			return compensate(err)
-		}
-		journalActive = false
-		_ = failpoint.Hit("pluginmgr.finalized")
-
 		res.Changed = true
 		res.DropInPath = dropInPath
 		res.ConfigPath = newLedger.ConfigPath
@@ -865,7 +981,16 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		if vb.Unsigned {
 			res.Warnings = append(res.Warnings, "installed unsigned bundle (--allow-unsigned)")
 		}
-		// Reload reasons.
+		if holdForAssets {
+			// Keep the plugin transaction open until the asset phase either
+			// commits into the same journal or rolls the plugin back.
+			return nil
+		}
+		if err := removePluginJournal(m.Paths); err != nil {
+			return compensate(err)
+		}
+		journalActive = false
+		_ = failpoint.Hit("pluginmgr.finalized")
 		reasons := ReloadReasons{DropInPaths: nil, SymlinkChanged: true, RootEntry: hasRoot}
 		if dropInPath != "" {
 			reasons.DropInPaths = []string{dropInPath}
@@ -935,4 +1060,13 @@ func requirementWarnings(rep *RequirementReport) []string {
 		}
 	}
 	return out
+}
+
+func hasMutatingInstallPlan(views []AssetActionView) bool {
+	for _, v := range views {
+		if v.Action == "install" || v.Action == "update" || v.Action == "reinstall" {
+			return true
+		}
+	}
+	return false
 }

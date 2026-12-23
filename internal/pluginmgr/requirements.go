@@ -37,10 +37,28 @@ func PreflightRequirements(m *Manifest, stagedDir string, configData []byte, get
 	return PreflightRequirementsWithOptions(m, stagedDir, configData, getenv, PreflightOptions{})
 }
 
+// PreflightCatalogProvider describes catalog-provided assets that satisfy a
+// runtime requirement. Root is the resolved binding root: the staged parent
+// root during fresh plugin install (Staged == true) or the final engine data /
+// requirement root for installed assets. AssetIDs are the selected or
+// installed healthy asset ids bound to the requirement; a catalog descriptor
+// alone never satisfies a requirement.
+type PreflightCatalogProvider struct {
+	Requirement string
+	Root        string
+	AssetIDs    []string
+	Staged      bool
+	// Planned marks a selected catalog asset whose final tree is not written
+	// yet. Its binding root is known and explicit-config consistency is still
+	// checked, but the directory itself is not required to exist yet.
+	Planned bool
+}
+
 // PreflightOptions extends runtime requirement preflight with transaction-aware
-// inputs such as model directories staged in the current install.
+// inputs such as staged model directories and catalog-provided asset roots.
 type PreflightOptions struct {
 	StagedModelPaths []string
+	CatalogProviders map[string]PreflightCatalogProvider
 }
 
 // PreflightRequirementsWithOptions is PreflightRequirements with staged model
@@ -58,7 +76,11 @@ func PreflightRequirementsWithOptions(m *Manifest, stagedDir string, configData 
 		_, _ = toml.Decode(string(configData), &cfg)
 	}
 	for _, req := range m.Runtime.Requirements {
-		st := checkRequirement(req, stagedDir, cfg, getenv, opts.StagedModelPaths)
+		provider, hasProvider := opts.CatalogProviders[req.ID]
+		st, cerr := checkRequirement(req, stagedDir, cfg, getenv, opts.StagedModelPaths, provider, hasProvider)
+		if cerr != nil {
+			return nil, cerr
+		}
 		rep.Requirements = append(rep.Requirements, st)
 		if !st.Satisfied && !req.Optional {
 			rep.Missing = append(rep.Missing, st)
@@ -75,7 +97,7 @@ func PreflightRequirementsWithOptions(m *Manifest, stagedDir string, configData 
 	return rep, nil
 }
 
-func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, getenv func(string) string, stagedModelPaths []string) RequirementStatus {
+func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, getenv func(string) string, stagedModelPaths []string, provider PreflightCatalogProvider, hasProvider bool) (RequirementStatus, error) {
 	st := RequirementStatus{ID: req.ID, Kind: req.Kind, Optional: req.Optional}
 	for _, pkg := range sortedPackageHints(req.SystemPackages) {
 		st.Hints = append(st.Hints, pkg)
@@ -100,7 +122,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 			st.Path = p
 			st.Satisfied = true
 			st.Detail = "bundled"
-			return st
+			return st, nil
 		}
 	}
 	if provided["system"] && req.Kind == "library" {
@@ -109,8 +131,56 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 				st.Path = p
 				st.Satisfied = true
 				st.Detail = "system library"
-				return st
+				return st, nil
 			}
+		}
+	}
+	if hasProvider && provided["catalog"] {
+		if provider.Requirement != "" && provider.Requirement != req.ID {
+			return st, validationf("catalog provider requirement %q does not match %q", provider.Requirement, req.ID)
+		}
+		if len(provider.AssetIDs) == 0 {
+			return st, validationf("catalog provider for requirement %q has no selected or installed asset ids", req.ID)
+		}
+		root := strings.TrimSpace(provider.Root)
+		if root == "" {
+			return st, validationf("catalog provider for requirement %q has an empty root", req.ID)
+		}
+		if req.ConfigKey != "" {
+			if raw, ok := lookupConfigValue(cfg, req.ConfigKey); ok {
+				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+					expanded := filepath.Clean(expandUserPath(s, getenv))
+					if expanded != filepath.Clean(root) {
+						return st, validationf("binding conflict for runtime key %q: config value %q does not match catalog provider root %q", req.ConfigKey, s, root)
+					}
+				}
+			}
+		}
+		okRoot := false
+		switch {
+		case provider.Staged:
+			if fi, err := os.Lstat(root); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+				okRoot = true
+			}
+		case provider.Planned:
+			okRoot = true
+		default:
+			if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+				okRoot = true
+			}
+		}
+		if okRoot {
+			st.Path = root
+			st.Satisfied = true
+			switch {
+			case provider.Staged:
+				st.Detail = "staged catalog asset"
+			case provider.Planned:
+				st.Detail = "planned catalog asset"
+			default:
+				st.Detail = "catalog asset"
+			}
+			return st, nil
 		}
 	}
 	if provided["user"] || provided["system"] {
@@ -132,14 +202,32 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 					if req.Kind == "model_dir" {
 						st.Detail = "model_directory"
 					}
-					return st
+					return st, nil
 				}
 			}
 			if req.Kind == "model_dir" && stagedModelWithin(path, stagedModelPaths) {
 				st.Satisfied = true
 				st.Detail = "staged model directory"
-				return st
+				return st, nil
 			}
+		}
+	}
+	if !st.Satisfied && provided["system"] && req.Default == "" && req.BundledPath == "" {
+		explicitPath := false
+		if req.ConfigKey != "" {
+			if raw, ok := lookupConfigValue(cfg, req.ConfigKey); ok {
+				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+					explicitPath = true
+				}
+			}
+		}
+		if !explicitPath && (req.Kind == "voice_data" || req.Kind == "data_dir") {
+			// Compiled-in fallback for system data (for example classic eSpeak's
+			// compiled-in espeak-data directory) cannot be stat-checked from an
+			// empty config; conformance verifies it in the engine context.
+			st.Satisfied = true
+			st.Detail = "deferred to engine default (verified by conformance)"
+			return st, nil
 		}
 	}
 	if !st.Satisfied {
@@ -147,7 +235,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 			st.PackageHint = strings.Join(pkgs, " ")
 		}
 	}
-	return st
+	return st, nil
 }
 
 func stagedModelWithin(base string, staged []string) bool {

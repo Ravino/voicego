@@ -210,14 +210,12 @@ func validateManifestAssets(m *Manifest) error {
 		if b.PathPolicy != PathPolicyComp && b.PathPolicy != PathPolicyRelative {
 			return validationf("%s binding.path_policy %q must be component or relative", label, b.PathPolicy)
 		}
-		if b.Root == BindingRootReqs {
-			req, ok := reqs[b.Requirement]
-			if !ok {
-				return validationf("%s binding.requirement %q is not declared in runtime.requirements", label, b.Requirement)
-			}
-			if req.ConfigKey != b.RuntimeKey {
-				return validationf("%s binding.requirement %q config_key %q != runtime_key %q", label, b.Requirement, req.ConfigKey, b.RuntimeKey)
-			}
+		req, ok := reqs[b.Requirement]
+		if !ok {
+			return validationf("%s binding.requirement %q is not declared in runtime.requirements", label, b.Requirement)
+		}
+		if req.ConfigKey != b.RuntimeKey {
+			return validationf("%s binding.requirement %q config_key %q != runtime_key %q", label, b.Requirement, req.ConfigKey, b.RuntimeKey)
 		}
 		if err := validateManifestLayout(spec.Layout, label); err != nil {
 			return err

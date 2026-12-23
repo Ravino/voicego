@@ -661,6 +661,10 @@ def _validate_requirement_entry(
             fail(f"manifest runtime requirement {rid!r} bundled_path {bpath!r} is not listed in files")
     if "config_key" in req and (not isinstance(req["config_key"], str) or not req["config_key"].strip()):
         fail(f"manifest runtime requirement {rid!r} config_key must be a non-empty string")
+    if "default" in req and not isinstance(req["default"], str):
+        fail(f"manifest runtime requirement {rid!r} default must be a string")
+    if req.get("kind") == "voice_data" and not req.get("config_key"):
+        fail(f"manifest runtime requirement {rid!r} voice_data requires config_key")
     if "optional" in req and not isinstance(req["optional"], bool):
         fail(f"manifest runtime requirement {rid!r} optional must be boolean")
     if "system_packages" in req:
@@ -745,6 +749,22 @@ def _validate_layout_spec(layout: Any, label: str) -> None:
         missing = [p for p in ("*.onnx", "tokens.txt", "espeak-ng-data/") if p not in required]
         if missing:
             fail(f"{label} piper_vits layout is missing required patterns: {', '.join(missing)}")
+    if validator == "espeak_data":
+        missing = [
+            p for p in (
+                "phondata", "phonindex", "phontab", "phondata-manifest",
+                "intonations", "*_dict", "voices/",
+            ) if p not in required
+        ]
+        if missing:
+            fail(f"{label} espeak_data layout is missing required patterns: {', '.join(missing)}")
+        if "espeak-ng-data/" not in forbidden:
+            fail(f"{label} espeak_data layout must forbid espeak-ng-data/")
+    if validator == "rhvoice_data":
+        if not required:
+            fail(f"{label} rhvoice_data layout requires at least one required pattern")
+        if not forbidden:
+            fail(f"{label} rhvoice_data layout requires forbidden patterns")
 
 
 def _validate_option_property(name: str, prop: Any, label: str) -> None:
@@ -876,8 +896,12 @@ def _validate_seed_rule(rule: Any, idx: int, label: str, runtime_keys: set[str],
         fail(f"{slabel} value_from must be a non-empty string")
     if value_from.startswith("asset."):
         field = value_from[len("asset."):]
-        if not re.match(r"^[a-z][a-z0-9_]*$", field):
-            fail(f"{slabel} has invalid asset seed field {value_from!r}")
+        allowed_asset_fields = {"id", "kind", "asset_version", "language", "voice"}
+        if field not in allowed_asset_fields:
+            fail(
+                f"{slabel} asset seed field {value_from!r} is not supported "
+                f"(allowed: {', '.join(sorted(allowed_asset_fields))})"
+            )
     elif value_from.startswith("install_option."):
         option = value_from[len("install_option."):]
         if option not in options:
@@ -965,7 +989,38 @@ def _validate_asset_kinds_section(
                     f"{klabel} binding.requirement {req_id!r} config_key "
                     f"{req.get('config_key')!r} != runtime_key {runtime_key!r}"
                 )
+        elif root == "engine_data":
+            req = requirements.get(req_id)
+            if req is None:
+                fail(f"{klabel} binding.requirement {req_id!r} is not declared in runtime.requirements")
+            if req.get("kind") != "voice_data":
+                fail(
+                    f"{klabel} binding.requirement {req_id!r} kind {req.get('kind')!r} "
+                    "must be voice_data for engine_data bindings"
+                )
+            if "catalog" not in req.get("provided_by", []):
+                fail(
+                    f"{klabel} binding.requirement {req_id!r} must allow catalog provider "
+                    "for engine_data bindings"
+                )
+            if req.get("config_key") != runtime_key:
+                fail(
+                    f"{klabel} binding.requirement {req_id!r} config_key "
+                    f"{req.get('config_key')!r} != runtime_key {runtime_key!r}"
+                )
         _validate_layout_spec(spec.get("layout"), klabel)
+        validator = spec["layout"]["validator"]
+        if validator in ("rhvoice_data", "espeak_data"):
+            if root != "engine_data":
+                fail(f"{klabel} layout validator {validator!r} requires binding.root engine_data")
+            expected_policy = "relative" if validator == "rhvoice_data" else "component"
+            if policy != expected_policy:
+                fail(
+                    f"{klabel} layout validator {validator!r} requires binding.path_policy "
+                    f"{expected_policy!r}"
+                )
+        elif root == "engine_data":
+            fail(f"{klabel} binding.root engine_data is only valid for data tree validators")
         options: dict[str, dict[str, Any]] = {}
         if "install_options" in spec:
             options = _validate_install_options(spec["install_options"], klabel, runtime_keys)
@@ -1245,8 +1300,8 @@ DESCRIPTOR_ALLOWED_FIELDS = {
 }
 DESCRIPTOR_REQUIRED_FIELDS = {
     "id", "kind", "asset_version", "requires_plugin", "min_voicego",
-    "display_name", "license", "license_url", "license_class", "source_url",
-    "source_revision", "build_recipe", "install_path", "artifacts",
+    "display_name", "description", "license", "license_url", "license_class",
+    "source_url", "source_revision", "build_recipe", "install_path", "artifacts",
 }
 DESCRIPTOR_FORBIDDEN_RUNTIME_FIELDS = {
     "runtime_config", "config_schema", "binding", "install_options", "seeds", "options",
@@ -1316,6 +1371,10 @@ def _validate_asset_ref_list(value: Any, what: str) -> None:
             fail(f"{what}[{idx}] must be a non-empty asset reference")
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[^\s]+)?$", ref):
             fail(f"{what}[{idx}] has an invalid asset reference {ref!r}")
+        if "@" in ref:
+            ref_id, ref_version = ref.split("@", 1)
+            _validate_asset_component(ref_id, f"{what}[{idx}] asset id")
+            validate_semver_range(ref_version, f"{what}[{idx}] asset version")
         if ref in seen:
             fail(f"{what} has duplicate reference {ref!r}")
         seen.add(ref)
@@ -1393,6 +1452,13 @@ def _validate_descriptor_artifact(art: Any, label: str) -> None:
     if "host_requirements" not in art:
         fail(f"{label} requires host_requirements")
     validate_host_requirements(art["host_requirements"], label)
+    if art["variant"] == "data":
+        if art["os"] != "any" or art["arch"] != "any":
+            fail(f"{label} data artifact must declare os=any and arch=any")
+        if fmt != "tar.gz":
+            fail(f"{label} data artifact must use tar.gz format")
+        if art["host_requirements"] != {"os": "any", "arch": "any"}:
+            fail(f"{label} data artifact host_requirements must be exactly os=any arch=any")
     if "layout" in art:
         _layout_validator(art["layout"], label)
 
@@ -1528,6 +1594,17 @@ def validate_catalog(catalog: Any) -> None:
             if dkey in seen_descriptors:
                 fail(f"catalog plugin {engine!r} has duplicate asset {dkey!r}")
             seen_descriptors.add(dkey)
+        descriptor_ids = {desc["id"] for desc in plugin_assets}
+        for desc in plugin_assets:
+            for ref in desc.get("requires", []) or []:
+                ref_id = ref.split("@", 1)[0]
+                if ref_id == desc["id"]:
+                    fail(f"catalog plugin {engine!r} asset {desc['id']!r} requires itself")
+                if ref_id not in descriptor_ids:
+                    fail(
+                        f"catalog plugin {engine!r} asset {desc['id']!r} requires unknown "
+                        f"asset {ref_id!r} (must exist in the same plugin catalog)"
+                    )
         versions = plugin.get("versions")
         if not isinstance(versions, dict) or not versions:
             fail(f"catalog plugin {engine!r} versions must be non-empty")
@@ -1644,8 +1721,18 @@ def validate_plugin_assets_against_manifest(
             f"applicable to plugin_version {manifest['plugin_version']!r}"
         )
     kinds = manifest["assets"]["kinds"]
+    applicable_ids = {desc["id"] for _, desc in applicable}
     for idx, desc in applicable:
         dlabel = f"{label} assets[{idx}]"
+        for ref in desc.get("requires", []) or []:
+            ref_id = ref.split("@", 1)[0]
+            if ref_id == desc["id"]:
+                fail(f"{dlabel} requires itself")
+            if ref_id not in applicable_ids:
+                fail(
+                    f"{dlabel} requires asset {ref_id!r} which is not applicable "
+                    "to this plugin version"
+                )
         kind = desc["kind"]
         spec = kinds.get(kind)
         if spec is None:
@@ -1744,11 +1831,32 @@ def validate_legacy_bundle(bundle_dir: Path, engine: str) -> tuple[dict, dict[st
 
 
 def write_file_checked(path: Path, data: bytes, *, mode: int = 0o644) -> None:
+    """Atomically write data via a same-directory temp file, fsync and rename."""
+    temp_path: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        os.chmod(path, mode)
+        fd, raw_temp = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        temp_path = Path(raw_temp)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+        temp_path = None
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except OSError as exc:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
         fail(f"cannot write {path}: {exc}")
 
 

@@ -17,7 +17,7 @@ func validGenericCatalog(t *testing.T) (*testEnv, *Catalog) {
 	writeTarGzFixture(t, archive, []tarFixtureFile{{Name: "model.bin", Data: []byte("model"), Mode: 0o644}})
 	bundle, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: "1.0.0", Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	desc := genericAssetDescriptor(t, "voice-small", "1.0.0", archive, "http://127.0.0.1:1/asset.tar.gz", nil)
 	cat := buildCatalogFixture(t, catalogPluginSpec{

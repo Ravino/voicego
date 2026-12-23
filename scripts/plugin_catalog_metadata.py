@@ -12,11 +12,14 @@ import json
 from typing import Any, Optional
 
 from plugin_catalog_common import (
+    DEFAULT_URL_BASE,
+    LICENSE_CLASSES,
     MIN_VOICEGO,
     PROTOCOL_MAJOR,
     PROTOCOL_MIN_MINOR,
     PUBLISHER,
     SOURCE_URL,
+    CatalogError,
 )
 
 ENGINE_ORDER = ("rhvoice", "piper", "newfon")
@@ -50,6 +53,17 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "tags": ["newfon"],
         "catalog_tags": ["newfon"],
         "group": "main",
+    },
+    "espeak": {
+        "display_name": "eSpeak (classic)",
+        "description": (
+            "Optional classic libespeak compatibility engine with the legacy "
+            "eSpeak voice catalogue; classic espeak-data is supplied by the "
+            "system, the user or a catalog data asset."
+        ),
+        "tags": ["espeak", "classic", "espeak_real"],
+        "catalog_tags": ["espeak", "classic"],
+        "group": "compat",
     },
 }
 
@@ -156,6 +170,58 @@ PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
 
 RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
 RHVOICE_DATA_DEFAULT = "/usr/share/RHVoice"
+RHVOICE_SOURCE_URL = "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5"
+RHVOICE_SOURCE_REVISION = "1.18.5"
+RHVOICE_DATA_BUILD_RECIPE = "rhvoice-data-build-v1"
+RHVOICE_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
+RHVOICE_NATIVE_BUILD_RECIPE = "rhvoice-source-build-v1"
+RHVOICE_ASSET_VERSION = "1.0.0"
+RHVOICE_LANGUAGE_ID = "rhvoice-lang-ru"
+RHVOICE_LANGUAGE_INSTALL_PATH = "languages/Russian"
+# Exact RHVoice profile names from voice.info (case sensitive) paired with the
+# lowercase directory slug.  Values verified against pinned RHVoice 1.18.5 data
+# on the reference host; keep this list explicit and reviewable.
+RHVOICE_RUSSIAN_VOICES: list[tuple[str, str]] = [
+    ("aleksandr", "Aleksandr"),
+    ("aleksandr-hq", "Aleksandr-hq"),
+    ("anna", "Anna"),
+    ("arina", "Arina"),
+    ("artemiy", "Artemiy"),
+    ("elena", "Elena"),
+    ("evgeniy-rus", "Evgeniy-Rus"),
+    ("irina", "Irina"),
+    ("mikhail", "Mikhail"),
+    ("pavel", "Pavel"),
+    ("tatiana", "Tatiana"),
+    ("timofey", "Timofey"),
+    ("umka", "Umka"),
+    ("victoria", "Victoria"),
+    ("vitaliy", "Vitaliy"),
+    ("vitaliy-ng", "Vitaliy-ng"),
+    ("vsevolod", "Vsevolod"),
+    ("yuriy", "Yuriy"),
+]
+# Per-voice licence metadata verified from the pinned upstream data.  Irina is
+# the documented CC-BY-NC-ND-4.0 example; every unverified entry stays unknown
+# and may be filled from pinned source/package metadata by the data recipe.
+RHVOICE_VOICE_LICENSES: dict[str, dict[str, str]] = {
+    "irina": {
+        "license": "CC-BY-NC-ND-4.0",
+        "license_class": "nonfree",
+        "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    },
+}
+RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
+    "license": "Unknown (see upstream RHVoice 1.18.5 data metadata)",
+    "license_class": "unknown",
+    "license_url": RHVOICE_SOURCE_URL,
+}
+ESPEAK_SOURCE_URL = "https://tracker.debian.org/pkg/espeak"
+ESPEAK_SOURCE_REVISION = "1.48.04"
+ESPEAK_DATA_BUILD_RECIPE = "espeak-classic-data-build-v1"
+ESPEAK_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
+ESPEAK_ASSET_VERSION = "1.0.0"
+ESPEAK_DATA_ASSET_ID = "espeak-data"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -182,28 +248,24 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "path",
             "RHVoice voice-data directory; empty uses librhvoice's compiled-in default.",
             "data",
-            default=RHVOICE_DATA_DEFAULT,
         ),
         _field(
             "default_voice",
             "string",
             "RHVoice voice-profile name loaded when a request omits the voice; empty lets the engine choose.",
             "voices",
-            default="Irina",
         ),
         _field(
             "default_language",
             "string",
             "Fallback wire language (BCP-47) used when a request omits both voice and language.",
             "voices",
-            default="ru",
         ),
         _field(
             "punctuation",
             "string",
             "Default punctuation announcement when a client has not issued SET PUNCTUATION.",
             "prosody",
-            default="default",
             enum=["default", "none", "some", "all"],
         ),
         _field(
@@ -211,7 +273,6 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "string",
             "Default capital-letter mode when a client has not issued SET CAP_LET_RECOGN.",
             "prosody",
-            default="default",
             enum=["default", "off", "word", "pitch", "sound"],
         ),
     ],
@@ -401,6 +462,112 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "text",
         ),
     ],
+    "espeak": [
+        _field(
+            "voice_data_path",
+            "path",
+            "Parent directory containing classic espeak-data passed to espeak_Initialize; empty uses libespeak's compiled-in default.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Classic espeak voice name loaded when a request omits the voice; empty keeps libespeak's default.",
+            "voices",
+            default="default",
+        ),
+        _field(
+            "default_language",
+            "string",
+            "Fallback wire language (BCP-47) used when a request omits both voice and language.",
+            "voices",
+            default="en",
+        ),
+        _field(
+            "buflen_ms",
+            "integer",
+            "Internal synthesis chunk size in milliseconds passed to espeak_Initialize; 0 uses the engine default.",
+            "latency",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "word_gap",
+            "integer",
+            "Inter-word gap in units of 10 ms (espeakWORDGAP); 0 disables the extra gap.",
+            "prosody",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "punctuation",
+            "string",
+            "Default punctuation announcement when a client has not issued SET PUNCTUATION.",
+            "prosody",
+            default="none",
+            enum=["none", "some", "all"],
+        ),
+        _field(
+            "capitals",
+            "integer",
+            "Default capital-letter mode (0 none, 1 sound, 2 spell, >2 pitch rise in Hz) when a client has not issued SET CAP_LET_RECOGN.",
+            "prosody",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "capital_pitch_rise",
+            "integer",
+            "Pitch-rise value (Hz) used for SET CAP_LET_RECOGN none; values 1 and 2 are coerced to 0.",
+            "prosody",
+            default=800,
+            min=0,
+        ),
+        _field(
+            "pitch_range_baseline",
+            "integer",
+            "Native espeakRANGE baseline mapped from SSIP PITCH_RANGE wire 0.",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "sound_icons_dir",
+            "path",
+            "Optional directory of SOUND_ICON clips (<name>.wav or .ogg); empty or missing disables clip lookup.",
+            "data",
+            default="",
+        ),
+        _field(
+            "rate_min",
+            "integer",
+            "Minimum words-per-minute bound for the SSIP rate axis (wire -100).",
+            "rate",
+            default=80,
+            min=1,
+            max=3000,
+        ),
+        _field(
+            "rate_normal",
+            "integer",
+            "Words-per-minute at SSIP rate wire 0.",
+            "rate",
+            default=175,
+            min=1,
+            max=3000,
+        ),
+        _field(
+            "rate_max",
+            "integer",
+            "Maximum words-per-minute bound for the SSIP rate axis (wire +100).",
+            "rate",
+            default=450,
+            min=1,
+            max=3000,
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -409,10 +576,12 @@ VOICES_META: dict[str, dict[str, Any]] = {
     "newfon": {"mode": "enumerated", "items": [dict(v) for v in NEWFON_VOICES]},
 }
 
+VOICES_META["espeak"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
-    "rhvoice": 1,
+    "rhvoice": 2,
     "piper": 2,
     "newfon": 1,
+    "espeak": 2,
 }
 
 
@@ -457,10 +626,10 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         }},
         {"entry": {
             "id": "rhvoice_data",
-            "kind": "data_dir",
+            "kind": "voice_data",
             "config_key": "data_path",
             "default": RHVOICE_DATA_DEFAULT,
-            "provided_by": ["system", "user"],
+            "provided_by": ["system", "user", "catalog"],
             "system_packages": {
                 "debian": "rhvoice-russian rhvoice-english",
                 "arch": "rhvoice-voice-irina rhvoice-voice-alan",
@@ -501,9 +670,233 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
             "optional": False,
         }},
     ],
+    "espeak": [
+        {"entry": {
+            "id": "libespeak",
+            "kind": "library",
+            "soname": "libespeak.so.1",
+            "provided_by": ["system"],
+            "system_packages": {
+                "debian": "libespeak1",
+                "arch": "espeak",
+                "fedora": "espeak",
+            },
+            "optional": False,
+        }},
+        {"entry": {
+            "id": "espeak_data",
+            "kind": "voice_data",
+            "config_key": "voice_data_path",
+            "default": "",
+            "provided_by": ["system", "user", "catalog"],
+            "system_packages": {
+                "debian": "espeak-data",
+                "arch": "espeak",
+                "fedora": "espeak",
+            },
+            "optional": False,
+        }},
+    ],
 }
 
+def _data_asset_common(
+    *,
+    asset_id: str,
+    kind: str,
+    asset_version: str,
+    requires_plugin: str,
+    display_name: str,
+    description: str,
+    license_info: dict[str, str],
+    tags: list[str],
+    install_path: str,
+    source_url: str,
+    source_revision: str,
+    build_recipe: str,
+    requires: list[str] | None = None,
+    recommended: bool = False,
+    language: str | None = None,
+    voice: str | None = None,
+) -> dict[str, Any]:
+    descriptor: dict[str, Any] = {
+        "id": asset_id,
+        "kind": kind,
+        "asset_version": asset_version,
+        "requires_plugin": requires_plugin,
+        "min_voicego": MIN_VOICEGO,
+        "display_name": display_name,
+        "description": description,
+        "recommended": recommended,
+        "tags": list(tags),
+        "license": license_info["license"],
+        "license_url": license_info["license_url"],
+        "license_class": license_info["license_class"],
+        "source_url": source_url,
+        "source_revision": source_revision,
+        "build_recipe": build_recipe,
+        "requires": list(requires or []),
+        "conflicts": [],
+        "replaces": [],
+        "install_path": install_path,
+    }
+    if language is not None:
+        descriptor["language"] = language
+    if voice is not None:
+        descriptor["voice"] = voice
+    return descriptor
+
+
+def _rhvoice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = [
+        _data_asset_common(
+            asset_id=RHVOICE_LANGUAGE_ID,
+            kind="language",
+            asset_version=RHVOICE_ASSET_VERSION,
+            requires_plugin=RHVOICE_REQUIRES_PLUGIN,
+            display_name="RHVoice Russian language data",
+            description=(
+                "Russian language data for RHVoice (language.info, phonemes, "
+                "labelling, phrasing, pitch modifiers and FST rules) from "
+                "pinned RHVoice 1.18.5 data."
+            ),
+            license_info=RHVOICE_LANGUAGE_LICENSE,
+            tags=["data", "language", "rhvoice", "ru"],
+            install_path=RHVOICE_LANGUAGE_INSTALL_PATH,
+            source_url=RHVOICE_SOURCE_URL,
+            source_revision=RHVOICE_SOURCE_REVISION,
+            build_recipe=RHVOICE_DATA_BUILD_RECIPE,
+            recommended=True,
+            language="ru",
+        )
+    ]
+    for slug, profile_name in RHVOICE_RUSSIAN_VOICES:
+        license_info = RHVOICE_VOICE_LICENSES.get(
+            slug,
+            {
+                "license": "Unknown (see pinned RHVoice 1.18.5 voice metadata)",
+                "license_class": "unknown",
+                "license_url": RHVOICE_SOURCE_URL,
+            },
+        )
+        templates.append(
+            _data_asset_common(
+                asset_id=f"rhvoice-voice-{slug}",
+                kind="voice",
+                asset_version=RHVOICE_ASSET_VERSION,
+                requires_plugin=RHVOICE_REQUIRES_PLUGIN,
+                display_name=f"RHVoice Russian voice: {profile_name}",
+                description=(
+                    f"Russian RHVoice voice profile {profile_name} (voice.info, "
+                    "voice.params and 16/24 kHz samples) from pinned RHVoice "
+                    "1.18.5 data."
+                ),
+                license_info=license_info,
+                tags=["data", "voice", "rhvoice", "ru", slug],
+                install_path=f"voices/{slug}",
+                source_url=RHVOICE_SOURCE_URL,
+                source_revision=RHVOICE_SOURCE_REVISION,
+                build_recipe=RHVOICE_DATA_BUILD_RECIPE,
+                requires=[RHVOICE_LANGUAGE_ID],
+                recommended=(slug == "irina"),
+                language="ru",
+                voice=profile_name,
+            )
+        )
+    return templates
+
+
+def _espeak_asset_templates() -> list[dict[str, Any]]:
+    return [
+        _data_asset_common(
+            asset_id=ESPEAK_DATA_ASSET_ID,
+            kind="data",
+            asset_version=ESPEAK_ASSET_VERSION,
+            requires_plugin=ESPEAK_REQUIRES_PLUGIN,
+            display_name="Classic eSpeak data (1.48)",
+            description=(
+                "Classic eSpeak 1.48.04 data tree (phondata, dictionaries, "
+                "intonations and voice definitions) for libespeak."
+            ),
+            license_info={
+                "license": "GPL-3.0-or-later",
+                "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+                "license_class": "free",
+            },
+            tags=["data", "espeak", "classic"],
+            install_path="espeak-data",
+            source_url=ESPEAK_SOURCE_URL,
+            source_revision=ESPEAK_SOURCE_REVISION,
+            build_recipe=ESPEAK_DATA_BUILD_RECIPE,
+            recommended=True,
+        )
+    ]
+
+
+RHVOICE_ASSET_TEMPLATES = _rhvoice_asset_templates()
+ESPEAK_ASSET_TEMPLATES = _espeak_asset_templates()
+
 ASSET_KINDS: dict[str, dict[str, Any]] = {
+    "rhvoice": {
+        "contract_version": 1,
+        "kinds": {
+            "language": {
+                "class": "data",
+                "display": {"singular": "language data", "plural": "language data"},
+                "binding": {
+                    "requirement": "rhvoice_data",
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "relative",
+                },
+                "layout": {
+                    "validator": "rhvoice_data",
+                    "required": [
+                        "language.info",
+                        "phonemes.xml",
+                        "labelling.xml",
+                        "phrasing.dt",
+                        "pitch-mod.dt",
+                        "*.fst",
+                    ],
+                    "forbidden": ["voice.info", "voice.params", "16000/", "24000/"],
+                },
+            },
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice", "plural": "voices"},
+                "binding": {
+                    "requirement": "rhvoice_data",
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "relative",
+                },
+                "layout": {
+                    "validator": "rhvoice_data",
+                    "required": ["voice.info", "voice.params"],
+                    "forbidden": ["language.info", "phonemes.xml", "*.fst"],
+                },
+                "install_options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "initial_default": {"type": "bool", "default": True},
+                    },
+                },
+                "seeds": [
+                    {
+                        "runtime_key": "default_voice",
+                        "value_from": "asset.voice",
+                        "only_if_option": "initial_default",
+                    },
+                    {
+                        "runtime_key": "default_language",
+                        "value_from": "asset.language",
+                        "only_if_option": "initial_default",
+                    },
+                ],
+            },
+        },
+    },
     "piper": {
         "contract_version": 1,
         "kinds": {
@@ -543,12 +936,41 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "espeak": {
+        "contract_version": 1,
+        "kinds": {
+            "data": {
+                "class": "data",
+                "display": {"singular": "data pack", "plural": "data packs"},
+                "binding": {
+                    "requirement": "espeak_data",
+                    "runtime_key": "voice_data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "espeak_data",
+                    "required": [
+                        "phondata",
+                        "phonindex",
+                        "phontab",
+                        "phondata-manifest",
+                        "intonations",
+                        "*_dict",
+                        "voices/",
+                    ],
+                    "forbidden": ["espeak-ng-data/"],
+                },
+            }
+        },
+    },
 }
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "piper": PIPER_MODEL_ASSETS,
+    "rhvoice": RHVOICE_ASSET_TEMPLATES,
+    "espeak": ESPEAK_ASSET_TEMPLATES,
 }
-
 
 def _copy_json(value: Any) -> Any:
     return json.loads(json.dumps(value))
@@ -592,8 +1014,117 @@ def requirements(engine: str, files: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-def plugin_assets(engine: str) -> list[dict[str, Any]]:
+def data_archive_name(asset_id: str, asset_version: str = "1.0.0") -> str:
+    return f"{asset_id}-{asset_version}.tar.gz"
+
+
+def asset_templates(engine: str) -> list[dict[str, Any]]:
     return _copy_json(PLUGIN_ASSETS.get(engine, []))
+
+
+def asset_template_ids(engine: str) -> list[str]:
+    return [asset["id"] for asset in PLUGIN_ASSETS.get(engine, [])]
+
+
+def _normalize_artifact_specs(engine: str, artifact_specs: Any) -> dict[str, dict[str, Any]]:
+    expected = asset_template_ids(engine)
+    if artifact_specs is None:
+        raise CatalogError(
+            f"{engine} catalog descriptors require data artifact SHA-256/size "
+            "input from the pinned data build manifest"
+        )
+    if isinstance(artifact_specs, list):
+        mapping: dict[str, dict[str, Any]] = {}
+        for spec in artifact_specs:
+            if not isinstance(spec, dict) or not isinstance(spec.get("id"), str):
+                raise CatalogError(f"{engine} data artifact spec must be an object with string id")
+            if spec["id"] in mapping:
+                raise CatalogError(f"{engine} data artifact spec duplicates id {spec['id']!r}")
+            mapping[spec["id"]] = spec
+    elif isinstance(artifact_specs, dict):
+        mapping = dict(artifact_specs)
+    else:
+        raise CatalogError(f"{engine} data artifact specs must be a mapping or list")
+    missing = [asset_id for asset_id in expected if asset_id not in mapping]
+    extra = [asset_id for asset_id in mapping if asset_id not in expected]
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("missing " + ", ".join(missing))
+        if extra:
+            details.append("unexpected " + ", ".join(extra))
+        raise CatalogError(
+            f"{engine} data artifact specs do not match catalog assets: " + "; ".join(details)
+        )
+    normalized: dict[str, dict[str, Any]] = {}
+    for asset_id in expected:
+        spec = mapping[asset_id]
+        if not isinstance(spec, dict):
+            raise CatalogError(f"{engine} data artifact spec {asset_id!r} must be an object")
+        entry = dict(spec)
+        entry["id"] = asset_id
+        sha = entry.get("sha256")
+        if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+            raise CatalogError(f"{engine} data artifact spec {asset_id!r} has invalid sha256")
+        size = entry.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise CatalogError(f"{engine} data artifact spec {asset_id!r} has invalid size")
+        if "license_class" in entry and entry["license_class"] not in LICENSE_CLASSES:
+            raise CatalogError(
+                f"{engine} data artifact spec {asset_id!r} has invalid license_class "
+                f"{entry['license_class']!r}"
+            )
+        normalized[asset_id] = entry
+    return normalized
+
+
+def plugin_assets(
+    engine: str,
+    *,
+    url_base: str = DEFAULT_URL_BASE,
+    artifact_specs: Any = None,
+) -> list[dict[str, Any]]:
+    templates = PLUGIN_ASSETS.get(engine, [])
+    if engine == "piper":
+        return _copy_json(templates)
+    if not templates:
+        return []
+    if not isinstance(url_base, str) or not url_base.strip():
+        raise CatalogError(f"{engine} catalog descriptors require a non-empty url_base")
+    specs = _normalize_artifact_specs(engine, artifact_specs)
+    base = url_base.rstrip("/")
+    result: list[dict[str, Any]] = []
+    for template in templates:
+        descriptor = _copy_json(template)
+        spec = specs[descriptor["id"]]
+        for field in ("license", "license_url", "license_class", "display_name", "description"):
+            if field in spec:
+                value = spec[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise CatalogError(
+                        f"{engine} data artifact spec {descriptor['id']!r} {field} must be a non-empty string"
+                    )
+                descriptor[field] = value
+        archive_name = data_archive_name(descriptor["id"], descriptor["asset_version"])
+        if "archive_name" in spec and spec["archive_name"] != archive_name:
+            raise CatalogError(
+                f"{engine} data artifact spec {descriptor['id']!r} archive_name "
+                f"{spec['archive_name']!r} != {archive_name!r}"
+            )
+        descriptor["artifacts"] = [
+            {
+                "variant": "data",
+                "os": "any",
+                "arch": "any",
+                "url": f"{base}/{archive_name}",
+                "sha256": spec["sha256"],
+                "size": spec["size"],
+                "format": "tar.gz",
+                "host_requirements": {"os": "any", "arch": "any"},
+            }
+        ]
+        result.append(descriptor)
+    return result
 
 
 def manifest_metadata(engine: str, plugin_version: str, revision: str, files: dict[str, Any]) -> dict[str, Any]:
@@ -630,7 +1161,13 @@ def manifest_metadata(engine: str, plugin_version: str, revision: str, files: di
     return manifest
 
 
-def catalog_plugin(engine: str, publisher_key: str) -> dict[str, Any]:
+def catalog_plugin(
+    engine: str,
+    publisher_key: str,
+    *,
+    url_base: str = DEFAULT_URL_BASE,
+    artifact_specs: Any = None,
+) -> dict[str, Any]:
     meta = ENGINE_META[engine]
     return {
         "engine": engine,
@@ -640,7 +1177,7 @@ def catalog_plugin(engine: str, publisher_key: str) -> dict[str, Any]:
         "publisher_key": publisher_key,
         "tags": list(meta["catalog_tags"]),
         "versions": {},
-        "assets": plugin_assets(engine),
+        "assets": plugin_assets(engine, url_base=url_base, artifact_specs=artifact_specs),
     }
 
 

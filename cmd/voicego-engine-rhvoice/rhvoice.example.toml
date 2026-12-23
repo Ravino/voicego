@@ -22,8 +22,11 @@
 # RHVoice data directory, passed to RHVoice_new_tts_engine. It is the dir holding
 # voices/ and languages/. On Debian 13 (this host) the non-free rhvoice-* voice
 # packages install data under /usr/share/RHVoice. Leave empty/unset to use
-# librhvoice's compiled-in default location.
-data_path = "/usr/share/RHVoice"
+# librhvoice's compiled-in default location. This key is intentionally commented
+# out in the distributed template so catalog asset installation can seed
+# data_path = <engine-data root> on first install; uncomment only to pin an
+# explicit path.
+# data_path = "/usr/share/RHVoice"
 
 # RHVoice voice-profile name loaded when a SPEAK request carries no voice.
 # This must be one of the voice-profile names RHVoice enumerates (query the
@@ -33,11 +36,14 @@ data_path = "/usr/share/RHVoice"
 # English voices include Alan, Bdl, Clb, Slt. English-only installations
 # (rhvoice-english without a Russian voice package) must set default_voice to
 # an installed English profile (e.g. "Alan") and default_language = "en".
-# Empty leaves RHVoice to pick its own default voice.
-default_voice = "Irina"
+# Empty leaves RHVoice to pick its own default voice. Commented out here so
+# the catalog voice asset seed can set default_voice = <voice.info name> when
+# the key is absent.
+# default_voice = "Irina"
 
 # Fallback wire language (BCP-47) when a request omits both voice and language.
-default_language = "ru"
+# Commented out for the same absent-key seeding; set explicitly to pin one.
+# default_language = "ru"
 
 # Punctuation announcement mode (RHVoice_punctuation_mode):
 #   "default" (let RHVoice decide) | "none" | "some" | "all".

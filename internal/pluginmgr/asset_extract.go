@@ -9,6 +9,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -471,10 +473,16 @@ func stripAssetPrefix(name string, prefix string, isDir bool) (string, bool, err
 }
 
 type assetLayoutSpec struct {
-	Validator string
-	Required  []string
-	Forbidden []string
+	Validator   string
+	Kind        string // manifest asset kind id (e.g. "language", "voice")
+	InstallPath string // catalog descriptor relative install_path
+	Required    []string
+	Forbidden   []string
 }
+
+var rhvoiceVoiceSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+const assetMetadataMaxBytes = 1 << 20
 
 func validateAssetLayoutEntries(entries []assetTarEntry, prefix string, spec assetLayoutSpec) error {
 	present := map[string]bool{}
@@ -504,10 +512,21 @@ func validateAssetLayoutEntries(entries []assetTarEntry, prefix string, spec ass
 			}
 		}
 	}
+	if err := validateAssetLayoutSpec(spec, present, dirs, regular, "asset archive layout"); err != nil {
+		return err
+	}
+	return validateLayoutPatterns(present, dirs, spec.Required, spec.Forbidden)
+}
+
+// validateAssetLayoutSpec performs validator-specific path-only checks. The
+// same rules run for archive pre-validation and extracted tree verification so
+// that the two paths cannot drift; content checks are applied afterwards by
+// validateAssetLayoutContent when the tree is on disk.
+func validateAssetLayoutSpec(spec assetLayoutSpec, present, dirs map[string]bool, regular int, where string) error {
 	switch spec.Validator {
 	case "", "generic_tree":
 		if regular == 0 {
-			return validationf("asset archive layout: tree contains no files")
+			return validationf("%s: tree contains no files", where)
 		}
 	case "piper_vits":
 		onnx := 0
@@ -526,22 +545,267 @@ func validateAssetLayoutEntries(entries []assetTarEntry, prefix string, spec ass
 		}
 		espeak = dirs["espeak-ng-data"]
 		if onnx != 1 {
-			return validationf("asset archive layout: expected exactly one .onnx file at bundle root (found %d)", onnx)
+			return validationf("%s: expected exactly one .onnx file at bundle root (found %d)", where, onnx)
 		}
 		if !tokens {
-			return validationf("asset archive layout: missing tokens.txt at bundle root")
+			return validationf("%s: missing tokens.txt at bundle root", where)
 		}
 		if !espeak {
-			return validationf("asset archive layout: missing espeak-ng-data/ directory")
+			return validationf("%s: missing espeak-ng-data/ directory", where)
 		}
-	case "rhvoice_data", "espeak_data":
-		if regular == 0 {
-			return validationf("asset archive layout: %s tree contains no files", spec.Validator)
+	case "rhvoice_data":
+		if err := validateRHVoiceLayout(spec, present, dirs, where); err != nil {
+			return err
+		}
+	case "espeak_data":
+		if err := validateESpeakDataLayout(spec, present, dirs, where); err != nil {
+			return err
 		}
 	default:
 		return validationf("unknown asset layout validator %q", spec.Validator)
 	}
-	return validateLayoutPatterns(present, dirs, spec.Required, spec.Forbidden)
+	return nil
+}
+
+func assetLayoutRegular(present, dirs map[string]bool, rel string) bool {
+	return present[rel] && !dirs[rel]
+}
+
+func assetLayoutRootGlobRegular(present, dirs map[string]bool, suffix string) int {
+	n := 0
+	for rel := range present {
+		if dirs[rel] || strings.Contains(rel, "/") {
+			continue
+		}
+		if strings.HasSuffix(rel, suffix) {
+			n++
+		}
+	}
+	return n
+}
+
+func assetLayoutHasRegularUnder(present, dirs map[string]bool, prefix string) bool {
+	for rel := range present {
+		if dirs[rel] {
+			continue
+		}
+		if strings.HasPrefix(rel, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateRHVoiceLayout(spec assetLayoutSpec, present, dirs map[string]bool, where string) error {
+	if spec.Kind != "language" && spec.Kind != "voice" {
+		return validationf("%s: rhvoice_data requires asset kind language or voice (got %q)", where, spec.Kind)
+	}
+	if spec.InstallPath == "" {
+		return validationf("%s: rhvoice_data requires an install_path", where)
+	}
+	if err := validateSafeInstallPath(spec.InstallPath); err != nil {
+		return validationf("%s: rhvoice_data install_path %q is invalid: %v", where, spec.InstallPath, err)
+	}
+	parts := strings.Split(spec.InstallPath, "/")
+	if len(parts) != 2 {
+		return validationf("%s: rhvoice_data install_path %q must have two components", where, spec.InstallPath)
+	}
+	switch spec.Kind {
+	case "language":
+		if parts[0] != "languages" {
+			return validationf("%s: rhvoice_data language install_path %q must be languages/<Lang>", where, spec.InstallPath)
+		}
+		requiredRoot := []string{"language.info", "phonemes.xml", "labelling.xml", "phrasing.dt", "pitch-mod.dt"}
+		for _, rel := range requiredRoot {
+			if !assetLayoutRegular(present, dirs, rel) {
+				return validationf("%s: rhvoice_data language tree is missing required file %q", where, rel)
+			}
+		}
+		if assetLayoutRootGlobRegular(present, dirs, ".fst") == 0 {
+			return validationf("%s: rhvoice_data language tree requires at least one top-level *.fst file", where)
+		}
+		for _, rel := range []string{"voice.info", "voice.params", "16000", "24000"} {
+			if present[rel] {
+				return validationf("%s: rhvoice_data language tree contains forbidden path %q", where, rel)
+			}
+		}
+	case "voice":
+		if parts[0] != "voices" {
+			return validationf("%s: rhvoice_data voice install_path %q must be voices/<slug>", where, spec.InstallPath)
+		}
+		slug := parts[1]
+		if len(slug) > 128 || !rhvoiceVoiceSlugRE.MatchString(slug) {
+			return validationf("%s: rhvoice_data voice install_path %q has an invalid slug", where, spec.InstallPath)
+		}
+		for _, rel := range []string{"voice.info", "voice.params"} {
+			if !assetLayoutRegular(present, dirs, rel) {
+				return validationf("%s: rhvoice_data voice tree is missing required file %q", where, rel)
+			}
+		}
+		if !assetLayoutRegular(present, dirs, "16000/voice.data") && !assetLayoutRegular(present, dirs, "24000/voice.data") {
+			return validationf("%s: rhvoice_data voice tree requires 16000/voice.data or 24000/voice.data", where)
+		}
+		for _, rel := range []string{"language.info", "phonemes.xml"} {
+			if present[rel] {
+				return validationf("%s: rhvoice_data voice tree contains forbidden path %q", where, rel)
+			}
+		}
+		if assetLayoutRootGlobRegular(present, dirs, ".fst") > 0 {
+			return validationf("%s: rhvoice_data voice tree contains forbidden top-level *.fst files", where)
+		}
+	}
+	return nil
+}
+
+func validateESpeakDataLayout(spec assetLayoutSpec, present, dirs map[string]bool, where string) error {
+	if spec.Kind != "data" {
+		return validationf("%s: espeak_data requires asset kind data (got %q)", where, spec.Kind)
+	}
+	if spec.InstallPath == "" {
+		return validationf("%s: espeak_data requires an install_path", where)
+	}
+	if err := validateSafeInstallPath(spec.InstallPath); err != nil {
+		return validationf("%s: espeak_data install_path %q is invalid: %v", where, spec.InstallPath, err)
+	}
+	if strings.Contains(spec.InstallPath, "/") || !strings.HasSuffix(spec.InstallPath, "espeak-data") {
+		return validationf("%s: espeak_data install_path %q must be a single component ending in espeak-data", where, spec.InstallPath)
+	}
+	for _, rel := range []string{"phondata", "phonindex", "phontab", "phondata-manifest", "intonations"} {
+		if !assetLayoutRegular(present, dirs, rel) {
+			return validationf("%s: espeak_data tree is missing required file %q", where, rel)
+		}
+	}
+	if assetLayoutRootGlobRegular(present, dirs, "_dict") == 0 {
+		return validationf("%s: espeak_data tree requires at least one top-level *_dict file", where)
+	}
+	if !dirs["voices"] || !assetLayoutHasRegularUnder(present, dirs, "voices") {
+		return validationf("%s: espeak_data tree requires voices/ with at least one regular file", where)
+	}
+	if present["espeak-ng-data"] {
+		return validationf("%s: espeak_data tree contains forbidden path %q", where, "espeak-ng-data")
+	}
+	return nil
+}
+
+// validateAssetLayoutContent performs checks that need access to extracted
+// file contents. Archive validation only has paths, so content checks run in
+// the tree pass after extraction.
+func validateAssetLayoutContent(dir string, spec assetLayoutSpec, present, dirs map[string]bool, regular int, where string) error {
+	if err := validateAssetLayoutSpec(spec, present, dirs, regular, where); err != nil {
+		return err
+	}
+	switch spec.Validator {
+	case "rhvoice_data":
+		return validateRHVoiceContent(dir, spec, where)
+	case "espeak_data":
+		return nil
+	default:
+		return nil
+	}
+}
+
+func readAssetMetadataFile(dir, rel, where string) ([]byte, error) {
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	fi, err := os.Lstat(full)
+	if err != nil {
+		return nil, validationf("%s: cannot read %s: %v", where, rel, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, validationf("%s: %s is not a regular file", where, rel)
+	}
+	if fi.Size() > assetMetadataMaxBytes {
+		return nil, validationf("%s: %s is too large (%d bytes)", where, rel, fi.Size())
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return nil, validationf("%s: cannot read %s: %v", where, rel, err)
+	}
+	if len(data) > assetMetadataMaxBytes {
+		return nil, validationf("%s: %s is too large", where, rel)
+	}
+	return data, nil
+}
+
+func parseAssetInfoKeys(data []byte, rel, where string) (map[string]string, error) {
+	out := map[string]string{}
+	lines := strings.Split(string(data), "\n")
+	for i, raw := range lines {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, validationf("%s: %s line %d is not key=value", where, rel, i+1)
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "" {
+			return nil, validationf("%s: %s line %d has an empty key", where, rel, i+1)
+		}
+		if _, dup := out[key]; dup {
+			return nil, validationf("%s: %s has duplicate key %q", where, rel, key)
+		}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func validateRHVoiceContent(dir string, spec assetLayoutSpec, where string) error {
+	parts := strings.Split(spec.InstallPath, "/")
+	if len(parts) != 2 {
+		return validationf("%s: rhvoice_data install_path %q must have two components", where, spec.InstallPath)
+	}
+	switch spec.Kind {
+	case "language":
+		data, err := readAssetMetadataFile(dir, "language.info", where)
+		if err != nil {
+			return err
+		}
+		info, err := parseAssetInfoKeys(data, "language.info", where)
+		if err != nil {
+			return err
+		}
+		name := info["name"]
+		if name == "" {
+			return validationf("%s: language.info is missing name", where)
+		}
+		if _, ok := info["format"]; !ok {
+			return validationf("%s: language.info is missing format", where)
+		}
+		if _, err := strconv.Atoi(info["format"]); err != nil {
+			return validationf("%s: language.info format %q is not an integer", where, info["format"])
+		}
+		if name != parts[1] {
+			return validationf("%s: language.info name %q does not match install path %q", where, name, spec.InstallPath)
+		}
+	case "voice":
+		data, err := readAssetMetadataFile(dir, "voice.info", where)
+		if err != nil {
+			return err
+		}
+		info, err := parseAssetInfoKeys(data, "voice.info", where)
+		if err != nil {
+			return err
+		}
+		name := info["name"]
+		if name == "" {
+			return validationf("%s: voice.info is missing name", where)
+		}
+		if info["language"] == "" {
+			return validationf("%s: voice.info is missing language", where)
+		}
+		if _, ok := info["format"]; !ok {
+			return validationf("%s: voice.info is missing format", where)
+		}
+		if _, err := strconv.Atoi(info["format"]); err != nil {
+			return validationf("%s: voice.info format %q is not an integer", where, info["format"])
+		}
+		if strings.ToLower(name) != parts[1] {
+			return validationf("%s: voice.info name %q does not match install path %q", where, name, spec.InstallPath)
+		}
+	}
+	return nil
 }
 
 func validateLayoutPatterns(present, dirs map[string]bool, required, forbidden []string) error {
@@ -819,38 +1083,8 @@ func ValidateAssetTreeLayout(dir string, spec assetLayoutSpec) error {
 		}
 		return wrapErr(configedit.ExitOperational, "verify", err, "walk asset tree %s", dir)
 	}
-	switch spec.Validator {
-	case "", "generic_tree", "rhvoice_data", "espeak_data":
-		if regular == 0 {
-			return validationf("asset tree layout: tree contains no files")
-		}
-	case "piper_vits":
-		onnx := 0
-		tokens := false
-		espeak := false
-		for rel := range present {
-			if dirs[rel] {
-				continue
-			}
-			if strings.HasSuffix(rel, ".onnx") && !strings.HasSuffix(rel, ".onnx.json") && !strings.Contains(rel, "/") {
-				onnx++
-			}
-			if rel == "tokens.txt" {
-				tokens = true
-			}
-		}
-		espeak = dirs["espeak-ng-data"]
-		if onnx != 1 {
-			return validationf("asset tree layout: expected exactly one .onnx file at bundle root (found %d)", onnx)
-		}
-		if !tokens {
-			return validationf("asset tree layout: missing tokens.txt")
-		}
-		if !espeak {
-			return validationf("asset tree layout: missing espeak-ng-data/ directory")
-		}
-	default:
-		return validationf("unknown asset layout validator %q", spec.Validator)
+	if err := validateAssetLayoutContent(dir, spec, present, dirs, regular, "asset tree layout"); err != nil {
+		return err
 	}
 	return validateLayoutPatterns(present, dirs, spec.Required, spec.Forbidden)
 }

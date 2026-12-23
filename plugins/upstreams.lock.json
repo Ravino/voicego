@@ -1,0 +1,231 @@
+{
+  "entries": [
+    {
+      "artifact_source": "built",
+      "build_recipe_id": "espeak-classic-data-build-v1",
+      "expected_artifacts": [
+        {
+          "archive": "espeak-data-1.0.0.tar.gz",
+          "id": "espeak-data",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "id": "espeak-data",
+      "kind": "data",
+      "license": "GPL-3.0-or-later (classic espeak data; metadata only, no gate)",
+      "notes": "Shipped classic eSpeak data (espeak-data) built by espeak-classic-data-build-v1 from Debian espeak 1.48.04; watched through the Debian Sources API because upstream espeak has no GitHub release feed. CI must pin sha256/size of espeak-data-1.0.0.tar.gz after the first reproducible build (never invent hashes); pending until then.",
+      "ref": "1.48.04",
+      "repo": "debian/espeak",
+      "source_url": "https://tracker.debian.org/pkg/espeak",
+      "watched": "debian"
+    },
+    {
+      "build_recipe_id": "espeak-ng-data-build-v1",
+      "expected_artifacts": [],
+      "id": "espeak-ng-data",
+      "kind": "data",
+      "license": "GPL-3.0-or-later (espeak-ng data; metadata only, no gate)",
+      "needs_pin": true,
+      "notes": "Future/core espeak-ng-data entry, separate from shipped classic espeak-data. Repository docs record host espeak-ng 1.52, not a pinned upstream ref or commit. Pin an espeak-ng/espeak-ng release tag and source archive digest before CI builds it.",
+      "ref": null,
+      "repo": "espeak-ng/espeak-ng",
+      "source_url": "https://github.com/espeak-ng/espeak-ng",
+      "watched": "tags"
+    },
+    {
+      "build_recipe_id": "download-upstream-archive-v1",
+      "expected_artifacts": [
+        {
+          "id": "en_US-amy-low",
+          "sha256": "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639",
+          "size": 67095344,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2"
+        },
+        {
+          "id": "ru_RU-irina-medium",
+          "sha256": "1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008",
+          "size": 67153308,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2"
+        }
+      ],
+      "id": "piper-models",
+      "kind": "models",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "notes": "Curated k2-fsa/sherpa-onnx models live on the long-lived tts-models release tag; watch that pinned release's asset list for added, removed or changed archives.",
+      "ref": "tts-models",
+      "repo": "k2-fsa/sherpa-onnx",
+      "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+      "track_latest": false,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "built",
+      "build_recipe_id": "rhvoice-data-build-v1",
+      "expected_artifacts": [
+        {
+          "archive": "rhvoice-lang-ru-1.0.0.tar.gz",
+          "id": "rhvoice-lang-ru",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-aleksandr-1.0.0.tar.gz",
+          "id": "rhvoice-voice-aleksandr",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-aleksandr-hq-1.0.0.tar.gz",
+          "id": "rhvoice-voice-aleksandr-hq",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-anna-1.0.0.tar.gz",
+          "id": "rhvoice-voice-anna",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-arina-1.0.0.tar.gz",
+          "id": "rhvoice-voice-arina",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-artemiy-1.0.0.tar.gz",
+          "id": "rhvoice-voice-artemiy",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-elena-1.0.0.tar.gz",
+          "id": "rhvoice-voice-elena",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-evgeniy-rus-1.0.0.tar.gz",
+          "id": "rhvoice-voice-evgeniy-rus",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-irina-1.0.0.tar.gz",
+          "id": "rhvoice-voice-irina",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-mikhail-1.0.0.tar.gz",
+          "id": "rhvoice-voice-mikhail",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-pavel-1.0.0.tar.gz",
+          "id": "rhvoice-voice-pavel",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-tatiana-1.0.0.tar.gz",
+          "id": "rhvoice-voice-tatiana",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-timofey-1.0.0.tar.gz",
+          "id": "rhvoice-voice-timofey",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-umka-1.0.0.tar.gz",
+          "id": "rhvoice-voice-umka",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-victoria-1.0.0.tar.gz",
+          "id": "rhvoice-voice-victoria",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-vitaliy-1.0.0.tar.gz",
+          "id": "rhvoice-voice-vitaliy",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-vitaliy-ng-1.0.0.tar.gz",
+          "id": "rhvoice-voice-vitaliy-ng",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-vsevolod-1.0.0.tar.gz",
+          "id": "rhvoice-voice-vsevolod",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        },
+        {
+          "archive": "rhvoice-voice-yuriy-1.0.0.tar.gz",
+          "id": "rhvoice-voice-yuriy",
+          "needs_pin": true,
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "id": "rhvoice-data",
+      "kind": "data",
+      "license": "Heterogeneous per-voice directions from pinned RHVoice 1.18.5 data (Irina CC-BY-NC-ND-4.0 nonfree, others unknown; metadata only, no gate)",
+      "notes": "Shipped catalog-hosted RHVoice language and 18 Russian voice data assets built by rhvoice-data-build-v1 from pinned RHVoice 1.18.5; watcher checks the upstream release tag and reports pending built outputs separately. CI must pin sha256/size for each versioned archive after the first reproducible build (never invent hashes). Native RHVoice libraries are system-provided; rhvoice-source covers the source build recipe.",
+      "ref": "1.18.5",
+      "repo": "RHVoice/RHVoice",
+      "source_url": "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+      "watched": "releases"
+    },
+    {
+      "build_recipe_id": "rhvoice-source-build-v1",
+      "expected_artifacts": [
+        {
+          "id": "fdroid.txt",
+          "sha256": "3dedd011de5db8a2e949f0aa2549c5499ef6e9f2f0b754da667376833ffb7886",
+          "size": 40,
+          "url": "https://github.com/RHVoice/RHVoice/releases/download/1.18.5/fdroid.txt"
+        }
+      ],
+      "id": "rhvoice-source",
+      "kind": "source",
+      "license": "RHVoice library license unresolved (GPLv2 vs LGPL-2.1-or-later/GPLv3+, MAGE); voices/language data have heterogeneous per-asset licenses (metadata only, no gate)",
+      "notes": "Upstream 1.18.5 publishes only fdroid.txt and source archives; no Linux binaries or voice packages. Voices/language data and bundled native libraries are built in CI through the pinned baseline matrix; catalog data outputs are tracked by rhvoice-data.",
+      "ref": "1.18.5",
+      "repo": "RHVoice/RHVoice",
+      "source_url": "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+      "watched": "releases"
+    }
+  ],
+  "schema_version": 1
+}

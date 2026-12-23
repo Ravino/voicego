@@ -129,12 +129,17 @@ type PluginJournal struct {
 	VersionDirCreated bool              `json:"version_dir_created,omitempty"`
 	DropInModeBefore  uint32            `json:"dropin_mode_before,omitempty"`
 	ConfigModeBefore  uint32            `json:"config_mode_before,omitempty"`
+	// ConfigIntermediate captures a config state written by an earlier stage
+	// of a combined fresh-install transaction before asset seeds were applied.
+	ConfigIntermediate        []byte `json:"config_intermediate,omitempty"`
+	ConfigIntermediateExisted bool   `json:"config_intermediate_existed,omitempty"`
 
 	// Generic asset transaction details. Asset trees are committed through
 	// sibling staging/backup moves and an asset ledger update; recovery checks
 	// marker and tree-digest equality before deleting or restoring anything.
 	AssetTxn         bool               `json:"asset_txn,omitempty"`
 	AssetOp          string             `json:"asset_op,omitempty"`
+	AssetPending     bool               `json:"asset_pending,omitempty"`
 	OldAssetLedger   *AssetLedger       `json:"old_asset_ledger,omitempty"`
 	NewAssetLedger   *AssetLedger       `json:"new_asset_ledger,omitempty"`
 	AssetStagingDirs []string           `json:"asset_staging_dirs,omitempty"`
@@ -357,7 +362,7 @@ func loadPluginJournal(paths configedit.Paths) (*PluginJournal, bool, error) {
 	default:
 		return nil, false, conflictf("plugin journal %s has invalid op %q", p, j.Op)
 	}
-	if j.AssetTxn && (j.AssetOp == "" || j.AssetOp == OpAssetInstall) && j.OldAssetLedger == nil && j.NewAssetLedger == nil {
+	if j.AssetTxn && !j.AssetPending && (j.AssetOp == "" || j.AssetOp == OpAssetInstall) && j.OldAssetLedger == nil && j.NewAssetLedger == nil {
 		return nil, false, conflictf("plugin journal %s has incomplete asset transaction", p)
 	}
 	switch j.State {

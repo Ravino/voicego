@@ -36,7 +36,8 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
     }
 
 
-def _espeak_manifest() -> dict[str, object]:
+def _legacy_espeak_schema1_manifest() -> dict[str, object]:
+    """Legacy schema-1 manifest fixture; central espeak metadata is schema 2."""
     files = _files("espeak")
     files.pop("lib/libsherpa-onnx-c-api.so")
     files.pop("lib/libsherpa-onnx-cxx-api.so")
@@ -72,9 +73,28 @@ def _espeak_manifest() -> dict[str, object]:
     }
 
 
-def _result(engine: str, manifest: dict[str, object], tags: list[str]) -> dict[str, object]:
+def _data_specs(engine: str, seed: int = 0) -> dict[str, dict[str, object]]:
+    specs: dict[str, dict[str, object]] = {}
+    for idx, asset in enumerate(metadata.asset_templates(engine)):
+        specs[asset["id"]] = {
+            "id": asset["id"],
+            "asset_version": asset["asset_version"],
+            "archive_name": metadata.data_archive_name(asset["id"], asset["asset_version"]),
+            "sha256": f"{seed + idx + 1:064x}",
+            "size": 1000 + idx,
+        }
+    return specs
+
+
+def _result(
+    engine: str,
+    manifest: dict[str, object],
+    tags: list[str],
+    *,
+    data_artifacts: dict[str, dict[str, object]] | None = None,
+) -> dict[str, object]:
     version = str(manifest["plugin_version"])
-    return {
+    result: dict[str, object] = {
         "engine": engine,
         "version": version,
         "manifest": manifest,
@@ -84,6 +104,9 @@ def _result(engine: str, manifest: dict[str, object], tags: list[str]) -> dict[s
         "size": 123,
         "catalog_tags": tags,
     }
+    if data_artifacts is not None:
+        result["data_artifacts"] = data_artifacts
+    return result
 
 
 def _contains_key(value: object, needles: set[str]) -> bool:
@@ -218,7 +241,7 @@ class DescriptorTest(unittest.TestCase):
 class ManifestTest(unittest.TestCase):
     def test_schema1_assetless_manifests(self) -> None:
         piper_descriptors = metadata.plugin_assets("piper")
-        for engine in ("rhvoice", "newfon"):
+        for engine in ("newfon",):
             manifest = metadata.manifest_metadata(engine, "1.0.0", "testrev", _files(engine))
             self.assertEqual(manifest["schema_version"], 1)
             self.assertIn("config_schema", manifest)
@@ -236,7 +259,8 @@ class ManifestTest(unittest.TestCase):
             malformed.pop("license")
             with self.assertRaises(common.CatalogError):
                 common.validate_plugin_assets_against_manifest([malformed], manifest, engine)
-        espeak = _espeak_manifest()
+        # Frozen schema-1 manifest shape remains accepted for legacy plugins.
+        espeak = _legacy_espeak_schema1_manifest()
         common.validate_manifest(espeak)
         common.validate_plugin_assets_against_manifest([], espeak, "espeak")
         common.validate_plugin_assets_against_manifest(piper_descriptors, espeak, "espeak")
@@ -309,11 +333,11 @@ class ManifestTest(unittest.TestCase):
         )
 
     def test_rejects_legacy_and_cross_schema_fields(self) -> None:
-        schema1 = _espeak_manifest()
+        schema1 = _legacy_espeak_schema1_manifest()
         schema1["runtime"]["model_requirements"] = []
         with self.assertRaises(common.CatalogError):
             common.validate_manifest(schema1)
-        schema1 = _espeak_manifest()
+        schema1 = _legacy_espeak_schema1_manifest()
         schema1["runtime_config"] = {"schema": 1, "fields": []}
         with self.assertRaises(common.CatalogError):
             common.validate_manifest(schema1)
@@ -400,12 +424,22 @@ class CatalogTest(unittest.TestCase):
     def _catalog(self) -> dict[str, object]:
         piper = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
         rhvoice = metadata.manifest_metadata("rhvoice", "1.0.0", "testrev", _files("rhvoice"))
-        espeak = _espeak_manifest()
+        espeak = metadata.manifest_metadata("espeak", "1.0.0", "testrev", _files("espeak"))
         return builder.build_catalog_doc(
             [
                 _result("piper", piper, metadata.ENGINE_META["piper"]["catalog_tags"]),
-                _result("rhvoice", rhvoice, metadata.ENGINE_META["rhvoice"]["catalog_tags"]),
-                _result("espeak", espeak, ["espeak", "classic"]),
+                _result(
+                    "rhvoice",
+                    rhvoice,
+                    metadata.ENGINE_META["rhvoice"]["catalog_tags"],
+                    data_artifacts=_data_specs("rhvoice"),
+                ),
+                _result(
+                    "espeak",
+                    espeak,
+                    metadata.ENGINE_META["espeak"]["catalog_tags"],
+                    data_artifacts=_data_specs("espeak", seed=100),
+                ),
             ],
             arch="amd64",
             url_base="https://example.com/plugin-catalog",
@@ -422,8 +456,24 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(catalog["generated_at"], "2026-12-23T00:00:00Z")
         plugins = catalog["plugins"]
         self.assertEqual(plugins["piper"]["assets"], metadata.plugin_assets("piper"))
-        self.assertEqual(plugins["rhvoice"]["assets"], [])
-        self.assertEqual(plugins["espeak"]["assets"], [])
+        self.assertEqual(
+            plugins["rhvoice"]["assets"],
+            metadata.plugin_assets(
+                "rhvoice",
+                url_base="https://example.com/plugin-catalog",
+                artifact_specs=_data_specs("rhvoice"),
+            ),
+        )
+        self.assertEqual(
+            plugins["espeak"]["assets"],
+            metadata.plugin_assets(
+                "espeak",
+                url_base="https://example.com/plugin-catalog",
+                artifact_specs=_data_specs("espeak", seed=100),
+            ),
+        )
+        self.assertEqual(len(plugins["rhvoice"]["assets"]), 19)
+        self.assertEqual(len(plugins["espeak"]["assets"]), 1)
         self.assertEqual(plugins["espeak"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)
         self.assertEqual(plugins["rhvoice"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)
         self.assertEqual(plugins["piper"]["versions"]["1.1.0"]["config_schema"]["fields"][0]["key"], "models_path")

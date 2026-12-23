@@ -105,6 +105,9 @@ func reconcileOne(ctx context.Context, svc *configedit.Service, j *PluginJournal
 }
 
 func journalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, error) {
+	if j.AssetPending {
+		return false, nil
+	}
 	assetOnly := journalIsAssetOnly(j)
 	if !assetOnly {
 		// Ledger state.
@@ -195,6 +198,9 @@ func assetLedgerMatches(cur, want *AssetLedger) bool {
 }
 
 func assetJournalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, error) {
+	if j.AssetPending {
+		return false, nil
+	}
 	cur, err := LoadAssetLedger(paths, j.Engine)
 	if err != nil {
 		if IsCode(err, configedit.ExitValidation) {
@@ -400,7 +406,19 @@ func checkRecoveryDivergence(paths configedit.Paths, j *PluginJournal) error {
 		return err
 	}
 	if err := check(j.ConfigPath, j.ConfigExisted, j.ConfigBefore, j.ConfigAfterExisted, j.ConfigAfter); err != nil {
-		return err
+		if len(j.ConfigIntermediate) == 0 && !j.ConfigIntermediateExisted {
+			return err
+		}
+		cur, cerr := os.ReadFile(j.ConfigPath)
+		curExists := cerr == nil
+		if cerr != nil && !errors.Is(cerr, os.ErrNotExist) {
+			return err
+		}
+		intermediateMatch := (j.ConfigIntermediateExisted && curExists && bytes.Equal(cur, j.ConfigIntermediate)) ||
+			(!j.ConfigIntermediateExisted && !curExists)
+		if !intermediateMatch {
+			return err
+		}
 	}
 	if journalHasAssetTxn(j) {
 		cur, lerr := LoadAssetLedger(paths, j.Engine)

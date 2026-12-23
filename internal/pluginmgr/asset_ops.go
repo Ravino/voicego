@@ -14,6 +14,7 @@ import (
 
 	"voicego/internal/configedit"
 	"voicego/internal/hostcompat"
+	enginehost "voicego/internal/plugin"
 	"voicego/internal/testutil/failpoint"
 )
 
@@ -41,6 +42,17 @@ type AssetInstallRequest struct {
 	NoReload        bool
 	Force           bool
 	NoSeeds         bool
+	freshJoin       *freshAssetJoin
+}
+
+// freshAssetJoin links a fresh plugin install journal to its asset phase so
+// both commit or roll back under one recovery record.
+type freshAssetJoin struct {
+	journal          *PluginJournal
+	taken            bool
+	rolledBack       bool
+	committed        bool
+	assetConfigPaths []string
 }
 
 // AssetUpdateRequest updates installed assets to the current catalog version.
@@ -78,14 +90,16 @@ type AssetVerifyRequest struct {
 
 // AssetVerifyView is one verified asset row.
 type AssetVerifyView struct {
-	ID         string `json:"id"`
-	Path       string `json:"path"`
-	State      string `json:"state"`
-	OK         bool   `json:"ok"`
-	Message    string `json:"message,omitempty"`
-	TreeDigest string `json:"tree_digest,omitempty"`
-	Files      int    `json:"files,omitempty"`
-	Bytes      int64  `json:"bytes,omitempty"`
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind,omitempty"`
+	Path       string   `json:"path"`
+	State      string   `json:"state"`
+	OK         bool     `json:"ok"`
+	Message    string   `json:"message,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
+	TreeDigest string   `json:"tree_digest,omitempty"`
+	Files      int      `json:"files,omitempty"`
+	Bytes      int64    `json:"bytes,omitempty"`
 }
 
 // AssetVerifyResult is the JSON envelope for asset verify.
@@ -94,6 +108,7 @@ type AssetVerifyResult struct {
 	Engine        string                 `json:"engine"`
 	Host          hostcompat.HostProfile `json:"host"`
 	OK            bool                   `json:"ok"`
+	Warnings      []string               `json:"warnings,omitempty"`
 	Assets        []AssetVerifyView      `json:"assets"`
 }
 
@@ -188,6 +203,35 @@ func VerifyAssets(ctx context.Context, m *Manager, req AssetVerifyRequest) (*Ass
 	if err != nil {
 		return nil, err
 	}
+	// Verification is read-only and must work offline: load the active
+	// manifest directly instead of resolving the catalog.
+	activeDir := versionDir(m, engine, ledger.Active)
+	manifestPath := filepath.Join(activeDir, enginehost.PluginManifestFilename)
+	manifestData, ferr := os.ReadFile(manifestPath)
+	if ferr != nil {
+		return nil, wrapErr(configedit.ExitOperational, "verify", ferr, "read installed manifest %s", manifestPath)
+	}
+	manifest, err := ParseManifest(manifestData)
+	if err != nil {
+		return nil, err
+	}
+	env := &assetEnv{m: m, engine: engine, manifest: manifest}
+	if readableFile(m.Root) {
+		rootState, rerr := LoadRootState(ctx, m.Root)
+		if rerr != nil {
+			return nil, rerr
+		}
+		env.rootState = rootState
+	}
+	env.configPath = configPathFor(m, env.rootState, engine)
+	cfgData, cfgExists, cerr := readFileIfExists(env.configPath)
+	if cerr != nil {
+		return nil, cerr
+	}
+	env.cfgExists = cfgExists
+	env.cfgData = cfgData
+	env.cfgDoc = decodeConfigMap(cfgData)
+
 	var ids []string
 	if len(req.Assets) == 0 {
 		for id := range al.Assets {
@@ -222,7 +266,7 @@ func VerifyAssets(ctx context.Context, m *Manager, req AssetVerifyRequest) (*Ass
 		if entry == nil {
 			continue
 		}
-		v := AssetVerifyView{ID: id, Path: entry.Path}
+		v := AssetVerifyView{ID: id, Kind: entry.Kind, Path: entry.Path}
 		st, ierr := inspectAssetDirState(entry.Path, al, engine, entry.InstallPath)
 		if ierr != nil {
 			return nil, ierr
@@ -231,20 +275,129 @@ func VerifyAssets(ctx context.Context, m *Manager, req AssetVerifyRequest) (*Ass
 		v.TreeDigest = st.TreeSHA256
 		v.Files = st.Files
 		v.Bytes = st.Bytes
-		if st.Valid && st.Exists {
-			v.OK = true
-			v.State = "ok"
-		} else {
+		if !st.Valid || !st.Exists {
 			v.OK = false
 			v.Message = st.Reason
 			if v.State == AssetStateAvailable || v.State == "" {
 				v.State = AssetStateMissing
 			}
 			res.OK = false
+			res.Assets = append(res.Assets, v)
+			continue
+		}
+		v.OK = true
+		v.State = "ok"
+		if msg, warns := verifyAssetBindingAndLayout(env, entry); msg != "" {
+			v.OK = false
+			v.State = AssetStateModified
+			v.Message = msg
+			res.OK = false
+		} else if len(warns) > 0 {
+			v.Warnings = append(v.Warnings, warns...)
+			res.Warnings = append(res.Warnings, warns...)
 		}
 		res.Assets = append(res.Assets, v)
 	}
+	res.Warnings = uniqueStrings(res.Warnings)
 	return res, nil
+}
+
+// verifyAssetBindingAndLayout checks a healthy tree against the manifest
+// layout and binding metadata. A structural or binding mismatch is fatal for
+// the row; an explicit runtime config pointing away from the installed binding
+// root is a non-fatal warning because the tree itself is still valid.
+func verifyAssetBindingAndLayout(env *assetEnv, entry *AssetLedgerEntry) (string, []string) {
+	if env.manifest == nil || env.manifest.Assets == nil {
+		return "manifest does not declare asset kinds", nil
+	}
+	kind, ok := env.manifest.Assets.Kinds[entry.Kind]
+	if !ok {
+		return fmt.Sprintf("manifest does not declare asset kind %q", entry.Kind), nil
+	}
+	if entry.Binding.Root != kind.Binding.Root || entry.Binding.RuntimeKey != kind.Binding.RuntimeKey || entry.Binding.Path != entry.InstallPath {
+		return "asset ledger binding metadata does not match the manifest asset kind", nil
+	}
+	desc := CatalogAssetDescriptor{
+		ID: entry.ID, Kind: entry.Kind, InstallPath: entry.InstallPath,
+		AssetVersion: entry.AssetVersion, DisplayName: entry.DisplayName,
+		Language: entry.Language, Voice: entry.Voice,
+	}
+	art := CatalogArtifact{Layout: entry.Artifact.Layout}
+	spec, lerr := env.effectiveLayout(desc, kind, art)
+	if lerr != nil {
+		return lerr.Error(), nil
+	}
+	if err := ValidateAssetTreeLayout(entry.Path, spec); err != nil {
+		return err.Error(), nil
+	}
+	switch kind.Binding.Root {
+	case BindingRootData:
+		root := env.m.Paths.EngineDataDir(env.engine)
+		target, err := AssetInstallTarget(root, entry.InstallPath)
+		if err != nil {
+			return err.Error(), nil
+		}
+		if filepath.Clean(target) != filepath.Clean(entry.Path) {
+			return fmt.Sprintf("asset path %s does not match binding root destination %s", entry.Path, target), nil
+		}
+		if env.configKeyPresent(kind.Binding.RuntimeKey) {
+			if raw, ok := lookupConfigValue(env.cfgDoc, kind.Binding.RuntimeKey); ok {
+				if val, ok := raw.(string); ok && strings.TrimSpace(val) != "" {
+					if filepath.Clean(expandUserPath(val, env.m.Getenv)) != filepath.Clean(root) {
+						return "", []string{fmt.Sprintf("asset %s is valid but runtime config %q=%q points away from its binding root %s; the engine may not use the installed data", entry.ID, kind.Binding.RuntimeKey, val, root)}
+					}
+				}
+			}
+		}
+		return "", nil
+	case BindingRootReqs:
+		if _, reqOK := env.requirement(kind.Binding.Requirement); !reqOK {
+			return fmt.Sprintf("binding requirement %q is not declared", kind.Binding.Requirement), nil
+		}
+		if !env.configKeyPresent(kind.Binding.RuntimeKey) {
+			return "", nil
+		}
+		raw, ok := lookupConfigValue(env.cfgDoc, kind.Binding.RuntimeKey)
+		if !ok {
+			return "", nil
+		}
+		val, ok := raw.(string)
+		if !ok || strings.TrimSpace(val) == "" {
+			return "", nil
+		}
+		installedRoot := assetRootFromEntryPath(entry.Path, entry.InstallPath)
+		if installedRoot == "" {
+			return fmt.Sprintf("asset path %s is not inside its install path %s", entry.Path, entry.InstallPath), nil
+		}
+		configured := filepath.Clean(expandUserPath(val, env.m.Getenv))
+		if configured != filepath.Clean(installedRoot) {
+			return "", []string{fmt.Sprintf("asset %s is valid but runtime config %q=%q points away from its binding root %s; the engine may not use the installed data", entry.ID, kind.Binding.RuntimeKey, val, installedRoot)}
+		}
+		return "", nil
+	default:
+		return fmt.Sprintf("unsupported binding root %q", kind.Binding.Root), nil
+	}
+}
+
+func assetRootFromEntryPath(entryPath, installPath string) string {
+	cleanPath := filepath.Clean(entryPath)
+	cleanInstall := filepath.Clean(filepath.FromSlash(installPath))
+	if cleanInstall == "." || cleanInstall == "" {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(cleanInstall), "/")
+	root := cleanPath
+	for range parts {
+		root = filepath.Dir(root)
+	}
+	if root == "." || root == string(filepath.Separator) || root == "" {
+		return ""
+	}
+	target, err := AssetInstallTarget(root, installPath)
+	if err != nil || filepath.Clean(target) != cleanPath {
+		return ""
+	}
+	return root
 }
 
 // ledgerOnlyView builds a view for an installed ledger entry that is not in
@@ -351,27 +504,28 @@ func selectionForInstall(env *assetEnv, req AssetInstallRequest, dry bool) ([]Ca
 }
 
 type assetAction struct {
-	desc      CatalogAssetDescriptor
-	hasDesc   bool
-	kind      ManifestAssetKind
-	view      AssetView
-	action    string
-	options   map[string]any
-	artifact  CatalogArtifact
-	selection *hostcompat.Selection
-	layout    assetLayoutSpec
-	root      string
-	rootSrc   string
-	target    string
-	existing  *AssetLedgerEntry
-	existed   bool
-	exState   assetDirState
-	seeds     []assetSeedEval
-	stagedDir string
-	newEntry  *AssetLedgerEntry
-	stagedDig string
-	stagedFls int
-	stagedByt int64
+	desc          CatalogAssetDescriptor
+	hasDesc       bool
+	kind          ManifestAssetKind
+	view          AssetView
+	action        string
+	options       map[string]any
+	artifact      CatalogArtifact
+	selection     *hostcompat.Selection
+	layout        assetLayoutSpec
+	root          string
+	rootSrc       string
+	target        string
+	existing      *AssetLedgerEntry
+	existed       bool
+	exState       assetDirState
+	seeds         []assetSeedEval
+	stagedDir     string
+	newEntry      *AssetLedgerEntry
+	stagedDig     string
+	stagedFls     int
+	stagedByt     int64
+	guardConflict bool
 }
 
 func (a *assetAction) mutating() bool {
@@ -685,23 +839,10 @@ func (env *assetEnv) planRemoveAction(id, op string, req AssetRemoveRequest) (*a
 	if st.Exists && !st.Valid && !req.Force {
 		return nil, conflictf("asset %s is not in a clean installed state; use --force to remove", id)
 	}
-	// A seeded runtime value pointing into the removed tree requires --force.
-	// Config is never edited by asset remove.
-	var warnings []string
-	conflictSeed := false
-	for _, s := range entry.Seeded {
-		if sv, ok := s.Value.(string); ok {
-			vp := filepath.Clean(sv)
-			if vp == filepath.Clean(target) || strings.HasPrefix(vp, filepath.Clean(target)+string(os.PathSeparator)) {
-				msg := fmt.Sprintf("seeded runtime key %s still points into %s; runtime config was not changed", s.RuntimeKey, target)
-				warnings = append(warnings, msg)
-				if !req.Force {
-					conflictSeed = true
-				}
-			}
-		}
-	}
-	if conflictSeed {
+	// A seeded runtime value pointing into (or, on explicit remove, containing)
+	// the removed tree requires --force. Config is never edited by asset remove.
+	warnings, seedConflict := env.removeSeedWarnings(id, entry, k, target, op == OpAssetRemove)
+	if seedConflict && op != OpAssetRemove {
 		return nil, conflictf("%s; use --force to remove the asset without touching runtime config", strings.Join(warnings, "; "))
 	}
 	a := &assetAction{
@@ -717,8 +858,124 @@ func (env *assetEnv) planRemoveAction(id, op string, req AssetRemoveRequest) (*a
 	}
 	view.Warnings = append(view.Warnings, warnings...)
 	a.view = view
+	a.guardConflict = seedConflict
 	_ = op
 	return a, nil
+}
+
+// removeSeedWarnings evaluates recorded seed values and manifest seed rules
+// against the ledger install options and current runtime config. Path seeds
+// equal to/inside the target always conflict; ancestor path seeds conflict on
+// explicit asset remove. Rule-derived values conflict while the current config
+// still holds the seeded value.
+func (env *assetEnv) removeSeedWarnings(id string, entry *AssetLedgerEntry, k ManifestAssetKind, target string, includeAncestor bool) ([]string, bool) {
+	var warnings []string
+	warned := map[string]bool{}
+	add := func(key, msg string) {
+		if key != "" && warned[key] {
+			return
+		}
+		if key != "" {
+			warned[key] = true
+		}
+		warnings = append(warnings, msg)
+	}
+	for _, s := range entry.Seeded {
+		sv, ok := s.Value.(string)
+		if !ok || strings.TrimSpace(sv) == "" {
+			continue
+		}
+		equal, inside, ancestor := seedPathRelation(sv, target)
+		if equal || inside || (includeAncestor && ancestor) {
+			if ancestor {
+				add(s.RuntimeKey, fmt.Sprintf("seeded runtime key %s points to %s, which contains the removed asset %s; runtime config was not changed", s.RuntimeKey, filepath.Clean(sv), target))
+			} else {
+				add(s.RuntimeKey, fmt.Sprintf("seeded runtime key still points into %s (runtime key %s); runtime config was not changed", target, s.RuntimeKey))
+			}
+		}
+	}
+	if includeAncestor {
+		var desc CatalogAssetDescriptor
+		if d, ok := env.descriptor(id); ok {
+			desc = d
+		} else {
+			desc = CatalogAssetDescriptor{
+				ID: id, Kind: entry.Kind, DisplayName: entry.DisplayName,
+				Language: entry.Language, Voice: entry.Voice,
+				AssetVersion: entry.AssetVersion, InstallPath: entry.InstallPath,
+			}
+		}
+		for _, rule := range k.Seeds {
+			val, ok, _ := seedRuleValue(rule, desc, entry.InstallOptions)
+			if !ok {
+				continue
+			}
+			if s, isStr := val.(string); isStr && strings.TrimSpace(s) != "" {
+				equal, inside, ancestor := seedPathRelation(s, target)
+				if equal || inside || ancestor {
+					if ancestor {
+						add(rule.RuntimeKey, fmt.Sprintf("seeded runtime key %s points to %s, which contains the removed asset %s; runtime config was not changed", rule.RuntimeKey, filepath.Clean(s), target))
+					} else {
+						add(rule.RuntimeKey, fmt.Sprintf("seeded runtime key %s still points into %s; runtime config was not changed", rule.RuntimeKey, target))
+					}
+					continue
+				}
+			}
+			if cur, present := lookupConfigValue(env.cfgDoc, rule.RuntimeKey); present && configValuesEqual(cur, val) {
+				add(rule.RuntimeKey, fmt.Sprintf("seeded runtime key %s is still set to %v; runtime config was not changed", rule.RuntimeKey, val))
+			}
+		}
+	}
+	return warnings, len(warnings) > 0
+}
+
+// lastCatalogProviderWarnings reports binding requirements for which removing
+// removeSet leaves no healthy catalog provider and no usable fallback.
+func (env *assetEnv) lastCatalogProviderWarnings(removeSet map[string]bool) ([]string, error) {
+	before, err := env.installedCatalogProviders()
+	if err != nil {
+		return nil, err
+	}
+	if len(before) == 0 {
+		return nil, nil
+	}
+	after := filterCatalogProviders(before, removeSet)
+	var warnings []string
+	reqIDs := make([]string, 0, len(before))
+	for id := range before {
+		reqIDs = append(reqIDs, id)
+	}
+	sort.Strings(reqIDs)
+	for _, reqID := range reqIDs {
+		if p, ok := after[reqID]; ok && len(p.AssetIDs) > 0 {
+			continue
+		}
+		bp := before[reqID]
+		req, ok := env.requirement(reqID)
+		if !ok {
+			continue
+		}
+		var removedID string
+		for _, aid := range bp.AssetIDs {
+			if removeSet[aid] {
+				removedID = aid
+				break
+			}
+		}
+		entry := env.assetLedger.Assets[removedID]
+		if entry == nil {
+			continue
+		}
+		k, ok := env.manifest.Assets.Kinds[entry.Kind]
+		if !ok {
+			continue
+		}
+		if env.requirementFallbackUsable(req, k) {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("removing asset %s removes the last healthy catalog provider for requirement %s; runtime config was not changed and the engine may fail init until data is provided", removedID, reqID))
+	}
+	return warnings, nil
 }
 
 func (env *assetEnv) descriptorExists(id string) bool {
@@ -774,6 +1031,35 @@ func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Servi
 	if err != nil {
 		return nil, err
 	}
+	for _, a := range actions {
+		if a == nil || a.action == "remove" {
+			continue
+		}
+		if cerr := env.bindingConfigConflict(a.kind); cerr != nil {
+			return nil, cerr
+		}
+	}
+	excludeReplaced := map[string]bool{}
+	for _, id := range replaced {
+		excludeReplaced[id] = true
+	}
+	baseProviders, err := env.installedCatalogProviders()
+	if err != nil {
+		return nil, err
+	}
+	baseProviders = filterCatalogProviders(baseProviders, excludeReplaced)
+	providers, err := env.selectedCatalogProviders(baseProviders, actions, excludeReplaced)
+	if err != nil {
+		return nil, err
+	}
+	var preflightReport *RequirementReport
+	if env.manifest != nil && env.manifest.Runtime != nil {
+		report, perr := PreflightRequirementsWithOptions(env.manifest, "", env.cfgData, m.Getenv, PreflightOptions{CatalogProviders: providers})
+		if perr != nil {
+			return nil, perr
+		}
+		preflightReport = report
+	}
 	var ordered []*assetAction
 	for _, id := range replaced {
 		ra, rerr := env.planRemoveAction(id, OpAssetInstall, reqForce(req.Force))
@@ -783,7 +1069,17 @@ func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Servi
 		ordered = append(ordered, ra)
 	}
 	ordered = append(ordered, actions...)
-	return executeAssetActions(ctx, m, svc, env, ordered, OpAssetInstall, "install", req.DryRun, req.Offline, req.NoReload, req.Force)
+	res, err := executeAssetActions(ctx, m, svc, env, ordered, OpAssetInstall, "install", req.DryRun, req.Offline, req.NoReload, req.Force, req.freshJoin)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil {
+		if preflightReport != nil && (len(preflightReport.Requirements) > 0 || len(preflightReport.Missing) > 0) {
+			res.Requirements = preflightReport
+		}
+		res.CatalogProviders = sortedCatalogProviders(providers)
+	}
+	return res, nil
 }
 
 // previewInstallAssets produces a dry-run plan for a plugin install that is
@@ -968,11 +1264,14 @@ func updateAssetsLocked(ctx context.Context, m *Manager, svc *configedit.Service
 	if len(actions) == 0 {
 		actions = []*assetAction{}
 	}
+	if err := env.validateUpdateRequires(actions); err != nil {
+		return nil, err
+	}
 	// Update never seeds runtime config.
 	for _, a := range actions {
 		a.seeds = nil
 	}
-	r, xerr := executeAssetActions(ctx, m, svc, env, actions, OpAssetUpdate, "update", dry, req.Offline, req.NoReload, req.Force)
+	r, xerr := executeAssetActions(ctx, m, svc, env, actions, OpAssetUpdate, "update", dry, req.Offline, req.NoReload, req.Force, nil)
 	if xerr != nil {
 		return nil, xerr
 	}
@@ -1047,13 +1346,67 @@ func (env *assetEnv) planUpdateAction(desc CatalogAssetDescriptor, entry *AssetL
 	return a, nil
 }
 
+// validateUpdateRequires ensures every descriptor requirement stays installed
+// healthy or is selected for update in this transaction. Unchanged installed
+// assets are still verified from their trees instead of trusting the ledger.
+func (env *assetEnv) validateUpdateRequires(actions []*assetAction) error {
+	healthy := map[string]bool{}
+	selected := map[string]bool{}
+	for _, a := range actions {
+		if a == nil || !a.hasDesc {
+			continue
+		}
+		switch a.action {
+		case "update", "install", "reinstall":
+			selected[a.desc.ID] = true
+		case "none":
+			if a.existing != nil {
+				selected[a.desc.ID] = true
+			}
+		}
+	}
+	for id, entry := range env.assetLedger.Assets {
+		if entry == nil || selected[id] {
+			continue
+		}
+		st, err := inspectAssetDirState(entry.Path, env.assetLedger, env.engine, entry.InstallPath)
+		if err != nil {
+			return err
+		}
+		if st.Managed && st.Exists && st.Valid && !st.Conflict && !st.Modified {
+			healthy[id] = true
+		}
+	}
+	for _, a := range actions {
+		if a == nil || !a.hasDesc {
+			continue
+		}
+		for _, r := range a.desc.Requires {
+			if selected[r] || healthy[r] {
+				continue
+			}
+			return validationf("asset %s requires %s, which is not installed healthy or selected in this update", a.desc.ID, r)
+		}
+	}
+	return nil
+}
+
+func normalizeArtifactLayoutPin(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	return json.RawMessage(canonicalRaw(raw))
+}
+
 func existingArtifactEqual(e *AssetLedgerEntry, art CatalogArtifact) bool {
 	return strings.EqualFold(e.Artifact.SHA256, art.SHA256) &&
 		e.Artifact.Size == art.Size &&
 		e.Artifact.Format == art.Format &&
 		e.Artifact.Variant == art.Variant &&
 		e.Artifact.OS == art.OS &&
-		e.Artifact.Arch == art.Arch
+		e.Artifact.Arch == art.Arch &&
+		canonicalRaw(normalizeArtifactLayoutPin(e.Artifact.Layout)) == canonicalRaw(normalizeArtifactLayoutPin(art.Layout))
 }
 
 // RemoveAssets removes selected managed assets and their ledger entries.
@@ -1123,14 +1476,47 @@ func RemoveAssets(ctx context.Context, m *Manager, req AssetRemoveRequest) (*Ass
 		}
 		sort.Strings(ids)
 		var actions []*assetAction
+		byID := map[string]*assetAction{}
 		for _, id := range ids {
 			a, aerr := env.planRemoveAction(id, OpAssetRemove, req)
 			if aerr != nil {
 				return aerr
 			}
 			actions = append(actions, a)
+			byID[id] = a
 		}
-		r, xerr := executeAssetActions(ctx, m, svc, env, actions, OpAssetRemove, "remove", req.DryRun, req.Offline, req.NoReload, req.Force)
+		lastWarnings, lerr := env.lastCatalogProviderWarnings(removeSet)
+		if lerr != nil {
+			return lerr
+		}
+		if len(lastWarnings) > 0 {
+			// Attach each last-provider warning to a removed action so dry-run
+			// and forced results surface it consistently.
+			for _, w := range lastWarnings {
+				attached := false
+				for _, id := range ids {
+					if strings.Contains(w, "removing asset "+id+" ") {
+						byID[id].view.Warnings = append(byID[id].view.Warnings, w)
+						attached = true
+						break
+					}
+				}
+				if !attached && len(actions) > 0 {
+					actions[0].view.Warnings = append(actions[0].view.Warnings, w)
+				}
+			}
+		}
+		var conflicts []string
+		for _, a := range actions {
+			if a.guardConflict {
+				conflicts = append(conflicts, a.view.Warnings...)
+			}
+		}
+		conflicts = append(conflicts, lastWarnings...)
+		if len(conflicts) > 0 && !req.Force {
+			return conflictf("%s; use --force to remove the asset without touching runtime config", strings.Join(uniqueStrings(conflicts), "; "))
+		}
+		r, xerr := executeAssetActions(ctx, m, svc, env, actions, OpAssetRemove, "remove", req.DryRun, req.Offline, req.NoReload, req.Force, nil)
 		if xerr != nil {
 			return xerr
 		}
@@ -1144,7 +1530,7 @@ func RemoveAssets(ctx context.Context, m *Manager, req AssetRemoveRequest) (*Ass
 }
 
 // executeAssetActions plans/writes the transaction for prepared actions.
-func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Service, env *assetEnv, actions []*assetAction, op, cmd string, dry, offline, noReload, force bool) (*AssetResult, error) {
+func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Service, env *assetEnv, actions []*assetAction, op, cmd string, dry, offline, noReload, force bool, join *freshAssetJoin) (*AssetResult, error) {
 	res := &AssetResult{
 		SchemaVersion: 1, Engine: env.engine, Action: cmd, DryRun: dry,
 		Host: env.host, Assets: []AssetActionView{},
@@ -1209,9 +1595,19 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		cleanupAssetRoots(uniqueStrings(append([]string(nil), oldCreatedRoots...)))
 	}
 	rollbackStage := func(cause error) error {
+		if join != nil {
+			svc.IDs = newDefaultResolver(m.Paths)
+			if _, rerr := rollbackJournal(ctx, svc, m.Paths, join.journal); rerr != nil {
+				return operationalf("asset %s failed (%v); rollback failed (%v); journal kept at %s for recovery", cmd, cause, rerr, m.Paths.PluginJournal())
+			}
+			join.rolledBack = true
+		}
 		cleanupStaging()
 		cleanupCreatedRoots()
 		return cause
+	}
+	if join != nil {
+		join.taken = true
 	}
 	// Stage every install/update artifact before writing the journal.
 	for _, a := range mutating {
@@ -1349,6 +1745,7 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 					URL: a.artifact.URL, SHA256: strings.ToLower(a.artifact.SHA256),
 					Size: a.artifact.Size, Format: a.artifact.Format,
 					HostRequirements: a.artifact.HostRequirements,
+					Layout:           normalizeArtifactLayoutPin(a.artifact.Layout),
 				},
 				Binding: AssetBindingRecord{
 					Root: a.kind.Binding.Root, RuntimeKey: a.kind.Binding.RuntimeKey,
@@ -1429,23 +1826,50 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		targetDirs = append(targetDirs, a.target)
 	}
 	now := NowStamp(m.Now)
-	j := &PluginJournal{
-		SchemaVersion: PluginJournalSchemaVersion, ID: txn, Op: op, State: JournalStateStaged,
-		CreatedAt: now, UpdatedAt: now, Engine: env.engine,
-		AssetTxn: true, AssetOp: op,
-		OldAssetLedger: oldLedger, NewAssetLedger: cloneAssetLedger(newLedger, env.engine),
-		AssetStagingDirs: append([]string(nil), stagingDirs...),
-		AssetTargetDirs:  targetDirs, AssetBackupDirs: backupDirs,
-		AssetRootDirs: uniqueStrings(append([]string(nil), rootDirs...)),
-		AssetMoves:    moves,
+	var j *PluginJournal
+	if join != nil {
+		j = join.journal
+		j.AssetTxn = true
+		j.AssetOp = op
+		j.AssetPending = false
+		j.OldAssetLedger = oldLedger
+		j.NewAssetLedger = cloneAssetLedger(newLedger, env.engine)
+		j.AssetStagingDirs = append([]string(nil), stagingDirs...)
+		j.AssetTargetDirs = targetDirs
+		j.AssetBackupDirs = backupDirs
+		j.AssetRootDirs = uniqueStrings(append([]string(nil), rootDirs...))
+		j.AssetMoves = moves
+		j.State = JournalStateStaged
+		j.UpdatedAt = now
+	} else {
+		j = &PluginJournal{
+			SchemaVersion: PluginJournalSchemaVersion, ID: txn, Op: op, State: JournalStateStaged,
+			CreatedAt: now, UpdatedAt: now, Engine: env.engine,
+			AssetTxn: true, AssetOp: op,
+			OldAssetLedger: oldLedger, NewAssetLedger: cloneAssetLedger(newLedger, env.engine),
+			AssetStagingDirs: append([]string(nil), stagingDirs...),
+			AssetTargetDirs:  targetDirs, AssetBackupDirs: backupDirs,
+			AssetRootDirs: uniqueStrings(append([]string(nil), rootDirs...)),
+			AssetMoves:    moves,
+		}
 	}
 	if configFile != nil {
-		j.ConfigPath = configFile.ResolvedPath
-		j.ConfigExisted = configFile.Existed
-		j.ConfigBefore = append([]byte(nil), configFile.Before...)
+		if join != nil && j.ConfigPath != "" && filepath.Clean(j.ConfigPath) != filepath.Clean(configFile.ResolvedPath) {
+			return nil, rollbackStage(operationalf("fresh install config %s cannot share transaction with asset config %s", j.ConfigPath, configFile.ResolvedPath))
+		}
+		if join != nil && j.ConfigPath != "" {
+			// Preserve the earlier plugin-stage config as an accepted
+			// intermediate state for crash recovery checks.
+			j.ConfigIntermediate = append([]byte(nil), j.ConfigAfter...)
+			j.ConfigIntermediateExisted = j.ConfigAfterExisted
+		} else {
+			j.ConfigPath = configFile.ResolvedPath
+			j.ConfigExisted = configFile.Existed
+			j.ConfigBefore = append([]byte(nil), configFile.Before...)
+			j.ConfigModeBefore = uint32(configFile.Mode & 0o777)
+		}
 		j.ConfigAfter = append([]byte(nil), configFile.After...)
 		j.ConfigAfterExisted = configFile.AfterExists && !configFile.Delete
-		j.ConfigModeBefore = uint32(configFile.Mode & 0o777)
 	}
 	if err := writePluginJournal(m.Paths, j); err != nil {
 		return nil, rollbackStage(err)
@@ -1460,6 +1884,9 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 			return operationalf("asset %s failed (%v); rollback failed (%v); journal kept at %s for recovery", cmd, cause, rerr, m.Paths.PluginJournal())
 		}
 		journalActive = false
+		if join != nil {
+			join.rolledBack = true
+		}
 		cleanupCreatedRoots()
 		return cause
 	}
@@ -1501,6 +1928,9 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		if err := failpoint.Hit("pluginmgr.after-trash"); err != nil {
 			return nil, compensate(err)
 		}
+	}
+	if err := failpoint.Hit("pluginmgr.after-asset-move"); err != nil {
+		return nil, compensate(err)
 	}
 	j.State = JournalStateActivating
 	j.UpdatedAt = NowStamp(m.Now)
@@ -1545,6 +1975,9 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 				j.ConfigAfterExisted = exists
 			}
 		}
+		if err := failpoint.Hit("pluginmgr.after-asset-config"); err != nil {
+			return nil, compensate(err)
+		}
 		if err := failpoint.Hit("pluginmgr.after-config"); err != nil {
 			return nil, compensate(err)
 		}
@@ -1575,6 +2008,9 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		return nil, compensate(err)
 	}
 	journalActive = false
+	if join != nil {
+		join.committed = true
+	}
 	_ = failpoint.Hit("pluginmgr.finalized")
 
 	// Update result views/seeds to post-commit state.
@@ -1633,7 +2069,11 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		res.Message = "removed asset selection"
 	}
 	if len(configPathList) > 0 {
-		res.Reload = m.reloadIfNeeded(ctx, noReload, ReloadReasons{ConfigPaths: uniqueStrings(configPathList)})
+		if join != nil {
+			join.assetConfigPaths = uniqueStrings(configPathList)
+		} else {
+			res.Reload = m.reloadIfNeeded(ctx, noReload, ReloadReasons{ConfigPaths: uniqueStrings(configPathList)})
+		}
 	}
 	_ = force
 	return res, nil
@@ -1709,31 +2149,11 @@ type assetPurgePlan struct {
 }
 
 type assetPurgeItem struct {
-	entry  *AssetLedgerEntry
-	exists bool
-	remove bool
-	keep   bool
-}
-
-func seedPointsInto(entry *AssetLedgerEntry, target string) bool {
-	if entry == nil || target == "" {
-		return false
-	}
-	cleanTarget := filepath.Clean(target)
-	prefix := cleanTarget + string(os.PathSeparator)
-	matchesValue := func(s string) bool {
-		if strings.TrimSpace(s) == "" {
-			return false
-		}
-		vp := filepath.Clean(s)
-		return vp == cleanTarget || strings.HasPrefix(vp, prefix)
-	}
-	for _, s := range entry.Seeded {
-		if sv, ok := s.Value.(string); ok && matchesValue(sv) {
-			return true
-		}
-	}
-	return false
+	entry    *AssetLedgerEntry
+	exists   bool
+	remove   bool
+	keep     bool
+	warnings []string
 }
 
 // AssetPurgeFilter limits a purge to explicit ids and/or a kind. Empty means
@@ -1743,7 +2163,62 @@ type AssetPurgeFilter struct {
 	Kind string
 }
 
-func planAssetPurge(al *AssetLedger, engine string, force bool, filter AssetPurgeFilter) (*assetPurgePlan, error) {
+// buildPurgeAssetEnv loads the manifest, binding config and host context needed
+// by purge guards to reuse the same seed and last-provider checks as explicit
+// asset removal. A missing active manifest degrades to ledger-only seed checks
+// so removing a partially broken plugin remains possible.
+func buildPurgeAssetEnv(ctx context.Context, m *Manager, engine string, al *AssetLedger) (*assetEnv, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	env := &assetEnv{m: m, engine: engine, assetLedger: al}
+	if readableFile(m.Root) {
+		st, err := LoadRootState(ctx, m.Root)
+		if err != nil {
+			return nil, err
+		}
+		env.rootState = st
+	}
+	env.configPath = configPathFor(m, env.rootState, engine)
+	data, exists, err := readFileIfExists(env.configPath)
+	if err != nil {
+		return nil, err
+	}
+	env.cfgExists = exists
+	env.cfgData = data
+	ledger, ok, lerr := LoadLedger(m.Paths, engine)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if ok && ledger != nil && ledger.Active != "" {
+		activeDir := versionDir(m, engine, ledger.Active)
+		manifestPath := filepath.Join(activeDir, enginehost.PluginManifestFilename)
+		mdata, ferr := os.ReadFile(manifestPath)
+		if ferr != nil && !errors.Is(ferr, os.ErrNotExist) {
+			return nil, wrapErr(configedit.ExitOperational, "purge", ferr, "read installed manifest %s", manifestPath)
+		}
+		if ferr == nil {
+			manifest, perr := ParseManifest(mdata)
+			if perr != nil {
+				return nil, perr
+			}
+			template, terr := readInstalledTemplate(activeDir, manifest)
+			if terr != nil {
+				return nil, wrapErr(configedit.ExitOperational, "purge", terr, "read installed config template for %s", engine)
+			}
+			env.manifest = manifest
+			env.pluginVersion = manifest.PluginVersion
+			env.template = template
+		}
+	}
+	if !env.cfgExists {
+		env.cfgData = env.template
+	}
+	env.cfgDoc = decodeConfigMap(env.cfgData)
+	return env, nil
+}
+
+func planAssetPurge(env *assetEnv, al *AssetLedger, engine string, force bool, filter AssetPurgeFilter) (*assetPurgePlan, error) {
 	plan := &assetPurgePlan{}
 	if al == nil || len(al.Assets) == 0 {
 		return plan, nil
@@ -1763,6 +2238,7 @@ func planAssetPurge(al *AssetLedger, engine string, force bool, filter AssetPurg
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var conflicts []string
 	for _, id := range ids {
 		e := al.Assets[id]
 		if e == nil {
@@ -1796,14 +2272,64 @@ func planAssetPurge(al *AssetLedger, engine string, force bool, filter AssetPurg
 		if st.Exists && !st.Valid && !force {
 			return nil, conflictf("asset %s was modified (%s); use --force to purge", id, st.Reason)
 		}
-		if seedPointsInto(e, e.Path) {
-			msg := fmt.Sprintf("seeded runtime key still points into %s; runtime config was not changed", e.Path)
-			plan.warnings = append(plan.warnings, msg)
-			if !force {
-				return nil, conflictf("%s; use --force to purge the asset without touching runtime config", msg)
+		var kind ManifestAssetKind
+		if env != nil && env.manifest != nil && env.manifest.Assets != nil {
+			kind = env.manifest.Assets.Kinds[e.Kind]
+		}
+		var itemWarnings []string
+		if env != nil {
+			seedWarnings, seedConflict := env.removeSeedWarnings(id, e, kind, e.Path, true)
+			if len(seedWarnings) > 0 {
+				itemWarnings = append(itemWarnings, seedWarnings...)
+				plan.warnings = append(plan.warnings, seedWarnings...)
+				if seedConflict {
+					conflicts = append(conflicts, seedWarnings...)
+				}
 			}
 		}
-		plan.items = append(plan.items, assetPurgeItem{entry: e, exists: st.Exists, remove: true})
+		plan.items = append(plan.items, assetPurgeItem{entry: e, exists: st.Exists, remove: true, warnings: itemWarnings})
+	}
+	if env != nil {
+		removeSet := map[string]bool{}
+		for _, it := range plan.items {
+			if it.remove && it.entry != nil {
+				removeSet[it.entry.ID] = true
+			}
+		}
+		if len(removeSet) > 0 {
+			lastWarnings, lerr := env.lastCatalogProviderWarnings(removeSet)
+			if lerr != nil {
+				return nil, lerr
+			}
+			for _, w := range lastWarnings {
+				attached := false
+				for i := range plan.items {
+					it := &plan.items[i]
+					if !it.remove || it.entry == nil {
+						continue
+					}
+					if strings.Contains(w, "removing asset "+it.entry.ID+" ") {
+						it.warnings = append(it.warnings, w)
+						attached = true
+						break
+					}
+				}
+				if !attached {
+					for i := range plan.items {
+						if plan.items[i].remove {
+							plan.items[i].warnings = append(plan.items[i].warnings, w)
+							break
+						}
+					}
+				}
+			}
+			plan.warnings = append(plan.warnings, lastWarnings...)
+			conflicts = append(conflicts, lastWarnings...)
+		}
+	}
+	plan.warnings = uniqueStrings(plan.warnings)
+	if len(conflicts) > 0 && !force {
+		return nil, conflictf("%s; use --force to purge the asset without touching runtime config", strings.Join(uniqueStrings(conflicts), "; "))
 	}
 	return plan, nil
 }
@@ -1888,7 +2414,11 @@ func PurgeAssetTreesFiltered(ctx context.Context, m *Manager, engine string, for
 		res.Message = "no managed assets to purge"
 		return res, nil
 	}
-	plan, err := planAssetPurge(al, engine, force, filter)
+	purgeEnv, eerr := buildPurgeAssetEnv(ctx, m, engine, al)
+	if eerr != nil {
+		return nil, eerr
+	}
+	plan, err := planAssetPurge(purgeEnv, al, engine, force, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -1920,6 +2450,7 @@ func PurgeAssetTreesFiltered(ctx context.Context, m *Manager, engine string, for
 			InstallOptions: cloneAnyMap(it.entry.InstallOptions), State: AssetStateInstalled,
 			Installed: true, Message: msg,
 		}
+		view.Warnings = append(view.Warnings, it.warnings...)
 		res.Assets = append(res.Assets, AssetActionView{AssetView: view, Action: action})
 	}
 	if dryRun {

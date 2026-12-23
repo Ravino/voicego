@@ -28,8 +28,16 @@ func genericSchema() *enginehost.PluginConfigSchema {
 			{Key: "voice", Type: "string"},
 			{Key: "custom_model", Type: "string"},
 			{Key: "custom_enabled", Type: "boolean"},
+			{Key: "data_path", Type: "string"},
 		},
 	}
+}
+
+func genericRuntime() *ManifestRuntime {
+	return &ManifestRuntime{Requirements: []Requirement{{
+		ID: "voices", Kind: "data_dir", ConfigKey: "data_path",
+		ProvidedBy: []string{"system", "user", "catalog"},
+	}}}
 }
 
 func genericAssetsManifest() *ManifestAssets {
@@ -41,7 +49,7 @@ func genericAssetsManifest() *ManifestAssets {
 				Class:   AssetClassData,
 				Display: ManifestAssetDisplay{Singular: "voice", Plural: "voices"},
 				Binding: ManifestAssetBinding{
-					Requirement: "voices", RuntimeKey: "custom_model",
+					Requirement: "voices", RuntimeKey: "data_path",
 					Root: BindingRootData, PathPolicy: PathPolicyComp,
 				},
 				Layout: ManifestAssetLayout{Validator: "generic_tree"},
@@ -116,7 +124,7 @@ func newGenericAssetWorld(t *testing.T, pluginVersion, assetID, assetVersion str
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: pluginVersion, Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	archive := filepath.Join(e.parent, "assets", assetID+"-"+assetVersion+".tar.gz")
 	writeTarGzFixture(t, archive, []tarFixtureFile{
@@ -142,7 +150,7 @@ func TestSchema2ManifestValidationRules(t *testing.T) {
 	valid := func() *Manifest {
 		return &Manifest{
 			SchemaVersion: ManifestSchemaVersion, Engine: "custom", PluginVersion: "1.0.0",
-			RuntimeConfig: genericSchema(), Assets: genericAssetsManifest(),
+			RuntimeConfig: genericSchema(), Runtime: genericRuntime(), Assets: genericAssetsManifest(),
 		}
 	}
 	cases := []struct {
@@ -220,6 +228,7 @@ func TestSchema2ManifestValidationRules(t *testing.T) {
 	v1 := valid()
 	v1.SchemaVersion = ManifestSchemaVersionV1
 	v1.RuntimeConfig = nil
+	v1.Runtime = nil
 	if err := validateManifestTestManifest(v1); err == nil || !strings.Contains(err.Error(), "cannot declare runtime_config or assets") {
 		t.Fatalf("schema1 assets error = %v", err)
 	}
@@ -310,8 +319,11 @@ func TestAssetGenericInstallSeedsAndOwnership(t *testing.T) {
 		t.Fatalf("asset ledger = %+v, %v", ledger, err)
 	}
 	seeded := ledger.Assets["voice-small"].Seeded
-	if len(seeded) != 2 {
+	if len(seeded) != 3 {
 		t.Fatalf("ledger seeded = %+v", seeded)
+	}
+	if seeded[2].RuntimeKey != "data_path" || seeded[2].Value != filepath.Join(e.paths.EngineDataDir("custom")) {
+		t.Fatalf("binding seed = %+v", seeded[2])
 	}
 	// The installed tree exists under engine data, with marker and ledger path.
 	entry := ledger.Assets["voice-small"]
@@ -348,8 +360,9 @@ func TestAssetGenericInstallSeedsAndOwnership(t *testing.T) {
 		t.Fatalf("install option not updated: %v", got)
 	}
 	reinstalledSeeded := ledger.Assets["voice-small"].Seeded
-	if len(reinstalledSeeded) != 2 || reinstalledSeeded[0].RuntimeKey != "custom_model" || reinstalledSeeded[0].Value != "large" ||
-		reinstalledSeeded[1].RuntimeKey != "custom_enabled" || reinstalledSeeded[1].Value != true {
+	if len(reinstalledSeeded) != 3 || reinstalledSeeded[0].RuntimeKey != "custom_model" || reinstalledSeeded[0].Value != "large" ||
+		reinstalledSeeded[1].RuntimeKey != "custom_enabled" || reinstalledSeeded[1].Value != true ||
+		reinstalledSeeded[2].RuntimeKey != "data_path" || reinstalledSeeded[2].Value != filepath.Join(e.paths.EngineDataDir("custom")) {
 		t.Fatalf("reinstall must preserve original seed provenance without reapplying, ledger seeded = %+v", reinstalledSeeded)
 	}
 }
@@ -363,7 +376,7 @@ func TestAssetGenericExistingConfigIsByteIdentical(t *testing.T) {
 		t.Fatalf("install engine: %v", err)
 	}
 	cfgPath := e.paths.EngineConfigPath("custom")
-	userConfig := []byte("# user-owned runtime config\nvoice = \"en\"\ncustom_model = \"user-choice\"\n")
+	userConfig := []byte("# user-owned runtime config\nvoice = \"en\"\ncustom_model = \"user-choice\"\ndata_path = \"" + e.paths.EngineDataDir("custom") + "\"\n")
 	writeTestFile(t, cfgPath, userConfig, 0o600)
 
 	res, err := InstallAssets(ctx, mgr, AssetInstallRequest{
@@ -373,6 +386,15 @@ func TestAssetGenericExistingConfigIsByteIdentical(t *testing.T) {
 	requireNoError(t, err, "install asset over existing config")
 	if len(res.Assets[0].SeedsSkipped) == 0 && len(res.SeedsSkipped) == 0 {
 		t.Fatalf("expected skipped seed report, got %+v", res)
+	}
+	skippedByKey := map[string]AssetSeedView{}
+	for _, seed := range append(append([]AssetSeedView{}, res.Assets[0].SeedsSkipped...), res.SeedsSkipped...) {
+		skippedByKey[seed.RuntimeKey] = seed
+	}
+	for _, key := range []string{"custom_model", "data_path"} {
+		if seed, ok := skippedByKey[key]; !ok || seed.Reason != "key_present" {
+			t.Fatalf("existing config seed %s skipped = %+v, want reason key_present", key, seed)
+		}
 	}
 	got, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -394,8 +416,8 @@ func TestAssetGenericExistingConfigIsByteIdentical(t *testing.T) {
 	requireNoError(t, err, "update assets")
 	_, err = VerifyAssets(ctx, mgr, AssetVerifyRequest{Engine: "custom"})
 	requireNoError(t, err, "verify assets")
-	_, err = RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}})
-	requireNoError(t, err, "remove asset")
+	_, err = RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-small"}, Force: true})
+	requireNoError(t, err, "force remove asset")
 	got, err = os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatalf("read config after remove: %v", err)
@@ -409,7 +431,7 @@ func TestAssetGenericHostSelectionLifecycle(t *testing.T) {
 	e := newTestEnv(t)
 	bundle, _ := e.bundle(bundleSpec{
 		Engine: "custom", Version: "1.0.0", Sign: true,
-		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(),
+		Template: "voice = \"en\"\n", Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: genericRuntime(),
 	})
 	archive := filepath.Join(e.parent, "assets", "voice-host.tar.gz")
 	writeTarGzFixture(t, archive, []tarFixtureFile{{Name: "model.bin", Data: []byte("host-model"), Mode: 0o644}})
@@ -473,7 +495,7 @@ func TestAssetGenericHostSelectionLifecycle(t *testing.T) {
 	badHost := genericTestHost()
 	badHost.GLIBCXXMax = ""
 	badMgr := catalogMgr(e, index, func(o *Options) { o.Host = badHost })
-	if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-host"}}); err != nil {
+	if _, err := RemoveAssets(ctx, mgr, AssetRemoveRequest{Engine: "custom", Assets: []string{"voice-host"}, Force: true}); err != nil {
 		t.Fatalf("remove asset: %v", err)
 	}
 	if _, err := InstallAssets(ctx, badMgr, AssetInstallRequest{
@@ -534,7 +556,7 @@ func TestPluginRemovePurgePreservesSchema2RuntimeConfig(t *testing.T) {
 			t.Fatalf("install engine: %v", err)
 		}
 		cfgPath := e.paths.EngineConfigPath("custom")
-		userConfig := []byte("# user-owned runtime config\nvoice = \"en\"\ncustom_model = \"user-choice\"\n")
+		userConfig := []byte("# user-owned runtime config\nvoice = \"en\"\ncustom_model = \"user-choice\"\ndata_path = \"" + e.paths.EngineDataDir("custom") + "\"\n")
 		writeTestFile(t, cfgPath, userConfig, 0o600)
 		if _, err := InstallAssets(ctx, mgr, AssetInstallRequest{
 			Engine: "custom", Assets: []string{"voice-small"},
@@ -543,7 +565,7 @@ func TestPluginRemovePurgePreservesSchema2RuntimeConfig(t *testing.T) {
 		}
 		assetPath := filepath.Join(e.paths.EngineDataDir("custom"), "voice-small")
 
-		preview, err := mgr.Remove(ctx, RemoveRequest{Name: "custom", Purge: true, DryRun: true})
+		preview, err := mgr.Remove(ctx, RemoveRequest{Name: "custom", Purge: true, Force: true, DryRun: true})
 		requireNoError(t, err, "dry-run remove purge")
 		if preview.Plan == nil || preview.Plan.RemoveConfig {
 			t.Fatalf("dry-run purge plan = %+v", preview.Plan)

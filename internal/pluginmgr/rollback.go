@@ -157,7 +157,11 @@ func (m *Manager) Rollback(ctx context.Context, req RollbackRequest) (*Operation
 			return nil
 		}
 
-		reqReport, rerr := PreflightRequirements(prevManifest, prevDir, effective, m.Getenv)
+		providers, perr := installedCatalogProvidersFromState(m, engine, prevManifest, effective)
+		if perr != nil {
+			return perr
+		}
+		reqReport, rerr := PreflightRequirementsWithOptions(prevManifest, prevDir, effective, m.Getenv, PreflightOptions{CatalogProviders: providers})
 		if reqReport != nil && (len(reqReport.Requirements) > 0 || len(reqReport.Missing) > 0) {
 			res.Requirements = reqReport
 			res.Warnings = append(res.Warnings, requirementWarnings(reqReport)...)

@@ -411,9 +411,13 @@ For the complete operator and publisher reference see
   are rejected in both descriptors and options. Malformed JSON, trailing data
   and other schema versions are rejected; the manifest and signature are
   bounded at 1 MiB and 256 KiB, and contained metadata/template reads are
-  capped at 1 MiB without following symlinks. The piper catalog builder emits
-  schema-2 manifests today; legacy `build_bundle.py` and
-  `install-linux.sh` scripts still produce/expect schema-1 bundles.
+  capped at 1 MiB without following symlinks. The catalog builder
+  (`scripts/build_plugin_catalog.py`) emits schema-2 manifests for `piper`,
+  `rhvoice` and classic `espeak` (with catalog data assets supplied by
+  `--data-manifest`) and a schema-1 manifest for `newfon`;
+  `scripts/build_espeak_plugin_bundle.py` emits schema-2 classic espeak
+  bundles. Legacy per-engine `build_bundle.py` and `install-linux.sh` scripts
+  still produce/expect schema-1 bundles.
 - **Requirements, host compatibility and licenses.**
   `runtime.requirements` entries (`id`, `kind` = `library`/`data_dir`/
   `model_dir`, and `voice_data` in schema 2; `provided_by` =
@@ -456,17 +460,20 @@ For the complete operator and publisher reference see
   symlink; `plugin.json` and the plugin ledger
   `$XDG_STATE_HOME/voicego/plugins/<engine>.json` live under the XDG data/state
   dirs, together with transaction journals, backups and `mutation.lock`.
-  Schema-2 assets install under the requirement's bound root at the catalog
-  `install_path` with a `.voicego-asset.json` marker and a per-engine asset
-  ledger `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1, mode
-  `0600`); states include `available`, `cached`, `staged`, `installed`,
-  `modified`, `missing`, `unmanaged`, `conflict` and `rolled_back`. Asset
-  selection and `--install-option` apply only at install/asset time; runtime
-  parameters stay in the engine TOML, `voicego ctl` and SSIP. `voicego plugin`
-  refuses to run as root; `--file` legacy `manifest.json` bundles are not
-  accepted. The standalone `voicego plugin model` commands are removed;
-  piper models are assets managed by `voicego plugin asset
-  list|install|update|remove|verify <engine>`.
+  Schema-2 assets install under their bound root (`requirement` root such as
+  piper's `models_path`, or `engine_data` = `$XDG_DATA_HOME/voicego/engines/
+  <engine>/data` for RHVoice/espeak) at the catalog `install_path` with a
+  `.voicego-asset.json` marker and a per-engine asset ledger
+  `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1, mode `0600`),
+  which pins the chosen artifact's layout and is re-verified later; states
+  include `available`, `cached`, `staged`, `installed`, `modified`, `missing`,
+  `unmanaged`, `conflict` and `rolled_back`. Asset selection and
+  `--install-option` apply only at install/asset time; runtime parameters stay
+  in the engine TOML, `voicego ctl` and SSIP. `voicego plugin` refuses to run
+  as root; `--file` legacy `manifest.json` bundles are not accepted. The
+  standalone `voicego plugin model` commands are removed; plugin data assets
+  (piper models, RHVoice language/voice data, classic eSpeak data) are managed
+  by `voicego plugin asset list|install|update|remove|verify <engine>`.
 - **Managed drop-in and seeded config.** Install writes one enabled stanza to
   `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` and seeds
   `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` from
@@ -475,22 +482,32 @@ For the complete operator and publisher reference see
   Schema-2 asset seeds are also one-time configedit events: they write only
   keys declared by `runtime_config` and absent from the config, and never
   overwrite user values. Asset remove/purge warns and requires `--force` when
-  a seeded value still references the removed tree. Modified drop-ins/configs
-  conflict with `update`/`remove`/`rollback` unless forced; `remove` keeps
-  config by default and `--purge` deletes unchanged config (non-interactive
-  purge requires `--yes`/`--force`); `rollback` swaps to the previous version
-  after hash, schema and conformance checks.
+  a seeded value still references the removed tree or the asset is the last
+  healthy catalog provider for a requirement; runtime config is never edited.
+  Modified drop-ins/configs conflict with `update`/`remove`/`rollback` unless
+  forced. `remove` keeps config by default; `--purge` removes plugin state and
+  managed assets but keeps the runtime config (with a warning) for schema-2
+  plugins and any plugin with an asset ledger. Only legacy asset-less schema-1
+  plugins retain the old `--purge` deletion of an unchanged config (modified
+  legacy config needs `--force`); non-interactive purge requires
+  `--yes`/`--force`. `rollback` swaps to the previous version after hash,
+  schema and conformance checks.
 - **Conformance on install.** Install/update/rollback validate the config
   against `runtime_config` (schema 2) or `config_schema` (schema 1) (exit 3),
-  preflight requirements (exit 4), and run `enginetest.CheckBinaryContext`
-  (default 60 s) against the staged binary; asset installs additionally
-  preflight host requirements and the bound root and validate the staged tree
-  with the kind's layout validator. `--no-check` skips only the conformance
-  run. `voicego-plugin check <binary>
-  [--config PATH] [--json]` runs the same black-box suite for authors, exiting
-  `0` ok, `1` check failure, `2` usage error; `--json` emits
+  preflight requirements (exit 4; installed healthy catalog assets satisfy
+  `catalog`-provided requirements), and run
+  `enginetest.CheckBinaryContext` (default 60 s) against the staged binary;
+  asset installs additionally preflight host requirements and the bound root
+  (a staged asset inside the root satisfies a `catalog`-provided requirement)
+  and validate the staged tree with the kind's layout validator, recording the
+  artifact/layout pin. `asset verify` re-checks that pin and manifest
+  kind/binding. `--no-check` skips only the conformance run. `voicego-plugin
+  check <binary> [--config PATH] [--json]` runs the same black-box suite for
+  authors, exiting `0` ok, `1` check failure, `2` usage error; `--json` emits
   `{ok, binary, config, errors}`. Auto-reload after a plugin mutation targets
-  a verified running daemon via direct `SIGHUP` unless `--no-reload`.
+  a verified running daemon via direct `SIGHUP` unless `--no-reload`; a fresh
+  plugin+asset install completes both in one journaled transaction and reloads
+  once.
 - **Release artifacts and sinks.** Packages stage `/usr/bin/voicego` and
   `/usr/bin/voicego-plugin` (tarball: `$PREFIX/bin/`), ship the plugin docs and
   `examples/` under `/usr/share/doc/voicego/`, and attach the deterministic

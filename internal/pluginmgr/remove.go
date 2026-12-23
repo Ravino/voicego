@@ -226,7 +226,11 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 		var purgePlan *assetPurgePlan
 		purgeHasRemovals := false
 		if req.Purge && !req.NoAssets && assetLedger != nil && len(assetLedger.Assets) > 0 {
-			purgePlan, aerr = planAssetPurge(assetLedger, engine, req.Force, purgeFilter)
+			purgeEnv, perr := buildPurgeAssetEnv(ctx, m, engine, assetLedger)
+			if perr != nil {
+				return perr
+			}
+			purgePlan, aerr = planAssetPurge(purgeEnv, assetLedger, engine, req.Force, purgeFilter)
 			if aerr != nil {
 				return aerr
 			}

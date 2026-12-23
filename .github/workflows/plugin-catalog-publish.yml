@@ -1,0 +1,2504 @@
+# voicego plugin catalog publish — GitHub Actions (ADR-0019 Phase 4).
+#
+# Status: authored and YAML/shell validated only; never executed on
+# GitHub-hosted runners yet. The workflow deliberately has no pull_request /
+# push / fork trigger: only workflow_dispatch on the canonical repository and
+# on the default branch or a tag. Publishing additionally requires manual
+# approval through the `plugin-catalog` GitHub environment; configure required
+# reviewers there and store VOICEGO_PLUGIN_SIGNING_KEY_PEM as an environment
+# secret (never in the repository or logs).
+#
+# The workflow is split so the build job has no secrets and read-only
+# contents permission. Both jobs validate the upstream lock and independently
+# download the lock-pinned upstream data inputs, verify their SHA-256/size, and
+# build the deterministic RHVoice and classic eSpeak data assets with
+# scripts/build_rhvoice_data_assets.py and scripts/build_espeak_data_asset.py.
+# Missing, unpinned or ambiguous inputs fail closed; no upstream digest is
+# invented in the workflow. The build job runs the full quality gate, rebuilds
+# all engine bundles and an unsigned schema-2 catalog with explicit
+# --data-manifest arguments, and uploads those inputs and data assets as an
+# artifact. The sign-publish job runs in the protected environment, reproduces
+# the data assets and unsigned catalog byte-for-byte before signing, signs
+# with a 0600 temporary key outside the workspace that is shredded by a trap,
+# verifies the signed catalog with the built voicego CLI and public trust key.
+# A secret-free preflight checks local layout/checksums, requires the existing
+# non-draft fixed `plugin-catalog` release, and refuses any differing immutable
+# release asset. The protected publish step then runs the builder contract
+# `build_plugin_catalog.py --data-manifest ... --force --signing-key PATH
+# --publish` from an isolated temporary key; the builder uploads new versioned
+# archives/sidecars without --clobber, skips identical immutable assets, and
+# replaces only verified plugin-index-v2.json(.sig) with --clobber. Because
+# the current builder does not include SHA256SUMS in its publish asset list,
+# the workflow separately uploads the already-verified SHA256SUMS pointer
+# (with --clobber only if it already exists and differs), then a secret-free
+# post-verification step re-checks every published digest and the frozen
+# schema-1 fingerprints. Existing versioned archives and sidecars are never
+# overwritten. The frozen schema-1 plugin-index.json(.sig) assets for shipped
+# 2.7.x clients are never built, passed to the publisher, or touched.
+#
+# TODO(ADR-0019 Phase 3): the baseline container / smoke matrix is not
+# implemented yet. This workflow uses ubuntu-24.04 as the current runner
+# placeholder; replace or extend it when the baseline image/matrix lands.
+name: plugin-catalog-publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize all publish runs; never cancel an in-progress sign/publish.
+  group: plugin-catalog-publish
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  GOTOOLCHAIN: local
+  GOMAXPROCS: "6"
+  # scripts/with_test_tmp.sh rejects TMPDIR >31 chars so test AF_UNIX sockets
+  # stay below sun_path limits. The checkout-local canonical form is
+  # `make gate TEST_TMP_ROOT=build/.rt`, but the hosted workspace prefix is
+  # too long; use /tmp/vg like ci.yml and release.yml.
+  TEST_TMP_ROOT: /tmp/vg
+  VOICEGO_TEST_TMP_ROOT: /tmp/vg
+  # Canonical repository variables shared with release.yml. Keep the key id
+  # and base64 public key names identical across release and catalog builds.
+  CATALOG_KEY_ID: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_ID || 'voicego-catalog-2026' }}
+  CATALOG_PUBLIC_KEY_B64: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_B64 || 'Nx/+D9fYbCJf9whKJ1+xv1q1eCc7awTq4cHGW/Z0q0c=' }}
+  CATALOG_URL_BASE: https://github.com/Ravino/voicego/releases/download/plugin-catalog/
+  CATALOG_RELEASE_TAG: plugin-catalog
+  CATALOG_RELEASE_REPO: Ravino/voicego
+
+jobs:
+  build:
+    name: gate / bundles / unsigned catalog
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate upstream lock
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin_upstreams.py validate \
+            --lock plugins/upstreams.lock.json
+
+      - name: Resolve and download pinned upstream data inputs
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import re
+          import shlex
+          import shutil
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          LOCK = Path("plugins/upstreams.lock.json")
+          OUT = Path("build/data-inputs")
+          MAX_BYTES = 1024 * 1024 * 1024
+          ARCHIVE_SUFFIXES = (
+              ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar",
+          )
+          ENGINES = {
+              "rhvoice": {
+                  "output_re": re.compile(
+                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
+                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+              },
+              "espeak": {
+                  "output_re": re.compile(
+                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+              },
+          }
+
+          def fail(message: str) -> None:
+              print(f"data input resolution failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def entry_matches(engine: str, entry: dict) -> bool:
+              entry_id = entry.get("id")
+              recipe = entry.get("build_recipe_id")
+              repo = entry.get("repo")
+              source_url = entry.get("source_url")
+              if engine == "rhvoice":
+                  return (
+                      (isinstance(entry_id, str) and entry_id.startswith("rhvoice-"))
+                      or (isinstance(recipe, str) and recipe.startswith("rhvoice-"))
+                      or (isinstance(repo, str) and "rhvoice" in repo.lower())
+                  )
+              # Classic eSpeak data only: never treat espeak-ng entries as inputs.
+              if isinstance(repo, str) and "espeak-ng" in repo.lower():
+                  return False
+              if isinstance(recipe, str) and recipe.startswith("espeak-ng"):
+                  return False
+              return (
+                  (
+                      isinstance(entry_id, str)
+                      and (
+                          entry_id.startswith("espeak-classic")
+                          or entry_id in {"espeak-data", "espeak-source"}
+                      )
+                  )
+                  or (isinstance(recipe, str) and recipe.startswith("espeak-classic"))
+                  or (isinstance(repo, str) and repo.lower() == "debian/espeak")
+                  or (
+                      isinstance(source_url, str)
+                      and "tracker.debian.org/pkg/espeak" in source_url
+                  )
+              )
+
+          def safe_name(url: str, where: str) -> str:
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  fail(f"{where}: url must be https")
+              raw = parsed.path.rsplit("/", 1)[-1]
+              name = urllib.parse.unquote(raw)
+              if (
+                  not name
+                  or "/" in name
+                  or "\\" in name
+                  or name in {".", ".."}
+                  or any(ord(c) < 32 or ord(c) == 127 for c in name)
+              ):
+                  fail(f"{where}: unsafe artifact file name {name!r}")
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
+                  fail(f"{where}: artifact file name uses unsafe characters: {name!r}")
+              return name
+
+          def is_output(engine: str, artifact: dict, name: str | None) -> bool:
+              names = {name} if isinstance(name, str) and name else set()
+              archive = artifact.get("archive")
+              if isinstance(archive, str) and archive:
+                  names.add(archive)
+              if any(ENGINES[engine]["output_re"].match(item) for item in names):
+                  return True
+              artifact_id = artifact.get("id")
+              if not isinstance(artifact_id, str):
+                  return False
+              if engine == "rhvoice":
+                  return artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-"))
+              return artifact_id == "espeak-data"
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def download(url: str, dest: Path, expected_sha: str, expected_size: int, label: str) -> None:
+              if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                  fail(f"{label}: lock entry must pin a lowercase 64-hex sha256")
+              if (
+                  isinstance(expected_size, bool)
+                  or not isinstance(expected_size, int)
+                  or expected_size <= 0
+                  or expected_size > MAX_BYTES
+              ):
+                  fail(f"{label}: lock entry must pin a positive size <= {MAX_BYTES} bytes")
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  fail(f"{label}: url must be https")
+              print(f"downloading {label} ({expected_size} bytes) from {url}", flush=True)
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "voicego-plugin-catalog-publish",
+                      "Accept": "application/octet-stream",
+                  },
+              )
+              digest = hashlib.sha256()
+              total = 0
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      final = urllib.parse.urlparse(response.geturl())
+                      if final.scheme != "https":
+                          fail(f"{label}: download redirected to non-https URL")
+                      if response.status != 200:
+                          fail(f"{label}: unexpected HTTP status {response.status}")
+                      with dest.open("wb") as out:
+                          while True:
+                              chunk = response.read(1 << 20)
+                              if not chunk:
+                                  break
+                              total += len(chunk)
+                              if total > expected_size or total > MAX_BYTES:
+                                  fail(f"{label}: download exceeds pinned size {expected_size}")
+                              digest.update(chunk)
+                              out.write(chunk)
+              except SystemExit:
+                  dest.unlink(missing_ok=True)
+                  raise
+              except Exception as exc:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: download failed: {exc}")
+              actual = digest.hexdigest()
+              if total != expected_size:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: size mismatch (pinned {expected_size}, got {total})")
+              if actual != expected_sha:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: sha256 mismatch (pinned {expected_sha}, got {actual})")
+              print(f"verified {label}: sha256={actual} size={total}", flush=True)
+
+          try:
+              lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"cannot read {LOCK}: {exc}")
+          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("entries"), list):
+              fail(f"{LOCK} has an unexpected schema")
+          entries = [entry for entry in lock_doc["entries"] if isinstance(entry, dict)]
+
+          if OUT.is_symlink() or (OUT.exists() and not OUT.is_dir()):
+              OUT.unlink()
+          elif OUT.exists():
+              shutil.rmtree(OUT)
+          OUT.mkdir(parents=True, exist_ok=True)
+
+          selection: dict[str, dict[str, str]] = {}
+          for engine in ENGINES:
+              matching = [entry for entry in entries if entry_matches(engine, entry)]
+              candidates: list[tuple[dict, dict, str, str]] = []
+              for entry in matching:
+                  artifacts = entry.get("expected_artifacts")
+                  if not isinstance(artifacts, list):
+                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
+                  for index, artifact in enumerate(artifacts):
+                      where = f"{entry.get('id')}.expected_artifacts[{index}]"
+                      if not isinstance(artifact, dict):
+                          fail(f"{where}: must be an object")
+                      archive = artifact.get("archive")
+                      name = archive if isinstance(archive, str) and archive else None
+                      url = artifact.get("url")
+                      if isinstance(url, str):
+                          url_name = safe_name(url, where)
+                          if name is not None and name != url_name:
+                              fail(
+                                  f"{where}: archive {name!r} does not match url "
+                                  f"file name {url_name!r}"
+                              )
+                          name = url_name
+                      if is_output(engine, artifact, name):
+                          continue
+                      if artifact.get("needs_pin") is True:
+                          continue
+                      if not isinstance(url, str):
+                          continue
+                      if name is None or not name.endswith(ARCHIVE_SUFFIXES):
+                          continue
+                      candidates.append((entry, artifact, name, where))
+              if not matching:
+                  fail(
+                      f"no lock entry for {engine} "
+                      "(expected rhvoice-* or classic espeak / debian/espeak entries)"
+                  )
+              if len(candidates) != 1:
+                  detail = ", ".join(
+                      f"{entry.get('id')}:{artifact.get('id')}={name}"
+                      for entry, artifact, name, _ in candidates
+                  ) or "none"
+                  fail(
+                      f"{engine} needs exactly one pinned upstream tar archive in "
+                      f"expected_artifacts (found {len(candidates)}: {detail}); "
+                      "pin one combined input archive with url, sha256 and size"
+                  )
+              entry, artifact, name, where = candidates[0]
+              sha = artifact.get("sha256")
+              size = artifact.get("size")
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  fail(f"{where}: lock entry must pin a lowercase 64-hex sha256")
+              if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                  fail(f"{where}: lock entry must pin a positive size")
+              source_url = entry.get("source_url")
+              if not isinstance(source_url, str) or urllib.parse.urlparse(source_url).scheme != "https":
+                  fail(f"lock entry {entry.get('id')!r}: source_url must be https")
+              revision = entry.get("commit") or entry.get("ref")
+              if (
+                  not isinstance(revision, str)
+                  or not revision
+                  or revision != revision.strip()
+                  or any(ord(c) < 32 or ord(c) == 127 for c in revision)
+              ):
+                  fail(f"lock entry {entry.get('id')!r}: missing valid ref/commit revision")
+              dest_dir = OUT / engine
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              dest = dest_dir / name
+              download(
+                  artifact["url"],
+                  dest,
+                  sha,
+                  size,
+                  f"{engine}:{entry.get('id')}:{artifact.get('id')}",
+              )
+              selection[engine] = {
+                  "input": str(dest.resolve()),
+                  "source_url": source_url,
+                  "source_revision": revision,
+                  "input_sha256": sha,
+                  "input_size": str(size),
+              }
+
+          selection_path = OUT / "selection.json"
+          selection_path.write_text(
+              json.dumps(selection, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          env_lines: list[str] = []
+          for engine in ("rhvoice", "espeak"):
+              prefix = engine.upper()
+              item = selection[engine]
+              env_lines.extend(
+                  [
+                      f"export {prefix}_DATA_INPUT={shlex.quote(item['input'])}",
+                      f"export {prefix}_SOURCE_URL={shlex.quote(item['source_url'])}",
+                      f"export {prefix}_SOURCE_REVISION={shlex.quote(item['source_revision'])}",
+                  ]
+              )
+          (OUT / "selection.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Build deterministic data assets
+        run: |
+          set -euo pipefail
+          . build/data-inputs/selection.env
+          rm -rf build/data-assets
+          mkdir -p build/data-assets/rhvoice build/data-assets/espeak
+          python3 -B scripts/build_rhvoice_data_assets.py \
+            --input "${RHVOICE_DATA_INPUT}" \
+            --source-url "${RHVOICE_SOURCE_URL}" \
+            --source-revision "${RHVOICE_SOURCE_REVISION}" \
+            --out-dir build/data-assets/rhvoice \
+            --manifest-out build/data-assets/rhvoice/rhvoice-data-manifest.json
+          python3 -B scripts/build_espeak_data_asset.py \
+            --input "${ESPEAK_DATA_INPUT}" \
+            --source-url "${ESPEAK_SOURCE_URL}" \
+            --source-revision "${ESPEAK_SOURCE_REVISION}" \
+            --out-dir build/data-assets/espeak \
+            --manifest-out build/data-assets/espeak/espeak-data-manifest.json
+          test -s build/data-assets/rhvoice/rhvoice-data-manifest.json
+          test -s build/data-assets/espeak/espeak-data-manifest.json
+
+      - name: Verify built data assets against manifests and lock pins
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import posixpath
+          import re
+          import stat
+          import sys
+          import urllib.parse
+          from pathlib import Path
+
+          DATA_ROOT = Path("build/data-assets")
+          LOCK = Path("plugins/upstreams.lock.json")
+          SPECS = {
+              "rhvoice": {
+                  "recipe": "rhvoice-data-build-v1",
+                  "manifest": "rhvoice-data-manifest.json",
+                  "required": "rhvoice-lang-ru",
+                  "pattern": re.compile(
+                      r"^(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)$"
+                  ),
+                  "output_re": re.compile(
+                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
+                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": True,
+              },
+              "espeak": {
+                  "recipe": "espeak-classic-data-build-v1",
+                  "manifest": "espeak-data-manifest.json",
+                  "required": "espeak-data",
+                  "pattern": re.compile(r"^espeak-data$"),
+                  "output_re": re.compile(
+                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+          }
+
+          def fail(message: str) -> None:
+              print(f"data asset verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def check_regular(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"{what} must be a regular non-symlink file: {path}")
+
+          def check_dir(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                  fail(f"{what} must be a real directory: {path}")
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          check_dir(DATA_ROOT, "data asset root")
+          built: dict[str, dict[str, dict]] = {}
+          for engine, spec in SPECS.items():
+              root = DATA_ROOT / engine
+              check_dir(root, f"{engine} data asset dir")
+              manifest_path = root / spec["manifest"]
+              check_regular(manifest_path, f"{engine} manifest")
+              try:
+                  doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  fail(f"invalid {engine} manifest {manifest_path}: {exc}")
+              if not isinstance(doc, dict):
+                  fail(f"{engine} manifest must be a JSON object")
+              if doc.get("schema_version") != 1:
+                  fail(f"{engine} manifest schema_version must be 1")
+              if doc.get("dry_run"):
+                  fail(f"{engine} manifest is a dry-run preview")
+              recipe = doc.get("recipe", doc.get("build_recipe"))
+              if recipe != spec["recipe"]:
+                  fail(f"{engine} manifest recipe {recipe!r} != {spec['recipe']!r}")
+              assets = doc.get("assets")
+              if not isinstance(assets, list) or not assets:
+                  fail(f"{engine} manifest assets must be a non-empty list")
+              engine_assets: dict[str, dict] = {}
+              expected_names = {spec["manifest"]}
+              for index, asset in enumerate(assets):
+                  where = f"{engine} manifest assets[{index}]"
+                  if not isinstance(asset, dict):
+                      fail(f"{where} must be an object")
+                  asset_id = asset.get("id")
+                  version = asset.get("asset_version")
+                  if not isinstance(asset_id, str) or not spec["pattern"].match(asset_id):
+                      fail(f"{where} has invalid id {asset_id!r}")
+                  if not isinstance(version, str) or not re.fullmatch(
+                      r"[0-9]+\.[0-9]+\.[0-9]+", version
+                  ):
+                      fail(f"{where} has invalid asset_version {version!r}")
+                  archive = asset.get("archive")
+                  expected_archive = f"{asset_id}-{version}.tar.gz"
+                  if archive != expected_archive:
+                      fail(f"{where} archive {archive!r} != {expected_archive!r}")
+                  sha = asset.get("sha256")
+                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                      fail(f"{where} has invalid sha256")
+                  size = asset.get("size")
+                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                      fail(f"{where} has invalid size")
+                  if asset_id in engine_assets:
+                      fail(f"{engine} manifest duplicates asset id {asset_id!r}")
+                  archive_path = root / archive
+                  check_regular(archive_path, f"{engine} data archive")
+                  actual_sha = sha256_file(archive_path)
+                  actual_size = archive_path.stat().st_size
+                  if actual_sha != sha or actual_size != size:
+                      fail(
+                          f"{engine} archive {archive} mismatch: manifest {sha}/{size}, "
+                          f"actual {actual_sha}/{actual_size}"
+                      )
+                  engine_assets[asset_id] = {
+                      "archive": archive,
+                      "sha256": sha,
+                      "size": size,
+                  }
+                  expected_names.add(archive)
+              if spec["required"] not in engine_assets:
+                  fail(f"{engine} manifest is missing required asset {spec['required']!r}")
+              if engine == "rhvoice":
+                  voices = [aid for aid in engine_assets if aid.startswith("rhvoice-voice-")]
+                  if not voices:
+                      fail("rhvoice manifest contains no rhvoice-voice-* asset")
+              if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
+                  fail("espeak manifest must contain only espeak-data")
+              actual_names = set()
+              for child in root.iterdir():
+                  check_regular(child, f"{engine} data dir entry")
+                  actual_names.add(child.name)
+              if actual_names != expected_names:
+                  fail(
+                      f"{engine} data dir contents {sorted(actual_names)} != expected "
+                      f"{sorted(expected_names)}"
+                  )
+              built[engine] = engine_assets
+
+          lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+          seen_outputs = {engine: set() for engine in SPECS}
+          for entry in lock_doc.get("entries", []):
+              if not isinstance(entry, dict):
+                  continue
+              artifacts = entry.get("expected_artifacts", []) or []
+              if not isinstance(artifacts, list):
+                  fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
+              for artifact in artifacts:
+                  if not isinstance(artifact, dict):
+                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts entry must be an object")
+                  artifact_id = artifact.get("id")
+                  archive = artifact.get("archive")
+                  url = artifact.get("url")
+                  url_base = None
+                  if isinstance(url, str):
+                      url_base = posixpath.basename(urllib.parse.urlparse(url).path)
+                      if not url_base:
+                          fail(f"lock artifact {artifact_id!r}: url has no file name")
+                  if isinstance(archive, str) and archive:
+                      if url_base is not None and url_base != archive:
+                          fail(
+                              f"lock artifact {artifact_id!r}: archive {archive!r} != "
+                              f"URL basename {url_base!r}"
+                          )
+                      base = archive
+                  else:
+                      base = url_base
+
+                  target_engine = None
+                  target_asset_id = None
+                  target_asset = None
+                  if isinstance(artifact_id, str):
+                      for engine in SPECS:
+                          if artifact_id in built[engine]:
+                              target_engine = engine
+                              target_asset_id = artifact_id
+                              target_asset = built[engine][artifact_id]
+                              break
+                  if target_engine is None and isinstance(base, str):
+                      for engine in SPECS:
+                          for candidate_id, asset in built[engine].items():
+                              if base == asset["archive"]:
+                                  target_engine = engine
+                                  target_asset_id = candidate_id
+                                  target_asset = asset
+                                  break
+                          if target_engine is not None:
+                              break
+
+                  output_like_engines: list[str] = []
+                  if target_engine is not None:
+                      output_like_engines = [target_engine]
+                  elif isinstance(base, str):
+                      for engine, spec in SPECS.items():
+                          output_like = bool(spec["output_re"].match(base))
+                          if engine == "rhvoice" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  ("rhvoice-lang-", "rhvoice-voice-")
+                              )
+                          if engine == "espeak" and artifact_id == "espeak-data":
+                              output_like = True
+                          if output_like:
+                              output_like_engines.append(engine)
+                  elif isinstance(artifact_id, str):
+                      if artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-")):
+                          output_like_engines.append("rhvoice")
+                      elif artifact_id == "espeak-data":
+                          output_like_engines.append("espeak")
+
+                  if target_engine is None:
+                      if output_like_engines:
+                          fail(
+                              f"lock entry {entry.get('id')!r} expects "
+                              f"{', '.join(output_like_engines)} output artifact "
+                              f"{artifact_id!r} ({base!r}) that was not built"
+                          )
+                      continue
+
+                  if base != target_asset["archive"]:
+                      fail(
+                          f"lock artifact {artifact_id!r} name {base!r} != built "
+                          f"archive {target_asset['archive']!r}"
+                      )
+                  needs_pin = artifact.get("needs_pin", False)
+                  if not isinstance(needs_pin, bool):
+                      fail(f"lock artifact {artifact_id!r}: needs_pin must be boolean")
+                  if needs_pin:
+                      if artifact.get("sha256") is not None or artifact.get("size") is not None:
+                          fail(
+                              f"lock artifact {artifact_id!r} is marked needs_pin but "
+                              "declares sha256/size"
+                          )
+                      seen_outputs[target_engine].add(target_asset_id)
+                      continue
+                  sha = artifact.get("sha256")
+                  size = artifact.get("size")
+                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                      fail(f"lock artifact {artifact_id!r}: invalid pinned sha256")
+                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                      fail(f"lock artifact {artifact_id!r}: invalid pinned size")
+                  if sha != target_asset["sha256"] or size != target_asset["size"]:
+                      fail(
+                          f"lock expected artifact {artifact_id!r} ({base}) "
+                          "sha256/size does not match the built data archive"
+                      )
+                  seen_outputs[target_engine].add(target_asset_id)
+          for engine, assets in built.items():
+              missing = sorted(set(assets) - seen_outputs[engine])
+              if missing:
+                  fail(
+                      f"lock does not declare built {engine} output artifact(s): "
+                      + ", ".join(missing)
+                  )
+
+          print(
+              "verified data assets: "
+              + ", ".join(
+                  f"{engine}={len(assets)}" for engine, assets in sorted(built.items())
+              )
+          )
+          PY
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          cache: true
+
+      - name: Install native build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils gcc g++ make git python3 openssl patchelf locales \
+            libespeak-ng-dev libespeak-dev librhvoice-dev \
+            libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            libpipewire-0.3-dev
+
+      - name: Download Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+
+      - name: Run quality gate
+        run: |
+          set -euo pipefail
+          # Canonical local invocation: `make gate TEST_TMP_ROOT=build/.rt`.
+          # Hosted workspace length requires the short /tmp/vg root.
+          make gate TEST_TMP_ROOT=/tmp/vg
+
+      - name: Build voicego CLI
+        run: |
+          set -euo pipefail
+          rm -f voicego
+          make voicego-cli \
+            PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
+            PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
+            CLI_VERSION="${GITHUB_SHA}"
+
+      - name: Build engine plugin bundles
+        run: |
+          set -euo pipefail
+          make espeak-plugin-bundle \
+            ESPEAK_PLUGIN_OUT=build/espeak-plugin-bundles \
+            ESPEAK_URL_BASE="${CATALOG_URL_BASE}" \
+            ESPEAK_W6_FLAGS="--allow-unsigned --force"
+          make rhvoice-bundle \
+            RHVOICE_OUT=build/rhvoice-bundle \
+            RHVOICE_FLAGS=--force
+          make piper-bundle \
+            PIPER_OUT=build/piper-bundle \
+            PIPER_FLAGS=--force
+          make newfon-bundle \
+            NEWFON_OUT=build/newfon-bundle
+
+      - name: Assemble inputs and build unsigned schema-2 catalog
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf "${stage}"
+          mkdir -p \
+            "${stage}/catalog" \
+            "${stage}/bundles" \
+            "${stage}/espeak" \
+            "${stage}/cli" \
+            "${stage}/data-assets"
+          cp -a build/rhvoice-bundle "${stage}/bundles/rhvoice"
+          cp -a build/piper-bundle "${stage}/bundles/piper"
+          cp -a build/newfon-bundle "${stage}/bundles/newfon"
+          cp -a build/data-assets/. "${stage}/data-assets/"
+          espeak_archives=(build/espeak-plugin-bundles/espeak-*-linux-amd64.tar.gz)
+          if [ "${#espeak_archives[@]}" -ne 1 ] || [ ! -f "${espeak_archives[0]}" ]; then
+            echo "expected exactly one espeak archive under build/espeak-plugin-bundles" >&2
+            exit 1
+          fi
+          espeak_archive="${espeak_archives[0]}"
+          cp -a "${espeak_archive}" "${stage}/espeak/"
+          cp -a "${espeak_archive}.sha256" "${stage}/espeak/"
+          install -m 0755 voicego "${stage}/cli/voicego"
+          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
+          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          test -s "${rhvoice_manifest}"
+          test -s "${espeak_manifest}"
+          python3 scripts/build_plugin_catalog.py \
+            --engines rhvoice,piper,newfon,espeak \
+            --bundle rhvoice="${stage}/bundles/rhvoice" \
+            --bundle piper="${stage}/bundles/piper" \
+            --bundle newfon="${stage}/bundles/newfon" \
+            --espeak-bundle "${stage}/espeak/$(basename "${espeak_archive}")" \
+            --data-manifest rhvoice="${rhvoice_manifest}" \
+            --data-manifest espeak="${espeak_manifest}" \
+            --arch amd64 \
+            --revision "${GITHUB_SHA}" \
+            --url-base "${CATALOG_URL_BASE}" \
+            --out-dir "${stage}/catalog" \
+            --work-dir build/catalog-work-unsigned \
+            --force \
+            --allow-unsigned
+          test -f "${stage}/catalog/plugin-index-v2.json"
+          if [ -e "${stage}/catalog/plugin-index-v2.json.sig" ]; then
+            echo "unsigned catalog unexpectedly contains a signature" >&2
+            exit 1
+          fi
+          if find "${stage}/catalog" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
+            echo "unsigned catalog unexpectedly contains frozen v1 index files" >&2
+            exit 1
+          fi
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          stage = Path("build/plugin-catalog-build")
+          catalog = stage / "catalog"
+
+          def fail(message: str) -> None:
+              print(f"unsigned catalog data verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          for engine, name in (
+              ("rhvoice", "rhvoice-data-manifest.json"),
+              ("espeak", "espeak-data-manifest.json"),
+          ):
+              manifest = stage / "data-assets" / engine / name
+              doc = json.loads(manifest.read_text(encoding="utf-8"))
+              for asset in doc.get("assets", []):
+                  archive = asset["archive"]
+                  sha = asset["sha256"]
+                  size = asset["size"]
+                  archive_path = catalog / archive
+                  if archive_path.is_symlink() or not archive_path.is_file():
+                      fail(f"missing data archive in unsigned catalog: {archive}")
+                  actual_size = archive_path.stat().st_size
+                  actual_sha = sha256_file(archive_path)
+                  if actual_sha != sha or actual_size != size:
+                      fail(f"data archive mismatch in unsigned catalog: {archive}")
+                  sidecar = catalog / (archive + ".sha256")
+                  if sidecar.is_symlink() or not sidecar.is_file():
+                      fail(f"missing data sidecar in unsigned catalog: {archive}.sha256")
+                  if sidecar.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                      fail(f"data sidecar mismatch in unsigned catalog: {archive}.sha256")
+          PY
+
+      - name: Upload build inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-catalog-build
+          path: build/plugin-catalog-build/
+          retention-days: 14
+          if-no-files-found: error
+
+  sign-publish:
+    name: sign / verify / publish
+    needs: build
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: plugin-catalog
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-build
+          path: build/plugin-catalog-build
+
+      - name: Validate upstream lock
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin_upstreams.py validate \
+            --lock plugins/upstreams.lock.json
+
+      - name: Resolve and download pinned upstream data inputs
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import re
+          import shlex
+          import shutil
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          LOCK = Path("plugins/upstreams.lock.json")
+          OUT = Path("build/data-inputs")
+          MAX_BYTES = 1024 * 1024 * 1024
+          ARCHIVE_SUFFIXES = (
+              ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar",
+          )
+          ENGINES = {
+              "rhvoice": {
+                  "output_re": re.compile(
+                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
+                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+              },
+              "espeak": {
+                  "output_re": re.compile(
+                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+              },
+          }
+
+          def fail(message: str) -> None:
+              print(f"data input resolution failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def entry_matches(engine: str, entry: dict) -> bool:
+              entry_id = entry.get("id")
+              recipe = entry.get("build_recipe_id")
+              repo = entry.get("repo")
+              source_url = entry.get("source_url")
+              if engine == "rhvoice":
+                  return (
+                      (isinstance(entry_id, str) and entry_id.startswith("rhvoice-"))
+                      or (isinstance(recipe, str) and recipe.startswith("rhvoice-"))
+                      or (isinstance(repo, str) and "rhvoice" in repo.lower())
+                  )
+              # Classic eSpeak data only: never treat espeak-ng entries as inputs.
+              if isinstance(repo, str) and "espeak-ng" in repo.lower():
+                  return False
+              if isinstance(recipe, str) and recipe.startswith("espeak-ng"):
+                  return False
+              return (
+                  (
+                      isinstance(entry_id, str)
+                      and (
+                          entry_id.startswith("espeak-classic")
+                          or entry_id in {"espeak-data", "espeak-source"}
+                      )
+                  )
+                  or (isinstance(recipe, str) and recipe.startswith("espeak-classic"))
+                  or (isinstance(repo, str) and repo.lower() == "debian/espeak")
+                  or (
+                      isinstance(source_url, str)
+                      and "tracker.debian.org/pkg/espeak" in source_url
+                  )
+              )
+
+          def safe_name(url: str, where: str) -> str:
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  fail(f"{where}: url must be https")
+              raw = parsed.path.rsplit("/", 1)[-1]
+              name = urllib.parse.unquote(raw)
+              if (
+                  not name
+                  or "/" in name
+                  or "\\" in name
+                  or name in {".", ".."}
+                  or any(ord(c) < 32 or ord(c) == 127 for c in name)
+              ):
+                  fail(f"{where}: unsafe artifact file name {name!r}")
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
+                  fail(f"{where}: artifact file name uses unsafe characters: {name!r}")
+              return name
+
+          def is_output(engine: str, artifact: dict, name: str | None) -> bool:
+              names = {name} if isinstance(name, str) and name else set()
+              archive = artifact.get("archive")
+              if isinstance(archive, str) and archive:
+                  names.add(archive)
+              if any(ENGINES[engine]["output_re"].match(item) for item in names):
+                  return True
+              artifact_id = artifact.get("id")
+              if not isinstance(artifact_id, str):
+                  return False
+              if engine == "rhvoice":
+                  return artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-"))
+              return artifact_id == "espeak-data"
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def download(url: str, dest: Path, expected_sha: str, expected_size: int, label: str) -> None:
+              if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                  fail(f"{label}: lock entry must pin a lowercase 64-hex sha256")
+              if (
+                  isinstance(expected_size, bool)
+                  or not isinstance(expected_size, int)
+                  or expected_size <= 0
+                  or expected_size > MAX_BYTES
+              ):
+                  fail(f"{label}: lock entry must pin a positive size <= {MAX_BYTES} bytes")
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  fail(f"{label}: url must be https")
+              print(f"downloading {label} ({expected_size} bytes) from {url}", flush=True)
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "voicego-plugin-catalog-publish",
+                      "Accept": "application/octet-stream",
+                  },
+              )
+              digest = hashlib.sha256()
+              total = 0
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      final = urllib.parse.urlparse(response.geturl())
+                      if final.scheme != "https":
+                          fail(f"{label}: download redirected to non-https URL")
+                      if response.status != 200:
+                          fail(f"{label}: unexpected HTTP status {response.status}")
+                      with dest.open("wb") as out:
+                          while True:
+                              chunk = response.read(1 << 20)
+                              if not chunk:
+                                  break
+                              total += len(chunk)
+                              if total > expected_size or total > MAX_BYTES:
+                                  fail(f"{label}: download exceeds pinned size {expected_size}")
+                              digest.update(chunk)
+                              out.write(chunk)
+              except SystemExit:
+                  dest.unlink(missing_ok=True)
+                  raise
+              except Exception as exc:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: download failed: {exc}")
+              actual = digest.hexdigest()
+              if total != expected_size:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: size mismatch (pinned {expected_size}, got {total})")
+              if actual != expected_sha:
+                  dest.unlink(missing_ok=True)
+                  fail(f"{label}: sha256 mismatch (pinned {expected_sha}, got {actual})")
+              print(f"verified {label}: sha256={actual} size={total}", flush=True)
+
+          try:
+              lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"cannot read {LOCK}: {exc}")
+          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("entries"), list):
+              fail(f"{LOCK} has an unexpected schema")
+          entries = [entry for entry in lock_doc["entries"] if isinstance(entry, dict)]
+
+          if OUT.is_symlink() or (OUT.exists() and not OUT.is_dir()):
+              OUT.unlink()
+          elif OUT.exists():
+              shutil.rmtree(OUT)
+          OUT.mkdir(parents=True, exist_ok=True)
+
+          selection: dict[str, dict[str, str]] = {}
+          for engine in ENGINES:
+              matching = [entry for entry in entries if entry_matches(engine, entry)]
+              candidates: list[tuple[dict, dict, str, str]] = []
+              for entry in matching:
+                  artifacts = entry.get("expected_artifacts")
+                  if not isinstance(artifacts, list):
+                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
+                  for index, artifact in enumerate(artifacts):
+                      where = f"{entry.get('id')}.expected_artifacts[{index}]"
+                      if not isinstance(artifact, dict):
+                          fail(f"{where}: must be an object")
+                      archive = artifact.get("archive")
+                      name = archive if isinstance(archive, str) and archive else None
+                      url = artifact.get("url")
+                      if isinstance(url, str):
+                          url_name = safe_name(url, where)
+                          if name is not None and name != url_name:
+                              fail(
+                                  f"{where}: archive {name!r} does not match url "
+                                  f"file name {url_name!r}"
+                              )
+                          name = url_name
+                      if is_output(engine, artifact, name):
+                          continue
+                      if artifact.get("needs_pin") is True:
+                          continue
+                      if not isinstance(url, str):
+                          continue
+                      if name is None or not name.endswith(ARCHIVE_SUFFIXES):
+                          continue
+                      candidates.append((entry, artifact, name, where))
+              if not matching:
+                  fail(
+                      f"no lock entry for {engine} "
+                      "(expected rhvoice-* or classic espeak / debian/espeak entries)"
+                  )
+              if len(candidates) != 1:
+                  detail = ", ".join(
+                      f"{entry.get('id')}:{artifact.get('id')}={name}"
+                      for entry, artifact, name, _ in candidates
+                  ) or "none"
+                  fail(
+                      f"{engine} needs exactly one pinned upstream tar archive in "
+                      f"expected_artifacts (found {len(candidates)}: {detail}); "
+                      "pin one combined input archive with url, sha256 and size"
+                  )
+              entry, artifact, name, where = candidates[0]
+              sha = artifact.get("sha256")
+              size = artifact.get("size")
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  fail(f"{where}: lock entry must pin a lowercase 64-hex sha256")
+              if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                  fail(f"{where}: lock entry must pin a positive size")
+              source_url = entry.get("source_url")
+              if not isinstance(source_url, str) or urllib.parse.urlparse(source_url).scheme != "https":
+                  fail(f"lock entry {entry.get('id')!r}: source_url must be https")
+              revision = entry.get("commit") or entry.get("ref")
+              if (
+                  not isinstance(revision, str)
+                  or not revision
+                  or revision != revision.strip()
+                  or any(ord(c) < 32 or ord(c) == 127 for c in revision)
+              ):
+                  fail(f"lock entry {entry.get('id')!r}: missing valid ref/commit revision")
+              dest_dir = OUT / engine
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              dest = dest_dir / name
+              download(
+                  artifact["url"],
+                  dest,
+                  sha,
+                  size,
+                  f"{engine}:{entry.get('id')}:{artifact.get('id')}",
+              )
+              selection[engine] = {
+                  "input": str(dest.resolve()),
+                  "source_url": source_url,
+                  "source_revision": revision,
+                  "input_sha256": sha,
+                  "input_size": str(size),
+              }
+
+          selection_path = OUT / "selection.json"
+          selection_path.write_text(
+              json.dumps(selection, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          env_lines: list[str] = []
+          for engine in ("rhvoice", "espeak"):
+              prefix = engine.upper()
+              item = selection[engine]
+              env_lines.extend(
+                  [
+                      f"export {prefix}_DATA_INPUT={shlex.quote(item['input'])}",
+                      f"export {prefix}_SOURCE_URL={shlex.quote(item['source_url'])}",
+                      f"export {prefix}_SOURCE_REVISION={shlex.quote(item['source_revision'])}",
+                  ]
+              )
+          (OUT / "selection.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Build deterministic data assets for reproduction
+        run: |
+          set -euo pipefail
+          . build/data-inputs/selection.env
+          rm -rf build/data-assets
+          mkdir -p build/data-assets/rhvoice build/data-assets/espeak
+          python3 -B scripts/build_rhvoice_data_assets.py \
+            --input "${RHVOICE_DATA_INPUT}" \
+            --source-url "${RHVOICE_SOURCE_URL}" \
+            --source-revision "${RHVOICE_SOURCE_REVISION}" \
+            --out-dir build/data-assets/rhvoice \
+            --manifest-out build/data-assets/rhvoice/rhvoice-data-manifest.json
+          python3 -B scripts/build_espeak_data_asset.py \
+            --input "${ESPEAK_DATA_INPUT}" \
+            --source-url "${ESPEAK_SOURCE_URL}" \
+            --source-revision "${ESPEAK_SOURCE_REVISION}" \
+            --out-dir build/data-assets/espeak \
+            --manifest-out build/data-assets/espeak/espeak-data-manifest.json
+          test -s build/data-assets/rhvoice/rhvoice-data-manifest.json
+          test -s build/data-assets/espeak/espeak-data-manifest.json
+
+      - name: Verify staged and reproduced data assets match
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import posixpath
+          import re
+          import stat
+          import sys
+          import urllib.parse
+          from pathlib import Path
+
+          ROOTS = [
+              ("staged", Path("build/plugin-catalog-build/data-assets")),
+              ("reproduced", Path("build/data-assets")),
+          ]
+          LOCK = Path("plugins/upstreams.lock.json")
+          SPECS = {
+              "rhvoice": {
+                  "recipe": "rhvoice-data-build-v1",
+                  "manifest": "rhvoice-data-manifest.json",
+                  "required": "rhvoice-lang-ru",
+                  "pattern": re.compile(
+                      r"^(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)$"
+                  ),
+                  "output_re": re.compile(
+                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
+                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": True,
+              },
+              "espeak": {
+                  "recipe": "espeak-classic-data-build-v1",
+                  "manifest": "espeak-data-manifest.json",
+                  "required": "espeak-data",
+                  "pattern": re.compile(r"^espeak-data$"),
+                  "output_re": re.compile(
+                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+          }
+
+          def fail(message: str) -> None:
+              print(f"data asset verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def check_regular(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"{what} must be a regular non-symlink file: {path}")
+
+          def check_dir(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                  fail(f"{what} must be a real directory: {path}")
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          snapshots: list[dict[str, dict]] = []
+          built_for_lock: dict[str, dict[str, dict]] = {}
+          for label, data_root in ROOTS:
+              check_dir(data_root, f"{label} data asset root")
+              built: dict[str, dict[str, dict]] = {}
+              snapshot: dict[str, dict] = {}
+              for engine, spec in SPECS.items():
+                  root = data_root / engine
+                  check_dir(root, f"{label} {engine} data asset dir")
+                  manifest_path = root / spec["manifest"]
+                  check_regular(manifest_path, f"{label} {engine} manifest")
+                  try:
+                      doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+                  except Exception as exc:
+                      fail(f"invalid {label} {engine} manifest {manifest_path}: {exc}")
+                  if not isinstance(doc, dict):
+                      fail(f"{label} {engine} manifest must be a JSON object")
+                  if doc.get("schema_version") != 1:
+                      fail(f"{label} {engine} manifest schema_version must be 1")
+                  if doc.get("dry_run"):
+                      fail(f"{label} {engine} manifest is a dry-run preview")
+                  recipe = doc.get("recipe", doc.get("build_recipe"))
+                  if recipe != spec["recipe"]:
+                      fail(f"{label} {engine} manifest recipe {recipe!r} != {spec['recipe']!r}")
+                  assets = doc.get("assets")
+                  if not isinstance(assets, list) or not assets:
+                      fail(f"{label} {engine} manifest assets must be a non-empty list")
+                  engine_assets: dict[str, dict] = {}
+                  expected_names = {spec["manifest"]}
+                  for index, asset in enumerate(assets):
+                      where = f"{label} {engine} manifest assets[{index}]"
+                      if not isinstance(asset, dict):
+                          fail(f"{where} must be an object")
+                      asset_id = asset.get("id")
+                      version = asset.get("asset_version")
+                      if not isinstance(asset_id, str) or not spec["pattern"].match(asset_id):
+                          fail(f"{where} has invalid id {asset_id!r}")
+                      if not isinstance(version, str) or not re.fullmatch(
+                          r"[0-9]+\.[0-9]+\.[0-9]+", version
+                      ):
+                          fail(f"{where} has invalid asset_version {version!r}")
+                      archive = asset.get("archive")
+                      expected_archive = f"{asset_id}-{version}.tar.gz"
+                      if archive != expected_archive:
+                          fail(f"{where} archive {archive!r} != {expected_archive!r}")
+                      sha = asset.get("sha256")
+                      if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                          fail(f"{where} has invalid sha256")
+                      size = asset.get("size")
+                      if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                          fail(f"{where} has invalid size")
+                      if asset_id in engine_assets:
+                          fail(f"{label} {engine} manifest duplicates asset id {asset_id!r}")
+                      archive_path = root / archive
+                      check_regular(archive_path, f"{label} {engine} data archive")
+                      actual_sha = sha256_file(archive_path)
+                      actual_size = archive_path.stat().st_size
+                      if actual_sha != sha or actual_size != size:
+                          fail(
+                              f"{label} {engine} archive {archive} mismatch: manifest "
+                              f"{sha}/{size}, actual {actual_sha}/{actual_size}"
+                          )
+                      engine_assets[asset_id] = {
+                          "archive": archive,
+                          "sha256": sha,
+                          "size": size,
+                      }
+                      expected_names.add(archive)
+                      snapshot[archive] = {
+                          "sha256": actual_sha,
+                          "size": actual_size,
+                      }
+                  if spec["required"] not in engine_assets:
+                      fail(f"{label} {engine} manifest is missing required asset {spec['required']!r}")
+                  if engine == "rhvoice":
+                      voices = [aid for aid in engine_assets if aid.startswith("rhvoice-voice-")]
+                      if not voices:
+                          fail(f"{label} rhvoice manifest contains no rhvoice-voice-* asset")
+                  if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
+                      fail(f"{label} espeak manifest must contain only espeak-data")
+                  actual_names = set()
+                  for child in root.iterdir():
+                      check_regular(child, f"{label} {engine} data dir entry")
+                      actual_names.add(child.name)
+                  if actual_names != expected_names:
+                      fail(
+                          f"{label} {engine} data dir contents {sorted(actual_names)} != "
+                          f"expected {sorted(expected_names)}"
+                      )
+                  snapshot[spec["manifest"]] = {
+                      "sha256": sha256_file(manifest_path),
+                      "size": manifest_path.stat().st_size,
+                  }
+                  built[engine] = engine_assets
+              snapshots.append(snapshot)
+              if label == "staged":
+                  built_for_lock = built
+
+          if snapshots[0] != snapshots[1]:
+              only_staged = sorted(set(snapshots[0]) - set(snapshots[1]))
+              only_repro = sorted(set(snapshots[1]) - set(snapshots[0]))
+              changed = sorted(
+                  name
+                  for name in set(snapshots[0]) & set(snapshots[1])
+                  if snapshots[0][name] != snapshots[1][name]
+              )
+              fail(
+                "reproduced data assets differ from the build artifact: "
+                f"staged_only={only_staged} repro_only={only_repro} changed={changed}"
+              )
+
+          lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+          seen_outputs = {engine: set() for engine in SPECS}
+          for entry in lock_doc.get("entries", []):
+              if not isinstance(entry, dict):
+                  continue
+              artifacts = entry.get("expected_artifacts", []) or []
+              if not isinstance(artifacts, list):
+                  fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
+              for artifact in artifacts:
+                  if not isinstance(artifact, dict):
+                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts entry must be an object")
+                  artifact_id = artifact.get("id")
+                  archive = artifact.get("archive")
+                  url = artifact.get("url")
+                  url_base = None
+                  if isinstance(url, str):
+                      url_base = posixpath.basename(urllib.parse.urlparse(url).path)
+                      if not url_base:
+                          fail(f"lock artifact {artifact_id!r}: url has no file name")
+                  if isinstance(archive, str) and archive:
+                      if url_base is not None and url_base != archive:
+                          fail(
+                              f"lock artifact {artifact_id!r}: archive {archive!r} != "
+                              f"URL basename {url_base!r}"
+                          )
+                      base = archive
+                  else:
+                      base = url_base
+
+                  target_engine = None
+                  target_asset_id = None
+                  target_asset = None
+                  if isinstance(artifact_id, str):
+                      for engine in SPECS:
+                          if artifact_id in built_for_lock[engine]:
+                              target_engine = engine
+                              target_asset_id = artifact_id
+                              target_asset = built_for_lock[engine][artifact_id]
+                              break
+                  if target_engine is None and isinstance(base, str):
+                      for engine in SPECS:
+                          for candidate_id, asset in built_for_lock[engine].items():
+                              if base == asset["archive"]:
+                                  target_engine = engine
+                                  target_asset_id = candidate_id
+                                  target_asset = asset
+                                  break
+                          if target_engine is not None:
+                              break
+
+                  output_like_engines: list[str] = []
+                  if target_engine is not None:
+                      output_like_engines = [target_engine]
+                  elif isinstance(base, str):
+                      for engine, spec in SPECS.items():
+                          output_like = bool(spec["output_re"].match(base))
+                          if engine == "rhvoice" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  ("rhvoice-lang-", "rhvoice-voice-")
+                              )
+                          if engine == "espeak" and artifact_id == "espeak-data":
+                              output_like = True
+                          if output_like:
+                              output_like_engines.append(engine)
+                  elif isinstance(artifact_id, str):
+                      if artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-")):
+                          output_like_engines.append("rhvoice")
+                      elif artifact_id == "espeak-data":
+                          output_like_engines.append("espeak")
+
+                  if target_engine is None:
+                      if output_like_engines:
+                          fail(
+                              f"lock entry {entry.get('id')!r} expects "
+                              f"{', '.join(output_like_engines)} output artifact "
+                              f"{artifact_id!r} ({base!r}) that was not built"
+                          )
+                      continue
+
+                  if base != target_asset["archive"]:
+                      fail(
+                          f"lock artifact {artifact_id!r} name {base!r} != built "
+                          f"archive {target_asset['archive']!r}"
+                      )
+                  needs_pin = artifact.get("needs_pin", False)
+                  if not isinstance(needs_pin, bool):
+                      fail(f"lock artifact {artifact_id!r}: needs_pin must be boolean")
+                  if needs_pin:
+                      if artifact.get("sha256") is not None or artifact.get("size") is not None:
+                          fail(
+                              f"lock artifact {artifact_id!r} is marked needs_pin but "
+                              "declares sha256/size"
+                          )
+                      seen_outputs[target_engine].add(target_asset_id)
+                      continue
+                  sha = artifact.get("sha256")
+                  size = artifact.get("size")
+                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                      fail(f"lock artifact {artifact_id!r}: invalid pinned sha256")
+                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                      fail(f"lock artifact {artifact_id!r}: invalid pinned size")
+                  if sha != target_asset["sha256"] or size != target_asset["size"]:
+                      fail(
+                          f"lock expected artifact {artifact_id!r} ({base}) "
+                          "sha256/size does not match the built data archive"
+                      )
+                  seen_outputs[target_engine].add(target_asset_id)
+          for engine, assets in built_for_lock.items():
+              missing = sorted(set(assets) - seen_outputs[engine])
+              if missing:
+                  fail(
+                      f"lock does not declare built {engine} output artifact(s): "
+                      + ", ".join(missing)
+                  )
+
+          print(
+              "verified staged and reproduced data assets: "
+              + ", ".join(
+                  f"{engine}={len(assets)}"
+                  for engine, assets in sorted(built_for_lock.items())
+              )
+          )
+          PY
+
+      - name: Reproduce unsigned catalog from staged inputs
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          out_dir="build/catalog-repro-unsigned"
+          rm -rf "${out_dir}"
+          mkdir -p "${out_dir}"
+          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
+          if [ -z "${espeak_archive}" ]; then
+            echo "missing staged espeak archive" >&2
+            exit 1
+          fi
+          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
+          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          test -s "${rhvoice_manifest}"
+          test -s "${espeak_manifest}"
+          python3 scripts/build_plugin_catalog.py \
+            --engines rhvoice,piper,newfon,espeak \
+            --bundle rhvoice="${stage}/bundles/rhvoice" \
+            --bundle piper="${stage}/bundles/piper" \
+            --bundle newfon="${stage}/bundles/newfon" \
+            --espeak-bundle "${espeak_archive}" \
+            --data-manifest rhvoice="${rhvoice_manifest}" \
+            --data-manifest espeak="${espeak_manifest}" \
+            --arch amd64 \
+            --revision "${GITHUB_SHA}" \
+            --url-base "${CATALOG_URL_BASE}" \
+            --out-dir "${out_dir}" \
+            --work-dir build/catalog-work-repro-unsigned \
+            --force \
+            --allow-unsigned
+          test -f "${out_dir}/plugin-index-v2.json"
+          if [ -e "${out_dir}/plugin-index-v2.json.sig" ]; then
+            echo "reproduced unsigned catalog unexpectedly contains a signature" >&2
+            exit 1
+          fi
+          if find "${out_dir}" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
+            echo "reproduced unsigned catalog unexpectedly contains frozen v1 index files" >&2
+            exit 1
+          fi
+          diff -rq --no-dereference "${stage}/catalog" "${out_dir}"
+
+      - name: Sign schema-2 catalog with isolated temporary key
+        env:
+          VOICEGO_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VOICEGO_PLUGIN_SIGNING_KEY_PEM:-}" ]; then
+            echo "VOICEGO_PLUGIN_SIGNING_KEY_PEM is not configured" >&2
+            exit 1
+          fi
+          key_dir="$(mktemp -d "${RUNNER_TEMP}/voicego-catalog-sign.XXXXXX")"
+          key_path="${key_dir}/signing.pem"
+          cleanup() {
+            if [ -f "${key_path}" ]; then
+              shred -u -f "${key_path}" 2>/dev/null || rm -f "${key_path}"
+            fi
+            if [ -d "${key_dir}" ]; then
+              rm -rf "${key_dir}"
+            fi
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap 'exit 129' HUP
+          ( umask 077; printf '%s\n' "${VOICEGO_PLUGIN_SIGNING_KEY_PEM}" > "${key_path}" )
+          chmod 0600 "${key_path}"
+          derived="$(openssl pkey -in "${key_path}" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0)"
+          if [ "${derived}" != "${CATALOG_PUBLIC_KEY_B64}" ]; then
+            echo "signing key public key does not match the configured catalog trust key" >&2
+            exit 1
+          fi
+          export VOICEGO_CATALOG_PUBLIC_KEY="${derived}"
+          stage="build/plugin-catalog-build"
+          out_dir="build/catalog-signed"
+          rm -rf "${out_dir}"
+          mkdir -p "${out_dir}"
+          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
+          if [ -z "${espeak_archive}" ]; then
+            echo "missing staged espeak archive" >&2
+            exit 1
+          fi
+          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
+          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          test -s "${rhvoice_manifest}"
+          test -s "${espeak_manifest}"
+          python3 scripts/build_plugin_catalog.py \
+            --engines rhvoice,piper,newfon,espeak \
+            --bundle rhvoice="${stage}/bundles/rhvoice" \
+            --bundle piper="${stage}/bundles/piper" \
+            --bundle newfon="${stage}/bundles/newfon" \
+            --espeak-bundle "${espeak_archive}" \
+            --data-manifest rhvoice="${rhvoice_manifest}" \
+            --data-manifest espeak="${espeak_manifest}" \
+            --arch amd64 \
+            --revision "${GITHUB_SHA}" \
+            --url-base "${CATALOG_URL_BASE}" \
+            --signing-key "${key_path}" \
+            --key-id "${CATALOG_KEY_ID}" \
+            --out-dir "${out_dir}" \
+            --work-dir build/catalog-work-signed \
+            --force
+          # Shred/remove the key immediately after signing; the trap remains
+          # as the failure-path safety net.
+          cleanup
+          trap - EXIT INT TERM HUP
+
+      - name: Verify signed catalog and write checksums
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          signed="build/catalog-signed"
+          cli="${stage}/cli/voicego"
+          test -x "${cli}"
+          test -f "${signed}/plugin-index-v2.json"
+          test -f "${signed}/plugin-index-v2.json.sig"
+          if find "${signed}" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
+            echo "signed catalog unexpectedly contains frozen v1 index files" >&2
+            exit 1
+          fi
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import stat
+          import sys
+          from pathlib import Path
+
+          stage = Path("build/plugin-catalog-build")
+          signed = Path("build/catalog-signed")
+          unsigned = Path("build/catalog-repro-unsigned")
+          index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
+
+          def fail(message: str) -> None:
+              print(f"signed catalog verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def check_regular(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"{what} must be a regular non-symlink file: {path}")
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          if (unsigned / "plugin-index-v2.json.sig").exists():
+              fail("reproduced unsigned catalog unexpectedly contains a signature")
+
+          signed_non_index = set()
+          for child in sorted(signed.iterdir()):
+              check_regular(child, "signed catalog entry")
+              if child.name in index_names:
+                  continue
+              signed_non_index.add(child.name)
+              other = unsigned / child.name
+              check_regular(other, "reproduced unsigned catalog entry")
+              if child.stat().st_size != other.stat().st_size or sha256_file(child) != sha256_file(other):
+                  fail(f"signed catalog file differs from unsigned output: {child.name}")
+          unsigned_non_index = set()
+          for child in sorted(unsigned.iterdir()):
+              check_regular(child, "reproduced unsigned catalog entry")
+              if child.name in index_names:
+                  continue
+              unsigned_non_index.add(child.name)
+          if signed_non_index != unsigned_non_index:
+              fail(
+                  "signed catalog file set differs from unsigned output: "
+                  f"signed_only={sorted(signed_non_index - unsigned_non_index)} "
+                  f"unsigned_only={sorted(unsigned_non_index - signed_non_index)}"
+              )
+
+          for engine, name in (
+              ("rhvoice", "rhvoice-data-manifest.json"),
+              ("espeak", "espeak-data-manifest.json"),
+          ):
+              manifest = stage / "data-assets" / engine / name
+              check_regular(manifest, f"{engine} data manifest")
+              doc = json.loads(manifest.read_text(encoding="utf-8"))
+              for asset in doc.get("assets", []):
+                  archive = asset["archive"]
+                  sha = asset["sha256"]
+                  size = asset["size"]
+                  archive_path = signed / archive
+                  check_regular(archive_path, f"signed data archive {archive}")
+                  actual_size = archive_path.stat().st_size
+                  actual_sha = sha256_file(archive_path)
+                  if actual_sha != sha or actual_size != size:
+                      fail(f"signed data archive mismatch: {archive}")
+                  sidecar = signed / (archive + ".sha256")
+                  check_regular(sidecar, f"signed data sidecar {archive}.sha256")
+                  if sidecar.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                      fail(f"signed data sidecar mismatch: {archive}.sha256")
+          PY
+          python3 -c 'import json,os,sys; json.dump({"key_id": os.environ["CATALOG_KEY_ID"], "public_key": os.environ["CATALOG_PUBLIC_KEY_B64"]}, open(sys.argv[1], "w"))' build/trust-key.json
+          "${cli}" plugin search \
+            --index "${signed}/plugin-index-v2.json" \
+            --trust-key build/trust-key.json \
+            --json > build/catalog-search.json
+          for engine in rhvoice piper newfon espeak; do
+            "${cli}" plugin info "${engine}" \
+              --index "${signed}/plugin-index-v2.json" \
+              --trust-key build/trust-key.json >/dev/null
+          done
+          (
+            cd "${signed}"
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum > SHA256SUMS
+          )
+          test -s "${signed}/SHA256SUMS"
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import re
+          import stat
+          import sys
+          from pathlib import Path
+
+          signed = Path("build/catalog-signed")
+
+          def fail(message: str) -> None:
+              print(f"checksum verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          files: dict[str, Path] = {}
+          for child in sorted(signed.iterdir()):
+              mode = child.lstat().st_mode
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"catalog entry must be a regular non-symlink file: {child}")
+              files[child.name] = child
+          if "SHA256SUMS" not in files:
+              fail("SHA256SUMS is missing")
+          try:
+              text = files["SHA256SUMS"].read_text(encoding="ascii")
+          except UnicodeDecodeError as exc:
+              fail(f"SHA256SUMS is not ASCII: {exc}")
+          recorded: dict[str, str] = {}
+          for lineno, line in enumerate(text.splitlines(), 1):
+              match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
+              if not match:
+                  fail(f"SHA256SUMS line {lineno} has invalid format")
+              digest, name = match.groups()
+              if name in recorded:
+                  fail(f"SHA256SUMS lists {name} more than once")
+              if name == "SHA256SUMS" or name not in files:
+                  fail(f"SHA256SUMS references invalid file {name!r}")
+              actual = sha256_file(files[name])
+              if actual != digest:
+                  fail(f"SHA256SUMS digest mismatch for {name}")
+              recorded[name] = digest
+          expected = set(files) - {"SHA256SUMS"}
+          if set(recorded) != expected:
+              fail(
+                  f"SHA256SUMS coverage differs from catalog files: "
+                  f"missing={sorted(expected - set(recorded))} "
+                  f"extra={sorted(set(recorded) - expected)}"
+              )
+          for name, path in files.items():
+              if not name.endswith(".sha256"):
+                  continue
+              archive = name[:-7]
+              if archive not in files or archive.endswith(".sha256"):
+                  fail(f"sidecar {name} has no matching archive")
+              archive_sha = recorded.get(archive) or sha256_file(files[archive])
+              if path.read_bytes() != f"{archive_sha}  {archive}\n".encode("ascii"):
+                  fail(f"sidecar {name} content does not match archive digest")
+          PY
+
+      - name: Upload signed catalog artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-catalog-signed
+          path: build/catalog-signed/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Preflight publish and verify signed inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          STAGE = Path("build/plugin-catalog-build")
+          SIGNED = Path("build/catalog-signed")
+          STATE = Path("build/publish-state.json")
+          MUTABLE = {"plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"}
+          V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
+          ENGINE_ASSET_RE = re.compile(
+              r"^(?:rhvoice|piper|newfon|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-amd64\.tar\.gz(?:\.sha256)?$"
+          )
+          TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
+          EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
+          REPO = os.environ.get("GH_REPO", "")
+
+          def fail(message: str) -> None:
+              print(f"publish preflight failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def check_regular(path: Path, what: str) -> None:
+              try:
+                  mode = path.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat {what} {path}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"{what} must be a regular non-symlink file: {path}")
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def run_gh(args: list[str]) -> str:
+              proc = subprocess.run(
+                  ["gh", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  tail = " ".join((proc.stderr or proc.stdout or "").split())[-400:]
+                  fail(f"gh {' '.join(args[:3])} failed: {tail}")
+              return proc.stdout
+
+          if REPO != EXPECTED_REPO:
+              fail(f"refusing to publish to unexpected repository {REPO!r}")
+          if not TAG or not EXPECTED_REPO:
+              fail("catalog release tag/repository environment is missing")
+
+          if not SIGNED.is_dir() or SIGNED.is_symlink():
+              fail(f"missing signed catalog directory {SIGNED}")
+          if any((SIGNED / name).exists() or (SIGNED / name).is_symlink() for name in V1_NAMES):
+              fail("refusing to publish frozen schema-1 index files")
+          files: dict[str, Path] = {}
+          for child in sorted(SIGNED.iterdir()):
+              check_regular(child, "signed catalog entry")
+              files[child.name] = child
+          for required in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
+              if required not in files:
+                  fail(f"required catalog file is missing: {required}")
+
+          allowed_data: set[str] = set()
+          manifest_assets: dict[str, tuple[str, int]] = {}
+          for engine, name, recipe in (
+              ("rhvoice", "rhvoice-data-manifest.json", "rhvoice-data-build-v1"),
+              ("espeak", "espeak-data-manifest.json", "espeak-classic-data-build-v1"),
+          ):
+              manifest = STAGE / "data-assets" / engine / name
+              check_regular(manifest, f"{engine} data manifest")
+              try:
+                  doc = json.loads(manifest.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  fail(f"invalid {engine} data manifest: {exc}")
+              if doc.get("schema_version") != 1:
+                  fail(f"{engine} data manifest schema_version must be 1")
+              if doc.get("recipe", doc.get("build_recipe")) != recipe:
+                  fail(f"{engine} data manifest recipe mismatch")
+              assets = doc.get("assets")
+              if not isinstance(assets, list) or not assets:
+                  fail(f"{engine} data manifest has no assets")
+              engine_ids: set[str] = set()
+              for asset in assets:
+                  if not isinstance(asset, dict):
+                      fail(f"{engine} data manifest has invalid asset entry")
+                  asset_id = asset.get("id")
+                  version = asset.get("asset_version")
+                  archive = asset.get("archive")
+                  sha = asset.get("sha256")
+                  size = asset.get("size")
+                  if not isinstance(asset_id, str) or not isinstance(version, str):
+                      fail(f"{engine} data manifest has invalid id/version")
+                  if engine == "rhvoice":
+                      if not re.fullmatch(
+                          r"(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)",
+                          asset_id,
+                      ):
+                          fail(f"rhvoice data manifest has invalid asset id {asset_id!r}")
+                  elif asset_id != "espeak-data":
+                      fail(f"espeak data manifest has invalid asset id {asset_id!r}")
+                  if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                      fail(f"{engine} data manifest has invalid asset version for {asset_id}")
+                  if archive != f"{asset_id}-{version}.tar.gz":
+                      fail(f"{engine} data manifest has invalid archive declaration")
+                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                      fail(f"{engine} data manifest has invalid sha256 for {asset_id}")
+                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                      fail(f"{engine} data manifest has invalid size for {asset_id}")
+                  if archive in manifest_assets:
+                      fail(f"duplicate data archive in manifests: {archive}")
+                  engine_ids.add(asset_id)
+                  manifest_assets[archive] = (sha, size)
+                  allowed_data.add(archive)
+                  allowed_data.add(archive + ".sha256")
+              if engine == "rhvoice":
+                  if "rhvoice-lang-ru" not in engine_ids:
+                      fail("rhvoice data manifest is missing rhvoice-lang-ru")
+                  if not any(aid.startswith("rhvoice-voice-") for aid in engine_ids):
+                      fail("rhvoice data manifest has no rhvoice-voice-* asset")
+              elif engine_ids != {"espeak-data"}:
+                  fail("espeak data manifest must contain only espeak-data")
+
+          local_info: dict[str, dict] = {}
+          for name, path in files.items():
+              actual_sha = sha256_file(path)
+              actual_size = path.stat().st_size
+              local_info[name] = {"sha256": actual_sha, "size": actual_size, "path": path}
+              if name in MUTABLE:
+                  continue
+              if name in allowed_data:
+                  continue
+              if ENGINE_ASSET_RE.fullmatch(name):
+                  continue
+              fail(f"refusing unexpected catalog asset: {name}")
+
+          for name, info in local_info.items():
+              if not name.endswith(".sha256"):
+                  continue
+              archive = name[:-7]
+              if archive not in local_info or archive.endswith(".sha256"):
+                  fail(f"sidecar {name} has no matching archive")
+              expected = f"{local_info[archive]['sha256']}  {archive}\n".encode("ascii")
+              if info["path"].read_bytes() != expected:
+                  fail(f"sidecar {name} content does not match archive digest")
+
+          for archive, (sha, size) in manifest_assets.items():
+              if archive not in files:
+                  fail(f"missing data archive in signed catalog: {archive}")
+              info = local_info[archive]
+              if info["sha256"] != sha or info["size"] != size:
+                  fail(f"signed data archive does not match manifest: {archive}")
+              sidecar = archive + ".sha256"
+              if sidecar not in files:
+                  fail(f"missing data sidecar in signed catalog: {sidecar}")
+              if files[sidecar].read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                  fail(f"signed data sidecar content mismatch: {sidecar}")
+
+          try:
+              sum_lines = files["SHA256SUMS"].read_text(encoding="ascii").splitlines()
+          except UnicodeDecodeError as exc:
+              fail(f"SHA256SUMS is not ASCII: {exc}")
+          recorded: dict[str, str] = {}
+          for line in sum_lines:
+              match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
+              if not match:
+                  fail("SHA256SUMS has an invalid line")
+              digest, name = match.groups()
+              if name in recorded or name == "SHA256SUMS" or name not in local_info:
+                  fail(f"SHA256SUMS references invalid file {name!r}")
+              if local_info[name]["sha256"] != digest:
+                  fail(f"SHA256SUMS digest mismatch for {name}")
+              recorded[name] = digest
+          if set(recorded) != set(local_info) - {"SHA256SUMS"}:
+              fail("SHA256SUMS does not cover exactly the signed catalog files")
+
+          release_raw = run_gh(["api", f"repos/{REPO}/releases/tags/{TAG}"])
+          try:
+              release = json.loads(release_raw)
+          except json.JSONDecodeError as exc:
+              fail(f"invalid release JSON: {exc}")
+          if not isinstance(release, dict):
+              fail("release JSON is not an object")
+          if release.get("tag_name") != TAG:
+              fail(f"release tag mismatch: expected {TAG!r}, got {release.get('tag_name')!r}")
+          if release.get("draft") or release.get("prerelease"):
+              fail(f"refusing to publish to draft or prerelease release {TAG!r}")
+          release_id = release.get("id")
+          if isinstance(release_id, bool) or not isinstance(release_id, int):
+              fail("release JSON has no numeric id")
+
+          def list_assets() -> dict[str, dict]:
+              assets: dict[str, dict] = {}
+              page = 1
+              while True:
+                  raw = run_gh(
+                      [
+                          "api",
+                          f"repos/{REPO}/releases/{release_id}/assets?per_page=100&page={page}",
+                      ]
+                  )
+                  try:
+                      batch = json.loads(raw)
+                  except json.JSONDecodeError as exc:
+                      fail(f"invalid release assets JSON: {exc}")
+                  if not isinstance(batch, list):
+                      fail("release assets response is not a list")
+                  for item in batch:
+                      if not isinstance(item, dict):
+                          fail("release assets response contains a non-object")
+                      name = item.get("name")
+                      if not isinstance(name, str) or not name:
+                          fail("release asset has no name")
+                      if name in assets:
+                          fail(f"release has duplicate asset name: {name}")
+                      assets[name] = item
+                  if len(batch) < 100:
+                      return assets
+                  page += 1
+                  if page > 50:
+                      fail("release assets pagination exceeded safety limit")
+
+          def fingerprint(asset: dict) -> dict:
+              return {
+                  "id": asset.get("id"),
+                  "size": asset.get("size"),
+                  "digest": asset.get("digest"),
+                  "updated_at": asset.get("updated_at"),
+              }
+
+          def remote_sha(asset: dict, name: str, expected_size: int) -> str:
+              size = asset.get("size")
+              if isinstance(size, bool) or not isinstance(size, int) or size != expected_size:
+                  fail(
+                      f"existing release asset {name} size {size!r} != local size {expected_size}"
+                  )
+              digest = asset.get("digest")
+              if digest is not None:
+                  if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
+                      fail(f"release asset {name} has malformed digest {digest!r}")
+                  remote = digest.split(":", 1)[1].lower()
+                  if not re.fullmatch(r"[0-9a-f]{64}", remote):
+                      fail(f"release asset {name} has malformed sha256 digest")
+                  return remote
+              asset_id = asset.get("id")
+              if isinstance(asset_id, bool) or not isinstance(asset_id, int):
+                  fail(f"release asset {name} has no downloadable id")
+              tmpdir = Path(tempfile.mkdtemp(prefix="voicego-release-check-"))
+              try:
+                  run_gh(
+                      [
+                          "release",
+                          "download",
+                          TAG,
+                          "--repo",
+                          REPO,
+                          "--pattern",
+                          name,
+                          "--dir",
+                          str(tmpdir),
+                      ]
+                  )
+                  downloaded = tmpdir / name
+                  check_regular(downloaded, f"downloaded release asset {name}")
+                  if downloaded.stat().st_size != expected_size:
+                      fail(f"downloaded release asset {name} size mismatch")
+                  return sha256_file(downloaded)
+              finally:
+                  shutil.rmtree(tmpdir, ignore_errors=True)
+
+          before = list_assets()
+          v1_before = {name: fingerprint(before[name]) for name in V1_NAMES if name in before}
+          for name, info in sorted(local_info.items()):
+              if name in MUTABLE:
+                  continue
+              if name in before:
+                  existing = before[name]
+                  existing_size = existing.get("size")
+                  if (
+                      isinstance(existing_size, bool)
+                      or not isinstance(existing_size, int)
+                      or existing_size != info["size"]
+                  ):
+                      fail(
+                          f"refusing to overwrite immutable release asset {name}: "
+                          f"existing size {existing_size!r} != local size {info['size']}"
+                      )
+                  existing_sha = remote_sha(existing, name, info["size"])
+                  if existing_sha != info["sha256"]:
+                      fail(
+                          f"refusing to overwrite immutable release asset {name}: "
+                          f"existing sha256 {existing_sha} != local {info['sha256']}"
+                      )
+                  print(f"immutable asset already present and identical: {name}")
+          state = {
+              "repo": REPO,
+              "tag": TAG,
+              "release_id": release_id,
+              "before_names": sorted(before),
+              "v1_before": v1_before,
+              "local": {
+                  name: {"sha256": info["sha256"], "size": info["size"]}
+                  for name, info in local_info.items()
+              },
+          }
+          STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print("publish preflight passed")
+          PY
+
+      - name: Sign and publish verified catalog with builder --publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VOICEGO_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          test -s build/publish-state.json
+          if [ -z "${VOICEGO_PLUGIN_SIGNING_KEY_PEM:-}" ]; then
+            echo "VOICEGO_PLUGIN_SIGNING_KEY_PEM is not configured" >&2
+            exit 1
+          fi
+          key_dir="$(mktemp -d "${RUNNER_TEMP}/voicego-catalog-publish.XXXXXX")"
+          key_path="${key_dir}/signing.pem"
+          cleanup() {
+            if [ -f "${key_path}" ]; then
+              shred -u -f "${key_path}" 2>/dev/null || rm -f "${key_path}"
+            fi
+            if [ -d "${key_dir}" ]; then
+              rm -rf "${key_dir}"
+            fi
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap 'exit 129' HUP
+          ( umask 077; printf '%s\n' "${VOICEGO_PLUGIN_SIGNING_KEY_PEM}" > "${key_path}" )
+          unset VOICEGO_PLUGIN_SIGNING_KEY_PEM
+          chmod 0600 "${key_path}"
+          derived="$(openssl pkey -in "${key_path}" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0)"
+          if [ "${derived}" != "${CATALOG_PUBLIC_KEY_B64}" ]; then
+            echo "signing key public key does not match the configured catalog trust key" >&2
+            exit 1
+          fi
+          export VOICEGO_CATALOG_PUBLIC_KEY="${derived}"
+          stage="build/plugin-catalog-build"
+          signed="build/catalog-signed"
+          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
+          if [ -z "${espeak_archive}" ]; then
+            echo "missing staged espeak archive" >&2
+            exit 1
+          fi
+          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
+          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          test -s "${rhvoice_manifest}"
+          test -s "${espeak_manifest}"
+          python3 scripts/build_plugin_catalog.py \
+            --engines rhvoice,piper,newfon,espeak \
+            --bundle rhvoice="${stage}/bundles/rhvoice" \
+            --bundle piper="${stage}/bundles/piper" \
+            --bundle newfon="${stage}/bundles/newfon" \
+            --espeak-bundle "${espeak_archive}" \
+            --data-manifest rhvoice="${rhvoice_manifest}" \
+            --data-manifest espeak="${espeak_manifest}" \
+            --arch amd64 \
+            --revision "${GITHUB_SHA}" \
+            --url-base "${CATALOG_URL_BASE}" \
+            --signing-key "${key_path}" \
+            --key-id "${CATALOG_KEY_ID}" \
+            --out-dir "${signed}" \
+            --work-dir build/catalog-work-publish \
+            --force \
+            --release-repo "${CATALOG_RELEASE_REPO}" \
+            --publish
+          cleanup
+          trap - EXIT INT TERM HUP
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          SIGNED = Path("build/catalog-signed")
+          STATE = Path("build/publish-state.json")
+          expected_repo = os.environ.get("CATALOG_RELEASE_REPO", "")
+          repo = os.environ.get("GH_REPO", "")
+          tag = os.environ.get("CATALOG_RELEASE_TAG", "")
+
+          def fail(message: str) -> None:
+              print(f"publish step failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def run_gh(args: list[str]) -> str:
+              proc = subprocess.run(
+                  ["gh", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  tail = " ".join((proc.stderr or proc.stdout or "").split())[-400:]
+                  fail(f"gh {' '.join(args[:3])} failed: {tail}")
+              return proc.stdout
+
+          try:
+              state = json.loads(STATE.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"cannot read publish preflight state: {exc}")
+          if not isinstance(state, dict):
+              fail("publish preflight state is not an object")
+          if state.get("repo") != expected_repo or repo != expected_repo:
+              fail("publish repository does not match preflight state")
+          if state.get("tag") != tag or not tag:
+              fail("publish tag does not match preflight state")
+          expected_local = state.get("local")
+          if not isinstance(expected_local, dict) or not expected_local:
+              fail("publish preflight state has no local assets")
+          files: dict[str, Path] = {}
+          for child in sorted(SIGNED.iterdir()):
+              try:
+                  mode = child.lstat().st_mode
+              except OSError as exc:
+                  fail(f"cannot stat post-build catalog entry {child}: {exc}")
+              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                  fail(f"post-build catalog entry must be a regular file: {child}")
+              files[child.name] = child
+          if set(files) != set(expected_local):
+              fail(
+                  "builder --publish changed the local catalog file set: "
+                  f"added={sorted(set(files) - set(expected_local))} "
+                  f"missing={sorted(set(expected_local) - set(files))}"
+              )
+          for name, expected in expected_local.items():
+              info = files[name]
+              actual_sha = sha256_file(info)
+              actual_size = info.stat().st_size
+              if (
+                  not isinstance(expected, dict)
+                  or expected.get("sha256") != actual_sha
+                  or expected.get("size") != actual_size
+              ):
+                  fail(f"builder --publish changed verified local asset {name}")
+
+          release_raw = run_gh(["api", f"repos/{repo}/releases/tags/{tag}"])
+          try:
+              release = json.loads(release_raw)
+          except json.JSONDecodeError as exc:
+              fail(f"invalid release JSON: {exc}")
+          release_id = release.get("id") if isinstance(release, dict) else None
+          if isinstance(release_id, bool) or not isinstance(release_id, int):
+              fail("release JSON has no numeric id")
+
+          def list_assets() -> dict[str, dict]:
+              assets: dict[str, dict] = {}
+              page = 1
+              while True:
+                  raw = run_gh(
+                      [
+                          "api",
+                          f"repos/{repo}/releases/{release_id}/assets?per_page=100&page={page}",
+                      ]
+                  )
+                  try:
+                      batch = json.loads(raw)
+                  except json.JSONDecodeError as exc:
+                      fail(f"invalid release assets JSON: {exc}")
+                  if not isinstance(batch, list):
+                      fail("release assets response is not a list")
+                  for item in batch:
+                      if not isinstance(item, dict):
+                          fail("release assets response contains a non-object")
+                      name = item.get("name")
+                      if not isinstance(name, str) or not name:
+                          fail("release asset has no name")
+                      if name in assets:
+                          fail(f"release has duplicate asset name: {name}")
+                      assets[name] = item
+                  if len(batch) < 100:
+                      return assets
+                  page += 1
+                  if page > 50:
+                      fail("release assets pagination exceeded safety limit")
+
+          def remote_sha(asset: dict, name: str, expected_size: int) -> str:
+              size = asset.get("size")
+              if isinstance(size, bool) or not isinstance(size, int) or size != expected_size:
+                  fail(
+                      f"existing release asset {name} size {size!r} != local size {expected_size}"
+                  )
+              digest = asset.get("digest")
+              if digest is not None:
+                  if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
+                      fail(f"release asset {name} has malformed digest {digest!r}")
+                  remote = digest.split(":", 1)[1].lower()
+                  if not re.fullmatch(r"[0-9a-f]{64}", remote):
+                      fail(f"release asset {name} has malformed sha256 digest")
+                  return remote
+              tmpdir = Path(tempfile.mkdtemp(prefix="voicego-release-check-"))
+              try:
+                  run_gh(
+                      [
+                          "release",
+                          "download",
+                          tag,
+                          "--repo",
+                          repo,
+                          "--pattern",
+                          name,
+                          "--dir",
+                          str(tmpdir),
+                      ]
+                  )
+                  downloaded = tmpdir / name
+                  if downloaded.is_symlink() or not downloaded.is_file():
+                      fail(f"downloaded release asset is not a regular file: {name}")
+                  if downloaded.stat().st_size != expected_size:
+                      fail(f"downloaded release asset {name} size mismatch")
+                  return sha256_file(downloaded)
+              finally:
+                  shutil.rmtree(tmpdir, ignore_errors=True)
+
+          sha_path = files["SHA256SUMS"]
+          expected_sha = expected_local["SHA256SUMS"]["sha256"]
+          expected_size = expected_local["SHA256SUMS"]["size"]
+          after = list_assets()
+          existing = after.get("SHA256SUMS")
+          upload_clobber = False
+          if existing is not None:
+              existing_size = existing.get("size")
+              if (
+                  isinstance(existing_size, int)
+                  and not isinstance(existing_size, bool)
+                  and existing_size == expected_size
+                  and remote_sha(existing, "SHA256SUMS", expected_size) == expected_sha
+              ):
+                  print("SHA256SUMS already present and identical")
+              else:
+                  upload_clobber = True
+          args = ["release", "upload", tag, "--repo", repo]
+          if upload_clobber:
+              args.append("--clobber")
+          args.append(str(sha_path))
+          run_gh(args)
+          print(
+              "verified SHA256SUMS pointer "
+              + ("replaced" if upload_clobber else "uploaded")
+          )
+          PY
+
+      - name: Post-verify published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from __future__ import annotations
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          STATE = Path("build/publish-state.json")
+          V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
+          expected_repo = os.environ.get("CATALOG_RELEASE_REPO", "")
+          repo = os.environ.get("GH_REPO", "")
+          tag = os.environ.get("CATALOG_RELEASE_TAG", "")
+
+          def fail(message: str) -> None:
+              print(f"publish post-verification failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def run_gh(args: list[str]) -> str:
+              proc = subprocess.run(
+                  ["gh", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  tail = " ".join((proc.stderr or proc.stdout or "").split())[-400:]
+                  fail(f"gh {' '.join(args[:3])} failed: {tail}")
+              return proc.stdout
+
+          try:
+              state = json.loads(STATE.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"cannot read publish state: {exc}")
+          if not isinstance(state, dict):
+              fail("publish state is not an object")
+          if state.get("repo") != expected_repo or repo != expected_repo:
+              fail("publish repository does not match state")
+          if state.get("tag") != tag or not tag:
+              fail("publish tag does not match state")
+          release_id = state.get("release_id")
+          if isinstance(release_id, bool) or not isinstance(release_id, int):
+              fail("publish state has no release id")
+
+          def list_assets() -> dict[str, dict]:
+              assets: dict[str, dict] = {}
+              page = 1
+              while True:
+                  raw = run_gh(
+                      [
+                          "api",
+                          f"repos/{repo}/releases/{release_id}/assets?per_page=100&page={page}",
+                      ]
+                  )
+                  try:
+                      batch = json.loads(raw)
+                  except json.JSONDecodeError as exc:
+                      fail(f"invalid release assets JSON: {exc}")
+                  if not isinstance(batch, list):
+                      fail("release assets response is not a list")
+                  for item in batch:
+                      if not isinstance(item, dict):
+                          fail("release assets response contains a non-object")
+                      name = item.get("name")
+                      if not isinstance(name, str) or not name:
+                          fail("release asset has no name")
+                      if name in assets:
+                          fail(f"release has duplicate asset name: {name}")
+                      assets[name] = item
+                  if len(batch) < 100:
+                      return assets
+                  page += 1
+                  if page > 50:
+                      fail("release assets pagination exceeded safety limit")
+
+          def fingerprint(asset: dict) -> dict:
+              return {
+                  "id": asset.get("id"),
+                  "size": asset.get("size"),
+                  "digest": asset.get("digest"),
+                  "updated_at": asset.get("updated_at"),
+              }
+
+          def remote_sha(asset: dict, name: str, expected_size: int) -> str:
+              size = asset.get("size")
+              if isinstance(size, bool) or not isinstance(size, int) or size != expected_size:
+                  fail(
+                      f"published release asset {name} size {size!r} != expected {expected_size}"
+                  )
+              digest = asset.get("digest")
+              if digest is not None:
+                  if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
+                      fail(f"release asset {name} has malformed digest {digest!r}")
+                  remote = digest.split(":", 1)[1].lower()
+                  if not re.fullmatch(r"[0-9a-f]{64}", remote):
+                      fail(f"release asset {name} has malformed sha256 digest")
+                  return remote
+              tmpdir = Path(tempfile.mkdtemp(prefix="voicego-release-postcheck-"))
+              try:
+                  run_gh(
+                      [
+                          "release",
+                          "download",
+                          tag,
+                          "--repo",
+                          repo,
+                          "--pattern",
+                          name,
+                          "--dir",
+                          str(tmpdir),
+                      ]
+                  )
+                  downloaded = tmpdir / name
+                  if downloaded.is_symlink() or not downloaded.is_file():
+                      fail(f"downloaded release asset is not a regular file: {name}")
+                  if downloaded.stat().st_size != expected_size:
+                      fail(f"downloaded release asset {name} size mismatch")
+                  return sha256_file(downloaded)
+              finally:
+                  shutil.rmtree(tmpdir, ignore_errors=True)
+
+          after = list_assets()
+          v1_before = state.get("v1_before")
+          if not isinstance(v1_before, dict):
+              fail("publish state has invalid v1 fingerprints")
+          for name, old_fp in v1_before.items():
+              if name not in after or fingerprint(after[name]) != old_fp:
+                  fail(f"frozen schema-1 release asset changed unexpectedly: {name}")
+          if any(name in after for name in V1_NAMES if name not in v1_before):
+              fail("frozen schema-1 release asset appeared unexpectedly")
+          before_names = state.get("before_names")
+          if not isinstance(before_names, list):
+              fail("publish state has invalid before_names")
+          missing_before = sorted(name for name in before_names if name not in after)
+          if missing_before:
+              fail(f"release assets disappeared during publish: {missing_before}")
+          expected_local = state.get("local")
+          if not isinstance(expected_local, dict) or not expected_local:
+              fail("publish state has no local assets")
+          for name, expected in sorted(expected_local.items()):
+              if name not in after:
+                  fail(f"published asset is missing from release: {name}")
+              if not isinstance(expected, dict):
+                  fail(f"publish state has invalid local entry for {name}")
+              existing_sha = remote_sha(after[name], name, expected["size"])
+              if existing_sha != expected["sha256"]:
+                  fail(f"published asset digest differs from verified local file: {name}")
+          print(
+              f"post-verified {len(expected_local)} catalog asset(s) on {repo}@{tag}; "
+              "frozen schema-1 assets unchanged"
+          )
+          PY

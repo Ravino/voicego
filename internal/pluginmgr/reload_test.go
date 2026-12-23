@@ -438,3 +438,60 @@ func TestAutoReloadViaInstallAndRemove(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoReloadFreshInstallWithAssetSingleReload(t *testing.T) {
+	w := newGenericAssetWorld(t, "1.0.0", "voice-small", "1.0.0", nil)
+	e := w.e
+	rt := e.writeRuntimeFixture(t, 1)
+	sig := &fakeSignaler{hook: reloadOutcomeHook(e, rt, runtime.OutcomeAccepted)}
+	mgr := w.manager(func(o *Options) {
+		o.EUID = os.Geteuid()
+		o.Signaler = sig
+		o.Wait = 2 * time.Second
+	})
+	res, err := mgr.Install(t.Context(), InstallRequest{
+		Name: "custom", Version: "1.0.0", Assets: []string{"voice-small"}, Yes: true,
+	})
+	requireNoError(t, err, "fresh install with asset")
+	if !res.Changed || res.Reload == nil || !res.Reload.Attempted || res.Reload.ExitCode != 0 {
+		t.Fatalf("install result = %+v reload=%+v", res, res.Reload)
+	}
+	if res.Reload.Reason != "daemon reloaded" || res.Reload.Result == nil ||
+		!res.Reload.Result.Waited || res.Reload.Result.Outcome != runtime.OutcomeAccepted ||
+		res.Reload.Result.Record == nil || res.Reload.Result.Record.Generation != 2 {
+		t.Fatalf("reload outcome = %+v result=%+v", res.Reload, res.Reload.Result)
+	}
+	if sig.count() != 1 {
+		t.Fatalf("signal count = %d want 1", sig.count())
+	}
+	if len(res.Assets) != 1 || res.Assets[0].Action != "install" || !res.Assets[0].Installed {
+		t.Fatalf("asset actions = %+v", res.Assets)
+	}
+	if !pathExists(filepath.Join(e.paths.EngineDataDir("custom"), "voice-small", "model.bin")) {
+		t.Fatal("asset not installed")
+	}
+	cfg, err := os.ReadFile(e.paths.EngineConfigPath("custom"))
+	requireNoError(t, err, "read seeded runtime config")
+	if _, ok := decodeConfigMap(cfg)["data_path"]; !ok {
+		t.Fatal("asset seed missing from runtime config")
+	}
+	if !pathExists(e.ledgerPath("custom")) || !pathExists(e.symlink("custom")) {
+		t.Fatal("plugin not active after fresh asset install")
+	}
+}
+
+func TestAttachAssetResultPreservesAttemptedReloadOutcome(t *testing.T) {
+	attempted := &ReloadOutcome{Attempted: true, ExitCode: 0, Reason: "daemon reloaded"}
+	res := &OperationResult{Reload: attempted}
+	attachAssetResult(res, &AssetResult{Reload: &ReloadOutcome{Attempted: true, ExitCode: 4, Reason: "reload failed"}})
+	if res.Reload != attempted {
+		t.Fatalf("attempted reload overwritten: %+v", res.Reload)
+	}
+
+	incoming := &ReloadOutcome{Attempted: true, ExitCode: 0, Reason: "daemon reloaded"}
+	res = &OperationResult{Reload: &ReloadOutcome{Skipped: true, Attempted: false}}
+	attachAssetResult(res, &AssetResult{Reload: incoming})
+	if res.Reload != incoming {
+		t.Fatalf("unattempted reload not replaced: %+v", res.Reload)
+	}
+}

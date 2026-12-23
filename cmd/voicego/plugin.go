@@ -650,7 +650,7 @@ Options:
   --no-reload                     Skip notifying a running daemon
   --wait DURATION                 Reload wait budget (default 10s)
   --no-wait                       Request reload without waiting for outcome
-  --purge                         Remove also deletes the engine config
+  --purge                         Remove plugin and managed assets; runtime config is kept
   --force                         Force confirmation of destructive changes
   --yes                           Confirm destructive prompts
   --json                          JSON output

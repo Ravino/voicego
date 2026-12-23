@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestConfigDefaults(t *testing.T) {
@@ -88,6 +90,38 @@ func TestConfigMissingFile(t *testing.T) {
 func TestExampleConfigParses(t *testing.T) {
 	if _, err := loadConfig("espeak.example.toml"); err != nil {
 		t.Fatalf("example config does not parse: %v", err)
+	}
+}
+
+// TestExampleConfigSeedKeyAbsent guards ADR-0019 Phase 2 G5: voice_data_path
+// must be absent/commented in the template so catalog espeak-data installation
+// can seed the engine-data root parent; parsed config keeps the empty default
+// (compiled-in libespeak data location). Other defaults stay active.
+func TestExampleConfigSeedKeyAbsent(t *testing.T) {
+	const path = "espeak.example.toml"
+	var raw map[string]any
+	md, err := toml.DecodeFile(path, &raw)
+	if err != nil {
+		t.Fatalf("example template is not valid TOML: %v", err)
+	}
+	if md.IsDefined("voice_data_path") {
+		t.Errorf("example template must leave voice_data_path absent/commented, got %v", raw["voice_data_path"])
+	}
+	if _, ok := raw["voice_data_path"]; ok {
+		t.Errorf("example template map unexpectedly contains voice_data_path")
+	}
+	if !md.IsDefined("default_voice") || !md.IsDefined("default_language") {
+		t.Errorf("example template should keep default_voice/default_language active")
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig(example): %v", err)
+	}
+	if p.voiceDataPath != "" {
+		t.Errorf("example template parsed voice_data_path = %q, want empty", p.voiceDataPath)
+	}
+	if p.defaultVoice != "default" || p.defaultLanguage != "en" {
+		t.Errorf("example default voice/lang = %q/%q, want default/en", p.defaultVoice, p.defaultLanguage)
 	}
 }
 
