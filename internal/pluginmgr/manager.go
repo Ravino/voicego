@@ -18,6 +18,7 @@ import (
 
 	"voicego/internal/configedit"
 	"voicego/internal/ctlrt"
+	"voicego/internal/hostcompat"
 	enginehost "voicego/internal/plugin"
 	"voicego/internal/testutil/failpoint"
 )
@@ -42,6 +43,9 @@ type Manager struct {
 	NoCheck            bool
 	ConformanceTimeout time.Duration
 	LockTimeout        time.Duration
+
+	// Host overrides the probed host compatibility profile (tests).
+	Host *hostcompat.HostProfile
 
 	// Reload hooks.
 	RuntimePath string
@@ -71,6 +75,7 @@ type Options struct {
 	NoCheck            bool
 	ConformanceTimeout time.Duration
 	LockTimeout        time.Duration
+	Host               *hostcompat.HostProfile
 	RuntimePath        string
 	EUID               int
 	SetEUID            bool
@@ -150,6 +155,7 @@ func New(opts Options) (*Manager, error) {
 		AllowUnsigned: opts.AllowUnsigned, CatalogURL: opts.CatalogURL,
 		Variant: opts.Variant, NoCheck: opts.NoCheck,
 		ConformanceTimeout: timeout, LockTimeout: lockTimeout,
+		Host:        opts.Host,
 		RuntimePath: rtPath, EUID: euid, SetEUID: opts.SetEUID,
 		ProcRoot: opts.ProcRoot, Signaler: opts.Signaler, SelfPID: opts.SelfPID,
 		Wait: opts.Wait, NoWait: opts.NoWait,

@@ -31,6 +31,7 @@ import (
 	"voicego/internal/configedit"
 	"voicego/internal/ctl"
 	"voicego/internal/ctlrt"
+	enginehost "voicego/internal/plugin"
 	"voicego/internal/pluginmgr"
 	vgruntime "voicego/internal/runtime"
 	"voicego/internal/testutil"
@@ -303,6 +304,8 @@ type pluginBundleSpec struct {
 	KeyID       string
 	Priv        ed25519.PrivateKey
 	MinVoicego  string
+	Schema      *enginehost.PluginConfigSchema
+	Assets      *pluginmgr.ManifestAssets
 }
 
 func pluginDefaultBinary(engine, version string) []byte {
@@ -352,7 +355,7 @@ func buildPluginBundle(t *testing.T, dir string, spec pluginBundleSpec) (string,
 		voices = []pluginmgr.ManifestVoice{{Name: "en", Language: "en"}}
 	}
 	manifest := &pluginmgr.Manifest{
-		SchemaVersion:  pluginmgr.ManifestSchemaVersion,
+		SchemaVersion:  pluginmgr.ManifestSchemaVersionV1,
 		Engine:         spec.Engine,
 		PluginVersion:  spec.Version,
 		DisplayName:    spec.DisplayName,
@@ -370,7 +373,12 @@ func buildPluginBundle(t *testing.T, dir string, spec pluginBundleSpec) (string,
 			Mode:  "enumerated",
 			Items: voices,
 		},
-		Files: map[string]pluginmgr.ManifestFile{},
+		RuntimeConfig: spec.Schema,
+		Assets:        spec.Assets,
+		Files:         map[string]pluginmgr.ManifestFile{},
+	}
+	if spec.Schema != nil || spec.Assets != nil {
+		manifest.SchemaVersion = pluginmgr.ManifestSchemaVersion
 	}
 	var entries []pluginTarFile
 	addFile := func(rel string, data []byte, mode string, bits int64) {
@@ -457,9 +465,11 @@ func rewritePluginBundleFile(t *testing.T, bundlePath, rel string, newData []byt
 func buildPluginCatalog(t *testing.T, key, pubB64 string, versions map[string]string) *pluginmgr.Catalog {
 	t.Helper()
 	cat := &pluginmgr.Catalog{
-		SchemaVersion: pluginmgr.CatalogSchemaVersion,
-		GeneratedAt:   "2026-12-22T10:00:00Z",
-		Plugins:       map[string]pluginmgr.CatalogPlugin{},
+		SchemaVersion:          pluginmgr.CatalogSchemaVersion,
+		AssetContractVersion:   pluginmgr.CatalogAssetContractVersion,
+		RequiresManifestSchema: pluginmgr.CatalogRequiresManifest,
+		GeneratedAt:            "2026-12-22T10:00:00Z",
+		Plugins:                map[string]pluginmgr.CatalogPlugin{},
 	}
 	cp := pluginmgr.CatalogPlugin{
 		Engine:       key,
@@ -506,7 +516,7 @@ func writePluginCatalogFixture(t *testing.T, dir, keyID string, priv ed25519.Pri
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatalf("chmod catalog dir: %v", err)
 	}
-	indexPath := filepath.Join(dir, "plugin-index.json")
+	indexPath := filepath.Join(dir, "plugin-index-v2.json")
 	writeTestFixture(t, indexPath, data, 0o644)
 	var sig []byte
 	if priv != nil {
@@ -1687,9 +1697,11 @@ func TestPluginCLIInstalledStateParity(t *testing.T) {
 	engines := []string{"managed", "flat", "versioned", "alpha", "broken"}
 	bundles := map[string]string{}
 	cat := &pluginmgr.Catalog{
-		SchemaVersion: pluginmgr.CatalogSchemaVersion,
-		GeneratedAt:   "2026-12-22T10:00:00Z",
-		Plugins:       map[string]pluginmgr.CatalogPlugin{},
+		SchemaVersion:          pluginmgr.CatalogSchemaVersion,
+		AssetContractVersion:   pluginmgr.CatalogAssetContractVersion,
+		RequiresManifestSchema: pluginmgr.CatalogRequiresManifest,
+		GeneratedAt:            "2026-12-22T10:00:00Z",
+		Plugins:                map[string]pluginmgr.CatalogPlugin{},
 	}
 	for _, name := range engines {
 		bp, _ := e.bundle(pluginBundleSpec{Engine: name, Version: "1.0.0", Sign: true})
@@ -1716,7 +1728,7 @@ func TestPluginCLIInstalledStateParity(t *testing.T) {
 	writeTestFixture(t, filepath.Join(versionedDir, "voicego-engine-versioned"), versionedBinData, 0o755)
 	writeTestFixture(t, filepath.Join(versionedDir, "versioned-LICENSE.txt"), versionedLicData, 0o644)
 	versionedManifest := &pluginmgr.Manifest{
-		SchemaVersion: pluginmgr.ManifestSchemaVersion,
+		SchemaVersion: pluginmgr.ManifestSchemaVersionV1,
 		Engine:        "versioned",
 		PluginVersion: versionedVer,
 		DisplayName:   "Versioned",

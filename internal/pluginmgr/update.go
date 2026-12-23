@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"voicego/internal/configedit"
@@ -15,12 +16,117 @@ import (
 
 // UpdateRequest configures a plugin update.
 type UpdateRequest struct {
-	Name         string
-	Version      string
-	Check        bool
-	DryRun       bool
-	NoReload     bool
-	DisableCheck bool
+	Name          string
+	Version       string
+	Check         bool
+	DryRun        bool
+	NoReload      bool
+	DisableCheck  bool
+	Assets        []string
+	AllAssets     bool
+	NoAssets      bool
+	AssetKind     string
+	AssetOptions  map[string]string
+	RefreshAssets bool
+	Offline       bool
+	AllowUnsigned bool
+	Yes           bool
+	Force         bool
+	Interactive   bool
+}
+
+func attachAssetResult(res *OperationResult, ar *AssetResult) bool {
+	if ar == nil {
+		return false
+	}
+	changed := ar.Changed
+	res.Assets = ar.Assets
+	res.AssetSeeds = ar.Seeds
+	res.AssetSkipped = ar.SeedsSkipped
+	res.Warnings = append(res.Warnings, ar.Warnings...)
+	if ar.Host.OS != "" {
+		h := ar.Host
+		res.Host = &h
+	}
+	if ar.Reload != nil && (res.Reload == nil || ar.Reload.Attempted) {
+		res.Reload = ar.Reload
+	}
+	for _, a := range ar.Assets {
+		switch a.Action {
+		case "install", "update", "reinstall", "remove":
+			changed = true
+		}
+	}
+	return changed
+}
+
+func fillPlanAssetResult(plan *DryRunPlan, ar *AssetResult) {
+	if plan == nil || ar == nil {
+		return
+	}
+	plan.Assets = ar.Assets
+	plan.AssetSeeds = ar.Seeds
+	plan.AssetSkipped = ar.SeedsSkipped
+	if ar.Host.OS != "" {
+		h := ar.Host
+		plan.Host = &h
+	}
+}
+
+func (m *Manager) runAssetRefreshLocked(ctx context.Context, svc *configedit.Service, engine string, req UpdateRequest, dry bool) (*AssetResult, error) {
+	var ids []string
+	if len(req.Assets) > 0 {
+		ids = append([]string(nil), req.Assets...)
+	} else if req.AssetKind != "" {
+		al, err := LoadAssetLedger(m.Paths, engine)
+		if err != nil {
+			return nil, err
+		}
+		if al != nil {
+			for id, e := range al.Assets {
+				if e != nil && e.Kind == req.AssetKind {
+					ids = append(ids, id)
+				}
+			}
+		}
+		sort.Strings(ids)
+		if len(ids) == 0 {
+			return nil, validationf("no installed assets of kind %q for engine %s", req.AssetKind, engine)
+		}
+	}
+	if len(req.AssetOptions) > 0 {
+		// Changing install options reinstalls selected assets. Seeds are
+		// explicitly disabled: plugin update never writes runtime config.
+		if len(ids) == 0 && !req.AllAssets {
+			al, err := LoadAssetLedger(m.Paths, engine)
+			if err != nil {
+				return nil, err
+			}
+			if al != nil {
+				for id := range al.Assets {
+					ids = append(ids, id)
+				}
+			}
+			sort.Strings(ids)
+		}
+		ireq := AssetInstallRequest{
+			Engine: engine, Assets: ids, All: len(ids) == 0 && req.AllAssets,
+			InstallOptions: req.AssetOptions, DryRun: dry, Yes: true,
+			Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
+			NoReload: req.NoReload, Force: req.Force, NoSeeds: true,
+		}
+		if len(ids) == 0 && !ireq.All {
+			return nil, validationf("no installed assets to reinstall for engine %s", engine)
+		}
+		return installAssetsLocked(ctx, m, svc, ireq)
+	}
+	ureq := AssetUpdateRequest{
+		Engine: engine, Assets: ids, All: len(ids) == 0,
+		DryRun: dry, Check: dry, Yes: true,
+		Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
+		NoReload: req.NoReload, Force: req.Force,
+	}
+	return updateAssetsLocked(ctx, m, svc, ureq)
 }
 
 func copyVersionRecord(v *VersionRecord) *VersionRecord {
@@ -127,9 +233,32 @@ func readTemplateFromDir(vb *VerifiedBundle, dir string) ([]byte, []string, erro
 
 // Update updates one installed plugin to the newest compatible catalog version
 // or an explicitly requested version.
+func validateUpdateAssetFlags(req UpdateRequest) error {
+	hasSelection := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+	if req.NoAssets && (hasSelection || req.RefreshAssets) {
+		return usagef("--no-assets cannot be combined with asset selection options or --refresh-assets")
+	}
+	if hasSelection && !req.RefreshAssets {
+		return usagef("plugin update changes only the engine by default; pass --refresh-assets to change assets")
+	}
+	if len(req.Assets) > 0 && (req.AllAssets || req.AssetKind != "") {
+		return usagef("--asset cannot be combined with --all-assets or --asset-kind")
+	}
+	if req.AllAssets && req.AssetKind != "" {
+		return usagef("--all-assets cannot be combined with --asset-kind")
+	}
+	if req.RefreshAssets && !req.DryRun && !req.Check && len(req.Assets) == 0 && !req.Yes {
+		return usagef("non-interactive asset refresh requires --yes or explicit --asset ids")
+	}
+	return nil
+}
+
 func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := validateUpdateAssetFlags(req); err != nil {
+		return nil, err
 	}
 	engine, requestedName, cat, idx, _, err := m.resolveUpdatePlugin(ctx, req.Name)
 	if err != nil {
@@ -201,6 +330,58 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			cmp = 0
 		}
 		if cmp == 0 {
+			if req.RefreshAssets {
+				dry := req.DryRun || req.Check
+				ar, aerr := m.runAssetRefreshLocked(ctx, svc, engine, req, dry)
+				if aerr != nil {
+					return aerr
+				}
+				previewChanged := attachAssetResult(res, ar)
+				switch {
+				case req.DryRun:
+					res.DryRun = true
+					res.Action = "update"
+					res.Version = old.Active
+					res.Message = "dry-run: would refresh assets for " + engine
+					res.Plan = &DryRunPlan{Engine: engine, Version: old.Active, RootEntry: hasRoot}
+					fillPlanAssetResult(res.Plan, ar)
+					res.Reload = &ReloadOutcome{Skipped: true, Reason: "--dry-run: no changes applied"}
+				case req.Check:
+					if previewChanged {
+						res.Action = "update-available"
+						res.Version = old.Active
+						res.Available = true
+						res.Changed = false
+						res.Message = "asset updates available for " + engine
+						res.Reload = &ReloadOutcome{Skipped: true, Reason: "--check: no changes applied"}
+					} else {
+						res.Action = "up-to-date"
+						res.Version = old.Active
+						res.Changed = false
+						res.Message = engine + " is up to date (" + old.Active + ")"
+						res.Reload = &ReloadOutcome{Skipped: true, Reason: "nothing changed"}
+					}
+				case ar.Changed:
+					res.Action = "updated"
+					res.Version = old.Active
+					res.PreviousVersion = old.Active
+					res.Changed = true
+					res.Message = "refreshed assets for " + engine
+					if res.Reload == nil {
+						res.Reload = ar.Reload
+						if res.Reload == nil {
+							res.Reload = &ReloadOutcome{Skipped: true, Reason: "asset trees changed; no config change"}
+						}
+					}
+				default:
+					res.Action = "up-to-date"
+					res.Version = old.Active
+					res.Changed = false
+					res.Message = engine + " is up to date (" + old.Active + ")"
+					res.Reload = &ReloadOutcome{Skipped: true, Reason: "nothing changed"}
+				}
+				return nil
+			}
 			res.Action = "up-to-date"
 			res.Version = old.Active
 			res.Changed = false
@@ -218,6 +399,13 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			res.Available = true
 			res.Changed = false
 			res.Message = "update available: " + old.Active + " -> " + target
+			if req.RefreshAssets {
+				ar, aerr := m.runAssetRefreshLocked(ctx, svc, engine, req, true)
+				if aerr != nil {
+					return aerr
+				}
+				attachAssetResult(res, ar)
+			}
 			res.Reload = &ReloadOutcome{Skipped: true, Reason: "--check: no changes applied"}
 			return nil
 		}
@@ -232,6 +420,14 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 				Engine: engine, Version: target,
 				VersionDir: res.VersionDir, SymlinkTarget: symlinkTargetFor(engine, target),
 				RootEntry: hasRoot,
+			}
+			if req.RefreshAssets {
+				ar, aerr := m.runAssetRefreshLocked(ctx, svc, engine, req, true)
+				if aerr != nil {
+					return aerr
+				}
+				attachAssetResult(res, ar)
+				fillPlanAssetResult(res.Plan, ar)
 			}
 			res.Message = "dry-run: would update " + engine + " " + old.Active + " -> " + target
 			res.Reload = &ReloadOutcome{Skipped: true, Reason: "--dry-run: no changes applied"}
@@ -476,7 +672,6 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 		}
 		journalActive = false
 		_ = failpoint.Hit("pluginmgr.finalized")
-		pruneVersions(m, engine, target, old.Active)
 
 		res.Action = "updated"
 		if cmp < 0 {
@@ -495,6 +690,21 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			res.Message = "downgraded " + engine + " " + old.Active + " -> " + target
 		}
 		res.Reload = m.reloadIfNeeded(ctx, req.NoReload, ReloadReasons{SymlinkChanged: true, RootEntry: hasRoot})
+		if req.RefreshAssets {
+			ar, aerr := m.runAssetRefreshLocked(ctx, svc, engine, req, false)
+			if aerr != nil {
+				return m.rollbackPluginAfterAssetFailure(ctx, svc, j, req.NoReload,
+					operationalf("plugin %s update to %s failed during asset refresh: %v", engine, target, aerr))
+			}
+			attachAssetResult(res, ar)
+			if ar.Changed {
+				res.Changed = true
+			}
+			if ar.Reload != nil && (res.Reload == nil || ar.Reload.Attempted) {
+				res.Reload = ar.Reload
+			}
+		}
+		pruneVersions(m, engine, target, old.Active)
 		return nil
 	})
 	if err != nil {

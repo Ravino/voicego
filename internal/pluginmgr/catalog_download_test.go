@@ -69,11 +69,11 @@ func TestLoadIndexSignedFileSourceAndCache(t *testing.T) {
 		t.Fatal("alpha plugin missing from catalog")
 	}
 	// Cache files must be private and re-verifiable.
-	cachePath := filepath.Join(cacheDir, "plugin-index.json")
+	cachePath := filepath.Join(cacheDir, "plugin-index-v2.json")
 	if fi, err := os.Stat(cachePath); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("cache file mode: %v %v", fi, err)
 	}
-	if fi, err := os.Stat(filepath.Join(cacheDir, "plugin-index.json.sig")); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(filepath.Join(cacheDir, "plugin-index-v2.json.sig")); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("cache sig mode: %v %v", fi, err)
 	}
 	if fi, err := os.Stat(cacheDir); err != nil || fi.Mode().Perm() != 0o700 {
@@ -101,7 +101,7 @@ func TestLoadIndexSignedFileSourceAndCache(t *testing.T) {
 func TestLoadIndexOfflineMissingCache(t *testing.T) {
 	e := newTestEnv(t)
 	_, err := LoadIndex(context.Background(), IndexOptions{
-		URL: "/nonexistent/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		URL: "/nonexistent/plugin-index-v2.json", TrustKeyPath: e.trustKeyPath,
 		CacheDir: t.TempDir(), Offline: true, Getenv: os.Getenv,
 	})
 	assertExitCode(t, err, configedit.ExitOperational)
@@ -188,13 +188,13 @@ func TestLoadIndexHTTPLoopbackAndFallback(t *testing.T) {
 	var redirects atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/plugin-index.json":
+		case "/plugin-index-v2.json":
 			if fail.Load() {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
 			}
 			_, _ = w.Write(data)
-		case "/plugin-index.json.sig":
+		case "/plugin-index-v2.json.sig":
 			_, _ = w.Write(sig)
 		case "/loop":
 			redirects.Add(1)
@@ -206,7 +206,7 @@ func TestLoadIndexHTTPLoopbackAndFallback(t *testing.T) {
 	defer srv.Close()
 	cacheDir := t.TempDir()
 	base := IndexOptions{
-		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		URL: srv.URL + "/plugin-index-v2.json", TrustKeyPath: e.trustKeyPath,
 		CacheDir: cacheDir, Getenv: os.Getenv,
 	}
 	res, err := LoadIndex(context.Background(), base)
@@ -237,7 +237,7 @@ func TestLoadIndexHTTPLoopbackAndFallback(t *testing.T) {
 	}
 	// Non-loopback HTTP is rejected before fetching.
 	_, err = LoadIndex(context.Background(), IndexOptions{
-		URL: "http://example.com/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		URL: "http://example.com/plugin-index-v2.json", TrustKeyPath: e.trustKeyPath,
 		CacheDir: t.TempDir(), Getenv: os.Getenv,
 	})
 	assertExitCode(t, err, configedit.ExitOperational)
@@ -251,7 +251,7 @@ func TestLoadIndexGracefulMissingSigOnHTTP(t *testing.T) {
 	cat := useRemoteCatalogAssets(e.simpleCatalog("alpha", "1.0.0", bundle))
 	_, data, _ := e.catalog(cat, false)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/plugin-index.json" {
+		if r.URL.Path == "/plugin-index-v2.json" {
 			_, _ = w.Write(data)
 			return
 		}
@@ -259,7 +259,7 @@ func TestLoadIndexGracefulMissingSigOnHTTP(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := IndexOptions{
-		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		URL: srv.URL + "/plugin-index-v2.json", TrustKeyPath: e.trustKeyPath,
 		CacheDir: t.TempDir(), Getenv: os.Getenv,
 	}
 	err := func() error {
@@ -316,7 +316,7 @@ func TestParseCatalogValidation(t *testing.T) {
 
 	mutations := map[string]func(*Catalog){
 		"empty plugins":   func(c *Catalog) { c.Plugins = map[string]CatalogPlugin{} },
-		"bad schema":      func(c *Catalog) { c.SchemaVersion = 2 },
+		"bad schema":      func(c *Catalog) { c.SchemaVersion = 1 },
 		"bad key":         func(c *Catalog) { c.Plugins["../x"] = c.Plugins["alpha"] },
 		"engine mismatch": func(c *Catalog) { p := c.Plugins["alpha"]; p.Engine = "beta"; c.Plugins["alpha"] = p },
 		"bad publisher":   func(c *Catalog) { p := c.Plugins["alpha"]; p.PublisherKey = "nope"; c.Plugins["alpha"] = p },
@@ -843,9 +843,9 @@ func TestHTTPErrorBodiesNotIncludedInErrors(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/plugin-index.json":
+		case "/plugin-index-v2.json":
 			_, _ = w.Write(data)
-		case "/plugin-index.json.sig":
+		case "/plugin-index-v2.json.sig":
 			_, _ = w.Write(sig)
 		default:
 			http.NotFound(w, r)
@@ -879,7 +879,7 @@ func TestHTTPErrorBodiesNotIncludedInErrors(t *testing.T) {
 
 	cacheDir := t.TempDir()
 	opts := IndexOptions{
-		URL: srv.URL + "/plugin-index.json", TrustKeyPath: e.trustKeyPath,
+		URL: srv.URL + "/plugin-index-v2.json", TrustKeyPath: e.trustKeyPath,
 		CacheDir: cacheDir, Getenv: os.Getenv,
 	}
 	_, cerr := LoadIndex(context.Background(), opts)

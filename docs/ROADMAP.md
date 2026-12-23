@@ -147,8 +147,8 @@ Phase-5 work follows.
   `engines/<name>.toml`, backed-up config append, validation with
   `voicego-plugin check` and `voicegod -lint`, no service/audio actions).
   Piper shared libraries install under `.../voicego/plugins/lib` and models
-  stayed user-supplied in v2.6 (curated catalog model provisioning landed
-  post-v2.7.3); RHVoice uses `librhvoice5` plus `rhvoice-*` voice
+  stayed user-supplied in v2.6 (curated piper models became schema-2 assets
+  post-v2.7.3, ADR-0019); RHVoice uses `librhvoice5` plus `rhvoice-*` voice
   packages and reports unknown voices with available-name hints.
 - **Classic espeak moved out of the core release (v2.6.1):** core release
   artifacts and configs ship only `espeak-ng`; classic espeak (`espeak`,
@@ -224,17 +224,31 @@ Phase-5 work follows.
 - **RHVoice plugin 1.0.1 (v2.7.3):** repeated `Cancel` for an already-cancelled
   utterance now returns `accepted=false` instead of failing intermittently;
   the rebuilt bundle is published in the `plugin-catalog` release.
-- **Post-v2.7.3 work (unreleased):** Phase 1 piper model provisioning —
-  `voicego plugin install piper` downloads curated signed-catalog models
-  (`ru_RU-irina-medium` recommended, `en_US-amy-low`) with explicit consent
-  flags (`--model`, `--all-models`, `--no-models`, `--yes`, `--dry-run`,
-  `--offline`), verified cache and model ledger, seeded `default_voice`/
-  `default_language`, and `info piper` model state; installed-state parity in
-  `plugin search`/`list`/`info` (managed vs discovered unmanaged, shared
-  status labels and JSON fields); `SET OUTPUT_MODULE default` resetting to the
-  configured default engine for stock Orca; and an isolated Orca 48.1 smoke
-  pass for both the add-on and stock `speechdispatcherfactory` paths (real
-  audio/desktop/AT-SPI remain untested).
+- **Post-v2.7.3 work (unreleased):**
+  - **Plugin assets Phase 1 (ADR-0019):** schema-2 `plugin.json` (strict,
+    `runtime_config` + `assets` kinds, metadata catalog descriptors with host
+    requirements and license metadata) and schema-2 catalog
+    `plugin-index-v2.json` signed over `voicego-plugin-index-v2\n`; the
+    legacy schema-1 `plugin-index.json` is frozen for 2.7.x clients and the
+    current CLI has no v1 reader. New `voicego plugin asset
+    list|install|update|remove|verify <engine>` commands and asset flags
+    (`--asset`, `--all-assets`, `--no-assets`, `--asset-kind`,
+    `--install-option`, `--refresh-assets` on update); `plugin model` commands
+    and `--model`/`--all-models`/`--no-models` flags removed with no backward
+    compatibility. Per-engine asset ledger
+    `$XDG_STATE_HOME/voicego/assets/<engine>.json`, one-time config seeds that
+    never overwrite user config, seeded-value guards on remove/purge, pure-Go
+    host compatibility selection, `tar.gz`/`tar.bz2` asset extraction, and
+    piper catalog models `ru_RU-irina-medium`/`en_US-amy-low` delivered as
+    assets (piper plugin 1.1.0); 2.7.x local piper model trees are `unmanaged`.
+    Legacy piper `build_bundle.py` and `install-linux.sh` scripts still use
+    schema-1 bundles and remain for the old flow.
+  - Installed-state parity in `plugin search`/`list`/`info` (managed vs
+    discovered unmanaged, shared status labels and JSON fields);
+    `SET OUTPUT_MODULE default` resetting to the configured default engine for
+    stock Orca; and an isolated Orca 48.1 smoke pass for both the add-on and
+    stock `speechdispatcherfactory` paths (real audio/desktop/AT-SPI remain
+    untested).
 
 **Explicitly deferred:** `BLOCK` grouping and group-aware equal-priority
 preemption (ADR-0009) — still open after v2.7.3; full `HISTORY`; paused-lease
@@ -512,16 +526,19 @@ piper and classic espeak. Landed in v2.7: `voicego plugin` manager, schema-1
 manifests and signed catalog, `voicego-plugin check --json` conformance, the
 published `plugin-catalog` release (classic espeak, RHVoice, Piper, Newfon) and
 the catalog build/sign/publish script. Landed after v2.7.3 (unreleased):
-Phase 1 model provisioning for curated piper catalog models (signed-catalog
-downloads, cache verification, model ledger, seeded defaults, `info piper`
-model state) and installed-state parity across `plugin search`/`list`/`info`.
-Remaining ideas:
+plugin assets Phase 1 (ADR-0019: schema-2 manifests and
+`plugin-index-v2.json`, `voicego plugin asset` commands, per-engine asset
+ledger, seeds and piper catalog model assets; legacy `plugin model` commands
+removed without compatibility shims) and installed-state parity across
+`plugin search`/`list`/`info`. Remaining ideas:
 
-- Plugin distribution follow-ups: standalone `voicego plugin model
-  list|install|remove` commands, model reporting/refresh in `plugin update`,
-  model cleanup in `plugin remove --purge`, broader model auto-provisioning
-  beyond the curated piper set, and third-party catalog submission/
-  key-management policy on top of the existing build/sign/publish tooling.
+- Plugin distribution follow-ups (ADR-0019 later phases): RHVoice
+  voice/language and eSpeak data assets, bundled native libraries and CI
+  baseline matrix, CI catalog watch/sign/publish automation, reserved
+  `voicego plugin ext` extension commands, network voices, broader asset
+  coverage beyond curated piper models, legacy piper/espeak schema-1 builder
+  and installer cleanup, and third-party catalog submission/key-management
+  policy on top of the existing build/sign/publish tooling.
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.

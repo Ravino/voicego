@@ -382,39 +382,58 @@ For the complete operator and publisher reference see
   drop). Installing a plugin is equivalent to granting code execution as that
   user. The magic cookie is a handshake guard, not authentication, and
   `VOICEGO_PLUGIN_CONFIG` is not a secret. Only explicitly enabled config
-  entries are ever executed. Signed v2.7 bundles authenticate the publisher
+  entries are ever executed. Signed bundles authenticate the publisher
   archive; they do not sandbox the binary once installed.
-- **Schema-1 bundle format (`plugin.json`).** A bundle is a single-member
+- **Bundle manifest (`plugin.json`, schema 1 and 2).** A bundle is a flat
   `.tar.gz` with `plugin.json` at the root, optional `plugin.json.sig`, and the
   files listed in `plugin.json` (`files` maps path to `{sha256, size, mode}`,
   modes `0644`/`0755` only, with the engine binary as `0755` and a non-empty
-  `LICENSE.txt` or `*-LICENSE.txt`). Manifest fields include:
-  `schema_version` (`1`), `engine`, `plugin_version`, `display_name`,
-  `description`, `publisher`, `source.url`/`revision`, `tags`,
-  `engine_defaults.{load, config_template}`,
+  `LICENSE.txt` or `*-LICENSE.txt`). Common fields include `engine`,
+  `plugin_version`, `display_name`, `description`, `publisher`,
+  `source.url`/`revision`, `tags`, `engine_defaults.{load, config_template}`,
   `compatibility.{engine_protocol: {major, min_minor}, min_voicego}`,
-  `runtime.{requirements, model_requirements}`, `files`,
-  `voices` (optional `{mode: "dynamic"|"enumerated", items: [{name, language,
-  variant, gender, requires}]}`), and `config_schema` (optional schema-1
-  configuration schema used by `ctl`/lint editing and install validation).
-  Unknown JSON fields are ignored within schema 1; malformed JSON, trailing
-  data and other schema versions are rejected. The manifest and signature are
-  bounded at 1 MiB and 256 KiB; contained metadata/template reads are capped
-  at 1 MiB without following symlinks.
-- **Requirements and model extension point.** `runtime.requirements` entries
-  (`id`, `kind` = `library`/`data_dir`/`model_dir`, `provided_by` =
-  `system`/`bundled`/`user`, plus optional `soname`, `bundled_path`,
-  `system_packages`, `config_key`, `default`, `format`, `size_hint`,
-  `license_url`, `hint_url`, `optional`) are preflighted at install without
-  invoking package managers; missing required entries fail with exit 4 and
-  print hints. `runtime.model_requirements` is an accepted extension point:
-  displayed by `info`, never downloaded in v2.7. Model-bearing plugins (piper,
-  newfon, etc.) ship no models and expect operators to supply them.
+  `runtime.requirements`, `files`, and `voices` (optional `{mode:
+  "dynamic"|"enumerated", items: [{name, language, variant, gender,
+  requires}]}`). Schema 1 (`schema_version: 1`) is asset-less and decoded
+  leniently (unknown fields ignored); it carries optional `config_schema` and
+  the legacy `runtime.model_requirements` extension point. Schema 2
+  (`schema_version: 2`) is strict (unknown fields rejected), requires
+  `runtime_config` (the runtime parameter schema used by `ctl`/lint editing
+  and install validation) and `assets: {contract_version: 1, kinds: {...}}`,
+  and rejects `config_schema` and `runtime.model_requirements`. Schema-2 asset
+  kinds declare `class` (`data`/`library`), `display`, `binding`
+  (`requirement`, `runtime_key`, `root`, `path_policy`), a `layout` validator
+  (`generic_tree`, `piper_vits`, `rhvoice_data`, `espeak_data`) with optional
+  path globs, optional data-only `install_options`, and optional one-time
+  config `seeds`. Asset descriptors (ids, URLs, checksums, sizes, host
+  requirements, licenses) live in the catalog, not the manifest; they must
+  match a declared kind. Secrets, commands, scripts and arbitrary runtime keys
+  are rejected in both descriptors and options. Malformed JSON, trailing data
+  and other schema versions are rejected; the manifest and signature are
+  bounded at 1 MiB and 256 KiB, and contained metadata/template reads are
+  capped at 1 MiB without following symlinks. The piper catalog builder emits
+  schema-2 manifests today; legacy `build_bundle.py` and
+  `install-linux.sh` scripts still produce/expect schema-1 bundles.
+- **Requirements, host compatibility and licenses.**
+  `runtime.requirements` entries (`id`, `kind` = `library`/`data_dir`/
+  `model_dir`, and `voice_data` in schema 2; `provided_by` =
+  `system`/`bundled`/`user`, plus `catalog` in schema 2; optional `soname`,
+  `bundled_path`, `system_packages`, `config_key`, `default`, `format`,
+  `size_hint`, `license_url`, `hint_url`, `optional`) are preflighted at
+  install without invoking package managers; missing required entries fail
+  with exit 4 and print hints. Catalog asset artifacts declare
+  `host_requirements` (`os`, `arch`, optional `libc`, `glibcxx_max`,
+  `kernel_min`, `bundled_libs`); the host probe picks the oldest compatible
+  artifact deterministically and fails closed. Asset licenses (`license`,
+  `license_url`, `license_class`) are required metadata displayed by the CLI;
+  they are informational and never block installation or recommendation.
 - **Signed install and catalog.** Publishers sign the manifest with ed25519
-  over `voicego-plugin-manifest-v1\n` plus the exact `plugin.json` bytes and
-  publish a schema-1 `plugin-index.json` (fixed `plugin-catalog` GitHub release
-  tag) signed over `voicego-plugin-index-v1\n`. Operators install from the
-  catalog or offline with
+  over `voicego-plugin-manifest-v1\n` plus the exact `plugin.json` bytes
+  (same domain for schema 1 and 2) and publish the schema-2 catalog
+  `plugin-index-v2.json` (fixed `plugin-catalog` GitHub release tag) signed
+  over `voicego-plugin-index-v2\n`; the legacy schema-1 `plugin-index.json`
+  is frozen for 2.7.x clients and not read by the current CLI. Operators
+  install from the catalog or offline with
   `voicego plugin install <name>[@version] [--variant ...] --trust-key FILE`
   or `voicego plugin install --file <bundle.tar.gz> --trust-key FILE`;
   `--allow-unsigned` is for local testing only (prompts on a TTY unless
@@ -430,27 +449,44 @@ For the complete operator and publisher reference see
 - **Safe extraction and layout.** Extraction accepts only regular files and
   explicit directories under canonical relative POSIX paths, rejects
   links/devices/special bits/duplicate entries and enforces file/dir modes
-  and size limits (≤4096 files, ≤512 MiB/file, ≤2 GiB extracted, ≤256 MiB
-  compressed; only gzip, no zstd). Installed files live under
+  and size limits (bundles: ≤4096 files, ≤512 MiB/file, ≤2 GiB extracted,
+  ≤256 MiB compressed, only `.tar.gz`; assets: `tar.gz`/`tar.bz2`, ≤512 MiB
+  compressed, ≤2 GiB extracted, no zstd). Installed files live under
   `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with an activation
-  symlink; `plugin.json`, the ledger
-  `$XDG_STATE_HOME/voicego/plugins/<engine>.json`, transaction journals,
-  backups and `mutation.lock` live under the XDG data/state dirs. `voicego
-  plugin` refuses to run as root; `--file` legacy `manifest.json` bundles are
-  not accepted.
+  symlink; `plugin.json` and the plugin ledger
+  `$XDG_STATE_HOME/voicego/plugins/<engine>.json` live under the XDG data/state
+  dirs, together with transaction journals, backups and `mutation.lock`.
+  Schema-2 assets install under the requirement's bound root at the catalog
+  `install_path` with a `.voicego-asset.json` marker and a per-engine asset
+  ledger `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1, mode
+  `0600`); states include `available`, `cached`, `staged`, `installed`,
+  `modified`, `missing`, `unmanaged`, `conflict` and `rolled_back`. Asset
+  selection and `--install-option` apply only at install/asset time; runtime
+  parameters stay in the engine TOML, `voicego ctl` and SSIP. `voicego plugin`
+  refuses to run as root; `--file` legacy `manifest.json` bundles are not
+  accepted. The standalone `voicego plugin model` commands are removed;
+  piper models are assets managed by `voicego plugin asset
+  list|install|update|remove|verify <engine>`.
 - **Managed drop-in and seeded config.** Install writes one enabled stanza to
   `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` and seeds
   `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` from
   `engine_defaults.config_template` only when absent (never overwrites
   existing config). A root `[[engines.engine]]` entry overrides the drop-in.
-  Modified drop-ins/configs conflict with `update`/`remove`/`rollback` unless
-  forced; `remove` keeps config by default and `--purge` deletes unchanged
-  config (non-interactive purge requires `--yes`/`--force`); `rollback` swaps
-  to the previous version after hash, schema and conformance checks.
+  Schema-2 asset seeds are also one-time configedit events: they write only
+  keys declared by `runtime_config` and absent from the config, and never
+  overwrite user values. Asset remove/purge warns and requires `--force` when
+  a seeded value still references the removed tree. Modified drop-ins/configs
+  conflict with `update`/`remove`/`rollback` unless forced; `remove` keeps
+  config by default and `--purge` deletes unchanged config (non-interactive
+  purge requires `--yes`/`--force`); `rollback` swaps to the previous version
+  after hash, schema and conformance checks.
 - **Conformance on install.** Install/update/rollback validate the config
-  against `config_schema` (exit 3), preflight requirements (exit 4), and run
-  `enginetest.CheckBinaryContext` (default 60 s) against the staged binary;
-  `--no-check` skips only the conformance run. `voicego-plugin check <binary>
+  against `runtime_config` (schema 2) or `config_schema` (schema 1) (exit 3),
+  preflight requirements (exit 4), and run `enginetest.CheckBinaryContext`
+  (default 60 s) against the staged binary; asset installs additionally
+  preflight host requirements and the bound root and validate the staged tree
+  with the kind's layout validator. `--no-check` skips only the conformance
+  run. `voicego-plugin check <binary>
   [--config PATH] [--json]` runs the same black-box suite for authors, exiting
   `0` ok, `1` check failure, `2` usage error; `--json` emits
   `{ok, binary, config, errors}`. Auto-reload after a plugin mutation targets

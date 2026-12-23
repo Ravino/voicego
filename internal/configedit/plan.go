@@ -31,14 +31,15 @@ type fileState struct {
 }
 
 type planner struct {
-	s           *Service
-	ctx         context.Context
-	baseOverlay map[string][]byte
-	files       map[string]*fileState // keyed by resolved path
-	byLogical   map[string]*fileState // keyed by cleaned absolute logical path
-	summaries   []string
-	warnings    []string
-	restart     bool
+	s            *Service
+	ctx          context.Context
+	baseOverlay  map[string][]byte
+	files        map[string]*fileState // keyed by resolved path
+	byLogical    map[string]*fileState // keyed by cleaned absolute logical path
+	summaries    []string
+	warnings     []string
+	restart      bool
+	seedOutcomes []SeedOutcome
 }
 
 // Plan computes a pure in-memory ChangeSet for edits (report §4.1). It never
@@ -403,7 +404,7 @@ func (p *planner) applyEdit(e Edit) error {
 		e.Op = op
 	}
 	switch op {
-	case OpSet, OpUnset:
+	case OpSet, OpUnset, OpSeedKey:
 		if strings.TrimSpace(e.Selector) == "" {
 			return errf(ExitUsage, "plan", "%s requires a selector", op)
 		}
@@ -825,6 +826,9 @@ func (p *planner) applyEngineConfigSelector(sel Selector, e Edit) error {
 	if md.Warning != "" {
 		p.addWarning("engine %s: %s", name, md.Warning)
 	}
+	if e.Op == OpSeedKey {
+		return p.applySeedKey(name, sel, keySegs, st, md, e)
+	}
 	if !st.existed && !st.touched {
 		if !e.Create && e.Op == OpSet {
 			return errf(ExitValidation, "set", "engine config %s does not exist; pass --create to seed it from the manifest template", st.logical)
@@ -922,6 +926,66 @@ func (p *planner) applyEngineConfigSelector(sel Selector, e Edit) error {
 	default:
 		return errf(ExitUsage, "plan", "unsupported op %s for selector %s", e.Op, sel.Raw)
 	}
+	return nil
+}
+
+func (p *planner) addSeedOutcome(o SeedOutcome) {
+	p.seedOutcomes = append(p.seedOutcomes, o)
+}
+
+// applySeedKey creates the engine config from its template when absent and
+// inserts a runtime key only when the file is newly created or the key is
+// absent. Existing user values are never overwritten.
+func (p *planner) applySeedKey(name string, sel Selector, keySegs []string, st *fileState, md EngineMetadata, e Edit) error {
+	if !st.existed && !st.touched {
+		if md.TemplateErr != nil {
+			return errf(ExitValidation, "seed-key", "engine %s: config template: %v", name, md.TemplateErr)
+		}
+		if !md.HasTemplate {
+			return errf(ExitValidation, "seed-key", "engine %s has no config_template; cannot create %s", name, st.logical)
+		}
+		if diags := lintEngineConfig(p.s, name, md, md.Template); hasErrorDiag(diags) {
+			return &Error{Code: ExitValidation, Op: "seed-key", Msg: fmt.Sprintf("engine %s config template does not validate", name), Diagnostics: diags}
+		}
+		st.data = cloneBytes(md.Template)
+		st.touched = true
+	}
+	doc, orig, err := decodeTarget(st)
+	if err != nil {
+		return err
+	}
+	if _, exists := mapGetPath(orig, keySegs); exists && st.existed {
+		p.addSeedOutcome(SeedOutcome{Tag: e.SeedTag, Selector: sel.Raw, Value: e.Value, Skipped: true, Reason: "key_present"})
+		p.addSummary("keep existing %s", sel.Raw)
+		return nil
+	}
+	var schemaV1 *enginehost.PluginConfigSchema
+	if md.HasSchema {
+		schemaV1 = md.Schema
+	}
+	field, hasField := findPluginField(schemaV1, keySegs)
+	if !hasField {
+		return errf(ExitValidation, "seed-key", "%s: key is not declared in engine %s runtime config", sel.Raw, name)
+	}
+	if field.Type == pluginTypeTable {
+		return errf(ExitValidation, "seed-key", "%s: field %q is a table and cannot be seeded", sel.Raw, field.Key)
+	}
+	c, cerr := coercePluginField(*field, e.Value)
+	if cerr != nil {
+		return errf(ExitValidation, "seed-key", "%s: %v", sel.Raw, cerr)
+	}
+	expected := cloneMap(orig)
+	if err := doc.Set(keySegs, c.Raw); err != nil {
+		return tomlspanError("seed-key", sel.Raw, err)
+	}
+	if err := mapSetPath(expected, keySegs, c.Decoded); err != nil {
+		return errf(ExitValidation, "seed-key", "%s: %v", sel.Raw, err)
+	}
+	if err := p.commitDoc(st, doc, expected, "seed-key", sel.Raw); err != nil {
+		return err
+	}
+	p.addSeedOutcome(SeedOutcome{Tag: e.SeedTag, Selector: sel.Raw, Value: c.Decoded, Applied: true})
+	p.addSummary("seed %s = %s", sel.Raw, c.Raw)
 	return nil
 }
 
@@ -1739,6 +1803,7 @@ func (p *planner) finalize(opts PlanOptions) (*ChangeSet, error) {
 		Warnings:        append([]string(nil), p.warnings...),
 		RestartRequired: p.restart,
 		Overlay:         make(map[string][]byte),
+		SeedOutcomes:    append([]SeedOutcome(nil), p.seedOutcomes...),
 	}
 	rootClean := filepath.Clean(p.s.RootPath)
 	for _, st := range p.files {

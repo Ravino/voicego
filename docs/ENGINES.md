@@ -19,18 +19,19 @@ metadata under `/usr/share/voicego/engines/espeak-ng/plugin.json`, and the
 per-user tarball puts them under `~/.local/libexec/voicego` and
 `~/.local/share/voicego/engines/espeak-ng/plugin.json`. Core artifacts also
 ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
-examples. The optional out-of-core classic espeak plugin is published as a
-signed v2.7 plugin bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed
-per user with `voicego plugin install`, which verifies the manifest and
-Ed25519 signature, runs the runtime preflight, places the binary under
+examples. Optional out-of-core plugins (classic espeak, RHVoice, piper,
+newfon) are installed per user from the signed schema-2 plugin catalog
+(`voicego plugin install <engine>`), which verifies the manifest and Ed25519
+signature, runs the runtime preflight, places the binary under
 `$XDG_DATA_HOME/voicego/plugins`, seeds
-`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak.toml`, and writes a
-managed drop-in `engines.d/espeak.toml`. A root `[[engines.engine]]` stanza
-with the same name overrides the drop-in; the legacy
-`build_bundle.py` + `install-linux.sh` installers generate the config and
-append enabled stanzas to the user `voicego.toml` directly. The optional
-RHVoice and piper plugins keep that legacy per-user installer path; the same
-per-user plugin directory holds `newfon`. `voicegod` searches the per-user directory
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<engine>.toml` when absent, and
+writes a managed drop-in `engines.d/<engine>.toml`; schema-2 plugins also
+install assets such as piper models. A root `[[engines.engine]]` stanza with
+the same name overrides the drop-in. Legacy `build_bundle.py` +
+`install-linux.sh` installers (schema-1 bundles) remain available for the old
+flow, generate the config and append enabled stanzas to the user
+`voicego.toml` directly; they will be removed or replaced in a later phase.
+The same per-user plugin directory holds `newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
 `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
 `/usr/libexec/voicego`, in that order after an optional
@@ -182,9 +183,10 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
   no system install needed)
 - **Source:** `cmd/voicego-engine-piper/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
-  (installer generates `~/.config/voicego/engines/piper.toml` with an
-  absolute `models_path`, default `~/.local/share/voicego/models`; catalog
-  install also seeds `default_voice`/`default_language` for installed models)
+  (legacy installer generates `~/.config/voicego/engines/piper.toml` with an
+  absolute `models_path`, default `~/.local/share/voicego/models`; schema-2
+  asset seeds only fill keys absent from the config, and the bundled template
+  already defines `models_path`, `default_voice` and `default_language`)
 
 ### Latency
 
@@ -220,20 +222,30 @@ stamps every `AudioChunk` with the currently-loaded handle's
 
 ### Model provisioning
 
-`voicego plugin install piper` can download curated models from the signed
-plugin catalog and install them under the effective `models_path` (existing
-config value, else `~/.local/share/voicego/models`). The current catalog
-lists `ru_RU-irina-medium` (recommended, Russian Irina medium) and
-`en_US-amy-low` (English Amy low), both from the k2-fsa/sherpa-onnx release
-tag `tts-models`; each entry links its upstream `MODEL_CARD` for license
-terms. Archives are cached and verified by SHA-256, managed models are
-tracked in `$XDG_STATE_HOME/voicego/models/piper.json`, and `info piper`
-shows model state. `--no-models` installs the engine only and requires an
-existing non-empty model directory; `--offline` uses cached archives only.
-`plugin update` and `remove` do not change installed models (see
-[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2). You can still
-place your own VITS bundles (`.onnx` plus `tokens.txt` and
-`espeak-ng-data/`) under `models_path` manually.
+Piper models are schema-2 **assets** declared by the manifest and catalog
+(ADR-0019), not hidden model state. `voicego plugin install piper` installs
+the recommended catalog model on consent (`--yes`; `--no-assets` installs the
+engine only), and `voicego plugin asset list|install|update|remove|verify
+piper` manages them afterwards under the effective `models_path` (existing
+config value, else `~/.local/share/voicego/models`) at the catalog
+`install_path`. `plugin update piper --refresh-assets` refreshes assets;
+`plugin remove`/`--purge` and asset removal leave unmanaged or modified trees
+unless forced. Asset selections and `--install-option` apply only at
+install/asset time; runtime parameters stay in the engine TOML, `voicego ctl`
+and SSIP. The old `plugin model` commands and `--model`/`--all-models`/
+`--no-models` flags are removed with no backward compatibility. The current
+schema-2 catalog lists `ru_RU-irina-medium` (recommended, Russian Irina
+medium, ~67 MB) and `en_US-amy-low` (English Amy low, ~67 MB), both from the
+k2-fsa/sherpa-onnx `tts-models` tag; each descriptor carries upstream
+`MODEL_CARD` license metadata displayed by the CLI, without blocking gates.
+Archives are cached and verified by SHA-256; asset state is tracked in
+`$XDG_STATE_HOME/voicego/assets/piper.json`. `--offline` uses verified cached
+archives/catalog only. Local model trees created by 2.7.x are reported
+`unmanaged` and left alone; legacy `cmd/voicego-engine-piper/build_bundle.py`
+still emits schema-1 local bundles while the published catalog piper bundles
+are schema-2. You can still place your own VITS bundles (`.onnx` plus
+`tokens.txt` and `espeak-ng-data/`) under `models_path` manually (see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 
 ### Known limitations
 
@@ -309,8 +321,9 @@ installed per user with `voicego plugin install`
 preflight, installs the versioned plugin binary, seeds
 `~/.config/voicego/engines/espeak.toml`, and writes a managed drop-in
 `~/.config/voicego/engines.d/espeak.toml`. The legacy
-`cmd/voicego-engine-espeak/install-linux.sh` remains available: it verifies
-the legacy bundle, preflights `libespeak.so.1`, installs the plugin, generates
+`cmd/voicego-engine-espeak/install-linux.sh` remains available for the old
+schema-1 flow (to be removed/replaced later): it verifies the legacy bundle,
+preflights `libespeak.so.1`, installs the plugin, generates
 the user config, and appends an enabled `espeak` stanza (backup/rollback;
 never controls services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
 both export the SAME 22 `espeak_*` C symbols; in one process the loader binds

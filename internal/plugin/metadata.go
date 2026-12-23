@@ -18,8 +18,13 @@ import (
 // (ADR-0017 §8.1, report §5.4).
 const PluginManifestFilename = "plugin.json"
 
-// PluginManifestSchemaVersion is the only manifest schema understood in 2.7.
-const PluginManifestSchemaVersion = 1
+// PluginManifestSchemaVersionV1 is the legacy asset-less manifest schema.
+// PluginManifestSchemaVersion is the current schema-2 manifest (runtime_config
+// plus assets); host metadata consumes its runtime_config block.
+const (
+	PluginManifestSchemaVersionV1 = 1
+	PluginManifestSchemaVersion   = 2
+)
 
 // maxPluginManifestBytes bounds a plugin.json read by the host metadata
 // lookup. Real manifests are a few KiB; 1 MiB leaves room for large
@@ -46,8 +51,9 @@ const (
 	ManifestSourceCore ManifestSource = "core"
 )
 
-// PluginManifest is the host-facing subset of a plugin.json schema 1 manifest
-// (report §5.4, §8.1). Unknown JSON fields are ignored (additive schema).
+// PluginManifest is the host-facing subset of a plugin.json schema 1 or 2
+// manifest (report §5.4, §8.1). Unknown JSON fields are ignored (additive
+// schema); full strict validation lives in pluginmgr.
 type PluginManifest struct {
 	SchemaVersion  int                     `json:"schema_version"`
 	Engine         string                  `json:"engine"`
@@ -56,6 +62,7 @@ type PluginManifest struct {
 	Description    string                  `json:"description,omitempty"`
 	EngineDefaults *ManifestEngineDefaults `json:"engine_defaults,omitempty"`
 	ConfigSchema   *PluginConfigSchema     `json:"config_schema,omitempty"`
+	RuntimeConfig  *PluginConfigSchema     `json:"runtime_config,omitempty"`
 }
 
 // ManifestEngineDefaults is the engine_defaults subset needed by metadata
@@ -96,10 +103,17 @@ type PluginConfigField struct {
 // nil means no usable schema (absent or unsupported version → generic
 // fallback).
 func (m *PluginManifest) ConfigSchemaV1() *PluginConfigSchema {
-	if m == nil || m.ConfigSchema == nil || m.ConfigSchema.Schema != 1 {
+	if m == nil {
 		return nil
 	}
-	return m.ConfigSchema
+	cs := m.ConfigSchema
+	if m.SchemaVersion == PluginManifestSchemaVersion {
+		cs = m.RuntimeConfig
+	}
+	if cs == nil || cs.Schema != 1 {
+		return nil
+	}
+	return cs
 }
 
 // ManifestLocation records provenance of a resolved manifest.
@@ -385,9 +399,9 @@ func parseAndValidateManifest(data []byte, engine string) (PluginManifest, error
 	if err := decodeSingleJSON(data, &m); err != nil {
 		return PluginManifest{}, fmt.Errorf("invalid manifest JSON: %w", err)
 	}
-	if m.SchemaVersion != PluginManifestSchemaVersion {
-		return PluginManifest{}, fmt.Errorf("unsupported manifest schema_version %d (want %d)",
-			m.SchemaVersion, PluginManifestSchemaVersion)
+	if m.SchemaVersion != PluginManifestSchemaVersionV1 && m.SchemaVersion != PluginManifestSchemaVersion {
+		return PluginManifest{}, fmt.Errorf("unsupported manifest schema_version %d (want %d or %d)",
+			m.SchemaVersion, PluginManifestSchemaVersionV1, PluginManifestSchemaVersion)
 	}
 	if !ValidEngineName(m.Engine) {
 		return PluginManifest{}, fmt.Errorf("manifest engine %q is not a valid engine id", m.Engine)
@@ -403,7 +417,17 @@ func parseAndValidateManifest(data []byte, engine string) (PluginManifest, error
 				m.EngineDefaults.Load)
 		}
 	}
-	if cs := m.ConfigSchema; cs != nil && cs.Schema == PluginManifestSchemaVersion {
+	cs := m.ConfigSchema
+	if m.SchemaVersion == PluginManifestSchemaVersion {
+		if m.ConfigSchema != nil {
+			return PluginManifest{}, fmt.Errorf("manifest schema 2 must use runtime_config instead of config_schema")
+		}
+		if m.RuntimeConfig == nil {
+			return PluginManifest{}, fmt.Errorf("manifest schema 2 requires runtime_config")
+		}
+		cs = m.RuntimeConfig
+	}
+	if cs != nil && cs.Schema == 1 {
 		seen := make(map[string]struct{}, len(cs.Fields))
 		for i, f := range cs.Fields {
 			if f.Key == "" {

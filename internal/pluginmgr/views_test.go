@@ -37,7 +37,6 @@ func infoBetaBundle(t *testing.T, e *testEnv, version string) string {
 				ProvidedBy: []string{"system"},
 				Optional:   true,
 			}},
-			ModelRequirements: json.RawMessage(`[{"id":"beta-model","kind":"model_dir","hint_url":"https://example.test/model"}]`),
 		},
 	})
 	return b
@@ -58,15 +57,14 @@ func TestViewsSearchListInfoCatalogAndInstalled(t *testing.T) {
 			Versions:     map[string]string{"1.0.0": v1, "2.0.0": b2},
 		},
 		catalogPluginSpec{
-			Key:               "gamma",
-			DisplayName:       "Catalog Gamma",
-			Description:       "Gamma plugin",
-			PublisherKey:      e.pubB64,
-			SourceRepo:        "https://example.test/gamma",
-			Versions:          map[string]string{"3.0.0": gammaBundlePath},
-			Voices:            json.RawMessage(`{"mode":"enumerated","items":[{"name":"gamma-en","language":"en"}]}`),
-			ConfigSchema:      json.RawMessage(`{"schema":1,"fields":[{"key":"speed","type":"integer"}]}`),
-			ModelRequirements: json.RawMessage(`[{"id":"gamma-model","kind":"model_dir"}]`),
+			Key:          "gamma",
+			DisplayName:  "Catalog Gamma",
+			Description:  "Gamma plugin",
+			PublisherKey: e.pubB64,
+			SourceRepo:   "https://example.test/gamma",
+			Versions:     map[string]string{"3.0.0": gammaBundlePath},
+			Voices:       json.RawMessage(`{"mode":"enumerated","items":[{"name":"gamma-en","language":"en"}]}`),
+			ConfigSchema: json.RawMessage(`{"schema":1,"fields":[{"key":"speed","type":"integer"}]}`),
 		},
 	)
 	idx, _, _ := e.catalog(cat, true)
@@ -208,9 +206,6 @@ func TestViewsSearchListInfoCatalogAndInstalled(t *testing.T) {
 	if req.ID != "opt-lib" || !req.Optional || req.Satisfied || len(ires.Requirements.Missing) != 0 {
 		t.Fatalf("info beta requirement entry = %+v report=%+v", req, ires.Requirements)
 	}
-	if len(ires.ModelRequirements) == 0 || !strings.Contains(string(ires.ModelRequirements), "beta-model") {
-		t.Fatalf("info beta model requirements = %s", ires.ModelRequirements)
-	}
 	if ires.Config == nil || ires.Config.Governing != "dropin" || !ires.Config.DropInExists || !ires.Config.DropInManaged || !ires.Config.DropInMatchesLedger || ires.Config.DropInModified {
 		t.Fatalf("info beta config = %+v", ires.Config)
 	}
@@ -254,9 +249,6 @@ func TestViewsSearchListInfoCatalogAndInstalled(t *testing.T) {
 	}
 	if ires.Voices == nil || len(ires.Voices.Items) != 1 || ires.Voices.Items[0].Name != "gamma-en" {
 		t.Fatalf("info gamma catalog voices = %+v", ires.Voices)
-	}
-	if len(ires.ModelRequirements) == 0 || !strings.Contains(string(ires.ModelRequirements), "gamma-model") {
-		t.Fatalf("info gamma model requirements = %s", ires.ModelRequirements)
 	}
 	if ires.Manifest != nil || ires.Broken {
 		t.Fatalf("info gamma manifest/health = %+v", ires)
@@ -532,7 +524,7 @@ func TestViewsInstalledStateParity(t *testing.T) {
 	writeTestFile(t, versionedBin, versionedBinData, 0o755)
 	writeTestFile(t, filepath.Join(versionedDir, "versioned-LICENSE.txt"), versionedLicData, 0o644)
 	versionedManifest := &Manifest{
-		SchemaVersion: ManifestSchemaVersion,
+		SchemaVersion: ManifestSchemaVersionV1,
 		Engine:        "versioned",
 		PluginVersion: versionedVer,
 		DisplayName:   "Versioned",

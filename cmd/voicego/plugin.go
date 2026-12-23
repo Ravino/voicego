@@ -16,6 +16,7 @@ import (
 
 	"voicego/internal/configedit"
 	"voicego/internal/ctl"
+	"voicego/internal/hostcompat"
 	"voicego/internal/pluginmgr"
 )
 
@@ -40,21 +41,48 @@ var (
 	pluginInstallSpec = pluginAddSpec(pluginFlagSpec{
 		"file": true, "version": true, "variant": true, "no-check": false,
 		"no-reload": false, "dry-run": false, "yes": false, "force": false,
-		"model": true, "all-models": false, "no-models": false,
+		"asset": true, "all-assets": false, "no-assets": false,
+		"asset-kind": true, "install-option": true,
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"wait": true, "no-wait": false,
 	})
 	pluginUpdateSpec = pluginAddSpec(pluginFlagSpec{
 		"all": false, "check": false, "version": true, "variant": true,
 		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
+		"asset": true, "all-assets": false, "no-assets": false,
+		"asset-kind": true, "install-option": true, "refresh-assets": false,
 		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"wait": true, "no-wait": false,
 	})
 	pluginRemoveSpec = pluginAddSpec(pluginFlagSpec{
 		"purge": false, "force": false, "yes": false, "dry-run": false,
+		"asset": true, "all-assets": false, "no-assets": false,
+		"asset-kind": true, "install-option": true,
+		"no-reload": false, "wait": true, "no-wait": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+	})
+	pluginAssetListSpec = pluginAddSpec(pluginFlagSpec{
+		"kind": true, "installed": false, "offline": false,
+		"index": true, "trust-key": true, "allow-unsigned": false,
+	})
+	pluginAssetInstallSpec = pluginAddSpec(pluginFlagSpec{
+		"all": false, "all-of-kind": false, "kind": true, "install-option": true,
+		"dry-run": false, "yes": false, "force": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
 		"no-reload": false, "wait": true, "no-wait": false,
 	})
-	pluginRollbackSpec = pluginAddSpec(pluginFlagSpec{
+	pluginAssetUpdateSpec = pluginAddSpec(pluginFlagSpec{
+		"all": false, "check": false, "dry-run": false, "yes": false, "force": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"no-reload": false, "wait": true, "no-wait": false,
+	})
+	pluginAssetRemoveSpec = pluginAddSpec(pluginFlagSpec{
+		"cascade": false, "force": false, "dry-run": false, "yes": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"no-reload": false, "wait": true, "no-wait": false,
+	})
+	pluginAssetVerifySpec = pluginAddSpec(pluginFlagSpec{})
+	pluginRollbackSpec    = pluginAddSpec(pluginFlagSpec{
 		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
 		"wait": true, "no-wait": false,
 	})
@@ -166,7 +194,7 @@ func parsePluginArgs(args []string, spec pluginFlagSpec) (*pluginFlags, error) {
 			}
 			p.values[name] = val
 			p.seen[name] = true
-			if name == "model" {
+			if name == "asset" || name == "install-option" {
 				p.multi[name] = append(p.multi[name], val)
 			}
 			continue
@@ -587,6 +615,8 @@ func pluginHandler(ctx context.Context, args []string, opts ctl.Options) int {
 		return c.reportError(c.cmdRemove(rest))
 	case "rollback":
 		return c.reportError(c.cmdRollback(rest))
+	case "asset":
+		return c.reportError(c.cmdAsset(rest))
 	default:
 		return c.reportError(pluginUsagef("unknown plugin command %q (run 'voicego plugin help')", verb))
 	}
@@ -604,6 +634,7 @@ Commands:
   update [<name>...] [--all]      Update installed plugins (or --check)
   remove <name> [--purge]         Remove an installed plugin (alias: uninstall)
   rollback <name>                 Switch back to the previous version
+  asset <subcommand> <engine>     Manage plugin assets (list|install|update|remove|verify)
   help                            Show this help
 
 Options:
@@ -781,7 +812,7 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--model ID]... [--all-models] [--no-models] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--offline] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin install <name>[@version] [--file PATH] [--asset ID]... [--all-assets] [--asset-kind K] [--install-option k=v]... [--no-assets] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--variant NAME] [--no-check] [--no-reload] [--wait D] [--dry-run] [--yes] [--force] [--offline] [--json]")
 		return nil
 	}
 	if len(p.positionals) > 1 {
@@ -829,25 +860,42 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 	if err != nil {
 		return err
 	}
+	assetOpts, oerr := parsePluginInstallOptions(p.strs("install-option"))
+	if oerr != nil {
+		return oerr
+	}
 	interactive := c.opts.StdinTTY && c.opts.StdoutTTY && !c.opts.Global.JSON
 	req := pluginmgr.InstallRequest{
 		Name: name, File: file, Version: version,
 		NoReload: p.bool("no-reload"), AllowUnsigned: allowUnsigned,
 		DryRun: dryRun, DisableCheck: p.bool("no-check"),
-		Models: p.strs("model"), AllModels: p.bool("all-models"), NoModels: p.bool("no-models"),
+		Assets: p.strs("asset"), AllAssets: p.bool("all-assets"),
+		NoAssets: p.bool("no-assets"), AssetKind: p.str("asset-kind"),
+		AssetOptions: assetOpts,
+		Offline:      p.bool("offline"), Force: p.bool("force"),
 		Yes: yes, Interactive: interactive,
 	}
-	if interactive && !dryRun {
-		req.ConfirmModels = func(plan *pluginmgr.InstallModelPlan) error {
-			c.printModelPlan(plan)
-			if yes || len(plan.SelectedIDs) == 0 {
-				return nil
+	if interactive && !dryRun && !yes && !req.NoAssets && len(req.Assets) == 0 {
+		preview := req
+		preview.DryRun, preview.Yes, preview.Interactive = true, true, false
+		plan, perr := m.Install(c.ctx, preview)
+		if perr != nil {
+			return perr
+		}
+		assets, seeds, skipped, host := installPlanAssets(plan)
+		if len(assets) > 0 {
+			c.printf("Asset plan for %s\n", plan.Engine)
+			if host != nil {
+				c.printf("Host: %s\n", host.Describe())
 			}
-			if !c.confirm("Download and install the selected models and accept their licenses?", false) {
+			c.printAssetActions(assets, true)
+			c.printAssetSeeds(seeds, skipped)
+			c.printf("runtime config: existing values untouched except absent-key seeds\n")
+			if !c.confirm("Install the selected assets?", false) {
 				fmt.Fprintln(c.out(), "aborted")
 				return &pluginSilentExit{Code: configedit.ExitOperational}
 			}
-			return nil
+			req.Yes = true
 		}
 	}
 	res, err := m.Install(c.ctx, req)
@@ -855,6 +903,20 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 		return err
 	}
 	return c.emitOperation(res)
+}
+
+// installPlanAssets extracts asset action and seed views from a dry-run
+// operation result (install or update).
+func installPlanAssets(res *pluginmgr.OperationResult) ([]pluginmgr.AssetActionView, []pluginmgr.AssetSeedView, []pluginmgr.AssetSeedView, *hostcompat.HostProfile) {
+	if res == nil {
+		return nil, nil, nil, nil
+	}
+	if res.Plan != nil {
+		if len(res.Plan.Assets) > 0 || len(res.Plan.AssetSeeds) > 0 || len(res.Plan.AssetSkipped) > 0 {
+			return res.Plan.Assets, res.Plan.AssetSeeds, res.Plan.AssetSkipped, res.Plan.Host
+		}
+	}
+	return res.Assets, res.AssetSeeds, res.AssetSkipped, res.Host
 }
 
 func (c *pluginCLI) cmdUpdate(args []string) int {
@@ -866,7 +928,7 @@ func (c *pluginCLI) cmdUpdate(args []string) int {
 		return c.reportError(err)
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin update [<name>...] [--all] [--check] [--version V] [--index URL|PATH] [--trust-key FILE] [--no-reload] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin update [<name>...] [--all] [--check] [--version V] [--refresh-assets [--asset ID]... [--all-assets] [--asset-kind K] [--install-option k=v]... [--no-assets]] [--index URL|PATH] [--trust-key FILE] [--allow-unsigned] [--offline] [--no-reload] [--dry-run] [--yes] [--json]")
 		return 0
 	}
 	names := append([]string(nil), p.positionals...)
@@ -885,6 +947,14 @@ func (c *pluginCLI) cmdUpdate(args []string) int {
 	if err != nil {
 		return c.reportError(err)
 	}
+	assetOpts, oerr := parsePluginInstallOptions(p.strs("install-option"))
+	if oerr != nil {
+		return c.reportError(oerr)
+	}
+	yes := p.bool("yes") || p.bool("force")
+	if p.bool("refresh-assets") && len(p.positionals) > 1 && (len(p.strs("asset")) > 0 || p.bool("all-assets") || p.str("asset-kind") != "") {
+		return c.reportError(pluginUsagef("asset selection for plugin update requires a single plugin name"))
+	}
 	if p.bool("all") {
 		paths, perr := pluginMgrPaths(m)
 		if perr != nil {
@@ -898,12 +968,47 @@ func (c *pluginCLI) cmdUpdate(args []string) int {
 	}
 	batch := &UpdateBatchResult{Action: "update", Results: []*pluginmgr.OperationResult{}}
 	exit := 0
+	interactive := c.opts.StdinTTY && c.opts.StdoutTTY && !c.opts.Global.JSON
 	for _, name := range names {
-		res, uerr := m.Update(c.ctx, pluginmgr.UpdateRequest{
+		ureq := pluginmgr.UpdateRequest{
 			Name: name, Version: p.str("version"), Check: p.bool("check"),
 			DryRun: p.bool("dry-run"), NoReload: p.bool("no-reload"),
 			DisableCheck: p.bool("no-check"),
-		})
+			Assets:       p.strs("asset"), AllAssets: p.bool("all-assets"),
+			NoAssets: p.bool("no-assets"), AssetKind: p.str("asset-kind"),
+			AssetOptions: assetOpts, RefreshAssets: p.bool("refresh-assets"),
+			Offline: p.bool("offline"), AllowUnsigned: p.bool("allow-unsigned"),
+			Yes: yes, Force: p.bool("force"), Interactive: interactive,
+		}
+		if interactive && ureq.RefreshAssets && !ureq.DryRun && !ureq.Check && !yes && len(ureq.Assets) == 0 {
+			preview := ureq
+			preview.DryRun, preview.Yes, preview.Interactive = true, true, false
+			plan, perr := m.Update(c.ctx, preview)
+			if perr != nil {
+				code := pluginmgr.ExitCode(perr)
+				batch.Failed = append(batch.Failed, UpdateFailure{Name: name, Error: perr.Error(), ExitCode: code})
+				if exit == 0 {
+					exit = code
+				}
+				continue
+			}
+			assets, seeds, skipped, host := installPlanAssets(plan)
+			if len(assets) > 0 {
+				c.printf("Asset refresh plan for %s\n", plan.Engine)
+				if host != nil {
+					c.printf("Host: %s\n", host.Describe())
+				}
+				c.printAssetActions(assets, true)
+				c.printAssetSeeds(seeds, skipped)
+				c.printf("runtime config: existing values untouched\n")
+				if !c.confirm("Refresh the selected assets?", false) {
+					fmt.Fprintln(c.out(), "aborted")
+					return configedit.ExitOperational
+				}
+			}
+			ureq.Yes = true
+		}
+		res, uerr := m.Update(c.ctx, ureq)
 		if uerr != nil {
 			code := pluginmgr.ExitCode(uerr)
 			batch.Failed = append(batch.Failed, UpdateFailure{Name: name, Error: uerr.Error(), ExitCode: code})
@@ -971,7 +1076,7 @@ func (c *pluginCLI) cmdRemove(args []string) error {
 		return err
 	}
 	if p.bool("help") {
-		fmt.Fprintln(c.out(), "usage: voicego plugin remove <name> [--purge] [--force] [--no-reload] [--dry-run] [--yes] [--json]")
+		fmt.Fprintln(c.out(), "usage: voicego plugin remove <name> [--purge [--asset ID]... [--all-assets] [--asset-kind K] [--no-assets] [--force]] [--offline] [--allow-unsigned] [--no-reload] [--dry-run] [--yes] [--json]")
 		return nil
 	}
 	if len(p.positionals) != 1 {
@@ -982,9 +1087,24 @@ func (c *pluginCLI) cmdRemove(args []string) error {
 	force := p.bool("force")
 	yes := p.bool("yes") || force
 	dryRun := p.bool("dry-run")
+	if len(p.strs("install-option")) > 0 {
+		return pluginUsagef("--install-option is not valid with plugin remove; use plugin asset install or update")
+	}
+	if !purge && (len(p.strs("asset")) > 0 || p.bool("all-assets") || p.str("asset-kind") != "" || p.bool("no-assets")) {
+		return pluginUsagef("asset selection options require --purge; plain plugin remove keeps installed assets")
+	}
+	if len(p.strs("asset")) > 0 && (p.bool("all-assets") || p.str("asset-kind") != "") {
+		return pluginUsagef("--asset cannot be combined with --all-assets or --asset-kind")
+	}
+	if p.bool("all-assets") && p.str("asset-kind") != "" {
+		return pluginUsagef("--all-assets cannot be combined with --asset-kind")
+	}
+	if p.bool("no-assets") && (len(p.strs("asset")) > 0 || p.bool("all-assets") || p.str("asset-kind") != "") {
+		return pluginUsagef("--no-assets cannot be combined with asset selection options")
+	}
 	if purge && !dryRun && !yes {
 		if c.opts.StdinTTY && c.opts.StdoutTTY {
-			if !c.confirm(fmt.Sprintf("Remove plugin %q and delete its engine config?", name), false) {
+			if !c.confirm(fmt.Sprintf("Remove plugin %q and purge its managed assets and plugin state?", name), false) {
 				fmt.Fprintln(c.out(), "aborted")
 				return &pluginSilentExit{Code: configedit.ExitOperational}
 			}
@@ -998,6 +1118,9 @@ func (c *pluginCLI) cmdRemove(args []string) error {
 	}
 	res, err := m.Remove(c.ctx, pluginmgr.RemoveRequest{
 		Name: name, Purge: purge, Force: force, DryRun: dryRun, NoReload: p.bool("no-reload"),
+		Assets: p.strs("asset"), AllAssets: p.bool("all-assets"),
+		NoAssets: p.bool("no-assets"), AssetKind: p.str("asset-kind"),
+		Offline: p.bool("offline"), AllowUnsigned: p.bool("allow-unsigned"),
 	})
 	if err != nil {
 		return err
@@ -1113,48 +1236,40 @@ func (c *pluginCLI) printOperation(res *pluginmgr.OperationResult) {
 		if pl.TrashDir != "" {
 			c.printf("  trash_dir: %s\n", pl.TrashDir)
 		}
-		if pl.Models != nil {
-			c.printModelPlan(pl.Models)
+		if pl.Host != nil {
+			c.printf("  host: %s\n", pl.Host.Describe())
+		}
+		if len(pl.Assets) > 0 {
+			c.printAssetActions(pl.Assets, true)
+		}
+		if len(pl.AssetSeeds) > 0 || len(pl.AssetSkipped) > 0 {
+			c.printAssetSeeds(pl.AssetSeeds, pl.AssetSkipped)
+		}
+		if len(pl.Assets) > 0 || len(pl.AssetSeeds) > 0 || len(pl.AssetSkipped) > 0 {
+			c.printf("runtime config: existing values untouched (only absent-key seeds above)\n")
 		}
 	}
-	if !res.DryRun && len(res.Models) > 0 {
-		if res.ModelsPath != "" {
-			c.printf("Models path: %s\n", sanitizeTerminalText(res.ModelsPath))
+	if !res.DryRun && len(res.Assets) > 0 {
+		if res.Host != nil {
+			c.printf("Host: %s\n", res.Host.Describe())
 		}
-		fmt.Fprintln(c.out(), "Models:")
-		for _, im := range res.Models {
-			state := "installed"
-			if im.AlreadyInstalled {
-				state = "already installed"
-			} else if im.Changed {
-				state = "downloaded"
-			}
-			line := fmt.Sprintf("  %s", sanitizeTerminalText(im.ID))
-			if im.DisplayName != "" {
-				line += " — " + sanitizeTerminalText(im.DisplayName)
-			}
-			if im.Size > 0 {
-				line += fmt.Sprintf(" (%s)", pluginHumanBytes(im.Size))
-			}
-			if im.Recommended {
-				line += " [recommended]"
-			}
-			line += " [" + state + "]"
-			c.printf("%s\n", line)
-			if im.License != "" || im.LicenseURL != "" {
-				lic := sanitizeTerminalText(im.License)
-				if im.LicenseURL != "" {
-					if lic != "" {
-						lic += " — "
-					}
-					lic += sanitizeTerminalText(im.LicenseURL)
-				}
-				c.printf("    license: %s\n", lic)
-			}
-			if im.Path != "" {
-				c.printf("    path: %s\n", sanitizeTerminalText(im.Path))
-			}
+		c.printAssetActions(res.Assets, false)
+	}
+	if !res.DryRun && (len(res.AssetSeeds) > 0 || len(res.AssetSkipped) > 0) {
+		c.printAssetSeeds(res.AssetSeeds, res.AssetSkipped)
+		if len(res.Assets) == 0 {
+			c.printf("runtime config: existing values untouched (only absent-key seeds above)\n")
 		}
+	}
+	if res.DryRun && res.Plan == nil && (len(res.Assets) > 0 || len(res.AssetSeeds) > 0) {
+		if res.Host != nil {
+			c.printf("Host: %s\n", res.Host.Describe())
+		}
+		c.printAssetActions(res.Assets, true)
+		c.printAssetSeeds(res.AssetSeeds, res.AssetSkipped)
+	}
+	if !res.DryRun && len(res.Assets) > 0 {
+		c.printf("runtime config: existing values untouched (only absent-key seeds above)\n")
 	}
 	if res.Reload != nil && !res.DryRun && res.Action != "up-to-date" && !res.Available {
 		switch {
@@ -1217,62 +1332,555 @@ func pluginHumanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-func (c *pluginCLI) printModelPlan(plan *pluginmgr.InstallModelPlan) {
-	if plan == nil {
-		return
+func parsePluginInstallOptions(raw []string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	if plan.ModelsPath != "" {
-		c.printf("Models path: %s\n", sanitizeTerminalText(plan.ModelsPath))
+	out := make(map[string]string, len(raw))
+	for _, item := range raw {
+		idx := strings.IndexByte(item, '=')
+		if idx <= 0 {
+			return nil, pluginUsagef("invalid --install-option %q: expected key=value", item)
+		}
+		key := strings.TrimSpace(item[:idx])
+		if key == "" {
+			return nil, pluginUsagef("invalid --install-option %q: empty key", item)
+		}
+		if _, dup := out[key]; dup {
+			return nil, pluginUsagef("duplicate --install-option %q", key)
+		}
+		out[key] = item[idx+1:]
 	}
-	if len(plan.Models) == 0 {
-		return
+	return out, nil
+}
+
+func (c *pluginCLI) printAssetView(v pluginmgr.AssetView, action string) {
+	line := "  " + sanitizeTerminalText(v.ID)
+	if v.DisplayName != "" {
+		line += " — " + sanitizeTerminalText(v.DisplayName)
 	}
-	fmt.Fprintln(c.out(), "Models:")
-	for _, m := range plan.Models {
-		line := "  " + sanitizeTerminalText(m.ID)
-		if m.DisplayName != "" {
-			line += " — " + sanitizeTerminalText(m.DisplayName)
-		}
-		if m.Size > 0 {
-			line += fmt.Sprintf(" (%s)", pluginHumanBytes(m.Size))
-		}
-		var flags []string
-		if m.Recommended {
-			flags = append(flags, "recommended")
-		}
-		if m.Selected {
-			flags = append(flags, "selected")
-		}
-		if m.Status != "" {
-			flags = append(flags, m.Status)
-		}
-		if len(flags) > 0 {
-			line += " [" + strings.Join(flags, ", ") + "]"
-		}
-		c.printf("%s\n", line)
-		if m.License != "" || m.LicenseURL != "" {
-			lic := sanitizeTerminalText(m.License)
-			if m.LicenseURL != "" {
-				if lic != "" {
-					lic += " — "
-				}
-				lic += sanitizeTerminalText(m.LicenseURL)
+	var flags []string
+	if v.Kind != "" {
+		flags = append(flags, sanitizeTerminalText(v.Kind))
+	}
+	if v.AssetVersion != "" {
+		flags = append(flags, sanitizeTerminalText(v.AssetVersion))
+	}
+	if action != "" {
+		flags = append(flags, sanitizeTerminalText(action))
+	}
+	if v.State != "" {
+		flags = append(flags, sanitizeTerminalText(v.State))
+	}
+	if v.Recommended {
+		flags = append(flags, "recommended")
+	}
+	if v.Size > 0 {
+		flags = append(flags, pluginHumanBytes(v.Size))
+	}
+	if len(flags) > 0 {
+		line += " [" + strings.Join(flags, ", ") + "]"
+	}
+	c.printf("%s\n", line)
+	if v.Description != "" {
+		c.printf("    description: %s\n", v.Description)
+	}
+	if v.Destination != "" {
+		c.printf("    destination: %s\n", v.Destination)
+	}
+	if v.InstallPath != "" {
+		c.printf("    install_path: %s\n", v.InstallPath)
+	}
+	if v.RuntimeKey != "" {
+		c.printf("    runtime_key: %s\n", v.RuntimeKey)
+	}
+	if v.License != "" || v.LicenseURL != "" || v.LicenseClass != "" {
+		lic := sanitizeTerminalText(v.License)
+		if v.LicenseURL != "" {
+			if lic != "" {
+				lic += " — "
 			}
-			c.printf("    license: %s\n", lic)
+			lic += sanitizeTerminalText(v.LicenseURL)
 		}
-		if m.Destination != "" {
-			c.printf("    destination: %s\n", sanitizeTerminalText(m.Destination))
+		if v.LicenseClass != "" {
+			if lic != "" {
+				lic += " "
+			}
+			lic += "[" + sanitizeTerminalText(v.LicenseClass) + "]"
+		}
+		c.printf("    license: %s\n", lic)
+	}
+	if v.SourceURL != "" || v.SourceRevision != "" || v.BuildRecipe != "" {
+		src := sanitizeTerminalText(v.SourceURL)
+		if v.SourceRevision != "" {
+			if src != "" {
+				src += " @ "
+			}
+			src += sanitizeTerminalText(v.SourceRevision)
+		}
+		if v.BuildRecipe != "" {
+			if src != "" {
+				src += " (" + sanitizeTerminalText(v.BuildRecipe) + ")"
+			} else {
+				src = sanitizeTerminalText(v.BuildRecipe)
+			}
+		}
+		c.printf("    source: %s\n", src)
+	}
+	if len(v.Requires) > 0 {
+		c.printf("    requires: %s\n", strings.Join(v.Requires, ", "))
+	}
+	if len(v.InstallOptions) > 0 {
+		keys := make([]string, 0, len(v.InstallOptions))
+		for k := range v.InstallOptions {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, sanitizeTerminalText(k)+"="+sanitizeTerminalText(fmt.Sprint(v.InstallOptions[k])))
+		}
+		c.printf("    install options: %s\n", strings.Join(parts, ", "))
+	}
+	if v.Chosen != nil {
+		ch := v.Chosen
+		art := fmt.Sprintf("%s/%s", sanitizeTerminalText(ch.OS), sanitizeTerminalText(ch.Arch))
+		if ch.Variant != "" {
+			art += " " + sanitizeTerminalText(ch.Variant)
+		}
+		if ch.Format != "" {
+			art += " " + sanitizeTerminalText(ch.Format)
+		}
+		if ch.SHA256 != "" {
+			sum := ch.SHA256
+			if len(sum) > 12 {
+				sum = sum[:12]
+			}
+			art += " " + sum
+		}
+		c.printf("    chosen: %s\n", art)
+	}
+	for _, rej := range v.Rejected {
+		if rej.Selected {
+			continue
+		}
+		reason := "not selected"
+		if len(rej.Unmet) > 0 {
+			reason = strings.Join(rej.Unmet, "; ")
+		}
+		c.printf("    rejected: %s (%s)\n", sanitizeTerminalText(rej.Variant), sanitizeTerminalText(reason))
+	}
+	if v.CacheState != "" {
+		cached := "not cached"
+		if v.Cached {
+			cached = "cached"
+		}
+		c.printf("    cache: %s (%s)\n", cached, sanitizeTerminalText(v.CacheState))
+	}
+	if v.Message != "" {
+		c.printf("    %s\n", sanitizeTerminalText(v.Message))
+	}
+	for _, w := range v.Warnings {
+		c.printf("    warning: %s\n", sanitizeTerminalText(w))
+	}
+}
+
+func (c *pluginCLI) printAssetActions(actions []pluginmgr.AssetActionView, dry bool) {
+	if len(actions) == 0 {
+		return
+	}
+	if dry {
+		fmt.Fprintln(c.out(), "Asset plan:")
+	} else {
+		fmt.Fprintln(c.out(), "Assets:")
+	}
+	for _, a := range actions {
+		c.printAssetView(a.AssetView, a.Action)
+	}
+}
+
+func (c *pluginCLI) printAssetSeeds(seeds, skipped []pluginmgr.AssetSeedView) {
+	if len(seeds) > 0 {
+		fmt.Fprintln(c.out(), "Seeds applied (one-time, absent keys only):")
+		for _, sd := range seeds {
+			reason := ""
+			if sd.Reason != "" {
+				reason = " (" + sanitizeTerminalText(sd.Reason) + ")"
+			}
+			c.printf("  %s = %v%s\n", sd.RuntimeKey, sd.Value, reason)
 		}
 	}
-	if len(plan.SelectedIDs) > 0 {
-		line := fmt.Sprintf("Selected models: %s", strings.Join(plan.SelectedIDs, ", "))
-		if plan.TotalBytes > 0 {
-			line += fmt.Sprintf(" (%s)", pluginHumanBytes(plan.TotalBytes))
+	if len(skipped) > 0 {
+		fmt.Fprintln(c.out(), "Seeds skipped:")
+		for _, sd := range skipped {
+			reason := ""
+			if sd.Reason != "" {
+				reason = " (" + sanitizeTerminalText(sd.Reason) + ")"
+			}
+			c.printf("  %s = %v%s\n", sd.RuntimeKey, sd.Value, reason)
 		}
-		c.printf("%s\n", sanitizeTerminalText(line))
-	} else if plan.NoModels {
-		fmt.Fprintln(c.out(), "Models: skipped (--no-models)")
 	}
+}
+
+func (c *pluginCLI) emitAssetResult(res *pluginmgr.AssetResult) error {
+	if c.opts.Global.JSON {
+		if err := c.writeJSON(res); err != nil {
+			return err
+		}
+		if res.Reload != nil && res.Reload.ExitCode != 0 {
+			return &pluginSilentExit{Code: res.Reload.ExitCode}
+		}
+		return nil
+	}
+	if !c.opts.Global.Quiet || res.Message != "" {
+		msg := res.Message
+		if msg == "" {
+			msg = res.Action + " " + res.Engine
+		}
+		c.printf("%s\n", msg)
+	}
+	c.printf("Host: %s\n", res.Host.Describe())
+	c.printAssetActions(res.Assets, res.DryRun)
+	c.printAssetSeeds(res.Seeds, res.SeedsSkipped)
+	if res.DryRun {
+		c.printf("runtime config: unchanged (dry run; seeds listed above are applied only on install when keys are absent)\n")
+	} else {
+		c.printf("runtime config: existing values untouched (only absent-key seeds above)\n")
+	}
+	for _, w := range res.Warnings {
+		if !c.opts.Global.Quiet {
+			c.printf("warning: %s\n", w)
+		}
+	}
+	if res.Reload != nil && !res.DryRun && res.Action != "up-to-date" {
+		if res.Reload.Attempted {
+			if res.Reload.Error != "" && !c.opts.Global.Quiet {
+				c.eprintf("error: reload: %s\n", res.Reload.Error)
+			} else {
+				if res.Reload.Reason != "" {
+					c.printf("reload: %s\n", res.Reload.Reason)
+				}
+			}
+		} else if res.Reload.Skipped && res.Reload.Reason != "" && !c.opts.Global.Quiet {
+			c.printf("reload skipped: %s\n", res.Reload.Reason)
+		}
+	}
+	if res.Reload != nil && res.Reload.ExitCode != 0 {
+		return &pluginSilentExit{Code: res.Reload.ExitCode}
+	}
+	return nil
+}
+
+func (c *pluginCLI) assetHelp() {
+	fmt.Fprint(c.out(), `Usage: voicego plugin asset <subcommand> <engine> [args]
+
+Subcommands:
+  list    <engine> [--kind K] [--installed] [--offline]
+  install <engine> <id...|--all|--kind K --all-of-kind> [--install-option k=v]... [--dry-run] [--yes]
+  update  <engine> [id...] [--all] [--check] [--dry-run]
+  remove  <engine> <id...> [--cascade] [--force] [--dry-run] [--yes]
+  verify  <engine> [id...]
+
+Asset commands manage only install-time asset trees, the asset ledger and
+one-time absent-key config seeds. They never edit existing runtime config;
+use 'voicego ctl' for runtime settings.
+`)
+}
+
+func (c *pluginCLI) cmdAsset(args []string) error {
+	if len(args) == 0 {
+		c.assetHelp()
+		return pluginUsagef("plugin asset requires a subcommand")
+	}
+	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		c.assetHelp()
+		return nil
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		return c.cmdAssetList(rest)
+	case "install":
+		return c.cmdAssetInstall(rest)
+	case "update":
+		return c.cmdAssetUpdate(rest)
+	case "remove":
+		return c.cmdAssetRemove(rest)
+	case "verify":
+		return c.cmdAssetVerify(rest)
+	default:
+		return pluginUsagef("unknown plugin asset command %q", sub)
+	}
+}
+
+func (c *pluginCLI) cmdAssetList(args []string) error {
+	p, err := parsePluginArgs(args, pluginAssetListSpec)
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset list <engine> [--kind K] [--installed] [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) != 1 {
+		return pluginUsagef("usage: voicego plugin asset list <engine> [--kind K] [--installed]")
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, err := pluginmgr.ListAssets(c.ctx, m, pluginmgr.AssetListRequest{
+		Engine: p.positionals[0], Kind: p.str("kind"),
+		InstalledOnly: p.bool("installed"), Offline: p.bool("offline"),
+	})
+	if err != nil {
+		return err
+	}
+	if c.opts.Global.JSON {
+		return c.writeJSON(res)
+	}
+	c.printf("Host: %s\n", res.Host.Describe())
+	if len(res.Assets) == 0 {
+		fmt.Fprintln(c.out(), "No assets.")
+		return nil
+	}
+	fmt.Fprintln(c.out(), "Assets:")
+	for _, v := range res.Assets {
+		c.printAssetView(v, "")
+	}
+	return nil
+}
+
+func (c *pluginCLI) assetSelectionNeedsConfirm(what string, ids []string, dry, yes bool) (bool, error) {
+	if dry || yes || len(ids) > 0 {
+		return false, nil
+	}
+	if !c.opts.StdinTTY || !c.opts.StdoutTTY {
+		return false, pluginUsagef("non-interactive asset %s selection requires explicit ids or --yes", what)
+	}
+	return true, nil
+}
+
+func (c *pluginCLI) cmdAssetInstall(args []string) error {
+	p, err := parsePluginArgs(args, pluginAssetInstallSpec)
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset install <engine> <id...|--all|--kind K --all-of-kind> [--install-option k=v]... [--dry-run] [--yes] [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) < 1 {
+		return pluginUsagef("usage: voicego plugin asset install <engine> <id...|--all|--kind K --all-of-kind>")
+	}
+	engine, ids := p.positionals[0], p.positionals[1:]
+	all := p.bool("all")
+	kind := p.str("kind")
+	allOfKind := p.bool("all-of-kind")
+	if len(ids) > 0 && (all || allOfKind || kind != "") {
+		return pluginUsagef("explicit asset ids cannot be combined with --all, --kind or --all-of-kind")
+	}
+	if all && (allOfKind || kind != "") {
+		return pluginUsagef("--all cannot be combined with --kind or --all-of-kind")
+	}
+	if allOfKind != (kind != "") {
+		return pluginUsagef("--kind requires --all-of-kind, and --all-of-kind requires --kind")
+	}
+	if len(ids) == 0 && !all && !allOfKind {
+		return pluginUsagef("asset install requires asset ids, --all, or --kind K --all-of-kind")
+	}
+	opts, oerr := parsePluginInstallOptions(p.strs("install-option"))
+	if oerr != nil {
+		return oerr
+	}
+	dry := p.bool("dry-run")
+	yes := p.bool("yes") || p.bool("force")
+	needConfirm, cerr := c.assetSelectionNeedsConfirm("install", ids, dry, yes)
+	if cerr != nil {
+		return cerr
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	req := pluginmgr.AssetInstallRequest{
+		Engine: engine, Assets: ids, All: all, AllOfKind: allOfKind, Kind: kind,
+		InstallOptions: opts, DryRun: dry, Yes: yes || len(ids) > 0,
+		Offline: p.bool("offline"), AllowUnsigned: p.bool("allow-unsigned"),
+		NoReload: p.bool("no-reload"), Force: p.bool("force"),
+	}
+	if dry || yes || len(ids) > 0 {
+		res, ierr := pluginmgr.InstallAssets(c.ctx, m, req)
+		if ierr != nil {
+			return ierr
+		}
+		return c.emitAssetResult(res)
+	}
+	planReq := req
+	planReq.DryRun = true
+	plan, perr := pluginmgr.InstallAssets(c.ctx, m, planReq)
+	if perr != nil {
+		return perr
+	}
+	if !c.opts.Global.JSON {
+		c.printf("Asset install plan for %s\n", engine)
+		c.printf("Host: %s\n", plan.Host.Describe())
+		c.printAssetActions(plan.Assets, true)
+		c.printAssetSeeds(plan.Seeds, plan.SeedsSkipped)
+		c.printf("runtime config: existing values untouched except absent-key seeds\n")
+	}
+	if needConfirm {
+		if !c.confirm("Install the selected assets?", false) {
+			fmt.Fprintln(c.out(), "aborted")
+			return &pluginSilentExit{Code: configedit.ExitOperational}
+		}
+		req.Yes = true
+	}
+	res, ierr := pluginmgr.InstallAssets(c.ctx, m, req)
+	if ierr != nil {
+		return ierr
+	}
+	return c.emitAssetResult(res)
+}
+
+func (c *pluginCLI) cmdAssetUpdate(args []string) error {
+	p, err := parsePluginArgs(args, pluginAssetUpdateSpec)
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset update <engine> [id...] [--all] [--check] [--dry-run] [--yes] [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) < 1 {
+		return pluginUsagef("usage: voicego plugin asset update <engine> [id...] [--all] [--check]")
+	}
+	engine, ids := p.positionals[0], p.positionals[1:]
+	all := p.bool("all")
+	if all && len(ids) > 0 {
+		return pluginUsagef("explicit asset ids cannot be combined with --all")
+	}
+	if !all && len(ids) == 0 {
+		return pluginUsagef("asset update requires asset ids or --all")
+	}
+	dry := p.bool("dry-run") || p.bool("check")
+	yes := p.bool("yes") || p.bool("force")
+	needConfirm, cerr := c.assetSelectionNeedsConfirm("update", ids, dry, yes)
+	if cerr != nil {
+		return cerr
+	}
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	confirmed := false
+	if needConfirm {
+		if !c.confirm("Update the selected assets?", false) {
+			fmt.Fprintln(c.out(), "aborted")
+			return &pluginSilentExit{Code: configedit.ExitOperational}
+		}
+		confirmed = true
+	}
+	req := pluginmgr.AssetUpdateRequest{
+		Engine: engine, Assets: ids, All: all, Check: p.bool("check"), DryRun: dry,
+		Yes: yes || confirmed || len(ids) > 0, Offline: p.bool("offline"),
+		AllowUnsigned: p.bool("allow-unsigned"), NoReload: p.bool("no-reload"),
+		Force: p.bool("force"),
+	}
+	res, ierr := pluginmgr.UpdateAssets(c.ctx, m, req)
+	if ierr != nil {
+		return ierr
+	}
+	return c.emitAssetResult(res)
+}
+
+func (c *pluginCLI) cmdAssetRemove(args []string) error {
+	p, err := parsePluginArgs(args, pluginAssetRemoveSpec)
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset remove <engine> <id...> [--cascade] [--force] [--dry-run] [--yes] [--offline] [--json]")
+		return nil
+	}
+	if len(p.positionals) < 2 {
+		return pluginUsagef("usage: voicego plugin asset remove <engine> <id...>")
+	}
+	engine, ids := p.positionals[0], p.positionals[1:]
+	dry := p.bool("dry-run")
+	yes := p.bool("yes") || p.bool("force")
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, ierr := pluginmgr.RemoveAssets(c.ctx, m, pluginmgr.AssetRemoveRequest{
+		Engine: engine, Assets: ids, Cascade: p.bool("cascade"), Force: p.bool("force"),
+		DryRun: dry, Yes: yes || len(ids) > 0, Offline: p.bool("offline"),
+		AllowUnsigned: p.bool("allow-unsigned"), NoReload: p.bool("no-reload"),
+	})
+	if ierr != nil {
+		return ierr
+	}
+	return c.emitAssetResult(res)
+}
+
+func (c *pluginCLI) cmdAssetVerify(args []string) error {
+	p, err := parsePluginArgs(args, pluginAssetVerifySpec)
+	if err != nil {
+		return err
+	}
+	if err := applyPluginGlobals(p, &c.opts); err != nil {
+		return err
+	}
+	if p.bool("help") {
+		fmt.Fprintln(c.out(), "usage: voicego plugin asset verify <engine> [id...] [--json]")
+		return nil
+	}
+	if len(p.positionals) < 1 {
+		return pluginUsagef("usage: voicego plugin asset verify <engine> [id...]")
+	}
+	engine, ids := p.positionals[0], p.positionals[1:]
+	m, err := c.manager(p)
+	if err != nil {
+		return err
+	}
+	res, ierr := pluginmgr.VerifyAssets(c.ctx, m, pluginmgr.AssetVerifyRequest{Engine: engine, Assets: ids})
+	if ierr != nil {
+		return ierr
+	}
+	if c.opts.Global.JSON {
+		if werr := c.writeJSON(res); werr != nil {
+			return werr
+		}
+	} else {
+		c.printf("Host: %s\n", res.Host.Describe())
+		if len(res.Assets) == 0 {
+			fmt.Fprintln(c.out(), "No assets installed.")
+		}
+		for _, v := range res.Assets {
+			line := fmt.Sprintf("  %s\t%s\t%s", sanitizeTerminalText(v.ID), sanitizeTerminalText(v.State), sanitizeTerminalText(v.Path))
+			c.printf("%s\n", line)
+			if v.Message != "" {
+				c.printf("    %s\n", v.Message)
+			}
+		}
+	}
+	if !res.OK {
+		return &pluginSilentExit{Code: configedit.ExitConflict}
+	}
+	return nil
 }
 
 func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
@@ -1384,52 +1992,13 @@ func (c *pluginCLI) printInfo(res *pluginmgr.InfoResult) {
 			c.printf("%s\n", line)
 		}
 	}
-	if len(res.Models) > 0 || res.ModelsPath != "" {
-		if res.ModelsPath != "" {
-			c.printf("Models path: %s\n", sanitizeTerminalText(res.ModelsPath))
-		}
-		if len(res.Models) > 0 {
-			fmt.Fprintln(c.out(), "Models:")
-			for _, im := range res.Models {
-				line := fmt.Sprintf("  %s", sanitizeTerminalText(im.ID))
-				if im.DisplayName != "" {
-					line += " — " + sanitizeTerminalText(im.DisplayName)
-				}
-				if im.Size > 0 {
-					line += fmt.Sprintf(" (%s)", pluginHumanBytes(im.Size))
-				}
-				// Flags: recommended, status, managed/installed.
-				var flags []string
-				if im.Recommended {
-					flags = append(flags, "recommended")
-				}
-				if im.Status != "" {
-					flags = append(flags, im.Status)
-				}
-				if im.Managed {
-					flags = append(flags, "managed")
-				}
-				if im.Modified {
-					flags = append(flags, "modified")
-				}
-				if len(flags) > 0 {
-					line += " [" + strings.Join(flags, ", ") + "]"
-				}
-				c.printf("%s\n", line)
-				if im.License != "" || im.LicenseURL != "" {
-					lic := sanitizeTerminalText(im.License)
-					if im.LicenseURL != "" {
-						if lic != "" {
-							lic += " — "
-						}
-						lic += sanitizeTerminalText(im.LicenseURL)
-					}
-					c.printf("    license: %s\n", lic)
-				}
-				if im.Destination != "" {
-					c.printf("    destination: %s\n", sanitizeTerminalText(im.Destination))
-				}
-			}
+	if res.Host != nil {
+		c.printf("Host: %s\n", res.Host.Describe())
+	}
+	if len(res.Assets) > 0 {
+		fmt.Fprintln(c.out(), "Assets:")
+		for _, av := range res.Assets {
+			c.printAssetView(av, "")
 		}
 	}
 	if len(res.Licenses) > 0 {

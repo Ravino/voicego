@@ -44,9 +44,15 @@ var pluginCompletionPresentations = map[string]pluginCompletionPresentation{
 	"no-check":       {description: "Skip engine conformance checks", kind: pluginCompletionBool},
 	"no-reload":      {description: "Skip notifying a running daemon", kind: pluginCompletionBool},
 	"dry-run":        {description: "Show planned changes without applying them", kind: pluginCompletionBool},
-	"model":          {description: "Download and install a catalog model (repeatable)", kind: pluginCompletionString},
-	"all-models":     {description: "Download and install all catalog models", kind: pluginCompletionBool},
-	"no-models":      {description: "Skip catalog model downloads", kind: pluginCompletionBool},
+	"asset":          {description: "Install or update a catalog asset (repeatable)", kind: pluginCompletionString},
+	"all-assets":     {description: "Install or update all catalog assets", kind: pluginCompletionBool},
+	"no-assets":      {description: "Skip catalog asset install or update", kind: pluginCompletionBool},
+	"asset-kind":     {description: "Limit assets to one plugin-declared kind", kind: pluginCompletionString},
+	"install-option": {description: "Set a data-only asset install option key=value", kind: pluginCompletionString},
+	"refresh-assets": {description: "Refresh catalog assets for the plugin", kind: pluginCompletionBool},
+	"kind":           {description: "Limit assets to one plugin-declared kind", kind: pluginCompletionString},
+	"all-of-kind":    {description: "Select every asset of the given kind", kind: pluginCompletionBool},
+	"cascade":        {description: "Also remove assets that depend on this asset", kind: pluginCompletionBool},
 	"yes":            {description: "Confirm destructive prompts", kind: pluginCompletionBool},
 	"force":          {description: "Force confirmation of destructive changes", kind: pluginCompletionBool},
 	"wait":           {description: "Reload wait timeout (duration)", kind: pluginCompletionString},
@@ -176,6 +182,61 @@ func pluginCompletionNode(opts ctl.Options) *complete.Node {
 				Flags:       pluginCompletionFlags(pluginRollbackSpec),
 				Positionals: []complete.Positional{
 					positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+				},
+			},
+			{
+				Name:        "asset",
+				Description: "Manage catalog assets for an installed plugin",
+				Flags:       pluginCompletionFlags(pluginGlobalSpec()),
+				Children: []*complete.Node{
+					{
+						Name:        "list",
+						Description: "List catalog assets for a plugin",
+						Flags:       pluginCompletionFlags(pluginAssetListSpec),
+						Positionals: []complete.Positional{
+							positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+						},
+					},
+					{
+						Name:        "install",
+						Description: "Install catalog assets for a plugin",
+						Flags:       pluginCompletionFlags(pluginAssetInstallSpec),
+						Positionals: []complete.Positional{
+							positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+							positional("asset", "Catalog asset id", 0, -1, complete.Value{}),
+						},
+					},
+					{
+						Name:        "update",
+						Description: "Update installed catalog assets",
+						Flags:       pluginCompletionFlags(pluginAssetUpdateSpec),
+						Positionals: []complete.Positional{
+							positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+							positional("asset", "Catalog asset id", 0, -1, complete.Value{}),
+						},
+					},
+					{
+						Name:        "remove",
+						Description: "Remove installed catalog assets",
+						Flags:       pluginCompletionFlags(pluginAssetRemoveSpec),
+						Positionals: []complete.Positional{
+							positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+							positional("asset", "Installed asset id", 0, -1, complete.Value{}),
+						},
+					},
+					{
+						Name:        "verify",
+						Description: "Verify installed asset trees and digests",
+						Flags:       pluginCompletionFlags(pluginAssetVerifySpec),
+						Positionals: []complete.Positional{
+							positional("name", "Installed plugin name", 1, 1, complete.Value{Provider: names}),
+							positional("asset", "Installed asset id", 0, -1, complete.Value{}),
+						},
+					},
+					{
+						Name:        "help",
+						Description: "Show asset command help",
+					},
 				},
 			},
 			{

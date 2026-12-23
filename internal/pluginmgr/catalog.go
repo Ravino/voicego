@@ -2,9 +2,9 @@ package pluginmgr
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"voicego/internal/configedit"
-	"voicego/internal/pluginmgr/archive"
 )
 
 const (
@@ -28,9 +27,9 @@ const (
 	CatalogTag = "plugin-catalog"
 	// DefaultCatalogURL is the compiled default signed catalog location; it is
 	// a static Release asset URL (no GitHub API).
-	DefaultCatalogURL = "https://github.com/Ravino/voicego/releases/download/" + CatalogTag + "/plugin-index.json"
+	DefaultCatalogURL = "https://github.com/Ravino/voicego/releases/download/" + CatalogTag + "/plugin-index-v2.json"
 	// CatalogSchemaVersion is the only catalog schema version understood.
-	CatalogSchemaVersion = 1
+	CatalogSchemaVersion = 2
 	// MaxCatalogBytes bounds the catalog and signature downloads.
 	MaxCatalogBytes         = 8 << 20
 	MaxCatalogSignatureSize = 256 << 10
@@ -39,50 +38,6 @@ const (
 	// DefaultIndexTimeout bounds a catalog or asset fetch without ctx deadline.
 	DefaultIndexTimeout = 30 * time.Second
 )
-
-// Catalog is the signed plugin-index.json schema 1.
-type Catalog struct {
-	SchemaVersion int                      `json:"schema_version"`
-	GeneratedAt   string                   `json:"generated_at,omitempty"`
-	Plugins       map[string]CatalogPlugin `json:"plugins"`
-}
-
-// CatalogPlugin is one plugin entry keyed by engine name.
-type CatalogPlugin struct {
-	Engine       string                    `json:"engine,omitempty"`
-	DisplayName  string                    `json:"display_name,omitempty"`
-	Description  string                    `json:"description,omitempty"`
-	SourceRepo   string                    `json:"source_repo,omitempty"`
-	PublisherKey string                    `json:"publisher_key,omitempty"`
-	Tags         []string                  `json:"tags,omitempty"`
-	Versions     map[string]CatalogVersion `json:"versions"`
-}
-
-// CatalogVersion is one published version of a plugin.
-type CatalogVersion struct {
-	PluginVersion     string               `json:"plugin_version"`
-	EngineProtocol    *EngineProtocolRange `json:"engine_protocol,omitempty"`
-	MinVoicego        string               `json:"min_voicego,omitempty"`
-	Voices            json.RawMessage      `json:"voices,omitempty"`
-	ConfigSchema      json.RawMessage      `json:"config_schema,omitempty"`
-	ModelRequirements json.RawMessage      `json:"model_requirements,omitempty"`
-	Assets            []CatalogAsset       `json:"assets"`
-	// ModelAssets lists optional downloadable model bundles (additive within
-	// schema 1; old clients ignore the field).
-	ModelAssets []CatalogModelAsset `json:"model_assets,omitempty"`
-}
-
-// CatalogAsset is one platform artifact.
-type CatalogAsset struct {
-	Variant string `json:"variant"`
-	OS      string `json:"os"`
-	Arch    string `json:"arch"`
-	URL     string `json:"url"`
-	SHA256  string `json:"sha256"`
-	Size    int64  `json:"size"`
-	// Optional additive fields (ignored by selection).
-	Format string `json:"format,omitempty"`
-}
 
 // IndexOptions configures catalog resolution and trust policy.
 type IndexOptions struct {
@@ -114,8 +69,31 @@ type IndexResult struct {
 	SignedKeyID string   `json:"key_id,omitempty"`
 	Warnings    []string `json:"warnings,omitempty"`
 	// verified is set only when the catalog signature was checked against a
-	// trusted key. It gates model downloads (see ModelTrust).
+	// trusted key. It gates asset downloads (see AssetTrust).
 	verified bool
+}
+
+// AssetTrustProof is the non-forgeable proof carried from catalog
+// verification into asset download/install operations.
+type AssetTrustProof struct {
+	Valid         bool   `json:"valid"`
+	KeyID         string `json:"key_id,omitempty"`
+	CatalogSHA256 string `json:"catalog_sha256,omitempty"`
+	Unsigned      bool   `json:"unsigned,omitempty"`
+}
+
+// AssetTrust returns the catalog trust proof used to gate asset downloads.
+func (r *IndexResult) AssetTrust() AssetTrustProof {
+	if r == nil || !r.verified || r.Unsigned || r.SignedKeyID == "" {
+		unsigned := r == nil || r.Unsigned || r.SignedKeyID == ""
+		id := ""
+		if r != nil {
+			id = r.SignedKeyID
+		}
+		return AssetTrustProof{Valid: false, KeyID: id, Unsigned: unsigned}
+	}
+	sum := sha256.Sum256(r.Bytes)
+	return AssetTrustProof{Valid: true, KeyID: r.SignedKeyID, CatalogSHA256: hex.EncodeToString(sum[:])}
 }
 
 // CatalogSource is the resolved catalog location and whether it is custom.
@@ -280,7 +258,7 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 		client = DefaultHTTPClient()
 	}
 
-	cachePath := filepath.Join(cacheDir, "plugin-index.json")
+	cachePath := filepath.Join(cacheDir, "plugin-index-v2.json")
 	sigPath := cachePath + ".sig"
 
 	if opts.Offline {
@@ -548,7 +526,7 @@ func syncDir(dir string) error {
 	return f.Sync()
 }
 
-// ParseCatalog decodes and validates catalog schema 1 under the remote
+// ParseCatalog decodes and validates catalog schema 2 under the remote
 // catalog policy (HTTPS or loopback HTTP assets; local file assets are
 // rejected). Local indexes loaded through LoadIndex allow file:// assets.
 func ParseCatalog(data []byte) (*Catalog, error) {
@@ -556,101 +534,7 @@ func ParseCatalog(data []byte) (*Catalog, error) {
 }
 
 func parseCatalog(data []byte, allowLocalAssets bool) (*Catalog, error) {
-	if len(data) == 0 {
-		return nil, validationf("catalog is empty")
-	}
-	if len(data) > MaxCatalogBytes {
-		return nil, validationf("catalog exceeds size limit")
-	}
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	var cat Catalog
-	if err := dec.Decode(&cat); err != nil {
-		return nil, validationf("catalog: invalid JSON: %v", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, validationf("catalog: trailing data after JSON document")
-	}
-	if cat.SchemaVersion != CatalogSchemaVersion {
-		return nil, validationf("catalog: unsupported schema_version %d (want %d)", cat.SchemaVersion, CatalogSchemaVersion)
-	}
-	if len(cat.Plugins) == 0 {
-		return nil, validationf("catalog contains no plugins")
-	}
-	for key, p := range cat.Plugins {
-		if !validEngineName(key) {
-			return nil, validationf("catalog plugin key %q is not a valid engine name", key)
-		}
-		if p.Engine != "" && p.Engine != key {
-			return nil, validationf("catalog plugin %q engine field %q does not match its key", key, p.Engine)
-		}
-		// publisher_key is optional: when present it must be a valid ed25519
-		// public key and governs bundle verification; when absent the bundle is
-		// verified under the local trust ring.
-		if strings.TrimSpace(p.PublisherKey) != "" {
-			if _, err := parsePublicKeyString(p.PublisherKey); err != nil {
-				return nil, validationf("catalog plugin %q publisher_key: %v", key, err)
-			}
-		}
-		if len(p.Versions) == 0 {
-			return nil, validationf("catalog plugin %q has no versions", key)
-		}
-		for vstr, v := range p.Versions {
-			if _, err := ParseSemVer(vstr); err != nil {
-				return nil, validationf("catalog plugin %q version key %q: %v", key, vstr, err)
-			}
-			pv := strings.TrimSpace(v.PluginVersion)
-			if pv == "" {
-				return nil, validationf("catalog plugin %q version %q is missing plugin_version", key, vstr)
-			}
-			if _, err := ParseSemVer(pv); err != nil {
-				return nil, validationf("catalog plugin %q version %q plugin_version %q: %v", key, vstr, pv, err)
-			}
-			if !SameSemVer(vstr, pv) {
-				return nil, validationf("catalog plugin %q version %q plugin_version %q is not semver-equivalent", key, vstr, pv)
-			}
-			if v.EngineProtocol != nil && v.EngineProtocol.Major != ManifestHostMajor {
-				// Incompatible entries remain in the catalog and are filtered
-				// during selection; structural validity only requires sane ints.
-				if v.EngineProtocol.Major < 0 {
-					return nil, validationf("catalog plugin %q version %q has invalid engine_protocol.major", key, vstr)
-				}
-			}
-			if v.MinVoicego != "" {
-				if _, err := ParseSemVer(v.MinVoicego); err != nil {
-					return nil, validationf("catalog plugin %q version %q min_voicego: %v", key, vstr, err)
-				}
-			}
-			if len(v.Assets) == 0 {
-				return nil, validationf("catalog plugin %q version %q has no assets", key, vstr)
-			}
-			seenAssets := map[string]bool{}
-			for _, a := range v.Assets {
-				if strings.TrimSpace(a.Variant) == "" || strings.TrimSpace(a.OS) == "" || strings.TrimSpace(a.Arch) == "" {
-					return nil, validationf("catalog plugin %q version %q asset variant/os/arch are required", key, vstr)
-				}
-				avKey := a.Variant + "/" + a.OS + "/" + a.Arch
-				if seenAssets[avKey] {
-					return nil, validationf("catalog plugin %q version %q has duplicate asset %s", key, vstr, avKey)
-				}
-				seenAssets[avKey] = true
-				if err := validateCatalogAssetURL(a.URL, allowLocalAssets); err != nil {
-					return nil, validationf("catalog plugin %q version %q asset %s: %v", key, vstr, avKey, err)
-				}
-				rawHash, err := hex.DecodeString(a.SHA256)
-				if err != nil || len(rawHash) != 32 {
-					return nil, validationf("catalog plugin %q version %q asset %s has an invalid sha256", key, vstr, avKey)
-				}
-				if a.Size <= 0 || a.Size > archive.MaxCompressedSize {
-					return nil, validationf("catalog plugin %q version %q asset %s has invalid size %d", key, vstr, avKey, a.Size)
-				}
-			}
-			if err := validateCatalogModelAssets(key, vstr, v.ModelAssets, allowLocalAssets); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return &cat, nil
+	return parseCatalogV2(data, allowLocalAssets)
 }
 
 // LookupPlugin resolves a catalog plugin by engine key or display name

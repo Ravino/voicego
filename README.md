@@ -427,10 +427,13 @@ which uses XDG paths, appends one stanza to the user `voicego.toml`, backs up
 changes and never touches services or audio. Newfon's core is fixed at 10 kHz;
 `sample_rate` selects the emitted rate from 8000 to 96000 Hz (default 10000),
 and the default build is a synthetic stub ("not for production speech").
-`voicego plugin install piper` can also download curated VITS models from the
-signed catalog (`ru_RU-irina-medium` recommended, `en_US-amy-low`; see
-[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §0.2) into
-`models_path`; user-supplied models still work. See
+`voicego plugin install piper` provisions curated VITS models as schema-2
+assets from the signed catalog (`ru_RU-irina-medium` recommended,
+`en_US-amy-low`; see [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md)
+§0.2) into `models_path`; `voicego plugin asset` manages them afterwards, and
+user-supplied models still work. Local/legacy piper bundle builders still emit
+schema-1 bundles while the published catalog assembles schema-2 piper bundles.
+See
 [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
 [`docs/ENGINES.md`](docs/ENGINES.md) for piper details.
 
@@ -633,27 +636,46 @@ voicego plugin list --installed
 voicego plugin install --file ./espeak-<version>-linux-amd64.tar.gz --trust-key keys.json
 ```
 
-`voicego plugin` installs signed schema-1 bundles from the default plugin
-catalog at the fixed `plugin-catalog` GitHub release tag (or a local `--file`),
-verifies ed25519 signatures and archive safety, seeds the engine config without
-overwriting existing files, writes a managed `engines.d/<engine>.toml`
-drop-in, records a ledger/journal for update/rollback/remove, and notifies a
-matching running daemon unless `--no-reload`. The published catalog (Linux
-`amd64` only, voicego 2.7+) lists `espeak` (classic), `rhvoice`, `piper` and
-`newfon`. Release builds embed the project Ed25519 public key (key id
-`voicego-catalog-2026`), so the catalog commands need no `--trust-key`.
+`voicego plugin` installs signed bundles (schema 1 or 2) from the default
+plugin catalog at the fixed `plugin-catalog` GitHub release tag (or a local
+`--file`), verifies ed25519 signatures and archive safety, seeds the engine
+config without overwriting existing files, writes a managed
+`engines.d/<engine>.toml` drop-in, records a ledger/journal for
+update/rollback/remove, and notifies a matching running daemon unless
+`--no-reload`. The published catalog is the schema-2 `plugin-index-v2.json`
+(Linux `amd64` only, voicego 2.7+); it lists `espeak` (classic), `rhvoice`,
+`piper` and `newfon`. Release builds embed the project Ed25519 public key (key
+id `voicego-catalog-2026`), so the catalog commands need no `--trust-key`.
 Builds without an embedded project key fail on the default catalog with exit 2;
 pass `--trust-key FILE` (a JSON public-key file), set a trust-key environment
 variable, use a custom `--index` with explicit trust, or opt in to
-`--allow-unsigned` for local tests only. Runtime prerequisites still apply:
-RHVoice needs the system `libRHVoice.so.5` and `/usr/share/RHVoice` voice data;
-Piper needs VITS models under `models_path` (default
-`~/.local/share/voicego/models`): `plugin install piper` can download curated
-catalog models on consent (`--yes` or an explicit `--model`/`--all-models`;
-`--no-models` installs the engine only), or you can supply your own; classic
-espeak needs `libespeak.so.1` and its data package; Newfon's libraries and data
-are bundled with the plugin. `plugin search`/`list`/`info` share one installed
-state and report discovered but unmanaged binaries distinctly.
+`--allow-unsigned` for local tests only. The legacy schema-1
+`plugin-index.json` remains frozen for already shipped 2.7.x clients; the
+current CLI never reads it.
+
+Schema-2 plugins declare **assets** (downloadable data such as piper VITS
+models) separately from runtime config. `voicego plugin asset
+list|install|update|remove|verify <engine>` manages them; `install`, `update`
+and `remove` accept `--asset`, `--all-assets`, `--no-assets`, `--asset-kind`
+and `--install-option`, and `plugin update` adds `--refresh-assets`. Asset
+selections and install options apply only at install/asset time; runtime
+parameters stay in the engine TOML, `voicego ctl` and SSIP, and config seeds
+apply once without overwriting user values. The old `plugin model` commands and
+`--model`/`--all-models`/`--no-models` flags are removed with no
+backward-compatibility shim; piper models are assets. Asset state lives in
+`$XDG_STATE_HOME/voicego/assets/<engine>.json`; local piper model trees from
+2.7.x are reported `unmanaged` and left alone. `voicego plugin ext` is reserved
+and not implemented.
+
+Runtime prerequisites still apply: RHVoice needs the system `libRHVoice.so.5`
+and `/usr/share/RHVoice` voice data; Piper needs VITS models under
+`models_path` (default `~/.local/share/voicego/models`): `plugin install piper`
+downloads the recommended catalog model on consent (`--yes`, or `--no-assets`
+for the engine only; see `--asset` for explicit selection), or you can supply
+your own; classic espeak needs `libespeak.so.1` and its data package; Newfon's
+libraries and data are bundled with the plugin. `plugin search`/`list`/`info`
+share one installed state and report discovered but unmanaged binaries
+distinctly.
 
 Full reference: [`docs/CLI.md`](docs/CLI.md) and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)

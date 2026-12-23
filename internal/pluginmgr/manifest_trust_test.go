@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,7 +23,7 @@ func TestParseManifestRejectsBadInput(t *testing.T) {
 		"empty":      nil,
 		"not json":   []byte("{"),
 		"trailing":   []byte(`{"schema_version":1} {}`),
-		"bad schema": []byte(`{"schema_version":2}`),
+		"bad schema": []byte(`{"schema_version":3}`),
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -43,12 +42,8 @@ func TestValidateManifestValidAndWarnings(t *testing.T) {
 	if ws := ManifestWarnings(m); len(ws) != 0 {
 		t.Fatalf("unexpected warnings: %v", ws)
 	}
-	m.Runtime = &ManifestRuntime{ModelRequirements: json.RawMessage(`{"downloads":"deferred"}`)}
-	if ws := ManifestWarnings(m); len(ws) != 1 || !strings.Contains(ws[0], "model_requirements describe") || !strings.Contains(ws[0], "manual model installation remains supported") {
-		t.Fatalf("model warning = %v", ws)
-	}
 	m.ConfigSchema = &enginehost.PluginConfigSchema{Schema: 2}
-	if ws := ManifestWarnings(m); len(ws) != 2 || !strings.Contains(ws[0], "config_schema version 2") {
+	if ws := ManifestWarnings(m); len(ws) != 1 || !strings.Contains(ws[0], "config_schema version 2") {
 		t.Fatalf("schema warning = %v", ws)
 	}
 }

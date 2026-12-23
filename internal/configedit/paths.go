@@ -134,6 +134,14 @@ func (p Paths) EngineConfigPath(name string) string {
 	return filepath.Join(p.EngineConfigDir(), name+".toml")
 }
 
+// AssetLedgerDir is $XDG_STATE_HOME/voicego/assets.
+func (p Paths) AssetLedgerDir() string { return filepath.Join(p.StateDir(), "assets") }
+
+// EngineDataDir is $XDG_DATA_HOME/voicego/engines/<engine>/data.
+func (p Paths) EngineDataDir(engine string) string {
+	return filepath.Join(p.DataHome, "voicego", "engines", engine, "data")
+}
+
 // PluginDataDir is $XDG_DATA_HOME/voicego/plugins.
 func (p Paths) PluginDataDir() string { return filepath.Join(p.DataHome, "voicego", "plugins") }
 

@@ -12,6 +12,20 @@
 - 2026-12-23 — Owner requirements added. (a) Licenses are transparency metadata, not a gate: mandatory license/provenance fields remain and are displayed, but nonfree/unknown assets are selectable/recommended like any other and no license-class consent/exclusion policy exists. (b) Cross-distro portability: static no-cgo host probe (arch, glibc version, libstdc++ GLIBCXX max, kernel; distro informational), per-artifact `host_requirements` in schema 2, deterministic oldest-compatible selection with clear rejection diagnostics, private bundled native libs under `$ORIGIN/lib` RPATH, and a pinned-baseline build/smoke CI matrix (glibc 2.31, 2.36, newer as needed; amd64 now, arm64 hooks).
 - 2026-12-23 — Boundary clarifications added. (c) Future plugin extension commands: manifest-declared, core-mediated `voicego plugin ext <engine> <command>` namespace, executed as the installed/activated/trusted plugin binary after activation (never during install), versioned JSON/text request-response protocol with shared exit codes, no shell/templates, no direct core-config/ledger writes; asset operations reuse the common asset contract. (d) Explicit settings-ownership map (core vs engine `runtime_config` vs install options/seeds vs pluginmgr state vs catalog metadata); existing v2.7 `voicego ctl`/engine override behavior unchanged. (e) Non-breaking catalog cutover: frozen schema-1 `plugin-index.json(.sig)` stays published for 2.7.x clients; new schema-2 index is published at a distinct path/name (`plugin-index-v2.json(.sig)`, signed over `voicego-plugin-index-v2\n`); no schema-1 reader or dual-write in new code.
 
+> **Implementation status (2026-12-23):** Phase 1 (§2.8 item 1) is
+> implemented: schema-2 manifest/catalog, catalog `plugin-index-v2.json(.sig)`
+> over `voicego-plugin-index-v2\n` with the legacy schema-1 index frozen,
+> `voicego plugin asset` commands and asset flags, per-engine asset ledger,
+> host compatibility selection, license metadata display, one-time absent-key
+> seeds, and piper catalog models delivered as assets. Caveat: legacy
+> `cmd/voicego-engine-piper/build_bundle.py` local builds still emit schema-1
+> bundle manifests and the `install-linux.sh` scripts still expect schema-1
+> bundles; published catalog piper bundles are schema-2, and the legacy
+> builders/installers remain for the old flow until a later phase. Phases 2–5
+> (RHVoice/eSpeak data assets, bundled native libraries and CI baseline matrix,
+> CI automation, `plugin ext` extension commands, network voices, catalog
+> `library` assets) are planned and not implemented.
+
 ## 1. Context
 
 - **Asset provisioning is piper-shaped and engine-special-cased.** Catalog `model_assets` live on `CatalogVersion` (`catalog.go:72`), plan/extract/ledger code is piper-specific (`model_install.go`, `model_assets_extract.go`), requirements only know `system|bundled|user` (`manifest.go:68-85`), catalog metadata generation branches on engine names (`scripts/plugin_catalog_metadata.py:395-581`), and the CLI exposes `--model/--all-models/--no-models` (`cmd/voicego/plugin.go:40-46`). RHVoice (voices + language data + native libraries), espeak-data and future plugins cannot be expressed without new special cases.

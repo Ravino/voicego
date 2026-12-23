@@ -2,24 +2,33 @@
 
 ## Unreleased — post-v2.7.3
 
-- **Piper model provisioning (Phase 1).** `voicego plugin install piper[@V]`
-  can download and install curated VITS models from the signed catalog's
-  `model_assets`: `--model ID` (repeatable), `--all-models`, `--no-models`,
-  `--yes`, `--dry-run` and `--offline`. Interactive terminals list model ids,
-  sizes, licenses and destinations and preselect the recommended model; non-
-  interactive runs require `--yes` or an explicit selection. Downloads need a
-  verified catalog signature (`--allow-unsigned` refuses with exit 2), are
-  cached at `$XDG_CACHE_HOME/voicego/downloads/<sha256>` and re-verified, and
-  install under the effective piper `models_path`. Managed models are recorded
-  in `$XDG_STATE_HOME/voicego/models/piper.json`; unmanaged or modified target
-  directories conflict (exit 5). Fresh seeded configs get matching
-  `default_voice`/`default_language`; existing configs are not rewritten.
-  `voicego plugin info piper` shows model entries in text and JSON. The catalog
-  currently lists `ru_RU-irina-medium` (recommended) and `en_US-amy-low` from
-  the k2-fsa/sherpa-onnx `tts-models` release, pointing at upstream
-  `MODEL_CARD` license terms. Standalone model commands, `update --check`
-  model reporting, model refresh and `remove --purge` model cleanup are not
-  yet implemented; `update` updates the engine only and `remove` keeps models.
+- **Unified plugin assets contract, Phase 1 (ADR-0019).** Schema-2
+  `plugin.json` manifests (`runtime_config`, asset kinds, binding, layout
+  validators, install options, seeds) and a schema-2 catalog
+  `plugin-index-v2.json(.sig)` signed over `voicego-plugin-index-v2\n`; the
+  legacy schema-1 `plugin-index.json(.sig)` remains frozen for shipped 2.7.x
+  clients and the new CLI has no v1 reader. Catalogs declare plugin-level
+  asset descriptors with per-artifact `host_requirements`; the pure-Go host
+  probe deterministically selects the oldest compatible artifact and fails
+  closed. License/provenance fields are mandatory displayed metadata and never
+  block selection, installation or recommendation. Adds canonical `voicego
+  plugin asset list|install|update|remove|verify <engine>` and asset flags
+  (`--asset`, `--all-assets`, `--no-assets`, `--asset-kind`,
+  `--install-option`, `--refresh-assets` on update); `plugin model` and
+  `--model`/`--all-models`/`--no-models` are removed with no compatibility
+  shim, and `plugin ext` is reserved. Curated piper models
+  (`ru_RU-irina-medium` recommended, `en_US-amy-low`; piper plugin 1.1.0)
+  install as assets under the effective `models_path`; state is tracked in
+  `$XDG_STATE_HOME/voicego/assets/<engine>.json`, downloads require a verified
+  catalog signature and consent (`--yes`, with `--dry-run`/`--offline`), and
+  archives are cached and re-verified by SHA-256. Local piper model trees from
+  2.7.x are reported `unmanaged` and left untouched; modified trees conflict
+  unless forced. Install-time selections and seeds are separate from runtime
+  config: seeds apply once through configedit only to absent keys and never
+  overwrite user values; asset remove/purge warns and requires `--force` when
+  a seeded value still references the removed tree. Legacy piper
+  `build_bundle.py` local builds and `install-linux.sh` scripts still use
+  schema-1 bundles and remain for the old flow until a later phase.
 - **Installed-state parity in plugin views.** `voicego plugin
   search`/`list`/`info` share one classifier: `installed` is true for both
   ledger-managed and discovered binaries; JSON adds `managed` and `status`
@@ -37,9 +46,12 @@
   `speechdispatcherfactory` against a test daemon. Real audio, desktop
   sessions, AT-SPI apps and GUI/braille remain untested.
 - **Documentation.** Updated [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md),
-  [`docs/CLI.md`](docs/CLI.md), [`docs/ENGINES.md`](docs/ENGINES.md),
-  [`README.md`](README.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for model
-  provisioning, installed-state parity and Orca validation.
+  [`docs/CLI.md`](docs/CLI.md), [`docs/PLUGIN_DEV.md`](docs/PLUGIN_DEV.md),
+  [`docs/ENGINES.md`](docs/ENGINES.md), [`README.md`](README.md),
+  [`docs/ROADMAP.md`](docs/ROADMAP.md) and
+  [`docs/adr/0019-plugin-assets-contract.md`](docs/adr/0019-plugin-assets-contract.md)
+  for plugin assets (ADR-0019), installed-state parity, Orca validation and
+  the Phase 1 legacy-builder caveat.
 
 ## v2.7.3 — 2026-12-23
 

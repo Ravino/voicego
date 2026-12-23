@@ -253,24 +253,26 @@ func writeTarGzFixture(t *testing.T, outPath string, files []tarFixtureFile) {
 }
 
 type bundleSpec struct {
-	Engine      string
-	Version     string
-	DisplayName string
-	Description string
-	Binary      []byte
-	Template    string
-	NoTemplate  bool
-	License     []byte
-	Extras      map[string]tarFixtureFile
-	Sign        bool
-	KeyID       string
-	Priv        ed25519.PrivateKey
-	Load        string
-	MinVoicego  string
-	Schema      *enginehost.PluginConfigSchema
-	Voices      *ManifestVoices
-	Runtime     *ManifestRuntime
-	Mutate      func(*Manifest)
+	Engine        string
+	Version       string
+	DisplayName   string
+	Description   string
+	Binary        []byte
+	Template      string
+	NoTemplate    bool
+	License       []byte
+	Extras        map[string]tarFixtureFile
+	Sign          bool
+	KeyID         string
+	Priv          ed25519.PrivateKey
+	Load          string
+	MinVoicego    string
+	Schema        *enginehost.PluginConfigSchema
+	SchemaVersion int
+	Assets        *ManifestAssets
+	Voices        *ManifestVoices
+	Runtime       *ManifestRuntime
+	Mutate        func(*Manifest)
 }
 
 func defaultBinaryScript(engine, version string) []byte {
@@ -324,8 +326,15 @@ func buildBundle(t *testing.T, dir string, spec bundleSpec) (bundlePath string, 
 		minVoicego = "2.7.0"
 	}
 
+	schemaVersion := spec.SchemaVersion
+	if schemaVersion == 0 {
+		schemaVersion = ManifestSchemaVersionV1
+	}
+	if spec.Assets != nil {
+		schemaVersion = ManifestSchemaVersion
+	}
 	manifest := &Manifest{
-		SchemaVersion: ManifestSchemaVersion,
+		SchemaVersion: schemaVersion,
 		Engine:        spec.Engine,
 		PluginVersion: spec.Version,
 		DisplayName:   spec.DisplayName,
@@ -340,10 +349,15 @@ func buildBundle(t *testing.T, dir string, spec bundleSpec) (bundlePath string, 
 			EngineProtocol: &EngineProtocolRange{Major: ManifestHostMajor, MinMinor: 0},
 			MinVoicego:     minVoicego,
 		},
-		Voices:       defaultVoices(),
-		ConfigSchema: spec.Schema,
-		Runtime:      spec.Runtime,
-		Files:        map[string]ManifestFile{},
+		Voices:  defaultVoices(),
+		Runtime: spec.Runtime,
+		Files:   map[string]ManifestFile{},
+	}
+	if spec.Assets != nil {
+		manifest.RuntimeConfig = spec.Schema
+		manifest.Assets = spec.Assets
+	} else {
+		manifest.ConfigSchema = spec.Schema
 	}
 	if spec.Voices != nil {
 		manifest.Voices = spec.Voices
@@ -481,25 +495,27 @@ func rewriteBundleFile(t *testing.T, bundlePath, rel string, newData []byte) str
 }
 
 type catalogPluginSpec struct {
-	Key               string
-	DisplayName       string
-	Description       string
-	PublisherKey      string
-	SourceRepo        string
-	Versions          map[string]string // version -> bundle path
-	MinVoicego        string
-	Voices            json.RawMessage
-	ConfigSchema      json.RawMessage
-	ModelRequirements json.RawMessage
-	Mutate            func(*CatalogPlugin)
+	Key          string
+	DisplayName  string
+	Description  string
+	PublisherKey string
+	SourceRepo   string
+	Versions     map[string]string // version -> bundle path
+	MinVoicego   string
+	Voices       json.RawMessage
+	ConfigSchema json.RawMessage
+	Assets       []CatalogAssetDescriptor
+	Mutate       func(*CatalogPlugin)
 }
 
 func buildCatalogFixture(t *testing.T, plugins ...catalogPluginSpec) *Catalog {
 	t.Helper()
 	cat := &Catalog{
-		SchemaVersion: CatalogSchemaVersion,
-		GeneratedAt:   "2026-12-22T10:00:00Z",
-		Plugins:       map[string]CatalogPlugin{},
+		SchemaVersion:          CatalogSchemaVersion,
+		AssetContractVersion:   CatalogAssetContractVersion,
+		RequiresManifestSchema: CatalogRequiresManifest,
+		GeneratedAt:            "2026-12-22T10:00:00Z",
+		Plugins:                map[string]CatalogPlugin{},
 	}
 	for _, ps := range plugins {
 		if ps.Key == "" {
@@ -529,12 +545,11 @@ func buildCatalogFixture(t *testing.T, plugins ...catalogPluginSpec) *Catalog {
 				minV = "2.7.0"
 			}
 			cv := CatalogVersion{
-				PluginVersion:     ver,
-				EngineProtocol:    &EngineProtocolRange{Major: ManifestHostMajor, MinMinor: 0},
-				MinVoicego:        minV,
-				Voices:            ps.Voices,
-				ConfigSchema:      ps.ConfigSchema,
-				ModelRequirements: ps.ModelRequirements,
+				PluginVersion:  ver,
+				EngineProtocol: &EngineProtocolRange{Major: ManifestHostMajor, MinMinor: 0},
+				MinVoicego:     minV,
+				Voices:         ps.Voices,
+				ConfigSchema:   ps.ConfigSchema,
 				Assets: []CatalogAsset{{
 					Variant: "bundled",
 					OS:      runtime.GOOS,
@@ -547,6 +562,7 @@ func buildCatalogFixture(t *testing.T, plugins ...catalogPluginSpec) *Catalog {
 			}
 			cp.Versions[ver] = cv
 		}
+		cp.Assets = append([]CatalogAssetDescriptor(nil), ps.Assets...)
 		if ps.Mutate != nil {
 			ps.Mutate(&cp)
 		}
@@ -570,7 +586,7 @@ func writeCatalogFixture(t *testing.T, dir, keyID string, priv ed25519.PrivateKe
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatalf("chmod catalog dir: %v", err)
 	}
-	indexPath = filepath.Join(dir, "plugin-index.json")
+	indexPath = filepath.Join(dir, "plugin-index-v2.json")
 	writeTestFile(t, indexPath, data, 0o644)
 	if priv != nil {
 		sig = Sign(IndexSignatureDomain, data, keyID, priv)
@@ -628,7 +644,7 @@ func useRemoteCatalogAssets(cat *Catalog) *Catalog {
 
 func testManifest(engine, version string) *Manifest {
 	return &Manifest{
-		SchemaVersion: ManifestSchemaVersion,
+		SchemaVersion: ManifestSchemaVersionV1,
 		Engine:        engine,
 		PluginVersion: version,
 		DisplayName:   "Test " + engine,

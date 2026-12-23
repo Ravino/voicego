@@ -19,8 +19,13 @@ import (
 	enginev1 "voicego/pkg/api/engine/v1"
 )
 
-// ManifestSchemaVersion is the only plugin manifest schema version in 2.7.
-const ManifestSchemaVersion = 1
+// ManifestSchemaVersion is the current plugin manifest schema version.
+// Schema 1 remains valid only for asset-less bundles.
+const (
+	ManifestSchemaVersion   = 2
+	ManifestSchemaVersionV1 = 1
+	AssetContractVersion    = 1
+)
 
 // ManifestHostMajor / ManifestHostMinor are the engine protocol capabilities
 // offered by this voicego build.
@@ -103,8 +108,9 @@ type ManifestVoices struct {
 	Items []ManifestVoice `json:"items,omitempty"`
 }
 
-// Manifest is plugin.json schema 1. Unknown JSON fields are ignored for
-// additive compatibility within schema 1.
+// Manifest is plugin.json schema 1 or 2. Schema 2 is decoded strictly; schema
+// 1 remains lenient for additive compatibility and is valid only for
+// asset-less bundles.
 type Manifest struct {
 	SchemaVersion  int                            `json:"schema_version"`
 	Engine         string                         `json:"engine"`
@@ -120,6 +126,8 @@ type Manifest struct {
 	Files          map[string]ManifestFile        `json:"files"`
 	Voices         *ManifestVoices                `json:"voices,omitempty"`
 	ConfigSchema   *enginehost.PluginConfigSchema `json:"config_schema,omitempty"`
+	RuntimeConfig  *enginehost.PluginConfigSchema `json:"runtime_config,omitempty"`
+	Assets         *ManifestAssets                `json:"assets,omitempty"`
 }
 
 // ParseManifest decodes manifest bytes. It rejects malformed JSON, trailing
@@ -132,7 +140,20 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	if len(data) > 1<<20 {
 		return nil, validationf("plugin.json is too large")
 	}
+	var head struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return nil, validationf("plugin.json: invalid JSON: %v", err)
+	}
+	if head.SchemaVersion != ManifestSchemaVersionV1 && head.SchemaVersion != ManifestSchemaVersion {
+		return nil, validationf("plugin.json: unsupported schema_version %d (want %d or %d)", head.SchemaVersion, ManifestSchemaVersionV1, ManifestSchemaVersion)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if head.SchemaVersion == ManifestSchemaVersion {
+		dec.DisallowUnknownFields()
+	}
 	var m Manifest
 	if err := dec.Decode(&m); err != nil {
 		return nil, validationf("plugin.json: invalid JSON: %v", err)
@@ -140,9 +161,6 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, validationf("plugin.json: trailing data after JSON document")
-	}
-	if m.SchemaVersion != ManifestSchemaVersion {
-		return nil, validationf("plugin.json: unsupported schema_version %d (want %d)", m.SchemaVersion, ManifestSchemaVersion)
 	}
 	return &m, nil
 }
@@ -275,11 +293,18 @@ func ValidateManifest(m *Manifest, hostVersion string) error {
 			ids[req.ID] = true
 			switch req.Kind {
 			case "library", "data_dir", "model_dir":
+			case "voice_data":
+				if m.SchemaVersion != ManifestSchemaVersion {
+					return validationf("runtime requirement %q kind voice_data requires schema_version 2", req.ID)
+				}
 			default:
 				return validationf("runtime requirement %q has invalid kind %q", req.ID, req.Kind)
 			}
 			if len(req.ProvidedBy) == 0 {
 				return validationf("runtime requirement %q must declare provided_by", req.ID)
+			}
+			if req.ConfigKey != "" && strings.TrimSpace(req.ConfigKey) == "" {
+				return validationf("runtime requirement %q config_key must be non-empty", req.ID)
 			}
 			bundled := false
 			for _, p := range req.ProvidedBy {
@@ -288,8 +313,18 @@ func ValidateManifest(m *Manifest, hostVersion string) error {
 				case "bundled":
 					bundled = true
 				case "user":
+				case "catalog":
+					if m.SchemaVersion != ManifestSchemaVersion {
+						return validationf("runtime requirement %q provided_by catalog requires schema_version 2", req.ID)
+					}
 				default:
 					return validationf("runtime requirement %q has invalid provided_by %q", req.ID, p)
+				}
+			}
+			if req.BundledPath != "" && !bundled {
+				bp := filepath.ToSlash(filepath.Clean(req.BundledPath))
+				if _, ok := m.Files[bp]; !ok {
+					return validationf("runtime requirement %q bundled_path %q is not listed in files", req.ID, bp)
 				}
 			}
 			if bundled {
@@ -310,6 +345,32 @@ func ValidateManifest(m *Manifest, hostVersion string) error {
 			return validationf("manifest voices.mode %q must be \"dynamic\" or \"enumerated\"", m.Voices.Mode)
 		}
 	}
+	switch m.SchemaVersion {
+	case ManifestSchemaVersionV1:
+		if m.RuntimeConfig != nil || m.Assets != nil {
+			return validationf("manifest schema 1 cannot declare runtime_config or assets; use schema_version 2")
+		}
+		if m.ConfigSchema != nil && m.ConfigSchema.Schema == 1 {
+			if err := validateManifestConfigSchema(m.ConfigSchema, "config_schema"); err != nil {
+				return validationf("%v", err)
+			}
+		}
+	case ManifestSchemaVersion:
+		if m.ConfigSchema != nil {
+			return validationf("manifest schema 2 must use runtime_config instead of config_schema")
+		}
+		if m.RuntimeConfig == nil {
+			return validationf("manifest schema 2 requires runtime_config")
+		}
+		if err := validateManifestConfigSchema(m.RuntimeConfig, "runtime_config"); err != nil {
+			return validationf("%v", err)
+		}
+		if err := validateManifestAssets(m); err != nil {
+			return err
+		}
+	default:
+		return validationf("manifest unsupported schema_version %d", m.SchemaVersion)
+	}
 	return nil
 }
 
@@ -319,9 +380,6 @@ func ManifestWarnings(m *Manifest) []string {
 	var out []string
 	if m != nil && m.ConfigSchema != nil && m.ConfigSchema.Schema != 1 {
 		out = append(out, fmt.Sprintf("config_schema version %d is not supported; using generic editing fallback", m.ConfigSchema.Schema))
-	}
-	if m != nil && m.Runtime != nil && len(m.Runtime.ModelRequirements) > 0 && string(m.Runtime.ModelRequirements) != "null" {
-		out = append(out, "model_requirements describe model needs for preflight; catalog model_assets can be downloaded automatically with signed-catalog trust and user consent (--yes or selection); manual model installation remains supported")
 	}
 	return out
 }
@@ -341,10 +399,17 @@ func (m *Manifest) ExpectedFiles() (map[string]archive.ExpectedFile, error) {
 
 // ConfigSchemaForHost converts the manifest config_schema for lint/configedit.
 func (m *Manifest) ConfigSchemaForHost() *enginehost.PluginConfigSchema {
-	if m == nil || m.ConfigSchema == nil {
+	if m == nil {
 		return nil
 	}
-	cp := *m.ConfigSchema
+	schema := m.ConfigSchema
+	if m.SchemaVersion == ManifestSchemaVersion {
+		schema = m.RuntimeConfig
+	}
+	if schema == nil {
+		return nil
+	}
+	cp := *schema
 	return &cp
 }
 
@@ -360,7 +425,8 @@ func (m *Manifest) HostPluginManifest() *enginehost.PluginManifest {
 		PluginVersion: m.PluginVersion,
 		DisplayName:   m.DisplayName,
 		Description:   m.Description,
-		ConfigSchema:  m.ConfigSchema,
+		ConfigSchema:  m.ConfigSchemaForHost(),
+		RuntimeConfig: m.RuntimeConfig,
 	}
 	if m.EngineDefaults != nil {
 		pm.EngineDefaults = &enginehost.ManifestEngineDefaults{

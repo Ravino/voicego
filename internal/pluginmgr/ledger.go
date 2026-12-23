@@ -37,6 +37,10 @@ const (
 	OpRemove   = "remove"
 	OpRollback = "rollback"
 
+	OpAssetInstall = "asset-install"
+	OpAssetUpdate  = "asset-update"
+	OpAssetRemove  = "asset-remove"
+
 	JournalStateStaged     = "STAGED"
 	JournalStateActivating = "ACTIVATING"
 	JournalStateFinalizing = "FINALIZING"
@@ -126,13 +130,28 @@ type PluginJournal struct {
 	DropInModeBefore  uint32            `json:"dropin_mode_before,omitempty"`
 	ConfigModeBefore  uint32            `json:"config_mode_before,omitempty"`
 
-	// Model transaction details (install model provisioning).
-	ModelTxn         bool         `json:"model_txn,omitempty"`
-	OldModelLedger   *ModelLedger `json:"old_model_ledger,omitempty"`
-	NewModelLedger   *ModelLedger `json:"new_model_ledger,omitempty"`
-	ModelStagingDirs []string     `json:"model_staging_dirs,omitempty"`
-	ModelTargetDirs  []string     `json:"model_target_dirs,omitempty"`
-	ModelRootDirs    []string     `json:"model_root_dirs,omitempty"`
+	// Generic asset transaction details. Asset trees are committed through
+	// sibling staging/backup moves and an asset ledger update; recovery checks
+	// marker and tree-digest equality before deleting or restoring anything.
+	AssetTxn         bool               `json:"asset_txn,omitempty"`
+	AssetOp          string             `json:"asset_op,omitempty"`
+	OldAssetLedger   *AssetLedger       `json:"old_asset_ledger,omitempty"`
+	NewAssetLedger   *AssetLedger       `json:"new_asset_ledger,omitempty"`
+	AssetStagingDirs []string           `json:"asset_staging_dirs,omitempty"`
+	AssetTargetDirs  []string           `json:"asset_target_dirs,omitempty"`
+	AssetBackupDirs  []string           `json:"asset_backup_dirs,omitempty"`
+	AssetRootDirs    []string           `json:"asset_root_dirs,omitempty"`
+	AssetTrashDirs   []string           `json:"asset_trash_dirs,omitempty"`
+	AssetMoves       []AssetJournalMove `json:"asset_moves,omitempty"`
+}
+
+// AssetJournalMove records one prepared directory move for crash recovery.
+type AssetJournalMove struct {
+	Target  string `json:"target"`
+	Staged  string `json:"staged,omitempty"`
+	Backup  string `json:"backup,omitempty"`
+	HadOld  bool   `json:"had_old,omitempty"`
+	Removed bool   `json:"removed,omitempty"`
 }
 
 func ledgerPath(paths configedit.Paths, name string) string {
@@ -334,9 +353,12 @@ func loadPluginJournal(paths configedit.Paths) (*PluginJournal, bool, error) {
 		return nil, false, conflictf("plugin journal %s has invalid engine %q", p, j.Engine)
 	}
 	switch j.Op {
-	case OpInstall, OpUpdate, OpRemove, OpRollback:
+	case OpInstall, OpUpdate, OpRemove, OpRollback, OpAssetInstall, OpAssetUpdate, OpAssetRemove:
 	default:
 		return nil, false, conflictf("plugin journal %s has invalid op %q", p, j.Op)
+	}
+	if j.AssetTxn && (j.AssetOp == "" || j.AssetOp == OpAssetInstall) && j.OldAssetLedger == nil && j.NewAssetLedger == nil {
+		return nil, false, conflictf("plugin journal %s has incomplete asset transaction", p)
 	}
 	switch j.State {
 	case JournalStateStaged, JournalStateActivating, JournalStateFinalizing:

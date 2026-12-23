@@ -46,7 +46,7 @@ PROTOCOL_MAJOR = 1
 PROTOCOL_MIN_MINOR = 0
 MIN_VOICEGO = "2.7.0"
 MANIFEST_SIG_DOMAIN = b"voicego-plugin-manifest-v1\n"
-INDEX_SIG_DOMAIN = b"voicego-plugin-index-v1\n"
+INDEX_SIG_DOMAIN = b"voicego-plugin-index-v2\n"
 DEFAULT_URL_BASE = "https://github.com/Ravino/voicego/releases/download/plugin-catalog"
 SOURCE_URL = "https://github.com/Ravino/voicego"
 
@@ -575,7 +575,9 @@ def main() -> int:
         if args.catalog_out:
             url = args.url_base.rstrip("/") + "/" + archive_name
             catalog = {
-                "schema_version": 1,
+                "schema_version": 2,
+                "asset_contract_version": 1,
+                "requires_manifest_schema": 2,
                 "plugins": {
                     "espeak": {
                         "engine": "espeak",
@@ -584,6 +586,7 @@ def main() -> int:
                         "source_repo": SOURCE_URL,
                         "publisher_key": public_key_b64,
                         "tags": ["espeak", "classic"],
+                        "assets": [],
                         "versions": {
                             version: {
                                 "plugin_version": version,

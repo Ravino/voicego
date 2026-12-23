@@ -1,9 +1,11 @@
-# Engine Plugin Distribution (v2.7)
+# Engine Plugin Distribution
 
 User, operator and publisher guide for the published plugin catalog, engine
-plugin bundles, safe installation, trust, and rollback. Section 0 covers using
-the default catalog; sections 1–7 are the format and trust reference; section
-8 is the maintainer build, sign and publish runbook. It complements
+plugin bundles, install-time assets, safe installation, trust, and rollback.
+The asset contract is ADR-0019 ([`adr/0019-plugin-assets-contract.md`](adr/0019-plugin-assets-contract.md)).
+Section 0 covers using the default catalog; sections 1–7 are the format and
+trust reference; section 8 is the maintainer build, sign and publish runbook.
+It complements
 [`CLI.md`](CLI.md) for command syntax, [`PLUGIN_DEV.md`](PLUGIN_DEV.md) for
 building an engine, and [`CONFIG.md`](CONFIG.md) for the configuration model.
 
@@ -20,14 +22,23 @@ The default signed catalog is a static file at the fixed GitHub release tag
 `plugin-catalog`:
 
 ```
-https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index.json
+https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index-v2.json
 ```
 
-Its detached Ed25519 signature is `plugin-index.json.sig` beside it, signed
-with key id `voicego-catalog-2026`. Release builds of the `voicego` CLI embed
-the project public key, so no trust flag is needed. The published assets are
-Linux `amd64` only and require voicego 2.7.0 or newer; there are no Windows or
-macOS bundles.
+Its detached Ed25519 signature is `plugin-index-v2.json.sig` beside it, signed
+with key id `voicego-catalog-2026` over the catalog signature domain
+`voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
+project public key, so no trust flag is needed. The published assets are Linux
+`amd64` only and require voicego 2.7.0 or newer; there are no Windows or macOS
+bundles.
+
+The legacy schema-1 catalog `plugin-index.json` (and `.sig`, signature domain
+`voicego-plugin-index-v1\n`) is frozen for already shipped 2.7.x clients. The
+current CLI has no schema-1 catalog reader and never consults the legacy index;
+it reads only `plugin-index-v2.json`. Local model trees created by 2.7.x are
+treated as unmanaged by the asset manager (listed as `unmanaged`, never
+silently adopted or deleted; remove them manually or move them aside to let
+asset installs create a managed tree).
 
 ### 0.1 Finding and installing plugins
 
@@ -57,7 +68,7 @@ As of the initial publication the catalog lists four engines (run
 |---|---|---|
 | `espeak` (classic) | 1.0.0 | system `libespeak.so.1` (`libespeak1` + `espeak-data` on Debian/Ubuntu; `espeak` on Arch/Fedora) |
 | `rhvoice` | 1.0.1 | system `libRHVoice.so.5` (`librhvoice5`) and voice data under `/usr/share/RHVoice` (for example `rhvoice-russian`, `rhvoice-english`) |
-| `piper` | 1.0.0 | bundled sherpa-onnx/ONNX Runtime libraries; a VITS model directory that exists and is non-empty under the effective `models_path` (default `~/.local/share/voicego/models`); curated models can be provisioned by `plugin install piper` |
+| `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime libraries; a VITS model directory that exists and is non-empty under the effective `models_path` (default `~/.local/share/voicego/models`); curated models (`ru_RU-irina-medium`, `en_US-amy-low`) are schema-2 assets installed by `plugin install piper` or `plugin asset` |
 | `newfon` | 0.3.0 | none beyond a shared libc; the Rulex library, `rulex.db` and locale are bundled; four Russian voices |
 
 RHVoice libraries and voice data remain system packages and are preflighted;
@@ -73,23 +84,35 @@ existing file, writes the managed drop-in
 `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml`, and reloads a matching
 verified daemon unless `--no-reload` is given. A failed install changes
 nothing; `--yes`/`--wait`/`--no-wait` control prompts and reload waiting.
-Installing as root is refused (exit 2). For `piper`, install can also download
-and install curated voice models from the signed catalog (§0.2); pass
-`--no-models` to skip that step and keep the engine-only install.
+Installing as root is refused (exit 2). After the engine, schema-2 plugins can
+install assets from the signed catalog (§0.2); pass `--no-assets` to keep the
+engine-only install. Assets are downloaded from the verified catalog, cached
+and re-verified, extracted under their bound runtime root, recorded in
+`$XDG_STATE_HOME/voicego/assets/<engine>.json`, and absent-key config seeds are
+applied once through configedit. An asset install failure rolls back the
+plugin install.
 
 Manage installed plugins with:
 
 ```sh
 voicego plugin update --all --check   # check for newer catalog versions
 voicego plugin update rhvoice
+voicego plugin update piper --refresh-assets --yes
 voicego plugin rollback rhvoice       # return to the previous activated version
-voicego plugin remove rhvoice         # --purge also deletes the seeded engine config
+voicego plugin remove rhvoice --purge --yes
+voicego plugin remove piper --purge --no-assets --yes  # keep assets
 ```
 
-`update` replaces the engine bundle only; it does not add, refresh or remove
-installed models. `remove` (with or without `--purge`) keeps model files and
-the model ledger, and model removal is manual until standalone model commands
-are implemented (§9).
+By default `update` replaces the engine bundle only and leaves assets
+unchanged; `--refresh-assets` also refreshes assets (never reapplies seeds or
+edits runtime config; non-interactive refresh needs `--yes` or explicit
+`--asset` ids), and `--no-assets` skips assets. `remove` keeps the engine
+config and installed assets unless `--purge`; `--purge` also deletes an
+unchanged config, plugin state, and managed assets (or the filtered asset
+selection; `--no-assets` keeps them; `--install-option` is rejected). Unmanaged
+trees, including 2.7.x local model trees, are left in place. The old
+`voicego plugin model` commands and `--model`/`--all-models`/`--no-models`
+flags are removed with no backward compatibility.
 
 There is no separate `voicego plugin check` command: upgrade checks use
 `voicego plugin update --check`, and plugin authors use the developer CLI
@@ -98,64 +121,93 @@ operational/I/O, `2` usage/policy (including a missing trust key or root
 invocation), `3` signature/validation failure, `4` runtime preflight,
 conformance or reload failure, and `5` conflict.
 
-### 0.2 Piper model provisioning
+### 0.2 Piper models as assets
 
-`voicego plugin install piper[@V]` can also download and install curated VITS
-models listed under the catalog version's `model_assets` (§1.1). The engine
-and its models are installed together:
+`voicego plugin install piper[@V]` and `voicego plugin asset` manage curated
+VITS models as install-time assets declared by the schema-2 piper manifest and
+catalog (§1.1–§1.2). Asset selections are install-time only; runtime
+parameters (voice, language, `models_path`, threads) stay in the engine config
+and are changed with `voicego ctl` or SSIP.
 
 ```sh
-voicego plugin install piper --yes           # recommended model
-voicego plugin install piper --model en_US-amy-low --offline
-voicego plugin install piper --all-models --yes
-voicego plugin install piper --no-models     # engine only
+voicego plugin install piper --yes                  # engine + recommended asset
+voicego plugin install piper --asset en_US-amy-low --yes
+voicego plugin install piper --no-assets            # engine only
+voicego plugin asset list piper
+voicego plugin asset install piper ru_RU-irina-medium --yes
+voicego plugin asset install piper --kind model --all-of-kind --yes
+voicego plugin asset update piper --all --yes
+voicego plugin asset verify piper
+voicego plugin asset remove piper en_US-amy-low --yes
 ```
 
-- `--model ID` (repeatable) selects catalog models; `--all-models` selects
-  every catalog model for the host; `--no-models` skips models. `--no-models`
-  cannot be combined with `--model` or `--all-models`, and `--all-models`
-  cannot be combined with `--model` (usage error, exit 2).
-- On an interactive terminal the plan lists each model's id, display name,
-  size, license and destination, preselects the recommended model and asks for
-  confirmation (default no). Non-interactive runs need `--yes` or an explicit
-  `--model`/`--all-models` selection, otherwise install fails with exit 2.
-- Model downloads require a verified catalog signature; `--allow-unsigned`
-  never downloads models (`refusing to download models from an unsigned
-  catalog`, exit 2). Trust and consent gates apply only when a selected model
-  actually needs downloading; already-installed selections are no-ops.
-- Archives are cached at `$XDG_CACHE_HOME/voicego/downloads/<sha256>` and their
-  size and SHA-256 are re-verified on every use (a corrupted or tampered cache
-  entry is a validation error, exit 3, until the file is deleted manually).
-  Downloads are not resumed; `--offline` accepts only an already-verified
-  cached catalog and cached archives.
-- Models are installed under the effective piper `models_path` (an existing
-  non-empty config value, otherwise the requirement default
-  `~/.local/share/voicego/models`), each at its catalog `install_path`
-  directory with a `.voicego-model.json` marker. Managed models are recorded
-  in `$XDG_STATE_HOME/voicego/models/piper.json` (schema 1, mode 0600). An
-  existing destination directory not owned by the ledger, or a managed model
-  directory whose files were modified, conflicts with exit 5.
-- On a fresh seeded piper config, `default_voice` and `default_language` are
-  set to the installed/selected model when needed; existing operator configs
-  are never rewritten. `--no-models` still requires an existing non-empty piper
-  model directory at preflight (exit 4).
-- `--dry-run` prints the engine and model plan without installing the bundle or
-  downloading/installing models (the catalog cache and mutation lock may still
-  be touched).
-- `voicego plugin info piper` lists catalog and managed models with size,
-  license, destination and state (`installed`, `available`, `unmanaged`,
-  `modified`, `missing`); JSON output includes `models` and `models_path`.
+- Selection flags on `plugin install`/`update`/`remove --purge`: `--asset ID`
+  (repeatable), `--all-assets`, `--asset-kind K`, `--install-option k=v`
+  (repeatable), and `--no-assets`; `plugin update` adds `--refresh-assets`.
+  `--asset` cannot combine with `--all-assets`/`--asset-kind`; `--all-assets`
+  cannot combine with `--asset-kind`; `--no-assets` cannot combine with
+  selections. Asset selection on `plugin update` without `--refresh-assets` is
+  a usage error; `--install-option` is rejected on `plugin remove`.
+- Without an explicit selection, `plugin install` considers recommended assets
+  only. TTY runs print the plan (id, display name, size, license metadata,
+  destination, seeds, host selection) and confirm with default No;
+  non-interactive runs need `--yes` or an explicit selection (exit 2
+  otherwise). `plugin asset install` without explicit ids (`--all`,
+  `--kind K --all-of-kind`) also needs `--yes` when non-interactive; `asset
+  update --all` follows the same prompt/`--yes` rule.
+- Asset downloads require a verified catalog signature; `--allow-unsigned`
+  refuses (`refusing to install assets from an unsigned or unverified
+  catalog`, exit 2). Archives are cached at
+  `$XDG_CACHE_HOME/voicego/downloads/<sha256>` and size/SHA-256 are re-verified
+  on every use (corrupted cache is a validation error, exit 3, until deleted
+  manually). Downloads are not resumed; `--offline` uses only the verified
+  catalog cache and cached artifacts.
+- Assets install under their bound runtime root: for piper, the effective
+  `models_path` when set, otherwise the requirement default
+  `~/.local/share/voicego/models`, each at the catalog `install_path`
+  (`vits-piper-<id>`) with a `.voicego-asset.json` marker. The asset ledger is
+  `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1, mode `0600`).
+  States are `available`, `cached`, `staged`, `installed`, `modified`,
+  `missing`, `unmanaged`, `conflict`, and `rolled_back`.
+- An existing destination directory not owned by the ledger (including 2.7.x
+  local model trees) is refused, and a managed tree modified after install is
+  `modified` and requires `--force` to reinstall/update/remove (exit 5
+  otherwise). `asset update` never applies seeds or edits runtime config;
+  assets dropped from the catalog stay installed with a warning. `asset remove`
+  refuses unmanaged trees; `--cascade` removes dependents; if a seeded runtime
+  value still points into the removed tree it warns/conflicts unless `--force`,
+  and runtime config is not changed. `asset verify` exits conflict (5) when
+  verification fails.
+- Seeds are one-time configedit edits for absent keys only; existing user
+  values are never overwritten, and update/reinstall never reapplies seeds. The
+  binding root key (`models_path`) is seeded only when absent from the config.
+  The shipped piper template already defines `models_path`, `default_voice` and
+  `default_language`, so those keys are present and no seed overwrites them;
+  `--install-option initial_default=true` seeds `default_voice`/
+  `default_language` from the installed asset only when those keys are absent.
+  Runtime settings are always edited with `voicego ctl` or SSIP.
+- `plugin info piper` and `plugin asset list piper` show catalog and managed
+  assets with state, size, license metadata (`license`, `license_url`,
+  `license_class`; displayed, never a blocking gate), chosen/rejected host
+  artifacts, install options and seeds. `--dry-run` prints the plan without
+  installing or downloading (catalog cache and `mutation.lock` may still be
+  touched).
 
-The current catalog provides `ru_RU-irina-medium` (recommended, Russian
-Irina medium) and `en_US-amy-low` (English Amy low), both from the
-k2-fsa/sherpa-onnx release tag `tts-models`. Each entry links the upstream
-`MODEL_CARD` for license terms; no SPDX identifier is asserted.
+Current catalog assets: `ru_RU-irina-medium` (recommended, `ru-RU`, ~67 MB,
+`license_class: unknown`, upstream `MODEL_CARD`) and `en_US-amy-low` (`en-US`,
+~67 MB, not recommended), both from k2-fsa/sherpa-onnx `tts-models`, format
+`tar.bz2`, `host_requirements` os/arch `any`, `requires_plugin
+">=1.1.0 <2.0.0"`.
 
-Not yet implemented: standalone `voicego plugin model list|install|remove`
-commands, model reporting/refresh in `plugin update`, and model removal in
-`plugin remove --purge` (see §9). Updating the engine leaves installed models
-untouched; remove model files and the ledger entry manually to uninstall a
-model.
+Phase 1 caveat: the legacy `cmd/voicego-engine-piper/build_bundle.py` still
+emits schema-1 bundle manifests for local/legacy builds, while piper bundles
+published in the schema-2 catalog are assembled as schema 2 by
+`scripts/build_plugin_catalog.py` and `scripts/plugin_catalog_metadata.py`.
+Legacy `install-linux.sh` scripts remain for the old flow and accept only
+schema-1 manifests; they will be removed or replaced in a later phase.
+RHVoice voice/language assets, espeak data assets, bundled native libraries,
+CI catalog automation, and extension commands are planned, not implemented
+(§9).
 
 ### 0.3 Verification, trust and key rotation
 
@@ -200,9 +252,9 @@ requested asset is not cached.
 Use a custom source with an explicit trust key:
 
 ```sh
-voicego plugin search --index https://example.org/plugin-index.json \
+voicego plugin search --index https://example.org/plugin-index-v2.json \
   --trust-key ~/.config/voicego/trust-keys.json
-voicego plugin install espeak --index ./build/catalog/plugin-index.json \
+voicego plugin install espeak --index ./build/catalog/plugin-index-v2.json \
   --trust-key ~/.config/voicego/trust-keys.json
 ```
 
@@ -216,119 +268,175 @@ indexes. A local `--index PATH` cannot be combined with `--offline`. Global
 
 ## 1. Catalog and bundle formats
 
-### 1.1 Catalog (`plugin-index.json`, schema 1)
+### 1.1 Catalog (`plugin-index-v2.json`, schema 2)
 
 The default catalog is the static release asset at:
 
 ```
-https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index.json
+https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index-v2.json
 ```
 
 The release tag `plugin-catalog` is fixed. The catalog is a plain JSON file
-with the signature beside it (`plugin-index.json.sig`); no GitHub API is used.
-Catalogs are capped at 8 MiB and signatures at 256 KiB. Remote fetches are
-HTTPS-only (TLS 1.3 minimum) with at most 5 redirects and a 30 s timeout;
-plain HTTP is accepted only for loopback test hosts. An HTTPS-origin fetch
-never redirects to plain HTTP, including a loopback URL
+with the signature beside it (`plugin-index-v2.json.sig`), signed over
+`voicego-plugin-index-v2\n`; no GitHub API is used. The legacy
+`plugin-index.json`/`.sig` (schema 1, domain `voicego-plugin-index-v1\n`) is
+frozen for already shipped 2.7.x clients; the current CLI has no schema-1
+catalog reader. Catalogs are capped at 8 MiB and signatures at 256 KiB. Remote
+fetches are HTTPS-only (TLS 1.3 minimum) with at most 5 redirects and a 30 s
+timeout; plain HTTP is accepted only for loopback test hosts. An HTTPS-origin
+fetch never redirects to plain HTTP, including a loopback URL
 (`refusing redirect from HTTPS: ...`); loopback HTTP origins may keep
 redirecting within the loopback/HTTPS policy. Asset URLs follow the same
 policy: `file:` URLs are rejected in remote catalogs and accepted only in a
 local `--index`/`VOICEGO_PLUGIN_INDEX` catalog, where they must be
 `file:///absolute/path` with no host, query, or fragment.
 
-Schema 1 fields:
+Catalog schema 2 fields (abbreviated):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "asset_contract_version": 1,
+  "requires_manifest_schema": 2,
   "generated_at": "2026-12-22T12:00:00Z",
   "plugins": {
-    "espeak": {
-      "engine": "espeak",
-      "display_name": "Classic eSpeak",
+    "piper": {
+      "engine": "piper",
+      "display_name": "Piper (sherpa-onnx)",
       "description": "...",
       "source_repo": "https://github.com/Ravino/voicego",
       "publisher_key": "",
-      "tags": ["espeak", "classic"],
+      "tags": ["piper"],
       "versions": {
-        "2.7.0": {
-          "plugin_version": "2.7.0",
+        "1.1.0": {
+          "plugin_version": "1.1.0",
           "engine_protocol": {"major": 1, "min_minor": 0},
           "min_voicego": "2.7.0",
-          "voices": {},
+          "voices": {"mode": "dynamic"},
           "config_schema": {},
-          "model_requirements": null,
           "assets": [
             {
               "variant": "linux-amd64",
               "os": "linux",
               "arch": "amd64",
-              "url": "https://github.com/Ravino/voicego/releases/download/plugin-catalog/espeak-2.7.0-linux-amd64.tar.gz",
+              "url": "https://github.com/Ravino/voicego/releases/download/plugin-catalog/piper-1.1.0-linux-amd64.tar.gz",
               "sha256": "<64 lowercase hex>",
               "size": 1234567,
               "format": "tar.gz"
             }
           ]
         }
-      }
+      },
+      "assets": [
+        {
+          "id": "ru_RU-irina-medium",
+          "kind": "model",
+          "asset_version": "1.0.0",
+          "requires_plugin": ">=1.1.0 <2.0.0",
+          "min_voicego": "2.7.0",
+          "display_name": "Russian (Irina, medium)",
+          "language": "ru-RU",
+          "voice": "ru_RU-irina-medium",
+          "recommended": true,
+          "license": "See upstream MODEL_CARD ...",
+          "license_url": "https://huggingface.co/.../MODEL_CARD",
+          "license_class": "unknown",
+          "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+          "source_revision": "tts-models",
+          "build_recipe": "download-upstream-archive-v1",
+          "install_path": "vits-piper-ru_RU-irina-medium",
+          "artifacts": [
+            {
+              "variant": "linux-amd64",
+              "os": "linux",
+              "arch": "amd64",
+              "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2",
+              "sha256": "<64 lowercase hex>",
+              "size": 67153308,
+              "format": "tar.bz2",
+              "host_requirements": {"os": "any", "arch": "any"}
+            }
+          ]
+        }
+      ]
     }
   }
 }
 ```
 
-- `plugins` is keyed by engine name; `versions` is keyed by plugin version.
-  `engine`, `display_name`, `description`, `source_repo`, `publisher_key`,
-  `tags`, `voices`, `config_schema`, `model_requirements`, and asset `format`
-  are metadata. Asset `variant`, `os`, `arch`, `url`, `sha256`, and `size`
-  are required and drive selection/verification.
-- `model_assets` is an optional per-version array (additive within schema 1;
-  older clients ignore it) of curated downloadable models (§0.2). Each entry
-  has `id`, `display_name`, `language`, `voice`, `license`, `license_url`,
-  `recommended`, `install_path`, and an `assets` array with the same
-  `variant`/`os`/`arch`/`url`/`sha256`/`size` plus `format` (`tar.gz` or
-  `tar.bz2`) fields. `id` is unique within a version; assets are chosen for
-  the host platform like bundle assets. The current piper version lists
-  `ru_RU-irina-medium` (recommended) and `en_US-amy-low`.
+- `schema_version` must be `2`, `asset_contract_version` must be `1`, and
+  `requires_manifest_schema` must be `2`. Every listed plugin version must
+  resolve to a schema-2 manifest. Non-piper plugins in the published catalog
+  remain asset-less schema-1 bundles; their catalog entries carry an empty
+  plugin-level `assets` array.
+- `plugins` is keyed by engine name; `versions` is keyed by plugin version,
+  and plugin-level `assets` holds the asset descriptors exposed to the CLI.
+  Version-level `assets` are the engine bundle artifacts (required `variant`,
+  `os`, `arch`, `url`, `sha256`, `size`, `format`); descriptor `artifacts` are
+  the asset payloads (`tar.gz` or `tar.bz2`).
+- Each asset descriptor has `id`, `kind`, `asset_version`, `requires_plugin`
+  (semver range), `min_voicego`, `display_name`, `description`, `language`,
+  `voice`, `recommended`, `tags`, `license`, `license_url`, `license_class`,
+  `source_url`, `source_revision`, `build_recipe`, `requires`, `conflicts`,
+  `replaces`, `install_path`, and `artifacts`. `id` is unique within the
+  plugin; `kind` must match an asset kind declared by the plugin's schema-2
+  manifest; `requires_plugin`/`min_voicego` must match the target plugin
+  version. Descriptors carry no runtime or executable policy: fields such as
+  `runtime_config`, `config_schema`, `install_options`, `seeds`, `options`,
+  `runtime_key`, `secret`, `commands`, `hooks`, `scripts`, or `env` are
+  rejected.
+- Each artifact carries `host_requirements` (`os`, `arch`, optional `libc`
+  `{type, min_version}`, `glibcxx_max`, `kernel_min`, and `bundled_libs`).
+  The pure-Go host probe selects the oldest matching compatible artifact
+  deterministically and reports chosen/rejected candidates with reasons; a
+  host mismatch fails closed. Piper model artifacts currently declare
+  `os`/`arch` `any`.
+- `license`, `license_url`, and `license_class` are required descriptor
+  metadata shown by search/info/list/install; they are informational and never
+  block selection, installation, or recommendation (`unknown` and non-free
+  assets are installable).
 - `publisher_key` is optional per plugin; when present it must parse as an
   Ed25519 public key (PEM, hex, base64, or `ed25519:`-prefixed base64; an
   invalid value fails catalog validation with exit 3) and pins bundle
   verification for that plugin (§2).
-- Each version key is a semantic version. `plugin_version` is required,
+- Each version key is a semantic version; `plugin_version` is required,
   non-blank, semantic-version valid, and semver-equivalent to its version key
   (`1.0.0+build1` is equivalent to `1.0.0`).
-- Each asset requires `variant`, `os`, and `arch`; `(variant, os, arch)` must
-  be unique within a version, `url` must pass the URL policy above, `sha256`
-  must be 64 hex digits, and `size` must be positive.
+- Each bundle artifact requires `variant`, `os`, and `arch`; `(variant, os,
+  arch)` must be unique within a version, `url` must pass the URL policy
+  above, `sha256` must be 64 hex digits, and `size` must be positive.
 - Version compatibility is checked against `engine_protocol` (major 1,
   `min_minor` no greater than the host's protocol minor) and `min_voicego`.
 - `SelectAsset` chooses the newest compatible version (or an explicit
-  `@version`/`--version`) and a matching `os`/`arch` asset. `--variant`
-  selects a named variant; otherwise the highest-ranked matching asset is
-  used. Unknown asset `format` values do not replace `.tar.gz` bundles.
-- Entries incompatible with the running voicego are filtered from search and
-  install and reported as warnings when relevant.
+  `@version`/`--version`) and a matching `os`/`arch` bundle artifact.
+  `--variant` selects a named variant; otherwise the highest-ranked matching
+  artifact is used. Unknown asset `format` values do not replace `.tar.gz`
+  bundles. Entries incompatible with the running voicego are filtered from
+  search and install and reported as warnings when relevant.
 
 `voicego plugin` caches the verified catalog under
-`$XDG_CACHE_HOME/voicego/catalog/plugin-index.json` with its `.sig`. If a
+`$XDG_CACHE_HOME/voicego/catalog/plugin-index-v2.json` with its `.sig`. If a
 network fetch fails, a verified cached copy is used with a warning; `--offline`
 never touches the network and requires a verified cache.
 
-### 1.2 Bundle manifest (`plugin.json`, schema 1)
+### 1.2 Bundle manifest (`plugin.json`, schema 1 and 2)
 
 A bundle is a flat `.tar.gz` containing `plugin.json`, optional
 `plugin.json.sig`, and the files listed in `plugin.json`. The manifest is at
 most 1 MiB; signature files at most 256 KiB. Contained metadata and template
 reads (`plugin.json`, signatures, config templates, configs, and drop-in
 inspection) are also capped at 1 MiB per regular file and do not follow
-symlinks. Unknown JSON fields are ignored for additive compatibility within
-schema 1. Structural validation rejects malformed or trailing JSON and any
-`schema_version` other than `1`.
+symlinks. Schema 1 is decoded leniently (unknown fields ignored) and remains
+valid only for asset-less bundles; it must not declare `runtime_config` or
+`assets`. Schema 2 rejects unknown fields strictly, requires `runtime_config`
+and `assets`, and rejects `config_schema`. Structural validation rejects
+malformed or trailing JSON and any `schema_version` other than `1` or `2`.
 
 Required and common fields:
 
 | Field | Meaning |
 |---|---|
-| `schema_version` | Must be `1`. |
+| `schema_version` | `1` (asset-less, lenient) or `2` (assets, strict). |
 | `engine` | Engine name, `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes; the binary must be named `voicego-engine-<engine>`. |
 | `plugin_version` | Semantic version (`MAJOR.MINOR.PATCH`, optional prerelease/build). |
 | `display_name`, `description`, `publisher`, `tags` | Human-facing metadata. |
@@ -338,10 +446,29 @@ Required and common fields:
 | `compatibility.engine_protocol` | Required `{major, min_minor}`; major must be `1`, `min_minor` must be supported by the host. |
 | `compatibility.min_voicego` | Required semantic version; installs are refused below it. |
 | `runtime.requirements` | Optional preflight list (§1.3). |
-| `runtime.model_requirements` | Accepted extension point; displayed by `info`, preflighted, and for piper paired with catalog `model_assets` model provisioning. |
+| `runtime.model_requirements` | Legacy schema-1 extension point only; schema-2 plugins declare assets instead. |
 | `files` | Non-empty map of relative path to `{sha256, size, mode}`. |
 | `voices` | Optional `{mode, items}` where `mode` is `dynamic` or `enumerated`. |
-| `config_schema` | Optional schema-1 configuration schema used for editing and validation; an unsupported schema version warns and falls back to generic editing. |
+| `config_schema` | Schema-1 only: optional schema-1 configuration schema used for editing and validation; rejected in schema 2. |
+| `runtime_config` | Schema-2 required: schema-1 configuration schema of runtime parameters; asset seeds may only target its declared keys. |
+| `assets` | Schema-2 required: `{contract_version: 1, kinds: {...}}` asset kind declarations. |
+
+Schema-2 asset kinds (`assets.kinds.<name>`) declare:
+
+- `class` (`data` or `library`), `display.singular`/`display.plural`;
+- `binding`: `requirement` (a requirement id from `runtime.requirements`),
+  `runtime_key` (config key under `runtime_config`), `root`
+  (`requirement` or `engine_data`), and `path_policy` (`component` or
+  `relative`);
+- `layout`: allowlisted `validator` (`generic_tree`, `piper_vits`,
+  `rhvoice_data`, or `espeak_data`) plus optional `required`/`forbidden`
+  path globs;
+- optional `install_options`: a bounded data-only schema (scalar `string`,
+  `bool`, `int`, `number`; `enum`, `enum_source: "artifacts.variant"`,
+  `pattern`, bounds, `default`; secret/command/path-like names rejected);
+- optional `seeds`: one-time config seed rules (`runtime_key`, `value_from`
+  such as `asset.*`, `install_option.*`, or `literal*`, optional
+  `only_if_option`/`only_if_value`).
 
 `files` rules:
 
@@ -357,13 +484,17 @@ Required and common fields:
   canonical BCP-47 language tags, but a duplicate `(canonical language, exact
   name)` is a conformance error. See [`PLUGIN_DEV.md`](PLUGIN_DEV.md).
 
-### 1.3 Runtime requirements and model extension point
+### 1.3 Runtime requirements and asset binding
 
 `runtime.requirements` entries have `id`, `kind`, `provided_by`, and optional
 fields:
 
-- `kind`: `library`, `data_dir`, or `model_dir`.
-- `provided_by`: one or more of `system`, `bundled`, `user`.
+- `kind`: `library`, `data_dir`, or `model_dir` in schema 1; schema 2 also
+  allows `voice_data` (language/voice payloads provided by future assets).
+- `provided_by`: one or more of `system`, `bundled`, `user`; schema 2 also
+  allows `catalog` to declare that a catalog asset can satisfy the requirement
+  (the asset binding root is then seeded into the config when its key is
+  absent).
 - `bundled_path`: relative path inside the bundle when `bundled` is allowed;
   the file must be listed in `files`.
 - `soname`: library filename checked against `LD_LIBRARY_PATH`, `/usr/local/lib`,
@@ -378,13 +509,16 @@ fields:
 Preflight runs before installation writes and never invokes package managers.
 A missing required dependency fails with exit 4 and prints the package/URL
 hints; optional missing entries are reported only. `model_dir` checks that the
-directory exists and is non-empty (or that a staged catalog model lies within
-it during `plugin install piper`, §0.2). Other engines' `model_dir` entries
-still require the model files to be installed manually.
+directory exists and is non-empty (or that a managed/catalog asset lies within
+it during install). `voice_data` requirements exist for planned RHVoice and
+espeak-data assets; current engines' data still requires manual installation.
 
-Catalog `model_assets` are downloaded and installed only by
-`voicego plugin install piper` when explicitly selected or confirmed (§0.2);
-other installers and the bundle builder never download models.
+Schema-2 manifests bind asset kinds to these requirements (`assets.kinds.*.binding`):
+the catalog supplies downloadable descriptors, while the manifest supplies the
+runtime binding, install options, validators, and seed rules. Secrets,
+commands, hooks, scripts, and arbitrary runtime keys are not part of the asset
+contract. The bundle builder never downloads assets; the CLI does so only
+through the verified catalog with user consent (§0.2).
 
 ---
 
@@ -392,8 +526,12 @@ other installers and the bundle builder never download models.
 
 Catalog and manifest signatures use ed25519 over domain-separated bytes:
 
-- Catalog signature domain: `voicego-plugin-index-v1\n`.
-- Bundle manifest signature domain: `voicego-plugin-manifest-v1\n`.
+- Catalog signature domain: `voicego-plugin-index-v2\n` for
+  `plugin-index-v2.json`. The legacy domain `voicego-plugin-index-v1\n` is
+  frozen for shipped 2.7.x clients verifying `plugin-index.json`; the current
+  CLI never uses it to verify the v2 catalog.
+- Bundle manifest signature domain: `voicego-plugin-manifest-v1\n` (unchanged
+  for schema-1 and schema-2 manifests).
 
 A signature file is normally a JSON envelope:
 
@@ -507,31 +645,36 @@ following symlinks and must be regular files.
 
 ## 4. Safe archive layout and extraction
 
-Only single-member `.tar.gz` archives are accepted. Trailing compressed or tar
-bytes, corrupt streams, and additional gzip members are rejected. A bundle may
-contain regular files and explicit directories only:
+Engine bundles are single-member `.tar.gz` archives; catalog assets may be
+`.tar.gz` or `.tar.bz2` (piper models are `.tar.bz2`). Trailing compressed or
+tar bytes, corrupt streams, and additional gzip members are rejected. Bundles
+and assets may contain regular files and explicit directories only:
 
 - Links, devices, FIFOs, and files with special mode bits are rejected.
 - Paths must be canonical relative POSIX paths: no absolute paths, `.`/`..`
   components, empty or duplicate separators, backslashes, NULs, components
   over 255 bytes, or paths over 1024 bytes.
 - Duplicate entries and file/directory conflicts are rejected.
-- Limits: at most 4096 files, 512 MiB per file, 2 GiB extracted, and 256 MiB
-  compressed. Contained metadata and template reads (manifest, signatures,
-  config templates, configs, drop-ins) are capped at 1 MiB and reject
-  symlinks even though archive payload files may be larger.
+- Limits: bundles allow at most 4096 files, 512 MiB per file, 2 GiB extracted,
+  and 256 MiB compressed; asset archives allow 512 MiB per file, 2 GiB
+  extracted, and 2 GiB compressed (same file-count cap). Contained metadata and
+  template reads (manifest, signatures, config templates, configs, drop-ins)
+  are capped at 1 MiB and reject symlinks even though archive payload files
+  may be larger.
 - File modes are limited to `0644` and `0755`; directory modes to `0755` and
   `0700`.
-- Every extracted file must be listed in `plugin.json`; unlisted files and
-  metadata files are rejected during extraction. Manifest file hashes, sizes,
-  and modes are verified before the files are made visible.
+- Every extracted bundle file must be listed in `plugin.json`; unlisted files
+  and metadata files are rejected during extraction. Manifest file hashes,
+  sizes, and modes are verified before the files are made visible. Asset
+  archives are verified by catalog SHA-256/size, safe extraction, the kind's
+  layout validator, and the recorded tree digest.
 - Structural failures are validation errors (exit 3); extraction writes
   private files with `O_EXCL|O_NOFOLLOW` and verifies them before use.
 
 Legacy bundles that contain a legacy `manifest.json` layout are not accepted
-by `voicego plugin install --file`; use the schema-1 `plugin.json` bundle
-format described above. Compression other than gzip (for example zstd) is not
-supported.
+by `voicego plugin install --file`; use the schema-1 or schema-2 `plugin.json`
+bundle format described above. Compression other than gzip (bundles) or
+gzip/bzip2 (assets) is not supported; zstd is not supported.
 
 ---
 
@@ -550,8 +693,9 @@ XDG values fall back to `HOME/.config`, `HOME/.local/share`,
 | `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` | Seeded engine config; created from the bundle template if absent and never overwritten. |
 | `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` | Plugin-managed drop-in containing one enabled `[[engines.engine]]` stanza. |
 | `$XDG_STATE_HOME/voicego/plugins/<engine>.json` | Plugin ledger (schema 1, mode `0600`). |
-| `$XDG_STATE_HOME/voicego/models/<engine>.json` | Managed catalog-model ledger (schema 1, mode `0600`): model ids, paths, SHA-256, file counts/sizes and tree hashes. |
-| `<models_path>/<install_path>/` | Installed model directory (default `<models_path>` is `~/.local/share/voicego/models`), with a `.voicego-model.json` marker. |
+| `$XDG_STATE_HOME/voicego/assets/<engine>.json` | Asset ledger (schema 1, mode `0600`): installed asset entries, artifact/host selection, install options, binding, tree digest, file counts/sizes, license metadata, seeded values, install time. |
+| `<bound_root>/<install_path>/` | Installed asset tree (for piper models `<models_path>/vits-piper-<id>/`, default root `~/.local/share/voicego/models`) with a `.voicego-asset.json` marker. |
+| `$XDG_STATE_HOME/voicego/models/`, `.voicego-model.json` | Legacy 2.7.x model ledger/marker; not read or written by the current CLI. Existing trees are reported `unmanaged` and must be removed or moved manually. |
 | `$XDG_STATE_HOME/voicego/plugin-journal.json` | In-flight plugin transaction journal (schema 1, mode `0600`). |
 | `$XDG_STATE_HOME/voicego/ctl-journal.json` | Config-edit transaction journal. |
 | `$XDG_STATE_HOME/voicego/backups/` | Config backups and rollback data. |
@@ -580,9 +724,12 @@ config path when the engine uses one. Root-config entries for the same engine
 override this drop-in; a shadowed drop-in produces a host warning.
 
 The engine config is seeded once from `engine_defaults.config_template` if it
-does not exist. Existing user config is never overwritten. `info` reports
-whether the drop-in or config was modified outside plugin management. External
-modification is a conflict for `update`/`remove` unless explicitly forced.
+does not exist. Existing user config is never overwritten. Asset seeds are a
+separate one-time event: configedit inserts only absent keys, records the
+seeded values in the asset ledger, and never rewrites an existing runtime
+value. `info` reports whether the drop-in or config was modified outside plugin
+management. External modification is a conflict for `update`/`remove` unless
+explicitly forced.
 
 ---
 
@@ -618,38 +765,47 @@ Commands:
   ledger hashes, config schema compatibility, and conformance. It requires a
   distinct previous version and swaps `active`/`previous` with journal
   compensation on failure.
-- `voicego plugin remove <name> [--purge]` removes the managed drop-in and
-  version directories, retaining the config by default. `--purge` also deletes
-  the engine config only if it is unchanged since installation (or with
-  `--force`), with a warning when force is required. Modified drop-ins or
-  configs conflict unless `--force`; removal moves version directories to
-  `.trash/`. `--purge` on a TTY prompts (default No); non-interactively it
-  requires `--yes` or `--force`. `uninstall` is an alias for `remove`.
-  Managed catalog models and the model ledger are not removed by `remove` or
-  `--purge`.
+- `voicego plugin remove <name> [--purge [--asset ID]... [--all-assets] [--asset-kind K] [--no-assets] [--force]]`
+  removes the managed drop-in and version directories, retaining the config and
+  installed assets by default. `--purge` also deletes the engine config only if
+  it is unchanged since installation (or with `--force`), plugin state, and
+  managed assets (filtered by the asset selection; `--no-assets` keeps assets;
+  `--install-option` is rejected). Modified drop-ins/configs conflict unless
+  `--force`; removal moves version directories to `.trash/`. `--purge` on a
+  TTY prompts (default No); non-interactively it requires `--yes` or
+  `--force`. `uninstall` is an alias for `remove`. Unmanaged trees (including
+  2.7.x local model trees) are left in place.
+- `voicego plugin asset list|install|update|remove|verify <engine>` manages
+  managed asset trees and the asset ledger (§0.2); its mutations use the same
+  `mutation.lock`, journaled staging, seeding transaction, and auto-reload
+  rules. `update` and `remove --purge` join asset changes into the plugin
+  transaction journal so plugin and assets commit or roll back together.
 - `--dry-run` prints the plan (version directory, symlink target, drop-in,
-  config and model actions, trash directory, requirement checks) without
-  installing or downloading; the catalog cache and `mutation.lock` may still be
-  touched.
-- `piper` install also provisions catalog models (§0.2) through the same
-  journaled transaction; `update` changes only the engine bundle and leaves
-  models and `models_path` unchanged.
+  config and asset actions, seeds, trash directory, host/requirement checks)
+  without installing or downloading; the catalog cache and `mutation.lock` may
+  still be touched.
+- `piper` install also plans and installs catalog assets (§0.2) through the
+  same journaled transaction; an asset failure rolls back the plugin install.
+  `plugin update` changes the engine bundle only by default; `--refresh-assets`
+  also refreshes assets without reapplying seeds or editing runtime config.
 
 ---
 
 ## 7. Conformance and auto-reload
 
 Install, update, and rollback validate the seeded/existing engine config
-against the manifest `config_schema` (`lint.ValidateEngineConfig`; failures
-are exit 3), preflight `runtime.requirements` (exit 4 on missing required
-items), and run the black-box conformance suite (`enginetest.CheckBinaryContext`,
-default 60 s timeout) against the staged binary. Conformance checks the binary
-basename, `VOICEGO_PLUGIN_CONFIG` handling, handshake/catalog contract,
-including language-scoped voice uniqueness. `--no-check` skips the conformance
-run but still performs file preflight; a preflight failure is exit 4. For
-piper model installs, preflight accepts a staged model inside the models path
-and conformance runs against the seeded config reconciled with the selected
-model voices.
+against the manifest `runtime_config` (schema 2) or `config_schema` (schema 1)
+(`lint.ValidateEngineConfig`; failures are exit 3), preflight
+`runtime.requirements` (exit 4 on missing required items), and run the
+black-box conformance suite (`enginetest.CheckBinaryContext`, default 60 s
+timeout) against the staged binary. Conformance checks the binary basename,
+`VOICEGO_PLUGIN_CONFIG` handling, handshake/catalog contract, including
+language-scoped voice uniqueness. `--no-check` skips the conformance run but
+still performs file preflight; a preflight failure is exit 4. Asset installs
+preflight host requirements and the bound runtime root (a staged asset inside
+the root satisfies a `catalog`-provided requirement) and validate the staged
+tree with the kind's layout validator before committing; piper conformance
+accepts the staged model as part of the configured models path.
 
 After a successful mutation, `voicego plugin` may notify a verified running
 `voicegod` by sending `SIGHUP` directly (never through systemd or process-name
@@ -735,8 +891,9 @@ the legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
   classic espeak `config_schema`, `min_voicego = "2.7.0"`, and protocol major
   1/min minor 0;
 - a `.sha256` checksum;
-- optionally `plugin.json.sig` (ed25519, PKCS#8 PEM private key) and a catalog
-  fragment plus `plugin-index.json.sig` under `--catalog-out`.
+- optionally `plugin.json.sig` (ed25519, PKCS#8 PEM private key) and, under
+  `--catalog-out`, a schema-2 catalog fragment plus its `.sig` signed over
+  `voicego-plugin-index-v2\n`.
 
 The other builders keep these conventions:
 
@@ -751,12 +908,14 @@ The other builders keep these conventions:
   supplied and are preflighted; the catalog manifest records
   `libRHVoice.so.5` and `/usr/share/RHVoice`.
 - **piper**: `make piper-bundle` / `cmd/voicego-engine-piper/build_bundle.py`;
-  the bundle carries `libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so` and
+  the legacy builder still emits a schema-1 local bundle that carries
+  `libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so` and
   `libonnxruntime.so` and writes a config pointing at `models_path` (default
-  `~/.local/share/voicego/models`). The builder and bundle never download
-  models and preflight requires the model directory to exist and be non-empty;
-  catalog installs can provision curated models (§0.2) or use user-supplied
-  VITS models.
+  `~/.local/share/voicego/models`). It never downloads models and preflights
+  require the model directory to exist and be non-empty. The published catalog
+  instead assembles a schema-2 piper manifest with model assets (§8.3); catalog
+  installs can provision curated models (§0.2) or use user-supplied VITS
+  models.
 - **newfon**: `make newfon-bundle` (`cmd/voicego-engine-newfon/build.py --out
   build/newfon-bundle`, requiring network and the native toolchain; output must
   be absent/empty) and `install-linux.sh`, with data under
@@ -776,10 +935,14 @@ audio; users reload explicitly with `voicego ctl reload`.
 
 ### 8.3 Building, signing and publishing the full catalog
 
-`scripts/build_plugin_catalog.py` packages legacy engine directories (or a
-prebuilt classic-espeak archive) into deterministic USTAR `.tar.gz` bundles
-plus `.sha256` sidecars, generates `plugin-index.json`, and signs the index
-and each unsigned inner manifest with the external key. Its defaults match the
+`scripts/build_plugin_catalog.py` packages legacy schema-1 engine directories
+(or a prebuilt classic-espeak archive) into deterministic USTAR `.tar.gz`
+bundles plus `.sha256` sidecars, emits schema-2 manifests for engines listed in
+its metadata table (`piper` today) and schema-1 manifests for the rest, writes
+the schema-2 `plugin-index-v2.json` (`schema_version: 2`), and signs the index
+over `voicego-plugin-index-v2\n` and each unsigned inner manifest with the
+external key. The frozen legacy `plugin-index.json`/`.sig` for shipped 2.7.x
+clients is not regenerated or replaced. Its defaults match the
 published catalog: `--engines rhvoice,piper,newfon` (classic `espeak` is added
 automatically when `--espeak-bundle` or `--espeak-legacy-dir` is given),
 `--out-dir build/catalog`, `--key-id voicego-catalog-2026`, `--url-base
@@ -814,15 +977,17 @@ Other flags:
   so identical inputs produce byte-identical catalogs.
 - `--force` overwrites existing outputs and removes a stale unsigned index
   signature. `--allow-unsigned` is a local dry run: it omits `publisher_key`,
-  `plugin.json.sig` and `plugin-index.json.sig`, and cannot be combined with
-  `--publish`.
+  `plugin.json.sig` and `plugin-index-v2.json.sig`, and cannot be combined
+  with `--publish`.
 - `--publish` creates or updates the release tag `plugin-catalog` in
   `--release-repo` (default `Ravino/voicego`) via the GitHub CLI (`gh` must be
-  on `PATH`) and uploads the archives, `.sha256` sidecars, `plugin-index.json`
-  and `plugin-index.json.sig` with `gh release upload --clobber`. The release
-  is created with `--latest=false` and title `voicego plugin catalog`, so it
-  never becomes the "latest" release. Publishing is opt-in and refused for
-  unsigned builds.
+  on `PATH`) and uploads the archives, `.sha256` sidecars,
+  `plugin-index-v2.json` and `plugin-index-v2.json.sig` with
+  `gh release upload --clobber`. Existing legacy `plugin-index.json` and
+  `plugin-index.json.sig` assets on the release are left untouched (frozen for
+  2.7.x clients). The release is created with `--latest=false` and title
+  `voicego plugin catalog`, so it never becomes the "latest" release.
+  Publishing is opt-in and refused for unsigned builds.
 
 Before publishing, verify the generated catalog with a built `voicego` CLI and
 a public trust-key file (for a local `--index PATH`, do not pass `--offline`):
@@ -831,10 +996,13 @@ a public trust-key file (for a local `--index PATH`, do not pass `--offline`):
 cat > build/catalog/trust.json <<'EOF'
 {"key_id": "voicego-catalog-2026", "public_key": "<base64 publisher_key printed by the build>"}
 EOF
-voicego plugin search --index build/catalog/plugin-index.json \
+voicego plugin search --index build/catalog/plugin-index-v2.json \
   --trust-key build/catalog/trust.json --json
-voicego plugin info rhvoice \
-  --index build/catalog/plugin-index.json \
+voicego plugin info piper \
+  --index build/catalog/plugin-index-v2.json \
+  --trust-key build/catalog/trust.json
+voicego plugin asset list piper \
+  --index build/catalog/plugin-index-v2.json \
   --trust-key build/catalog/trust.json
 ```
 
@@ -896,19 +1064,26 @@ transition lets clients verify both catalog generations.
 
 ---
 
-## 9. Limitations in v2.7
+## 9. Phase 1 scope and limitations
 
-- Model provisioning is partial (Phase 1). Only `voicego plugin install piper`
-  downloads curated catalog `model_assets`; other engines still require manual
-  models. There are no standalone `voicego plugin model list|install|remove`
-  commands, `plugin update` neither reports nor refreshes models, and
-  `plugin remove --purge` keeps models and the model ledger, so model removal
-  is manual. Model assets rely on the signed catalog plus per-asset SHA-256
-  verification; there is no separate per-model signature, downloads are not
-  resumed, and a corrupted cache file must be deleted manually.
-- Catalog publication (`plugin-catalog`) and AUR updates are manual; CI
-  catalog auto-publication is not implemented.
-- Only `.tar.gz` bundles are accepted; zstd-compressed archives are not
+- Assets are implemented for schema-2 plugins in the published catalog, which
+  today means `piper` (`ru_RU-irina-medium`, `en_US-amy-low`). RHVoice
+  voice/language assets, eSpeak data assets, bundled native libraries, catalog
+  `library` assets, network voices and extension (`plugin ext`) commands are
+  planned for later phases and are not implemented.
+- Local/legacy `cmd/voicego-engine-piper/build_bundle.py` builds and the
+  `cmd/voicego-engine-*/install-linux.sh` scripts still emit/expect schema-1
+  bundles; they remain for the old flow and will be removed or replaced later.
+  Only the catalog builder assembles schema-2 piper bundles today.
+- Asset installs rely on the signed catalog plus per-asset SHA-256
+  verification; there is no separate per-asset signature. Downloads are not
+  resumed.
+- The new CLI has no schema-1 catalog reader; it reads `plugin-index-v2.json`
+  only. Local piper model trees created by 2.7.x are reported `unmanaged` and
+  are never migrated, updated or removed automatically.
+- Catalog publication (`plugin-catalog`) is manual; CI catalog
+  auto-publication is not implemented.
+- Bundles are `.tar.gz`; assets support `.tar.gz` and `.tar.bz2`. zstd is not
   supported.
 - Catalog signatures and manifests are ed25519 only; no X.509 is supported,
   and key rotation is manual (§8.5) with no expiry or automatic rollover.
@@ -930,4 +1105,4 @@ transition lets clients verify both catalog generations.
 | Engine install and optional bundles | [`INSTALL.md`](INSTALL.md), [`ENGINES.md`](ENGINES.md) |
 | Deployment and systemd | [`DEPLOYMENT.md`](DEPLOYMENT.md) |
 | v2.6 → v2.7 migration | [`MIGRATION.md`](MIGRATION.md) |
-| ADRs | [`adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ctl-and-plugin-distribution.md), [`adr/0018-language-scoped-voice-name-uniqueness.md`](adr/0018-language-scoped-voice-name-uniqueness.md) |
+| ADRs | [`adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ctl-and-plugin-distribution.md), [`adr/0018-language-scoped-voice-name-uniqueness.md`](adr/0018-language-scoped-voice-name-uniqueness.md), [`adr/0019-plugin-assets-contract.md`](adr/0019-plugin-assets-contract.md) |

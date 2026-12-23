@@ -2,9 +2,11 @@
 """Build, sign and optionally publish the voicego W6 plugin catalog.
 
 Converts legacy schema-1 engine bundles (manifest.json + engine binary +
-example config + licenses + bundled libraries) into W6 schema-1 deterministic
-``.tar.gz`` bundles, writes a signed ``plugin-index.json``, and copies
-everything into ``build/catalog`` by default.
+example config + licenses + bundled libraries) into deterministic ``.tar.gz``
+bundles, writes a signed schema-2 ``plugin-index-v2.json`` (signed over
+``voicego-plugin-index-v2\n``), and copies everything into ``build/catalog``
+by default.  Non-piper manifests stay asset-less schema 1; the piper manifest
+is emitted as schema 2 with catalog model descriptors.
 
 Examples:
   # Local signed dry run using existing W6 espeak bundle and legacy snapshots:
@@ -66,6 +68,7 @@ from plugin_catalog_common import (  # noqa: E402
     validate_catalog,
     validate_legacy_bundle,
     validate_manifest,
+    validate_plugin_assets_against_manifest,
     validate_semver,
     verify_ed25519,
     write_file_checked,
@@ -81,6 +84,8 @@ from plugin_catalog_metadata import (  # noqa: E402
 )
 
 ALL_ENGINES = tuple(ENGINE_ORDER) + ("espeak",)
+INDEX_FILENAME = "plugin-index-v2.json"
+INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 DEFAULT_SIGNING_KEY_EXAMPLE = (
     "$HOME/.config/voicego/signing/plugin-catalog-ed25519.pem"
 )
@@ -476,36 +481,29 @@ def build_catalog_doc(
             "format": "tar.gz",
         }
         if engine == "espeak":
-            ver: dict[str, Any] = {
-                "plugin_version": version,
-                "engine_protocol": manifest["compatibility"]["engine_protocol"],
-                "min_voicego": manifest["compatibility"]["min_voicego"],
-                "assets": [asset],
-            }
-            if manifest.get("voices"):
-                ver["voices"] = manifest["voices"]
-            if manifest.get("config_schema"):
-                ver["config_schema"] = manifest["config_schema"]
-            runtime = manifest.get("runtime") or {}
-            if runtime.get("model_requirements"):
-                ver["model_requirements"] = runtime["model_requirements"]
             plugin = {
                 "engine": engine,
                 "display_name": manifest.get("display_name") or "eSpeak (classic)",
                 "description": manifest.get("description") or "",
                 "source_repo": (manifest.get("source") or {}).get("url") or SOURCE_URL,
                 "tags": list(result["catalog_tags"]),
-                "versions": {version: ver},
+                "versions": {version: catalog_version(engine, version, manifest, asset)},
+                "assets": [],
             }
         else:
             plugin = catalog_plugin(engine, signer.public_key_b64 if signer is not None else "")
             plugin["versions"] = {version: catalog_version(engine, version, manifest, asset)}
+        validate_plugin_assets_against_manifest(plugin["assets"], manifest, engine)
         if signer is not None:
             plugin["publisher_key"] = signer.public_key_b64
         elif "publisher_key" in plugin:
             del plugin["publisher_key"]
         plugins[engine] = plugin
-    catalog: dict[str, Any] = {"schema_version": 1}
+    catalog: dict[str, Any] = {
+        "schema_version": 2,
+        "asset_contract_version": 1,
+        "requires_manifest_schema": 2,
+    }
     if generated_at:
         catalog["generated_at"] = generated_at
     catalog["plugins"] = plugins
@@ -530,8 +528,8 @@ def write_outputs(
         archive_name = result["archive_name"]
         outputs.append((out_dir / archive_name, result["staged_path"], "archive"))
         outputs.append((out_dir / (archive_name + ".sha256"), Path(""), "sidecar"))
-    index_path = out_dir / "plugin-index.json"
-    sig_path = out_dir / "plugin-index.json.sig"
+    index_path = out_dir / INDEX_FILENAME
+    sig_path = out_dir / INDEX_SIG_FILENAME
     planned_paths = [dest for dest, _, _ in outputs] + [index_path]
     if index_sig is not None:
         planned_paths.append(sig_path)
@@ -725,12 +723,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"built: {out_dir / result['archive_name']} "
                 f"({result['size']} bytes, sha256 {result['sha256']})"
             )
-        print(f"index: {out_dir / 'plugin-index.json'}")
+        print(f"index: {out_dir / INDEX_FILENAME}")
         if signer is not None:
-            print(f"signature: {out_dir / 'plugin-index.json.sig'} (key_id {signer.key_id})")
+            print(f"signature: {out_dir / INDEX_SIG_FILENAME} (key_id {signer.key_id})")
             print(f"publisher_key: {signer.public_key_b64}")
         else:
-            print("unsigned: local dry run (no plugin-index.json.sig)")
+            print(f"unsigned: local dry run (no {INDEX_SIG_FILENAME})")
         if args.publish:
             publish_catalog(
                 release_repo=args.release_repo,

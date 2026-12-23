@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,16 +13,23 @@ import (
 
 	"voicego/internal/configedit"
 	"voicego/internal/ctlrt"
+	enginehost "voicego/internal/plugin"
 	"voicego/internal/testutil/failpoint"
 )
 
 // RemoveRequest configures plugin removal.
 type RemoveRequest struct {
-	Name     string
-	Purge    bool
-	Force    bool
-	DryRun   bool
-	NoReload bool
+	Name          string
+	Purge         bool
+	Force         bool
+	DryRun        bool
+	NoReload      bool
+	Assets        []string
+	AllAssets     bool
+	NoAssets      bool
+	AssetKind     string
+	Offline       bool
+	AllowUnsigned bool
 }
 
 type trashMeta struct {
@@ -59,6 +67,19 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 	if engine == "" || !validEngineName(engine) {
 		return nil, usagef("remove requires a valid plugin name")
 	}
+	if !req.Purge && (len(req.Assets) > 0 || req.AllAssets || req.NoAssets || req.AssetKind != "") {
+		return nil, usagef("asset options require --purge; plain plugin remove keeps installed assets")
+	}
+	if len(req.Assets) > 0 && (req.AllAssets || req.AssetKind != "") {
+		return nil, usagef("--asset cannot be combined with --all-assets or --asset-kind")
+	}
+	if req.AllAssets && req.AssetKind != "" {
+		return nil, usagef("--all-assets cannot be combined with --asset-kind")
+	}
+	if req.NoAssets && (len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "") {
+		return nil, usagef("--no-assets cannot be combined with asset selection options")
+	}
+	purgeFilter := AssetPurgeFilter{IDs: req.Assets, Kind: req.AssetKind}
 	res := &OperationResult{Action: "remove", Engine: engine}
 	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
 		if rec != nil {
@@ -146,7 +167,27 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 		if merr != nil {
 			return wrapErr(configedit.ExitOperational, "remove", merr, "stat engine config %s", configPath)
 		}
-		removeConfig := req.Purge && configExists
+		// Runtime config ownership: only legacy asset-less schema-1 plugins
+		// retain the historical --purge behavior of deleting the engine config.
+		// Schema-2 plugins and any plugin with an asset ledger keep runtime
+		// config intact; --purge removes managed assets and plugin state only.
+		assetLedger, aerr := LoadAssetLedger(m.Paths, engine)
+		if aerr != nil {
+			return aerr
+		}
+		legacyConfigPurge := false
+		if assetLedger == nil && old.Active != "" {
+			mp := filepath.Join(versionDir(m, engine, old.Active), enginehost.PluginManifestFilename)
+			if mdata, merr := os.ReadFile(mp); merr == nil {
+				if mf, perr := ParseManifest(mdata); perr == nil && mf.SchemaVersion == ManifestSchemaVersionV1 {
+					legacyConfigPurge = true
+				}
+			}
+		}
+		removeConfig := req.Purge && configExists && legacyConfigPurge
+		if req.Purge && configExists && !removeConfig {
+			res.Warnings = append(res.Warnings, "engine config "+configPath+" kept; plugin removal does not delete runtime config")
+		}
 		if removeConfig {
 			modified := false
 			if old.ConfigSHA256AtInstall != "" {
@@ -159,6 +200,41 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 			}
 			if modified {
 				res.Warnings = append(res.Warnings, "deleting operator-modified engine config "+configPath+" (--force)")
+			}
+		}
+
+		// Preflight asset purge before any mutation so conflicts leave both
+		// plugin and assets untouched. Purge never edits runtime config.
+		var purgePreview *AssetResult
+		if req.Purge && req.NoAssets {
+			res.Warnings = append(res.Warnings, "assets kept installed (--no-assets)")
+		} else if req.Purge {
+			pr, perr := PurgeAssetTreesFiltered(ctx, m, engine, req.Force, true, purgeFilter)
+			if perr != nil {
+				return perr
+			}
+			purgePreview = pr
+			res.Warnings = append(res.Warnings, pr.Warnings...)
+			if pr.Host.OS != "" {
+				h := pr.Host
+				res.Host = &h
+			}
+		}
+
+		// Resolve the asset purge plan now so asset tree moves join the same
+		// rollback journal as the plugin removal.
+		var purgePlan *assetPurgePlan
+		purgeHasRemovals := false
+		if req.Purge && !req.NoAssets && assetLedger != nil && len(assetLedger.Assets) > 0 {
+			purgePlan, aerr = planAssetPurge(assetLedger, engine, req.Force, purgeFilter)
+			if aerr != nil {
+				return aerr
+			}
+			for _, it := range purgePlan.items {
+				if it.remove {
+					purgeHasRemovals = true
+					break
+				}
 			}
 		}
 
@@ -237,18 +313,28 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 				ConfigPath: configPath, RemoveConfig: removeConfig,
 				RootEntry: hasRoot, TrashDir: trashDir, MoveVersions: moveVersions,
 			}
+			if purgePreview != nil {
+				res.Plan.Assets = purgePreview.Assets
+				res.Plan.AssetSeeds = purgePreview.Seeds
+				res.Plan.AssetSkipped = purgePreview.SeedsSkipped
+				h := purgePreview.Host
+				res.Plan.Host = &h
+				res.Host = &h
+				res.Warnings = append(res.Warnings, purgePreview.Warnings...)
+			}
 			res.Reload = &ReloadOutcome{Skipped: true, Reason: "--dry-run: no changes applied"}
 			return nil
 		}
 
 		nowStamp := NowStamp(m.Now)
-		configAfterExisted := configExists && !req.Purge
+		txnID := newTxnID(m.Now)
+		configAfterExisted := configExists && !removeConfig
 		var configAfter []byte
 		if configAfterExisted {
 			configAfter = configData
 		}
 		j := &PluginJournal{
-			SchemaVersion: PluginJournalSchemaVersion, ID: newTxnID(m.Now), Op: OpRemove,
+			SchemaVersion: PluginJournalSchemaVersion, ID: txnID, Op: OpRemove,
 			State: JournalStateStaged, CreatedAt: nowStamp, UpdatedAt: nowStamp,
 			Engine: engine, OldVersion: old.Active, OldPrevious: old.Previous,
 			SymlinkPath: link, OldSymlinkTarget: actualTarget, NewSymlinkTarget: "",
@@ -263,6 +349,35 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 		}
 		if len(moves) > 0 {
 			j.TrashDirs = []string{trashDir}
+		}
+		if purgeHasRemovals {
+			oldAsset := cloneAssetLedger(assetLedger, engine)
+			newAsset := cloneAssetLedger(assetLedger, engine)
+			var assetMoves []AssetJournalMove
+			var assetTargets, assetBackups, assetRoots []string
+			for i, it := range purgePlan.items {
+				if !it.remove || it.entry == nil {
+					continue
+				}
+				mv := AssetJournalMove{Target: it.entry.Path, Removed: true}
+				if it.exists {
+					mv.HadOld = true
+					mv.Backup = filepath.Join(filepath.Dir(it.entry.Path), ".voicego-asset-backup-"+txnID+"-"+fmt.Sprint(i))
+					assetBackups = append(assetBackups, mv.Backup)
+				}
+				assetMoves = append(assetMoves, mv)
+				assetTargets = append(assetTargets, it.entry.Path)
+				assetRoots = append(assetRoots, filepath.Dir(it.entry.Path))
+				delete(newAsset.Assets, it.entry.ID)
+			}
+			j.AssetTxn = true
+			j.AssetOp = "purge"
+			j.OldAssetLedger = oldAsset
+			j.NewAssetLedger = cloneAssetLedger(newAsset, engine)
+			j.AssetMoves = assetMoves
+			j.AssetTargetDirs = assetTargets
+			j.AssetBackupDirs = assetBackups
+			j.AssetRootDirs = uniqueStrings(assetRoots)
 		}
 		if err := writePluginJournal(m.Paths, j); err != nil {
 			return err
@@ -336,8 +451,40 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 				return compensate(err)
 			}
 		}
+		if purgeHasRemovals {
+			if err := failpoint.Hit("pluginmgr.before-asset-move"); err != nil {
+				return compensate(err)
+			}
+			for _, mv := range j.AssetMoves {
+				if !mv.HadOld {
+					continue
+				}
+				if _, serr := os.Lstat(mv.Target); serr == nil {
+					if rerr := os.Rename(mv.Target, mv.Backup); rerr != nil {
+						return compensate(wrapErr(configedit.ExitOperational, "remove", rerr, "move asset %s aside", mv.Target))
+					}
+					_ = syncDir(filepath.Dir(mv.Target))
+				} else if !errors.Is(serr, os.ErrNotExist) {
+					return compensate(wrapErr(configedit.ExitOperational, "remove", serr, "stat asset %s", mv.Target))
+				} else {
+					return compensate(conflictf("asset destination %s disappeared during remove", mv.Target))
+				}
+			}
+			if err := failpoint.Hit("pluginmgr.after-asset-move"); err != nil {
+				return compensate(err)
+			}
+		}
 		if err := DeleteLedger(m.Paths, engine); err != nil {
 			return compensate(err)
+		}
+		if purgeHasRemovals {
+			if len(j.NewAssetLedger.Assets) == 0 {
+				if err := DeleteAssetLedger(m.Paths, engine); err != nil {
+					return compensate(err)
+				}
+			} else if err := SaveAssetLedger(m.Paths, j.NewAssetLedger); err != nil {
+				return compensate(err)
+			}
 		}
 		if err := failpoint.Hit("pluginmgr.after-ledger"); err != nil {
 			return compensate(err)
@@ -349,6 +496,14 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 		}
 		if err := failpoint.Hit("pluginmgr.FINALIZING"); err != nil {
 			return compensate(err)
+		}
+		if purgeHasRemovals {
+			for _, d := range j.AssetBackupDirs {
+				if d != "" {
+					_ = removeTreeSafely(d)
+				}
+			}
+			cleanupAssetRoots(j.AssetRootDirs)
 		}
 		if err := removePluginJournal(m.Paths); err != nil {
 			return compensate(err)
@@ -376,6 +531,18 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*OperationResu
 		}
 		if hasRoot {
 			res.Warnings = append(res.Warnings, "root config entry for "+engine+" remains; use voicego ctl engine remove "+engine)
+		}
+		if purgePreview != nil {
+			for i := range purgePreview.Assets {
+				if purgePreview.Assets[i].Action == "remove" {
+					purgePreview.Assets[i].Installed = false
+					purgePreview.Assets[i].State = AssetStateAvailable
+					purgePreview.Assets[i].Path = ""
+					purgePreview.Assets[i].Message = "purged"
+					res.Changed = true
+				}
+			}
+			res.Assets = purgePreview.Assets
 		}
 
 		reasons := ReloadReasons{SymlinkChanged: true, RootEntry: hasRoot}

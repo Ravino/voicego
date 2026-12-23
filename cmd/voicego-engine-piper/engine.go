@@ -20,7 +20,7 @@ import (
 const engineName = "piper"
 
 // pluginVersion is the semver of this plugin BINARY.
-const pluginVersion = "1.0.0"
+const pluginVersion = "1.1.0"
 
 // shutdownWait is the deadline the engine gives the serializer goroutine to
 // exit after Shutdown closes quitCh; matches the 4.7/4.8 pattern.

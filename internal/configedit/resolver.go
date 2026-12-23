@@ -22,9 +22,13 @@ func resolveEngineMetadata(name string, opts enginehost.ManifestLookupOptions) E
 	m := res.Manifest
 	md.Manifest = &m
 	md.Location = res.Location.Path
-	if m.ConfigSchema != nil {
+	cs := m.ConfigSchema
+	if m.SchemaVersion == enginehost.PluginManifestSchemaVersion {
+		cs = m.RuntimeConfig
+	}
+	if cs != nil {
 		md.HasSchema = true
-		md.SchemaVersion = m.ConfigSchema.Schema
+		md.SchemaVersion = cs.Schema
 		md.Schema = m.ConfigSchemaV1()
 		if md.Schema == nil {
 			md.Warning = "unsupported config_schema version; using generic fallback"

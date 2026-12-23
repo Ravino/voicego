@@ -35,6 +35,7 @@ const (
 	OpSeedFile       Op = "seed-file"
 	OpReplaceFile    Op = "replace-file"
 	OpDeleteFile     Op = "delete-file"
+	OpSeedKey        Op = "seed-key"
 )
 
 // EngineSpec describes an engine root entry edit.
@@ -71,6 +72,7 @@ type Edit struct {
 	AllowNewKey  bool
 	DeleteFile   bool
 	ForceDefault string
+	SeedTag      string
 }
 
 // FileChange is one file mutation in a ChangeSet. Existed and Mode describe
@@ -92,6 +94,16 @@ type FileChange struct {
 	PostSHA256   string
 }
 
+// SeedOutcome reports the result of one OpSeedKey edit.
+type SeedOutcome struct {
+	Tag      string
+	Selector string
+	Value    any
+	Applied  bool
+	Skipped  bool
+	Reason   string
+}
+
 // ChangeSet is the complete plan for one atomic multi-file edit transaction.
 type ChangeSet struct {
 	ID              string
@@ -102,6 +114,7 @@ type ChangeSet struct {
 	Warnings        []string
 	RestartRequired bool
 	Overlay         map[string][]byte
+	SeedOutcomes    []SeedOutcome
 }
 
 // ApplyOptions tunes Apply/ApplyLocked.

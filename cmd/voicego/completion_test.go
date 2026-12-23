@@ -704,6 +704,8 @@ func TestPluginCompletionSpecsAndBehavior(t *testing.T) {
 	specs := []pluginFlagSpec{
 		pluginGlobalSpec(), pluginSearchSpec, pluginListSpec, pluginInfoSpec,
 		pluginInstallSpec, pluginUpdateSpec, pluginRemoveSpec, pluginRollbackSpec,
+		pluginAssetListSpec, pluginAssetInstallSpec, pluginAssetUpdateSpec,
+		pluginAssetRemoveSpec, pluginAssetVerifySpec,
 	}
 	used := map[string]bool{}
 	for _, spec := range specs {
@@ -791,7 +793,7 @@ func TestPluginCompletionSpecsAndBehavior(t *testing.T) {
 	for _, ch := range node.Children {
 		children[ch.Name] = ch
 	}
-	for _, name := range []string{"search", "list", "info", "install", "update", "remove", "rollback", "help"} {
+	for _, name := range []string{"search", "list", "info", "install", "update", "remove", "rollback", "asset", "help"} {
 		if children[name] == nil {
 			t.Fatalf("plugin completion node missing child %q", name)
 		}
@@ -810,6 +812,15 @@ func TestPluginCompletionSpecsAndBehavior(t *testing.T) {
 		}, "plugin", verb, "--help")
 		if code != 0 || errOut != "" || !strings.Contains(strings.ToLower(out), "usage") {
 			t.Fatalf("plugin %s --help = code %d out %q err %q", verb, code, out, errOut)
+		}
+	}
+	for _, verb := range []string{"list", "install", "update", "remove", "verify", "help"} {
+		code, out, errOut := f.runWith(func(o *ctl.Options) {
+			o.EUID = 1000
+			o.SetEUID = true
+		}, "plugin", "asset", verb, "--help")
+		if code != 0 || errOut != "" || !strings.Contains(strings.ToLower(out), "usage") {
+			t.Fatalf("plugin asset %s --help = code %d out %q err %q", verb, code, out, errOut)
 		}
 	}
 

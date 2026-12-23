@@ -70,6 +70,11 @@ func reconcileOne(ctx context.Context, svc *configedit.Service, j *PluginJournal
 		if ok {
 			// Complete forward cleanup. Removed bundles stay in .trash
 			// for deferred cleanup (ADR-0017); never delete them here.
+			if journalHasAssetTxn(j) {
+				if err := cleanupAssetTxnArtifacts(j); err != nil {
+					return nil, err
+				}
+			}
 			if err := removePluginJournal(paths); err != nil {
 				return nil, err
 			}
@@ -100,31 +105,34 @@ func reconcileOne(ctx context.Context, svc *configedit.Service, j *PluginJournal
 }
 
 func journalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, error) {
-	// Ledger state.
-	curLedger, hasLedger, err := LoadLedger(paths, j.Engine)
-	if err != nil {
-		return false, err
-	}
-	if j.NewLedger == nil {
-		if hasLedger {
+	assetOnly := journalIsAssetOnly(j)
+	if !assetOnly {
+		// Ledger state.
+		curLedger, hasLedger, err := LoadLedger(paths, j.Engine)
+		if err != nil {
+			return false, err
+		}
+		if j.NewLedger == nil {
+			if hasLedger {
+				return false, nil
+			}
+		} else {
+			if !hasLedger || !ledgersEqual(curLedger, j.NewLedger) {
+				return false, nil
+			}
+		}
+		// Symlink state.
+		target, exists, err := readSymlink(j.SymlinkPath)
+		if err != nil {
+			return false, err
+		}
+		if j.NewSymlinkTarget == "" {
+			if exists {
+				return false, nil
+			}
+		} else if !exists || target != j.NewSymlinkTarget {
 			return false, nil
 		}
-	} else {
-		if !hasLedger || !ledgersEqual(curLedger, j.NewLedger) {
-			return false, nil
-		}
-	}
-	// Symlink state.
-	target, exists, err := readSymlink(j.SymlinkPath)
-	if err != nil {
-		return false, err
-	}
-	if j.NewSymlinkTarget == "" {
-		if exists {
-			return false, nil
-		}
-	} else if !exists || target != j.NewSymlinkTarget {
-		return false, nil
 	}
 	// Config files.
 	if !fileMatchesState(j.DropInPath, j.DropInAfterExisted, j.DropInAfter) {
@@ -133,7 +141,7 @@ func journalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, erro
 	if !fileMatchesState(j.ConfigPath, j.ConfigAfterExisted, j.ConfigAfter) {
 		return false, nil
 	}
-	if j.VersionDir != "" {
+	if j.VersionDir != "" && !assetOnly {
 		fi, serr := os.Lstat(j.VersionDir)
 		if j.Op == OpRemove {
 			if serr == nil && fi.IsDir() {
@@ -143,10 +151,10 @@ func journalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, erro
 			return false, nil
 		}
 	}
-	if journalHasModelTxn(j) {
-		ok, merr := modelJournalForwardApplied(paths, j)
-		if merr != nil {
-			return false, merr
+	if journalHasAssetTxn(j) {
+		ok, aerr := assetJournalForwardApplied(paths, j)
+		if aerr != nil {
+			return false, aerr
 		}
 		if !ok {
 			return false, nil
@@ -155,34 +163,61 @@ func journalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, erro
 	return true, nil
 }
 
-func journalHasModelTxn(j *PluginJournal) bool {
+func journalHasAssetTxn(j *PluginJournal) bool {
 	if j == nil {
 		return false
 	}
-	return j.ModelTxn || j.OldModelLedger != nil || j.NewModelLedger != nil ||
-		len(j.ModelStagingDirs) > 0 || len(j.ModelTargetDirs) > 0 || len(j.ModelRootDirs) > 0
+	return j.AssetTxn || j.OldAssetLedger != nil || j.NewAssetLedger != nil ||
+		len(j.AssetStagingDirs) > 0 || len(j.AssetTargetDirs) > 0 ||
+		len(j.AssetMoves) > 0 || len(j.AssetBackupDirs) > 0 || len(j.AssetRootDirs) > 0
 }
 
-func modelJournalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, error) {
-	cur, err := LoadModelLedger(paths, j.Engine)
+// journalIsAssetOnly reports whether the journal belongs solely to an asset
+// transaction and does not own the plugin activation ledger, symlink, or
+// version directory.
+func journalIsAssetOnly(j *PluginJournal) bool {
+	if j == nil || !journalHasAssetTxn(j) {
+		return false
+	}
+	return j.Op == OpAssetInstall || j.Op == OpAssetUpdate || j.Op == OpAssetRemove
+}
+
+func assetLedgerMatches(cur, want *AssetLedger) bool {
+	curEmpty := cur == nil || len(cur.Assets) == 0
+	wantEmpty := want == nil || len(want.Assets) == 0
+	if curEmpty && wantEmpty {
+		return true
+	}
+	if curEmpty || wantEmpty {
+		return false
+	}
+	return assetLedgersEqual(cur, want)
+}
+
+func assetJournalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool, error) {
+	cur, err := LoadAssetLedger(paths, j.Engine)
 	if err != nil {
 		if IsCode(err, configedit.ExitValidation) {
 			return false, nil
 		}
 		return false, err
 	}
-	if j.NewModelLedger == nil {
-		if cur != nil {
-			return false, nil
-		}
-	} else if !modelLedgerEqual(cur, j.NewModelLedger) {
+	if !assetLedgerMatches(cur, j.NewAssetLedger) {
 		return false, nil
 	}
-	for _, target := range j.ModelTargetDirs {
-		if target == "" {
+	for _, mv := range j.AssetMoves {
+		if mv.Target == "" {
 			continue
 		}
-		ok, merr := modelTargetMatchesNewLedger(target, j.NewModelLedger)
+		if mv.Removed {
+			if _, serr := os.Lstat(mv.Target); serr == nil {
+				return false, nil
+			} else if !errors.Is(serr, os.ErrNotExist) {
+				return false, wrapErr(configedit.ExitOperational, "recover", serr, "stat asset target %s", mv.Target)
+			}
+			continue
+		}
+		ok, merr := assetTargetMatchesNewLedger(mv.Target, j.NewAssetLedger)
 		if merr != nil {
 			return false, merr
 		}
@@ -190,35 +225,83 @@ func modelJournalForwardApplied(paths configedit.Paths, j *PluginJournal) (bool,
 			return false, nil
 		}
 	}
-	for _, sd := range j.ModelStagingDirs {
+	for _, sd := range j.AssetStagingDirs {
 		if sd == "" {
 			continue
 		}
 		if _, serr := os.Lstat(sd); serr == nil {
 			return false, nil
 		} else if !errors.Is(serr, os.ErrNotExist) {
-			return false, wrapErr(configedit.ExitOperational, "recover", serr, "stat model staging %s", sd)
+			return false, wrapErr(configedit.ExitOperational, "recover", serr, "stat asset staging %s", sd)
 		}
 	}
 	return true, nil
 }
 
-func modelTargetMatchesNewLedger(target string, ledger *ModelLedger) (bool, error) {
-	if ledger == nil {
+func assetTargetMatchesEntry(target string, ledger *AssetLedger, entry *AssetLedgerEntry) (bool, error) {
+	if ledger == nil || entry == nil {
 		return false, nil
 	}
-	entry := modelLedgerEntryForPath(ledger, target)
-	if entry == nil {
-		return false, nil
-	}
-	st, err := inspectModelDirState(target, ledger, entry.InstallPath)
+	st, err := inspectAssetDirState(target, ledger, ledger.Engine, entry.InstallPath)
 	if err != nil {
 		return false, err
 	}
-	if !st.Exists {
+	return st.Exists && st.Managed && st.Valid && !st.Modified, nil
+}
+
+func assetTargetMatchesNewLedger(target string, ledger *AssetLedger) (bool, error) {
+	if ledger == nil {
 		return false, nil
 	}
-	return st.Managed && st.Valid && !st.Modified, nil
+	entry := assetLedgerEntryForPath(ledger, target)
+	if entry == nil {
+		return false, nil
+	}
+	return assetTargetMatchesEntry(target, ledger, entry)
+}
+
+func assetTargetMatchesOldLedger(target string, ledger *AssetLedger) (bool, error) {
+	if ledger == nil {
+		return false, nil
+	}
+	entry := assetLedgerEntryForPath(ledger, target)
+	if entry == nil {
+		return false, nil
+	}
+	return assetTargetMatchesEntry(target, ledger, entry)
+}
+
+func assetPathAbsent(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, wrapErr(configedit.ExitOperational, "recover", err, "stat %s", path)
+}
+
+func cleanupAssetTxnArtifacts(j *PluginJournal) error {
+	dirs := append([]string{}, j.AssetBackupDirs...)
+	dirs = append(dirs, j.AssetStagingDirs...)
+	dirs = append(dirs, j.AssetTrashDirs...)
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		if _, err := os.Lstat(d); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return wrapErr(configedit.ExitOperational, "recover", err, "stat asset cleanup path %s", d)
+		}
+		if err := removeTreeSafely(d); err != nil {
+			return err
+		}
+	}
+	cleanupAssetRoots(j.AssetRootDirs)
+	return nil
 }
 
 func ledgersEqual(a, b *Ledger) bool {
@@ -319,39 +402,56 @@ func checkRecoveryDivergence(paths configedit.Paths, j *PluginJournal) error {
 	if err := check(j.ConfigPath, j.ConfigExisted, j.ConfigBefore, j.ConfigAfterExisted, j.ConfigAfter); err != nil {
 		return err
 	}
-	if journalHasModelTxn(j) {
-		cur, lerr := LoadModelLedger(paths, j.Engine)
+	if journalHasAssetTxn(j) {
+		cur, lerr := LoadAssetLedger(paths, j.Engine)
 		if lerr != nil {
-			return conflictf("plugin journal %s: model ledger cannot be verified (%v); refusing to roll back", j.ID, lerr)
+			return conflictf("plugin journal %s: asset ledger cannot be verified (%v); refusing to roll back", j.ID, lerr)
 		}
-		oldMatch := (j.OldModelLedger == nil && cur == nil) || (j.OldModelLedger != nil && modelLedgerEqual(cur, j.OldModelLedger))
-		newMatch := (j.NewModelLedger == nil && cur == nil) || (j.NewModelLedger != nil && modelLedgerEqual(cur, j.NewModelLedger))
+		oldMatch := assetLedgerMatches(cur, j.OldAssetLedger)
+		newMatch := assetLedgerMatches(cur, j.NewAssetLedger)
 		if !oldMatch && !newMatch {
-			return conflictf("plugin journal %s: model ledger was modified outside the transaction; refusing to roll back", j.ID)
+			return conflictf("plugin journal %s: asset ledger was modified outside the transaction; refusing to roll back", j.ID)
 		}
-		for _, target := range j.ModelTargetDirs {
-			if target == "" {
-				continue
+		seenTargets := map[string]bool{}
+		checkTarget := func(target string) error {
+			if target == "" || seenTargets[target] {
+				return nil
 			}
+			seenTargets[target] = true
 			fi, serr := os.Lstat(target)
 			if serr != nil {
 				if errors.Is(serr, os.ErrNotExist) {
-					continue
+					return nil
 				}
-				return wrapErr(configedit.ExitOperational, "recover", serr, "stat model directory %s", target)
+				return wrapErr(configedit.ExitOperational, "recover", serr, "stat asset directory %s", target)
 			}
 			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return conflictf("plugin journal %s: model destination %s is not a real directory; refusing to roll back", j.ID, target)
+				return conflictf("plugin journal %s: asset destination %s is not a real directory; refusing to roll back", j.ID, target)
 			}
-			ok, merr := modelTargetMatchesNewLedger(target, j.NewModelLedger)
-			if merr != nil {
-				return merr
+			oldOK, oerr := assetTargetMatchesOldLedger(target, j.OldAssetLedger)
+			if oerr != nil {
+				return oerr
 			}
-			if !ok {
-				return conflictf("plugin journal %s: model directory %s was modified outside the transaction; refusing to roll back", j.ID, target)
+			newOK, nerr := assetTargetMatchesNewLedger(target, j.NewAssetLedger)
+			if nerr != nil {
+				return nerr
+			}
+			if !oldOK && !newOK {
+				return conflictf("plugin journal %s: asset directory %s was modified outside the transaction; refusing to roll back", j.ID, target)
+			}
+			return nil
+		}
+		for _, target := range j.AssetTargetDirs {
+			if err := checkTarget(target); err != nil {
+				return err
 			}
 		}
-		for _, sd := range j.ModelStagingDirs {
+		for _, mv := range j.AssetMoves {
+			if err := checkTarget(mv.Target); err != nil {
+				return err
+			}
+		}
+		for _, sd := range j.AssetStagingDirs {
 			if sd == "" {
 				continue
 			}
@@ -360,13 +460,13 @@ func checkRecoveryDivergence(paths configedit.Paths, j *PluginJournal) error {
 				if errors.Is(serr, os.ErrNotExist) {
 					continue
 				}
-				return wrapErr(configedit.ExitOperational, "recover", serr, "stat model staging %s", sd)
+				return wrapErr(configedit.ExitOperational, "recover", serr, "stat asset staging %s", sd)
 			}
 			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return conflictf("plugin journal %s: model staging %s is not a real directory; refusing to roll back", j.ID, sd)
+				return conflictf("plugin journal %s: asset staging %s is not a real directory; refusing to roll back", j.ID, sd)
 			}
 		}
-		for _, rd := range j.ModelRootDirs {
+		for _, rd := range j.AssetRootDirs {
 			if rd == "" {
 				continue
 			}
@@ -375,10 +475,10 @@ func checkRecoveryDivergence(paths configedit.Paths, j *PluginJournal) error {
 				if errors.Is(serr, os.ErrNotExist) {
 					continue
 				}
-				return wrapErr(configedit.ExitOperational, "recover", serr, "stat models root %s", rd)
+				return wrapErr(configedit.ExitOperational, "recover", serr, "stat asset root %s", rd)
 			}
 			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return conflictf("plugin journal %s: models directory %s is not a real directory; refusing to roll back", j.ID, rd)
+				return conflictf("plugin journal %s: asset root %s is not a real directory; refusing to roll back", j.ID, rd)
 			}
 		}
 	}
@@ -421,72 +521,122 @@ func rollbackJournal(ctx context.Context, svc *configedit.Service, paths confige
 			}
 		}
 	}
-	// 3. Restore plugin ledger.
-	if j.OldLedger != nil {
-		if err := SaveLedger(paths, j.OldLedger); err != nil {
-			return true, err
-		}
-	} else {
-		if err := DeleteLedger(paths, j.Engine); err != nil {
-			return true, err
-		}
-	}
-	// 3b. Remove committed model directories and restore the model ledger.
-	if journalHasModelTxn(j) {
-		for _, target := range j.ModelTargetDirs {
-			if target == "" {
-				continue
-			}
-			fi, serr := os.Lstat(target)
-			if serr != nil {
-				if errors.Is(serr, os.ErrNotExist) {
-					continue
-				}
-				return true, wrapErr(configedit.ExitOperational, "recover", serr, "stat model directory %s", target)
-			}
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return true, conflictf("model directory %s is not a real directory; refusing to remove", target)
-			}
-			ok, merr := modelTargetMatchesNewLedger(target, j.NewModelLedger)
-			if merr != nil {
-				return true, merr
-			}
-			if !ok {
-				return true, conflictf("model directory %s was modified outside the transaction; refusing to remove", target)
-			}
-			if err := removeTreeSafely(target); err != nil {
+	// 3. Restore plugin ledger (asset-only journals never own it).
+	if !journalIsAssetOnly(j) {
+		if j.OldLedger != nil {
+			if err := SaveLedger(paths, j.OldLedger); err != nil {
 				return true, err
 			}
-			_ = syncDir(filepath.Dir(target))
+		} else {
+			if err := DeleteLedger(paths, j.Engine); err != nil {
+				return true, err
+			}
 		}
-		for _, sd := range j.ModelStagingDirs {
+	}
+	// 3b. Remove committed asset directories and restore the asset ledger.
+	if journalHasAssetTxn(j) {
+		for _, mv := range j.AssetMoves {
+			if mv.Target == "" {
+				continue
+			}
+			targetExists := true
+			if _, serr := os.Lstat(mv.Target); serr != nil {
+				if errors.Is(serr, os.ErrNotExist) {
+					targetExists = false
+				} else {
+					return true, wrapErr(configedit.ExitOperational, "recover", serr, "stat asset directory %s", mv.Target)
+				}
+			}
+			if targetExists {
+				newOK, nerr := assetTargetMatchesNewLedger(mv.Target, j.NewAssetLedger)
+				if nerr != nil {
+					return true, nerr
+				}
+				oldOK, oerr := assetTargetMatchesOldLedger(mv.Target, j.OldAssetLedger)
+				if oerr != nil {
+					return true, oerr
+				}
+				if newOK || oldOK {
+					// A target matching the old ledger is already restored (or
+					// was never moved); a target matching only the new ledger
+					// is a committed destination that must be rolled back.
+					if !oldOK {
+						if err := removeTreeSafely(mv.Target); err != nil {
+							return true, err
+						}
+						_ = syncDir(filepath.Dir(mv.Target))
+						targetExists = false
+					} else {
+						continue
+					}
+				} else {
+					return true, conflictf("asset directory %s was modified outside the transaction; refusing to roll back", mv.Target)
+				}
+			}
+			if !mv.HadOld || mv.Backup == "" {
+				continue
+			}
+			if _, berr := os.Lstat(mv.Backup); berr != nil {
+				if errors.Is(berr, os.ErrNotExist) {
+					return true, conflictf("plugin journal %s: backup %s for %s is missing", j.ID, mv.Backup, mv.Target)
+				}
+				return true, wrapErr(configedit.ExitOperational, "recover", berr, "stat asset backup %s", mv.Backup)
+			}
+			if targetExists {
+				return true, conflictf("plugin journal %s: cannot restore asset %s; destination exists", j.ID, mv.Target)
+			}
+			if err := os.MkdirAll(filepath.Dir(mv.Target), 0o700); err != nil {
+				return true, wrapErr(configedit.ExitOperational, "recover", err, "create asset restore parent for %s", mv.Target)
+			}
+			if err := os.Rename(mv.Backup, mv.Target); err != nil {
+				return true, wrapErr(configedit.ExitOperational, "recover", err, "restore asset %s", mv.Target)
+			}
+			_ = syncDir(filepath.Dir(mv.Target))
+		}
+		for _, sd := range j.AssetStagingDirs {
 			if sd == "" {
 				continue
 			}
-			fi, serr := os.Lstat(sd)
-			if serr != nil {
-				if errors.Is(serr, os.ErrNotExist) {
+			if _, err := os.Lstat(sd); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				return true, wrapErr(configedit.ExitOperational, "recover", serr, "stat model staging %s", sd)
-			}
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return true, conflictf("model staging %s is not a real directory; refusing to remove", sd)
+				return true, wrapErr(configedit.ExitOperational, "recover", err, "stat asset staging %s", sd)
 			}
 			if err := removeTreeSafely(sd); err != nil {
 				return true, err
 			}
 		}
-		if j.OldModelLedger != nil {
-			if err := SaveModelLedger(paths, j.OldModelLedger); err != nil {
+		if j.OldAssetLedger != nil {
+			if len(j.OldAssetLedger.Assets) == 0 {
+				if err := DeleteAssetLedger(paths, j.Engine); err != nil {
+					return true, err
+				}
+			} else if err := SaveAssetLedger(paths, j.OldAssetLedger); err != nil {
 				return true, err
 			}
 		} else {
-			if err := DeleteModelLedger(paths, j.Engine); err != nil {
+			if err := DeleteAssetLedger(paths, j.Engine); err != nil {
 				return true, err
 			}
 		}
-		cleanupEmptyDirsReverse(j.ModelRootDirs)
+		for _, d := range j.AssetBackupDirs {
+			if d == "" {
+				continue
+			}
+			if _, err := os.Lstat(d); err == nil {
+				_ = removeTreeSafely(d)
+			}
+		}
+		for _, d := range j.AssetTrashDirs {
+			if d == "" {
+				continue
+			}
+			if _, err := os.Lstat(d); err == nil {
+				_ = removeTreeSafely(d)
+			}
+		}
+		cleanupAssetRoots(j.AssetRootDirs)
 	}
 	// 4. Restore config files transactionally.
 	var edits []configedit.Edit

@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"voicego/internal/ctlrt"
+	"voicego/internal/hostcompat"
 	enginehost "voicego/internal/plugin"
 )
 
@@ -129,15 +130,13 @@ type InfoManifest struct {
 
 // InfoCatalogVersion is one catalog version rendered for info.
 type InfoCatalogVersion struct {
-	Version           string               `json:"version"`
-	Compatible        bool                 `json:"compatible"`
-	MinVoicego        string               `json:"min_voicego,omitempty"`
-	EngineProtocol    *EngineProtocolRange `json:"engine_protocol,omitempty"`
-	Voices            json.RawMessage      `json:"voices,omitempty"`
-	ConfigSchema      json.RawMessage      `json:"config_schema,omitempty"`
-	ModelRequirements json.RawMessage      `json:"model_requirements,omitempty"`
-	ModelAssets       []CatalogModelAsset  `json:"model_assets,omitempty"`
-	Assets            []CatalogAsset       `json:"assets,omitempty"`
+	Version        string               `json:"version"`
+	Compatible     bool                 `json:"compatible"`
+	MinVoicego     string               `json:"min_voicego,omitempty"`
+	EngineProtocol *EngineProtocolRange `json:"engine_protocol,omitempty"`
+	Voices         json.RawMessage      `json:"voices,omitempty"`
+	ConfigSchema   json.RawMessage      `json:"config_schema,omitempty"`
+	Assets         []CatalogAsset       `json:"assets,omitempty"`
 }
 
 // InfoCatalog is catalog metadata for one plugin.
@@ -231,45 +230,44 @@ type SearchOptions struct {
 
 // InfoResult is the result of `voicego plugin info`.
 type InfoResult struct {
-	Query             string                         `json:"query,omitempty"`
-	Engine            string                         `json:"engine"`
-	DisplayName       string                         `json:"display_name,omitempty"`
-	Description       string                         `json:"description,omitempty"`
-	Publisher         string                         `json:"publisher,omitempty"`
-	Tags              []string                       `json:"tags,omitempty"`
-	Installed         bool                           `json:"installed"`
-	Managed           bool                           `json:"managed"`
-	Configured        bool                           `json:"configured"`
-	Status            string                         `json:"status,omitempty"`
-	Version           string                         `json:"version,omitempty"`
-	ActiveVersion     string                         `json:"active_version,omitempty"`
-	PreviousVersion   string                         `json:"previous_version,omitempty"`
-	VersionDir        string                         `json:"version_dir,omitempty"`
-	BinaryPath        string                         `json:"binary_path,omitempty"`
-	SymlinkPath       string                         `json:"symlink_path,omitempty"`
-	SymlinkTarget     string                         `json:"symlink_target,omitempty"`
-	Signed            bool                           `json:"signed,omitempty"`
-	KeyID             string                         `json:"key_id,omitempty"`
-	Source            *LedgerSource                  `json:"source,omitempty"`
-	Manifest          *InfoManifest                  `json:"manifest,omitempty"`
-	Catalog           *InfoCatalog                   `json:"catalog,omitempty"`
-	Config            *InfoConfig                    `json:"config,omitempty"`
-	Voices            *ManifestVoices                `json:"voices,omitempty"`
-	ConfigSchema      *enginehost.PluginConfigSchema `json:"config_schema,omitempty"`
-	SchemaSummary     *SchemaSummary                 `json:"schema_summary,omitempty"`
-	Requirements      *RequirementReport             `json:"requirements,omitempty"`
-	ModelRequirements json.RawMessage                `json:"model_requirements,omitempty"`
-	ModelsPath        string                         `json:"models_path,omitempty"`
-	Models            []InfoModel                    `json:"models,omitempty"`
-	Licenses          []LicenseInfo                  `json:"licenses,omitempty"`
-	Paths             *InfoPaths                     `json:"paths,omitempty"`
-	Ledger            *Ledger                        `json:"ledger,omitempty"`
-	Pending           bool                           `json:"pending,omitempty"`
-	Broken            bool                           `json:"broken,omitempty"`
-	BrokenReasons     []string                       `json:"broken_reasons,omitempty"`
-	Warnings          []string                       `json:"warnings,omitempty"`
-	Runtime           *RuntimeInfo                   `json:"runtime,omitempty"`
-	RestartPending    bool                           `json:"restart_pending,omitempty"`
+	Query           string                         `json:"query,omitempty"`
+	Engine          string                         `json:"engine"`
+	DisplayName     string                         `json:"display_name,omitempty"`
+	Description     string                         `json:"description,omitempty"`
+	Publisher       string                         `json:"publisher,omitempty"`
+	Tags            []string                       `json:"tags,omitempty"`
+	Installed       bool                           `json:"installed"`
+	Managed         bool                           `json:"managed"`
+	Configured      bool                           `json:"configured"`
+	Status          string                         `json:"status,omitempty"`
+	Version         string                         `json:"version,omitempty"`
+	ActiveVersion   string                         `json:"active_version,omitempty"`
+	PreviousVersion string                         `json:"previous_version,omitempty"`
+	VersionDir      string                         `json:"version_dir,omitempty"`
+	BinaryPath      string                         `json:"binary_path,omitempty"`
+	SymlinkPath     string                         `json:"symlink_path,omitempty"`
+	SymlinkTarget   string                         `json:"symlink_target,omitempty"`
+	Signed          bool                           `json:"signed,omitempty"`
+	KeyID           string                         `json:"key_id,omitempty"`
+	Source          *LedgerSource                  `json:"source,omitempty"`
+	Manifest        *InfoManifest                  `json:"manifest,omitempty"`
+	Catalog         *InfoCatalog                   `json:"catalog,omitempty"`
+	Config          *InfoConfig                    `json:"config,omitempty"`
+	Voices          *ManifestVoices                `json:"voices,omitempty"`
+	ConfigSchema    *enginehost.PluginConfigSchema `json:"config_schema,omitempty"`
+	SchemaSummary   *SchemaSummary                 `json:"schema_summary,omitempty"`
+	Requirements    *RequirementReport             `json:"requirements,omitempty"`
+	Host            *hostcompat.HostProfile        `json:"host,omitempty"`
+	Assets          []AssetView                    `json:"assets,omitempty"`
+	Licenses        []LicenseInfo                  `json:"licenses,omitempty"`
+	Paths           *InfoPaths                     `json:"paths,omitempty"`
+	Ledger          *Ledger                        `json:"ledger,omitempty"`
+	Pending         bool                           `json:"pending,omitempty"`
+	Broken          bool                           `json:"broken,omitempty"`
+	BrokenReasons   []string                       `json:"broken_reasons,omitempty"`
+	Warnings        []string                       `json:"warnings,omitempty"`
+	Runtime         *RuntimeInfo                   `json:"runtime,omitempty"`
+	RestartPending  bool                           `json:"restart_pending,omitempty"`
 }
 
 // InfoOptions configures info.
@@ -278,7 +276,11 @@ type InfoOptions struct {
 }
 
 func (m *Manager) loadCatalogWithOffline(ctx context.Context, offline bool) (*IndexResult, error) {
-	opts := m.IndexOptions("", m.AllowUnsigned)
+	return m.loadCatalogWithOfflineAllow(ctx, offline, m.AllowUnsigned)
+}
+
+func (m *Manager) loadCatalogWithOfflineAllow(ctx context.Context, offline, allowUnsigned bool) (*IndexResult, error) {
+	opts := m.IndexOptions("", allowUnsigned)
 	if offline {
 		opts.Offline = true
 	}
@@ -1216,7 +1218,6 @@ func buildInfoCatalog(idx *IndexResult, key string, p *CatalogPlugin, host strin
 			Version: vstr, Compatible: VersionCompatible(&cv, host),
 			MinVoicego: cv.MinVoicego, EngineProtocol: cv.EngineProtocol,
 			Voices: cv.Voices, ConfigSchema: cv.ConfigSchema,
-			ModelRequirements: cv.ModelRequirements, ModelAssets: append([]CatalogModelAsset(nil), cv.ModelAssets...),
 			Assets: append([]CatalogAsset(nil), cv.Assets...),
 		})
 	}
@@ -1461,15 +1462,9 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			if rerr != nil {
 				res.Warnings = append(res.Warnings, "requirements: "+rerr.Error())
 			}
-			if mf.Runtime != nil && len(mf.Runtime.ModelRequirements) > 0 {
-				res.ModelRequirements = mf.Runtime.ModelRequirements
-			}
 		}
 		res.Warnings = append(res.Warnings, ins.Warnings...)
 		res.BrokenReasons = append(res.BrokenReasons, ins.BrokenReasons...)
-	}
-	if res.ModelRequirements == nil && res.Catalog != nil && res.Catalog.Selected != nil {
-		res.ModelRequirements = res.Catalog.Selected.ModelRequirements
 	}
 	if res.Voices == nil && res.Catalog != nil && res.Catalog.Selected != nil && len(res.Catalog.Selected.Voices) > 0 {
 		var v ManifestVoices
@@ -1497,29 +1492,23 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			res.Status = LedgerStatusBroken
 		}
 	}
-	var modelCV *CatalogVersion
-	if res.Catalog != nil && res.Catalog.Selected != nil && len(res.Catalog.Selected.ModelAssets) > 0 {
-		modelCV = res.Catalog.Selected
-	} else if cp != nil && res.Version != "" {
-		if cv, ok := cp.Versions[res.Version]; ok && len(cv.ModelAssets) > 0 {
-			modelCV = &cv
-		}
-	}
-	var modelMF *Manifest
+	var assetMF *Manifest
 	if ins != nil {
-		modelMF = ins.Manifest
-	}
-	cfgPath := ""
-	if res.Config != nil {
-		cfgPath = res.Config.ConfigPath
+		assetMF = ins.Manifest
 	}
 	pluginVer := res.Version
 	if res.Manifest != nil && res.Manifest.PluginVersion != "" {
 		pluginVer = res.Manifest.PluginVersion
 	}
-	ms, mpath, mwarns := m.infoModels(engine, cfgPath, modelCV, modelMF, pluginVer)
-	res.Models, res.ModelsPath = ms, mpath
-	res.Warnings = append(res.Warnings, mwarns...)
+	if assetMF != nil && assetMF.SchemaVersion >= 2 && assetMF.Assets != nil {
+		if host, views, aerr := m.infoAssetViews(engine, idx, assetMF, pluginVer); aerr != nil {
+			res.Warnings = append(res.Warnings, "assets: "+aerr.Error())
+		} else {
+			h := host
+			res.Host = &h
+			res.Assets = views
+		}
+	}
 	res.Ledger = l
 	res.Paths = &InfoPaths{
 		PluginsRoot: m.pluginsRoot(), VersionDir: res.VersionDir, Binary: res.BinaryPath,

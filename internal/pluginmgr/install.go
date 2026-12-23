@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"voicego/internal/configedit"
+	"voicego/internal/hostcompat"
 	"voicego/internal/testutil/failpoint"
 )
 
@@ -21,57 +22,65 @@ type InstallRequest struct {
 	AllowUnsigned bool
 	DryRun        bool
 	DisableCheck  bool
-	Models        []string
-	AllModels     bool
-	NoModels      bool
+	Assets        []string
+	AllAssets     bool
+	NoAssets      bool
+	AssetKind     string
+	AssetOptions  map[string]string
 	Yes           bool
 	Interactive   bool
-	ConfirmModels func(*InstallModelPlan) error
+	Offline       bool
+	Force         bool
 }
 
 // DryRunPlan describes changes a dry-run would make.
 type DryRunPlan struct {
-	Engine        string            `json:"engine"`
-	Version       string            `json:"version,omitempty"`
-	VersionDir    string            `json:"version_dir,omitempty"`
-	SymlinkTarget string            `json:"symlink_target,omitempty"`
-	DropInPath    string            `json:"dropin_path,omitempty"`
-	DropInContent string            `json:"dropin_content,omitempty"`
-	ConfigPath    string            `json:"config_path,omitempty"`
-	ConfigSeed    bool              `json:"config_seed,omitempty"`
-	RootEntry     bool              `json:"root_entry,omitempty"`
-	RemoveDropIn  bool              `json:"remove_dropin,omitempty"`
-	RemoveConfig  bool              `json:"remove_config,omitempty"`
-	TrashDir      string            `json:"trash_dir,omitempty"`
-	MoveVersions  []string          `json:"move_versions,omitempty"`
-	Models        *InstallModelPlan `json:"models,omitempty"`
+	Engine        string                  `json:"engine"`
+	Version       string                  `json:"version,omitempty"`
+	VersionDir    string                  `json:"version_dir,omitempty"`
+	SymlinkTarget string                  `json:"symlink_target,omitempty"`
+	DropInPath    string                  `json:"dropin_path,omitempty"`
+	DropInContent string                  `json:"dropin_content,omitempty"`
+	ConfigPath    string                  `json:"config_path,omitempty"`
+	ConfigSeed    bool                    `json:"config_seed,omitempty"`
+	RootEntry     bool                    `json:"root_entry,omitempty"`
+	RemoveDropIn  bool                    `json:"remove_dropin,omitempty"`
+	RemoveConfig  bool                    `json:"remove_config,omitempty"`
+	TrashDir      string                  `json:"trash_dir,omitempty"`
+	MoveVersions  []string                `json:"move_versions,omitempty"`
+	Assets        []AssetActionView       `json:"assets,omitempty"`
+	AssetSeeds    []AssetSeedView         `json:"seeds,omitempty"`
+	AssetSkipped  []AssetSeedView         `json:"seeds_skipped,omitempty"`
+	Host          *hostcompat.HostProfile `json:"host,omitempty"`
 }
 
 // OperationResult is the JSON result of install/update/remove/rollback.
 type OperationResult struct {
-	Action          string             `json:"action"`
-	Engine          string             `json:"engine"`
-	DisplayName     string             `json:"display_name,omitempty"`
-	Version         string             `json:"version,omitempty"`
-	PreviousVersion string             `json:"previous_version,omitempty"`
-	Changed         bool               `json:"changed"`
-	DryRun          bool               `json:"dry_run,omitempty"`
-	Available       bool               `json:"available,omitempty"`
-	VersionDir      string             `json:"version_dir,omitempty"`
-	Symlink         string             `json:"symlink,omitempty"`
-	DropInPath      string             `json:"dropin_path,omitempty"`
-	ConfigPath      string             `json:"config_path,omitempty"`
-	ConfigSeeded    bool               `json:"config_seeded,omitempty"`
-	RootEntry       bool               `json:"root_entry,omitempty"`
-	Message         string             `json:"message,omitempty"`
-	Warnings        []string           `json:"warnings,omitempty"`
-	Requirements    *RequirementReport `json:"requirements,omitempty"`
-	Reload          *ReloadOutcome     `json:"reload,omitempty"`
-	Recovery        []RecoveryEvent    `json:"recovery,omitempty"`
-	Plan            *DryRunPlan        `json:"plan,omitempty"`
-	Sources         *ResolvedSource    `json:"source,omitempty"`
-	ModelsPath      string             `json:"models_path,omitempty"`
-	Models          []InstalledModel   `json:"models,omitempty"`
+	Action          string                  `json:"action"`
+	Engine          string                  `json:"engine"`
+	DisplayName     string                  `json:"display_name,omitempty"`
+	Version         string                  `json:"version,omitempty"`
+	PreviousVersion string                  `json:"previous_version,omitempty"`
+	Changed         bool                    `json:"changed"`
+	DryRun          bool                    `json:"dry_run,omitempty"`
+	Available       bool                    `json:"available,omitempty"`
+	VersionDir      string                  `json:"version_dir,omitempty"`
+	Symlink         string                  `json:"symlink,omitempty"`
+	DropInPath      string                  `json:"dropin_path,omitempty"`
+	ConfigPath      string                  `json:"config_path,omitempty"`
+	ConfigSeeded    bool                    `json:"config_seeded,omitempty"`
+	RootEntry       bool                    `json:"root_entry,omitempty"`
+	Message         string                  `json:"message,omitempty"`
+	Warnings        []string                `json:"warnings,omitempty"`
+	Requirements    *RequirementReport      `json:"requirements,omitempty"`
+	Reload          *ReloadOutcome          `json:"reload,omitempty"`
+	Recovery        []RecoveryEvent         `json:"recovery,omitempty"`
+	Plan            *DryRunPlan             `json:"plan,omitempty"`
+	Sources         *ResolvedSource         `json:"source,omitempty"`
+	Assets          []AssetActionView       `json:"assets,omitempty"`
+	AssetSeeds      []AssetSeedView         `json:"seeds,omitempty"`
+	AssetSkipped    []AssetSeedView         `json:"seeds_skipped,omitempty"`
+	Host            *hostcompat.HostProfile `json:"host,omitempty"`
 }
 
 // ResolvedSource records where an install/update bundle came from.
@@ -101,7 +110,6 @@ type resolvedBundle struct {
 	FileSHA256  string
 	FileSize    int64
 	CatalogKey  string
-	ModelTrust  ModelTrust
 	CatalogOnly bool
 }
 
@@ -141,9 +149,6 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 		if herr != nil {
 			return nil, wrapErr(configedit.ExitOperational, "install", herr, "hash bundle %s", abs)
 		}
-		if _, merr := selectCatalogModels(nil, req); merr != nil {
-			return nil, merr
-		}
 		res.Bundle = vb
 		res.Version = vb.Manifest.PluginVersion
 		res.Source = LedgerSource{LocalFile: abs, SHA256: sum, Size: fi.Size()}
@@ -178,23 +183,7 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 	if strings.TrimSpace(cv.PluginVersion) != "" && !SameSemVer(cv.PluginVersion, target) {
 		return nil, validationf("catalog version %s plugin_version %s is not semver-equivalent", target, cv.PluginVersion)
 	}
-	selectedModels, err := selectCatalogModels(cv, req)
-	if err != nil {
-		return nil, err
-	}
-	if len(selectedModels) > 0 {
-		// Capture the download trust proof when available, but do not refuse
-		// unsigned catalogs here: selections that are already installed need
-		// no download and must remain reinstallable offline. The download gate
-		// below requires a valid proof only when a selection actually needs
-		// download.
-		if modelTrust, terr := idx.ModelTrust(); terr == nil {
-			res.CatalogKey = modelTrust.KeyID()
-			res.ModelTrust = modelTrust
-		} else if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
-			res.CatalogKey = idx.SignedKeyID
-		}
-	} else if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
+	if idx.verified && strings.TrimSpace(idx.SignedKeyID) != "" {
 		res.CatalogKey = idx.SignedKeyID
 	}
 	asset, awarn, err := SelectAsset(cv, runtime.GOOS, runtime.GOARCH, m.Variant)
@@ -357,23 +346,107 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 	if req.File == "" && strings.TrimSpace(req.Name) == "" {
 		return nil, usagef("install requires a plugin name or --file PATH")
 	}
+	if req.NoAssets && (len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0) {
+		return nil, usagef("--no-assets cannot be combined with asset selection options")
+	}
+	if len(req.Assets) > 0 && (req.AllAssets || req.AssetKind != "") {
+		return nil, usagef("--asset cannot be combined with --all-assets or --asset-kind")
+	}
+	if req.AllAssets && req.AssetKind != "" {
+		return nil, usagef("--all-assets cannot be combined with --asset-kind")
+	}
 	var res *OperationResult
 	err := m.withLock(ctx, func(svc *configedit.Service, rec *ReconcileResult) error {
 		rb, err := m.resolveInstallBundle(ctx, req)
 		if err != nil {
 			return err
 		}
-		r, err := m.installLocked(ctx, svc, req, rb, rec)
+		r, pluginJournal, err := m.installLocked(ctx, svc, req, rb, rec)
 		if err != nil {
 			return err
 		}
 		res = r
+		if req.NoAssets {
+			return nil
+		}
+		ireq := AssetInstallRequest{
+			Engine: r.Engine, Assets: req.Assets, All: req.AllAssets,
+			AllOfKind: req.AssetKind != "", Kind: req.AssetKind,
+			InstallOptions: req.AssetOptions, DryRun: req.DryRun,
+			Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
+			NoReload: req.NoReload, Force: req.Force,
+		}
+		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0
+		if !explicit {
+			ireq.RecommendedOnly = true
+			if !m.hasRecommendedInstallAssets(ctx, r.Engine, rb, req) {
+				return nil
+			}
+		}
+		if req.DryRun {
+			var manifest *Manifest
+			if rb.Bundle != nil {
+				manifest = rb.Bundle.Manifest
+			}
+			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), nil, ireq)
+			if aerr != nil {
+				return aerr
+			}
+			attachAssetResult(r, ar)
+			fillPlanAssetResult(r.Plan, ar)
+			return nil
+		}
+		ar, aerr := installAssetsLocked(ctx, m, svc, ireq)
+		if aerr != nil {
+			return m.rollbackPluginAfterAssetFailure(ctx, svc, pluginJournal, req.NoReload, aerr)
+		}
+		attachAssetResult(r, ar)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (m *Manager) hasRecommendedInstallAssets(ctx context.Context, engine string, rb *resolvedBundle, req InstallRequest) bool {
+	idx := rb.CatalogRes
+	if idx == nil {
+		loaded, err := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
+		if err != nil || loaded == nil {
+			return false
+		}
+		idx = loaded
+	}
+	if idx.Catalog == nil {
+		return false
+	}
+	key := rb.PluginKey
+	if key == "" {
+		key = rb.engineName()
+	}
+	if key == "" {
+		key = engine
+	}
+	_, p, ok := findCatalogPluginLoose(idx.Catalog, key)
+	if !ok {
+		return false
+	}
+	var manifest *Manifest
+	if rb.Bundle != nil {
+		manifest = rb.Bundle.Manifest
+	}
+	if manifest == nil && strings.TrimSpace(rb.pluginVersion()) != "" {
+		// Catalog-only dry-runs resolve the bundle lazily; use its catalog
+		// plugin version so applicable descriptors can be previewed.
+		manifest = &Manifest{SchemaVersion: ManifestSchemaVersion, PluginVersion: rb.pluginVersion()}
+	}
+	for _, a := range applicableAssetDescriptors(p.Assets, manifest, m.Version) {
+		if a.Recommended {
+			return true
+		}
+	}
+	return false
 }
 
 func (rb *resolvedBundle) engineName() string {
@@ -402,14 +475,15 @@ func (rb *resolvedBundle) pluginVersion() string {
 	return rb.Version
 }
 
-func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult) (*OperationResult, error) {
+func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, req InstallRequest, rb *resolvedBundle, rec *ReconcileResult) (*OperationResult, *PluginJournal, error) {
+	var installedJournal *PluginJournal
 	vb := rb.Bundle
 	engine := rb.engineName()
 	if !validEngineName(engine) {
-		return nil, validationf("invalid engine name %q", engine)
+		return nil, nil, validationf("invalid engine name %q", engine)
 	}
 	if vb == nil && !rb.CatalogOnly {
-		return nil, validationf("install bundle for %s was not resolved", engine)
+		return nil, nil, validationf("install bundle for %s was not resolved", engine)
 	}
 	version := rb.Version
 	nowStamp := NowStamp(m.Now)
@@ -430,7 +504,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 	// Determine whether a root entry governs this engine before any write.
 	preState, err := LoadRootState(ctx, m.Root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_, hasRoot := preState.RootEntries[engine]
 	res.RootEntry = hasRoot
@@ -438,13 +512,12 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 	if req.DryRun {
 		_, _, cerr := m.checkDryRunConflicts(engine, hasRoot)
 		if cerr != nil {
-			return nil, cerr
+			return nil, nil, cerr
 		}
 		plan := &DryRunPlan{
 			Engine: engine, Version: version, VersionDir: res.VersionDir,
 			SymlinkTarget: symlinkTargetFor(engine, version), RootEntry: hasRoot,
 		}
-		var cfgData []byte
 		cfgExists := false
 		if hasRoot {
 			e := preState.RootEntries[engine]
@@ -457,9 +530,9 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			plan.DropInPath = PluginDropInPath(m.Paths, engine)
 			cfgPath := m.Paths.EngineConfigPath(engine)
 			var rerr error
-			cfgData, cfgExists, rerr = readFileIfExists(cfgPath)
+			_, cfgExists, rerr = readFileIfExists(cfgPath)
 			if rerr != nil {
-				return nil, wrapErr(configedit.ExitOperational, "install", rerr, "read engine config")
+				return nil, nil, wrapErr(configedit.ExitOperational, "install", rerr, "read engine config")
 			}
 			seed := false
 			if !cfgExists {
@@ -485,50 +558,14 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			}
 			plan.DropInContent = string(DropInContent(engine, loadMode, cfgRef))
 		}
-		var cv *CatalogVersion
-		if rb.CatalogVer != nil {
-			cv = rb.CatalogVer
-		}
-		var manifest *Manifest
-		if vb != nil {
-			manifest = vb.Manifest
-		}
-		modelsPath := ""
-		if cv != nil && len(cv.ModelAssets) > 0 || req.NoModels || req.AllModels || len(req.Models) > 0 {
-			mp, _, merr := resolveEffectiveModelsPath(cfgData, cfgExists, manifest, cv, m.Getenv)
-			if merr != nil {
-				return nil, merr
-			}
-			modelsPath = mp
-		}
-		if cv == nil && (req.AllModels || len(req.Models) > 0 || req.NoModels) {
-			if _, merr := selectCatalogModels(nil, req); merr != nil {
-				return nil, merr
-			}
-		}
-		if cv != nil && len(cv.ModelAssets) > 0 {
-			ledger, lerr := LoadModelLedger(m.Paths, engine)
-			if lerr != nil {
-				return nil, lerr
-			}
-			mplan, msel, merr := buildModelPlan(cv, rb.CatalogKey, version, modelsPath, ledger, req, engine, rb.pluginVersion(), m.Variant)
-			if merr != nil {
-				return nil, merr
-			}
-			if modelSelectionsNeedDownload(msel) && !rb.ModelTrust.Valid() {
-				return nil, usagef("refusing to download models from an unsigned catalog")
-			}
-			plan.Models = mplan
-			res.ModelsPath = modelsPath
-		}
 		res.DryRun = true
 		res.Plan = plan
 		res.Message = "dry-run: would install " + engine + " " + version
 		res.Reload = &ReloadOutcome{Skipped: true, Reason: "--dry-run: no changes applied"}
-		return res, nil
+		return res, nil, nil
 	}
 	if rb.CatalogOnly {
-		return nil, validationf("catalog-only resolution is only valid with --dry-run")
+		return nil, nil, validationf("catalog-only resolution is only valid with --dry-run")
 	}
 
 	err = func() error {
@@ -611,83 +648,12 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			}
 		}
 		seedConfig := !hasRoot && !cfgExists && template != nil && configPath != ""
-		cv := rb.CatalogVer
-		manifest := vb.Manifest
-		modelsCatalog := cv != nil && len(cv.ModelAssets) > 0
-		modelContext := modelsCatalog || shouldInjectModelsPath(manifest, cv, template)
-		modelsPath := ""
-		if modelContext {
-			pathData := existingData
-			pathExists := cfgExists
-			if !pathExists && template != nil {
-				pathData = template
-				pathExists = true
-			}
-			mp, _, merr := resolveEffectiveModelsPath(pathData, pathExists, manifest, cv, m.Getenv)
-			if merr != nil {
-				return merr
-			}
-			modelsPath = mp
-		}
 		seedData := template
-		if seedConfig && modelContext {
-			injected, _, ierr := seedModelsPathConfig(template, manifest, cv, modelsPath)
-			if ierr != nil {
-				return ierr
-			}
-			seedData = injected
-		}
-		var modelLedger *ModelLedger
-		var modelPlan *InstallModelPlan
-		var modelSelections []modelSelection
-		if modelsCatalog {
-			modelLedger, err = LoadModelLedger(m.Paths, engine)
-			if err != nil {
-				return err
-			}
-			modelPlan, modelSelections, err = buildModelPlan(cv, rb.CatalogKey, version, modelsPath, modelLedger, req, engine, rb.pluginVersion(), m.Variant)
-			if err != nil {
-				return err
-			}
-			res.ModelsPath = modelsPath
-			if seedConfig && modelContext && modelPlan != nil {
-				// Seeded configs are fresh files derived from the shipped
-				// template: reconcile stale template default_voice/default_language
-				// with the model selection that will actually be installed. Existing
-				// operator configs are never rewritten.
-				seedData, err = reconcileSeededModelDefaults(seedData, modelPlan)
-				if err != nil {
-					return err
-				}
-			}
-			if modelSelectionsNeedDownload(modelSelections) && !rb.ModelTrust.Valid() {
-				return usagef("refusing to download models from an unsigned catalog")
-			}
-		}
-		explicit := req.AllModels || len(req.Models) > 0
-		needsModels := modelSelectionsNeedDownload(modelSelections)
-		if needsModels && !req.Interactive && !req.Yes && !explicit {
-			return usagef("model selection requires --yes or --model/--all-models when stdin is not a TTY")
-		}
-		if req.Interactive && req.ConfirmModels != nil && modelPlan != nil && !req.NoModels && needsModels {
-			if cerr := req.ConfirmModels(modelPlan); cerr != nil {
-				return cerr
-			}
-		}
-		// Model-context installs run preflight and conformance against the
-		// effective config (existing operator config or reconciled seed) so a
-		// custom models_path and the selected models are exercised exactly as
-		// they will be at runtime. Non-model installs keep the shipped template.
 		conformanceConfig := template
-		preflightConfig := conformanceConfig
-		if modelContext {
-			if cfgExists {
-				conformanceConfig = existingData
-				preflightConfig = existingData
-			} else if seedConfig {
-				conformanceConfig = seedData
-				preflightConfig = seedData
-			}
+		preflightConfig := template
+		if cfgExists {
+			conformanceConfig = existingData
+			preflightConfig = existingData
 		}
 		configAtInstall := template
 		if cfgExists {
@@ -697,34 +663,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		} else {
 			configAtInstall = nil
 		}
-		var preparedModels []preparedModel
-		var modelStagingDirs, modelRootDirs []string
-		if len(modelSelections) > 0 {
-			preparedModels, modelStagingDirs, modelRootDirs, err = m.stagePreparedModels(ctx, modelSelections, rb.ModelTrust, modelsPath, engine, rb.CatalogKey, rb.pluginVersion(), nowStamp)
-			if err != nil {
-				return err
-			}
-		}
-		if len(modelStagingDirs) > 0 || len(modelRootDirs) > 0 {
-			defer func() {
-				cleanupModelStaging(modelStagingDirs)
-				cleanupEmptyDirsReverse(modelRootDirs)
-			}()
-		}
-		var newModelLedger *ModelLedger
-		modelLedgerChanged := false
-		if len(preparedModels) > 0 {
-			newModelLedger = cloneModelLedger(modelLedger, engine)
-			for _, pm := range preparedModels {
-				upsertModelLedgerEntry(newModelLedger, pm.entry)
-			}
-			modelLedgerChanged = !modelLedgerEqual(modelLedger, newModelLedger)
-		}
-		stagedModelPaths := make([]string, 0, len(preparedModels))
-		for _, pm := range preparedModels {
-			stagedModelPaths = append(stagedModelPaths, pm.targetDir)
-		}
-		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, stagingDir, preflightConfig, m.Getenv, PreflightOptions{StagedModelPaths: stagedModelPaths})
+		reqReport, rerr := PreflightRequirementsWithOptions(vb.Manifest, stagingDir, preflightConfig, m.Getenv, PreflightOptions{})
 		if reqReport != nil && (len(reqReport.Requirements) > 0 || len(reqReport.Missing) > 0) {
 			res.Requirements = reqReport
 			res.Warnings = append(res.Warnings, requirementWarnings(reqReport)...)
@@ -821,16 +760,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 			j.ConfigAfter = seedData
 			j.ConfigAfterExisted = true
 		}
-		if len(preparedModels) > 0 || modelLedgerChanged {
-			j.ModelTxn = true
-			j.OldModelLedger = modelLedger
-			j.NewModelLedger = newModelLedger
-			j.ModelStagingDirs = append([]string(nil), modelStagingDirs...)
-			j.ModelRootDirs = append([]string(nil), modelRootDirs...)
-			for _, pm := range preparedModels {
-				j.ModelTargetDirs = append(j.ModelTargetDirs, pm.targetDir)
-			}
-		}
+		installedJournal = j
 		if err := writePluginJournal(m.Paths, j); err != nil {
 			return err
 		}
@@ -868,29 +798,6 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		j.UpdatedAt = NowStamp(m.Now)
 		if err := writePluginJournal(m.Paths, j); err != nil {
 			return compensate(err)
-		}
-		if len(preparedModels) > 0 {
-			for _, pm := range preparedModels {
-				if _, e := os.Lstat(pm.targetDir); e == nil {
-					return compensate(conflictf("model destination %s already exists; refusing to overwrite", pm.targetDir))
-				} else if !errors.Is(e, os.ErrNotExist) {
-					return compensate(wrapErr(configedit.ExitOperational, "install", e, "stat model destination %s", pm.targetDir))
-				}
-				if err := os.Rename(pm.stagingDir, pm.targetDir); err != nil {
-					return compensate(wrapErr(configedit.ExitOperational, "install", err, "commit model directory %s", pm.targetDir))
-				}
-			}
-			if err := syncDir(modelsPath); err != nil {
-				return compensate(err)
-			}
-			if newModelLedger != nil {
-				if err := SaveModelLedger(m.Paths, newModelLedger); err != nil {
-					return compensate(err)
-				}
-			}
-			if err := failpoint.Hit("pluginmgr.after-models"); err != nil {
-				return compensate(err)
-			}
 		}
 		if err := failpoint.Hit("pluginmgr.before-symlink"); err != nil {
 			return compensate(err)
@@ -955,14 +862,6 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		res.ConfigPath = newLedger.ConfigPath
 		res.ConfigSeeded = seedConfig
 		res.Message = "installed " + engine + " " + version
-		if modelsCatalog {
-			for _, sel := range modelSelections {
-				im := modelResultFromSelection(sel)
-				im.CatalogKeyID = rb.CatalogKey
-				im.PluginVersion = rb.pluginVersion()
-				res.Models = append(res.Models, im)
-			}
-		}
 		if vb.Unsigned {
 			res.Warnings = append(res.Warnings, "installed unsigned bundle (--allow-unsigned)")
 		}
@@ -978,9 +877,37 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		return nil
 	}()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return res, nil
+	return res, installedJournal, nil
+}
+
+// rollbackPluginAfterAssetFailure restores the plugin state when an asset
+// transaction fails after the plugin install/update transaction finalized.
+// If an asset journal is still pending, recovery owns the combined state and
+// the plugin rollback is skipped.
+func (m *Manager) rollbackPluginAfterAssetFailure(ctx context.Context, svc *configedit.Service, j *PluginJournal, noReload bool, cause error) error {
+	if j == nil {
+		return cause
+	}
+	if _, pending, err := loadPluginJournal(m.Paths); err != nil {
+		return operationalf("asset operation failed (%v) and plugin journal check failed (%v)", cause, err)
+	} else if pending {
+		return operationalf("asset operation failed (%v); asset journal kept for recovery", cause)
+	}
+	svc.IDs = newDefaultResolver(m.Paths)
+	if _, rerr := rollbackJournal(ctx, svc, m.Paths, j); rerr != nil {
+		return operationalf("asset operation failed (%v); plugin rollback failed (%v)", cause, rerr)
+	}
+	reasons := ReloadReasons{SymlinkChanged: true}
+	if j.DropInPath != "" {
+		reasons.DropInPaths = []string{j.DropInPath}
+	}
+	if j.ConfigPath != "" {
+		reasons.ConfigPaths = []string{j.ConfigPath}
+	}
+	_ = m.reloadIfNeeded(ctx, noReload, reasons)
+	return cause
 }
 
 func repoOf(p *CatalogPlugin) string {

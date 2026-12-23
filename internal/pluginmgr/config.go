@@ -131,9 +131,13 @@ func StagedMetadata(m *Manifest, template []byte) configedit.EngineMetadata {
 	pm := m.HostPluginManifest()
 	md.Manifest = pm
 	md.Location = "staged"
-	if m.ConfigSchema != nil {
+	cs := m.ConfigSchema
+	if m.SchemaVersion == ManifestSchemaVersion {
+		cs = m.RuntimeConfig
+	}
+	if cs != nil {
 		md.HasSchema = true
-		md.SchemaVersion = m.ConfigSchema.Schema
+		md.SchemaVersion = cs.Schema
 		md.Schema = pm.ConfigSchemaV1()
 		if md.Schema == nil {
 			md.Warning = "unsupported config_schema version; using generic fallback"
@@ -175,6 +179,19 @@ func newDefaultResolver(paths configedit.Paths) configedit.IDResolver {
 // EditSeedFile creates a seed-file edit for an engine config.
 func EditSeedFile(path string, content []byte) configedit.Edit {
 	return configedit.Edit{Op: configedit.OpSeedFile, Path: path, Content: content}
+}
+
+// EditSeedKey creates a one-time absent-key seed edit for an engine runtime
+// config key. The configedit seed transaction creates the config from the
+// manifest template when the file does not exist and never overwrites an
+// existing key.
+func EditSeedKey(engine, key string, value any, tag string) configedit.Edit {
+	return configedit.Edit{
+		Op:       configedit.OpSeedKey,
+		Selector: "engine." + engine + "." + key,
+		Value:    value,
+		SeedTag:  tag,
+	}
 }
 
 // EditReplaceFile creates a replace-file edit.

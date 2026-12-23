@@ -20,8 +20,11 @@ import (
 
 // Signature domain separation prefixes (report §8.2).
 const (
-	IndexSignatureDomain    = "voicego-plugin-index-v1\n"
-	ManifestSignatureDomain = "voicego-plugin-manifest-v1\n"
+	IndexSignatureDomain = "voicego-plugin-index-v2\n"
+	// LegacyIndexSignatureDomainV1 is frozen for shipped 2.7.x clients and is
+	// never used to verify plugin-index-v2.json.
+	LegacyIndexSignatureDomainV1 = "voicego-plugin-index-v1\n"
+	ManifestSignatureDomain      = "voicego-plugin-manifest-v1\n"
 )
 
 // Embedded project trust key.
