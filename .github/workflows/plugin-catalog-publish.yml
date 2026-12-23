@@ -381,11 +381,22 @@ jobs:
             "${src}/${ENGINE}.smoke.txt" \
             "${dest}/"
 
+      - name: Pack native build artifact
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          rm -rf build/native-artifact-tar
+          mkdir -p build/native-artifact-tar
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build/native-artifacts "native-${ENGINE}" \
+            "build/native-artifact-tar/native-${ENGINE}.tar"
+
       - name: Upload native build artifact
         uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.engine }}
-          path: build/native-artifacts/native-${{ matrix.engine }}/
+          path: build/native-artifact-tar/native-${{ matrix.engine }}.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -408,8 +419,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
-          path: build/native-artifacts
+          path: build/artifact-downloads/native
           merge-multiple: true
+
+      - name: Extract native build artifacts
+        run: |
+          set -euo pipefail
+          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
+          test "${count}" -eq 4
+          rm -rf build/native-artifacts
+          mkdir -p build/native-artifacts
+          for engine in espeak rhvoice piper newfon; do
+            archive="build/artifact-downloads/native/native-${engine}.tar"
+            test -f "${archive}"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" build/native-artifacts "native-${engine}"
+            test -d "build/native-artifacts/native-${engine}/${engine}-bundle"
+          done
 
       - name: Validate pinned upstream lock
         run: |
@@ -900,11 +926,21 @@ jobs:
             shred -u "${key}" 2>/dev/null || rm -f "${key}"
           fi
 
+      - name: Pack catalog staging and smoke tools artifacts
+        run: |
+          set -euo pipefail
+          rm -rf build/artifact-tars
+          mkdir -p build/artifact-tars
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build plugin-catalog-build build/artifact-tars/plugin-catalog-build.tar
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build smoke-tools build/artifact-tars/plugin-smoke-tools.tar
+
       - name: Upload catalog staging tree
         uses: actions/upload-artifact@v4
         with:
           name: plugin-catalog-build
-          path: build/plugin-catalog-build/
+          path: build/artifact-tars/plugin-catalog-build.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -912,7 +948,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: plugin-smoke-tools
-          path: build/smoke-tools/
+          path: build/artifact-tars/plugin-smoke-tools.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -939,12 +975,29 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: plugin-catalog-build
-          path: build/plugin-catalog-build
+          path: build/artifact-downloads/plugin-catalog-build
 
       - uses: actions/download-artifact@v4
         with:
           name: plugin-smoke-tools
-          path: build/smoke-tools
+          path: build/artifact-downloads/plugin-smoke-tools
+
+      - name: Extract catalog staging and smoke tools
+        run: |
+          set -euo pipefail
+          rm -rf build/plugin-catalog-build build/smoke-tools
+          mkdir -p build
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
+            build plugin-catalog-build
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \
+            build smoke-tools
+          test -x build/plugin-catalog-build/cli/voicego
+          test -x build/plugin-catalog-build/cli/voicegod
+          for tool in ssip-probe smoke-asset-server smoke-elfcheck smoke-runtime-check; do
+            test -x "build/smoke-tools/bin/${tool}"
+          done
 
       - name: Build smoke image from pinned base
         env:
@@ -1017,13 +1070,33 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: plugin-catalog-build
-          path: build/plugin-catalog-build
+          path: build/artifact-downloads/plugin-catalog-build
 
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
-          path: build/native-artifacts
+          path: build/artifact-downloads/native
           merge-multiple: true
+
+      - name: Extract catalog staging and native artifacts
+        run: |
+          set -euo pipefail
+          rm -rf build/plugin-catalog-build build/native-artifacts
+          mkdir -p build/plugin-catalog-build build/native-artifacts
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
+            build plugin-catalog-build
+          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
+          test "${count}" -eq 4
+          for engine in espeak rhvoice piper newfon; do
+            archive="build/artifact-downloads/native/native-${engine}.tar"
+            test -f "${archive}"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" build/native-artifacts "native-${engine}"
+            test -d "build/native-artifacts/native-${engine}/${engine}-bundle"
+          done
+          test -x build/plugin-catalog-build/cli/voicego
+          test -x build/plugin-catalog-build/cli/voicegod
 
       - name: Validate pinned upstream lock
         run: |

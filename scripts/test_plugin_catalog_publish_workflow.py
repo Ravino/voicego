@@ -9,11 +9,13 @@ network, signing key, or real release is touched.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -501,6 +503,234 @@ def test_protected_environment_order(workflow: dict) -> None:
     print("protected env: plugin-catalog environment and preflight->sign->post order unchanged")
 
 
+def run_shell_step(
+    step: dict,
+    workspace: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    prefix: str = "",
+) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        ["bash", "-c", prefix + step["run"]],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
+    workspace = tmp_root / "artifact-handoff"
+    workspace.mkdir()
+    handoff = workspace / "contrib" / "build" / "smoke" / "artifact_handoff.sh"
+    handoff.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "contrib" / "build" / "smoke" / "artifact_handoff.sh", handoff)
+
+    uploads = {}
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            uses = step.get("uses")
+            if not isinstance(uses, str):
+                continue
+            if uses.startswith("actions/upload-artifact"):
+                uploads[(job_name, step.get("name"))] = step.get("with", {})
+            elif uses.startswith("actions/download-artifact"):
+                path = str(step.get("with", {}).get("path", ""))
+                if not path.startswith("build/artifact-downloads/"):
+                    raise AssertionError(
+                        f"artifact download in {job_name} does not use tar staging: {path}"
+                    )
+    for key in (
+        ("build-native", "Upload native build artifact"),
+        ("build-data-and-catalog", "Upload catalog staging tree"),
+        ("build-data-and-catalog", "Upload smoke tools"),
+    ):
+        path = str(uploads[key].get("path", ""))
+        if not path.endswith(".tar"):
+            raise AssertionError(f"artifact upload {key} is not tar-wrapped: {path}")
+
+    engine_names = ("espeak", "rhvoice", "piper", "newfon")
+    for engine in engine_names:
+        bundle = (
+            workspace
+            / "build"
+            / "native-artifacts"
+            / f"native-{engine}"
+            / f"{engine}-bundle"
+        )
+        (bundle / "bin").mkdir(parents=True)
+        (bundle / "bin" / f"{engine}-host").write_bytes(b"#!/bin/sh\nexit 0\n")
+        (bundle / "bin" / f"{engine}-host").chmod(0o755)
+        (bundle / "share").mkdir()
+        (bundle / "share" / "data.txt").write_bytes(b"data\n")
+        (bundle / "share" / "data.txt").chmod(0o644)
+
+    downloads = workspace / "build" / "artifact-downloads"
+    native_pack = find_step(workflow, "build-native", "Pack native build artifact")
+    for engine in engine_names:
+        proc = run_shell_step(native_pack, workspace, extra_env={"ENGINE": engine})
+        expect_success(proc, f"pack native {engine}")
+        src = workspace / "build" / "native-artifact-tar" / f"native-{engine}.tar"
+        dst = downloads / "native" / f"native-{engine}.tar"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        dst.chmod(0o644)
+
+    # Model actions/upload-artifact flattening every file to mode 0644.
+    for path in (workspace / "build" / "native-artifacts").rglob("*"):
+        if path.is_file():
+            path.chmod(0o644)
+
+    native_extract = find_step(
+        workflow, "build-data-and-catalog", "Extract native build artifacts"
+    )
+    expect_success(run_shell_step(native_extract, workspace), "extract native artifacts")
+    for engine in engine_names:
+        binary = (
+            workspace
+            / "build"
+            / "native-artifacts"
+            / f"native-{engine}"
+            / f"{engine}-bundle"
+            / "bin"
+            / f"{engine}-host"
+        )
+        data = (
+            workspace
+            / "build"
+            / "native-artifacts"
+            / f"native-{engine}"
+            / f"{engine}-bundle"
+            / "share"
+            / "data.txt"
+        )
+        if (binary.stat().st_mode & 0o777) != 0o755:
+            raise AssertionError(f"native executable mode not restored for {engine}")
+        if (data.stat().st_mode & 0o777) != 0o644:
+            raise AssertionError(f"native data mode changed for {engine}")
+
+    stage = workspace / "build" / "plugin-catalog-build"
+    for rel in ("cli/voicego", "cli/voicegod"):
+        path = stage / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+    catalog = stage / "catalog" / "plugin-index-v2.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_bytes(b"{}\n")
+    catalog.chmod(0o644)
+    smoke_tools = workspace / "build" / "smoke-tools" / "bin"
+    smoke_tools.mkdir(parents=True)
+    tool_names = ("ssip-probe", "smoke-asset-server", "smoke-elfcheck", "smoke-runtime-check")
+    for tool in tool_names:
+        path = smoke_tools / tool
+        path.write_bytes(b"#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+
+    pack_artifacts = find_step(
+        workflow, "build-data-and-catalog", "Pack catalog staging and smoke tools artifacts"
+    )
+    expect_success(run_shell_step(pack_artifacts, workspace), "pack catalog/smoke artifacts")
+    for name in ("plugin-catalog-build", "plugin-smoke-tools"):
+        dst = downloads / name / f"{name}.tar"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace / "build" / "artifact-tars" / f"{name}.tar", dst)
+        dst.chmod(0o644)
+    for path in (workspace / "build" / "plugin-catalog-build").rglob("*"):
+        if path.is_file():
+            path.chmod(0o644)
+    for path in (workspace / "build" / "smoke-tools").rglob("*"):
+        if path.is_file():
+            path.chmod(0o644)
+
+    smoke_extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
+    expect_success(
+        run_shell_step(smoke_extract, workspace, prefix="umask 077\n"),
+        "extract smoke artifacts under umask 077",
+    )
+    sign_extract = find_step(
+        workflow, "sign-publish", "Extract catalog staging and native artifacts"
+    )
+    for job_name, step, workspace_root in (
+        ("smoke", smoke_extract, workspace),
+        ("sign-publish", sign_extract, workspace),
+    ):
+        if job_name == "sign-publish":
+            expect_success(
+                run_shell_step(step, workspace_root),
+                "extract sign-publish artifacts",
+            )
+        for rel in ("cli/voicego", "cli/voicegod"):
+            mode = ((stage / rel).stat().st_mode) & 0o777
+            if mode != 0o755:
+                raise AssertionError(f"{job_name}: {rel} mode {oct(mode)} != 0o755")
+        for tool in tool_names:
+            mode = ((smoke_tools / tool).stat().st_mode) & 0o777
+            if mode != 0o755:
+                raise AssertionError(f"{job_name}: {tool} mode {oct(mode)} != 0o755")
+        if ((catalog.stat().st_mode) & 0o777) != 0o644:
+            raise AssertionError(f"{job_name}: catalog mode changed")
+        for engine in engine_names:
+            binary = (
+                workspace
+                / "build"
+                / "native-artifacts"
+                / f"native-{engine}"
+                / f"{engine}-bundle"
+                / "bin"
+                / f"{engine}-host"
+            )
+            if ((binary.stat().st_mode) & 0o777) != 0o755:
+                raise AssertionError(f"{job_name}: native executable mode not restored for {engine}")
+
+    bad_tar = workspace / "build" / "malicious.tar"
+    with tarfile.open(bad_tar, "w") as tf:
+        info = tarfile.TarInfo("../escape.txt")
+        payload = b"bad\n"
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    proc = subprocess.run(
+        [
+            "bash",
+            str(handoff),
+            "unpack",
+            str(bad_tar),
+            str(workspace / "build" / "bad-dest"),
+            "plugin-catalog-build",
+        ],
+        cwd=workspace,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    expect_failure(proc, "artifact traversal rejected", "unexpected archive entry")
+    if (workspace / "build" / "escape.txt").exists():
+        raise AssertionError("artifact traversal wrote outside destination")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(handoff),
+            "unpack",
+            str(downloads / "plugin-catalog-build" / "plugin-catalog-build.tar"),
+            str(workspace / "build" / "wrong-dest"),
+            "smoke-tools",
+        ],
+        cwd=workspace,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    expect_failure(proc, "artifact wrong member rejected", "unexpected archive entry")
+    print(
+        "artifact handoff: tar wrapping preserves exec modes through native/catalog/smoke "
+        "downloads and rejects traversal or wrong-member archives"
+    )
+
+
 def test_first_schema2_publish(workflow: dict, tmp_root: Path) -> None:
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
@@ -703,6 +933,7 @@ def main() -> int:
         workflow = load_workflow()
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_protected_environment_order(workflow)
+        test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)
         test_negative_cases(workflow, tmp_root)
