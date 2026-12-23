@@ -21,7 +21,7 @@ import (
 const engineName = "rhvoice"
 
 // pluginVersion is the semver of this plugin BINARY.
-const pluginVersion = "1.0.0"
+const pluginVersion = "1.0.1"
 
 // defaultSampleRate is the rate advertised in EngineInfo/the catalogue BEFORE a
 // synth's set_sample_rate callback reports the real rate. RHVoice emits 24000 Hz
@@ -548,6 +548,16 @@ func (e *rhvoiceEngine) Cancel(_ context.Context, utteranceID string) (bool, err
 		if utteranceID != "" && cmd.req.GetUtteranceId() != "" &&
 			cmd.req.GetUtteranceId() != utteranceID {
 			continue
+		}
+		// A second Cancel for a cmd already targeted (same utterance ID) is a
+		// no-op and reports accepted=false: once cancelled, the utterance is no
+		// longer in flight. This also closes the conformance race where the
+		// client observes stream termination (local ctx cancel) just before the
+		// server handler runs its deferred deregisterPending.
+		select {
+		case <-cmd.cancelCh:
+			continue
+		default:
 		}
 		cmd.cancelOnce.Do(func() { close(cmd.cancelCh) })
 		matched = true

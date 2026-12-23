@@ -47,7 +47,7 @@ As of the initial publication the catalog lists four engines (run
 | Engine | Version | Runtime requirements |
 |---|---|---|
 | `espeak` (classic) | 1.0.0 | system `libespeak.so.1` (`libespeak1` + `espeak-data` on Debian/Ubuntu; `espeak` on Arch/Fedora) |
-| `rhvoice` | 1.0.0 | system `libRHVoice.so.5` (`librhvoice5`) and voice data under `/usr/share/RHVoice` (for example `rhvoice-russian`, `rhvoice-english`) |
+| `rhvoice` | 1.0.1 | system `libRHVoice.so.5` (`librhvoice5`) and voice data under `/usr/share/RHVoice` (for example `rhvoice-russian`, `rhvoice-english`) |
 | `piper` | 1.0.0 | bundled sherpa-onnx/ONNX Runtime libraries; a user-supplied VITS model directory that exists and is non-empty (default `~/.local/share/voicego/models`) |
 | `newfon` | 0.3.0 | none beyond a shared libc; the Rulex library, `rulex.db` and locale are bundled; four Russian voices |
 

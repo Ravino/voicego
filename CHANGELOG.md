@@ -1,5 +1,12 @@
 # voicego — Changelog
 
+## v2.7.3 — 2026-12-23
+
+- **RHVoice plugin 1.0.1.** Repeated `Cancel` for an already-cancelled
+  utterance now returns `accepted=false` instead of failing intermittently
+  during conformance/install; the rebuilt RHVoice bundle is published in the
+  `plugin-catalog` release.
+
 ## v2.7.2 — 2026-12-23
 
 - **Shell completion.** Adds `voicego completion bash|zsh|fish` and the hidden

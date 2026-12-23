@@ -467,6 +467,72 @@ func TestCancelNoActiveUtterance(t *testing.T) {
 	}
 }
 
+// TestCancelAlreadyCancelledRejected verifies the Cancel contract: a second
+// Cancel for an already-cancelled in-flight utterance returns false, unknown
+// ids return false, and a later utterance is not disturbed.
+func TestCancelAlreadyCancelledRejected(t *testing.T) {
+	e := newTestEngine(t)
+	sb := e.backend.(*stubBackend)
+	sb.mu.Lock()
+	sb.bytesPerSynth = 1 << 20
+	sb.chunks = 200
+	sb.chunkInterval = 5 * time.Millisecond
+	sb.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sink := &fakeSink{gate: make(chan struct{}), firstWrite: make(chan struct{})}
+	done := make(chan error, 1)
+	const id = "u-cancel-twice"
+	go func() {
+		done <- e.Synthesize(ctx, &enginev1.SynthRequest{
+			Text: "long", Voice: "Irina", UtteranceId: id,
+		}, sink)
+	}()
+	select {
+	case <-sink.firstWrite:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first WritePCM never fired — synth never started")
+	}
+
+	if accepted, err := e.Cancel(context.Background(), id); err != nil || !accepted {
+		t.Fatalf("first Cancel(%q) = (%v, %v), want (true, nil)", id, accepted, err)
+	}
+	if accepted, err := e.Cancel(context.Background(), id); err != nil || accepted {
+		t.Fatalf("second Cancel(%q) = (%v, %v), want (false, nil)", id, accepted, err)
+	}
+	if accepted, err := e.Cancel(context.Background(), "unknown-id"); err != nil || accepted {
+		t.Fatalf("Cancel(unknown) = (%v, %v), want (false, nil)", accepted, err)
+	}
+
+	cancel()
+	close(sink.gate)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Synthesize after cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Synthesize did not return after cancel (deadlock?)")
+	}
+
+	// A later utterance must complete normally (not be disturbed by the
+	// repeated Cancel).
+	sb.mu.Lock()
+	sb.bytesPerSynth = 4 * 1024
+	sb.chunks = 4
+	sb.chunkInterval = 0
+	sb.mu.Unlock()
+	next := &fakeSink{}
+	if err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text: "after", Voice: "Irina", UtteranceId: "u-after-cancel",
+	}, next); err != nil {
+		t.Fatalf("subsequent Synthesize: %v", err)
+	}
+	if next.pcmBytes == 0 {
+		t.Error("subsequent utterance produced no PCM")
+	}
+}
+
 // TestSynthesizeBackpressure verifies the consumer does not spin or drop when
 // the Sink blocks: with the Sink gated, Synthesize must not complete; releasing
 // the gate lets it drain fully (no bytes lost).
