@@ -72,6 +72,9 @@ func runMain(ctx context.Context, args []string, opts ctl.Options) int {
 			opts.Version = "dev"
 		}
 	}
+	if len(args) > 0 && args[0] == "__complete" {
+		return runHiddenComplete(ctx, args[1:], opts)
+	}
 	rest, help, err := ctl.ParseGlobalArgs(args, &opts.Global)
 	if err != nil {
 		fmt.Fprintf(opts.Err, "error: %v\n", err)
@@ -88,8 +91,14 @@ func runMain(ctx context.Context, args []string, opts ctl.Options) int {
 	cmd, cmdArgs := rest[0], rest[1:]
 	switch cmd {
 	case "help":
-		if len(cmdArgs) > 0 && cmdArgs[0] == "ctl" {
-			return ctl.Run(ctx, append([]string{"--help"}, cmdArgs[1:]...), opts)
+		if len(cmdArgs) > 0 {
+			switch cmdArgs[0] {
+			case "ctl":
+				return ctl.Run(ctx, append([]string{"--help"}, cmdArgs[1:]...), opts)
+			case "completion":
+				writeCompletionUsage(opts.Out)
+				return 0
+			}
 		}
 		writeMainUsage(opts.Out)
 		return 0
@@ -97,6 +106,8 @@ func runMain(ctx context.Context, args []string, opts ctl.Options) int {
 		return writeVersion(opts)
 	case "ctl":
 		return ctl.Run(ctx, cmdArgs, opts)
+	case "completion":
+		return runCompletion(ctx, cmdArgs, opts)
 	}
 	if h, ok := customCommands[cmd]; ok {
 		return h(ctx, cmdArgs, opts)
@@ -127,10 +138,11 @@ func writeMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: voicego [global-options] <command> [args]
 
 Commands:
-  ctl <command>     Control configuration, status and the running daemon
-  plugin <command>  Install and manage engine plugins
-  version           Print version
-  help              Show this help
+  ctl <command>             Control configuration, status and the running daemon
+  plugin <command>          Install and manage engine plugins
+  completion <shell>        Print a shell completion script (bash, zsh, fish)
+  version                   Print version
+  help                      Show this help
 
 Global options:
   --json            JSON output (where supported)

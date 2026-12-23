@@ -269,10 +269,16 @@ Release packages ship and enable only the core engine `espeak-ng` in
 `configs/release/voicego.toml` (`/etc/voicego/voicego.toml`, or
 `~/.config/voicego/voicego.toml` for a per-user install). Classic espeak,
 RHVoice and piper are **optional out-of-core plugins**: their binaries, configs
-and libraries are not in release artifacts. Install them per user with the
-bundle installers in [Classic espeak (optional)](#classic-espeak-optional),
-[RHVoice (optional)](#rhvoice-optional) and [Piper (optional)](#piper-optional);
-`newfon` is source-only, see [Newfon (optional)](#newfon-optional).
+and libraries are not in release artifacts. Install them for the current user
+from the default signed plugin catalog (`voicego plugin search`,
+`voicego plugin info <name>`, `voicego plugin install <name>`; published
+catalog assets are Linux `amd64` only and need voicego 2.7+) or from a local
+signed bundle. Prerequisites, per-user legacy installers and source bundle
+builders are documented in [Classic espeak (optional)](#classic-espeak-optional),
+[RHVoice (optional)](#rhvoice-optional), [Piper (optional)](#piper-optional)
+and [Newfon (optional)](#newfon-optional); see
+[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) for the catalog workflow,
+trust and key rotation, and the maintainer runbook.
 
 Core engine:
 
@@ -430,12 +436,15 @@ voicego plugin install espeak \
   --trust-key /path/to/voicego-plugin-public-key.json
 ```
 
-Trust comes from a `--trust-key FILE` argument, `VOICEGO_PLUGIN_TRUST_KEYS`
-(JSON or colon-separated key files), or a configured trust ring; there is no
-production signing key in this repository. The CLI embeds an empty project-key
-placeholder unless a release build injects the Ed25519 public key at build
-time (`-ldflags -X`; see `docs/PLUGIN_DISTRIBUTION.md` §2), and an
-unconfigured build rejects the default catalog with exit 2. A custom
+A release build of `voicego` embeds the project catalog public key (key id
+`voicego-catalog-2026`), so `voicego plugin install espeak` from the default
+catalog needs no `--trust-key`; source or otherwise unconfigured builds do, as
+shown above. Trust comes from a `--trust-key FILE` argument,
+`VOICEGO_PLUGIN_TRUST_KEYS` (JSON or colon-separated key files), or a
+configured trust ring; the repository holds no signing key. The CLI embeds an
+empty project-key placeholder unless a release build injects the Ed25519
+public key at build time (`-ldflags -X`; see `docs/PLUGIN_DISTRIBUTION.md` §2),
+and an unconfigured build rejects the default catalog with exit 2. A custom
 `--index URL|PATH` catalog requires explicit trust. `--allow-unsigned` is for
 local tests only:
 it permits an unsigned bundle/catalog after an explicit warning and records
@@ -503,7 +512,10 @@ repository variables (public key only) to embed the default-catalog trust key
 in the `voicego` CLI; never commit or store a private key in repository
 variables.
 Unsigned output is only for local testing (`--allow-unsigned`, or
-`ESPEAK_W6_FLAGS=--allow-unsigned`).
+`ESPEAK_W6_FLAGS=--allow-unsigned`). For the full four-engine catalog
+(`espeak`, `rhvoice`, `piper`, `newfon`) built, signed and published with
+`scripts/build_plugin_catalog.py`, see [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md)
+§8.
 
 #### Legacy source installer (kept)
 
@@ -528,8 +540,11 @@ espeak dev headers/libs are installed (all optional, outside `make gate`).
 
 ### RHVoice (optional)
 
-RHVoice is an optional out-of-core engine, installed for the current user
-from a native plugin bundle built from the source tree (or source snapshot):
+RHVoice is an optional out-of-core engine. Prebuilt bundles are published in
+the default signed plugin catalog (`voicego plugin install rhvoice`; release
+build with embedded trust key, Linux `amd64` only), and the runtime
+prerequisites below still apply and are preflighted. To build a native plugin
+bundle from the source tree (or source snapshot):
 
 ```bash
 # 1. Build a native bundle (Go, C compiler/cgo, readelf,
@@ -580,8 +595,13 @@ home (both optional, outside `make gate`).
 
 ### Piper (optional)
 
-Piper is an optional out-of-core engine. Its VITS models are user-supplied;
-neither the builder nor the installer downloads models or uses the network:
+Piper is an optional out-of-core engine. Prebuilt bundles (with the
+sherpa-onnx/ONNX Runtime shared libraries) are published in the default signed
+plugin catalog (`voicego plugin install piper`; release build with embedded
+trust key, Linux `amd64` only); its preflight requires the user model
+directory below to exist and be non-empty. Its VITS models are user-supplied;
+neither the builder nor the installer downloads models, and catalog install
+downloads only the signed bundle, never models:
 
 ```bash
 # 1. Build a bundle containing the plugin and its sherpa-onnx/ONNX Runtime
@@ -657,11 +677,13 @@ provide `/usr/bin/voicego-plugin`, the plugin docs under
 
 ### Newfon (optional)
 
-`newfon` is an optional out-of-tree Russian (`ru`) engine, **source-only** in
-v2.5.0: release tarballs, `.deb` and Arch packages do not include Newfon
-binaries, the Rulex library, `rulex.db` or its locale. To use it, build a
-native bundle from the source tree (or source snapshot) and install it for
-the current user:
+`newfon` is an optional out-of-tree Russian (`ru`) engine. Core release
+tarballs, `.deb` and Arch packages do not include Newfon binaries, the Rulex
+library, `rulex.db` or its locale, but prebuilt bundles are published in the
+default signed plugin catalog (`voicego plugin install newfon`; release build
+with embedded trust key, Linux `amd64` only). Alternatively, build a native
+bundle from the source tree (or source snapshot) and install it for the
+current user:
 
 ```bash
 # build from pinned upstream sources and install (no root, XDG paths only)

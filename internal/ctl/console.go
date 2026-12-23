@@ -38,7 +38,7 @@ type lineResult struct {
 // cmdConsole runs the interactive console. It requires a TTY on both stdin and
 // stdout; non-TTY invocations fail with exit 2 instead of hanging.
 func (r *runner) cmdConsole(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, false)
+	p, err := r.parseVerb(args, ctlConsoleSpec, nil, false)
 	if err != nil {
 		return err
 	}

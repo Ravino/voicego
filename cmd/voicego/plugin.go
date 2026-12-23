@@ -21,7 +21,43 @@ import (
 
 func init() {
 	registerCommand("plugin", pluginHandler)
+	registerCompletionNode("plugin", pluginCompletionNode)
 }
+
+// Plugin parser flag specs. Completion builds its plugin flag list from these
+// same variables so parser and completion flags cannot drift.
+var (
+	pluginSearchSpec = pluginAddSpec(pluginFlagSpec{
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+	})
+	pluginListSpec = pluginAddSpec(pluginFlagSpec{
+		"installed": false, "available": false, "offline": false,
+		"index": true, "trust-key": true, "allow-unsigned": false,
+	})
+	pluginInfoSpec = pluginAddSpec(pluginFlagSpec{
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+	})
+	pluginInstallSpec = pluginAddSpec(pluginFlagSpec{
+		"file": true, "version": true, "variant": true, "no-check": false,
+		"no-reload": false, "dry-run": false, "yes": false, "force": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"wait": true, "no-wait": false,
+	})
+	pluginUpdateSpec = pluginAddSpec(pluginFlagSpec{
+		"all": false, "check": false, "version": true, "variant": true,
+		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
+		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
+		"wait": true, "no-wait": false,
+	})
+	pluginRemoveSpec = pluginAddSpec(pluginFlagSpec{
+		"purge": false, "force": false, "yes": false, "dry-run": false,
+		"no-reload": false, "wait": true, "no-wait": false,
+	})
+	pluginRollbackSpec = pluginAddSpec(pluginFlagSpec{
+		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
+		"wait": true, "no-wait": false,
+	})
+)
 
 // pluginFlagSpec maps long plugin flags to whether they take a value.
 type pluginFlagSpec map[string]bool
@@ -567,9 +603,7 @@ Exit codes: 0 ok, 1 operational, 2 usage/policy, 3 validation, 4 runtime, 5 conf
 }
 
 func (c *pluginCLI) cmdSearch(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
-	}))
+	p, err := parsePluginArgs(args, pluginSearchSpec)
 	if err != nil {
 		return err
 	}
@@ -621,10 +655,7 @@ func (c *pluginCLI) cmdSearch(args []string) error {
 }
 
 func (c *pluginCLI) cmdList(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"installed": false, "available": false, "offline": false,
-		"index": true, "trust-key": true, "allow-unsigned": false,
-	}))
+	p, err := parsePluginArgs(args, pluginListSpec)
 	if err != nil {
 		return err
 	}
@@ -683,9 +714,7 @@ func (c *pluginCLI) cmdList(args []string) error {
 }
 
 func (c *pluginCLI) cmdInfo(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
-	}))
+	p, err := parsePluginArgs(args, pluginInfoSpec)
 	if err != nil {
 		return err
 	}
@@ -715,12 +744,7 @@ func (c *pluginCLI) cmdInfo(args []string) error {
 }
 
 func (c *pluginCLI) cmdInstall(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"file": true, "version": true, "variant": true, "no-check": false,
-		"no-reload": false, "dry-run": false, "yes": false, "force": false,
-		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
-		"wait": true, "no-wait": false,
-	}))
+	p, err := parsePluginArgs(args, pluginInstallSpec)
 	if err != nil {
 		return err
 	}
@@ -788,12 +812,7 @@ func (c *pluginCLI) cmdInstall(args []string) error {
 }
 
 func (c *pluginCLI) cmdUpdate(args []string) int {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"all": false, "check": false, "version": true, "variant": true,
-		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
-		"offline": false, "index": true, "trust-key": true, "allow-unsigned": false,
-		"wait": true, "no-wait": false,
-	}))
+	p, err := parsePluginArgs(args, pluginUpdateSpec)
 	if err != nil {
 		return c.reportError(err)
 	}
@@ -898,10 +917,7 @@ func pluginMgrPaths(m *pluginmgr.Manager) (configedit.Paths, error) {
 }
 
 func (c *pluginCLI) cmdRemove(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"purge": false, "force": false, "yes": false, "dry-run": false,
-		"no-reload": false, "wait": true, "no-wait": false,
-	}))
+	p, err := parsePluginArgs(args, pluginRemoveSpec)
 	if err != nil {
 		return err
 	}
@@ -944,10 +960,7 @@ func (c *pluginCLI) cmdRemove(args []string) error {
 }
 
 func (c *pluginCLI) cmdRollback(args []string) error {
-	p, err := parsePluginArgs(args, pluginAddSpec(pluginFlagSpec{
-		"no-check": false, "no-reload": false, "dry-run": false, "yes": false,
-		"wait": true, "no-wait": false,
-	}))
+	p, err := parsePluginArgs(args, pluginRollbackSpec)
 	if err != nil {
 		return err
 	}

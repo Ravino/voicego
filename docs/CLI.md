@@ -18,10 +18,11 @@ model and [`DEPLOYMENT.md`](DEPLOYMENT.md) for service setup.
 voicego [global-options] <command> [args]
 
 Commands:
-  ctl <command>     Control configuration, status and the running daemon
-  plugin <command>  Install and manage engine plugins
-  version           Print version
-  help              Show this help
+  ctl <command>       Control configuration, status and the running daemon
+  plugin <command>    Install and manage engine plugins
+  completion <shell>  Print shell completion script (bash, zsh or fish)
+  version             Print version
+  help                Show this help
 ```
 
 `voicego help ctl` is equivalent to `voicego ctl --help`.
@@ -58,6 +59,39 @@ a nonzero exit code. A busy mutation lock is exit 5; a reload rejected by
 validation is exit 3. A default-catalog request with no embedded or explicit
 trust key is a policy refusal (exit 2); invalid signatures and catalog
 validation failures are exit 3.
+
+### Shell completion
+
+`voicego completion bash|zsh|fish` prints the embedded completion script to
+stdout with no banner or diagnostics (exit 2 on an unknown shell or bad
+arguments). Load it for the current shell:
+
+```sh
+source <(voicego completion bash)       # bash
+source <(voicego completion zsh)        # zsh
+voicego completion fish | source       # fish
+```
+
+To install persistently, write the script to a completion directory and
+source it from the shell startup file:
+
+```sh
+# bash: ~/.local/share/bash-completion/completions/voicego
+voicego completion bash > ~/.local/share/bash-completion/completions/voicego
+# zsh: ~/.zfunc/_voicego (with ~/.zfunc on fpath and compinit loaded)
+voicego completion zsh > ~/.zfunc/_voicego
+# fish: ~/.config/fish/completions/voicego.fish
+voicego completion fish > ~/.config/fish/completions/voicego.fish
+```
+
+Completion is local and read-only: it suggests static grammar plus dynamic
+selectors, engines, voices, endpoints and installed plugin names from the
+resolved config, drop-ins and plugin ledger. It never contacts the daemon,
+network, or runs external engine commands. Dynamic suggestions follow the
+same config resolution as `ctl` (explicit `--config`/`VOICEGO_CONFIG`,
+runtime, user, system); when config cannot be read, static grammar still
+completes. File arguments fall back to shell filename completion. The hidden
+`__complete` subcommand is an internal protocol used only by the scripts.
 
 ### Config target resolution (`ctl`)
 

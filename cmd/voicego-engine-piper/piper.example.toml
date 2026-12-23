@@ -56,7 +56,12 @@
 # The voice name advertised by ListVoices is the .onnx STEM (e.g.
 # "en_US-amy-low" — NOT the bundle directory name). Re-fetch a voice from the
 # sherpa-onnx releases page (tts-models tag, vits-piper-* assets).
-models_path = "/tmp/sherpapiper"
+#
+# Empty probes ~/.local/share/voicego/models first, then the legacy
+# /tmp/sherpapiper and system directories (/usr/share/voicego/piper-models,
+# /usr/local/share/voicego/piper-models). `~` is not expanded here, so leave
+# empty instead of writing a tilde path.
+models_path = ""
 
 # Voice loaded when a SPEAK request carries no voice. Must be one of the
 # .onnx stems found under models_path. Empty leaves the plugin to pick the

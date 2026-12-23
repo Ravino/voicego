@@ -335,10 +335,13 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 
 ---
 
-## 5. `newfon` — optional out-of-tree Russian engine (source-only in v2.5.0)
+## 5. `newfon` — optional out-of-tree Russian engine
 
-- **Binary:** `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon` (per-user
-  installer; no Newfon binary ships in release artifacts in v2.5.0)
+- **Binary:** installed per user from the signed plugin catalog
+  (`voicego plugin install newfon`, Linux `amd64` only) under
+  `$XDG_DATA_HOME/voicego/plugins/newfon/<version>/`, or by the source
+  installer at `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon`; core
+  release artifacts do not include Newfon binaries
 - **Build tags:** default build is a pure-Go synthetic stub
   (`!linux || !newfon || !cgo`); native backend is `linux && newfon && cgo`,
   built from pinned upstream sources by `build.py`
@@ -365,9 +368,10 @@ been benchmarked yet, so no tier comparison number is claimed here.
 
 ### Tier positioning — optional Russian engine, opt-in
 
-Opt-in engine for Russian (`ru`) speech. v2.5.0 is **source-only**: build a
-native bundle with `build.py` or the installer, or use the default stub for
-contract/CI checks only — the stub reports
+Opt-in engine for Russian (`ru`) speech. Prebuilt Linux `amd64` bundles are
+published in the default signed plugin catalog (`voicego plugin install
+newfon`); alternatively build a native bundle with `build.py` or the installer,
+or use the default stub for contract/CI checks only — the stub reports
 `Newfon_core stub (synthetic tone; not for production speech)` and is not
 speech. A native build requires Linux, cgo, the pinned Newfon core/Rulex/LMDB
 sources and the `ru_RU.KOI8-R` locale (system or bundled). The per-user
@@ -424,7 +428,7 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 | `rhvoice` (optional out-of-core) | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
 | `piper` (optional out-of-core) | Quality (§13 carve-out) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
 | `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
-| `newfon` (optional, source-only) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
+| `newfon` (optional out-of-core) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 
 (All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run
 `TestReal_FirstChunkTiming_PerRun` logs on the owner's Debian 13 / i7-1355U,

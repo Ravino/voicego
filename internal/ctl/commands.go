@@ -222,6 +222,79 @@ func (r *runner) reportError(err error) int {
 	return exitCodeOf(err)
 }
 
+// Flag specs for each ctl parser. The handlers pass these variables to
+// parseVerb; shell completion builds its flag presentation from the same
+// variables so parser and completion flags cannot drift.
+var (
+	ctlDispatchSpec = flagSpec{}
+	ctlConsoleSpec  = flagSpec{}
+	ctlShowSpec     = flagSpec{"live": false, "section": true}
+	ctlGetSpec      = flagSpec{}
+	ctlSetSpec      = flagSpec{
+		"deep":          false,
+		"reload":        false,
+		"wait":          true,
+		"dry-run":       false,
+		"create":        false,
+		"allow-new-key": false,
+	}
+	ctlUnsetSpec = flagSpec{
+		"deep":    false,
+		"reload":  false,
+		"wait":    true,
+		"dry-run": false,
+	}
+	ctlValidateSpec   = flagSpec{"deep": false}
+	ctlDiffSpec       = flagSpec{}
+	ctlEditSpec       = flagSpec{"yes": false}
+	ctlEngineListSpec = flagSpec{}
+	ctlEngineAddSpec  = flagSpec{
+		"load":          true,
+		"validate":      true,
+		"config":        true,
+		"output-module": true,
+		"enabled":       false,
+	}
+	ctlEngineToggleSpec = flagSpec{"yes": false}
+	ctlEngineRemoveSpec = flagSpec{"yes": false}
+	ctlEndpointListSpec = flagSpec{}
+	ctlEndpointShowSpec = flagSpec{}
+	ctlEndpointSetSpec  = flagSpec{
+		"deep":          false,
+		"reload":        false,
+		"wait":          true,
+		"dry-run":       false,
+		"create":        false,
+		"allow-new-key": false,
+	}
+	ctlEndpointAddSpec = flagSpec{
+		"kind":  true,
+		"path":  true,
+		"force": false,
+		"yes":   false,
+	}
+	ctlEndpointRemoveSpec = flagSpec{
+		"delete-file":   false,
+		"force-default": true,
+		"yes":           false,
+	}
+	ctlVoicesSpec  = flagSpec{}
+	ctlStatusSpec  = flagSpec{"require-live": false}
+	ctlReloadSpec  = flagSpec{"wait": true, "no-wait": false}
+	ctlBackupsSpec = flagSpec{}
+	ctlRevertSpec  = flagSpec{
+		"force":   false,
+		"dry-run": false,
+		"yes":     false,
+	}
+)
+
+// showSections lists the accepted ctl show sections and --section values.
+var showSections = []string{
+	"all", "server", "ssip", "mtls", "transports", "defaults", "engines",
+	"endpoints", "include", "runtime", "live", "voices", "status",
+}
+
 func (r *runner) dispatch(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return r.cmdConsole(ctx, nil)
@@ -234,7 +307,7 @@ func (r *runner) dispatch(ctx context.Context, args []string) error {
 		return nil
 	}
 	if strings.HasPrefix(verb, "-") {
-		p, err := r.parseVerb(args, flagSpec{}, nil, true)
+		p, err := r.parseVerb(args, ctlDispatchSpec, nil, true)
 		if err != nil {
 			return err
 		}
@@ -284,6 +357,15 @@ func (r *runner) dispatch(ctx context.Context, args []string) error {
 	default:
 		return usagef("unknown command %q (run 'voicego ctl help')", verb)
 	}
+}
+
+func showSectionValid(section string) bool {
+	for _, s := range showSections {
+		if s == section {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *runner) writeCtlUsage() {
@@ -380,7 +462,7 @@ func parseWaitFlag(raw string) (time.Duration, error) {
 // ---------------------------------------------------------------- show/get
 
 func (r *runner) cmdShow(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"live": false, "section": true}, nil, true)
+	p, err := r.parseVerb(args, ctlShowSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -407,11 +489,8 @@ func (r *runner) cmdShow(ctx context.Context, args []string) error {
 		section = "live"
 	}
 	// Validate section before querying anything.
-	switch section {
-	case "", "all", "server", "ssip", "mtls", "transports", "defaults", "engines",
-		"endpoints", "include", "runtime", "live", "voices", "status":
-	default:
-		return usagef("unknown show section %q (valid: all, server, ssip, mtls, transports, defaults, engines, endpoints, include, runtime, live, voices, status)", section)
+	if section != "" && !showSectionValid(section) {
+		return usagef("unknown show section %q (valid: %s)", section, strings.Join(showSections, ", "))
 	}
 
 	v, loaded, err := r.loadView(ctx, nil)
@@ -484,7 +563,7 @@ func selectorFirstSegment(raw string) (string, error) {
 }
 
 func (r *runner) cmdGet(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlGetSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -554,14 +633,7 @@ type MutationResult struct {
 }
 
 func (r *runner) cmdSet(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"deep":          false,
-		"reload":        false,
-		"wait":          true,
-		"dry-run":       false,
-		"create":        false,
-		"allow-new-key": false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlSetSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -597,12 +669,7 @@ func (r *runner) cmdSet(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdUnset(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"deep":    false,
-		"reload":  false,
-		"wait":    true,
-		"dry-run": false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlUnsetSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -789,7 +856,7 @@ type ValidateReport struct {
 }
 
 func (r *runner) cmdValidate(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"deep": false}, nil, true)
+	p, err := r.parseVerb(args, ctlValidateSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -865,7 +932,7 @@ type DiffReport struct {
 }
 
 func (r *runner) cmdDiff(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlDiffSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -962,7 +1029,7 @@ func (r *runner) cmdDiff(ctx context.Context, args []string) error {
 // ---------------------------------------------------------------- edit
 
 func (r *runner) cmdEdit(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"yes": false}, nil, true)
+	p, err := r.parseVerb(args, ctlEditSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1346,7 +1413,7 @@ type EngineListReport struct {
 }
 
 func (r *runner) cmdEngineList(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlEngineListSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1408,13 +1475,7 @@ func (r *runner) cmdEngineList(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdEngineAdd(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"load":          true,
-		"validate":      true,
-		"config":        true,
-		"output-module": true,
-		"enabled":       false,
-	}, map[string]string{"output_module": "output-module"}, false)
+	p, err := r.parseVerb(args, ctlEngineAddSpec, map[string]string{"output_module": "output-module"}, false)
 	if err != nil {
 		return err
 	}
@@ -1462,7 +1523,7 @@ func (r *runner) cmdEngineAdd(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdEngineToggle(ctx context.Context, action string, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"yes": false}, nil, true)
+	p, err := r.parseVerb(args, ctlEngineToggleSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1501,7 +1562,7 @@ func (r *runner) cmdEngineToggle(ctx context.Context, action string, args []stri
 }
 
 func (r *runner) cmdEngineRemove(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"yes": false}, nil, true)
+	p, err := r.parseVerb(args, ctlEngineRemoveSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1572,7 +1633,7 @@ type EndpointListReport struct {
 }
 
 func (r *runner) cmdEndpointList(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlEndpointListSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1644,7 +1705,7 @@ type EndpointShowReport struct {
 }
 
 func (r *runner) cmdEndpointShow(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlEndpointShowSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1701,14 +1762,7 @@ func (r *runner) cmdEndpointShow(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdEndpointSet(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"deep":          false,
-		"reload":        false,
-		"wait":          true,
-		"dry-run":       false,
-		"create":        false,
-		"allow-new-key": false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlEndpointSetSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1747,12 +1801,7 @@ func (r *runner) cmdEndpointSet(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdEndpointAdd(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"kind":  true,
-		"path":  true,
-		"force": false,
-		"yes":   false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlEndpointAddSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1791,11 +1840,7 @@ func (r *runner) cmdEndpointAdd(ctx context.Context, args []string) error {
 }
 
 func (r *runner) cmdEndpointRemove(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"delete-file":   false,
-		"force-default": true,
-		"yes":           false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlEndpointRemoveSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1839,7 +1884,7 @@ func (r *runner) cmdEndpointRemove(ctx context.Context, args []string) error {
 // ---------------------------------------------------------------- voices
 
 func (r *runner) cmdVoices(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlVoicesSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1908,7 +1953,7 @@ func (r *runner) cmdVoices(ctx context.Context, args []string) error {
 // ---------------------------------------------------------------- status
 
 func (r *runner) cmdStatus(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"require-live": false}, nil, true)
+	p, err := r.parseVerb(args, ctlStatusSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -1956,7 +2001,7 @@ func (r *runner) cmdStatus(ctx context.Context, args []string) error {
 // ---------------------------------------------------------------- reload
 
 func (r *runner) cmdReload(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{"wait": true, "no-wait": false}, nil, true)
+	p, err := r.parseVerb(args, ctlReloadSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -2048,7 +2093,7 @@ type BackupsReport struct {
 }
 
 func (r *runner) cmdBackups(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{}, nil, true)
+	p, err := r.parseVerb(args, ctlBackupsSpec, nil, true)
 	if err != nil {
 		return err
 	}
@@ -2114,11 +2159,7 @@ type RevertResult struct {
 }
 
 func (r *runner) cmdRevert(ctx context.Context, args []string) error {
-	p, err := r.parseVerb(args, flagSpec{
-		"force":   false,
-		"dry-run": false,
-		"yes":     false,
-	}, nil, true)
+	p, err := r.parseVerb(args, ctlRevertSpec, nil, true)
 	if err != nil {
 		return err
 	}

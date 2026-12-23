@@ -1,7 +1,9 @@
 # Engine Plugin Distribution (v2.7)
 
-Operator and publisher reference for engine plugin bundles, the signed plugin
-catalog, safe installation, and rollback. It complements
+User, operator and publisher guide for the published plugin catalog, engine
+plugin bundles, safe installation, trust, and rollback. Section 0 covers using
+the default catalog; sections 1–7 are the format and trust reference; section
+8 is the maintainer build, sign and publish runbook. It complements
 [`CLI.md`](CLI.md) for command syntax, [`PLUGIN_DEV.md`](PLUGIN_DEV.md) for
 building an engine, and [`CONFIG.md`](CONFIG.md) for the configuration model.
 
@@ -9,6 +11,134 @@ building an engine, and [`CONFIG.md`](CONFIG.md) for the configuration model.
 (`voicego ctl ...`, `voicego plugin ...`), and `voicego-plugin` authors and
 conformance-checks engine binaries. The `voicego` CLI is pure Go
 (`CGO_ENABLED=0`) and never links a TTS library.
+
+---
+
+## 0. Using the published plugin catalog
+
+The default signed catalog is a static file at the fixed GitHub release tag
+`plugin-catalog`:
+
+```
+https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index.json
+```
+
+Its detached Ed25519 signature is `plugin-index.json.sig` beside it, signed
+with key id `voicego-catalog-2026`. Release builds of the `voicego` CLI embed
+the project public key, so no trust flag is needed. The published assets are
+Linux `amd64` only and require voicego 2.7.0 or newer; there are no Windows or
+macOS bundles.
+
+### 0.1 Finding and installing plugins
+
+```sh
+voicego plugin search rhvoice      # search the catalog by name/tag
+voicego plugin info rhvoice        # version, state, requirements, config schema, voices
+voicego plugin info piper --json
+voicego plugin list --installed
+voicego plugin install rhvoice
+voicego plugin install piper@1.0.0 # pin a version
+voicego plugin install --dry-run espeak
+```
+
+As of the initial publication the catalog lists four engines (run
+`voicego plugin search` for current versions):
+
+| Engine | Version | Runtime requirements |
+|---|---|---|
+| `espeak` (classic) | 1.0.0 | system `libespeak.so.1` (`libespeak1` + `espeak-data` on Debian/Ubuntu; `espeak` on Arch/Fedora) |
+| `rhvoice` | 1.0.0 | system `libRHVoice.so.5` (`librhvoice5`) and voice data under `/usr/share/RHVoice` (for example `rhvoice-russian`, `rhvoice-english`) |
+| `piper` | 1.0.0 | bundled sherpa-onnx/ONNX Runtime libraries; a user-supplied VITS model directory that exists and is non-empty (default `~/.local/share/voicego/models`) |
+| `newfon` | 0.3.0 | none beyond a shared libc; the Rulex library, `rulex.db` and locale are bundled; four Russian voices |
+
+Piper models are never downloaded by the CLI or installer; download a VITS
+model from the sherpa-onnx `tts-models` release (or convert your own) and
+point `models_path` in `~/.config/voicego/engines/piper.toml` at it. RHVoice
+libraries and voice data remain system packages and are preflighted; the
+catalog metadata includes the distro package hints shown by `info`.
+
+`voicego plugin install <name>` verifies the catalog and bundle signatures,
+archive safety, file hashes/modes and runtime requirements (preflight), then
+installs an immutable version directory under
+`$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/`, updates the activation
+symlink and ledger under `$XDG_STATE_HOME/voicego/plugins/`, seeds
+`$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` without overwriting an
+existing file, writes the managed drop-in
+`$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml`, and reloads a matching
+verified daemon unless `--no-reload` is given. A failed install changes
+nothing; `--yes`/`--wait`/`--no-wait` control prompts and reload waiting.
+Installing as root is refused (exit 2).
+
+Manage installed plugins with:
+
+```sh
+voicego plugin update --all --check   # check for newer catalog versions
+voicego plugin update rhvoice
+voicego plugin rollback rhvoice       # return to the previous activated version
+voicego plugin remove rhvoice         # --purge also deletes the seeded engine config
+```
+
+There is no separate `voicego plugin check` command: upgrade checks use
+`voicego plugin update --check`, and plugin authors use the developer CLI
+`voicego-plugin check` for bundle conformance. Exit codes are `0` ok, `1`
+operational/I/O, `2` usage/policy (including a missing trust key or root
+invocation), `3` signature/validation failure, `4` runtime preflight,
+conformance or reload failure, and `5` conflict.
+
+### 0.2 Verification, trust and key rotation
+
+The catalog signature is checked against a trust key ring before any entry is
+shown or installed. Trust keys are resolved in this order: an explicit trust
+key file or trust-key environment variable (which replaces any embedded key),
+then the key embedded in the CLI for the default catalog. `--allow-unsigned`
+skips signature checks for local tests only and records such installs as
+unsigned.
+
+A trust-key file is a JSON regular file (at most 1 MiB; mode 0600 recommended)
+holding one key, an array of keys, or `{"keys": [...]}`; each key has `key_id`
+and `public_key` (PEM, hex, base64, or `ed25519:`-prefixed base64):
+
+```json
+{"key_id": "voicego-catalog-2026", "public_key": "<base64 ed25519 public key>"}
+```
+
+Explicit trust comes from `--trust-key FILE`, `VOICEGO_PLUGIN_TRUST_KEYS`
+(JSON or colon-separated key files), or `VOICEGO_PLUGIN_INDEX_KEY`. Source
+builds and builds made without the release linker variables embed a
+placeholder (`voicego-project-placeholder`) and an empty key, so the default
+catalog fails with exit 2 until explicit trust is supplied. A custom catalog
+source always requires an explicit key; the embedded project key is never used
+for custom sources.
+
+Signatures carry a `key_id`; there is no expiry field or automatic rollover
+(see §2 for the full trust model). Rotation is manual: generate a new
+Ed25519 key pair with a new key id, ship a CLI build that embeds the new key
+or distribute a trust file containing both keys, sign and publish the catalog
+with the new key, then retire the old key. See §8.5 for the rotation
+sequence.
+
+### 0.3 Offline and custom catalogs
+
+The default catalog is cached (with its verified signature) under
+`$XDG_CACHE_HOME/voicego/catalog/` and downloaded bundles under
+`$XDG_CACHE_HOME/voicego/downloads/<sha256>`. `--offline` uses only the
+verified cached catalog and already-downloaded cached assets; it fails if a
+requested asset is not cached.
+
+Use a custom source with an explicit trust key:
+
+```sh
+voicego plugin search --index https://example.org/plugin-index.json \
+  --trust-key ~/.config/voicego/trust-keys.json
+voicego plugin install espeak --index ./build/catalog/plugin-index.json \
+  --trust-key ~/.config/voicego/trust-keys.json
+```
+
+`--index URL|PATH` and `VOICEGO_PLUGIN_INDEX` override the default catalog.
+Remote catalogs must be HTTPS (TLS 1.3 minimum; plain HTTP only for loopback
+tests) and never redirect from HTTPS to HTTP; `file://` is accepted for local
+indexes. A local `--index PATH` cannot be combined with `--offline`. Global
+`--json`, `--quiet` and `--config` flags are listed in [`CLI.md`](CLI.md).
 
 ---
 
@@ -442,29 +572,67 @@ verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
 
 ---
 
-## 8. Building and publishing the classic espeak bundle
+## 8. Building, signing and publishing the plugin catalog
 
-The classic `espeak` engine is no longer in the core release; the core ships
-`espeak-ng`. Classic espeak is distributed as a signed schema-1 plugin bundle
-built by the wrapper around the legacy builder:
+The published catalog contains the classic `espeak` bundle and the native
+RHVoice, piper and newfon bundles. Maintainer work happens in four stages:
+signing-key custody (§8.1), fresh bundle builds (§8.2), catalog build/sign and
+publication (§8.3), and embedding the public trust key in the core release
+(§8.4). No CI job signs or publishes the catalog; publication is a manual
+owner/release step.
+
+### 8.1 Signing key custody and format
+
+The catalog signing private key lives outside the repository and release
+artifacts, for example at
+`~/.config/voicego/signing/plugin-catalog-ed25519.pem` with mode `0600`. It
+must be an unencrypted PKCS#8 PEM Ed25519 key:
 
 ```sh
-# Build a signed release bundle and catalog fragment (key outside the repo)
-make espeak-plugin-bundle \
-  ESPEAK_SIGNING_KEY=/secure/path/espeak-signing.pem \
-  ESPEAK_KEY_ID=voicego-project \
-  ESPEAK_CATALOG_OUT=build/espeak-plugin-bundles/catalog-entry.json
+# Generate once (outside the repository)
+openssl genpkey -algorithm ed25519 \
+  -out ~/.config/voicego/signing/plugin-catalog-ed25519.pem
+chmod 600 ~/.config/voicego/signing/plugin-catalog-ed25519.pem
 
+# Derive the base64 public key for trust files and build variables
+openssl pkey -in ~/.config/voicego/signing/plugin-catalog-ed25519.pem \
+  -pubout -outform DER | tail -c 32 | base64 -w0
+```
+
+`scripts/plugin_catalog_common.py` and
+`scripts/build_espeak_plugin_bundle.py` sign with the `cryptography` module if
+available and otherwise fall back to the OpenSSL 3 CLI; both read the same
+PKCS#8 PEM key and print the matching `publisher_key: <base64>` value. The
+default key id is `voicego-catalog-2026` (`--key-id`). Never commit the private
+key or include it in release artifacts; GitHub repository variables carry only
+the public key (§8.4). Unsigned builds are for local tests only.
+
+### 8.2 Building fresh native engine bundles
+
+Build each bundle from the current source tree before building the catalog.
+The existing per-engine builders and legacy installers remain available:
+
+```sh
+# Classic espeak bundle + catalog fragment (wrapper around the legacy builder)
+make espeak-plugin-bundle \
+  ESPEAK_SIGNING_KEY="$HOME/.config/voicego/signing/plugin-catalog-ed25519.pem" \
+  ESPEAK_KEY_ID=voicego-catalog-2026 \
+  ESPEAK_PLUGIN_OUT=build/espeak-plugin-bundles \
+  ESPEAK_W6_FLAGS=--force
 # Local unsigned test bundle only (never for release)
 ESPEAK_W6_FLAGS=--allow-unsigned make espeak-plugin-bundle
+
+make rhvoice-bundle RHVOICE_FLAGS=--force   # -> build/rhvoice-bundle
+make piper-bundle PIPER_FLAGS=--force       # -> build/piper-bundle
+make newfon-bundle                          # -> build/newfon-bundle
 ```
 
 `scripts/build_espeak_plugin_bundle.py` accepts `--input-dir`, `--out-dir`
 (default `build/plugin-bundles`), `--signing-key`, `--key-id`, `--go`,
 `--espeak-root`, `--include-dir`, `--lib-dir`, `--license`, `--url-base`,
-`--catalog-out`, and `--allow-unsigned`. It runs the legacy
-`cmd/voicego-engine-espeak/build_bundle.py` into a scratch directory, checks the
-legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
+`--catalog-out`, `--allow-unsigned`, and `--force`. It runs the legacy
+`cmd/voicego-engine-espeak/build_bundle.py` into a scratch directory, checks
+the legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
 `espeak.example.toml` (`0644`), and a classic `*-LICENSE.txt`, then emits:
 
 - `espeak-<version>-linux-<arch>.tar.gz` with a flat schema-1 `plugin.json`,
@@ -474,20 +642,7 @@ legacy manifest/files, requires `voicego-engine-espeak` (`0755`),
 - optionally `plugin.json.sig` (ed25519, PKCS#8 PEM private key) and a catalog
   fragment plus `plugin-index.json.sig` under `--catalog-out`.
 
-The signing private key is external to the repository. No CI job is configured
-to sign or publish the catalog; publication of the catalog index and assets to
-the `plugin-catalog` GitHub release is a manual owner/release step. The release
-workflow reads only the optional public-key repository variables
-`VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64` to embed the
-default-catalog trust key in the `voicego` CLI; never commit a private key,
-place one in repository variables, or include one in release artifacts.
-Unsigned bundles are for local tests only.
-
-### 8.1 Publishing other engine bundles
-
-The out-of-core RHVoice, piper, and newfon plugins keep their own source bundle
-builders and per-user legacy installers, and can be published as schema-1
-bundles using the same conventions:
+The other builders keep these conventions:
 
 - **RHVoice**: `make rhvoice-bundle` (or `cmd/voicego-engine-rhvoice/build_bundle.py`
   through `install-linux.sh --build-only`); the installer
@@ -497,25 +652,149 @@ bundles using the same conventions:
   the user `voicego.toml`, backs up under `$XDG_STATE_HOME/voicego/backups/`,
   rolls back on failure, and validates with `voicego-plugin check` and
   `voicegod -lint`. RHVoice libraries and voice data remain system/user
-  supplied and are preflighted.
+  supplied and are preflighted; the catalog manifest records
+  `libRHVoice.so.5` and `/usr/share/RHVoice`.
 - **piper**: `make piper-bundle` / `cmd/voicego-engine-piper/build_bundle.py`;
-  its installer bundles sherpa-onnx/onnxruntime shared libraries under
-  `$XDG_DATA_HOME/voicego/plugins/lib` and writes a config using user-supplied
-  VITS models (default `$XDG_DATA_HOME/voicego/models`). Models are never
-  downloaded.
-- **newfon**: `cmd/voicego-engine-newfon/build.py` (`--bundle`) and
-  `install-linux.sh`, with data under `$XDG_DATA_HOME/voicego/newfon`; bundle
-  mode performs no network access.
+  the bundle carries `libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so` and
+  `libonnxruntime.so` and writes a config using user-supplied VITS models
+  (default `~/.local/share/voicego/models`); models are never downloaded and
+  preflight requires the model directory to exist and be non-empty.
+- **newfon**: `make newfon-bundle` (`cmd/voicego-engine-newfon/build.py --out
+  build/newfon-bundle`, requiring network and the native toolchain; output must
+  be absent/empty) and `install-linux.sh`, with data under
+  `$XDG_DATA_HOME/voicego/newfon`. The bundle carries
+  `librulexdb-newfon.so.2`, `rulex.db` and the `ru_RU.KOI8-R` locale and
+  enumerates four Russian voices; bundle mode performs no network access.
 - **classic espeak**: prefer the signed schema-1 bundle and
   `voicego plugin install --file` (or the catalog). The legacy
   `cmd/voicego-engine-espeak/install-linux.sh` remains for compatibility and
   is not the v2.7 managed-plugin path.
 
-For catalog publishing, publish each `.tar.gz` at the asset URL recorded in
-`plugin-index.json`, include its exact SHA-256 and size, sign the catalog with
-the project/publisher key, and keep older assets for pinned versions. Installers
-must not start, stop, or reload services or play audio; users reload explicitly
-with `voicego ctl reload`.
+Each catalog archive is `<engine>-<version>-linux-<arch>.tar.gz` and is flat
+at the archive root: `plugin.json`, optional `plugin.json.sig`, the engine
+binary and supporting libraries/data files all sit at the top level, with no
+wrapper directory. Installers must not start, stop, or reload services or play
+audio; users reload explicitly with `voicego ctl reload`.
+
+### 8.3 Building, signing and publishing the full catalog
+
+`scripts/build_plugin_catalog.py` packages legacy engine directories (or a
+prebuilt classic-espeak archive) into deterministic USTAR `.tar.gz` bundles
+plus `.sha256` sidecars, generates `plugin-index.json`, and signs the index
+and each unsigned inner manifest with the external key. Its defaults match the
+published catalog: `--engines rhvoice,piper,newfon` (classic `espeak` is added
+automatically when `--espeak-bundle` or `--espeak-legacy-dir` is given),
+`--out-dir build/catalog`, `--key-id voicego-catalog-2026`, `--url-base
+https://github.com/Ravino/voicego/releases/download/plugin-catalog/`, and
+`--release-repo Ravino/voicego`. Asset URLs are written to the catalog; no
+GitHub API is used to build it. Run from the repository root with the fresh
+bundles from §8.2:
+
+```sh
+python3 scripts/build_plugin_catalog.py \
+  --engines rhvoice,piper,newfon,espeak \
+  --bundle rhvoice=build/rhvoice-bundle \
+  --bundle piper=build/piper-bundle \
+  --bundle newfon=build/newfon-bundle \
+  --espeak-bundle build/espeak-plugin-bundles/espeak-1.0.0-linux-amd64.tar.gz \
+  --signing-key ~/.config/voicego/signing/plugin-catalog-ed25519.pem \
+  --key-id voicego-catalog-2026 \
+  --out-dir build/catalog \
+  --force
+```
+
+Other flags:
+
+- `--bundle ENGINE=DIR` overrides a legacy bundle directory (repeatable for
+  `rhvoice`, `piper`, `newfon`); `--espeak-legacy-dir DIR` converts a legacy
+  classic-espeak directory through `scripts/build_espeak_plugin_bundle.py`.
+  A prebuilt unsigned espeak archive is signed into a staged archive when
+  `--signing-key` is given.
+- `--arch` defaults to the host architecture (published assets are
+  `linux/amd64`); `--revision` overrides the manifest source revision.
+- `--generated-at` records a timestamp in the index; it is omitted by default
+  so identical inputs produce byte-identical catalogs.
+- `--force` overwrites existing outputs and removes a stale unsigned index
+  signature. `--allow-unsigned` is a local dry run: it omits `publisher_key`,
+  `plugin.json.sig` and `plugin-index.json.sig`, and cannot be combined with
+  `--publish`.
+- `--publish` creates or updates the release tag `plugin-catalog` in
+  `--release-repo` (default `Ravino/voicego`) via the GitHub CLI (`gh` must be
+  on `PATH`) and uploads the archives, `.sha256` sidecars, `plugin-index.json`
+  and `plugin-index.json.sig` with `gh release upload --clobber`. The release
+  is created with `--latest=false` and title `voicego plugin catalog`, so it
+  never becomes the "latest" release. Publishing is opt-in and refused for
+  unsigned builds.
+
+Before publishing, verify the generated catalog with a built `voicego` CLI and
+a public trust-key file (for a local `--index PATH`, do not pass `--offline`):
+
+```sh
+cat > build/catalog/trust.json <<'EOF'
+{"key_id": "voicego-catalog-2026", "public_key": "<base64 publisher_key printed by the build>"}
+EOF
+voicego plugin search --index build/catalog/plugin-index.json \
+  --trust-key build/catalog/trust.json --json
+voicego plugin info rhvoice \
+  --index build/catalog/plugin-index.json \
+  --trust-key build/catalog/trust.json
+```
+
+Then publish by adding `--publish` to the build command (or publish the same
+outputs manually to the `plugin-catalog` release). Re-runs replace assets on
+the fixed tag idempotently; keep older versioned archives on the release so
+pinned installs (`voicego plugin install <name>@<version>`) keep working.
+
+### 8.4 Embedding the catalog trust key in the core release
+
+The `voicego` CLI embeds one project catalog trust key from two Makefile
+variables (defaults: `PLUGIN_TRUST_KEY_ID ?= voicego-project-placeholder` and
+`PLUGIN_TRUST_KEY_B64 ?=`), injected with `-ldflags -X
+voicego/internal/pluginmgr.EmbeddedKeyID=...` and
+`voicego/internal/pluginmgr.EmbeddedPublicKeyB64=...`:
+
+```sh
+make voicego-cli \
+  PLUGIN_TRUST_KEY_ID=voicego-catalog-2026 \
+  PLUGIN_TRUST_KEY_B64='<base64 ed25519 public key>'
+make install-voicego-cli
+```
+
+`scripts/build_release.sh` (invoked by `make release`) reads the same variable
+names from the environment, rejects whitespace (exit 2), and injects them into
+the `voicego` CLI build. The release workflow
+(`.github/workflows/release.yml`) forwards the optional GitHub repository
+variables `VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64` to
+that step; set them to `voicego-catalog-2026` and the public key. Only the
+public key belongs in repository variables.
+
+Changing the Makefile variables or repository variables does not alter
+already-published artifacts: rebuild the core release (run the release
+workflow, or locally
+`PLUGIN_TRUST_KEY_ID=voicego-catalog-2026 PLUGIN_TRUST_KEY_B64='...' make release`)
+so the shipped `voicego` CLI embeds the key. `voicegod` and engine plugins do
+not embed it. To check an installed build, run `voicego plugin search` against
+the default catalog with no `--trust-key`; a build with no embedded key exits 2
+with `no project trust key is embedded in this build`.
+
+### 8.5 Key rotation
+
+Signatures carry one `key_id` and no expiry; the release CLI embeds one
+project key. To rotate the catalog signing key:
+
+1. Generate a new Ed25519 key pair outside the repository and choose a new
+   key id (pass it as `--key-id`; `voicego-catalog-2026` is only the default).
+2. Make clients trust the new key: ship a new core release whose CLI embeds
+   it (§8.4), or distribute a trust-key JSON listing both the old and new keys
+   (an array or `{"keys": [...]}`), optionally via
+   `VOICEGO_PLUGIN_TRUST_KEYS`.
+3. Sign and publish the catalog and assets under the new key id (§8.3).
+4. Once no published catalog needs the old key, remove it from trust files and
+   repository variables; keep older versioned assets for pinned installs.
+
+If the catalog is signed with a key id a client does not trust, verification
+fails with exit 3. Retaining the previous key in trust files during the
+transition lets clients verify both catalog generations.
 
 ---
 
@@ -526,8 +805,8 @@ with `voicego ctl reload`.
   and point engine configs at them.
 - Only `.tar.gz` bundles are accepted; zstd-compressed archives are not
   supported.
-- Catalog signatures and manifests are ed25519 only; no X.509 or key rotation
-  protocol beyond multiple trusted keys is provided.
+- Catalog signatures and manifests are ed25519 only; no X.509 is supported,
+  and key rotation is manual (§8.5) with no expiry or automatic rollover.
 - Plugin distribution is user-scoped. Installing plugins as root is refused;
   system-wide engines use the distribution package layout and core metadata.
 - No plugin-level dependency resolver is provided: each plugin's runtime

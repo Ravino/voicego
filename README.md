@@ -411,14 +411,18 @@ system packages; an enabled engine whose binary, runtime library, voice data or
 model directory is missing is excluded with a warning at startup and the
 daemon keeps serving the rest (boot fails only with zero available engines; if
 the configured default engine is excluded, voicego falls back to the first
-available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for the
-per-user classic espeak, RHVoice and piper bundle installation, prerequisites
-and voice/model setup (plus the classic bundle signing/publication runbook);
-Newfon is a source-only optional engine (`voicego-engine-newfon` under
-[`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md), built as a
-native bundle and installed per user with its `install-linux.sh`, which uses
-XDG paths, appends one stanza to the user `voicego.toml`, backs up changes and
-never touches services or audio). Newfon's core is fixed at 10 kHz;
+available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for
+prerequisites and voice/model setup, and
+[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
+for installing classic espeak, RHVoice, piper and Newfon from the default
+signed plugin catalog (`voicego plugin search`/`info`/`install`; Linux `amd64`
+only) or from local bundles; the catalog and bundle build/sign/publish runbook
+is in [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8. Newfon
+(`voicego-engine-newfon` under
+[`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md)) remains
+buildable and installable from the source tree with its `install-linux.sh`,
+which uses XDG paths, appends one stanza to the user `voicego.toml`, backs up
+changes and never touches services or audio. Newfon's core is fixed at 10 kHz;
 `sample_rate` selects the emitted rate from 8000 to 96000 Hz (default 10000),
 and the default build is a synthetic stub ("not for production speech"). Piper
 voice models are user-supplied; see [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
@@ -615,27 +619,36 @@ voicego ctl validate --deep
 voicego ctl reload --wait 10s
 
 # Plugin catalog and signed bundle installation
-voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
-voicego plugin install espeak --trust-key ~/.config/voicego/trust-keys.json
-voicego plugin install --file ./espeak-2.7.0-linux-amd64.tar.gz --trust-key keys.json
+voicego plugin search rhvoice
+voicego plugin info piper
+voicego plugin install rhvoice
 voicego plugin list --installed
+voicego plugin install --file ./espeak-<version>-linux-amd64.tar.gz --trust-key keys.json
 ```
 
-`voicego plugin` installs signed schema-1 bundles from the plugin catalog at
-the fixed `plugin-catalog` GitHub release tag (or a local `--file`), verifies
-ed25519 signatures and archive safety, seeds the engine config without
+`voicego plugin` installs signed schema-1 bundles from the default plugin
+catalog at the fixed `plugin-catalog` GitHub release tag (or a local `--file`),
+verifies ed25519 signatures and archive safety, seeds the engine config without
 overwriting existing files, writes a managed `engines.d/<engine>.toml`
 drop-in, records a ledger/journal for update/rollback/remove, and notifies a
-matching running daemon unless `--no-reload`. The repository does not embed a
-production signing key: source builds use an empty trust-key placeholder
-unless a release build injects the project Ed25519 public key at build time
-(`-ldflags -X`; see `docs/PLUGIN_DISTRIBUTION.md` §2). An unconfigured build
-fails on the default catalog with exit 2; pass `--trust-key` (or a trust-key
-environment variable), use a custom `--index` with a trusted key, or
-explicitly opt in to `--allow-unsigned` for local tests.
+matching running daemon unless `--no-reload`. The published catalog (Linux
+`amd64` only, voicego 2.7+) lists `espeak` (classic), `rhvoice`, `piper` and
+`newfon`. Release builds embed the project Ed25519 public key (key id
+`voicego-catalog-2026`), so the catalog commands need no `--trust-key`.
+Builds without an embedded project key fail on the default catalog with exit 2;
+pass `--trust-key FILE` (a JSON public-key file), set a trust-key environment
+variable, use a custom `--index` with explicit trust, or opt in to
+`--allow-unsigned` for local tests only. Runtime prerequisites still apply:
+RHVoice needs the system `libRHVoice.so.5` and `/usr/share/RHVoice` voice data;
+Piper needs user-supplied sherpa-onnx VITS models under
+`~/.local/share/voicego/models` (never downloaded automatically); classic
+espeak needs `libespeak.so.1` and its data package; Newfon's libraries and data
+are bundled with the plugin.
 
 Full reference: [`docs/CLI.md`](docs/CLI.md) and
-[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md).
+[`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
+(user guide, trust/key rotation and maintainer runbook; §2 covers the trust
+model).
 
 ---
 

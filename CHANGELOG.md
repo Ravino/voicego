@@ -1,5 +1,25 @@
 # voicego — Changelog
 
+## v2.7.2 — 2026-12-23
+
+- **Shell completion.** Adds `voicego completion bash|zsh|fish` and the hidden
+  `__complete` protocol with local-only dynamic completion values, including
+  plugin subcommand completion; tested with bash, zsh and fish. See
+  [`docs/CLI.md`](docs/CLI.md).
+- **Published signed plugin catalog.** The default catalog is live on the
+  GitHub release tag `plugin-catalog`, signed with Ed25519 key id
+  `voicego-catalog-2026`, with espeak (classic) 1.0.0, RHVoice 1.0.0, Piper
+  1.0.0 and Newfon 0.3.0 bundles. Release builds embed the official trust key
+  from the release-workflow repository variables (or Makefile build
+  variables), so `voicego plugin search/info/install/update` works with the
+  default catalog in v2.7.2+ builds. Adds
+  `scripts/build_plugin_catalog.py` (with `plugin_catalog_common.py` and
+  `plugin_catalog_metadata.py`) to build deterministic schema-1 bundles, sign
+  the catalog and optionally publish it. Updates
+  [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md), README,
+  INSTALL and ENGINES; the Piper example template now uses `models_path = ""`
+  so an empty value probes the default and legacy model paths.
+
 ## v2.7.1 — 2026-12-22
 
 - **Plugin discovery under sandboxed systemd user units.** The ancestor
