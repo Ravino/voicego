@@ -965,8 +965,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
+      matrix: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:

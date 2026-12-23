@@ -8,10 +8,12 @@ network, signing key, or real release is touched.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -503,6 +505,161 @@ def test_protected_environment_order(workflow: dict) -> None:
     print("protected env: plugin-catalog environment and preflight->sign->post order unchanged")
 
 
+SMOKE_MATRIX_KEYS = {"id", "image", "digest", "glibc", "role"}
+SMOKE_MATRIX_IDS = {
+    "debian-10",
+    "debian-11",
+    "debian-12",
+    "debian-13",
+    "ubuntu-20-04",
+    "ubuntu-22-04",
+    "ubuntu-24-04",
+    "mint-21",
+    "mint-22",
+    "arch",
+}
+FROM_JSON_EXPR = re.compile(
+    r"^\$\{\{\s*fromJson\(needs\.verify-lock\.outputs\.smoke_matrix\)\s*\}\}$"
+)
+
+
+def parse_github_output(text: str) -> dict:
+    outputs = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        if "<<" in line:
+            key, delim = line.split("<<", 1)
+            i += 1
+            body = []
+            while i < len(lines) and lines[i] != delim:
+                body.append(lines[i])
+                i += 1
+            if i >= len(lines):
+                raise AssertionError(f"unterminated GITHUB_OUTPUT delimiter for {key!r}")
+            outputs[key] = "\n".join(body)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            outputs[key] = value
+        else:
+            raise AssertionError(f"malformed GITHUB_OUTPUT line: {line!r}")
+        i += 1
+    return outputs
+
+
+def resolve_smoke_matrix(workflow: dict, matrix_output: str) -> list:
+    """Resolve the emitted output the way GitHub consumes a dynamic matrix.
+
+    ``matrix: ${{ fromJson(...) }}`` requires the JSON value to be the matrix
+    object itself (``{"include": [...]}``).  ``matrix.include:
+    ${{ fromJson(...) }}`` requires a bare rows array.  Mixing the two shapes
+    leaves the matrix unexpanded, so validate the pairing explicitly.
+    """
+    verify_outputs = workflow["jobs"]["verify-lock"].get("outputs", {})
+    if verify_outputs.get("smoke_matrix") != "${{ steps.smoke_lock.outputs.matrix }}":
+        raise AssertionError("verify-lock smoke_matrix output wiring changed")
+    matrix = workflow["jobs"]["smoke"].get("strategy", {}).get("matrix")
+    if isinstance(matrix, str):
+        if not FROM_JSON_EXPR.fullmatch(matrix.strip()):
+            raise AssertionError(
+                f"smoke matrix expression not a direct fromJson consume: {matrix!r}"
+            )
+        resolved = json.loads(matrix_output)
+        if not isinstance(resolved, dict) or not isinstance(resolved.get("include"), list):
+            raise AssertionError(
+                "matrix: fromJson(...) requires a JSON object with an 'include' list; "
+                f"got {type(resolved).__name__}"
+            )
+        rows = resolved["include"]
+    elif isinstance(matrix, dict):
+        if set(matrix) != {"include"}:
+            raise AssertionError(
+                f"smoke matrix mapping must only use 'include', got {sorted(matrix)}"
+            )
+        expr = matrix["include"]
+        if not isinstance(expr, str) or not FROM_JSON_EXPR.fullmatch(expr.strip()):
+            raise AssertionError(
+                f"smoke matrix.include expression not a fromJson consume: {expr!r}"
+            )
+        rows = json.loads(matrix_output)
+        if not isinstance(rows, list):
+            raise AssertionError(
+                "matrix.include: fromJson(...) requires a bare rows array; "
+                f"got {type(rows).__name__}"
+            )
+    else:
+        raise AssertionError(f"unexpected smoke strategy.matrix type: {type(matrix).__name__}")
+    if not isinstance(rows, list) or len(rows) != 10:
+        raise AssertionError(f"smoke matrix must expand to 10 rows, got {len(rows) if isinstance(rows, list) else rows!r}")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not SMOKE_MATRIX_KEYS <= set(row):
+            raise AssertionError(f"smoke matrix row missing required keys: {row!r}")
+        if row["id"] in seen:
+            raise AssertionError(f"duplicate smoke matrix id: {row['id']}")
+        seen.add(row["id"])
+    if seen != SMOKE_MATRIX_IDS:
+        raise AssertionError(f"smoke matrix ids mismatch: {sorted(seen)}")
+    return rows
+
+
+def test_smoke_matrix_dynamic(workflow: dict, tmp_root: Path) -> None:
+    matrix_dir = tmp_root / "smoke-matrix"
+    lock_dst = matrix_dir / "contrib" / "build" / "smoke-images.lock"
+    lock_dst.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "contrib" / "build" / "smoke-images.lock", lock_dst)
+    out_path = matrix_dir / "github_output"
+    out_path.write_text("", encoding="utf-8")
+    step = find_step(workflow, "verify-lock", "Validate smoke image lock and emit matrix")
+    script = extract_heredoc(step["run"])
+    proc = subprocess.run(
+        [sys.executable, "-B", "-"],
+        input=script,
+        cwd=matrix_dir,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "GITHUB_OUTPUT": str(out_path),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    expect_success(proc, "emit smoke matrix output", "smoke image lock valid: 10 images")
+    outputs = parse_github_output(out_path.read_text(encoding="utf-8"))
+    if set(outputs) != {"matrix"}:
+        raise AssertionError(f"unexpected smoke_lock outputs: {sorted(outputs)}")
+    rows = resolve_smoke_matrix(workflow, outputs["matrix"])
+
+    consumed = set()
+    for step in workflow["jobs"]["smoke"].get("steps", []):
+        for value in (step.get("env") or {}).values():
+            if isinstance(value, str):
+                consumed.update(re.findall(r"\bmatrix\.([A-Za-z_][A-Za-z0-9_]*)", value))
+    if not consumed or not consumed <= SMOKE_MATRIX_KEYS:
+        raise AssertionError(f"smoke job consumes unexpected matrix keys: {sorted(consumed)}")
+
+    # Regression guard: the broken pairing (object output with matrix.include)
+    # must be rejected by the resolver, not silently pass.
+    broken = copy.deepcopy(workflow)
+    broken["jobs"]["smoke"]["strategy"]["matrix"] = {
+        "include": "${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}"
+    }
+    try:
+        resolve_smoke_matrix(broken, outputs["matrix"])
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("resolver accepted nested matrix.include object shape")
+    print(
+        "smoke matrix: 10 rows resolved via dynamic matrix; nested include shape rejected"
+    )
+
+
 def run_shell_step(
     step: dict,
     workspace: Path,
@@ -933,6 +1090,7 @@ def main() -> int:
         workflow = load_workflow()
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_protected_environment_order(workflow)
+        test_smoke_matrix_dynamic(workflow, tmp_root)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)
