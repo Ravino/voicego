@@ -31,7 +31,7 @@ PIN_FILE = REPO_ROOT / "plugins" / "build-revisions.json"
 EXPECTED_PINS = {
     "espeak": {
         "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
-        "1.0.2": "a391f72fa082bc998fea4d1a4be338fb3ca568d1",
+        "1.0.2": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
     },
     "piper": {"1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
     "rhvoice": {"1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
@@ -39,7 +39,7 @@ EXPECTED_PINS = {
     "espeak-ng": {"1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
 }
 EXPECTED_RESOLVED = {
-    "espeak": "a391f72fa082bc998fea4d1a4be338fb3ca568d1",
+    "espeak": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
     "piper": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
     "rhvoice": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
     "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",

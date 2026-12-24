@@ -1271,7 +1271,7 @@ version; the native builder stamps that 40-hex revision into
 `plugin.json.source.revision` and the deterministic `.tar.gz`, so rebuilding
 the same plugin version on a later commit reproduces byte-identical archives.
 Current pins: `espeak` 1.0.1 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`,
-`espeak` 1.0.2 -> `a391f72fa082bc998fea4d1a4be338fb3ca568d1`; `piper` 1.1.0 and
+`espeak` 1.0.2 -> `9670de2e591df8c5f7200ceb4e1134cc7979fa72`; `piper` 1.1.0 and
 `rhvoice` 1.0.2 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`; `newfon` 0.5.0
 and `espeak-ng` 1.0.0 -> `571f5c578cf86a5f8d97cfd328d7399008f0400c`. Every new plugin version
 (and any rebuild that must be published) needs a pin entry committed before
