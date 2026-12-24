@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1082,6 +1083,17 @@ func TestIntegrationPause_HostFallback(t *testing.T) {
 func TestIntegrationPause_MultiEngineLeaseWait(t *testing.T) {
 	sink := newPauseIntegrationSink("fake")
 	sink.writeDelay = 8 * time.Millisecond
+	// Hold client 1's first sink Write open until after client 2's PAUSE has
+	// been processed. Client 1's short fast-stub utterance would otherwise
+	// finish and release the lease concurrently with client 2's PAUSE, making
+	// the outcome depend on scheduling instead of exercising the lease wait.
+	sink.mu.Lock()
+	sink.writeGate = make(chan struct{})
+	gate := sink.writeGate
+	sink.mu.Unlock()
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer releaseGate()
 	h := startPauseHarness(t, pauseHarnessOptions{
 		defaultEngine: "enginea",
 		specs: []pauseEngineSpec{
@@ -1096,7 +1108,11 @@ func TestIntegrationPause_MultiEngineLeaseWait(t *testing.T) {
 
 	id1 := pauseSpeak(t, c1, longPauseText(400))
 	all1 := pauseReadCode(t, c1, 701, 4*time.Second)
-	pauseWaitFor(t, "client 1 holds sink lease", 3*time.Second, func() bool { return sink.writeCount() >= 1 })
+	// Client 1 has entered its first Write (blocked on writeGate) while still
+	// holding the lease.
+	pauseWaitFor(t, "client 1 holds sink lease", 3*time.Second, func() bool {
+		return sink.snapshot().writeCalls >= 1
+	})
 
 	c2.send(t, "SET self OUTPUT_MODULE engineb")
 	if fr := pauseNextFrame(t, c2, 2*time.Second); fr.code != 216 {
@@ -1118,6 +1134,7 @@ func TestIntegrationPause_MultiEngineLeaseWait(t *testing.T) {
 	}
 
 	// Let client 1 finish (releasing the lease); client 2 stays parked.
+	releaseGate()
 	all1 = append(all1, pauseReadCode(t, c1, 702, 8*time.Second)...)
 	if got := eventsForID(all1, id1); !eqCodes(got, []int{701, 702}) {
 		t.Fatalf("client 1 events = %v, want [701 702]", got)
