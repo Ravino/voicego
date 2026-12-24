@@ -111,6 +111,40 @@ cp -a "$SRC/." "$SRC_COPY/"
 rm -rf -- "$SRC_COPY/.git"
 chmod -R u+w "$SRC_COPY"
 
+# Make dictionary generation byte-reproducible.  Upstream rgroup_sorter()
+# breaks ties between equal (or two-byte-truncated UTF-8) group names by heap
+# address, so the merged rule order for groups such as Danish ø/øs/ør and
+# Thai groups depends on allocator layout and the ESPEAK_DATA_PATH length.
+# Keep source order as the tie-breaker instead.
+python3 -I - "$SRC_COPY/src/libespeak-ng/compiledict.c" <<'PY_PATCH'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+marker = "ESPEAK_REPRO_GROUP_ORDER"
+if marker not in text:
+    replacements = [
+        (
+            "\tint group3_ix;\n} RGROUP;",
+            "\tint group3_ix;\n\tint seq; /* ESPEAK_REPRO_GROUP_ORDER */\n} RGROUP;",
+        ),
+        (
+            "\tix = strcmp(a->name, b->name);\n\tif (ix != 0) return ix;\n\treturn (uintptr_t)a->start - (uintptr_t)b->start;",
+            "\tix = strcmp(a->name, b->name);\n\tif (ix != 0) return ix;\n\t/* ESPEAK_REPRO_GROUP_ORDER: stable source order, not heap addresses */\n\tif (a->seq < b->seq) return -1;\n\tif (a->seq > b->seq) return 1;\n\treturn 0;",
+        ),
+        (
+            "\t\t\t\tstrcpy(rgroup[n_rgroups].name, ctx->group_name);\n\t\t\t\trgroup[n_rgroups].group3_ix = ctx->group3_ix;\n\t\t\t\trgroup[n_rgroups].start = output_rule_group(n_rules, rules, ctx->group_name, &rgroup[n_rgroups].length);",
+            "\t\t\t\tstrcpy(rgroup[n_rgroups].name, ctx->group_name);\n\t\t\t\trgroup[n_rgroups].group3_ix = ctx->group3_ix;\n\t\t\t\trgroup[n_rgroups].seq = n_rgroups;\n\t\t\t\trgroup[n_rgroups].start = output_rule_group(n_rules, rules, ctx->group_name, &rgroup[n_rgroups].length);",
+        ),
+    ]
+    for old, new in replacements:
+        if text.count(old) != 1:
+            raise SystemExit(f"compiledict.c patch anchor count {text.count(old)}: {old!r}")
+        text = text.replace(old, new)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+PY_PATCH
+
 COMMON_FLAGS="-O2 -g0 -fno-ident -ffile-prefix-map=$SRC_COPY=/espeak-ng -fdebug-prefix-map=$SRC_COPY=/espeak-ng -fmacro-prefix-map=$SRC_COPY=/espeak-ng"
 LINK_FLAGS="-Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,--build-id=none"
 export SOURCE_DATE_EPOCH="$EPOCH"

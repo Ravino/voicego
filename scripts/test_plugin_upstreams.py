@@ -167,8 +167,8 @@ class ValidateTests(unittest.TestCase):
                 {
                     "archive": "espeak-ng-data-1.0.0.tar.gz",
                     "id": "espeak-ng-data",
-                    "sha256": "63ba6b5641a9ee2b4d499bb061f4cb162d0b1291c8b7bcb09120845ed8637725",
-                    "size": 12165996,
+                    "sha256": "23208582f8c21b12105b942adf2ac7163bd0973eb03877adec3e15a1bfaec46d",
+                    "size": 12165977,
                 }
             ],
         )
