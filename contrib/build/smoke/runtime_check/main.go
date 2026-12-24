@@ -34,7 +34,8 @@ func main() {
 	file := flag.String("file", "", "runtime.json path")
 	generation := flag.Int("generation", -1, "expected root generation (negative skips)")
 	expectReload := flag.Bool("expect-reload", false, "require a terminal last_reload record")
-	engine := flag.String("engine", "", "optional engine that must be READY")
+	engine := flag.String("engine", "", "optional engine whose state must match -state")
+	state := flag.String("state", "READY", "expected engine state when -engine is set")
 	flag.Parse()
 	if *file == "" {
 		fail("missing -file")
@@ -64,11 +65,11 @@ func main() {
 	if *engine != "" {
 		for _, e := range doc.Engines {
 			if e.Name == *engine {
-				if !strings.EqualFold(e.State, "READY") {
-					fail("engine %s state = %q, want READY", *engine, e.State)
+				if !strings.EqualFold(e.State, *state) {
+					fail("engine %s state = %q, want %s", *engine, e.State, *state)
 				}
-				fmt.Printf("RUNTIME_OK generation=%d reload=%v engine=%s\n",
-					doc.Generation, doc.LastReload != nil, *engine)
+				fmt.Printf("RUNTIME_OK generation=%d reload=%v engine=%s state=%s\n",
+					doc.Generation, doc.LastReload != nil, *engine, e.State)
 				return
 			}
 		}

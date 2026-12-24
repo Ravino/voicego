@@ -390,6 +390,56 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
 
+class SmokeScriptLazyEngineTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text()
+        self.lines = self.script.splitlines()
+
+    def test_piper_streaming_flow_checks_registered_then_ready(self) -> None:
+        try:
+            start = self.lines.index('log "piper-streaming flow"')
+        except ValueError:
+            self.fail("piper-streaming flow marker missing from smoke script")
+        end = next(
+            (i for i in range(start + 1, len(self.lines)) if self.lines[i] == "stop_daemon"),
+            None,
+        )
+        self.assertIsNotNone(end, "piper-streaming flow has no stop_daemon")
+        section = self.lines[start:end]
+        start_daemon = section.index('start_daemon "$e"')
+        registered = section.index("wait_runtime \"$e\" piper-streaming 0 0 REGISTERED")
+        probe = next(
+            i
+            for i, line in enumerate(section)
+            if '"$bin/ssip-probe"' in line and "-engine piper-streaming" in line
+        )
+        ready = section.index('wait_runtime "$e" piper-streaming 0 0')
+        pcm = next(i for i, line in enumerate(section) if line.startswith("wait_pcm "))
+        self.assertLess(start_daemon, registered)
+        self.assertLess(registered, probe)
+        self.assertLess(probe, ready)
+        self.assertLess(ready, pcm)
+        self.assertNotIn("REGISTERED", section[probe + 1 : ready])
+
+    def test_only_piper_streaming_expects_registered_at_boot(self) -> None:
+        invocations = [
+            line
+            for line in self.lines
+            if line.startswith("wait_runtime ") and "REGISTERED" in line
+        ]
+        self.assertEqual(
+            invocations, ['wait_runtime "$e" piper-streaming 0 0 REGISTERED']
+        )
+        self.assertIn('state="${5:-READY}"', self.script)
+
+    def test_runtime_check_requires_ready_by_default(self) -> None:
+        source = (
+            REPO_ROOT / "contrib" / "build" / "smoke" / "runtime_check" / "main.go"
+        ).read_text()
+        self.assertIn('flag.String("state", "READY"', source)
+        self.assertIn("strings.EqualFold(e.State, *state)", source)
+
+
 class VerifyStageStreamingModelTest(unittest.TestCase):
     def test_expectations_match_catalog_metadata(self) -> None:
         self.assertFalse(hasattr(verify_stage, "STREAMING_SOURCE_REVISION"))

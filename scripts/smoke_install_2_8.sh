@@ -322,19 +322,27 @@ stop_daemon() {
 }
 
 wait_runtime() {
-  local e="$1" eng="$2" generation="$3" reload="$4"
-  local args=(-file "$e/runtime/voicego/runtime.json" -engine "$eng")
+  local e="$1" eng="$2" generation="$3" reload="$4" state="${5:-READY}"
+  local args=(-file "$e/runtime/voicego/runtime.json" -engine "$eng" -state "$state")
   if [ "$generation" != "-" ]; then args+=(-generation "$generation"); fi
   if [ "$reload" = 1 ]; then args+=(-expect-reload); fi
   for _ in $(seq 1 100); do
     if "$bin/smoke-runtime-check" "${args[@]}" >/dev/null 2>&1; then
+      if [ "$state" = REGISTERED ]; then
+        # A lazy engine must stay REGISTERED until the first SSIP request.
+        for _ in 1 2 3; do
+          sleep 0.2
+          "$bin/smoke-runtime-check" "${args[@]}" >/dev/null 2>&1 \
+            || fail "engine $eng left REGISTERED before the first request"
+        done
+      fi
       "$bin/smoke-runtime-check" "${args[@]}"
       return 0
     fi
     sleep 0.2
   done
   "$bin/smoke-runtime-check" "${args[@]}" || true
-  fail "runtime.json did not reach expected state (engine=$eng generation=$generation reload=$reload)"
+  fail "runtime.json did not reach expected state (engine=$eng state=$state generation=$generation reload=$reload)"
 }
 
 wait_pcm() {
@@ -534,9 +542,13 @@ check_config "$e/config/voicego/engines/piper-streaming.toml" \
 [ -f "$e/config/voicego/engines.d/piper-streaming.toml" ] || fail "piper-streaming drop-in missing"
 check_asset_installed piper-streaming piper-streaming-ru_RU-irina-medium "$e"
 start_daemon "$e"
-wait_runtime "$e" piper-streaming 0 0
+# piper-streaming defaults to lazy loading (engine_defaults.load = "lazy"):
+# it stays REGISTERED at boot and is spawned by the first SSIP request.
+wait_runtime "$e" piper-streaming 0 0 REGISTERED
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine piper-streaming -language ru-RU \
   -voice ru_RU-irina-medium -text "привет" -timeout 120s | tee "$e/ssip.txt"
+# The first SPEAK must have spawned the lazy engine to READY.
+wait_runtime "$e" piper-streaming 0 0
 wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
