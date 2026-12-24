@@ -891,6 +891,63 @@ def test_smoke_arch_forwarding(workflow: dict) -> None:
     print("smoke arch: container step forwards --arch ${SMOKE_ARCH} to smoke_install_2_8.sh")
 
 
+def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
+    evidence_rel = "contrib/build/piper-streaming/qualification/r5"
+    evidence_dir = REPO_ROOT / evidence_rel
+    if not (evidence_dir / "index.json").is_file():
+        raise AssertionError("committed r5 qualification evidence index is missing")
+    expected_reports = {
+        f"{voice}.qualification.json"
+        for voice in (
+            "de_DE-thorsten-medium",
+            "en_US-amy-low",
+            "en_US-lessac-medium",
+            "ru_RU-dmitri-medium",
+            "ru_RU-irina-medium",
+        )
+    }
+    found = 0
+    for job_name, job in workflow["jobs"].items():
+        steps = job.get("steps", [])
+        for index, step in enumerate(steps):
+            run = step.get("run", "")
+            if not isinstance(run, str) or "build_piper_streaming_assets.sh" not in run:
+                continue
+            found += 1
+            if f"--qualification-evidence {evidence_rel}" not in run:
+                raise AssertionError(
+                    f"{job_name}/{step.get('name')} does not pass {evidence_rel}"
+                )
+            if "--threads 4" not in run:
+                raise AssertionError(
+                    f"{job_name}/{step.get('name')} does not keep reference threads"
+                )
+            setup = None
+            for previous in reversed(steps[:index]):
+                if str(previous.get("uses", "")).startswith("actions/setup-python@"):
+                    setup = previous
+                    break
+            if setup is None or setup.get("with", {}).get("python-version") != "3.13.5":
+                raise AssertionError(
+                    f"{job_name}/{step.get('name')} must run on Python 3.13.5 "
+                    "to match the r5 qualification reference host"
+                )
+    if found != 2:
+        raise AssertionError(
+            f"expected two piper-streaming asset build invocations, found {found}"
+        )
+    # The evidence directory is small and committed; check its required report
+    # names match the build contract without parsing large files here.
+    names = {entry.name for entry in evidence_dir.iterdir()}
+    missing = expected_reports - names
+    if missing:
+        raise AssertionError(f"committed r5 evidence is missing {sorted(missing)}")
+    print(
+        "piper-streaming assets: both build/reproduce steps use pinned r5 "
+        "qualification evidence on Python 3.13.5 with --threads 4"
+    )
+
+
 def test_piper_streaming_ci_tests(workflow: dict) -> None:
     job = workflow["jobs"]["build-data-and-catalog"]
     if job.get("permissions") != {"contents": "read"}:
@@ -1411,6 +1468,7 @@ def main() -> int:
         test_pinned_build_revisions(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
         test_smoke_arch_forwarding(workflow)
+        test_piper_streaming_asset_build_steps(workflow)
         test_piper_streaming_ci_tests(workflow)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)

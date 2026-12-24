@@ -382,7 +382,14 @@ byte-identical manifest (packaging determinism); the earlier p50-gate run
 and failed attempts are retained under
 `build/piper-streaming-split/initial-p50-20261224/` and `r5-fail-load/`.
 A quiet-host rerun and arm64 timing measurement are still pending before
-these timings count as release evidence.
+these timings count as release evidence. Catalog CI does not re-run timing
+on shared runners: it splits fresh from the pinned upstreams and binds the
+committed r5 evidence under
+`contrib/build/piper-streaming/qualification/r5/` (`--qualification-evidence`
+on `build_piper_streaming_assets.sh`), verifying archive/source hashes,
+streaming probe, phrases and recomputed criteria before packaging. Live
+qualification remains the default for local builds and any re-qualification
+after pin or recipe changes; arm64 timing is still unmeasured.
 
 ### Model provisioning and engine selection
 

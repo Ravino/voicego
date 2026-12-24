@@ -5,15 +5,19 @@
 # Usage:
 #   contrib/build/smoke/build_piper_streaming_assets.sh \
 #     --lock FILE --out DIR --work-dir DIR [--version VERSION] \
+#     [--qualification-evidence DIR] \
 #     [--threads N] [--reps-long N] [--reps-medium N] [--reps-short N] \
 #     [--python PYTHON]
 #
 # The host Python must be 3.12+ with the dependencies pinned in
-# requirements-piper-streaming.txt.  The wrapper downloads the five lock-pinned
-# vits-piper-*.tar.bz2 archives into <work-dir>/upstream (verifying sha256 and
-# size), rebuilds every split and qualification result in a fresh
-# <work-dir>/splits directory, and writes the five archives, .sha256 sidecars
-# and piper-streaming-models-manifest.json into --out.  Qualification reports
+# requirements-piper-streaming.txt (evidence mode needs onnx only).  The
+# wrapper downloads the five lock-pinned vits-piper-*.tar.bz2 archives into
+# <work-dir>/upstream (verifying sha256 and size), splits every model fresh in
+# <work-dir>/splits, and writes the five archives, .sha256 sidecars and
+# piper-streaming-models-manifest.json into --out.  By default it measures
+# live qualification timing.  With --qualification-evidence DIR it instead
+# binds the recorded reference-host <voice>.qualification.json reports in DIR
+# to the fresh splits and re-evaluates the checks without timing.  The reports
 # stay in --work-dir, never in --out or inside a bundle.  The --out directory
 # is rebuilt from scratch; do not point it at shared data-assets output.
 set -Eeuo pipefail
@@ -28,10 +32,13 @@ THREADS="4"
 REPS_LONG="7"
 REPS_MEDIUM="9"
 REPS_SHORT="11"
+QUALIFICATION_EVIDENCE=""
 PYTHON="${PYTHON:-python3}"
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() {
+    sed -n '2,/^set -Eeuo pipefail$/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -43,6 +50,9 @@ while [ "$#" -gt 0 ]; do
         --reps-long) [ "$#" -ge 2 ] || die "--reps-long needs a value"; REPS_LONG="$2"; shift 2 ;;
         --reps-medium) [ "$#" -ge 2 ] || die "--reps-medium needs a value"; REPS_MEDIUM="$2"; shift 2 ;;
         --reps-short) [ "$#" -ge 2 ] || die "--reps-short needs a value"; REPS_SHORT="$2"; shift 2 ;;
+        --qualification-evidence)
+            [ "$#" -ge 2 ] || die "--qualification-evidence needs a value"
+            QUALIFICATION_EVIDENCE="$2"; shift 2 ;;
         --python) [ "$#" -ge 2 ] || die "--python needs a value"; PYTHON="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -52,6 +62,8 @@ done
 [ -n "$OUT" ] || die "--out is required"
 [ -n "$WORK_DIR" ] || die "--work-dir is required"
 [ -f "$LOCK" ] || die "missing lock file: $LOCK"
+[ -z "$QUALIFICATION_EVIDENCE" ] || [ -d "$QUALIFICATION_EVIDENCE" ] || \
+    die "missing qualification evidence directory: $QUALIFICATION_EVIDENCE"
 case "$VERSION" in ''|*[!0-9.]*) die "invalid --version: $VERSION" ;; esac
 for n in "$THREADS" "$REPS_LONG" "$REPS_MEDIUM" "$REPS_SHORT"; do
     case "$n" in ''|*[!0-9]*|0) die "threads/repetition counts must be positive integers" ;; esac
@@ -71,14 +83,20 @@ mkdir -p "$upstream" "$splits" "$OUT"
     --entry piper-models \
     --out "$upstream"
 
-"$PYTHON" -B "$REPO_ROOT/scripts/piper_streaming_models.py" package-set \
-    --archives-dir "$upstream" \
-    --lock "$LOCK" \
-    --out "$OUT" \
-    --manifest-out "$OUT/piper-streaming-models-manifest.json" \
-    --work-dir "$splits" \
-    --version "$VERSION" \
-    --threads "$THREADS" \
-    --reps-long "$REPS_LONG" \
-    --reps-medium "$REPS_MEDIUM" \
+PACKAGE_ARGS=(
+    package-set
+    --archives-dir "$upstream"
+    --lock "$LOCK"
+    --out "$OUT"
+    --manifest-out "$OUT/piper-streaming-models-manifest.json"
+    --work-dir "$splits"
+    --version "$VERSION"
+    --threads "$THREADS"
+    --reps-long "$REPS_LONG"
+    --reps-medium "$REPS_MEDIUM"
     --reps-short "$REPS_SHORT"
+)
+if [ -n "$QUALIFICATION_EVIDENCE" ]; then
+    PACKAGE_ARGS+=(--qualification-evidence "$QUALIFICATION_EVIDENCE")
+fi
+"$PYTHON" -B "$REPO_ROOT/scripts/piper_streaming_models.py" "${PACKAGE_ARGS[@]}"

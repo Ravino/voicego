@@ -11,21 +11,26 @@ The tool turns a pinned single-graph Piper voice ONNX model (plus its
                    and qualification result
 
 ``verify``, ``package`` and ``package-set --splits-dir`` are pure-stdlib
-commands and run on Python 3.10+.  ``split`` and ``qualify`` (and ``build`` /
-``package-set`` without ``--splits-dir``) require Python 3.12+ because the
-pinned dependency set in
+commands and run on Python 3.10+.  ``split``, ``qualify``, ``build`` and both
+streaming ``package-set`` build modes require Python 3.12+ because the pinned
+dependency set in
 ``contrib/build/smoke/requirements-piper-streaming.txt`` includes numpy 2.x
 (Python >= 3.12); ``split`` needs ``onnx`` (Apache-2.0), ``qualify`` also
 needs ``onnxruntime`` and ``numpy``.  Phonemization for the fixed
 qualification phrases uses ``piper_tts`` (GPL-3.0-or-later) when available; it
 is an offline qualification dependency only and is never imported by the
-splitter or by the runtime plugin.  ``package-set`` builds all five catalog streaming
-archives from the pinned upstream Piper model archives (or already extracted
-sources and qualified split bundles) and emits
+splitter or by the runtime plugin.  ``package-set`` builds all five catalog
+streaming archives from the pinned upstream Piper model archives (or already
+extracted sources and qualified split bundles) and emits
 ``piper-streaming-models-manifest.json`` for
 ``scripts/build_plugin_catalog.py``; with pre-built splits it is stdlib-only.
-Qualification output (``qualification.json``) is written beside the bundle,
-not inside it, so a qualified bundle directory remains verifiable/packable.
+``package-set --qualification-evidence DIR`` splits fresh from pinned sources
+but never measures timing: it binds committed/reviewed reference-host
+``<voice>.qualification.json`` reports to the fresh split, recomputes the
+ADR-0020 checks with stdlib only, attaches the recorded qualification fields
+and packages.  Qualification output (``qualification.json``) is written beside
+the bundle, not inside it, so a qualified bundle directory remains
+verifiable/packable.
 
 The graph partition, receptive-field probe and windowed decoder mirror the
 feasibility spike (docs/reports/2026-12-24-python-piper-streaming-spike.md and
@@ -2137,6 +2142,610 @@ def _validate_split_for_packaging(
     return meta
 
 
+
+def _evidence_diff(expected: Any, actual: Any, path: str) -> str | None:
+    """Describe the first structural/value difference between two JSON values."""
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return f"{path} must be an object"
+        for key in expected:
+            if key not in actual:
+                return f"{path}.{key} is missing"
+        for key in actual:
+            if key not in expected:
+                return f"{path}.{key} is unexpected"
+        for key in expected:
+            diff = _evidence_diff(expected[key], actual[key], f"{path}.{key}")
+            if diff:
+                return diff
+        return None
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return f"{path} must be an array"
+        if len(expected) != len(actual):
+            return f"{path} has {len(actual)} entries, expected {len(expected)}"
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            diff = _evidence_diff(left, right, f"{path}[{index}]")
+            if diff:
+                return diff
+        return None
+    if expected != actual:
+        return f"{path} is {actual!r}, expected {expected!r}"
+    return None
+
+
+def apply_qualification_evidence(
+    meta: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    voice: str,
+    pin: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach recorded reference-host qualification evidence to a fresh split.
+
+    Pure stdlib: verifies every binding against the freshly split model and
+    recomputes the ADR-0020 checks from recorded timing summaries with
+    ``evaluate_criteria``.  Returns updated ``split.json`` metadata; raises
+    ``ValueError`` naming ``voice`` on any mismatch.
+    """
+
+    def bad(message: str) -> None:
+        raise ValueError(f"{voice}: {message}")
+
+    if not isinstance(meta, dict):
+        bad("fresh split.json metadata must be an object")
+    if not isinstance(evidence, dict):
+        bad("qualification evidence document must be a JSON object")
+    if not isinstance(pin, dict) or not isinstance(pin.get("sha256"), str):
+        bad("lock pin for qualification evidence has no sha256")
+
+    schema_version = evidence.get("schema_version")
+    if not _is_int(schema_version) or schema_version != 1:
+        bad(f"qualification evidence schema_version must be 1, got {schema_version!r}")
+    status = evidence.get("status")
+    if status != "pass":
+        bad(f"qualification evidence status must be 'pass', got {status!r}")
+    failed = evidence.get("failed")
+    if not isinstance(failed, list) or failed:
+        bad(f"qualification evidence failed must be an empty array, got {failed!r}")
+
+    bundle = evidence.get("bundle")
+    if not isinstance(bundle, dict):
+        bad("qualification evidence bundle must be an object")
+    source = evidence.get("source")
+    if not isinstance(source, dict):
+        bad("qualification evidence source must be an object")
+    streaming = evidence.get("streaming")
+    if not isinstance(streaming, dict):
+        bad("qualification evidence streaming must be an object")
+    roundtrip_ev = evidence.get("roundtrip")
+    if not isinstance(roundtrip_ev, dict):
+        bad("qualification evidence roundtrip must be an object")
+    phrases = evidence.get("phrases")
+    if not isinstance(phrases, list):
+        bad("qualification evidence phrases must be an array")
+    timing = evidence.get("timing")
+    if not isinstance(timing, dict):
+        bad("qualification evidence timing must be an object")
+    metrics_ev = evidence.get("metrics")
+    if not isinstance(metrics_ev, dict):
+        bad("qualification evidence metrics must be an object")
+    criteria_ev = evidence.get("criteria")
+    if not isinstance(criteria_ev, dict):
+        bad("qualification evidence criteria must be an object")
+    checks_ev = evidence.get("checks")
+    if not isinstance(checks_ev, dict):
+        bad("qualification evidence checks must be an object")
+    environment = evidence.get("environment")
+    if not isinstance(environment, dict):
+        bad("qualification evidence environment must be an object")
+
+    fresh_source = meta.get("source")
+    fresh_assets = meta.get("assets")
+    fresh_model = meta.get("model")
+    fresh_streaming = meta.get("streaming")
+    if not isinstance(fresh_source, dict):
+        bad("fresh split.json source must be an object")
+    if not isinstance(fresh_assets, dict):
+        bad("fresh split.json assets must be an object")
+    if not isinstance(fresh_model, dict):
+        bad("fresh split.json model must be an object")
+    if not isinstance(fresh_streaming, dict):
+        bad("fresh split.json streaming must be an object")
+
+    if bundle.get("voice") != voice:
+        bad(
+            f"qualification evidence bundle.voice {bundle.get('voice')!r} "
+            f"does not match {voice!r}"
+        )
+    fresh_quality = fresh_source.get("quality")
+    if not isinstance(fresh_quality, str) or not fresh_quality:
+        bad("fresh split.json source.quality must be a non-empty string")
+    if bundle.get("quality") != fresh_quality:
+        bad(
+            f"qualification evidence bundle.quality {bundle.get('quality')!r} "
+            f"does not match fresh split quality {fresh_quality!r}"
+        )
+    pin_sha = pin["sha256"]
+    if source.get("upstream_archive_sha256") != pin_sha:
+        bad(
+            "qualification evidence source.upstream_archive_sha256 "
+            f"{source.get('upstream_archive_sha256')!r} does not match lock pin {pin_sha!r}"
+        )
+    diff = _evidence_diff(fresh_source, source, "source")
+    if diff:
+        bad(f"qualification evidence source binding mismatch: {diff}")
+
+    encoder = fresh_assets.get("encoder")
+    decoder = fresh_assets.get("decoder")
+    if not isinstance(encoder, dict) or not isinstance(encoder.get("sha256"), str):
+        bad("fresh split.json assets.encoder.sha256 is missing")
+    if not isinstance(decoder, dict) or not isinstance(decoder.get("sha256"), str):
+        bad("fresh split.json assets.decoder.sha256 is missing")
+    if bundle.get("encoder_sha256") != encoder["sha256"]:
+        bad(
+            "qualification evidence bundle.encoder_sha256 "
+            f"{bundle.get('encoder_sha256')!r} does not match fresh split "
+            f"encoder.onnx sha256 {encoder['sha256']!r}"
+        )
+    if bundle.get("decoder_sha256") != decoder["sha256"]:
+        bad(
+            "qualification evidence bundle.decoder_sha256 "
+            f"{bundle.get('decoder_sha256')!r} does not match fresh split "
+            f"decoder.onnx sha256 {decoder['sha256']!r}"
+        )
+
+    hop = fresh_model.get("hop_length")
+    if not _is_int(hop) or hop <= 0:
+        bad(f"fresh split.json model.hop_length must be a positive integer, got {hop!r}")
+
+    fresh_context = fresh_streaming.get("context_frames")
+    if not _is_int(fresh_context) or fresh_context != DEFAULT_CONTEXT_FRAMES:
+        bad(
+            "fresh split.json streaming.context_frames must be "
+            f"{DEFAULT_CONTEXT_FRAMES}, got {fresh_context!r}"
+        )
+    ev_context = streaming.get("context_frames")
+    if not _is_int(ev_context) or ev_context != fresh_context:
+        bad(
+            f"qualification evidence streaming.context_frames {ev_context!r} "
+            f"does not match fresh split {fresh_context!r} "
+            f"(expected {DEFAULT_CONTEXT_FRAMES})"
+        )
+    fresh_tolerance = fresh_streaming.get("context_probe_tolerance")
+    if not _is_finite_number(fresh_tolerance) or fresh_tolerance <= 0:
+        bad(
+            "fresh split.json streaming.context_probe_tolerance must be a "
+            f"positive finite number, got {fresh_tolerance!r}"
+        )
+    ev_tolerance = streaming.get("context_probe_tolerance")
+    if not _is_finite_number(ev_tolerance) or ev_tolerance != fresh_tolerance:
+        bad(
+            f"qualification evidence streaming.context_probe_tolerance {ev_tolerance!r} "
+            f"does not match fresh split {fresh_tolerance!r}"
+        )
+    fresh_scheduler = fresh_streaming.get("scheduler")
+    if not isinstance(fresh_scheduler, dict) or not fresh_scheduler:
+        bad("fresh split.json streaming.scheduler must be a non-empty object")
+    ev_scheduler = streaming.get("scheduler")
+    if not isinstance(ev_scheduler, dict):
+        bad("qualification evidence streaming.scheduler must be an object")
+    # qualify_bundle records the scheduler via LibpiperSchedule.record(), which
+    # includes the fixed context_frames budget; split.json stores SCHEDULER
+    # without it.  Bind the budget separately and compare the rest exactly.
+    scheduler_for_compare = dict(ev_scheduler)
+    if "context_frames" not in fresh_scheduler:
+        if "context_frames" not in scheduler_for_compare:
+            bad(
+                "qualification evidence streaming.scheduler.context_frames is missing"
+            )
+        if scheduler_for_compare["context_frames"] != fresh_context:
+            bad(
+                "qualification evidence streaming.scheduler.context_frames "
+                f"{scheduler_for_compare['context_frames']!r} does not match "
+                f"fresh context_frames {fresh_context!r}"
+            )
+        del scheduler_for_compare["context_frames"]
+    diff = _evidence_diff(
+        fresh_scheduler, scheduler_for_compare, "streaming.scheduler"
+    )
+    if diff:
+        bad(f"qualification evidence scheduler binding mismatch: {diff}")
+
+    probe = streaming.get("context_probe")
+    if not isinstance(probe, list) or not probe:
+        bad("qualification evidence streaming.context_probe must be a non-empty array")
+    for index, item in enumerate(probe):
+        if not isinstance(item, dict) or not item:
+            bad(f"qualification evidence streaming.context_probe[{index}] must be a non-empty object")
+        for key in ("context_frames", "max_abs_diff", "rms_diff", "drift_samples"):
+            if key not in item:
+                bad(f"qualification evidence streaming.context_probe[{index}] missing {key}")
+        if not _is_int(item["context_frames"]):
+            bad(f"qualification evidence streaming.context_probe[{index}].context_frames must be an integer")
+        if not _is_finite_number(item["max_abs_diff"]) or item["max_abs_diff"] < 0:
+            bad(f"qualification evidence streaming.context_probe[{index}].max_abs_diff must be a non-negative finite number")
+        if not _is_finite_number(item["rms_diff"]) or item["rms_diff"] < 0:
+            bad(f"qualification evidence streaming.context_probe[{index}].rms_diff must be a non-negative finite number")
+        if not _is_int(item["drift_samples"]):
+            bad(f"qualification evidence streaming.context_probe[{index}].drift_samples must be an integer")
+
+    required = streaming.get("context_frames_required")
+    if not _is_int(required) or required < 0:
+        bad(
+            "qualification evidence streaming.context_frames_required must be a "
+            f"non-negative integer, got {required!r}"
+        )
+    if required > ev_context or required > MAX_CONTEXT_FRAMES:
+        bad(
+            f"qualification evidence streaming.context_frames_required {required} "
+            f"exceeds context budget {ev_context}"
+        )
+    first_qualifying = None
+    for item in probe:
+        if item["max_abs_diff"] <= ev_tolerance and item["drift_samples"] == 0:
+            first_qualifying = item["context_frames"]
+            break
+    if first_qualifying != required:
+        bad(
+            f"qualification evidence streaming.context_frames_required {required} "
+            "is not backed by the first context_probe entry with "
+            f"max_abs_diff <= {ev_tolerance!r} and drift_samples == 0 "
+            f"(first qualifying context: {first_qualifying!r})"
+        )
+    probe_at_budget = None
+    for item in probe:
+        if item["context_frames"] == ev_context:
+            probe_at_budget = item["max_abs_diff"]
+            break
+    if probe_at_budget is None:
+        bad(
+            "qualification evidence streaming.context_probe has no entry for "
+            f"context_frames {ev_context}"
+        )
+
+    language_code = fresh_source.get("language_code")
+    if not isinstance(language_code, str) or not language_code:
+        bad("fresh split.json source.language_code must be a non-empty string")
+    language = language_code[:2].lower()
+    expected_phrases = PHRASES.get(language)
+    if expected_phrases is None:
+        bad(f"no fixed qualification phrases for language {language!r}")
+    if len(phrases) != 3:
+        bad(f"qualification evidence phrases must have 3 entries, got {len(phrases)}")
+    labels = []
+    for index, phrase in enumerate(phrases):
+        if not isinstance(phrase, dict):
+            bad(f"qualification evidence phrases[{index}] must be an object")
+        labels.append(phrase.get("label"))
+    if labels != ["short", "medium", "long"]:
+        bad(
+            "qualification evidence phrases labels must be "
+            f"['short', 'medium', 'long'], got {labels!r}"
+        )
+    for phrase in phrases:
+        label = phrase["label"]
+        if phrase.get("language") != language:
+            bad(
+                f"qualification evidence phrases[{label}].language "
+                f"{phrase.get('language')!r} does not match source language {language!r}"
+            )
+        if phrase.get("text") != expected_phrases[label]:
+            bad(
+                f"qualification evidence phrases[{label}].text does not match "
+                f"the fixed {label} qualification phrase"
+            )
+        phoneme_count = phrase.get("phoneme_count")
+        if not _is_int(phoneme_count) or phoneme_count < 0:
+            bad(f"qualification evidence phrases[{label}].phoneme_count must be a non-negative integer")
+        phoneme_hash = phrase.get("phoneme_ids_sha256")
+        if not isinstance(phoneme_hash, str) or not HEX64_RE.match(phoneme_hash):
+            bad(f"qualification evidence phrases[{label}].phoneme_ids_sha256 must be 64 lowercase hex chars")
+        for key in ("frames", "samples", "window_count"):
+            value = phrase.get(key)
+            if not _is_int(value) or value < 0:
+                bad(f"qualification evidence phrases[{label}].{key} must be a non-negative integer")
+        graph = phrase.get("windowed_vs_full_graph")
+        if not isinstance(graph, dict):
+            bad(f"qualification evidence phrases[{label}].windowed_vs_full_graph must be an object")
+        graph_max = graph.get("max_abs_diff")
+        graph_rms = graph.get("rms_diff")
+        if not _is_finite_number(graph_max) or graph_max < 0:
+            bad(f"qualification evidence phrases[{label}].windowed_vs_full_graph.max_abs_diff must be a non-negative finite number")
+        if not _is_finite_number(graph_rms) or graph_rms < 0:
+            bad(f"qualification evidence phrases[{label}].windowed_vs_full_graph.rms_diff must be a non-negative finite number")
+        if not _is_int(graph.get("drift_samples")):
+            bad(f"qualification evidence phrases[{label}].windowed_vs_full_graph.drift_samples must be an integer")
+        seam = phrase.get("seam")
+        if (
+            not isinstance(seam, dict)
+            or "seam_d2_max_ratio" not in seam
+            or "seam_step_max_ratio" not in seam
+        ):
+            bad(
+                f"qualification evidence phrases[{label}].seam must be an object "
+                "with seam_d2_max_ratio and seam_step_max_ratio"
+            )
+        seam_d2_value = seam["seam_d2_max_ratio"]
+        seam_step_value = seam["seam_step_max_ratio"]
+        if seam_d2_value is not None and not _is_finite_number(seam_d2_value):
+            bad(f"qualification evidence phrases[{label}].seam.seam_d2_max_ratio must be a finite number or null")
+        if seam_step_value is not None and not _is_finite_number(seam_step_value):
+            bad(f"qualification evidence phrases[{label}].seam.seam_step_max_ratio must be a finite number or null")
+        if seam_d2_value is not None and seam_step_value is None:
+            bad(
+                f"qualification evidence phrases[{label}].seam.seam_step_max_ratio "
+                "must be a finite number when seam_d2_max_ratio is set"
+            )
+
+    worst_diff = 0.0
+    worst_drift = 0
+    seam_d2 = None
+    seam_step = None
+    for phrase in phrases:
+        graph = phrase["windowed_vs_full_graph"]
+        worst_diff = max(worst_diff, graph["max_abs_diff"])
+        worst_drift = max(worst_drift, abs(graph["drift_samples"]))
+        seam = phrase["seam"]
+        if seam["seam_d2_max_ratio"] is not None:
+            seam_d2 = max(seam_d2 or 0.0, seam["seam_d2_max_ratio"])
+            seam_step = max(seam_step or 0.0, seam["seam_step_max_ratio"])
+    roundtrip = {
+        "max_abs_diff": worst_diff,
+        "max_abs_drift_samples": worst_drift,
+        "seam_d2_max_ratio": seam_d2,
+        "seam_step_max_ratio": seam_step,
+        "duration_tolerance_samples": hop,
+    }
+    diff = _evidence_diff(roundtrip, roundtrip_ev, "roundtrip")
+    if diff:
+        bad(f"qualification evidence roundtrip summary mismatch: {diff}")
+
+    def stat(label: str, section: str, field: str, name: str) -> Any:
+        entry = timing.get(label)
+        if not isinstance(entry, dict):
+            bad(f"qualification evidence timing.{label} must be an object")
+        summary = entry.get(section)
+        if not isinstance(summary, dict):
+            bad(f"qualification evidence timing.{label}.{section} must be an object")
+        field_map = summary.get(field)
+        if not isinstance(field_map, dict):
+            bad(f"qualification evidence timing.{label}.{section}.{field} must be an object")
+        value = field_map.get(name)
+        if not _is_finite_number(value):
+            bad(f"qualification evidence timing.{label}.{section}.{field}.{name} must be a finite number")
+        return value
+
+    long_base_p95 = stat("long", "baseline", "first_pcm_ms", "p95")
+    long_split_p95 = stat("long", "split", "first_pcm_ms", "p95")
+    medium_base_p95 = stat("medium", "baseline", "first_pcm_ms", "p95")
+    medium_split_p95 = stat("medium", "split", "first_pcm_ms", "p95")
+    short_base_p95 = stat("short", "baseline", "first_pcm_ms", "p95")
+    short_split_p95 = stat("short", "split", "first_pcm_ms", "p95")
+    long_base_rtf_p50 = stat("long", "baseline", "rtf", "p50")
+    long_split_rtf_p50 = stat("long", "split", "rtf", "p50")
+    long_base_rtf_p95 = stat("long", "baseline", "rtf", "p95")
+    long_split_rtf_p95 = stat("long", "split", "rtf", "p95")
+    short_base_rtf_p50 = stat("short", "baseline", "rtf", "p50")
+    short_split_rtf_p50 = stat("short", "split", "rtf", "p50")
+    long_reduction = 1.0 - long_split_p95 / long_base_p95 if long_base_p95 else 0.0
+    medium_reduction = 1.0 - medium_split_p95 / medium_base_p95 if medium_base_p95 else 0.0
+    short_regression = short_split_p95 - short_base_p95
+    long_rtf_ratio = (
+        long_split_rtf_p50 / long_base_rtf_p50
+        if long_base_rtf_p50
+        else float("nan")
+    )
+    long_rtf_ratio_p95 = (
+        long_split_rtf_p95 / long_base_rtf_p95
+        if long_base_rtf_p95
+        else float("nan")
+    )
+    short_rtf_ratio = (
+        short_split_rtf_p50 / short_base_rtf_p50
+        if short_base_rtf_p50
+        else float("nan")
+    )
+    metrics = {
+        "receptive_field": {
+            "required_context_frames": required,
+            "context_budget_frames": ev_context,
+            "max_abs_diff_at_context": probe_at_budget,
+        },
+        "roundtrip": {
+            "max_abs_diff": worst_diff,
+            "max_abs_drift_samples": worst_drift,
+            "seam_d2_max_ratio": seam_d2,
+            "seam_step_max_ratio": seam_step,
+        },
+        "medium": {
+            "first_pcm_p95_reduction_ratio": medium_reduction,
+        },
+        "long": {
+            "first_pcm_p95_reduction_ratio": long_reduction,
+            "total_rtf_ratio_p50": long_rtf_ratio,
+            "total_rtf_ratio_p95": long_rtf_ratio_p95,
+        },
+        "short": {
+            "first_pcm_p95_regression_ms": short_regression,
+            "total_rtf_ratio_p50_diagnostic": short_rtf_ratio,
+        },
+    }
+    diff = _evidence_diff(metrics, metrics_ev, "metrics")
+    if diff:
+        bad(
+            "qualification evidence recorded metrics do not match recorded "
+            f"timing/phrases/streaming: {diff}"
+        )
+
+    expected_criteria = {
+        **CRITERIA,
+        "duration_tolerance_samples": hop,
+        "context_budget_frames": ev_context,
+    }
+    diff = _evidence_diff(expected_criteria, criteria_ev, "criteria")
+    if diff:
+        bad(
+            "qualification evidence criteria do not match current qualification "
+            f"defaults: {diff}"
+        )
+    try:
+        evaluation = evaluate_criteria(
+            metrics,
+            duration_tolerance_samples=hop,
+            criteria=CRITERIA,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        bad(f"qualification evidence criteria evaluation failed: {exc}")
+    if evaluation["status"] != "pass":
+        bad(
+            f"qualification evidence recomputed status is {evaluation['status']!r} "
+            f"(failed={evaluation['failed']!r})"
+        )
+    if evaluation["failed"]:
+        bad(
+            f"qualification evidence recomputed failed checks: {evaluation['failed']!r}"
+        )
+    diff = _evidence_diff(evaluation["criteria"], criteria_ev, "criteria")
+    if diff:
+        bad(f"qualification evidence criteria mismatch after evaluation: {diff}")
+    diff = _evidence_diff(evaluation["checks"], checks_ev, "checks")
+    if diff:
+        bad(
+            "qualification evidence recorded checks contradict evaluate_criteria: "
+            f"{diff}"
+        )
+    for name, check in checks_ev.items():
+        if not isinstance(check, dict) or check.get("pass") is not True:
+            bad(f"qualification evidence checks.{name}.pass must be true")
+
+    updated = dict(meta)
+    updated_streaming = dict(fresh_streaming)
+    updated_streaming["context_frames_required"] = required
+    updated_streaming["context_probe"] = probe
+    updated["streaming"] = updated_streaming
+    trimmed_phrases = []
+    for phrase in phrases:
+        trimmed_phrases.append(
+            {
+                "label": phrase["label"],
+                "language": phrase["language"],
+                "text": phrase["text"],
+                "phoneme_count": phrase["phoneme_count"],
+                "phoneme_ids_sha256": phrase["phoneme_ids_sha256"],
+                "frames": phrase["frames"],
+                "samples": phrase["samples"],
+                "window_count": phrase["window_count"],
+                "windowed_vs_full_graph": phrase["windowed_vs_full_graph"],
+                "seam": phrase["seam"],
+            }
+        )
+    trimmed_timing = {
+        label: {
+            "baseline": timing[label]["baseline"],
+            "split": timing[label]["split"],
+        }
+        for label in ("short", "medium", "long")
+    }
+    updated["qualification"] = {
+        "status": evidence["status"],
+        "failed": evidence["failed"],
+        "criteria": evidence["criteria"],
+        "checks": evidence["checks"],
+        "roundtrip": roundtrip,
+        "phrases": trimmed_phrases,
+        "timing": trimmed_timing,
+        "environment": environment,
+    }
+    errors = _validate_streaming_qualification(updated, require_pass=True)
+    if errors:
+        bad("qualification evidence attached to split.json is invalid: " + "; ".join(errors))
+    return updated
+
+
+def _validate_qualification_evidence_dir(evidence_dir: Path) -> None:
+    """Fail closed on missing, extra or malformed recorded evidence files."""
+    evidence_dir = Path(evidence_dir)
+    if not evidence_dir.is_dir():
+        raise FileNotFoundError(f"qualification evidence directory not found: {evidence_dir}")
+    allowed = {f"{voice}.qualification.json" for voice in PIPER_STREAMING_VOICES}
+    allowed.add("index.json")
+    entries = sorted(evidence_dir.iterdir(), key=lambda item: item.name)
+    unexpected = [item.name for item in entries if item.name not in allowed]
+    if unexpected:
+        raise ValueError(
+            f"qualification evidence directory {evidence_dir} contains unexpected "
+            "entries: " + ", ".join(unexpected)
+        )
+    for voice in PIPER_STREAMING_VOICES:
+        path = evidence_dir / f"{voice}.qualification.json"
+        if not path.is_file():
+            raise ValueError(f"{voice}: qualification evidence file not found: {path}")
+        try:
+            evidence = read_json(path)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(
+                f"{voice}: invalid qualification evidence {path}: {exc}"
+            ) from exc
+        if not isinstance(evidence, dict):
+            raise ValueError(
+                f"{voice}: qualification evidence {path} must be a JSON object"
+            )
+
+
+def _load_qualification_evidence(
+    evidence_dir: Path, voice: str
+) -> tuple[Path, dict[str, Any]]:
+    path = Path(evidence_dir) / f"{voice}.qualification.json"
+    if not path.is_file():
+        raise ValueError(f"{voice}: qualification evidence file not found: {path}")
+    try:
+        evidence = read_json(path)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"{voice}: invalid qualification evidence {path}: {exc}"
+        ) from exc
+    if not isinstance(evidence, dict):
+        raise ValueError(f"{voice}: qualification evidence {path} must be a JSON object")
+    return path, evidence
+
+
+def _split_and_apply_evidence_for_set(
+    *,
+    source_dir: Path,
+    voice: str,
+    pin: dict[str, Any],
+    work_root: Path,
+    evidence_dir: Path,
+) -> Path:
+    """Split fresh and attach recorded qualification evidence without timing."""
+    split_dir = work_root / voice
+    split_dir.mkdir(parents=True, exist_ok=True)
+    model_path = source_dir / f"{voice}.onnx"
+    config_path = source_dir / f"{voice}.onnx.json"
+    split_model(
+        model_path,
+        config_path,
+        split_dir,
+        context_frames=DEFAULT_CONTEXT_FRAMES,
+        source_archive_sha256=pin["sha256"],
+    )
+    try:
+        meta = read_json(split_dir / "split.json")
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{voice}: cannot read fresh split.json: {exc}") from exc
+    evidence_path, evidence = _load_qualification_evidence(Path(evidence_dir), voice)
+    updated = apply_qualification_evidence(meta, evidence, voice=voice, pin=pin)
+    write_json(split_dir / "split.json", updated)
+    report_path = work_root / f"{voice}.qualification.json"
+    try:
+        same = report_path.resolve() == evidence_path.resolve()
+    except OSError:
+        same = False
+    if not same:
+        shutil.copyfile(evidence_path, report_path)
+    return split_dir
+
 def _split_and_qualify_for_set(
     *,
     source_dir: Path,
@@ -2195,6 +2804,7 @@ def package_set(
     sources_dir: Path | None = None,
     archives_dir: Path | None = None,
     splits_dir: Path | None = None,
+    qualification_evidence_dir: Path | None = None,
     manifest_out: Path | None = None,
     manifest_name: str = PIPER_STREAMING_MANIFEST_NAME,
     work_dir: Path | None = None,
@@ -2209,10 +2819,15 @@ def package_set(
     Exactly one of ``sources_dir`` (extracted ``vits-piper-*`` trees) or
     ``archives_dir`` (downloaded pinned ``vits-piper-<voice>.tar.bz2``) is
     required.  With ``splits_dir`` the already split/qualified bundles are
-    validated and packaged using only the standard library; without it the
-    split and qualify steps run and need onnx, onnxruntime, numpy and
-    piper_tts.  Only qualified bundles are packaged.  Qualification reports
-    are written beside the split working directories, not into the archives.
+    validated and packaged using only the standard library.  With
+    ``qualification_evidence_dir`` the sources are split fresh (needs onnx)
+    and the recorded reference-host ``<voice>.qualification.json`` reports
+    are bound to the fresh split and re-evaluated with the standard library,
+    without measuring timing; ``splits_dir`` and ``qualification_evidence_dir``
+    are mutually exclusive.  Without either, the split and live qualify steps
+    run and additionally need onnxruntime, numpy and piper_tts.  Only
+    qualified bundles are packaged.  Qualification reports are written beside
+    the split working directories, not into the archives.
     """
     if not ARCHIVE_VERSION_RE.match(version):
         raise ValueError(f"invalid asset version: {version!r}")
@@ -2226,10 +2841,17 @@ def package_set(
         if manifest_out is not None
         else out_dir / manifest_name
     )
+    if splits_dir is not None and qualification_evidence_dir is not None:
+        raise ValueError(
+            "splits_dir and qualification_evidence_dir are mutually exclusive"
+        )
     if splits_dir is not None:
         splits_dir = Path(splits_dir).resolve()
         if not splits_dir.is_dir():
             raise FileNotFoundError(f"splits directory not found: {splits_dir}")
+    if qualification_evidence_dir is not None:
+        qualification_evidence_dir = Path(qualification_evidence_dir).resolve()
+        _validate_qualification_evidence_dir(qualification_evidence_dir)
 
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="piper-streaming-set-") as tmp:
@@ -2252,6 +2874,15 @@ def package_set(
                 split_dir = splits_dir / voice
                 if not split_dir.is_dir():
                     raise FileNotFoundError(f"split bundle not found: {split_dir}")
+                _validate_split_for_packaging(split_dir, source_dir, voice, pin)
+            elif qualification_evidence_dir is not None:
+                split_dir = _split_and_apply_evidence_for_set(
+                    source_dir=source_dir,
+                    voice=voice,
+                    pin=pin,
+                    work_root=split_work_root,
+                    evidence_dir=qualification_evidence_dir,
+                )
                 _validate_split_for_packaging(split_dir, source_dir, voice, pin)
             else:
                 split_dir = _split_and_qualify_for_set(
@@ -2498,6 +3129,11 @@ def _cmd_package_set(args: argparse.Namespace) -> int:
         sources_dir=Path(args.sources_dir) if args.sources_dir else None,
         archives_dir=Path(args.archives_dir) if args.archives_dir else None,
         splits_dir=Path(args.splits_dir) if args.splits_dir else None,
+        qualification_evidence_dir=(
+            Path(args.qualification_evidence)
+            if args.qualification_evidence
+            else None
+        ),
         manifest_out=Path(args.manifest_out) if args.manifest_out else None,
         work_dir=Path(args.work_dir) if args.work_dir else None,
         threads=args.threads,
@@ -2579,6 +3215,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--splits-dir",
         default=None,
         help="directory of already qualified <voice>/ split bundles (skips split/qualify)",
+    )
+    package_set_parser.add_argument(
+        "--qualification-evidence",
+        default=None,
+        metavar="DIR",
+        help=(
+            "directory of recorded reference-host <voice>.qualification.json "
+            "reports bound to fresh splits (no timing measured)"
+        ),
     )
     package_set_parser.add_argument(
         "--lock",

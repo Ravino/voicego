@@ -2,15 +2,18 @@
 """Offline tests for scripts/piper_streaming_models.py (stdlib only by default)."""
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import io
 import json
+import shutil
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -1007,6 +1010,952 @@ class PackageSetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 psm.load_piper_model_pins(lock)
 
+
+
+class EvidenceQualificationTests(unittest.TestCase):
+    """Offline tests for recorded reference-host qualification evidence."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    EVIDENCE_DIR = (
+        REPO_ROOT / "contrib" / "build" / "piper-streaming" / "qualification" / "r5"
+    )
+
+    def _base_meta(
+        self,
+        voice: str = VOICE,
+        *,
+        config: dict | None = None,
+    ) -> dict:
+        if config is None:
+            config = quality_config()
+        return psm.build_split_meta(
+            identity=psm.voice_identity(Path(f"{voice}.onnx"), config),
+            source_onnx={"file": f"{voice}.onnx", "sha256": SHA_A, "size": 123},
+            source_config={
+                "file": f"{voice}.onnx.json",
+                "sha256": SHA_B,
+                "size": 456,
+            },
+            encoder={"file": "encoder.onnx", "sha256": "c" * 64, "size": 10},
+            decoder={"file": "decoder.onnx", "sha256": "d" * 64, "size": 11},
+            graph=graph_stub(),
+            source_archive_sha256="e" * 64,
+        )
+
+    def _pin(self, meta: dict) -> dict:
+        return {"sha256": meta["source"]["upstream_archive_sha256"]}
+
+    def _evidence(self, meta: dict, voice: str = VOICE) -> dict:
+        language = meta["source"]["language_code"][:2].lower()
+        probe = [
+            {
+                "context_frames": 8,
+                "max_abs_diff": 0.002,
+                "rms_diff": 0.0001,
+                "drift_samples": 0,
+            },
+            {
+                "context_frames": 10,
+                "max_abs_diff": 4e-7,
+                "rms_diff": 1e-7,
+                "drift_samples": 0,
+            },
+            {
+                "context_frames": 12,
+                "max_abs_diff": 4e-7,
+                "rms_diff": 1e-7,
+                "drift_samples": 0,
+            },
+        ]
+        scheduler = meta["streaming"]["scheduler"]
+        ev_scheduler = {
+            "name": scheduler["name"],
+            "context_frames": meta["streaming"]["context_frames"],
+        }
+        for key, value in scheduler.items():
+            if key != "name":
+                ev_scheduler[key] = value
+        seam = {
+            "short": (1.1, 1.2),
+            "medium": (1.5, 1.6),
+            "long": (1.2, 1.4),
+        }
+        graph_diffs = {"short": 1e-6, "medium": 2e-6, "long": 3e-6}
+        phrases = []
+        for index, label in enumerate(("short", "medium", "long")):
+            diff = graph_diffs[label]
+            d2, step = seam[label]
+            phrases.append(
+                {
+                    "label": label,
+                    "language": language,
+                    "text": psm.PHRASES[language][label],
+                    "phoneme_count": 10 + index,
+                    "phoneme_ids_sha256": hashlib.sha256(
+                        f"{voice}:{label}".encode("utf-8")
+                    ).hexdigest(),
+                    "frames": 100 + index,
+                    "samples": (100 + index) * 256,
+                    "expected_samples": (100 + index) * 256,
+                    "window_count": 2 + index,
+                    "full_vs_split_decoder": {
+                        "max_abs_diff": diff,
+                        "rms_diff": diff / 2,
+                        "drift_samples": 0,
+                    },
+                    "windowed_vs_full_decoder": {
+                        "max_abs_diff": diff,
+                        "rms_diff": diff / 2,
+                        "drift_samples": 0,
+                    },
+                    "windowed_vs_full_graph": {
+                        "max_abs_diff": diff,
+                        "rms_diff": diff / 2,
+                        "drift_samples": 0,
+                    },
+                    "seam": {
+                        "len_chunked": (100 + index) * 256,
+                        "len_ref": (100 + index) * 256,
+                        "len_delta_samples": 0,
+                        "seam_count": 1,
+                        "seam_d2_max_ratio": d2,
+                        "seam_step_max_ratio": step,
+                    },
+                }
+            )
+        # Baseline -> split timing (first PCM p95 ms and total RTF p50/p95).
+        specs = {
+            "short": (20.0, 21.0, 0.2, 0.25, 0.22, 0.27),
+            "medium": (25.0, 17.0, 0.3, 0.36, 0.33, 0.39),
+            "long": (30.0, 15.0, 0.25, 0.3, 0.275, 0.33),
+        }
+        timing = {}
+        for label, (b_first, s_first, b_p50, s_p50, b_p95, s_p95) in specs.items():
+            timing[label] = {
+                "baseline": {
+                    "first_pcm_ms": {"p50": b_first, "p95": b_first},
+                    "total_ms": {"p50": b_first, "p95": b_first},
+                    "duration_s": {"p50": 1.0, "p95": 1.0},
+                    "rtf": {"p50": b_p50, "p95": b_p95},
+                    "samples": {"p50": 1, "p95": 1},
+                },
+                "split": {
+                    "first_pcm_ms": {"p50": s_first, "p95": s_first},
+                    "total_ms": {"p50": s_first, "p95": s_first},
+                    "duration_s": {"p50": 1.0, "p95": 1.0},
+                    "rtf": {"p50": s_p50, "p95": s_p95},
+                    "samples": {"p50": 1, "p95": 1},
+                },
+                "baseline_runs": [b_first] * 7,
+                "split_runs": [s_first] * 7,
+            }
+        long_base_first = timing["long"]["baseline"]["first_pcm_ms"]["p95"]
+        long_split_first = timing["long"]["split"]["first_pcm_ms"]["p95"]
+        medium_base_first = timing["medium"]["baseline"]["first_pcm_ms"]["p95"]
+        medium_split_first = timing["medium"]["split"]["first_pcm_ms"]["p95"]
+        short_base_first = timing["short"]["baseline"]["first_pcm_ms"]["p95"]
+        short_split_first = timing["short"]["split"]["first_pcm_ms"]["p95"]
+        long_base_rtf = timing["long"]["baseline"]["rtf"]["p50"]
+        long_split_rtf = timing["long"]["split"]["rtf"]["p50"]
+        long_base_rtf_p95 = timing["long"]["baseline"]["rtf"]["p95"]
+        long_split_rtf_p95 = timing["long"]["split"]["rtf"]["p95"]
+        short_base_rtf = timing["short"]["baseline"]["rtf"]["p50"]
+        short_split_rtf = timing["short"]["split"]["rtf"]["p50"]
+        required = 10
+        metrics = {
+            "receptive_field": {
+                "required_context_frames": required,
+                "context_budget_frames": meta["streaming"]["context_frames"],
+                "max_abs_diff_at_context": probe[-1]["max_abs_diff"],
+            },
+            "roundtrip": {
+                "max_abs_diff": max(graph_diffs.values()),
+                "max_abs_drift_samples": 0,
+                "seam_d2_max_ratio": max(v[0] for v in seam.values()),
+                "seam_step_max_ratio": max(v[1] for v in seam.values()),
+            },
+            "medium": {
+                "first_pcm_p95_reduction_ratio": (
+                    1.0 - medium_split_first / medium_base_first
+                    if medium_base_first
+                    else 0.0
+                ),
+            },
+            "long": {
+                "first_pcm_p95_reduction_ratio": (
+                    1.0 - long_split_first / long_base_first
+                    if long_base_first
+                    else 0.0
+                ),
+                "total_rtf_ratio_p50": (
+                    long_split_rtf / long_base_rtf
+                    if long_base_rtf
+                    else float("nan")
+                ),
+                "total_rtf_ratio_p95": (
+                    long_split_rtf_p95 / long_base_rtf_p95
+                    if long_base_rtf_p95
+                    else float("nan")
+                ),
+            },
+            "short": {
+                "first_pcm_p95_regression_ms": short_split_first - short_base_first,
+                "total_rtf_ratio_p50_diagnostic": (
+                    short_split_rtf / short_base_rtf
+                    if short_base_rtf
+                    else float("nan")
+                ),
+            },
+        }
+        hop = meta["model"]["hop_length"]
+        evaluation = psm.evaluate_criteria(
+            metrics, duration_tolerance_samples=hop, criteria=psm.CRITERIA
+        )
+        return {
+            "schema_version": 1,
+            "status": evaluation["status"],
+            "bundle": {
+                "path": "/tmp/fixture-split",
+                "voice": voice,
+                "quality": meta["source"]["quality"],
+                "encoder_sha256": meta["assets"]["encoder"]["sha256"],
+                "decoder_sha256": meta["assets"]["decoder"]["sha256"],
+            },
+            "source": copy.deepcopy(meta["source"]),
+            "environment": {
+                "python": "3.13.5",
+                "onnx": "1.24.0",
+                "onnxruntime": "1.24.4",
+                "numpy": "2.5.5",
+                "threads": 4,
+                "cpu_count": 16,
+            },
+            "streaming": {
+                "context_frames": meta["streaming"]["context_frames"],
+                "context_frames_required": required,
+                "context_probe_tolerance": meta["streaming"][
+                    "context_probe_tolerance"
+                ],
+                "context_probe": probe,
+                "scheduler": ev_scheduler,
+            },
+            "roundtrip": {
+                "max_abs_diff": max(graph_diffs.values()),
+                "max_abs_drift_samples": 0,
+                "seam_d2_max_ratio": max(v[0] for v in seam.values()),
+                "seam_step_max_ratio": max(v[1] for v in seam.values()),
+                "duration_tolerance_samples": hop,
+            },
+            "phrases": phrases,
+            "timing": timing,
+            "metrics": metrics,
+            "criteria": evaluation["criteria"],
+            "checks": evaluation["checks"],
+            "failed": evaluation["failed"],
+        }
+
+    def _apply(self, meta: dict, evidence: dict, voice: str = VOICE) -> dict:
+        return psm.apply_qualification_evidence(
+            meta, evidence, voice=voice, pin=self._pin(meta)
+        )
+
+    def _reject(self, mutate, needle: str | None = None) -> None:
+        meta = self._base_meta()
+        evidence = self._evidence(meta)
+        mutate(meta, evidence)
+        with self.assertRaises(ValueError) as raised:
+            self._apply(meta, evidence)
+        message = str(raised.exception)
+        self.assertIn(VOICE, message)
+        if needle:
+            self.assertIn(needle, message)
+
+    def test_apply_evidence_preserves_order_and_float_text(self):
+        meta = self._base_meta()
+        evidence = self._evidence(meta)
+        applied = self._apply(meta, evidence)
+        self.assertEqual(
+            list(applied["streaming"]),
+            [
+                "context_frames",
+                "context_frames_required",
+                "context_probe_tolerance",
+                "context_probe",
+                "scheduler",
+            ],
+        )
+        self.assertEqual(applied["streaming"]["context_frames_required"], 10)
+        self.assertEqual(applied["streaming"]["context_probe"], evidence["streaming"]["context_probe"])
+        self.assertEqual(
+            list(applied["qualification"]),
+            [
+                "status",
+                "failed",
+                "criteria",
+                "checks",
+                "roundtrip",
+                "phrases",
+                "timing",
+                "environment",
+            ],
+        )
+        self.assertEqual(
+            list(applied["qualification"]["timing"]), ["short", "medium", "long"]
+        )
+        self.assertEqual(
+            list(applied["qualification"]["timing"]["long"]), ["baseline", "split"]
+        )
+        self.assertEqual(
+            list(applied["qualification"]["phrases"][0]),
+            [
+                "label",
+                "language",
+                "text",
+                "phoneme_count",
+                "phoneme_ids_sha256",
+                "frames",
+                "samples",
+                "window_count",
+                "windowed_vs_full_graph",
+                "seam",
+            ],
+        )
+        self.assertNotIn("expected_samples", applied["qualification"]["phrases"][0])
+        self.assertEqual(
+            applied["qualification"]["timing"]["long"]["split"]["first_pcm_ms"]["p95"],
+            evidence["timing"]["long"]["split"]["first_pcm_ms"]["p95"],
+        )
+        self.assertEqual(
+            applied["qualification"]["checks"], evidence["checks"]
+        )
+        self.assertEqual(applied["qualification"]["roundtrip"], evidence["roundtrip"])
+
+    def test_apply_evidence_negative_bindings(self):
+        mutations = [
+            ("schema int", lambda m, e: e.__setitem__("schema_version", True)),
+            ("schema value", lambda m, e: e.__setitem__("schema_version", 2)),
+            ("status pending", lambda m, e: e.__setitem__("status", "pending")),
+            ("status fail", lambda m, e: e.__setitem__("status", "fail")),
+            ("failed non-empty", lambda m, e: e.__setitem__("failed", ["x"])),
+            ("voice mismatch", lambda m, e: e["bundle"].__setitem__("voice", "other")),
+            ("quality mismatch", lambda m, e: e["bundle"].__setitem__("quality", "low")),
+            (
+                "source onnx sha",
+                lambda m, e: e["source"]["onnx"].__setitem__("sha256", "f" * 64),
+            ),
+            (
+                "source config sha",
+                lambda m, e: e["source"]["config"].__setitem__("sha256", "f" * 64),
+            ),
+            (
+                "source archive sha",
+                lambda m, e: e["source"].__setitem__(
+                    "upstream_archive_sha256", "f" * 64
+                ),
+            ),
+            (
+                "source extra key",
+                lambda m, e: e["source"].__setitem__("extra", "unexpected"),
+            ),
+            (
+                "bundle encoder sha",
+                lambda m, e: e["bundle"].__setitem__("encoder_sha256", "f" * 64),
+            ),
+            (
+                "bundle decoder sha",
+                lambda m, e: e["bundle"].__setitem__("decoder_sha256", "f" * 64),
+            ),
+            (
+                "context frames",
+                lambda m, e: e["streaming"].__setitem__("context_frames", 11),
+            ),
+            (
+                "context tolerance",
+                lambda m, e: e["streaming"].__setitem__(
+                    "context_probe_tolerance", 1e-4
+                ),
+            ),
+            (
+                "scheduler value",
+                lambda m, e: e["streaming"]["scheduler"].__setitem__(
+                    "first_chunk_frames", 64
+                ),
+            ),
+            (
+                "scheduler missing context",
+                lambda m, e: e["streaming"]["scheduler"].pop("context_frames"),
+            ),
+            (
+                "scheduler context mismatch",
+                lambda m, e: e["streaming"]["scheduler"].__setitem__(
+                    "context_frames", 11
+                ),
+            ),
+            (
+                "scheduler extra key",
+                lambda m, e: e["streaming"]["scheduler"].__setitem__("extra", 1),
+            ),
+            (
+                "required above budget",
+                lambda m, e: e["streaming"].__setitem__("context_frames_required", 13),
+            ),
+            (
+                "required not backed",
+                lambda m, e: e["streaming"].__setitem__("context_frames_required", 9),
+            ),
+            (
+                "required diff above tolerance",
+                lambda m, e: e["streaming"]["context_probe"][1].__setitem__(
+                    "max_abs_diff", 1e-4
+                ),
+            ),
+            (
+                "required drift",
+                lambda m, e: e["streaming"]["context_probe"][1].__setitem__(
+                    "drift_samples", 1
+                ),
+            ),
+            (
+                "probe missing context budget",
+                lambda m, e: e["streaming"].__setitem__(
+                    "context_probe", e["streaming"]["context_probe"][:2]
+                ),
+            ),
+            (
+                "probe empty",
+                lambda m, e: e["streaming"].__setitem__("context_probe", []),
+            ),
+            (
+                "phrase label order",
+                lambda m, e: e["phrases"][0].__setitem__("label", "medium"),
+            ),
+            (
+                "phrase language",
+                lambda m, e: e["phrases"][0].__setitem__("language", "de"),
+            ),
+            (
+                "phrase text",
+                lambda m, e: e["phrases"][0].__setitem__("text", "wrong"),
+            ),
+            (
+                "phrase phoneme hash",
+                lambda m, e: e["phrases"][0].__setitem__(
+                    "phoneme_ids_sha256", "not-a-hash"
+                ),
+            ),
+            (
+                "phrase extra fields",
+                lambda m, e: e["phrases"].pop(),
+            ),
+            (
+                "roundtrip summary",
+                lambda m, e: e["roundtrip"].__setitem__("max_abs_diff", 1.0),
+            ),
+            (
+                "environment type",
+                lambda m, e: e.__setitem__("environment", []),
+            ),
+            (
+                "criteria weakened",
+                lambda m, e: e["criteria"].__setitem__("long_total_rtf_ratio_max", 9.0),
+            ),
+            (
+                "criteria extra key",
+                lambda m, e: e["criteria"].__setitem__("extra", 1),
+            ),
+            (
+                "metrics inconsistent timing",
+                lambda m, e: e["timing"]["long"]["split"]["first_pcm_ms"].__setitem__(
+                    "p95", 16.0
+                ),
+            ),
+            (
+                "metrics tampered",
+                lambda m, e: e["metrics"]["long"].__setitem__(
+                    "first_pcm_p95_reduction_ratio", 0.99
+                ),
+            ),
+            (
+                "check pass false",
+                lambda m, e: e["checks"]["long_first_pcm"].__setitem__("pass", False),
+            ),
+            (
+                "check missing",
+                lambda m, e: e["checks"].pop("roundtrip"),
+            ),
+            (
+                "checks contradicted",
+                lambda m, e: e["checks"]["long_first_pcm"].__setitem__(
+                    "reduction_ratio", 0.44
+                ),
+            ),
+            (
+                "timing missing stat",
+                lambda m, e: e["timing"]["long"]["split"]["first_pcm_ms"].pop("p95"),
+            ),
+            (
+                "evidence not object",
+                lambda m, e: e.clear(),
+            ),
+        ]
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                self._reject(mutate)
+
+    def test_apply_evidence_rejects_non_object_and_wrong_pin(self):
+        meta = self._base_meta()
+        evidence = self._evidence(meta)
+        with self.assertRaises(ValueError) as raised:
+            psm.apply_qualification_evidence(meta, [], voice=VOICE, pin=self._pin(meta))
+        self.assertIn(VOICE, str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            psm.apply_qualification_evidence(
+                meta, evidence, voice=VOICE, pin={"sha256": "f" * 64}
+            )
+        self.assertIn(VOICE, str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            psm.apply_qualification_evidence(
+                meta, evidence, voice=VOICE, pin={"size": 1}
+            )
+        self.assertIn(VOICE, str(raised.exception))
+
+    def test_evidence_directory_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            evidence_dir = base / "evidence"
+            evidence_dir.mkdir()
+            for voice in psm.PIPER_STREAMING_VOICES:
+                psm.write_json(
+                    evidence_dir / f"{voice}.qualification.json", {"placeholder": True}
+                )
+            psm.write_json(evidence_dir / "index.json", {"schema_version": 1})
+            psm._validate_qualification_evidence_dir(evidence_dir)
+
+            (evidence_dir / "index.json").unlink()
+            psm._validate_qualification_evidence_dir(evidence_dir)
+
+            missing_voice = psm.PIPER_STREAMING_VOICES[-1]
+            (evidence_dir / f"{missing_voice}.qualification.json").unlink()
+            with self.assertRaises(ValueError) as raised:
+                psm._validate_qualification_evidence_dir(evidence_dir)
+            self.assertIn(missing_voice, str(raised.exception))
+
+            psm.write_json(
+                evidence_dir / f"{missing_voice}.qualification.json", {"placeholder": True}
+            )
+            (evidence_dir / "notes.txt").write_text("extra\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                psm._validate_qualification_evidence_dir(evidence_dir)
+            self.assertIn("notes.txt", str(raised.exception))
+
+            (evidence_dir / "notes.txt").unlink()
+            bad_voice = psm.PIPER_STREAMING_VOICES[0]
+            (evidence_dir / f"{bad_voice}.qualification.json").write_text(
+                "{broken", encoding="utf-8"
+            )
+            with self.assertRaises(ValueError) as raised:
+                psm._validate_qualification_evidence_dir(evidence_dir)
+            self.assertIn(bad_voice, str(raised.exception))
+
+            psm.write_json(
+                evidence_dir / f"{bad_voice}.qualification.json", ["not", "object"]
+            )
+            with self.assertRaises(ValueError) as raised:
+                psm._validate_qualification_evidence_dir(evidence_dir)
+            self.assertIn(bad_voice, str(raised.exception))
+
+            with self.assertRaises(FileNotFoundError):
+                psm._validate_qualification_evidence_dir(base / "absent")
+
+    def _fresh_split(
+        self,
+        out_dir: Path,
+        voice: str,
+        source_dir: Path,
+        *,
+        context_frames: int,
+        source_archive_sha256: str,
+    ) -> dict:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "encoder.onnx").write_bytes(f"ENC-{voice}".encode("utf-8"))
+        (out_dir / "decoder.onnx").write_bytes(f"DEC-{voice}".encode("utf-8"))
+        meta = psm.build_split_meta(
+            identity=psm.voice_identity(
+                source_dir / f"{voice}.onnx",
+                psm.read_json(source_dir / f"{voice}.onnx.json"),
+            ),
+            source_onnx=psm.file_record(source_dir / f"{voice}.onnx", f"{voice}.onnx"),
+            source_config=psm.file_record(
+                source_dir / f"{voice}.onnx.json", f"{voice}.onnx.json"
+            ),
+            encoder=psm.file_record(out_dir / "encoder.onnx", "encoder.onnx"),
+            decoder=psm.file_record(out_dir / "decoder.onnx", "decoder.onnx"),
+            graph=graph_stub(),
+            context_frames=context_frames,
+            source_archive_sha256=source_archive_sha256,
+        )
+        psm.write_json(out_dir / "split.json", meta)
+        return meta
+
+    def _package_fixture(self, base: Path):
+        lock, sources, archives, _splits = PackageSetTests()._fixture(base)
+        pins = psm.load_piper_model_pins(lock)
+        evidence_dir = base / "evidence"
+        fresh_root = base / "fresh_fixture"
+        evidence_by_voice = {}
+        metas = {}
+        for voice in psm.PIPER_STREAMING_VOICES:
+            source_dir = psm.locate_source_dir(sources, voice)
+            meta = self._fresh_split(
+                fresh_root / voice,
+                voice,
+                source_dir,
+                context_frames=psm.DEFAULT_CONTEXT_FRAMES,
+                source_archive_sha256=pins[voice]["sha256"],
+            )
+            evidence = self._evidence(meta, voice)
+            psm.write_json(evidence_dir / f"{voice}.qualification.json", evidence)
+            metas[voice] = meta
+            evidence_by_voice[voice] = evidence
+        return lock, sources, archives, pins, evidence_dir, fresh_root, metas, evidence_by_voice
+
+    def _fake_split_model(self, fresh_root: Path, calls: list):
+        def fake(
+            model_path: Path,
+            config_path: Path,
+            out_dir: Path,
+            *,
+            context_frames: int = psm.DEFAULT_CONTEXT_FRAMES,
+            source_archive_sha256: str | None = None,
+        ):
+            voice = model_path.stem
+            calls.append(voice)
+            source_dir = model_path.parent
+            self._fresh_split(
+                out_dir,
+                voice,
+                source_dir,
+                context_frames=context_frames,
+                source_archive_sha256=source_archive_sha256,
+            )
+
+        return fake
+
+    def test_evidence_mode_matches_splits_mode_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (
+                lock,
+                sources,
+                _archives,
+                pins,
+                evidence_dir,
+                fresh_root,
+                metas,
+                evidence_by_voice,
+            ) = self._package_fixture(base)
+            psm.write_json(evidence_dir / "index.json", {"schema_version": 1})
+            splits_root = base / "splits_equiv"
+            for voice in psm.PIPER_STREAMING_VOICES:
+                split_dir = splits_root / voice
+                shutil.copytree(fresh_root / voice, split_dir)
+                applied = psm.apply_qualification_evidence(
+                    metas[voice],
+                    evidence_by_voice[voice],
+                    voice=voice,
+                    pin=pins[voice],
+                )
+                psm.write_json(split_dir / "split.json", applied)
+            out_splits = base / "out_splits"
+            psm.package_set(
+                lock_path=lock,
+                out_dir=out_splits,
+                sources_dir=sources,
+                splits_dir=splits_root,
+            )
+            calls = []
+            work_dir = base / "work_evidence"
+            out_evidence = base / "out_evidence"
+            with mock.patch.object(
+                psm, "split_model", side_effect=self._fake_split_model(fresh_root, calls)
+            ):
+                summary = psm.package_set(
+                    lock_path=lock,
+                    out_dir=out_evidence,
+                    sources_dir=sources,
+                    qualification_evidence_dir=evidence_dir,
+                    work_dir=work_dir,
+                )
+            self.assertEqual(calls, list(psm.PIPER_STREAMING_VOICES))
+            self.assertEqual(len(summary["assets"]), 5)
+            manifest_splits = (
+                out_splits / psm.PIPER_STREAMING_MANIFEST_NAME
+            ).read_bytes()
+            manifest_evidence = (
+                out_evidence / psm.PIPER_STREAMING_MANIFEST_NAME
+            ).read_bytes()
+            self.assertEqual(manifest_splits, manifest_evidence)
+            for voice in psm.PIPER_STREAMING_VOICES:
+                name = psm.asset_archive_name(voice, "1.0.0")
+                left = out_splits / name
+                right = out_evidence / name
+                self.assertEqual(psm.sha256_file(left), psm.sha256_file(right))
+                self.assertEqual(left.stat().st_size, right.stat().st_size)
+                self.assertEqual(psm.verify_archive(right, require_pass=True), [])
+                with tarfile.open(left, "r:gz") as tar:
+                    left_split = tar.extractfile(
+                        f"piper-streaming-{voice}/split.json"
+                    ).read()
+                with tarfile.open(right, "r:gz") as tar:
+                    right_split = tar.extractfile(
+                        f"piper-streaming-{voice}/split.json"
+                    ).read()
+                self.assertEqual(left_split, right_split)
+                copied = work_dir / f"{voice}.qualification.json"
+                self.assertEqual(
+                    copied.read_bytes(),
+                    (evidence_dir / f"{voice}.qualification.json").read_bytes(),
+                )
+
+    def test_evidence_mode_never_calls_live_qualification_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock, _sources, archives, _pins, evidence_dir, fresh_root, _, _ = (
+                self._package_fixture(base)
+            )
+            calls = []
+            boom = AssertionError("live qualification path must not run")
+            with mock.patch.object(
+                psm, "split_model", side_effect=self._fake_split_model(fresh_root, calls)
+            ), mock.patch.object(
+                psm, "qualify_bundle", side_effect=boom
+            ), mock.patch.object(
+                psm, "require_runtime", side_effect=boom
+            ), mock.patch.object(
+                psm, "require_onnx", side_effect=boom
+            ), mock.patch.object(
+                psm, "_phonemize", side_effect=boom
+            ), mock.patch.object(
+                psm, "_split_and_qualify_for_set", side_effect=boom
+            ), mock.patch.object(
+                psm, "probe_receptive_field", side_effect=boom
+            ):
+                summary = psm.package_set(
+                    lock_path=lock,
+                    out_dir=base / "out",
+                    archives_dir=archives,
+                    qualification_evidence_dir=evidence_dir,
+                    work_dir=base / "work",
+                )
+            self.assertEqual(len(summary["assets"]), 5)
+            self.assertEqual(calls, list(psm.PIPER_STREAMING_VOICES))
+
+    def test_package_set_rejects_evidence_and_splits_and_validates_early(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock, sources, _archives, splits = PackageSetTests()._fixture(base)
+            with self.assertRaises(ValueError) as raised:
+                psm.package_set(
+                    lock_path=lock,
+                    out_dir=base / "out",
+                    sources_dir=sources,
+                    splits_dir=splits,
+                    qualification_evidence_dir=base / "evidence",
+                )
+            message = str(raised.exception)
+            self.assertIn("splits_dir", message)
+            self.assertIn("qualification_evidence_dir", message)
+
+            evidence_dir = base / "evidence_missing_one"
+            evidence_dir.mkdir()
+            missing_voice = psm.PIPER_STREAMING_VOICES[-1]
+            for voice in psm.PIPER_STREAMING_VOICES:
+                if voice == missing_voice:
+                    continue
+                psm.write_json(
+                    evidence_dir / f"{voice}.qualification.json", {"placeholder": True}
+                )
+            calls = []
+            with mock.patch.object(
+                psm, "split_model", side_effect=self._fake_split_model(base, calls)
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    psm.package_set(
+                        lock_path=lock,
+                        out_dir=base / "out_missing",
+                        sources_dir=sources,
+                        qualification_evidence_dir=evidence_dir,
+                    )
+            self.assertIn(missing_voice, str(raised.exception))
+            self.assertEqual(calls, [])
+
+            with self.assertRaises(FileNotFoundError):
+                psm.package_set(
+                    lock_path=lock,
+                    out_dir=base / "out_absent",
+                    sources_dir=sources,
+                    qualification_evidence_dir=base / "absent",
+                )
+
+    def test_cli_flag_and_forwarding(self):
+        args = psm.build_parser().parse_args(
+            [
+                "package-set",
+                "--sources-dir",
+                "sources",
+                "--qualification-evidence",
+                "evidence",
+                "--out",
+                "out",
+                "--lock",
+                "lock.json",
+            ]
+        )
+        self.assertEqual(args.qualification_evidence, "evidence")
+        with mock.patch.object(psm, "package_set", return_value={"ok": True}) as patched:
+            with mock.patch("builtins.print"):
+                rc = psm._cmd_package_set(args)
+        self.assertEqual(rc, 0)
+        kwargs = patched.call_args.kwargs
+        self.assertEqual(kwargs["qualification_evidence_dir"], Path("evidence"))
+        self.assertEqual(kwargs["splits_dir"], None)
+        archive_args = psm.build_parser().parse_args(
+            [
+                "package-set",
+                "--archives-dir",
+                "archives",
+                "--qualification-evidence",
+                "evidence",
+                "--out",
+                "out",
+                "--lock",
+                "lock.json",
+            ]
+        )
+        self.assertEqual(archive_args.qualification_evidence, "evidence")
+
+    def _committed_evidence(self) -> tuple[dict, dict[str, dict]]:
+        index = psm.read_json(self.EVIDENCE_DIR / "index.json")
+        evidence = {}
+        for voice in psm.PIPER_STREAMING_VOICES:
+            evidence[voice] = psm.read_json(
+                self.EVIDENCE_DIR / f"{voice}.qualification.json"
+            )
+        return index, evidence
+
+    def test_committed_r5_evidence_index_and_bindings(self):
+        index, evidence = self._committed_evidence()
+        self.assertEqual(index["schema_version"], 1)
+        self.assertEqual(index["engine"], "piper-streaming")
+        self.assertEqual(index["run"], "r5")
+        self.assertIn("reference_host", index)
+        host = index["reference_host"]
+        self.assertEqual(host["architecture"], "x86_64")
+        self.assertIn("Debian", host["os"])
+        self.assertEqual(host["python"], "3.13.5")
+        self.assertEqual(host["onnx"], "1.24.0")
+        self.assertEqual(host["onnxruntime"], "1.24.4")
+        self.assertEqual(host["numpy"], "2.5.5")
+        self.assertEqual(host["threads"], 4)
+        self.assertIn("arm64", index["scope"])
+        self.assertIn("unmeasured", index["scope"]["arm64"].lower())
+        self.assertIn("x86_64", index["scope"]["timing"])
+
+        lock = psm.read_json(self.REPO_ROOT / "plugins" / "upstreams.lock.json")
+        entries = {entry["id"]: entry for entry in lock["entries"]}
+        upstream_pins = {
+            artifact["id"]: artifact
+            for artifact in entries["piper-models"]["expected_artifacts"]
+        }
+        streaming_pins = {
+            artifact["id"]: artifact
+            for artifact in entries["piper-streaming-models"]["expected_artifacts"]
+        }
+
+        files = {item["voice"]: item for item in index["files"]}
+        self.assertEqual(set(files), set(psm.PIPER_STREAMING_VOICES))
+        for voice in psm.PIPER_STREAMING_VOICES:
+            item = files[voice]
+            path = self.EVIDENCE_DIR / item["file"]
+            self.assertTrue(path.is_file())
+            self.assertEqual(item["file"], f"{voice}.qualification.json")
+            self.assertEqual(psm.sha256_file(path), item["sha256"])
+            self.assertEqual(path.stat().st_size, item["size"])
+            doc = evidence[voice]
+            self.assertEqual(doc["schema_version"], 1)
+            self.assertEqual(doc["status"], "pass")
+            self.assertEqual(doc["failed"], [])
+            self.assertEqual(set(doc["checks"]), set(psm.REQUIRED_QUALIFICATION_CHECKS))
+            self.assertEqual(len(doc["checks"]), 6)
+            for check in doc["checks"].values():
+                self.assertIs(check["pass"], True)
+            self.assertEqual(
+                doc["criteria"],
+                {
+                    **psm.CRITERIA,
+                    "duration_tolerance_samples": 256,
+                    "context_budget_frames": 12,
+                },
+            )
+            upstream = upstream_pins[voice]
+            self.assertEqual(
+                doc["source"]["upstream_archive_sha256"], upstream["sha256"]
+            )
+            self.assertEqual(
+                doc["source"]["onnx"]["sha256"],
+                index["voices"][
+                    psm.PIPER_STREAMING_VOICES.index(voice)
+                ]["source_onnx_sha256"],
+            )
+
+        voices_index = {item["voice"]: item for item in index["voices"]}
+        self.assertEqual(set(voices_index), set(psm.PIPER_STREAMING_VOICES))
+        for voice in psm.PIPER_STREAMING_VOICES:
+            item = voices_index[voice]
+            upstream = upstream_pins[voice]
+            self.assertEqual(item["upstream_archive_sha256"], upstream["sha256"])
+            self.assertEqual(item["upstream_archive_size"], upstream["size"])
+            slug = psm.asset_slug(voice)
+            streaming = streaming_pins[slug]
+            self.assertEqual(item["expected_archive"], streaming["archive"])
+            self.assertEqual(item["expected_archive_sha256"], streaming["sha256"])
+            self.assertEqual(item["expected_archive_size"], streaming["size"])
+
+        # Recompute internal consistency and bind committed evidence to synthetic
+        # fresh metadata built from each evidence document (no models needed).
+        for voice in psm.PIPER_STREAMING_VOICES:
+            doc = evidence[voice]
+            hop = doc["criteria"]["duration_tolerance_samples"]
+            fresh_scheduler = dict(doc["streaming"]["scheduler"])
+            fresh_scheduler.pop("context_frames", None)
+            meta = psm.build_split_meta(
+                identity=psm.voice_identity(Path(f"{voice}.onnx"), quality_config()),
+                source_onnx=doc["source"]["onnx"],
+                source_config=doc["source"]["config"],
+                encoder={
+                    "file": "encoder.onnx",
+                    "sha256": doc["bundle"]["encoder_sha256"],
+                    "size": 1,
+                },
+                decoder={
+                    "file": "decoder.onnx",
+                    "sha256": doc["bundle"]["decoder_sha256"],
+                    "size": 1,
+                },
+                graph={**graph_stub(), "hop_length": hop},
+                context_frames=psm.DEFAULT_CONTEXT_FRAMES,
+                scheduler=fresh_scheduler,
+                source_archive_sha256=doc["source"]["upstream_archive_sha256"],
+            )
+            meta["source"] = copy.deepcopy(doc["source"])
+            applied = psm.apply_qualification_evidence(
+                meta,
+                doc,
+                voice=voice,
+                pin={"sha256": upstream_pins[voice]["sha256"]},
+            )
+            self.assertEqual(applied["qualification"]["status"], "pass")
+            self.assertEqual(applied["qualification"]["failed"], [])
 
 class OptionalOnnxTests(unittest.TestCase):
     """Exercise the real ONNX splitter when the optional deps are installed."""

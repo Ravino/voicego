@@ -5,7 +5,9 @@
 # deterministic double build) -> build-data-and-catalog (pinned resolver data
 # inputs built inside the digest-pinned Debian 11 builder image with exact
 # package pins, host-requirements sidecars, unsigned schema-2 catalog, static
-# smoke CLI/daemon) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
+# smoke CLI/daemon; piper-streaming model assets are split from pinned
+# upstream archives and bound to the committed r5 reference-host
+# qualification evidence (no live timing on CI runners)) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
 # --network none and no host audio/session). Any smoke failure blocks publish.
 # The protected `plugin-catalog` environment then runs sign-publish: it
 # reconstructs the staging tree from pinned inputs/artifacts, verifies hashes
@@ -527,20 +529,21 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13.5"
 
-      - name: Install piper-streaming qualification prerequisites
+      - name: Install piper-streaming split prerequisites
         run: |
           set -euo pipefail
           python3 --version
           python3 -m pip install --disable-pip-version-check --no-input \
             -r contrib/build/smoke/requirements-piper-streaming.txt
 
-      - name: Build deterministic piper-streaming model assets
+      - name: Build deterministic piper-streaming assets from recorded qualification evidence
         run: |
           set -euo pipefail
           bash contrib/build/smoke/build_piper_streaming_assets.sh \
             --lock plugins/upstreams.lock.json \
+            --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
             --out build/data-assets/piper-streaming \
             --work-dir build/piper-streaming-work \
             --version 1.0.0 \
@@ -1413,20 +1416,21 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13.5"
 
-      - name: Install piper-streaming qualification prerequisites
+      - name: Install piper-streaming split prerequisites
         run: |
           set -euo pipefail
           python3 --version
           python3 -m pip install --disable-pip-version-check --no-input \
             -r contrib/build/smoke/requirements-piper-streaming.txt
 
-      - name: Reproduce deterministic piper-streaming model assets
+      - name: Reproduce deterministic piper-streaming assets from recorded qualification evidence
         run: |
           set -euo pipefail
           bash contrib/build/smoke/build_piper_streaming_assets.sh \
             --lock plugins/upstreams.lock.json \
+            --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
             --out build/data-assets/piper-streaming \
             --work-dir build/piper-streaming-work \
             --version 1.0.0 \

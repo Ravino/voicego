@@ -1490,6 +1490,20 @@ archives, rebuilds every split and qualification result, and writes the five
 stay in `--work-dir`. The manifest is passed as
 `--data-manifest piper-streaming=.../piper-streaming-models-manifest.json`.
 
+Without `--qualification-evidence` this is a live qualification build (the
+default outside CI). Catalog CI passes
+`--qualification-evidence contrib/build/piper-streaming/qualification/r5`:
+the wrapper still downloads and verifies the pinned upstreams and splits each
+voice deterministically from scratch, then binds the committed r5 reports to
+those fresh splits (source/archive hashes, streaming probe, phrases and
+recomputed criteria) instead of re-timing on a shared runner. The recorded r5
+timings were measured on the x86_64 Python 3.13.5 reference host (onnx 1.24.0,
+onnxruntime 1.24.4, numpy 2.5.5, four threads); arm64 timing has not been
+measured. Qualification reports copied into the work directory are the
+evidence inputs, not cover evidence for a new timing run. Re-run live
+qualification and refresh the evidence directory before changing an upstream
+pin or split recipe.
+
 Upstream inputs and expected outputs are tracked in
 `plugins/upstreams.lock.json` (10 entries, 37 inputs, 33 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
@@ -1806,7 +1820,9 @@ transition lets clients verify both catalog generations.
   (`min_voicego: 2.8.0`, engine protocol `min_minor: 3`) with five
   `piper_streaming_model` catalog assets (`piper-streaming-<voice_id>-1.0.0.tar.gz`,
   ~67.3 MB each, recipe `split-streaming-bundle-v1`, r5 qualification under
-  the p95 RTF gate) for `en_US-amy-low`,
+  the p95 RTF gate, bound in catalog CI from committed evidence under
+  `contrib/build/piper-streaming/qualification/r5/` rather than re-timed on
+  the shared runner) for `en_US-amy-low`,
   `en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium` and
   `ru_RU-irina-medium`; only those five voices are qualified. The existing
   `piper` plugin and its assets are unchanged, and streaming is selected
@@ -1815,7 +1831,8 @@ transition lets clients verify both catalog generations.
   (double build deterministic); canonical pre-patchelf ORT 1.24.4 archive pins
   exist for amd64 and arm64, but the native arm64 container build is not yet
   verified locally and will be built in CI on `ubuntu-24.04-arm`; arm64 timing
-  measurement is pending; split/qualification tooling needs Python >= 3.12;
+  measurement is pending (r5 evidence is x86_64 only); split/qualification
+  tooling needs Python >= 3.12;
   streaming install/synthesis smoke runs only in catalog CI; the
   `piper-streaming-source` revision in `plugins/upstreams.lock.json` and the
   `piper-streaming` 1.0.0 pin in `plugins/build-revisions.json` are pinned to

@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "engine": "piper-streaming",
+  "recipe": "split-streaming-bundle-v1",
+  "run": "r5",
+  "timestamp": "2026-12-24T14:26:40Z",
+  "command": "GOMAXPROCS=6 /tmp/vg/piper-stream-spike/venv/bin/python -B -I scripts/piper_streaming_models.py package-set --sources-dir /tmp/vg/piper-stream-split/models --lock plugins/upstreams.lock.json --out build/piper-streaming-split/dist-canonical-20261224-r5 --work-dir build/piper-streaming-split/r5 --version 1.0.0 --threads 4",
+  "reference_host": {
+    "architecture": "x86_64",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "python": "3.13.5",
+    "onnx": "1.24.0",
+    "onnxruntime": "1.24.4",
+    "numpy": "2.5.5",
+    "threads": 4,
+    "warmup": 2,
+    "reps_long": 7,
+    "reps_medium": 9,
+    "reps_short": 11,
+    "cpu_count": 16
+  },
+  "files": [
+    {
+      "voice": "ru_RU-irina-medium",
+      "file": "ru_RU-irina-medium.qualification.json",
+      "sha256": "6bce3633991c0cde922c9ddf4ca3542eca32c4801efdb93a7489de852800ac2c",
+      "size": 31520
+    },
+    {
+      "voice": "en_US-amy-low",
+      "file": "en_US-amy-low.qualification.json",
+      "sha256": "59a4e869c730dfb6b5f0cf50eca0c6e0a9750726a66fa283771d5e0522d8ad09",
+      "size": 30947
+    },
+    {
+      "voice": "en_US-lessac-medium",
+      "file": "en_US-lessac-medium.qualification.json",
+      "sha256": "4e091673015299f6f71b59f54319fd44827d3d0a263b414a8832d0f2353fbeda",
+      "size": 31248
+    },
+    {
+      "voice": "ru_RU-dmitri-medium",
+      "file": "ru_RU-dmitri-medium.qualification.json",
+      "sha256": "415814e054d4093dbd7bdec55e0a6cb67512cc42657ef005674099315135aced",
+      "size": 31468
+    },
+    {
+      "voice": "de_DE-thorsten-medium",
+      "file": "de_DE-thorsten-medium.qualification.json",
+      "sha256": "e90994698fb73e63ec89f59076e6fe72784f6f3e5433617f2530e54994b2d6a8",
+      "size": 31255
+    }
+  ],
+  "voices": [
+    {
+      "voice": "ru_RU-irina-medium",
+      "upstream_archive_sha256": "1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008",
+      "upstream_archive_size": 67153308,
+      "source_onnx_sha256": "44c31fdb9de753d25380b558effb84f250d98acb2cc0971fea78ec40eda98cdd",
+      "source_onnx_size": 63149192,
+      "source_config_sha256": "c2ec28bb38e2b59e93b959b3e40348c1afebbd272f30fed5d41205d08e98a9d7",
+      "expected_archive": "piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz",
+      "expected_archive_sha256": "63c177ebd47aeb1a9c89d4e07e10f0423588da9a3a0d796a5197068854323e47",
+      "expected_archive_size": 67329355
+    },
+    {
+      "voice": "en_US-amy-low",
+      "upstream_archive_sha256": "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639",
+      "upstream_archive_size": 67095344,
+      "source_onnx_sha256": "8275b02c37c4ce6483b26a91704807e6de0c3f0bf8068e5d3b3598ab0da4253e",
+      "source_onnx_size": 63104657,
+      "source_config_sha256": "2250a9a605b8dc35a116717fadc5056695dd809e34a15d02f72a0f52d53d3ebb",
+      "expected_archive": "piper-streaming-en_US-amy-low-1.0.0.tar.gz",
+      "expected_archive_sha256": "2d3f539c8c79d468cbc2e62cb4d87adad760e2e69460dc9fca6e9c1cc789e314",
+      "expected_archive_size": 67250377
+    },
+    {
+      "voice": "en_US-lessac-medium",
+      "upstream_archive_sha256": "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+      "upstream_archive_size": 67230653,
+      "source_onnx_sha256": "4ba07d8549906668ee855fd9abf9faf66c5db74742712ff026a159f7277fca9f",
+      "source_onnx_size": 63149198,
+      "source_config_sha256": "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
+      "expected_archive": "piper-streaming-en_US-lessac-medium-1.0.0.tar.gz",
+      "expected_archive_sha256": "cc0e420afa28c7c315d71dca48d2fa33ede6fd27f4211dcc971a0a7cd59e53ec",
+      "expected_archive_size": 67357314
+    },
+    {
+      "voice": "ru_RU-dmitri-medium",
+      "upstream_archive_sha256": "c86d0803737de13d441923ff3b3f309482fab8d7af3ec85949942809eb9a3660",
+      "upstream_archive_size": 67188551,
+      "source_onnx_sha256": "f98e751ed00b34b3e1b09ff8c3a7cfbd620fc24777e500e1605e10e7bbb86ea2",
+      "source_onnx_size": 63149192,
+      "source_config_sha256": "667ef3117bc642c2892dff7690d8bdc8ca4228aeaa783b2dc1416df632855e0d",
+      "expected_archive": "piper-streaming-ru_RU-dmitri-medium-1.0.0.tar.gz",
+      "expected_archive_sha256": "ac6bb7472d2d73ecb478d68de4e5c1bf42302ed677e00e96a9c8ab60cb4f5b39",
+      "expected_archive_size": 67345058
+    },
+    {
+      "voice": "de_DE-thorsten-medium",
+      "upstream_archive_sha256": "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714",
+      "upstream_archive_size": 67214254,
+      "source_onnx_sha256": "2d98b40baac55e4206f64114110a3474807e26440b80d465cd202af1e95be5e0",
+      "source_onnx_size": 63149190,
+      "source_config_sha256": "974adee790533adb273a1ac88f49027d2a1b8f0f2cf4905954a4791e79264e85",
+      "expected_archive": "piper-streaming-de_DE-thorsten-medium-1.0.0.tar.gz",
+      "expected_archive_sha256": "ce6257bf37ce1916ddaa599ded44761f5fdd23c61f490eb7bc042fe85c271711",
+      "expected_archive_size": 67370073
+    }
+  ],
+  "scope": {
+    "timing": "Qualification timing evidence is reference-host only (x86_64, Debian 13, Python 3.13.5, ONNX 1.24.0, ONNX Runtime 1.24.4, numpy 2.5.5, 4 threads, 16 vCPUs); catalog CI does not re-measure timing and validates this recorded evidence against fresh splits.",
+    "assets": "Published streaming model asset bytes are arch-neutral (os/arch any) and consumed on both amd64 and arm64.",
+    "arm64": "arm64 timing is unmeasured. Native arm64 plugin bundle build, smoke and conformance coverage does not constitute arm64 qualification timing evidence."
+  }
+}
