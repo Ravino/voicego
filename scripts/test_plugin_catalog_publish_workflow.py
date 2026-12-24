@@ -1451,6 +1451,206 @@ def test_negative_cases(workflow: dict, tmp_root: Path) -> None:
     print("negative cases: tampered/missing legacy, collisions, coverage and post-tamper rejected")
 
 
+DATA_ASSET_MANIFEST_FIXTURES = (
+    (
+        "rhvoice",
+        "rhvoice-data-manifest.json",
+        "rhvoice-data-build-v1",
+        (("rhvoice-lang-ru", "1.0.0"), ("rhvoice-voice-anna", "1.0.0")),
+        False,
+    ),
+    (
+        "espeak",
+        "espeak-data-manifest.json",
+        "espeak-classic-data-build-v1",
+        (("espeak-data", "1.0.0"),),
+        False,
+    ),
+    (
+        "espeak-ng",
+        "espeak-ng-data-manifest.json",
+        "espeak-ng-data-build-v1",
+        (("espeak-ng-data", "1.0.0"),),
+        False,
+    ),
+    (
+        "newfon",
+        "newfon-rulex-data-manifest.json",
+        "newfon-rulex-data-build-v1",
+        (("newfon-rulex-data", "0.5.0"),),
+        False,
+    ),
+    (
+        "piper-streaming",
+        "piper-streaming-models-manifest.json",
+        "split-streaming-bundle-v1",
+        tuple(
+            (f"piper-streaming-{voice}", "1.0.0")
+            for voice in (
+                "de_DE-thorsten-medium",
+                "en_US-amy-low",
+                "en_US-lessac-medium",
+                "ru_RU-dmitri-medium",
+                "ru_RU-irina-medium",
+            )
+        ),
+        True,
+    ),
+)
+
+
+def write_data_asset_fixture_tree(data_root: Path) -> None:
+    for engine, manifest_name, recipe, assets, sidecars in DATA_ASSET_MANIFEST_FIXTURES:
+        engine_dir = data_root / engine
+        entries = []
+        for asset_id, version in assets:
+            archive = f"{asset_id}-{version}.tar.gz"
+            info = write_bytes(
+                engine_dir / archive, f"fixture {engine} data {archive}\n".encode("ascii")
+            )
+            if sidecars:
+                write_bytes(
+                    engine_dir / (archive + ".sha256"),
+                    f"{info['sha256']}  {archive}\n".encode("ascii"),
+                )
+            entries.append(
+                {
+                    "id": asset_id,
+                    "asset_version": version,
+                    "archive": archive,
+                    "sha256": info["sha256"],
+                    "size": info["size"],
+                }
+            )
+        (engine_dir / manifest_name).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "engine": engine,
+                    "recipe": recipe,
+                    "assets": entries,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+
+def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None:
+    built_script = extract_heredoc(
+        find_step(
+            workflow,
+            "build-data-and-catalog",
+            "Verify built data assets against manifests and lock pins",
+        )["run"]
+    )
+    reproduce_script = extract_heredoc(
+        find_step(
+            workflow,
+            "sign-publish",
+            "Verify staged and reproduced data assets match",
+        )["run"]
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+    def run(workspace: Path, script: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", "-"],
+            input=script,
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def make_built_workspace(name: str) -> Path:
+        workspace = tmp_root / "data-assets" / name
+        write_data_asset_fixture_tree(workspace / "build" / "data-assets")
+        (workspace / "plugins").mkdir(parents=True, exist_ok=True)
+        (workspace / "plugins" / "upstreams.lock.json").write_text(
+            json.dumps({"entries": []}) + "\n", encoding="utf-8"
+        )
+        return workspace
+
+    # Valid sidecars pass the data-dir verification and reach the lock check.
+    workspace = make_built_workspace("valid")
+    proc = run(workspace, built_script)
+    expect_failure(proc, "built data assets with sidecars", "lock does not declare built")
+
+    # Missing piper-streaming sidecar is rejected by the strict dir listing.
+    workspace = make_built_workspace("missing-sidecar")
+    piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
+    next(iter(sorted(piper_dir.glob("*.tar.gz.sha256")))).unlink()
+    proc = run(workspace, built_script)
+    expect_failure(proc, "missing sidecar", "piper-streaming data sidecar")
+
+    # Sidecar with a digest that does not match the archive is rejected.
+    workspace = make_built_workspace("bad-sidecar")
+    piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
+    sidecar = next(iter(sorted(piper_dir.glob("*.tar.gz.sha256"))))
+    archive = sidecar.with_name(sidecar.name[:-7])
+    sidecar.write_text(
+        f"{'0' * 64}  {archive.name}\n", encoding="ascii"
+    )
+    proc = run(workspace, built_script)
+    expect_failure(proc, "mismatched sidecar", "does not match archive")
+
+    # Sidecars are only expected for piper-streaming in build/data-assets.
+    workspace = make_built_workspace("unexpected-sidecar")
+    espeak_dir = workspace / "build" / "data-assets" / "espeak"
+    archive = espeak_dir / "espeak-data-1.0.0.tar.gz"
+    digest = sha256_bytes(archive.read_bytes())
+    write_bytes(
+        espeak_dir / (archive.name + ".sha256"),
+        f"{digest}  {archive.name}\n".encode("ascii"),
+    )
+    proc = run(workspace, built_script)
+    expect_failure(proc, "unexpected espeak sidecar", "data dir contents")
+
+    # The staged/reproduced comparison accepts matching sidecars on both sides.
+    workspace = tmp_root / "data-assets" / "reproduce-valid"
+    write_data_asset_fixture_tree(workspace / "build" / "plugin-catalog-build" / "data-assets")
+    write_data_asset_fixture_tree(workspace / "build" / "data-assets")
+    (workspace / "plugins").mkdir(parents=True, exist_ok=True)
+    (workspace / "plugins" / "upstreams.lock.json").write_text(
+        json.dumps({"entries": []}) + "\n", encoding="utf-8"
+    )
+    proc = run(workspace, reproduce_script)
+    expect_failure(proc, "reproduced data assets with sidecars", "lock does not declare built")
+
+    # Tampering with a reproduced sidecar is rejected.
+    repro_piper = workspace / "build" / "data-assets" / "piper-streaming"
+    sidecar = next(iter(sorted(repro_piper.glob("*.tar.gz.sha256"))))
+    archive = sidecar.with_name(sidecar.name[:-7])
+    sidecar.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
+    proc = run(workspace, reproduce_script)
+    expect_failure(proc, "reproduced mismatched sidecar", "does not match archive")
+
+    # verify_stage accepts the piper-streaming sidecar and rejects its absence.
+    if str(REPO_ROOT / "contrib" / "build" / "smoke") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "contrib" / "build" / "smoke"))
+    import verify_stage
+
+    stage = tmp_root / "data-assets" / "verify-stage"
+    write_data_asset_fixture_tree(stage / "data-assets")
+    verify_stage.verify_data_assets(stage)
+    staged_piper = stage / "data-assets" / "piper-streaming"
+    next(iter(sorted(staged_piper.glob("*.tar.gz.sha256")))).unlink()
+    try:
+        verify_stage.verify_data_assets(stage)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("verify_stage accepted a directory without piper sidecar")
+    print(
+        "data asset sidecars: verified presence, digest match, strict dir listing "
+        "and verify_stage acceptance"
+    )
+
+
 def main() -> int:
     env_tmp_root = os.environ.get("VOICEGO_TEST_TMP_ROOT") or None
     if env_tmp_root:
@@ -1470,6 +1670,7 @@ def main() -> int:
         test_smoke_arch_forwarding(workflow)
         test_piper_streaming_asset_build_steps(workflow)
         test_piper_streaming_ci_tests(workflow)
+        test_data_asset_sidecar_verification(workflow, tmp_root)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)

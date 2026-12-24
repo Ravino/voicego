@@ -613,6 +613,7 @@ jobs:
                   "recipe": "split-streaming-bundle-v1",
                   "manifest": "piper-streaming-models-manifest.json",
                   "required": "piper-streaming-ru_RU-irina-medium",
+                  "sidecars": True,
                   "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
                   "output_re": re.compile(
                       r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
@@ -719,6 +720,16 @@ jobs:
                       "size": size,
                   }
                   expected_names.add(archive)
+                  if spec.get("sidecars"):
+                      sidecar = archive + ".sha256"
+                      sidecar_path = root / sidecar
+                      check_regular(sidecar_path, f"{engine} data sidecar")
+                      if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                          fail(
+                              f"{engine} data sidecar {sidecar} does not match "
+                              f"archive {archive} sha256"
+                          )
+                      expected_names.add(sidecar)
               if spec["required"] not in engine_assets:
                   fail(f"{engine} manifest is missing required asset {spec['required']!r}")
               if engine == "rhvoice":
@@ -1503,6 +1514,7 @@ jobs:
                   "recipe": "split-streaming-bundle-v1",
                   "manifest": "piper-streaming-models-manifest.json",
                   "required": "piper-streaming-ru_RU-irina-medium",
+                  "sidecars": True,
                   "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
                   "output_re": re.compile(
                       r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
@@ -1613,6 +1625,18 @@ jobs:
                           "size": size,
                       }
                       expected_names.add(archive)
+                      if spec.get("sidecars"):
+                          sidecar = archive + ".sha256"
+                          sidecar_path = root / sidecar
+                          check_regular(sidecar_path, f"{label} {engine} data sidecar")
+                          if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode(
+                              "ascii"
+                          ):
+                              fail(
+                                  f"{label} {engine} data sidecar {sidecar} does not "
+                                  f"match archive {archive} sha256"
+                              )
+                          expected_names.add(sidecar)
                       snapshot[archive] = {
                           "sha256": actual_sha,
                           "size": actual_size,

@@ -348,6 +348,13 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
+            if engine == "piper-streaming":
+                sidecar = archive + ".sha256"
+                sidecar_path = root / sidecar
+                check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
+                if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                    fail(f"{engine} data sidecar mismatch: {sidecar}")
+                allowed.add(sidecar)
             checked.append(asset)
         if engine == "espeak" and seen_ids != {"espeak-data"}:
             fail("espeak data manifest must contain only espeak-data")
