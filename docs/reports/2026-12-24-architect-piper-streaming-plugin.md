@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Author:** architect
-- **Status:** Proposed — no code changes, no commits, no daemons were run. If accepted, a formal ADR should follow via `/adr`.
+- **Status:** Accepted — recorded in ADR-0020 `docs/adr/0020-piper-streaming-plugin.md` (owner approved separate plugin and accepted GPL on 2026-12-24); no code changes, no commits, no daemons were run.
 - **Inputs:** `docs/reports/2026-12-24-architect-piper-streaming-design.md` (earlier Path A design, superseded where noted), `docs/reports/2026-12-24-python-piper-streaming-spike.md` (spike measurements), `docs/ROADMAP.md` Path A, `docs/adr/0019-plugin-assets-contract.md`, existing `piper` plugin and plugin-manager code.
 
 ## 0. Decision summary
