@@ -602,7 +602,15 @@ func (a *outputArbiter) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-a.done:
-		return nil
+		// The control goroutine sends the close result before closing done;
+		// when both become ready the select may pick done, so drain reply
+		// first instead of discarding a recorded close error.
+		select {
+		case r := <-reply:
+			return r.err
+		default:
+			return nil
+		}
 	}
 }
 

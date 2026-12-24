@@ -523,7 +523,15 @@ func (rt *endpointRuntime) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-rt.done:
-		return nil
+		// The control goroutine sends the close result before closing done;
+		// when both become ready the select may pick done, so drain reply
+		// first instead of discarding a recorded close error.
+		select {
+		case err := <-reply:
+			return err
+		default:
+			return nil
+		}
 	}
 }
 
