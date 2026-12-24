@@ -30,11 +30,11 @@ with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. The schema-2 assets are Linux
 `amd64` only and schema-2 catalog metadata requires voicego 2.8.0 or newer.
-The 2.8 schema-2 catalog is produced by the pipeline in §8 and has not yet been
-published; until it is, the fixed release still serves the frozen schema-1
-catalog for shipped 2.7.x clients, and the current CLI (which reads only
-`plugin-index-v2.json`) can use a locally built `--index PATH` with explicit
-`--trust-key` or `--allow-unsigned` for tests. There are no Windows or macOS
+The 2.8 schema-2 catalog is produced by the pipeline in §8 and published on
+the fixed `plugin-catalog` release for v2.8.0 (2026-12-24), alongside the
+frozen schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
+`plugin-index-v2.json`. For tests, a locally built `--index PATH` with explicit
+`--trust-key` or `--allow-unsigned` also works. There are no Windows or macOS
 bundles.
 
 The legacy schema-1 catalog `plugin-index.json` (and `.sig`, signature domain
@@ -994,10 +994,10 @@ digest-pinned Debian 11 container, data/catalog assembly, a smoke matrix on the
 images pinned in `contrib/build/smoke-images.lock`, then signing and immutable
 upload in a protected `plugin-catalog` environment; see
 [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md). The smoke
-matrix was verified locally (nine positive distros passed, Debian 10 refused for
-unmet glibc), but the workflow has not run on GitHub-hosted runners and no
-schema-2 catalog with data assets has been published. The owner can build, sign
-and publish manually as described below.
+matrix passed locally and on GitHub-hosted runners (nine positive distros,
+Debian 10 negative), and the workflow published the signed schema-2 catalog
+on 2026-12-24 (run 51449613263). The owner can also build, sign and publish
+manually as described below.
 
 ### 8.1 Signing key custody and format
 
@@ -1295,10 +1295,10 @@ The checked-in 2.8 publish workflow runs secret-free lock verification, native
 and data/catalog builds in isolated containers, a distro smoke matrix and
 finally signing/immutable publication in a protected `plugin-catalog`
 environment; see [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md).
-The smoke matrix was verified locally (nine positive distros passed, Debian 10
-refused for unmet glibc), but the workflow has not run on GitHub-hosted runners
-and no schema-2 catalog with data assets has been published. The `watch`
-workflow only reports upstream changes as a review summary.
+The smoke matrix passed locally and on GitHub-hosted runners (nine positive
+distros, Debian 10 negative), and the workflow published the signed schema-2
+catalog on 2026-12-24 (run 51449613263). The `watch` workflow only reports
+upstream changes as a review summary.
 
 Validate the generated
 local catalog with a built `voicego` CLI and a public trust-key file (for a
@@ -1391,7 +1391,7 @@ transition lets clients verify both catalog generations.
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
   espeak wrapper. Upstream pins are real (6 entries, 27 inputs, 23 expected
   outputs, 0 `needs_pin`, validation green); license metadata is displayed
-  only. No schema-2 catalog with data assets has been published yet.
+  only. The signed schema-2 catalog was published 2026-12-24.
 - **Phase 3 (implemented in 2.8.0):** native bundles with private `$ORIGIN/lib`
   libraries, ELF audit and host-requirements sidecars, deterministic archives,
   digest-pinned Debian 11 (glibc 2.31) container builds and Makefile targets;
@@ -1400,10 +1400,10 @@ transition lets clients verify both catalog generations.
   apt-style asset views, additive JSON fields and one-time absent-key seeds.
   The 10-image distro smoke matrix (`contrib/build/smoke-images.lock`, nine
   positive distros plus Debian 10 negative) and the protected publish stage are
-  implemented in the checked-in workflow and were verified locally, but have
-  not run on hosted runners. Catalog `library` assets remain rejected, and
-  non-amd64 native builds are not part of the 2.8 baseline.
-- **Phase 4 (implemented; hosted run pending):** `plugins/upstreams.lock.json`,
+  implemented in the checked-in workflow, verified locally, and ran on
+  GitHub-hosted runners (2026-12-24). Catalog `library` assets remain rejected,
+  and non-amd64 native builds are not part of the 2.8 baseline.
+- **Phase 4 (implemented; run and published 2026-12-24):** `plugins/upstreams.lock.json`,
   `scripts/plugin_upstreams.py validate|watch`, `pin_plugin_inputs.py`,
   `resolve_plugin_inputs.py`, the 2.8 e2e checks, and the runbook in
   [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md). The
@@ -1411,12 +1411,12 @@ transition lets clients verify both catalog generations.
   (`verify-lock` → `build-native` → `build-data-and-catalog` → `smoke` →
   `sign-publish`), the catalog builder's immutable versioned-asset upload rules,
   frozen legacy schema-1 inventory verification and collision rejection are
-  implemented; the smoke matrix was verified locally
-  (nine positive distros passed, Debian 10 refused for unmet glibc), while image
-  pulls, artifact passing, environment approval and release upload on
-  GitHub-hosted runners remain unverified. Publication (`--publish` or the
-  protected CI environment) is a maintainer action; no 2.8 catalog is released
-  or pushed by tests or docs.
+  implemented; the smoke matrix passed locally and on GitHub-hosted runners
+  (nine positive distros, Debian 10 negative), and the workflow's protected
+  `sign-publish` job published the signed schema-2 catalog on 2026-12-24
+  (run 51449613263). Publication (`--publish` or the protected CI environment)
+  remains a maintainer action; no catalog is released or pushed by tests or
+  docs.
 - **Phase 5 (pending):** network voices, catalog `library` assets and extension
   (`voicego plugin ext`) commands are not implemented.
 - Local/legacy builders and installers for piper, RHVoice and classic espeak
@@ -1436,9 +1436,9 @@ transition lets clients verify both catalog generations.
   only. Local piper model trees created by 2.7.x are reported `unmanaged` and
   are never migrated, updated or removed automatically.
 - Catalog publication (`plugin-catalog`) is manual (`--publish`) or via the
-  protected `sign-publish` job of the 2.8 workflow (implemented, not yet run on
-  hosted runners); the watch workflow opens review output rather than
-  auto-merging upstream changes.
+  protected `sign-publish` job of the 2.8 workflow (run on hosted runners
+  2026-12-24, run 51449613263); the watch workflow opens review output rather
+  than auto-merging upstream changes.
 - Bundles are `.tar.gz`; assets support `.tar.gz` and `.tar.bz2`. zstd is not
   supported.
 - Catalog signatures and manifests are ed25519 only; no X.509 is supported,

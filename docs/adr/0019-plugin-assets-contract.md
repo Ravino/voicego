@@ -61,6 +61,17 @@
 > (schema-1 for `newfon`); the legacy builders/installers remain for the local
 > source flow until a later phase.
 
+> **Publication status (2026-12-24):** `plugin-catalog-publish.yml` ran green
+> on GitHub-hosted runners (run 51449613263 on commit `69ac131`, all five
+> stages including the 10-image smoke matrix and protected `sign-publish`) and
+> published the signed schema-2 catalog on the `plugin-catalog` release for
+> v2.8.0: 24 release-hosted assets (`espeak` 1.0.1, `rhvoice` 1.0.2, `piper`
+> 1.1.0, `newfon` 0.4.0 and language/voice/data assets) plus `SHA256SUMS` (50
+> entries) alongside the 10 unchanged frozen legacy schema-1 assets. The
+> `voicego-v2.8.0` release was published (release.yml run 51453667722);
+> independent verification is in
+> `docs/reports/2026-12-24-test-published-v2-catalog.md`.
+
 ## 1. Context
 
 - **Asset provisioning is piper-shaped and engine-special-cased.** Catalog `model_assets` live on `CatalogVersion` (`catalog.go:72`), plan/extract/ledger code is piper-specific (`model_install.go`, `model_assets_extract.go`), requirements only know `system|bundled|user` (`manifest.go:68-85`), catalog metadata generation branches on engine names (`scripts/plugin_catalog_metadata.py:395-581`), and the CLI exposes `--model/--all-models/--no-models` (`cmd/voicego/plugin.go:40-46`). RHVoice (voices + language data + native libraries), espeak-data and future plugins cannot be expressed without new special cases.

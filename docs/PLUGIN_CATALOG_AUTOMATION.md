@@ -9,16 +9,13 @@ This runbook covers the ADR-0019 automation for the voicego plugin catalog:
   `build-data-and-catalog`, `smoke`, and protected `sign-publish` jobs on
   `ubuntu-24.04` runners.
 
-**Checked-in status:** the five-stage workflow is implemented in the tree,
-along with `contrib/build/builder-images.lock`, `contrib/build/smoke-images.lock`
-(10 digest-pinned images), the `contrib/build/smoke/` helpers and
-`scripts/smoke_plugin_bundle.sh` / `scripts/smoke_install_2_8.sh`. The smoke
-matrix was verified locally in isolated containers (all nine positive distros
-passed, Debian 10 negative refused before download; see §"Status and first-run
-checklist"), but none of these workflows has run on GitHub-hosted runners. No
-catalog with 2.8 data assets has been published by these workflows; the
-published `plugin-catalog` release still serves the frozen schema-1 catalog for
-2.7.x clients.
+**Published status (2026-12-24):** the five-stage workflow ran green on
+GitHub-hosted runners (run 51449613263 on commit `69ac131`), including the
+10-image smoke matrix and the protected `sign-publish` job, and published the
+signed schema-2 catalog on the `plugin-catalog` release for v2.8.0 (24
+release-hosted assets: espeak 1.0.1, rhvoice 1.0.2, piper 1.1.0, newfon 0.4.0
+and language/voice/data assets) alongside the 10 frozen legacy schema-1 assets.
+See §"Status and release checklist".
 
 The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
 `plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
@@ -276,8 +273,10 @@ blocks, the ephemeral signed smoke catalog (`SMOKE_CATALOG_OK key_id=smoke-ephem
 engines=4 urls=26 rewritten_models=2`), a staged signed/unsigned contract check
 with real artifacts (`STAGE_OK engines=rhvoice,espeak,piper,newfon signed=true
 native_root=yes`), and the full 10-image smoke matrix (see "Status and
-first-run checklist"). Hosted-runner behavior (image pulls, artifact passing,
-environment approval, release upload) is still unverified.
+release checklist"). The workflow has since run green on GitHub-hosted
+runners (run 51449613263, 2026-12-24), covering image pulls, artifact passing,
+environment approval and release upload; independent verification is recorded
+in `docs/reports/2026-12-24-test-published-v2-catalog.md`.
 
 ### Manual publish procedure
 
@@ -394,7 +393,7 @@ Default policy for this phase:
   entries must continue to point at immutable URLs rather than mutable
   branch/head URLs.
 
-## Status and first-run checklist
+## Status and release checklist
 
 As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
@@ -408,7 +407,7 @@ the CLI install/filter/asset-view flow, and the five-stage
 cover ELF audit negatives, lock fail-closed behavior, archive/catalog
 determinism and frozen legacy schema-1 inventory bytes and collision checks.
 
-Verified locally (not on GitHub-hosted runners):
+Verified locally:
 
 - The isolated smoke matrix was run against the ten digest-pinned images with
   `--network none`, container-local asset server, ephemeral signed catalog and
@@ -428,22 +427,29 @@ Verified locally (not on GitHub-hosted runners):
   catalog and isolated null-sink daemon
   (`docs/reports/2026-12-23-test-2.8-e2e.md`).
 
-Still unverified or pending:
+Verified on GitHub-hosted runners (2026-12-24):
 
-- No workflow has run on GitHub-hosted runners, and no schema-2 catalog with
-  2.8 data assets has been published; the `plugin-catalog` release still
-  serves the frozen schema-1 catalog for 2.7.x clients. Verify on the first
-  real run that the pinned smoke images and native container image are
-  pullable and that the runner has outbound HTTPS access to the pinned upstream
-  URLs (and to the newfon clone) during secret-free builds.
-- The first real publish needs the fixed `plugin-catalog` release, environment
-  protection and reviewer, the environment secret
-  `VOICEGO_PLUGIN_SIGNING_KEY_PEM`, matching repository variables
-  `VOICEGO_PLUGIN_TRUST_KEY_ID`/`VOICEGO_PLUGIN_TRUST_KEY_B64`, and the frozen
-  legacy schema-1 inventory left untouched on the release. Build and smoke stages never
-  receive the signing secret; only the protected `sign-publish` stage does.
-  Verify independently from the published release with the built CLI and
-  public trust key after upload.
+- `plugin-catalog-publish.yml` run 51449613263 on commit `69ac131` passed all
+  stages: `verify-lock`, `build-native`, `build-data-and-catalog`, the
+  `smoke` matrix and protected `sign-publish`. The `plugin-catalog` release now
+  serves the signed schema-2 `plugin-index-v2.json(.sig)` with 24 release-hosted
+  assets (espeak 1.0.1, rhvoice 1.0.2, piper 1.1.0, newfon 0.4.0 and
+  language/voice/data assets) plus `SHA256SUMS` (50 entries), alongside the 10
+  unchanged frozen legacy schema-1 assets. Independent verification with a
+  static CLI and the public trust key is recorded in
+  `docs/reports/2026-12-24-test-published-v2-catalog.md`.
+- `release.yml` run 51453667722 published the `voicego-v2.8.0` release.
+
+Operational notes for future publishes:
+
+- Build and smoke stages never receive the signing secret; only the protected
+  `sign-publish` stage does. Each publish verifies the frozen legacy schema-1
+  inventory (10 assets) remains byte-for-byte unchanged and rejects colliding
+  upload names. Verify independently from the published release with the built
+  CLI and public trust key after upload. The `plugin-catalog` environment
+  protection, the `VOICEGO_PLUGIN_SIGNING_KEY_PEM` secret and the matching
+  `VOICEGO_PLUGIN_TRUST_KEY_ID`/`VOICEGO_PLUGIN_TRUST_KEY_B64` variables are
+  configured; changing keys requires a maintainer update of those settings.
 - `make gate` runs with `TEST_TMP_ROOT=/tmp/vg` on hosted runners because the
   checkout workspace path is too long for the short AF_UNIX test-socket root
   required by `scripts/with_test_tmp.sh`. The canonical checkout-local form is

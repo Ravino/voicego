@@ -478,10 +478,10 @@ options:
 `--offline`. Catalog and asset artifacts come from the fixed `plugin-catalog`
 GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
 `plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
-for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is built by
-the 2.8 catalog pipeline but has not been published yet; until it is, the
-default schema-2 catalog URL has no published index (use a locally built
-`--index PATH` with explicit trust for testing).
+for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is
+published on the `plugin-catalog` release for v2.8.0 (2026-12-24) alongside
+the frozen schema-1 assets; for testing, use a locally built `--index PATH`
+with explicit trust.
 
 The old `voicego plugin model` commands and the `--model`, `--all-models` and
 `--no-models` flags are removed with no backward compatibility; plugin data

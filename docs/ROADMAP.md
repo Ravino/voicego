@@ -254,8 +254,10 @@ Phase-5 work follows.
   locally (all nine positive distros passed, Debian 10 refused for unmet
   glibc), including the piper template seeding fix, the piper schema-2
   install-test fix, the reinstall option/staging fix and the schema-2 legacy
-  installer private per-engine layout/coexistence fix; the workflow has not
-  run on hosted runners and no catalog with 2.8 data assets is published yet.
+  installer private per-engine layout/coexistence fix; the workflow ran green
+  on GitHub-hosted runners (run 51449613263, 2026-12-24) and the signed 2.8
+  schema-2 catalog is published on the `plugin-catalog` release for v2.8.0
+  alongside the 10 frozen schema-1 assets.
   Explicitly deferred: espeak-ng plugin/data bundles, newfon
   schema-2 manifest migration, network voices, arm64 builds/publish, catalog
   `library` assets, v1 retirement (Phase 5), runtime overrides as install
@@ -573,11 +575,12 @@ and ledger, piper/rhvoice/espeak data assets from real pinned inputs, native
 bundles with private libraries and Debian 11 container builds, host-compatible
 selection, apt-style CLI views and default recommended installation, pin/watch
 tooling and the 2.8 e2e checks; installed-state parity across `plugin
-search`/`list`/`info`. Remaining ideas:
+search`/`list`/`info`; the five-stage publish workflow ran green on hosted
+runners and the signed schema-2 catalog was published (2026-12-24). Remaining
+ideas:
 
-- Plugin distribution follow-ups (ADR-0019 later phases): run and verify the
-  implemented 2.8 five-stage publish workflow and smoke matrix on hosted
-  runners, publish the schema-2 catalog, `espeak-ng` plugin/data bundles,
+- Plugin distribution follow-ups (ADR-0019 later phases):
+  `espeak-ng` plugin/data bundles,
   `newfon` schema-2 migration, reserved `voicego plugin ext` extension
   commands, network voices, catalog `library` assets, arm64 build/publish,
   broader asset coverage beyond curated piper models, replacing or retiring
@@ -617,10 +620,10 @@ plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 - Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
   tests; arm64 release builds/UPX verification (release CI currently builds
   amd64 only); Arch source-build validation job if binary ABI drift appears;
-  AUR publication is manual; `plugin-catalog` publication uses the implemented
-  2.8 protected CI pipeline once it is verified on hosted runners, or the
-  manual `--publish` path; the smoke matrix passed locally, but no catalog with
-  2.8 data assets is published yet.
+  AUR publication is manual; `plugin-catalog` publication uses the 2.8
+  protected CI pipeline (verified on GitHub-hosted runners, run 51449613263;
+  the signed schema-2 catalog was published 2026-12-24) or the manual
+  `--publish` path.
   `install.sh --system` custom-prefix handling remains tracked in
   `docs/reports/2026-12-20-reviewer-release-packaging.md`.
 - CI hardening: run `.github/workflows/ci.yml` and

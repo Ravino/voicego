@@ -11,7 +11,7 @@ Trust key: id `voicego-catalog-2026`, public b64 `Nx/+D9fYbCJf9whKJ1+xv1q1eCc7aw
 | v2 index signature | PASS |
 | Frozen legacy inventory (10 assets) | PASS |
 | v2 asset references (release-hosted) | PASS (24/24) |
-| External piper model artifacts | PASS (URL reachable, content-length matches) |
+| External piper model artifacts | PASS (2/2 full download: sha256 + size match) |
 | SHA256SUMS (50 entries) | PASS |
 | CLI list/search/info/install + isolated daemon | PASS |
 
@@ -55,9 +55,23 @@ sidecar content matched the frozen digest.
   all 24 files exist in the release with exact sha256 and size match
   (4 plugin bundles, 1 espeak data asset, 19 RHVoice language/voice assets).
 - The remaining 2 descriptors are piper model artifacts hosted upstream
-  (`k2-fsa/sherpa-onnx` `tts-models` release). Both URLs resolve (HTTP 200) with
-  `Content-Length` equal to the index `size` (67153308 and 67095344 bytes).
-  Their content sha256 was not re-downloaded.
+  (`k2-fsa/sherpa-onnx` `tts-models` release). Both descriptors carry `sha256`
+  and `size`; both archives were downloaded in full into an isolated temp dir
+  and verified byte-for-byte:
+  - `ru_RU-irina-medium` (`vits-piper-ru_RU-irina-medium.tar.bz2`):
+    size 67153308, sha256 `1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008` — MATCH.
+  - `en_US-amy-low` (`vits-piper-en_US-amy-low.tar.bz2`):
+    size 67095344, sha256 `c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639` — MATCH.
+  - No descriptor gap: both external descriptors include `sha256`; temp downloads removed after verify.
+- Pipeline check (report only): the publish workflow already downloads both
+  archives in `build-data-and-catalog` via `contrib/build/smoke/fetch_piper_models.py`
+  (`--lock plugins/upstreams.lock.json`, fresh stage each run), which verifies full
+  sha256+size against the lock before staging; `contrib/build/smoke/verify_stage.py`
+  re-verifies staged files and checks that the catalog descriptors equal the lock
+  pins. CLI install also verifies `sha256`/`size` on download (`internal/pluginmgr/download.go`).
+  Optional hardening only: a post-publish job could re-download the two upstream
+  archives and compare against the published index (currently post-verify is
+  release-scoped and does not re-fetch external URLs).
 - `SHA256SUMS` contains 50 entries (24 archives + 24 `.sha256` sidecars +
   `plugin-index-v2.json` + `.sig`); all 50 file digests matched.
 - No unreferenced release files other than the 24 per-asset `.sha256` sidecars.
@@ -97,7 +111,20 @@ Isolated env: unique `HOME` + XDG data/config/state/cache/runtime under
   reported `restart pending` because the CLI reads the daemon `runtime.json` under the
   ambient `$XDG_RUNTIME_DIR` (read-only; the production runtime state was observed, not modified).
   With an isolated `XDG_RUNTIME_DIR` and our own daemon, state was consistent.
-- The 2 external piper model artifacts were not content-hash verified (HEAD/size check only);
-  release-hosted assets were all verified by sha256.
+- All 26 v2 index asset references are now content-hash verified: 24 release-hosted
+  plus 2 external piper model archives (full sha256 and size match; descriptor gap: none).
 - Test dirs under `/tmp/vg` and `/run/user/1000/vgt/{0a,41}` were removed; no test daemons or
   engine processes were left running. No repository changes were committed.
+
+## 5. Follow-up: external piper model content verification
+
+- Command: `VOICEGO_TEST_TMP_ROOT=/tmp/vg ./scripts/with_test_tmp.sh bash /tmp/vg/pv2f-scripts/check_models.sh`
+  (isolated temp run dir; downloads fetched with `curl -fsSL` from the URLs in the
+  published `plugin-index-v2.json`; `python3 -I` compared descriptor vs actual).
+- Both descriptors include `sha256`; both full-file sha256 and size matched
+  (see section 1). Exit code 0.
+- `with_test_tmp.sh` fell back to `/run/user/1000/vgt/<hex>` because `/tmp/vg`
+  has a group-writable ancestor (same as earlier runs); the run dir was removed
+  on exit. Script dir `/tmp/vg/pv2f-scripts` removed afterwards.
+- Workflow capability: `fetch_piper_models.py` + `verify_stage.py` already verify
+  these hashes on every publish (lock-pinned), so no pipeline change is required.

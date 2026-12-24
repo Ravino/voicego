@@ -679,10 +679,10 @@ asset/update/rollback/remove, and notifies a matching running daemon unless
 transaction with a single deferred reload; absent-key seeds are skipped and
 reported when the key already exists. The schema-2 `plugin-index-v2.json`
 (Linux `amd64` only, voicego 2.8+) lists `espeak` (classic), `rhvoice`, `piper`
-and `newfon`; it is produced by the 2.8 catalog pipeline but has not yet been
-published — the frozen schema-1 `plugin-index.json` and its legacy schema-1
-bundle assets remain the published catalog for already shipped 2.7.x clients,
-and the current CLI never reads it.
+and `newfon`; it is published on the `plugin-catalog` release for v2.8.0
+(2026-12-24) alongside the frozen schema-1 `plugin-index.json` and its legacy
+schema-1 bundle assets, which remain published for 2.7.x clients and are never
+read by the current CLI.
 Release builds embed the project Ed25519 public key (key id
 `voicego-catalog-2026`), so the catalog commands need no `--trust-key`. Builds
 without an embedded project key fail on the default catalog with exit 2; pass

@@ -56,6 +56,15 @@
   never overwrites them. No 2.8 catalog was released or pushed, and license
   metadata is display-only (no license gate).
 
+  > Later note (2026-12-24): `plugin-catalog-publish.yml` ran green on
+  > GitHub-hosted runners (run 51449613263 on commit `69ac131`, all five
+  > stages including the 10-image smoke matrix and protected `sign-publish`)
+  > and published the signed schema-2 catalog on the `plugin-catalog` release
+  > for v2.8.0 — 24 release-hosted assets (`espeak` 1.0.1, `rhvoice` 1.0.2,
+  > `piper` 1.1.0, `newfon` 0.4.0 and language/voice/data assets) plus
+  > `SHA256SUMS`, alongside the 10 unchanged frozen legacy schema-1 assets.
+  > The `voicego-v2.8.0` release was published (release.yml run 51453667722).
+
 - **Bundled native plugin libraries and cross-distro host selection
   (ADR-0019 Phase 3).** Native engine bundles now ship private libraries under
   `lib/` at the bundle root (`$ORIGIN/lib:$ORIGIN` engine RUNPATH, `$ORIGIN`

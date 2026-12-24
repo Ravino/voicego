@@ -274,10 +274,10 @@ RHVoice, piper and newfon are **optional out-of-core plugins**: their binaries,
 configs and libraries are not in release artifacts. Install them for the current
 user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; catalog assets
-are Linux `amd64` only, the schema-2 catalog needs voicego 2.8+ and has not
-been published yet — the frozen schema-1 catalog stays on the `plugin-catalog`
-release for shipped 2.7.x clients and the current CLI reads only
-`plugin-index-v2.json`) or from a local signed bundle. Catalog installs bundle
+are Linux `amd64` only, the schema-2 catalog needs voicego 2.8+ and is
+published on the `plugin-catalog` release for v2.8.0 (2026-12-24); the frozen
+schema-1 catalog stays on the release for shipped 2.7.x clients and the current
+CLI reads only `plugin-index-v2.json`) or from a local signed bundle. Catalog installs bundle
 the engine's private libraries under `$ORIGIN/lib` and offer recommended data
 assets (classic `espeak-data`, RHVoice Russian language + voices, piper
 `ru_RU-irina-medium`) by default. The legacy per-user `install-linux.sh`
@@ -453,15 +453,15 @@ Verify and install it for the current user (no root):
 # From the downloaded release asset (not part of the core tarball):
 voicego plugin install --file espeak-<version>-linux-<arch>.tar.gz \
   --trust-key /path/to/voicego-plugin-public-key.json
-# Or resolve from the schema-2 signed plugin catalog (once published, or a
-# locally built --index PATH):
+# Or resolve from the schema-2 signed plugin catalog on the plugin-catalog
+# release (or a locally built --index PATH):
 voicego plugin install espeak \
   --trust-key /path/to/voicego-plugin-public-key.json
 ```
 
-The 2.8 schema-2 catalog has not been published yet; until it is, the frozen
-schema-1 catalog on the `plugin-catalog` release serves shipped 2.7.x clients
-and is not read by this CLI. A release build of `voicego` embeds the project
+The 2.8 schema-2 catalog is published on the `plugin-catalog` release for
+v2.8.0 (2026-12-24); the frozen schema-1 catalog on the same release serves
+shipped 2.7.x clients and is not read by this CLI. A release build of `voicego` embeds the project
 catalog public key (key id `voicego-catalog-2026`), so `voicego plugin install
 espeak` from the default catalog needs no `--trust-key`; source or otherwise
 unconfigured builds do, as shown above. Trust comes from a `--trust-key FILE`
@@ -547,8 +547,8 @@ schema-2 release pipeline builds the full four-engine catalog (`espeak`,
 `rhvoice`, `piper`, `newfon`) in protected CI: the `sign-publish` job runs in
 the `plugin-catalog` environment with the external signing key as the
 `VOICEGO_PLUGIN_SIGNING_KEY_PEM` repository secret and publishes immutable
-assets with `--publish`; the 2.8 workflow is implemented but has not run on
-GitHub-hosted runners, and no 2.8 catalog has been published (the frozen
+assets with `--publish`; the 2.8 workflow ran green on GitHub-hosted runners
+(run 51449613263) and published the schema-2 catalog on 2026-12-24 (the frozen
 schema-1 catalog is left untouched). The release workflow reads only the
 optional `VOICEGO_PLUGIN_TRUST_KEY_ID` and `VOICEGO_PLUGIN_TRUST_KEY_B64`
 repository variables (public key only) to embed the default-catalog trust key
@@ -600,10 +600,9 @@ catalog install needs no system `librhvoice` or `rhvoice-*` packages; these
 assets are installed by default after the engine (TTY confirms `[Y/n]`,
 non-TTY installs automatically; `--no-assets`/`--asset` control selection).
 Catalog install also seeds `data_path`, `default_voice` and `default_language`
-when those keys are absent. The schema-2 catalog has not been published yet:
-until it is, `voicego plugin install rhvoice` from the default catalog will not
-work and users should build a signed catalog locally (`--index PATH`) or use
-the legacy flow below. The legacy source installer also uses a schema-2
+when those keys are absent. The schema-2 catalog is published (v2.8.0,
+2026-12-24); users can also build a signed catalog locally (`--index PATH`) or
+use the legacy flow below. The legacy source installer also uses a schema-2
 bundle with private bundled libraries, so it needs voice data only (no system
 `librhvoice5` runtime package).
 
@@ -666,8 +665,9 @@ home (both optional, outside `make gate`).
 
 Piper is an optional out-of-core engine. The 2.8 catalog pipeline builds a
 signed schema-2 bundle with private sherpa-onnx/ONNX Runtime libraries under
-`$ORIGIN/lib`; the schema-2 catalog has not been published yet (the frozen
-schema-1 catalog serves shipped 2.7.x clients and is not read by this CLI).
+`$ORIGIN/lib`; the schema-2 catalog is published on the `plugin-catalog`
+release (v2.8.0, 2026-12-24); the frozen schema-1 catalog serves shipped 2.7.x
+clients and is not read by this CLI.
 Catalog install provisions curated piper VITS models as catalog assets:
 without an explicit selection the recommended compatible model
 (`ru_RU-irina-medium`) is installed by default (TTY confirms `[Y/n]`, non-TTY
@@ -781,9 +781,9 @@ provide `/usr/bin/voicego-plugin`, the plugin docs under
 tarballs, `.deb` and Arch packages do not include Newfon binaries, the Rulex
 library, `rulex.db` or its locale. The 2.8 catalog pipeline includes a signed
 newfon bundle (`voicego plugin install newfon`; Linux `amd64` only, release
-build with embedded trust key), but the schema-2 catalog has not been published
-yet — the frozen schema-1 catalog stays for 2.7.x clients and the current CLI
-reads only `plugin-index-v2.json`. Newfon remains a schema-1
+build with embedded trust key) published in the schema-2 catalog (v2.8.0,
+2026-12-24); the frozen schema-1 catalog stays for 2.7.x clients and the
+current CLI reads only `plugin-index-v2.json`. Newfon remains a schema-1
 `manifest.json` bundle in both the native source build and the schema-2
 catalog (asset-less, with its Rulex database and locale bundled).
 Alternatively, build a native bundle from the source tree (or source snapshot)
