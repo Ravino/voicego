@@ -21,6 +21,14 @@ import (
 	apitypes "voicego/pkg/api/types"
 )
 
+// assetMarkerName is the catalog asset-install marker written by
+// `voicego plugin install` at the installed asset root (internal/pluginmgr
+// AssetMarkerName). It is owned by the CLI, not the bundle, and must be
+// tolerated as a regular file at the bundle root. Kept local because engine
+// plugin binaries must not import the CLI's internal packages; catalog_test.go
+// pins the literal value.
+const assetMarkerName = ".voicego-asset.json"
+
 // catalog is the engine's cached, wire-code-keyed view of the streaming voice
 // catalogue. It is built once during init from the models_path scan and is
 // read-only afterwards, so Languages/Voices/hasLanguage/hasVoice are lock-free.
@@ -206,6 +214,10 @@ func loadVoiceBundle(dir string) (voiceBundle, error) {
 		case name == "encoder.onnx" || name == "decoder.onnx" || name == "tokens.txt" || name == "split.json":
 			if de.IsDir() || de.Type()&os.ModeType != 0 {
 				return voiceBundle{}, fmt.Errorf("required file %s is not a regular file", name)
+			}
+		case name == assetMarkerName:
+			if de.IsDir() || de.Type()&os.ModeType != 0 {
+				return voiceBundle{}, fmt.Errorf("asset marker %s is not a regular file", name)
 			}
 		case strings.HasSuffix(name, ".onnx.json"):
 			if de.IsDir() || de.Type()&os.ModeType != 0 {

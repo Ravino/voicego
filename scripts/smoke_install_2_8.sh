@@ -329,7 +329,7 @@ wait_runtime() {
   for _ in $(seq 1 100); do
     if "$bin/smoke-runtime-check" "${args[@]}" >/dev/null 2>&1; then
       if [ "$state" = REGISTERED ]; then
-        # A lazy engine must stay REGISTERED until the first SSIP request.
+        # A lazy engine stays REGISTERED on disk until the first SIGHUP reload.
         for _ in 1 2 3; do
           sleep 0.2
           "$bin/smoke-runtime-check" "${args[@]}" >/dev/null 2>&1 \
@@ -547,9 +547,12 @@ start_daemon "$e"
 wait_runtime "$e" piper-streaming 0 0 REGISTERED
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine piper-streaming -language ru-RU \
   -voice ru_RU-irina-medium -text "привет" -timeout 120s | tee "$e/ssip.txt"
-# The first SPEAK must have spawned the lazy engine to READY.
-wait_runtime "$e" piper-streaming 0 0
+# runtime.json is only rewritten at boot and on SIGHUP reload, so the lazy
+# engine spawning to READY in memory is not reflected on disk.  With no reload
+# the snapshot must still show generation 0 and the piper-streaming entry
+# REGISTERED; probe success + PCM below cover the actual lazy spawn.
 wait_pcm "$e/daemon.log" 0
+wait_runtime "$e" piper-streaming 0 0 REGISTERED
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 

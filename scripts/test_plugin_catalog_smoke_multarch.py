@@ -395,7 +395,9 @@ class SmokeScriptLazyEngineTest(unittest.TestCase):
         self.script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text()
         self.lines = self.script.splitlines()
 
-    def test_piper_streaming_flow_checks_registered_then_ready(self) -> None:
+    def test_piper_streaming_flow_keeps_registered_snapshot_after_probe(self) -> None:
+        # runtime.json is only written at boot and on SIGHUP reload, so a lazy
+        # engine spawning to READY in memory must not require READY on disk.
         try:
             start = self.lines.index('log "piper-streaming flow"')
         except ValueError:
@@ -407,19 +409,32 @@ class SmokeScriptLazyEngineTest(unittest.TestCase):
         self.assertIsNotNone(end, "piper-streaming flow has no stop_daemon")
         section = self.lines[start:end]
         start_daemon = section.index('start_daemon "$e"')
-        registered = section.index("wait_runtime \"$e\" piper-streaming 0 0 REGISTERED")
         probe = next(
             i
             for i, line in enumerate(section)
             if '"$bin/ssip-probe"' in line and "-engine piper-streaming" in line
         )
-        ready = section.index('wait_runtime "$e" piper-streaming 0 0')
         pcm = next(i for i, line in enumerate(section) if line.startswith("wait_pcm "))
-        self.assertLess(start_daemon, registered)
-        self.assertLess(registered, probe)
-        self.assertLess(probe, ready)
-        self.assertLess(ready, pcm)
-        self.assertNotIn("REGISTERED", section[probe + 1 : ready])
+        registered = [
+            i
+            for i, line in enumerate(section)
+            if line == "wait_runtime \"$e\" piper-streaming 0 0 REGISTERED"
+        ]
+        self.assertEqual(len(registered), 2)
+        before_probe, after_probe = registered
+        self.assertLess(start_daemon, before_probe)
+        self.assertLess(before_probe, probe)
+        self.assertLess(probe, pcm)
+        self.assertLess(pcm, after_probe)
+        # No post-probe READY requirement for piper-streaming (snapshot semantics).
+        for line in section:
+            if line.startswith('wait_runtime "$e" piper-streaming'):
+                self.assertTrue(
+                    line.endswith("REGISTERED"),
+                    f"piper-streaming must not require READY in runtime.json: {line}",
+                )
+        post_probe_code = [line for line in section[probe:] if not line.lstrip().startswith("#")]
+        self.assertNotIn("READY", "\n".join(post_probe_code))
 
     def test_only_piper_streaming_expects_registered_at_boot(self) -> None:
         invocations = [
@@ -428,7 +443,8 @@ class SmokeScriptLazyEngineTest(unittest.TestCase):
             if line.startswith("wait_runtime ") and "REGISTERED" in line
         ]
         self.assertEqual(
-            invocations, ['wait_runtime "$e" piper-streaming 0 0 REGISTERED']
+            invocations,
+            ['wait_runtime "$e" piper-streaming 0 0 REGISTERED'] * 2,
         )
         self.assertIn('state="${5:-READY}"', self.script)
 

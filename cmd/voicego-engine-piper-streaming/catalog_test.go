@@ -50,6 +50,73 @@ func TestLoadVoiceBundle_Valid(t *testing.T) {
 	}
 }
 
+func TestAssetMarkerNamePinned(t *testing.T) {
+	// Must match internal/pluginmgr.AssetMarkerName; duplicated here because
+	// cmd plugins may not import internal packages.
+	if assetMarkerName != ".voicego-asset.json" {
+		t.Fatalf("assetMarkerName = %q, want .voicego-asset.json", assetMarkerName)
+	}
+}
+
+func TestLoadVoiceBundle_ToleratesAssetMarkerAtRoot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "en_US-test")
+	writeTestBundle(t, dir, defaultTestBundleSpec("en_US-test"))
+	if err := os.WriteFile(filepath.Join(dir, assetMarkerName), []byte(`{"schema":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := loadVoiceBundle(dir)
+	if err != nil {
+		t.Fatalf("loadVoiceBundle with asset marker: %v", err)
+	}
+	if b.Name != "en_US-test" {
+		t.Errorf("Name = %q, want en_US-test", b.Name)
+	}
+	bs, err := scanModelsPath(filepath.Dir(dir), quietLogger())
+	if err != nil {
+		t.Fatalf("scanModelsPath: %v", err)
+	}
+	c := newCatalog(bs)
+	if !c.hasVoice("en_US-test") || !c.hasLanguage("en-US") {
+		t.Fatalf("catalog did not advertise voice: voices=%d languages=%+v", len(c.allVoices), c.listLanguages())
+	}
+
+	// The marker must not loosen the allowlist for other root entries.
+	dir = filepath.Join(t.TempDir(), "en_US-test")
+	writeTestBundle(t, dir, defaultTestBundleSpec("en_US-test"))
+	for _, name := range []string{assetMarkerName, "unexpected.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := loadVoiceBundle(dir); err == nil {
+		t.Fatal("unknown extra root file alongside marker should fail")
+	}
+
+	// Marker as a directory is still rejected.
+	dir = filepath.Join(t.TempDir(), "en_US-test")
+	writeTestBundle(t, dir, defaultTestBundleSpec("en_US-test"))
+	if err := os.Mkdir(filepath.Join(dir, assetMarkerName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadVoiceBundle(dir); err == nil {
+		t.Fatal("asset marker directory should fail")
+	}
+
+	// Marker as a symlink is still rejected.
+	dir = filepath.Join(t.TempDir(), "en_US-test")
+	writeTestBundle(t, dir, defaultTestBundleSpec("en_US-test"))
+	target := filepath.Join(t.TempDir(), "marker.json")
+	if err := os.WriteFile(target, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, assetMarkerName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadVoiceBundle(dir); err == nil {
+		t.Fatal("symlinked asset marker should fail")
+	}
+}
+
 func TestScanModelsPath_RootAndSubdirectories(t *testing.T) {
 	// models_path itself is a single bundle.
 	root := filepath.Join(t.TempDir(), "single")
