@@ -309,7 +309,7 @@
     },
     {
       "build_recipe_id": "piper-streaming-source-build-v1",
-      "commit": "c03781c21a5b0f2376931709cb98f6bfbd13f14e",
+      "commit": "f5b281c19b5c46419f22a8f377d33340ccfe7900",
       "expected_artifacts": [],
       "id": "piper-streaming-source",
       "inputs": [
@@ -334,10 +334,10 @@
       ],
       "kind": "source",
       "license": "GPL-3.0-or-later (voicego piper-streaming engine plugin; bundled eSpeak NG GPL-3.0-or-later and ONNX Runtime MIT; metadata only, no gate)",
-      "notes": "piper-streaming 1.0.0 native plugin source recipe (piper-streaming-source-build-v1): scripts/build_piper_streaming_native.sh + scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch + cmd/voicego-engine-piper-streaming/build_bundle.py. Inputs pin eSpeak NG 1.52.0 source (same archive as espeak-ng-data) and k2-fsa/sherpa-onnx-go-linux v1.13.2 (ONNX Runtime 1.24.4 libonnxruntime.so with SONAME libonnxruntime.so for x86_64/aarch64; headers are vendored under cmd/voicego-engine-piper-streaming/third_party/onnxruntime). Pinned to source commit c03781c21a5b0f2376931709cb98f6bfbd13f14e (plugins/build-revisions.json piper-streaming 1.0.0 matches).",
-      "ref": "c03781c21a5b0f2376931709cb98f6bfbd13f14e",
+      "notes": "piper-streaming 1.0.0 native plugin source recipe (piper-streaming-source-build-v1): scripts/build_piper_streaming_native.sh + scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch + cmd/voicego-engine-piper-streaming/build_bundle.py. Inputs pin eSpeak NG 1.52.0 source (same archive as espeak-ng-data) and k2-fsa/sherpa-onnx-go-linux v1.13.2 (ONNX Runtime 1.24.4 libonnxruntime.so with SONAME libonnxruntime.so for x86_64/aarch64; headers are vendored under cmd/voicego-engine-piper-streaming/third_party/onnxruntime). Pinned to source commit f5b281c19b5c46419f22a8f377d33340ccfe7900 (plugins/build-revisions.json piper-streaming 1.0.0 matches).",
+      "ref": "f5b281c19b5c46419f22a8f377d33340ccfe7900",
       "repo": "Ravino/voicego",
-      "source_url": "https://github.com/Ravino/voicego/commit/c03781c21a5b0f2376931709cb98f6bfbd13f14e",
+      "source_url": "https://github.com/Ravino/voicego/commit/f5b281c19b5c46419f22a8f377d33340ccfe7900",
       "track_latest": false,
       "watched": "releases"
     },
