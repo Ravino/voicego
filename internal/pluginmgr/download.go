@@ -11,11 +11,40 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"voicego/internal/configedit"
 	"voicego/internal/pluginmgr/archive"
 )
+
+// errDownloadStalled marks a transfer aborted because the response body made
+// no progress within the idle-progress limit.
+var errDownloadStalled = errors.New("download stalled")
+
+const (
+	// defaultDownloadIdleTimeout bounds how long a remote asset body may stop
+	// making progress before the transfer is aborted.
+	defaultDownloadIdleTimeout = 60 * time.Second
+	// defaultDownloadMinTimeout is the total transfer budget floor for any
+	// asset, allowing for connection setup and small files.
+	defaultDownloadMinTimeout = 5 * time.Minute
+	// defaultDownloadBytesPerSecond is the guaranteed minimum sustained rate
+	// used to scale the total transfer budget with the pinned asset size.
+	defaultDownloadBytesPerSecond = 64 << 10
+)
+
+// defaultDownloadTimeout returns the total transfer budget for an asset of
+// expectedSize bytes. It grows with size so large models are not cut off by a
+// fixed wall-clock limit while trickling transfers still terminate.
+func defaultDownloadTimeout(expectedSize int64) time.Duration {
+	if expectedSize < 0 {
+		expectedSize = 0
+	}
+	transfer := time.Duration(expectedSize/defaultDownloadBytesPerSecond) * time.Second
+	return defaultDownloadMinTimeout + transfer
+}
 
 // DownloadOptions configures asset resolution and the download cache.
 type DownloadOptions struct {
@@ -25,6 +54,90 @@ type DownloadOptions struct {
 	Dir     string
 	Offline bool
 	Getenv  func(string) string
+	// Timeout overrides the total transfer budget. Zero selects the
+	// size-scaled default.
+	Timeout time.Duration
+	// IdleTimeout bounds how long the response body may go without delivering
+	// data. Zero selects defaultDownloadIdleTimeout.
+	IdleTimeout time.Duration
+}
+
+// idleTimeoutReader aborts a response body that makes no progress for the
+// configured interval. Every successful read resets the timer.
+type idleTimeoutReader struct {
+	r       io.ReadCloser
+	timeout time.Duration
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stalled bool
+	closed  bool
+}
+
+func newIdleTimeoutReader(r io.ReadCloser, timeout time.Duration) *idleTimeoutReader {
+	it := &idleTimeoutReader{r: r, timeout: timeout}
+	if timeout > 0 {
+		it.timer = time.AfterFunc(timeout, it.onIdle)
+	}
+	return it
+}
+
+func (it *idleTimeoutReader) onIdle() {
+	it.mu.Lock()
+	if it.closed {
+		it.mu.Unlock()
+		return
+	}
+	it.stalled = true
+	it.mu.Unlock()
+	_ = it.r.Close()
+}
+
+func (it *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := it.r.Read(p)
+	if n > 0 {
+		it.mu.Lock()
+		if !it.closed && it.timer != nil {
+			it.timer.Reset(it.timeout)
+		}
+		it.mu.Unlock()
+	}
+	return n, err
+}
+
+func (it *idleTimeoutReader) Stalled() bool {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.stalled
+}
+
+func (it *idleTimeoutReader) Close() error {
+	it.mu.Lock()
+	it.closed = true
+	if it.timer != nil {
+		it.timer.Stop()
+	}
+	it.mu.Unlock()
+	return it.r.Close()
+}
+
+func effectiveIdleTimeout(v time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return defaultDownloadIdleTimeout
+}
+
+// downloadRequestError converts a transfer failure into a clear, cancellable
+// error distinguishing caller cancellation/deadline from the download budget.
+func downloadRequestError(parentCtx, reqCtx context.Context, rawURL string, budget time.Duration, err error) error {
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return wrapErr(configedit.ExitOperational, "download", parentCtx.Err(), "download %s: %v", rawURL, parentCtx.Err())
+	}
+	if reqCtx != nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return wrapErr(configedit.ExitOperational, "download", context.DeadlineExceeded, "download %s: timed out after %s", rawURL, budget)
+	}
+	return wrapErr(configedit.ExitOperational, "download", err, "download %s", rawURL)
 }
 
 // DownloadAsset resolves a catalog asset into the download cache. It verifies
@@ -96,6 +209,9 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	}
 
 	var src io.ReadCloser
+	var bodyReader *idleTimeoutReader
+	var parentCtxForRead, reqCtxForRead context.Context
+	var readBudget time.Duration
 	if isLocal {
 		fi, serr := os.Lstat(localPath)
 		if serr != nil {
@@ -121,7 +237,14 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 		if client == nil {
 			client = DefaultHTTPClient()
 		}
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
+		parentCtx := ctx
+		budget := opts.Timeout
+		if budget <= 0 {
+			budget = defaultDownloadTimeout(asset.Size)
+		}
+		reqCtx, cancel := context.WithTimeout(parentCtx, budget)
+		defer cancel()
+		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, asset.URL, nil)
 		if rerr != nil {
 			cleanup()
 			return "", false, validationf("asset URL %q: %v", asset.URL, rerr)
@@ -130,7 +253,7 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 		resp, derr := client.Do(req)
 		if derr != nil {
 			cleanup()
-			return "", false, wrapErr(configedit.ExitOperational, "download", derr, "download %s", asset.URL)
+			return "", false, downloadRequestError(parentCtx, reqCtx, asset.URL, budget, derr)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -143,7 +266,12 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 			cleanup()
 			return "", false, validationf("download %s: response length %d exceeds pinned size %d", asset.URL, resp.ContentLength, asset.Size)
 		}
-		src = resp.Body
+		idle := newIdleTimeoutReader(resp.Body, effectiveIdleTimeout(opts.IdleTimeout))
+		src = idle
+		bodyReader = idle
+		reqCtxForRead = reqCtx
+		parentCtxForRead = parentCtx
+		readBudget = budget
 	}
 
 	h := sha256.New()
@@ -151,6 +279,13 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	closeErr := src.Close()
 	if cerr != nil {
 		cleanup()
+		if bodyReader != nil && bodyReader.Stalled() {
+			return "", false, wrapErr(configedit.ExitOperational, "download", errDownloadStalled,
+				"download %s: timed out: no data received for %s", asset.URL, effectiveIdleTimeout(opts.IdleTimeout))
+		}
+		if bodyReader != nil && (parentCtxForRead.Err() != nil || errors.Is(reqCtxForRead.Err(), context.DeadlineExceeded)) {
+			return "", false, downloadRequestError(parentCtxForRead, reqCtxForRead, asset.URL, readBudget, cerr)
+		}
 		return "", false, wrapErr(configedit.ExitOperational, "download", cerr, "read asset %s", asset.URL)
 	}
 	if closeErr != nil {

@@ -127,6 +127,78 @@ type resolvedBundle struct {
 	// PreviewDeferral explains why bundle metadata was unavailable for a
 	// catalog-only dry-run preview, or is empty when the bundle was read.
 	PreviewDeferral string
+	// PreviewStage is a temporary extraction of Bundle used only during dry-run
+	// preview so requirement preflight sees the same staged files as a real
+	// install. The caller owns and cleans it up.
+	PreviewStage *previewBundleStage
+}
+
+// previewBundleStage is a temporary extraction of a verified bundle for
+// dry-run planning. Cleanup removes the directory.
+type previewBundleStage struct {
+	Dir string
+}
+
+func (s *previewBundleStage) Cleanup() {
+	if s == nil || s.Dir == "" {
+		return
+	}
+	_ = os.RemoveAll(s.Dir)
+	s.Dir = ""
+}
+
+// CleanupPreview releases the temporary dry-run bundle extraction, if any.
+func (rb *resolvedBundle) CleanupPreview() {
+	if rb == nil {
+		return
+	}
+	rb.PreviewStage.Cleanup()
+	rb.PreviewStage = nil
+}
+
+// previewPluginDir returns the staged bundle directory used to preflight
+// bundled runtime requirements during dry-run planning.
+func (rb *resolvedBundle) previewPluginDir() string {
+	if rb == nil || rb.PreviewStage == nil {
+		return ""
+	}
+	return rb.PreviewStage.Dir
+}
+
+// manifestNeedsStagedDir reports whether any runtime requirement can only be
+// satisfied by a file inside the extracted bundle tree.
+func manifestNeedsStagedDir(mf *Manifest) bool {
+	if mf == nil || mf.Runtime == nil {
+		return false
+	}
+	for _, req := range mf.Runtime.Requirements {
+		if strings.TrimSpace(req.BundledPath) == "" {
+			continue
+		}
+		for _, p := range req.ProvidedBy {
+			if p == "bundled" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractPreviewBundle unpacks a verified bundle into a private temporary
+// directory for dry-run preflight. The caller must call Cleanup.
+func extractPreviewBundle(vb *VerifiedBundle) (*previewBundleStage, error) {
+	if vb == nil {
+		return nil, validationf("preview requires a verified bundle")
+	}
+	dir, err := os.MkdirTemp("", "voicego-preview-stage-")
+	if err != nil {
+		return nil, wrapErr(configedit.ExitOperational, "preview", err, "create preview stage directory")
+	}
+	if err := vb.ExtractTo(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	return &previewBundleStage{Dir: dir}, nil
 }
 
 func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) (*resolvedBundle, error) {
@@ -235,7 +307,7 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 		}
 		res.DisplayName = p.DisplayName
 		if !req.NoAssets {
-			vb, template, warnings, deferral, werr := m.previewCatalogBundle(ctx, host, p, key, target, cv, asset, req.Offline, allowUnsigned)
+			vb, template, warnings, deferral, stage, werr := m.previewCatalogBundle(ctx, host, p, key, target, cv, asset, req.Offline, allowUnsigned)
 			if werr != nil {
 				return nil, werr
 			}
@@ -243,12 +315,14 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 			if vb != nil {
 				res.Bundle = vb
 				res.Template = template
+				res.PreviewStage = stage
 				res.Resolved.SHA256Sig = vb.SignatureKeyID
 				if vb.Manifest.DisplayName != "" {
 					res.DisplayName = vb.Manifest.DisplayName
 				}
 				res.Warnings = append(res.Warnings, vb.Warnings...)
 			} else {
+				stage.Cleanup()
 				res.PreviewDeferral = deferral
 			}
 		}
@@ -323,12 +397,20 @@ func verifyCatalogBundle(vb *VerifiedBundle, p *CatalogPlugin, key, target strin
 // previewCatalogBundle obtains catalog bundle metadata for a dry-run preview
 // without writing the download cache, plugin state or runtime config. A valid
 // cached download is reused; local or remote bundles are fetched into a
-// private temporary directory and removed before returning. When metadata is
+// private temporary directory and removed before returning. A staged bundle
+// extraction needed for template validation is returned to the caller for
+// cleanup after preview. When metadata is
 // genuinely unavailable (for example an offline cache miss or fetch failure)
 // it returns a warning rather than failing the preview; the caller then
 // reports option/seed validation as deferred. Validation failures from a
 // bundle that was obtained are propagated so preview matches real install.
-func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.HostProfile, p *CatalogPlugin, key, target string, cv *CatalogVersion, asset *CatalogAsset, offline, allowUnsigned bool) (*VerifiedBundle, []byte, []string, string, error) {
+func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.HostProfile, p *CatalogPlugin, key, target string, cv *CatalogVersion, asset *CatalogAsset, offline, allowUnsigned bool) (outVB *VerifiedBundle, outTemplate []byte, outWarnings []string, outDeferral string, outStage *previewBundleStage, outErr error) {
+	var stage *previewBundleStage
+	defer func() {
+		if outErr != nil && stage != nil {
+			stage.Cleanup()
+		}
+	}()
 	var ring *KeyRing
 	var err error
 	if strings.TrimSpace(p.PublisherKey) != "" {
@@ -337,27 +419,27 @@ func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.Host
 		ring, err = m.localTrustRing()
 	}
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", nil, err
 	}
 	if asset == nil {
-		return nil, nil, nil, "", validationf("selected version asset is missing")
+		return nil, nil, nil, "", nil, validationf("selected version asset is missing")
 	}
 	hash := strings.ToLower(strings.TrimSpace(asset.SHA256))
 	cachePath := filepath.Join(m.Paths.DownloadsDir(), hash)
 	path := ""
 	cached, verr := verifyCachedDownload(cachePath, asset.SHA256, asset.Size)
 	if verr != nil {
-		return nil, nil, nil, "bundle metadata unavailable from the download cache (" + verr.Error() + ")", nil
+		return nil, nil, nil, "bundle metadata unavailable from the download cache (" + verr.Error() + ")", nil, nil
 	}
 	if cached {
 		path = cachePath
 	} else {
 		if offline || m.Offline {
-			return nil, nil, nil, "asset is not in the offline download cache", nil
+			return nil, nil, nil, "asset is not in the offline download cache", nil, nil
 		}
 		tmpDir, terr := os.MkdirTemp("", "voicego-preview-bundle-")
 		if terr != nil {
-			return nil, nil, nil, "preview temp directory: " + terr.Error(), nil
+			return nil, nil, nil, "preview temp directory: " + terr.Error(), nil, nil
 		}
 		defer func() { _ = os.RemoveAll(tmpDir) }()
 		downloaded, _, derr := DownloadAsset(ctx, *asset, DownloadOptions{
@@ -365,44 +447,46 @@ func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.Host
 		})
 		if derr != nil {
 			if configedit.IsCode(derr, configedit.ExitValidation) {
-				return nil, nil, nil, "", derr
+				return nil, nil, nil, "", nil, derr
 			}
-			return nil, nil, nil, derr.Error(), nil
+			return nil, nil, nil, derr.Error(), nil, nil
 		}
 		if verr := verifyStagedVersionAsset(host, asset, downloaded); verr != nil {
 			if configedit.IsCode(verr, configedit.ExitValidation) {
-				return nil, nil, nil, "", verr
+				return nil, nil, nil, "", nil, verr
 			}
-			return nil, nil, nil, verr.Error(), nil
+			return nil, nil, nil, verr.Error(), nil, nil
 		}
 		path = downloaded
 	}
 	vb, err := InspectBundle(path, ring, m.AllowUnsigned || allowUnsigned, m.Version)
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", nil, err
 	}
 	if err := verifyCatalogBundle(vb, p, key, target, cv); err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, "", nil, err
 	}
 	var template []byte
 	var warnings []string
-	if vb.TemplateRelPath() != "" {
-		tplDir, terr := os.MkdirTemp("", "voicego-preview-template-")
-		if terr != nil {
-			return nil, nil, nil, "", wrapErr(configedit.ExitOperational, "preview", terr, "create preview template directory")
+	// Extract before the deferred tmpDir removal above: even a template-less
+	// bundle needs a stable staged tree for requirement preflight, and a
+	// downloaded uncached bundle lives only inside tmpDir.
+	if vb.TemplateRelPath() != "" || manifestNeedsStagedDir(vb.Manifest) {
+		var serr error
+		stage, serr = extractPreviewBundle(vb)
+		if serr != nil {
+			return nil, nil, nil, "", nil, serr
 		}
-		defer func() { _ = os.RemoveAll(tplDir) }()
-		if eerr := vb.ExtractTo(tplDir); eerr != nil {
-			return nil, nil, nil, "", eerr
+		if vb.TemplateRelPath() != "" {
+			tpl, twarn, rerr := readStagedTemplate(stage.Dir, vb)
+			if rerr != nil {
+				return nil, nil, nil, "", nil, rerr
+			}
+			template = tpl
+			warnings = append(warnings, twarn...)
 		}
-		tpl, twarn, rerr := readStagedTemplate(tplDir, vb)
-		if rerr != nil {
-			return nil, nil, nil, "", rerr
-		}
-		template = tpl
-		warnings = append(warnings, twarn...)
 	}
-	return vb, template, warnings, "", nil
+	return vb, template, warnings, "", stage, nil
 }
 
 func versionRecordFromStaged(vb *VerifiedBundle, stagedDir string, asset *CatalogAsset, repo string, source LedgerSource, nowStamp string) (*VersionRecord, error) {
@@ -503,6 +587,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 		if err != nil {
 			return err
 		}
+		defer rb.CleanupPreview()
 		explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0 ||
 			strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended
 		assetsPlanned := false
@@ -547,7 +632,14 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 			if rb.Bundle != nil {
 				manifest = rb.Bundle.Manifest
 			}
-			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), rb.Template, rb.PreviewDeferral, ireq)
+			if rb.PreviewStage == nil && rb.Bundle != nil && manifestNeedsStagedDir(manifest) {
+				stage, serr := extractPreviewBundle(rb.Bundle)
+				if serr != nil {
+					return serr
+				}
+				rb.PreviewStage = stage
+			}
+			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), rb.Template, rb.PreviewDeferral, rb.previewPluginDir(), ireq)
 			if aerr != nil {
 				return aerr
 			}

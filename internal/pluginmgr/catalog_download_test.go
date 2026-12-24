@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -277,8 +278,11 @@ func TestLoadIndexGracefulMissingSigOnHTTP(t *testing.T) {
 
 func TestDefaultHTTPClientHardening(t *testing.T) {
 	c := DefaultHTTPClient()
-	if c.Timeout != DefaultIndexTimeout {
-		t.Fatalf("timeout = %v", c.Timeout)
+	// No fixed wall-clock total timeout: large model downloads scale by size
+	// and idle progress. Catalog fetches still get DefaultIndexTimeout via
+	// fetchURLMaybe's context deadline.
+	if c.Timeout != 0 {
+		t.Fatalf("client timeout = %v, want 0 (no fixed total limit)", c.Timeout)
 	}
 	if c.CheckRedirect == nil {
 		t.Fatal("redirect policy missing")
@@ -307,6 +311,252 @@ func TestDefaultHTTPClientHardening(t *testing.T) {
 	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < 0x0304 {
 		t.Fatal("TLS 1.3 minimum not configured")
 	}
+	if tr.DialContext == nil {
+		t.Fatal("dial timeout missing")
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > 20*time.Second {
+		t.Fatalf("TLS handshake timeout = %v", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 30*time.Second {
+		t.Fatalf("response header timeout = %v", tr.ResponseHeaderTimeout)
+	}
+}
+
+func TestDefaultDownloadTimeoutScalesWithSize(t *testing.T) {
+	floor := defaultDownloadTimeout(0)
+	if floor != defaultDownloadMinTimeout {
+		t.Fatalf("zero-size budget = %v, want floor %v", floor, defaultDownloadMinTimeout)
+	}
+	model67 := defaultDownloadTimeout(67 << 20)
+	if model67 <= DefaultIndexTimeout {
+		t.Fatalf("67 MiB budget %v does not exceed old %v limit", model67, DefaultIndexTimeout)
+	}
+	if model67 <= floor {
+		t.Fatalf("67 MiB budget %v does not scale above floor %v", model67, floor)
+	}
+	if model67 > time.Hour {
+		t.Fatalf("67 MiB budget %v is unreasonably long", model67)
+	}
+	larger := defaultDownloadTimeout(128 << 20)
+	if larger <= model67 {
+		t.Fatalf("budget does not grow with size: 67MiB=%v 128MiB=%v", model67, larger)
+	}
+}
+
+func assertNoDownloadArtifacts(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		t.Fatalf("read download dir: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("failed download left artifacts in %s: %v", dir, names)
+	}
+}
+
+func TestDownloadAssetSlowStreamingWithIdleProgress(t *testing.T) {
+	// Chunks arrive with gaps shorter than IdleTimeout, so the transfer keeps
+	// resetting its idle timer even though total wall-clock time exceeds it.
+	payload := bytes.Repeat([]byte("large-model-chunk-"), 64)
+	hash := sha256HexBytes(payload)
+	const chunk = 128
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		for off := 0; off < len(payload); off += chunk {
+			end := off + chunk
+			if end > len(payload) {
+				end = len(payload)
+			}
+			if _, err := w.Write(payload[off:end]); err != nil {
+				return
+			}
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if end < len(payload) {
+				select {
+				case <-time.After(50 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	asset := CatalogAsset{
+		Variant: "data", OS: runtime.GOOS, Arch: runtime.GOARCH, URL: srv.URL + "/model.bin",
+		SHA256: hash, Size: int64(len(payload)),
+	}
+	// Nine chunks with 50ms gaps take ~400ms total, well past the 200ms idle
+	// limit; progress must keep the transfer alive.
+	start := time.Now()
+	p, hit, err := DownloadAsset(context.Background(), asset, DownloadOptions{
+		Dir: dir, IdleTimeout: 200 * time.Millisecond, Timeout: 5 * time.Second,
+	})
+	requireNoError(t, err, "slow streaming download with progress")
+	if hit || filepath.Base(p) != hash {
+		t.Fatalf("download path=%s hit=%v", p, hit)
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+		t.Fatalf("stream finished too quickly (%v) to exercise idle progress", elapsed)
+	}
+	got, rerr := os.ReadFile(p)
+	requireNoError(t, rerr, "read downloaded model")
+	if !bytes.Equal(got, payload) {
+		t.Fatal("downloaded payload mismatch")
+	}
+	entries, derr := os.ReadDir(dir)
+	requireNoError(t, derr, "read download dir")
+	if len(entries) != 1 || entries[0].Name() != hash {
+		t.Fatalf("unexpected cache entries: %v", entries)
+	}
+}
+
+func TestDownloadAssetIdleStallTimesOut(t *testing.T) {
+	payload := bytes.Repeat([]byte("stall-payload"), 64)
+	hash := sha256HexBytes(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if _, err := w.Write(payload[:64]); err != nil {
+			return
+		}
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	asset := CatalogAsset{
+		Variant: "data", OS: runtime.GOOS, Arch: runtime.GOARCH, URL: srv.URL + "/model.bin",
+		SHA256: hash, Size: int64(len(payload)),
+	}
+	start := time.Now()
+	_, _, err := DownloadAsset(context.Background(), asset, DownloadOptions{
+		Dir: dir, IdleTimeout: 80 * time.Millisecond, Timeout: 5 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("stalled download succeeded")
+	}
+	assertExitCode(t, err, configedit.ExitOperational)
+	if !errors.Is(err, errDownloadStalled) {
+		t.Fatalf("error = %v, want stalled timeout", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "no data received") || !strings.Contains(msg, "timed out") {
+		t.Fatalf("stall error lacks clear timeout message: %q", msg)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled download took %v, idle timeout not enforced", elapsed)
+	}
+	assertNoDownloadArtifacts(t, dir)
+}
+
+func TestDownloadAssetOverallTimeoutOnTrickle(t *testing.T) {
+	payload := bytes.Repeat([]byte("trickle"), 128)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		for range payload {
+			if _, err := w.Write([]byte{'x'}); err != nil {
+				return
+			}
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-time.After(15 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	asset := CatalogAsset{
+		Variant: "data", OS: runtime.GOOS, Arch: runtime.GOARCH, URL: srv.URL + "/trickle.bin",
+		SHA256: sha256HexBytes(payload), Size: int64(len(payload)),
+	}
+	// Trickle gaps (15ms) stay below the idle limit (500ms), so only the
+	// overall transfer budget can stop it.
+	start := time.Now()
+	_, _, err := DownloadAsset(context.Background(), asset, DownloadOptions{
+		Dir: dir, IdleTimeout: 500 * time.Millisecond, Timeout: 100 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("trickling download succeeded past total budget")
+	}
+	assertExitCode(t, err, configedit.ExitOperational)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want deadline exceeded", err)
+	}
+	if errors.Is(err, errDownloadStalled) {
+		t.Fatalf("error = %v, classified as idle stall instead of total timeout", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "timed out after") || !strings.Contains(msg, "100ms") {
+		t.Fatalf("total timeout error lacks duration: %q", msg)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("total timeout took %v", elapsed)
+	}
+	assertNoDownloadArtifacts(t, dir)
+}
+
+func TestDownloadAssetContextCancellationCleansPartial(t *testing.T) {
+	payload := bytes.Repeat([]byte("cancel-payload"), 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if _, err := w.Write(payload[:64]); err != nil {
+			return
+		}
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	asset := CatalogAsset{
+		Variant: "data", OS: runtime.GOOS, Arch: runtime.GOARCH, URL: srv.URL + "/cancel.bin",
+		SHA256: sha256HexBytes(payload), Size: int64(len(payload)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := DownloadAsset(ctx, asset, DownloadOptions{
+			Dir: dir, IdleTimeout: 5 * time.Second, Timeout: 10 * time.Second,
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("download returned before cancellation: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled download succeeded")
+		}
+		assertExitCode(t, err, configedit.ExitOperational)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context canceled", err)
+		}
+		if msg := err.Error(); !strings.Contains(msg, "context canceled") {
+			t.Fatalf("cancel error message unclear: %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled download did not return promptly")
+	}
+	assertNoDownloadArtifacts(t, dir)
 }
 
 func TestParseCatalogValidation(t *testing.T) {

@@ -1504,7 +1504,7 @@ func installAssetsWithEnv(ctx context.Context, m *Manager, svc *configedit.Servi
 // preview validates install options and evaluates seeds identically to a real
 // install. Only when bundle metadata is genuinely unavailable does a fallback
 // catalog-only plan defer option and seed validation with an explicit warning.
-func previewInstallAssets(ctx context.Context, m *Manager, engine string, manifest *Manifest, pluginVersion string, template []byte, deferReason string, req AssetInstallRequest) (*AssetResult, error) {
+func previewInstallAssets(ctx context.Context, m *Manager, engine string, manifest *Manifest, pluginVersion string, template []byte, deferReason, pluginDir string, req AssetInstallRequest) (*AssetResult, error) {
 	req.DryRun = true
 	if manifest == nil {
 		idx, err := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
@@ -1584,6 +1584,9 @@ func previewInstallAssets(ctx context.Context, m *Manager, engine string, manife
 	env, err := buildAssetEnv(ctx, m, engine, manifest, pluginVersion, template, req.Offline, req.AllowUnsigned)
 	if err != nil {
 		return nil, err
+	}
+	if env.pluginDir == "" {
+		env.pluginDir = pluginDir
 	}
 	return installAssetsWithEnv(ctx, m, nil, env, req)
 }

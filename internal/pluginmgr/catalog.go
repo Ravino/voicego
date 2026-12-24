@@ -36,7 +36,9 @@ const (
 	MaxCatalogSignatureSize = 256 << 10
 	// MaxIndexRedirects is the redirect budget for catalog/asset fetches.
 	MaxIndexRedirects = 5
-	// DefaultIndexTimeout bounds a catalog or asset fetch without ctx deadline.
+	// DefaultIndexTimeout bounds a catalog or signature fetch when the caller
+	// did not set a shorter context deadline. Asset transfers use the
+	// size-scaled policy in download.go instead of this fixed limit.
 	DefaultIndexTimeout = 30 * time.Second
 )
 
@@ -133,6 +135,12 @@ func ResolveCatalogSource(explicit string, getenv func(string) string) CatalogSo
 // catalog and asset downloads. HTTP is permitted only for loopback hosts
 // (tests and local mirrors); redirects are capped at MaxIndexRedirects and
 // must stay HTTPS or loopback HTTP.
+//
+// The client has no overall Timeout: large asset transfers legitimately take
+// longer than a fixed wall-clock limit. Connection setup, TLS handshake and
+// response headers stay bounded here; catalog fetches apply DefaultIndexTimeout
+// as a context deadline, and DownloadAsset applies a size-scaled total budget
+// plus an idle-progress limit to the response body.
 func DefaultHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -141,10 +149,11 @@ func DefaultHTTPClient() *http.Client {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS13},
+		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
 	}
 	return &http.Client{
-		Timeout:   DefaultIndexTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= MaxIndexRedirects {
@@ -344,6 +353,17 @@ func fetchURLOptional(ctx context.Context, client *http.Client, rawURL string, m
 }
 
 func fetchURLMaybe(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, bool, error) {
+	if client == nil {
+		client = DefaultHTTPClient()
+	}
+	// Preserve the old fixed catalog bound now that DefaultHTTPClient has no
+	// overall Timeout. A caller-supplied client with its own Timeout keeps
+	// governing its fetch.
+	if client.Timeout == 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultIndexTimeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("invalid URL %q: %v", rawURL, err)

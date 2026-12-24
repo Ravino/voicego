@@ -199,3 +199,136 @@ func TestInstallDryRunPreviewDefersWhenBundleUnavailable(t *testing.T) {
 	}
 	assertPreviewNoWrites(t, e, "custom", "1.0.0")
 }
+
+// TestInstallDryRunPreviewBundledPrecondition guards fresh-install dry-run
+// planning: requirement preflight must see the verified bundle's staged files
+// exactly like a real install, otherwise bundled libraries fail with an empty
+// plugin directory even though the same bundle installs successfully.
+func TestInstallDryRunPreviewBundledPrecondition(t *testing.T) {
+	e := newTestEnv(t)
+	rt := &ManifestRuntime{Requirements: []Requirement{
+		{ID: "native_lib", Kind: "library", ProvidedBy: []string{"bundled"}, BundledPath: "lib/libFixture.so.5"},
+		{ID: "voices", Kind: "data_dir", ConfigKey: "data_path", ProvidedBy: []string{"system", "user", "catalog"}},
+	}}
+	bundle, _ := e.bundle(bundleSpec{
+		Engine: "custom", Version: "1.0.0", Sign: true,
+		Template: "voice = \"en\"\n", Schema: genericSchema(),
+		Assets: genericAssetsManifest(), Runtime: rt,
+		Extras: map[string]tarFixtureFile{
+			"lib/libFixture.so.5": {Data: []byte("bundled library"), Mode: 0o644},
+		},
+	})
+	archive := filepath.Join(e.parent, "assets", "voices-1.0.0.tar.gz")
+	writeTarGzFixture(t, archive, []tarFixtureFile{
+		{Name: "model.bin", Data: []byte("model-1"), Mode: 0o644},
+	})
+	base := serveFixtureAssets(t, filepath.Join(e.parent, "assets"))
+	desc := genericAssetDescriptor(t, "voices", "1.0.0", archive, base+"/"+filepath.Base(archive), func(d *CatalogAssetDescriptor) {
+		d.Recommended = true
+	})
+	cat := buildCatalogFixture(t, catalogPluginSpec{
+		Key: "custom", PublisherKey: e.pubB64, SourceRepo: "https://example.test/repo",
+		Versions: map[string]string{"1.0.0": bundle},
+		Assets:   []CatalogAssetDescriptor{desc},
+	})
+	idx, _, _ := e.catalog(cat, true)
+	mgr := catalogMgr(e, idx, func(o *Options) { o.Host = genericTestHost() })
+	res, err := mgr.Install(t.Context(), InstallRequest{
+		Name: "custom", Version: "1.0.0", Recommended: true, DryRun: true, Yes: true,
+	})
+	requireNoError(t, err, "fresh catalog dry-run with bundled and data requirements")
+	if !res.DryRun || res.Plan == nil || res.Changed {
+		t.Fatalf("dry-run result = %+v", res)
+	}
+	if len(res.Plan.Assets) != 1 {
+		t.Fatalf("plan assets = %+v, want one", res.Plan.Assets)
+	}
+	asset := res.Plan.Assets[0]
+	if asset.ID != "voices" || asset.Action != "install" || asset.Installed {
+		t.Fatalf("plan asset = %+v", asset)
+	}
+	var bundledOK bool
+	for _, req := range res.Requirements.Requirements {
+		if req.ID == "native_lib" && req.Satisfied && req.Detail == "bundled" {
+			bundledOK = true
+		}
+	}
+	if !bundledOK {
+		t.Fatalf("requirements = %+v, want bundled native_lib satisfied", res.Requirements.Requirements)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "deferred") {
+			t.Fatalf("unexpected deferred preview warning: %q", w)
+		}
+	}
+	assertPreviewNoWrites(t, e, "custom", "1.0.0")
+}
+
+// TestInstallDryRunPreviewTemplateLessBundledPrecondition guards uncached
+// remote catalog bundles without a config template: the verified bundle is
+// downloaded into a temporary directory that previewCatalogBundle removes, so
+// bundled requirement preflight must stage from a retained extraction first.
+func TestInstallDryRunPreviewTemplateLessBundledPrecondition(t *testing.T) {
+	e := newTestEnv(t)
+	rt := &ManifestRuntime{Requirements: []Requirement{
+		{ID: "native_lib", Kind: "library", ProvidedBy: []string{"bundled"}, BundledPath: "lib/libFixture.so.5"},
+		{ID: "voices", Kind: "data_dir", ConfigKey: "data_path", ProvidedBy: []string{"system", "user", "catalog"}},
+	}}
+	bundle, _ := e.bundle(bundleSpec{
+		Engine: "custom", Version: "1.0.0", Sign: true, NoTemplate: true,
+		Schema: genericSchema(), Assets: genericAssetsManifest(), Runtime: rt,
+		Extras: map[string]tarFixtureFile{
+			"lib/libFixture.so.5": {Data: []byte("bundled library"), Mode: 0o644},
+		},
+	})
+	archive := filepath.Join(e.parent, "assets", "voices-1.0.0.tar.gz")
+	writeTarGzFixture(t, archive, []tarFixtureFile{
+		{Name: "model.bin", Data: []byte("model-1"), Mode: 0o644},
+	})
+	assetBase := serveFixtureAssets(t, filepath.Join(e.parent, "assets"))
+	desc := genericAssetDescriptor(t, "voices", "1.0.0", archive, assetBase+"/"+filepath.Base(archive), func(d *CatalogAssetDescriptor) {
+		d.Recommended = true
+	})
+	bundleBase := serveFixtureAssets(t, filepath.Dir(bundle))
+	cat := buildCatalogFixture(t, catalogPluginSpec{
+		Key: "custom", PublisherKey: e.pubB64, SourceRepo: "https://example.test/repo",
+		Versions: map[string]string{"1.0.0": bundle},
+		Assets:   []CatalogAssetDescriptor{desc},
+		Mutate: func(p *CatalogPlugin) {
+			v := p.Versions["1.0.0"]
+			v.Assets[0].URL = bundleBase + "/" + filepath.Base(bundle)
+			p.Versions["1.0.0"] = v
+		},
+	})
+	idx, _, _ := e.catalog(cat, true)
+	mgr := catalogMgr(e, idx, func(o *Options) { o.Host = genericTestHost() })
+	res, err := mgr.Install(t.Context(), InstallRequest{
+		Name: "custom", Version: "1.0.0", Recommended: true, DryRun: true, Yes: true,
+	})
+	requireNoError(t, err, "fresh catalog dry-run with template-less remote bundle")
+	if !res.DryRun || res.Plan == nil || res.Changed {
+		t.Fatalf("dry-run result = %+v", res)
+	}
+	if len(res.Plan.Assets) != 1 {
+		t.Fatalf("plan assets = %+v, want one", res.Plan.Assets)
+	}
+	asset := res.Plan.Assets[0]
+	if asset.ID != "voices" || asset.Action != "install" || asset.Installed {
+		t.Fatalf("plan asset = %+v", asset)
+	}
+	var bundledOK bool
+	for _, req := range res.Requirements.Requirements {
+		if req.ID == "native_lib" && req.Satisfied && req.Detail == "bundled" {
+			bundledOK = true
+		}
+	}
+	if !bundledOK {
+		t.Fatalf("requirements = %+v, want bundled native_lib satisfied", res.Requirements.Requirements)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "deferred") {
+			t.Fatalf("unexpected deferred preview warning: %q", w)
+		}
+	}
+	assertPreviewNoWrites(t, e, "custom", "1.0.0")
+}
