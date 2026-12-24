@@ -1638,7 +1638,7 @@ transition lets clients verify both catalog generations.
   `espeak_ng_data` validator, binding seeds replacing blank/placeholder values
   for data/voice-data requirement keys (model paths keep template values;
   unresolved `~` roots skipped), data
-  requirement paths checked as directories, dev host fallback version 2.8.1);
+  requirement paths checked as directories, dev host fallback version 2.8.2);
   catalog classic `espeak` 1.0.2 with recommended `espeak-data` 1.0.1 (Debian
   eSpeak 1.48.15+dfsg-4) and `espeak-ng` 1.0.0 with recommended
   `espeak-ng-data` 1.0.0; schema-2

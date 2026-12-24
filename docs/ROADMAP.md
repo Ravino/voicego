@@ -270,7 +270,7 @@ Phase-5 work follows.
   validator, blank/placeholder template keys replaceable by binding seeds for
   data/voice-data requirement kinds (present model paths such as
   `models_path` keep template values; unresolved `~` roots are skipped),
-  data requirement path type checks, dev host fallback version 2.8.1 — and
+  data requirement path type checks, dev host fallback version 2.8.2 — and
   catalog content: `newfon` 0.5.0 schema-2 binary-only bundle
   (`lib/librulexdb-newfon.so.2`, RUNPATH `$ORIGIN/lib:$ORIGIN`) plus optional
   `newfon-rulex-data` 0.5.0 data asset installed at `rulex` (`data_path`

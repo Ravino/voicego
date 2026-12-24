@@ -1,7 +1,10 @@
 # voicego — Changelog
 
-## Unreleased — catalog watch and CLI fixes, classic eSpeak 1.48.15
+## v2.8.2 — 2026-12-24
 
+- **Core CLI fixes.** Patch release bundling the plugin CLI dry-run preview
+  staging and asset download timeout fixes below; no SSIP or plugin contract
+  change.
 - **Weekly catalog watch drift reports and triage.** `plugin_upstreams.py
   watch` now isolates per-entry API/parse errors (`status: "error"`, top-level
   `errors`, `error_entries`, `pending_pin`), supports `--entry` for a single
