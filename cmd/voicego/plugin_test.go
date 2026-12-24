@@ -117,10 +117,11 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 	writeTestFixture(t, outPath, []byte("# output endpoint\nname = \"null\"\nendpoint = \"null\"\n"), 0o600)
 	writeTestFixture(t, alphaPath, []byte("voice = \"en\"\n"), 0o600)
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ed25519 key: %v", err)
-	}
+	// Use a fixed seed so the publisher key's base64 form is stable and does
+	// not accidentally contain a search query substring from the test suite.
+	seed := sha256.Sum256([]byte("voicego plugin cli test seed 0"))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pub := priv.Public().(ed25519.PublicKey)
 	const keyID = "test-key"
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 	trustPath := filepath.Join(parent, "trust-key.json")
