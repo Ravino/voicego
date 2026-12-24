@@ -427,16 +427,19 @@ bundle or archive (`PIPER_STREAMING_REAL_BUNDLE` /
 `build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz`).
 The catalog-build container stages the same ORT/eSpeak/model inputs. Missing
 inputs print a clear SKIP and exit 0 (`PIPER_STREAMING_REAL_STRICT=1` exits 3),
-so the target is safe on hosts without ORT libraries. The arm64 ORT pin still
-requires explicit `--ort-sha256`/`--ort-size` input (see Known limitations).
+so the target is safe on hosts without ORT libraries. The native builder has
+canonical pre-patchelf ORT 1.24.4 archive pins for both amd64 and arm64;
+optional `--ort-sha256`/`--ort-size` values must match the canonical pin for
+the chosen arch.
 
 ### Known limitations
 
 - Only the five listed voices are qualified and published; other Piper models
   are not split, qualified or accepted by `piper-streaming`.
-- The amd64 engine bundle is built in catalog CI. There is no canonical arm64
-  ONNX Runtime pin yet; the native arm64 build requires explicit
-  `--ort-sha256`/`--ort-size` input.
+- The amd64 engine bundle is built in catalog CI. The native arm64 container
+  build is not yet verified locally and will be built in CI on
+  `ubuntu-24.04-arm`; the arm64 ORT 1.24.4 archive pin is canonical, while
+  arm64 timing measurement is still pending.
 - The split/qualification tooling (`scripts/piper_streaming_models.py`) needs
   Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is catalog-build
   tooling and is never invoked by the engine at runtime.

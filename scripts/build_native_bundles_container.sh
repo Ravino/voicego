@@ -184,7 +184,7 @@ builder_image_ok() {
         --user "$(id -u):$(id -g)" \
         -e HOME=/nonexistent -e TMPDIR=/tmp \
         "$IMAGE" bash -c '
-            set -e
+            set -euo pipefail
             /usr/local/go/bin/go version
             readelf --version | sed -n "1p"
             patchelf --version
@@ -192,6 +192,7 @@ builder_image_ok() {
             autoconf --version | sed -n "1p"
             automake --version | sed -n "1p"
             libtool --version | sed -n "1p"
+            libtoolize --version | sed -n "1p"
         ' >/dev/null
 }
 

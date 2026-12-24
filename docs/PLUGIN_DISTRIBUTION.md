@@ -1211,7 +1211,10 @@ the public key (§8.4). Unsigned builds are for local tests only.
 `contrib/build/Dockerfile.builder-debian11` and
 `contrib/build/builder-images.lock` (base `debian:11-slim` digest, pinned Go
 toolchain with SHA-256/size, `SOURCE_DATE_EPOCH=0`, `TZ=UTC`,
-`GOTOOLCHAIN=local`). `scripts/build_native_bundles_container.sh` copies the
+`GOTOOLCHAIN=local`; the image installs `libtool-bin=2.4.6-15` because the
+Debian 11 `libtool` package lacks `/usr/bin/libtool`, and the container
+wrapper checks `libtoolize`). `scripts/build_native_bundles_container.sh`
+copies the
 tree (no `.git`), staged inputs, the Go module cache and optional smoke data
 into a scratch dir under `build/native/`, then runs:
 
@@ -1272,10 +1275,15 @@ bash scripts/build_piper_streaming_native.sh \
 
 `build_piper_streaming_native.sh` applies
 `scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch` to eSpeak NG
-1.52.0, verifies the ORT 1.24.4 `libonnxruntime.so` (amd64 has a canonical
-pin; arm64 requires explicit `--ort-sha256`/`--ort-size` because no canonical
-arm64 pin is established yet), and runs
-`cmd/voicego-engine-piper-streaming/build_bundle.py`.
+1.52.0, verifies the ORT 1.24.4 `libonnxruntime.so`, and runs
+`cmd/voicego-engine-piper-streaming/build_bundle.py`. The canonical pins are
+the pre-patchelf ORT 1.24.4 archive inputs (not post-patchelf bundled
+output): amd64
+`88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf`,
+25,008,897 bytes; arm64
+`7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7`,
+32,116,504 bytes. `--ort-sha256`/`--ort-size` are optional; when supplied
+they must match the canonical pin for the chosen arch.
 
 Container runner:
 
@@ -1310,10 +1318,12 @@ invokes `build_native_bundles_container.sh` directly for all six engines
 (there are no `espeak-ng-bundle` or `piper-streaming-bundle` Makefile
 targets); the container's `piper-streaming` branch runs
 `scripts/build_piper_streaming_native.sh` from the patched eSpeak NG source
-and an ORT 1.24.4 library directory. For `piper-streaming`, the amd64 ORT pin
-is canonical and the bundle is built in catalog CI; arm64 requires explicit
-`--ort-sha256`/`--ort-size` input for a pinned arm64 ORT library, and the
-container runner does not yet accept that input. The legacy
+and an ORT 1.24.4 library directory. Both arch pins are canonical
+(pre-patchelf archive inputs) and enforced by the native builder. The amd64
+bundle is built in catalog CI and a double build was deterministic (archive
+SHA-256 `6f650080cdf84020be1ae4dccde0164565572ea84437c6fea8d2dd474ffaa37f`);
+the arm64 pin is archive-verified, but the native arm64 container build is
+not yet verified locally and will be built in CI on `ubuntu-24.04-arm`. The legacy
 `cmd/voicego-engine-*/build_bundle.py` and `install-linux.sh` scripts remain
 for local source builds: piper, RHVoice, classic espeak and espeak-ng use
 schema-2 `plugin.json` and a private per-engine `plugins/<engine>/` layout with
@@ -1338,8 +1348,8 @@ Built and verified in the Debian 11 amd64 container during the 2.8.0 build
 The 2.8-line refresh builds the same way per arch (`amd64`, `arm64`) with
 classic eSpeak 1.0.2 from Debian eSpeak 1.48.15+dfsg-4 and adds
 eSpeak NG 1.0.0 (`lib/libespeak-ng.so.1`, schema 2), `piper-streaming` 1.0.0
-(bundled `libonnxruntime.so` and `libespeak-ng.so.1`, schema 2, amd64 ORT pin
-canonical, arm64 ORT pin pending) and Newfon 0.5.0 (schema-2
+(bundled `libonnxruntime.so` and `libespeak-ng.so.1`, schema 2, canonical
+pre-patchelf ORT 1.24.4 pins for amd64 and arm64) and Newfon 0.5.0 (schema-2
 binary-only bundle with `lib/librulexdb-newfon.so.2` under RUNPATH
 `$ORIGIN/lib:$ORIGIN`); `scripts/elf_audit.py` records each arch's measured
 host requirements in the sidecar consumed by the catalog builder.
@@ -1622,7 +1632,9 @@ step to the catalog CI smoke flow (it does not run in the local unit suite);
 the refresh is not yet dispatched and
 pins `newfon` 0.5.0 and `espeak-ng` 1.0.0 on voicego 2.8.1, so publish the core
 2.8.1 release first. For `piper-streaming`, the amd64 bundle is built in
-catalog CI while arm64 requires explicit ORT pin input (see §8.2). The `watch`
+catalog CI (double build deterministic); the canonical arm64 pin is
+archive-verified, and the native arm64 container build will be built in CI
+on `ubuntu-24.04-arm` (unverified locally; see §8.2). The `watch`
 workflow only reports upstream changes as a review summary.
 
 Validate the generated
@@ -1799,9 +1811,11 @@ transition lets clients verify both catalog generations.
   `ru_RU-irina-medium`; only those five voices are qualified. The existing
   `piper` plugin and its assets are unchanged, and streaming is selected
   explicitly (`defaults.engine` or SSIP `SET OUTPUT_MODULE`; no automatic
-  fallback). Known limitations: the amd64 engine bundle is built in catalog CI,
-  while the arm64 ORT 1.24.4 pin is pending explicit native runner input (no
-  canonical arm64 pin); split/qualification tooling needs Python >= 3.12;
+  fallback). Known limitations: the amd64 bundle is built in catalog CI
+  (double build deterministic); canonical pre-patchelf ORT 1.24.4 archive pins
+  exist for amd64 and arm64, but the native arm64 container build is not yet
+  verified locally and will be built in CI on `ubuntu-24.04-arm`; arm64 timing
+  measurement is pending; split/qualification tooling needs Python >= 3.12;
   streaming install/synthesis smoke runs only in catalog CI; the
   `piper-streaming-source` revision in `plugins/upstreams.lock.json` and the
   `piper-streaming` 1.0.0 pin in `plugins/build-revisions.json` are pinned to

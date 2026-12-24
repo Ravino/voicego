@@ -15,9 +15,13 @@
 #   eSpeak NG 1.52.0 commit 4870adfa25b1a32b4361592f1be8a40337c58d6c
 #   archive sha256 cd83f84c4e495f281ac14e919aecf2834306ec1ea1b498de8ef6000f3a0f90de
 #   backport patch sha256 751c199210a2d36b73d5056b4a85b80a2fbdbfdb3b657f23f752a13f7e219de7
-#   ONNX Runtime 1.24.4 amd64 input libonnxruntime.so:
-#     sha256 5f819b54952bdd3421d6e22d8f237c722f64469c3e959422830af885207a4192
-#     size 25020312 bytes (pre-patchelf; final bundled bytes depend on patchelf)
+#   ONNX Runtime 1.24.4 inputs extracted per arch from pinned
+#   k2-fsa/sherpa-onnx-go-linux commit b8fe2b0a5eacb71198da811b1f4139350759c9f5
+#   (archive sha256 186852b16092ccac918600477960c7e2cd73101d27ff5a42995197ad70c53ebc):
+#     amd64 libonnxruntime.so sha256 88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf
+#       size 25008897 bytes (pre-patchelf; final bundled bytes depend on patchelf)
+#     arm64 libonnxruntime.so sha256 7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7
+#       size 32116504 bytes (pre-patchelf; final bundled bytes depend on patchelf)
 set -euo pipefail
 
 usage() {
@@ -31,9 +35,9 @@ Build inputs:
   --ort-lib-dir DIR          directory containing libonnxruntime.so (ORT 1.24.4)
   --espeak-archive FILE      optional pinned eSpeak NG source archive to verify source URL/pin
   --ort-sha256 HEX           expected SHA-256 of input libonnxruntime.so
-                             (default pinned value for amd64; required for other arches)
+                             (optional; must match the canonical pin for --arch)
   --ort-size BYTES           expected size of input libonnxruntime.so
-                             (default pinned value for amd64; required for other arches)
+                             (optional; must match the canonical pin for --arch)
 
 Bundle output:
   --out DIR                  bundle directory (default: <repo>/build/piper-streaming-bundle)
@@ -181,25 +185,27 @@ fi
 
 case "$ARCH" in
     amd64|x86_64)
-        CANON_ORT_SHA256="5f819b54952bdd3421d6e22d8f237c722f64469c3e959422830af885207a4192"
-        CANON_ORT_SIZE="25020312"
-        if [ -n "$ORT_SHA256" ] && [ "$ORT_SHA256" != "$CANON_ORT_SHA256" ]; then
-            die "--ort-sha256 $ORT_SHA256 does not match canonical amd64 ORT 1.24.4 pin $CANON_ORT_SHA256"
-        fi
-        if [ -n "$ORT_SIZE" ] && [ "$ORT_SIZE" != "$CANON_ORT_SIZE" ]; then
-            die "--ort-size $ORT_SIZE does not match canonical amd64 ORT 1.24.4 pin $CANON_ORT_SIZE"
-        fi
-        ORT_SHA256="$CANON_ORT_SHA256"
-        ORT_SIZE="$CANON_ORT_SIZE"
+        CANON_ORT_ARCH="amd64"
+        CANON_ORT_SHA256="88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf"
+        CANON_ORT_SIZE="25008897"
         ;;
     arm64|aarch64)
-        [ -n "$ORT_SHA256" ] || die "--ort-sha256 is required for arch $ARCH (no canonical arm64 ORT pin established)"
-        [ -n "$ORT_SIZE" ] || die "--ort-size is required for arch $ARCH (no canonical arm64 ORT pin established)"
+        CANON_ORT_ARCH="arm64"
+        CANON_ORT_SHA256="7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7"
+        CANON_ORT_SIZE="32116504"
         ;;
     *)
         die "unsupported --arch $ARCH (want amd64/x86_64 or arm64/aarch64)"
         ;;
 esac
+if [ -n "$ORT_SHA256" ] && [ "$ORT_SHA256" != "$CANON_ORT_SHA256" ]; then
+    die "--ort-sha256 $ORT_SHA256 does not match canonical $CANON_ORT_ARCH ORT 1.24.4 pin $CANON_ORT_SHA256"
+fi
+if [ -n "$ORT_SIZE" ] && [ "$ORT_SIZE" != "$CANON_ORT_SIZE" ]; then
+    die "--ort-size $ORT_SIZE does not match canonical $CANON_ORT_ARCH ORT 1.24.4 pin $CANON_ORT_SIZE"
+fi
+ORT_SHA256="$CANON_ORT_SHA256"
+ORT_SIZE="$CANON_ORT_SIZE"
 case "$ORT_SHA256" in
     ????????????????????????????????????????????????????????????????) ;;
     *) die "--ort-sha256 must be 64 lowercase hex characters: $ORT_SHA256" ;;

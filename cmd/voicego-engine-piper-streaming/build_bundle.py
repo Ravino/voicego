@@ -54,14 +54,19 @@ REQUIRED_HEADERS = (
 BACKPORT_SYMBOL = "espeak_TextToPhonemesWithTerminator"
 EXPECTED_ORT_API_VERSION = "24"
 ORT_VERSION = "1.24.4"
-# Canonical pre-patchelf input pin (ADR-0020): the 1.24.4 release archive's
-# libonnxruntime.so. Bundled output bytes vary with the patchelf version, so
-# the input is pinned by digest/size and the final digest is recorded in
-# BUILD-INPUTS.json.
+# Canonical pre-patchelf input pins: libonnxruntime.so extracted per arch from
+# the pinned k2-fsa/sherpa-onnx-go-linux archive (plugins/upstreams.lock.json,
+# commit b8fe2b0a5eacb71198da811b1f4139350759c9f5). Bundled output bytes vary
+# with the patchelf version, so the input is pinned by digest/size and the
+# final digest is recorded in BUILD-INPUTS.json.
 ORT_PINS = {
     "amd64": (
-        "5f819b54952bdd3421d6e22d8f237c722f64469c3e959422830af885207a4192",
-        25020312,
+        "88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf",
+        25008897,
+    ),
+    "arm64": (
+        "7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7",
+        32116504,
     ),
 }
 ESPEAK_VERSION = "1.52.0"
@@ -1059,8 +1064,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--include-dir", default=None, help="directory containing patched espeak-ng/speak_lib.h")
     p.add_argument("--lib-dir", default=None, help="directory containing patched libespeak-ng.so.1")
     p.add_argument("--ort-lib-dir", required=True, help="directory containing libonnxruntime.so (ORT 1.24.4)")
-    p.add_argument("--ort-sha256", default=None, help="expected input libonnxruntime.so SHA-256 (pinned default for amd64)")
-    p.add_argument("--ort-size", type=int, default=None, help="expected input libonnxruntime.so size (pinned default for amd64)")
+    p.add_argument("--ort-sha256", default=None, help="expected input libonnxruntime.so SHA-256 (optional; must match canonical pin for --arch)")
+    p.add_argument("--ort-size", type=int, default=None, help="expected input libonnxruntime.so size (optional; must match canonical pin for --arch)")
     p.add_argument("--espeak-source", default=None, help="clean pre-patch eSpeak NG source tree to verify pinned hashes")
     p.add_argument("--espeak-archive", default=None, help="pinned eSpeak NG source archive to verify SHA-256/size")
     p.add_argument("--runtime-lib-dir", action="append", default=[], help="extra directory searched for runtime deps")

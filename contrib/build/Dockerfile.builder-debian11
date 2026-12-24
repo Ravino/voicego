@@ -63,6 +63,7 @@ RUN printf '%s\n' \
         libicu-dev=67.1-7+deb11u1 \
         libstdc++6=10.2.1-6 \
         libtool=2.4.6-15 \
+        libtool-bin=2.4.6-15 \
         locales=2.31-13+deb11u14 \
         make=4.3-4.1 \
         patch=2.7.6-7 \
