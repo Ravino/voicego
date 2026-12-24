@@ -7,7 +7,7 @@ This runbook covers the ADR-0019 automation for the voicego plugin catalog:
 - `.github/workflows/plugin-catalog-publish.yml` — manual publish pipeline
   implemented for 2.8.0 with `verify-lock`, `build-native`,
   `build-data-and-catalog`, `smoke`, and protected `sign-publish` jobs. The
-  checked-in 2.8-line refresh builds and smokes Linux `amd64` and `arm64`
+  published 2.8-line refresh builds and smokes Linux `amd64` and `arm64`
   catalog artifacts on `ubuntu-24.04` and `ubuntu-24.04-arm` runners.
 
 **Published status (2026-12-24):** the five-stage workflow ran green on
@@ -18,17 +18,20 @@ release-hosted assets: espeak 1.0.1, rhvoice 1.0.2, piper 1.1.0, newfon 0.4.0
 and language/voice/data assets) alongside the 10 frozen legacy schema-1 assets.
 See §"Status and release checklist".
 
-**Checked-in 2.8-line refresh (not yet published):** the workflow now covers
-both `amd64` and `arm64`, and the refreshed catalog bumps classic `espeak` to
-1.0.2 with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), adds
-`espeak-ng` 1.0.0 with `espeak-ng-data` 1.0.0, `newfon` 0.5.0 (schema-2 binary-only bundle) with
-the optional `newfon-rulex-data` 0.5.0 data asset, and three curated piper
-models (`en_US-lessac-medium`, `ru_RU-dmitri-medium`,
-`de_DE-thorsten-medium`, arch-neutral `universal` variant). `newfon` 0.5.0
-and `espeak-ng` 1.0.0 are gated on `min_voicego: 2.8.1`: publish the voicego
-2.8.1 core release before dispatching this workflow. 2.8.0 hosts keep the
-previously published catalog; the refreshed index no longer emits `newfon`
-0.4.0.
+**Published 2.8-line refresh and `piper-streaming` (2026-12-24, publish run
+51640619043):** the signed `plugin-index-v2.json` (SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`) includes
+`amd64` and `arm64` artifacts, classic `espeak` 1.0.2 with `espeak-data` 1.0.1
+(Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.0 with `espeak-ng-data` 1.0.0,
+`newfon` 0.5.0 (schema-2 binary-only bundle) with the optional
+`newfon-rulex-data` 0.5.0 data asset, `piper-streaming` 1.0.0 with its five
+pre-split streaming model assets, and three curated piper models
+(`en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium`,
+arch-neutral `universal` variant). `newfon` 0.5.0 and `espeak-ng` 1.0.0 are
+gated on `min_voicego: 2.8.1` (2.8.0 hosts must upgrade core before installing
+or updating either); the refreshed index no longer emits `newfon` 0.4.0.
+Independent verification is recorded in
+`docs/reports/2026-12-24-catalog-publish-verification.md`.
 
 The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
 `plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
@@ -385,10 +388,9 @@ release checklist"). The workflow then ran green on GitHub-hosted runners (run
 51449613263, 2026-12-24), covering image pulls, artifact passing, environment
 approval and release upload; independent verification is recorded in
 `docs/reports/2026-12-24-test-published-v2-catalog.md`. The 2.8-line refresh
-keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng` and the
-`newfon` data-asset split, and has not been dispatched yet. Publish the
-voicego 2.8.1 core release before dispatching it (see "Manual publish
-procedure").
+keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng`, the
+`newfon` data-asset split and `piper-streaming`; it was published by run
+51640619043 on 2026-12-24 (see "Manual publish procedure").
 
 ### Adding or bumping a plugin version
 
@@ -418,12 +420,11 @@ procedure").
    pairs); publish fails if any is missing or changed. Every engine/plugin
    version to be published must have a pin in `plugins/build-revisions.json`
    (the catalog builds fail closed otherwise).
-2. For the 2.8-line refresh, publish the voicego 2.8.1 core release first.
-   The refreshed catalog gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on
-   `min_voicego: 2.8.1`, and the refreshed index no longer emits `newfon`
-   0.4.0, so 2.8.0 hosts must upgrade core to install or update either from
-   the refreshed catalog (they keep the previously published catalog until
-   then).
+2. For the 2.8-line refresh, publish the voicego 2.8.1 core release before the
+   catalog so `min_voicego: 2.8.1` gated entries are installable. The published
+   catalog gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`,
+   and the refreshed index no longer emits `newfon` 0.4.0, so 2.8.0 hosts must
+   upgrade core to install or update either.
 3. Dispatch `plugin-catalog-publish` on the intended commit/ref:
 
    ```sh
@@ -552,7 +553,8 @@ cover ELF audit negatives, lock fail-closed behavior, archive/catalog
 determinism and frozen legacy schema-1 inventory bytes and collision checks.
 
 As of 2026-12-24, the tree also includes the 2.8-line refresh (ADR-0019
-Addendum 1, core 2.8.1; not yet published): the `espeak_ng_data` layout
+Addendum 1, core 2.8.1; published 2026-12-24 in run 51640619043): the
+`espeak_ng_data` layout
 validator and `data` requirement kind, binding seeds replacing blank or
 placeholder template keys, data-requirement path checks and a 2.8.1
 development-host fallback; catalog classic `espeak` 1.0.2 with `espeak-data`
@@ -565,7 +567,8 @@ with `espeak-ng-data` 1.0.0 (recommended) and schema-2 `newfon` 0.5.0 with
 the three added piper models use the `universal` variant). The refreshed catalog gates `newfon`
 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`; core release `arm64`
 packages remain deferred (`release.yml` is still amd64-only). The 2.8-line
-smoke rows have not been run on hosted runners yet. The 2.8.1 line also pins
+smoke rows and `piper-streaming` 1.0.0 were published by run 51640619043 on
+2026-12-24 on GitHub-hosted runners (all stages green). The 2.8.1 line also pins
 per-`(engine, plugin_version)` build revisions in
 `plugins/build-revisions.json` (ADR-0019 Addendum 2): `build-native` resolves
 the pin with `plugin_build_revisions.py` and all five catalog builds use
@@ -595,14 +598,20 @@ Verified on GitHub-hosted runners (2026-12-24):
 
 - `plugin-catalog-publish.yml` run 51449613263 on commit `69ac131` passed all
   stages: `verify-lock`, `build-native`, `build-data-and-catalog`, the
-  `smoke` matrix and protected `sign-publish`. The `plugin-catalog` release now
-  serves the signed schema-2 `plugin-index-v2.json(.sig)` with 24 release-hosted
+  `smoke` matrix and protected `sign-publish`. The `plugin-catalog` release then
+  served the signed schema-2 `plugin-index-v2.json(.sig)` with 24 release-hosted
   assets (espeak 1.0.1, rhvoice 1.0.2, piper 1.1.0, newfon 0.4.0 and
   language/voice/data assets) plus `SHA256SUMS` (50 entries), alongside the 10
   unchanged frozen legacy schema-1 assets. Independent verification with a
   static CLI and the public trust key is recorded in
   `docs/reports/2026-12-24-test-published-v2-catalog.md`.
 - `release.yml` run 51453667722 published the `voicego-v2.8.0` release.
+- `plugin-catalog-publish.yml` run 51640619043 passed all stages and published
+  the refreshed signed schema-2 catalog including `piper-streaming` 1.0.0 and
+  its five model assets (`plugin-index-v2.json` SHA-256
+  `b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`);
+  independent verification is recorded in
+  `docs/reports/2026-12-24-catalog-publish-verification.md`.
 
 Operational notes for future publishes:
 

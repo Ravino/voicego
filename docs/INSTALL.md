@@ -220,7 +220,10 @@ ls -la "$XDG_RUNTIME_DIR/voicego/"
 voicego ctl status --json
 journalctl --user -u voicegod -b | tail -n 40
 
-# 3. Speak (spd-say comes from the speech-dispatcher package; or use Orca):
+# 3. Speak — simplest check with the voicego CLI:
+voicego say 'hello voicego'
+
+#    Or through libspeechd (spd-say comes from the speech-dispatcher package; or use Orca):
 SPEECHD_ADDRESS=unix_socket:$XDG_RUNTIME_DIR/voicego/voicego.sock \
   spd-say 'hello voicego'
 ```
@@ -278,9 +281,9 @@ hosts that prefer a self-contained per-user engine over the system
 Install them for the current
 user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; the published
-v2.8.0 catalog is Linux `amd64` only, the schema-2 catalog needs voicego 2.8+,
-and the checked-in 2.8-line refresh adds Linux `arm64` artifacts, `espeak-ng`
-and schema-2 Newfon 0.5.0 with `min_voicego: 2.8.1` gating; see
+catalog includes the 2.8-line refresh with Linux `amd64`/`arm64` artifacts,
+`espeak-ng`, `piper-streaming` and schema-2 Newfon 0.5.0 with `min_voicego:
+2.8.1` gating, and the schema-2 catalog needs voicego 2.8+; see
 [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md)) or from a local signed bundle. Catalog installs bundle
 the engine's private libraries under `$ORIGIN/lib` and offer recommended data
 assets (classic `espeak-data`, eSpeak NG `espeak-ng-data`, RHVoice Russian
@@ -478,13 +481,15 @@ voicego plugin install espeak \
   --trust-key /path/to/voicego-plugin-public-key.json
 ```
 
-The 2.8 schema-2 catalog is published on the `plugin-catalog` release for
-v2.8.0 (2026-12-24, Linux `amd64` only); the frozen schema-1 catalog on the
-same release serves
-shipped 2.7.x clients and is not read by this CLI. The checked-in 2.8-line
-refresh adds `arm64` artifacts, `espeak-ng` and schema-2 `newfon` 0.5.0, gated
-on `min_voicego: 2.8.1` (upgrade core to 2.8.1 before installing those from a
-refreshed catalog). A release build of `voicego` embeds the project
+The schema-2 catalog is published on the `plugin-catalog` release (2026-12-24,
+refresh publish run 51640619043; `plugin-index-v2.json` SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`) with Linux
+`amd64`/`arm64` artifacts; the frozen schema-1 catalog on the same release
+serves shipped 2.7.x clients and is not read by this CLI. The published
+2.8-line refresh adds `espeak-ng`, `piper-streaming` 1.0.0 and schema-2
+`newfon` 0.5.0, with `espeak-ng` and `newfon` 0.5.0 gated on `min_voicego:
+2.8.1` (upgrade core to 2.8.1 before installing or updating those two). A
+release build of `voicego` embeds the project
 catalog public key (key id `voicego-catalog-2026`), so `voicego plugin install
 espeak` from the default catalog needs no `--trust-key`; source or otherwise
 unconfigured builds do, as shown above. Trust comes from a `--trust-key FILE`
@@ -980,6 +985,9 @@ have different defaults; pick the matching setup:
   export SPEECHD_CMD=/bin/false     # or DisableAutoSpawn in speechd.conf
   spd-say 'hello'
   ```
+
+  The simplest check without libspeechd is `voicego say 'hello voicego'`,
+  which talks to the same daemon socket directly and waits for completion.
 
   To make the environment persistent for Orca and other desktop apps, create
   `~/.config/environment.d/voicego.conf` with your literal runtime directory

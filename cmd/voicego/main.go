@@ -98,6 +98,8 @@ func runMain(ctx context.Context, args []string, opts ctl.Options) int {
 			case "completion":
 				writeCompletionUsage(opts.Out)
 				return 0
+			case "say":
+				return sayHandler(ctx, []string{"--help"}, opts)
 			}
 		}
 		writeMainUsage(opts.Out)
@@ -138,6 +140,7 @@ func writeMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: voicego [global-options] <command> [args]
 
 Commands:
+  say [options] [text...]   Speak text through the running daemon
   ctl <command>             Control configuration, status and the running daemon
   plugin <command>          Install and manage engine plugins
   completion <shell>        Print a shell completion script (bash, zsh, fish)
@@ -152,7 +155,8 @@ Global options:
   --config PATH     Root config file path
   -h, --help        Show help
 
-Run 'voicego ctl help' for ctl commands and 'voicego plugin help' for plugin commands.
+Run 'voicego say --help' for speaking options, 'voicego ctl help' for ctl
+commands and 'voicego plugin help' for plugin commands.
 Exit codes: 0 ok, 1 operational, 2 usage/policy, 3 validation, 4 runtime, 5 conflict
 `)
 }

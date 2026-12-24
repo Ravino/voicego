@@ -4,8 +4,9 @@ Operator reference for the `voicego` command introduced in v2.7 and extended
 in v2.8 with default recommended plugin assets, asset selectors and apt-style
 catalog views. The CLI is built with `CGO_ENABLED=0` and links no TTS or audio
 library. It manages configuration files, queries the daemon read-only over
-SSIP, requests verified reloads by `SIGHUP`, and installs signed engine plugins
-via the plugin manager described in [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
+SSIP, speaks text through the running daemon (`voicego say`), requests
+verified reloads by `SIGHUP`, and installs signed engine plugins via the
+plugin manager described in [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md).
 
 `voicegod` runs the server, `voicego` manages it, and `voicego-plugin` authors
 and checks engine binaries. See [`CONFIG.md`](CONFIG.md) for the configuration
@@ -19,6 +20,7 @@ model and [`DEPLOYMENT.md`](DEPLOYMENT.md) for service setup.
 voicego [global-options] <command> [args]
 
 Commands:
+  say [options] [text...]  Speak text through the running daemon
   ctl <command>       Control configuration, status and the running daemon
   plugin <command>    Install and manage engine plugins
   completion <shell>  Print shell completion script (bash, zsh or fish)
@@ -479,12 +481,14 @@ options:
 GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
 `plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
 for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is
-published on the `plugin-catalog` release for v2.8.0 (2026-12-24) alongside
-the frozen schema-1 assets; the checked-in 2.8-line refresh (not yet published)
-adds `arm64` artifacts, eSpeak NG, schema-2 Newfon 0.5.0 and `min_voicego:
-2.8.1` gating on Newfon and eSpeak NG (2.8.0 hosts keep the published v2.8.0
-catalog until they upgrade). For testing, use a locally built `--index PATH`
-with explicit trust.
+published on the `plugin-catalog` release (2026-12-24, refresh publish run
+51640619043; `plugin-index-v2.json` SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
+alongside the frozen schema-1 assets; it includes the 2.8-line refresh with
+`arm64` artifacts, `espeak-ng` 1.0.0, schema-2 Newfon 0.5.0, `piper-streaming`
+1.0.0 and `min_voicego: 2.8.1` gating on Newfon and eSpeak NG (2.8.0 hosts
+must upgrade core before installing or updating those two). For testing, use
+a locally built `--index PATH` with explicit trust.
 
 The old `voicego plugin model` commands and the `--model`, `--all-models` and
 `--no-models` flags are removed with no backward compatibility; plugin data
@@ -672,7 +676,152 @@ voicego plugin remove newfon --purge --yes     # schema-2: runtime config kept w
 
 ---
 
-## 8. Cross-references
+## 8. `voicego say`
+
+```text
+Usage: voicego say [options] [--] [text...]
+```
+
+`voicego say` speaks text through the running `voicegod` daemon and waits for
+it to finish. It connects to the daemon's SSIP UNIX socket as a normal SSIP
+client — using the same target config and `runtime.json` resolution as `ctl
+status`/`ctl voices`, or `--socket PATH` to bypass resolution — and uses only
+the fixed SSIP verbs `HELLO`, `SET`, `SPEAK`, `CANCEL` and `QUIT`. No `spd-say`
+or libspeechd setup (`SPEECHD_ADDRESS`) is needed. Settings are applied to the
+CLI's own SSIP session; the daemon configuration is not modified.
+
+### Text sources and limits
+
+- `text...` arguments are joined with single spaces and take precedence over
+  stdin. `--` ends option parsing: `voicego say -- -` speaks the literal `-`,
+  and flags after `--` are spoken as text.
+- A lone `-` before `--` reads text from stdin.
+- With no text arguments, stdin is read when it is not a terminal; if stdin is
+  a terminal, the command fails with exit 2 (`no text given and stdin is a
+  terminal`).
+- One trailing newline is stripped from stdin input (`\n`, or `\r\n`); embedded
+  newlines are preserved.
+- Text must be non-empty and not whitespace-only, valid UTF-8, contain no NUL
+  bytes, be at most 4 MiB (4,194,304 bytes, measured after the trailing stdin
+  newline is stripped), and have no line longer than 1 MiB (1,048,576 bytes on
+  the wire after SSIP dot-stuffing, matching the daemon default
+  `max_frame_size`; a line starting with `.` therefore allows 1,048,575 bytes
+  of content). The daemon closes the connection on an oversized line or data
+  block, so the CLI rejects both limits locally with exit 2 before connecting.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--engine NAME` | Output module / engine (`SET OUTPUT_MODULE`). |
+| `--language LANG` | Language (`SET LANGUAGE`). |
+| `--voice NAME` | Synthesis voice (`SET SYNTHESIS_VOICE`). |
+| `--rate N` | Speech rate, integer in `[-100,100]` (`SET RATE`). |
+| `--pitch N` | Pitch, integer in `[-100,100]` (`SET PITCH`). |
+| `--volume N` | Volume, integer in `[-100,100]` (`SET VOLUME`). |
+| `--priority P` | `important`, `message`, `text` (default), `notification` or `progress` (`SET PRIORITY`). |
+| `--socket PATH` | Use this SSIP UNIX socket; bypasses config/runtime resolution. |
+| `--timeout DURATION` | Maximum duration for the whole operation, including reading stdin and resolving the config/socket, as a Go duration (`500ms`, `30s`, `2m`); `0` means unbounded (default). |
+| `--json` | Emit one JSON result object. |
+| `--quiet` | Suppress non-essential output, including error messages. |
+| `--color=MODE` | `auto` (default), `always` or `never`. |
+| `--no-color` | Same as `--color=never`. |
+| `--config PATH` | Root config file path. |
+| `-h`, `--help` | Show help. |
+
+Only the supplied `--engine`, `--language`, `--voice`, `--rate`, `--pitch`,
+`--volume` and `--priority` settings are sent as `SET self <PARAM>` before
+`SPEAK`; absent options leave the daemon defaults in effect. `--priority`
+defaults to `text`. Handshake commands and replies are bounded by a 2 s
+timeout.
+
+### Waiting, timeout and cancellation
+
+`voicego say` is synchronous by default: after `SPEAK` is queued (SSIP `230`
+then `225` with the message id), it waits for the message's terminal event.
+`702 END` returns 0; `703 CANCELED` returns 1. Without `--json`, success prints
+nothing.
+
+`--timeout` bounds the whole operation, starting before stdin is read and
+before the config/socket is resolved. On expiry the CLI stops reading stdin,
+sends `CANCEL self` if a SPEAK is active, drains acknowledgements briefly,
+closes the connection and exits 4. Ctrl-C / `SIGTERM` cancels stdin reading
+and config/socket resolution the same way; when a SPEAK is active it sends
+`CANCEL self`, drains briefly and exits 1.
+
+With `--json`, one result object is printed with the supplied request settings
+(`engine`, `language`, `voice`, `rate`, `pitch`, `volume`; omitted when unset),
+`priority`, `message_id`, and the observed 7xx `events` for that message (each
+with `code`, `message_id`, and optional `client_id`, `index_mark` and `tag`).
+`--quiet` together with `--json` still prints the JSON result.
+
+```sh
+voicego say --engine espeak --language en-US --voice english \
+  --rate -20 --pitch 10 --volume 80 --priority important --json "hello world"
+```
+
+```json
+{
+  "ok": true,
+  "status": "ok",
+  "engine": "espeak",
+  "language": "en-US",
+  "voice": "english",
+  "rate": -20,
+  "pitch": 10,
+  "volume": 80,
+  "priority": "important",
+  "message_id": 42,
+  "events": [
+    {
+      "code": 701,
+      "message_id": 42,
+      "client_id": 9,
+      "tag": "BEGIN"
+    },
+    {
+      "code": 702,
+      "message_id": 42,
+      "client_id": 9,
+      "tag": "END"
+    }
+  ]
+}
+```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Text spoken (terminal `702 END` reached). |
+| `1` | SSIP error, message canceled (`703`), interrupted by signal, or other operational/I/O failure. |
+| `2` | Usage or input error (unknown flag, invalid value, empty or whitespace-only text, invalid UTF-8, NUL byte, text over 4 MiB or a line over 1 MiB, no text on a TTY), missing/unreadable config file, or refusal to run as root without explicit `--config`. |
+| `3` | Config validation/load error (invalid TOML or schema). |
+| `4` | Daemon unavailable (cannot connect, or UNIX transport disabled/unconfigured) or timeout expired (`--timeout`, including while reading stdin or resolving the config/socket). |
+
+### Examples
+
+```sh
+# Speak a literal argument
+voicego say "привет"
+
+# Read from piped stdin (one trailing newline is stripped)
+echo "текст" | voicego say
+
+# Explicit stdin marker
+voicego say - < message.txt
+
+# Choose engine, language and voice for this utterance
+voicego say --engine piper-streaming --language ru \
+  --voice ru_RU-irina-medium "привет"
+
+# Bound the wait for a long utterance
+voicego say --timeout 30s "длинный текст"
+```
+
+---
+
+## 9. Cross-references
 
 | Topic | File |
 |---|---|

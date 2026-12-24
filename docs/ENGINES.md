@@ -359,7 +359,8 @@ tolerance, but default stochastic sampling means runs are not bit-identical.
 
 ### Voice catalog and qualification
 
-Streaming voices keep the Piper voice ids unchanged. The v2 catalog carries
+Streaming voices keep the Piper voice ids unchanged. The published v2 catalog
+(2026-12-24, publish run 51640619043) carries
 five qualified `piper_streaming_model` assets, each
 `piper-streaming-<voice_id>-1.0.0.tar.gz` (`asset_version` 1.0.0,
 `requires_plugin ">=1.0.0 <2.0.0"`, `min_voicego: 2.8.0`, `generic_tree`
@@ -547,8 +548,8 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 ## 6. `newfon` — optional out-of-tree Russian engine
 
 - **Binary:** installed per user from the signed plugin catalog
-  (`voicego plugin install newfon`; the published v2.8.0 catalog is Linux
-  `amd64` only, and `arm64` artifacts follow with the 2.8-line refresh) under
+  (`voicego plugin install newfon`; the published catalog carries Linux
+  `amd64` and `arm64` artifacts) under
   `$XDG_DATA_HOME/voicego/plugins/newfon/<version>/`, or by the source
   installer at `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon`; core
   release artifacts do not include Newfon binaries. The 2.8-line catalog
@@ -585,7 +586,7 @@ been benchmarked yet, so no tier comparison number is claimed here.
 
 Opt-in engine for Russian (`ru`) speech. Prebuilt Linux `amd64` bundles are
 published in the default signed plugin catalog (`voicego plugin install
-newfon`; `arm64` arrives with the 2.8-line refresh); alternatively build a
+newfon`; `amd64` and `arm64` artifacts are in the catalog); alternatively build a
 native bundle with `build.py` or the installer,
 or use the default stub for contract/CI checks only — the stub reports
 `Newfon_core stub (synthetic tone; not for production speech)` and is not

@@ -420,9 +420,10 @@ prerequisites and voice/model setup, and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
 for installing classic espeak, espeak-ng, RHVoice, piper and Newfon from the
 default signed plugin catalog (`voicego plugin search`/`info`/`install`; the
-schema-2 catalog requires voicego 2.8+, the published v2.8.0 catalog is Linux
-`amd64` only, and the checked-in 2.8-line refresh adds Linux `arm64` artifacts
-plus `espeak-ng` and schema-2 `newfon` 0.5.0 gated on `min_voicego: 2.8.1`) or
+schema-2 catalog requires voicego 2.8+; the published catalog includes the
+2.8-line refresh with Linux `amd64` and `arm64` artifacts, `piper-streaming`
+1.0.0, plus `espeak-ng` and schema-2 `newfon` 0.5.0 gated on `min_voicego:
+2.8.1`) or
 from local bundles; the
 catalog and bundle build/sign/publish runbook is in
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8.
@@ -466,8 +467,8 @@ Bundled libraries replace the system runtime dependencies (`libespeak1`,
 an internal schema-1 `manifest.json` legacy bundle (`--with-data` embeds the
 Rulex database and locale); the 2.8-line catalog assembles schema-2 bundles
 for piper, RHVoice, classic espeak, `espeak-ng` and `newfon` 0.5.0 (the
-published v2.8.0 catalog shipped newfon 0.4.0 schema-1, and refreshed indexes
-no longer emit 0.4.0). `make
+earlier v2.8.0 catalog shipped newfon 0.4.0 schema-1, and the published
+refreshed index no longer emits 0.4.0). `make
 plugin-coexistence-test` checks side-by-side installation of the schema-2
 legacy bundles, and `make espeak-install-test`, `rhvoice-install-test`,
 `piper-install-test` and `newfon-install-test` run each installer contract
@@ -681,9 +682,13 @@ Full reference: [`docs/CONFIG.md`](docs/CONFIG.md).
 ## Control CLI and plugins
 
 The pure-Go (CGO-disabled, no TTS linkage) `voicego` CLI manages configuration
-and engine plugins:
+and engine plugins, and speaks text through the running daemon:
 
 ```sh
+# Speak text through the running daemon (no spd-say needed)
+voicego say "hello voicego"
+echo "текст" | voicego say --language ru
+
 # Read-only inspection and live status
 voicego ctl status --json
 voicego ctl show all
@@ -716,15 +721,18 @@ asset/update/rollback/remove, and notifies a matching running daemon unless
 `--no-reload`. A plugin plus recommended assets commits in one journaled
 transaction with a single deferred reload; seeds skipped because the key
 already holds a genuine value are reported. The schema-2 `plugin-index-v2.json`
-(voicego 2.8+; the published v2.8.0 catalog is Linux `amd64` only) lists
-`espeak` (classic), `rhvoice`, `piper` and `newfon`; the checked-in 2.8-line
-refresh adds `espeak-ng` and `newfon` 0.5.0 plus Linux `arm64` artifacts, with
-`min_voicego: 2.8.1` gating those two engine updates (2.8.0 hosts must upgrade
-core before installing or updating them from a refreshed catalog; newfon 0.4.0
-is no longer emitted). The v2.8.0 catalog is published on the `plugin-catalog`
-release (2026-12-24) alongside the frozen schema-1 `plugin-index.json` and its
-legacy schema-1 bundle assets, which remain published for 2.7.x clients and
-are never read by the current CLI.
+(voicego 2.8+) lists `espeak` (classic), `espeak-ng`, `rhvoice`, `piper`,
+`piper-streaming` and `newfon`; the published catalog includes the 2.8-line
+refresh with `newfon` 0.5.0 and Linux `amd64`/`arm64` artifacts, with
+`min_voicego: 2.8.1` gating `espeak-ng` 1.0.0 and `newfon` 0.5.0 (2.8.0 hosts
+must upgrade core before installing or updating them; newfon 0.4.0 is no
+longer emitted). The refreshed signed catalog is published on the
+`plugin-catalog` release (2026-12-24, publish run 51640619043;
+`plugin-index-v2.json` SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
+alongside the frozen schema-1 `plugin-index.json` and its legacy schema-1
+bundle assets, which remain published for 2.7.x clients and are never read by
+the current CLI.
 Release builds embed the project Ed25519 public key (key id
 `voicego-catalog-2026`), so the catalog commands need no `--trust-key`. Builds
 without an embedded project key fail on the default catalog with exit 2; pass
@@ -777,7 +785,7 @@ and the recommended data/voice assets; Piper downloads the recommended catalog
 VITS model (or you can supply your own under `models_path`, default
 `~/.local/share/voicego/models`); Newfon 0.5.0 bundles only the engine and
 `librulexdb-newfon.so.2`, with the optional `newfon-rulex-data` asset
-(`data_path` seed, default `use_rulex = false`; the published v2.8.0 catalog
+(`data_path` seed, default `use_rulex = false`; the earlier v2.8.0 catalog
 shipped newfon 0.4.0 as an asset-less schema-1 bundle with data bundled).
 `plugin search`/`list`/`info` share
 one installed state and report discovered but unmanaged binaries distinctly.
