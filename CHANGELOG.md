@@ -14,6 +14,11 @@
   catalog; the r5 qualification passed all five voices under the p95 RTF
   gate. The existing `piper` plugin is unchanged, and streaming is selected
   explicitly.
+- **CLI download progress indicator.** `voicego plugin install`, `plugin
+  asset install`, auto-prepared required voice/data assets, updates and catalog
+  fetch now show a throttled single-line TTY progress display with percent,
+  bytes and transfer rate (spinner and elapsed time when the size is unknown).
+  JSON, quiet and non-TTY output are unchanged.
 
 ## v2.8.2 — 2026-12-24
 
