@@ -132,7 +132,7 @@ jobs:
         run: make clean-tmp-regression
 
   test:
-    name: test / race
+    name: test (stub backends)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -143,8 +143,36 @@ jobs:
           cache: true
       - name: Tests (stub backends)
         run: make test
+
+  race:
+    name: race (stub backends)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
       - name: Race tests (stub backends)
         run: make race
+
+  test-race-summary:
+    name: test / race
+    needs: [test, race]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require test and race success
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          RACE_RESULT: ${{ needs.race.result }}
+        run: |
+          set -euo pipefail
+          echo "test=${TEST_RESULT} race=${RACE_RESULT}"
+          test "${TEST_RESULT}" = "success"
+          test "${RACE_RESULT}" = "success"
 
   plugin-contract:
     name: plugin contract

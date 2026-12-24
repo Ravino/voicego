@@ -2,19 +2,22 @@
 #
 # Only workflow_dispatch on the canonical repository, default branch or a tag.
 # Secret-free chain: verify-lock -> build-native (Debian 11 builder matrix,
-# deterministic double build) -> build-data-and-catalog (pinned resolver data
-# inputs built inside the digest-pinned Debian 11 builder image with exact
-# package pins, host-requirements sidecars, unsigned schema-2 catalog, static
-# smoke CLI/daemon; piper-streaming model assets are split from pinned
-# upstream archives and bound to the committed r5 reference-host
-# qualification evidence (no live timing on CI runners)) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
-# --network none and no host audio/session). Any smoke failure blocks publish.
-# The protected `plugin-catalog` environment then runs sign-publish: it
-# reconstructs the staging tree from pinned inputs/artifacts, verifies hashes
-# and the staged contract, reproduces the unsigned catalog byte-for-byte, signs
-# with a 0600 temporary key shredded by trap, verifies with the built CLI,
-# uploads immutable versioned assets without clobber, and re-verifies published
-# digests and the frozen schema-1 fingerprint. Configure environment secret
+# deterministic double build), with data-assets (pinned resolver data inputs
+# built inside the digest-pinned Debian 11 builder image with exact package
+# pins, host-requirements sidecars; piper-streaming model assets are split from
+# pinned upstream archives and bound to the committed r5 reference-host
+# qualification evidence, no live timing on CI runners), quality-gate (make
+# gate), and piper-streaming-tests running in parallel. build-data-and-catalog
+# then assembles the unsigned schema-2 catalog and static smoke CLI/daemon from
+# those verified artifacts. verify-reproduce independently rebuilds the catalog
+# without secrets in parallel with smoke (digest-pinned Debian/Ubuntu/Mint/Arch
+# containers with --network none and no host audio/session). Any smoke or
+# reproduction failure blocks publish. The protected `plugin-catalog`
+# environment then runs sign-publish: it verifies hashes and the staged
+# contract, compares the reproduced unsigned catalog byte-for-byte, signs with
+# a 0600 temporary key shredded by trap, verifies with the built CLI, uploads
+# immutable versioned assets without clobber, and re-verifies published digests
+# and the frozen schema-1 fingerprint. Configure environment secret
 # VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables VOICEGO_PLUGIN_TRUST_KEY_ID /
 # VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch. Human ordering for a release:
 # publish the voicego 2.8.1 core release first (the refreshed catalog gates
@@ -332,6 +335,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Restore lock-pinned input cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/pins/cache
+          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.12"
@@ -450,15 +459,15 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  build-data-and-catalog:
-    name: gate / data assets / unsigned catalog
-    needs: build-native
+  data-assets:
+    name: data assets / piper-streaming
+    needs: verify-lock
     if: >-
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
        github.ref_type == 'tag')
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -466,29 +475,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - name: Cache lock-pinned input archives
+        uses: actions/cache@v4
         with:
-          pattern: native-*
-          path: build/artifact-downloads/native
-          merge-multiple: true
+          path: build/pins/cache
+          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
 
-      - name: Extract native build artifacts
-        run: |
-          set -euo pipefail
-          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 12
-          rm -rf build/native-artifacts
-          mkdir -p build/native-artifacts
-          for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
-              name="native-${engine}-${arch}"
-              archive="build/artifact-downloads/native/${name}.tar"
-              test -f "${archive}"
-              bash contrib/build/smoke/artifact_handoff.sh unpack \
-                "${archive}" build/native-artifacts "${name}"
-              test -d "build/native-artifacts/${name}/${engine}-bundle"
-            done
-          done
+      - name: Cache lock-pinned piper model archives
+        uses: actions/cache@v4
+        with:
+          path: build/piper-streaming-work/upstream
+          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
 
       - name: Validate pinned upstream lock
         run: |
@@ -530,6 +527,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.5"
+          cache: 'pip'
+          cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
 
       - name: Install piper-streaming split prerequisites
         run: |
@@ -892,6 +891,39 @@ jobs:
           )
           PY
 
+      - name: Pack data assets artifact
+        run: |
+          set -euo pipefail
+          rm -rf build/artifact-tars
+          mkdir -p build/artifact-tars
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build data-assets build/artifact-tars/data-assets.tar
+
+      - name: Upload data assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-assets
+          path: build/artifact-tars/data-assets.tar
+          retention-days: 14
+          if-no-files-found: error
+
+
+  quality-gate:
+    name: quality gate
+    needs: verify-lock
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.12"
@@ -907,6 +939,92 @@ jobs:
             libespeak-ng-dev libespeak-dev librhvoice-dev \
             libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
             libpipewire-0.3-dev
+
+      - name: Download Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+
+      - name: Run quality gate
+        run: |
+          set -euo pipefail
+          make gate TEST_TMP_ROOT=/tmp/vg
+
+
+  piper-streaming-tests:
+    name: piper-streaming tests
+    needs: [verify-lock, build-native, data-assets]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.5"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-piper-streaming-amd64
+          path: build/artifact-downloads/native-piper-streaming-amd64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-assets
+          path: build/artifact-downloads/data-assets
+
+      - name: Restore lock-pinned input cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/pins/cache
+          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+
+      - name: Extract piper-streaming test inputs
+        run: |
+          set -euo pipefail
+          rm -rf build/native-artifacts build/data-assets
+          mkdir -p build/native-artifacts build/data-assets
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/native-piper-streaming-amd64/native-piper-streaming-amd64.tar \
+            build/native-artifacts native-piper-streaming-amd64
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/data-assets/data-assets.tar \
+            build data-assets
+          test -d build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
+          test -f build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz
+
+      - name: Validate pinned upstream lock
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin_upstreams.py validate \
+            --lock plugins/upstreams.lock.json \
+            --require-pinned
+
+      - name: Resolve pinned espeak-ng source for piper-streaming real-tag test
+        run: |
+          set -euo pipefail
+          rm -rf build/data-inputs/espeak-ng
+          mkdir -p build/data-inputs
+          python3 -B scripts/resolve_plugin_inputs.py data \
+            --lock plugins/upstreams.lock.json \
+            --engine espeak-ng \
+            --out build/data-inputs/espeak-ng \
+            --cache-dir build/pins/cache
+          test -d build/data-inputs/espeak-ng/source
 
       - name: Download Go modules
         run: |
@@ -1013,10 +1131,82 @@ jobs:
             PIPER_STREAMING_TEST_TIMEOUT="180s" \
             bash scripts/test_piper_streaming_real.sh
 
-      - name: Run quality gate
+
+  build-data-and-catalog:
+    name: gate / data assets / unsigned catalog
+    needs: [verify-lock, build-native, data-assets, quality-gate, piper-streaming-tests]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: build/artifact-downloads/native
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-assets
+          path: build/artifact-downloads/data-assets
+
+      - name: Restore lock-pinned piper model cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/piper-streaming-work/upstream
+          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+
+      - name: Extract native build artifacts
         run: |
           set -euo pipefail
-          make gate TEST_TMP_ROOT=/tmp/vg
+          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
+          test "${count}" -eq 12
+          rm -rf build/native-artifacts
+          mkdir -p build/native-artifacts
+          for arch in amd64 arm64; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
+              name="native-${engine}-${arch}"
+              archive="build/artifact-downloads/native/${name}.tar"
+              test -f "${archive}"
+              bash contrib/build/smoke/artifact_handoff.sh unpack \
+                "${archive}" build/native-artifacts "${name}"
+              test -d "build/native-artifacts/${name}/${engine}-bundle"
+            done
+          done
+
+      - name: Extract data assets artifact
+        run: |
+          set -euo pipefail
+          rm -rf build/data-assets
+          mkdir -p build/data-assets
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/data-assets/data-assets.tar \
+            build data-assets
+          test -f build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.5"
+
+      - name: Download Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
 
       - name: Build voicego CLI
         run: |
@@ -1088,6 +1278,10 @@ jobs:
             GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
               -o "build/smoke-tools/${arch}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
           done
+          if [ -d build/piper-streaming-work/upstream ]; then
+            find build/piper-streaming-work/upstream -maxdepth 1 -type f \
+              ! -name '*.tmp' -exec cp -a {} "${stage}/smoke-assets/piper/" \;
+          fi
           python3 -B contrib/build/smoke/fetch_piper_models.py \
             --lock plugins/upstreams.lock.json \
             --out "${stage}/smoke-assets/piper"
@@ -1236,123 +1430,34 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  smoke:
-    name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
-    needs: [verify-lock, build-data-and-catalog]
-    if: >-
-      github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-catalog-build
-          path: build/artifact-downloads/plugin-catalog-build
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-smoke-tools
-          path: build/artifact-downloads/plugin-smoke-tools
-
-      - name: Extract catalog staging and smoke tools
-        env:
-          SMOKE_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          rm -rf build/plugin-catalog-build build/smoke-tools
-          mkdir -p build
-          bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
-            build plugin-catalog-build
-          bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \
-            build smoke-tools
-          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicego"
-          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicegod"
-          for tool in ssip-probe smoke-asset-server smoke-elfcheck smoke-runtime-check; do
-            test -x "build/smoke-tools/${SMOKE_ARCH}/bin/${tool}"
-          done
-
-      - name: Build smoke image from pinned base
-        env:
-          SMOKE_ID: ${{ matrix.id }}
-          SMOKE_IMAGE: ${{ matrix.image }}
-          SMOKE_DIGEST: ${{ matrix.digest }}
-        run: |
-          set -euo pipefail
-          base="${SMOKE_IMAGE}@${SMOKE_DIGEST}"
-          docker build \
-            --build-arg "BASE_IMAGE=${base}" \
-            -f contrib/build/smoke/Dockerfile.smoke \
-            -t "voicego-smoke-${SMOKE_ID}:ci" \
-            contrib/build/smoke
-
-      - name: Run isolated smoke container
-        env:
-          SMOKE_ID: ${{ matrix.id }}
-          SMOKE_ARCH: ${{ matrix.arch }}
-          SMOKE_ROLE: ${{ matrix.role }}
-          SMOKE_GLIBC: ${{ matrix.glibc }}
-        run: |
-          set -euo pipefail
-          uid="$(id -u)"
-          gid="$(id -g)"
-          extra=()
-          if [ "${SMOKE_ROLE}" = "positive" ]; then
-            extra+=(--piper-models-dir /smoke/stage/smoke-assets/piper)
-          fi
-          docker run --rm \
-            --network none \
-            --read-only \
-            --tmpfs /tmp:rw,nosuid,exec,size=2g,mode=1777 \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --pids-limit 2048 \
-            --user "${uid}:${gid}" \
-            -e HOME=/tmp/vg-smoke \
-            -e XDG_RUNTIME_DIR=/tmp/vg-smoke/run \
-            -v "${PWD}/build/plugin-catalog-build:/smoke/stage:ro" \
-            -v "${PWD}/build/smoke-tools/${SMOKE_ARCH}/bin:/smoke/bin:ro" \
-            -v "${PWD}/scripts/smoke_plugin_bundle.sh:/smoke/scripts/smoke_plugin_bundle.sh:ro" \
-            -v "${PWD}/scripts/smoke_install_2_8.sh:/smoke/scripts/smoke_install_2_8.sh:ro" \
-            "voicego-smoke-${SMOKE_ID}:ci" \
-            bash /smoke/scripts/smoke_install_2_8.sh \
-              --stage /smoke/stage \
-              --arch "${SMOKE_ARCH}" \
-              --bin /smoke/bin \
-              --scripts /smoke/scripts \
-              --image-id "${SMOKE_ID}" \
-              --role "${SMOKE_ROLE}" \
-              --glibc "${SMOKE_GLIBC}" \
-              "${extra[@]}"
-
-  sign-publish:
-    name: sign / verify / publish
-    needs: [verify-lock, build-native, build-data-and-catalog, smoke]
+  verify-reproduce:
+    name: reproduce / verify unsigned
+    needs: [verify-lock, build-native, build-data-and-catalog]
     if: >-
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
        github.ref_type == 'tag')
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    environment: plugin-catalog
+    timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Restore lock-pinned input cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/pins/cache
+          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+
+      - name: Restore lock-pinned piper model cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/piper-streaming-work/upstream
+          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
 
       - uses: actions/download-artifact@v4
         with:
@@ -1428,6 +1533,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.5"
+          cache: 'pip'
+          cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
 
       - name: Install piper-streaming split prerequisites
         run: |
@@ -1912,6 +2019,199 @@ jobs:
             --catalog-dir "${out_dir}" \
             --native-root build/native-artifacts \
             --lock plugins/upstreams.lock.json
+
+      - name: Pack reproduced unsigned catalog artifact
+        run: |
+          set -euo pipefail
+          rm -rf build/artifact-tars
+          mkdir -p build/artifact-tars
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build catalog-repro-unsigned \
+            build/artifact-tars/catalog-repro-unsigned.tar
+
+      - name: Upload reproduced unsigned catalog
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-repro-unsigned
+          path: build/artifact-tars/catalog-repro-unsigned.tar
+          retention-days: 14
+          if-no-files-found: error
+
+
+  smoke:
+    name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
+    needs: [verify-lock, build-data-and-catalog]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-build
+          path: build/artifact-downloads/plugin-catalog-build
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-smoke-tools
+          path: build/artifact-downloads/plugin-smoke-tools
+
+      - name: Extract catalog staging and smoke tools
+        env:
+          SMOKE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rm -rf build/plugin-catalog-build build/smoke-tools
+          mkdir -p build
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
+            build plugin-catalog-build
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \
+            build smoke-tools
+          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicego"
+          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicegod"
+          for tool in ssip-probe smoke-asset-server smoke-elfcheck smoke-runtime-check; do
+            test -x "build/smoke-tools/${SMOKE_ARCH}/bin/${tool}"
+          done
+
+      - name: Build smoke image from pinned base
+        env:
+          SMOKE_ID: ${{ matrix.id }}
+          SMOKE_IMAGE: ${{ matrix.image }}
+          SMOKE_DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          base="${SMOKE_IMAGE}@${SMOKE_DIGEST}"
+          docker build \
+            --build-arg "BASE_IMAGE=${base}" \
+            -f contrib/build/smoke/Dockerfile.smoke \
+            -t "voicego-smoke-${SMOKE_ID}:ci" \
+            contrib/build/smoke
+
+      - name: Run isolated smoke container
+        env:
+          SMOKE_ID: ${{ matrix.id }}
+          SMOKE_ARCH: ${{ matrix.arch }}
+          SMOKE_ROLE: ${{ matrix.role }}
+          SMOKE_GLIBC: ${{ matrix.glibc }}
+        run: |
+          set -euo pipefail
+          uid="$(id -u)"
+          gid="$(id -g)"
+          extra=()
+          if [ "${SMOKE_ROLE}" = "positive" ]; then
+            extra+=(--piper-models-dir /smoke/stage/smoke-assets/piper)
+          fi
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,exec,size=2g,mode=1777 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --pids-limit 2048 \
+            --user "${uid}:${gid}" \
+            -e HOME=/tmp/vg-smoke \
+            -e XDG_RUNTIME_DIR=/tmp/vg-smoke/run \
+            -v "${PWD}/build/plugin-catalog-build:/smoke/stage:ro" \
+            -v "${PWD}/build/smoke-tools/${SMOKE_ARCH}/bin:/smoke/bin:ro" \
+            -v "${PWD}/scripts/smoke_plugin_bundle.sh:/smoke/scripts/smoke_plugin_bundle.sh:ro" \
+            -v "${PWD}/scripts/smoke_install_2_8.sh:/smoke/scripts/smoke_install_2_8.sh:ro" \
+            "voicego-smoke-${SMOKE_ID}:ci" \
+            bash /smoke/scripts/smoke_install_2_8.sh \
+              --stage /smoke/stage \
+              --arch "${SMOKE_ARCH}" \
+              --bin /smoke/bin \
+              --scripts /smoke/scripts \
+              --image-id "${SMOKE_ID}" \
+              --role "${SMOKE_ROLE}" \
+              --glibc "${SMOKE_GLIBC}" \
+              "${extra[@]}"
+
+  sign-publish:
+    name: sign / verify / publish
+    needs: [verify-lock, build-native, build-data-and-catalog, verify-reproduce, smoke]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+       github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: plugin-catalog
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.5"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-build
+          path: build/artifact-downloads/plugin-catalog-build
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: build/artifact-downloads/native
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-repro-unsigned
+          path: build/artifact-downloads/catalog-repro-unsigned
+
+      - name: Extract catalog staging and native artifacts
+        run: |
+          set -euo pipefail
+          rm -rf build/plugin-catalog-build build/native-artifacts
+          mkdir -p build/plugin-catalog-build build/native-artifacts
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
+            build plugin-catalog-build
+          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
+          test "${count}" -eq 12
+          for arch in amd64 arm64; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
+              name="native-${engine}-${arch}"
+              archive="build/artifact-downloads/native/${name}.tar"
+              test -f "${archive}"
+              bash contrib/build/smoke/artifact_handoff.sh unpack \
+                "${archive}" build/native-artifacts "${name}"
+              test -d "build/native-artifacts/${name}/${engine}-bundle"
+            done
+            test -x "build/plugin-catalog-build/cli/${arch}/voicego"
+            test -x "build/plugin-catalog-build/cli/${arch}/voicegod"
+          done
+
+      - name: Extract reproduced unsigned catalog
+        run: |
+          set -euo pipefail
+          rm -rf build/catalog-repro-unsigned
+          mkdir -p build/catalog-repro-unsigned
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/catalog-repro-unsigned/catalog-repro-unsigned.tar \
+            build catalog-repro-unsigned
+          test -f build/catalog-repro-unsigned/plugin-index-v2.json
+          if [ -e build/catalog-repro-unsigned/plugin-index-v2.json.sig ]; then
+            echo "reproduced unsigned catalog unexpectedly contains a signature" >&2
+            exit 1
+          fi
 
       - name: Sign schema-2 catalog with isolated temporary key
         env:

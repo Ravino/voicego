@@ -658,9 +658,29 @@ def test_protected_environment_order(workflow: dict) -> None:
         "verify-lock",
         "build-native",
         "build-data-and-catalog",
+        "verify-reproduce",
         "smoke",
     ]:
         raise AssertionError("sign-publish needs changed")
+    repro = workflow["jobs"].get("verify-reproduce")
+    if repro is None:
+        raise AssertionError("verify-reproduce job missing")
+    if "environment" in repro:
+        raise AssertionError("verify-reproduce must not use a protected environment")
+    if repro.get("permissions") != {"contents": "read"}:
+        raise AssertionError("verify-reproduce must stay read-only")
+    if repro.get("needs") != [
+        "verify-lock",
+        "build-native",
+        "build-data-and-catalog",
+    ]:
+        raise AssertionError("verify-reproduce needs changed")
+    if "smoke" not in job["needs"] or "verify-reproduce" not in job["needs"]:
+        raise AssertionError("publish must wait for smoke and reproduction")
+    for job_name, job_def in workflow["jobs"].items():
+        blob = json.dumps(job_def)
+        if "secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM" in blob and job_name != "sign-publish":
+            raise AssertionError(f"signing secret exposed to non-publish job {job_name}")
     names = [step.get("name") for step in job.get("steps", [])]
     preflight = names.index("Preflight publish and verify signed inputs")
     signing = names.index("Sign and publish verified catalog with builder --publish")
@@ -671,7 +691,23 @@ def test_protected_environment_order(workflow: dict) -> None:
     secret = sign_step.get("env", {}).get("VOICEGO_PLUGIN_SIGNING_KEY_PEM")
     if secret != "${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}":
         raise AssertionError("signing secret wiring changed")
-    print("protected env: plugin-catalog environment and preflight->sign->post order unchanged")
+    python_setup = next(
+        (
+            step
+            for step in job["steps"][:preflight]
+            if str(step.get("uses", "")).startswith("actions/setup-python@")
+        ),
+        None,
+    )
+    if (
+        python_setup is None
+        or python_setup.get("with", {}).get("python-version") != "3.13.5"
+    ):
+        raise AssertionError("sign-publish verification must run on Python 3.13.5")
+    print(
+        "protected env: plugin-catalog publish consumes verify-reproduce + smoke; "
+        "reproduce job has no environment or secret"
+    )
 
 
 SMOKE_MATRIX_KEYS = {"id", "arch", "runner", "image", "digest", "glibc", "role"}
@@ -949,10 +985,34 @@ def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
 
 
 def test_piper_streaming_ci_tests(workflow: dict) -> None:
-    job = workflow["jobs"]["build-data-and-catalog"]
-    if job.get("permissions") != {"contents": "read"}:
-        raise AssertionError("build-data-and-catalog permissions changed")
-    steps = job.get("steps", [])
+    data_job = workflow["jobs"]["data-assets"]
+    if data_job.get("permissions") != {"contents": "read"}:
+        raise AssertionError("data-assets permissions changed")
+    data_names = [step.get("name") for step in data_job.get("steps", [])]
+    verify_name = "Verify built data assets against manifests and lock pins"
+    if data_names.count(verify_name) != 1:
+        raise AssertionError(
+            f"expected exactly one {verify_name!r} in data-assets, "
+            f"found {data_names.count(verify_name)}"
+        )
+
+    gate_job = workflow["jobs"]["quality-gate"]
+    if gate_job.get("permissions") != {"contents": "read"}:
+        raise AssertionError("quality-gate permissions changed")
+    gate_names = [step.get("name") for step in gate_job.get("steps", [])]
+    if gate_names.count("Run quality gate") != 1:
+        raise AssertionError("quality-gate must run make gate exactly once")
+
+    piper_job = workflow["jobs"]["piper-streaming-tests"]
+    if piper_job.get("permissions") != {"contents": "read"}:
+        raise AssertionError("piper-streaming-tests permissions changed")
+    needs = piper_job.get("needs", [])
+    if isinstance(needs, str):
+        needs = [needs]
+    for dep in ("verify-lock", "build-native", "data-assets"):
+        if dep not in needs:
+            raise AssertionError(f"piper-streaming-tests must need {dep}")
+    steps = piper_job.get("steps", [])
     names = [step.get("name") for step in steps]
     contract_name = "Run piper-streaming contract test"
     stage_name = "Stage piper-streaming real-tag runtime libs"
@@ -963,13 +1023,39 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     contract_idx = names.index(contract_name)
     stage_idx = names.index(stage_name)
     real_idx = names.index(real_name)
-    verify_idx = names.index("Verify built data assets against manifests and lock pins")
     modules_idx = names.index("Download Go modules")
-    gate_idx = names.index("Run quality gate")
-    if not verify_idx < contract_idx < stage_idx < real_idx < gate_idx:
+    if not contract_idx < stage_idx < real_idx:
         raise AssertionError("piper-streaming CI test step ordering changed")
     if stage_idx < modules_idx:
         raise AssertionError("real-tag staging runs before Go modules are downloaded")
+    by_name = {step.get("name"): step for step in steps if step.get("name")}
+    piper_python = next(
+        (
+            step
+            for step in steps[:contract_idx]
+            if str(step.get("uses", "")).startswith("actions/setup-python@")
+        ),
+        None,
+    )
+    if (
+        piper_python is None
+        or piper_python.get("with", {}).get("python-version") != "3.13.5"
+    ):
+        raise AssertionError("piper-streaming-tests must run on Python 3.13.5")
+
+    assemble = workflow["jobs"]["build-data-and-catalog"]
+    assemble_needs = assemble.get("needs", [])
+    if isinstance(assemble_needs, str):
+        assemble_needs = [assemble_needs]
+    for dep in (
+        "verify-lock",
+        "build-native",
+        "data-assets",
+        "quality-gate",
+        "piper-streaming-tests",
+    ):
+        if dep not in assemble_needs:
+            raise AssertionError(f"assemble job must need {dep}")
 
     bundle = "build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
     archive = "build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
@@ -1026,10 +1112,9 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
         if "secrets." in run:
             raise AssertionError("piper-streaming CI test step must not reference secrets")
     print(
-        "piper-streaming CI: unconditional contract step; real-tag stage/test use "
-        "staged bundle libs and pinned patched eSpeak NG header"
+        "piper-streaming CI: data-assets and quality-gate run in parallel; "
+        "piper-streaming-tests runs contract/real tests after native + data artifacts"
     )
-
 
 def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     workspace = tmp_root / "artifact-handoff"
@@ -1054,8 +1139,10 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
                     )
     for key in (
         ("build-native", "Upload native build artifact"),
+        ("data-assets", "Upload data assets artifact"),
         ("build-data-and-catalog", "Upload catalog staging tree"),
         ("build-data-and-catalog", "Upload smoke tools"),
+        ("verify-reproduce", "Upload reproduced unsigned catalog"),
     ):
         path = str(uploads[key].get("path", ""))
         if not path.endswith(".tar"):
@@ -1131,6 +1218,49 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
             if (data.stat().st_mode & 0o777) != 0o644:
                 raise AssertionError(f"native data mode changed for {engine}/{arch}")
 
+    data_assets_piper = (
+        workspace / "build" / "data-assets" / "piper-streaming"
+    )
+    data_assets_piper.mkdir(parents=True)
+    data_assets_piper_archive = (
+        data_assets_piper / "piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+    )
+    data_assets_piper_archive.write_bytes(b"archive\n")
+    data_assets_piper_archive.chmod(0o644)
+    pack_data_assets = find_step(workflow, "data-assets", "Pack data assets artifact")
+    expect_success(run_shell_step(pack_data_assets, workspace), "pack data assets")
+    data_assets_dst = (
+        downloads / "data-assets" / "data-assets.tar"
+    )
+    data_assets_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        workspace / "build" / "artifact-tars" / "data-assets.tar",
+        data_assets_dst,
+    )
+    data_assets_dst.chmod(0o644)
+    data_assets_extract = find_step(
+        workflow, "build-data-and-catalog", "Extract data assets artifact"
+    )
+    expect_success(
+        run_shell_step(data_assets_extract, workspace), "extract data assets artifact"
+    )
+    extracted_archive = (
+        workspace
+        / "build"
+        / "data-assets"
+        / "piper-streaming"
+        / "piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+    )
+    if extracted_archive.read_bytes() != b"archive\n":
+        raise AssertionError("data assets extraction changed contents")
+    if ((extracted_archive.stat().st_mode) & 0o777) != 0o644:
+        raise AssertionError("data assets extraction changed archive mode")
+
+    repro_dir = workspace / "build" / "catalog-repro-unsigned"
+    repro_dir.mkdir(parents=True)
+    (repro_dir / "plugin-index-v2.json").write_bytes(b"{}\n")
+    (repro_dir / "plugin-index-v2.json").chmod(0o644)
+
     stage = workspace / "build" / "plugin-catalog-build"
     for arch in arches:
         for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
@@ -1166,6 +1296,19 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     for path in (workspace / "build" / "smoke-tools").rglob("*"):
         if path.is_file():
             path.chmod(0o644)
+    pack_repro = find_step(
+        workflow, "verify-reproduce", "Pack reproduced unsigned catalog artifact"
+    )
+    expect_success(
+        run_shell_step(pack_repro, workspace), "pack reproduced unsigned catalog"
+    )
+    repro_dst = downloads / "catalog-repro-unsigned" / "catalog-repro-unsigned.tar"
+    repro_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        workspace / "build" / "artifact-tars" / "catalog-repro-unsigned.tar",
+        repro_dst,
+    )
+    repro_dst.chmod(0o644)
 
     smoke_extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
     expect_success(
@@ -1186,6 +1329,16 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
                 run_shell_step(sign_extract, workspace),
                 "extract sign-publish artifacts",
             )
+    sign_extract_repro = find_step(
+        workflow, "sign-publish", "Extract reproduced unsigned catalog"
+    )
+    expect_success(
+        run_shell_step(sign_extract_repro, workspace),
+        "extract sign-publish reproduced unsigned catalog",
+    )
+    if (workspace / "build" / "catalog-repro-unsigned" / "plugin-index-v2.json").read_bytes() != b"{}\n":
+        raise AssertionError("sign-publish reproduced catalog content changed")
+    for job_name in ("smoke", "sign-publish"):
         for arch in arches:
             for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
                 mode = ((stage / rel).stat().st_mode) & 0o777
@@ -1542,14 +1695,14 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     built_script = extract_heredoc(
         find_step(
             workflow,
-            "build-data-and-catalog",
+            "data-assets",
             "Verify built data assets against manifests and lock pins",
         )["run"]
     )
     reproduce_script = extract_heredoc(
         find_step(
             workflow,
-            "sign-publish",
+            "verify-reproduce",
             "Verify staged and reproduced data assets match",
         )["run"]
     )
