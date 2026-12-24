@@ -2,7 +2,10 @@
 """Tests for multi-architecture smoke/catalog helper tooling."""
 from __future__ import annotations
 
+import contextlib
+import copy
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -15,8 +18,13 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_DIR = REPO_ROOT / "contrib" / "build" / "smoke"
+SCRIPT_DIR = REPO_ROOT / "scripts"
 if str(SMOKE_DIR) not in sys.path:
     sys.path.insert(0, str(SMOKE_DIR))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import plugin_catalog_metadata as metadata  # noqa: E402
 
 import compare_native_builds as compare  # noqa: E402
 import prepare_catalog_inputs as prepare  # noqa: E402
@@ -380,6 +388,75 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertIn("unsupported --arch: riscv64", result.stderr)
         syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+
+class VerifyStageStreamingModelTest(unittest.TestCase):
+    def test_expectations_match_catalog_metadata(self) -> None:
+        self.assertFalse(hasattr(verify_stage, "STREAMING_SOURCE_REVISION"))
+        assets = {a["id"]: a for a in metadata.PIPER_STREAMING_MODEL_ASSETS}
+        self.assertEqual(verify_stage.STREAMING_MODEL_IDS, set(assets))
+        self.assertEqual(set(verify_stage.STREAMING_MODEL_EXPECTED), set(assets))
+        for model_id, expected in verify_stage.STREAMING_MODEL_EXPECTED.items():
+            actual = assets[model_id]
+            for key, value in expected.items():
+                self.assertEqual(
+                    actual.get(key),
+                    value,
+                    f"{model_id} {key} drifted from catalog metadata",
+                )
+            self.assertEqual(actual["source_revision"], "tts-models")
+            self.assertEqual(
+                actual["source_url"],
+                "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+            )
+        recommended = sorted(
+            model_id
+            for model_id, expected in verify_stage.STREAMING_MODEL_EXPECTED.items()
+            if expected["recommended"]
+        )
+        self.assertEqual(recommended, ["piper-streaming-ru_RU-irina-medium"])
+
+    def test_verify_streaming_model_assets_accepts_metadata(self) -> None:
+        verify_stage.verify_streaming_model_assets(
+            copy.deepcopy(metadata.PIPER_STREAMING_MODEL_ASSETS)
+        )
+
+    def test_verify_streaming_model_assets_rejects_drift(self) -> None:
+        base = copy.deepcopy(metadata.PIPER_STREAMING_MODEL_ASSETS)
+        target = "piper-streaming-de_DE-thorsten-medium"
+        cases = {
+            "language": ("de-DE", "de"),
+            "voice": ("de_DE-thorsten-medium", "thorsten"),
+            "source_url": (
+                verify_stage.STREAMING_MODEL_SOURCE_URL,
+                "https://github.com/Ravino/voicego",
+            ),
+            "source_revision": ("tts-models", "4a2146df0f2c5b822ca97b33bc6a680509b654fd"),
+            "recommended": (False, True),
+            "tags": (
+                "model",
+                ["model", "piper", "piper-streaming", "streaming", "vits"],
+            ),
+            "build_recipe": ("split-streaming-bundle-v1", "download-upstream-archive-v1"),
+            "requires_plugin": (">=1.0.0 <2.0.0", ">=1.1.0 <2.0.0"),
+            "min_voicego": ("2.8.0", "2.8.1"),
+            "asset_version": ("1.0.0", "1.1.0"),
+            "kind": ("piper_streaming_model", "model"),
+        }
+        for field, (_, bad_value) in cases.items():
+            assets = copy.deepcopy(base)
+            for asset in assets:
+                if asset["id"] == target:
+                    asset[field] = bad_value
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    verify_stage.verify_streaming_model_assets(assets)
+
+    def test_verify_streaming_model_assets_rejects_bad_id_set(self) -> None:
+        assets = copy.deepcopy(metadata.PIPER_STREAMING_MODEL_ASSETS)[:-1]
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                verify_stage.verify_streaming_model_assets(assets)
 
 
 def command_name(tag: str) -> str:

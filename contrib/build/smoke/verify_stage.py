@@ -22,21 +22,50 @@ SUPPORTED_ARCHES = ("amd64", "arm64")
 ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng")
 NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
-STREAMING_MODEL_IDS = {
-    "piper-streaming-de_DE-thorsten-medium",
-    "piper-streaming-en_US-amy-low",
-    "piper-streaming-en_US-lessac-medium",
-    "piper-streaming-ru_RU-dmitri-medium",
-    "piper-streaming-ru_RU-irina-medium",
-}
+STREAMING_MODEL_SOURCE_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
+)
+STREAMING_MODEL_SOURCE_REVISION = "tts-models"
+
+
+def _streaming_model_expectation(
+    language: str, voice: str, *, recommended: bool = False
+) -> dict[str, Any]:
+    return {
+        "kind": "piper_streaming_model",
+        "asset_version": "1.0.0",
+        "requires_plugin": ">=1.0.0 <2.0.0",
+        "min_voicego": "2.8.0",
+        "language": language,
+        "voice": voice,
+        "recommended": recommended,
+        "tags": ["model", "piper", "piper-streaming", "streaming", "vits", language],
+        "source_url": STREAMING_MODEL_SOURCE_URL,
+        "source_revision": STREAMING_MODEL_SOURCE_REVISION,
+        "build_recipe": "split-streaming-bundle-v1",
+    }
+
+
+# Model assets keep the classic Piper language/voice stem and upstream
+# tts-models provenance; the plugin-level source pin is verified elsewhere.
 STREAMING_MODEL_EXPECTED = {
-    "piper-streaming-de_DE-thorsten-medium": ("de", "thorsten"),
-    "piper-streaming-en_US-amy-low": ("en", "amy"),
-    "piper-streaming-en_US-lessac-medium": ("en", "lessac"),
-    "piper-streaming-ru_RU-dmitri-medium": ("ru", "dmitri"),
-    "piper-streaming-ru_RU-irina-medium": ("ru", "irina"),
+    "piper-streaming-de_DE-thorsten-medium": _streaming_model_expectation(
+        "de-DE", "de_DE-thorsten-medium"
+    ),
+    "piper-streaming-en_US-amy-low": _streaming_model_expectation(
+        "en-US", "en_US-amy-low"
+    ),
+    "piper-streaming-en_US-lessac-medium": _streaming_model_expectation(
+        "en-US", "en_US-lessac-medium"
+    ),
+    "piper-streaming-ru_RU-dmitri-medium": _streaming_model_expectation(
+        "ru-RU", "ru_RU-dmitri-medium"
+    ),
+    "piper-streaming-ru_RU-irina-medium": _streaming_model_expectation(
+        "ru-RU", "ru_RU-irina-medium", recommended=True
+    ),
 }
-STREAMING_SOURCE_REVISION = "4a2146df0f2c5b822ca97b33bc6a680509b654fd"
+STREAMING_MODEL_IDS = set(STREAMING_MODEL_EXPECTED)
 
 
 
@@ -421,6 +450,51 @@ def verify_piper_models(stage: Path, lock: Path) -> list[dict[str, Any]]:
     return checked
 
 
+def verify_streaming_model_assets(streaming_models: object) -> None:
+    if not isinstance(streaming_models, list):
+        fail("catalog piper-streaming has no model assets")
+    streaming_by_id = {
+        a.get("id"): a for a in streaming_models if isinstance(a, dict)
+    }
+    if set(streaming_by_id) != STREAMING_MODEL_IDS:
+        fail(
+            f"catalog piper-streaming model asset ids {sorted(streaming_by_id)} "
+            f"!= {sorted(STREAMING_MODEL_IDS)}"
+        )
+    for model_id, expected in STREAMING_MODEL_EXPECTED.items():
+        item = streaming_by_id[model_id]
+        if item.get("kind") != expected["kind"]:
+            fail(f"catalog {model_id} kind must be {expected['kind']}")
+        if item.get("asset_version") != expected["asset_version"]:
+            fail(
+                f"catalog {model_id} asset_version must be "
+                f"{expected['asset_version']}"
+            )
+        if item.get("requires_plugin") != expected["requires_plugin"]:
+            fail(f"catalog {model_id} requires_plugin mismatch")
+        if item.get("min_voicego") != expected["min_voicego"]:
+            fail(
+                f"catalog {model_id} min_voicego must be {expected['min_voicego']}"
+            )
+        if (
+            item.get("language") != expected["language"]
+            or item.get("voice") != expected["voice"]
+        ):
+            fail(f"catalog {model_id} language/voice mismatch")
+        if item.get("source_url") != expected["source_url"]:
+            fail(f"catalog {model_id} source_url mismatch")
+        if item.get("source_revision") != expected["source_revision"]:
+            fail(f"catalog {model_id} source_revision mismatch")
+        if item.get("build_recipe") != expected["build_recipe"]:
+            fail(f"catalog {model_id} build_recipe mismatch")
+        if item.get("tags") != expected["tags"]:
+            fail(f"catalog {model_id} tags mismatch")
+        if item.get("recommended") is not expected["recommended"]:
+            fail(
+                f"catalog {model_id} recommended must be {expected['recommended']}"
+            )
+
+
 def verify_catalog(
     stage: Path,
     catalog: Path,
@@ -658,37 +732,7 @@ def verify_catalog(
     if espeak_ng_data.get("kind") != "data":
         fail("catalog espeak-ng-data metadata mismatch")
 
-    streaming_models = plugins["piper-streaming"].get("assets")
-    if not isinstance(streaming_models, list):
-        fail("catalog piper-streaming has no model assets")
-    streaming_by_id = {
-        a.get("id"): a for a in streaming_models if isinstance(a, dict)
-    }
-    if set(streaming_by_id) != STREAMING_MODEL_IDS:
-        fail(
-            f"catalog piper-streaming model asset ids {sorted(streaming_by_id)} "
-            f"!= {sorted(STREAMING_MODEL_IDS)}"
-        )
-    for model_id, (language, voice) in STREAMING_MODEL_EXPECTED.items():
-        item = streaming_by_id[model_id]
-        if item.get("kind") != "piper_streaming_model":
-            fail(f"catalog {model_id} kind must be piper_streaming_model")
-        if item.get("asset_version") != "1.0.0":
-            fail(f"catalog {model_id} asset_version must be 1.0.0")
-        if item.get("requires_plugin") != ">=1.0.0 <2.0.0":
-            fail(f"catalog {model_id} requires_plugin mismatch")
-        if item.get("min_voicego") != "2.8.0":
-            fail(f"catalog {model_id} min_voicego must be 2.8.0")
-        if item.get("language") != language or item.get("voice") != voice:
-            fail(f"catalog {model_id} language/voice mismatch")
-        if item.get("source_revision") != STREAMING_SOURCE_REVISION:
-            fail(f"catalog {model_id} source_revision must match the source pin")
-        if item.get("build_recipe") != "split-streaming-bundle-v1":
-            fail(f"catalog {model_id} build_recipe mismatch")
-        if item.get("source_url") != "https://github.com/Ravino/voicego":
-            fail(f"catalog {model_id} source_url mismatch")
-    if streaming_by_id["piper-streaming-ru_RU-irina-medium"].get("recommended") is not True:
-        fail("catalog piper-streaming-ru_RU-irina-medium must be recommended")
+    verify_streaming_model_assets(plugins["piper-streaming"].get("assets"))
 
     catalog_models = plugins["piper"].get("assets")
     if not isinstance(catalog_models, list):
