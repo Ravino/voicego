@@ -381,6 +381,8 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          resolved_revision="$(python3 scripts/plugin_build_revisions.py resolve --engine "${ENGINE}" --repo .)"
+          test -n "${resolved_revision}" || { echo "missing pinned build revision for ${ENGINE}" >&2; exit 1; }
           for run in run1 run2; do
             dir="build/native-runs/${ENGINE}-${ARCH}/${run}"
             out="${dir}/${ENGINE}-bundle"
@@ -393,7 +395,7 @@ jobs:
               --inputs "build/native-inputs/${ENGINE}-${ARCH}" \
               --out "${out}" \
               --go-version 1.26.12 \
-              --revision "${GITHUB_SHA}" \
+              --revision "${resolved_revision}" \
               --source-date-epoch 0 \
               --jobs 4 \
               --force
@@ -942,7 +944,7 @@ jobs:
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
-            --revision "${GITHUB_SHA}"
+            --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${stage}/catalog"
             --work-dir build/catalog-work-unsigned
@@ -1002,7 +1004,7 @@ jobs:
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
-            --revision "${GITHUB_SHA}"
+            --require-pinned-revisions
             --url-base http://127.0.0.1:18080/
             --out-dir build/catalog-smoke-signed
             --work-dir build/catalog-work-smoke
@@ -1643,7 +1645,7 @@ jobs:
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
-            --revision "${GITHUB_SHA}"
+            --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${out_dir}"
             --work-dir build/catalog-work-repro-unsigned
@@ -1727,7 +1729,7 @@ jobs:
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
-            --revision "${GITHUB_SHA}"
+            --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
             --key-id "${CATALOG_KEY_ID}"
@@ -2413,7 +2415,7 @@ jobs:
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
-            --revision "${GITHUB_SHA}"
+            --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
             --key-id "${CATALOG_KEY_ID}"

@@ -230,7 +230,11 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    1.0.1, RHVoice 1.0.2, piper 1.1.0, espeak-ng 1.0.0, newfon 0.5.0
    binary-only), runs `scripts/elf_audit.py` to produce
    `*.host-requirements.json` and ELF audit reports, and performs a
-   reproducibility double build that must be byte-identical. Only unsigned
+   reproducibility double build that must be byte-identical. It resolves the
+   engine's pinned build revision with `scripts/plugin_build_revisions.py
+   resolve --engine "${ENGINE}" --repo .` and passes it to the container
+   builder as `--revision` (never `${GITHUB_SHA}`), so archives of the same
+   plugin version reproduce byte-identically on later commits. Only unsigned
    bundles, sidecars and audit reports are uploaded as artifacts; no signing
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
@@ -242,9 +246,12 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    catalog with `scripts/build_plugin_catalog.py --engines
    rhvoice,piper,newfon,espeak,espeak-ng` and four `--data-manifest` inputs,
    passing per-arch `--bundle ENGINE:ARCH=...`, `--host-requirements` and
-   `--espeak-bundle` inputs and verifying the stage with
+   `--espeak-bundle` inputs, `--require-pinned-revisions` (pins resolved from
+   `plugins/build-revisions.json` by each engine's bundle version; no
+   `--revision "${GITHUB_SHA}"`), and verifying the stage with
    `verify_stage.py --arch amd64,arm64`. Every version bundle asset must
-   carry `host_requirements`; a missing sidecar or `needs_pin` fails closed.
+   carry `host_requirements`; a missing sidecar or `needs_pin` fails closed, as
+   does a missing or malformed revision pin or an explicit `--revision`.
    It also runs `make gate`, builds the `voicego` CLI/daemon and smoke tools
    per arch with the configured public trust key/key id, and uploads the
    unsigned catalog, data archives, CLI and staged inputs for later stages.
@@ -253,8 +260,9 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    containers with `--network none`, read-only root, a `2g` exec-allowed
    `/tmp` tmpfs, a scratch home under `/tmp/vg-smoke`, no audio
    devices/host D-Bus/production paths, and an ephemeral signed local catalog
-   generated under `$RUNNER_TEMP` (the private test key is shredded by trap;
-   asset installs refuse unsigned catalogs). It checks installed engine
+   generated under `$RUNNER_TEMP` with `--require-pinned-revisions` (the
+   private test key is shredded by trap; asset installs refuse unsigned
+   catalogs). It checks installed engine
    binaries resolve only bundle `$ORIGIN/lib` libraries, installs staged
    bundles/assets through a loopback asset server, and runs short null-sink
    synthesis checks (including absent-key seeds, default voice/language,
@@ -273,16 +281,16 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
 5. **`sign-publish` (protected `plugin-catalog` environment, `contents: write`):**
    requires human reviewer approval and the environment secret. It downloads
    the staged artifacts, resolves the pinned inputs again, reproduces the data
-   assets and unsigned catalog, and re-verifies the staged contract (bundle
-   hashes/signatures, data asset equality, frozen legacy inventory handling)
-   before signing.
+   assets and unsigned catalog with `--require-pinned-revisions`, and
+   re-verifies the staged contract (bundle hashes/signatures, data asset
+   equality, frozen legacy inventory handling) before signing.
    It writes the PKCS#8
    Ed25519 private key from `VOICEGO_PLUGIN_SIGNING_KEY_PEM` to a fresh `0600`
    file outside the workspace, derives the public key and compares it with
    `VOICEGO_PLUGIN_TRUST_KEY_B64` (and `VOICEGO_PLUGIN_TRUST_KEY_ID`, default
    `voicego-catalog-2026`), then signs `plugin-index-v2.json` over
    `voicego-plugin-index-v2\n` (and each unsigned inner manifest) with
-   `scripts/build_plugin_catalog.py --publish`. It independently verifies the
+   `scripts/build_plugin_catalog.py --require-pinned-revisions --publish`. It independently verifies the
    signed catalog with the public key and built CLI, uploads new versioned
    bundles/archives and `.sha256` sidecars without `--clobber` (byte-identical
    existing assets skipped, differing ones refused), replaces only the
@@ -308,6 +316,23 @@ keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng` and the
 voicego 2.8.1 core release before dispatching it (see "Manual publish
 procedure").
 
+### Adding or bumping a plugin version
+
+1. **Bump the source version.** Change the engine's plugin version (and any
+   catalog metadata that tracks it) in the same reviewed change.
+2. **Add the pin.** Add `revisions.<engine>.<new_version>` with the intended
+   40-lowercase-hex source revision to `plugins/build-revisions.json` and
+   commit it before the first publish. Never edit the pin of an already
+   published version; publish a new version instead.
+3. **Build and verify.** Run the catalog build with
+   `--require-pinned-revisions` (locally or via the workflow stages) and check
+   `scripts/plugin_build_revisions.py resolve --engine E --repo DIR` prints
+   the pin. A prebuilt classic-espeak archive must carry the same revision in
+   `plugin.json.source.revision`. Explicit `--revision` is local/test only.
+4. **Publish.** Dispatch `plugin-catalog-publish.yml`; all five catalog builds
+   run fail-closed with `--require-pinned-revisions`, and existing versioned
+   release assets are only accepted when byte-identical.
+
 ### Manual publish procedure
 
 1. Ensure the lock PR and any catalog-affecting changes are merged on the
@@ -316,7 +341,9 @@ procedure").
    to the intended public key/key id. Check that the release still has its
    frozen legacy schema-1 assets (v1 `plugin-index.json`/`.sig` and the four
    `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundle/sidecar
-   pairs); publish fails if any is missing or changed.
+   pairs); publish fails if any is missing or changed. Every engine/plugin
+   version to be published must have a pin in `plugins/build-revisions.json`
+   (the catalog builds fail closed otherwise).
 2. For the 2.8-line refresh, publish the voicego 2.8.1 core release first.
    The refreshed catalog gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on
    `min_voicego: 2.8.1`, and the refreshed index no longer emits `newfon`
@@ -367,7 +394,9 @@ procedure").
   `plugin-index-v2.json.sig`, `SHA256SUMS`) after local verification; it
   never overwrites existing versioned archives or sidecars with `--clobber`.
   If a published versioned archive is bad, publish a corrected asset under a
-  new immutable version rather than replacing the old one. Do not delete older
+  new immutable version (with its own `plugins/build-revisions.json` pin)
+  rather than replacing the old one. Never change a pin for an already
+  published version. Do not delete older
   versioned archives: pinned installs (`voicego plugin install
   <name>@<version>`) and cached downloads may still reference them.
 - **Stale draft publisher instructions:** earlier drafts of this runbook
@@ -420,7 +449,10 @@ Default policy for this phase:
   added models use the `universal` variant) are
   immutable; existing
   assets are only accepted when byte-identical, and old archives remain for
-  pinned installs. The frozen legacy schema-1 inventory is exempt from
+  pinned installs. The per-`(engine, plugin_version)` pins in
+  `plugins/build-revisions.json` keep rebuilt archives byte-identical across
+  commits, so immutability does not depend on the publishing commit. The
+  frozen legacy schema-1 inventory is exempt from
   schema-2 `SHA256SUMS` coverage, must remain byte-identical, and its names
   cannot be reused by schema-2 output. Only `plugin-index-v2.json`,
   `plugin-index-v2.json.sig` and `SHA256SUMS` are mutable catalog pointers.
@@ -457,7 +489,11 @@ development-host fallback; catalog `espeak-ng` 1.0.0 with `espeak-ng-data`
 the three added piper models use the `universal` variant). The refreshed catalog gates `newfon`
 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`; core release `arm64`
 packages remain deferred (`release.yml` is still amd64-only). The 2.8-line
-smoke rows have not been run on hosted runners yet.
+smoke rows have not been run on hosted runners yet. The 2.8.1 line also pins
+per-`(engine, plugin_version)` build revisions in
+`plugins/build-revisions.json` (ADR-0019 Addendum 2): `build-native` resolves
+the pin with `plugin_build_revisions.py` and all five catalog builds use
+`--require-pinned-revisions` instead of `--revision "${GITHUB_SHA}"`.
 
 Verified locally (2.8.0, amd64):
 

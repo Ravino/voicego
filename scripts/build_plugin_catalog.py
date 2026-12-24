@@ -89,7 +89,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -127,6 +127,7 @@ from plugin_catalog_common import (  # noqa: E402
     write_file_checked,
     write_tar_gz,
 )
+import plugin_build_revisions as build_revisions  # noqa: E402
 from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_META,
     ENGINE_ORDER,
@@ -321,7 +322,32 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "with scoped ENGINE:ARCH inputs"
         ),
     )
-    parser.add_argument("--revision", default=None, help="manifest source revision (default: git HEAD)")
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help=(
+            "legacy single manifest source revision override for all engines "
+            "(default: per-engine pins from --revision-pins)"
+        ),
+    )
+    parser.add_argument(
+        "--revision-pins",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "pinned build revisions file keyed by engine and plugin version "
+            "(default: <repo>/plugins/build-revisions.json)"
+        ),
+    )
+    parser.add_argument(
+        "--require-pinned-revisions",
+        action="store_true",
+        help=(
+            "fail closed unless every engine/plugin version has a pinned build "
+            "revision; forbids --revision"
+        ),
+    )
     parser.add_argument(
         "--url-base",
         default=DEFAULT_URL_BASE,
@@ -818,6 +844,31 @@ def legacy_dir_for(
     return root / f"{engine}-bundle"
 
 
+def _read_bundle_plugin_version(bundle_dir: Path, engine: str) -> str:
+    """Read plugin_version from a legacy or schema-2 bundle manifest."""
+    bundle_dir = Path(bundle_dir)
+    last_error: Optional[str] = None
+    for name in ("manifest.json", "plugin.json"):
+        path = bundle_dir / name
+        if not path.is_file():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            last_error = f"{path}: invalid JSON: {exc}"
+            continue
+        version = doc.get("plugin_version") if isinstance(doc, dict) else None
+        if isinstance(version, str) and version:
+            return version
+        last_error = f"{path}: missing non-empty plugin_version"
+    if last_error:
+        fail(f"cannot resolve {engine} plugin version: {last_error}")
+    fail(
+        f"cannot resolve {engine} plugin version: {bundle_dir} has neither "
+        "manifest.json nor plugin.json"
+    )
+
+
 def manifest_files_from_contents(contents: dict[str, bytes], legacy: dict[str, Any]) -> dict[str, dict[str, Any]]:
     legacy_files = legacy["files"]
     files: dict[str, dict[str, Any]] = {}
@@ -990,12 +1041,21 @@ def import_espeak_engine(
     args: argparse.Namespace,
     *,
     arch: str,
-    revision: str,
+    revision: Optional[str],
     signer: Optional[Ed25519Signer],
     staging_dir: Path,
     host_requirements_path: Optional[Path] = None,
     source_archive: Optional[Path] = None,
+    resolve_revision: Optional[Callable[[str, str], str]] = None,
 ) -> dict[str, Any]:
+    def resolve(version: str) -> str:
+        if resolve_revision is not None:
+            return resolve_revision("espeak", version)
+        if revision is None:
+            fail("espeak revision resolution is unavailable")
+        return revision
+
+    expected_revision: Optional[str] = None
     if source_archive is None:
         legacy_values = _espeak_bundle_values(args)
         if legacy_values:
@@ -1011,13 +1071,15 @@ def import_espeak_engine(
             fail(f"--espeak-bundle not found: {source_archive}")
     else:
         wrapper = args.espeak_wrapper or (Path(args.repo) / "scripts" / "build_espeak_plugin_bundle.py")
+        legacy_dir = Path(args.espeak_legacy_dir).resolve()
+        expected_revision = resolve(_read_bundle_plugin_version(legacy_dir, "espeak"))
         wrapper_out = staging_dir / "espeak-wrapper-out"
         wrapper_out.mkdir(parents=True, exist_ok=True)
         source_archive = run_wrapper_espeak(
             Path(wrapper).resolve(),
-            Path(args.espeak_legacy_dir).resolve(),
+            legacy_dir,
             repo=Path(args.repo).resolve(),
-            revision=revision,
+            revision=expected_revision,
             arch=arch,
             signer=signer,
             scratch_dir=staging_dir,
@@ -1036,6 +1098,16 @@ def import_espeak_engine(
         )
     version = manifest["plugin_version"]
     validate_semver(str(version), "espeak plugin_version")
+    if expected_revision is None:
+        expected_revision = resolve(str(version))
+    source = manifest.get("source")
+    stamped_revision = source.get("revision") if isinstance(source, dict) else None
+    if stamped_revision != expected_revision:
+        fail(
+            f"espeak bundle {source_archive}: plugin.json source.revision "
+            f"{stamped_revision!r} != resolved revision {expected_revision!r} "
+            f"for espeak@{version}"
+        )
     expected_name = f"espeak-{version}-linux-{arch}.tar.gz"
     if source_archive.name != expected_name:
         fail(f"espeak bundle filename {source_archive.name!r} does not match expected {expected_name!r}")
@@ -2387,6 +2459,55 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.generated_at.strip() or any(ch.isspace() for ch in args.generated_at):
             usage_error("--generated-at must be a non-empty string without whitespace")
 
+    require_pinned = bool(getattr(args, "require_pinned_revisions", False))
+    if require_pinned and args.revision is not None:
+        usage_error("--require-pinned-revisions forbids an explicit --revision")
+    legacy_revision: Optional[str] = None
+    pins: Optional[dict[str, dict[str, str]]] = None
+    pins_path: Optional[Path] = None
+    if args.revision is not None:
+        if not args.revision:
+            usage_error("--revision must not be empty")
+        legacy_revision = args.revision
+    else:
+        pins_path = (
+            Path(args.revision_pins).expanduser().resolve()
+            if args.revision_pins is not None
+            else build_revisions.default_pins_path(repo)
+        )
+        if pins_path.is_file():
+            try:
+                pins = build_revisions.load_pins(pins_path)
+            except build_revisions.BuildRevisionError as exc:
+                fail(f"invalid revision pins: {exc}")
+        elif require_pinned or args.revision_pins is not None:
+            fail(f"revision pins file not found: {pins_path}")
+        else:
+            legacy_revision = detect_revision(repo)
+            if not legacy_revision:
+                usage_error("--revision must not be empty")
+
+    fallback_revision: Optional[str] = None
+
+    def resolve_revision_for(engine: str, version: str) -> str:
+        nonlocal fallback_revision
+        if legacy_revision is not None:
+            return legacy_revision
+        if pins is not None:
+            try:
+                return build_revisions.resolve_revision(pins, engine, version)
+            except build_revisions.BuildRevisionError as exc:
+                if require_pinned:
+                    fail(f"{exc} (pins file: {pins_path})")
+        if fallback_revision is None:
+            fallback_revision = detect_revision(repo)
+            if not fallback_revision:
+                fail(
+                    f"cannot resolve build revision for {engine}@{version}: "
+                    "no pin and no git HEAD revision"
+                )
+        return fallback_revision
+
     selected_engines = parse_engines(args)
     overrides = parse_bundle_overrides(args.bundle)
     for key in overrides:
@@ -2468,9 +2589,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     for engine, manifest_path in data_manifests.items():
         loaded_data[engine] = load_data_manifest(manifest_path, engine)
 
-    revision = args.revision if args.revision is not None else detect_revision(repo)
-    if not revision:
-        usage_error("--revision must not be empty")
     out_dir = (args.out_dir if args.out_dir is not None else repo / "build" / "catalog").resolve()
     work_dir = (
         args.work_dir if args.work_dir is not None else repo / "build" / "catalog-work"
@@ -2503,11 +2621,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     result = import_espeak_engine(
                         args,
                         arch=arch,
-                        revision=revision,
+                        revision=legacy_revision,
                         signer=signer,
                         staging_dir=scratch,
                         host_requirements_path=host_requirement_paths.get(host_key),
                         source_archive=espeak_bundles.get(espeak_key),
+                        resolve_revision=resolve_revision_for,
                     )
                 else:
                     host_key = f"{engine}:{arch}" if scoped_input else engine
@@ -2525,10 +2644,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                         ],
                         host_requirement_paths.get(host_key),
                     )
+                    if legacy_revision is not None:
+                        engine_revision = legacy_revision
+                    else:
+                        engine_revision = resolve_revision_for(
+                            engine, _read_bundle_plugin_version(bundle_dir, engine)
+                        )
                     result = build_legacy_engine(
                         engine,
                         bundle_dir,
-                        revision=revision,
+                        revision=engine_revision,
                         arch=arch,
                         signer=signer,
                         staging_dir=scratch,

@@ -37,6 +37,20 @@
   refreshed v2 catalog (the refreshed index no longer emits `newfon` 0.4.0).
   RHVoice English voices are postponed (license uncertainty and pitch-mod
   gap); RHVoice Russian catalog content is unchanged.
+- **Pinned plugin build revisions (ADR-0019 Addendum 2).**
+  `plugins/build-revisions.json` pins the 40-hex source revision per
+  `(engine, plugin_version)` (`espeak` 1.0.1, `piper` 1.1.0, `rhvoice` 1.0.2
+  -> `69ac131…`; `newfon` 0.5.0, `espeak-ng` 1.0.0 -> `571f5c5…`), resolved
+  by `scripts/plugin_build_revisions.py resolve --engine E --repo DIR`. The
+  catalog builder adds `--revision-pins PATH` and fail-closed
+  `--require-pinned-revisions` (rejects missing/malformed pins and explicit
+  `--revision`; prebuilt espeak archives must carry the pinned
+  `source.revision`); the publish workflow resolves per-engine pins in
+  `build-native` and all five catalog builds use `--require-pinned-revisions`
+  instead of `--revision "${GITHUB_SHA}"`, so immutable versioned
+  `plugin-catalog` assets reproduce byte-identically across commits. Explicit
+  `--revision` remains a local/test override; catalog metadata
+  `source_revision` (upstream provenance) is unchanged.
 
 ## v2.8.0 — 2026-12-23
 

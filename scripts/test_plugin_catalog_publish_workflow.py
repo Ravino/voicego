@@ -241,6 +241,7 @@ def build_fixture(workspace: Path) -> dict:
     scripts.mkdir(parents=True, exist_ok=True)
     for name in (
         "build_plugin_catalog.py",
+        "plugin_build_revisions.py",
         "plugin_catalog_legacy_release.py",
         "plugin_catalog_common.py",
         "plugin_catalog_metadata.py",
@@ -547,6 +548,62 @@ def test_yaml_and_shell_syntax(workflow: dict, tmp_root: Path) -> None:
     if count == 0:
         raise AssertionError("workflow has no run blocks checked")
     print(f"yaml/shell: parsed {len(workflow['jobs'])} jobs; bash -n passed {count} run blocks")
+
+
+def test_pinned_build_revisions(workflow: dict) -> None:
+    all_runs: list[tuple[str, str, str]] = []
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            run = step.get("run")
+            if isinstance(run, str):
+                all_runs.append((job_name, step.get("name", ""), run))
+    for job_name, step_name, run in all_runs:
+        if "--revision" in run and "GITHUB_SHA" in run:
+            if re.search(r"--revision\s+[\"']?\$\{?GITHUB_SHA", run):
+                raise AssertionError(
+                    f"{job_name}/{step_name} still passes GITHUB_SHA as --revision"
+                )
+    native_step = find_step(
+        workflow, "build-native", "Build native bundle twice and compare determinism"
+    )
+    native_run = native_step["run"]
+    expected_resolve = (
+        'python3 scripts/plugin_build_revisions.py resolve '
+        '--engine "${ENGINE}" --repo .'
+    )
+    if expected_resolve not in native_run:
+        raise AssertionError("native build step does not resolve pinned revision")
+    if 'test -n "${resolved_revision}"' not in native_run:
+        raise AssertionError("native build step does not validate resolved revision")
+    if '--revision "${resolved_revision}"' not in native_run:
+        raise AssertionError("native builder is not passed the resolved revision")
+
+    catalog_steps = [
+        (job_name, step_name, run)
+        for job_name, step_name, run in all_runs
+        if "build_plugin_catalog.py" in run
+    ]
+    if len(catalog_steps) != 5:
+        raise AssertionError(
+            f"expected 5 catalog build steps, found {len(catalog_steps)}"
+        )
+    for job_name, step_name, run in catalog_steps:
+        if "--require-pinned-revisions" not in run:
+            raise AssertionError(
+                f"{job_name}/{step_name} catalog build lacks --require-pinned-revisions"
+            )
+        if re.search(r"--revision(?=\s)", run):
+            raise AssertionError(
+                f"{job_name}/{step_name} catalog build still passes --revision"
+            )
+        if "--revision-pins" in run:
+            raise AssertionError(
+                f"{job_name}/{step_name} catalog build overrides --revision-pins"
+            )
+    print(
+        "pinned revisions: native builder resolves per-engine pin; all 5 catalog "
+        "builds require pinned revisions and never stamp GITHUB_SHA"
+    )
 
 
 def test_protected_environment_order(workflow: dict) -> None:
@@ -1217,6 +1274,7 @@ def main() -> int:
         workflow = load_workflow()
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_protected_environment_order(workflow)
+        test_pinned_build_revisions(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
         test_smoke_arch_forwarding(workflow)
         test_artifact_handoff(workflow, tmp_root)

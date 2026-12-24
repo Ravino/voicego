@@ -1259,6 +1259,20 @@ binary-only bundle with `lib/librulexdb-newfon.so.2` under RUNPATH
 `$ORIGIN/lib:$ORIGIN`); `scripts/elf_audit.py` records each arch's measured
 host requirements in the sidecar consumed by the catalog builder.
 
+Build revisions are pinned per `(engine, plugin_version)` in
+`plugins/build-revisions.json` (`schema_version: 1`; shape
+`{"schema_version":1,"revisions":{ENGINE:{VERSION:40-hex-sha}}}`), not taken
+from the workflow commit. `python3 scripts/plugin_build_revisions.py resolve
+--engine ENGINE --repo .` prints the pin for the engine's current source
+version; the native builder stamps that 40-hex revision into
+`plugin.json.source.revision` and the deterministic `.tar.gz`, so rebuilding
+the same plugin version on a later commit reproduces byte-identical archives.
+Current pins: `espeak` 1.0.1, `piper` 1.1.0 and `rhvoice` 1.0.2 ->
+`69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`; `newfon` 0.5.0 and `espeak-ng`
+1.0.0 -> `571f5c578cf86a5f8d97cfd328d7399008f0400c`. Every new plugin version
+(and any rebuild that must be published) needs a pin entry committed before
+its first publish; an existing published version's pin must never be changed.
+
 Piper bundles keep models out of the archive; model directories are catalog
 assets or user-supplied under `models_path`. Newfon 0.5.0's Rulex database and
 locale are no longer bundled: they come from the optional
@@ -1395,6 +1409,7 @@ python3 scripts/build_plugin_catalog.py \
   --data-manifest espeak=build/data-assets/espeak-data-manifest.json \
   --data-manifest espeak-ng=build/data-assets/espeak-ng-data-manifest.json \
   --data-manifest newfon=build/data-assets/newfon-rulex-data-manifest.json \
+  --require-pinned-revisions \
   --signing-key ~/.config/voicego/signing/plugin-catalog-ed25519.pem \
   --key-id voicego-catalog-2026 \
   --out-dir build/catalog \
@@ -1417,15 +1432,27 @@ Other flags:
   `scripts/build_espeak_plugin_bundle.py`, and `--espeak-wrapper PATH`
   overrides that wrapper. A prebuilt unsigned espeak archive is signed into a
   staged archive when `--signing-key` is given; the builder rejects a schema-1
-  espeak bundle and requires the schema-2 manifest produced by the wrapper.
+  espeak bundle, requires the schema-2 manifest produced by the wrapper, and
+  requires its `plugin.json.source.revision` to equal the resolved pin for
+  that espeak plugin version.
 - `--host-requirements ENGINE[:ARCH]=PATH` supplies the native bundle sidecar
   produced by `scripts/elf_audit.py` (§8.2); it is repeatable per engine and
   defaults to `<bundle-parent>/<engine>.host-requirements.json`. Data assets
   use `os: any`/`arch: any` and do not take a sidecar.
 - `--arch` defaults to the host architecture (the single-arch catalog assets
   are `linux/amd64`); it accepts a comma-separated list with scoped
-  `ENGINE:ARCH` inputs for multi-arch catalogs. `--revision` overrides the
-  manifest source revision.
+  `ENGINE:ARCH` inputs for multi-arch catalogs.
+- `--revision-pins PATH` selects the pinned build revisions file (default
+  `<repo>/plugins/build-revisions.json`), keyed by `(engine, plugin_version)`;
+  an explicitly supplied path must exist.
+  `--require-pinned-revisions` fails closed unless every selected engine's
+  plugin version has a valid 40-hex pin and forbids `--revision`. Without that
+  flag, the builder still uses the pins file when present and otherwise falls
+  back to `--revision` or git `HEAD`. `--revision REV` is a legacy local/test
+  override that stamps one revision into all manifests; it must not be used
+  for published builds (the publish workflow and the catalog build example
+  above pass `--require-pinned-revisions` instead). Catalog metadata
+  `source_revision` (upstream provenance) is not affected by these flags.
 - `--generated-at` records a timestamp in the index; it is omitted by default
   so identical inputs produce byte-identical catalogs.
 - `--force` overwrites existing outputs and removes a stale unsigned index
@@ -1446,7 +1473,11 @@ Other flags:
   `.sha256` sidecars on the release are verified against the frozen inventory
   and left untouched, and any local output colliding with them fails closed. The release is created with `--latest=false` and title
   `voicego plugin catalog`, so it never becomes the "latest" release.
-  Publishing is opt-in and refused for unsigned builds.
+  Publishing is opt-in and refused for unsigned builds. Because versioned
+  assets are immutable and rebuilds are pinned by `(engine, plugin_version)`,
+  a corrected build of an already published version fails closed on digest
+  mismatch; publish it under a new plugin version with its own pin entry in
+  `plugins/build-revisions.json`.
 
 `plugins/upstreams.lock.json` is fully pinned in 2.8
 (`python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
@@ -1484,11 +1515,13 @@ voicego plugin asset list rhvoice \
   --trust-key build/catalog/trust.json
 ```
 
-Then publish by adding `--publish` to the build command (or publish the same
-outputs manually to the `plugin-catalog` release). Keep older versioned
-archives on the release so pinned installs (`voicego plugin install
-<name>@<version>`) keep working; re-runs skip identical immutable assets and
-replace only the signed index/sidecar metadata.
+Before publishing a new plugin version, add its `(engine, plugin_version)`
+pin to `plugins/build-revisions.json` and build with
+`--require-pinned-revisions`. Then publish by adding `--publish` to the build
+command (or publish the same outputs manually to the `plugin-catalog`
+release). Keep older versioned archives on the release so pinned installs
+(`voicego plugin install <name>@<version>`) keep working; re-runs skip
+identical immutable assets and replace only the signed index/sidecar metadata.
 
 ### 8.4 Embedding the catalog trust key in the core release
 
