@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -207,5 +208,41 @@ func TestLoadIndexProgressEvents(t *testing.T) {
 	}
 	if last.Phase != DownloadPhaseComplete || last.Label != "plugin-index.json" || last.Bytes != int64(len(data)) || last.Total != int64(len(data)) {
 		t.Fatalf("catalog complete event = %+v", last)
+	}
+}
+
+func TestDownloadLabelFromURL(t *testing.T) {
+	const fallback = "plugin 1.0"
+	cases := []struct {
+		name     string
+		raw      string
+		fallback string
+		want     string
+	}{
+		{name: "root path with token", raw: "https://example.com/?token=SECRET", fallback: fallback, want: fallback},
+		{name: "empty path with query", raw: "https://example.com?token=SECRET", fallback: fallback, want: fallback},
+		{name: "root path with userinfo", raw: "https://user:pass@example.com/", fallback: fallback, want: fallback},
+		{name: "userinfo with file path", raw: "https://user:pass@example.com/releases/plugin-1.0.tar.gz", fallback: fallback, want: "plugin-1.0.tar.gz"},
+		{name: "normal url with path and query", raw: "https://example.com/releases/plugin-1.0.tar.gz?token=SECRET", fallback: fallback, want: "plugin-1.0.tar.gz"},
+		{name: "url with bad query escape", raw: "https://example.com/plugin.tar.gz?token=%zz", fallback: fallback, want: "plugin.tar.gz"},
+		{name: "malformed url path", raw: "https://example.com/%zz?token=SECRET", fallback: fallback, want: fallback},
+		{name: "local path", raw: "/tmp/downloads/plugin-1.0.tar.gz", fallback: fallback, want: "plugin-1.0.tar.gz"},
+		{name: "relative path", raw: "downloads/plugin-1.0.tar.gz", fallback: fallback, want: "plugin-1.0.tar.gz"},
+		{name: "empty string", raw: "", fallback: fallback, want: fallback},
+		{name: "blank string no fallback", raw: "   ", fallback: "", want: "download"},
+		{name: "root url no fallback", raw: "https://example.com/?token=SECRET", fallback: "", want: "download"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := downloadLabelFromURL(tc.raw, tc.fallback)
+			if got != tc.want {
+				t.Fatalf("downloadLabelFromURL(%q, %q) = %q, want %q", tc.raw, tc.fallback, got, tc.want)
+			}
+			for _, secret := range []string{"token=", "?", "user:", "user@", "pass@", "@"} {
+				if strings.Contains(got, secret) {
+					t.Fatalf("label %q leaks %q", got, secret)
+				}
+			}
+		})
 	}
 }

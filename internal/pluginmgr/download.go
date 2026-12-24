@@ -101,16 +101,45 @@ type DownloadOptions struct {
 }
 
 // downloadLabelFromURL derives a compact progress label from a URL or path.
+// hasURLScheme reports whether raw starts with a URI scheme followed by a
+// colon, used to keep unparseable URLs out of the local-path fallback.
+func hasURLScheme(raw string) bool {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := raw[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func downloadLabelFromURL(raw, fallback string) string {
 	raw = strings.TrimSpace(raw)
 	if raw != "" {
-		if u, err := url.Parse(raw); err == nil && u.Path != "" {
-			if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+		u, err := url.Parse(raw)
+		switch {
+		case err == nil && u.Scheme != "":
+			// Derive URL labels only from the path so query strings and
+			// userinfo are never exposed in progress output.
+			if u.Path != "" {
+				if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+					return base
+				}
+			}
+		case hasURLScheme(raw):
+			// Unparseable URL: fall through to fallback rather than
+			// treating the raw string as a local path.
+		default:
+			if base := filepath.Base(raw); base != "" && base != "." && base != string(filepath.Separator) {
 				return base
 			}
-		}
-		if base := filepath.Base(raw); base != "" && base != "." && base != string(filepath.Separator) {
-			return base
 		}
 	}
 	if fallback = strings.TrimSpace(fallback); fallback != "" {
