@@ -629,6 +629,11 @@ def _write_fake_link_tools(directory: Path) -> tuple[Path, Path]:
         "name = os.path.basename(binary)\n"
         "mode = os.environ.get('FAKE_LINK_MODE', 'ok')\n"
         "is_exec = name != 'librulexdb-newfon.so.2'\n"
+        "if '--version-info' in sys.argv:\n"
+        "    print(\"Version needs section '.gnu.version_r' contains 1 entry:\")\n"
+        "    print('  0x0010: Version: 1  File: libc.so.6  Cnt: 1')\n"
+        "    print('  0x0020: Name: GLIBC_2.17  Flags: none  Version: 2')\n"
+        "    raise SystemExit(0)\n"
         "need_rulex = is_exec and not (\n"
         "    mode == 'lexholder_missing' and name == 'lexholder-ru'\n"
         ")\n"
@@ -671,6 +676,22 @@ def _fake_link_tools(directory: Path) -> build.Toolchain:
         locale_path=None,
         versions=_test_tool_versions(),
     )
+
+
+def _elf_header(
+    machine: int,
+    *,
+    elf_class: int = 2,
+    data_encoding: int = 1,
+    magic: bytes = b"\x7fELF",
+) -> bytes:
+    header = bytearray(64)
+    header[0:4] = magic
+    header[4] = elf_class
+    header[5] = data_encoding
+    header[16:18] = (3).to_bytes(2, "little")  # ET_DYN
+    header[18:20] = machine.to_bytes(2, "little")
+    return bytes(header)
 
 
 def _make_license_stage(stage_root: Path) -> None:
@@ -2001,14 +2022,25 @@ class ToolErrorTests(BuildTestBase):
             "--with-data",
             "--skip-tests",
             "--keep-tools",
+            "--arch",
         ):
             self.assertIn(option, proc.stdout)
         parsed = build.build_parser().parse_args(["--out", str(self.tmp / "out")])
         self.assertFalse(parsed.with_data)
+        self.assertIsNone(parsed.arch)
         parsed_data = build.build_parser().parse_args(
             ["--out", str(self.tmp / "out2"), "--with-data"]
         )
         self.assertTrue(parsed_data.with_data)
+        parsed_arm = build.build_parser().parse_args(
+            ["--out", str(self.tmp / "out3"), "--arch", "arm64"]
+        )
+        self.assertEqual(parsed_arm.arch, "arm64")
+        with self.assertRaises(SystemExit) as ctx:
+            build.build_parser().parse_args(
+                ["--out", str(self.tmp / "out4"), "--arch", "riscv64"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_data_only_options_require_with_data(self) -> None:
         repo = self.tmp / "repo-options"
@@ -2029,6 +2061,166 @@ class ToolErrorTests(BuildTestBase):
                     build.build(None, out, repo_root=repo, **kwargs)
                 self.assertIn("requires --with-data", str(ctx.exception))
                 self.assertFalse(out.exists())
+
+
+class ArchitectureTests(BuildTestBase):
+    def _write_elf(self, name: str, machine: int) -> Path:
+        path = self.tmp / name
+        path.write_bytes(_elf_header(machine))
+        return path
+
+    def test_detect_elf_arch_reads_machine(self) -> None:
+        self.assertEqual(build.detect_elf_arch(self._write_elf("amd64", 62)), "amd64")
+        self.assertEqual(build.detect_elf_arch(self._write_elf("arm64", 183)), "arm64")
+
+    def test_detect_elf_arch_rejects_invalid_headers(self) -> None:
+        cases = (
+            ("missing", None, "cannot read ELF header"),
+            ("short", b"\x7fELF" + b"\x00" * 10, "too short for an ELF header"),
+            ("magic", _elf_header(62, magic=b"BAD!"), "bad magic"),
+            ("class32", _elf_header(62, elf_class=1), "ELF class/encoding"),
+            ("big_endian", _elf_header(62, data_encoding=2), "ELF class/encoding"),
+            ("machine", _elf_header(243), "unsupported ELF machine 243"),
+        )
+        for case, content, expected in cases:
+            with self.subTest(case=case):
+                path = self.tmp / f"bad-{case}"
+                if content is not None:
+                    path.write_bytes(content)
+                with self.assertRaises(build.BuildError) as ctx:
+                    build.detect_elf_arch(path)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_main_forwards_arch_flag(self) -> None:
+        out = self.tmp / "main-out"
+        with mock.patch.object(build, "build", return_value=out) as mocked_build, \
+            mock.patch("builtins.print"):
+            rc = build.main(["--out", str(out), "--arch", "arm64"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocked_build.call_args.kwargs["arch"], "arm64")
+
+    def test_resolve_target_arch_auto_and_explicit(self) -> None:
+        arm = self._write_elf("resolve-arm64", 183)
+        self.assertEqual(build.resolve_target_arch(None, arm), "arm64")
+        self.assertEqual(build.resolve_target_arch("arm64", arm), "arm64")
+        self.assertEqual(build.resolve_target_arch("amd64", arm), "amd64")
+        self.assertEqual(build.resolve_target_arch("aarch64", arm), "arm64")
+        with self.assertRaises(build.BuildError) as ctx:
+            build.resolve_target_arch("riscv64", arm)
+        self.assertIn("unsupported arch", str(ctx.exception))
+
+    def _run_synthetic_build(
+        self, *, machine: int, arch: str | None, case: str
+    ) -> Path:
+        repo = self.tmp / f"{case}-repo"
+        (repo / "cmd" / "voicego-engine-newfon").mkdir(parents=True)
+        (repo / "go.mod").write_text("module voicego\n", encoding="utf-8")
+        (repo / build.EXAMPLE_CONFIG_REL).write_text("[speech]\n", encoding="utf-8")
+        tools = _fake_link_tools(self.tmp / f"{case}-tools")
+        out = self.tmp / case / "bundle"
+        work = self.tmp / f"{case}-work"
+        elf = _elf_header(machine)
+
+        def fake_prepare_sources(newfon_arg, *, repo_root, work_root, env):
+            root = work_root / "stage" / "newfon"
+            root.mkdir(parents=True, exist_ok=True)
+            return build.StagedSources(root=root, top_repo=work_root, patches=[])
+
+        def fake_compile_core(stage_root, build_dir, **kwargs):
+            build_dir.mkdir(parents=True, exist_ok=True)
+            path = build_dir / "libnewfon_core.a"
+            path.write_bytes(b"archive\n")
+            return path
+
+        def fake_compile_rulex_library(stage_root, build_dir, **kwargs):
+            build_dir.mkdir(parents=True, exist_ok=True)
+            path = build_dir / build.RULEX_LIB
+            path.write_bytes(elf)
+            return path
+
+        def fake_build_plugin(repo_root_path, build_dir, go_env, *, tools):
+            build_dir.mkdir(parents=True, exist_ok=True)
+            path = build_dir / build.PLUGIN_BIN
+            path.write_bytes(elf)
+            os.chmod(path, 0o755)
+            return path
+
+        def fake_assemble_bundle(bundle_root, **kwargs):
+            bundle_root = Path(bundle_root)
+            os.chmod(bundle_root, 0o755)
+            (bundle_root / build.PLUGIN_BIN).write_bytes(elf)
+            os.chmod(bundle_root / build.PLUGIN_BIN, 0o755)
+            lib_dir = bundle_root / build.RULEX_LIB_DIR
+            lib_dir.mkdir(mode=0o755)
+            (bundle_root / build.RULEX_LIB_REL).write_bytes(elf)
+            os.chmod(bundle_root / build.RULEX_LIB_REL, 0o644)
+            return {}
+
+        with mock.patch.multiple(
+            build,
+            check_toolchain=mock.Mock(return_value=tools),
+            _prepare_sources=fake_prepare_sources,
+            source_date_epoch=mock.Mock(return_value=12345),
+            _compile_core=fake_compile_core,
+            _compile_rulex_library=fake_compile_rulex_library,
+            _go_env=mock.Mock(return_value={"PATH": os.environ.get("PATH", "")}),
+            _build_plugin=fake_build_plugin,
+            _build_metadata=mock.Mock(return_value={}),
+            assemble_bundle=fake_assemble_bundle,
+        ):
+            return build.build(
+                None,
+                out,
+                work_dir=work,
+                skip_tests=True,
+                arch=arch,
+                repo_root=repo,
+            )
+
+    def test_build_auto_detects_target_arch_in_sidecars(self) -> None:
+        for machine, expected in ((62, "amd64"), (183, "arm64")):
+            with self.subTest(expected=expected):
+                case = f"auto-{expected}"
+                out = self._run_synthetic_build(
+                    machine=machine, arch=None, case=case
+                )
+                host_requirements = json.loads(
+                    (out.parent / build.native.sidecar_name("newfon")).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                report = json.loads(
+                    (out.parent / build.native.report_name("newfon")).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(host_requirements["arch"], expected)
+                self.assertEqual(report["arch"], expected)
+                expected_machine = "AArch64" if expected == "arm64" else "x86-64"
+                self.assertEqual(
+                    report["files"][build.PLUGIN_BIN]["elf_machine"],
+                    expected_machine,
+                )
+
+    def test_build_explicit_arch_controls_audit(self) -> None:
+        out = self._run_synthetic_build(machine=183, arch="arm64", case="explicit-arm64")
+        report = json.loads(
+            (out.parent / build.native.report_name("newfon")).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(report["arch"], "arm64")
+        with self.assertRaises(build.BuildError) as ctx:
+            self._run_synthetic_build(
+                machine=183, arch="amd64", case="explicit-mismatch"
+            )
+        self.assertIn(
+            "voicego-engine-newfon: ELF machine AArch64 does not match requested arch amd64",
+            str(ctx.exception),
+        )
+        self.assertFalse(
+            (self.tmp / "explicit-mismatch" / "newfon.elf-report.json").exists()
+        )
 
 
 if __name__ == "__main__":

@@ -1567,6 +1567,46 @@ def _build_plugin(
     return plugin
 
 
+_SUPPORTED_TARGET_ARCHES = ("amd64", "arm64")
+_ELF_MACHINE_TO_ARCH = {62: "amd64", 183: "arm64"}
+
+
+def detect_elf_arch(binary: Path) -> str:
+    """Detect the canonical target architecture from an ELF64 LE header."""
+    binary = Path(binary)
+    try:
+        with binary.open("rb") as handle:
+            header = handle.read(64)
+    except OSError as exc:
+        raise BuildError(f"cannot read ELF header for {binary}: {exc}") from exc
+    if len(header) < 64:
+        raise BuildError(f"file is too short for an ELF header: {binary}")
+    if header[:4] != b"\x7fELF":
+        raise BuildError(f"not an ELF file (bad magic): {binary}")
+    if header[4] != 2 or header[5] != 1:
+        raise BuildError(
+            f"unsupported ELF class/encoding in {binary}: need ELF64 little-endian"
+        )
+    machine = int.from_bytes(header[18:20], "little")
+    arch = _ELF_MACHINE_TO_ARCH.get(machine)
+    if arch is None:
+        raise BuildError(
+            f"unsupported ELF machine {machine} in {binary} "
+            f"(supported: {', '.join(_SUPPORTED_TARGET_ARCHES)})"
+        )
+    return arch
+
+
+def resolve_target_arch(arch: str | None, plugin: Path) -> str:
+    """Resolve an explicit target arch or detect it from the built plugin ELF."""
+    if arch is None:
+        return detect_elf_arch(plugin)
+    try:
+        return native.normalize_arch(arch)
+    except native.BundleError as exc:
+        raise BuildError(str(exc)) from exc
+
+
 def _run_asan_harness(
     repo_root: Path,
     stage_root: Path,
@@ -2442,6 +2482,7 @@ def build(
     with_data: bool = False,
     skip_tests: bool = False,
     keep_tools: bool = False,
+    arch: str | None = None,
     repo_root: Path | str | None = None,
 ) -> Path:
     """Build the Newfon bundle into *out* (absent or empty) and return it."""
@@ -2583,6 +2624,7 @@ def build(
                 go_env,
                 tools=tools,
             )
+            bundle_arch = resolve_target_arch(arch, plugin)
 
             metadata = _build_metadata(
                 repo_root=repo_root_path,
@@ -2620,12 +2662,16 @@ def build(
             )
             # Audit the assembled tree before publishing so a violation leaves
             # no bundle and no sidecar behind.
-            report, host_requirements = native.audit_bundle_or_raise(
-                final_stage,
-                "newfon",
-                readelf=tools.readelf_path,
-                ldd=tools.ldd_path,
-            )
+            try:
+                report, host_requirements = native.audit_bundle_or_raise(
+                    final_stage,
+                    "newfon",
+                    arch=bundle_arch,
+                    readelf=tools.readelf_path,
+                    ldd=tools.ldd_path,
+                )
+            except native.BundleError as exc:
+                raise BuildError(str(exc)) from exc
             finalize_bundle(final_stage, out_path)
             final_stage = None
             native.write_audit_sidecars(
@@ -2720,6 +2766,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="keep lexholder-ru in the bundle",
     )
+    parser.add_argument(
+        "--arch",
+        default=None,
+        choices=_SUPPORTED_TARGET_ARCHES,
+        help="target architecture (default: auto-detect from the built "
+        "voicego-engine-newfon ELF header)",
+    )
     return parser
 
 
@@ -2738,6 +2791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with_data=args.with_data,
             skip_tests=args.skip_tests,
             keep_tools=args.keep_tools,
+            arch=args.arch,
         )
     except BuildError as exc:
         print(f"build.py: error: {exc}", file=sys.stderr)
