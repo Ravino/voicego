@@ -126,6 +126,12 @@ REQUIRED_BUNDLE_FILES = (
 _ALLOWED_NEEDED_RE = re.compile(
     r"^(?:librulexdb-newfon\.so\.2|lib(?:c|m|pthread|dl|rt|resolv|gcc_s)\.so(?:\.[0-9]+)*)$"
 )
+# Linux dynamic loaders appear as DT_NEEDED on some architectures/toolchains
+# (for example ld-linux-aarch64.so.1 in arm64 CI bundles). Accept the glibc,
+# musl, and legacy arch loader names by pattern rather than an amd64-only list.
+_LINUX_DYNAMIC_LOADER_RE = re.compile(
+    r"^(?:ld64|ld(?:-(?:linux|musl)(?:-[a-z0-9_]+)*)?)\.so(?:\.[0-9]+)+$"
+)
 _FORBIDDEN_NEEDED_RE = re.compile(
     r"libespeak|libespeak-ng|librhvoice|sherpa|onnxruntime"
 )
@@ -1706,7 +1712,10 @@ def _check_bundle_linkage(
         for name in needed:
             if _FORBIDDEN_NEEDED_RE.search(name):
                 raise BuildError(f"{label} must not link TTS library {name}")
-            if not _ALLOWED_NEEDED_RE.match(name):
+            if not (
+                _ALLOWED_NEEDED_RE.match(name)
+                or _LINUX_DYNAMIC_LOADER_RE.match(name)
+            ):
                 raise BuildError(f"{label} has unexpected shared dependency {name}")
         if rpath_entries:
             raise BuildError(

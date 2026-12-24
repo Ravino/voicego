@@ -641,6 +641,9 @@ def _write_fake_link_tools(directory: Path) -> tuple[Path, Path]:
         "        print(' 0x0002 (NEEDED) Shared library: [libespeak-ng.so.1]')\n"
         "    elif mode == 'unexpected_dep' and name == 'lexholder-ru':\n"
         "        print(' 0x0002 (NEEDED) Shared library: [libevil.so.1]')\n"
+        "    elif mode == 'arch_loader':\n"
+        "        loader = os.environ.get('FAKE_LOADER_NAME', 'ld-linux-aarch64.so.1')\n"
+        "        print(f' 0x0002 (NEEDED) Shared library: [{loader}]')\n"
         "    print(' 0x0003 (NEEDED) Shared library: [libc.so.6]')\n"
         "if is_exec and not (mode in ('no_rpath', 'lexholder_no_rpath') and name == 'lexholder-ru'):\n"
         "    print(' 0x0004 (RUNPATH) Library runpath: [$ORIGIN/lib:$ORIGIN]')\n"
@@ -1050,6 +1053,47 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
                 bundle, tools=tools, env={"FAKE_LINK_MODE": "unexpected_dep"}
             )
         self.assertIn("libevil.so.1", str(ctx.exception))
+
+    def test_linkage_accepts_architecture_dynamic_loaders(self) -> None:
+        tools = _fake_link_tools(self.tmp / "fake-tools-loader")
+        bundle = self._linkage_bundle(self.tmp / "bundle-loader")
+        for loader in (
+            "ld-linux-aarch64.so.1",
+            "ld-linux-x86-64.so.2",
+            "ld-linux.so.2",
+            "ld-linux-armhf.so.3",
+            "ld-linux-riscv64-lp64d.so.1",
+            "ld-musl-aarch64.so.1",
+            "ld64.so.2",
+            "ld.so.1",
+        ):
+            with self.subTest(loader=loader):
+                build._check_bundle_linkage(
+                    bundle,
+                    tools=tools,
+                    env={"FAKE_LINK_MODE": "arch_loader", "FAKE_LOADER_NAME": loader},
+                )
+
+    def test_linkage_rejects_invalid_loader_names(self) -> None:
+        tools = _fake_link_tools(self.tmp / "fake-tools-bad-loader")
+        bundle = self._linkage_bundle(self.tmp / "bundle-bad-loader")
+        for loader in (
+            "ld-linux-aarch64.so",
+            "libld-linux-aarch64.so.1",
+            "ld-evil.so.1",
+            "ld-linux-aarch64.so.1/evil",
+        ):
+            with self.subTest(loader=loader):
+                with self.assertRaises(build.BuildError) as ctx:
+                    build._check_bundle_linkage(
+                        bundle,
+                        tools=tools,
+                        env={
+                            "FAKE_LINK_MODE": "arch_loader",
+                            "FAKE_LOADER_NAME": loader,
+                        },
+                    )
+                self.assertIn("unexpected shared dependency", str(ctx.exception))
 
     def test_assemble_bundle_uses_worktree_example_and_lexholder_manifest(self) -> None:
         repo_root = self.tmp / "repo"
