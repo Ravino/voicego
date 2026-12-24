@@ -25,6 +25,16 @@ import verify_stage  # noqa: E402
 import write_selection_env as selection  # noqa: E402
 
 
+def test_tmp_root() -> Path:
+    root = Path(os.environ.get("VOICEGO_TEST_TMP_ROOT") or tempfile.gettempdir())
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def test_tmp_dir() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(dir=test_tmp_root())
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -84,7 +94,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
             verify_stage.parse_arches(["riscv64"])
 
     def test_prepare_catalog_inputs_uses_arch_artifact(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+        with test_tmp_dir() as tmp:
             root = Path(tmp)
             native = root / "native"
             art = native / "native-newfon-arm64"
@@ -111,7 +121,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
             self.assertEqual(sidecar["arch"], "arm64")
 
     def test_compare_native_builds_arch_filter(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+        with test_tmp_dir() as tmp:
             root = Path(tmp)
             archive = b"archive-bytes"
             digest = sha256_bytes(archive)
@@ -165,7 +175,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
         )
         self.assertEqual(changed, 1)
         self.assertEqual(doc["url"], "http://127.0.0.1:8000/assets/vits-piper-ru.tar.bz2")
-        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+        with test_tmp_dir() as tmp:
             root = Path(tmp)
             sys.argv = [
                 "rewrite_smoke_catalog.py",
@@ -189,7 +199,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
             self.assertNotEqual(ctx.exception.code, 0)
 
     def test_verify_stage_layout_selection(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+        with test_tmp_dir() as tmp:
             stage = Path(tmp)
             legacy = stage / "bundles"
             legacy.mkdir()
@@ -209,7 +219,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
             )
 
     def test_selection_env_includes_espeak_ng(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+        with test_tmp_dir() as tmp:
             root = Path(tmp)
             specs = []
             for engine in ("rhvoice", "espeak", "espeak-ng", "newfon"):
@@ -240,6 +250,87 @@ class SmokeArchHelpersTest(unittest.TestCase):
                 {"rhvoice", "espeak", "espeak-ng", "newfon"},
             )
 
+    def test_smoke_plugin_bundle_forwards_arch_to_elfcheck(self) -> None:
+        script = REPO_ROOT / "scripts" / "smoke_plugin_bundle.sh"
+        with test_tmp_dir() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "plugin.json").write_text("{}\n")
+            engine = bundle / "voicego-engine-newfon"
+            engine.write_bytes(b"#!/bin/sh\nexit 0\n")
+            engine.chmod(0o755)
+            args_file = root / "elfcheck-args.txt"
+            elfcheck = root / "fake-elfcheck"
+            elfcheck.write_text(
+                "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$ELFCHECK_ARGS\"\n"
+            )
+            elfcheck.chmod(0o755)
+            env = {**os.environ, "ELFCHECK_ARGS": str(args_file)}
+            for extra, want in (([], "amd64"), (["--arch", "arm64"], "arm64")):
+                result = subprocess.run(
+                    [
+                        "bash",
+                        str(script),
+                        "--engine",
+                        "newfon",
+                        "--elfcheck",
+                        str(elfcheck),
+                        "--dir",
+                        str(bundle),
+                        "--skip-ldd",
+                        *extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = args_file.read_text().splitlines()
+                self.assertIn("-arch", args)
+                self.assertEqual(args[args.index("-arch") + 1], want)
+            bad = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "--engine",
+                    "newfon",
+                    "--elfcheck",
+                    str(elfcheck),
+                    "--dir",
+                    str(bundle),
+                    "--skip-ldd",
+                    "--arch",
+                    "riscv64",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_smoke_install_forwards_arch_to_bundle_script(self) -> None:
+        text = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text()
+        lines = text.splitlines()
+        invocations = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if (
+                "smoke_plugin_bundle.sh" in line
+                and not line.lstrip().startswith("[ -x")
+            ):
+                cmd = line
+                while cmd.rstrip().endswith("\\"):
+                    i += 1
+                    cmd += " " + lines[i]
+                invocations.append(cmd)
+            i += 1
+        self.assertGreaterEqual(len(invocations), 3)
+        for cmd in invocations:
+            self.assertIn('--arch "$arch"', cmd)
+        self.assertRegex(text, r'--arch\)\s+arch=.*?\n')
+
     def test_builder_lock_and_container_arch_validation(self) -> None:
         lock = json.loads(
             (REPO_ROOT / "contrib" / "build" / "builder-images.lock").read_text()
@@ -269,13 +360,13 @@ class SmokeArchHelpersTest(unittest.TestCase):
                 "--inputs",
                 "/tmp",
                 "--out",
-                "/tmp/vg/out",
+                str(test_tmp_root() / "out"),
                 "--go-version",
                 "1.26.12",
             ],
             capture_output=True,
             text=True,
-            env={**os.environ, "VOICEGO_TEST_TMP_ROOT": "/tmp/vg"},
+            env={**os.environ, "VOICEGO_TEST_TMP_ROOT": str(test_tmp_root())},
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("unsupported --arch: riscv64", result.stderr)

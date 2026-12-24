@@ -783,7 +783,7 @@ bundle_linkage_check() {
         echo "FAIL: native plugin uses DT_RPATH instead of DT_RUNPATH: ${engine_rpath}" >&2
         return 1
     fi
-    if [ "${engine_runpath}" != '$ORIGIN/lib:$ORIGIN' ]; then
+    if [ "${engine_runpath}" != "\$ORIGIN/lib:\$ORIGIN" ]; then
         echo "FAIL: native plugin RUNPATH is '${engine_runpath}', expected '\$ORIGIN/lib:\$ORIGIN'" >&2
         return 1
     fi
@@ -793,7 +793,7 @@ bundle_linkage_check() {
         echo "FAIL: bundled Rulex library uses DT_RPATH instead of DT_RUNPATH: ${library_rpath}" >&2
         return 1
     fi
-    if [ "${library_runpath}" != '$ORIGIN' ]; then
+    if [ "${library_runpath}" != "\$ORIGIN" ]; then
         echo "FAIL: bundled Rulex library RUNPATH is '${library_runpath}', expected '\$ORIGIN'" >&2
         return 1
     fi

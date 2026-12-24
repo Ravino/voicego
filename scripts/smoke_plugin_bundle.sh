@@ -7,10 +7,11 @@ bundle_dir=""
 engine=""
 elfcheck=""
 work=""
+arch="amd64"
 skip_ldd=0
 
 usage() {
-  echo "usage: $0 --engine NAME --elfcheck PATH (--archive FILE | --dir DIR) [--work DIR] [--skip-ldd]" >&2
+  echo "usage: $0 --engine NAME --elfcheck PATH (--archive FILE | --dir DIR) [--arch amd64|arm64] [--work DIR] [--skip-ldd]" >&2
   exit 2
 }
 
@@ -20,6 +21,7 @@ while [ "$#" -gt 0 ]; do
     --dir) bundle_dir="${2:-}"; shift 2 ;;
     --engine) engine="${2:-}"; shift 2 ;;
     --elfcheck) elfcheck="${2:-}"; shift 2 ;;
+    --arch) arch="${2:-}"; shift 2 ;;
     --work) work="${2:-}"; shift 2 ;;
     --skip-ldd) skip_ldd=1; shift ;;
     -h|--help) usage ;;
@@ -28,6 +30,11 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$engine" ] || usage
 [ -n "$elfcheck" ] || usage
+case "$arch" in
+  amd64|arm64) ;;
+  aarch64) arch="arm64" ;;
+  *) usage ;;
+esac
 if [ -n "$archive" ] && [ -n "$bundle_dir" ]; then usage; fi
 if [ -z "$archive" ] && [ -z "$bundle_dir" ]; then usage; fi
 [ -x "$elfcheck" ] || { echo "smoke_plugin_bundle: elfcheck not executable: $elfcheck" >&2; exit 1; }
@@ -86,7 +93,7 @@ if [ -L "$bundle_dir/voicego-engine-$engine" ] || [ ! -x "$bundle_dir/voicego-en
   echo "bundle missing executable engine binary voicego-engine-$engine" >&2; exit 1
 fi
 
-"$elfcheck" -engine "$engine" "$bundle_dir"
+"$elfcheck" -engine "$engine" -arch "$arch" "$bundle_dir"
 
 if [ "$skip_ldd" = 1 ]; then
   echo "LDD_SKIPPED engine=$engine"

@@ -780,6 +780,16 @@ def run_shell_step(
     )
 
 
+def test_smoke_arch_forwarding(workflow: dict) -> None:
+    step = find_step(workflow, "smoke", "Run isolated smoke container")
+    if step.get("env", {}).get("SMOKE_ARCH") != "${{ matrix.arch }}":
+        raise AssertionError("smoke container step does not forward matrix.arch via SMOKE_ARCH")
+    run = step.get("run", "")
+    if "smoke_install_2_8.sh" not in run or '--arch "${SMOKE_ARCH}"' not in run:
+        raise AssertionError("smoke container step does not pass --arch ${SMOKE_ARCH}")
+    print("smoke arch: container step forwards --arch ${SMOKE_ARCH} to smoke_install_2_8.sh")
+
+
 def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     workspace = tmp_root / "artifact-handoff"
     workspace.mkdir()
@@ -1194,10 +1204,13 @@ def test_negative_cases(workflow: dict, tmp_root: Path) -> None:
 
 
 def main() -> int:
+    env_tmp_root = os.environ.get("VOICEGO_TEST_TMP_ROOT") or None
+    if env_tmp_root:
+        Path(env_tmp_root).mkdir(parents=True, exist_ok=True)
     tmp_root = Path(
         tempfile.mkdtemp(
             prefix="voicego-catalog-workflow-sim-",
-            dir=os.environ.get("VOICEGO_TEST_TMP_ROOT") or None,
+            dir=env_tmp_root,
         )
     )
     try:
@@ -1205,6 +1218,7 @@ def main() -> int:
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_protected_environment_order(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
+        test_smoke_arch_forwarding(workflow)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)

@@ -192,6 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          mkdir -p "${VOICEGO_TEST_TMP_ROOT:-/tmp/vg}"
           tests=(scripts/test_*.py)
           if (( ${#tests[@]} == 0 )); then
             echo "no scripts/test_*.py found" >&2

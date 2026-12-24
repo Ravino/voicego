@@ -221,7 +221,7 @@ for engine in rhvoice espeak espeak-ng piper newfon; do
   shopt -u nullglob
   [ "${#archives[@]}" -eq 1 ] || fail "expected one signed $engine $arch archive in smoke catalog, got ${#archives[@]}"
   "$scripts/smoke_plugin_bundle.sh" \
-    --archive "${archives[0]}" --engine "$engine" \
+    --archive "${archives[0]}" --engine "$engine" --arch "$arch" \
     --elfcheck "$bin/smoke-elfcheck" --work "$W/bundles"
 done
 
@@ -391,7 +391,7 @@ if grep -Eq '^[[:space:]]*data_path[[:space:]]*=' "$e/config/voicego/engines/new
 fi
 check_asset_not_installed newfon newfon-rulex-data "$e"
 [ -f "$e/config/voicego/engines.d/newfon.toml" ] || fail "newfon drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 start_daemon "$e"
 wait_runtime "$e" newfon 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine newfon -language ru \
@@ -414,7 +414,7 @@ check_asset_installed newfon newfon-rulex-data "$e"
 rulex_data="$e/data/voicego/engines/newfon/data"
 [ -f "$rulex_data/rulex/rulex.db" ] || fail "newfon rulex.db missing at $rulex_data/rulex/rulex.db"
 [ -f "$rulex_data/rulex/locale/ru_RU.KOI8-R/LC_CTYPE" ] || fail "newfon rulex locale missing under $rulex_data/rulex/locale"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 sed -i 's/^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*false/use_rulex = true/' "$e/config/voicego/engines/newfon.toml"
 check_config "$e/config/voicego/engines/newfon.toml" \
   '^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*true'

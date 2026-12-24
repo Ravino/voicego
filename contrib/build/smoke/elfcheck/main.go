@@ -38,9 +38,22 @@ func simpleName(name string) string {
 
 func main() {
 	engine := flag.String("engine", "", "expected engine name (voicego-engine-<engine>)")
+	arch := flag.String("arch", "amd64", "target architecture (amd64 or arm64)")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fail("usage: smoke_elfcheck [-engine NAME] BUNDLE_DIR")
+		fail("usage: smoke_elfcheck [-engine NAME] [-arch amd64|arm64] BUNDLE_DIR")
+	}
+	var wantMachine elf.Machine
+	var archLabel string
+	switch *arch {
+	case "amd64":
+		wantMachine = elf.EM_X86_64
+		archLabel = "x86-64"
+	case "arm64", "aarch64":
+		wantMachine = elf.EM_AARCH64
+		archLabel = "aarch64"
+	default:
+		fail("unsupported arch %q (want amd64 or arm64)", *arch)
 	}
 	root := flag.Arg(0)
 	absRoot, err := filepath.Abs(root)
@@ -144,9 +157,9 @@ func main() {
 		if err != nil {
 			fail("parse ELF %s: %v", rel, err)
 		}
-		if ef.Class != elf.ELFCLASS64 || ef.Machine != elf.EM_X86_64 {
+		if ef.Class != elf.ELFCLASS64 || ef.Machine != wantMachine {
 			ef.Close()
-			fail("%s is not an x86-64 ELF", rel)
+			fail("%s is not an %s ELF", rel, archLabel)
 		}
 		runpaths, _ := ef.DynString(elf.DT_RUNPATH)
 		rpaths, _ := ef.DynString(elf.DT_RPATH)
@@ -186,7 +199,7 @@ func main() {
 		}
 	}
 	if !sawEngine {
-		fail("engine binary is not a valid x86-64 ELF")
+		fail("engine binary is not a valid %s ELF", archLabel)
 	}
 	for base, rel := range regular {
 		if (strings.HasPrefix(base, "lib") && strings.Contains(base, ".so")) &&
