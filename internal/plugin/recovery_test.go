@@ -724,7 +724,7 @@ func TestRecovery_ProbeSuccessThenCrashBeforeStableAndStableReset(t *testing.T) 
 	marker := filepath.Join(t.TempDir(), "m1")
 	cfgPath := writeStubConfig(t, fmt.Sprintf(`mode = "silence"
 crash_marker = %q
-crash_after = "150ms"
+crash_after = "250ms"
 min_duration = "10ms"
 `, marker))
 	reg := metrics.New()
@@ -745,7 +745,7 @@ min_duration = "10ms"
 	waitState(t, s, "stub", StateDead, 5*time.Second)
 
 	// Probe 1 succeeds (marker removed), but the fresh stub recreates the
-	// marker and crashes after 150ms — before StableResetAfter (400ms).
+	// marker and crashes after 250ms — before StableResetAfter (400ms).
 	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
 		t.Fatalf("remove marker: %v", err)
 	}
