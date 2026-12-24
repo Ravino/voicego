@@ -2674,5 +2674,41 @@ class MainPublishTest(unittest.TestCase):
 
 
 
+class SignatureHelpersTest(unittest.TestCase):
+    def test_openssl_fallback_verify(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-sig-test-") as tmp:
+            key_path = Path(tmp) / "key.pem"
+            subprocess.run(
+                [
+                    "openssl",
+                    "genpkey",
+                    "-algorithm",
+                    "ED25519",
+                    "-out",
+                    str(key_path),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with mock.patch.dict(sys.modules, {"cryptography": None}):
+                signer = common.Ed25519Signer(key_path, "test-key")
+                domain = b"voicego-catalog-v1\0"
+                data = b'{"hello":"world"}'
+                envelope = json.loads(signer.sign(domain, data))
+                signature = base64.b64decode(envelope["sig"])
+                pub = signer.public_key_b64
+                self.assertTrue(
+                    common.verify_ed25519(domain, data, signature, pub)
+                )
+                self.assertFalse(
+                    common.verify_ed25519(domain, data + b"x", signature, pub)
+                )
+                tampered = bytes([signature[0] ^ 0xFF]) + signature[1:]
+                self.assertFalse(
+                    common.verify_ed25519(domain, data, tampered, pub)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

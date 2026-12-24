@@ -528,8 +528,11 @@ def _verify_ed25519_openssl(message: bytes, signature: bytes, pub_raw: bytes) ->
         tmp_path = Path(tmp)
         pub_path = tmp_path / "pub.der"
         sig_path = tmp_path / "sig.bin"
+        msg_path = tmp_path / "msg.bin"
         pub_path.write_bytes(der)
         sig_path.write_bytes(signature)
+        # OpenSSL 3 rejects non-seekable stdin for one-shot rawin verification.
+        msg_path.write_bytes(message)
         try:
             proc = subprocess.run(
                 [
@@ -544,8 +547,9 @@ def _verify_ed25519_openssl(message: bytes, signature: bytes, pub_raw: bytes) ->
                     str(pub_path),
                     "-sigfile",
                     str(sig_path),
+                    "-in",
+                    str(msg_path),
                 ],
-                input=message,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
