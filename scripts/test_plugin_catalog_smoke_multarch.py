@@ -497,7 +497,7 @@ class VerifyStageStreamingModelTest(unittest.TestCase):
                 verify_stage.STREAMING_MODEL_SOURCE_URL,
                 "https://github.com/Ravino/voicego",
             ),
-            "source_revision": ("tts-models", "4a2146df0f2c5b822ca97b33bc6a680509b654fd"),
+            "source_revision": ("tts-models", "d79a511d0639f14db1be335f91120f1d7111b5df"),
             "recommended": (False, True),
             "tags": (
                 "model",
