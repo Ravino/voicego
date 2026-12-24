@@ -29,14 +29,17 @@ import plugin_catalog_metadata as metadata  # noqa: E402
 
 PIN_FILE = REPO_ROOT / "plugins" / "build-revisions.json"
 EXPECTED_PINS = {
-    "espeak": {"1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
+    "espeak": {
+        "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
+        "1.0.2": "a391f72fa082bc998fea4d1a4be338fb3ca568d1",
+    },
     "piper": {"1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
     "rhvoice": {"1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
     "newfon": {"0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
     "espeak-ng": {"1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
 }
 EXPECTED_RESOLVED = {
-    "espeak": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
+    "espeak": "a391f72fa082bc998fea4d1a4be338fb3ca568d1",
     "piper": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
     "rhvoice": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
     "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
@@ -133,7 +136,7 @@ class PinsFileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="voicego-revisions-detect-") as raw:
             root = Path(raw)
             write_engine_source(
-                root, "espeak", 'const pluginVersion = "1.0.1"\n'
+                root, "espeak", 'const pluginVersion = "1.0.2"\n'
             )
             write_engine_source(
                 root, "piper", 'const pluginVersion = "1.1.0"\n'

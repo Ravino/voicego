@@ -104,6 +104,10 @@ def observed_asset(
     }
 
 
+def tag_ref_payload(sha: str, object_type: str = "commit") -> dict:
+    return {"object": {"sha": sha, "type": object_type}}
+
+
 class FakeFetcher:
     def __init__(self, routes: dict[str, object]):
         self.routes = routes
@@ -157,6 +161,18 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(by_id["rhvoice-source"]["ref"], "1.18.5")
         self.assertEqual(by_id["piper-models"]["repo"], "k2-fsa/sherpa-onnx")
         self.assertEqual(by_id["piper-models"]["ref"], "tts-models")
+        self.assertEqual(by_id["piper-models"]["asset_watch"], "pinned-only")
+        self.assertEqual(
+            by_id["espeak-ng-data"]["tag_pattern"], r"^[0-9]+\.[0-9]+(\.[0-9]+)?$"
+        )
+        self.assertEqual(
+            by_id["newfon-rulex-data"]["tag_pattern"],
+            r"^V[0-9]{4}\.[0-9]{2}\.[0-9]{2}$",
+        )
+        self.assertEqual(
+            by_id["newfon-source"]["tag_pattern"],
+            r"^V[0-9]{4}\.[0-9]{2}\.[0-9]{2}$",
+        )
         self.assertEqual(by_id["espeak-ng-data"]["ref"], "1.52.0")
         self.assertFalse(by_id["espeak-ng-data"].get("needs_pin", False))
         self.assertEqual(by_id["espeak-ng-data"]["build_recipe_id"], "espeak-ng-data-build-v1")
@@ -230,12 +246,17 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(classic["build_recipe_id"], "espeak-classic-data-build-v1")
         self.assertEqual(classic["watched"], "debian")
         self.assertEqual(classic["repo"], "debian/espeak")
-        self.assertEqual(classic["ref"], "1.48.04")
+        self.assertEqual(classic["ref"], "1.48.15")
         self.assertEqual(classic["artifact_source"], "built")
         self.assertEqual(len(classic["expected_artifacts"]), 1)
         classic_art = classic["expected_artifacts"][0]
         self.assertEqual(classic_art["id"], "espeak-data")
-        self.assertEqual(classic_art["archive"], "espeak-data-1.0.0.tar.gz")
+        self.assertEqual(classic_art["archive"], "espeak-data-1.0.1.tar.gz")
+        self.assertEqual(
+            classic_art["sha256"],
+            "08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb",
+        )
+        self.assertEqual(classic_art["size"], 1158638)
         self.assertNotIn("needs_pin", classic_art)
         self.assertEqual(
             [inp["id"] for inp in classic["inputs"]],
@@ -247,7 +268,7 @@ class ValidateTests(unittest.TestCase):
         )
         native = by_id["espeak-native-source"]
         self.assertEqual(native["kind"], "source")
-        self.assertEqual(native["ref"], "1.48.04")
+        self.assertEqual(native["ref"], "1.48.15")
         self.assertEqual(native["watched"], "debian")
         self.assertEqual(
             [inp["id"] for inp in native["inputs"]],
@@ -267,9 +288,12 @@ class ValidateTests(unittest.TestCase):
         )
         self.assertIn("rhvoice-lang-ru", [art["id"] for art in rhvoice["expected_artifacts"]])
         self.assertIn("rhvoice-voice-irina", [art["id"] for art in rhvoice["expected_artifacts"]])
-        for art in rhvoice["expected_artifacts"] + classic["expected_artifacts"]:
+        for art in rhvoice["expected_artifacts"]:
             self.assertNotIn("needs_pin", art)
             self.assertTrue(art["archive"].endswith("-1.0.0.tar.gz"))
+        for art in classic["expected_artifacts"]:
+            self.assertNotIn("needs_pin", art)
+            self.assertTrue(art["archive"].endswith("-1.0.1.tar.gz"))
         source_art = by_id["rhvoice-source"]["expected_artifacts"][0]
         self.assertEqual(source_art["size"], 40)
         self.assertEqual(len(source_art["sha256"]), 64)
@@ -755,6 +779,49 @@ class ValidateTests(unittest.TestCase):
                 ),
                 "sorted by id",
             ),
+            (
+                "tag_pattern on releases",
+                make_lock(make_entry(tag_pattern="^1\\.")),
+                "only supported with watched='tags'",
+            ),
+            (
+                "empty tag_pattern",
+                make_lock(make_entry(id="data", watched="tags", tag_pattern="")),
+                "non-empty string",
+            ),
+            (
+                "invalid tag_pattern regex",
+                make_lock(make_entry(id="data", watched="tags", tag_pattern="[")),
+                "invalid regular expression",
+            ),
+            (
+                "tag_pattern type",
+                make_lock(make_entry(id="data", watched="tags", tag_pattern=3)),
+                "tag_pattern",
+            ),
+            (
+                "asset_watch invalid",
+                make_lock(make_entry(asset_watch="all-assets")),
+                "asset_watch",
+            ),
+            (
+                "asset_watch on tags",
+                make_lock(
+                    make_entry(id="data", watched="tags", asset_watch="pinned-only")
+                ),
+                "only supported with watched='releases'",
+            ),
+            (
+                "asset_watch on built",
+                make_lock(
+                    make_entry(
+                        watched="releases",
+                        artifact_source="built",
+                        asset_watch="pinned-only",
+                    )
+                ),
+                "artifact_source='upstream'",
+            ),
         ]
         for name, document, needle in cases:
             with self.subTest(name=name):
@@ -858,6 +925,79 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(headers["User-Agent"], pu.USER_AGENT)
         self.assertEqual(headers["X-GitHub-Api-Version"], "2022-11-28")
 
+    def test_auth_headers_not_sent_to_non_github_hosts(self) -> None:
+        debian = make_entry(
+            id="espeak-data",
+            kind="data",
+            repo="debian/espeak",
+            ref="1.48.04",
+            source_url="https://tracker.debian.org/pkg/espeak",
+            watched="debian",
+            artifact_source="built",
+            build_recipe_id="espeak-classic-data-build-v1",
+            expected_artifacts=[
+                {
+                    "id": "espeak-data",
+                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "sha256": None,
+                    "size": None,
+                    "needs_pin": True,
+                }
+            ],
+        )
+        rhvoice = make_entry(
+            id="rhvoice-source",
+            kind="source",
+            repo="RHVoice/RHVoice",
+            ref="1.18.5",
+            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+        )
+        debian_url = "https://sources.debian.org/api/src/espeak/"
+        github_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        fetcher = FakeFetcher(
+            {
+                debian_url: {
+                    "package": "espeak",
+                    "versions": [{"version": "1.48.04+dfsg-5"}],
+                },
+                github_url: release_payload("1.18.5"),
+            }
+        )
+        report = pu.watch_lock(
+            make_lock(debian, rhvoice), token="secret-token", fetcher=fetcher
+        )
+        self.assertEqual(report["errors"], 0)
+        seen = {url: headers for url, headers in fetcher.calls}
+        self.assertEqual(set(seen), {debian_url, github_url})
+        self.assertEqual(seen[github_url]["Authorization"], "Bearer secret-token")
+        for name in seen[debian_url]:
+            self.assertNotIn(name.lower(), ("authorization", "proxy-authorization"))
+        self.assertNotIn("Authorization", seen[debian_url])
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        captured: dict[str, dict[str, str]] = {}
+
+        def fake_urlopen(request: object, timeout: float) -> Response:
+            captured["headers"] = dict(request.header_items())
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            pu._fetch_json(
+                debian_url, pu._exchange_headers("secret-token")
+            )
+        self.assertTrue(captured["headers"])
+        for name in captured["headers"]:
+            self.assertNotIn(name.lower(), ("authorization", "proxy-authorization"))
+
     def test_release_latest_change_detection(self) -> None:
         rhvoice = make_entry(
             id="rhvoice-source",
@@ -932,6 +1072,119 @@ class WatchTests(unittest.TestCase):
         )["entries"][0]
         self.assertEqual(entry["assets_changed"], ["vits-piper-en_US-amy-low.tar.bz2"])
 
+    def test_pinned_only_asset_watch_ignores_extra_release_assets(self) -> None:
+        entry = make_entry(
+            expected_artifacts=[self.amy, self.irina],
+            track_latest=False,
+            asset_watch="pinned-only",
+        )
+        extras = [
+            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            {
+                "name": "vits-piper-uncurated-extra.tar.bz2",
+                "browser_download_url": "https://github.com/x/extra.tar.bz2",
+                "size": 5,
+                "digest": "sha256:" + "e" * 64,
+            },
+        ]
+        fetcher = FakeFetcher(
+            {self.piper_url: release_payload("tts-models", extras)}
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertFalse(report["changed"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["asset_watch"], "pinned-only")
+        self.assertEqual(result["assets_added"], [])
+        self.assertEqual(result["assets_removed"], [])
+        self.assertEqual(result["assets_changed"], [])
+
+        # Removed or mutated pinned entries are still detected.
+        removed = [extras[0], extras[2]]
+        report = pu.watch_lock(
+            make_lock(entry),
+            fetcher=FakeFetcher(
+                {self.piper_url: release_payload("tts-models", removed)}
+            ),
+        )
+        result = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertEqual(result["assets_added"], [])
+        self.assertEqual(
+            result["assets_removed"], ["vits-piper-ru_RU-irina-medium.tar.bz2"]
+        )
+
+        mutated = [
+            observed_asset(
+                "vits-piper-en_US-amy-low.tar.bz2",
+                self.amy,
+                digest="sha256:" + "f" * 64,
+            ),
+            extras[1],
+            extras[2],
+        ]
+        result = pu.watch_lock(
+            make_lock(entry),
+            fetcher=FakeFetcher(
+                {self.piper_url: release_payload("tts-models", mutated)}
+            ),
+        )["entries"][0]
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["assets_added"], [])
+        self.assertEqual(
+            result["assets_changed"], ["vits-piper-en_US-amy-low.tar.bz2"]
+        )
+
+    def test_release_commit_verification(self) -> None:
+        entry = make_entry(
+            expected_artifacts=[self.amy, self.irina],
+            track_latest=False,
+            commit=COMMIT_A,
+        )
+        observed = [
+            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
+            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+        ]
+        ref_url = (
+            "https://api.github.com/repos/k2-fsa/sherpa-onnx/git/ref/tags/tts-models"
+        )
+        fetcher = FakeFetcher(
+            {
+                self.piper_url: release_payload("tts-models", observed),
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertFalse(report["changed"])
+        self.assertEqual(result["locked_ref_commit"], COMMIT_A)
+        self.assertEqual(result["observed_commit"], COMMIT_A)
+
+        moved = FakeFetcher(
+            {
+                self.piper_url: release_payload("tts-models", observed),
+                ref_url: tag_ref_payload(COMMIT_B),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=moved)
+        result = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["locked_ref_commit"], COMMIT_B)
+        self.assertEqual(result["observed_commit"], COMMIT_B)
+
+        missing = FakeFetcher(
+            {
+                self.piper_url: release_payload("tts-models", observed),
+                ref_url: pu.UpstreamNotFoundError("GitHub API HTTP 404 for x"),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=missing)
+        result = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertTrue(result["locked_tag_missing"])
+
     def test_tags_watch_and_commit_comparison(self) -> None:
         entry = make_entry(
             id="espeak-ng-data",
@@ -942,27 +1195,151 @@ class WatchTests(unittest.TestCase):
             commit=COMMIT_A,
             source_url="https://github.com/espeak-ng/espeak-ng",
         )
-        url = "https://api.github.com/repos/espeak-ng/espeak-ng/tags?per_page=1"
+        tags_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
+            "?per_page=100&page=1"
+        )
+        ref_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/git/ref/tags/1.52.0"
+        )
         changed = FakeFetcher(
-            {url: [{"name": "1.53.0", "commit": {"sha": COMMIT_B}}]}
+            {
+                tags_url: [{"name": "1.53.0", "commit": {"sha": COMMIT_B}}],
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
         )
         report = pu.watch_lock(make_lock(entry), fetcher=changed)
         result = report["entries"][0]
         self.assertTrue(report["changed"])
         self.assertEqual(result["observed_ref"], "1.53.0")
         self.assertEqual(result["observed_commit"], COMMIT_B)
+        self.assertEqual(result["locked_ref_commit"], COMMIT_A)
         self.assertTrue(result["changed"])
 
-        same = FakeFetcher({url: [{"name": "1.52.0", "commit": {"sha": COMMIT_A}}]})
+        same = FakeFetcher(
+            {
+                tags_url: [{"name": "1.52.0", "commit": {"sha": COMMIT_A}}],
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
+        )
         report = pu.watch_lock(make_lock(entry), fetcher=same)
         self.assertFalse(report["changed"])
         self.assertEqual(report["entries"][0]["observed_commit"], COMMIT_A)
 
         commit_only = FakeFetcher(
-            {url: [{"name": "1.52.0", "commit": {"sha": COMMIT_B}}]}
+            {
+                tags_url: [{"name": "1.52.0", "commit": {"sha": COMMIT_B}}],
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
         )
         report = pu.watch_lock(make_lock(entry), fetcher=commit_only)
         self.assertTrue(report["changed"])
+        self.assertTrue(report["entries"][0]["changed"])
+
+    def test_tag_pattern_orders_versions_and_ignores_android_prefix(self) -> None:
+        entry = make_entry(
+            id="espeak-ng-data",
+            kind="data",
+            repo="espeak-ng/espeak-ng",
+            ref="1.52.0",
+            watched="tags",
+            commit=COMMIT_A,
+            tag_pattern=r"^[0-9]+\.[0-9]+(\.[0-9]+)?$",
+            source_url="https://github.com/espeak-ng/espeak-ng",
+        )
+        tags_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
+            "?per_page=100&page=1"
+        )
+        ref_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/git/ref/tags/1.52.0"
+        )
+        # API order is intentionally misleading: an "android/1.48.15" tag and
+        # a numerically smaller "1.9.0" come before newer matching tags.
+        tags = [
+            {"name": "android/1.48.15", "commit": {"sha": COMMIT_B}},
+            {"name": "1.9.0", "commit": {"sha": COMMIT_B}},
+            {"name": "1.52.0", "commit": {"sha": COMMIT_A}},
+            {"name": "1.48.15", "commit": {"sha": COMMIT_B}},
+        ]
+        fetcher = FakeFetcher(
+            {tags_url: tags, ref_url: tag_ref_payload(COMMIT_A)}
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertEqual(result["observed_ref"], "1.52.0")
+        self.assertEqual(result["observed_commit"], COMMIT_A)
+        self.assertEqual(result["locked_ref_commit"], COMMIT_A)
+        self.assertFalse(report["changed"])
+        self.assertFalse(result["changed"])
+
+        # Multiple matches must select by numeric version, not API order.
+        tags_newer = tags + [
+            {"name": "1.100.0", "commit": {"sha": COMMIT_B}},
+            {"name": "1.99.9", "commit": {"sha": COMMIT_A}},
+        ]
+        fetcher = FakeFetcher(
+            {tags_url: tags_newer, ref_url: tag_ref_payload(COMMIT_A)}
+        )
+        result = pu.watch_lock(make_lock(entry), fetcher=fetcher)["entries"][0]
+        self.assertEqual(result["observed_ref"], "1.100.0")
+        self.assertEqual(result["observed_commit"], COMMIT_B)
+        self.assertTrue(result["changed"])
+
+        # Annotated tag refs are dereferenced to the underlying commit.
+        tag_object = "3" * 40
+        annotated = FakeFetcher(
+            {
+                tags_url: [{"name": "1.52.0", "commit": {"sha": COMMIT_A}}],
+                ref_url: tag_ref_payload(tag_object, "tag"),
+                f"https://api.github.com/repos/espeak-ng/espeak-ng/git/tags/{tag_object}": tag_ref_payload(
+                    COMMIT_A
+                ),
+            }
+        )
+        result = pu.watch_lock(make_lock(entry), fetcher=annotated)["entries"][0]
+        self.assertEqual(result["locked_ref_commit"], COMMIT_A)
+        self.assertEqual(result["observed_commit"], COMMIT_A)
+        self.assertFalse(result["changed"])
+
+    def test_locked_tag_ref_moved_or_missing_is_reported(self) -> None:
+        entry = make_entry(
+            id="espeak-ng-data",
+            kind="data",
+            repo="espeak-ng/espeak-ng",
+            ref="1.52.0",
+            watched="tags",
+            commit=COMMIT_A,
+            source_url="https://github.com/espeak-ng/espeak-ng",
+        )
+        tags_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
+            "?per_page=100&page=1"
+        )
+        ref_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/git/ref/tags/1.52.0"
+        )
+        tags = [{"name": "1.52.0", "commit": {"sha": COMMIT_B}}]
+        moved = FakeFetcher(
+            {tags_url: tags, ref_url: tag_ref_payload(COMMIT_B)}
+        )
+        result = pu.watch_lock(make_lock(entry), fetcher=moved)["entries"][0]
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["locked_ref_commit"], COMMIT_B)
+        self.assertEqual(result["observed_commit"], COMMIT_B)
+
+        missing = FakeFetcher(
+            {
+                tags_url: tags,
+                ref_url: pu.UpstreamNotFoundError("GitHub API HTTP 404 for x"),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=missing)
+        result = report["entries"][0]
+        self.assertTrue(report["changed"])
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["locked_tag_missing"])
+        self.assertIsNone(result["locked_ref_commit"])
 
     def test_needs_pin_entry_is_skipped_without_network(self) -> None:
         needed = make_entry(
@@ -977,7 +1354,18 @@ class WatchTests(unittest.TestCase):
         fetcher = FakeFetcher({})
         report = pu.watch_lock(make_lock(needed), fetcher=fetcher)
         self.assertFalse(report["changed"])
+        self.assertEqual(report["errors"], 0)
+        self.assertEqual(
+            report["pending_pin"],
+            {
+                "pending_entries": ["espeak-ng-data"],
+                "pending_artifacts": [],
+                "pending_inputs": [],
+                "total": 1,
+            },
+        )
         result = report["entries"][0]
+        self.assertEqual(result["status"], "skipped")
         self.assertEqual(result["skipped"], "needs_pin")
         self.assertIsNone(result["locked_ref"])
         self.assertIsNone(result["observed_ref"])
@@ -1029,8 +1417,13 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(report["changed"])
 
         bad = FakeFetcher({url: {"package": "espeak", "versions": [{"version": "dsfsg"}]}})
-        with self.assertRaises(pu.UpstreamError):
-            pu.watch_lock(make_lock(entry), fetcher=bad)
+        report = pu.watch_lock(make_lock(entry), fetcher=bad)
+        self.assertEqual(report["errors"], 1)
+        self.assertEqual(report["error_entries"], ["espeak-data"])
+        result = report["entries"][0]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("error", result)
+        self.assertFalse(result["changed"])
 
     def test_built_entry_watches_ref_but_skips_asset_compare(self) -> None:
         pending = {
@@ -1086,18 +1479,25 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(fetcher.calls, [])
 
     def test_api_and_parse_errors(self) -> None:
-        with self.assertRaises(pu.UpstreamError):
-            pu.watch_lock(
-                make_lock(self.piper),
-                fetcher=FakeFetcher(
-                    {self.piper_url: pu.UpstreamError("GitHub API HTTP 403 for x")}
-                ),
-            )
-        with self.assertRaises(pu.UpstreamError) as ctx:
-            pu.watch_lock(
-                make_lock(self.piper), fetcher=FakeFetcher({self.piper_url: RuntimeError("boom")})
-            )
-        self.assertIn("request failed", str(ctx.exception))
+        report = pu.watch_lock(
+            make_lock(self.piper),
+            fetcher=FakeFetcher(
+                {self.piper_url: pu.UpstreamError("GitHub API HTTP 403 for x")}
+            ),
+        )
+        self.assertEqual(report["errors"], 1)
+        self.assertEqual(report["error_entries"], ["piper-models"])
+        result = report["entries"][0]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("HTTP 403", result["error"])
+
+        report = pu.watch_lock(
+            make_lock(self.piper),
+            fetcher=FakeFetcher({self.piper_url: RuntimeError("boom")}),
+        )
+        result = report["entries"][0]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("request failed", result["error"])
 
         malformed_payloads: list[tuple[str, object]] = [
             ("not object", []),
@@ -1111,27 +1511,114 @@ class WatchTests(unittest.TestCase):
         ]
         for name, payload in malformed_payloads:
             with self.subTest(name=name):
-                with self.assertRaises(pu.UpstreamError):
-                    pu.watch_lock(
-                        make_lock(self.piper),
-                        fetcher=FakeFetcher({self.piper_url: payload}),
-                    )
+                report = pu.watch_lock(
+                    make_lock(self.piper),
+                    fetcher=FakeFetcher({self.piper_url: payload}),
+                )
+                self.assertEqual(report["errors"], 1)
+                self.assertEqual(report["entries"][0]["status"], "error")
 
         tag_entry = make_entry(
             id="data", kind="data", ref="1.0.0", watched="tags", repo="espeak-ng/espeak-ng"
         )
-        tag_url = "https://api.github.com/repos/espeak-ng/espeak-ng/tags?per_page=1"
+        tag_url = (
+            "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
+            "?per_page=100&page=1"
+        )
         for payload in ([], [{}], [{"name": ""}]):
             with self.subTest(tag_payload=payload):
-                with self.assertRaises(pu.UpstreamError):
-                    pu.watch_lock(
-                        make_lock(tag_entry), fetcher=FakeFetcher({tag_url: payload})
-                    )
+                report = pu.watch_lock(
+                    make_lock(tag_entry), fetcher=FakeFetcher({tag_url: payload})
+                )
+                self.assertEqual(report["errors"], 1)
+                result = report["entries"][0]
+                self.assertEqual(result["status"], "error")
+                self.assertIn("error", result)
         with self.assertRaises(pu.UpstreamError):
             pu.watch_lock(
                 make_lock(self.piper),
                 api_url="http://api.github.com",
                 fetcher=FakeFetcher({}),
+            )
+        with self.assertRaises(pu.UpstreamError):
+            pu.watch_lock(
+                make_lock(self.piper),
+                debian_api_url="http://sources.debian.org",
+                fetcher=FakeFetcher({}),
+            )
+
+    def test_per_entry_error_isolation_and_partial_report(self) -> None:
+        rhvoice = make_entry(
+            id="rhvoice-source",
+            kind="source",
+            repo="RHVoice/RHVoice",
+            ref="1.18.5",
+            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            expected_artifacts=[],
+        )
+        newfon = make_entry(
+            id="newfon-source",
+            kind="source",
+            repo="nikkov199525/newfon",
+            ref="V2026.10.26",
+            source_url="https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+            expected_artifacts=[],
+        )
+        rhvoice_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        newfon_url = "https://api.github.com/repos/nikkov199525/newfon/releases/latest"
+        fetcher = FakeFetcher(
+            {
+                self.piper_url: pu.UpstreamError("GitHub API HTTP 500 for x"),
+                rhvoice_url: release_payload("1.19.0"),
+                newfon_url: release_payload("V2026.10.26"),
+            }
+        )
+        report = pu.watch_lock(
+            make_lock(self.piper, rhvoice, newfon), fetcher=fetcher
+        )
+        self.assertTrue(report["changed"])
+        self.assertEqual(report["errors"], 1)
+        self.assertEqual(report["error_entries"], ["piper-models"])
+        self.assertEqual(
+            [entry["id"] for entry in report["entries"]],
+            ["newfon-source", "piper-models", "rhvoice-source"],
+        )
+        by_id = {entry["id"]: entry for entry in report["entries"]}
+        self.assertEqual(by_id["piper-models"]["status"], "error")
+        self.assertIn("HTTP 500", by_id["piper-models"]["error"])
+        self.assertEqual(by_id["newfon-source"]["status"], "ok")
+        self.assertFalse(by_id["newfon-source"]["changed"])
+        self.assertEqual(by_id["rhvoice-source"]["status"], "ok")
+        self.assertTrue(by_id["rhvoice-source"]["changed"])
+        self.assertEqual(by_id["rhvoice-source"]["observed_ref"], "1.19.0")
+        self.assertEqual(
+            [url for url, _ in fetcher.calls],
+            [newfon_url, self.piper_url, rhvoice_url],
+        )
+
+    def test_entry_selection(self) -> None:
+        rhvoice = make_entry(
+            id="rhvoice-source",
+            kind="source",
+            repo="RHVoice/RHVoice",
+            ref="1.18.5",
+            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            expected_artifacts=[],
+        )
+        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        fetcher = FakeFetcher({url: release_payload("1.18.5")})
+        report = pu.watch_lock(
+            make_lock(self.piper, rhvoice),
+            fetcher=fetcher,
+            entry_ids=["rhvoice-source"],
+        )
+        self.assertEqual([entry["id"] for entry in report["entries"]], ["rhvoice-source"])
+        self.assertEqual([call[0] for call in fetcher.calls], [url])
+        with self.assertRaises(pu.LockError):
+            pu.watch_lock(
+                make_lock(self.piper),
+                fetcher=FakeFetcher({}),
+                entry_ids=["does-not-exist"],
             )
 
     def test_default_fetcher_error_paths_offline(self) -> None:
@@ -1143,6 +1630,14 @@ class WatchTests(unittest.TestCase):
             with self.assertRaises(pu.UpstreamError) as ctx:
                 pu._fetch_json("https://api.github.com/x", headers)
         self.assertIn("HTTP 403", str(ctx.exception))
+
+        not_found = urllib.error.HTTPError(
+            "https://api.github.com/x", 404, "Not Found", None, None
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=not_found):
+            with self.assertRaises(pu.UpstreamNotFoundError) as ctx:
+                pu._fetch_json("https://api.github.com/x", headers)
+        self.assertIn("HTTP 404", str(ctx.exception))
 
         with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("dns")):
             with self.assertRaises(pu.UpstreamError) as ctx:
@@ -1193,8 +1688,117 @@ class WatchTests(unittest.TestCase):
         self.assertIn("# Plugin upstream watch", md_text)
         self.assertIn("- Changed: yes", md_text)
         self.assertIn("### piper-models", md_text)
-        self.assertIn('- assets_added: ["vits-piper-extra.tar.bz2"]', md_text)
-        self.assertIn('- observed_ref: "tts-models"', md_text)
+        self.assertIn(
+            '- assets_added: `["vits-piper-extra.tar.bz2"]`', md_text
+        )
+        self.assertIn("- observed_ref: `tts-models`", md_text)
+
+    def test_summary_markdown_truncates_and_sanitizes_untrusted_strings(self) -> None:
+        assets = []
+        for index in range(15):
+            name = f"vits-piper-extra-{index:02d}.tar.bz2"
+            if index == 0:
+                name = "evil`</code>\n<script>alert(1)</script>@everyone" + "x" * 200
+            assets.append(
+                {
+                    "name": name,
+                    "browser_download_url": "https://github.com/x/" + name,
+                    "size": 5,
+                    "digest": "sha256:" + "e" * 64,
+                }
+            )
+        report = pu.watch_lock(
+            make_lock(self.piper),
+            fetcher=FakeFetcher(
+                {self.piper_url: release_payload("tts-models", assets)}
+            ),
+        )
+        md_text = pu.render_summary_md(report)
+        self.assertIn("(+5 more; see JSON artifact)", md_text)
+        self.assertIn("...(truncated)", md_text)
+        # Untrusted names stay inside code spans: no raw HTML, no injected
+        # newlines, and the dynamic fence outruns embedded backticks.
+        self.assertNotIn("\n<script>", md_text)
+        self.assertIn(
+            '``["evil`</code>\\n<script>alert(1)</script>@everyone', md_text
+        )
+        self.assertIn('- assets_added: ``', md_text)
+        # Error strings are sanitized the same way.
+        error_report = {
+            "schema_version": 1,
+            "changed": False,
+            "errors": 1,
+            "error_entries": ["bad"],
+            "pending_pin": {
+                "pending_entries": [],
+                "pending_artifacts": [],
+                "pending_inputs": [],
+                "total": 0,
+            },
+            "entries": [
+                {
+                    "id": "bad",
+                    "status": "error",
+                    "error": "boom\n## injected `title` <img src=x>",
+                    "locked_ref": "1.0.0",
+                    "observed_ref": None,
+                    "changed": False,
+                    "assets_added": [],
+                    "assets_removed": [],
+                    "assets_changed": [],
+                    "needs_pin_artifacts": [],
+                    "needs_pin_inputs": [],
+                }
+            ],
+        }
+        error_md = pu.render_summary_md(error_report)
+        self.assertIn("## Errors", error_md)
+        self.assertNotIn("\n## injected", error_md)
+        self.assertIn("``boom ## injected `title` <img src=x>``", error_md)
+
+        with mock.patch.object(pu, "SUMMARY_MAX_LENGTH", 300):
+            capped = pu.render_summary_md(report)
+        self.assertLessEqual(len(capped), 300)
+        self.assertTrue(
+            capped.endswith("... (summary truncated; see JSON artifact)\n")
+        )
+
+    def test_summary_truncates_long_id_and_input_lists(self) -> None:
+        entry = make_entry(
+            id="espeak-data",
+            kind="data",
+            repo="debian/espeak",
+            ref="1.48.04",
+            source_url="https://tracker.debian.org/pkg/espeak",
+            watched="debian",
+            artifact_source="built",
+            build_recipe_id="espeak-classic-data-build-v1",
+            expected_artifacts=[
+                {
+                    "id": "espeak-data",
+                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "sha256": None,
+                    "size": None,
+                    "needs_pin": True,
+                }
+            ],
+        )
+        report = pu.watch_lock(
+            make_lock(entry),
+            fetcher=FakeFetcher(
+                {
+                    "https://sources.debian.org/api/src/espeak/": {
+                        "package": "espeak",
+                        "versions": [{"version": "1.48.04+dfsg-1"}],
+                    }
+                }
+            ),
+        )
+        md_text = pu.render_summary_md(report)
+        self.assertIn("- Pending pins: 1", md_text)
+        self.assertIn("## Pending pins", md_text)
+        self.assertIn("espeak-data:espeak-data", md_text)
+        self.assertIn('- needs_pin_artifacts: `["espeak-data"]`', md_text)
 
     def test_watch_cli_writes_outputs_and_handles_errors(self) -> None:
         observed = [
@@ -1208,8 +1812,8 @@ class WatchTests(unittest.TestCase):
                 json.dumps(make_lock(self.piper), indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-            out_path = root / "diff.json"
-            md_path = root / "summary.md"
+            out_path = root / "build" / "upstreams-watch" / "diff.json"
+            md_path = root / "build" / "upstreams-watch" / "summary.md"
             fetcher = FakeFetcher(
                 {self.piper_url: release_payload("tts-models", observed)}
             )
@@ -1233,18 +1837,80 @@ class WatchTests(unittest.TestCase):
             self.assertFalse(report["changed"])
             self.assertIn("# Plugin upstream watch", md_path.read_text(encoding="utf-8"))
 
+            # Per-entry API errors still produce a partial report and exit 0;
+            # the workflow fails closed after opening/updating the issue.
             error_out = root / "error.json"
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
+            error_md = root / "error.md"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
                 code = pu.main(
-                    ["watch", "--lock", str(lock_path), "--out", str(error_out)],
+                    [
+                        "watch",
+                        "--lock",
+                        str(lock_path),
+                        "--out",
+                        str(error_out),
+                        "--summary-md",
+                        str(error_md),
+                    ],
                     fetcher=FakeFetcher(
                         {self.piper_url: pu.UpstreamError("GitHub API HTTP 500 for x")}
                     ),
                 )
+            self.assertEqual(code, 0)
+            self.assertIn("errors=1", stdout.getvalue())
+            self.assertIn("changed=no", stdout.getvalue())
+            report = json.loads(error_out.read_text(encoding="utf-8"))
+            self.assertEqual(report["errors"], 1)
+            self.assertEqual(report["error_entries"], ["piper-models"])
+            self.assertEqual(report["entries"][0]["status"], "error")
+            self.assertIn("HTTP 500", report["entries"][0]["error"])
+            self.assertIn("## Errors", error_md.read_text(encoding="utf-8"))
+
+            # Unknown --entry ids are rejected before any network call and do
+            # not leave a half-written report.
+            missing_out = root / "missing.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pu.main(
+                    [
+                        "watch",
+                        "--lock",
+                        str(lock_path),
+                        "--out",
+                        str(missing_out),
+                        "--entry",
+                        "does-not-exist",
+                    ],
+                    fetcher=FakeFetcher({}),
+                )
             self.assertEqual(code, 1)
-            self.assertIn("HTTP 500", stderr.getvalue())
-            self.assertFalse(error_out.exists())
+            self.assertIn("unknown entry id", stderr.getvalue())
+            self.assertFalse(missing_out.exists())
+
+            # --entry limits the watch to the selected entry.
+            selected_out = root / "selected.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pu.main(
+                    [
+                        "watch",
+                        "--lock",
+                        str(lock_path),
+                        "--out",
+                        str(selected_out),
+                        "--entry",
+                        "piper-models",
+                    ],
+                    fetcher=FakeFetcher(
+                        {self.piper_url: release_payload("tts-models", observed)}
+                    ),
+                )
+            self.assertEqual(code, 0)
+            selected = json.loads(selected_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [entry["id"] for entry in selected["entries"]], ["piper-models"]
+            )
 
 
 if __name__ == "__main__":

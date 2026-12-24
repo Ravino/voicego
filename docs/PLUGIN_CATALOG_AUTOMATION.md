@@ -19,8 +19,9 @@ and language/voice/data assets) alongside the 10 frozen legacy schema-1 assets.
 See §"Status and release checklist".
 
 **Checked-in 2.8-line refresh (not yet published):** the workflow now covers
-both `amd64` and `arm64`, and the refreshed catalog adds `espeak-ng` 1.0.0
-with `espeak-ng-data` 1.0.0, `newfon` 0.5.0 (schema-2 binary-only bundle) with
+both `amd64` and `arm64`, and the refreshed catalog bumps classic `espeak` to
+1.0.2 with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), adds
+`espeak-ng` 1.0.0 with `espeak-ng-data` 1.0.0, `newfon` 0.5.0 (schema-2 binary-only bundle) with
 the optional `newfon-rulex-data` 0.5.0 data asset, and three curated piper
 models (`en_US-lessac-medium`, `ru_RU-dmitri-medium`,
 `de_DE-thorsten-medium`, arch-neutral `universal` variant). `newfon` 0.5.0
@@ -37,7 +38,8 @@ workflows builds, replaces, deletes or uploads those files; publish verifies
 that every frozen asset is present and matches its recorded digest/size, and
 rejects any colliding upload name. The 2.8 schema-2 bundles therefore use
 bumped versions: classic espeak `1.0.1`, RHVoice `1.0.2` and piper `1.1.0`;
-the 2.8-line refresh adds `espeak-ng` `1.0.0` and replaces schema-1 `newfon`
+the 2.8-line refresh bumps classic espeak to `1.0.2` with `espeak-data`
+`1.0.1`, adds `espeak-ng` `1.0.0` and replaces schema-1 `newfon`
 `0.4.0` in the index with schema-2 `newfon` `0.5.0` plus `newfon-rulex-data`
 `0.5.0` (the old archived `newfon` 0.4.0 bytes stay hosted for pinned installs).
 
@@ -113,8 +115,12 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
 
   The secret-free `verify-lock` stage runs this check and verifies every frozen
   legacy schema-1 asset (v1 index/`.sig` and the four legacy bundle/sidecar
-  pairs) against the frozen inventory; the watch workflow validates its lock as
-  well. The first schema-2 publish adds the new-version bundles/data assets,
+  pairs) against the frozen inventory; the watch workflow also validates its
+  lock with `--require-pinned` (a pending pin or validation failure is surfaced
+  in the tracking issue and fails the run closed; if a fatal watch error
+  prevents report generation, the report job still opens or updates the issue
+  with a failure notice and the artifact carries diagnostics). The first
+  schema-2 publish adds the new-version bundles/data assets,
   `plugin-index-v2.json(.sig)` and `SHA256SUMS` while leaving that inventory
   untouched.
 - The lock pins the upstream inputs and expected outputs used to build all
@@ -148,59 +154,127 @@ canonical default branch (publish also permits a tag ref).
 
 `plugin-catalog-watch.yml` runs weekly (`17 4 * * 1`, Monday 04:17 UTC) and on
 manual `workflow_dispatch`, only on the default branch of `Ravino/voicego`.
+The dispatch input `entry` optionally limits the watch to one lock entry id
+(empty watches all entries; `validate` always checks the full lock).
 
-1. Jobs run with a read-only `contents: read` token. The watch job validates
-   the lock with `plugin_upstreams.py validate` and runs:
+The workflow default permission is `contents: read`. The watch job is
+`contents: read` only and uses its read-only token for upstream API queries;
+only the separate `report` job receives `issues: write`. The workflow has no
+`pull_request` or `push` trigger.
+
+1. The validate step runs
+   `python3 scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json --require-pinned`.
+   It is allowed to continue on error so the report job can still notify, and
+   its outcome is exposed as the `validate_ok` job output: any pending
+   `needs_pin` entry, artifact or input is therefore signalled instead of
+   being silently skipped.
+2. The watch step runs:
 
    ```sh
    GITHUB_TOKEN=<read-only token> python3 scripts/plugin_upstreams.py watch \
      --lock plugins/upstreams.lock.json \
      --out build/upstreams-watch/upstreams-watch.json \
-     --summary-md build/upstreams-watch/upstreams-watch.md
+     --summary-md build/upstreams-watch/upstreams-watch.md \
+     [--entry LOCK_ENTRY_ID]
    ```
 
-   The script exits 0 for both unchanged and changed upstreams and exits
-   nonzero on API/parse/lock errors. The workflow reads the top-level boolean
-   `changed` field from the deterministic JSON and fails closed if it is
-   absent. The JSON and Markdown report are uploaded as the
-   `plugin-catalog-watch` artifact (30-day retention).
-2. Only when `changed == true`, the separate `report` job (with only
-   `issues: write`) downloads the artifact and maintains exactly one open
-   issue titled `plugin catalog upstream changes` with label
-   `plugin-catalog-watch`. If no open issue exists it creates one; otherwise
-   it edits the lowest-numbered open issue and closes any extra open issues
-   with a consolidation comment.
+   Each entry is isolated: an API/parse failure is recorded as
+   `status: "error"` with its message on that entry and the remaining entries
+   are still checked and reported, so a partial run still produces useful
+   output. The script exits 0 for a completed walk (unchanged, changed, or
+   partial with per-entry errors) and nonzero only for a malformed lock,
+   unknown `--entry`, invalid API URL or other fatal argument/setup error.
+   The deterministic JSON has top-level `changed` (bool), `errors` (count),
+   `error_entries`, `pending_pin`, and per-entry results. The workflow requires
+   all three signals (`changed`, `errors`, `pending_pin`) to be well-formed and
+   fails closed if any field is absent or inconsistent.
+3. The JSON and bounded, Markdown-sanitized summary are uploaded as the
+   `plugin-catalog-watch` artifact with `if: always()` and 30-day retention,
+   including unchanged runs and runs with per-entry errors. If the watch job
+   itself fails before writing a report, a short `watch-failure.md` diagnostic
+   is uploaded instead (missing files only warn; the watch job itself fails if
+   no report was produced).
+4. The `report` job runs when the watch job succeeds or fails (not when it is
+   skipped or cancelled), even when some entries errored or lock validation
+   failed. It attempts to download the artifact (a missing artifact is
+   non-fatal) and maintains at most one open issue titled
+   `plugin catalog upstream changes` with label `plugin-catalog-watch`:
+   - If the watch job failed, `changed == true`, `errors == true`,
+     `pending_pin == true`, or lock validation did not succeed, it creates an
+     issue when none is open or edits the lowest-numbered open issue, closing
+     any extra open issues with a consolidation comment. The body lists the
+     run, commit, signal summary
+     (`watch_result`/`changed`/`errors`/`pending_pin`/`lock_validate`),
+     validation failure notice when applicable, and the Markdown summary or,
+     for a fatal watch failure, a notice pointing to the run log and artifact
+     (errors, pending pins, per-entry results; long asset lists are truncated
+     with a pointer to the JSON artifact and untrusted upstream strings are
+     rendered inside inline code spans). It also reminds triage to add a
+     matching `plugins/build-revisions.json` pin when bumping asset/plugin
+     versions.
+   - After creating/updating the issue, the job fails closed (exit 1) when the
+     watch job failed, `errors == true`, `pending_pin == true`, or lock
+     validation failed; a plain upstream-change report updates the issue
+     without failing the run.
+   - When the watch job succeeded and the run is clean (`changed == false`,
+     `errors == false`, `pending_pin == false`, validation succeeded), no
+     issue is created or edited. If a previous open watch issue exists, it is
+     closed with a short comment pointing at the clean run; this close step is
+     idempotent when no open issue exists.
 
-The watch workflow never edits `plugins/upstreams.lock.json`, never commits,
-never signs and never publishes catalog assets.
+Watch state is the committed lock plus the tracking issue; there is no extra
+state file. The report job never checks out the repository, modifies the lock,
+commits, builds, signs or publishes catalog assets.
+
+### Lock metadata used by watch
+
+- `tag_pattern` (optional, `watched: "tags"`): regular expression matched
+  against the full tag name. The default matches plain version-like tags
+  (`1.52.0`, `v1.2`) and ignores non-version prefixes such as
+  `android/1.48.15`; `espeak-ng-data` and `newfon-*` carry explicit patterns.
+  All tag pages (bounded) are scanned and matching tags are ordered by numeric
+  version, never by API page order. When the entry has `commit`, the locked
+  tag ref is resolved (annotated tags dereferenced) and compared with the
+  pinned commit; a missing or moved tag is reported as changed.
+- `asset_watch` (optional, `watched: "releases"`, upstream artifacts):
+  `"all"` (default) reports added, removed and mutated release assets;
+  `"pinned-only"` reports only removed or mutated pinned artifacts and ignores
+  unrelated extra assets. `piper-models` uses `pinned-only` because its
+  `tts-models` release is a large superset used by several products. When the
+  entry has `commit`, the locked release tag ref commit is also verified.
 
 ### Triage procedure
 
-1. Open the tracking issue (or the failed run if the workflow itself failed)
-   and download the `plugin-catalog-watch` artifact if the issue body is not
-   enough. Review each entry's `locked_ref`, `observed_ref`, `locked_commit`,
-   `observed_commit`, `changed`, and `assets_added`/`assets_removed`/
-   `assets_changed`. Entries marked `needs_pin` are skipped by the watcher
-   until a human pins them.
-2. Decide whether the change is acceptable and record license, size, ABI and
-   source provenance implications. Do not blindly update the lock from a
-   workflow report.
+1. Open the tracking issue (and the failed run log plus `plugin-catalog-watch`
+   artifact for a fatal watch failure). Review each entry's `status`
+   (including any `error`), `locked_ref`,
+   `observed_ref`, `locked_commit`, `observed_commit`, `locked_ref_commit`,
+   `locked_tag_missing`, `changed`, and `assets_added`/`assets_removed`/
+   `assets_changed`. The summary truncates lists to keep the issue and report
+   bounded; use the JSON artifact for the full data. Entries marked
+   `needs_pin` are skipped by the network watcher and listed under
+   `pending_pin`; the run fails closed until a human pins them.
+2. Decide whether the change or error is acceptable and record license, size,
+   ABI and source provenance implications. Do not blindly update the lock from
+   a workflow report.
 3. Update the lock in a normal reviewed pull request. Keep identifiers sorted
    and deterministic, update pinned commits/refs and expected artifact
    SHA-256/size values, and run locally:
 
    ```sh
-   python3 scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
+   python3 scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json --require-pinned
    ```
 
    Include the reason for the bump and any new license/source metadata in the
-   PR. Never commit secrets or downloaded upstream payloads to the lock file.
-4. After the PR is merged, run `plugin-catalog-watch` manually to confirm the
-   lock validates. If upstream is now pinned and unchanged, the watch run
-   produces `changed: false`; close the tracking issue manually once the
-   pinned change has been released or intentionally deferred. Until then the
-   next changed weekly run updates the same issue instead of opening a new
-   one.
+   PR. When plugin/asset versions change, update the matching per-engine pins
+   in `plugins/build-revisions.json` if needed for the catalog build.
+   Never commit secrets or downloaded upstream payloads to the lock file.
+4. After the PR is merged, run `plugin-catalog-watch` manually (optionally
+   with `entry` to re-check one lock entry; validation still covers the whole
+   lock) to confirm the lock validates and upstream is unchanged. A clean run
+   automatically closes the open tracking issue with a short comment; manual
+   closing is no longer required. Until then the next changed, errored or
+   pending-pin run updates the same issue instead of opening a new one.
 
 ## Publish workflow
 
@@ -227,7 +301,7 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    (glibc 2.31) container (`contrib/build/builder-images.lock`,
    `--network none`, `--read-only` workdir mount). It builds the native
    libraries and cgo engine plugins, emits schema-2 bundles (classic espeak
-   1.0.1, RHVoice 1.0.2, piper 1.1.0, espeak-ng 1.0.0, newfon 0.5.0
+   1.0.2, RHVoice 1.0.2, piper 1.1.0, espeak-ng 1.0.0, newfon 0.5.0
    binary-only), runs `scripts/elf_audit.py` to produce
    `*.host-requirements.json` and ELF audit reports, and performs a
    reproducibility double build that must be byte-identical. It resolves the
@@ -481,8 +555,10 @@ As of 2026-12-24, the tree also includes the 2.8-line refresh (ADR-0019
 Addendum 1, core 2.8.1; not yet published): the `espeak_ng_data` layout
 validator and `data` requirement kind, binding seeds replacing blank or
 placeholder template keys, data-requirement path checks and a 2.8.1
-development-host fallback; catalog `espeak-ng` 1.0.0 with `espeak-ng-data`
-1.0.0 (recommended) and schema-2 `newfon` 0.5.0 with `newfon-rulex-data` 0.5.0
+development-host fallback; catalog classic `espeak` 1.0.2 with `espeak-data`
+1.0.1 (recommended, built from Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.0
+with `espeak-ng-data` 1.0.0 (recommended) and schema-2 `newfon` 0.5.0 with
+`newfon-rulex-data` 0.5.0
 (optional, installed at `rulex`, seeding `data_path`; `use_rulex` defaults to
 `false`); three curated piper models with `recommended: false`; and
 `amd64`+`arm64` catalog artifacts and smoke rows (Mint smoke amd64-only;
@@ -547,6 +623,8 @@ Operational notes for future publishes:
   on a dedicated runner. Catalog license metadata remains display-only;
   `unknown` or `nonfree` values do not gate build, smoke, signing or
   publishing.
-- Watch change detection depends on the top-level boolean `changed` in
+- Watch change/error detection depends on the top-level boolean `changed` and
+  the `errors`/`error_entries` and `pending_pin.total` fields in
   `scripts/plugin_upstreams.py watch` JSON; if the script schema changes,
-  update the workflow and the fail-closed check together.
+  update the workflow, the fail-closed parser and
+  `scripts/test_plugin_catalog_watch_workflow.py` together.

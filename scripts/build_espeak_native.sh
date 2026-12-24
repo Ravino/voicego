@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build classic libespeak.so.1 from the pinned Debian source
-# 1.48.04+dfsg-9 into a prefix containing include/ and lib/.
+# 1.48.15+dfsg-4 into a prefix containing include/ and lib/.
 #
 # Audio backends are disabled (AUDIO=none: the plugin consumes PCM through
 # libespeak's retrieval callback).  Debian patches are applied in series order

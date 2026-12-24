@@ -416,12 +416,12 @@ class EspeakBuildTest(unittest.TestCase):
             asset = m1["assets"][0]
             self.assertEqual(asset["id"], "espeak-data")
             self.assertEqual(asset["kind"], "data")
-            self.assertEqual(asset["asset_version"], "1.0.0")
+            self.assertEqual(asset["asset_version"], "1.0.1")
             self.assertEqual(asset["install_path"], "espeak-data")
-            self.assertEqual(asset["archive"], "espeak-data-1.0.0.tar.gz")
+            self.assertEqual(asset["archive"], "espeak-data-1.0.1.tar.gz")
             self.assertEqual(asset["format"], "tar.gz")
             self.assertEqual(asset["build_recipe"], "espeak-classic-data-build-v1")
-            self.assertEqual(asset["source_revision"], "1.48.04+dfsg-9")
+            self.assertEqual(asset["source_revision"], "1.48.15+dfsg-4")
             self.assertEqual(asset["license"], "GPL-3.0-or-later")
             self.assertEqual(asset["license_class"], "free")
             self.assertEqual(asset["requires"], [])
@@ -529,7 +529,7 @@ class EspeakBuildTest(unittest.TestCase):
             write_file(src / "voices" / "lang" / "en", b"language en\n")
             rc, _, err = self._build(src, tmp / "out")
             self.assertEqual(rc, 0, err)
-            names = [m.name for m in tar_members(tmp / "out" / "espeak-data-1.0.0.tar.gz")]
+            names = [m.name for m in tar_members(tmp / "out" / "espeak-data-1.0.1.tar.gz")]
             self.assertIn("voices/lang/en", names)
 
             # A wrapper directory at archive root is unwrapped; but a stray

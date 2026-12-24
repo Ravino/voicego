@@ -33,7 +33,7 @@ EXAMPLE_CONFIG = "espeak.example.toml"
 LICENSE_BUNDLE_NAME = "espeak-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-espeak"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-espeak/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.1"
+PLUGIN_VERSION_FALLBACK = "1.0.2"
 RUNTIME_SONAME = "libespeak.so.1"
 
 

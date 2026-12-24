@@ -1,5 +1,33 @@
 # voicego — Changelog
 
+## Unreleased — catalog watch and CLI fixes, classic eSpeak 1.48.15
+
+- **Weekly catalog watch drift reports and triage.** `plugin_upstreams.py
+  watch` now isolates per-entry API/parse errors (`status: "error"`, top-level
+  `errors`, `error_entries`, `pending_pin`), supports `--entry` for a single
+  lock entry, adds `tag_pattern` and `asset_watch: "pinned-only"` lock
+  metadata, and reports tag/commit moves as well as asset differences with
+  bounded, Markdown-sanitized output. The weekly workflow validates the lock
+  with `--require-pinned`, uploads a report even for unchanged or partially
+  errored runs (plus a failure notice when the watch job fails), keeps the
+  single tracking issue updated across changed, errored, unpinned or failed
+  runs, fails closed on validation or watch errors, closes a stale issue after
+  a clean run, and gives `issues: write` only to the report job.
+- **Plugin CLI dry-run and download robustness.** Dry-run previews of fresh
+  catalog installs stage the verified bundle so bundled runtime requirement
+  preflight sees the same files as a real install and remove the temporary
+  extraction afterwards. Asset downloads use a size-scaled total budget plus
+  an idle-progress timeout instead of a fixed client-wide timeout (catalog
+  fetches keep `DefaultIndexTimeout`), distinguish caller cancellation from
+  the download budget in errors, and remove partial files on failure or
+  cancellation.
+- **Classic eSpeak 1.48.15 bump.** Classic `espeak` plugin 1.0.2 (pin
+  `a391f72fa082bc998fea4d1a4be338fb3ca568d1`) and `espeak-data` 1.0.1 are
+  built from Debian eSpeak 1.48.15+dfsg-4 (upstream 1.48.04 -> 1.48.15+dfsg-4;
+  asset `espeak-data-1.0.1.tar.gz`, sha256
+  `08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb`), with
+  the lock, build-revision pins and 2.8-line catalog refresh updated.
+
 ## v2.8.1 — 2026-12-24
 
 - **2.8-line plugin catalog additions (ADR-0019 Addendum 1).** Core additive

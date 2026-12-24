@@ -5,39 +5,39 @@
       "build_recipe_id": "espeak-classic-data-build-v1",
       "expected_artifacts": [
         {
-          "archive": "espeak-data-1.0.0.tar.gz",
+          "archive": "espeak-data-1.0.1.tar.gz",
           "id": "espeak-data",
-          "sha256": "b4ac9389dcc5044e0f0f4345e05e3cf7e0c5ff7546c70f35a2aadc2a741b8ae4",
-          "size": 1076289
+          "sha256": "08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb",
+          "size": 1158638
         }
       ],
       "id": "espeak-data",
       "inputs": [
         {
-          "commit": "d48606ceebe9e223b2d751c1dadbaff8d86dc9e8",
+          "commit": "d1622e53a74bb93f2ddc7ad170d52f88d4a00236",
           "id": "espeak-debian",
           "repo": "debian/espeak",
-          "sha256": "470309d5f277176705961328f3b0900aca96ffd72676fdc682e9757a624e2fb6",
-          "size": 40492,
+          "sha256": "c7ea2c593ee005eb0da6aa94c63354accaf3fd23275b8e7d5256e6dcf0eac706",
+          "size": 41408,
           "target": "source/debian",
-          "url": "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg-9.debian.tar.xz"
+          "url": "https://snapshot.debian.org/archive/debian/20251206T203255Z/pool/main/e/espeak/espeak_1.48.15%2Bdfsg-4.debian.tar.xz"
         },
         {
-          "commit": "35e924aa4ea95d22f6527e2ad99052d1009be094",
+          "commit": "04c5696c209ce687489119e9211cba75918f34a0",
           "id": "espeak-orig",
           "repo": "debian/espeak",
-          "sha256": "670693b02cda04b915cd8e0662192688d42b4fd48c930f155e79c554dc0f91b9",
-          "size": 1980468,
+          "sha256": "27b2b012b955e9fcb3edd3b3127ec0f0564a0a62cff64446a52d2c572c59be67",
+          "size": 2557681,
           "target": "source",
-          "url": "https://snapshot.debian.org/archive/debian/20140711T163208Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg.orig.tar.xz"
+          "url": "https://snapshot.debian.org/archive/debian/20201230T203527Z/pool/main/e/espeak/espeak_1.48.15%2Bdfsg.orig.tar.gz"
         }
       ],
       "kind": "data",
       "license": "GPL-3.0-or-later (classic espeak data; metadata only, no gate)",
-      "notes": "Shipped classic eSpeak data (espeak-data) built by espeak-classic-data-build-v1 from Debian snapshot source 1.48.04+dfsg-9 (orig + debian tar); double-built deterministically and output pinned in expected_artifacts.",
-      "ref": "1.48.04",
+      "notes": "Shipped classic eSpeak data (espeak-data) built by espeak-classic-data-build-v1 from Debian snapshot source 1.48.15+dfsg-4 (orig + debian tar); double-built deterministically and output pinned in expected_artifacts.",
+      "ref": "1.48.15",
       "repo": "debian/espeak",
-      "source_url": "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
+      "source_url": "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/",
       "watched": "debian"
     },
     {
@@ -46,30 +46,30 @@
       "id": "espeak-native-source",
       "inputs": [
         {
-          "commit": "d48606ceebe9e223b2d751c1dadbaff8d86dc9e8",
+          "commit": "d1622e53a74bb93f2ddc7ad170d52f88d4a00236",
           "id": "espeak-debian",
           "repo": "debian/espeak",
-          "sha256": "470309d5f277176705961328f3b0900aca96ffd72676fdc682e9757a624e2fb6",
-          "size": 40492,
+          "sha256": "c7ea2c593ee005eb0da6aa94c63354accaf3fd23275b8e7d5256e6dcf0eac706",
+          "size": 41408,
           "target": "espeak/debian",
-          "url": "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg-9.debian.tar.xz"
+          "url": "https://snapshot.debian.org/archive/debian/20251206T203255Z/pool/main/e/espeak/espeak_1.48.15%2Bdfsg-4.debian.tar.xz"
         },
         {
-          "commit": "35e924aa4ea95d22f6527e2ad99052d1009be094",
+          "commit": "04c5696c209ce687489119e9211cba75918f34a0",
           "id": "espeak-orig",
           "repo": "debian/espeak",
-          "sha256": "670693b02cda04b915cd8e0662192688d42b4fd48c930f155e79c554dc0f91b9",
-          "size": 1980468,
+          "sha256": "27b2b012b955e9fcb3edd3b3127ec0f0564a0a62cff64446a52d2c572c59be67",
+          "size": 2557681,
           "target": "espeak",
-          "url": "https://snapshot.debian.org/archive/debian/20140711T163208Z/pool/main/e/espeak/espeak_1.48.04%2Bdfsg.orig.tar.xz"
+          "url": "https://snapshot.debian.org/archive/debian/20201230T203527Z/pool/main/e/espeak/espeak_1.48.15%2Bdfsg.orig.tar.gz"
         }
       ],
       "kind": "source",
       "license": "GPL-3.0-or-later (classic espeak source per Debian copyright; metadata only, no gate)",
-      "notes": "Native classic espeak source inputs for Debian snapshot 1.48.04+dfsg-9 (orig + debian tar); used to build libespeak for the espeak engine.",
-      "ref": "1.48.04",
+      "notes": "Native classic espeak source inputs for Debian snapshot 1.48.15+dfsg-4 (orig + debian tar); used to build libespeak for the espeak engine.",
+      "ref": "1.48.15",
       "repo": "debian/espeak",
-      "source_url": "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
+      "source_url": "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/",
       "watched": "debian"
     },
     {
@@ -102,6 +102,7 @@
       "ref": "1.52.0",
       "repo": "espeak-ng/espeak-ng",
       "source_url": "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0",
+      "tag_pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$",
       "watched": "tags"
     },
     {
@@ -161,6 +162,7 @@
       "ref": "V2026.10.26",
       "repo": "nikkov199525/newfon",
       "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+      "tag_pattern": "^V[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$",
       "watched": "tags"
     },
     {
@@ -212,9 +214,11 @@
       "ref": "V2026.10.26",
       "repo": "nikkov199525/newfon",
       "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+      "tag_pattern": "^V[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$",
       "watched": "tags"
     },
     {
+      "asset_watch": "pinned-only",
       "build_recipe_id": "download-upstream-archive-v1",
       "expected_artifacts": [
         {

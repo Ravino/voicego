@@ -43,9 +43,9 @@ from data_asset_common import (  # noqa: E402
 BUILD_RECIPE = "espeak-classic-data-build-v1"
 ASSET_ID = "espeak-data"
 INSTALL_PATH = "espeak-data"
-DEFAULT_ASSET_VERSION = "1.0.0"
-DEFAULT_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/"
-DEFAULT_SOURCE_REVISION = "1.48.04+dfsg-9"
+DEFAULT_ASSET_VERSION = "1.0.1"
+DEFAULT_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/"
+DEFAULT_SOURCE_REVISION = "1.48.15+dfsg-4"
 DEFAULT_LICENSE = {
     "license": "GPL-3.0-or-later",
     "license_class": "free",

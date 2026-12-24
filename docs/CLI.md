@@ -645,7 +645,7 @@ voicego ctl revert --yes
 
 # Plugin catalog and installation
 voicego plugin search --trust-key ~/.config/voicego/trust-keys.json
-voicego plugin install --file ./espeak-1.0.1-linux-amd64.tar.gz \
+voicego plugin install --file ./espeak-1.0.2-linux-amd64.tar.gz \
   --trust-key ~/.config/voicego/trust-keys.json
 voicego plugin info espeak --json
 voicego plugin install espeak                  # engine + recommended espeak-data (TTY confirms [Y/n])

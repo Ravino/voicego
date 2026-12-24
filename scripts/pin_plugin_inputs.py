@@ -9,7 +9,7 @@ pinned upstream URLs.  It never invents or preserves placeholder values:
   submodules, downloads each GitHub archive, safely stages the tree and builds
   the RHVoice data archives twice to confirm identical SHA-256.
 * Classic eSpeak data: downloads the immutable Debian snapshot archives for
-  ``1.48.04+dfsg-9`` (orig + debian tar), checks that the orig source contains
+  ``1.48.15+dfsg-4`` (orig + debian tar), checks that the orig source contains
   compiled ``espeak-data`` (falls back to the same snapshot's ``espeak-data``
   binary only if it does not), stages the tree and builds twice.
 * Native sources: pins the RHVoice source archive plus the CMake submodules it
@@ -56,6 +56,7 @@ DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 DEFAULT_WORK_DIR = REPO_ROOT / "build" / "pins"
 RHVOICE_DATA_BUILDER = SCRIPT_DIR / "build_rhvoice_data_assets.py"
 ESPEAK_DATA_BUILDER = SCRIPT_DIR / "build_espeak_data_asset.py"
+ESPEAK_ASSET_VERSION = "1.0.1"
 ASSET_VERSION = "1.0.0"
 
 RHVOICE_REPO_URL = "https://github.com/RHVoice/RHVoice.git"
@@ -107,25 +108,25 @@ RHVOICE_NATIVE_SUBMODULES: list[dict[str, str]] = [
     },
 ]
 
-ESPEAK_VERSION = "1.48.04+dfsg-9"
-ESPEAK_UPSTREAM_REF = "1.48.04"
-ESPEAK_SNAPSHOT_URL = "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/"
+ESPEAK_VERSION = "1.48.15+dfsg-4"
+ESPEAK_UPSTREAM_REF = "1.48.15"
+ESPEAK_SNAPSHOT_URL = "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/"
 ESPEAK_ORIG_URL = (
-    "https://snapshot.debian.org/archive/debian/20140711T163208Z/pool/main/"
-    "e/espeak/espeak_1.48.04%2Bdfsg.orig.tar.xz"
+    "https://snapshot.debian.org/archive/debian/20201230T203527Z/pool/main/"
+    "e/espeak/espeak_1.48.15%2Bdfsg.orig.tar.gz"
 )
 ESPEAK_DEBIAN_URL = (
-    "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/"
-    "e/espeak/espeak_1.48.04%2Bdfsg-9.debian.tar.xz"
+    "https://snapshot.debian.org/archive/debian/20251206T203255Z/pool/main/"
+    "e/espeak/espeak_1.48.15%2Bdfsg-4.debian.tar.xz"
 )
 ESPEAK_FALLBACK_DATA_URL = (
-    "https://snapshot.debian.org/archive/debian/20201007T210024Z/pool/main/"
-    "e/espeak/espeak-data_1.48.04%2Bdfsg-9_amd64.deb"
+    "https://snapshot.debian.org/archive/debian/20251206T203255Z/pool/main/"
+    "e/espeak/espeak-data_1.48.15%2Bdfsg-4_amd64.deb"
 )
 # Peeled commits verified from salsa.debian.org/a11y-team/espeak tags:
-# upstream/1.48.04+dfsg and debian/1.48.04+dfsg-9.
-ESPEAK_ORIG_COMMIT = "35e924aa4ea95d22f6527e2ad99052d1009be094"
-ESPEAK_DEBIAN_COMMIT = "d48606ceebe9e223b2d751c1dadbaff8d86dc9e8"
+# upstream/1.48.15+dfsg and debian/1.48.15+dfsg-4.
+ESPEAK_ORIG_COMMIT = "04c5696c209ce687489119e9211cba75918f34a0"
+ESPEAK_DEBIAN_COMMIT = "d1622e53a74bb93f2ddc7ad170d52f88d4a00236"
 ESPEAK_REPO = "debian/espeak"
 
 ESPEAK_NG_REPO_URL = "https://github.com/espeak-ng/espeak-ng.git"
@@ -1124,6 +1125,7 @@ def pin_all(
             "--source-revision",
             ESPEAK_VERSION,
         ],
+        asset_version=ESPEAK_ASSET_VERSION,
     )
     if [item["id"] for item in espeak_artifacts] != ["espeak-data"]:
         _fail("espeak-data: builder did not produce expected espeak-data asset")

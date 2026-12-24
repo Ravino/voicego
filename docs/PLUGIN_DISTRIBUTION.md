@@ -32,8 +32,9 @@ project public key, so no trust flag is needed. Schema-2 catalog metadata
 requires voicego 2.8.0 or newer. The published v2.8.0 schema-2 catalog on the
 fixed `plugin-catalog` release (2026-12-24) carries Linux `amd64` engine
 bundles; the checked-in 2.8-line refresh (not yet published) adds Linux
-`arm64` catalog artifacts, `espeak-ng` 1.0.0 and the `newfon` 0.5.0 schema-2
-split, and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`
+`arm64` catalog artifacts, classic `espeak` 1.0.2 with `espeak-data` 1.0.1
+(Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.0 and the `newfon` 0.5.0
+schema-2 split, and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`
 — upgrade the core to 2.8.1 before installing or updating either from the
 refreshed catalog; 2.8.0 hosts keep the published v2.8.0 catalog. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
@@ -48,7 +49,8 @@ The legacy schema-1 catalog `plugin-index.json` (and `.sig`, signature domain
 their `.sha256` sidecars — are frozen for already shipped 2.7.x clients. The
 first schema-2 publish leaves that inventory byte-for-byte untouched and uses
 bumped versions (classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0, newfon
-0.4.0); the 2.8-line refresh adds `espeak-ng` 1.0.0 and emits schema-2 `newfon`
+0.4.0); the 2.8-line refresh bumps classic espeak to 1.0.2 with `espeak-data`
+1.0.1, adds `espeak-ng` 1.0.0 and emits schema-2 `newfon`
 0.5.0 with `newfon-rulex-data` 0.5.0 instead of `newfon` 0.4.0 (the 0.4.0
 archive stays hosted for pinned installs). Collisions with frozen names are
 rejected. The current CLI has no
@@ -85,7 +87,7 @@ versions). Native engine bundles ship their private TTS libraries under
 
 | Engine | Version | Runtime requirements |
 |---|---|---|
-| `espeak` (classic) | 1.0.1 | bundled `libespeak.so.1` under `$ORIGIN/lib`; glibc >= 2.29; `espeak-data` recommended catalog asset (or system/user data) |
+| `espeak` (classic) | 1.0.2 | bundled `libespeak.so.1` under `$ORIGIN/lib`; glibc >= 2.29; `espeak-data` recommended catalog asset (or system/user data) |
 | `espeak-ng` | 1.0.0 | bundled `libespeak-ng.so.1` under `$ORIGIN/lib`; `espeak-ng-data` recommended catalog asset (installed into `espeak-ng-data`, bound to `voice_data_path`; or system/user data) |
 | `rhvoice` | 1.0.2 | bundled `libRHVoice` plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.29; Russian language + `irina` voice recommended catalog assets (or system/user data under `/usr/share/RHVoice`) |
 | `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.18; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset (or user models) |
@@ -364,9 +366,9 @@ Current catalog assets:
   only). All come from RHVoice 1.18.5 and recipe `rhvoice-data-build-v1`.
   RHVoice English voices are not in the catalog (deferred: license uncertainty
   and pitch-mod gap).
-- classic `espeak`: `espeak-data` (`data`, recommended, install path
-  `espeak-data`, `GPL-3.0-or-later`, `free`) from Debian espeak 1.48.04 and
-  recipe `espeak-classic-data-build-v1`.
+- classic `espeak`: `espeak-data` 1.0.1 (`data`, recommended, install path
+  `espeak-data`, `GPL-3.0-or-later`, `free`) from Debian espeak 1.48.15+dfsg-4
+  and recipe `espeak-classic-data-build-v1`.
 - `espeak-ng`: `espeak-ng-data` (`data`, recommended, install path
   `espeak-ng-data`, `GPL-3.0-or-later`, `free`, `min_voicego: 2.8.1`) from
   eSpeak NG 1.52.0 and recipe `espeak-ng-data-build-v1`; it binds
@@ -861,14 +863,14 @@ bundle explicitly and prompts on a TTY unless `--yes` or `--dry-run` is used
 
 ```sh
 # Signed bundle produced by a publisher or release pipeline
-voicego plugin install --file ./espeak-1.0.1-linux-amd64.tar.gz \
+voicego plugin install --file ./espeak-1.0.2-linux-amd64.tar.gz \
   --trust-key ~/.config/voicego/trust-keys.json
 
 # Local test bundle; asks for confirmation on a TTY
 voicego plugin install --file ./espeak-test.tar.gz --allow-unsigned
 
 # Catalog install pinned to a version and variant
-voicego plugin install espeak@1.0.1 --variant linux-amd64 --trust-key keys.json
+voicego plugin install espeak@1.0.2 --variant linux-amd64 --trust-key keys.json
 
 # Verified cache only (no network)
 voicego plugin search --offline
@@ -1253,7 +1255,8 @@ Built and verified in the Debian 11 amd64 container during the 2.8.0 build
 | piper 1.1.0 | 2.18 | sherpa-onnx/ONNX Runtime, libstdc++, libgcc_s | schema 2 |
 | Newfon 0.4.0 | 2.27 | `librulexdb-newfon.so.2` | schema 1 (no `--version` override) |
 
-The 2.8-line refresh builds the same way per arch (`amd64`, `arm64`) and adds
+The 2.8-line refresh builds the same way per arch (`amd64`, `arm64`) with
+classic eSpeak 1.0.2 from Debian eSpeak 1.48.15+dfsg-4 and adds
 eSpeak NG 1.0.0 (`lib/libespeak-ng.so.1`, schema 2) and Newfon 0.5.0 (schema-2
 binary-only bundle with `lib/librulexdb-newfon.so.2` under RUNPATH
 `$ORIGIN/lib:$ORIGIN`); `scripts/elf_audit.py` records each arch's measured
@@ -1267,9 +1270,10 @@ from the workflow commit. `python3 scripts/plugin_build_revisions.py resolve
 version; the native builder stamps that 40-hex revision into
 `plugin.json.source.revision` and the deterministic `.tar.gz`, so rebuilding
 the same plugin version on a later commit reproduces byte-identical archives.
-Current pins: `espeak` 1.0.1, `piper` 1.1.0 and `rhvoice` 1.0.2 ->
-`69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`; `newfon` 0.5.0 and `espeak-ng`
-1.0.0 -> `571f5c578cf86a5f8d97cfd328d7399008f0400c`. Every new plugin version
+Current pins: `espeak` 1.0.1 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`,
+`espeak` 1.0.2 -> `a391f72fa082bc998fea4d1a4be338fb3ca568d1`; `piper` 1.1.0 and
+`rhvoice` 1.0.2 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`; `newfon` 0.5.0
+and `espeak-ng` 1.0.0 -> `571f5c578cf86a5f8d97cfd328d7399008f0400c`. Every new plugin version
 (and any rebuild that must be published) needs a pin entry committed before
 its first publish; an existing published version's pin must never be changed.
 
@@ -1301,7 +1305,8 @@ non-breaking: the frozen legacy `plugin-index.json`/`.sig` and legacy schema-1
 bundles (`espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0`) with
 their `.sha256` sidecars for shipped 2.7.x clients are never regenerated or
 replaced, while the new CLI reads only `plugin-index-v2.json`. The 2.8 catalog bundles
-use bumped versions (classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0,
+use bumped versions (classic espeak 1.0.1 in the published v2.8.0 catalog and
+1.0.2 in the 2.8-line refresh, RHVoice 1.0.2, piper 1.1.0,
 `espeak-ng` 1.0.0, newfon 0.5.0 in the 2.8-line refresh), and publication
 rejects names colliding with the frozen inventory. Its defaults match the 2.8
 pipeline:
@@ -1337,9 +1342,9 @@ python3 scripts/build_rhvoice_data_assets.py \
   --input /path/to/rhvoice-1.18.5-data \
   --out-dir build/data-assets \
   --manifest-out build/data-assets/rhvoice-data-manifest.json
-# Classic eSpeak 1.48.04 espeak-data tree -> espeak-data
+# Classic eSpeak 1.48.15 espeak-data tree -> espeak-data
 python3 scripts/build_espeak_data_asset.py \
-  --input /path/to/espeak-1.48.04/espeak-data \
+  --input /path/to/espeak-1.48.15/espeak-data \
   --out-dir build/data-assets \
   --manifest-out build/data-assets/espeak-data-manifest.json
 # eSpeak NG 1.52.0 espeak-ng-data tree/archive -> espeak-ng-data
@@ -1356,8 +1361,10 @@ python3 scripts/build_newfon_data_asset.py \
 
 All four scripts accept `--out-dir`, `--manifest-out`, `--asset-version`,
 `--source-url`, `--source-revision`, `--license-map` and `--dry-run`; RHVoice
-also accepts `--language`, `--language-tag` and `--voices`. Defaults are RHVoice
-1.18.5 / classic Debian eSpeak 1.48.04, asset version `1.0.0`, and output
+also accepts `--language`, `--language-tag` and `--voices`. Defaults are the
+pinned upstream revisions (RHVoice 1.18.5, classic Debian eSpeak 1.48.15,
+eSpeak NG 1.52.0, Newfon `d3e37c28`), per-script asset versions (RHVoice
+`1.0.0`, classic eSpeak `1.0.1`, eSpeak NG `1.0.0`, Newfon `0.5.0`), and output
 `<id>-<asset_version>.tar.gz` plus a manifest named
 `<engine>-data-manifest.json` in `--out-dir` (`newfon-rulex-data-manifest.json`
 for Newfon). Data asset scripts reject ELF/native libraries and unexpected
@@ -1372,7 +1379,9 @@ source trees (`resolution.json` is written only with `--metadata-out`):
 python3 -I scripts/plugin_upstreams.py validate \
   --lock plugins/upstreams.lock.json --require-pinned
 python3 -I scripts/plugin_upstreams.py watch \
-  --lock plugins/upstreams.lock.json
+  --lock plugins/upstreams.lock.json \
+  --out build/upstreams-watch/upstreams-watch.json \
+  --summary-md build/upstreams-watch/upstreams-watch.md
 python3 -I scripts/pin_plugin_inputs.py \
   [--lock plugins/upstreams.lock.json] [--work-dir DIR] \
   [--write-lock] [--summary-out SUMMARY.json]
@@ -1401,7 +1410,7 @@ python3 scripts/build_plugin_catalog.py \
   --bundle rhvoice=build/rhvoice-bundle \
   --bundle piper=build/piper-bundle \
   --bundle newfon=build/newfon-bundle \
-  --espeak-bundle build/espeak-plugin-bundles/espeak-1.0.1-linux-amd64.tar.gz \
+  --espeak-bundle build/espeak-plugin-bundles/espeak-1.0.2-linux-amd64.tar.gz \
   --host-requirements rhvoice=build/rhvoice.host-requirements.json \
   --host-requirements piper=build/piper.host-requirements.json \
   --host-requirements newfon=build/newfon.host-requirements.json \
@@ -1630,7 +1639,9 @@ transition lets clients verify both catalog generations.
   for data/voice-data requirement keys (model paths keep template values;
   unresolved `~` roots skipped), data
   requirement paths checked as directories, dev host fallback version 2.8.1);
-  catalog `espeak-ng` 1.0.0 with recommended `espeak-ng-data` 1.0.0; schema-2
+  catalog classic `espeak` 1.0.2 with recommended `espeak-data` 1.0.1 (Debian
+  eSpeak 1.48.15+dfsg-4) and `espeak-ng` 1.0.0 with recommended
+  `espeak-ng-data` 1.0.0; schema-2
   `newfon` 0.5.0 binary-only bundle with optional `newfon-rulex-data` 0.5.0
   bound to `data_path` (`use_rulex` defaults false); three curated piper models
   (`en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium`,

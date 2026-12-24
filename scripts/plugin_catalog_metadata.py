@@ -394,12 +394,12 @@ RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
     "license_class": "unknown",
     "license_url": RHVOICE_SOURCE_URL,
 }
-ESPEAK_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/"
-ESPEAK_SOURCE_REVISION = "1.48.04+dfsg-9"
+ESPEAK_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/"
+ESPEAK_SOURCE_REVISION = "1.48.15+dfsg-4"
 ESPEAK_DATA_BUILD_RECIPE = "espeak-classic-data-build-v1"
 ESPEAK_NATIVE_BUILD_RECIPE = "espeak-native-source-build-v1"
 ESPEAK_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
-ESPEAK_ASSET_VERSION = "1.0.0"
+ESPEAK_ASSET_VERSION = "1.0.1"
 ESPEAK_DATA_ASSET_ID = "espeak-data"
 RHVOICE_SOURCE_PINNED_URL = (
     "https://github.com/RHVoice/RHVoice/archive/"
@@ -1181,7 +1181,7 @@ def _espeak_asset_templates() -> list[dict[str, Any]]:
             requires_plugin=ESPEAK_REQUIRES_PLUGIN,
             display_name="Classic eSpeak data (1.48)",
             description=(
-                "Classic eSpeak 1.48.04 data tree (phondata, dictionaries, "
+                "Classic eSpeak 1.48.15 data tree (phondata, dictionaries, "
                 "intonations and voice definitions) for libespeak."
             ),
             license_info={

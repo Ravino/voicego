@@ -1,7 +1,8 @@
 {
   "revisions": {
     "espeak": {
-      "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"
+      "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
+      "1.0.2": "a391f72fa082bc998fea4d1a4be338fb3ca568d1"
     },
     "espeak-ng": {
       "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"

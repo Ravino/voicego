@@ -3,19 +3,21 @@
 # Status: authored and YAML-validated only; not yet executed on GitHub-hosted
 # runners. This workflow is read-only with respect to the repository: it never
 # edits plugins/upstreams.lock.json, never commits, never signs and never
-# publishes catalog assets. Its only mutation is creating or updating a single
-# open tracking issue labeled `plugin-catalog-watch` when upstream differences
-# are reported.
+# publishes catalog assets. Its only mutation is maintaining the single open
+# tracking issue labeled `plugin-catalog-watch` (create/update when upstream
+# differences, watch errors, unpinned entries or a fatal watch job failure are
+# reported; close with a short comment when a clean run confirms the lock
+# matches upstream again).
 #
 # Triggers: weekly schedule on the repository default branch and manual
-# workflow_dispatch. It deliberately has no pull_request/push trigger, so fork
-# pull requests cannot run it or obtain issue-write credentials. The job guard
-# additionally requires the canonical repository and the default branch.
+# workflow_dispatch (optionally limited to one lock entry id). It deliberately
+# has no pull_request/push trigger, so fork pull requests cannot run it or
+# obtain issue-write credentials. The job guard additionally requires the
+# canonical repository and the default branch.
 #
-# Permissions: the workflow default declares contents: read + issues: write;
-# each job narrows to the minimum it needs. The watch job receives a
-# contents-read-only GITHUB_TOKEN and uses it only for read-only upstream API
-# calls; issue mutations happen in the separate report job.
+# Permissions: the workflow default is contents: read only; only the separate
+# report job receives issues: write. The watch job uses its read-only
+# GITHUB_TOKEN solely for read-only upstream API calls.
 name: plugin-catalog-watch
 
 on:
@@ -23,10 +25,15 @@ on:
     # Weekly, Monday 04:17 UTC.
     - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      entry:
+        description: "Optional single lock entry id to watch (empty = all entries)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: plugin-catalog-watch
@@ -48,99 +55,217 @@ jobs:
       contents: read
     outputs:
       changed: ${{ steps.watch.outputs.changed }}
+      errors: ${{ steps.watch.outputs.errors }}
+      pending_pin: ${{ steps.watch.outputs.pending_pin }}
+      validate_ok: ${{ steps.validate.outcome }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Validate upstream lock
+      - name: Validate upstream lock (fail closed on unpinned entries)
+        id: validate
+        # Continue so the watch job can still produce a report and the report
+        # job can open/update the tracking issue; the report job then fails
+        # closed after notifying when validate did not pass.
+        continue-on-error: true
         run: |
           set -euo pipefail
           python3 --version
-          python3 scripts/plugin_upstreams.py validate --lock "${WATCH_LOCK}"
+          python3 scripts/plugin_upstreams.py validate \
+            --lock "${WATCH_LOCK}" --require-pinned
 
       - name: Watch upstreams (read-only API token)
         id: watch
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          WATCH_ENTRY: ${{ github.event.inputs.entry }}
         run: |
           set -euo pipefail
           mkdir -p build/upstreams-watch
           out="build/upstreams-watch/upstreams-watch.json"
           md="build/upstreams-watch/upstreams-watch.md"
+          args=()
+          if [ -n "${WATCH_ENTRY:-}" ]; then
+            case "${WATCH_ENTRY}" in
+              *[!a-z0-9._-]*)
+                echo "invalid WATCH_ENTRY entry id: ${WATCH_ENTRY}" >&2
+                exit 1
+                ;;
+            esac
+            if [ "${#WATCH_ENTRY}" -gt 64 ]; then
+              echo "WATCH_ENTRY entry id is too long" >&2
+              exit 1
+            fi
+            args+=(--entry "${WATCH_ENTRY}")
+          fi
           python3 scripts/plugin_upstreams.py watch \
             --lock "${WATCH_LOCK}" \
             --out "${out}" \
-            --summary-md "${md}"
+            --summary-md "${md}" \
+            "${args[@]}"
           if [ ! -s "${out}" ] || [ ! -s "${md}" ]; then
             echo "watch produced missing or empty output" >&2
             exit 1
           fi
-          # The script exits 0 for both "changed" and "unchanged" and reports
-          # the decision in the top-level boolean `changed` field. Fail closed
-          # if that field is missing so a schema drift cannot silently hide
-          # upstream changes.
-          changed="$(python3 - "${out}" <<'PY'
+          # The script exits 0 for unchanged/changed/partial (per-entry errors
+          # are recorded in the report) and reports the decision in top-level
+          # fields. Fail closed if the schema is missing so a drift cannot
+          # silently hide changes, errors or pending pins.
+          values="$(python3 - "${out}" <<'PY'
           import json
           import sys
 
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
               report = json.load(fh)
-          if not isinstance(report, dict) or not isinstance(report.get("changed"), bool):
+          if not isinstance(report, dict):
+              print("watch JSON top level is not an object", file=sys.stderr)
+              raise SystemExit(2)
+          changed = report.get("changed")
+          if not isinstance(changed, bool):
               print("watch JSON has no top-level boolean 'changed' field", file=sys.stderr)
               raise SystemExit(2)
-          print("true" if report["changed"] else "false")
+          errors = report.get("errors")
+          error_entries = report.get("error_entries")
+          if (
+              isinstance(errors, bool)
+              or not isinstance(errors, int)
+              or errors < 0
+              or not isinstance(error_entries, list)
+              or len(error_entries) != errors
+          ):
+              print("watch JSON has invalid 'errors'/'error_entries' fields", file=sys.stderr)
+              raise SystemExit(2)
+          pending = report.get("pending_pin")
+          if (
+              not isinstance(pending, dict)
+              or isinstance(pending.get("total"), bool)
+              or not isinstance(pending.get("total"), int)
+              or pending["total"] < 0
+          ):
+              print("watch JSON has no valid 'pending_pin.total' field", file=sys.stderr)
+              raise SystemExit(2)
+          print(f"changed={'true' if changed else 'false'}")
+          print(f"errors={'true' if errors else 'false'}")
+          print(f"pending_pin={'true' if pending['total'] else 'false'}")
           PY
           )"
-          printf 'changed=%s\n' "${changed}" >> "${GITHUB_OUTPUT}"
-          echo "watch changed=${changed}"
+          printf '%s\n' "${values}" >> "${GITHUB_OUTPUT}"
+          echo "watch: ${values}"
+
+      - name: Write watch failure diagnostics
+        if: failure()
+        run: |
+          set -euo pipefail
+          mkdir -p build/upstreams-watch
+          {
+            echo "# Plugin upstream watch job failed"
+            echo
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Lock validation outcome: ${{ steps.validate.outcome }}"
+            echo "- Watch step outcome: ${{ steps.watch.outcome }}"
+            echo "- No complete watch report was produced; see the workflow run log for details."
+          } > build/upstreams-watch/watch-failure.md
 
       - name: Upload watch report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: plugin-catalog-watch
           path: build/upstreams-watch/
           retention-days: 30
-          if-no-files-found: error
+          if-no-files-found: warn
 
   report:
     name: update tracking issue
     needs: watch
-    if: needs.watch.result == 'success' && needs.watch.outputs.changed == 'true'
+    if: needs.watch.result == 'success' || needs.watch.result == 'failure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download watch report
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           name: plugin-catalog-watch
           path: build/upstreams-watch
 
+      - name: Close watch issue when upstream is clean
+        if: >-
+          needs.watch.result == 'success' &&
+          needs.watch.outputs.changed != 'true' &&
+          needs.watch.outputs.errors != 'true' &&
+          needs.watch.outputs.pending_pin != 'true' &&
+          needs.watch.outputs.validate_ok == 'success'
+        run: |
+          set -euo pipefail
+          existing="$(gh issue list \
+            --label plugin-catalog-watch \
+            --state open \
+            --limit 100 \
+            --json number \
+            --jq '.[].number' | sort -n)"
+          if [ -z "${existing}" ]; then
+            echo "watch is clean and no open watch issue exists"
+            exit 0
+          fi
+          while IFS= read -r issue; do
+            [ -n "${issue}" ] || continue
+            gh issue close "${issue}" \
+              --comment "Upstream watch is clean again: \`${WATCH_LOCK}\` matches watched upstreams (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          done <<< "${existing}"
+
       - name: Create or update single watch issue
+        if: >-
+          needs.watch.result == 'failure' ||
+          needs.watch.outputs.changed == 'true' ||
+          needs.watch.outputs.errors == 'true' ||
+          needs.watch.outputs.pending_pin == 'true' ||
+          needs.watch.outputs.validate_ok != 'success'
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          WATCH_RESULT: ${{ needs.watch.result }}
+          WATCH_CHANGED: ${{ needs.watch.outputs.changed }}
+          WATCH_ERRORS: ${{ needs.watch.outputs.errors }}
+          WATCH_PENDING_PIN: ${{ needs.watch.outputs.pending_pin }}
+          WATCH_VALIDATE_OK: ${{ needs.watch.outputs.validate_ok }}
         run: |
           set -euo pipefail
           md="build/upstreams-watch/upstreams-watch.md"
           body="build/upstreams-watch/issue-body.md"
-          if [ ! -s "${md}" ]; then
-            echo "missing watch summary markdown" >&2
-            exit 1
-          fi
+          mkdir -p build/upstreams-watch
           {
-            echo "Upstream watch detected differences against \`${WATCH_LOCK}\`."
+            if [ "${WATCH_RESULT}" = "failure" ]; then
+              echo "Plugin upstream watch failed before producing a complete report against \`${WATCH_LOCK}\`."
+            else
+              echo "Plugin upstream watch reported changes, watch errors, or unpinned entries against \`${WATCH_LOCK}\`."
+            fi
             echo
             echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Summary: watch_result=${WATCH_RESULT} changed=${WATCH_CHANGED:-unknown} errors=${WATCH_ERRORS:-unknown} pending_pin=${WATCH_PENDING_PIN:-unknown} lock_validate=${WATCH_VALIDATE_OK:-unknown}"
+            if [ "${WATCH_VALIDATE_OK}" != "success" ]; then
+              echo "- Lock validation with \`--require-pinned\`: FAILED (see run log)"
+            fi
             echo "- Artifact: \`plugin-catalog-watch\` (deterministic JSON + Markdown summary, 30-day retention)"
             echo
             echo "---"
             echo
-            cat "${md}"
+            if [ -s "${md}" ]; then
+              cat "${md}"
+            else
+              echo "No watch summary Markdown was produced (fatal watch failure). See the workflow run log for the Python error and the \`plugin-catalog-watch\` artifact for diagnostics."
+            fi
             echo
             echo "---"
+            echo
+            echo "Triage note: an upstream bump normally requires bumping asset/plugin versions and adding the matching \`plugins/build-revisions.json\` pin before dispatching publish."
             echo
             echo "This tracking issue never modifies the lock file, commits, signs, or publishes anything. Follow the lock PR and manual publish runbook in \`docs/PLUGIN_CATALOG_AUTOMATION.md\`."
           } > "${body}"
@@ -181,3 +306,19 @@ jobs:
                 --comment "Duplicate watch issue; consolidated into #${primary}."
             done <<< "${rest}"
           fi
+
+      - name: Fail closed on incomplete or unpinned watch
+        if: >-
+          needs.watch.result == 'failure' ||
+          needs.watch.outputs.errors == 'true' ||
+          needs.watch.outputs.pending_pin == 'true' ||
+          needs.watch.outputs.validate_ok != 'success'
+        env:
+          WATCH_RESULT: ${{ needs.watch.result }}
+          WATCH_ERRORS: ${{ needs.watch.outputs.errors }}
+          WATCH_PENDING_PIN: ${{ needs.watch.outputs.pending_pin }}
+          WATCH_VALIDATE_OK: ${{ needs.watch.outputs.validate_ok }}
+        run: |
+          set -euo pipefail
+          echo "watch is not clean: watch_result=${WATCH_RESULT} errors=${WATCH_ERRORS:-unknown} pending_pin=${WATCH_PENDING_PIN:-unknown} lock_validate=${WATCH_VALIDATE_OK:-unknown}" >&2
+          exit 1

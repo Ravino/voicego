@@ -10,16 +10,38 @@ This tool never edits the lock, never signs and never auto-discovers pins:
   constraints.  ``--require-pinned`` additionally fails if any entry,
   expected artifact or pinned archive input still has ``needs_pin: true``;
   without it the check succeeds and reports the pending pin count.
-* ``watch --lock PATH --out PATH [--summary-md PATH]`` queries the GitHub REST
-  API (or the Debian Sources API for entries with ``watched: "debian"``)
-  read-only for each pinned entry and writes a deterministic JSON diff (array
-  fields sorted, keys sorted, no timestamps).  Exit status is 0 on a successful
-  check even when upstream changed; API/parse/lock errors are non-zero.
+* ``watch --lock PATH --out PATH [--summary-md PATH] [--entry ID]...``
+  queries the GitHub REST API (or the Debian Sources API for entries with
+  ``watched: "debian"``) read-only for each selected entry and writes a
+  deterministic JSON diff (array fields sorted, keys sorted, no timestamps).
+  Each entry is isolated: an API/parse failure is recorded as
+  ``status: "error"`` on that entry and the walk continues, so partial results
+  are still written.  The report carries top-level ``changed``, ``errors``
+  (count), ``error_entries``, ``pending_pin`` and per-entry results.  Exit
+  status is 0 for a completed walk (changed, unchanged, or partial with
+  per-entry errors, which the workflow surfaces and fails closed on);
+  lock/schema and fatal argument errors are non-zero.
 
 Lock semantics:
 * Entries pinned to a GitHub repository watch releases or tags.  Entries with
   ``needs_pin: true`` are deliberately skipped by the watcher until a human
-  sets a ref (and commit for tag watches).
+  sets a ref (and commit for tag watches); they are still listed in the
+  report's ``pending_pin`` block and fail ``validate --require-pinned``.
+* Tag watchers match names against the optional ``tag_pattern`` regular
+  expression (default: plain version-like tags such as ``1.52.0`` or
+  ``v1.2``; non-version prefixes such as ``android/1.48.15`` are ignored).
+  All tag pages are scanned (up to a bounded number) and matching tags are
+  ordered by numeric version, never by API order.  When the entry has
+  ``commit``, the locked tag ref is resolved (annotated tag objects are
+  dereferenced) and compared with the pinned commit; a missing or moved tag
+  is reported as changed.
+* Release watchers compare ``expected_artifacts`` with upstream release
+  assets.  ``asset_watch: "all"`` (default) reports added, removed and mutated
+  assets; ``asset_watch: "pinned-only"`` reports only removed or mutated
+  pinned artifacts and ignores unrelated extra release assets (for example a
+  large shared release used as a superset).  When the entry has ``commit``,
+  the locked release tag ref is also resolved and compared with the pinned
+  commit.
 * Entries with ``watched: "debian"`` use ``repo: "debian/<source-package>"``
   and watch the Debian Sources API for the newest upstream release prefix
   (for example ``1.48.15+dfsg-4`` -> ``1.48.15``).
@@ -73,6 +95,8 @@ ENTRY_OPTIONAL_KEYS = {
     "commit",
     "needs_pin",
     "track_latest",
+    "tag_pattern",
+    "asset_watch",
     "artifact_source",
     "inputs",
 }
@@ -83,6 +107,7 @@ INPUT_OPTIONAL_KEYS = {"needs_pin"}
 KINDS = ("source", "data", "models")
 ARTIFACT_SOURCES = ("upstream", "built")
 WATCHED = ("releases", "tags", "debian")
+ASSET_WATCH = ("all", "pinned-only")
 
 ID_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
 ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -97,6 +122,13 @@ TARGET_RE = re.compile(r"^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$")
 TARGET_MAX_LENGTH = 256
 DEBIAN_REPO_RE = re.compile(r"^debian/[a-z0-9][a-z0-9+.-]{0,63}$")
 DEBIAN_UPSTREAM_RE = re.compile(r"^(\d+(?:\.\d+)+)")
+# Matches version-like tags such as ``1.52.0`` or ``v1.2``.  Tags with a
+# non-version prefix (for example ``android/1.48.15``) are ignored unless the
+# lock entry supplies an explicit ``tag_pattern``.
+DEFAULT_TAG_PATTERN = r"^[vV]?[0-9]+(?:\.[0-9]+)*$"
+TAG_PATTERN_MAX_LENGTH = 256
+TAG_PAGE_SIZE = 100
+MAX_TAG_PAGES = 10
 
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
 DEFAULT_DEBIAN_API_URL = "https://sources.debian.org/api"
@@ -104,6 +136,9 @@ DEFAULT_TOKEN_ENV = "GITHUB_TOKEN"
 USER_AGENT = "voicego-plugin-upstreams-watch"
 API_VERSION = "2022-11-28"
 HTTP_TIMEOUT = 20.0
+SUMMARY_MAX_LIST_ITEMS = 10
+SUMMARY_MAX_VALUE_LENGTH = 120
+SUMMARY_MAX_LENGTH = 60000
 
 FetchFn = Callable[[str, dict[str, str]], Any]
 
@@ -114,6 +149,10 @@ class LockError(RuntimeError):
 
 class UpstreamError(RuntimeError):
     """Raised when a GitHub API request or response cannot be used."""
+
+
+class UpstreamNotFoundError(UpstreamError):
+    """Raised when a GitHub API resource does not exist (HTTP 404)."""
 
 
 def _is_https_url(value: Any) -> bool:
@@ -363,6 +402,47 @@ def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
         errors.append(
             f"{where}.track_latest: false is only supported with watched='releases'"
         )
+    tag_pattern = raw.get("tag_pattern")
+    if tag_pattern is not None:
+        if watched != "tags":
+            errors.append(
+                f"{where}.tag_pattern: only supported with watched='tags'"
+            )
+        if (
+            not isinstance(tag_pattern, str)
+            or not tag_pattern
+            or len(tag_pattern) > TAG_PATTERN_MAX_LENGTH
+        ):
+            errors.append(
+                f"{where}.tag_pattern: must be a non-empty string of at most "
+                f"{TAG_PATTERN_MAX_LENGTH} characters"
+            )
+        else:
+            try:
+                re.compile(tag_pattern)
+            except re.error as exc:
+                errors.append(
+                    f"{where}.tag_pattern: invalid regular expression: {exc}"
+                )
+    asset_watch = raw.get("asset_watch", "all")
+    if "asset_watch" in raw and not isinstance(asset_watch, str):
+        errors.append(f"{where}.asset_watch: must be a string")
+        asset_watch = "all"
+    if asset_watch not in ASSET_WATCH:
+        errors.append(
+            f"{where}.asset_watch: must be one of {', '.join(ASSET_WATCH)}"
+        )
+    if "asset_watch" in raw and watched != "releases":
+        errors.append(
+            f"{where}.asset_watch: only supported with watched='releases'"
+        )
+    if (
+        "asset_watch" in raw
+        and artifact_source != "upstream"
+    ):
+        errors.append(
+            f"{where}.asset_watch: only supported for artifact_source='upstream'"
+        )
     if watched == "debian" and "commit" in raw:
         errors.append(f"{where}.commit: not supported with watched='debian'")
 
@@ -492,12 +572,38 @@ def load_lock(path: Path) -> dict[str, Any]:
     return data
 
 
+AUTH_HEADER_NAMES = frozenset({"authorization", "proxy-authorization"})
+
+
+def _is_github_host(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    return host == "github.com" or host.endswith(".github.com")
+
+
+def _headers_for_url(url: str, headers: dict[str, str]) -> dict[str, str]:
+    """Return request headers, keeping credentials for GitHub hosts only."""
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    if _is_github_host(host):
+        return dict(headers)
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in AUTH_HEADER_NAMES
+    }
+
+
 def _fetch_json(url: str, headers: dict[str, str]) -> Any:
-    request = urllib.request.Request(url, headers=headers, method="GET")
+    request = urllib.request.Request(
+        url, headers=_headers_for_url(url, headers), method="GET"
+    )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise UpstreamNotFoundError(
+                f"GitHub API HTTP 404 for {url}"
+            ) from None
         raise UpstreamError(f"GitHub API HTTP {exc.code} for {url}") from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
@@ -510,7 +616,7 @@ def _fetch_json(url: str, headers: dict[str, str]) -> Any:
 
 def _request_json(fetcher: FetchFn, url: str, headers: dict[str, str]) -> Any:
     try:
-        return fetcher(url, headers)
+        return fetcher(url, _headers_for_url(url, headers))
     except UpstreamError:
         raise
     except Exception as exc:  # pragma: no cover - defensive wrapper
@@ -574,25 +680,124 @@ def _get_release(
     return tag, _normalize_release_assets(payload.get("assets", []), url)
 
 
+def _compile_tag_pattern(entry: dict[str, Any]) -> re.Pattern[str]:
+    pattern = entry.get("tag_pattern")
+    if pattern is None:
+        pattern = DEFAULT_TAG_PATTERN
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise UpstreamError(
+            f"entry {entry.get('id')!r}: invalid tag_pattern: {exc}"
+        ) from None
+
+
+def _tag_version_key(name: str) -> tuple[tuple[int, ...], str]:
+    """Order tags by their numeric version portion, not by API order."""
+    match = re.search(r"[0-9]+(?:\.[0-9]+)*", name)
+    if not match:
+        return ((), name)
+    parts = [int(part) for part in match.group(0).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return (tuple(parts), name)
+
+
 def _get_latest_tag(
-    fetcher: FetchFn, base: str, headers: dict[str, str], repo: str
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    repo: str,
+    pattern: re.Pattern[str],
 ) -> tuple[str, Optional[str]]:
     encoded_repo = urllib.parse.quote(repo, safe="/")
-    url = f"{base}/repos/{encoded_repo}/tags?per_page=1"
-    payload = _request_json(fetcher, url, headers)
-    if not isinstance(payload, list) or not payload:
-        raise UpstreamError(f"GitHub API response for {url}: expected a non-empty list")
-    first = payload[0]
-    if not isinstance(first, dict):
-        raise UpstreamError(f"GitHub API response for {url}: tag entry is not an object")
-    name = first.get("name")
-    if not isinstance(name, str) or not name:
-        raise UpstreamError(f"GitHub API response for {url}: tag name is missing")
-    commit = None
-    commit_obj = first.get("commit")
-    if isinstance(commit_obj, dict) and isinstance(commit_obj.get("sha"), str):
-        commit = commit_obj["sha"]
-    return name, commit
+    matches: list[tuple[str, Optional[str]]] = []
+    last_url = ""
+    for page in range(1, MAX_TAG_PAGES + 1):
+        url = (
+            f"{base}/repos/{encoded_repo}/tags"
+            f"?per_page={TAG_PAGE_SIZE}&page={page}"
+        )
+        last_url = url
+        payload = _request_json(fetcher, url, headers)
+        if not isinstance(payload, list):
+            raise UpstreamError(
+                f"GitHub API response for {url}: expected a list"
+            )
+        for index, item in enumerate(payload):
+            if not isinstance(item, dict):
+                raise UpstreamError(
+                    f"GitHub API response for {url}: tags[{index}] is not an object"
+                )
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                raise UpstreamError(
+                    f"GitHub API response for {url}: tags[{index}] name is missing"
+                )
+            if not pattern.fullmatch(name):
+                continue
+            commit = None
+            commit_obj = item.get("commit")
+            if isinstance(commit_obj, dict) and isinstance(commit_obj.get("sha"), str):
+                commit = commit_obj["sha"]
+            matches.append((name, commit))
+        if len(payload) < TAG_PAGE_SIZE:
+            break
+    if not matches:
+        raise UpstreamError(
+            f"GitHub API tags for {repo}: no tag matches pattern "
+            f"{pattern.pattern!r} (last URL {last_url})"
+        )
+    return max(matches, key=lambda item: _tag_version_key(item[0]))
+
+
+def _get_tag_commit(
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    repo: str,
+    ref: str,
+) -> str:
+    """Resolve the commit a tag ref points at (dereferencing annotated tags)."""
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    encoded_ref = urllib.parse.quote(ref, safe="")
+    url = f"{base}/repos/{encoded_repo}/git/ref/tags/{encoded_ref}"
+    try:
+        payload = _request_json(fetcher, url, headers)
+    except UpstreamNotFoundError:
+        raise UpstreamNotFoundError(
+            f"tag ref {ref!r} not found in {repo}"
+        ) from None
+    if not isinstance(payload, dict):
+        raise UpstreamError(f"GitHub API response for {url}: expected an object")
+    obj = payload.get("object")
+    if not isinstance(obj, dict):
+        raise UpstreamError(f"GitHub API response for {url}: object is missing")
+    sha = obj.get("sha")
+    obj_type = obj.get("type")
+    if not isinstance(sha, str) or not COMMIT_RE.match(sha):
+        raise UpstreamError(f"GitHub API response for {url}: object.sha is missing")
+    if obj_type == "commit":
+        return sha
+    if obj_type == "tag":
+        tag_url = f"{base}/repos/{encoded_repo}/git/tags/{sha}"
+        tag_payload = _request_json(fetcher, tag_url, headers)
+        inner = (
+            tag_payload.get("object") if isinstance(tag_payload, dict) else None
+        )
+        if (
+            isinstance(inner, dict)
+            and inner.get("type") == "commit"
+            and isinstance(inner.get("sha"), str)
+            and COMMIT_RE.match(inner["sha"])
+        ):
+            return inner["sha"]
+        raise UpstreamError(
+            f"GitHub API response for {tag_url}: annotated tag does not point at a commit"
+        )
+    raise UpstreamError(
+        f"GitHub API response for {url}: unsupported tag object type {obj_type!r}"
+    )
 
 
 def _expected_name(artifact: dict[str, Any]) -> str:
@@ -605,11 +810,18 @@ def _expected_name(artifact: dict[str, Any]) -> str:
 
 
 def _compare_assets(
-    expected: list[dict[str, Any]], observed: list[dict[str, Any]]
+    expected: list[dict[str, Any]],
+    observed: list[dict[str, Any]],
+    *,
+    pinned_only: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
     expected_by_name = {_expected_name(art): art for art in expected}
     observed_by_name = {asset["name"]: asset for asset in observed}
-    added = sorted(set(observed_by_name) - set(expected_by_name))
+    added = (
+        []
+        if pinned_only
+        else sorted(set(observed_by_name) - set(expected_by_name))
+    )
     removed = sorted(set(expected_by_name) - set(observed_by_name))
     mutated: list[str] = []
     for name in sorted(set(expected_by_name) & set(observed_by_name)):
@@ -671,14 +883,7 @@ def _get_debian_latest(
     return max(candidates, key=lambda name: (candidates[name], name))
 
 
-def _watch_entry(
-    entry: dict[str, Any],
-    fetcher: FetchFn,
-    base: str,
-    headers: dict[str, str],
-    *,
-    debian_base: str = DEFAULT_DEBIAN_API_URL,
-) -> dict[str, Any]:
+def _entry_result_base(entry: dict[str, Any]) -> dict[str, Any]:
     locked_ref = entry.get("ref")
     locked_commit = entry.get("commit")
     artifact_source = entry.get("artifact_source", "upstream")
@@ -705,11 +910,13 @@ def _watch_entry(
         }
         for input_item in sorted(entry.get("inputs", []), key=lambda item: item["id"])
     ]
-    result: dict[str, Any] = {
+    return {
         "id": entry["id"],
+        "status": "ok",
         "locked_ref": locked_ref,
         "locked_commit": locked_commit,
         "artifact_source": artifact_source,
+        "asset_watch": entry.get("asset_watch", "all"),
         "observed_ref": None,
         "observed_commit": None,
         "changed": False,
@@ -720,23 +927,64 @@ def _watch_entry(
         "needs_pin_inputs": pending_inputs,
         "inputs": locked_inputs,
     }
+
+
+def _watch_entry(
+    entry: dict[str, Any],
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    *,
+    debian_base: str = DEFAULT_DEBIAN_API_URL,
+) -> dict[str, Any]:
+    result = _entry_result_base(entry)
     if entry.get("needs_pin", False):
+        result["status"] = "skipped"
         result["skipped"] = "needs_pin"
         return result
 
+    locked_ref = entry.get("ref")
+    locked_commit = entry.get("commit")
+    artifact_source = entry.get("artifact_source", "upstream")
     observed_commit: Optional[str] = None
     watched = entry["watched"]
     if watched == "debian":
         observed_ref = _get_debian_latest(fetcher, debian_base, headers, entry["repo"])
         changed = observed_ref != locked_ref
     elif watched == "tags":
+        pattern = _compile_tag_pattern(entry)
         observed_ref, observed_commit = _get_latest_tag(
-            fetcher, base, headers, entry["repo"]
+            fetcher, base, headers, entry["repo"], pattern
         )
+        locked_ref_commit: Optional[str] = None
+        locked_tag_missing = False
+        if locked_ref:
+            try:
+                locked_ref_commit = _get_tag_commit(
+                    fetcher, base, headers, entry["repo"], str(locked_ref)
+                )
+            except UpstreamNotFoundError:
+                locked_tag_missing = True
+        result["locked_ref_commit"] = locked_ref_commit
+        if locked_tag_missing:
+            result["locked_tag_missing"] = True
         ref_changed = observed_ref != locked_ref
         commit_changed = bool(
-            locked_commit and observed_commit and locked_commit != observed_commit
+            locked_tag_missing
+            or (
+                locked_commit
+                and locked_ref_commit
+                and locked_commit != locked_ref_commit
+            )
         )
+        if (
+            not ref_changed
+            and locked_ref_commit
+            and observed_commit
+            and observed_commit != locked_ref_commit
+        ):
+            # The tag list and the tag ref disagree; fail closed.
+            commit_changed = True
         changed = ref_changed or commit_changed
     else:
         track_latest = entry.get("track_latest", True)
@@ -754,9 +1002,27 @@ def _watch_entry(
                 if not artifact.get("needs_pin", False)
             ]
             if expected:
-                added, removed, mutated = _compare_assets(expected, observed_assets)
+                added, removed, mutated = _compare_assets(
+                    expected,
+                    observed_assets,
+                    pinned_only=entry.get("asset_watch", "all") == "pinned-only",
+                )
         ref_changed = observed_ref != locked_ref
-        changed = ref_changed or bool(added or removed or mutated)
+        commit_changed = False
+        if locked_commit:
+            try:
+                locked_ref_commit = _get_tag_commit(
+                    fetcher, base, headers, entry["repo"], str(locked_ref)
+                )
+            except UpstreamNotFoundError:
+                result["locked_tag_missing"] = True
+                commit_changed = True
+            else:
+                result["locked_ref_commit"] = locked_ref_commit
+                if not track_latest and observed_ref == locked_ref:
+                    observed_commit = locked_ref_commit
+                commit_changed = locked_ref_commit != locked_commit
+        changed = ref_changed or commit_changed or bool(added or removed or mutated)
         result["assets_added"] = added
         result["assets_removed"] = removed
         result["assets_changed"] = mutated
@@ -766,11 +1032,26 @@ def _watch_entry(
     result["changed"] = changed
     return result
 
+
 def _validate_api_url(api_url: str) -> str:
     base = api_url.rstrip("/")
     if not _is_https_url(base):
         raise UpstreamError(f"GitHub API URL must be https: {api_url!r}")
     return base
+
+
+def _select_entries(
+    lock: dict[str, Any], entry_ids: Optional[list[str]]
+) -> list[dict[str, Any]]:
+    entries = sorted(lock["entries"], key=lambda entry: entry["id"])
+    if not entry_ids:
+        return entries
+    wanted = set(entry_ids)
+    known = {entry["id"] for entry in entries}
+    unknown = sorted(wanted - known)
+    if unknown:
+        raise LockError(f"unknown entry id: {unknown[0]}")
+    return [entry for entry in entries if entry["id"] in wanted]
 
 
 def watch_lock(
@@ -780,8 +1061,13 @@ def watch_lock(
     debian_api_url: str = DEFAULT_DEBIAN_API_URL,
     token: str = "",
     fetcher: Optional[FetchFn] = None,
+    entry_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Compare the lock with upstream GitHub/Debian state (read-only)."""
+    """Compare the lock with upstream GitHub/Debian state (read-only).
+
+    Each entry is isolated: an upstream API/parse failure is recorded on that
+    entry (``status: "error"``) and does not hide results for other entries.
+    """
     errors = validate_lock(lock)
     if errors:
         raise LockError(f"invalid lock: {errors[0]}")
@@ -789,14 +1075,31 @@ def watch_lock(
     debian_base = _validate_api_url(debian_api_url)
     headers = _exchange_headers(token)
     fetch = fetcher if fetcher is not None else _fetch_json
-    entries = sorted(lock["entries"], key=lambda entry: entry["id"])
-    results = [
-        _watch_entry(entry, fetch, base, headers, debian_base=debian_base)
-        for entry in entries
-    ]
+    entries = _select_entries(lock, entry_ids)
+    results: list[dict[str, Any]] = []
+    for entry in entries:
+        try:
+            result = _watch_entry(
+                entry, fetch, base, headers, debian_base=debian_base
+            )
+        except UpstreamError as exc:
+            result = _entry_result_base(entry)
+            result["status"] = "error"
+            result["error"] = str(exc)
+        except Exception as exc:  # pragma: no cover - defensive isolation
+            result = _entry_result_base(entry)
+            result["status"] = "error"
+            result["error"] = f"unexpected error: {exc}"
+        results.append(result)
+    error_entries = sorted(
+        result["id"] for result in results if result.get("status") == "error"
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "changed": any(result["changed"] for result in results),
+        "errors": len(error_entries),
+        "error_entries": error_entries,
+        "pending_pin": pending_pin_report({"entries": entries}),
         "entries": results,
     }
 
@@ -806,41 +1109,138 @@ def render_watch_json(report: dict[str, Any]) -> str:
     return json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
+def _clean_text(value: str) -> str:
+    return "".join(
+        ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in value
+    )
+
+
+def _truncate_text(value: str, limit: int = SUMMARY_MAX_VALUE_LENGTH) -> str:
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "...(truncated)"
+
+
+def _value_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _md_code(raw: str) -> str:
+    """Render untrusted text as a Markdown inline code span (neutralizes HTML,
+    mentions and fences) with a delimiter longer than any backtick run."""
+    text = _clean_text(raw)
+    max_run = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > max_run:
+                max_run = run
+        else:
+            run = 0
+    fence = "`" * (max_run + 1)
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
+
+
+def _md_value(value: Any) -> str:
+    return _md_code(_truncate_text(_value_text(value)))
+
+
+def _md_list(values: list[Any]) -> str:
+    if not values:
+        return "[]"
+    shown = values[:SUMMARY_MAX_LIST_ITEMS]
+    payload = json.dumps(
+        [_truncate_text(_value_text(value)) for value in shown],
+        ensure_ascii=False,
+    )
+    extra = len(values) - len(shown)
+    if extra:
+        payload += f" (+{extra} more; see JSON artifact)"
+    return _md_code(payload)
+
+
 def render_summary_md(report: dict[str, Any]) -> str:
-    """Render a deterministic Markdown summary of a watch report."""
+    """Render a deterministic, bounded, Markdown-safe watch report summary."""
+    pending = report.get("pending_pin", {})
+    error_entries = report.get("error_entries", [])
     lines = [
         "# Plugin upstream watch",
         "",
         f"- Changed: {'yes' if report['changed'] else 'no'}",
-        "",
-        "## Entries",
+        f"- Errors: {report.get('errors', len(error_entries))}",
+        f"- Pending pins: {pending.get('total', 0)}",
         "",
     ]
-    for entry in report["entries"]:
+    error_rows = [
+        entry
+        for entry in report.get("entries", [])
+        if entry.get("status") == "error"
+    ]
+    if error_rows:
+        lines.extend(["## Errors", ""])
+        for entry in error_rows:
+            lines.append(
+                f"- {_md_value(entry['id'])}: "
+                f"{_md_value(entry.get('error', 'unknown error'))}"
+            )
+        lines.append("")
+    if pending.get("total"):
+        lines.extend(["## Pending pins", ""])
+        for key, label in (
+            ("pending_entries", "pending_entries"),
+            ("pending_artifacts", "pending_artifacts"),
+            ("pending_inputs", "pending_inputs"),
+        ):
+            items = pending.get(key, [])
+            if items:
+                lines.append(f"- {label}: {_md_list(items)}")
+        lines.append("")
+    lines.extend(["## Entries", ""])
+    for entry in report.get("entries", []):
         lines.append(f"### {entry['id']}")
         lines.append("")
-        lines.append(f"- locked_ref: {json.dumps(entry['locked_ref'])}")
-        lines.append(f"- observed_ref: {json.dumps(entry['observed_ref'])}")
+        lines.append(f"- status: {_md_value(entry.get('status', 'ok'))}")
+        lines.append(f"- locked_ref: {_md_value(entry['locked_ref'])}")
+        lines.append(f"- observed_ref: {_md_value(entry['observed_ref'])}")
         if entry.get("locked_commit") is not None:
-            lines.append(f"- locked_commit: {json.dumps(entry['locked_commit'])}")
+            lines.append(f"- locked_commit: {_md_value(entry['locked_commit'])}")
         if entry.get("observed_commit") is not None:
-            lines.append(f"- observed_commit: {json.dumps(entry['observed_commit'])}")
+            lines.append(f"- observed_commit: {_md_value(entry['observed_commit'])}")
+        if entry.get("locked_ref_commit") is not None:
+            lines.append(
+                f"- locked_ref_commit: {_md_value(entry['locked_ref_commit'])}"
+            )
+        if entry.get("locked_tag_missing"):
+            lines.append("- locked_tag_missing: yes")
         if "skipped" in entry:
-            lines.append(f"- skipped: {entry['skipped']}")
+            lines.append(f"- skipped: {_md_value(entry['skipped'])}")
+        if entry.get("error"):
+            lines.append(f"- error: {_md_value(entry['error'])}")
         lines.append(f"- changed: {'yes' if entry['changed'] else 'no'}")
-        lines.append(f"- assets_added: {json.dumps(entry['assets_added'])}")
-        lines.append(f"- assets_removed: {json.dumps(entry['assets_removed'])}")
-        lines.append(f"- assets_changed: {json.dumps(entry['assets_changed'])}")
+        if entry.get("asset_watch", "all") != "all":
+            lines.append(f"- asset_watch: {_md_value(entry['asset_watch'])}")
+        lines.append(f"- assets_added: {_md_list(entry['assets_added'])}")
+        lines.append(f"- assets_removed: {_md_list(entry['assets_removed'])}")
+        lines.append(f"- assets_changed: {_md_list(entry['assets_changed'])}")
         lines.append(
-            f"- needs_pin_artifacts: {json.dumps(entry['needs_pin_artifacts'])}"
+            f"- needs_pin_artifacts: {_md_list(entry['needs_pin_artifacts'])}"
         )
         lines.append(
-            f"- needs_pin_inputs: {json.dumps(entry['needs_pin_inputs'])}"
+            f"- needs_pin_inputs: {_md_list(entry['needs_pin_inputs'])}"
         )
         if entry.get("inputs"):
             lines.append(f"- inputs: {len(entry['inputs'])}")
         lines.append("")
-    return "\n".join(lines).rstrip("\n") + "\n"
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    if len(text) > SUMMARY_MAX_LENGTH:
+        marker = "\n... (summary truncated; see JSON artifact)\n"
+        text = text[: SUMMARY_MAX_LENGTH - len(marker)] + marker
+    return text
 
 
 def pending_pin_report(lock: dict[str, Any]) -> dict[str, Any]:
@@ -898,6 +1298,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _write_text(path: Path, text: str) -> None:
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     except OSError as exc:
         raise UpstreamError(f"cannot write {path}: {exc}") from None
@@ -924,6 +1325,7 @@ def _cmd_watch(args: argparse.Namespace, fetcher: Optional[FetchFn]) -> int:
             debian_api_url=args.debian_api_url,
             token=token,
             fetcher=fetcher,
+            entry_ids=args.entry,
         )
         _write_text(Path(args.out), render_watch_json(report))
         if args.summary_md:
@@ -931,13 +1333,11 @@ def _cmd_watch(args: argparse.Namespace, fetcher: Optional[FetchFn]) -> int:
     except (LockError, UpstreamError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    pending = sum(
-        len(entry.get("needs_pin_artifacts", [])) for entry in report["entries"]
-    )
     print(
         f"ok: {len(report['entries'])} entries, "
         f"changed={'yes' if report['changed'] else 'no'}, "
-        f"pending_artifacts={pending}"
+        f"errors={report['errors']}, "
+        f"pending_pin={report['pending_pin']['total']}"
     )
     return 0
 
@@ -959,11 +1359,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     watch_parser = subparsers.add_parser(
-        "watch", help="query GitHub read-only and emit a deterministic diff"
+        "watch",
+        help=(
+            "query GitHub read-only and emit a deterministic diff "
+            "(per-entry errors are recorded, not fatal)"
+        ),
     )
     watch_parser.add_argument("--lock", required=True, help="path to lock JSON")
     watch_parser.add_argument("--out", required=True, help="output JSON path")
     watch_parser.add_argument("--summary-md", help="optional Markdown summary path")
+    watch_parser.add_argument(
+        "--entry",
+        action="append",
+        help="optional lock entry id to watch (repeatable; default: all entries)",
+    )
     watch_parser.add_argument(
         "--github-api-url",
         default=DEFAULT_GITHUB_API_URL,

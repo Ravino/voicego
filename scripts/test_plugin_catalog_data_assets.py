@@ -783,10 +783,10 @@ class EspeakMetadataTest(unittest.TestCase):
         self.assertEqual(template["kind"], "data")
         self.assertEqual(template["install_path"], "espeak-data")
         self.assertEqual(template["build_recipe"], "espeak-classic-data-build-v1")
-        self.assertEqual(template["source_revision"], "1.48.04+dfsg-9")
+        self.assertEqual(template["source_revision"], "1.48.15+dfsg-4")
         self.assertEqual(
             template["source_url"],
-            "https://snapshot.debian.org/package/espeak/1.48.04+dfsg-9/",
+            "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/",
         )
         self.assertEqual(template["license"], "GPL-3.0-or-later")
         self.assertEqual(template["license_class"], "free")
@@ -811,7 +811,7 @@ class EspeakMetadataTest(unittest.TestCase):
                     "variant": "data",
                     "os": "any",
                     "arch": "any",
-                    "url": "https://mirror.example.invalid/catalog/espeak-data-1.0.0.tar.gz",
+                    "url": "https://mirror.example.invalid/catalog/espeak-data-1.0.1.tar.gz",
                     "sha256": "d" * 64,
                     "size": 4096,
                     "format": "tar.gz",
@@ -826,7 +826,7 @@ class EspeakMetadataTest(unittest.TestCase):
         common.validate_catalog(catalog)
         self.assertEqual(
             catalog["plugins"]["espeak"]["assets"][0]["artifacts"][0]["url"],
-            "https://example.com/plugin-catalog/espeak-data-1.0.0.tar.gz",
+            "https://example.com/plugin-catalog/espeak-data-1.0.1.tar.gz",
         )
         # Check catalog-level graph/unknown validation still catches bad data.
         broken = copy.deepcopy(catalog)
@@ -1368,19 +1368,19 @@ class CatalogAndStagingTest(unittest.TestCase):
                 {
                     "espeak-1.0.0-linux-amd64.tar.gz",
                     "espeak-1.0.0-linux-amd64.tar.gz.sha256",
-                    "espeak-data-1.0.0.tar.gz",
-                    "espeak-data-1.0.0.tar.gz.sha256",
+                    "espeak-data-1.0.1.tar.gz",
+                    "espeak-data-1.0.1.tar.gz.sha256",
                 },
             )
-            dest = out_dir / "espeak-data-1.0.0.tar.gz"
+            dest = out_dir / "espeak-data-1.0.1.tar.gz"
             self.assertEqual(dest.read_bytes(), expected["espeak-data"]["staged_path"].read_bytes())
             self.assertEqual(
-                (out_dir / "espeak-data-1.0.0.tar.gz.sha256").read_text(encoding="ascii"),
-                f"{expected['espeak-data']['sha256']}  espeak-data-1.0.0.tar.gz\n",
+                (out_dir / "espeak-data-1.0.1.tar.gz.sha256").read_text(encoding="ascii"),
+                f"{expected['espeak-data']['sha256']}  espeak-data-1.0.1.tar.gz\n",
             )
             # Second run with --force keeps identical immutable data files.
             data_stat = dest.stat()
-            sidecar = out_dir / "espeak-data-1.0.0.tar.gz.sha256"
+            sidecar = out_dir / "espeak-data-1.0.1.tar.gz.sha256"
             sidecar_stat = sidecar.stat()
             builder.write_outputs(
                 out_dir=out_dir,
@@ -1404,7 +1404,7 @@ class CatalogAndStagingTest(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), b"different")
             # Existing sidecar mismatch is refused too.
             dest.write_bytes(expected["espeak-data"]["staged_path"].read_bytes())
-            sidecar.write_text("deadbeef  espeak-data-1.0.0.tar.gz\n", encoding="ascii")
+            sidecar.write_text("deadbeef  espeak-data-1.0.1.tar.gz\n", encoding="ascii")
             with self.assertRaises(common.CatalogError):
                 builder.write_outputs(
                     out_dir=out_dir,
