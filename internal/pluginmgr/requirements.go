@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"voicego/internal/configedit"
 )
 
 // RequirementStatus describes one runtime requirement check result.
@@ -148,7 +150,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 		}
 		if req.ConfigKey != "" {
 			if raw, ok := lookupConfigValue(cfg, req.ConfigKey); ok {
-				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				if s, ok := raw.(string); ok && !configedit.SeedValueReplaceable(s) {
 					expanded := filepath.Clean(expandUserPath(s, getenv))
 					if expanded != filepath.Clean(root) {
 						return st, validationf("binding conflict for runtime key %q: config value %q does not match catalog provider root %q", req.ConfigKey, s, root)
@@ -194,7 +196,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 						ok = false
 					}
 				}
-				if !ok && fi.Mode().IsRegular() && req.Kind != "model_dir" {
+				if !ok && fi.Mode().IsRegular() && req.Kind == "library" {
 					ok = true
 				}
 				if ok {
@@ -216,7 +218,7 @@ func checkRequirement(req Requirement, stagedDir string, cfg map[string]any, get
 		explicitPath := false
 		if req.ConfigKey != "" {
 			if raw, ok := lookupConfigValue(cfg, req.ConfigKey); ok {
-				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				if s, ok := raw.(string); ok && !configedit.SeedValueReplaceable(s) {
 					explicitPath = true
 				}
 			}
@@ -286,7 +288,7 @@ func sortedPackageHints(m map[string]string) []string {
 func requirementConfigPath(req Requirement, cfg map[string]any, getenv func(string) string) string {
 	if req.ConfigKey != "" {
 		if v, ok := lookupConfigValue(cfg, req.ConfigKey); ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			if s, ok := v.(string); ok && !configedit.SeedValueReplaceable(s) {
 				return expandUserPath(s, getenv)
 			}
 		}

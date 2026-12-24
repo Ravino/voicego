@@ -15,8 +15,10 @@ pinned upstream URLs.  It never invents or preserves placeholder values:
 * Native sources: pins the RHVoice source archive plus the CMake submodules it
   requires (CCache and sanitizers), and adds an ``espeak-native-source`` entry
   with the Debian orig + debian source inputs.
-* espeak-ng future data: pins the real GitHub release tag/commit and source
-  archive so ``validate --require-pinned`` is green (never a silent skip).
+* espeak-ng data: pins the real GitHub release tag/commit and source archive,
+  builds the native stage twice, and pins the resulting data asset.
+* newfon data: resolves the pinned newfon/Newfon_core/rulex/lmdb source tree,
+  builds the rulex payload twice and pins the resulting data asset.
 
 Examples::
 
@@ -129,6 +131,14 @@ ESPEAK_REPO = "debian/espeak"
 ESPEAK_NG_REPO_URL = "https://github.com/espeak-ng/espeak-ng.git"
 ESPEAK_NG_TAG = "1.52.0"
 ESPEAK_NG_SOURCE_URL = "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0"
+ESPEAK_NG_NATIVE_BUILDER = SCRIPT_DIR / "build_espeak_ng_native.sh"
+ESPEAK_NG_DATA_BUILDER = SCRIPT_DIR / "build_espeak_ng_data_asset.py"
+
+NEWFON_DATA_BUILDER = SCRIPT_DIR / "build_newfon_data_asset.py"
+NEWFON_PAYLOAD_HELPER = (
+    REPO_ROOT / "contrib" / "build" / "smoke" / "build_newfon_data_payload.py"
+)
+NEWFON_DATA_VERSION = "0.5.0"
 
 USER_AGENT = "voicego-pin-plugin-inputs"
 HTTP_TIMEOUT = 180.0
@@ -556,12 +566,7 @@ def _stage(
     return tree
 
 
-def _run_builder(
-    script: Path,
-    args: list[str],
-    what: str,
-) -> dict[str, Any]:
-    cmd = [sys.executable, "-I", str(script), *args]
+def _run_command(cmd: list[str], what: str) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             cmd,
@@ -578,6 +583,14 @@ def _run_builder(
         tail = detail[-1] if detail else f"exit {proc.returncode}"
         _fail(f"{what}: builder failed: {tail}")
     return {"stdout": proc.stdout, "stderr": proc.stderr}
+
+
+def _run_builder(
+    script: Path,
+    args: list[str],
+    what: str,
+) -> dict[str, Any]:
+    return _run_command([sys.executable, "-I", str(script), *args], what)
 
 
 def _read_json(path: Path, what: str) -> dict[str, Any]:
@@ -631,6 +644,7 @@ def _double_build(
     root: Path,
     what: str,
     args: list[str],
+    asset_version: str = ASSET_VERSION,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     _fresh_dir(root, work_dir, f"{what} build root")
     manifests: list[dict[str, Any]] = []
@@ -650,7 +664,7 @@ def _double_build(
                 "--manifest-out",
                 str(manifest_path),
                 "--asset-version",
-                ASSET_VERSION,
+                asset_version,
                 *args,
             ],
             f"{what} {run}",
@@ -658,6 +672,14 @@ def _double_build(
         manifest = _read_json(manifest_path, f"{what} {run}")
         manifests.append(manifest)
         out_dirs.append(out_dir)
+    return _verify_double_build(manifests, out_dirs, what)
+
+
+def _verify_double_build(
+    manifests: list[dict[str, Any]],
+    out_dirs: list[Path],
+    what: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     first, second = manifests
     if first != second:
         _fail(f"{what}: double build produced different manifests")
@@ -676,6 +698,162 @@ def _double_build(
         if rpi.sha256_file(p1) != rpi.sha256_file(p2):
             _fail(f"{what}: archive {archive} differs between double builds")
     return first, artifacts
+
+
+def _double_build_espeak_ng_data(
+    *,
+    native_builder: Path,
+    data_builder: Path,
+    input_path: Path,
+    work_dir: Path,
+    root: Path,
+    what: str,
+    source_url: str,
+    source_revision: str,
+    asset_version: str = ASSET_VERSION,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    _fresh_dir(root, work_dir, f"{what} build root")
+    manifests: list[dict[str, Any]] = []
+    out_dirs: list[Path] = []
+    for run in ("run1", "run2"):
+        run_root = _fresh_dir(root / run, work_dir, f"{what} {run} root")
+        stage_dir = run_root / "native-stage"
+        native_work = run_root / "native-work"
+        _run_command(
+            [
+                "bash",
+                str(native_builder),
+                "--source",
+                str(input_path),
+                "--stage",
+                str(stage_dir),
+                "--work-dir",
+                str(native_work),
+                "--source-date-epoch",
+                "0",
+                "--jobs",
+                "4",
+                "--force",
+            ],
+            f"{what} {run} native",
+        )
+        data_dir = stage_dir / "share" / "espeak-ng-data"
+        if _is_symlink(data_dir) or not data_dir.is_dir():
+            _fail(f"{what} {run}: missing native espeak-ng-data directory {data_dir}")
+        out_dir = _fresh_dir(run_root / "data-out", work_dir, f"{what} {run} output")
+        manifest_path = run_root / f"{what}-{run}-manifest.json"
+        if manifest_path.exists() or _is_symlink(manifest_path):
+            _fail(f"{what}: stale manifest {manifest_path}")
+        _run_builder(
+            data_builder,
+            [
+                "--input",
+                str(data_dir),
+                "--out-dir",
+                str(out_dir),
+                "--manifest-out",
+                str(manifest_path),
+                "--asset-version",
+                asset_version,
+                "--source-url",
+                source_url,
+                "--source-revision",
+                source_revision,
+            ],
+            f"{what} {run}",
+        )
+        manifests.append(_read_json(manifest_path, f"{what} {run}"))
+        out_dirs.append(out_dir)
+    return _verify_double_build(manifests, out_dirs, what)
+
+
+def _double_build_newfon_data(
+    *,
+    helper: Path,
+    data_builder: Path,
+    input_path: Path,
+    work_dir: Path,
+    root: Path,
+    what: str,
+    source_url: str,
+    source_revision: str,
+    asset_version: str,
+    locale: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    _fresh_dir(root, work_dir, f"{what} build root")
+    manifests: list[dict[str, Any]] = []
+    out_dirs: list[Path] = []
+    for run in ("run1", "run2"):
+        run_root = _fresh_dir(root / run, work_dir, f"{what} {run} root")
+        payload_dir = run_root / "payload"
+        payload_work = run_root / "payload-work"
+        _run_builder(
+            helper,
+            [
+                "--input",
+                str(input_path),
+                "--out-dir",
+                str(payload_dir),
+                "--work-dir",
+                str(payload_work),
+                "--locale",
+                locale,
+            ],
+            f"{what} {run} payload",
+        )
+        out_dir = _fresh_dir(run_root / "data-out", work_dir, f"{what} {run} output")
+        manifest_path = run_root / f"{what}-{run}-manifest.json"
+        if manifest_path.exists() or _is_symlink(manifest_path):
+            _fail(f"{what}: stale manifest {manifest_path}")
+        _run_builder(
+            data_builder,
+            [
+                "--input",
+                str(payload_dir),
+                "--out-dir",
+                str(out_dir),
+                "--manifest-out",
+                str(manifest_path),
+                "--asset-version",
+                asset_version,
+                "--source-url",
+                source_url,
+                "--source-revision",
+                source_revision,
+            ],
+            f"{what} {run}",
+        )
+        manifests.append(_read_json(manifest_path, f"{what} {run}"))
+        out_dirs.append(out_dir)
+    return _verify_double_build(manifests, out_dirs, what)
+
+
+def _descriptors_from_lock_entry(
+    entry: dict[str, Any], what: str
+) -> list[dict[str, Any]]:
+    raw_inputs = entry.get("inputs")
+    if not isinstance(raw_inputs, list) or not raw_inputs:
+        _fail(f"{what}: lock entry has no inputs")
+    descriptors: list[dict[str, Any]] = []
+    for item in raw_inputs:
+        if not isinstance(item, dict):
+            _fail(f"{what}: invalid input in lock entry")
+        fields = {}
+        for key in ("id", "repo", "commit", "target", "url"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value:
+                _fail(f"{what}: input is missing {key}")
+            fields[key] = value
+        descriptors.append(
+            _input_descriptor(
+                input_id=fields["id"],
+                repo=fields["repo"],
+                commit=fields["commit"],
+                target=fields["target"],
+                url=fields["url"],
+            )
+        )
+    return descriptors
 
 
 def _espeak_compiled_data_ok(espeak_data: Path) -> bool:
@@ -749,6 +927,7 @@ def pin_all(
     work_dir: Path = DEFAULT_WORK_DIR,
     download_fn: Optional[Callable[[str, Path], None]] = None,
     no_network: bool = False,
+    newfon_locale: str = "auto",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Acquire/stage/build all inputs and return a new validated lock + summary."""
     lock_copy = json.loads(json.dumps(lock))
@@ -757,9 +936,13 @@ def pin_all(
 
     rhvoice_data_dir = work_dir / "rhvoice-data"
     espeak_data_dir = work_dir / "espeak-data"
+    espeak_ng_data_dir = work_dir / "espeak-ng-data"
+    newfon_data_dir = work_dir / "newfon-data"
     native_dir = work_dir / "native"
     _ensure_real_dir(rhvoice_data_dir, "rhvoice data work dir")
     _ensure_real_dir(espeak_data_dir, "espeak data work dir")
+    _ensure_real_dir(espeak_ng_data_dir, "espeak-ng data work dir")
+    _ensure_real_dir(newfon_data_dir, "newfon data work dir")
     _ensure_real_dir(native_dir, "native source work dir")
 
     summary: dict[str, Any] = {"inputs": {}, "outputs": {}}
@@ -1035,8 +1218,10 @@ def pin_all(
         _fail(f"espeak native staging: {exc}")
     summary["inputs"]["espeak-native-source"] = [item["id"] for item in espeak_native_inputs]
 
-    # ---- Future espeak-ng source pin ----
+    # ---- espeak-ng source and data asset ----
     espeak_ng_entry = _find_entry(lock_copy, "espeak-ng-data")
+    if espeak_ng_entry is None:
+        _fail("lock is missing entry 'espeak-ng-data'")
     espeak_ng_commit = _ls_remote_tag_commit(ESPEAK_NG_REPO_URL, ESPEAK_NG_TAG)
     espeak_ng_descriptor = _input_descriptor(
         input_id="espeak-ng-source",
@@ -1054,6 +1239,82 @@ def pin_all(
     )
     espeak_ng_inputs = _inputs_sorted([espeak_ng_pair[0]])
     summary["inputs"]["espeak-ng-data"] = [item["id"] for item in espeak_ng_inputs]
+    espeak_ng_tree = _stage(
+        [espeak_ng_pair],
+        espeak_ng_data_dir / "staged",
+        work_dir,
+        "espeak-ng data staging",
+    )
+    try:
+        rpi.validate_staged_tree("espeak-ng", "data", espeak_ng_tree)
+    except rpi.ResolveError as exc:
+        _fail(f"espeak-ng data staging: {exc}")
+    espeak_ng_manifest, espeak_ng_artifacts = _double_build_espeak_ng_data(
+        native_builder=ESPEAK_NG_NATIVE_BUILDER,
+        data_builder=ESPEAK_NG_DATA_BUILDER,
+        input_path=espeak_ng_tree,
+        work_dir=work_dir,
+        root=espeak_ng_data_dir / "build",
+        what="espeak-ng-data",
+        source_url=ESPEAK_NG_SOURCE_URL,
+        source_revision=espeak_ng_commit,
+    )
+    summary["outputs"]["espeak-ng-data"] = {
+        item["id"]: {"archive": item["archive"], "sha256": item["sha256"], "size": item["size"]}
+        for item in espeak_ng_artifacts
+    }
+
+    # ---- newfon source inputs and data asset ----
+    newfon_data_entry = _find_entry(lock_copy, "newfon-rulex-data")
+    if newfon_data_entry is None:
+        _fail("lock is missing entry 'newfon-rulex-data'")
+    newfon_descriptors = _descriptors_from_lock_entry(
+        newfon_data_entry, "newfon-rulex-data"
+    )
+    newfon_pairs = [
+        acquire_input(
+            descriptor,
+            entry=newfon_data_entry,
+            cache_dir=cache_dir,
+            download_fn=download_fn,
+            no_network=no_network,
+        )
+        for descriptor in newfon_descriptors
+    ]
+    newfon_inputs = _inputs_sorted([pair[0] for pair in newfon_pairs])
+    summary["inputs"]["newfon-rulex-data"] = [item["id"] for item in newfon_inputs]
+    newfon_tree = _stage(
+        newfon_pairs,
+        newfon_data_dir / "staged",
+        work_dir,
+        "newfon data staging",
+    )
+    try:
+        rpi.validate_staged_tree("newfon", "data", newfon_tree)
+    except rpi.ResolveError as exc:
+        _fail(f"newfon data staging: {exc}")
+    newfon_commit = newfon_data_entry.get("commit")
+    newfon_source_url = newfon_data_entry.get("source_url")
+    if not isinstance(newfon_commit, str) or not pu.COMMIT_RE.match(newfon_commit):
+        _fail("newfon-rulex-data: lock entry has invalid commit")
+    if not isinstance(newfon_source_url, str) or not newfon_source_url:
+        _fail("newfon-rulex-data: lock entry has invalid source_url")
+    newfon_manifest, newfon_artifacts = _double_build_newfon_data(
+        helper=NEWFON_PAYLOAD_HELPER,
+        data_builder=NEWFON_DATA_BUILDER,
+        input_path=newfon_tree,
+        work_dir=work_dir,
+        root=newfon_data_dir / "build",
+        what="newfon-rulex-data",
+        source_url=newfon_source_url,
+        source_revision=newfon_commit,
+        asset_version=NEWFON_DATA_VERSION,
+        locale=newfon_locale,
+    )
+    summary["outputs"]["newfon-rulex-data"] = {
+        item["id"]: {"archive": item["archive"], "sha256": item["sha256"], "size": item["size"]}
+        for item in newfon_artifacts
+    }
 
     # ---- Update lock entries with real pins ----
     if rhvoice_data_entry is None:
@@ -1121,20 +1382,33 @@ def pin_all(
     new_espeak_native["source_url"] = ESPEAK_SNAPSHOT_URL
     _replace_entry(lock_copy, new_espeak_native)
 
-    if espeak_ng_entry is None:
-        _fail("lock is missing entry 'espeak-ng-data'")
     new_espeak_ng = dict(espeak_ng_entry)
     new_espeak_ng["inputs"] = espeak_ng_inputs
     new_espeak_ng["ref"] = ESPEAK_NG_TAG
     new_espeak_ng["commit"] = espeak_ng_commit
     new_espeak_ng["source_url"] = ESPEAK_NG_SOURCE_URL
+    new_espeak_ng["artifact_source"] = "built"
+    new_espeak_ng["expected_artifacts"] = espeak_ng_artifacts
     new_espeak_ng.pop("needs_pin", None)
     new_espeak_ng["notes"] = (
-        "Future/core espeak-ng-data entry, separate from shipped classic espeak-data. "
-        "Pinned source tag/commit and archive input for future CI builds; no catalog "
-        "output is built or published yet."
+        "espeak-ng-data catalog data asset source (recipe espeak-ng-data-build-v1): "
+        "pinned espeak-ng 1.52.0 source; output pinned from two identical local builds "
+        "of the native espeak-ng data stage and scripts/build_espeak_ng_data_asset.py."
     )
     _replace_entry(lock_copy, new_espeak_ng)
+
+    new_newfon_data = dict(newfon_data_entry)
+    new_newfon_data["inputs"] = newfon_inputs
+    new_newfon_data["artifact_source"] = "built"
+    new_newfon_data["expected_artifacts"] = newfon_artifacts
+    new_newfon_data.pop("needs_pin", None)
+    new_newfon_data["notes"] = (
+        "newfon-rulex-data catalog data asset source (recipe newfon-rulex-data-build-v1): "
+        "pinned newfon V2026.10.26 source tree with Newfon_core, rulex and lmdb inputs. "
+        "Catalog asset id newfon-rulex-data, asset version 0.5.0; outputs pinned from two "
+        "identical local payload builds and scripts/build_newfon_data_asset.py."
+    )
+    _replace_entry(lock_copy, new_newfon_data)
 
     errors = pu.validate_lock(lock_copy)
     if errors:
@@ -1229,6 +1503,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional JSON acquisition summary path",
     )
+    parser.add_argument(
+        "--newfon-locale",
+        default="auto",
+        help=(
+            "newfon ru_RU.KOI8-R locale source: 'auto', 'none', or a reference "
+            "locale directory (default: auto; CI pins with Ubuntu 24.04 locales)"
+        ),
+    )
     return parser
 
 
@@ -1238,7 +1520,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         lock_path = Path(args.lock)
         lock = pu.load_lock(lock_path)
         work_dir = Path(args.work_dir)
-        new_lock, summary = pin_all(lock, work_dir=work_dir)
+        new_lock, summary = pin_all(
+            lock, work_dir=work_dir, newfon_locale=args.newfon_locale
+        )
         summary_path = (
             Path(args.summary_out)
             if args.summary_out

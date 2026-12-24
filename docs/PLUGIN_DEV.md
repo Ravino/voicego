@@ -403,7 +403,8 @@ For the complete operator and publisher reference see
   and rejects `config_schema` and `runtime.model_requirements`. Schema-2 asset
   kinds declare `class` (`data`/`library`), `display`, `binding`
   (`requirement`, `runtime_key`, `root`, `path_policy`), a `layout` validator
-  (`generic_tree`, `piper_vits`, `rhvoice_data`, `espeak_data`) with optional
+  (`generic_tree`, `piper_vits`, `rhvoice_data`, `espeak_data`,
+  `espeak_ng_data`) with optional
   path globs, optional data-only `install_options`, and optional one-time
   config `seeds`. Asset descriptors (ids, URLs, checksums, sizes, host
   requirements, licenses) live in the catalog, not the manifest; they must
@@ -413,12 +414,15 @@ For the complete operator and publisher reference see
   bounded at 1 MiB and 256 KiB, and contained metadata/template reads are
   capped at 1 MiB without following symlinks. The catalog builder
   (`scripts/build_plugin_catalog.py`) emits schema-2 manifests for `piper`,
-  `rhvoice` and classic `espeak` (with catalog data assets supplied by
-  `--data-manifest`) and a schema-1 manifest for `newfon`;
+  `rhvoice`, classic `espeak`, `espeak-ng` and `newfon` 0.5.0 (with catalog
+  data assets supplied by
+  `--data-manifest`; four manifests are required: `rhvoice`, `espeak`,
+  `espeak-ng`, `newfon`);
   `scripts/build_espeak_plugin_bundle.py` emits schema-2 classic espeak
   bundles. The legacy per-engine `build_bundle.py` and `install-linux.sh`
-  scripts for piper, RHVoice and classic espeak all use schema-2 `plugin.json`
-  (`newfon` remains schema-1). Their installers stage each engine into its own
+  scripts for piper, RHVoice, classic espeak and espeak-ng all use schema-2
+  `plugin.json`
+  (`newfon` remains schema-1 on the local source installer). Their installers stage each engine into its own
   private `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/<engine>/`
   directory with bundled libraries in `plugins/<engine>/lib/` and a relative
   flat activation symlink `plugins/voicego-engine-<engine> ->
@@ -432,12 +436,20 @@ For the complete operator and publisher reference see
   All are scratch-only and outside `make gate`.
 - **Requirements, host compatibility and licenses.**
   `runtime.requirements` entries (`id`, `kind` = `library`/`data_dir`/
-  `model_dir`, and `voice_data` in schema 2; `provided_by` =
+  `model_dir`, and `voice_data`/`data` in schema 2; `provided_by` =
   `system`/`bundled`/`user`, plus `catalog` in schema 2; optional `soname`,
   `bundled_path`, `system_packages`, `config_key`, `default`, `format`,
   `size_hint`, `license_url`, `hint_url`, `optional`) are preflighted at
   install without invoking package managers; missing required entries fail
-  with exit 4 and print hints. Catalog asset artifacts declare
+  with exit 4 and print hints. Path type checks: a regular file satisfies
+  only `library`, while `data_dir`, `model_dir`, `voice_data` and `data`
+  require directories. `provided_by: catalog` binding seeds replace absent,
+  blank or placeholder config values for `data`/`data_dir`/`voice_data`
+  requirement keys (empty string, `/path/to/...`, `path/to/...`, `<...>`);
+  a present `model_dir` key such as `models_path` keeps the template value
+  (`key_present`), and a binding root that still contains an unresolved `~`
+  is skipped (`path_unresolved`). Binding seeds never overwrite a genuine
+  existing value. Catalog asset artifacts declare
   `host_requirements` (`os`, `arch`, optional `libc`, `glibcxx_max`,
   `kernel_min`, `bundled_libs`); the host probe picks the oldest compatible
   artifact deterministically and fails closed. Asset licenses (`license`,
@@ -474,7 +486,8 @@ For the complete operator and publisher reference see
   dirs, together with transaction journals, backups and `mutation.lock`.
   Schema-2 assets install under their bound root (`requirement` root such as
   piper's `models_path`, or `engine_data` = `$XDG_DATA_HOME/voicego/engines/
-  <engine>/data` for RHVoice/espeak) at the catalog `install_path` with a
+  <engine>/data` for RHVoice/espeak/espeak-ng/newfon) at the catalog
+  `install_path` with a
   `.voicego-asset.json` marker and a per-engine asset ledger
   `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1, mode `0600`),
   which pins the chosen artifact's layout and is re-verified later; states
@@ -484,23 +497,28 @@ For the complete operator and publisher reference see
   in the engine TOML, `voicego ctl` and SSIP. `voicego plugin` refuses to run
   as root; `--file` legacy `manifest.json` bundles are not accepted. The
   standalone `voicego plugin model` commands are removed; plugin data assets
-  (piper models, RHVoice language/voice data, classic eSpeak data) are managed
+  (piper models, RHVoice language/voice data, classic eSpeak data, eSpeak NG
+  data, optional Newfon Rulex data) are managed
   by `voicego plugin asset list|install|update|remove|verify <engine>`.
 - **Managed drop-in and seeded config.** Install writes one enabled stanza to
   `$XDG_CONFIG_HOME/voicego/engines.d/<engine>.toml` and seeds
   `$XDG_CONFIG_HOME/voicego/engines/<engine>.toml` from
   `engine_defaults.config_template` only when absent (never overwrites
   existing config). A root `[[engines.engine]]` entry overrides the drop-in.
-  Schema-2 asset seeds are also one-time configedit events: they write only
-  keys declared by `runtime_config` and absent from the config, and never
-  overwrite user values. Asset remove/purge warns and requires `--force` when
+  Schema-2 asset and binding seeds are also one-time configedit events: they
+  write only keys declared by `runtime_config` when the key is absent, blank or
+  a placeholder (blank/placeholder binding replacement applies to
+  `data`/`data_dir`/`voice_data` requirement keys; a present `model_dir` key
+  such as `models_path` keeps its template value, and unresolved `~` binding
+  roots are skipped), and never overwrite genuine user values. Asset remove/purge warns and requires `--force` when
   a seeded value still references the removed tree or the asset is the last
   healthy catalog provider for a requirement; runtime config is never edited.
   Modified drop-ins/configs conflict with `update`/`remove`/`rollback` unless
   forced. `remove` keeps config by default; `--purge` removes plugin state and
   managed assets but keeps the runtime config (with a warning) for schema-2
-  plugins and any plugin with an asset ledger. Only legacy asset-less schema-1
-  plugins retain the old `--purge` deletion of an unchanged config (modified
+  plugins and any plugin with an asset ledger. Only legacy schema-1 plugins
+  (pre-2.8 catalog or the local `newfon` source installer) retain the old
+  `--purge` deletion of an unchanged config (modified
   legacy config needs `--force`); non-interactive purge requires
   `--yes`/`--force`. `rollback` swaps to the previous version after hash,
   schema and conformance checks.

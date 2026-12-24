@@ -266,7 +266,7 @@ func TestEngineMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.GetName() != "newfon" || info.GetPluginVersion() != "0.4.0" {
+	if info.GetName() != "newfon" || info.GetPluginVersion() != "0.5.0" {
 		t.Errorf("identity = %q %q", info.GetName(), info.GetPluginVersion())
 	}
 	if info.GetLibraryVersion() != "fake-newfon-library 1.2.3" {

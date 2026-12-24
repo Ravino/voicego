@@ -56,7 +56,7 @@ type nativeBackend struct {
 func newBackend(cfg config) backend {
 	b := &nativeBackend{cfg: cfg}
 	if cfg.UseRulex {
-		dict, err := openRulex(cfg.RulexDictionary)
+		dict, err := openRulex(cfg.rulexDictionaryPath())
 		if err != nil {
 			// Rulex is an optional pronunciation aid. Warn once and keep
 			// synthesizing with the fallback text instead of failing startup.

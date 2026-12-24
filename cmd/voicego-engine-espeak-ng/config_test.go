@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -129,10 +130,29 @@ func TestConfigMissingFile(t *testing.T) {
 	}
 }
 
-// TestExampleConfigParses guards that the shipped example config is valid.
+// TestExampleConfigParses guards that the shipped example config is valid and
+// leaves voice_data_path absent so catalog data installation can seed it.
 func TestExampleConfigParses(t *testing.T) {
-	if _, err := loadConfig("espeak-ng.example.toml"); err != nil {
+	parsed, err := loadConfig("espeak-ng.example.toml")
+	if err != nil {
 		t.Fatalf("example config does not parse: %v", err)
+	}
+	if parsed.voiceDataPath != "" {
+		t.Fatalf("example voice_data_path = %q, want unset", parsed.voiceDataPath)
+	}
+	data, err := os.ReadFile("espeak-ng.example.toml")
+	if err != nil {
+		t.Fatalf("read espeak-ng.example.toml: %v", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, _, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(key) == "voice_data_path" {
+			t.Fatal("espeak-ng.example.toml must omit active voice_data_path key so catalog seed applies")
+		}
 	}
 }
 

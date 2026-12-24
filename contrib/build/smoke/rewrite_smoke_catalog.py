@@ -31,12 +31,13 @@ INDEX_FILENAME = "plugin-index-v2.json"
 INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 MANIFEST_FILENAME = "plugin.json"
 MANIFEST_SIG_FILENAME = "plugin.json.sig"
-ENGINES = ("rhvoice", "piper", "newfon", "espeak")
+ENGINES = ("rhvoice", "piper", "newfon", "espeak-ng", "espeak")
+SUPPORTED_ARCHES = ("amd64", "arm64")
 DEFAULT_MODELS_PREFIX = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 )
 ENGINE_ASSET_RE = re.compile(
-    r"^(rhvoice|piper|newfon|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-amd64\.tar\.gz(?:\.sha256)?$"
+    r"^(rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
 )
 
 
@@ -144,7 +145,13 @@ def main() -> int:
     parser.add_argument("--key-id", required=True)
     parser.add_argument("--url-base", required=True)
     parser.add_argument("--models-prefix", default=DEFAULT_MODELS_PREFIX)
+    parser.add_argument("--arches", default="amd64")
     args = parser.parse_args()
+    requested_arches = [a.strip() for a in args.arches.split(",") if a.strip()]
+    if not requested_arches or any(a not in SUPPORTED_ARCHES for a in requested_arches):
+        fail(f"unsupported --arches {args.arches!r} (want {','.join(SUPPORTED_ARCHES)})")
+    if len(set(requested_arches)) != len(requested_arches):
+        fail(f"duplicate --arches value: {args.arches!r}")
 
     if not args.url_base.startswith("http://127.0.0.1:"):
         fail("smoke catalog URL base must be a loopback HTTP URL")
@@ -209,27 +216,36 @@ def main() -> int:
 
     out = args.out
     out.mkdir(mode=0o755, parents=False)
-    engines_found: dict[str, bool] = {engine: False for engine in ENGINES}
+    engines_found: dict[tuple[str, str], bool] = {
+        (engine, arch): False for engine in ENGINES for arch in requested_arches
+    }
+    seen_archives: set[tuple[str, str]] = set()
     for child in sorted(args.signed_dir.iterdir()):
         match = ENGINE_ASSET_RE.fullmatch(child.name)
         if not match:
             continue
         check_regular(child, "signed engine archive entry")
-        engine = match.group(1)
+        engine, arch = match.group(1), match.group(2)
+        if arch not in requested_arches:
+            fail(f"signed builder output has unexpected arch archive: {child.name}")
         destination = out / child.name
         shutil.copyfile(child, destination)
         destination.chmod(0o644)
         if child.name.endswith(".tar.gz"):
+            key = (engine, arch)
+            if key in seen_archives:
+                fail(f"signed builder output has duplicate {engine} archive for {arch}")
+            seen_archives.add(key)
             sidecar = args.signed_dir / (child.name + ".sha256")
             check_regular(sidecar, f"signed {engine} sidecar")
             digest = sha256_file(child)
             if sidecar.read_bytes() != f"{digest}  {child.name}\n".encode("ascii"):
-                fail(f"signed {engine} sidecar does not match archive")
-            verify_archive_signature(child, public_key_b64, engine)
-            engines_found[engine] = True
-    for engine, found in engines_found.items():
+                fail(f"signed {engine} {arch} sidecar does not match archive")
+            verify_archive_signature(child, public_key_b64, f"{engine} {arch}")
+            engines_found[key] = True
+    for (engine, arch), found in engines_found.items():
         if not found:
-            fail(f"signed builder output is missing {engine} archive")
+            fail(f"signed builder output is missing {engine} {arch} archive")
 
     # Verify referenced engine and data archives are available to the smoke
     # asset server.  Piper model archives are optional locally and mounted only
@@ -252,6 +268,7 @@ def main() -> int:
         (out / name).chmod(0o644)
     print(
         f"SMOKE_CATALOG_OK key_id={args.key_id} engines={len(ENGINES)} "
+        f"arches={','.join(requested_arches)} "
         f"urls={len(urls)} rewritten_models={changed}"
     )
     return 0

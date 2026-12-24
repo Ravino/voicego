@@ -253,15 +253,22 @@ def build_fixture(workspace: Path) -> dict:
     data_stage = stage / "data-assets"
     (data_stage / "rhvoice").mkdir(parents=True, exist_ok=True)
     (data_stage / "espeak").mkdir(parents=True, exist_ok=True)
+    (data_stage / "espeak-ng").mkdir(parents=True, exist_ok=True)
+    (data_stage / "newfon").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
     write_bytes(signed / "plugin-index-v2.json.sig", b"fixture-signature-bytes\n")
 
-    engine_bundles = (
-        "espeak-1.0.1-linux-amd64.tar.gz",
-        "rhvoice-1.0.2-linux-amd64.tar.gz",
-        "newfon-0.4.0-linux-amd64.tar.gz",
-        "piper-1.1.0-linux-amd64.tar.gz",
+    engine_bundles = tuple(
+        f"{engine}-{version}-linux-{arch}.tar.gz"
+        for arch in ("amd64", "arm64")
+        for engine, version in (
+            ("espeak", "1.0.1"),
+            ("espeak-ng", "1.0.0"),
+            ("rhvoice", "1.0.2"),
+            ("newfon", "0.5.0"),
+            ("piper", "1.1.0"),
+        )
     )
     for name in engine_bundles:
         info = write_bytes(signed / name, f"fixture bundle {name}\n".encode("ascii"))
@@ -322,6 +329,67 @@ def build_fixture(workspace: Path) -> dict:
                         "archive": espeak_archive,
                         "sha256": espeak_info["sha256"],
                         "size": espeak_info["size"],
+                    }
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    espeak_ng_archive = "espeak-ng-data-1.0.0.tar.gz"
+    espeak_ng_info = write_bytes(
+        signed / espeak_ng_archive, b"fixture espeak-ng data archive\n"
+    )
+    write_bytes(
+        signed / (espeak_ng_archive + ".sha256"),
+        f"{espeak_ng_info['sha256']}  {espeak_ng_archive}\n".encode("ascii"),
+    )
+    (data_stage / "espeak-ng" / "espeak-ng-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "espeak-ng",
+                "recipe": "espeak-ng-data-build-v1",
+                "assets": [
+                    {
+                        "id": "espeak-ng-data",
+                        "asset_version": "1.0.0",
+                        "archive": espeak_ng_archive,
+                        "sha256": espeak_ng_info["sha256"],
+                        "size": espeak_ng_info["size"],
+                    }
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    newfon_archive = "newfon-rulex-data-0.5.0.tar.gz"
+    newfon_info = write_bytes(
+        signed / newfon_archive, b"fixture newfon data archive\n"
+    )
+    write_bytes(
+        signed / (newfon_archive + ".sha256"),
+        f"{newfon_info['sha256']}  {newfon_archive}\n".encode("ascii"),
+    )
+    (data_stage / "newfon" / "newfon-rulex-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "newfon",
+                "recipe": "newfon-rulex-data-build-v1",
+                "assets": [
+                    {
+                        "id": "newfon-rulex-data",
+                        "asset_version": "0.5.0",
+                        "archive": newfon_archive,
+                        "sha256": newfon_info["sha256"],
+                        "size": newfon_info["size"],
                     }
                 ],
             },
@@ -505,19 +573,35 @@ def test_protected_environment_order(workflow: dict) -> None:
     print("protected env: plugin-catalog environment and preflight->sign->post order unchanged")
 
 
-SMOKE_MATRIX_KEYS = {"id", "image", "digest", "glibc", "role"}
+SMOKE_MATRIX_KEYS = {"id", "arch", "runner", "image", "digest", "glibc", "role"}
 SMOKE_MATRIX_IDS = {
-    "debian-10",
-    "debian-11",
-    "debian-12",
-    "debian-13",
-    "ubuntu-20-04",
-    "ubuntu-22-04",
-    "ubuntu-24-04",
-    "mint-21",
-    "mint-22",
-    "arch",
+    "amd64": {
+        "debian-10",
+        "debian-11",
+        "debian-12",
+        "debian-13",
+        "ubuntu-20-04",
+        "ubuntu-22-04",
+        "ubuntu-24-04",
+        "mint-21",
+        "mint-22",
+        "arch",
+    },
+    "arm64": {
+        "debian-10",
+        "debian-11",
+        "debian-12",
+        "debian-13",
+        "ubuntu-20-04",
+        "ubuntu-22-04",
+        "ubuntu-24-04",
+    },
 }
+SMOKE_MATRIX_RUNNERS = {
+    "amd64": "ubuntu-24.04",
+    "arm64": "ubuntu-24.04-arm",
+}
+SMOKE_MATRIX_COUNT = sum(len(ids) for ids in SMOKE_MATRIX_IDS.values())
 FROM_JSON_EXPR = re.compile(
     r"^\$\{\{\s*fromJson\(needs\.verify-lock\.outputs\.smoke_matrix\)\s*\}\}$"
 )
@@ -593,17 +677,28 @@ def resolve_smoke_matrix(workflow: dict, matrix_output: str) -> list:
             )
     else:
         raise AssertionError(f"unexpected smoke strategy.matrix type: {type(matrix).__name__}")
-    if not isinstance(rows, list) or len(rows) != 10:
-        raise AssertionError(f"smoke matrix must expand to 10 rows, got {len(rows) if isinstance(rows, list) else rows!r}")
-    seen = set()
+    if not isinstance(rows, list) or len(rows) != SMOKE_MATRIX_COUNT:
+        raise AssertionError(
+            f"smoke matrix must expand to {SMOKE_MATRIX_COUNT} rows, "
+            f"got {len(rows) if isinstance(rows, list) else rows!r}"
+        )
+    seen: dict[str, set[str]] = {}
     for row in rows:
         if not isinstance(row, dict) or not SMOKE_MATRIX_KEYS <= set(row):
             raise AssertionError(f"smoke matrix row missing required keys: {row!r}")
-        if row["id"] in seen:
-            raise AssertionError(f"duplicate smoke matrix id: {row['id']}")
-        seen.add(row["id"])
+        arch = row["arch"]
+        if arch not in SMOKE_MATRIX_IDS:
+            raise AssertionError(f"smoke matrix row has unexpected arch: {arch!r}")
+        if row["runner"] != SMOKE_MATRIX_RUNNERS[arch]:
+            raise AssertionError(
+                f"smoke matrix row {arch}/{row['id']} uses runner {row['runner']!r}"
+            )
+        arch_seen = seen.setdefault(arch, set())
+        if row["id"] in arch_seen:
+            raise AssertionError(f"duplicate smoke matrix id in {arch}: {row['id']}")
+        arch_seen.add(row["id"])
     if seen != SMOKE_MATRIX_IDS:
-        raise AssertionError(f"smoke matrix ids mismatch: {sorted(seen)}")
+        raise AssertionError(f"smoke matrix ids mismatch: {seen!r}")
     return rows
 
 
@@ -629,7 +724,11 @@ def test_smoke_matrix_dynamic(workflow: dict, tmp_root: Path) -> None:
         capture_output=True,
         check=False,
     )
-    expect_success(proc, "emit smoke matrix output", "smoke image lock valid: 10 images")
+    expect_success(
+        proc,
+        "emit smoke matrix output",
+        f"smoke image lock valid: {SMOKE_MATRIX_COUNT} images across 2 arches",
+    )
     outputs = parse_github_output(out_path.read_text(encoding="utf-8"))
     if set(outputs) != {"matrix"}:
         raise AssertionError(f"unexpected smoke_lock outputs: {sorted(outputs)}")
@@ -656,7 +755,8 @@ def test_smoke_matrix_dynamic(workflow: dict, tmp_root: Path) -> None:
     else:
         raise AssertionError("resolver accepted nested matrix.include object shape")
     print(
-        "smoke matrix: 10 rows resolved via dynamic matrix; nested include shape rejected"
+        f"smoke matrix: {SMOKE_MATRIX_COUNT} rows across 2 arches resolved via "
+        "dynamic matrix; nested include shape rejected"
     )
 
 
@@ -710,32 +810,41 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         if not path.endswith(".tar"):
             raise AssertionError(f"artifact upload {key} is not tar-wrapped: {path}")
 
-    engine_names = ("espeak", "rhvoice", "piper", "newfon")
-    for engine in engine_names:
-        bundle = (
-            workspace
-            / "build"
-            / "native-artifacts"
-            / f"native-{engine}"
-            / f"{engine}-bundle"
-        )
-        (bundle / "bin").mkdir(parents=True)
-        (bundle / "bin" / f"{engine}-host").write_bytes(b"#!/bin/sh\nexit 0\n")
-        (bundle / "bin" / f"{engine}-host").chmod(0o755)
-        (bundle / "share").mkdir()
-        (bundle / "share" / "data.txt").write_bytes(b"data\n")
-        (bundle / "share" / "data.txt").chmod(0o644)
+    engine_names = ("espeak", "espeak-ng", "rhvoice", "piper", "newfon")
+    arches = ("amd64", "arm64")
+    native_names = [
+        f"native-{engine}-{arch}" for arch in arches for engine in engine_names
+    ]
+    for arch in arches:
+        for engine in engine_names:
+            bundle = (
+                workspace
+                / "build"
+                / "native-artifacts"
+                / f"native-{engine}-{arch}"
+                / f"{engine}-bundle"
+            )
+            (bundle / "bin").mkdir(parents=True)
+            (bundle / "bin" / f"{engine}-host").write_bytes(b"#!/bin/sh\nexit 0\n")
+            (bundle / "bin" / f"{engine}-host").chmod(0o755)
+            (bundle / "share").mkdir()
+            (bundle / "share" / "data.txt").write_bytes(b"data\n")
+            (bundle / "share" / "data.txt").chmod(0o644)
 
     downloads = workspace / "build" / "artifact-downloads"
     native_pack = find_step(workflow, "build-native", "Pack native build artifact")
-    for engine in engine_names:
-        proc = run_shell_step(native_pack, workspace, extra_env={"ENGINE": engine})
-        expect_success(proc, f"pack native {engine}")
-        src = workspace / "build" / "native-artifact-tar" / f"native-{engine}.tar"
-        dst = downloads / "native" / f"native-{engine}.tar"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
-        dst.chmod(0o644)
+    for arch in arches:
+        for engine in engine_names:
+            name = f"native-{engine}-{arch}"
+            proc = run_shell_step(
+                native_pack, workspace, extra_env={"ENGINE": engine, "ARCH": arch}
+            )
+            expect_success(proc, f"pack native {engine} {arch}")
+            src = workspace / "build" / "native-artifact-tar" / f"{name}.tar"
+            dst = downloads / "native" / f"{name}.tar"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            dst.chmod(0o644)
 
     # Model actions/upload-artifact flattening every file to mode 0644.
     for path in (workspace / "build" / "native-artifacts").rglob("*"):
@@ -746,47 +855,43 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         workflow, "build-data-and-catalog", "Extract native build artifacts"
     )
     expect_success(run_shell_step(native_extract, workspace), "extract native artifacts")
-    for engine in engine_names:
-        binary = (
-            workspace
-            / "build"
-            / "native-artifacts"
-            / f"native-{engine}"
-            / f"{engine}-bundle"
-            / "bin"
-            / f"{engine}-host"
-        )
-        data = (
-            workspace
-            / "build"
-            / "native-artifacts"
-            / f"native-{engine}"
-            / f"{engine}-bundle"
-            / "share"
-            / "data.txt"
-        )
-        if (binary.stat().st_mode & 0o777) != 0o755:
-            raise AssertionError(f"native executable mode not restored for {engine}")
-        if (data.stat().st_mode & 0o777) != 0o644:
-            raise AssertionError(f"native data mode changed for {engine}")
+    for arch in arches:
+        for engine in engine_names:
+            bundle = (
+                workspace
+                / "build"
+                / "native-artifacts"
+                / f"native-{engine}-{arch}"
+                / f"{engine}-bundle"
+            )
+            binary = bundle / "bin" / f"{engine}-host"
+            data = bundle / "share" / "data.txt"
+            if (binary.stat().st_mode & 0o777) != 0o755:
+                raise AssertionError(
+                    f"native executable mode not restored for {engine}/{arch}"
+                )
+            if (data.stat().st_mode & 0o777) != 0o644:
+                raise AssertionError(f"native data mode changed for {engine}/{arch}")
 
     stage = workspace / "build" / "plugin-catalog-build"
-    for rel in ("cli/voicego", "cli/voicegod"):
-        path = stage / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"#!/bin/sh\nexit 0\n")
-        path.chmod(0o755)
+    for arch in arches:
+        for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
+            path = stage / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
     catalog = stage / "catalog" / "plugin-index-v2.json"
     catalog.parent.mkdir(parents=True)
     catalog.write_bytes(b"{}\n")
     catalog.chmod(0o644)
-    smoke_tools = workspace / "build" / "smoke-tools" / "bin"
-    smoke_tools.mkdir(parents=True)
     tool_names = ("ssip-probe", "smoke-asset-server", "smoke-elfcheck", "smoke-runtime-check")
-    for tool in tool_names:
-        path = smoke_tools / tool
-        path.write_bytes(b"#!/bin/sh\nexit 0\n")
-        path.chmod(0o755)
+    for arch in arches:
+        smoke_tools = workspace / "build" / "smoke-tools" / arch / "bin"
+        smoke_tools.mkdir(parents=True)
+        for tool in tool_names:
+            path = smoke_tools / tool
+            path.write_bytes(b"#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
 
     pack_artifacts = find_step(
         workflow, "build-data-and-catalog", "Pack catalog staging and smoke tools artifacts"
@@ -806,43 +911,52 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
 
     smoke_extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
     expect_success(
-        run_shell_step(smoke_extract, workspace, prefix="umask 077\n"),
+        run_shell_step(
+            smoke_extract,
+            workspace,
+            extra_env={"SMOKE_ARCH": "amd64"},
+            prefix="umask 077\n",
+        ),
         "extract smoke artifacts under umask 077",
     )
     sign_extract = find_step(
         workflow, "sign-publish", "Extract catalog staging and native artifacts"
     )
-    for job_name, step, workspace_root in (
-        ("smoke", smoke_extract, workspace),
-        ("sign-publish", sign_extract, workspace),
-    ):
+    for job_name in ("smoke", "sign-publish"):
         if job_name == "sign-publish":
             expect_success(
-                run_shell_step(step, workspace_root),
+                run_shell_step(sign_extract, workspace),
                 "extract sign-publish artifacts",
             )
-        for rel in ("cli/voicego", "cli/voicegod"):
-            mode = ((stage / rel).stat().st_mode) & 0o777
-            if mode != 0o755:
-                raise AssertionError(f"{job_name}: {rel} mode {oct(mode)} != 0o755")
-        for tool in tool_names:
-            mode = ((smoke_tools / tool).stat().st_mode) & 0o777
-            if mode != 0o755:
-                raise AssertionError(f"{job_name}: {tool} mode {oct(mode)} != 0o755")
+        for arch in arches:
+            for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
+                mode = ((stage / rel).stat().st_mode) & 0o777
+                if mode != 0o755:
+                    raise AssertionError(f"{job_name}: {rel} mode {oct(mode)} != 0o755")
+            for tool in tool_names:
+                path = workspace / "build" / "smoke-tools" / arch / "bin" / tool
+                mode = (path.stat().st_mode) & 0o777
+                if mode != 0o755:
+                    raise AssertionError(
+                        f"{job_name}: smoke-tools {arch}/{tool} mode {oct(mode)} != 0o755"
+                    )
         if ((catalog.stat().st_mode) & 0o777) != 0o644:
             raise AssertionError(f"{job_name}: catalog mode changed")
-        for engine in engine_names:
-            binary = (
-                workspace
-                / "build"
-                / "native-artifacts"
-                / f"native-{engine}"
-                / f"{engine}-bundle"
-                / "bin"
-                / f"{engine}-host"
-            )
-            if ((binary.stat().st_mode) & 0o777) != 0o755:
-                raise AssertionError(f"{job_name}: native executable mode not restored for {engine}")
+        for arch in arches:
+            for engine in engine_names:
+                binary = (
+                    workspace
+                    / "build"
+                    / "native-artifacts"
+                    / f"native-{engine}-{arch}"
+                    / f"{engine}-bundle"
+                    / "bin"
+                    / f"{engine}-host"
+                )
+                if ((binary.stat().st_mode) & 0o777) != 0o755:
+                    raise AssertionError(
+                        f"{job_name}: native executable mode not restored for {engine}/{arch}"
+                    )
 
     bad_tar = workspace / "build" / "malicious.tar"
     with tarfile.open(bad_tar, "w") as tf:

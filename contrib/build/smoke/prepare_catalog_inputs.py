@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Prepare catalog builder inputs from native bundle artifacts.
 
-The native builder emits schema-2 plugin.json bundles (rhvoice, piper, espeak)
-while build_plugin_catalog.py consumes legacy schema-1 manifest.json directories
-for --bundle engines.  Newfon still emits schema-1 manifest.json and is copied
-and validated as-is.  Sidecars are copied separately so they are never treated
-as unlisted bundle files.
+The native builder emits schema-2 plugin.json bundles for rhvoice, piper,
+espeak-ng and espeak, and a schema-1 manifest.json bundle for newfon, while
+build_plugin_catalog.py consumes schema-1 manifest.json directories for
+--bundle engines.  Schema-2 plugin.json bundles are adapted to schema-1
+manifest.json; schema-1 manifest.json bundles are copied and validated as-is.
+Sidecars are copied separately so they are never treated as unlisted bundle
+files.  ``--arch`` selects the native artifact ``native-<engine>-<arch>``
+(falling back to legacy ``native-<engine>``) and must match the
+host-requirements sidecar architecture.
 """
 from __future__ import annotations
 
@@ -122,7 +126,7 @@ def copy_listed(bundle: Path, dest: Path, files: dict[str, dict]) -> None:
         os.chmod(dst, MODES[entry["mode"]])
 
 
-def prepare_engine(engine: str, art: Path, out_root: Path) -> None:
+def prepare_engine(engine: str, arch: str, art: Path, out_root: Path) -> None:
     bundle = art / f"{engine}-bundle"
     if not bundle.is_dir() or bundle.is_symlink():
         fail(f"missing native bundle directory: {bundle}")
@@ -132,8 +136,8 @@ def prepare_engine(engine: str, art: Path, out_root: Path) -> None:
         sidecar_doc = json.loads(sidecar_data.decode("utf-8"))
     except Exception as exc:
         fail(f"invalid {engine} host-requirements JSON: {exc}")
-    if not isinstance(sidecar_doc, dict) or sidecar_doc.get("arch") != "amd64" or sidecar_doc.get("os") != "linux":
-        fail(f"{engine} host-requirements must target linux amd64")
+    if not isinstance(sidecar_doc, dict) or sidecar_doc.get("arch") != arch or sidecar_doc.get("os") != "linux":
+        fail(f"{engine} host-requirements must target linux {arch}")
     host_out = out_root / "host-requirements" / f"{engine}.host-requirements.json"
     host_out.parent.mkdir(parents=True, exist_ok=True)
     host_out.write_bytes(sidecar_data)
@@ -203,8 +207,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--native-root", required=True, type=Path)
     parser.add_argument("--engines", default="rhvoice,piper,newfon")
+    parser.add_argument("--arch", default="amd64")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    arch = args.arch
+    if arch == "aarch64":
+        arch = "arm64"
+    if arch not in ("amd64", "arm64"):
+        fail(f"unsupported arch {args.arch!r} (want amd64 or arm64)")
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     if not engines:
         fail("no engines requested")
@@ -213,10 +223,12 @@ def main() -> int:
         shutil.rmtree(out)
     out.mkdir(parents=True)
     for engine in engines:
-        art = args.native_root / f"native-{engine}"
+        art = args.native_root / f"native-{engine}-{arch}"
+        if not art.is_dir():
+            art = args.native_root / f"native-{engine}"
         if not art.is_dir():
             art = args.native_root
-        prepare_engine(engine, art, out)
+        prepare_engine(engine, arch, art, out)
     print(f"catalog inputs ready in {out}")
     return 0
 

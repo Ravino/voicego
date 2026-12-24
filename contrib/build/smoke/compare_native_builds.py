@@ -66,12 +66,18 @@ def diff_maps(left: dict, right: dict, label: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", required=True)
+    parser.add_argument("--arch", default="amd64")
     parser.add_argument("--first", required=True, type=Path)
     parser.add_argument("--second", required=True, type=Path)
     args = parser.parse_args()
     engine = args.engine
     if not re.fullmatch(r"[a-z0-9-]+", engine):
         fail(f"invalid engine {engine!r}")
+    arch = args.arch
+    if arch == "aarch64":
+        arch = "arm64"
+    if arch not in ("amd64", "arm64"):
+        fail(f"unsupported arch {args.arch!r} (want amd64 or arm64)")
 
     first, second = args.first, args.second
     bundle_rel = f"{engine}-bundle"
@@ -95,11 +101,11 @@ def main() -> int:
         if left.read_bytes() != right.read_bytes():
             fail(f"{name} differs between builds")
 
-    archives = sorted(first.glob(f"{engine}-*-linux-amd64.tar.gz"))
-    archives2 = sorted(second.glob(f"{engine}-*-linux-amd64.tar.gz"))
+    archives = sorted(first.glob(f"{engine}-*-linux-{arch}.tar.gz"))
+    archives2 = sorted(second.glob(f"{engine}-*-linux-{arch}.tar.gz"))
     if len(archives) != 1 or len(archives2) != 1:
         fail(
-            f"expected one {engine}-*-linux-amd64.tar.gz per build, got "
+            f"expected one {engine}-*-linux-{arch}.tar.gz per build, got "
             f"{len(archives)} and {len(archives2)}"
         )
     archive1, archive2 = archives[0], archives2[0]
@@ -132,9 +138,11 @@ def main() -> int:
             fail(f"invalid {label} JSON {path}: {exc}")
         if not isinstance(doc, dict):
             fail(f"{label} must be a JSON object: {path}")
+        if doc.get("arch") is not None and doc.get("arch") != arch:
+            fail(f"{label} arch {doc.get('arch')!r} != requested {arch!r}: {path}")
 
     print(
-        f"NATIVE_DETERMINISTIC_OK engine={engine} archive={archive1.name} "
+        f"NATIVE_DETERMINISTIC_OK engine={engine} arch={arch} archive={archive1.name} "
         f"sha256={sha256_file(archive1)}"
     )
     return 0

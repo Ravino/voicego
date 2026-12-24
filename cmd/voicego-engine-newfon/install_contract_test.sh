@@ -266,7 +266,9 @@ make_bundle() {
 #!/bin/sh
 echo stub-newfon-plugin
 EOF
-  printf 'stub librulexdb-newfon\n' > "$dir/librulexdb-newfon.so.2"
+  mkdir -p -- "$dir/lib"
+  chmod 0755 -- "$dir/lib"
+  printf 'stub librulexdb-newfon\n' > "$dir/lib/librulexdb-newfon.so.2"
   printf 'stub rulex database\n' > "$dir/rulex.db"
   {
     printf 'interpolation_multiplier = 4\n'
@@ -276,7 +278,7 @@ EOF
   } > "$dir/newfon.example.toml"
   printf 'Newfon license text\n' > "$dir/Newfon-LICENSE.txt"
   chmod 0755 -- "$dir/voicego-engine-newfon"
-  chmod 0644 -- "$dir/librulexdb-newfon.so.2" "$dir/rulex.db" \
+  chmod 0644 -- "$dir/lib/librulexdb-newfon.so.2" "$dir/rulex.db" \
     "$dir/newfon.example.toml" "$dir/Newfon-LICENSE.txt"
   if [[ $with_locale == yes ]]; then
     mkdir -p -- "$dir/locale/ru_RU.KOI8-R"
@@ -618,14 +620,14 @@ EOF
   assert_not_contains "$out$err" "system locale" "no system locale check when bundled"
 
   assert_file "$plugin_dir/voicego-engine-newfon"
-  assert_file "$plugin_dir/librulexdb-newfon.so.2"
+  assert_file "$plugin_dir/lib/librulexdb-newfon.so.2"
   assert_file "$data_dir/rulex.db"
   assert_file "$data_dir/Newfon-LICENSE.txt"
   assert_file "$data_dir/locale/ru_RU.KOI8-R/LC_CTYPE"
   assert_file "$engine_conf"
   assert_file "$root_conf"
   assert_mode "$plugin_dir/voicego-engine-newfon" 755
-  assert_mode "$plugin_dir/librulexdb-newfon.so.2" 644
+  assert_mode "$plugin_dir/lib/librulexdb-newfon.so.2" 644
   assert_mode "$plugin_dir" 755
   assert_mode "$data_dir" 755
   assert_mode "$data_dir/rulex.db" 644
@@ -636,7 +638,7 @@ EOF
   assert_mode "$root_conf" 644
   assert_mode "$XDG_CONFIG_HOME/gorca/gorca.toml" 640
   assert_file_equals "$root/bundle/voicego-engine-newfon" "$plugin_dir/voicego-engine-newfon"
-  assert_file_equals "$root/bundle/librulexdb-newfon.so.2" "$plugin_dir/librulexdb-newfon.so.2"
+  assert_file_equals "$root/bundle/lib/librulexdb-newfon.so.2" "$plugin_dir/lib/librulexdb-newfon.so.2"
   assert_file_equals "$root/bundle/rulex.db" "$data_dir/rulex.db"
   assert_file_equals "$root/bundle/Newfon-LICENSE.txt" "$data_dir/Newfon-LICENSE.txt"
   assert_file_equals "$root/bundle/locale/ru_RU.KOI8-R/LC_CTYPE" "$data_dir/locale/ru_RU.KOI8-R/LC_CTYPE"
@@ -689,7 +691,7 @@ PY
   assert_mode "$backup_dir/manifest.tsv" 644
   assert_not_exists "$backup_dir/files"
   local target
-  for target in "$plugin_dir/librulexdb-newfon.so.2" "$plugin_dir/voicego-engine-newfon" \
+  for target in "$plugin_dir/lib/librulexdb-newfon.so.2" "$plugin_dir/voicego-engine-newfon" \
     "$data_dir/rulex.db" "$data_dir/Newfon-LICENSE.txt" \
     "$data_dir/locale/ru_RU.KOI8-R/LC_CTYPE" "$engine_conf" "$root_conf"; do
     if ! grep -qF "$(printf 'no\tunknown\t%s' "$target")" "$backup_dir/manifest.tsv"; then
@@ -1002,11 +1004,12 @@ test_rollback_restores_existing_files() {
   local root_conf="$XDG_CONFIG_HOME/voicego/voicego.toml"
   local backup_root="$XDG_STATE_HOME/voicego/backups"
 
-  mkdir -p -- "$plugin_dir" "$data_dir" "$(dirname -- "$root_conf")"
+  mkdir -p -- "$plugin_dir/lib" "$data_dir" "$(dirname -- "$root_conf")"
+  chmod 0755 -- "$plugin_dir/lib"
   printf 'old plugin bytes\n' > "$plugin_dir/voicego-engine-newfon"
   chmod 0700 -- "$plugin_dir/voicego-engine-newfon"
-  printf 'old lib bytes\n' > "$plugin_dir/librulexdb-newfon.so.2"
-  chmod 0640 -- "$plugin_dir/librulexdb-newfon.so.2"
+  printf 'old lib bytes\n' > "$plugin_dir/lib/librulexdb-newfon.so.2"
+  chmod 0640 -- "$plugin_dir/lib/librulexdb-newfon.so.2"
   printf 'old database bytes\n' > "$data_dir/rulex.db"
   chmod 0644 -- "$data_dir/rulex.db"
   cat > "$root_conf" <<'EOF'
@@ -1017,7 +1020,7 @@ EOF
   chmod 0640 -- "$root_conf"
 
   cp -p -- "$plugin_dir/voicego-engine-newfon" "$root/old-plugin"
-  cp -p -- "$plugin_dir/librulexdb-newfon.so.2" "$root/old-lib"
+  cp -p -- "$plugin_dir/lib/librulexdb-newfon.so.2" "$root/old-lib"
   cp -p -- "$data_dir/rulex.db" "$root/old-db"
   cp -p -- "$root_conf" "$root/old-root"
 
@@ -1032,8 +1035,8 @@ EOF
 
   assert_file_equals "$root/old-plugin" "$plugin_dir/voicego-engine-newfon"
   assert_mode "$plugin_dir/voicego-engine-newfon" 700
-  assert_file_equals "$root/old-lib" "$plugin_dir/librulexdb-newfon.so.2"
-  assert_mode "$plugin_dir/librulexdb-newfon.so.2" 640
+  assert_file_equals "$root/old-lib" "$plugin_dir/lib/librulexdb-newfon.so.2"
+  assert_mode "$plugin_dir/lib/librulexdb-newfon.so.2" 640
   assert_file_equals "$root/old-db" "$data_dir/rulex.db"
   assert_mode "$data_dir/rulex.db" 644
   assert_file_equals "$root/old-root" "$root_conf"
@@ -1415,7 +1418,7 @@ test_bundle_rejection_matrix() {
   reject_case hash-mismatch "$dir"
 
   dir=$(copy_mutated mode-mismatch)
-  chmod 0600 -- "$dir/librulexdb-newfon.so.2"
+  chmod 0600 -- "$dir/lib/librulexdb-newfon.so.2"
   reject_case mode-mismatch "$dir"
 
   dir=$(copy_mutated group-world-writable-file)
@@ -1633,6 +1636,7 @@ test_source_build_only_full_and_failures() {
   local build_log
   build_log=$(<"$BUILD_SPY_LOG")
   assert_contains "$build_log" "\"--out\", \"$root/out\"" "build.py out args"
+  assert_contains "$build_log" "\"--with-data\"" "build.py with-data args"
   assert_contains "$build_log" "\"--newfon\", \"$src\"" "build.py newfon args"
   assert_contains "$build_log" "cwd=$repo" "build.py cwd"
   assert_contains "$build_log" "newfon=$src" "build.py newfon parsed"
@@ -1702,6 +1706,7 @@ test_source_build_only_full_and_failures() {
   assert_file_equals "$root/expected-root.toml" "$root_conf"
   build_log=$(<"$BUILD_SPY_LOG")
   assert_contains "$build_log" "\"--out\", \"$work_full/bundle\"" "full source build.py out args"
+  assert_contains "$build_log" "\"--with-data\"" "full source build.py with-data args"
   assert_contains "$build_log" "cwd=$repo" "full source build.py cwd"
   assert_spy_count voicegod 1
   assert_spy_count voicego-plugin 1

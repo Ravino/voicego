@@ -318,11 +318,24 @@ class LockFailClosedTest(unittest.TestCase):
 
 
 def _bundle_files(engine: str) -> dict[str, dict[str, object]]:
-    return {
+    files = {
         f"voicego-engine-{engine}": {"sha256": "1" * 64, "size": 1, "mode": "0755"},
         f"{engine}.example.toml": {"sha256": "2" * 64, "size": 1, "mode": "0644"},
         "LICENSE.txt": {"sha256": "3" * 64, "size": 1, "mode": "0644"},
     }
+    if engine == "newfon":
+        files["lib/librulexdb-newfon.so.2"] = {
+            "sha256": "4" * 64,
+            "size": 1,
+            "mode": "0644",
+        }
+    if engine == "espeak-ng":
+        files["lib/libespeak-ng.so.1"] = {
+            "sha256": "5" * 64,
+            "size": 1,
+            "mode": "0644",
+        }
+    return files
 
 
 # Current schema-2 bundle versions.  They must stay distinct from the frozen
@@ -330,7 +343,7 @@ def _bundle_files(engine: str) -> dict[str, dict[str, object]]:
 # rhvoice 1.0.1).
 CURRENT_BUNDLE_VERSIONS = {
     "espeak": "1.0.1",
-    "newfon": "0.4.0",
+    "newfon": "0.5.0",
     "piper": "1.1.0",
     "rhvoice": "1.0.2",
 }
@@ -362,7 +375,15 @@ def _result(
         },
     }
     if engine == "newfon":
-        result["data_artifacts"] = {}
+        result["data_artifacts"] = {
+            "newfon-rulex-data": {
+                "id": "newfon-rulex-data",
+                "asset_version": "0.5.0",
+                "archive_name": "newfon-rulex-data-0.5.0.tar.gz",
+                "sha256": "d" * 64,
+                "size": 123,
+            }
+        }
     return result
 
 

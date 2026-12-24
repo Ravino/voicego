@@ -71,12 +71,14 @@ SUB_PINS = PINS[1:]
 PACKAGE = "./cmd/voicego-engine-newfon"
 PLUGIN_BIN = "voicego-engine-newfon"
 RULEX_LIB = "librulexdb-newfon.so.2"
+RULEX_LIB_DIR = "lib"
+RULEX_LIB_REL = f"{RULEX_LIB_DIR}/{RULEX_LIB}"
 LEXHOLDER_BIN = "lexholder-ru"
 RULEX_DB = "rulex.db"
 EXAMPLE_CONFIG = "newfon.example.toml"
 MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
-PLUGIN_VERSION_FALLBACK = "0.4.0"
+PLUGIN_VERSION_FALLBACK = "0.5.0"
 LOCALE_NAME = "ru_RU.KOI8-R"
 LOCALE_CHARSET_NAME = "ru_RU.koi8r"  # what upstream lexholder.c asks glibc for
 EXPECTED_CHARMAP = "KOI8-R"
@@ -117,8 +119,7 @@ LICENSE_FILES = (
 )
 REQUIRED_BUNDLE_FILES = (
     PLUGIN_BIN,
-    RULEX_LIB,
-    RULEX_DB,
+    RULEX_LIB_REL,
     EXAMPLE_CONFIG,
 )
 
@@ -1389,7 +1390,7 @@ def _compile_lexholder(
         *extra_sources,
         "-L",
         str(build_dir),
-        "-Wl,-rpath,$ORIGIN",
+        "-Wl,-rpath,$ORIGIN/lib:$ORIGIN",
         "-pthread",
         "-l:" + RULEX_LIB,
         *extra_ldflags,
@@ -1444,8 +1445,8 @@ def _go_env(
     tools: Toolchain,
     stage_root: Path,
     build_dir: Path,
-    database: Path,
-    locale_info: LocaleInfo,
+    database: Path | None,
+    locale_info: LocaleInfo | None,
 ) -> dict[str, str]:
     go_env = dict(env)
     go_env["CC"] = tools.cc_cmd
@@ -1493,9 +1494,16 @@ def _go_env(
     if existing_ld_library_path:
         ld_library_path.append(existing_ld_library_path)
     go_env["LD_LIBRARY_PATH"] = os.pathsep.join(ld_library_path)
-    go_env["NEWFON_RULEX_TEST_DB"] = str(database)
+    if database is not None:
+        go_env["NEWFON_RULEX_TEST_DB"] = str(database)
+    else:
+        go_env.pop("NEWFON_RULEX_TEST_DB", None)
 
-    if locale_info.bundled and locale_info.work_parent is not None:
+    if (
+        locale_info is not None
+        and locale_info.bundled
+        and locale_info.work_parent is not None
+    ):
         locpath = [str(locale_info.work_parent)]
         existing_locpath = os.environ.get("LOCPATH")
         if existing_locpath:
@@ -1603,110 +1611,19 @@ def _write_regular_bytes(data: bytes, destination: Path, mode: int, *, what: str
     os.chmod(destination, mode)
 
 
-def _git_bytes(
-    argv: Sequence[object],
-    *,
-    repo_root: Path,
-    env: Mapping[str, str] | None = None,
-    what: str,
-) -> bytes:
-    command = ["git", "-C", str(repo_root), *[str(arg) for arg in argv]]
-    try:
-        proc = subprocess.run(
-            command,
-            env=dict(env) if env is not None else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except FileNotFoundError as exc:
-        raise BuildError(f"required tool not found: git ({what})") from exc
-    except OSError as exc:
-        raise BuildError(f"cannot execute git for {what}: {exc}") from exc
-    if proc.returncode != 0:
-        detail = _tail(proc.stderr or proc.stdout)
-        raise BuildError(f"{what} failed (git exit {proc.returncode}): {detail}")
-    return proc.stdout
-
-
-def read_tracked_example_config(
-    repo_root: Path,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> bytes:
-    """Read newfon.example.toml from the committed HEAD tree, never the worktree."""
-    repo_root = Path(repo_root)
-    require_tool("git", "reading the tracked example config")
-    rel = EXAMPLE_CONFIG_REL.as_posix()
-    tree_entry = _git_bytes(
-        ["ls-tree", "-z", "HEAD", "--", rel],
-        repo_root=repo_root,
-        env=env,
-        what=f"reading tracked example config {rel}",
-    )
-    entries = [item for item in tree_entry.split(b"\0") if item]
-    if not entries:
-        raise BuildError(
-            f"example config is not tracked at HEAD: {rel} "
-            "(commit it before building; worktree files are not used)"
-        )
-    if len(entries) != 1:
-        raise BuildError(f"unexpected git ls-tree output for tracked example config: {rel}")
-    meta, sep, tracked_path = entries[0].partition(b"\t")
-    parts = meta.split()
-    if sep != b"\t" or len(parts) != 3 or tracked_path.decode("utf-8", "replace") != rel:
-        raise BuildError(f"cannot parse tracked example config entry for {rel}")
-    mode, obj_type, _obj_id = (part.decode("ascii", "replace") for part in parts)
-    if obj_type != "blob":
-        raise BuildError(
-            f"tracked example config at HEAD is not a regular blob "
-            f"(type {obj_type}): {rel}"
-        )
-    if mode not in ("100644", "100755"):
-        raise BuildError(
-            f"tracked example config at HEAD is not a regular file "
-            f"(mode {mode}): {rel}"
-        )
-    data = _git_bytes(
-        ["show", f"HEAD:{rel}"],
-        repo_root=repo_root,
-        env=env,
-        what=f"reading tracked example config {rel} from HEAD",
-    )
-    if not data:
-        raise BuildError(f"tracked example config at HEAD is empty: {rel}")
-    return data
-
-
-def _warn_if_worktree_example_differs(
-    repo_root: Path,
-    tracked: bytes,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> None:
+def read_worktree_example_config(repo_root: Path) -> bytes:
+    """Read newfon.example.toml from the working tree at a deterministic path."""
     path = Path(repo_root) / EXAMPLE_CONFIG_REL
     rel = EXAMPLE_CONFIG_REL.as_posix()
+    if path.is_symlink() or not path.is_file():
+        raise BuildError(f"example config is not a regular file: {rel}")
     try:
-        if path.is_symlink() or not path.is_file():
-            print(
-                f"build.py: warning: {rel} in the worktree is not a regular file; "
-                "bundling the committed HEAD version",
-                file=sys.stderr,
-            )
-            return
-        worktree = path.read_bytes()
+        data = path.read_bytes()
     except OSError as exc:
-        print(
-            f"build.py: warning: cannot read worktree {rel} ({exc}); "
-            "bundling the committed HEAD version",
-            file=sys.stderr,
-        )
-        return
-    if worktree != tracked:
-        print(
-            f"build.py: warning: worktree {rel} differs from the committed HEAD "
-            "version; bundling the tracked HEAD version for reproducibility",
-            file=sys.stderr,
-        )
+        raise BuildError(f"cannot read example config {rel}: {exc}") from exc
+    if not data:
+        raise BuildError(f"example config is empty: {rel}")
+    return data
 
 
 def _check_bundle_linkage(
@@ -1716,7 +1633,7 @@ def _check_bundle_linkage(
     env: Mapping[str, str],
 ) -> None:
     plugin = bundle_root / PLUGIN_BIN
-    library = bundle_root / RULEX_LIB
+    library = bundle_root / RULEX_LIB_REL
     executable_checks = [(plugin, f"{PLUGIN_BIN} linkage", PLUGIN_BIN)]
     lexholder = bundle_root / LEXHOLDER_BIN
     if lexholder.exists() or lexholder.is_symlink():
@@ -1769,16 +1686,21 @@ def _check_bundle_linkage(
                 f"{_tail(readelf_proc.stderr or readelf_proc.stdout)}"
             )
         needed: list[str] = []
-        rpaths: list[str] = []
+        runpaths: list[str] = []
+        rpath_entries: list[str] = []
         for line in (readelf_proc.stdout or "").splitlines():
             if "(NEEDED)" in line:
                 match = re.search(r"\[([^\]]+)\]", line)
                 if match:
                     needed.append(match.group(1))
-            elif "(RPATH)" in line or "(RUNPATH)" in line:
+            elif "(RPATH)" in line:
                 match = re.search(r"\[([^\]]+)\]", line)
                 if match:
-                    rpaths.extend(part for part in match.group(1).split(":") if part)
+                    rpath_entries.extend(part for part in match.group(1).split(":") if part)
+            elif "(RUNPATH)" in line:
+                match = re.search(r"\[([^\]]+)\]", line)
+                if match:
+                    runpaths.extend(part for part in match.group(1).split(":") if part)
         if not needed:
             raise BuildError(f"{label} has no DT_NEEDED entries")
         for name in needed:
@@ -1786,13 +1708,23 @@ def _check_bundle_linkage(
                 raise BuildError(f"{label} must not link TTS library {name}")
             if not _ALLOWED_NEEDED_RE.match(name):
                 raise BuildError(f"{label} has unexpected shared dependency {name}")
-        if is_executable:
-            if not rpaths:
-                raise BuildError(f"{display_name} has no RUNPATH/RPATH for $ORIGIN")
-            if not any(part == "$ORIGIN" or part.startswith("$ORIGIN/") for part in rpaths):
+        if rpath_entries:
+            raise BuildError(
+                f"{label} must not use legacy DT_RPATH (expected RUNPATH only): "
+                f"{':'.join(rpath_entries)}"
+            )
+        expected_runpath = "$ORIGIN/lib:$ORIGIN" if is_executable else "$ORIGIN"
+        if not runpaths and not rpath_entries:
+            if is_executable and display_name == PLUGIN_BIN:
                 raise BuildError(
-                    f"{display_name} RUNPATH/RPATH does not contain $ORIGIN: {':'.join(rpaths)}"
+                    f"{display_name} has no RUNPATH/RPATH for $ORIGIN/lib:$ORIGIN"
                 )
+            raise BuildError(f"{display_name} has no RUNPATH/RPATH for $ORIGIN")
+        if ":".join(runpaths) != expected_runpath:
+            raise BuildError(
+                f"{display_name} RUNPATH must be {expected_runpath!r}, "
+                f"found {':'.join(runpaths)!r}"
+            )
 
 
 def _detect_plugin_version(repo_root: Path) -> str:
@@ -1863,7 +1795,7 @@ def _parse_manifest_mode(value: object, rel: str) -> int:
 
 _EXPECTED_BUNDLE_MODES = {
     PLUGIN_BIN: 0o755,
-    RULEX_LIB: 0o644,
+    RULEX_LIB_REL: 0o644,
     RULEX_DB: 0o644,
     EXAMPLE_CONFIG: 0o644,
     LEXHOLDER_BIN: 0o755,
@@ -2037,24 +1969,55 @@ def _validate_manifest_metadata(
             )
 
     rulex_db = manifest.get("rulex_db")
-    if not isinstance(rulex_db, dict) or set(rulex_db) != {"path", "sha256", "bytes"}:
-        raise BuildError("manifest rulex_db must contain exactly path, sha256 and bytes")
-    if rulex_db["path"] != RULEX_DB:
-        raise BuildError(
-            f"manifest rulex_db.path must be {RULEX_DB!r}, found {rulex_db['path']!r}"
-        )
-    db_hash, _db_mode = entries[RULEX_DB]
-    if rulex_db["sha256"] != db_hash:
-        raise BuildError("manifest rulex_db.sha256 does not match files entry for rulex.db")
-    db_bytes = rulex_db["bytes"]
-    if isinstance(db_bytes, bool) or not isinstance(db_bytes, int) or db_bytes <= 0:
-        raise BuildError("manifest rulex_db.bytes must be a positive integer")
-    actual_db_bytes = (bundle_root / RULEX_DB).stat().st_size
-    if db_bytes != actual_db_bytes:
-        raise BuildError(
-            f"manifest rulex_db.bytes {db_bytes} does not match rulex.db size "
-            f"{actual_db_bytes}"
-        )
+    if rulex_db is None:
+        if RULEX_DB in entries:
+            raise BuildError(
+                "manifest lists rulex.db but is missing rulex_db metadata"
+            )
+    else:
+        if not isinstance(rulex_db, dict) or set(rulex_db) != {"path", "sha256", "bytes"}:
+            raise BuildError("manifest rulex_db must contain exactly path, sha256 and bytes")
+        if RULEX_DB not in entries:
+            raise BuildError(
+                "manifest rulex_db metadata requires a rulex.db files entry"
+            )
+        if rulex_db["path"] != RULEX_DB:
+            raise BuildError(
+                f"manifest rulex_db.path must be {RULEX_DB!r}, found {rulex_db['path']!r}"
+            )
+        db_hash, _db_mode = entries[RULEX_DB]
+        if rulex_db["sha256"] != db_hash:
+            raise BuildError("manifest rulex_db.sha256 does not match files entry for rulex.db")
+        db_bytes = rulex_db["bytes"]
+        if isinstance(db_bytes, bool) or not isinstance(db_bytes, int) or db_bytes <= 0:
+            raise BuildError("manifest rulex_db.bytes must be a positive integer")
+        actual_db_bytes = (bundle_root / RULEX_DB).stat().st_size
+        if db_bytes != actual_db_bytes:
+            raise BuildError(
+                f"manifest rulex_db.bytes {db_bytes} does not match rulex.db size "
+                f"{actual_db_bytes}"
+            )
+
+    locale_entries = [rel for rel in entries if rel == "locale" or rel.startswith("locale/")]
+    if "locale" not in manifest:
+        if locale_entries:
+            raise BuildError(
+                "manifest lists locale files but is missing locale metadata: "
+                + ", ".join(sorted(locale_entries))
+            )
+        for rel, expected_mode in _EXPECTED_BUNDLE_MODES.items():
+            if rel in entries and entries[rel][1] != expected_mode:
+                raise BuildError(
+                    f"unexpected mode for {rel}: manifest {entries[rel][1]:04o}, "
+                    f"expected {expected_mode:04o}"
+                )
+        for _rel_source, bundle_name in LICENSE_FILES:
+            if bundle_name in entries and entries[bundle_name][1] != 0o644:
+                raise BuildError(
+                    f"unexpected mode for {bundle_name}: manifest "
+                    f"{entries[bundle_name][1]:04o}, expected 0644"
+                )
+        return
 
     locale = manifest.get("locale")
     if not isinstance(locale, dict) or set(locale) != _LOCALE_METADATA_KEYS:
@@ -2088,7 +2051,6 @@ def _validate_manifest_metadata(
             f"manifest locale.system is false but system_charmap is {system_charmap!r}"
         )
     locale_prefix = f"locale/{LOCALE_NAME}"
-    locale_entries = [rel for rel in entries if rel == "locale" or rel.startswith("locale/")]
     if bundled:
         if locale["source"] not in ("generated", "provided"):
             raise BuildError(
@@ -2287,23 +2249,32 @@ def assemble_bundle(
     *,
     plugin: Path,
     rulex_library: Path,
-    database: Path,
-    lexholder: Path,
+    database: Path | None = None,
+    lexholder: Path | None = None,
     stage_root: Path,
     repo_root: Path,
-    locale_info: LocaleInfo,
-    keep_tools: bool,
+    locale_info: LocaleInfo | None = None,
+    with_data: bool = False,
+    keep_tools: bool = False,
     metadata: Mapping[str, object],
     tools: Toolchain,
     env: Mapping[str, str],
     example_config: bytes,
 ) -> dict:
-    """Populate a fresh bundle staging directory and write its manifest."""
+    """Populate a fresh bundle staging directory and write its manifest.
+
+    The default bundle is binary-only (plugin, lib/librulexdb-newfon.so.2,
+    licenses and example config).  Data assets (rulex.db and locale/) are
+    included only with ``with_data=True`` for manual/legacy installs; the
+    catalog ships them as the separate newfon-rulex-data asset.
+    """
     bundle_root = Path(bundle_root)
     os.chmod(bundle_root, 0o755)
     _copy_regular_file(plugin, bundle_root / PLUGIN_BIN, 0o755, what="Newfon plugin")
-    _copy_regular_file(rulex_library, bundle_root / RULEX_LIB, 0o644, what=RULEX_LIB)
-    _copy_regular_file(database, bundle_root / RULEX_DB, 0o644, what=RULEX_DB)
+    lib_dir = bundle_root / RULEX_LIB_DIR
+    lib_dir.mkdir(mode=0o755)
+    os.chmod(lib_dir, 0o755)
+    _copy_regular_file(rulex_library, bundle_root / RULEX_LIB_REL, 0o644, what=RULEX_LIB)
 
     _write_regular_bytes(
         example_config,
@@ -2316,10 +2287,17 @@ def assemble_bundle(
         source = Path(stage_root) / rel_source
         _copy_regular_file(source, bundle_root / bundle_name, 0o644, what=f"license {rel_source}")
 
+    if with_data and database is not None:
+        _copy_regular_file(database, bundle_root / RULEX_DB, 0o644, what=RULEX_DB)
+
     if keep_tools:
+        if lexholder is None:
+            raise BuildError(f"keep_tools requested but {LEXHOLDER_BIN} was not built")
         _copy_regular_file(lexholder, bundle_root / LEXHOLDER_BIN, 0o755, what=LEXHOLDER_BIN)
 
-    if locale_info.bundled and locale_info.canonical_dir is not None:
+    if with_data and locale_info is not None and locale_info.bundled:
+        if locale_info.canonical_dir is None:
+            raise BuildError("bundled locale metadata has no canonical directory")
         locale_root = bundle_root / "locale"
         os.makedirs(locale_root, mode=0o755, exist_ok=True)
         os.chmod(locale_root, 0o755)
@@ -2329,27 +2307,29 @@ def assemble_bundle(
     _check_bundle_linkage(bundle_root, tools=tools, env=env)
 
     manifest_meta = dict(metadata)
-    db_stat = (bundle_root / RULEX_DB).stat()
-    manifest_meta["rulex_db"] = {
-        "path": RULEX_DB,
-        "sha256": file_sha256(bundle_root / RULEX_DB),
-        "bytes": db_stat.st_size,
-    }
-    manifest_meta["locale"] = {
-        "requested": locale_info.requested,
-        "bundled": locale_info.bundled,
-        "source": locale_info.source,
-        "system": locale_info.system_available,
-        "system_charmap": locale_info.system_charmap,
-        "available": locale_info.available,
-        "path": f"locale/{LOCALE_NAME}" if locale_info.bundled else None,
-        "verified": locale_info.verified,
-        "lexholder_locale": locale_info.lexholder_locale,
-        "lexholder_fallback": locale_info.lexholder_fallback,
-    }
+    if with_data and database is not None:
+        db_path = bundle_root / RULEX_DB
+        db_stat = db_path.stat()
+        manifest_meta["rulex_db"] = {
+            "path": RULEX_DB,
+            "sha256": file_sha256(db_path),
+            "bytes": db_stat.st_size,
+        }
+    if with_data and locale_info is not None:
+        manifest_meta["locale"] = {
+            "requested": locale_info.requested,
+            "bundled": locale_info.bundled,
+            "source": locale_info.source,
+            "system": locale_info.system_available,
+            "system_charmap": locale_info.system_charmap,
+            "available": locale_info.available,
+            "path": f"locale/{LOCALE_NAME}" if locale_info.bundled else None,
+            "verified": locale_info.verified,
+            "lexholder_locale": locale_info.lexholder_locale,
+            "lexholder_fallback": locale_info.lexholder_fallback,
+        }
     write_manifest(bundle_root, manifest_meta)
     return validate_bundle(bundle_root, repo_root=repo_root)
-
 
 # ---------------------------------------------------------------------------
 # Build orchestration
@@ -2450,6 +2430,7 @@ def build(
     asan: bool = False,
     locale: str | Path = "auto",
     require_locale: bool = False,
+    with_data: bool = False,
     skip_tests: bool = False,
     keep_tools: bool = False,
     repo_root: Path | str | None = None,
@@ -2473,14 +2454,22 @@ def build(
 
     locale_arg_text = os.fspath(locale)
     provided_locale: Path | None = None
+    if not with_data:
+        if require_locale:
+            raise BuildError("--require-locale requires --with-data")
+        if locale_arg_text not in ("auto", "none"):
+            raise BuildError("--locale DIR requires --with-data")
+        if keep_tools:
+            raise BuildError("--keep-tools requires --with-data")
     if locale_arg_text not in ("auto", "none"):
         provided_locale = _validate_provided_locale_path(locale_arg_text)
 
+    # Read the bundled template directly from the checkout so it always matches
+    # the source tree being built, before requiring other build tools.
+    example_config = read_worktree_example_config(repo_root_path)
     # Verify a local checkout before requiring the compiler/Go toolchain so pin
     # errors are reported without waiting on or needing unrelated tools.
     require_tool("git", "source verification, archive staging and patch application")
-    example_config = read_tracked_example_config(repo_root_path)
-    _warn_if_worktree_example_differs(repo_root_path, example_config)
     if newfon is not None:
         verify_checkout(_absolute(newfon))
 
@@ -2502,14 +2491,18 @@ def build(
             epoch = source_date_epoch(staged.top_repo, env=env)
             env = _build_env(epoch, tmp_dir)
 
-            locale_info = prepare_locale(
-                locale_arg_text,
-                provided_locale,
-                work_root,
-                tools=tools,
-                env=env,
-                require_locale=require_locale,
-            )
+            locale_info: LocaleInfo | None = None
+            lexholder: Path | None = None
+            database: Path | None = None
+            if with_data:
+                locale_info = prepare_locale(
+                    locale_arg_text,
+                    provided_locale,
+                    work_root,
+                    tools=tools,
+                    env=env,
+                    require_locale=require_locale,
+                )
 
             stage_root = staged.root
             build_dir = work_root / "build"
@@ -2529,35 +2522,37 @@ def build(
                 env=env,
                 prefix_flags=prefix_flags,
             )
-            lex_locale_parent, lex_locale_error = _prepare_lexholder_locale(
-                locale_info, work_root, tools=tools, env=env
-            )
-            if lex_locale_error is not None:
-                locale_info.lexholder_fallback = True
-                locale_info.lexholder_locale = "C-fallback"
-                print(
-                    "build.py: locale: Rulex lexholder ru_RU.koi8r locale is "
-                    f"unavailable ({lex_locale_error}); using the verified C-locale "
-                    "fallback (pinned datasets have no uppercase bytes)",
-                    file=sys.stderr,
+            if with_data:
+                assert locale_info is not None
+                lex_locale_parent, lex_locale_error = _prepare_lexholder_locale(
+                    locale_info, work_root, tools=tools, env=env
                 )
-            else:
-                locale_info.lexholder_locale = LOCALE_CHARSET_NAME
-            lexholder = _compile_lexholder(
-                stage_root,
-                build_dir,
-                tools=tools,
-                env=env,
-                prefix_flags=prefix_flags,
-                locale_fallback=locale_info.lexholder_fallback,
-            )
-            database = _generate_rulex_db(
-                stage_root,
-                build_dir,
-                lexholder,
-                lex_locale_parent=lex_locale_parent,
-                env=env,
-            )
+                if lex_locale_error is not None:
+                    locale_info.lexholder_fallback = True
+                    locale_info.lexholder_locale = "C-fallback"
+                    print(
+                        "build.py: locale: Rulex lexholder ru_RU.koi8r locale is "
+                        f"unavailable ({lex_locale_error}); using the verified C-locale "
+                        "fallback (pinned datasets have no uppercase bytes)",
+                        file=sys.stderr,
+                    )
+                else:
+                    locale_info.lexholder_locale = LOCALE_CHARSET_NAME
+                lexholder = _compile_lexholder(
+                    stage_root,
+                    build_dir,
+                    tools=tools,
+                    env=env,
+                    prefix_flags=prefix_flags,
+                    locale_fallback=locale_info.lexholder_fallback,
+                )
+                database = _generate_rulex_db(
+                    stage_root,
+                    build_dir,
+                    lexholder,
+                    lex_locale_parent=lex_locale_parent,
+                    env=env,
+                )
 
             if asan and not skip_tests:
                 _run_asan_harness(repo_root_path, stage_root, env=env)
@@ -2607,6 +2602,7 @@ def build(
                 stage_root=stage_root,
                 repo_root=repo_root_path,
                 locale_info=locale_info,
+                with_data=with_data,
                 keep_tools=keep_tools,
                 metadata=metadata,
                 tools=tools,
@@ -2695,7 +2691,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-locale",
         action="store_true",
-        help="fail unless ru_RU.KOI8-R is bundled or available system-wide",
+        help="with --with-data: fail unless ru_RU.KOI8-R is bundled or "
+        "available system-wide",
+    )
+    parser.add_argument(
+        "--with-data",
+        action="store_true",
+        help="include rulex.db and locale/ in the bundle for manual/legacy "
+        "installs (the default bundle is binary-only; catalog data ships as "
+        "the separate newfon-rulex-data asset)",
     )
     parser.add_argument(
         "--skip-tests",
@@ -2722,6 +2726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             asan=args.asan,
             locale=args.locale,
             require_locale=args.require_locale,
+            with_data=args.with_data,
             skip_tests=args.skip_tests,
             keep_tools=args.keep_tools,
         )

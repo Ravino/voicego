@@ -4,10 +4,12 @@
 # voicegod via VOICEGO_PLUGIN_CONFIG; voicegod never parses it.
 # Every key is optional. Schema notes: configs/engines/espeak-ng.toml.
 
-# Voice-data directory passed to espeak_ng_InitializePath. Empty uses
+# Voice-data directory passed to espeak_ng_InitializePath. Absent/empty uses
 # libespeak-ng's compiled-in default location, which works on Debian/Ubuntu
-# multiarch layouts without hard-coding x86_64/aarch64 paths.
-voice_data_path = ""
+# multiarch layouts without hard-coding x86_64/aarch64 paths. The key is
+# commented out so catalog espeak-ng-data installation can seed it on first
+# install without a config conflict; uncomment only to pin an explicit path.
+# voice_data_path = ""
 
 # Default voice used when a request omits both voice and language.
 # espeak-ng 1.52 the catalogue exposes display names ("English (America)",

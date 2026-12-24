@@ -4,8 +4,9 @@
 The resolver is shared by build and sign/publish jobs.  It reads the lock,
 requires every input to be pinned (no ``needs_pin``), downloads each archive
 into a content-addressed cache, verifies its SHA-256 and size, extracts it
-with symlink/traversal/device rejection and assembles the per-engine input
-tree used by the data recipes or native source builds.
+with traversal/device/hardlink rejection, accepts only in-tree relative
+symlinks (the pinned eSpeak NG source archive contains one), and assembles
+the per-engine input tree used by the data recipes or native source builds.
 
 Examples::
 
@@ -27,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import stat
 import sys
@@ -57,10 +59,14 @@ MAX_FILE_BYTES = 1024 * 1024 * 1024
 DATA_ENGINES = {
     "rhvoice": "rhvoice-data",
     "espeak": "espeak-data",
+    "espeak-ng": "espeak-ng-data",
+    "newfon": "newfon-rulex-data",
 }
 NATIVE_ENGINES = {
     "rhvoice": "rhvoice-source",
     "espeak": "espeak-native-source",
+    "espeak-ng": "espeak-ng-data",
+    "newfon": "newfon-source",
 }
 
 DownloadFn = Callable[[str, Path], None]
@@ -275,6 +281,22 @@ def _archive_members(path: Path, what: str) -> list[tarfile.TarInfo]:
     return members
 
 
+def _symlink_target_ok(name: str, linkname: str) -> bool:
+    """Allow only relative symlinks whose target stays inside the archive tree."""
+    if not isinstance(linkname, str) or not linkname or linkname.startswith("/"):
+        return False
+    if "\x00" in linkname or "\\" in linkname:
+        return False
+    norm_name = _normalize_member(name)
+    if norm_name is None:
+        return False
+    parent = norm_name.rsplit("/", 1)[0] if "/" in norm_name else ""
+    target = posixpath.normpath(posixpath.join(parent, linkname))
+    if target in ("", ".", "..") or target.startswith("../") or target.startswith("/"):
+        return False
+    return True
+
+
 def _extract_tar(
     archive: Path,
     dest: Path,
@@ -287,9 +309,9 @@ def _extract_tar(
     members: list[tuple[tarfile.TarInfo, str]] = []
     names: list[str] = []
     for member in _archive_members(archive, what):
-        if member.issym() or member.islnk():
-            _fail(f"{what}: archive contains a link member {member.name!r}")
-        if not (member.isdir() or member.isreg()):
+        if member.islnk() or (member.issym() and not _symlink_target_ok(member.name, member.linkname)):
+            _fail(f"{what}: archive contains an unsafe link member {member.name!r}")
+        if not (member.isdir() or member.isreg() or member.issym()):
             _fail(
                 f"{what}: archive contains unsupported member type {member.type!r}: {member.name!r}"
             )
@@ -301,6 +323,8 @@ def _extract_tar(
         _internal_relpath(name, what)
         if member.isdir() and member.size != 0:
             _fail(f"{what}: archive directory {name!r} has non-zero size")
+        if member.issym() and member.size != 0:
+            _fail(f"{what}: archive symlink {name!r} has non-zero size")
         members.append((member, name))
         names.append(name)
 
@@ -367,6 +391,26 @@ def _extract_tar(
                     continue
                 if out_path.exists() or _is_symlink(out_path):
                     _fail(f"{what}: file extraction would overwrite {out_path}")
+                if raw.issym():
+                    link_parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                    link_target = posixpath.normpath(posixpath.join(link_parent, raw.linkname))
+                    if (
+                        raw.linkname.startswith("/")
+                        or "\x00" in raw.linkname
+                        or "\\" in raw.linkname
+                        or link_target in ("", ".", "..")
+                        or link_target.startswith("../")
+                        or link_target.startswith("/")
+                    ):
+                        _fail(f"{what}: archive contains an unsafe link member {rel!r}")
+                    files += 1
+                    if files > MAX_FILES:
+                        _fail(f"{what}: archive contains too many files")
+                    try:
+                        os.symlink(raw.linkname, out_path)
+                    except OSError as exc:
+                        _fail(f"{what}: cannot extract symlink {rel!r}: {exc}")
+                    continue
                 files += 1
                 if files > MAX_FILES:
                     _fail(f"{what}: archive contains too many files")
@@ -575,6 +619,38 @@ def validate_inputs_pinned(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(result, key=lambda item: item["id"])
 
 
+def validate_expected_artifacts_pinned(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the entry's expected artifacts after requiring every one pinned."""
+    entry_id = entry.get("id", "<unknown>")
+    artifact_source = entry.get("artifact_source", "upstream")
+    artifacts = entry.get("expected_artifacts", [])
+    if not isinstance(artifacts, list):
+        _fail(f"entry {entry_id}: expected_artifacts must be a list")
+    if artifact_source == "built" and not artifacts:
+        _fail(
+            f"entry {entry_id}: artifact_source='built' requires pinned expected_artifacts"
+        )
+    result: list[dict[str, Any]] = []
+    for item in artifacts:
+        if not isinstance(item, dict):
+            _fail(f"entry {entry_id}: invalid expected artifact item")
+        artifact_id = item.get("id", "<unknown>")
+        if item.get("needs_pin", False):
+            _fail(f"entry {entry_id}: expected artifact {artifact_id} needs_pin is true")
+        sha = item.get("sha256")
+        size = item.get("size")
+        if not isinstance(sha, str) or not pu.SHA256_RE.match(sha):
+            _fail(f"entry {entry_id}: expected artifact {artifact_id} has unpinned sha256")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            _fail(f"entry {entry_id}: expected artifact {artifact_id} has unpinned size")
+        if not item.get("archive") and not item.get("url"):
+            _fail(
+                f"entry {entry_id}: expected artifact {artifact_id} has no archive or url"
+            )
+        result.append(item)
+    return sorted(result, key=lambda item: item["id"])
+
+
 def _find_espeak_data(root: Path) -> Path:
     matches: list[Path] = []
 
@@ -611,6 +687,50 @@ def _find_espeak_data(root: Path) -> Path:
     return matches[0]
 
 
+def _validate_espeak_ng_source(out: Path) -> None:
+    source = out / "source"
+    for rel in (
+        "Makefile.am",
+        "configure.ac",
+        "src/espeak-ng.c",
+        "src/libespeak-ng/compiledata.c",
+        "phsource/phonemes",
+    ):
+        marker = source / rel
+        if not marker.is_file() or _is_symlink(marker):
+            _fail(f"{out}: missing espeak-ng source marker source/{rel}")
+    dictsource = source / "dictsource"
+    if not dictsource.is_dir() or _is_symlink(dictsource):
+        _fail(f"{out}: missing espeak-ng source marker source/dictsource")
+
+
+def _validate_newfon_source(out: Path) -> None:
+    source = out / "newfon"
+    for rel in (
+        "src/Makefile",
+        "Newfon_core/include/newfon_core.h",
+        "Newfon_core/Makefile",
+        "external/rulex/src/lexholder.c",
+        "external/rulex/src/lexdb.c",
+        "external/rulex/src/coder.c",
+        "external/rulex/src/lexdb.h",
+        "external/rulex/src/coder.h",
+        "external/rulex/data/explicit.dict",
+        "external/rulex/data/implicit.dict",
+        "external/rulex/data/lexicon.rules",
+        "external/rulex/data/general.rules",
+        "external/rulex/data/prefix.rules",
+        "external/rulex/data/correction.rules",
+        "external/lmdb/libraries/liblmdb/mdb.c",
+        "external/lmdb/libraries/liblmdb/midl.c",
+        "external/lmdb/libraries/liblmdb/lmdb.h",
+        "external/lmdb/libraries/liblmdb/midl.h",
+    ):
+        marker = source / rel
+        if not marker.is_file() or _is_symlink(marker):
+            _fail(f"{out}: missing newfon source marker newfon/{rel}")
+
+
 def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
     """Verify the assembled tree has the minimum layout for its recipe."""
     if kind == "data":
@@ -632,6 +752,10 @@ def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
                     _fail(f"{out}: voice {voice.name!r} has no regular voice.info")
         elif engine == "espeak":
             _find_espeak_data(out)
+        elif engine == "espeak-ng":
+            _validate_espeak_ng_source(out)
+        elif engine == "newfon":
+            _validate_newfon_source(out)
         return
     if engine == "rhvoice":
         source = out / "RHVoice"
@@ -656,6 +780,12 @@ def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
         ):
             if not marker.exists() or _is_symlink(marker):
                 _fail(f"{out}: missing eSpeak source marker {marker.relative_to(out)}")
+        return
+    if engine == "espeak-ng":
+        _validate_espeak_ng_source(out)
+        return
+    if engine == "newfon":
+        _validate_newfon_source(out)
         return
     _fail(f"unsupported {kind} engine {engine!r}")
 
@@ -697,6 +827,7 @@ def resolve_entry(
         _fail(f"unsupported resolution kind {kind!r}")
     entry = _entry_for_engine(lock, engine, kind)
     inputs = validate_inputs_pinned(entry)
+    validate_expected_artifacts_pinned(entry)
     out = Path(out_dir)
     parent = _prepare_output_parent(out)
     temp_cache_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -790,7 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument(
             "--engine",
             required=True,
-            choices=("rhvoice", "espeak"),
+            choices=tuple(sorted(DATA_ENGINES if kind == "data" else NATIVE_ENGINES)),
             help="engine whose inputs to resolve",
         )
         cmd.add_argument("--out", required=True, help="output input tree directory")

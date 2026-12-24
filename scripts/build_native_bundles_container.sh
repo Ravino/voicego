@@ -3,7 +3,8 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|piper|newfon --arch amd64 --distro debian11 \
+#     --engine rhvoice|espeak|espeak-ng|piper|newfon --arch amd64|arm64 \
+#     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
 #     [--jobs N] [--force] [--keep-work]
@@ -61,9 +62,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|piper|newfon) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|newfon) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
-[ "$ARCH" = "amd64" ] || die "unsupported --arch: $ARCH (supported: amd64)"
+case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
 [ "$DISTRO" = "debian11" ] || die "unsupported --distro: $DISTRO (supported: debian11)"
 [ -n "$INPUTS" ] || die "--inputs is required"
@@ -84,17 +85,22 @@ lock_vals="$(python3 - "$LOCK_FILE" "$DISTRO" "$ARCH" "$GO_VERSION" <<'PY_LOCK'
 import json, sys
 lock_path, distro, arch, go_version = sys.argv[1:5]
 doc = json.load(open(lock_path, encoding="utf-8"))
-if doc.get("schema") != 1:
+if doc.get("schema") != 2:
     raise SystemExit(f"unsupported builder lock schema: {doc.get('schema')!r}")
-b = doc.get("builder") or {}
-g = doc.get("go") or {}
+builders = doc.get("builders")
+if not isinstance(builders, dict):
+    raise SystemExit("builder lock is missing builders map")
+b = builders.get(arch)
+if not isinstance(b, dict):
+    raise SystemExit(f"builder lock has no builder entry for arch {arch!r}")
+g = b.get("go") or {}
 env = doc.get("environment") or {}
 if b.get("distro") != distro:
     raise SystemExit(f"lock builder distro {b.get('distro')!r} != {distro!r}")
 if b.get("arch") != arch:
     raise SystemExit(f"lock builder arch {b.get('arch')!r} != {arch!r}")
-if arch == "amd64" and b.get("platform") != "linux/amd64":
-    raise SystemExit(f"lock builder platform {b.get('platform')!r} != 'linux/amd64'")
+if b.get("platform") != f"linux/{arch}":
+    raise SystemExit(f"lock builder platform {b.get('platform')!r} != 'linux/{arch}'")
 if g.get("version") != go_version:
     raise SystemExit(f"lock Go version {g.get('version')!r} != requested {go_version!r}")
 if g.get("arch") != arch:
@@ -105,10 +111,10 @@ if env.get("SOURCE_DATE_EPOCH") != "0" or env.get("TZ") != "UTC" or env.get("GOT
     raise SystemExit("lock environment is missing the expected reproducible/CGO settings")
 for key in ("tag", "dockerfile", "base_image", "base_digest"):
     if not b.get(key):
-        raise SystemExit(f"lock builder.{key} is missing")
+        raise SystemExit(f"lock builders.{arch}.{key} is missing")
 for key in ("url", "sha256", "size"):
     if not g.get(key):
-        raise SystemExit(f"lock go.{key} is missing")
+        raise SystemExit(f"lock builders.{arch}.go.{key} is missing")
 print("\t".join([
     b["tag"], b["dockerfile"], b["base_image"], b["base_digest"],
     g["version"], g["sha256"], str(g["size"]), g["url"],
@@ -119,10 +125,14 @@ IFS=$'\t' read -r IMAGE DOCKERFILE_REL BASE_IMAGE BASE_DIGEST LOCK_GO_VERSION GO
 case "$GO_SHA256" in ???????????????????????????????????????????????????????????????? ) ;; *) die "invalid Go sha256 in lock: $GO_SHA256" ;; esac
 case "$GO_SIZE" in ''|*[!0-9]*) die "invalid Go size in lock: $GO_SIZE" ;; esac
 [ "$DOCKERFILE_REL" = "contrib/build/Dockerfile.builder-debian11" ] || die "unexpected lock dockerfile path: $DOCKERFILE_REL"
-grep -Fq "FROM ${BASE_IMAGE}@${BASE_DIGEST}" "$DOCKERFILE" || die "Dockerfile FROM does not match lock digest"
-grep -Fq "ARG GO_VERSION=${LOCK_GO_VERSION}" "$DOCKERFILE" || die "Dockerfile GO_VERSION does not match lock"
-grep -Fq "ARG GO_SHA256=${GO_SHA256}" "$DOCKERFILE" || die "Dockerfile GO_SHA256 does not match lock"
-grep -Fq "ARG GO_SIZE=${GO_SIZE}" "$DOCKERFILE" || die "Dockerfile GO_SIZE does not match lock"
+grep -Fq 'ARG BASE_IMAGE=' "$DOCKERFILE" || die "Dockerfile BASE_IMAGE is not parameterized"
+grep -Fq 'ARG BASE_DIGEST=' "$DOCKERFILE" || die "Dockerfile BASE_DIGEST is not parameterized"
+grep -Fq 'FROM ${BASE_IMAGE}@${BASE_DIGEST}' "$DOCKERFILE" || die "Dockerfile FROM does not use parameterized base digest"
+grep -Fq 'ARG GO_ARCH=' "$DOCKERFILE" || die "Dockerfile GO_ARCH is not parameterized"
+grep -Fq 'ARG GO_VERSION=' "$DOCKERFILE" || die "Dockerfile GO_VERSION is not parameterized"
+grep -Fq 'ARG GO_SHA256=' "$DOCKERFILE" || die "Dockerfile GO_SHA256 is not parameterized"
+grep -Fq 'ARG GO_SIZE=' "$DOCKERFILE" || die "Dockerfile GO_SIZE is not parameterized"
+grep -Fq 'https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz' "$DOCKERFILE" || die "Dockerfile Go tarball URL is not architecture-parameterized"
 
 OUT_PARENT="$(dirname "$OUT")"
 OUT_ABS="$(python3 - "$OUT" "$REPO_ROOT" <<'PY_OUT'
@@ -159,35 +169,60 @@ fi
 
 command -v docker >/dev/null 2>&1 || die "docker CLI not found"
 docker info >/dev/null 2>&1 || die "cannot reach the Docker daemon"
+HOST_ARCH_RAW="$(docker info --format '{{.Architecture}}' 2>/dev/null || true)"
+case "$HOST_ARCH_RAW" in
+    x86_64|amd64) HOST_ARCH=amd64 ;;
+    aarch64|arm64) HOST_ARCH=arm64 ;;
+    *) die "unsupported Docker daemon architecture: ${HOST_ARCH_RAW:-unknown}" ;;
+esac
+[ "$ARCH" = "$HOST_ARCH" ] || die "requested --arch $ARCH does not match Docker daemon architecture $HOST_ARCH (cross-arch/qemu builds are not supported)"
 
-# Ensure the digest-pinned Debian 11 builder image exists. Building requires
-# network only for this one-time image preparation; the build itself runs with
-# --network none.
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+# Verify the image has the expected toolchain (read-only, no network, no host env).
+builder_image_ok() {
+    docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/nonexistent -e TMPDIR=/tmp \
+        "$IMAGE" bash -c '
+            set -e
+            /usr/local/go/bin/go version
+            readelf --version | sed -n "1p"
+            patchelf --version
+            localedef --version | sed -n "1p"
+            autoconf --version | sed -n "1p"
+            automake --version | sed -n "1p"
+            libtool --version | sed -n "1p"
+        ' >/dev/null
+}
+
+build_builder_image() {
     printf '==> building builder image %s from %s\n' "$IMAGE" "$DOCKERFILE_REL" >&2
     # --network=host is only for one-time image preparation (apt + Go
     # tarball); the engine build below always runs with --network none.
     docker build \
         --network=host \
+        --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+        --build-arg "BASE_DIGEST=${BASE_DIGEST}" \
+        --build-arg "GO_ARCH=${ARCH}" \
         --build-arg "GO_VERSION=${LOCK_GO_VERSION}" \
         --build-arg "GO_SHA256=${GO_SHA256}" \
         --build-arg "GO_SIZE=${GO_SIZE}" \
         -f "$DOCKERFILE" \
         -t "$IMAGE" \
         "$REPO_ROOT/contrib/build" >&2
+}
+
+# Ensure the digest-pinned Debian 11 builder image exists and carries the
+# current toolchain (autotools are required by the espeak-ng build). Stale
+# local images from an earlier builder Dockerfile are rebuilt once.
+if docker image inspect "$IMAGE" >/dev/null 2>&1 && ! builder_image_ok; then
+    printf '==> rebuilding stale builder image %s\n' "$IMAGE" >&2
+    build_builder_image
 fi
-# Verify the image has the expected toolchain (read-only, no network, no host env).
-docker run --rm --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges \
-    --user "$(id -u):$(id -g)" \
-    -e HOME=/nonexistent -e TMPDIR=/tmp \
-    "$IMAGE" bash -c '
-        set -e
-        /usr/local/go/bin/go version
-        readelf --version | sed -n '1p'
-        patchelf --version
-        localedef --version | sed -n '1p'
-    ' >/dev/null || die "builder image toolchain check failed: $IMAGE"
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    build_builder_image
+fi
+builder_image_ok || die "builder image toolchain check failed: $IMAGE"
 
 mkdir -p "$REPO_ROOT/build/native"
 WORKDIR="$(mktemp -d "$REPO_ROOT/build/native/run-${ENGINE}.XXXXXX")"
@@ -228,7 +263,7 @@ for candidate in "$REPO_ROOT/.toolchain/gopath/pkg/mod" "${GOPATH:-}/pkg/mod" "$
 done
 [ -n "$MODCACHE" ] || die "Go module cache not found (expected .toolchain/gopath/pkg/mod or GOPATH/pkg/mod)"
 printf '==> copying repo, inputs, module cache and scratch data into %s\n' "$WORKDIR" >&2
-for item in go.mod go.sum cmd internal pkg plugins scripts packaging; do
+for item in go.mod go.sum cmd internal pkg plugins scripts packaging contrib; do
     [ -e "$REPO_ROOT/$item" ] || continue
     cp -a --reflink=auto "$REPO_ROOT/$item" "$WORKDIR/repo/"
 done
@@ -291,6 +326,16 @@ find_espeak_source() {
             printf '%s\n' "$d"; return 0
         fi
     done < <(find /work/inputs -maxdepth 7 -type f -path '*/src/Makefile' | sort)
+    return 1
+}
+find_espeak_ng_source() {
+    local cf d
+    while IFS= read -r cf; do
+        d="$(dirname "$cf")"
+        if [ -f "$d/Makefile.am" ] && [ -f "$d/src/libespeak-ng/compiledata.c" ] && [ -f "$d/src/espeak-ng.c" ]; then
+            printf '%s\n' "$d"; return 0
+        fi
+    done < <(find /work/inputs -maxdepth 7 -type f -name configure.ac | sort)
     return 1
 }
 find_sherpa_lib_dir() {
@@ -378,6 +423,19 @@ elif engine == "espeak":
         note = f"espeak voice_data_path={data_dir}"
     else:
         note = "no espeak-data directory in --smoke-data"
+elif engine == "espeak-ng":
+    data_dir = None
+    if provided:
+        for d in bounded_dirs(root, 5):
+            if d.name == "espeak-ng-data" and d.is_dir():
+                data_dir = d
+                break
+    if data_dir is not None:
+        cfg_text = f"voice_data_path = {json.dumps(str(data_dir))}\n"
+        found = True
+        note = f"espeak-ng voice_data_path={data_dir}"
+    else:
+        note = "no espeak-ng-data directory in --smoke-data"
 elif engine == "piper":
     models = None
     if provided:
@@ -461,6 +519,25 @@ case "$ENGINE" in
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-espeak/build_bundle.py "${build_args[@]}"
         ;;
+    espeak-ng)
+        SRC="$(find_espeak_ng_source)" || FAIL "eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
+        LOG "eSpeak NG source: $SRC"
+        rm -rf /work/stage/espeak-ng /work/work/espeak-ng-native
+        bash /work/repo/scripts/build_espeak_ng_native.sh \
+            --source "$SRC" --stage /work/stage/espeak-ng \
+            --work-dir /work/work/espeak-ng-native \
+            --source-date-epoch "$EPOCH" --jobs "$JOBS"
+        build_args=(
+            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
+            --espeak-ng-root /work/stage/espeak-ng
+            --license /work/repo/contrib/build/espeak-ng/espeak-ng-LICENSE.txt
+            --arch "$ARCH" --revision "$REVISION"
+            --sidecar-out "$ART/espeak-ng.host-requirements.json"
+            --report "$ART/espeak-ng.elf-report.json"
+        )
+        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
+        python3 /work/repo/scripts/build_espeak_ng_plugin_bundle.py "${build_args[@]}"
+        ;;
     piper)
         LIB_DIR="$(find_sherpa_lib_dir)" || FAIL "sherpa-onnx/onnxruntime libraries not found under /work/inputs"
         LOG "sherpa-onnx library dir: $LIB_DIR"
@@ -478,9 +555,11 @@ case "$ENGINE" in
         SRC="$(find_newfon_source)" || FAIL "Newfon checkout (with .git and Newfon_core) not found under /work/inputs"
         LOG "Newfon checkout: $SRC"
         rm -rf /work/work/newfon "$BUNDLE"
-        python3 /work/repo/cmd/voicego-engine-newfon/build.py \
-            --newfon "$SRC" --out "$BUNDLE" --work-dir /work/work/newfon \
-            --locale auto --skip-tests
+        newfon_build=(--newfon "$SRC" --out "$BUNDLE" --work-dir /work/work/newfon --locale auto --skip-tests)
+        if python3 /work/repo/cmd/voicego-engine-newfon/build.py --help 2>&1 | grep -q -- '--arch'; then
+            newfon_build+=(--arch "$ARCH")
+        fi
+        python3 /work/repo/cmd/voicego-engine-newfon/build.py "${newfon_build[@]}"
         cp /work/workout/newfon.host-requirements.json "$ART/newfon.host-requirements.json"
         cp /work/workout/newfon.elf-report.json "$ART/newfon.elf-report.json"
         ;;
@@ -607,11 +686,12 @@ bundle = Path("/work/unpacked").resolve()
 libdir = (bundle / "lib").resolve()
 glibc_allow = {
     "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
-    "libresolv.so.2", "ld-linux-x86-64.so.2",
+    "libresolv.so.2", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
 }
 required = {
     "rhvoice": ["libRHVoice.so.5", "libRHVoice_core.so.10"],
     "espeak": ["libespeak.so.1"],
+    "espeak-ng": ["libespeak-ng.so.1"],
     "piper": ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
     "newfon": ["librulexdb-newfon.so.2"],
 }.get(engine, [])

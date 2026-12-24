@@ -403,10 +403,10 @@ func TestPluginInstallSeedsSkippedAndSingleReload(t *testing.T) {
 }
 
 func TestPluginHostVersionFallback(t *testing.T) {
-	if got := pluginHostVersion(""); got != "2.8.0" {
+	if got := pluginHostVersion(""); got != "2.8.1" {
 		t.Fatalf("pluginHostVersion empty = %q", got)
 	}
-	if got := pluginHostVersion("dev"); got != "2.8.0" {
+	if got := pluginHostVersion("dev"); got != "2.8.1" {
 		t.Fatalf("pluginHostVersion dev = %q", got)
 	}
 	if got := pluginHostVersion("2.7.0"); got != "2.7.0" {

@@ -73,9 +73,17 @@
       "watched": "debian"
     },
     {
+      "artifact_source": "built",
       "build_recipe_id": "espeak-ng-data-build-v1",
       "commit": "4870adfa25b1a32b4361592f1be8a40337c58d6c",
-      "expected_artifacts": [],
+      "expected_artifacts": [
+        {
+          "archive": "espeak-ng-data-1.0.0.tar.gz",
+          "id": "espeak-ng-data",
+          "sha256": "63ba6b5641a9ee2b4d499bb061f4cb162d0b1291c8b7bcb09120845ed8637725",
+          "size": 12165996
+        }
+      ],
       "id": "espeak-ng-data",
       "inputs": [
         {
@@ -90,20 +98,148 @@
       ],
       "kind": "data",
       "license": "GPL-3.0-or-later (espeak-ng data; metadata only, no gate)",
-      "notes": "Future/core espeak-ng-data entry, separate from shipped classic espeak-data. Pinned source tag/commit and archive input for future CI builds; no catalog output is built or published yet.",
+      "notes": "espeak-ng-data catalog asset source (recipe espeak-ng-data-build-v1): pinned espeak-ng 1.52.0 source; catalog data asset id espeak-ng-data, asset version 1.0.0, archive espeak-ng-data-1.0.0.tar.gz, payload root is the direct contents of espeak-ng-data/ (phondata, phonindex, phontab, intonations, phondata-manifest, *_dict, voices/). Output pinned in expected_artifacts from two identical builds inside the digest-pinned Debian 11 builder image (contrib/build/Dockerfile.builder-debian11, exact package pins; 513 files).",
       "ref": "1.52.0",
       "repo": "espeak-ng/espeak-ng",
       "source_url": "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0",
       "watched": "tags"
     },
     {
+      "artifact_source": "built",
+      "build_recipe_id": "newfon-rulex-data-build-v1",
+      "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
+      "expected_artifacts": [
+        {
+          "archive": "newfon-rulex-data-0.5.0.tar.gz",
+          "id": "newfon-rulex-data",
+          "sha256": "089a7d59189d5e601f47d2aac25e275441454ece4f37fbf8cc4a6c1badb8da26",
+          "size": 813294
+        }
+      ],
+      "id": "newfon-rulex-data",
+      "inputs": [
+        {
+          "commit": "ba47717cc87753f86f24135c17bfaaa82d5daf53",
+          "id": "lmdb",
+          "repo": "LMDB/lmdb",
+          "sha256": "d0bb2923614252b9985c666754e37e1130fb98be4f7f83fa25b9bf8424daf820",
+          "size": 179041,
+          "target": "newfon/external/lmdb",
+          "url": "https://github.com/LMDB/lmdb/archive/ba47717cc87753f86f24135c17bfaaa82d5daf53.tar.gz"
+        },
+        {
+          "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
+          "id": "newfon",
+          "repo": "nikkov199525/newfon",
+          "sha256": "e55c28d095fa48a601d6fd1ccbefe6763a9cd25cc3331610e3dae64dcefd84b9",
+          "size": 59599,
+          "target": "newfon",
+          "url": "https://github.com/nikkov199525/newfon/archive/d3e37c282ae8ce87e7008db9d74a4a252faa19a3.tar.gz"
+        },
+        {
+          "commit": "a1ea7e1d3347e08a8d75f485a7c9235ea3998241",
+          "id": "newfon-core",
+          "repo": "nikkov199525/Newfon_core",
+          "sha256": "22edd59b97e4305e99d940b3bf2964d2c4a7a61364c0bbdd676c8b09732a4f18",
+          "size": 80815,
+          "target": "newfon/Newfon_core",
+          "url": "https://github.com/nikkov199525/Newfon_core/archive/a1ea7e1d3347e08a8d75f485a7c9235ea3998241.tar.gz"
+        },
+        {
+          "commit": "3569d696088082da15f4c184da03041f83733fbb",
+          "id": "rulex",
+          "repo": "poretsky/rulex",
+          "sha256": "ef2698159f261751fceec061baae6d4e89806315ae085a2df140da1f1d174282",
+          "size": 3077396,
+          "target": "newfon/external/rulex",
+          "url": "https://github.com/poretsky/rulex/archive/3569d696088082da15f4c184da03041f83733fbb.tar.gz"
+        }
+      ],
+      "kind": "data",
+      "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8 (newfon, Newfon_core, rulex, lmdb; metadata only, no gate)",
+      "notes": "newfon-rulex-data catalog data asset source (recipe newfon-rulex-data-build-v1): pinned newfon V2026.10.26 source tree with Newfon_core, rulex and lmdb inputs. Catalog asset id newfon-rulex-data, asset version 0.5.0, archive newfon-rulex-data-0.5.0.tar.gz; payload rulex.db and locale/. Built outputs pinned from two identical builds inside the digest-pinned Debian 11 builder image (contrib/build/Dockerfile.builder-debian11, exact locales/glibc package pins) using the helper payload and scripts/build_newfon_data_asset.py; the same image reproduces these bytes in CI on ubuntu-24.04.",
+      "ref": "V2026.10.26",
+      "repo": "nikkov199525/newfon",
+      "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+      "watched": "tags"
+    },
+    {
+      "build_recipe_id": "newfon-source-build-v1",
+      "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
+      "expected_artifacts": [],
+      "id": "newfon-source",
+      "inputs": [
+        {
+          "commit": "ba47717cc87753f86f24135c17bfaaa82d5daf53",
+          "id": "lmdb",
+          "repo": "LMDB/lmdb",
+          "sha256": "d0bb2923614252b9985c666754e37e1130fb98be4f7f83fa25b9bf8424daf820",
+          "size": 179041,
+          "target": "newfon/external/lmdb",
+          "url": "https://github.com/LMDB/lmdb/archive/ba47717cc87753f86f24135c17bfaaa82d5daf53.tar.gz"
+        },
+        {
+          "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
+          "id": "newfon",
+          "repo": "nikkov199525/newfon",
+          "sha256": "e55c28d095fa48a601d6fd1ccbefe6763a9cd25cc3331610e3dae64dcefd84b9",
+          "size": 59599,
+          "target": "newfon",
+          "url": "https://github.com/nikkov199525/newfon/archive/d3e37c282ae8ce87e7008db9d74a4a252faa19a3.tar.gz"
+        },
+        {
+          "commit": "a1ea7e1d3347e08a8d75f485a7c9235ea3998241",
+          "id": "newfon-core",
+          "repo": "nikkov199525/Newfon_core",
+          "sha256": "22edd59b97e4305e99d940b3bf2964d2c4a7a61364c0bbdd676c8b09732a4f18",
+          "size": 80815,
+          "target": "newfon/Newfon_core",
+          "url": "https://github.com/nikkov199525/Newfon_core/archive/a1ea7e1d3347e08a8d75f485a7c9235ea3998241.tar.gz"
+        },
+        {
+          "commit": "3569d696088082da15f4c184da03041f83733fbb",
+          "id": "rulex",
+          "repo": "poretsky/rulex",
+          "sha256": "ef2698159f261751fceec061baae6d4e89806315ae085a2df140da1f1d174282",
+          "size": 3077396,
+          "target": "newfon/external/rulex",
+          "url": "https://github.com/poretsky/rulex/archive/3569d696088082da15f4c184da03041f83733fbb.tar.gz"
+        }
+      ],
+      "kind": "source",
+      "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8 (newfon, Newfon_core, rulex, lmdb; metadata only, no gate)",
+      "notes": "newfon native source build (recipe newfon-source-build-v1) for the schema-2 newfon 0.5.0 catalog binary bundle. Inputs pin newfon V2026.10.26 plus Newfon_core, rulex and lmdb checkouts matching cmd/voicego-engine-newfon/build.py; target layout is resolved by scripts/resolve_plugin_inputs.py and the per-arch native archive is built and published by the catalog workflow.",
+      "ref": "V2026.10.26",
+      "repo": "nikkov199525/newfon",
+      "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+      "watched": "tags"
+    },
+    {
       "build_recipe_id": "download-upstream-archive-v1",
       "expected_artifacts": [
+        {
+          "id": "de_DE-thorsten-medium",
+          "sha256": "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714",
+          "size": 67214254,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-de_DE-thorsten-medium.tar.bz2"
+        },
         {
           "id": "en_US-amy-low",
           "sha256": "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639",
           "size": 67095344,
           "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2"
+        },
+        {
+          "id": "en_US-lessac-medium",
+          "sha256": "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+          "size": 67230653,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2"
+        },
+        {
+          "id": "ru_RU-dmitri-medium",
+          "sha256": "c86d0803737de13d441923ff3b3f309482fab8d7af3ec85949942809eb9a3660",
+          "size": 67188551,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-dmitri-medium.tar.bz2"
         },
         {
           "id": "ru_RU-irina-medium",
@@ -115,7 +251,7 @@
       "id": "piper-models",
       "kind": "models",
       "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
-      "notes": "Curated k2-fsa/sherpa-onnx models live on the long-lived tts-models release tag; watch that pinned release's asset list for added, removed or changed archives.",
+      "notes": "Curated k2-fsa/sherpa-onnx models live on the long-lived tts-models release tag; watch that pinned release's asset list for added, removed or changed archives. Added en_US-lessac-medium, ru_RU-dmitri-medium and de_DE-thorsten-medium with pinned sha256/size after MODEL_CARD review (license_class unknown; see upstream model cards).",
       "ref": "tts-models",
       "repo": "k2-fsa/sherpa-onnx",
       "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",

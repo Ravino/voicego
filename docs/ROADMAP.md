@@ -258,11 +258,35 @@ Phase-5 work follows.
   on GitHub-hosted runners (run 51449613263, 2026-12-24) and the signed 2.8
   schema-2 catalog is published on the `plugin-catalog` release for v2.8.0
   alongside the 10 frozen schema-1 assets.
-  Explicitly deferred: espeak-ng plugin/data bundles, newfon
-  schema-2 manifest migration, network voices, arm64 builds/publish, catalog
+  Explicitly deferred in v2.8.0: espeak-ng plugin/data bundles, newfon
+  schema-2 manifest migration, arm64 catalog builds/publish (all three landed
+  in the 2.8-line refresh below); still deferred: network voices, catalog
   `library` assets, v1 retirement (Phase 5), runtime overrides as install
   flags, contract rewrites/dual-write, bundled glibc,
   static-libc workarounds and distro package builds.
+- **2.8-line catalog refresh (checked in; not yet published):**
+  ADR-0019 Addendum 1 (still schema 2, no schema bump) with core additive
+  contract changes — `data` requirement kind, `espeak_ng_data` asset layout
+  validator, blank/placeholder template keys replaceable by binding seeds for
+  data/voice-data requirement kinds (present model paths such as
+  `models_path` keep template values; unresolved `~` roots are skipped),
+  data requirement path type checks, dev host fallback version 2.8.1 — and
+  catalog content: `newfon` 0.5.0 schema-2 binary-only bundle
+  (`lib/librulexdb-newfon.so.2`, RUNPATH `$ORIGIN/lib:$ORIGIN`) plus optional
+  `newfon-rulex-data` 0.5.0 data asset installed at `rulex` (`data_path`
+  config seeded, default `use_rulex = false`); `espeak-ng` 1.0.0 catalog
+  plugin with recommended `espeak-ng-data` 1.0.0 asset; three curated piper
+  models (`en_US-lessac-medium`, `ru_RU-dmitri-medium`,
+  `de_DE-thorsten-medium`, `recommended: false`, defaults unchanged,
+  arch-neutral `universal` variant). Multi-arch catalog artifacts for `amd64`
+  and `arm64` built on hosted arm64 runners (Mint smoke rows stay
+  `amd64`-only; lock now 8 entries, 35 inputs, 28 expected outputs).
+  `min_voicego: 2.8.1` gates `newfon` 0.5.0 and `espeak-ng` 1.0.0, and the
+  refreshed index no longer emits `newfon` 0.4.0, so 2.8.0 hosts must upgrade
+  core to 2.8.1 before installing or updating them; publish the core 2.8.1
+  release before dispatching the catalog workflow. RHVoice English voices
+  remain postponed (license uncertainty and pitch-mod gap); core release
+  `arm64` packages are still deferred.
 - **Plugin assets Phase 1 and Orca parity (v2.8.0):**
   - **Plugin assets Phase 1 (ADR-0019):** schema-2 `plugin.json` (strict,
     `runtime_config` + `assets` kinds, metadata catalog descriptors with host
@@ -580,14 +604,17 @@ runners and the signed schema-2 catalog was published (2026-12-24). Remaining
 ideas:
 
 - Plugin distribution follow-ups (ADR-0019 later phases):
-  `espeak-ng` plugin/data bundles,
-  `newfon` schema-2 migration, reserved `voicego plugin ext` extension
-  commands, network voices, catalog `library` assets, arm64 build/publish,
-  broader asset coverage beyond curated piper models, replacing or retiring
+  reserved `voicego plugin ext` extension
+  commands, network voices, catalog `library` assets,
+  broader asset coverage beyond curated piper models (including RHVoice
+  English, deferred on license uncertainty and a pitch-mod gap), replacing or
+  retiring
   the legacy source builders/installers, v1 catalog retirement
   (Phase 5), runtime overrides as install flags, and third-party catalog
   submission/key-management policy on top of the existing build/sign/publish
-  tooling.
+  tooling. (`espeak-ng` plugin/data bundles, `newfon` schema-2 migration and
+  catalog `arm64` artifacts landed in the checked-in 2.8-line refresh; core
+  release `arm64` packages remain deferred.)
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.
@@ -618,11 +645,13 @@ RHVoice, piper, classic espeak), core release trimmed to `espeak-ng` only,
 plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 
 - Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
-  tests; arm64 release builds/UPX verification (release CI currently builds
-  amd64 only); Arch source-build validation job if binary ABI drift appears;
+  tests; core release arm64 builds/UPX verification (release CI currently
+  builds amd64 only; catalog artifacts gain `arm64` in the checked-in 2.8-line
+  refresh); Arch source-build validation job if binary ABI drift appears;
   AUR publication is manual; `plugin-catalog` publication uses the 2.8
   protected CI pipeline (verified on GitHub-hosted runners, run 51449613263;
-  the signed schema-2 catalog was published 2026-12-24) or the manual
+  the signed schema-2 catalog was published 2026-12-24; the 2.8-line refresh
+  is checked in but not yet dispatched) or the manual
   `--publish` path.
   `install.sh --system` custom-prefix handling remains tracked in
   `docs/reports/2026-12-20-reviewer-release-packaging.md`.

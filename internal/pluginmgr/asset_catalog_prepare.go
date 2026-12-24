@@ -400,7 +400,7 @@ func (env *assetEnv) requirementFallbackUsable(req Requirement, kind ManifestAss
 	var explicit string
 	if req.ConfigKey != "" {
 		if raw, ok := lookupConfigValue(env.cfgDoc, req.ConfigKey); ok {
-			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+			if s, ok := raw.(string); ok && !configedit.SeedValueReplaceable(s) {
 				explicit = expandUserPath(s, env.m.Getenv)
 			}
 		}

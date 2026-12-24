@@ -561,6 +561,10 @@ func validateAssetLayoutSpec(spec assetLayoutSpec, present, dirs map[string]bool
 		if err := validateESpeakDataLayout(spec, present, dirs, where); err != nil {
 			return err
 		}
+	case "espeak_ng_data":
+		if err := validateESpeakNGDataLayout(spec, present, dirs, where); err != nil {
+			return err
+		}
 	default:
 		return validationf("unknown asset layout validator %q", spec.Validator)
 	}
@@ -687,6 +691,38 @@ func validateESpeakDataLayout(spec assetLayoutSpec, present, dirs map[string]boo
 	return nil
 }
 
+func validateESpeakNGDataLayout(spec assetLayoutSpec, present, dirs map[string]bool, where string) error {
+	if spec.Kind != "data" {
+		return validationf("%s: espeak_ng_data requires asset kind data (got %q)", where, spec.Kind)
+	}
+	if spec.InstallPath == "" {
+		return validationf("%s: espeak_ng_data requires an install_path", where)
+	}
+	if err := validateSafeInstallPath(spec.InstallPath); err != nil {
+		return validationf("%s: espeak_ng_data install_path %q is invalid: %v", where, spec.InstallPath, err)
+	}
+	if spec.InstallPath != "espeak-ng-data" {
+		return validationf("%s: espeak_ng_data install_path %q must be exactly espeak-ng-data", where, spec.InstallPath)
+	}
+	for _, rel := range []string{"phondata", "phonindex", "phontab", "phondata-manifest", "intonations"} {
+		if !assetLayoutRegular(present, dirs, rel) {
+			return validationf("%s: espeak_ng_data tree is missing required file %q", where, rel)
+		}
+	}
+	if assetLayoutRootGlobRegular(present, dirs, "_dict") == 0 {
+		return validationf("%s: espeak_ng_data tree requires at least one top-level *_dict file", where)
+	}
+	if !dirs["voices"] || !assetLayoutHasRegularUnder(present, dirs, "voices") {
+		return validationf("%s: espeak_ng_data tree requires voices/ with at least one regular file", where)
+	}
+	for _, forbidden := range []string{"espeak-ng-data", "espeak-data"} {
+		if present[forbidden] {
+			return validationf("%s: espeak_ng_data tree contains forbidden path %q", where, forbidden)
+		}
+	}
+	return nil
+}
+
 // validateAssetLayoutContent performs checks that need access to extracted
 // file contents. Archive validation only has paths, so content checks run in
 // the tree pass after extraction.
@@ -697,7 +733,7 @@ func validateAssetLayoutContent(dir string, spec assetLayoutSpec, present, dirs 
 	switch spec.Validator {
 	case "rhvoice_data":
 		return validateRHVoiceContent(dir, spec, where)
-	case "espeak_data":
+	case "espeak_data", "espeak_ng_data":
 		return nil
 	default:
 		return nil

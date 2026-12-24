@@ -349,8 +349,8 @@ func newRequiredOptionWorld(t *testing.T) *requiredOptionWorld {
 }
 
 // TestSeedsNestedKeyEmptyValueAndBindingConflict covers key-presence edge
-// cases: dotted TOML section keys, empty-string values that still count as
-// present, and binding-root conflicts that must fail before writes.
+// cases: dotted TOML section keys, empty-string values that a seed replaces,
+// and binding-root conflicts that must fail before writes.
 func TestSeedsNestedKeyEmptyValueAndBindingConflict(t *testing.T) {
 	e := newTestEnv(t)
 	manifest := genericAssetsManifest()
@@ -396,8 +396,8 @@ func TestSeedsNestedKeyEmptyValueAndBindingConflict(t *testing.T) {
 		t.Fatal("binding conflict created asset tree")
 	}
 
-	// section.key exists as a TOML section key with an empty string value.
-	// nested.key is absent and must stay pending.
+	// section.key exists as a TOML section key with an empty string value and
+	// nested.key is absent; both must stay pending and be seeded.
 	writeTestFile(t, cfgPath, []byte("voice = \"en\"\ncustom_model = \"existing\"\ncustom_enabled = false\ndata_path = \""+e.paths.EngineDataDir("custom")+"\"\n[section]\nkey = \"\"\n"), 0o600)
 	res, err := InstallAssets(t.Context(), mgr, AssetInstallRequest{Engine: "custom", Assets: []string{"voice-small"}})
 	requireNoError(t, err, "install with nested key present")
@@ -405,7 +405,7 @@ func TestSeedsNestedKeyEmptyValueAndBindingConflict(t *testing.T) {
 	for _, s := range append(append([]AssetSeedView{}, res.Assets[0].SeedsSkipped...), res.SeedsSkipped...) {
 		skipped[s.RuntimeKey] = s
 	}
-	for _, key := range []string{"section.key", "custom_model", "data_path"} {
+	for _, key := range []string{"custom_model", "data_path"} {
 		if s, ok := skipped[key]; !ok || s.Reason != "key_present" {
 			t.Fatalf("seed %s skipped = %+v (all=%+v)", key, s, skipped)
 		}
@@ -413,19 +413,25 @@ func TestSeedsNestedKeyEmptyValueAndBindingConflict(t *testing.T) {
 	if s, ok := skipped["custom_enabled"]; !ok || s.Reason != "condition_not_met" {
 		t.Fatalf("custom_enabled skipped = %+v (all=%+v)", s, skipped)
 	}
-	if seed, ok := skipped["nested.key"]; ok {
-		t.Fatalf("nested.key unexpectedly skipped: %+v", seed)
+	for _, key := range []string{"section.key", "nested.key"} {
+		if seed, ok := skipped[key]; ok {
+			t.Fatalf("%s unexpectedly skipped: %+v", key, seed)
+		}
 	}
 	pending := map[string]AssetSeedView{}
 	for _, s := range append(append([]AssetSeedView{}, res.Assets[0].Seeds...), res.Seeds...) {
 		pending[s.RuntimeKey] = s
 	}
-	if s, ok := pending["nested.key"]; !ok || s.Value != "nested-seed" {
-		t.Fatalf("nested.key pending seed = %+v (all=%+v)", s, pending)
+	for key, want := range map[string]string{"section.key": "section-seed", "nested.key": "nested-seed"} {
+		if s, ok := pending[key]; !ok || s.Value != want {
+			t.Fatalf("%s pending seed = %+v (all=%+v)", key, s, pending)
+		}
 	}
 	cfgText, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(cfgText), "nested-seed") {
-		t.Fatalf("nested.key seed not applied to config: %q", cfgText)
+	for _, want := range []string{"section-seed", "nested-seed"} {
+		if !strings.Contains(string(cfgText), want) {
+			t.Fatalf("seed %q not applied to config: %q", want, cfgText)
+		}
 	}
 
 	// Binding helper lookup directly verifies dotted lookup semantics.

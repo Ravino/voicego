@@ -116,6 +116,9 @@ func TestCoreEspeakNGMetadata(t *testing.T) {
 		if _, err := toml.Decode(string(data), &doc); err != nil {
 			t.Fatalf("decode %s: %v", path, err)
 		}
+		if _, ok := doc["voice_data_path"]; ok {
+			t.Errorf("%s must omit active voice_data_path so catalog seed applies", rel)
+		}
 		for key := range doc {
 			if !schemaKeys[key] {
 				t.Errorf("%s key %q is missing from core plugin.json config_schema", rel, key)

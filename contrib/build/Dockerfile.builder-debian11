@@ -2,17 +2,24 @@
 # Baseline: Debian 11 (glibc 2.31), Go toolchain pinned by checksum.
 # Build context is empty; all sources and Go module caches are mounted read-only
 # or copied into the scratch workdir by scripts/build_native_bundles_container.sh.
-FROM debian:11-slim@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+# The architecture-specific base digest and Go toolchain pins are build args
+# taken from contrib/build/builder-images.lock; the defaults are amd64.
+ARG BASE_IMAGE=debian:11-slim
+ARG BASE_DIGEST=sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+FROM ${BASE_IMAGE}@${BASE_DIGEST}
+
+ARG BASE_DIGEST
+ARG GO_ARCH=amd64
+ARG GO_VERSION=1.26.12
+ARG GO_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+ARG GO_SIZE=67114759
 
 LABEL org.opencontainers.image.title="voicego-native-builder-debian11" \
       org.opencontainers.image.description="Debian 11 glibc 2.31 native TTS bundle builder" \
       org.opencontainers.image.version="2.8.0" \
-      voicego.builder.base.digest="sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba" \
-      voicego.builder.go.version="1.26.12"
-
-ARG GO_VERSION=1.26.12
-ARG GO_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
-ARG GO_SIZE=67114759
+      voicego.builder.base.digest="${BASE_DIGEST}" \
+      voicego.builder.go.version="${GO_VERSION}" \
+      voicego.builder.go.arch="${GO_ARCH}"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LC_ALL=C.UTF-8 \
@@ -25,6 +32,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/nonexistent
 
 # Debian 11 main is still on deb.debian.org; bullseye-security moved to archive.debian.org.
+# Package versions are pinned exactly so toolchain and libc/locale-data changes
+# cannot silently alter compiled data assets (eSpeak NG dictionaries, Newfon
+# ru_RU.KOI8-R locale) or native binaries.  If the mirror drops a pinned
+# version the image build fails closed; update the pins deliberately and
+# re-record affected catalog hashes in the same change.  The data-asset build
+# helper (contrib/build/smoke/build_data_assets_container.sh) verifies every
+# pinned package version before running.
 RUN printf '%s\n' \
         'deb http://deb.debian.org/debian bullseye main' \
         'deb http://archive.debian.org/debian-security bullseye-security main' \
@@ -32,23 +46,34 @@ RUN printf '%s\n' \
     && rm -f /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Check-Valid-Until=false update \
     && apt-get -o Acquire::Check-Valid-Until=false install -y --no-install-recommends \
-        build-essential \
-        binutils \
-        ca-certificates \
-        cmake \
-        git \
-        libicu-dev \
-        locales \
-        make \
-        patch \
-        patchelf \
-        pkg-config \
-        python3 \
-        zlib1g-dev \
+        autoconf=2.69-14 \
+        automake=1:1.16.3-2 \
+        binutils=2.35.2-2 \
+        build-essential=12.9 \
+        ca-certificates=20250419~deb12u1~deb11u1 \
+        cmake=3.18.4-2+deb11u1 \
+        cpp=4:10.2.1-1 \
+        g++=4:10.2.1-1 \
+        gcc=4:10.2.1-1 \
+        git=1:2.30.2-1+deb11u5 \
+        libc-bin=2.31-13+deb11u14 \
+        libc6=2.31-13+deb11u14 \
+        libc6-dev=2.31-13+deb11u14 \
+        libgcc-s1=10.2.1-6 \
+        libicu-dev=67.1-7+deb11u1 \
+        libstdc++6=10.2.1-6 \
+        libtool=2.4.6-15 \
+        locales=2.31-13+deb11u14 \
+        make=4.3-4.1 \
+        patch=2.7.6-7 \
+        patchelf=0.12-1 \
+        pkg-config=0.29.2-1 \
+        python3=3.9.2-3 \
+        zlib1g-dev=1:1.2.11.dfsg-2+deb11u2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Go toolchain tarball, checksum-verified by ADD and checked for expected size.
-ADD --checksum=sha256:${GO_SHA256} https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz /tmp/go.tar.gz
+ADD --checksum=sha256:${GO_SHA256} https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz /tmp/go.tar.gz
 RUN test "$(stat -c%s /tmp/go.tar.gz)" = "${GO_SIZE}" \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm -f /tmp/go.tar.gz \

@@ -1,5 +1,43 @@
 # voicego — Changelog
 
+## v2.8.1 — 2026-12-24
+
+- **2.8-line plugin catalog additions (ADR-0019 Addendum 1).** Core additive
+  contract: a new `data` requirement kind, the `espeak_ng_data` schema-2 layout
+  validator, binding seeds replacing blank or placeholder template keys for
+  data and voice-data requirement kinds (model paths such as piper's
+  `models_path` keep template values; unresolved `~` binding roots are
+  skipped), type
+  checks for data requirement paths and a `2.8.1` development-host fallback
+  version. Catalog content: `newfon` 0.5.0 is a schema-2 binary-only bundle
+  (`lib/librulexdb-newfon.so.2`, RUNPATH `$ORIGIN/lib:$ORIGIN`) with an
+  optional `newfon-rulex-data` 0.5.0 data asset installed at `rulex`; the
+  engine gains `data_path` (seeded by the catalog binding; an explicit
+  `rulex_dictionary` still wins) and `use_rulex` now defaults to `false` (no
+  `use_rulex` seed). `espeak-ng` 1.0.0 joins the catalog as a schema-2 plugin
+  with `espeak-ng-data` 1.0.0 (recommended; installed into `espeak-ng-data`
+  and bound to `voice_data_path`). Three curated piper models
+  (`en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium`) are
+  added with `recommended: false`, leaving recommended defaults unchanged.
+- **Multi-arch catalog artifacts.** Catalog builds and the smoke/publish matrix
+  now cover Linux `amd64` and `arm64`: native bundles are built per arch on
+  hosted `ubuntu-24.04` and `ubuntu-24.04-arm` runners, data/catalog and smoke
+  tools are staged per arch, the smoke matrix runs arm64 on Debian 11/12/13
+  and Ubuntu 20.04/22.04/24.04 (Mint smoke remains amd64-only; Mint and Arch
+  arm64 rows are omitted), and the three added piper models use an
+  arch-neutral `universal` (`any`/`any`) variant (the two existing models keep
+  `linux-amd64`). Core release `arm64` packages are still deferred
+  (`release.yml` remains amd64-only).
+- **`min_voicego: 2.8.1` gating.** `newfon` 0.5.0 and `espeak-ng` 1.0.0 are
+  gated on core `min_voicego: 2.8.1`, because 2.8.0 hosts reject the `data`
+  requirement kind and the `espeak_ng_data` validator. Publish the voicego
+  2.8.1 core release before dispatching the catalog workflow; 2.8.0 hosts
+  keep the previously published catalog, and a 2.8.0 host must upgrade core to
+  2.8.1 before installing or updating `newfon` or `espeak-ng` from the
+  refreshed v2 catalog (the refreshed index no longer emits `newfon` 0.4.0).
+  RHVoice English voices are postponed (license uncertainty and pitch-mod
+  gap); RHVoice Russian catalog content is unchanged.
+
 ## v2.8.0 — 2026-12-23
 
 - **Plugin data assets (ADR-0019 Phase 2) and catalog automation (Phase 4).**

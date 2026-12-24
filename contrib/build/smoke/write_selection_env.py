@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write the shell selection environment from pinned data resolution metadata.
 
-The data asset recipes consume RHVOICE_* and ESPEAK_* variables.  This helper
+The data asset recipes consume RHVOICE_*, ESPEAK_*, ESPEAK_NG_* and NEWFON_*
+variables.  This helper
 validates the resolver metadata emitted by scripts/resolve_plugin_inputs.py and
 writes those variables with shell-safe quoting, so neither the build job nor
 the sign-publish job needs to parse the lock inline.
@@ -14,7 +15,13 @@ import shlex
 import sys
 from pathlib import Path
 
-PREFIXES = {"rhvoice": "RHVOICE", "espeak": "ESPEAK"}
+ENGINES = ("rhvoice", "espeak", "espeak-ng", "newfon")
+PREFIXES = {
+    "rhvoice": "RHVOICE",
+    "espeak": "ESPEAK",
+    "espeak-ng": "ESPEAK_NG",
+    "newfon": "NEWFON",
+}
 
 
 def fail(message: str) -> None:
@@ -58,12 +65,16 @@ def main() -> None:
         seen[engine] = doc
 
     if set(seen) != set(PREFIXES):
-        fail("both rhvoice and espeak resolution metadata are required")
+        missing = sorted(set(PREFIXES) - set(seen))
+        fail(
+            "rhvoice, espeak, espeak-ng and newfon resolution metadata are required"
+            + (f" (missing: {', '.join(missing)})" if missing else "")
+        )
 
     lines = [
         "# Generated from pinned resolver metadata; do not edit.",
     ]
-    for engine in ("rhvoice", "espeak"):
+    for engine in ENGINES:
         doc = seen[engine]
         prefix = PREFIXES[engine]
         lines.extend(

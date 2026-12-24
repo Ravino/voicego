@@ -2,6 +2,7 @@
 """Tests for scripts/resolve_plugin_inputs.py (offline, no upstream network)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -325,6 +326,403 @@ class ResolveInputsTest(unittest.TestCase):
             self.assertTrue(
                 (data_out / "source" / "debian" / "changelog").is_file()
             )
+
+    def _espeak_ng_source_tar(
+        self,
+        root: Path,
+        files: dict[str, bytes] | None = None,
+        *,
+        directories: list[str] | None = None,
+    ) -> Path:
+        payload = {
+            "Makefile.am": b"SUBDIRS = src\n",
+            "configure.ac": b"AC_INIT([espeak-ng], [1.52.0])\n",
+            "src/espeak-ng.c": b"int main(void) { return 0; }\n",
+            "src/libespeak-ng/compiledata.c": b"/* compiledata */\n",
+            "phsource/phonemes": b"phoneme data\n",
+        }
+        payload.update(files or {})
+        return _write_tar(
+            root / "espeak-ng.tar.gz",
+            payload,
+            prefix="espeak-ng-1.52.0/",
+            directories=directories if directories is not None else ["dictsource"],
+        )
+
+    def _espeak_ng_lock(
+        self, root: Path, *, source: Path | None = None
+    ) -> tuple[dict[str, object], FakeDownloads]:
+        archive = source or self._espeak_ng_source_tar(root)
+        entry = _entry(
+            "espeak-ng-data",
+            "data",
+            [
+                _archive_input(
+                    "espeak-ng-source",
+                    archive,
+                    "source",
+                    repo="espeak-ng/espeak-ng",
+                    commit="6" * 40,
+                )
+            ],
+            repo="espeak-ng/espeak-ng",
+            ref="1.52.0",
+        )
+        entry["build_recipe_id"] = "espeak-ng-data-build-v1"
+        entry["artifact_source"] = "built"
+        entry["expected_artifacts"] = [
+            {
+                "id": "espeak-ng-data",
+                "archive": "espeak-ng-data-1.0.0.tar.gz",
+                "sha256": "a" * 64,
+                "size": 1234,
+            }
+        ]
+        files = {str(item["url"]): archive.read_bytes() for item in entry["inputs"]}
+        return _lock(entry), FakeDownloads(files)
+
+    def test_resolves_espeak_ng_data_and_native_with_pinned_artifact(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
+            root = Path(raw)
+            lock, downloads = self._espeak_ng_lock(root)
+            self.assertEqual(pu.validate_lock(lock), [])
+            artifacts = resolver.validate_expected_artifacts_pinned(lock["entries"][0])
+            self.assertEqual([item["id"] for item in artifacts], ["espeak-ng-data"])
+            for kind in ("data", "native"):
+                with self.subTest(kind=kind):
+                    out = root / kind
+                    meta = resolver.resolve_entry(
+                        lock=lock,
+                        kind=kind,
+                        engine="espeak-ng",
+                        out_dir=out,
+                        cache_dir=root / "cache",
+                        download_fn=downloads,
+                        no_network=kind == "native",
+                    )
+                    self.assertEqual(meta["kind"], kind)
+                    self.assertEqual(meta["engine"], "espeak-ng")
+                    self.assertEqual(meta["entry"], "espeak-ng-data")
+                    self.assertEqual(meta["source_revision"], "1.52.0")
+                    self.assertEqual(meta["input_root"], str(out.resolve()))
+                    self.assertTrue(
+                        (out / "source" / "src" / "espeak-ng.c").is_file()
+                    )
+            self.assertEqual(len(downloads.calls), 1)
+            parser = resolver.build_parser()
+            for kind in ("data", "native"):
+                args = parser.parse_args(
+                    [kind, "--engine", "espeak-ng", "--out", str(root / "cli")]
+                )
+                self.assertEqual(args.engine, "espeak-ng")
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["data", "--engine", "unknown", "--out", "x"])
+
+    def test_espeak_ng_rejects_incomplete_source_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
+            root = Path(raw)
+            cases = [
+                ("missing marker", {"src/espeak-ng.c": None}, None, "source/src/espeak-ng.c"),
+                (
+                    "missing dictsource",
+                    {},
+                    [],
+                    "source/dictsource",
+                ),
+            ]
+            for name, removed, directories, pattern in cases:
+                with self.subTest(case=name):
+                    case_root = root / name.replace(" ", "-")
+                    case_root.mkdir()
+                    files = {
+                        key: value
+                        for key, value in {
+                            "Makefile.am": b"SUBDIRS = src\n",
+                            "configure.ac": b"AC_INIT([espeak-ng], [1.52.0])\n",
+                            "src/espeak-ng.c": b"int main(void) { return 0; }\n",
+                            "src/libespeak-ng/compiledata.c": b"/* compiledata */\n",
+                            "phsource/phonemes": b"phoneme data\n",
+                        }.items()
+                        if key not in removed
+                    }
+                    source = _write_tar(
+                        case_root / "espeak-ng.tar.gz",
+                        files,
+                        prefix="espeak-ng-1.52.0/",
+                        directories=directories,
+                    )
+                    lock, downloads = self._espeak_ng_lock(case_root, source=source)
+                    with self.assertRaisesRegex(resolver.ResolveError, pattern):
+                        resolver.resolve_entry(
+                            lock=lock,
+                            kind="data",
+                            engine="espeak-ng",
+                            out_dir=case_root / "out",
+                            cache_dir=case_root / "cache",
+                            download_fn=downloads,
+                        )
+                    self.assertFalse((case_root / "out").exists())
+
+    def _newfon_lock(
+        self,
+        root: Path,
+        *,
+        omitted: set[str] | None = None,
+    ) -> tuple[dict[str, object], FakeDownloads]:
+        omitted = omitted or set()
+        commit = "1" * 40
+        components = [
+            (
+                "newfon",
+                "newfon",
+                "nikkov199525/newfon",
+                "newfon-abc/",
+                {"src/Makefile": b"all:\n"},
+            ),
+            (
+                "newfon-core",
+                "newfon/Newfon_core",
+                "nikkov199525/Newfon_core",
+                "Newfon_core-abc/",
+                {
+                    "include/newfon_core.h": b"int newfon_core_init(void);\n",
+                    "Makefile": b"all:\n",
+                },
+            ),
+            (
+                "rulex",
+                "newfon/external/rulex",
+                "poretsky/rulex",
+                "rulex-abc/",
+                {
+                    "src/lexholder.c": b"int lexholder(void) { return 0; }\n",
+                    "src/lexdb.c": b"int lexdb(void) { return 0; }\n",
+                    "src/coder.c": b"int coder(void) { return 0; }\n",
+                    "src/lexdb.h": b"int lexdb(void);\n",
+                    "src/coder.h": b"int coder(void);\n",
+                    "data/explicit.dict": b"explicit\n",
+                    "data/implicit.dict": b"implicit\n",
+                    "data/lexicon.rules": b"lexicon\n",
+                    "data/general.rules": b"general\n",
+                    "data/prefix.rules": b"prefix\n",
+                    "data/correction.rules": b"correction\n",
+                },
+            ),
+            (
+                "lmdb",
+                "newfon/external/lmdb",
+                "LMDB/lmdb",
+                "lmdb-abc/",
+                {
+                    "libraries/liblmdb/mdb.c": b"int mdb(void) { return 0; }\n",
+                    "libraries/liblmdb/midl.c": b"int midl(void) { return 0; }\n",
+                    "libraries/liblmdb/lmdb.h": b"int mdb(void);\n",
+                    "libraries/liblmdb/midl.h": b"int midl(void);\n",
+                },
+            ),
+        ]
+        inputs: list[dict[str, object]] = []
+        urls: dict[str, bytes] = {}
+        for input_id, target, repo, prefix, payload in components:
+            kept = {
+                name: data
+                for name, data in payload.items()
+                if f"{target}/{name}" not in omitted
+            }
+            archive = _write_tar(
+                root / f"newfon-{input_id}.tar.gz",
+                kept,
+                prefix=prefix,
+            )
+            item = _archive_input(
+                input_id,
+                archive,
+                target,
+                repo=repo,
+                commit=commit,
+            )
+            inputs.append(item)
+            urls[str(item["url"])] = archive.read_bytes()
+        data_entry = _entry(
+            "newfon-rulex-data",
+            "data",
+            inputs,
+            repo="nikkov199525/newfon",
+            ref="V2026.10.26",
+        )
+        data_entry["commit"] = commit
+        data_entry["source_url"] = "https://example.invalid/newfon-tag"
+        data_entry["build_recipe_id"] = "newfon-rulex-data-build-v1"
+        data_entry["artifact_source"] = "built"
+        data_entry["expected_artifacts"] = [
+            {
+                "id": "newfon-rulex-data",
+                "archive": "newfon-rulex-data-0.5.0.tar.gz",
+                "sha256": "b" * 64,
+                "size": 4321,
+            }
+        ]
+        source_entry = _entry(
+            "newfon-source",
+            "source",
+            [dict(item) for item in inputs],
+            repo="nikkov199525/newfon",
+            ref="V2026.10.26",
+        )
+        source_entry["commit"] = commit
+        source_entry["source_url"] = "https://example.invalid/newfon-tag"
+        source_entry["build_recipe_id"] = "newfon-source-build-v1"
+        return _lock(data_entry, source_entry), FakeDownloads(urls)
+
+    def test_resolves_newfon_data_and_native_with_pinned_artifact(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
+            root = Path(raw)
+            lock, downloads = self._newfon_lock(root)
+            self.assertEqual(pu.validate_lock(lock), [])
+            data_entry = next(
+                item for item in lock["entries"] if item["id"] == "newfon-rulex-data"
+            )
+            artifacts = resolver.validate_expected_artifacts_pinned(data_entry)
+            self.assertEqual(
+                [item["id"] for item in artifacts], ["newfon-rulex-data"]
+            )
+            for kind, entry_id in (
+                ("data", "newfon-rulex-data"),
+                ("native", "newfon-source"),
+            ):
+                with self.subTest(kind=kind):
+                    out = root / kind
+                    meta = resolver.resolve_entry(
+                        lock=lock,
+                        kind=kind,
+                        engine="newfon",
+                        out_dir=out,
+                        cache_dir=root / "cache",
+                        download_fn=downloads,
+                        no_network=kind == "native",
+                    )
+                    self.assertEqual(meta["kind"], kind)
+                    self.assertEqual(meta["engine"], "newfon")
+                    self.assertEqual(meta["entry"], entry_id)
+                    self.assertEqual(meta["source_revision"], "1" * 40)
+                    self.assertEqual(
+                        meta["source_url"], "https://example.invalid/newfon-tag"
+                    )
+                    self.assertEqual(
+                        [item["id"] for item in meta["inputs"]],
+                        ["lmdb", "newfon", "newfon-core", "rulex"],
+                    )
+                    self.assertTrue((out / "newfon" / "src" / "Makefile").is_file())
+                    self.assertTrue(
+                        (
+                            out
+                            / "newfon"
+                            / "external"
+                            / "rulex"
+                            / "data"
+                            / "correction.rules"
+                        ).is_file()
+                    )
+                    self.assertTrue(
+                        (
+                            out
+                            / "newfon"
+                            / "external"
+                            / "lmdb"
+                            / "libraries"
+                            / "liblmdb"
+                            / "mdb.c"
+                        ).is_file()
+                    )
+            self.assertEqual(len(downloads.calls), 4)
+            parser = resolver.build_parser()
+            for kind in ("data", "native"):
+                args = parser.parse_args(
+                    [kind, "--engine", "newfon", "--out", str(root / "cli")]
+                )
+                self.assertEqual(args.engine, "newfon")
+
+    def test_newfon_rejects_incomplete_source_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
+            root = Path(raw)
+            cases = [
+                (
+                    "missing rulex rules",
+                    {"newfon/external/rulex/data/correction.rules"},
+                    "newfon/external/rulex/data/correction.rules",
+                ),
+                (
+                    "missing lmdb source",
+                    {"newfon/external/lmdb/libraries/liblmdb/mdb.c"},
+                    "newfon/external/lmdb/libraries/liblmdb/mdb.c",
+                ),
+            ]
+            for name, omitted, pattern in cases:
+                with self.subTest(case=name):
+                    case_root = root / name.replace(" ", "-")
+                    case_root.mkdir()
+                    lock, downloads = self._newfon_lock(
+                        case_root, omitted=omitted
+                    )
+                    for kind in ("data", "native"):
+                        kind_out = case_root / f"{kind}-out"
+                        with self.assertRaisesRegex(
+                            resolver.ResolveError, pattern
+                        ):
+                            resolver.resolve_entry(
+                                lock=lock,
+                                kind=kind,
+                                engine="newfon",
+                                out_dir=kind_out,
+                                cache_dir=case_root / "cache",
+                                download_fn=downloads,
+                            )
+                        self.assertFalse(kind_out.exists())
+
+    def test_rejects_unpinned_expected_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
+            root = Path(raw)
+            lock, _ = self._espeak_ng_lock(root)
+            entry = lock["entries"][0]
+            self.assertIsInstance(entry, dict)
+            artifact = dict(entry["expected_artifacts"][0])
+            cases = [
+                (lambda e: e.__setitem__("expected_artifacts", []), "requires pinned expected_artifacts"),
+                (lambda e: e["expected_artifacts"][0].__setitem__("needs_pin", True), "needs_pin"),
+                (lambda e: e["expected_artifacts"][0].pop("sha256"), "unpinned sha256"),
+                (lambda e: e["expected_artifacts"][0].__setitem__("sha256", "A" * 64), "unpinned sha256"),
+                (lambda e: e["expected_artifacts"][0].__setitem__("size", 0), "unpinned size"),
+                (lambda e: e["expected_artifacts"][0].__setitem__("size", True), "unpinned size"),
+                (lambda e: e["expected_artifacts"][0].pop("archive"), "no archive or url"),
+            ]
+            for mutate, pattern in cases:
+                bad = json.loads(json.dumps(entry))
+                mutate(bad)
+                with self.subTest(pattern=pattern), self.assertRaisesRegex(
+                    resolver.ResolveError, pattern
+                ):
+                    resolver.validate_expected_artifacts_pinned(bad)
+            # A built entry without any artifact record is rejected at resolution time.
+            bad_lock = json.loads(json.dumps(lock))
+            bad_lock["entries"][0]["expected_artifacts"] = []
+            with self.assertRaisesRegex(
+                resolver.ResolveError,
+                "must not be empty for artifact_source='built'",
+            ):
+                resolver.resolve_entry(
+                    lock=bad_lock,
+                    kind="data",
+                    engine="espeak-ng",
+                    out_dir=root / "out",
+                    cache_dir=root / "cache",
+                    no_network=True,
+                )
+            # Upstream entries without expected artifacts remain valid.
+            upstream = json.loads(json.dumps(entry))
+            upstream.pop("artifact_source")
+            upstream["expected_artifacts"] = []
+            self.assertEqual(resolver.validate_expected_artifacts_pinned(upstream), [])
+            self.assertEqual(artifact["id"], "espeak-ng-data")
 
     def test_resolves_rhvoice_native_submodules(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
@@ -680,11 +1078,15 @@ class ResolveInputsTest(unittest.TestCase):
             self.assertTrue(inputs)
             for item in inputs:
                 self.assertNotIn("needs_pin", item)
+            for item in resolver.validate_expected_artifacts_pinned(entry):
+                self.assertNotIn("needs_pin", item)
         for engine, entry_id in resolver.NATIVE_ENGINES.items():
             entry = resolver._entry_for_engine(lock, engine, "native")
             self.assertEqual(entry["id"], entry_id)
             inputs = resolver.validate_inputs_pinned(entry)
             self.assertTrue(inputs)
+            for item in resolver.validate_expected_artifacts_pinned(entry):
+                self.assertNotIn("needs_pin", item)
 
 
 if __name__ == "__main__":

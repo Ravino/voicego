@@ -6,16 +6,19 @@ example config + licenses + bundled libraries) into deterministic ``.tar.gz``
 bundles, writes a signed schema-2 ``plugin-index-v2.json`` (signed over
 ``voicego-plugin-index-v2\n``), and copies everything into ``build/catalog``
 by default.  RHVoice, Piper and classic eSpeak manifests are emitted as schema
-2 with catalog asset descriptors; Newfon stays asset-less schema 1.
+2 with catalog asset descriptors (RHVoice, Piper, Newfon and eSpeak/GNU
+eSpeak-ng); Newfon and eSpeak-ng require voicego 2.8.1.
 
 Catalog-hosted data archives (RHVoice language/voice packs, classic
-``espeak-data``) are supplied by a pinned data build manifest passed with
-``--data-manifest ENGINE=PATH``.  The manifest JSON contract is::
+``espeak-data``, ``espeak-ng-data`` and ``newfon-rulex-data``) are supplied by
+a pinned data build manifest passed with ``--data-manifest ENGINE=PATH``.  The
+manifest JSON contract is::
 
     {
       "schema_version": 1,
-      "engine": "rhvoice" | "espeak",
-      "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1",
+      "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon",
+      "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1" |
+                "espeak-ng-data-build-v1" | "newfon-rulex-data-build-v1",
       "assets": [
         {
           "id": "rhvoice-lang-ru",
@@ -46,6 +49,17 @@ Examples:
       --espeak-bundle build/plugin-bundles/espeak-1.0.0-linux-amd64.tar.gz \\
       --signing-key "$HOME/.config/voicego/signing/plugin-catalog-ed25519.pem" \\
       --out-dir build/catalog
+
+  # Multi-arch build (repeatable scoped ENGINE:ARCH=PATH inputs merge into
+  # one catalog version carrying linux-amd64 and linux-arm64 assets; Piper
+  # universal models are emitted with os/arch "any"):
+  python3 scripts/build_plugin_catalog.py --allow-unsigned \\
+      --engines newfon --arch amd64,arm64 \\
+      --bundle newfon:amd64=build/native/newfon/amd64 \\
+      --bundle newfon:arm64=build/native/newfon/arm64 \\
+      --host-requirements newfon:amd64=build/native/newfon/amd64-host-requirements.json \\
+      --host-requirements newfon:arm64=build/native/newfon/arm64-host-requirements.json \\
+      --out-dir build/catalog-work/test-unsigned
 
   # Unsigned local dry run:
   python3 scripts/build_plugin_catalog.py --allow-unsigned \\
@@ -117,6 +131,8 @@ from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_META,
     ENGINE_ORDER,
     ESPEAK_DATA_BUILD_RECIPE,
+    ESPEAK_NG_DATA_BUILD_RECIPE,
+    NEWFON_DATA_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
     asset_template_ids,
     asset_templates,
@@ -128,6 +144,7 @@ from plugin_catalog_metadata import (  # noqa: E402
 )
 
 ALL_ENGINES = tuple(ENGINE_ORDER) + ("espeak",)
+_ARCH_ORDER = ("amd64", "arm64", "arm", "386", "riscv64")
 INDEX_FILENAME = "plugin-index-v2.json"
 INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 DEFAULT_SIGNING_KEY_EXAMPLE = (
@@ -239,8 +256,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--bundle",
         action="append",
         default=[],
-        metavar="ENGINE=DIR",
-        help="legacy bundle directory override for an engine (repeatable)",
+        metavar="ENGINE[:ARCH]=DIR",
+        help=(
+            "bundle directory override for an engine (repeatable; ARCH scopes "
+            "the override for multi-arch builds)"
+        ),
     )
     parser.add_argument(
         "--engines",
@@ -250,7 +270,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "espeak is added automatically when --espeak-bundle/--espeak-legacy-dir is given)"
         ),
     )
-    parser.add_argument("--espeak-bundle", type=Path, default=None, help="prebuilt W6 classic espeak .tar.gz")
+    parser.add_argument(
+        "--espeak-bundle",
+        action="append",
+        default=[],
+        metavar="[ENGINE:ARCH=]ARCHIVE",
+        help=(
+            "prebuilt classic espeak .tar.gz (repeatable; ENGINE:ARCH= scopes "
+            "the archive for multi-arch builds)"
+        ),
+    )
     parser.add_argument(
         "--espeak-legacy-dir",
         type=Path,
@@ -267,10 +296,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--host-requirements",
         action="append",
         default=[],
-        metavar="ENGINE=PATH",
+        metavar="ENGINE[:ARCH]=PATH",
         help=(
             "host-requirements sidecar for a native plugin bundle (repeatable; "
-            "defaults to <bundle-parent>/<engine>.host-requirements.json)"
+            "ARCH scopes the sidecar for multi-arch builds; defaults to "
+            "<bundle-parent>/<engine>.host-requirements.json)"
         ),
     )
     parser.add_argument(
@@ -280,10 +310,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         metavar="ENGINE=PATH",
         help=(
             "pinned data build manifest for schema-2 data assets (repeatable; "
-            "required for rhvoice and espeak)"
+            "required for rhvoice, espeak, espeak-ng and newfon)"
         ),
     )
-    parser.add_argument("--arch", default=None, help="target architecture (amd64, arm64, arm, 386, riscv64)")
+    parser.add_argument(
+        "--arch",
+        default=None,
+        help=(
+            "target architecture (amd64, arm64, arm, 386, riscv64); comma-separated "
+            "with scoped ENGINE:ARCH inputs"
+        ),
+    )
     parser.add_argument("--revision", default=None, help="manifest source revision (default: git HEAD)")
     parser.add_argument(
         "--url-base",
@@ -330,11 +367,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _espeak_bundle_values(args: argparse.Namespace) -> list[str]:
+    raw = getattr(args, "espeak_bundle", None)
+    if raw is None:
+        return []
+    if isinstance(raw, (str, Path)):
+        return [str(raw)]
+    return [str(item) for item in raw]
+
+
 def parse_engines(args: argparse.Namespace) -> list[str]:
-    if args.espeak_bundle and args.espeak_legacy_dir:
+    espeak_bundles = _espeak_bundle_values(args)
+    if espeak_bundles and args.espeak_legacy_dir:
         usage_error("pass only one of --espeak-bundle and --espeak-legacy-dir")
-    if args.espeak_bundle and args.espeak_bundle.suffixes[-2:] != [".tar", ".gz"]:
-        usage_error("--espeak-bundle must be a .tar.gz archive")
+    for value in espeak_bundles:
+        archive = value.split("=", 1)[1] if "=" in value else value
+        if Path(archive).suffixes[-2:] != [".tar", ".gz"]:
+            usage_error(f"--espeak-bundle must be a .tar.gz archive, got {value!r}")
     if args.espeak_legacy_dir and not args.espeak_legacy_dir.is_dir():
         usage_error(f"--espeak-legacy-dir is not a directory: {args.espeak_legacy_dir}")
     if args.engines:
@@ -343,7 +392,7 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
             usage_error("--engines must list at least one engine")
     else:
         selected = list(ENGINE_ORDER)
-    if (args.espeak_bundle or args.espeak_legacy_dir) and "espeak" not in selected:
+    if (espeak_bundles or args.espeak_legacy_dir) and "espeak" not in selected:
         selected.append("espeak")
     seen: set[str] = set()
     for engine in selected:
@@ -352,7 +401,7 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
         if engine in seen:
             usage_error(f"engine {engine!r} listed more than once")
         seen.add(engine)
-    if "espeak" in seen and not (args.espeak_bundle or args.espeak_legacy_dir):
+    if "espeak" in seen and not (espeak_bundles or args.espeak_legacy_dir):
         usage_error("engine espeak requires --espeak-bundle or --espeak-legacy-dir")
     return selected
 
@@ -360,6 +409,8 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
 DATA_MANIFEST_RECIPES = {
     "rhvoice": RHVOICE_DATA_BUILD_RECIPE,
     "espeak": ESPEAK_DATA_BUILD_RECIPE,
+    "espeak-ng": ESPEAK_NG_DATA_BUILD_RECIPE,
+    "newfon": NEWFON_DATA_BUILD_RECIPE,
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (
     "license",
@@ -402,23 +453,63 @@ def parse_data_manifests(values: list[str]) -> dict[str, Path]:
     return manifests
 
 
+def _canonical_input_arch(raw: str, what: str) -> str:
+    value = raw.strip()
+    if not value:
+        usage_error(f"{what} requires a non-empty architecture")
+    try:
+        return detect_arch(value)
+    except CatalogError:
+        usage_error(f"{what} has unsupported architecture {raw!r}")
+
+
+def _split_scoped_key(
+    raw: str, *, flag: str
+) -> tuple[str, Optional[str]]:
+    lhs = raw.strip()
+    if ":" not in lhs:
+        return lhs, None
+    engine, raw_arch = lhs.split(":", 1)
+    engine = engine.strip()
+    arch = _canonical_input_arch(raw_arch, f"{flag} {lhs}")
+    return engine, arch
+
+
+def parse_arch_list(raw: Optional[str]) -> Optional[list[str]]:
+    if raw is None:
+        return None
+    arches: list[str] = []
+    for part in raw.split(","):
+        if not part.strip():
+            usage_error(f"--arch contains an empty architecture: {raw!r}")
+        arch = _canonical_input_arch(part, "--arch")
+        if arch not in arches:
+            arches.append(arch)
+    if not arches:
+        usage_error("--arch must list at least one architecture")
+    return arches
+
+
 def parse_host_requirement_paths(values: list[str]) -> dict[str, Path]:
     paths: dict[str, Path] = {}
     for value in values:
         if "=" not in value:
-            usage_error(f"--host-requirements expects ENGINE=PATH, got {value!r}")
-        engine, raw_path = value.split("=", 1)
-        engine = engine.strip()
+            usage_error(
+                f"--host-requirements expects ENGINE[:ARCH]=PATH, got {value!r}"
+            )
+        lhs, raw_path = value.split("=", 1)
+        engine, arch = _split_scoped_key(lhs, flag="--host-requirements")
         if engine not in ALL_ENGINES:
             usage_error(
                 f"--host-requirements engine must be one of "
                 f"{', '.join(ALL_ENGINES)}, got {engine!r}"
             )
+        key = f"{engine}:{arch}" if arch is not None else engine
         if not raw_path.strip():
-            usage_error(f"--host-requirements {engine}= requires a file path")
-        if engine in paths:
-            usage_error(f"--host-requirements {engine} given more than once")
-        paths[engine] = Path(raw_path).expanduser()
+            usage_error(f"--host-requirements {lhs}= requires a file path")
+        if key in paths:
+            usage_error(f"--host-requirements {key} given more than once")
+        paths[key] = Path(raw_path).expanduser()
     return paths
 
 
@@ -669,20 +760,58 @@ def parse_bundle_overrides(values: list[str]) -> dict[str, Path]:
     overrides: dict[str, Path] = {}
     for value in values:
         if "=" not in value:
-            usage_error(f"--bundle expects ENGINE=DIR, got {value!r}")
-        engine, raw_dir = value.split("=", 1)
-        engine = engine.strip()
+            usage_error(f"--bundle expects ENGINE[:ARCH]=DIR, got {value!r}")
+        lhs, raw_dir = value.split("=", 1)
+        engine, arch = _split_scoped_key(lhs, flag="--bundle")
         if engine not in ENGINE_ORDER:
             usage_error(f"--bundle engine must be one of {', '.join(ENGINE_ORDER)}, got {engine!r}")
+        key = f"{engine}:{arch}" if arch is not None else engine
         if not raw_dir.strip():
-            usage_error(f"--bundle {engine}= requires a directory")
-        if engine in overrides:
-            usage_error(f"--bundle {engine} given more than once")
-        overrides[engine] = Path(raw_dir).expanduser()
+            usage_error(f"--bundle {lhs}= requires a directory")
+        if key in overrides:
+            usage_error(f"--bundle {key} given more than once")
+        overrides[key] = Path(raw_dir).expanduser()
     return overrides
 
 
-def legacy_dir_for(engine: str, args: argparse.Namespace, overrides: dict[str, Path]) -> Path:
+def parse_espeak_bundles(values: list[str]) -> dict[str, Path]:
+    bundles: dict[str, Path] = {}
+    for value in values:
+        if "=" in value:
+            lhs, raw_archive = value.split("=", 1)
+            engine, arch = _split_scoped_key(lhs, flag="--espeak-bundle")
+            if engine != "espeak":
+                usage_error(f"--espeak-bundle engine must be espeak, got {engine!r}")
+            key = f"espeak:{arch}" if arch is not None else "espeak"
+        else:
+            raw_archive = value
+            key = "espeak"
+        if not raw_archive.strip():
+            usage_error(f"--espeak-bundle {value!r} requires an archive path")
+        if key in bundles:
+            usage_error(f"--espeak-bundle {key} given more than once")
+        bundles[key] = Path(raw_archive).expanduser()
+    return bundles
+
+
+def _key_engine(key: str) -> str:
+    return key.split(":", 1)[0]
+
+
+def _key_arch(key: str) -> Optional[str]:
+    return key.split(":", 1)[1] if ":" in key else None
+
+
+def legacy_dir_for(
+    engine: str,
+    args: argparse.Namespace,
+    overrides: dict[str, Path],
+    arch: Optional[str] = None,
+) -> Path:
+    if arch is not None:
+        scoped_key = f"{engine}:{arch}"
+        if scoped_key in overrides:
+            return overrides[scoped_key]
     if engine in overrides:
         return overrides[engine]
     root = args.input_root if args.input_root is not None else Path(args.repo) / "build"
@@ -801,6 +930,7 @@ def build_legacy_engine(
     )
     return {
         "engine": engine,
+        "arch": arch,
         "version": version,
         "manifest": manifest,
         "archive_name": archive_name,
@@ -864,9 +994,19 @@ def import_espeak_engine(
     signer: Optional[Ed25519Signer],
     staging_dir: Path,
     host_requirements_path: Optional[Path] = None,
+    source_archive: Optional[Path] = None,
 ) -> dict[str, Any]:
-    if args.espeak_bundle:
-        source_archive = Path(args.espeak_bundle).resolve()
+    if source_archive is None:
+        legacy_values = _espeak_bundle_values(args)
+        if legacy_values:
+            if len(legacy_values) != 1:
+                fail("import_espeak_engine accepts one explicit source archive at a time")
+            legacy_value = legacy_values[0]
+            if "=" in legacy_value:
+                fail("scoped --espeak-bundle entries must be resolved by the caller")
+            source_archive = Path(legacy_value).expanduser().resolve()
+    if source_archive is not None:
+        source_archive = Path(source_archive).expanduser().resolve()
         if not source_archive.is_file():
             fail(f"--espeak-bundle not found: {source_archive}")
     else:
@@ -933,6 +1073,7 @@ def import_espeak_engine(
     digest = sha256_bytes(staged_archive.read_bytes())
     return {
         "engine": "espeak",
+        "arch": arch,
         "version": version,
         "manifest": manifest,
         "archive_name": expected_name,
@@ -944,20 +1085,76 @@ def import_espeak_engine(
     }
 
 
+def _manifest_compatibility_identity(manifest: dict[str, Any]) -> str:
+    """Return a stable identity for cross-arch catalog metadata.
+
+    ``files`` hashes and modes legitimately differ between amd64 and arm64
+    bundles; every other manifest field must agree because a catalog version
+    carries one shared metadata record for all architecture assets.
+    """
+    without_files = {key: value for key, value in manifest.items() if key != "files"}
+    return canonical_json(without_files).decode("utf-8")
+
+
+_DATA_SPEC_IDENTITY_FIELDS = (
+    "id",
+    "asset_version",
+    "archive_name",
+    "sha256",
+    "size",
+    "license",
+    "license_url",
+    "license_class",
+    "display_name",
+    "description",
+)
+
+
+def _data_spec_identity(spec: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (field, canonical_json(spec.get(field)).decode("utf-8"))
+        for field in _DATA_SPEC_IDENTITY_FIELDS
+    )
+
+
 def build_catalog_doc(
     results: list[dict[str, Any]],
     *,
-    arch: str,
+    arch: Optional[str],
     url_base: str,
     signer: Optional[Ed25519Signer],
     generated_at: Optional[str],
 ) -> dict[str, Any]:
-    plugins: dict[str, Any] = {}
-    for result in sorted(results, key=lambda r: r["engine"]):
+    # Normalize every result to its target architecture and the bundled asset
+    # descriptor it contributes.  ``arch`` is kept for single-architecture
+    # callers; multi-arch builds pass ``arch=None`` and rely on result["arch"].
+    entries: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+    for result in results:
         engine = result["engine"]
         version = result["version"]
         manifest = result["manifest"]
         filename = result["archive_name"]
+        result_arch = result.get("arch")
+        if arch is not None:
+            target_arch = arch
+            if result_arch is not None and result_arch != target_arch:
+                fail(
+                    f"{engine}@{version} catalog result arch {result_arch!r} != "
+                    f"requested arch {target_arch!r}"
+                )
+        else:
+            if not isinstance(result_arch, str) or not result_arch:
+                fail(f"{engine}@{version} catalog result is missing its target arch")
+            target_arch = result_arch
+        try:
+            canonical_arch = detect_arch(target_arch)
+        except CatalogError:
+            fail(f"{engine}@{version} catalog result has unsupported arch {target_arch!r}")
+        if canonical_arch != target_arch:
+            fail(
+                f"{engine}@{version} catalog result arch {target_arch!r} must be "
+                f"canonical {canonical_arch!r}"
+            )
         if not isinstance(manifest, dict) or manifest.get("engine") != engine:
             fail(f"{engine} catalog result manifest engine mismatch")
         if manifest.get("plugin_version") != version:
@@ -965,7 +1162,7 @@ def build_catalog_doc(
                 f"{engine} catalog result version {version!r} != manifest "
                 f"plugin_version {manifest.get('plugin_version')!r}"
             )
-        expected_filename = f"{engine}-{version}-linux-{arch}.tar.gz"
+        expected_filename = f"{engine}-{version}-linux-{target_arch}.tar.gz"
         if filename != expected_filename:
             fail(
                 f"{engine} catalog bundle filename {filename!r} != expected "
@@ -980,33 +1177,99 @@ def build_catalog_doc(
         validate_host_requirements(
             host_requirements, f"{engine}@{version} bundle host_requirements"
         )
-        if host_requirements.get("os") != "linux" or host_requirements.get("arch") != arch:
+        if (
+            host_requirements.get("os") != "linux"
+            or host_requirements.get("arch") != target_arch
+        ):
             fail(
                 f"{engine}@{version} host_requirements os/arch "
                 f"{host_requirements.get('os')}/{host_requirements.get('arch')} "
-                f"!= linux/{arch}"
+                f"!= linux/{target_arch}"
             )
         asset = {
             "variant": "bundled",
             "os": "linux",
-            "arch": arch,
+            "arch": target_arch,
             "url": url_base.rstrip("/") + "/" + filename,
             "sha256": result["sha256"],
             "size": result["size"],
             "format": "tar.gz",
             "host_requirements": json.loads(json.dumps(host_requirements)),
         }
-        data_specs = result.get("data_artifacts")
+        entries.append((result, target_arch, asset))
+
+    by_engine: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
+    for entry in entries:
+        by_engine.setdefault(entry[0]["engine"], []).append(entry)
+
+    plugins: dict[str, Any] = {}
+    for engine in sorted(by_engine):
+        engine_entries = by_engine[engine]
+        merged_data: dict[str, dict[str, Any]] = {}
+        by_version: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
+        for result, target_arch, asset in engine_entries:
+            version = result["version"]
+            by_version.setdefault(version, []).append((result, target_arch, asset))
+            data_specs = result.get("data_artifacts")
+            if data_specs is None:
+                continue
+            if not isinstance(data_specs, dict):
+                fail(f"{engine}@{version} data_artifacts must be a mapping")
+            for asset_id in sorted(data_specs):
+                spec = data_specs[asset_id]
+                if not isinstance(spec, dict):
+                    fail(f"{engine}@{version} data artifact {asset_id!r} spec must be an object")
+                if asset_id in merged_data:
+                    if _data_spec_identity(merged_data[asset_id]) != _data_spec_identity(spec):
+                        fail(
+                            f"{engine}@{version} has conflicting data artifact specs "
+                            f"for {asset_id!r} across architectures"
+                        )
+                else:
+                    merged_data[asset_id] = spec
         plugin = catalog_plugin(
             engine,
             signer.public_key_b64 if signer is not None else "",
             url_base=url_base,
-            artifact_specs=data_specs,
+            artifact_specs=merged_data if merged_data else None,
         )
-        plugin["versions"] = {version: catalog_version(engine, version, manifest, asset)}
+        versions: dict[str, Any] = {}
+        baseline_manifest: Optional[dict[str, Any]] = None
+        for version in sorted(by_version):
+            items = sorted(by_version[version], key=lambda item: item[1])
+            assets: list[dict[str, Any]] = []
+            seen_asset_keys: set[tuple[str, str, str]] = set()
+            version_manifest: Optional[dict[str, Any]] = None
+            version_identity: Optional[str] = None
+            for result, target_arch, asset in items:
+                manifest = result["manifest"]
+                asset_key = (asset["variant"], asset["os"], asset["arch"])
+                if asset_key in seen_asset_keys:
+                    fail(
+                        f"{engine}@{version} duplicates catalog asset "
+                        f"{asset_key[0]}/{asset_key[1]}/{asset_key[2]}"
+                    )
+                seen_asset_keys.add(asset_key)
+                identity = _manifest_compatibility_identity(manifest)
+                if version_identity is None:
+                    version_identity = identity
+                    version_manifest = manifest
+                elif identity != version_identity:
+                    fail(
+                        f"{engine}@{version} manifest metadata differs across "
+                        f"architectures ({target_arch})"
+                    )
+                assets.append(asset)
+            assert version_manifest is not None
+            if baseline_manifest is None:
+                baseline_manifest = version_manifest
+            versions[version] = catalog_version(
+                engine, version, version_manifest, assets=assets
+            )
+        plugin["versions"] = versions
         # Verify the materialized data descriptors still match the staged
         # archives (URL base, archive name, SHA-256 and size).
-        specs = data_specs or {}
+        specs = merged_data
         base = url_base.rstrip("/")
         for desc in plugin["assets"]:
             artifacts = desc.get("artifacts") or []
@@ -1040,7 +1303,8 @@ def build_catalog_doc(
                 verify_staged_data_artifact(spec, f"{engine} asset {desc['id']!r}")
         if signer is None and "publisher_key" in plugin:
             del plugin["publisher_key"]
-        validate_plugin_assets_against_manifest(plugin["assets"], manifest, engine)
+        if baseline_manifest is not None:
+            validate_plugin_assets_against_manifest(plugin["assets"], baseline_manifest, engine)
         plugins[engine] = plugin
     catalog: dict[str, Any] = {
         "schema_version": 2,
@@ -1051,6 +1315,7 @@ def build_catalog_doc(
         catalog["generated_at"] = generated_at
     catalog["plugins"] = plugins
     return catalog
+
 
 def write_sidecar(path: Path, archive_name: str, digest: str) -> None:
     write_file_checked(path, f"{digest}  {archive_name}\n".encode("ascii"))
@@ -1313,17 +1578,25 @@ def write_outputs(
             staged_path = spec.get("staged_path")
             if not isinstance(staged_path, Path):
                 fail(f"data artifact {asset_id!r} is missing staged_path")
+            dest = out_dir / data_name
+            existing = next((p for p in data_plans if p["dest"] == dest), None)
+            if existing is not None:
+                if _data_spec_identity(existing["spec"]) != _data_spec_identity(spec):
+                    fail(
+                        f"conflicting data artifact specs for {asset_id!r} "
+                        f"at output path {dest}"
+                    )
+                continue
             data_plans.append(
                 {
-                    "dest": out_dir / data_name,
+                    "dest": dest,
                     "kind": "data",
                     "source": staged_path,
                     "expected_sha256": spec.get("sha256"),
                     "expected_size": spec.get("size"),
                     "spec": spec,
                     "asset_id": asset_id,
-                    "existed": (out_dir / data_name).exists()
-                    or (out_dir / data_name).is_symlink(),
+                    "existed": dest.exists() or dest.is_symlink(),
                 }
             )
 
@@ -2116,14 +2389,70 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     selected_engines = parse_engines(args)
     overrides = parse_bundle_overrides(args.bundle)
-    for engine in overrides:
+    for key in overrides:
+        engine = _key_engine(key)
         if engine not in selected_engines:
-            usage_error(f"--bundle {engine}= given but engine {engine} is not selected")
+            usage_error(f"--bundle {key}= given but engine {engine} is not selected")
     host_requirement_paths = parse_host_requirement_paths(args.host_requirements)
-    for engine in host_requirement_paths:
+    for key in host_requirement_paths:
+        engine = _key_engine(key)
         if engine not in selected_engines:
             usage_error(
-                f"--host-requirements {engine}= given but engine {engine} is not selected"
+                f"--host-requirements {key}= given but engine {engine} is not selected"
+            )
+    espeak_bundles = parse_espeak_bundles(_espeak_bundle_values(args))
+    scoped_arches: set[str] = set()
+    scoped_input = False
+    for label, mapping in (
+        ("--bundle", overrides),
+        ("--host-requirements", host_requirement_paths),
+        ("--espeak-bundle", espeak_bundles),
+    ):
+        for key in mapping:
+            entry_arch = _key_arch(key)
+            if entry_arch is None:
+                continue
+            scoped_input = True
+            scoped_arches.add(entry_arch)
+    given_arches = parse_arch_list(args.arch)
+    if scoped_input:
+        for label, mapping in (
+            ("--bundle", overrides),
+            ("--host-requirements", host_requirement_paths),
+            ("--espeak-bundle", espeak_bundles),
+        ):
+            for key in mapping:
+                if _key_arch(key) is None:
+                    usage_error(
+                        f"{label} {key}= cannot mix scoped ENGINE:ARCH inputs "
+                        "with unscoped inputs"
+                    )
+        if given_arches is not None and set(given_arches) != scoped_arches:
+            usage_error(
+                f"--arch {args.arch!r} does not match scoped input architectures "
+                f"{', '.join(sorted(scoped_arches))}"
+            )
+        arches = sorted(scoped_arches, key=lambda value: (_ARCH_ORDER.index(value), value))
+        for engine in selected_engines:
+            for arch in arches:
+                if engine == "espeak":
+                    if f"espeak:{arch}" not in espeak_bundles:
+                        usage_error(
+                            f"engine espeak requires --espeak-bundle espeak:{arch}=ARCHIVE"
+                        )
+                elif f"{engine}:{arch}" not in overrides:
+                    usage_error(
+                        f"engine {engine} requires --bundle {engine}:{arch}=DIR"
+                    )
+    else:
+        if given_arches is not None:
+            arches = given_arches
+        else:
+            arches = [detect_arch(args.arch)]
+        if len(arches) != 1:
+            usage_error(
+                "multiple --arch values require scoped ENGINE:ARCH inputs for "
+                "--bundle, --espeak-bundle and --host-requirements"
             )
     data_manifests = parse_data_manifests(args.data_manifest)
     for engine in data_manifests:
@@ -2139,7 +2468,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     for engine, manifest_path in data_manifests.items():
         loaded_data[engine] = load_data_manifest(manifest_path, engine)
 
-    arch = detect_arch(args.arch)
     revision = args.revision if args.revision is not None else detect_revision(repo)
     if not revision:
         usage_error("--revision must not be empty")
@@ -2166,42 +2494,54 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix=".catalog-stage-", dir=str(work_dir)) as scratch_raw:
         scratch = Path(scratch_raw)
-        for engine in selected_engines:
-            if engine == "espeak":
-                result = import_espeak_engine(
-                    args,
-                    arch=arch,
-                    revision=revision,
-                    signer=signer,
-                    staging_dir=scratch,
-                    host_requirements_path=host_requirement_paths.get("espeak"),
-                )
-            else:
-                bundle_dir = legacy_dir_for(engine, args, overrides)
-                sidecar_path = _find_host_requirements_sidecar(
-                    engine,
-                    [
-                        bundle_dir.parent / f"{engine}.host-requirements.json",
-                        bundle_dir / f"{engine}.host-requirements.json",
-                    ],
-                    host_requirement_paths.get(engine),
-                )
-                result = build_legacy_engine(
-                    engine,
-                    bundle_dir,
-                    revision=revision,
-                    arch=arch,
-                    signer=signer,
-                    staging_dir=scratch,
-                    host_requirements_path=sidecar_path,
-                )
-            if engine in loaded_data:
-                result["data_artifacts"] = loaded_data[engine]
-            results.append(result)
+        data_attached: set[str] = set()
+        for arch in arches:
+            for engine in selected_engines:
+                if engine == "espeak":
+                    espeak_key = f"espeak:{arch}" if scoped_input else "espeak"
+                    host_key = f"espeak:{arch}" if scoped_input else "espeak"
+                    result = import_espeak_engine(
+                        args,
+                        arch=arch,
+                        revision=revision,
+                        signer=signer,
+                        staging_dir=scratch,
+                        host_requirements_path=host_requirement_paths.get(host_key),
+                        source_archive=espeak_bundles.get(espeak_key),
+                    )
+                else:
+                    host_key = f"{engine}:{arch}" if scoped_input else engine
+                    bundle_dir = legacy_dir_for(
+                        engine,
+                        args,
+                        overrides,
+                        arch if scoped_input else None,
+                    )
+                    sidecar_path = _find_host_requirements_sidecar(
+                        engine,
+                        [
+                            bundle_dir.parent / f"{engine}.host-requirements.json",
+                            bundle_dir / f"{engine}.host-requirements.json",
+                        ],
+                        host_requirement_paths.get(host_key),
+                    )
+                    result = build_legacy_engine(
+                        engine,
+                        bundle_dir,
+                        revision=revision,
+                        arch=arch,
+                        signer=signer,
+                        staging_dir=scratch,
+                        host_requirements_path=sidecar_path,
+                    )
+                if engine in loaded_data and engine not in data_attached:
+                    result["data_artifacts"] = loaded_data[engine]
+                    data_attached.add(engine)
+                results.append(result)
 
         catalog = build_catalog_doc(
             results,
-            arch=arch,
+            arch=arches[0] if len(arches) == 1 else None,
             url_base=args.url_base,
             signer=signer,
             generated_at=args.generated_at,

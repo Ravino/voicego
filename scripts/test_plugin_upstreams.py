@@ -135,6 +135,8 @@ class ValidateTests(unittest.TestCase):
                 "espeak-data",
                 "espeak-native-source",
                 "espeak-ng-data",
+                "newfon-rulex-data",
+                "newfon-source",
                 "piper-models",
                 "rhvoice-data",
                 "rhvoice-source",
@@ -158,6 +160,72 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(by_id["espeak-ng-data"]["ref"], "1.52.0")
         self.assertFalse(by_id["espeak-ng-data"].get("needs_pin", False))
         self.assertEqual(by_id["espeak-ng-data"]["build_recipe_id"], "espeak-ng-data-build-v1")
+        self.assertEqual(by_id["espeak-ng-data"]["artifact_source"], "built")
+        self.assertEqual(
+            by_id["espeak-ng-data"]["expected_artifacts"],
+            [
+                {
+                    "archive": "espeak-ng-data-1.0.0.tar.gz",
+                    "id": "espeak-ng-data",
+                    "sha256": "63ba6b5641a9ee2b4d499bb061f4cb162d0b1291c8b7bcb09120845ed8637725",
+                    "size": 12165996,
+                }
+            ],
+        )
+        piper_arts = by_id["piper-models"]["expected_artifacts"]
+        self.assertEqual(
+            [art["id"] for art in piper_arts],
+            [
+                "de_DE-thorsten-medium",
+                "en_US-amy-low",
+                "en_US-lessac-medium",
+                "ru_RU-dmitri-medium",
+                "ru_RU-irina-medium",
+            ],
+        )
+        piper_by_id = {art["id"]: art for art in piper_arts}
+        self.assertEqual(
+            piper_by_id["en_US-lessac-medium"]["sha256"],
+            "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+        )
+        self.assertEqual(piper_by_id["ru_RU-dmitri-medium"]["size"], 67188551)
+        self.assertEqual(piper_by_id["de_DE-thorsten-medium"]["size"], 67214254)
+        newfon_data = by_id["newfon-rulex-data"]
+        newfon_source = by_id["newfon-source"]
+        for entry, recipe in (
+            (newfon_data, "newfon-rulex-data-build-v1"),
+            (newfon_source, "newfon-source-build-v1"),
+        ):
+            self.assertEqual(entry["repo"], "nikkov199525/newfon")
+            self.assertEqual(entry["ref"], "V2026.10.26")
+            self.assertEqual(entry["commit"], "d3e37c282ae8ce87e7008db9d74a4a252faa19a3")
+            self.assertEqual(entry["build_recipe_id"], recipe)
+            self.assertEqual(
+                [inp["id"] for inp in entry["inputs"]],
+                ["lmdb", "newfon", "newfon-core", "rulex"],
+            )
+            self.assertEqual(
+                [inp["target"] for inp in entry["inputs"]],
+                [
+                    "newfon/external/lmdb",
+                    "newfon",
+                    "newfon/Newfon_core",
+                    "newfon/external/rulex",
+                ],
+            )
+        self.assertEqual(newfon_source["expected_artifacts"], [])
+        self.assertEqual(newfon_data["artifact_source"], "built")
+        self.assertEqual(
+            newfon_data["expected_artifacts"],
+            [
+                {
+                    "archive": "newfon-rulex-data-0.5.0.tar.gz",
+                    "id": "newfon-rulex-data",
+                    "sha256": "089a7d59189d5e601f47d2aac25e275441454ece4f37fbf8cc4a6c1badb8da26",
+                    "size": 813294,
+                }
+            ],
+        )
         classic = by_id["espeak-data"]
         self.assertEqual(classic["build_recipe_id"], "espeak-classic-data-build-v1")
         self.assertEqual(classic["watched"], "debian")

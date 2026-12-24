@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ type config struct {
 	DecimalComma        bool              `toml:"decimal_comma"`
 	UseRulex            bool              `toml:"use_rulex"`
 	RulexDictionary     string            `toml:"rulex_dictionary"`
+	DataPath            string            `toml:"data_path"`
 	Characters          map[string]string `toml:"characters"`
 	SingleCharacters    map[string]string `toml:"single_characters"`
 	Dictionary          map[string]string `toml:"dictionary"`
@@ -78,6 +80,11 @@ func parseConfig(text string) (config, error) {
 		}
 		return config{}, fmt.Errorf("unknown Newfon setting %s", key)
 	}
+	cfg.RulexDictionary = normalizeRulexDictionary(cfg.RulexDictionary)
+	cfg.DataPath = strings.TrimSpace(cfg.DataPath)
+	if cfg.RulexDictionary != "" && !filepath.IsAbs(cfg.RulexDictionary) {
+		return config{}, fmt.Errorf("rulex_dictionary %q must be an absolute path", cfg.RulexDictionary)
+	}
 	if index := voiceIndex(cfg.DefaultVoice); cfg.DefaultVoice == "" || index < 0 {
 		return config{}, fmt.Errorf("unknown default_voice %q", cfg.DefaultVoice)
 	} else {
@@ -97,8 +104,8 @@ func parseConfig(text string) (config, error) {
 			return config{}, fmt.Errorf("%s must be between %d and %d", limit.name, limit.lower, limit.upper)
 		}
 	}
-	if cfg.UseRulex && cfg.RulexDictionary == "" {
-		return config{}, errors.New("rulex_dictionary is required when use_rulex is enabled")
+	if cfg.UseRulex && cfg.rulexDictionaryPath() == "" {
+		return config{}, errors.New("rulex_dictionary or data_path is required when use_rulex is enabled")
 	}
 	for _, table := range []map[string]string{cfg.Characters, cfg.SingleCharacters} {
 		for key := range table {
@@ -116,6 +123,32 @@ func parseConfig(text string) (config, error) {
 		cfg.Dictionary[key] = strings.ReplaceAll(value, "́", "+")
 	}
 	return cfg, nil
+}
+
+// rulexDictionaryPlaceholder is the legacy example value that some installed
+// templates still carry. Blank values and this placeholder mean "unset".
+const rulexDictionaryPlaceholder = "/PATH/TO/rulex.db"
+
+func normalizeRulexDictionary(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" || value == rulexDictionaryPlaceholder {
+		return ""
+	}
+	return value
+}
+
+// rulexDictionaryPath returns the dictionary file selected for Rulex lookups.
+// An explicit rulex_dictionary wins over data_path; otherwise data_path names
+// the directory that holds the catalog-managed Rulex tree (rulex/rulex.db)
+// alongside its locale/ directory. It returns "" when neither is configured.
+func (c config) rulexDictionaryPath() string {
+	if explicit := normalizeRulexDictionary(c.RulexDictionary); explicit != "" {
+		return explicit
+	}
+	if dataPath := strings.TrimSpace(c.DataPath); dataPath != "" {
+		return filepath.Join(dataPath, "rulex", "rulex.db")
+	}
+	return ""
 }
 
 // outputRate is the rate of PCM emitted for every request, in Hz.

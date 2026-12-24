@@ -19,22 +19,28 @@ metadata under `/usr/share/voicego/engines/espeak-ng/plugin.json`, and the
 per-user tarball puts them under `~/.local/libexec/voicego` and
 `~/.local/share/voicego/engines/espeak-ng/plugin.json`. Core artifacts also
 ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
-examples. Optional out-of-core plugins (classic espeak, RHVoice, piper,
+examples. Optional out-of-core plugins (classic espeak, espeak-ng catalog
+plugin, RHVoice, piper,
 newfon) are installed per user from the signed schema-2 plugin catalog
 (`voicego plugin install <engine>`), which verifies the manifest and Ed25519
 signature, runs the runtime preflight, places the binary in
 `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with a flat activation
 symlink `$XDG_DATA_HOME/voicego/plugins/voicego-engine-<engine>`, seeds
-`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<engine>.toml` when absent, and
+`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/<engine>.toml` when the key is
+absent or, for data/voice-data binding roots and seed rules, blank or a
+placeholder (present model paths such as `models_path` keep template values;
+unresolved `~` roots are skipped), and
 writes a managed drop-in `engines.d/<engine>.toml`; schema-2 plugins also
-install assets such as piper models. A root `[[engines.engine]]` stanza with
+install assets such as piper models and data assets. A root
+`[[engines.engine]]` stanza with
 the same name overrides the drop-in. Legacy `build_bundle.py` +
 `install-linux.sh` installers remain available for local source builds:
-classic espeak, RHVoice and piper use schema-2 `plugin.json` and stage into
+classic espeak, espeak-ng, RHVoice and piper use schema-2 `plugin.json` and
+stage into
 private `plugins/<engine>/` directories with libraries in
 `plugins/<engine>/lib/` and a flat relative activation symlink
 `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`
-(`newfon` remains a schema-1 bundle); they generate the config and append
+(`newfon` remains a schema-1 bundle there); they generate the config and append
 enabled stanzas to the user `voicego.toml` directly and will be removed or
 replaced in a later phase. `make plugin-coexistence-test` checks cross-engine
 coexistence in a scratch tree. The same per-user plugin directory holds
@@ -62,9 +68,13 @@ separately from steady-state.
 
 ## 1. `espeak-ng` — latency-tier default (Orca's keypress path)
 
-- **Binary:** `/usr/libexec/voicego/voicego-engine-espeak-ng`
+- **Binary:** `/usr/libexec/voicego/voicego-engine-espeak-ng` (the signed
+  catalog also offers `espeak-ng` 1.0.0 as a schema-2 per-user plugin bundle
+  with bundled `libespeak-ng.so.1` and recommended `espeak-ng-data` 1.0.0
+  asset, gated on `min_voicego: 2.8.1` in the 2.8-line refresh)
 - **Build tag:** `espeak_ng_real` (default build links a stub for CI)
-- **Links:** `libespeak-ng.so.1` (`apt install libespeak-ng-dev libespeak-ng-data`)
+- **Links:** `libespeak-ng.so.1` (`apt install libespeak-ng-dev libespeak-ng-data`),
+  or the catalog bundle's private `lib/` + `espeak-ng-data` asset
 - **Source:** `cmd/voicego-engine-espeak-ng/`, doc-comment `doc.go`
 - **Reference example config:** `cmd/voicego-engine-espeak-ng/espeak-ng.example.toml`
 
@@ -202,9 +212,11 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
   (the legacy installer generates `~/.config/voicego/engines/piper.toml` with
   an absolute `models_path`, default `~/.local/share/voicego/models`;
-  schema-2 asset seeds only fill keys absent from the config, and the bundled
-  template defines `models_path = ""` while leaving `default_voice` and
-  `default_language` commented out so model-asset seeds can set them)
+  schema-2 binding seeds never replace a present `models_path` (a fresh
+  catalog install keeps the template's `models_path = ""` as `key_present`),
+  and the bundled template leaves `default_voice` and `default_language`
+  commented out so model-asset seed rules can set them when absent, blank or
+  placeholder)
 
 ### Latency
 
@@ -252,8 +264,12 @@ unless forced. Asset selections and `--install-option` apply only at
 install/asset time; runtime parameters stay in the engine TOML, `voicego ctl`
 and SSIP. The old `plugin model` commands and `--model`/`--all-models`/
 `--no-models` flags are removed with no backward compatibility. The current
-schema-2 catalog lists `ru_RU-irina-medium` (recommended, Russian Irina
-medium, ~67 MB) and `en_US-amy-low` (English Amy low, ~67 MB), both from the
+schema-2 catalog lists five models: `ru_RU-irina-medium` (recommended,
+Russian Irina
+medium, ~67 MB) and `en_US-amy-low` (English Amy low, ~67 MB), plus the
+2.8-line additions `en_US-lessac-medium`, `ru_RU-dmitri-medium` and
+`de_DE-thorsten-medium` (not recommended, so defaults stay unchanged;
+arch-neutral `universal` variant), all from the
 k2-fsa/sherpa-onnx `tts-models` tag; each descriptor carries upstream
 `MODEL_CARD` license metadata displayed by the CLI, without blocking gates.
 Archives are cached and verified by SHA-256; asset state is tracked in
@@ -397,10 +413,16 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 ## 5. `newfon` — optional out-of-tree Russian engine
 
 - **Binary:** installed per user from the signed plugin catalog
-  (`voicego plugin install newfon`, Linux `amd64` only) under
+  (`voicego plugin install newfon`; the published v2.8.0 catalog is Linux
+  `amd64` only, and `arm64` artifacts follow with the 2.8-line refresh) under
   `$XDG_DATA_HOME/voicego/plugins/newfon/<version>/`, or by the source
   installer at `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon`; core
-  release artifacts do not include Newfon binaries
+  release artifacts do not include Newfon binaries. The 2.8-line catalog
+  bundle is `newfon` 0.5.0, a schema-2 binary-only package (`min_voicego:
+  2.8.1`) with `librulexdb-newfon.so.2` under `$ORIGIN/lib`; the optional
+  `newfon-rulex-data` 0.5.0 asset installs `rulex/rulex.db` and
+  `rulex/locale/` under the engine data root and seeds `data_path`; the
+  shipped template omits `data_path` and defaults `use_rulex = false`
 - **Build tags:** default build is a pure-Go synthetic stub
   (`!linux || !newfon || !cgo`); native backend is `linux && newfon && cgo`,
   built from pinned upstream sources by `build.py`
@@ -429,11 +451,13 @@ been benchmarked yet, so no tier comparison number is claimed here.
 
 Opt-in engine for Russian (`ru`) speech. Prebuilt Linux `amd64` bundles are
 published in the default signed plugin catalog (`voicego plugin install
-newfon`); alternatively build a native bundle with `build.py` or the installer,
+newfon`; `arm64` arrives with the 2.8-line refresh); alternatively build a
+native bundle with `build.py` or the installer,
 or use the default stub for contract/CI checks only — the stub reports
 `Newfon_core stub (synthetic tone; not for production speech)` and is not
 speech. A native build requires Linux, cgo, the pinned Newfon core/Rulex/LMDB
-sources and the `ru_RU.KOI8-R` locale (system or bundled). The per-user
+sources and the `ru_RU.KOI8-R` locale (system or bundled, or from the
+`newfon-rulex-data` catalog asset via `data_path`). The per-user
 installer installs under XDG paths, backs up and rolls back changes, and
 never restarts services or plays audio. See
 [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md)
@@ -454,9 +478,12 @@ Catalog: language `ru` (`Russian`), voices `newfon-male-1` (default),
 `newfon-female-1`, `newfon-male-2`, `newfon-female-2`. The engine supports
 SSIP rate, pitch, pitch range, volume, spelling and cancellation; volume is
 applied linearly before resampling. `supports_ssml` is false: markup is
-stripped, not interpreted. Rulex is optional: the plugin tries the system
-`ru_RU.KOI8-R` locale, then bundled locale candidates via a temporary
-`LOCPATH`; a missing locale/database logs one warning
+stripped, not interpreted. Rulex is optional and off by default
+(`use_rulex = false`); when enabled, an explicit `rulex_dictionary` wins over
+`data_path`, which names the directory holding `rulex/rulex.db` and
+`rulex/locale/`. The plugin tries the system `ru_RU.KOI8-R` locale, then
+bundled locale candidates via a temporary `LOCPATH`; a missing locale/database
+logs one warning
 (`voicego-engine-newfon: Rulex disabled: ...`) and synthesis continues
 without it. The staged Rulex build applies
 `cmd/voicego-engine-newfon/patches/rulex-bounds.patch` and checks it with an

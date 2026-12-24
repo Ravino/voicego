@@ -199,11 +199,91 @@ func TestParseConfigVoiceAndRulexValidation(t *testing.T) {
 	if _, err := parseConfig("use_rulex = true\nrulex_dictionary = \"\"\n"); err == nil || !strings.Contains(err.Error(), "rulex_dictionary") {
 		t.Errorf("use_rulex with empty dictionary: err = %v", err)
 	}
+	for _, placeholder := range []string{"   ", "/PATH/TO/rulex.db", " /PATH/TO/rulex.db "} {
+		text := "use_rulex = true\nrulex_dictionary = \"" + placeholder + "\"\n"
+		if _, err := parseConfig(text); err == nil || !strings.Contains(err.Error(), "rulex_dictionary") ||
+			!strings.Contains(err.Error(), "data_path") {
+			t.Errorf("use_rulex with placeholder %q: err = %v", placeholder, err)
+		}
+	}
 	if _, err := parseConfig("use_rulex = false\nrulex_dictionary = \"\"\n"); err != nil {
 		t.Errorf("use_rulex=false rejected: %v", err)
 	}
 	if _, err := parseConfig("use_rulex = true\nrulex_dictionary = \"/x/rulex.db\"\n"); err != nil {
 		t.Errorf("use_rulex with path rejected: %v", err)
+	}
+	for _, text := range []string{
+		"use_rulex = true\nrulex_dictionary = \"rulex.db\"\n",
+		"use_rulex = true\nrulex_dictionary = \"relative/rulex.db\"\n",
+		"use_rulex = false\nrulex_dictionary = \"rulex.db\"\n",
+	} {
+		if _, err := parseConfig(text); err == nil || !strings.Contains(err.Error(), "rulex_dictionary") ||
+			!strings.Contains(err.Error(), "absolute") {
+			t.Errorf("relative rulex_dictionary accepted: %s: err = %v", text, err)
+		}
+	}
+	if _, err := parseConfig("use_rulex = true\nrulex_dictionary = \" /x/rulex.db \"\n"); err != nil {
+		t.Errorf("use_rulex with padded path rejected: %v", err)
+	}
+	if _, err := parseConfig("use_rulex = true\ndata_path = \"/data/newfon\"\n"); err != nil {
+		t.Errorf("use_rulex with data_path rejected: %v", err)
+	}
+	if _, err := parseConfig("use_rulex = true\ndata_path = \"\"\nrulex_dictionary = \"\"\n"); err == nil ||
+		!strings.Contains(err.Error(), "rulex_dictionary") || !strings.Contains(err.Error(), "data_path") {
+		t.Errorf("use_rulex without data_path or dictionary: err = %v", err)
+	}
+}
+
+func TestParseConfigDataPathResolution(t *testing.T) {
+	cfg, err := parseConfig("data_path = \"/var/lib/voicego/data\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UseRulex || cfg.DataPath != "/var/lib/voicego/data" || cfg.RulexDictionary != "" {
+		t.Fatalf("data_path config = %+v", cfg)
+	}
+	if got, want := cfg.rulexDictionaryPath(), "/var/lib/voicego/data/rulex/rulex.db"; got != want {
+		t.Fatalf("data_path resolution = %q, want %q", got, want)
+	}
+
+	cfg, err = parseConfig(`
+use_rulex = true
+data_path = "/var/lib/voicego/data"
+rulex_dictionary = "/manual/rulex.db"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cfg.rulexDictionaryPath(), "/manual/rulex.db"; got != want {
+		t.Fatalf("explicit rulex_dictionary must win: got %q, want %q", got, want)
+	}
+
+	for _, legacy := range []string{`""`, `"   "`, `"/PATH/TO/rulex.db"`, `" /PATH/TO/rulex.db "`} {
+		cfg, err = parseConfig(`
+use_rulex = true
+data_path = "  /var/lib/voicego/data  "
+rulex_dictionary = ` + legacy + "\n")
+		if err != nil {
+			t.Fatalf("legacy rulex_dictionary %s rejected: %v", legacy, err)
+		}
+		if cfg.RulexDictionary != "" || cfg.DataPath != "/var/lib/voicego/data" {
+			t.Fatalf("legacy %s normalized config = rulex_dictionary %q data_path %q",
+				legacy, cfg.RulexDictionary, cfg.DataPath)
+		}
+		if got, want := cfg.rulexDictionaryPath(), "/var/lib/voicego/data/rulex/rulex.db"; got != want {
+			t.Fatalf("legacy %s resolution = %q, want %q", legacy, got, want)
+		}
+	}
+
+	// Manually constructed configs (not parsed) get the same normalization.
+	direct := config{RulexDictionary: " /PATH/TO/rulex.db ", DataPath: " /var/lib/voicego/data "}
+	if got, want := direct.rulexDictionaryPath(), "/var/lib/voicego/data/rulex/rulex.db"; got != want {
+		t.Fatalf("direct placeholder resolution = %q, want %q", got, want)
+	}
+
+	cfg = defaultConfig()
+	if cfg.DataPath != "" || cfg.rulexDictionaryPath() != "" {
+		t.Fatalf("default data_path = %q path = %q, want empty", cfg.DataPath, cfg.rulexDictionaryPath())
 	}
 }
 
@@ -241,7 +321,8 @@ func TestParseConfigCharacterTableKeys(t *testing.T) {
 }
 
 // TestExampleConfigSafeDefaults pins the shipped example: it must be usable
-// as-is, so Rulex stays disabled until the user supplies a real database path.
+// as-is, so Rulex stays disabled and the path keys are absent, letting the
+// catalog binding seed data_path on install.
 func TestExampleConfigSafeDefaults(t *testing.T) {
 	data, err := os.ReadFile("newfon.example.toml")
 	if err != nil {
@@ -252,13 +333,34 @@ func TestExampleConfigSafeDefaults(t *testing.T) {
 		t.Fatalf("parse newfon.example.toml: %v", err)
 	}
 	if cfg.UseRulex {
-		t.Fatal("newfon.example.toml enables use_rulex with a placeholder database path")
+		t.Fatal("newfon.example.toml enables use_rulex without a configured database")
 	}
 	if cfg.SampleRate != 10000 || cfg.DefaultVoice != "newfon-male-1" {
 		t.Fatalf("example defaults = sample_rate %d default_voice %q", cfg.SampleRate, cfg.DefaultVoice)
 	}
-	if cfg.RulexDictionary != "/PATH/TO/rulex.db" {
-		t.Fatalf("example rulex_dictionary = %q, want documented placeholder path", cfg.RulexDictionary)
+	if cfg.RulexDictionary != "" {
+		t.Fatalf("example rulex_dictionary = %q, want empty default", cfg.RulexDictionary)
+	}
+	if cfg.DataPath != "" {
+		t.Fatalf("example data_path = %q, want empty default", cfg.DataPath)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, _, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "data_path", "rulex_dictionary":
+			t.Fatalf("newfon.example.toml must omit active %s key so catalog binding can seed data_path",
+				strings.TrimSpace(key))
+		}
+	}
+	if cfg.rulexDictionaryPath() != "" {
+		t.Fatalf("example rulex path = %q, want empty", cfg.rulexDictionaryPath())
 	}
 }
 

@@ -401,7 +401,7 @@ for rel_raw, meta in files_raw.items():
 
 required = (
     "voicego-engine-newfon",
-    "librulexdb-newfon.so.2",
+    "lib/librulexdb-newfon.so.2",
     "rulex.db",
     "newfon.example.toml",
 )
@@ -1046,7 +1046,7 @@ else
     planned_build_out=$(path_abs "$out_plan")
     if [[ $dry_run == yes ]]; then
       info "Dry run: no files will be written and no build commands will be run."
-      printf 'Build: would run python3 %q --out %q' "$repo_root/cmd/voicego-engine-newfon/build.py" "$planned_build_out"
+      printf 'Build: would run python3 %q --out %q --with-data' "$repo_root/cmd/voicego-engine-newfon/build.py" "$planned_build_out"
       if [[ -n $newfon_source ]]; then
         printf ' --newfon %q' "$newfon_source"
       fi
@@ -1061,7 +1061,7 @@ else
       mkdir -p -- "$work_dir" || die "cannot create work directory: $work_dir"
       work_dir=$(cd -- "$work_dir" && pwd)
     fi
-    build_args=(python3 "$repo_root/cmd/voicego-engine-newfon/build.py" --out "$planned_build_out")
+    build_args=(python3 "$repo_root/cmd/voicego-engine-newfon/build.py" --out "$planned_build_out" --with-data)
     if [[ -n $newfon_source ]]; then
       build_args+=(--newfon "$newfon_source")
     fi
@@ -1110,7 +1110,7 @@ else
     example_file="$repo_root/cmd/voicego-engine-newfon/newfon.example.toml"
     [[ -f $example_file ]] || die "missing example config in repo: $example_file"
   else
-    build_args=(python3 "$repo_root/cmd/voicego-engine-newfon/build.py" --out "$planned_build_out")
+    build_args=(python3 "$repo_root/cmd/voicego-engine-newfon/build.py" --out "$planned_build_out" --with-data)
     if [[ -n $newfon_source ]]; then
       build_args+=(--newfon "$newfon_source")
     fi
@@ -1160,11 +1160,12 @@ if [[ -e $engine_conf || -L $engine_conf ]]; then
 fi
 check_not_directory "$root_conf"
 check_not_directory "$plugin_dir/voicego-engine-newfon"
-check_not_directory "$plugin_dir/librulexdb-newfon.so.2"
+check_not_directory "$plugin_dir/lib/librulexdb-newfon.so.2"
 check_not_directory "$data_dir/rulex.db"
 check_ancestor_dir "$root_conf"
 check_ancestor_dir "$engine_conf"
 check_ancestor_dir "$plugin_dir/voicego-engine-newfon"
+check_ancestor_dir "$plugin_dir/lib"
 check_ancestor_dir "$data_dir/rulex.db"
 
 check_plugin_permissions "$plugin_dir"
@@ -1236,7 +1237,7 @@ if [[ $dry_run == yes ]]; then
   info "Paths:"
   info "  plugin dir: $plugin_dir"
   info "  plugin: $plugin_dir/voicego-engine-newfon (0755)"
-  info "  library: $plugin_dir/librulexdb-newfon.so.2 (0644)"
+  info "  library: $plugin_dir/lib/librulexdb-newfon.so.2 (0644)"
   info "  data dir: $data_dir"
   info "  dictionary: $data_dir/rulex.db (0644)"
   if ((${#license_files[@]} > 0)); then
@@ -1485,7 +1486,8 @@ install_locale_tree() {
 
 stage_plugin() {
   make_tracked_dir "$plugin_dir" 0755
-  put_file "$bundle/librulexdb-newfon.so.2" "$plugin_dir/librulexdb-newfon.so.2" 0644
+  make_tracked_dir "$plugin_dir/lib" 0755
+  put_file "$bundle/lib/librulexdb-newfon.so.2" "$plugin_dir/lib/librulexdb-newfon.so.2" 0644
   put_file "$bundle/voicego-engine-newfon" "$plugin_dir/voicego-engine-newfon" 0755
 }
 
@@ -1680,7 +1682,8 @@ def check_dir(path, label, mode_required=None):
 
 
 check_file(plugin_dir / "voicego-engine-newfon", mode_required=0o755, executable=True, nonempty=True)
-check_file(plugin_dir / "librulexdb-newfon.so.2", mode_required=0o644, nonempty=True)
+check_dir(plugin_dir / "lib", "plugin lib directory", mode_required=0o755)
+check_file(plugin_dir / "lib" / "librulexdb-newfon.so.2", mode_required=0o644, nonempty=True)
 check_file(data_dir / "rulex.db", mode_required=0o644, nonempty=True)
 if not license_sources:
     fail("no license files were part of the bundle")

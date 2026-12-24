@@ -34,6 +34,10 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
         names["lib/libRHVoice.so.5"] = ("0644", 1)
     if engine == "espeak":
         names["lib/libespeak.so.1"] = ("0644", 1)
+    if engine == "newfon":
+        names["lib/librulexdb-newfon.so.2"] = ("0644", 1)
+    if engine == "espeak-ng":
+        names["lib/libespeak-ng.so.1"] = ("0644", 1)
     return {
         name: {"sha256": "0" * 64, "size": size, "mode": mode}
         for name, (mode, size) in names.items()
@@ -198,19 +202,56 @@ class DescriptorTest(unittest.TestCase):
 
     def test_curated_piper_descriptors(self) -> None:
         descriptors = metadata.plugin_assets("piper")
-        self.assertEqual([d["id"] for d in descriptors], ["ru_RU-irina-medium", "en_US-amy-low"])
-        self.assertEqual([d["recommended"] for d in descriptors], [True, False])
-        self.assertEqual([d["license_class"] for d in descriptors], ["unknown", "unknown"])
+        self.assertEqual(
+            [d["id"] for d in descriptors],
+            [
+                "ru_RU-irina-medium",
+                "en_US-amy-low",
+                "en_US-lessac-medium",
+                "ru_RU-dmitri-medium",
+                "de_DE-thorsten-medium",
+            ],
+        )
+        self.assertEqual([d["recommended"] for d in descriptors], [True, False, False, False, False])
+        self.assertEqual([d["license_class"] for d in descriptors], ["unknown"] * 5)
         self.assertEqual(descriptors[0]["artifacts"][0]["sha256"], "1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008")
         self.assertEqual(descriptors[0]["artifacts"][0]["size"], 67153308)
         self.assertEqual(descriptors[1]["artifacts"][0]["sha256"], "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639")
         self.assertEqual(descriptors[1]["artifacts"][0]["size"], 67095344)
+        self.assertEqual(descriptors[0]["artifacts"][0]["variant"], "linux-amd64")
+        self.assertEqual(descriptors[1]["artifacts"][0]["variant"], "linux-amd64")
+        added = {
+            "en_US-lessac-medium": (
+                "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+                67230653,
+            ),
+            "ru_RU-dmitri-medium": (
+                "c86d0803737de13d441923ff3b3f309482fab8d7af3ec85949942809eb9a3660",
+                67188551,
+            ),
+            "de_DE-thorsten-medium": (
+                "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714",
+                67214254,
+            ),
+        }
         for descriptor in descriptors:
             common.validate_asset_descriptor(descriptor, str(descriptor["id"]))
             artifact = descriptor["artifacts"][0]
             self.assertEqual(artifact["host_requirements"], {"os": "any", "arch": "any"})
             self.assertEqual(artifact["format"], "tar.bz2")
             self.assertEqual(descriptor["requires_plugin"], ">=1.1.0 <2.0.0")
+            if descriptor["id"] in added:
+                sha, size = added[descriptor["id"]]
+                self.assertEqual(artifact["variant"], "universal")
+                self.assertEqual(artifact["os"], "any")
+                self.assertEqual(artifact["arch"], "any")
+                self.assertEqual(artifact["sha256"], sha)
+                self.assertEqual(artifact["size"], size)
+                self.assertTrue(
+                    artifact["url"].endswith(
+                        f"/vits-piper-{descriptor['id']}.tar.bz2"
+                    )
+                )
 
     def test_rejects_runtime_and_unknown_fields(self) -> None:
         for field, value in [
@@ -258,29 +299,139 @@ class DescriptorTest(unittest.TestCase):
 class ManifestTest(unittest.TestCase):
     def test_schema1_assetless_manifests(self) -> None:
         piper_descriptors = metadata.plugin_assets("piper")
-        for engine in ("newfon",):
-            manifest = metadata.manifest_metadata(engine, "1.0.0", "testrev", _files(engine))
-            self.assertEqual(manifest["schema_version"], 1)
-            self.assertIn("config_schema", manifest)
-            self.assertNotIn("runtime_config", manifest)
-            self.assertNotIn("assets", manifest)
-            common.validate_manifest(manifest)
-            common.validate_plugin_assets_against_manifest([], manifest, engine)
-            # Schema-1 manifests ignore v2 catalog descriptors: applicable set is empty.
-            common.validate_plugin_assets_against_manifest(piper_descriptors, manifest, engine)
-            self.assertEqual(
-                common.select_applicable_asset_descriptors(piper_descriptors, manifest),
-                [],
-            )
-            malformed = copy.deepcopy(piper_descriptors[0])
-            malformed.pop("license")
-            with self.assertRaises(common.CatalogError):
-                common.validate_plugin_assets_against_manifest([malformed], manifest, engine)
         # Frozen schema-1 manifest shape remains accepted for legacy plugins.
         espeak = _legacy_espeak_schema1_manifest()
         common.validate_manifest(espeak)
         common.validate_plugin_assets_against_manifest([], espeak, "espeak")
         common.validate_plugin_assets_against_manifest(piper_descriptors, espeak, "espeak")
+        self.assertEqual(
+            common.select_applicable_asset_descriptors(piper_descriptors, espeak),
+            [],
+        )
+        malformed = copy.deepcopy(piper_descriptors[0])
+        malformed.pop("license")
+        with self.assertRaises(common.CatalogError):
+            common.validate_plugin_assets_against_manifest([malformed], espeak, "espeak")
+        self.assertEqual(metadata.MANIFEST_SCHEMA_VERSIONS["newfon"], 2)
+
+    def test_newfon_schema2_manifest_and_asset(self) -> None:
+        manifest = metadata.manifest_metadata("newfon", "0.5.0", "testrev", _files("newfon"))
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertNotIn("config_schema", manifest)
+        fields = {f["key"]: f for f in manifest["runtime_config"]["fields"]}
+        self.assertIn("data_path", fields)
+        self.assertEqual(fields["data_path"]["type"], "path")
+        self.assertEqual(fields["data_path"]["default"], "")
+        by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(sorted(by_id), ["newfon_data", "newfon_rulex_library"])
+        self.assertEqual(
+            by_id["newfon_rulex_library"]["bundled_path"],
+            "lib/librulexdb-newfon.so.2",
+        )
+        self.assertEqual(by_id["newfon_data"]["kind"], "data")
+        self.assertEqual(by_id["newfon_data"]["config_key"], "data_path")
+        self.assertEqual(by_id["newfon_data"]["provided_by"], ["catalog", "user"])
+        self.assertTrue(by_id["newfon_data"]["optional"])
+        self.assertNotIn("newfon_rulex_dictionary", by_id)
+        self.assertNotIn("newfon_locale", by_id)
+        kind = manifest["assets"]["kinds"]["data"]
+        self.assertEqual(kind["binding"]["requirement"], "newfon_data")
+        self.assertEqual(kind["binding"]["runtime_key"], "data_path")
+        self.assertEqual(kind["binding"]["root"], "engine_data")
+        self.assertEqual(kind["binding"]["path_policy"], "component")
+        self.assertEqual(kind["layout"]["validator"], "generic_tree")
+        self.assertEqual(
+            kind["layout"]["required"],
+            ["rulex.db", "locale/ru_RU.KOI8-R/LC_CTYPE"],
+        )
+        self.assertEqual(kind["layout"]["forbidden"], ["lib/", "*.so*"])
+        self.assertNotIn("seeds", kind)
+        common.validate_manifest(manifest)
+
+        specs = _data_specs("newfon")
+        descriptors = metadata.plugin_assets(
+            "newfon", url_base="https://example.com/catalog", artifact_specs=specs
+        )
+        self.assertEqual([d["id"] for d in descriptors], ["newfon-rulex-data"])
+        descriptor = descriptors[0]
+        self.assertEqual(descriptor["asset_version"], "0.5.0")
+        self.assertEqual(descriptor["kind"], "data")
+        self.assertFalse(descriptor["recommended"])
+        self.assertEqual(descriptor["min_voicego"], "2.8.1")
+        self.assertEqual(descriptor["install_path"], "rulex")
+        self.assertEqual(descriptor["build_recipe"], "newfon-rulex-data-build-v1")
+        artifact = descriptor["artifacts"][0]
+        self.assertEqual(artifact["variant"], "data")
+        self.assertEqual((artifact["os"], artifact["arch"]), ("any", "any"))
+        self.assertEqual(artifact["format"], "tar.gz")
+        self.assertTrue(artifact["url"].endswith("/newfon-rulex-data-0.5.0.tar.gz"))
+        common.validate_plugin_assets_against_manifest(descriptors, manifest, "newfon")
+
+    def test_espeak_ng_schema2_manifest_and_asset(self) -> None:
+        manifest = metadata.manifest_metadata("espeak-ng", "1.0.0", "testrev", _files("espeak-ng"))
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertNotIn("config_schema", manifest)
+        self.assertEqual(
+            [f["key"] for f in manifest["runtime_config"]["fields"]],
+            [
+                "voice_data_path",
+                "default_voice",
+                "default_language",
+                "buflen_ms",
+                "word_gap",
+                "punctuation",
+                "capitals",
+                "capital_pitch_rise",
+                "pitch_range_baseline",
+                "sound_icons_dir",
+                "voice_set",
+                "rate_min",
+                "rate_normal",
+                "rate_max",
+            ],
+        )
+        by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(sorted(by_id), ["espeak_ng_data", "libespeak-ng"])
+        self.assertEqual(
+            by_id["libespeak-ng"]["bundled_path"], "lib/libespeak-ng.so.1"
+        )
+        self.assertEqual(by_id["espeak_ng_data"]["kind"], "voice_data")
+        self.assertEqual(by_id["espeak_ng_data"]["config_key"], "voice_data_path")
+        self.assertEqual(by_id["espeak_ng_data"]["default"], "")
+        self.assertEqual(
+            by_id["espeak_ng_data"]["provided_by"], ["system", "user", "catalog"]
+        )
+        self.assertEqual(
+            by_id["espeak_ng_data"]["system_packages"],
+            {"debian": "espeak-ng-data", "arch": "espeak-ng", "fedora": "espeak-ng"},
+        )
+        kind = manifest["assets"]["kinds"]["data"]
+        self.assertEqual(kind["binding"]["requirement"], "espeak_ng_data")
+        self.assertEqual(kind["binding"]["runtime_key"], "voice_data_path")
+        self.assertEqual(kind["binding"]["root"], "engine_data")
+        self.assertEqual(kind["binding"]["path_policy"], "component")
+        self.assertEqual(kind["layout"]["validator"], "espeak_ng_data")
+        self.assertEqual(
+            kind["layout"]["forbidden"], ["espeak-ng-data/", "espeak-data/"]
+        )
+        self.assertNotIn("seeds", kind)
+        common.validate_manifest(manifest)
+
+        specs = _data_specs("espeak-ng")
+        descriptors = metadata.plugin_assets(
+            "espeak-ng", url_base="https://example.com/catalog", artifact_specs=specs
+        )
+        self.assertEqual([d["id"] for d in descriptors], ["espeak-ng-data"])
+        descriptor = descriptors[0]
+        self.assertEqual(descriptor["asset_version"], "1.0.0")
+        self.assertTrue(descriptor["recommended"])
+        self.assertEqual(descriptor["min_voicego"], "2.8.1")
+        self.assertEqual(descriptor["install_path"], "espeak-ng-data")
+        self.assertEqual(descriptor["build_recipe"], "espeak-ng-data-build-v1")
+        self.assertTrue(
+            descriptor["artifacts"][0]["url"].endswith("/espeak-ng-data-1.0.0.tar.gz")
+        )
+        common.validate_plugin_assets_against_manifest(descriptors, manifest, "espeak-ng")
 
     def test_piper_schema2_manifest(self) -> None:
         manifest = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
@@ -352,12 +503,30 @@ class ManifestTest(unittest.TestCase):
     def test_min_voicego_and_host_requirements_association(self) -> None:
         self.assertEqual(metadata.MIN_VOICEGO, "2.8.0")
         self.assertEqual(common.MIN_VOICEGO, "2.8.0")
+        self.assertEqual(metadata.CATALOG_REFRESH_MIN_VOICEGO, "2.8.1")
+        expected_min_voicego = {
+            "piper": "2.8.0",
+            "rhvoice": "2.8.0",
+            "espeak": "2.8.0",
+            "newfon": "2.8.1",
+            "espeak-ng": "2.8.1",
+        }
         hr = _host_requirements()
-        for engine in ("piper", "rhvoice", "espeak", "newfon"):
+        for engine, version in (
+            ("piper", "1.1.0"),
+            ("rhvoice", "1.0.0"),
+            ("espeak", "1.0.0"),
+            ("newfon", "0.5.0"),
+            ("espeak-ng", "1.0.0"),
+        ):
             manifest = metadata.manifest_metadata(
-                engine, "1.0.0", "testrev", _files(engine), host_requirements=hr
+                engine, version, "testrev", _files(engine), host_requirements=hr
             )
-            self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.0")
+            self.assertEqual(
+                manifest["compatibility"]["min_voicego"],
+                expected_min_voicego[engine],
+                engine,
+            )
             self.assertNotIn("host_requirements", manifest)
             self.assertFalse(_contains_key(manifest, {"host_requirements"}))
             common.validate_manifest(manifest)
@@ -383,16 +552,17 @@ class ManifestTest(unittest.TestCase):
                 self.assertEqual(version[field], expected[field], (engine, field))
             self.assertEqual(version["source_revision"], expected["source_revision"])
         common.validate_catalog(catalog)
-        newfon_manifest = metadata.manifest_metadata(
-            "newfon", "1.0.0", "testrev", _files("newfon")
-        )
-        newfon_version = metadata.catalog_version("newfon", "1.0.0", newfon_manifest, {})
-        for field in common.VERSION_PROVENANCE_FIELDS:
-            self.assertEqual(
-                newfon_version[field],
-                metadata.ENGINE_VERSION_PROVENANCE["newfon"][field],
-                field,
+        for engine, version in (("newfon", "0.5.0"), ("espeak-ng", "1.0.0")):
+            manifest = metadata.manifest_metadata(
+                engine, version, "testrev", _files(engine)
             )
+            catalog_version = metadata.catalog_version(engine, version, manifest, {})
+            for field in common.VERSION_PROVENANCE_FIELDS:
+                self.assertEqual(
+                    catalog_version[field],
+                    metadata.ENGINE_VERSION_PROVENANCE[engine][field],
+                    (engine, field),
+                )
 
         # Provenance fields are additive: a version may omit any of them.
         partial = copy.deepcopy(catalog)
@@ -507,6 +677,179 @@ class LayoutPinTest(unittest.TestCase):
             common.validate_plugin_assets_against_manifest([bad], manifest, "piper")
 
 
+class EspeakNGDataLayoutTest(unittest.TestCase):
+    REQUIRED = [
+        "phondata",
+        "phonindex",
+        "phontab",
+        "phondata-manifest",
+        "intonations",
+        "*_dict",
+        "voices/",
+    ]
+    FORBIDDEN = ["espeak-ng-data/", "espeak-data/"]
+
+    def _layout(self) -> dict[str, object]:
+        return {
+            "validator": "espeak_ng_data",
+            "required": list(self.REQUIRED),
+            "forbidden": list(self.FORBIDDEN),
+        }
+
+    def _manifest(self) -> dict[str, object]:
+        manifest = metadata.manifest_metadata(
+            "espeak", "1.0.0", "testrev", _files("espeak")
+        )
+        for req in manifest["runtime"]["requirements"]:
+            if req["id"] == "espeak_data":
+                req["id"] = "espeak_ng_data"
+        kind = manifest["assets"]["kinds"]["data"]
+        kind["binding"]["requirement"] = "espeak_ng_data"
+        kind["layout"] = self._layout()
+        return manifest
+
+    def _descriptor(self) -> dict[str, object]:
+        specs = {"espeak-data": {"id": "espeak-data", "sha256": "e" * 64, "size": 100}}
+        return metadata.plugin_assets("espeak", artifact_specs=specs)[0]
+
+    def test_valid_layout_and_pins(self) -> None:
+        manifest = self._manifest()
+        common.validate_manifest(manifest)
+        descriptor = self._descriptor()
+        descriptor["artifacts"][0]["layout"] = "espeak_ng_data"
+        common.validate_plugin_assets_against_manifest([descriptor], manifest, "espeak")
+
+        refined = copy.deepcopy(descriptor)
+        refined["artifacts"][0]["layout"] = {
+            "validator": "espeak_ng_data",
+            "required": self.REQUIRED + ["extra.txt"],
+            "forbidden": self.FORBIDDEN,
+        }
+        common.validate_plugin_assets_against_manifest([refined], manifest, "espeak")
+
+    def test_missing_required_patterns_rejected(self) -> None:
+        for pattern in self.REQUIRED:
+            manifest = self._manifest()
+            layout = manifest["assets"]["kinds"]["data"]["layout"]
+            layout["required"] = [p for p in self.REQUIRED if p != pattern]
+            with self.subTest(pattern=pattern), self.assertRaises(common.CatalogError):
+                common.validate_manifest(manifest)
+
+    def test_missing_forbidden_patterns_rejected(self) -> None:
+        for pattern in self.FORBIDDEN:
+            manifest = self._manifest()
+            layout = manifest["assets"]["kinds"]["data"]["layout"]
+            layout["forbidden"] = [p for p in self.FORBIDDEN if p != pattern]
+            with self.subTest(pattern=pattern), self.assertRaises(common.CatalogError):
+                common.validate_manifest(manifest)
+
+    def test_binding_root_and_policy_rejected(self) -> None:
+        manifest = self._manifest()
+        manifest["assets"]["kinds"]["data"]["binding"]["root"] = "requirement"
+        with self.assertRaises(common.CatalogError):
+            common.validate_manifest(manifest)
+
+        manifest = self._manifest()
+        manifest["assets"]["kinds"]["data"]["binding"]["path_policy"] = "relative"
+        with self.assertRaises(common.CatalogError):
+            common.validate_manifest(manifest)
+
+    def test_descriptor_layout_object_validated(self) -> None:
+        manifest = self._manifest()
+        descriptor = self._descriptor()
+        descriptor["artifacts"][0]["layout"] = {
+            "validator": "espeak_ng_data",
+            "required": [p for p in self.REQUIRED if p != "voices/"],
+            "forbidden": self.FORBIDDEN,
+        }
+        with self.assertRaises(common.CatalogError):
+            common.validate_plugin_assets_against_manifest([descriptor], manifest, "espeak")
+
+
+class NewfonDataBindingTest(unittest.TestCase):
+    def _manifest(self, kind: str = "data") -> dict[str, object]:
+        manifest = metadata.manifest_metadata("newfon", "0.5.0", "testrev", _files("newfon"))
+        for req in manifest["runtime"]["requirements"]:
+            if req["id"] == "newfon_data":
+                req["kind"] = kind
+        return manifest
+
+    def test_accepts_data_kind_engine_data_generic_tree(self) -> None:
+        manifest = self._manifest("data")
+        common.validate_manifest(manifest)
+        descriptors = metadata.plugin_assets(
+            "newfon",
+            url_base="https://example.com/catalog",
+            artifact_specs=_data_specs("newfon"),
+        )
+        common.validate_plugin_assets_against_manifest(descriptors, manifest, "newfon")
+
+    def test_voice_data_engine_data_binding_still_accepted(self) -> None:
+        common.validate_manifest(self._manifest("voice_data"))
+
+    def test_rejects_invalid_requirement_kind_for_engine_data(self) -> None:
+        for kind in ("data_dir", "model_dir", "library"):
+            manifest = self._manifest("data")
+            for req in manifest["runtime"]["requirements"]:
+                if req["id"] == "newfon_data":
+                    req["kind"] = kind
+            with self.subTest(kind=kind), self.assertRaisesRegex(
+                common.CatalogError, "voice_data or data"
+            ):
+                common.validate_manifest(manifest)
+
+    def test_rejects_data_kind_without_config_key(self) -> None:
+        manifest = self._manifest("data")
+        for req in manifest["runtime"]["requirements"]:
+            if req["id"] == "newfon_data":
+                req.pop("config_key")
+        with self.assertRaisesRegex(common.CatalogError, "data requires config_key"):
+            common.validate_manifest(manifest)
+
+    def test_rejects_data_kind_schema1(self) -> None:
+        manifest = _legacy_espeak_schema1_manifest()
+        manifest["runtime"]["requirements"] = [{
+            "id": "newfon_data",
+            "kind": "data",
+            "config_key": "data_path",
+            "provided_by": ["user"],
+        }]
+        with self.assertRaisesRegex(common.CatalogError, "invalid kind"):
+            common.validate_manifest(manifest)
+
+    def test_rejects_invalid_engine_data_binding_for_generic_tree(self) -> None:
+        for label, mutate in [
+            (
+                "missing catalog provider",
+                lambda m: next(
+                    r for r in m["runtime"]["requirements"] if r["id"] == "newfon_data"
+                ).__setitem__("provided_by", ["user"]),
+            ),
+            (
+                "config key mismatch",
+                lambda m: next(
+                    r for r in m["runtime"]["requirements"] if r["id"] == "newfon_data"
+                ).__setitem__("config_key", "other_path"),
+            ),
+            (
+                "relative path policy",
+                lambda m: m["assets"]["kinds"]["data"]["binding"].__setitem__(
+                    "path_policy", "relative"
+                ),
+            ),
+            (
+                "wrong root",
+                lambda m: m["assets"]["kinds"]["data"]["binding"].__setitem__(
+                    "root", "catalog"
+                ),
+            ),
+        ]:
+            manifest = self._manifest("data")
+            mutate(manifest)
+            with self.subTest(case=label), self.assertRaises(common.CatalogError):
+                common.validate_manifest(manifest)
+
+
 class CatalogTest(unittest.TestCase):
     def _catalog(self) -> dict[str, object]:
         piper = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
@@ -565,6 +908,64 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(plugins["rhvoice"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)
         self.assertEqual(plugins["piper"]["versions"]["1.1.0"]["config_schema"]["fields"][0]["key"], "models_path")
         self.assertFalse(_contains_key(catalog, {"model_assets", "model_requirements"}))
+
+    def test_catalog_min_voicego_gating_for_281_features(self) -> None:
+        expected = {
+            "piper": ("1.1.0", "2.8.0"),
+            "rhvoice": ("1.0.0", "2.8.0"),
+            "espeak": ("1.0.0", "2.8.0"),
+            "newfon": ("0.5.0", "2.8.1"),
+            "espeak-ng": ("1.0.0", "2.8.1"),
+        }
+        results = []
+        for engine, (version, _gate) in expected.items():
+            manifest = metadata.manifest_metadata(
+                engine, version, "testrev", _files(engine)
+            )
+            artifacts = (
+                metadata.asset_templates(engine)
+                and _data_specs(engine, seed=200)
+                or None
+            )
+            results.append(
+                _result(
+                    engine,
+                    manifest,
+                    metadata.ENGINE_META[engine]["catalog_tags"],
+                    data_artifacts=artifacts,
+                )
+            )
+        catalog = builder.build_catalog_doc(
+            results,
+            arch="amd64",
+            url_base="https://example.com/plugin-catalog",
+            signer=None,
+            generated_at=None,
+        )
+        common.validate_catalog(catalog)
+        for engine, (version, gate) in expected.items():
+            plugin = catalog["plugins"][engine]
+            self.assertEqual(
+                plugin["versions"][version]["min_voicego"], gate, engine
+            )
+            self.assertTrue(plugin["assets"], engine)
+            for descriptor in plugin["assets"]:
+                self.assertEqual(descriptor["min_voicego"], gate, (engine, descriptor["id"]))
+            manifest = metadata.manifest_metadata(
+                engine, version, "testrev", _files(engine)
+            )
+            if engine in ("newfon", "espeak-ng"):
+                with self.assertRaises(common.CatalogError):
+                    common.validate_plugin_assets_against_manifest(
+                        plugin["assets"], manifest, engine, host_version="2.8.0"
+                    )
+                common.validate_plugin_assets_against_manifest(
+                    plugin["assets"], manifest, engine, host_version="2.8.1"
+                )
+            else:
+                common.validate_plugin_assets_against_manifest(
+                    plugin["assets"], manifest, engine, host_version="2.8.0"
+                )
 
     def test_rejects_legacy_catalog_shapes(self) -> None:
         for mutate in [

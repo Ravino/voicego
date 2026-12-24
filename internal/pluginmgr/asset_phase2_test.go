@@ -69,6 +69,19 @@ func espeakDataFiles() map[string]string {
 	}
 }
 
+func espeakNGDataFiles() map[string]string {
+	return map[string]string{
+		"phondata":          "phon",
+		"phonindex":         "index",
+		"phontab":           "tab",
+		"phondata-manifest": "manifest",
+		"intonations":       "inton",
+		"en_dict":           "dict",
+		"en-gb_dict":        "dict-gb",
+		"voices/en":         "voice",
+	}
+}
+
 func TestPhase2RHVoiceLayoutValidator(t *testing.T) {
 	langSpec := assetLayoutSpec{Validator: "rhvoice_data", Kind: "language", InstallPath: "languages/Russian"}
 	archive := writeRawTarGz(t, phase2RawEntries(rhvoiceLanguageFiles("Russian")))
@@ -226,6 +239,120 @@ func TestPhase2ESpeakDataValidator(t *testing.T) {
 	})
 }
 
+func TestPhase2ESpeakNGDataValidator(t *testing.T) {
+	spec := assetLayoutSpec{Validator: "espeak_ng_data", Kind: "data", InstallPath: "espeak-ng-data"}
+	archive := writeRawTarGz(t, phase2RawEntries(espeakNGDataFiles()))
+	ext, err := ExtractAssetArchiveWithLayout(archive, AssetFormatTarGz, t.TempDir(), spec)
+	requireNoError(t, err, "extract espeak_ng_data")
+	if err := ValidateAssetTreeLayout(ext.Dir, spec); err != nil {
+		t.Fatalf("validate espeak_ng_data tree: %v", err)
+	}
+
+	t.Run("archive required and forbidden paths", func(t *testing.T) {
+		required := []string{"phondata", "phonindex", "phontab", "phondata-manifest", "intonations"}
+		for _, rel := range required {
+			t.Run("missing "+rel, func(t *testing.T) {
+				files := espeakNGDataFiles()
+				delete(files, rel)
+				_, err := ExtractAssetArchiveWithLayout(writeRawTarGz(t, phase2RawEntries(files)), AssetFormatTarGz, t.TempDir(), spec)
+				assertExitCode(t, err, configedit.ExitValidation)
+			})
+		}
+
+		noDict := espeakNGDataFiles()
+		delete(noDict, "en_dict")
+		delete(noDict, "en-gb_dict")
+		_, err := ExtractAssetArchiveWithLayout(writeRawTarGz(t, phase2RawEntries(noDict)), AssetFormatTarGz, t.TempDir(), spec)
+		assertExitCode(t, err, configedit.ExitValidation)
+
+		noVoices := espeakNGDataFiles()
+		delete(noVoices, "voices/en")
+		_, err = ExtractAssetArchiveWithLayout(writeRawTarGz(t, phase2RawEntries(noVoices)), AssetFormatTarGz, t.TempDir(), spec)
+		assertExitCode(t, err, configedit.ExitValidation)
+
+		for _, forbidden := range []string{"espeak-data/phondata", "espeak-data/voices/en"} {
+			files := espeakNGDataFiles()
+			files[forbidden] = "nested"
+			_, err := ExtractAssetArchiveWithLayout(writeRawTarGz(t, phase2RawEntries(files)), AssetFormatTarGz, t.TempDir(), spec)
+			assertExitCode(t, err, configedit.ExitValidation)
+		}
+
+		traversal := espeakNGDataFiles()
+		traversal["../escape"] = "evil"
+		_, err = ExtractAssetArchiveWithLayout(writeRawTarGz(t, phase2RawEntries(traversal)), AssetFormatTarGz, t.TempDir(), spec)
+		assertExitCode(t, err, configedit.ExitValidation)
+	})
+
+	t.Run("install paths", func(t *testing.T) {
+		bad := []struct{ name, path string }{
+			{"empty", ""},
+			{"classic name", "espeak-data"},
+			{"nested path", "data/espeak-ng-data"},
+			{"traversal", "../espeak-ng-data"},
+			{"too deep", "espeak-ng-data/voices"},
+			{"absolute", "/espeak-ng-data"},
+		}
+		for _, tc := range bad {
+			t.Run(tc.name, func(t *testing.T) {
+				badSpec := assetLayoutSpec{Validator: "espeak_ng_data", Kind: "data", InstallPath: tc.path}
+				if err := ValidateAssetTreeLayout(phase2WriteTree(t, espeakNGDataFiles()), badSpec); err == nil {
+					t.Fatalf("install_path %q accepted", tc.path)
+				}
+			})
+		}
+	})
+
+	t.Run("tree context and structure", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			spec   assetLayoutSpec
+			mutate func(map[string]string)
+		}{
+			{"missing dict", spec, func(f map[string]string) {
+				delete(f, "en_dict")
+				delete(f, "en-gb_dict")
+			}},
+			{"voices without files", spec, func(f map[string]string) { delete(f, "voices/en") }},
+			{"nested espeak-data dir", spec, func(f map[string]string) { f["espeak-data/en_dict"] = "nested" }},
+			{"nested espeak-ng-data dir", spec, func(f map[string]string) { f["espeak-ng-data/en_dict"] = "nested" }},
+			{"wrong kind", assetLayoutSpec{Validator: "espeak_ng_data", Kind: "language", InstallPath: "espeak-ng-data"}, func(map[string]string) {}},
+			{"missing context", assetLayoutSpec{Validator: "espeak_ng_data"}, func(map[string]string) {}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				files := espeakNGDataFiles()
+				tc.mutate(files)
+				if err := ValidateAssetTreeLayout(phase2WriteTree(t, files), tc.spec); err == nil {
+					t.Fatal("negative espeak_ng_data tree accepted")
+				}
+			})
+		}
+	})
+
+	t.Run("manifest allowlist and binding", func(t *testing.T) {
+		assets := genericAssetsManifest()
+		k := assets.Kinds["voices"]
+		k.Binding.Root = BindingRootData
+		k.Binding.PathPolicy = PathPolicyComp
+		k.Layout = ManifestAssetLayout{
+			Validator: "espeak_ng_data",
+			Required: []string{
+				"phondata", "phonindex", "phontab", "phondata-manifest",
+				"intonations", "*_dict", "voices/",
+			},
+			Forbidden: []string{"espeak-ng-data/", "espeak-data/"},
+		}
+		assets.Kinds["voices"] = k
+		m := &Manifest{
+			SchemaVersion: ManifestSchemaVersion, Engine: "custom", PluginVersion: "1.0.0",
+			RuntimeConfig: genericSchema(), Runtime: genericRuntime(), Assets: assets,
+		}
+		if err := validateManifestTestManifest(m); err != nil {
+			t.Fatalf("espeak_ng_data manifest rejected: %v", err)
+		}
+	})
+}
+
 func TestPhase2ManifestEngineDataBindingContext(t *testing.T) {
 	base := func() *Manifest {
 		assets := genericAssetsManifest()
@@ -279,6 +406,28 @@ func TestPhase2ManifestEngineDataBindingContext(t *testing.T) {
 		m1.Runtime.Requirements[0] = r
 		if err := validateManifestTestManifest(m1); err == nil {
 			t.Fatal("schema1 catalog provider accepted")
+		}
+	})
+	t.Run("data requirement kind accepted in schema2", func(t *testing.T) {
+		m := base()
+		r := m.Runtime.Requirements[0]
+		r.Kind = "data"
+		m.Runtime.Requirements[0] = r
+		if err := validateManifestTestManifest(m); err != nil {
+			t.Fatalf("schema2 data requirement rejected: %v", err)
+		}
+	})
+	t.Run("data requirement kind requires schema2", func(t *testing.T) {
+		m1 := base()
+		m1.SchemaVersion = ManifestSchemaVersionV1
+		m1.RuntimeConfig = nil
+		m1.Assets = nil
+		r := m1.Runtime.Requirements[0]
+		r.Kind = "data"
+		m1.Runtime.Requirements[0] = r
+		err := validateManifestTestManifest(m1)
+		if err == nil || !strings.Contains(err.Error(), "requires schema_version 2") {
+			t.Fatalf("schema1 data requirement error = %v", err)
 		}
 	})
 }

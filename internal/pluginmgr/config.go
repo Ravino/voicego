@@ -181,10 +181,10 @@ func EditSeedFile(path string, content []byte) configedit.Edit {
 	return configedit.Edit{Op: configedit.OpSeedFile, Path: path, Content: content}
 }
 
-// EditSeedKey creates a one-time absent-key seed edit for an engine runtime
-// config key. The configedit seed transaction creates the config from the
-// manifest template when the file does not exist and never overwrites an
-// existing key.
+// EditSeedKey creates a one-time seed edit for an engine runtime config key.
+// The configedit seed transaction creates the config from the manifest
+// template when the file does not exist and replaces only absent, blank, or
+// placeholder values; genuine existing values are kept.
 func EditSeedKey(engine, key string, value any, tag string) configedit.Edit {
 	return configedit.Edit{
 		Op:       configedit.OpSeedKey,

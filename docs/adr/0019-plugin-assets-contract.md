@@ -11,6 +11,7 @@
 - 2026-12-23 — Proposed. Replaces piper-shaped `model_assets` with one generic asset contract: manifest schema 2 (`runtime_config` + `assets.kinds` with `install_options` and `seeds`), catalog schema 2 with plugin-level `assets[]`, canonical `voicego plugin asset` CLI, asset ledger v1, bundled-only native libraries, manual approval in a protected signing environment. No dual-write or legacy reader; schema-1 clients reject schema-2 catalogs cleanly. Install-time asset options and runtime engine configuration are separate layers with separate ownership, validation, persistence and precedence.
 - 2026-12-23 — Owner requirements added. (a) Licenses are transparency metadata, not a gate: mandatory license/provenance fields remain and are displayed, but nonfree/unknown assets are selectable/recommended like any other and no license-class consent/exclusion policy exists. (b) Cross-distro portability: static no-cgo host probe (arch, glibc version, libstdc++ GLIBCXX max, kernel; distro informational), per-artifact `host_requirements` in schema 2, deterministic oldest-compatible selection with clear rejection diagnostics, private bundled native libs under `$ORIGIN/lib` RPATH, and a pinned-baseline build/smoke CI matrix (glibc 2.31, 2.36, newer as needed; amd64 now, arm64 hooks).
 - 2026-12-23 — Boundary clarifications added. (c) Future plugin extension commands: manifest-declared, core-mediated `voicego plugin ext <engine> <command>` namespace, executed as the installed/activated/trusted plugin binary after activation (never during install), versioned JSON/text request-response protocol with shared exit codes, no shell/templates, no direct core-config/ledger writes; asset operations reuse the common asset contract. (d) Explicit settings-ownership map (core vs engine `runtime_config` vs install options/seeds vs pluginmgr state vs catalog metadata); existing v2.7 `voicego ctl`/engine override behavior unchanged. (e) Non-breaking catalog cutover: frozen schema-1 `plugin-index.json(.sig)` stays published for 2.7.x clients; new schema-2 index is published at a distinct path/name (`plugin-index-v2.json(.sig)`, signed over `voicego-plugin-index-v2\n`); no schema-1 reader or dual-write in new code.
+- 2026-12-24 — Addendum 1 added: 2.8-line catalog additions (`espeak_ng_data` validator and catalog `espeak-ng` engine/data; newfon schema-2 binary/data split; multi-arch catalog artifacts; voices/models as catalog content). No schema version bump (still schema 2 / 2.8 CLI).
 
 > **Implementation status (2026-12-23, v2.8.0):** Phase 1 (§2.8 item 1) is
 > implemented: schema-2 manifest/catalog, catalog `plugin-index-v2.json(.sig)`
@@ -217,3 +218,40 @@ Plugins may later expose engine-specific operations (e.g. `test`, `probe`, `refr
 - Integrity/rollback: mismatch, unknown fields, unsigned download, traversal, tamper, oversized archive, modified/unmanaged tree and commit/recovery failure all fail closed; rollback restores plugin and assets.
 - Automation: watch diff deterministic and mutation-free; reproducible artifacts per baseline; signing impossible without protected-environment approval; no key material in logs/artifacts; published catalog verifies with released CLI.
 - Licensing: nonfree/unknown assets install via `--all`/explicit id with no prompt; license metadata displayed in list/info/plan; missing/malformed license metadata rejected at validation.
+
+## Addendum 1: 2.8-line catalog additions (2026-12-24)
+
+- **Status:** Accepted and implemented/additive in the 2.8 line (owner approved 2026-12-24; detailed plan `docs/reports/2026-12-24-architect-2.8-line-plan.md` §§1–5).
+- **Contract surface:** catalog content plus two additive validator/binding rules. Manifest/catalog schema stays 2 and the CLI stays the 2.8 CLI; no schema version bump, no new manifest/catalog fields, no host core-config behavior change. Classic `espeak_data` and frozen schema-1 catalog behavior are untouched.
+
+### A.1. `espeak_ng_data` validator and catalog `espeak-ng` engine
+
+- Add `espeak_ng_data` to the Go (`internal/pluginmgr/manifest_assets.go`) and Python (`scripts/plugin_catalog_common.py`) validator allowlists; do not parameterize or relax classic `espeak_data` (it still requires suffix `espeak-data` and forbids `espeak-ng-data/`).
+- Layout rules shared by manifest and catalog validation: asset kind `data`; `install_path` must be the single component exactly `espeak-ng-data` with `path_policy: component`; required top-level regular files `phondata`, `phonindex`, `phontab`, `phondata-manifest`, `intonations`, at least one top-level `*_dict`, and a non-empty `voices/` directory; forbidden nested `espeak-ng-data/` and `espeak-data/` roots.
+- Catalog additions: plugin `espeak-ng` `1.0.0` (schema 2, bundled `lib/libespeak-ng.so.1`, source pin eSpeak NG 1.52.0 commit `4870adf…`); requirement `espeak_ng_data` (kind `voice_data`, `config_key: voice_data_path`, default `""`, providers `system`, `user`, `catalog`); data asset `espeak-ng-data` `1.0.0` (`any`/`any`, recipe `espeak-ng-data-build-v1`).
+- Binding: root `engine_data`, `runtime_key: voice_data_path`, `path_policy: component`; install target `$XDG_DATA_HOME/voicego/engines/espeak-ng/data/espeak-ng-data`; the binding seed sets `voice_data_path` to the parent `.../data` directory. The engine passes that parent to `espeak_ng_InitializePath`, which resolves `<path>/espeak-ng-data` first and falls back to `<path>` (upstream `speech.c` `check_data_path`). Empty keeps the library's compiled-in default.
+
+### A.2. newfon schema-2 binary/data split
+
+- Plugin `newfon` `0.5.0` becomes binary-only: `voicego-engine-newfon`, `lib/librulexdb-newfon.so.2` (RUNPATH `$ORIGIN/lib:$ORIGIN`), licenses and `newfon.example.toml`; no `rulex.db` and no `locale/` in the plugin archive.
+- Data asset `newfon-rulex-data` `0.5.0`, kind `data`, `any`/`any`, recipe `newfon-rulex-data-build-v1`, `install_path: rulex` (`path_policy: component`); validator `generic_tree`, required `rulex.db` and `locale/ru_RU.KOI8-R/LC_CTYPE`, forbidden `lib/` and `*.so*`.
+- Requirement `newfon_data`, kind `data`, `config_key: data_path`, default `""`, providers `catalog` and `user`; binding root `engine_data`, `runtime_key: data_path`, `path_policy: component`; install target `.../engines/newfon/data/rulex`, binding seed `data_path = .../engines/newfon/data`. No `use_rulex` seed: default `false` is unchanged.
+- Engine config adds optional `data_path`. With `use_rulex = true`, the engine requires either an explicit `rulex_dictionary` or a resolvable `<data_path>/rulex/rulex.db`; explicit `rulex_dictionary` wins over `data_path`. Locale lookup stays `dirname(selected dictionary)/locale` (for a catalog install, `.../rulex/locale`). `rulex_dictionary` must be unset when the catalog data asset binding is used; the example documents `data_path` without auto-enabling Rulex.
+
+### A.3. Multi-arch catalog artifacts
+
+- Publish one plugin version with per-arch catalog artifacts (`amd64` and `arm64`) in the existing schema-2 `assets[]` array; data assets remain `any`/`any`. Never rewrite assets of an already published version.
+- Archive names generalize to `<engine>-<version>-linux-<arch>.tar.gz`. Native plugin bundles are built on hosted `arm64` runners (no qemu/cross-arch emulation); the builder accepts repeatable `--bundle ENGINE:ARCH=DIR`, merges per version and rejects duplicate `(variant,os,arch)`. Builder image digests and lock expected artifacts are tracked per arch while source pins stay identical.
+- Smoke runs amd64 rows unchanged plus Debian/Ubuntu arm64 rows where images exist; Mint rows stay amd64-only. Piper arch-neutral models use the `universal` variant with `os: any`, `arch: any` and host requirements `any`/`any`; existing published piper labels are not rewritten.
+- Core release arm64 packages (release tarball, deb, Arch, UPX) remain deferred; `.github/workflows/release.yml` is unchanged.
+
+### A.4. Voices and models are catalog content
+
+- New voices/models are additive catalog data, not contract changes: no schema bump, no host-code change, and install defaults stay unchanged.
+- RHVoice English is omitted in this phase because of license uncertainty and a pitch-mod gap; only `rhvoice-lang-ru` and the 18 Russian voices remain, and nonfree voices are not added.
+- Piper adds `en_US-lessac-medium`, `ru_RU-dmitri-medium` and `de_DE-thorsten-medium` (`kind: model`, `asset_version: 1.0.0`, `requires_plugin: ">=1.1.0 <2.0.0"`, `build_recipe: download-upstream-archive-v1`, `license_class: unknown` pending MODEL_CARD review) as `universal` artifacts.
+- Every new voice/model asset is `recommended: false`; recommended defaults remain `rhvoice-lang-ru`, `rhvoice-voice-irina` and `ru_RU-irina-medium`. Changing defaults is an explicit policy decision outside this addendum.
+
+### A.5. Consequences and validation
+
+- Contract tests: Go and Python validator tests cover every required/forbidden `espeak_ng_data` rule and prove classic `espeak_data` behavior is unchanged; newfon engine tests cover `data_path`/`rulex_dictionary` precedence, locale resolution and absent `use_rulex` seeding; catalog schema tests assert the newfon/espeak-ng requirements, bindings and asset descriptors; smoke verifies amd64 regression plus arm64 Debian/Ubuntu rows; a defaults snapshot test asserts the recommended set is unchanged.

@@ -29,10 +29,11 @@ var (
 	optionNameRE      = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	validatorNameRE   = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	allowedValidators = map[string]bool{
-		"generic_tree": true,
-		"piper_vits":   true,
-		"rhvoice_data": true,
-		"espeak_data":  true,
+		"generic_tree":   true,
+		"piper_vits":     true,
+		"rhvoice_data":   true,
+		"espeak_data":    true,
+		"espeak_ng_data": true,
 	}
 	allowedOptionTypes   = map[string]bool{"string": true, "bool": true, "int": true, "number": true}
 	forbiddenOptionNames = map[string]bool{

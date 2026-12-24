@@ -1,6 +1,6 @@
 # Newfon engine for VoiceGo
 
-`voicego-engine-newfon` (`PluginVersion` `0.4.0`) is an optional, out-of-tree
+`voicego-engine-newfon` (`PluginVersion` `0.5.0`) is an optional, out-of-tree
 Linux engine built only on the public `pkg/api` and `pkg/sdk` interfaces. It
 wraps the [Newfon C core](https://github.com/nikkov199525/Newfon_core/tree/a1ea7e1d3347e08a8d75f485a7c9235ea3998241)
 and the [Rulex pronunciation dictionary](https://github.com/poretsky/rulex/tree/3569d696088082da15f4c184da03041f83733fbb)
@@ -93,8 +93,9 @@ applied for omitted keys; unknown keys are an error.
 | `legacy_rate_algorithm` | `true` | bool | Core legacy rate algorithm. |
 | `decimal_point` | `true` | bool | Speak decimal points. |
 | `decimal_comma` | `true` | bool | Speak decimal commas. |
-| `use_rulex` | `false` in code and example | bool | Enable Rulex lookup. The example sets `use_rulex = false` with a placeholder `rulex_dictionary = "/PATH/TO/rulex.db"` so it works as-is without a database; set `use_rulex = true` and replace the path to enable lookup. |
-| `rulex_dictionary` | empty | path | Required and non-empty when `use_rulex = true`; must point to a Rulex database (for example the bundled `rulex.db`). |
+| `use_rulex` | `false` in code and example | bool | Enable Rulex lookup. The example sets `use_rulex = false` and omits both path keys so it works as-is without a database and allows catalog seeding; set `use_rulex = true` and point `data_path` or `rulex_dictionary` at a database to enable lookup. |
+| `rulex_dictionary` | empty | path | Explicit Rulex database file; must be an absolute path. Required when `use_rulex = true` unless `data_path` is set; takes precedence over `data_path`. Blank values and the legacy placeholder `"/PATH/TO/rulex.db"` are treated as unset. Must be unset when the catalog-managed `newfon_data` asset is bound. |
+| `data_path` | empty | path | Catalog-managed data directory. When `use_rulex = true` and `rulex_dictionary` is unset, the engine opens `<data_path>/rulex/rulex.db` and looks for `<data_path>/rulex/locale/` beside it. The schema-2 catalog binding seeds this to `$XDG_DATA_HOME/voicego/engines/newfon/data` and installs the data asset under `rulex/`; the example template omits the key so this seed applies. |
 
 The pre-release keys `interpolation_multiplier` and `interpolation_algorithm`
 were removed; setting either fails config parsing with
@@ -129,8 +130,9 @@ calls observe the stored result.
 ## Building a native bundle
 
 Prerequisites: Go matching `go.mod` (1.26.0, toolchain go1.26.12), Git,
-Python 3, a Linux C compiler and archiver (`gcc`, `ar`/binutils), and
-`localedef` with the `ru_RU`/KOI8-R sources (Debian: package `locales`). The
+Python 3, a Linux C compiler and archiver (`gcc`, `ar`/binutils); for
+`--with-data`, also `localedef` with the `ru_RU`/KOI8-R sources (Debian:
+package `locales`). The
 `newfon-native` CI job also installs `shellcheck` (and the matching `libc6`/
 `libc-bin`), generates and verifies the system `ru_RU.KOI8-R` locale without
 `LOCPATH`, and runs `scripts/newfon_ci.sh`. That script verifies the system
@@ -152,11 +154,17 @@ python3 cmd/voicego-engine-newfon/build.py --newfon ../newfon --out ../newfon-bu
 `build.py` stages **tracked** git trees only, verifies these pinned revisions
 (each required to be a 40-hex lowercase git object ID), applies
 [`patches/rulex-bounds.patch`](patches/rulex-bounds.patch) to the staged Rulex
-tree (it is not upstreamed), builds the Newfon core, Rulex, LMDB, the
-`lexholder-ru` dictionary tool, `rulex.db` and a bundled `locale/ru_RU.KOI8-R`
-tree, and runs the native tests. The bundled `newfon.example.toml` is read
-from the committed `HEAD` tree, never the worktree; a differing worktree copy
-is ignored with a warning. `--out` is required and must be absent or empty;
+tree (it is not upstreamed), builds the Newfon core and Rulex shared library,
+and runs the native tests. The default bundle is **binary-only**: it contains
+no `rulex.db` and no `locale/`. The schema-2 catalog data asset is built
+separately with `scripts/build_newfon_data_asset.py` (`newfon-rulex-data`
+0.5.0, recipe `newfon-rulex-data-build-v1`, install path `rulex`); pass
+`--with-data` to generate `lexholder-ru`, `rulex.db` and a bundled
+`locale/ru_RU.KOI8-R` tree for manual/legacy local installs. The bundled
+`newfon.example.toml` is read from the working tree
+(`cmd/voicego-engine-newfon/newfon.example.toml`), so the packaged template
+always matches the checked-out source; it must be a non-empty regular file.
+`--out` is required and must be absent or empty;
 the bundle is published atomically only after validation, and the script
 prints `<out>/voicego-engine-newfon` on success.
 
@@ -169,30 +177,33 @@ prints `<out>/voicego-engine-newfon` on success.
 | `--work-dir DIR` | Persistent scratch directory (default: temporary directory under `build/`). |
 | `--race` | Run the native Go tests with the race detector. |
 | `--asan` | Run the Rulex C ASan/UBSan harness (`rulex_ctest.sh`) against the staged patched sources. |
-| `--locale auto\|none\|DIR` | Bundled `ru_RU.KOI8-R` locale: `auto` (default) tries `localedef --no-archive -i ru_RU -f KOI8-R`, `none` omits it, `DIR` copies an existing locale tree. |
-| `--require-locale` | Fail unless `ru_RU.KOI8-R` is bundled or available system-wide. |
+| `--with-data` | Include `rulex.db`, `locale/` and (with `--keep-tools`) `lexholder-ru` for manual/legacy installs. Required for `--locale DIR`, `--require-locale` and `--keep-tools`. |
+| `--locale auto\|none\|DIR` | With `--with-data`: bundled `ru_RU.KOI8-R` locale: `auto` (default) tries `localedef --no-archive -i ru_RU -f KOI8-R`, `none` omits it, `DIR` copies an existing locale tree. |
+| `--require-locale` | With `--with-data`: fail unless `ru_RU.KOI8-R` is bundled or available system-wide. |
 | `--skip-tests` | Skip native Go tests and the ASan harness. |
-| `--keep-tools` | Keep `lexholder-ru` in the bundle. |
+| `--keep-tools` | With `--with-data`: keep `lexholder-ru` in the bundle. |
 
-Pinned revisions and a schema-1 `manifest.json` (files with SHA-256 and
-mode, engine/plugin version, upstream pins, build tags, C compiler, Go
-version, build flags/epoch, patches, Rulex database and locale details) are
-recorded in the bundle. Bundle validation rejects symlinks,
-group/world-writable files, missing or mismatched hashes/modes, unlisted
-files and missing licenses, and cross-checks manifest metadata (engine/plugin
-version, pins, tracked patches, toolchains, build flags, Rulex database hash
-and size, locale and `lexholder` metadata) against the configured pins and
-bundle files. The native binary must resolve `librulexdb-newfon.so.2` inside
-the bundle via `$ORIGIN` RPATH/RUNPATH, may link only
+Pinned revisions and an internal schema-1 `manifest.json` (files with SHA-256
+and mode, engine/plugin version, upstream pins, build tags, C compiler, Go
+version, build flags/epoch, patches, and, only with `--with-data`, Rulex
+database and locale details) are recorded in the bundle; the catalog builder
+derives the schema-2 catalog metadata from it. Bundle validation rejects
+symlinks, group/world-writable files, missing or mismatched hashes/modes,
+unlisted files and missing licenses, and cross-checks manifest metadata
+against the configured pins and bundle files. The native binary must resolve
+`lib/librulexdb-newfon.so.2` inside the bundle via RPATH/RUNPATH
+`$ORIGIN/lib:$ORIGIN` (the library has RUNPATH `$ORIGIN`), may link only
 `librulexdb-newfon.so.2` plus libc/libm/libpthread/libdl/librt/libgcc_s, and
 must not link TTS libraries; optional `lexholder-ru`, when bundled, is checked
-with the same `$ORIGIN` and allow-list rules.
+with the same `$ORIGIN/lib:$ORIGIN` and allow-list rules.
 
-The bundle contains `voicego-engine-newfon` (0755),
-`librulexdb-newfon.so.2` (0644), `rulex.db`, `newfon.example.toml`, license
-files (`Newfon_core-LICENSE.txt`, `Rulex-library-LICENSE.txt`,
-`Rulex-tools-LICENSE.txt`, `LMDB-LICENSE.txt`), optional `locale/ru_RU.KOI8-R`,
-optional `lexholder-ru`, and `manifest.json` (schema 1, 0644).
+The default bundle contains `voicego-engine-newfon` (0755),
+`lib/librulexdb-newfon.so.2` (0644), `newfon.example.toml`, license files
+(`Newfon_core-LICENSE.txt`, `Rulex-library-LICENSE.txt`,
+`Rulex-tools-LICENSE.txt`, `LMDB-LICENSE.txt`), and `manifest.json` (schema 1,
+0644). With `--with-data` it additionally contains `rulex.db`,
+`locale/ru_RU.KOI8-R` and optionally `lexholder-ru`. Root-layout library
+compatibility was dropped in 0.5.0.
 
 Convenience Make targets exist but are **not** part of `make gate` or the
 default build:
@@ -249,7 +260,7 @@ directory overrides are normalized: a non-absolute, root or `..`-containing
 # build from source and install
 bash cmd/voicego-engine-newfon/install-linux.sh
 # install a prebuilt, manifest-validated bundle
-bash cmd/voicego-engine-newfon/install-linux.sh --bundle ../newfon-bundle
+bash cmd/voicego-engine-newfon/install-linux.sh --bundle ../newfon-data-bundle
 # preview only: writes nothing, runs no build/validation binaries
 bash cmd/voicego-engine-newfon/install-linux.sh --dry-run
 # build a bundle without installing
@@ -259,14 +270,18 @@ bash cmd/voicego-engine-newfon/install-linux.sh --build-only --out ../newfon-bun
 Options: `--bundle DIR`, `--voicego-repo DIR`, `--newfon-source DIR`,
 `--build-only`, `--out DIR`, `--work-dir DIR`, `--from-config PATH`,
 `--configure-gorca`, `--no-rulex`, `--voicegod PATH`,
-`--voicego-plugin PATH`, `--dry-run`, `-h|--help`.
+`--voicego-plugin PATH`, `--dry-run`, `-h|--help`. The installer is the
+manual/legacy per-user installer: source builds pass `--with-data`, and a
+`--bundle` directory must contain `rulex.db` (build it with `--with-data`).
+Catalog installs use the schema-2 binary bundle plus the separate
+`newfon-rulex-data` asset, which seeds `data_path`.
 
 Installed paths (respecting `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
 `XDG_STATE_HOME`):
 
 | Path | Contents |
 |---|---|
-| `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/` | `voicego-engine-newfon` and `librulexdb-newfon.so.2`. |
+| `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/` | `voicego-engine-newfon` and `lib/librulexdb-newfon.so.2`. |
 | `${XDG_DATA_HOME:-~/.local/share}/voicego/newfon/` | `rulex.db`, license files and the bundled `locale/` tree (if built). |
 | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` | Generated engine config from the example: `sample_rate = 10000`, absolute `rulex_dictionary`, `use_rulex` per `--no-rulex`, legacy keys stripped. An existing file is left untouched byte-for-byte. |
 | `${XDG_CONFIG_HOME:-~/.config}/voicego/voicego.toml` | One appended stanza, existing settings and any existing `newfon` stanza untouched. |
@@ -306,8 +321,9 @@ directory printed at the end of installation: restore every file listed as
 as `existed=no`. Then restart your voicego user service when convenient —
 the installer itself performs no service or audio actions.
 
-To install by hand instead, copy the bundle's plugin and library into
-`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`, place `rulex.db` and
+To install by hand instead, copy the bundle's plugin into
+`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins` and its library into
+`plugins/lib/`, place `rulex.db` and
 licenses under `${XDG_DATA_HOME:-~/.local/share}/voicego/newfon`, copy
 `newfon.example.toml` to
 `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml`, set the
@@ -373,8 +389,9 @@ upstream parity fixtures (`text_test.go`, `text_parity_test.go`), engine
 lifecycle/cancel/shutdown tests (`engine_test.go`), the Rulex patch
 integrity test (`rulex_integrity_test.go`), native backend tests
 (`native_test.go`, `linux && newfon && cgo`), `build.py` unit tests
-(`python3 -m unittest discover -s cmd/voicego-engine-newfon -p build_test.py`)
-and the installer contract test (`install_contract_test.sh`). The Rulex C
+(`python3 -m unittest discover -s cmd/voicego-engine-newfon -p build_test.py`),
+the data asset builder tests (`newfon_data_asset_test.py`) and the installer
+contract test (`install_contract_test.sh`). The Rulex C
 harness is `rulex_ctest.sh`.
 
 ## Troubleshooting
@@ -385,8 +402,9 @@ harness is `rulex_ctest.sh`.
 - **`unknown Newfon setting ...` or `... was removed; set sample_rate ...`**
   — the engine config uses an unknown or removed key; update it from
   `newfon.example.toml`.
-- **`rulex_dictionary is required when use_rulex is enabled`** — set
-  `rulex_dictionary` to an absolute path, or set `use_rulex = false`.
+- **`rulex_dictionary or data_path is required when use_rulex is enabled`** —
+  set `rulex_dictionary` to an absolute path, set `data_path` to the catalog
+  data root containing `rulex/rulex.db`, or set `use_rulex = false`.
 - **Rulex disabled warning** — check the database path and that the
   `ru_RU.KOI8-R` locale is available (system or bundled); synthesis still
   works without Rulex.

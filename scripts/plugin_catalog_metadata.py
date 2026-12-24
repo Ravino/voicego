@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "newfon")
+ENGINE_ORDER = ("rhvoice", "piper", "newfon", "espeak-ng")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -48,8 +48,9 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "newfon": {
         "display_name": "Newfon",
         "description": (
-            "Built-in Newfon Russian speech engine with four voices and "
-            "bundled Rulex dictionary and locale data."
+            "Built-in Newfon Russian speech engine with four voices; Rulex "
+            "dictionary and locale data are supplied by the catalog "
+            "newfon-rulex-data asset, the user or the system."
         ),
         "tags": ["newfon"],
         "catalog_tags": ["newfon"],
@@ -66,6 +67,29 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "catalog_tags": ["espeak", "classic"],
         "group": "compat",
     },
+    "espeak-ng": {
+        "display_name": "eSpeak NG",
+        "description": (
+            "Optional eSpeak NG speech engine with the eSpeak NG voice "
+            "catalogue and bundled libespeak-ng; eSpeak NG data is supplied "
+            "by the system, the user or a catalog data asset."
+        ),
+        "tags": ["espeak-ng", "espeak_ng_real"],
+        "catalog_tags": ["espeak-ng"],
+        "group": "main",
+    },
+}
+
+# The 2.8.1 catalog refresh introduces the data asset kind and the
+# espeak_ng_data layout validator, which 2.8.0 hosts reject.  Newfon 0.5.0 and
+# eSpeak NG 1.0.0 are therefore gated on voicego 2.8.1.  Trade-off: the refresh
+# only emits newfon 0.5.0, so 2.8.0 hosts cannot install newfon from the
+# refreshed catalog until they upgrade; publish the 2.8.1 core release before
+# dispatching this catalog workflow (an old catalog remains available to 2.8.0).
+CATALOG_REFRESH_MIN_VOICEGO = "2.8.1"
+ENGINE_MIN_VOICEGO = {
+    "newfon": CATALOG_REFRESH_MIN_VOICEGO,
+    "espeak-ng": CATALOG_REFRESH_MIN_VOICEGO,
 }
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -167,6 +191,141 @@ PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
             }
         ],
     },
+    {
+        "id": "en_US-lessac-medium",
+        "kind": "model",
+        "asset_version": "1.0.0",
+        "requires_plugin": ">=1.1.0 <2.0.0",
+        "min_voicego": MIN_VOICEGO,
+        "display_name": "English (Lessac, medium)",
+        "description": (
+            "Piper VITS voice model for English (Lessac, medium quality) from "
+            "the k2-fsa/sherpa-onnx tts-models release."
+        ),
+        "language": "en-US",
+        "voice": "en_US-lessac-medium",
+        "recommended": False,
+        "tags": ["model", "piper", "vits", "en-US"],
+        "license": (
+            "See upstream MODEL_CARD (rhasspy piper-voices; dataset: Blizzard "
+            "2013 Lessac)"
+        ),
+        "license_url": (
+            "https://huggingface.co/rhasspy/piper-voices/blob/main/"
+            "en/en_US/lessac/medium/MODEL_CARD"
+        ),
+        "license_class": "unknown",
+        "source_url": PIPER_MODELS_URL,
+        "source_revision": "tts-models",
+        "build_recipe": "download-upstream-archive-v1",
+        "requires": [],
+        "conflicts": [],
+        "replaces": [],
+        "install_path": "vits-piper-en_US-lessac-medium",
+        "artifacts": [
+            {
+                "variant": "universal",
+                "os": "any",
+                "arch": "any",
+                "url": PIPER_MODELS_DOWNLOAD_URL
+                + "vits-piper-en_US-lessac-medium.tar.bz2",
+                "sha256": "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+                "size": 67230653,
+                "format": "tar.bz2",
+                "host_requirements": {"os": "any", "arch": "any"},
+            }
+        ],
+    },
+    {
+        "id": "ru_RU-dmitri-medium",
+        "kind": "model",
+        "asset_version": "1.0.0",
+        "requires_plugin": ">=1.1.0 <2.0.0",
+        "min_voicego": MIN_VOICEGO,
+        "display_name": "Russian (Dmitri, medium)",
+        "description": (
+            "Piper VITS voice model for Russian (Dmitri, medium quality) from "
+            "the k2-fsa/sherpa-onnx tts-models release."
+        ),
+        "language": "ru-RU",
+        "voice": "ru_RU-dmitri-medium",
+        "recommended": False,
+        "tags": ["model", "piper", "vits", "ru-RU"],
+        "license": (
+            "See upstream MODEL_CARD (rhasspy piper-voices; dataset: "
+            "NabuCasa/voice-datasets CC0; finetuned from en_US-lessac-medium)"
+        ),
+        "license_url": (
+            "https://huggingface.co/rhasspy/piper-voices/blob/main/"
+            "ru/ru_RU/dmitri/medium/MODEL_CARD"
+        ),
+        "license_class": "unknown",
+        "source_url": PIPER_MODELS_URL,
+        "source_revision": "tts-models",
+        "build_recipe": "download-upstream-archive-v1",
+        "requires": [],
+        "conflicts": [],
+        "replaces": [],
+        "install_path": "vits-piper-ru_RU-dmitri-medium",
+        "artifacts": [
+            {
+                "variant": "universal",
+                "os": "any",
+                "arch": "any",
+                "url": PIPER_MODELS_DOWNLOAD_URL
+                + "vits-piper-ru_RU-dmitri-medium.tar.bz2",
+                "sha256": "c86d0803737de13d441923ff3b3f309482fab8d7af3ec85949942809eb9a3660",
+                "size": 67188551,
+                "format": "tar.bz2",
+                "host_requirements": {"os": "any", "arch": "any"},
+            }
+        ],
+    },
+    {
+        "id": "de_DE-thorsten-medium",
+        "kind": "model",
+        "asset_version": "1.0.0",
+        "requires_plugin": ">=1.1.0 <2.0.0",
+        "min_voicego": MIN_VOICEGO,
+        "display_name": "German (Thorsten, medium)",
+        "description": (
+            "Piper VITS voice model for German (Thorsten, medium quality) from "
+            "the k2-fsa/sherpa-onnx tts-models release."
+        ),
+        "language": "de-DE",
+        "voice": "de_DE-thorsten-medium",
+        "recommended": False,
+        "tags": ["model", "piper", "vits", "de-DE"],
+        "license": (
+            "See upstream MODEL_CARD (rhasspy piper-voices; dataset: "
+            "Thorsten-Voice CC0; finetuned from en_US-lessac-medium)"
+        ),
+        "license_url": (
+            "https://huggingface.co/rhasspy/piper-voices/blob/main/"
+            "de/de_DE/thorsten/medium/MODEL_CARD"
+        ),
+        "license_class": "unknown",
+        "source_url": PIPER_MODELS_URL,
+        "source_revision": "tts-models",
+        "build_recipe": "download-upstream-archive-v1",
+        "requires": [],
+        "conflicts": [],
+        "replaces": [],
+        "install_path": "vits-piper-de_DE-thorsten-medium",
+        "artifacts": [
+            {
+                "variant": "universal",
+                "os": "any",
+                "arch": "any",
+                "url": PIPER_MODELS_DOWNLOAD_URL
+                + "vits-piper-de_DE-thorsten-medium.tar.bz2",
+                "sha256": "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714",
+                "size": 67214254,
+                "format": "tar.bz2",
+                "host_requirements": {"os": "any", "arch": "any"},
+            }
+        ],
+    },
 ]
 
 RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
@@ -253,6 +412,22 @@ PIPER_NATIVE_BUILD_RECIPE = "piper-source-build-v1"
 NEWFON_SOURCE_URL = "https://github.com/nikkov199525/newfon"
 NEWFON_SOURCE_REVISION = "d3e37c282ae8ce87e7008db9d74a4a252faa19a3"
 NEWFON_NATIVE_BUILD_RECIPE = "newfon-source-build-v1"
+NEWFON_DATA_BUILD_RECIPE = "newfon-rulex-data-build-v1"
+NEWFON_DATA_ASSET_ID = "newfon-rulex-data"
+NEWFON_DATA_ASSET_VERSION = "0.5.0"
+NEWFON_REQUIRES_PLUGIN = ">=0.5.0 <1.0.0"
+ESPEAK_NG_SOURCE_URL = "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0"
+ESPEAK_NG_SOURCE_REVISION = "1.52.0"
+ESPEAK_NG_SOURCE_PINNED_URL = (
+    "https://github.com/espeak-ng/espeak-ng/archive/"
+    "4870adfa25b1a32b4361592f1be8a40337c58d6c.tar.gz"
+)
+ESPEAK_NG_SOURCE_COMMIT = "4870adfa25b1a32b4361592f1be8a40337c58d6c"
+ESPEAK_NG_SOURCE_BUILD_RECIPE = "espeak-ng-source-build-v1"
+ESPEAK_NG_DATA_BUILD_RECIPE = "espeak-ng-data-build-v1"
+ESPEAK_NG_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
+ESPEAK_NG_ASSET_VERSION = "1.0.0"
+ESPEAK_NG_DATA_ASSET_ID = "espeak-ng-data"
 # Display-only per-engine license and provenance metadata.  Each value comes
 # from the license/provenance files actually present in the built artifact.
 ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
@@ -287,6 +462,14 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_url": NEWFON_SOURCE_URL,
         "source_revision": NEWFON_SOURCE_REVISION,
         "build_recipe": NEWFON_NATIVE_BUILD_RECIPE,
+    },
+    "espeak-ng": {
+        "license": "GPL-3.0-or-later",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "license_class": "free",
+        "source_url": ESPEAK_NG_SOURCE_PINNED_URL,
+        "source_revision": ESPEAK_NG_SOURCE_COMMIT,
+        "build_recipe": ESPEAK_NG_SOURCE_BUILD_RECIPE,
     },
 }
 NEWFON_VOICES = [
@@ -499,14 +682,21 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
         _field(
             "use_rulex",
             "boolean",
-            "Enable Rulex pronunciation lookup; rulex_dictionary must be non-empty when enabled.",
+            "Enable Rulex pronunciation lookup; requires either an explicit rulex_dictionary or a data_path with rulex/rulex.db.",
             "rulex",
             default=False,
         ),
         _field(
             "rulex_dictionary",
             "path",
-            "Path to the Rulex LMDB dictionary (bundled rulex.db may be referenced here).",
+            "Explicit path to the Rulex LMDB dictionary file; wins over data_path and must be unset when the catalog data asset is bound.",
+            "rulex",
+            default="",
+        ),
+        _field(
+            "data_path",
+            "path",
+            "Directory containing the catalog newfon-rulex-data install (rulex/rulex.db and locale/); set by the catalog binding when installed.",
             "rulex",
             default="",
         ),
@@ -635,6 +825,120 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             max=3000,
         ),
     ],
+    "espeak-ng": [
+        _field(
+            "voice_data_path",
+            "path",
+            "eSpeak NG voice data directory passed to espeak_ng_InitializePath; empty uses libespeak-ng's compiled-in default.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Catalogue voice name or BCP-47 tag loaded when a request omits the voice; empty keeps libespeak-ng's default.",
+            "voices",
+            default="English (America)",
+        ),
+        _field(
+            "default_language",
+            "string",
+            "Fallback wire language (BCP-47) used when a request omits both voice and language.",
+            "voices",
+            default="en-US",
+        ),
+        _field(
+            "buflen_ms",
+            "integer",
+            "Internal synthesis chunk size in milliseconds passed to espeak_ng_InitializeOutput; 0 uses the engine default.",
+            "latency",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "word_gap",
+            "integer",
+            "Inter-word gap in units of 10 ms (espeakWORDGAP); 0 disables the extra gap.",
+            "prosody",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "punctuation",
+            "string",
+            "Default punctuation announcement when a client has not issued SET PUNCTUATION.",
+            "prosody",
+            default="none",
+            enum=["none", "some", "all"],
+        ),
+        _field(
+            "capitals",
+            "integer",
+            "Default capital-letter mode (0 none, 1 sound, 2 spell, >2 pitch rise in Hz) when a client has not issued SET CAP_LET_RECOGN.",
+            "prosody",
+            default=0,
+            min=0,
+        ),
+        _field(
+            "capital_pitch_rise",
+            "integer",
+            "Pitch-rise value (Hz) used for SET CAP_LET_RECOGN none; values 1 and 2 are coerced to 0.",
+            "prosody",
+            default=800,
+            min=0,
+        ),
+        _field(
+            "pitch_range_baseline",
+            "integer",
+            "Native espeakRANGE baseline mapped from SSIP PITCH_RANGE wire 0.",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "sound_icons_dir",
+            "path",
+            "Optional directory of SOUND_ICON clips (<name>.wav or .ogg); empty or missing disables clip lookup.",
+            "data",
+            default="",
+        ),
+        _field(
+            "voice_set",
+            "string",
+            "Variant overlay set exposed through X-VOICES: full (all on-disk variants) or curated (trimmed allowlist).",
+            "voices",
+            default="full",
+            enum=["full", "curated"],
+        ),
+        _field(
+            "rate_min",
+            "integer",
+            "Minimum words-per-minute bound for the SSIP rate axis (wire -100).",
+            "rate",
+            default=80,
+            min=1,
+            max=3000,
+        ),
+        _field(
+            "rate_normal",
+            "integer",
+            "Words-per-minute at SSIP rate wire 0.",
+            "rate",
+            default=175,
+            min=1,
+            max=3000,
+        ),
+        _field(
+            "rate_max",
+            "integer",
+            "Maximum words-per-minute bound for the SSIP rate axis (wire +100).",
+            "rate",
+            default=450,
+            min=1,
+            max=3000,
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -644,11 +948,13 @@ VOICES_META: dict[str, dict[str, Any]] = {
 }
 
 VOICES_META["espeak"] = {"mode": "dynamic"}
+VOICES_META["espeak-ng"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
-    "newfon": 1,
+    "newfon": 2,
     "espeak": 2,
+    "espeak-ng": 2,
 }
 
 
@@ -709,23 +1015,16 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         {"entry": _catalog_model_requirement()},
     ],
     "newfon": [
-        {"if_file": "librulexdb-newfon.so.2", "entry": _bundled_library(
-            "newfon_rulex_library", "librulexdb-newfon.so.2", "librulexdb-newfon.so.2"
+        {"entry": _bundled_library(
+            "newfon_rulex_library", "librulexdb-newfon.so.2", "lib/librulexdb-newfon.so.2"
         )},
-        {"if_file": "rulex.db", "entry": {
-            "id": "newfon_rulex_dictionary",
-            "kind": "data_dir",
-            "config_key": "rulex_dictionary",
-            "provided_by": ["bundled"],
-            "bundled_path": "rulex.db",
-            "optional": False,
-        }},
-        {"if_file": "locale/ru_RU.KOI8-R/LC_CTYPE", "entry": {
-            "id": "newfon_locale",
-            "kind": "data_dir",
-            "provided_by": ["bundled"],
-            "bundled_path": "locale/ru_RU.KOI8-R/LC_CTYPE",
-            "optional": False,
+        {"entry": {
+            "id": "newfon_data",
+            "kind": "data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": True,
         }},
     ],
     "espeak": [
@@ -742,6 +1041,24 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
                 "debian": "espeak-data",
                 "arch": "espeak",
                 "fedora": "espeak",
+            },
+            "optional": False,
+        }},
+    ],
+    "espeak-ng": [
+        {"entry": _bundled_library(
+            "libespeak-ng", "libespeak-ng.so.1", "lib/libespeak-ng.so.1"
+        )},
+        {"entry": {
+            "id": "espeak_ng_data",
+            "kind": "voice_data",
+            "config_key": "voice_data_path",
+            "default": "",
+            "provided_by": ["system", "user", "catalog"],
+            "system_packages": {
+                "debian": "espeak-ng-data",
+                "arch": "espeak-ng",
+                "fedora": "espeak-ng",
             },
             "optional": False,
         }},
@@ -764,6 +1081,7 @@ def _data_asset_common(
     build_recipe: str,
     requires: list[str] | None = None,
     recommended: bool = False,
+    min_voicego: str = MIN_VOICEGO,
     language: str | None = None,
     voice: str | None = None,
 ) -> dict[str, Any]:
@@ -772,7 +1090,7 @@ def _data_asset_common(
         "kind": kind,
         "asset_version": asset_version,
         "requires_plugin": requires_plugin,
-        "min_voicego": MIN_VOICEGO,
+        "min_voicego": min_voicego,
         "display_name": display_name,
         "description": description,
         "recommended": recommended,
@@ -881,8 +1199,68 @@ def _espeak_asset_templates() -> list[dict[str, Any]]:
     ]
 
 
+def _newfon_asset_templates() -> list[dict[str, Any]]:
+    return [
+        _data_asset_common(
+            asset_id=NEWFON_DATA_ASSET_ID,
+            kind="data",
+            asset_version=NEWFON_DATA_ASSET_VERSION,
+            requires_plugin=NEWFON_REQUIRES_PLUGIN,
+            display_name="Newfon Rulex data",
+            description=(
+                "Newfon Rulex dictionary (rulex.db) and ru_RU.KOI8-R locale "
+                "data installed under the engine data directory."
+            ),
+            license_info={
+                "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8",
+                "license_url": NEWFON_SOURCE_URL,
+                "license_class": "free",
+            },
+            tags=["data", "newfon", "ru", "rulex"],
+            install_path="rulex",
+            source_url=NEWFON_SOURCE_URL,
+            source_revision=NEWFON_SOURCE_REVISION,
+            build_recipe=NEWFON_DATA_BUILD_RECIPE,
+            recommended=False,
+            min_voicego=ENGINE_MIN_VOICEGO["newfon"],
+        )
+    ]
+
+
+def _espeak_ng_asset_templates() -> list[dict[str, Any]]:
+    return [
+        _data_asset_common(
+            asset_id=ESPEAK_NG_DATA_ASSET_ID,
+            kind="data",
+            asset_version=ESPEAK_NG_ASSET_VERSION,
+            requires_plugin=ESPEAK_NG_REQUIRES_PLUGIN,
+            display_name="eSpeak NG data (1.52)",
+            description=(
+                "eSpeak NG 1.52.0 data tree (phondata, dictionaries, "
+                "intonations and voice definitions) installed as espeak-ng-data."
+            ),
+            license_info={
+                "license": "GPL-3.0-or-later",
+                "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+                "license_class": "free",
+            },
+            tags=["data", "espeak-ng"],
+            install_path="espeak-ng-data",
+            source_url=ESPEAK_NG_SOURCE_URL,
+            source_revision=ESPEAK_NG_SOURCE_REVISION,
+            build_recipe=ESPEAK_NG_DATA_BUILD_RECIPE,
+            # Mirror classic espeak-data: a recommended install must produce a
+            # usable engine, so the data asset is selected by --recommended.
+            recommended=True,
+            min_voicego=ENGINE_MIN_VOICEGO["espeak-ng"],
+        )
+    ]
+
+
 RHVOICE_ASSET_TEMPLATES = _rhvoice_asset_templates()
 ESPEAK_ASSET_TEMPLATES = _espeak_asset_templates()
+NEWFON_ASSET_TEMPLATES = _newfon_asset_templates()
+ESPEAK_NG_ASSET_TEMPLATES = _espeak_ng_asset_templates()
 
 ASSET_KINDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
@@ -1013,12 +1391,62 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "newfon": {
+        "contract_version": 1,
+        "kinds": {
+            "data": {
+                "class": "data",
+                "display": {"singular": "data pack", "plural": "data packs"},
+                "binding": {
+                    "requirement": "newfon_data",
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["rulex.db", "locale/ru_RU.KOI8-R/LC_CTYPE"],
+                    "forbidden": ["lib/", "*.so*"],
+                },
+            }
+        },
+    },
+    "espeak-ng": {
+        "contract_version": 1,
+        "kinds": {
+            "data": {
+                "class": "data",
+                "display": {"singular": "data pack", "plural": "data packs"},
+                "binding": {
+                    "requirement": "espeak_ng_data",
+                    "runtime_key": "voice_data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "espeak_ng_data",
+                    "required": [
+                        "phondata",
+                        "phonindex",
+                        "phontab",
+                        "phondata-manifest",
+                        "intonations",
+                        "*_dict",
+                        "voices/",
+                    ],
+                    "forbidden": ["espeak-ng-data/", "espeak-data/"],
+                },
+            }
+        },
+    },
 }
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "piper": PIPER_MODEL_ASSETS,
     "rhvoice": RHVOICE_ASSET_TEMPLATES,
     "espeak": ESPEAK_ASSET_TEMPLATES,
+    "newfon": NEWFON_ASSET_TEMPLATES,
+    "espeak-ng": ESPEAK_NG_ASSET_TEMPLATES,
 }
 
 def _copy_json(value: Any) -> Any:
@@ -1207,7 +1635,7 @@ def manifest_metadata(
         "engine_defaults": {"load": "eager", "config_template": template},
         "compatibility": {
             "engine_protocol": {"major": PROTOCOL_MAJOR, "min_minor": PROTOCOL_MIN_MINOR},
-            "min_voicego": MIN_VOICEGO,
+            "min_voicego": ENGINE_MIN_VOICEGO.get(engine, MIN_VOICEGO),
         },
         "runtime": {"requirements": requirements(engine, files)},
         "files": files,
@@ -1243,7 +1671,26 @@ def catalog_plugin(
     }
 
 
-def catalog_version(engine: str, plugin_version: str, manifest: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any]:
+def catalog_version(
+    engine: str,
+    plugin_version: str,
+    manifest: dict[str, Any],
+    asset: Optional[dict[str, Any]] = None,
+    *,
+    assets: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    if assets is None:
+        if asset is None:
+            raise CatalogError(f"catalog {engine}@{plugin_version} requires at least one asset")
+        selected_assets = [asset]
+    else:
+        if asset is not None:
+            raise CatalogError(
+                f"catalog {engine}@{plugin_version} got both asset and assets"
+            )
+        if not assets:
+            raise CatalogError(f"catalog {engine}@{plugin_version} assets must be non-empty")
+        selected_assets = _copy_json(assets)
     schema_version = manifest.get("schema_version")
     runtime_schema = (
         manifest.get("runtime_config") if schema_version == 2 else manifest.get("config_schema")
@@ -1252,7 +1699,7 @@ def catalog_version(engine: str, plugin_version: str, manifest: dict[str, Any], 
         "plugin_version": plugin_version,
         "engine_protocol": dict(manifest["compatibility"]["engine_protocol"]),
         "min_voicego": manifest["compatibility"]["min_voicego"],
-        "assets": [asset],
+        "assets": selected_assets,
     }
     version.update(_copy_json(ENGINE_VERSION_PROVENANCE[engine]))
     if manifest.get("voices") is not None:

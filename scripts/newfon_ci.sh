@@ -26,15 +26,23 @@
 #      -p build_test.py; a path to unittest would treat the hyphenated directory
 #      name as a module and fail);
 #   4. installer contract tests (cmd/voicego-engine-newfon/install_contract_test.sh);
-#   5. native bundle build via build.py --out NEWFON_OUT --race --require-locale
-#      (auto-clones the pinned upstream sources unless NEWFON_SRC is given) and
-#      asserts the compiled bundled locale exists;
+#   5. catalog bundle build via build.py --out NEWFON_OUT --race (binary-only
+#      default, auto-clones pinned upstream sources unless NEWFON_SRC is given),
+#      asserting lib/librulexdb-newfon.so.2 is under lib/ while rulex.db, locale/
+#      and a root-level library are absent; then a transient --with-data
+#      --require-locale bundle for manual/legacy data, locale and installer checks
+#      (sharing the build source cache when no NEWFON_WORK_DIR is supplied);
 #   6. Rulex ASan/UBSan harness (cmd/voicego-engine-newfon/rulex_ctest.sh);
 #   7. black-box voicego-plugin checks on the native plugin:
-#        - with the bundled rulex.db and bundled locale resolution (LOCPATH unset),
+#        - catalog binary bundle with a staged catalog data_path tree
+#          (<data_path>/rulex/rulex.db and locale/),
+#        - --with-data bundle with bundled rulex.db and locale resolution
+#          (LOCPATH unset),
 #        - negative copy without locale/db: must pass with graceful warning;
-#   8. ldd/readelf assertions: librulexdb-newfon.so.2 resolves inside the bundle,
-#      no TTS libraries, no unexpected system DT_NEEDED entries, $ORIGIN RPATH;
+#   8. ldd/readelf assertions: lib/librulexdb-newfon.so.2 resolves inside the
+#      bundle, no TTS libraries, no unexpected system DT_NEEDED entries, engine
+#      RUNPATH exactly $ORIGIN/lib:$ORIGIN, library RUNPATH exactly $ORIGIN,
+#      no DT_RPATH;
 #   9. voicegod invariant: `go list -deps ./cmd/voicegod` has no newfon package,
 #      and the built voicegod links no TTS library;
 #  10. real installer end-to-end in a scratch HOME/XDG with real voicegod -lint
@@ -43,8 +51,10 @@
 # Environment:
 #   GO                        go command (default: go)
 #   PYTHON                    python3 command (default: python3)
-#   NEWFON_OUT                bundle output dir (default: <repo>/build/newfon-bundle;
-#                             must be absent or empty when build.py starts)
+#   NEWFON_OUT                binary-only catalog bundle output dir (default:
+#                             <repo>/build/newfon-bundle; must be absent or empty
+#                             when build.py starts; the --with-data bundle stays
+#                             in the transient work dir)
 #   NEWFON_SRC                optional pinned local Newfon checkout for build.py
 #   NEWFON_WORK_DIR           optional persistent build.py work directory
 #   NEWFON_CI_LOG_DIR         log directory (default: <repo>/build/newfon-ci-logs)
@@ -95,11 +105,15 @@ fi
 
 mkdir -p "${REPO}/build" "${LOG_DIR}"
 WORK_DIR="$(mktemp -d "${REPO}/build/newfon-ci-work.XXXXXX")"
+INSTALL_SCRATCH_DIR=""
 
 cleanup() {
     local rc=$?
     if [ -n "${WORK_DIR:-}" ] && [ -d "${WORK_DIR}" ]; then
         rm -rf -- "${WORK_DIR}"
+    fi
+    if [ -n "${INSTALL_SCRATCH_DIR:-}" ] && [ -d "${INSTALL_SCRATCH_DIR}" ]; then
+        rm -rf -- "${INSTALL_SCRATCH_DIR}"
     fi
     exit "${rc}"
 }
@@ -594,43 +608,74 @@ locale_check() {
 
 make_plugin_configs() {
     local example="$1"
-    local database="$2"
-    local check_cfg="$3"
-    local negative_cfg="$4"
-    local missing_db="$5"
-    "${PYTHON_BIN}" - "${example}" "${database}" "${check_cfg}" "${negative_cfg}" "${missing_db}" <<'PY'
+    local catalog_data_path="$2"
+    local catalog_missing_data_path="$3"
+    local catalog_check_cfg="$4"
+    local catalog_negative_cfg="$5"
+    local database="$6"
+    local missing_db="$7"
+    local manual_check_cfg="$8"
+    local manual_negative_cfg="$9"
+    "${PYTHON_BIN}" - "${example}" \
+        "${catalog_check_cfg}" "${catalog_negative_cfg}" \
+        "${catalog_data_path}" "${catalog_missing_data_path}" \
+        "${manual_check_cfg}" "${manual_negative_cfg}" \
+        "${database}" "${missing_db}" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
 example = pathlib.Path(sys.argv[1])
-database = sys.argv[2]
-check_cfg = pathlib.Path(sys.argv[3])
-negative_cfg = pathlib.Path(sys.argv[4])
-missing_db = sys.argv[5]
+catalog_check = pathlib.Path(sys.argv[2])
+catalog_negative = pathlib.Path(sys.argv[3])
+catalog_data_path, catalog_missing_data_path = sys.argv[4:6]
+manual_check = pathlib.Path(sys.argv[6])
+manual_negative = pathlib.Path(sys.argv[7])
+database, missing_db = sys.argv[8:10]
 text = example.read_text(encoding="utf-8")
 
 def quoted(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
-def with_rulex_enabled(content: str) -> str:
-    pattern = r"(?m)^([ \t]*use_rulex[ \t]*=[ \t]*).*$"
-    replaced, count = re.subn(pattern, lambda m: m.group(1) + "true", content, count=1)
+def assign(content: str, key: str, value) -> str:
+    literal = "true" if value is True else quoted(str(value))
+    pattern = rf"(?m)^([ \t]*{re.escape(key)}[ \t]*=[ \t]*).*$"
+    replaced, count = re.subn(pattern, lambda m: m.group(1) + literal, content, count=1)
+    if count == 0:
+        lines = content.splitlines(keepends=True)
+        insert_at = len(lines)
+        for i, existing in enumerate(lines):
+            if re.match(r"^[ \t]*\[", existing):
+                insert_at = i
+                break
+        if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+            lines[insert_at - 1] += "\n"
+        lines.insert(insert_at, f"{key} = {literal}\n")
+        return "".join(lines)
     if count != 1:
-        raise SystemExit("newfon.example.toml has no use_rulex assignment")
+        raise SystemExit(f"newfon.example.toml has duplicate {key} assignments")
     return replaced
 
-def with_database(value: str) -> str:
-    pattern = r"(?m)^([ \t]*rulex_dictionary[ \t]*=[ \t]*).*$"
-    replaced, count = re.subn(pattern, lambda m: m.group(1) + quoted(value), text, count=1)
-    if count != 1:
-        raise SystemExit("newfon.example.toml has no rulex_dictionary assignment")
-    return with_rulex_enabled(replaced)
+def with_config(data_path_value: str, dictionary_value: str) -> str:
+    content = assign(text, "use_rulex", True)
+    content = assign(content, "data_path", data_path_value)
+    return assign(content, "rulex_dictionary", dictionary_value)
 
-check_cfg.write_text(with_database(database), encoding="utf-8")
-negative_cfg.write_text(with_database(missing_db), encoding="utf-8")
-print(f"wrote plugin configs: {check_cfg}, {negative_cfg}")
+# Catalog binding: data_path is the engine data root, rulex.db lives under
+# <data_path>/rulex/rulex.db, and rulex_dictionary must stay empty so explicit
+# dictionary precedence does not override data_path.
+catalog_check.write_text(with_config(catalog_data_path, ""), encoding="utf-8")
+catalog_negative.write_text(with_config(catalog_missing_data_path, ""), encoding="utf-8")
+# Manual/legacy install: explicit rulex_dictionary points at rulex.db and data_path
+# stays empty; locale is resolved from dirname(rulex_dictionary)/locale.
+manual_check.write_text(with_config("", database), encoding="utf-8")
+manual_negative.write_text(with_config("", missing_db), encoding="utf-8")
+print(
+    "wrote plugin configs: "
+    f"catalog={catalog_check},{catalog_negative}; "
+    f"manual={manual_check},{manual_negative}"
+)
 PY
 }
 
@@ -681,7 +726,13 @@ bundle_linkage_check() {
     local plugin="$1"
     local bundle="$2"
     local ldd_out resolved expected needed lib
+    local library="${bundle}/lib/librulexdb-newfon.so.2"
+    local engine_rpath engine_runpath library_rpath library_runpath
     echo "== native plugin ldd/readelf =="
+    if [ ! -f "${library}" ]; then
+        echo "FAIL: bundle is missing lib/librulexdb-newfon.so.2: ${library}" >&2
+        return 1
+    fi
     ldd_out="$(ldd "${plugin}")" || {
         printf '%s\n' "${ldd_out}"
         echo "FAIL: ldd failed on ${plugin}" >&2
@@ -693,16 +744,16 @@ bundle_linkage_check() {
         return 1
     fi
     resolved="$(printf '%s\n' "${ldd_out}" | awk '/librulexdb-newfon\.so\.2[[:space:]]*=>/ {print $3; exit}')"
-    expected="$(readlink -f "${bundle}/librulexdb-newfon.so.2")"
+    expected="$(readlink -f "${library}")"
     if [ -z "${resolved}" ]; then
         echo "FAIL: ldd did not resolve librulexdb-newfon.so.2" >&2
         return 1
     fi
     if [ "$(readlink -f "${resolved}")" != "${expected}" ]; then
-        echo "FAIL: librulexdb-newfon.so.2 resolved outside bundle: ${resolved}" >&2
+        echo "FAIL: librulexdb-newfon.so.2 resolved outside bundle lib/: ${resolved}" >&2
         return 1
     fi
-    echo "OK: librulexdb-newfon.so.2 resolves inside bundle: ${resolved}"
+    echo "OK: lib/librulexdb-newfon.so.2 resolves inside bundle: ${resolved}"
 
     needed="$(readelf -d "${plugin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
     if [ -z "${needed}" ]; then
@@ -726,11 +777,27 @@ bundle_linkage_check() {
                 ;;
         esac
     done <<< "${needed}"
-    if ! readelf -d "${plugin}" | grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN'; then
-        echo "FAIL: native plugin lacks an \$ORIGIN RPATH/RUNPATH" >&2
+    engine_rpath="$(readelf -d "${plugin}" | sed -n 's/.*(RPATH).*\[\(.*\)\].*/\1/p')"
+    engine_runpath="$(readelf -d "${plugin}" | sed -n 's/.*(RUNPATH).*\[\(.*\)\].*/\1/p')"
+    if [ -n "${engine_rpath}" ]; then
+        echo "FAIL: native plugin uses DT_RPATH instead of DT_RUNPATH: ${engine_rpath}" >&2
         return 1
     fi
-    echo "OK: native plugin depends only on allowed system libraries and bundled Rulex"
+    if [ "${engine_runpath}" != '$ORIGIN/lib:$ORIGIN' ]; then
+        echo "FAIL: native plugin RUNPATH is '${engine_runpath}', expected '\$ORIGIN/lib:\$ORIGIN'" >&2
+        return 1
+    fi
+    library_rpath="$(readelf -d "${library}" | sed -n 's/.*(RPATH).*\[\(.*\)\].*/\1/p')"
+    library_runpath="$(readelf -d "${library}" | sed -n 's/.*(RUNPATH).*\[\(.*\)\].*/\1/p')"
+    if [ -n "${library_rpath}" ]; then
+        echo "FAIL: bundled Rulex library uses DT_RPATH instead of DT_RUNPATH: ${library_rpath}" >&2
+        return 1
+    fi
+    if [ "${library_runpath}" != '$ORIGIN' ]; then
+        echo "FAIL: bundled Rulex library RUNPATH is '${library_runpath}', expected '\$ORIGIN'" >&2
+        return 1
+    fi
+    echo "OK: native plugin depends only on allowed system libraries and bundled Rulex; RUNPATHs match"
 }
 
 run_step shellcheck shellcheck_step
@@ -739,14 +806,28 @@ run_step build-unittest "${PYTHON_BIN}" -m unittest discover -v \
     -s cmd/voicego-engine-newfon -p build_test.py
 run_step install-contract bash cmd/voicego-engine-newfon/install_contract_test.sh
 
-build_args=(--out "${OUT_DIR}" --race --require-locale)
+DATA_BUNDLE_DIR="${WORK_DIR}/newfon-data-bundle"
+if [ -n "${NEWFON_WORK_DIR_IN}" ]; then
+    BUILD_WORK_DIR="${NEWFON_WORK_DIR_IN}"
+else
+    # Share the staged upstream source cache between the binary-only catalog
+    # build and the --with-data manual/legacy build.
+    BUILD_WORK_DIR="${WORK_DIR}/build-work"
+fi
+build_args=(--out "${OUT_DIR}" --race --work-dir "${BUILD_WORK_DIR}")
 if [ -n "${NEWFON_SRC_IN}" ]; then
     build_args+=(--newfon "${NEWFON_SRC_IN}")
 fi
-if [ -n "${NEWFON_WORK_DIR_IN}" ]; then
-    build_args+=(--work-dir "${NEWFON_WORK_DIR_IN}")
-fi
 run_step native-build "${PYTHON_BIN}" cmd/voicego-engine-newfon/build.py "${build_args[@]}"
+
+data_build_args=(--out "${DATA_BUNDLE_DIR}" --with-data --require-locale --skip-tests
+    --work-dir "${BUILD_WORK_DIR}")
+if [ -n "${NEWFON_SRC_IN}" ]; then
+    data_build_args+=(--newfon "${NEWFON_SRC_IN}")
+fi
+run_step native-data-build "${PYTHON_BIN}" cmd/voicego-engine-newfon/build.py \
+    "${data_build_args[@]}"
+
 if [ -n "${NEWFON_SRC_IN}" ]; then
     # Reuse the same local checkout for the sanitizer harness instead of
     # letting rulex_ctest.sh fetch or reuse an unrelated staged tree.
@@ -757,51 +838,97 @@ else
 fi
 
 BUNDLE_DIR="$(cd "${OUT_DIR}" && pwd -P)"
+DATA_BUNDLE_DIR="$(cd "${DATA_BUNDLE_DIR}" && pwd -P)"
 PLUGIN_BIN="${BUNDLE_DIR}/voicego-engine-newfon"
-for required in voicego-engine-newfon librulexdb-newfon.so.2 rulex.db newfon.example.toml manifest.json; do
+DATA_PLUGIN_BIN="${DATA_BUNDLE_DIR}/voicego-engine-newfon"
+for required in voicego-engine-newfon lib/librulexdb-newfon.so.2 newfon.example.toml manifest.json; do
     if [ ! -f "${BUNDLE_DIR}/${required}" ]; then
-        die "bundle is missing ${required}: ${BUNDLE_DIR}"
+        die "catalog bundle is missing ${required}: ${BUNDLE_DIR}"
+    fi
+done
+for forbidden in rulex.db locale librulexdb-newfon.so.2; do
+    if [ -e "${BUNDLE_DIR}/${forbidden}" ] || [ -L "${BUNDLE_DIR}/${forbidden}" ]; then
+        die "binary-only catalog bundle must not contain ${forbidden}: ${BUNDLE_DIR}"
     fi
 done
 if [ ! -x "${PLUGIN_BIN}" ]; then
-    die "bundle plugin is not executable: ${PLUGIN_BIN}"
+    die "catalog bundle plugin is not executable: ${PLUGIN_BIN}"
 fi
-if [ ! -d "${BUNDLE_DIR}/locale/ru_RU.KOI8-R" ] || \
-   [ -z "$(find "${BUNDLE_DIR}/locale/ru_RU.KOI8-R" -type f -print -quit)" ]; then
-    die "bundle has no compiled ru_RU.KOI8-R locale under ${BUNDLE_DIR}/locale"
+
+for required in voicego-engine-newfon lib/librulexdb-newfon.so.2 rulex.db newfon.example.toml manifest.json; do
+    if [ ! -f "${DATA_BUNDLE_DIR}/${required}" ]; then
+        die "data bundle is missing ${required}: ${DATA_BUNDLE_DIR}"
+    fi
+done
+if [ ! -x "${DATA_PLUGIN_BIN}" ]; then
+    die "data bundle plugin is not executable: ${DATA_PLUGIN_BIN}"
+fi
+if [ ! -d "${DATA_BUNDLE_DIR}/locale/ru_RU.KOI8-R" ] || \
+   [ -z "$(find "${DATA_BUNDLE_DIR}/locale/ru_RU.KOI8-R" -type f -print -quit)" ]; then
+    die "data bundle has no compiled ru_RU.KOI8-R locale under ${DATA_BUNDLE_DIR}/locale"
 fi
 
 run_step manifest-check manifest_check "${BUNDLE_DIR}/manifest.json"
-run_step locale-check locale_check "${BUNDLE_DIR}/locale"
+run_step manifest-check-data manifest_check "${DATA_BUNDLE_DIR}/manifest.json"
+run_step locale-check locale_check "${DATA_BUNDLE_DIR}/locale"
 
 run_step build-voicego-plugin "${GO_BIN}" build -o "${WORK_DIR}/voicego-plugin" ./cmd/voicego-plugin
 run_step build-voicegod "${GO_BIN}" build -o "${WORK_DIR}/voicegod" ./cmd/voicegod
 run_step go-list-invariant go_list_check
 run_step voicegod-linkage voicegod_linkage_check "${WORK_DIR}/voicegod"
 run_step bundle-linkage bundle_linkage_check "${PLUGIN_BIN}" "${BUNDLE_DIR}"
+run_step bundle-linkage-data bundle_linkage_check "${DATA_PLUGIN_BIN}" "${DATA_BUNDLE_DIR}"
 
+CATALOG_DATA_ROOT="${WORK_DIR}/catalog-data"
+CATALOG_RULEX_DIR="${CATALOG_DATA_ROOT}/rulex"
+mkdir -p "${CATALOG_RULEX_DIR}"
+cp "${DATA_BUNDLE_DIR}/rulex.db" "${CATALOG_RULEX_DIR}/rulex.db"
+cp -R "${DATA_BUNDLE_DIR}/locale" "${CATALOG_RULEX_DIR}/locale"
+
+CATALOG_CHECK_CFG="${WORK_DIR}/newfon-catalog-check.toml"
+CATALOG_NEG_CFG="${WORK_DIR}/newfon-catalog-negative.toml"
 CHECK_CFG="${WORK_DIR}/newfon-check.toml"
 NEG_CFG="${WORK_DIR}/newfon-negative.toml"
 run_step plugin-configs make_plugin_configs \
     "${BUNDLE_DIR}/newfon.example.toml" \
-    "${BUNDLE_DIR}/rulex.db" \
+    "${CATALOG_DATA_ROOT}" \
+    "${WORK_DIR}/missing-catalog-data" \
+    "${CATALOG_CHECK_CFG}" \
+    "${CATALOG_NEG_CFG}" \
+    "${DATA_BUNDLE_DIR}/rulex.db" \
+    "${WORK_DIR}/missing-rulex.db" \
     "${CHECK_CFG}" \
-    "${NEG_CFG}" \
-    "${WORK_DIR}/missing-rulex.db"
+    "${NEG_CFG}"
 
 NEG_DIR="${WORK_DIR}/no-rulex"
-mkdir -p "${NEG_DIR}"
-cp "${PLUGIN_BIN}" "${BUNDLE_DIR}/librulexdb-newfon.so.2" "${NEG_DIR}/"
+mkdir -p "${NEG_DIR}/lib"
+cp "${PLUGIN_BIN}" "${NEG_DIR}/voicego-engine-newfon"
+cp "${BUNDLE_DIR}/lib/librulexdb-newfon.so.2" "${NEG_DIR}/lib/"
 NEG_PLUGIN="${NEG_DIR}/voicego-engine-newfon"
 
+run_step plugin-check-catalog env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    VOICEGO_PLUGIN_CONFIG="${CATALOG_CHECK_CFG}" \
+    "${WORK_DIR}/voicego-plugin" check "${PLUGIN_BIN}" --config "${CATALOG_CHECK_CFG}"
 run_step plugin-check-bundled env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
     VOICEGO_PLUGIN_CONFIG="${CHECK_CFG}" \
-    "${WORK_DIR}/voicego-plugin" check "${PLUGIN_BIN}" --config "${CHECK_CFG}"
+    "${WORK_DIR}/voicego-plugin" check "${DATA_PLUGIN_BIN}" --config "${CHECK_CFG}"
 run_step plugin-check-negative env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
     VOICEGO_PLUGIN_CONFIG="${NEG_CFG}" \
     "${WORK_DIR}/voicego-plugin" check "${NEG_PLUGIN}" --config "${NEG_CFG}"
+run_step plugin-check-negative-data-path env -u LOCPATH -u NEWFON_RULEX_TEST_DB \
+    VOICEGO_PLUGIN_CONFIG="${CATALOG_NEG_CFG}" \
+    "${WORK_DIR}/voicego-plugin" check "${NEG_PLUGIN}" --config "${CATALOG_NEG_CFG}"
 
-REAL_HOME="${WORK_DIR}/install-home"
+# Engine discovery rejects plugin binaries whose ancestor chain is
+# group/world-writable. A checkout such as /www/voicego (0770) cannot host the
+# installed tree, so keep the scratch HOME under TMPDIR (the isolated test root
+# provided by scripts/with_test_tmp.sh) and fall back to WORK_DIR otherwise.
+INSTALL_HOME_BASE="${TMPDIR:-${WORK_DIR}}"
+if [ ! -d "${INSTALL_HOME_BASE}" ]; then
+    die "install scratch base is not a directory: ${INSTALL_HOME_BASE}"
+fi
+INSTALL_SCRATCH_DIR="$(mktemp -d "${INSTALL_HOME_BASE}/newfon-install-home.XXXXXX")"
+REAL_HOME="${INSTALL_SCRATCH_DIR}/home"
 SEED="${WORK_DIR}/install-seed.toml"
 OUTPUT_CONF="${REAL_HOME}/.config/voicego/outputs/null.toml"
 mkdir -p "${REAL_HOME}"
@@ -843,16 +970,21 @@ run_step install-e2e env -u LOCPATH -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
     -u XDG_CACHE_HOME -u XDG_STATE_HOME -u VOICEGO_PLUGIN_CONFIG \
     HOME="${REAL_HOME}" PATH="${SAFE_PATH}" \
     bash cmd/voicego-engine-newfon/install-linux.sh \
-        --bundle "${BUNDLE_DIR}" \
+        --bundle "${DATA_BUNDLE_DIR}" \
         --from-config "${SEED}" \
         --voicegod "${WORK_DIR}/voicegod" \
         --voicego-plugin "${WORK_DIR}/voicego-plugin"
 
-INSTALLED_PLUGIN="${REAL_HOME}/.local/share/voicego/plugins/voicego-engine-newfon"
+INSTALLED_PLUGIN_DIR="${REAL_HOME}/.local/share/voicego/plugins"
+INSTALLED_PLUGIN="${INSTALLED_PLUGIN_DIR}/voicego-engine-newfon"
+INSTALLED_LIBRARY="${INSTALLED_PLUGIN_DIR}/lib/librulexdb-newfon.so.2"
 INSTALLED_ENGINE="${REAL_HOME}/.config/voicego/engines/newfon.toml"
 INSTALLED_ROOT="${REAL_HOME}/.config/voicego/voicego.toml"
 if [ ! -x "${INSTALLED_PLUGIN}" ]; then
     die "installed plugin missing: ${INSTALLED_PLUGIN}"
+fi
+if [ ! -f "${INSTALLED_LIBRARY}" ]; then
+    die "installed Rulex library missing under lib/: ${INSTALLED_LIBRARY}"
 fi
 if [ ! -f "${INSTALLED_ENGINE}" ] || [ ! -f "${INSTALLED_ROOT}" ]; then
     die "installed engine or root config missing under ${REAL_HOME}"

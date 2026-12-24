@@ -72,7 +72,7 @@ type ManifestRuntime struct {
 // Requirement is one runtime requirement entry.
 type Requirement struct {
 	ID             string            `json:"id"`
-	Kind           string            `json:"kind"` // library | data_dir | model_dir
+	Kind           string            `json:"kind"` // library | data_dir | model_dir | voice_data | data
 	Soname         string            `json:"soname,omitempty"`
 	ProvidedBy     []string          `json:"provided_by,omitempty"` // system | bundled | user
 	BundledPath    string            `json:"bundled_path,omitempty"`
@@ -293,9 +293,9 @@ func ValidateManifest(m *Manifest, hostVersion string) error {
 			ids[req.ID] = true
 			switch req.Kind {
 			case "library", "data_dir", "model_dir":
-			case "voice_data":
+			case "voice_data", "data":
 				if m.SchemaVersion != ManifestSchemaVersion {
-					return validationf("runtime requirement %q kind voice_data requires schema_version 2", req.ID)
+					return validationf("runtime requirement %q kind %s requires schema_version 2", req.ID, req.Kind)
 				}
 			default:
 				return validationf("runtime requirement %q has invalid kind %q", req.ID, req.Kind)

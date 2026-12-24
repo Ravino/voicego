@@ -531,12 +531,12 @@ func (c *pluginCLI) checkEUID() error {
 func pluginHostVersion(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return "2.8.0"
+		return "2.8.1"
 	}
 	if _, err := pluginmgr.ParseSemVer(v); err != nil {
 		// Development builds report "dev"; plugin compatibility checks need a
 		// semantic host version.
-		return "2.8.0"
+		return "2.8.1"
 	}
 	return v
 }

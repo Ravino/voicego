@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Tests for multi-architecture smoke/catalog helper tooling."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SMOKE_DIR = REPO_ROOT / "contrib" / "build" / "smoke"
+if str(SMOKE_DIR) not in sys.path:
+    sys.path.insert(0, str(SMOKE_DIR))
+
+import compare_native_builds as compare  # noqa: E402
+import prepare_catalog_inputs as prepare  # noqa: E402
+import rewrite_smoke_catalog as rewrite  # noqa: E402
+import verify_stage  # noqa: E402
+import write_selection_env as selection  # noqa: E402
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_file(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def make_engine_bundle(art: Path, engine: str, arch: str, version: str) -> None:
+    bundle = art / f"{engine}-bundle"
+    binary = f"voicego-engine-{engine}".encode()
+    write_file(bundle / binary.decode(), binary, 0o755)
+    files = {binary.decode(): {"mode": "0755", "sha256": sha256_bytes(binary), "size": len(binary)}}
+    if engine == "espeak":
+        manifest = {
+            "schema_version": 1,
+            "engine": engine,
+            "plugin_version": version,
+            "files": files,
+        }
+        write_file(
+            bundle / "manifest.json",
+            (json.dumps(manifest, sort_keys=True) + "\n").encode(),
+        )
+    else:
+        payload = {
+            "schema_version": 2,
+            "engine": engine,
+            "plugin_version": version,
+            "files": files,
+        }
+        write_file(
+            bundle / "plugin.json",
+            (json.dumps(payload, sort_keys=True) + "\n").encode(),
+        )
+    sidecar = {
+        "os": "linux",
+        "arch": arch,
+        "libc": {"type": "glibc", "min_version": "2.31"},
+    }
+    write_file(
+        art / f"{engine}.host-requirements.json",
+        (json.dumps(sidecar, sort_keys=True) + "\n").encode(),
+    )
+
+
+class SmokeArchHelpersTest(unittest.TestCase):
+    def test_verify_stage_arch_parsing(self) -> None:
+        self.assertEqual(verify_stage.parse_arches(None), ["amd64"])
+        self.assertEqual(
+            verify_stage.parse_arches(["amd64,arm64", "arm64", "aarch64"]),
+            ["amd64", "arm64"],
+        )
+        with self.assertRaises(SystemExit):
+            verify_stage.parse_arches(["riscv64"])
+
+    def test_prepare_catalog_inputs_uses_arch_artifact(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+            root = Path(tmp)
+            native = root / "native"
+            art = native / "native-newfon-arm64"
+            make_engine_bundle(art, "newfon", "arm64", "0.5.0")
+            out = root / "out"
+            sys.argv = [
+                "prepare_catalog_inputs.py",
+                "--native-root",
+                str(native),
+                "--engines",
+                "newfon",
+                "--arch",
+                "arm64",
+                "--out",
+                str(out),
+            ]
+            self.assertEqual(prepare.main(), 0)
+            manifest = json.loads((out / "newfon" / "manifest.json").read_text())
+            self.assertEqual(manifest["engine"], "newfon")
+            self.assertEqual(manifest["plugin_version"], "0.5.0")
+            sidecar = json.loads(
+                (out / "host-requirements" / "newfon.host-requirements.json").read_text()
+            )
+            self.assertEqual(sidecar["arch"], "arm64")
+
+    def test_compare_native_builds_arch_filter(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+            root = Path(tmp)
+            archive = b"archive-bytes"
+            digest = sha256_bytes(archive)
+            for name in ("first", "second"):
+                build = root / name
+                bundle = build / "newfon-bundle"
+                write_file(bundle / "plugin.json", b"{}\n")
+                for side in (
+                    "newfon.host-requirements.json",
+                    "newfon.elf-report.json",
+                    "newfon.smoke.txt",
+                ):
+                    payload = (
+                        json.dumps({"arch": "arm64"}).encode() if side.endswith(".json") else b"ok\n"
+                    )
+                    write_file(build / side, payload)
+                arc = build / "newfon-0.5.0-linux-arm64.tar.gz"
+                write_file(arc, archive)
+                write_file(arc.with_name(arc.name + ".sha256"), f"{digest}  {arc.name}\n".encode())
+            base = [
+                "compare_native_builds.py",
+                "--engine",
+                "newfon",
+                "--arch",
+                "arm64",
+                "--first",
+                str(root / "first"),
+                "--second",
+                str(root / "second"),
+            ]
+            sys.argv = base
+            self.assertEqual(compare.main(), 0)
+            sys.argv = base[:4] + ["amd64"] + base[5:]
+            with self.assertRaises(SystemExit) as ctx:
+                compare.main()
+            self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_rewrite_regex_and_model_urls(self) -> None:
+        for name in (
+            "newfon-0.5.0-linux-arm64.tar.gz",
+            "espeak-ng-1.0.0-linux-amd64.tar.gz.sha256",
+            "rhvoice-1.0.2-linux-arm64.tar.gz",
+        ):
+            self.assertIsNotNone(rewrite.ENGINE_ASSET_RE.fullmatch(name), name)
+        self.assertIsNone(rewrite.ENGINE_ASSET_RE.fullmatch("newfon-0.5.0-linux-x86_64.tar.gz"))
+        doc = {"url": rewrite.DEFAULT_MODELS_PREFIX + "vits-piper-ru.tar.bz2"}
+        changed = rewrite.rewrite_urls(
+            doc,
+            models_prefix=rewrite.DEFAULT_MODELS_PREFIX,
+            url_base="http://127.0.0.1:8000/assets",
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(doc["url"], "http://127.0.0.1:8000/assets/vits-piper-ru.tar.bz2")
+        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+            root = Path(tmp)
+            sys.argv = [
+                "rewrite_smoke_catalog.py",
+                "--signed-dir",
+                str(root),
+                "--stage",
+                str(root),
+                "--out",
+                str(root / "out"),
+                "--key",
+                str(root / "key"),
+                "--key-id",
+                "test",
+                "--url-base",
+                "http://127.0.0.1:8000",
+                "--arches",
+                "amd64,riscv64",
+            ]
+            with self.assertRaises(SystemExit) as ctx:
+                rewrite.main()
+            self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_verify_stage_layout_selection(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+            stage = Path(tmp)
+            legacy = stage / "bundles"
+            legacy.mkdir()
+            self.assertEqual(
+                verify_stage.section_path(stage, "bundles", "amd64", ["amd64"]),
+                legacy,
+            )
+            per_arch = stage / "bundles" / "arm64"
+            per_arch.mkdir(parents=True)
+            self.assertEqual(
+                verify_stage.section_path(stage, "bundles", "arm64", ["amd64", "arm64"]),
+                per_arch,
+            )
+            self.assertEqual(
+                verify_stage.section_path(stage, "bundles", "amd64", ["amd64", "arm64"]),
+                stage / "bundles" / "amd64",
+            )
+
+    def test_selection_env_includes_espeak_ng(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/vg") as tmp:
+            root = Path(tmp)
+            specs = []
+            for engine in ("rhvoice", "espeak", "espeak-ng", "newfon"):
+                data_root = root / f"{engine}-root"
+                data_root.mkdir()
+                meta = root / f"{engine}.json"
+                meta.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "engine": engine,
+                            "kind": "data",
+                            "input_root": str(data_root),
+                            "source_url": "https://example.invalid/src",
+                            "source_revision": "1.0",
+                        }
+                    )
+                )
+                specs.extend(["--metadata", f"{engine}={meta}"])
+            out = root / "selection.env"
+            sys.argv = ["write_selection_env.py", *specs, "--out", str(out)]
+            selection.main()
+            text = out.read_text()
+            for prefix in ("RHVOICE", "ESPEAK", "ESPEAK_NG", "NEWFON"):
+                self.assertIn(f"{prefix}_DATA_INPUT=", text)
+            self.assertEqual(
+                set(selection.PREFIXES),
+                {"rhvoice", "espeak", "espeak-ng", "newfon"},
+            )
+
+    def test_builder_lock_and_container_arch_validation(self) -> None:
+        lock = json.loads(
+            (REPO_ROOT / "contrib" / "build" / "builder-images.lock").read_text()
+        )
+        self.assertEqual(lock["schema"], 2)
+        self.assertEqual(set(lock["builders"]), {"amd64", "arm64"})
+        for arch in ("amd64", "arm64"):
+            builder = lock["builders"][arch]
+            self.assertEqual(builder["arch"], arch)
+            self.assertEqual(builder["platform"], f"linux/{arch}")
+            self.assertEqual(builder["go"]["arch"], arch)
+            self.assertEqual(command_name(builder["tag"]), "voicego-builder-debian11:2.8.0-" + arch)
+        dockerfile = (REPO_ROOT / "contrib" / "build" / "Dockerfile.builder-debian11").read_text()
+        for token in ("ARG BASE_IMAGE", "ARG BASE_DIGEST", "ARG GO_ARCH", "autoconf", "automake", "libtool"):
+            self.assertIn(token, dockerfile)
+        script = REPO_ROOT / "scripts" / "build_native_bundles_container.sh"
+        result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--engine",
+                "newfon",
+                "--arch",
+                "riscv64",
+                "--distro",
+                "debian11",
+                "--inputs",
+                "/tmp",
+                "--out",
+                "/tmp/vg/out",
+                "--go-version",
+                "1.26.12",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "VOICEGO_TEST_TMP_ROOT": "/tmp/vg"},
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unsupported --arch: riscv64", result.stderr)
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+
+def command_name(tag: str) -> str:
+    return tag.split("/", 1)[-1]
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -30,6 +30,7 @@ import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
 
 REPORT_SCHEMA_VERSION = 1
+SUPPORTED_ARCHES = ("amd64", "arm64")
 
 # engine -> (requirement id, soname, bundle-relative path)
 BUNDLED_REQUIREMENTS: dict[str, tuple[str, str, str]] = {
@@ -43,6 +44,17 @@ MANIFEST_NAME_SCHEMA1 = "manifest.json"
 
 class BundleError(Exception):
     """Raised when bundle assembly, auditing or packing fails."""
+
+
+def normalize_arch(arch: str) -> str:
+    """Normalize canonical Linux architecture names (accept aarch64 alias)."""
+    if arch == "aarch64":
+        return "arm64"
+    if arch not in SUPPORTED_ARCHES:
+        raise BundleError(
+            f"unsupported arch {arch!r} (supported: {', '.join(SUPPORTED_ARCHES)})"
+        )
+    return arch
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -269,6 +281,7 @@ def audit_bundle_or_raise(
     ldd: str = "ldd",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run the strict ELF audit and return ``(report, host_requirements)``."""
+    arch = normalize_arch(arch)
     try:
         report = elf_audit.audit_bundle(
             bundle_dir, engine, arch=arch, os_name=os_name, readelf=readelf, ldd=ldd
@@ -573,6 +586,7 @@ def write_sha256_file(archive_path: Path) -> Path:
 __all__ = [
     "BundleError",
     "BUNDLED_REQUIREMENTS",
+    "SUPPORTED_ARCHES",
     "audit_bundle_or_raise",
     "audit_bundle_to_sidecar",
     "build_schema_manifest",
@@ -581,6 +595,7 @@ __all__ = [
     "collect_staged_files",
     "configure_runpaths",
     "default_runtime_search_dirs",
+    "normalize_arch",
     "pack_bundle_archive",
     "patchelf_binary",
     "report_name",

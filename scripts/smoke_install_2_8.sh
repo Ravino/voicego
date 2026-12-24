@@ -9,11 +9,12 @@ image_id="unknown"
 role="positive"
 glibc_expected=""
 piper_models_dir=""
+arch="amd64"
 url_prefix="https://github.com/Ravino/voicego/releases/download/plugin-catalog/"
 models_prefix="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 
 usage() {
-  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--piper-models-dir DIR]" >&2
+  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR]" >&2
   exit 2
 }
 
@@ -26,6 +27,7 @@ while [ "$#" -gt 0 ]; do
     --role) role="${2:-}"; shift 2 ;;
     --glibc) glibc_expected="${2:-}"; shift 2 ;;
     --piper-models-dir) piper_models_dir="${2:-}"; shift 2 ;;
+    --arch) arch="${2:-}"; shift 2 ;;
     --url-prefix) url_prefix="${2:-}"; shift 2 ;;
     --models-url-prefix) models_prefix="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
@@ -36,6 +38,11 @@ for req in stage bin scripts image_id glibc_expected; do
   [ -n "${!req}" ] || usage
 done
 case "$role" in positive|negative) ;; *) usage ;; esac
+case "$arch" in
+  amd64|arm64) ;;
+  aarch64) arch="arm64" ;;
+  *) usage ;;
+esac
 
 fail() {
   echo "smoke_install_2_8: $*" >&2
@@ -58,8 +65,13 @@ smoke_catalog="$stage/smoke-catalog"
 [ -f "$smoke_catalog/plugin-index-v2.json" ] || fail "missing signed smoke catalog index"
 [ -f "$smoke_catalog/plugin-index-v2.json.sig" ] || fail "missing signed smoke catalog signature"
 [ -f "$smoke_catalog/trust-key.json" ] || fail "missing smoke catalog trust key"
-[ -x "$stage/cli/voicego" ] || fail "missing staged static voicego CLI"
-[ -x "$stage/cli/voicegod" ] || fail "missing staged static voicegod"
+if [ -d "$stage/cli/$arch" ]; then
+  cli_dir="$stage/cli/$arch"
+else
+  cli_dir="$stage/cli"
+fi
+[ -x "$cli_dir/voicego" ] || fail "missing staged static $arch voicego CLI"
+[ -x "$cli_dir/voicegod" ] || fail "missing staged static $arch voicegod"
 [ -x "$bin/smoke-asset-server" ] || fail "missing smoke-asset-server"
 [ -x "$bin/ssip-probe" ] || fail "missing ssip-probe"
 [ -x "$bin/smoke-elfcheck" ] || fail "missing smoke-elfcheck"
@@ -158,7 +170,7 @@ if [ "$role" = negative ]; then
   run_cli() {
     env -i HOME="$e/home" XDG_CONFIG_HOME="$e/config" XDG_DATA_HOME="$e/data" \
       XDG_STATE_HOME="$e/state" XDG_CACHE_HOME="$e/cache" XDG_RUNTIME_DIR="$e/runtime" \
-      TMPDIR="$e/tmp" PATH="$PATH" LC_ALL=C "$stage/cli/voicego" "$@"
+      TMPDIR="$e/tmp" PATH="$PATH" LC_ALL=C "$cli_dir/voicego" "$@"
   }
   set +e
   info_out="$(run_cli plugin info rhvoice --index "$INDEX" --trust-key "$TRUST_KEY" --json 2>"$e/info.err")"
@@ -195,11 +207,19 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak piper newfon; do
+for engine in rhvoice espeak espeak-ng piper newfon; do
   shopt -s nullglob
-  archives=("$smoke_catalog/${engine}-"*-linux-amd64.tar.gz)
+  archives=()
+  for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
+    if [ "$engine" = espeak ]; then
+      case "$(basename "$candidate")" in
+        espeak-ng-*) continue ;;
+      esac
+    fi
+    archives+=("$candidate")
+  done
   shopt -u nullglob
-  [ "${#archives[@]}" -eq 1 ] || fail "expected one signed $engine archive in smoke catalog, got ${#archives[@]}"
+  [ "${#archives[@]}" -eq 1 ] || fail "expected one signed $engine $arch archive in smoke catalog, got ${#archives[@]}"
   "$scripts/smoke_plugin_bundle.sh" \
     --archive "${archives[0]}" --engine "$engine" \
     --elfcheck "$bin/smoke-elfcheck" --work "$W/bundles"
@@ -260,7 +280,7 @@ run_cli() {
   env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
     XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
     XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" TMPDIR="$TMPDIR" PATH="$PATH" LC_ALL=C \
-    "$stage/cli/voicego" "$@"
+    "$cli_dir/voicego" "$@"
 }
 
 start_daemon() {
@@ -268,7 +288,7 @@ start_daemon() {
   setsid env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
     XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
     XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" TMPDIR="$TMPDIR" PATH="$PATH" LC_ALL=C \
-    "$stage/cli/voicegod" -config "$e/config/voicego/voicego.toml" -shutdown-grace 3s >"$log" 2>&1 &
+    "$cli_dir/voicegod" -config "$e/config/voicego/voicego.toml" -shutdown-grace 3s >"$log" 2>&1 &
   daemon_pid=$!
   for _ in $(seq 1 150); do
     if [ -S "$e/runtime/voicego/voicego.sock" ] && grep -qF 'msg="voicegod: ready"' "$log"; then break; fi
@@ -279,7 +299,7 @@ start_daemon() {
   grep -qF 'msg="voicegod: ready"' "$log" || fail "daemon readiness line not found"
   local exe
   exe="$(readlink -f "/proc/$daemon_pid/exe" 2>/dev/null || true)"
-  [ "$exe" = "$(readlink -f "$stage/cli/voicegod")" ] || fail "daemon exe mismatch: $exe"
+  [ "$exe" = "$(readlink -f "$cli_dir/voicegod")" ] || fail "daemon exe mismatch: $exe"
   case "$exe" in
     /www/*|*/\.local/*) fail "refusing production-like daemon exe: $exe" ;;
   esac
@@ -347,17 +367,57 @@ check_asset_installed() {
   grep -qF "$asset" "$e/assets-$asset.json" || fail "installed asset $asset not listed for $engine"
 }
 
-# --- Newfon: info, install, isolated daemon, SSIP synth to null sink ---
-log "newfon flow"
+check_asset_not_installed() {
+  local engine="$1" asset="$2" e="$3"
+  run_cli plugin asset list "$engine" --installed --json --index "$INDEX" --trust-key "$TRUST_KEY" >"$e/assets-$asset.json"
+  if grep -qF "$asset" "$e/assets-$asset.json"; then
+    fail "optional asset $asset unexpectedly installed for $engine"
+  fi
+}
+
+# --- Newfon default install: no data asset, installs and speaks without Rulex ---
+log "newfon default flow (no rulex data)"
 e="$W/newfon"
 write_env_config "$e" newfon ru newfon-male-1
 set_env_vars "$e"
 run_cli plugin info newfon --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
 grep -qF '"engine": "newfon"' "$e/info.json" || grep -qF '"name": "newfon"' "$e/info.json" || fail "newfon info output unexpected"
 install_from_catalog "$e" newfon --yes --no-reload
-check_config "$e/config/voicego/engines/newfon.toml" '^[[:space:]]*default_voice[[:space:]]*='
+check_config "$e/config/voicego/engines/newfon.toml" \
+  '^[[:space:]]*default_voice[[:space:]]*=' \
+  '^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$'
+if grep -Eq '^[[:space:]]*data_path[[:space:]]*=' "$e/config/voicego/engines/newfon.toml"; then
+  fail "default newfon install must not seed data_path without the data asset"
+fi
+check_asset_not_installed newfon newfon-rulex-data "$e"
 [ -f "$e/config/voicego/engines.d/newfon.toml" ] || fail "newfon drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.4.0" --engine newfon --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --elfcheck "$bin/smoke-elfcheck"
+start_daemon "$e"
+wait_runtime "$e" newfon 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine newfon -language ru \
+  -voice newfon-male-1 -text "привет" -timeout 30s | tee "$e/ssip.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Newfon with explicit Rulex data asset: seeds data_path and uses Rulex ---
+log "newfon rulex data flow"
+e="$W/newfon-rulex"
+write_env_config "$e" newfon ru newfon-male-1
+set_env_vars "$e"
+install_from_catalog "$e" newfon --asset newfon-rulex-data --yes --no-reload
+check_config "$e/config/voicego/engines/newfon.toml" \
+  '^[[:space:]]*default_voice[[:space:]]*=' \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+[ -f "$e/config/voicego/engines.d/newfon.toml" ] || fail "newfon drop-in missing"
+check_asset_installed newfon newfon-rulex-data "$e"
+rulex_data="$e/data/voicego/engines/newfon/data"
+[ -f "$rulex_data/rulex/rulex.db" ] || fail "newfon rulex.db missing at $rulex_data/rulex/rulex.db"
+[ -f "$rulex_data/rulex/locale/ru_RU.KOI8-R/LC_CTYPE" ] || fail "newfon rulex locale missing under $rulex_data/rulex/locale"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.0" --engine newfon --elfcheck "$bin/smoke-elfcheck"
+sed -i 's/^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*false/use_rulex = true/' "$e/config/voicego/engines/newfon.toml"
+check_config "$e/config/voicego/engines/newfon.toml" \
+  '^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*true'
 start_daemon "$e"
 wait_runtime "$e" newfon 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine newfon -language ru \
@@ -410,6 +470,23 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+# --- eSpeak NG: bundle + espeak-ng-data asset + synth ---
+log "espeak-ng flow"
+e="$W/espeak-ng"
+write_env_config "$e" espeak-ng en-US "English (America)"
+set_env_vars "$e"
+install_from_catalog "$e" espeak-ng --recommended --yes --no-reload
+check_config "$e/config/voicego/engines/espeak-ng.toml" '^[[:space:]]*voice_data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+[ -f "$e/config/voicego/engines.d/espeak-ng.toml" ] || fail "espeak-ng drop-in missing"
+check_asset_installed espeak-ng espeak-ng-data "$e"
+start_daemon "$e"
+wait_runtime "$e" espeak-ng 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine espeak-ng -language en-US \
+  -voice "English (America)" -text "hello smoke" -timeout 60s | tee "$e/ssip.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
 # --- Piper: default Russian recommended model when pinned model archives are mounted ---
 if [ -n "$piper_models_dir" ]; then
   log "piper flow"
@@ -443,8 +520,8 @@ for p in /proc/[0-9]*; do
   [ -r "$p/exe" ] || continue
   tgt="$(readlink "$p/exe" 2>/dev/null || true)"
   case "$tgt" in
-    "$W"/*|"$S"/*|"$stage/cli/"*) stray="$stray ${p##*/}:$tgt" ;;
+    "$W"/*|"$S"/*|"$cli_dir/"*) stray="$stray ${p##*/}:$tgt" ;;
   esac
 done
 [ -z "$stray" ] || fail "stray smoke processes:$stray"
-echo "SMOKE_OK image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped)"
+echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped)"

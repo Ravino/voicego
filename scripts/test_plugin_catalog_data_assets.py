@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -37,13 +39,19 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
         files["lib/libRHVoice.so.5"] = {"sha256": "4" * 64, "size": 1, "mode": "0644"}
     if engine == "espeak":
         files["lib/libespeak.so.1"] = {"sha256": "5" * 64, "size": 1, "mode": "0644"}
+    if engine == "newfon":
+        files["lib/librulexdb-newfon.so.2"] = {
+            "sha256": "6" * 64, "size": 1, "mode": "0644"
+        }
+    if engine == "espeak-ng":
+        files["lib/libespeak-ng.so.1"] = {"sha256": "7" * 64, "size": 1, "mode": "0644"}
     return files
 
 
-def _host_requirements() -> dict[str, object]:
+def _host_requirements(arch: str = "amd64") -> dict[str, object]:
     return {
         "os": "linux",
-        "arch": "amd64",
+        "arch": arch,
         "libc": {"type": "glibc", "min_version": "2.31"},
         "glibcxx_max": "3.4.30",
         "kernel_min": "5.10",
@@ -59,26 +67,27 @@ def _result(
     engine: str,
     *,
     version: str = "1.0.0",
+    arch: str = "amd64",
     data_artifacts: dict[str, dict[str, object]] | None = None,
     bundle_path: Path | None = None,
 ) -> dict[str, object]:
     if bundle_path is None:
-        bundle_bytes = f"bundle:{engine}:{version}".encode("ascii")
-        digest = hashlib.sha256(bundle_bytes).hexdigest()
-        staged = Path(tempfile.mkdtemp(prefix="voicego-data-test-")) / f"{engine}-{version}.tar.gz"
+        bundle_bytes = f"bundle:{engine}:{version}:{arch}".encode("ascii")
+        staged = Path(tempfile.mkdtemp(prefix="voicego-data-test-")) / f"{engine}-{version}-linux-{arch}.tar.gz"
         staged.write_bytes(bundle_bytes)
         bundle_path = staged
     digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
     result: dict[str, object] = {
         "engine": engine,
         "version": version,
+        "arch": arch,
         "manifest": _manifest(engine, version),
-        "archive_name": f"{engine}-{version}-linux-amd64.tar.gz",
+        "archive_name": f"{engine}-{version}-linux-{arch}.tar.gz",
         "staged_path": bundle_path,
         "sha256": digest,
         "size": bundle_path.stat().st_size,
         "catalog_tags": list(metadata.ENGINE_META[engine]["catalog_tags"]),
-        "host_requirements": _host_requirements(),
+        "host_requirements": _host_requirements(arch),
     }
     if data_artifacts is not None:
         result["data_artifacts"] = data_artifacts
@@ -910,15 +919,18 @@ class EspeakMetadataTest(unittest.TestCase):
             self.assertNotEqual(req.get("id"), "espeak_data")
             self.assertNotEqual(req.get("id"), "espeak-data")
             self.assertNotEqual(req.get("kind"), "voice_data")
-        self.assertEqual(metadata.asset_template_ids("espeak-ng"), [])
-        self.assertNotIn("espeak-ng", metadata.PLUGIN_ASSETS)
+        # Catalog metadata owns only espeak-ng-data; classic espeak-data stays
+        # with the classic espeak catalog engine and remains a distinct asset.
+        self.assertEqual(metadata.asset_template_ids("espeak-ng"), ["espeak-ng-data"])
+        self.assertIn("espeak-ng", metadata.PLUGIN_ASSETS)
+        self.assertNotIn("espeak-data", metadata.asset_template_ids("espeak-ng"))
         classic_owners = [
             engine
-            for engine in ("rhvoice", "piper", "espeak", "newfon")
+            for engine in ("rhvoice", "piper", "espeak", "newfon", "espeak-ng")
             if "espeak-data" in metadata.asset_template_ids(engine)
         ]
         self.assertEqual(classic_owners, ["espeak"])
-        for engine in ("rhvoice", "espeak"):
+        for engine in ("rhvoice", "espeak", "newfon", "espeak-ng"):
             assets = metadata.asset_templates(engine)
             ids = [asset["id"] for asset in assets]
             self.assertEqual(len(ids), len(set(ids)))
@@ -1414,6 +1426,311 @@ class CatalogAndStagingTest(unittest.TestCase):
                     index_sig=None,
                     force=True,
                 )
+
+
+class MultiarchCatalogBuildTest(unittest.TestCase):
+    def test_build_catalog_doc_merges_arches_and_data_archives(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-multiarch-test-") as raw:
+            root = Path(raw)
+            manifest_path, expected, _ = _write_data_fixture(root, "newfon")
+            specs = builder.load_data_manifest(manifest_path, "newfon")
+            results = [
+                _result("newfon", version="0.5.0", arch="amd64", data_artifacts=specs),
+                _result("newfon", version="0.5.0", arch="arm64", data_artifacts=specs),
+            ]
+            self.assertNotEqual(results[0]["sha256"], results[1]["sha256"])
+            catalog = builder.build_catalog_doc(
+                results,
+                arch=None,
+                url_base="https://mirror.example.invalid/catalog",
+                signer=None,
+                generated_at=None,
+            )
+            common.validate_catalog(catalog)
+            plugin = catalog["plugins"]["newfon"]
+            version = plugin["versions"]["0.5.0"]
+            self.assertEqual(version["min_voicego"], "2.8.1")
+            assets = version["assets"]
+            self.assertEqual([asset["arch"] for asset in assets], ["amd64", "arm64"])
+            for asset, result in zip(assets, results):
+                self.assertEqual(asset["variant"], "bundled")
+                self.assertEqual(asset["os"], "linux")
+                self.assertEqual(asset["sha256"], result["sha256"])
+                self.assertEqual(
+                    asset["url"],
+                    "https://mirror.example.invalid/catalog/"
+                    + result["archive_name"],
+                )
+            self.assertEqual([asset["arch"] for asset in assets], ["amd64", "arm64"])
+            descriptors = plugin["assets"]
+            self.assertEqual([desc["id"] for desc in descriptors], ["newfon-rulex-data"])
+            descriptor = descriptors[0]
+            self.assertFalse(descriptor["recommended"])
+            self.assertEqual(descriptor["min_voicego"], "2.8.1")
+            artifact = descriptor["artifacts"][0]
+            self.assertEqual(artifact["variant"], "data")
+            self.assertEqual(artifact["os"], "any")
+            self.assertEqual(artifact["arch"], "any")
+            self.assertEqual(artifact["sha256"], expected["newfon-rulex-data"]["sha256"])
+            self.assertTrue(
+                artifact["url"].endswith("/newfon-rulex-data-0.5.0.tar.gz")
+            )
+
+            conflicting = copy.deepcopy(specs)
+            conflicting["newfon-rulex-data"]["sha256"] = "f" * 64
+            with self.assertRaises(common.CatalogError) as ctx:
+                builder.build_catalog_doc(
+                    [
+                        results[0],
+                        _result(
+                            "newfon",
+                            version="0.5.0",
+                            arch="arm64",
+                            data_artifacts=conflicting,
+                        ),
+                    ],
+                    arch=None,
+                    url_base="https://mirror.example.invalid/catalog",
+                    signer=None,
+                    generated_at=None,
+                )
+            self.assertIn("conflicting data artifact specs", str(ctx.exception))
+
+            with self.assertRaises(common.CatalogError) as ctx:
+                builder.build_catalog_doc(
+                    [results[0], copy.deepcopy(results[0])],
+                    arch=None,
+                    url_base="https://mirror.example.invalid/catalog",
+                    signer=None,
+                    generated_at=None,
+                )
+            self.assertIn("duplicates catalog asset", str(ctx.exception))
+
+    def test_main_scoped_multiarch_inputs_merge_and_stage_outputs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-multiarch-main-") as raw:
+            root = Path(raw)
+            manifest_path, expected, _ = _write_data_fixture(root, "newfon")
+            sidecars: dict[str, Path] = {}
+            for arch in ("amd64", "arm64"):
+                sidecar = root / f"newfon-{arch}.host-requirements.json"
+                sidecar.write_text(
+                    json.dumps(_host_requirements(arch)), encoding="utf-8"
+                )
+                sidecars[arch] = sidecar
+            calls: list[tuple[str, str, str, str]] = []
+
+            def fake_build(
+                engine: str,
+                bundle_dir: Path,
+                *,
+                revision: str,
+                arch: str,
+                signer: object,
+                staging_dir: Path,
+                host_requirements_path: Path | None = None,
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        engine,
+                        Path(bundle_dir).name,
+                        arch,
+                        Path(host_requirements_path or "").name,
+                    )
+                )
+                staged = (
+                    Path(staging_dir) / f"{engine}-0.5.0-linux-{arch}.tar.gz"
+                )
+                payload = f"bundle:{engine}:{arch}".encode("ascii")
+                staged.write_bytes(payload)
+                return {
+                    "engine": engine,
+                    "arch": arch,
+                    "version": "0.5.0",
+                    "manifest": metadata.manifest_metadata(
+                        engine, "0.5.0", revision, _files(engine)
+                    ),
+                    "archive_name": staged.name,
+                    "staged_path": staged,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size": len(payload),
+                    "catalog_tags": list(metadata.ENGINE_META[engine]["catalog_tags"]),
+                    "host_requirements": _host_requirements(arch),
+                }
+
+            out_dir = root / "out"
+            work_dir = root / "work"
+            argv = [
+                "--repo",
+                str(root),
+                "--engines",
+                "newfon",
+                "--bundle",
+                f"newfon:amd64={root / 'bundle-amd64'}",
+                "--bundle",
+                f"newfon:arm64={root / 'bundle-arm64'}",
+                "--host-requirements",
+                f"newfon:amd64={sidecars['amd64']}",
+                "--host-requirements",
+                f"newfon:arm64={sidecars['arm64']}",
+                "--data-manifest",
+                f"newfon={manifest_path}",
+                "--arch",
+                "amd64,arm64",
+                "--revision",
+                "testrev",
+                "--allow-unsigned",
+                "--out-dir",
+                str(out_dir),
+                "--work-dir",
+                str(work_dir),
+            ]
+            with mock.patch.object(
+                builder, "build_legacy_engine", side_effect=fake_build
+            ), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(builder.main(argv), 0)
+
+            self.assertEqual(
+                calls,
+                [
+                    (
+                        "newfon",
+                        "bundle-amd64",
+                        "amd64",
+                        "newfon-amd64.host-requirements.json",
+                    ),
+                    (
+                        "newfon",
+                        "bundle-arm64",
+                        "arm64",
+                        "newfon-arm64.host-requirements.json",
+                    ),
+                ],
+            )
+            names = {path.name for path in out_dir.iterdir()}
+            self.assertEqual(
+                names,
+                {
+                    "plugin-index-v2.json",
+                    "newfon-0.5.0-linux-amd64.tar.gz",
+                    "newfon-0.5.0-linux-amd64.tar.gz.sha256",
+                    "newfon-0.5.0-linux-arm64.tar.gz",
+                    "newfon-0.5.0-linux-arm64.tar.gz.sha256",
+                    "newfon-rulex-data-0.5.0.tar.gz",
+                    "newfon-rulex-data-0.5.0.tar.gz.sha256",
+                },
+            )
+            catalog = json.loads(
+                (out_dir / builder.INDEX_FILENAME).read_text(encoding="utf-8")
+            )
+            common.validate_catalog(catalog)
+            assets = catalog["plugins"]["newfon"]["versions"]["0.5.0"]["assets"]
+            self.assertEqual([asset["arch"] for asset in assets], ["amd64", "arm64"])
+            self.assertEqual(
+                [asset["url"].rsplit("/", 1)[-1] for asset in assets],
+                [
+                    "newfon-0.5.0-linux-amd64.tar.gz",
+                    "newfon-0.5.0-linux-arm64.tar.gz",
+                ],
+            )
+            self.assertEqual(
+                (out_dir / "newfon-rulex-data-0.5.0.tar.gz").read_bytes(),
+                expected["newfon-rulex-data"]["staged_path"].read_bytes(),
+            )
+
+    def test_scoped_inputs_reject_mixing_and_arch_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-multiarch-reject-") as raw:
+            root = Path(raw)
+            manifest_path, _, _ = _write_data_fixture(root, "newfon")
+            sidecar = root / "newfon.host-requirements.json"
+            sidecar.write_text(json.dumps(_host_requirements("amd64")), encoding="utf-8")
+            base = [
+                "--repo",
+                str(root),
+                "--engines",
+                "newfon",
+                "--data-manifest",
+                f"newfon={manifest_path}",
+                "--revision",
+                "testrev",
+                "--allow-unsigned",
+                "--work-dir",
+                str(root / "work"),
+            ]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    builder.main(
+                        base
+                        + [
+                            "--bundle",
+                            f"newfon={root / 'bundle'}",
+                            "--bundle",
+                            f"newfon:amd64={root / 'bundle-amd64'}",
+                            "--out-dir",
+                            str(root / "out-mixed"),
+                        ]
+                    )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn(
+                "cannot mix scoped ENGINE:ARCH inputs", stderr.getvalue()
+            )
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    builder.main(
+                        base
+                        + [
+                            "--bundle",
+                            f"newfon:amd64={root / 'bundle-amd64'}",
+                            "--host-requirements",
+                            f"newfon:amd64={sidecar}",
+                            "--arch",
+                            "amd64,arm64",
+                            "--out-dir",
+                            str(root / "out-mismatch"),
+                        ]
+                    )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn(
+                "does not match scoped input architectures", stderr.getvalue()
+            )
+
+    def test_piper_universal_assets_and_legacy_arch_labels(self) -> None:
+        catalog = builder.build_catalog_doc(
+            [_result("piper", version="1.1.0")],
+            arch="amd64",
+            url_base="https://mirror.example.invalid/catalog",
+            signer=None,
+            generated_at=None,
+        )
+        common.validate_catalog(catalog)
+        descriptors = {
+            desc["id"]: desc for desc in catalog["plugins"]["piper"]["assets"]
+        }
+        universal_ids = {
+            "en_US-lessac-medium",
+            "ru_RU-dmitri-medium",
+            "de_DE-thorsten-medium",
+        }
+        self.assertTrue(universal_ids <= set(descriptors))
+        for asset_id in sorted(universal_ids):
+            desc = descriptors[asset_id]
+            self.assertEqual(desc["min_voicego"], "2.8.0", asset_id)
+            self.assertFalse(desc["recommended"], asset_id)
+            artifact = desc["artifacts"][0]
+            self.assertEqual(artifact["variant"], "universal", asset_id)
+            self.assertEqual(artifact["os"], "any", asset_id)
+            self.assertEqual(artifact["arch"], "any", asset_id)
+        for asset_id in ("ru_RU-irina-medium", "en_US-amy-low"):
+            desc = descriptors[asset_id]
+            self.assertEqual(desc["min_voicego"], "2.8.0", asset_id)
+            artifact = desc["artifacts"][0]
+            self.assertEqual(artifact["variant"], "linux-amd64", asset_id)
+            self.assertEqual(artifact["os"], "linux", asset_id)
+            self.assertEqual(artifact["arch"], "amd64", asset_id)
+        self.assertTrue(descriptors["ru_RU-irina-medium"]["recommended"])
+        self.assertFalse(descriptors["en_US-amy-low"]["recommended"])
 
 
 class AtomicWriteAndPublishTest(unittest.TestCase):
@@ -2176,6 +2493,30 @@ class MainPublishTest(unittest.TestCase):
         sidecar.write_text("{}", encoding="utf-8")
         key = root / "signing-key.pem"
         key.write_text("dummy", encoding="utf-8")
+        data_archive = root / "newfon-rulex-data-0.5.0.tar.gz"
+        data_archive.write_bytes(b"newfon-rulex-data-archive")
+        data_sha = hashlib.sha256(data_archive.read_bytes()).hexdigest()
+        data_manifest = root / "newfon-data-manifest.json"
+        data_manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "engine": "newfon",
+                    "recipe": "newfon-rulex-data-build-v1",
+                    "assets": [
+                        {
+                            "id": "newfon-rulex-data",
+                            "asset_version": "0.5.0",
+                            "archive": data_archive.name,
+                            "sha256": data_sha,
+                            "size": data_archive.stat().st_size,
+                        }
+                    ],
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
         archive_bytes = self.archive_bytes
 
         def fake_build(
@@ -2224,6 +2565,8 @@ class MainPublishTest(unittest.TestCase):
                     f"newfon={root / 'bundle'}",
                     "--host-requirements",
                     f"newfon={sidecar}",
+                    "--data-manifest",
+                    f"newfon={data_manifest}",
                     "--arch",
                     "amd64",
                     "--revision",
@@ -2314,6 +2657,8 @@ class MainPublishTest(unittest.TestCase):
                 {
                     "newfon-1.0.0-linux-amd64.tar.gz",
                     "newfon-1.0.0-linux-amd64.tar.gz.sha256",
+                    "newfon-rulex-data-0.5.0.tar.gz",
+                    "newfon-rulex-data-0.5.0.tar.gz.sha256",
                 },
             )
             self.assertIn("--clobber", uploads[1])

@@ -601,7 +601,7 @@ func verifyAssetBindingAndLayout(env *assetEnv, entry *AssetLedgerEntry) (string
 		}
 		if env.configKeyPresent(kind.Binding.RuntimeKey) {
 			if raw, ok := lookupConfigValue(env.cfgDoc, kind.Binding.RuntimeKey); ok {
-				if val, ok := raw.(string); ok && strings.TrimSpace(val) != "" {
+				if val, ok := raw.(string); ok && !configedit.SeedValueReplaceable(val) {
 					if filepath.Clean(expandUserPath(val, env.m.Getenv)) != filepath.Clean(root) {
 						return "", []string{fmt.Sprintf("asset %s is valid but runtime config %q=%q points away from its binding root %s; the engine may not use the installed data", entry.ID, kind.Binding.RuntimeKey, val, root)}
 					}
@@ -621,7 +621,7 @@ func verifyAssetBindingAndLayout(env *assetEnv, entry *AssetLedgerEntry) (string
 			return "", nil
 		}
 		val, ok := raw.(string)
-		if !ok || strings.TrimSpace(val) == "" {
+		if !ok || configedit.SeedValueReplaceable(val) {
 			return "", nil
 		}
 		installedRoot := assetRootFromEntryPath(entry.Path, entry.InstallPath)

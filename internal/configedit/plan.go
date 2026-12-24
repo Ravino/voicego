@@ -933,9 +933,29 @@ func (p *planner) addSeedOutcome(o SeedOutcome) {
 	p.seedOutcomes = append(p.seedOutcomes, o)
 }
 
+// SeedValueReplaceable reports whether an existing runtime config value is
+// effectively unset: a blank string or a documented placeholder path. A
+// one-time seed may replace such a value; any other existing value is kept.
+func SeedValueReplaceable(v any) bool {
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "/path/to/") || strings.HasPrefix(lower, "path/to/") {
+		return true
+	}
+	return strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")
+}
+
 // applySeedKey creates the engine config from its template when absent and
-// inserts a runtime key only when the file is newly created or the key is
-// absent. Existing user values are never overwritten.
+// inserts a runtime key when the file is newly created, the key is absent, or
+// the existing value is blank/placeholder. Genuine existing user values are
+// never overwritten.
 func (p *planner) applySeedKey(name string, sel Selector, keySegs []string, st *fileState, md EngineMetadata, e Edit) error {
 	if !st.existed && !st.touched {
 		if md.TemplateErr != nil {
@@ -954,7 +974,7 @@ func (p *planner) applySeedKey(name string, sel Selector, keySegs []string, st *
 	if err != nil {
 		return err
 	}
-	if _, exists := mapGetPath(orig, keySegs); exists && st.existed {
+	if existing, exists := mapGetPath(orig, keySegs); exists && st.existed && !SeedValueReplaceable(existing) {
 		p.addSeedOutcome(SeedOutcome{Tag: e.SeedTag, Selector: sel.Raw, Value: e.Value, Skipped: true, Reason: "key_present"})
 		p.addSummary("keep existing %s", sel.Raw)
 		return nil

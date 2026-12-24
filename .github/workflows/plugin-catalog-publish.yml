@@ -3,8 +3,9 @@
 # Only workflow_dispatch on the canonical repository, default branch or a tag.
 # Secret-free chain: verify-lock -> build-native (Debian 11 builder matrix,
 # deterministic double build) -> build-data-and-catalog (pinned resolver data
-# recipes, host-requirements sidecars, unsigned schema-2 catalog, static smoke
-# CLI/daemon) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
+# inputs built inside the digest-pinned Debian 11 builder image with exact
+# package pins, host-requirements sidecars, unsigned schema-2 catalog, static
+# smoke CLI/daemon) -> smoke (digest-pinned Debian/Ubuntu/Mint/Arch containers with
 # --network none and no host audio/session). Any smoke failure blocks publish.
 # The protected `plugin-catalog` environment then runs sign-publish: it
 # reconstructs the staging tree from pinned inputs/artifacts, verifies hashes
@@ -14,8 +15,10 @@
 # digests and the frozen schema-1 fingerprint. Configure environment secret
 # VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables VOICEGO_PLUGIN_TRUST_KEY_ID /
 # VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch. Human ordering for a release:
-# merge 2.8.0, dispatch this workflow, wait for green sign-publish and verify
-# the served v2 catalog, then tag and publish voicego-v2.8.0.
+# publish the voicego 2.8.1 core release first (the refreshed catalog gates
+# newfon 0.5.0 and espeak-ng 1.0.0 on min_voicego 2.8.1; 2.8.0 hosts keep the
+# previously published catalog), then dispatch this workflow, wait for green
+# sign-publish and verify the served v2 catalog.
 name: plugin-catalog-publish
 
 on:
@@ -78,57 +81,78 @@ jobs:
 
           path = Path("contrib/build/smoke-images.lock")
           lock = json.loads(path.read_text(encoding="utf-8"))
-          if lock.get("schema_version") != 1:
-              raise SystemExit("smoke image lock schema_version must be 1")
-          if lock.get("contract") != "voicego-plugin-smoke-images-v1":
+          if lock.get("schema_version") != 2:
+              raise SystemExit("smoke image lock schema_version must be 2")
+          if lock.get("contract") != "voicego-plugin-smoke-images-v2":
               raise SystemExit("smoke image lock contract mismatch")
-          if lock.get("arch") != "amd64" or lock.get("os") != "linux":
-              raise SystemExit("smoke image lock arch/os must be amd64/linux")
+          if lock.get("os") != "linux":
+              raise SystemExit("smoke image lock os must be linux")
           if lock.get("source") != "contrib/build/smoke/Dockerfile.smoke":
               raise SystemExit("smoke image lock source mismatch")
-          images = lock.get("images")
-          if not isinstance(images, list) or len(images) != 10:
-              raise SystemExit("smoke image lock must list 10 images")
-          seen_ids = set()
-          rows = []
-          negatives = []
-          for item in images:
-              if not isinstance(item, dict):
-                  raise SystemExit("smoke image entry is not an object")
-              image_id = item.get("id")
-              image = item.get("image")
-              digest = item.get("digest")
-              glibc = item.get("glibc")
-              role = item.get("role")
-              if not all(isinstance(v, str) and v for v in (image_id, image, digest, glibc, role)):
-                  raise SystemExit(f"smoke image entry missing field: {item!r}")
-              if image_id in seen_ids:
-                  raise SystemExit(f"duplicate smoke image id: {image_id}")
-              seen_ids.add(image_id)
-              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                  raise SystemExit(f"unpinned smoke image digest: {image_id}")
-              if role not in ("positive", "negative"):
-                  raise SystemExit(f"invalid smoke image role: {image_id}")
-              if role == "negative":
-                  negatives.append(item)
-              rows.append({"id": image_id, "image": image, "digest": digest,
-                           "glibc": glibc, "role": role})
-          if len(negatives) != 1:
-              raise SystemExit("smoke image lock must have exactly one negative image")
-          neg = negatives[0]
-          if (neg.get("id") != "debian-10" or neg.get("glibc") != "2.28"
-                  or neg.get("expect") != "reject-unmet-glibc"):
-              raise SystemExit("negative smoke image must be debian-10 glibc 2.28")
-          expected_ids = {"debian-10", "debian-11", "debian-12", "debian-13",
+          arch_meta = {
+              "amd64": {
+                  "runner": "ubuntu-24.04",
+                  "ids": {"debian-10", "debian-11", "debian-12", "debian-13",
                           "ubuntu-20-04", "ubuntu-22-04", "ubuntu-24-04",
-                          "mint-21", "mint-22", "arch"}
-          if seen_ids != expected_ids:
-              raise SystemExit(f"smoke image ids mismatch: {sorted(seen_ids)}")
+                          "mint-21", "mint-22", "arch"},
+                  "count": 10,
+              },
+              "arm64": {
+                  "runner": "ubuntu-24.04-arm",
+                  "ids": {"debian-10", "debian-11", "debian-12", "debian-13",
+                          "ubuntu-20-04", "ubuntu-22-04", "ubuntu-24-04"},
+                  "count": 7,
+              },
+          }
+          arches = lock.get("arches")
+          if not isinstance(arches, dict) or set(arches) != set(arch_meta):
+              raise SystemExit(f"smoke image lock arches mismatch: {sorted(arches or {})}")
+          rows = []
+          for arch in ("amd64", "arm64"):
+              spec = arch_meta[arch]
+              entry = arches[arch]
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"smoke image lock arch entry is not an object: {arch}")
+              images = entry.get("images")
+              if not isinstance(images, list) or len(images) != spec["count"]:
+                  raise SystemExit(f"smoke image lock {arch} must list {spec['count']} images")
+              seen_ids = set()
+              negatives = []
+              for item in images:
+                  if not isinstance(item, dict):
+                      raise SystemExit(f"smoke image {arch} entry is not an object")
+                  image_id = item.get("id")
+                  image = item.get("image")
+                  digest = item.get("digest")
+                  glibc = item.get("glibc")
+                  role = item.get("role")
+                  if not all(isinstance(v, str) and v for v in (image_id, image, digest, glibc, role)):
+                      raise SystemExit(f"smoke image {arch} entry missing field: {item!r}")
+                  if image_id in seen_ids:
+                      raise SystemExit(f"duplicate smoke image id in {arch}: {image_id}")
+                  seen_ids.add(image_id)
+                  if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                      raise SystemExit(f"unpinned smoke image digest: {arch}/{image_id}")
+                  if role not in ("positive", "negative"):
+                      raise SystemExit(f"invalid smoke image role: {arch}/{image_id}")
+                  if role == "negative":
+                      negatives.append(item)
+                  rows.append({"id": image_id, "arch": arch, "runner": spec["runner"],
+                               "image": image, "digest": digest,
+                               "glibc": glibc, "role": role})
+              if len(negatives) != 1:
+                  raise SystemExit(f"smoke image lock {arch} must have exactly one negative image")
+              neg = negatives[0]
+              if (neg.get("id") != "debian-10" or neg.get("glibc") != "2.28"
+                      or neg.get("expect") != "reject-unmet-glibc"):
+                  raise SystemExit(f"negative smoke image in {arch} must be debian-10 glibc 2.28")
+              if seen_ids != spec["ids"]:
+                  raise SystemExit(f"smoke image ids mismatch in {arch}: {sorted(seen_ids)}")
           matrix = json.dumps({"include": rows}, separators=(",", ":"))
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a", encoding="utf-8") as fh:
               fh.write(f"matrix={matrix}\n")
-          print(f"smoke image lock valid: {len(rows)} images")
+          print(f"smoke image lock valid: {len(rows)} images across 2 arches")
           PY
 
       - name: Verify frozen schema-1 release fingerprints
@@ -281,14 +305,24 @@ jobs:
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
        github.ref_type == 'tag')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        engine: [rhvoice, espeak, piper, newfon]
+        include:
+          - {engine: rhvoice, arch: amd64, runner: ubuntu-24.04}
+          - {engine: espeak, arch: amd64, runner: ubuntu-24.04}
+          - {engine: espeak-ng, arch: amd64, runner: ubuntu-24.04}
+          - {engine: piper, arch: amd64, runner: ubuntu-24.04}
+          - {engine: newfon, arch: amd64, runner: ubuntu-24.04}
+          - {engine: rhvoice, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: espeak, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: espeak-ng, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: piper, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: newfon, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -308,48 +342,55 @@ jobs:
       - name: Prepare pinned native inputs
         env:
           ENGINE: ${{ matrix.engine }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          rm -rf "build/native-inputs/${ENGINE}"
-          mkdir -p "build/native-inputs/${ENGINE}"
+          rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
+          mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
           case "${ENGINE}" in
-            rhvoice|espeak)
+            rhvoice|espeak|espeak-ng)
               python3 -B scripts/resolve_plugin_inputs.py native \
                 --lock plugins/upstreams.lock.json \
                 --engine "${ENGINE}" \
-                --out "build/native-inputs/${ENGINE}" \
+                --out "build/native-inputs/${ENGINE}-${ARCH}" \
                 --cache-dir build/pins/cache
               ;;
             piper)
-              src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/x86_64-unknown-linux-gnu"
+              case "${ARCH}" in
+                amd64) go_arch="x86_64" ;;
+                arm64) go_arch="aarch64" ;;
+                *) echo "unsupported piper arch: ${ARCH}" >&2; exit 1 ;;
+              esac
+              src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/${go_arch}-unknown-linux-gnu"
               test -d "${src}"
-              cp -a "${src}/." "build/native-inputs/piper/"
+              cp -a "${src}/." "build/native-inputs/piper-${ARCH}/"
               for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
-                test -s "build/native-inputs/piper/${lib}"
+                test -s "build/native-inputs/piper-${ARCH}/${lib}"
               done
               ;;
             newfon)
               python3 -B contrib/build/smoke/prepare_native_inputs.py \
                 --engine newfon \
-                --out build/native-inputs/newfon
+                --out "build/native-inputs/newfon-${ARCH}"
               ;;
           esac
 
       - name: Build native bundle twice and compare determinism
         env:
           ENGINE: ${{ matrix.engine }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           for run in run1 run2; do
-            dir="build/native-runs/${ENGINE}/${run}"
+            dir="build/native-runs/${ENGINE}-${ARCH}/${run}"
             out="${dir}/${ENGINE}-bundle"
             rm -rf "${dir}"
             mkdir -p "${dir}"
             bash scripts/build_native_bundles_container.sh \
               --engine "${ENGINE}" \
-              --arch amd64 \
+              --arch "${ARCH}" \
               --distro debian11 \
-              --inputs "build/native-inputs/${ENGINE}" \
+              --inputs "build/native-inputs/${ENGINE}-${ARCH}" \
               --out "${out}" \
               --go-version 1.26.12 \
               --revision "${GITHUB_SHA}" \
@@ -359,20 +400,22 @@ jobs:
           done
           python3 -B contrib/build/smoke/compare_native_builds.py \
             --engine "${ENGINE}" \
-            --first "build/native-runs/${ENGINE}/run1" \
-            --second "build/native-runs/${ENGINE}/run2"
+            --arch "${ARCH}" \
+            --first "build/native-runs/${ENGINE}-${ARCH}/run1" \
+            --second "build/native-runs/${ENGINE}-${ARCH}/run2"
 
       - name: Collect first build artifacts
         env:
           ENGINE: ${{ matrix.engine }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          src="build/native-runs/${ENGINE}/run1"
-          dest="build/native-artifacts/native-${ENGINE}"
+          src="build/native-runs/${ENGINE}-${ARCH}/run1"
+          dest="build/native-artifacts/native-${ENGINE}-${ARCH}"
           rm -rf "${dest}"
           mkdir -p "${dest}"
           cp -a "${src}/${ENGINE}-bundle" "${dest}/${ENGINE}-bundle"
-          archive="$(find "${src}" -maxdepth 1 -name "${ENGINE}-*-linux-amd64.tar.gz" -type f | head -n1)"
+          archive="$(find "${src}" -maxdepth 1 -name "${ENGINE}-*-linux-${ARCH}.tar.gz" -type f | head -n1)"
           test -n "${archive}"
           test -f "${archive}.sha256"
           cp -a "${archive}" "${archive}.sha256" \
@@ -384,19 +427,20 @@ jobs:
       - name: Pack native build artifact
         env:
           ENGINE: ${{ matrix.engine }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           rm -rf build/native-artifact-tar
           mkdir -p build/native-artifact-tar
           bash contrib/build/smoke/artifact_handoff.sh pack \
-            build/native-artifacts "native-${ENGINE}" \
-            "build/native-artifact-tar/native-${ENGINE}.tar"
+            build/native-artifacts "native-${ENGINE}-${ARCH}" \
+            "build/native-artifact-tar/native-${ENGINE}-${ARCH}.tar"
 
       - name: Upload native build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.engine }}
-          path: build/native-artifact-tar/native-${{ matrix.engine }}.tar
+          name: native-${{ matrix.engine }}-${{ matrix.arch }}
+          path: build/native-artifact-tar/native-${{ matrix.engine }}-${{ matrix.arch }}.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -426,15 +470,18 @@ jobs:
         run: |
           set -euo pipefail
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 4
+          test "${count}" -eq 10
           rm -rf build/native-artifacts
           mkdir -p build/native-artifacts
-          for engine in espeak rhvoice piper newfon; do
-            archive="build/artifact-downloads/native/native-${engine}.tar"
-            test -f "${archive}"
-            bash contrib/build/smoke/artifact_handoff.sh unpack \
-              "${archive}" build/native-artifacts "native-${engine}"
-            test -d "build/native-artifacts/native-${engine}/${engine}-bundle"
+          for arch in amd64 arm64; do
+            for engine in espeak rhvoice piper newfon espeak-ng; do
+              name="native-${engine}-${arch}"
+              archive="build/artifact-downloads/native/${name}.tar"
+              test -f "${archive}"
+              bash contrib/build/smoke/artifact_handoff.sh unpack \
+                "${archive}" build/native-artifacts "${name}"
+              test -d "build/native-artifacts/${name}/${engine}-bundle"
+            done
           done
 
       - name: Validate pinned upstream lock
@@ -449,7 +496,7 @@ jobs:
           set -euo pipefail
           rm -rf build/data-inputs
           mkdir -p build/data-inputs
-          for engine in rhvoice espeak; do
+          for engine in rhvoice espeak espeak-ng newfon; do
             python3 -B scripts/resolve_plugin_inputs.py data \
               --lock plugins/upstreams.lock.json \
               --engine "${engine}" \
@@ -460,28 +507,19 @@ jobs:
           python3 -B contrib/build/smoke/write_selection_env.py \
             --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
             --metadata espeak=build/data-inputs/espeak.resolution.json \
+            --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
+            --metadata newfon=build/data-inputs/newfon.resolution.json \
             --out build/data-inputs/selection.env
 
-      - name: Build deterministic data assets
+      - name: Build deterministic data assets in the pinned builder image
         run: |
           set -euo pipefail
-          . build/data-inputs/selection.env
-          rm -rf build/data-assets
-          mkdir -p build/data-assets/rhvoice build/data-assets/espeak
-          python3 -B scripts/build_rhvoice_data_assets.py \
-            --input "${RHVOICE_DATA_INPUT}" \
-            --source-url "${RHVOICE_SOURCE_URL}" \
-            --source-revision "${RHVOICE_SOURCE_REVISION}" \
-            --out-dir build/data-assets/rhvoice \
-            --manifest-out build/data-assets/rhvoice/rhvoice-data-manifest.json
-          python3 -B scripts/build_espeak_data_asset.py \
-            --input "${ESPEAK_DATA_INPUT}" \
-            --source-url "${ESPEAK_SOURCE_URL}" \
-            --source-revision "${ESPEAK_SOURCE_REVISION}" \
-            --out-dir build/data-assets/espeak \
-            --manifest-out build/data-assets/espeak/espeak-data-manifest.json
-          test -s build/data-assets/rhvoice/rhvoice-data-manifest.json
-          test -s build/data-assets/espeak/espeak-data-manifest.json
+          bash contrib/build/smoke/build_data_assets_container.sh \
+            --inputs build/data-inputs \
+            --selection-env build/data-inputs/selection.env \
+            --out build/data-assets \
+            --force \
+            --jobs 4
 
       - name: Verify built data assets against manifests and lock pins
         run: |
@@ -520,6 +558,26 @@ jobs:
                   "pattern": re.compile(r"^espeak-data$"),
                   "output_re": re.compile(
                       r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+              "espeak-ng": {
+                  "recipe": "espeak-ng-data-build-v1",
+                  "manifest": "espeak-ng-data-manifest.json",
+                  "required": "espeak-ng-data",
+                  "pattern": re.compile(r"^espeak-ng-data$"),
+                  "output_re": re.compile(
+                      r"^espeak-ng-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+              "newfon": {
+                  "recipe": "newfon-rulex-data-build-v1",
+                  "manifest": "newfon-rulex-data-manifest.json",
+                  "required": "newfon-rulex-data",
+                  "pattern": re.compile(r"^newfon-rulex-data$"),
+                  "output_re": re.compile(
+                      r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
               },
@@ -624,6 +682,10 @@ jobs:
                       fail("rhvoice manifest contains no rhvoice-voice-* asset")
               if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
                   fail("espeak manifest must contain only espeak-data")
+              if engine == "espeak-ng" and set(engine_assets) != {"espeak-ng-data"}:
+                  fail("espeak-ng manifest must contain only espeak-ng-data")
+              if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
+                  fail("newfon manifest must contain only newfon-rulex-data")
               actual_names = set()
               for child in root.iterdir():
                   check_regular(child, f"{engine} data dir entry")
@@ -697,6 +759,10 @@ jobs:
                               )
                           if engine == "espeak" and artifact_id == "espeak-data":
                               output_like = True
+                          if engine == "espeak-ng" and artifact_id == "espeak-ng-data":
+                              output_like = True
+                          if engine == "newfon" and artifact_id == "newfon-rulex-data":
+                              output_like = True
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -704,6 +770,10 @@ jobs:
                           output_like_engines.append("rhvoice")
                       elif artifact_id == "espeak-data":
                           output_like_engines.append("espeak")
+                      elif artifact_id == "espeak-ng-data":
+                          output_like_engines.append("espeak-ng")
+                      elif artifact_id == "newfon-rulex-data":
+                          output_like_engines.append("newfon")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -768,6 +838,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool \
             pkg-config binutils gcc g++ make git python3 openssl patchelf locales \
             libespeak-ng-dev libespeak-dev librhvoice-dev \
             libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
@@ -797,7 +868,7 @@ jobs:
         run: |
           set -euo pipefail
           stage="build/plugin-catalog-build"
-          rm -rf "${stage}"
+          rm -rf "${stage}" build/prepared-native
           mkdir -p \
             "${stage}/bundles" \
             "${stage}/espeak" \
@@ -806,54 +877,89 @@ jobs:
             "${stage}/data-assets" \
             "${stage}/smoke-assets/piper" \
             "${stage}/catalog"
-          python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
-            --native-root build/native-artifacts \
-            --engines rhvoice,piper,newfon \
-            --out build/prepared-native
-          for engine in rhvoice piper newfon; do
-            cp -a "build/prepared-native/${engine}" "${stage}/bundles/${engine}"
-            cp -a "build/prepared-native/host-requirements/${engine}.host-requirements.json" \
-              "${stage}/host-requirements/${engine}.host-requirements.json"
+          for arch in amd64 arm64; do
+            mkdir -p \
+              "${stage}/bundles/${arch}" \
+              "${stage}/espeak/${arch}" \
+              "${stage}/host-requirements/${arch}" \
+              "${stage}/cli/${arch}"
+            python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
+              --native-root build/native-artifacts \
+              --engines rhvoice,piper,newfon,espeak-ng \
+              --arch "${arch}" \
+              --out "build/prepared-native/${arch}"
+            for engine in rhvoice piper newfon espeak-ng; do
+              cp -a "build/prepared-native/${arch}/${engine}" \
+                "${stage}/bundles/${arch}/${engine}"
+              cp -a "build/prepared-native/${arch}/host-requirements/${engine}.host-requirements.json" \
+                "${stage}/host-requirements/${arch}/${engine}.host-requirements.json"
+            done
+            cp -a "build/native-artifacts/native-espeak-${arch}/espeak.host-requirements.json" \
+              "${stage}/host-requirements/${arch}/espeak.host-requirements.json"
+            espeak_archive="$(find "build/native-artifacts/native-espeak-${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            cp -a "${espeak_archive}" "${espeak_archive}.sha256" "${stage}/espeak/${arch}/"
           done
-          cp -a build/native-artifacts/native-espeak/espeak.host-requirements.json \
-            "${stage}/host-requirements/espeak.host-requirements.json"
-          espeak_archive="$(find build/native-artifacts/native-espeak -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -type f | head -n1)"
-          test -n "${espeak_archive}"
-          cp -a "${espeak_archive}" "${espeak_archive}.sha256" "${stage}/espeak/"
           cp -a build/data-assets/. "${stage}/data-assets/"
-          install -m 0755 voicego "${stage}/cli/voicego"
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${stage}/cli/voicegod" ./cmd/voicegod
-          mkdir -p build/smoke-tools/bin
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/ssip-probe ./contrib/build/smoke/ssip_probe
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-asset-server ./contrib/build/smoke/asset_server
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-elfcheck ./contrib/build/smoke/elfcheck
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/smoke-tools/bin/smoke-runtime-check ./contrib/build/smoke/runtime_check
+          for arch in amd64 arm64; do
+            case "${arch}" in
+              amd64) goarch=amd64 ;;
+              arm64) goarch=arm64 ;;
+            esac
+            rm -f voicego
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 make voicego-cli \
+              PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
+              PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
+              CLI_VERSION="${GITHUB_SHA}"
+            install -m 0755 voicego "${stage}/cli/${arch}/voicego"
+            rm -f voicego
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "${stage}/cli/${arch}/voicegod" ./cmd/voicegod
+            mkdir -p "build/smoke-tools/${arch}/bin"
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/smoke-tools/${arch}/bin/ssip-probe" ./contrib/build/smoke/ssip_probe
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/smoke-tools/${arch}/bin/smoke-asset-server" ./contrib/build/smoke/asset_server
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/smoke-tools/${arch}/bin/smoke-elfcheck" ./contrib/build/smoke/elfcheck
+            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/smoke-tools/${arch}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
+          done
           python3 -B contrib/build/smoke/fetch_piper_models.py \
             --lock plugins/upstreams.lock.json \
             --out "${stage}/smoke-assets/piper"
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
+          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
-          python3 scripts/build_plugin_catalog.py \
-            --engines rhvoice,piper,newfon,espeak \
-            --bundle rhvoice="${stage}/bundles/rhvoice" \
-            --bundle piper="${stage}/bundles/piper" \
-            --bundle newfon="${stage}/bundles/newfon" \
-            --espeak-bundle "${stage}/espeak/$(basename "${espeak_archive}")" \
-            --data-manifest rhvoice="${rhvoice_manifest}" \
-            --data-manifest espeak="${espeak_manifest}" \
-            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
-            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
-            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
-            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
-            --arch amd64 \
-            --revision "${GITHUB_SHA}" \
-            --url-base "${CATALOG_URL_BASE}" \
-            --out-dir "${stage}/catalog" \
-            --work-dir build/catalog-work-unsigned \
-            --force \
+          test -s "${espeak_ng_manifest}"
+          test -s "${newfon_manifest}"
+          catalog_args=(
+            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --data-manifest "rhvoice=${rhvoice_manifest}"
+            --data-manifest "espeak=${espeak_manifest}"
+            --data-manifest "espeak-ng=${espeak_ng_manifest}"
+            --data-manifest "newfon=${newfon_manifest}"
+            --revision "${GITHUB_SHA}"
+            --url-base "${CATALOG_URL_BASE}"
+            --out-dir "${stage}/catalog"
+            --work-dir build/catalog-work-unsigned
+            --force
             --allow-unsigned
+          )
+          for arch in amd64 arm64; do
+            for engine in rhvoice piper newfon espeak-ng; do
+              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
+              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
+            done
+            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
+            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
+          done
+          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           test -f "${stage}/catalog/plugin-index-v2.json"
           if [ -e "${stage}/catalog/plugin-index-v2.json.sig" ]; then
             echo "unsigned catalog unexpectedly contains a signature" >&2
@@ -865,6 +971,7 @@ jobs:
           fi
           python3 -B contrib/build/smoke/verify_stage.py \
             --stage "${stage}" \
+            --arch amd64,arm64 \
             --lock plugins/upstreams.lock.json
 
       - name: Build ephemeral signed smoke catalog
@@ -883,33 +990,41 @@ jobs:
           chmod 600 "${key}"
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_archive="$(find build/native-artifacts/native-espeak -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -type f | head -n1)"
+          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
+          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
-          test -n "${espeak_archive}"
-          python3 scripts/build_plugin_catalog.py \
-            --engines rhvoice,piper,newfon,espeak \
-            --bundle rhvoice="${stage}/bundles/rhvoice" \
-            --bundle piper="${stage}/bundles/piper" \
-            --bundle newfon="${stage}/bundles/newfon" \
-            --espeak-bundle "${stage}/espeak/$(basename "${espeak_archive}")" \
-            --data-manifest rhvoice="${rhvoice_manifest}" \
-            --data-manifest espeak="${espeak_manifest}" \
-            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
-            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
-            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
-            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
-            --arch amd64 \
-            --revision "${GITHUB_SHA}" \
-            --url-base http://127.0.0.1:18080/ \
-            --out-dir build/catalog-smoke-signed \
-            --work-dir build/catalog-work-smoke \
-            --force \
-            --signing-key "${key}" \
+          test -s "${espeak_ng_manifest}"
+          test -s "${newfon_manifest}"
+          catalog_args=(
+            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --data-manifest "rhvoice=${rhvoice_manifest}"
+            --data-manifest "espeak=${espeak_manifest}"
+            --data-manifest "espeak-ng=${espeak_ng_manifest}"
+            --data-manifest "newfon=${newfon_manifest}"
+            --revision "${GITHUB_SHA}"
+            --url-base http://127.0.0.1:18080/
+            --out-dir build/catalog-smoke-signed
+            --work-dir build/catalog-work-smoke
+            --force
+            --signing-key "${key}"
             --key-id smoke-ephemeral
+          )
+          for arch in amd64 arm64; do
+            for engine in rhvoice piper newfon espeak-ng; do
+              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
+              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
+            done
+            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
+            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
+          done
+          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           python3 -B contrib/build/smoke/rewrite_smoke_catalog.py \
             --signed-dir build/catalog-smoke-signed \
             --stage "${stage}" \
+            --arches amd64,arm64 \
             --out "${stage}/smoke-catalog" \
             --key "${key}" \
             --key-id smoke-ephemeral \
@@ -953,13 +1068,13 @@ jobs:
           if-no-files-found: error
 
   smoke:
-    name: smoke / ${{ matrix.id }}
+    name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
     needs: [verify-lock, build-data-and-catalog]
     if: >-
       github.repository == 'Ravino/voicego' &&
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
        github.ref_type == 'tag')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -982,6 +1097,8 @@ jobs:
           path: build/artifact-downloads/plugin-smoke-tools
 
       - name: Extract catalog staging and smoke tools
+        env:
+          SMOKE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           rm -rf build/plugin-catalog-build build/smoke-tools
@@ -992,10 +1109,10 @@ jobs:
           bash contrib/build/smoke/artifact_handoff.sh unpack \
             build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \
             build smoke-tools
-          test -x build/plugin-catalog-build/cli/voicego
-          test -x build/plugin-catalog-build/cli/voicegod
+          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicego"
+          test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicegod"
           for tool in ssip-probe smoke-asset-server smoke-elfcheck smoke-runtime-check; do
-            test -x "build/smoke-tools/bin/${tool}"
+            test -x "build/smoke-tools/${SMOKE_ARCH}/bin/${tool}"
           done
 
       - name: Build smoke image from pinned base
@@ -1015,6 +1132,7 @@ jobs:
       - name: Run isolated smoke container
         env:
           SMOKE_ID: ${{ matrix.id }}
+          SMOKE_ARCH: ${{ matrix.arch }}
           SMOKE_ROLE: ${{ matrix.role }}
           SMOKE_GLIBC: ${{ matrix.glibc }}
         run: |
@@ -1036,12 +1154,13 @@ jobs:
             -e HOME=/tmp/vg-smoke \
             -e XDG_RUNTIME_DIR=/tmp/vg-smoke/run \
             -v "${PWD}/build/plugin-catalog-build:/smoke/stage:ro" \
-            -v "${PWD}/build/smoke-tools/bin:/smoke/bin:ro" \
+            -v "${PWD}/build/smoke-tools/${SMOKE_ARCH}/bin:/smoke/bin:ro" \
             -v "${PWD}/scripts/smoke_plugin_bundle.sh:/smoke/scripts/smoke_plugin_bundle.sh:ro" \
             -v "${PWD}/scripts/smoke_install_2_8.sh:/smoke/scripts/smoke_install_2_8.sh:ro" \
             "voicego-smoke-${SMOKE_ID}:ci" \
             bash /smoke/scripts/smoke_install_2_8.sh \
               --stage /smoke/stage \
+              --arch "${SMOKE_ARCH}" \
               --bin /smoke/bin \
               --scripts /smoke/scripts \
               --image-id "${SMOKE_ID}" \
@@ -1086,16 +1205,19 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 4
-          for engine in espeak rhvoice piper newfon; do
-            archive="build/artifact-downloads/native/native-${engine}.tar"
-            test -f "${archive}"
-            bash contrib/build/smoke/artifact_handoff.sh unpack \
-              "${archive}" build/native-artifacts "native-${engine}"
-            test -d "build/native-artifacts/native-${engine}/${engine}-bundle"
+          test "${count}" -eq 10
+          for arch in amd64 arm64; do
+            for engine in espeak rhvoice piper newfon espeak-ng; do
+              name="native-${engine}-${arch}"
+              archive="build/artifact-downloads/native/${name}.tar"
+              test -f "${archive}"
+              bash contrib/build/smoke/artifact_handoff.sh unpack \
+                "${archive}" build/native-artifacts "${name}"
+              test -d "build/native-artifacts/${name}/${engine}-bundle"
+            done
+            test -x "build/plugin-catalog-build/cli/${arch}/voicego"
+            test -x "build/plugin-catalog-build/cli/${arch}/voicegod"
           done
-          test -x build/plugin-catalog-build/cli/voicego
-          test -x build/plugin-catalog-build/cli/voicegod
 
       - name: Validate pinned upstream lock
         run: |
@@ -1109,7 +1231,7 @@ jobs:
           set -euo pipefail
           rm -rf build/data-inputs
           mkdir -p build/data-inputs
-          for engine in rhvoice espeak; do
+          for engine in rhvoice espeak espeak-ng newfon; do
             python3 -B scripts/resolve_plugin_inputs.py data \
               --lock plugins/upstreams.lock.json \
               --engine "${engine}" \
@@ -1120,28 +1242,19 @@ jobs:
           python3 -B contrib/build/smoke/write_selection_env.py \
             --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
             --metadata espeak=build/data-inputs/espeak.resolution.json \
+            --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
+            --metadata newfon=build/data-inputs/newfon.resolution.json \
             --out build/data-inputs/selection.env
 
-      - name: Build deterministic data assets for reproduction
+      - name: Build deterministic data assets for reproduction in the pinned builder image
         run: |
           set -euo pipefail
-          . build/data-inputs/selection.env
-          rm -rf build/data-assets
-          mkdir -p build/data-assets/rhvoice build/data-assets/espeak
-          python3 -B scripts/build_rhvoice_data_assets.py \
-            --input "${RHVOICE_DATA_INPUT}" \
-            --source-url "${RHVOICE_SOURCE_URL}" \
-            --source-revision "${RHVOICE_SOURCE_REVISION}" \
-            --out-dir build/data-assets/rhvoice \
-            --manifest-out build/data-assets/rhvoice/rhvoice-data-manifest.json
-          python3 -B scripts/build_espeak_data_asset.py \
-            --input "${ESPEAK_DATA_INPUT}" \
-            --source-url "${ESPEAK_SOURCE_URL}" \
-            --source-revision "${ESPEAK_SOURCE_REVISION}" \
-            --out-dir build/data-assets/espeak \
-            --manifest-out build/data-assets/espeak/espeak-data-manifest.json
-          test -s build/data-assets/rhvoice/rhvoice-data-manifest.json
-          test -s build/data-assets/espeak/espeak-data-manifest.json
+          bash contrib/build/smoke/build_data_assets_container.sh \
+            --inputs build/data-inputs \
+            --selection-env build/data-inputs/selection.env \
+            --out build/data-assets \
+            --force \
+            --jobs 4
 
       - name: Verify staged and reproduced data assets match
         run: |
@@ -1183,6 +1296,26 @@ jobs:
                   "pattern": re.compile(r"^espeak-data$"),
                   "output_re": re.compile(
                       r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+              "espeak-ng": {
+                  "recipe": "espeak-ng-data-build-v1",
+                  "manifest": "espeak-ng-data-manifest.json",
+                  "required": "espeak-ng-data",
+                  "pattern": re.compile(r"^espeak-ng-data$"),
+                  "output_re": re.compile(
+                      r"^espeak-ng-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+              },
+              "newfon": {
+                  "recipe": "newfon-rulex-data-build-v1",
+                  "manifest": "newfon-rulex-data-manifest.json",
+                  "required": "newfon-rulex-data",
+                  "pattern": re.compile(r"^newfon-rulex-data$"),
+                  "output_re": re.compile(
+                      r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
               },
@@ -1295,6 +1428,10 @@ jobs:
                           fail(f"{label} rhvoice manifest contains no rhvoice-voice-* asset")
                   if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
                       fail(f"{label} espeak manifest must contain only espeak-data")
+                  if engine == "espeak-ng" and set(engine_assets) != {"espeak-ng-data"}:
+                      fail(f"{label} espeak-ng manifest must contain only espeak-ng-data")
+                  if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
+                      fail(f"{label} newfon manifest must contain only newfon-rulex-data")
                   actual_names = set()
                   for child in root.iterdir():
                       check_regular(child, f"{label} {engine} data dir entry")
@@ -1388,6 +1525,10 @@ jobs:
                               )
                           if engine == "espeak" and artifact_id == "espeak-data":
                               output_like = True
+                          if engine == "espeak-ng" and artifact_id == "espeak-ng-data":
+                              output_like = True
+                          if engine == "newfon" and artifact_id == "newfon-rulex-data":
+                              output_like = True
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -1395,6 +1536,10 @@ jobs:
                           output_like_engines.append("rhvoice")
                       elif artifact_id == "espeak-data":
                           output_like_engines.append("espeak")
+                      elif artifact_id == "espeak-ng-data":
+                          output_like_engines.append("espeak-ng")
+                      elif artifact_id == "newfon-rulex-data":
+                          output_like_engines.append("newfon")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -1455,21 +1600,25 @@ jobs:
           set -euo pipefail
           stage="build/plugin-catalog-build"
           rm -rf build/reconstructed-native
-          python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
-            --native-root build/native-artifacts \
-            --engines rhvoice,piper,newfon \
-            --out build/reconstructed-native
-          for engine in rhvoice piper newfon; do
-            diff -rq --no-dereference \
-              "build/reconstructed-native/${engine}" \
-              "${stage}/bundles/${engine}"
-            cmp "build/reconstructed-native/host-requirements/${engine}.host-requirements.json" \
-              "${stage}/host-requirements/${engine}.host-requirements.json"
+          for arch in amd64 arm64; do
+            python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
+              --native-root build/native-artifacts \
+              --engines rhvoice,piper,newfon,espeak-ng \
+              --arch "${arch}" \
+              --out "build/reconstructed-native/${arch}"
+            for engine in rhvoice piper newfon espeak-ng; do
+              diff -rq --no-dereference \
+                "build/reconstructed-native/${arch}/${engine}" \
+                "${stage}/bundles/${arch}/${engine}"
+              cmp "build/reconstructed-native/${arch}/host-requirements/${engine}.host-requirements.json" \
+                "${stage}/host-requirements/${arch}/${engine}.host-requirements.json"
+            done
+            cmp "build/native-artifacts/native-espeak-${arch}/espeak.host-requirements.json" \
+              "${stage}/host-requirements/${arch}/espeak.host-requirements.json"
           done
-          cmp build/native-artifacts/native-espeak/espeak.host-requirements.json \
-            "${stage}/host-requirements/espeak.host-requirements.json"
           python3 -B contrib/build/smoke/verify_stage.py \
             --stage "${stage}" \
+            --arch amd64,arm64 \
             --native-root build/native-artifacts \
             --lock plugins/upstreams.lock.json
 
@@ -1480,34 +1629,38 @@ jobs:
           out_dir="build/catalog-repro-unsigned"
           rm -rf "${out_dir}"
           mkdir -p "${out_dir}"
-          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
-          if [ -z "${espeak_archive}" ]; then
-            echo "missing staged espeak archive" >&2
-            exit 1
-          fi
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
+          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
-          python3 scripts/build_plugin_catalog.py \
-            --engines rhvoice,piper,newfon,espeak \
-            --bundle rhvoice="${stage}/bundles/rhvoice" \
-            --bundle piper="${stage}/bundles/piper" \
-            --bundle newfon="${stage}/bundles/newfon" \
-            --espeak-bundle "${espeak_archive}" \
-            --data-manifest rhvoice="${rhvoice_manifest}" \
-            --data-manifest espeak="${espeak_manifest}" \
-            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
-            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
-            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
-            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
-            --arch amd64 \
-            --revision "${GITHUB_SHA}" \
-            --url-base "${CATALOG_URL_BASE}" \
-            --out-dir "${out_dir}" \
-            --work-dir build/catalog-work-repro-unsigned \
-            --force \
+          test -s "${espeak_ng_manifest}"
+          test -s "${newfon_manifest}"
+          catalog_args=(
+            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --data-manifest "rhvoice=${rhvoice_manifest}"
+            --data-manifest "espeak=${espeak_manifest}"
+            --data-manifest "espeak-ng=${espeak_ng_manifest}"
+            --data-manifest "newfon=${newfon_manifest}"
+            --revision "${GITHUB_SHA}"
+            --url-base "${CATALOG_URL_BASE}"
+            --out-dir "${out_dir}"
+            --work-dir build/catalog-work-repro-unsigned
+            --force
             --allow-unsigned
+          )
+          for arch in amd64 arm64; do
+            for engine in rhvoice piper newfon espeak-ng; do
+              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
+              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
+            done
+            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
+            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
+          done
+          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           test -f "${out_dir}/plugin-index-v2.json"
           if [ -e "${out_dir}/plugin-index-v2.json.sig" ]; then
             echo "reproduced unsigned catalog unexpectedly contains a signature" >&2
@@ -1520,6 +1673,7 @@ jobs:
           diff -rq --no-dereference "${stage}/catalog" "${out_dir}"
           python3 -B contrib/build/smoke/verify_stage.py \
             --stage "${stage}" \
+            --arch amd64,arm64 \
             --catalog-dir "${out_dir}" \
             --native-root build/native-artifacts \
             --lock plugins/upstreams.lock.json
@@ -1559,35 +1713,39 @@ jobs:
           out_dir="build/catalog-signed"
           rm -rf "${out_dir}"
           mkdir -p "${out_dir}"
-          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
-          if [ -z "${espeak_archive}" ]; then
-            echo "missing staged espeak archive" >&2
-            exit 1
-          fi
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
+          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
-          python3 scripts/build_plugin_catalog.py \
-            --engines rhvoice,piper,newfon,espeak \
-            --bundle rhvoice="${stage}/bundles/rhvoice" \
-            --bundle piper="${stage}/bundles/piper" \
-            --bundle newfon="${stage}/bundles/newfon" \
-            --espeak-bundle "${espeak_archive}" \
-            --data-manifest rhvoice="${rhvoice_manifest}" \
-            --data-manifest espeak="${espeak_manifest}" \
-            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
-            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
-            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
-            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
-            --arch amd64 \
-            --revision "${GITHUB_SHA}" \
-            --url-base "${CATALOG_URL_BASE}" \
-            --signing-key "${key_path}" \
-            --key-id "${CATALOG_KEY_ID}" \
-            --out-dir "${out_dir}" \
-            --work-dir build/catalog-work-signed \
+          test -s "${espeak_ng_manifest}"
+          test -s "${newfon_manifest}"
+          catalog_args=(
+            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --data-manifest "rhvoice=${rhvoice_manifest}"
+            --data-manifest "espeak=${espeak_manifest}"
+            --data-manifest "espeak-ng=${espeak_ng_manifest}"
+            --data-manifest "newfon=${newfon_manifest}"
+            --revision "${GITHUB_SHA}"
+            --url-base "${CATALOG_URL_BASE}"
+            --signing-key "${key_path}"
+            --key-id "${CATALOG_KEY_ID}"
+            --out-dir "${out_dir}"
+            --work-dir build/catalog-work-signed
             --force
+          )
+          for arch in amd64 arm64; do
+            for engine in rhvoice piper newfon espeak-ng; do
+              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
+              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
+            done
+            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
+            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
+          done
+          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           # Shred/remove the key immediately after signing; the trap remains
           # as the failure-path safety net.
           cleanup
@@ -1598,7 +1756,13 @@ jobs:
           set -euo pipefail
           stage="build/plugin-catalog-build"
           signed="build/catalog-signed"
-          cli="${stage}/cli/voicego"
+          host_arch="$(uname -m)"
+          case "${host_arch}" in
+            x86_64) cli_arch=amd64 ;;
+            aarch64|arm64) cli_arch=arm64 ;;
+            *) echo "unsupported host architecture: ${host_arch}" >&2; exit 1 ;;
+          esac
+          cli="${stage}/cli/${cli_arch}/voicego"
           test -x "${cli}"
           test -f "${signed}/plugin-index-v2.json"
           test -f "${signed}/plugin-index-v2.json.sig"
@@ -1621,7 +1785,7 @@ jobs:
           unsigned = Path("build/catalog-repro-unsigned")
           index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
           engine_asset_re = re.compile(
-              r"^(?:rhvoice|piper|newfon|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-amd64\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
 
           def fail(message: str) -> None:
@@ -1708,6 +1872,8 @@ jobs:
           for engine, name in (
               ("rhvoice", "rhvoice-data-manifest.json"),
               ("espeak", "espeak-data-manifest.json"),
+              ("espeak-ng", "espeak-ng-data-manifest.json"),
+              ("newfon", "newfon-rulex-data-manifest.json"),
           ):
               manifest = stage / "data-assets" / engine / name
               check_regular(manifest, f"{engine} data manifest")
@@ -1732,7 +1898,7 @@ jobs:
             --index "${signed}/plugin-index-v2.json" \
             --trust-key build/trust-key.json \
             --json > build/catalog-search.json
-          for engine in rhvoice piper newfon espeak; do
+          for engine in rhvoice piper newfon espeak espeak-ng; do
             "${cli}" plugin info "${engine}" \
               --index "${signed}/plugin-index-v2.json" \
               --trust-key build/trust-key.json >/dev/null
@@ -1814,6 +1980,7 @@ jobs:
           set -euo pipefail
           python3 -B contrib/build/smoke/verify_stage.py \
             --stage build/plugin-catalog-build \
+            --arch amd64,arm64 \
             --catalog-dir build/catalog-signed \
             --native-root build/native-artifacts \
             --lock plugins/upstreams.lock.json \
@@ -1852,7 +2019,7 @@ jobs:
           MUTABLE = {"plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"}
           V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
           ENGINE_ASSET_RE = re.compile(
-              r"^(?:rhvoice|piper|newfon|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-amd64\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
           TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
           EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
@@ -1926,6 +2093,8 @@ jobs:
           for engine, name, recipe in (
               ("rhvoice", "rhvoice-data-manifest.json", "rhvoice-data-build-v1"),
               ("espeak", "espeak-data-manifest.json", "espeak-classic-data-build-v1"),
+              ("espeak-ng", "espeak-ng-data-manifest.json", "espeak-ng-data-build-v1"),
+              ("newfon", "newfon-rulex-data-manifest.json", "newfon-rulex-data-build-v1"),
           ):
               manifest = STAGE / "data-assets" / engine / name
               check_regular(manifest, f"{engine} data manifest")
@@ -1957,8 +2126,12 @@ jobs:
                           asset_id,
                       ):
                           fail(f"rhvoice data manifest has invalid asset id {asset_id!r}")
-                  elif asset_id != "espeak-data":
+                  elif engine == "espeak" and asset_id != "espeak-data":
                       fail(f"espeak data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "espeak-ng" and asset_id != "espeak-ng-data":
+                      fail(f"espeak-ng data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "newfon" and asset_id != "newfon-rulex-data":
+                      fail(f"newfon data manifest has invalid asset id {asset_id!r}")
                   if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
                       fail(f"{engine} data manifest has invalid asset version for {asset_id}")
                   if archive != f"{asset_id}-{version}.tar.gz":
@@ -1978,8 +2151,12 @@ jobs:
                       fail("rhvoice data manifest is missing rhvoice-lang-ru")
                   if not any(aid.startswith("rhvoice-voice-") for aid in engine_ids):
                       fail("rhvoice data manifest has no rhvoice-voice-* asset")
-              elif engine_ids != {"espeak-data"}:
+              elif engine == "espeak" and engine_ids != {"espeak-data"}:
                   fail("espeak data manifest must contain only espeak-data")
+              elif engine == "espeak-ng" and engine_ids != {"espeak-ng-data"}:
+                  fail("espeak-ng data manifest must contain only espeak-ng-data")
+              elif engine == "newfon" and engine_ids != {"newfon-rulex-data"}:
+                  fail("newfon data manifest must contain only newfon-rulex-data")
 
           local_info: dict[str, dict] = {}
           for name, path in files.items():
@@ -2222,37 +2399,41 @@ jobs:
           export VOICEGO_CATALOG_PUBLIC_KEY="${derived}"
           stage="build/plugin-catalog-build"
           signed="build/catalog-signed"
-          espeak_archive="$(find "${stage}/espeak" -maxdepth 1 -name 'espeak-*-linux-amd64.tar.gz' -print -quit)"
-          if [ -z "${espeak_archive}" ]; then
-            echo "missing staged espeak archive" >&2
-            exit 1
-          fi
           rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
+          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
+          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
-          python3 scripts/build_plugin_catalog.py \
-            --engines rhvoice,piper,newfon,espeak \
-            --bundle rhvoice="${stage}/bundles/rhvoice" \
-            --bundle piper="${stage}/bundles/piper" \
-            --bundle newfon="${stage}/bundles/newfon" \
-            --espeak-bundle "${espeak_archive}" \
-            --data-manifest rhvoice="${rhvoice_manifest}" \
-            --data-manifest espeak="${espeak_manifest}" \
-            --host-requirements rhvoice="${stage}/host-requirements/rhvoice.host-requirements.json" \
-            --host-requirements piper="${stage}/host-requirements/piper.host-requirements.json" \
-            --host-requirements newfon="${stage}/host-requirements/newfon.host-requirements.json" \
-            --host-requirements espeak="${stage}/host-requirements/espeak.host-requirements.json" \
-            --arch amd64 \
-            --revision "${GITHUB_SHA}" \
-            --url-base "${CATALOG_URL_BASE}" \
-            --signing-key "${key_path}" \
-            --key-id "${CATALOG_KEY_ID}" \
-            --out-dir "${signed}" \
-            --work-dir build/catalog-work-publish \
-            --force \
-            --release-repo "${CATALOG_RELEASE_REPO}" \
+          test -s "${espeak_ng_manifest}"
+          test -s "${newfon_manifest}"
+          catalog_args=(
+            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --data-manifest "rhvoice=${rhvoice_manifest}"
+            --data-manifest "espeak=${espeak_manifest}"
+            --data-manifest "espeak-ng=${espeak_ng_manifest}"
+            --data-manifest "newfon=${newfon_manifest}"
+            --revision "${GITHUB_SHA}"
+            --url-base "${CATALOG_URL_BASE}"
+            --signing-key "${key_path}"
+            --key-id "${CATALOG_KEY_ID}"
+            --out-dir "${signed}"
+            --work-dir build/catalog-work-publish
+            --force
+            --release-repo "${CATALOG_RELEASE_REPO}"
             --publish
+          )
+          for arch in amd64 arm64; do
+            for engine in rhvoice piper newfon espeak-ng; do
+              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
+              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
+            done
+            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
+            test -n "${espeak_archive}"
+            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
+            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
+          done
+          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           cleanup
           trap - EXIT INT TERM HUP
           python3 -B - <<'PY'

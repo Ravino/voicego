@@ -275,7 +275,7 @@ func (env *assetEnv) bindingConfigConflict(k ManifestAssetKind) error {
 			return nil
 		}
 		raw, ok := v.(string)
-		if !ok || strings.TrimSpace(raw) == "" {
+		if !ok || configedit.SeedValueReplaceable(raw) {
 			return nil
 		}
 		root, _, err := env.assetRoot(k)
@@ -296,6 +296,59 @@ func (env *assetEnv) configKeyPresent(key string) bool {
 	}
 	_, ok := lookupConfigValue(env.cfgDoc, key)
 	return ok
+}
+
+// configKeyBlocksSeed reports whether an existing config value is meaningful
+// enough that a one-time seed must not replace it. Absent, blank, and
+// placeholder values are seedable.
+func (env *assetEnv) configKeyBlocksSeed(key string) bool {
+	if !env.configKeyPresent(key) {
+		return false
+	}
+	raw, ok := lookupConfigValue(env.cfgDoc, key)
+	if !ok {
+		return false
+	}
+	return !configedit.SeedValueReplaceable(raw)
+}
+
+// bindingSeedCanReplace reports whether a blank or placeholder value for a
+// catalog-bound runtime key may be replaced by the binding-root seed. Data and
+// voice-data keys treat empty and placeholder values as unset, so a catalog
+// root fills them. model_dir keys can use empty as an engine auto-detection
+// sentinel (for example piper's models_path=""), so they are seeded only when
+// the key is absent; an existing value is never replaced.
+func bindingSeedCanReplace(req Requirement) bool {
+	switch req.Kind {
+	case "data", "data_dir", "voice_data":
+		return true
+	default:
+		return false
+	}
+}
+
+// bindingSeedBlocksKey reports whether an existing value for a catalog-bound
+// runtime key must keep its value instead of receiving the binding-root seed.
+func (env *assetEnv) bindingSeedBlocksKey(req Requirement, key string) bool {
+	if !env.configKeyPresent(key) {
+		return false
+	}
+	raw, ok := lookupConfigValue(env.cfgDoc, key)
+	if !ok {
+		return false
+	}
+	if !configedit.SeedValueReplaceable(raw) {
+		return true
+	}
+	return !bindingSeedCanReplace(req)
+}
+
+// unresolvedUserPath reports whether expandUserPath left a leading tilde in a
+// path because HOME was unavailable. Such a value must never be persisted as a
+// runtime config seed: consumers do not expand it.
+func unresolvedUserPath(p string) bool {
+	p = strings.TrimSpace(p)
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
 }
 
 // resolveInstallOptions merges schema defaults with explicit CLI selections,
@@ -690,7 +743,7 @@ func (env *assetEnv) evaluateSeeds(desc CatalogAssetDescriptor, k ManifestAssetK
 		} else {
 			ev.value = val
 			ev.view.Value = val
-			if env.configKeyPresent(rule.RuntimeKey) {
+			if env.configKeyBlocksSeed(rule.RuntimeKey) {
 				ev.skipped = true
 				ev.reason = "key_present"
 				ev.view.Reason = "key_present"
@@ -708,12 +761,16 @@ func (env *assetEnv) evaluateSeeds(desc CatalogAssetDescriptor, k ManifestAssetK
 					view:  AssetSeedView{RuntimeKey: k.Binding.RuntimeKey, Value: root},
 					value: root,
 				}
-				if env.configKeyPresent(k.Binding.RuntimeKey) {
+				switch {
+				case unresolvedUserPath(root):
+					ev.skipped = true
+					ev.reason = "path_unresolved"
+					ev.view.Reason = "path_unresolved"
+				case env.bindingSeedBlocksKey(req, k.Binding.RuntimeKey):
 					ev.skipped = true
 					ev.reason = "key_present"
 					ev.view.Reason = "key_present"
 				}
-				_ = req
 				out = append(out, ev)
 			}
 		}

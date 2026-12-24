@@ -13,11 +13,19 @@ legacy_rate_algorithm = true
 decimal_point = true
 decimal_comma = true
 # Rulex pronunciation lookup is disabled by default so this example works
-# as-is without a database. To enable it, set use_rulex = true and replace
-# rulex_dictionary with the real database path (for example the bundled
-# rulex.db installed by install-linux.sh).
+# as-is without a database. To enable it, set use_rulex = true and configure
+# a data source:
+#   - data_path: directory of the catalog-managed Rulex data asset; the engine
+#     reads <data_path>/rulex/rulex.db and looks for the locale under
+#     <data_path>/rulex/locale/. Catalog installs seed this setting when the
+#     key is absent.
+#   - rulex_dictionary: absolute path to a rulex.db for manual installs, e.g.
+#     # rulex_dictionary = "/opt/newfon/rulex.db"
+# Both keys are intentionally absent so the catalog binding can seed data_path.
+# When both are set, a non-empty rulex_dictionary takes precedence. Leave
+# rulex_dictionary unset when the catalog data asset is bound, because an
+# explicit path outside the catalog conflicts with the binding check.
 use_rulex = false
-rulex_dictionary = "/PATH/TO/rulex.db"
 
 # These optional tables override the supplied Newfon defaults or add rules.
 [characters]

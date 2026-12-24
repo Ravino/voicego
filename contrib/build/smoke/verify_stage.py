@@ -18,7 +18,80 @@ DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-ENGINES = ("rhvoice", "espeak", "piper", "newfon")
+SUPPORTED_ARCHES = ("amd64", "arm64")
+ENGINES = ("rhvoice", "espeak", "piper", "newfon", "espeak-ng")
+NATIVE_ENGINES = ("rhvoice", "piper", "newfon", "espeak-ng")
+ELF_MACHINE = {"amd64": 62, "arm64": 183}
+
+
+
+def normalize_arch(value: str) -> str:
+    arch = value.strip()
+    if arch == "aarch64":
+        arch = "arm64"
+    if arch not in SUPPORTED_ARCHES:
+        fail(f"unsupported arch {value!r} (want amd64 or arm64)")
+    return arch
+
+
+def parse_arches(values: list[str] | None) -> list[str]:
+    if not values:
+        return ["amd64"]
+    arches: list[str] = []
+    for value in values:
+        for part in value.split(","):
+            if not part.strip():
+                continue
+            arch = normalize_arch(part)
+            if arch not in arches:
+                arches.append(arch)
+    if not arches:
+        fail("no architectures requested")
+    return arches
+
+
+def section_path(stage: Path, section: str, arch: str, arches: list[str]) -> Path:
+    per_arch = stage / section / arch
+    if per_arch.exists() or len(arches) > 1:
+        return per_arch
+    return stage / section
+
+
+def staged_bundle(stage: Path, engine: str, arch: str, arches: list[str]) -> Path:
+    return section_path(stage, "bundles", arch, arches) / engine
+
+
+def staged_sidecar(stage: Path, engine: str, arch: str, arches: list[str]) -> Path:
+    return section_path(stage, "host-requirements", arch, arches) / f"{engine}.host-requirements.json"
+
+
+def staged_espeak_archive(stage: Path, arch: str, arches: list[str]) -> Path:
+    espeak_dir = section_path(stage, "espeak", arch, arches)
+    archives = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
+    if len(archives) != 1:
+        fail(f"expected one espeak {arch} archive in {espeak_dir}, got {len(archives)}")
+    return archives[0]
+
+
+def native_artifact_dir(native_root: Path, engine: str, arch: str) -> Path:
+    preferred = native_root / f"native-{engine}-{arch}"
+    if preferred.exists():
+        return preferred
+    legacy = native_root / f"native-{engine}"
+    if arch == "amd64" and legacy.exists():
+        return legacy
+    return preferred
+
+
+def elf_machine(path: Path, label: str) -> int:
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(20)
+    except OSError as exc:
+        fail(f"cannot read {label}: {exc}")
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[5] != 1:
+        fail(f"{label} is not a little-endian ELF binary")
+    return int.from_bytes(header[18:20], "little")
 
 
 def fail(message: str) -> None:
@@ -132,10 +205,10 @@ def validate_manifest_files(
     return out
 
 
-def verify_sidecar(path: Path, engine: str) -> dict[str, Any]:
+def verify_sidecar(path: Path, engine: str, arch: str = "amd64") -> dict[str, Any]:
     doc = read_json(path, f"{engine} host-requirements sidecar")
-    if doc.get("os") != "linux" or doc.get("arch") != "amd64":
-        fail(f"{engine} host-requirements must target linux amd64")
+    if doc.get("os") != "linux" or doc.get("arch") != arch:
+        fail(f"{engine} host-requirements must target linux {arch}")
     libc = doc.get("libc")
     if not isinstance(libc, dict) or not isinstance(libc.get("type"), str):
         fail(f"{engine} host-requirements sidecar missing libc")
@@ -144,60 +217,72 @@ def verify_sidecar(path: Path, engine: str) -> dict[str, Any]:
     return doc
 
 
-def verify_stage_bundles(stage: Path) -> dict[str, dict[str, Any]]:
-    sidecars: dict[str, dict[str, Any]] = {}
-    for engine in ("rhvoice", "piper", "newfon"):
-        bundle = stage / "bundles" / engine
-        manifest = read_json(bundle / "manifest.json", f"{engine} staged manifest")
-        listed = validate_manifest_files(
-            bundle, manifest, engine, f"{engine} staged manifest", allow_no_size=True
-        )
-        check_tree(bundle, set(listed), {"manifest.json"}, f"{engine} staged bundle")
-        if (bundle / "plugin.json").exists():
-            fail(f"{engine} staged bundle must not contain schema-2 plugin.json")
-        sidecar = stage / "host-requirements" / f"{engine}.host-requirements.json"
-        sidecars[engine] = verify_sidecar(sidecar, engine)
+def verify_stage_bundles(stage: Path, arches: list[str]) -> dict[str, dict[str, dict[str, Any]]]:
+    sidecars: dict[str, dict[str, dict[str, Any]]] = {}
+    for arch in arches:
+        sidecars[arch] = {}
+        for engine in NATIVE_ENGINES:
+            bundle = staged_bundle(stage, engine, arch, arches)
+            manifest = read_json(bundle / "manifest.json", f"{engine} {arch} staged manifest")
+            listed = validate_manifest_files(
+                bundle, manifest, engine, f"{engine} {arch} staged manifest", allow_no_size=True
+            )
+            check_tree(bundle, set(listed), {"manifest.json"}, f"{engine} {arch} staged bundle")
+            if (bundle / "plugin.json").exists():
+                fail(f"{engine} {arch} staged bundle must not contain schema-2 plugin.json")
+            sidecar = staged_sidecar(stage, engine, arch, arches)
+            sidecars[arch][engine] = verify_sidecar(sidecar, engine, arch)
 
-    espeak_dir = stage / "espeak"
-    if espeak_dir.is_symlink() or not espeak_dir.is_dir():
-        fail(f"missing staged espeak directory: {espeak_dir}")
-    archives = sorted(espeak_dir.glob("espeak-*-linux-amd64.tar.gz"))
-    if len(archives) != 1:
-        fail(f"expected one espeak archive in {espeak_dir}, got {len(archives)}")
-    archive = archives[0]
-    check_regular(archive, "staged espeak archive")
-    shas = sorted(espeak_dir.glob("espeak-*-linux-amd64.tar.gz.sha256"))
-    if len(shas) != 1 or shas[0].name != archive.name + ".sha256":
-        fail("staged espeak archive sidecar is missing or mismatched")
-    check_regular(shas[0], "staged espeak sidecar")
-    digest = sha256_file(archive)
-    if shas[0].read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
-        fail("staged espeak sidecar does not match archive")
-    allowed = {archive.name, shas[0].name}
-    for child in espeak_dir.iterdir():
-        if child.name not in allowed:
-            fail(f"unexpected staged espeak file: {child.name}")
-    sidecars["espeak"] = verify_sidecar(
-        stage / "host-requirements" / "espeak.host-requirements.json", "espeak"
-    )
+        espeak_dir = section_path(stage, "espeak", arch, arches)
+        if espeak_dir.is_symlink() or not espeak_dir.is_dir():
+            fail(f"missing staged espeak {arch} directory: {espeak_dir}")
+        archives = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
+        if len(archives) != 1:
+            fail(f"expected one espeak {arch} archive in {espeak_dir}, got {len(archives)}")
+        archive = archives[0]
+        check_regular(archive, f"staged espeak {arch} archive")
+        shas = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz.sha256"))
+        if len(shas) != 1 or shas[0].name != archive.name + ".sha256":
+            fail(f"staged espeak {arch} archive sidecar is missing or mismatched")
+        check_regular(shas[0], f"staged espeak {arch} sidecar")
+        digest = sha256_file(archive)
+        if shas[0].read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
+            fail(f"staged espeak {arch} sidecar does not match archive")
+        allowed = {archive.name, shas[0].name}
+        for child in espeak_dir.iterdir():
+            if child.name not in allowed:
+                fail(f"unexpected staged espeak {arch} file: {child.name}")
+        sidecars[arch]["espeak"] = verify_sidecar(
+            staged_sidecar(stage, "espeak", arch, arches), "espeak", arch
+        )
     return sidecars
 
-
-def verify_cli(stage: Path) -> None:
-    for name in ("voicego", "voicegod"):
-        path = stage / "cli" / name
-        check_regular(path, f"staged {name}", executable=True)
-        with path.open("rb") as fh:
-            if fh.read(4) != b"\x7fELF":
-                fail(f"staged {name} is not an ELF binary")
-
+def verify_cli(stage: Path, arches: list[str]) -> None:
+    for arch in arches:
+        cli_dir = section_path(stage, "cli", arch, arches)
+        for name in ("voicego", "voicegod"):
+            path = cli_dir / name
+            check_regular(path, f"staged {arch} {name}", executable=True)
+            machine = elf_machine(path, f"staged {arch} {name}")
+            if machine != ELF_MACHINE[arch]:
+                fail(
+                    f"staged {arch} {name} ELF machine {machine} != expected "
+                    f"{ELF_MACHINE[arch]}"
+                )
 
 def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
     expected_recipes = {
         "rhvoice": ("rhvoice-data-build-v1", "rhvoice-data-manifest.json"),
         "espeak": ("espeak-classic-data-build-v1", "espeak-data-manifest.json"),
+        "espeak-ng": ("espeak-ng-data-build-v1", "espeak-ng-data-manifest.json"),
     }
+    optional_recipes = {
+        "newfon": ("newfon-rulex-data-build-v1", "newfon-rulex-data-manifest.json"),
+    }
+    for engine, spec in optional_recipes.items():
+        if (stage / "data-assets" / engine).is_dir():
+            expected_recipes[engine] = spec
     for engine, (recipe, manifest_name) in expected_recipes.items():
         root = stage / "data-assets" / engine
         manifest = read_json(root / manifest_name, f"{engine} data manifest")
@@ -247,6 +332,10 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             checked.append(asset)
         if engine == "espeak" and seen_ids != {"espeak-data"}:
             fail("espeak data manifest must contain only espeak-data")
+        if engine == "espeak-ng" and seen_ids != {"espeak-ng-data"}:
+            fail("espeak-ng data manifest must contain only espeak-ng-data")
+        if engine == "newfon" and seen_ids != {"newfon-rulex-data"}:
+            fail("newfon data manifest must contain only newfon-rulex-data")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -304,7 +393,8 @@ def verify_piper_models(stage: Path, lock: Path) -> list[dict[str, Any]]:
 def verify_catalog(
     stage: Path,
     catalog: Path,
-    sidecars: dict[str, dict[str, Any]],
+    arches: list[str],
+    sidecars: dict[str, dict[str, dict[str, Any]]],
     data_assets: dict[str, list[dict[str, Any]]],
     piper_artifacts: list[dict[str, Any]],
     *,
@@ -340,16 +430,35 @@ def verify_catalog(
     if not isinstance(plugins, dict) or set(plugins) != set(ENGINES):
         fail(f"catalog plugins must be exactly {sorted(ENGINES)}")
 
-    expected_versions = {
-        "rhvoice": read_json(stage / "bundles" / "rhvoice" / "manifest.json", "rhvoice manifest")["plugin_version"],
-        "piper": read_json(stage / "bundles" / "piper" / "manifest.json", "piper manifest")["plugin_version"],
-        "newfon": read_json(stage / "bundles" / "newfon" / "manifest.json", "newfon manifest")["plugin_version"],
-    }
-    espeak_archive = sorted((stage / "espeak").glob("espeak-*-linux-amd64.tar.gz"))[0]
-    m = re.fullmatch(r"espeak-([0-9]+\.[0-9]+\.[0-9]+)-linux-amd64\.tar\.gz", espeak_archive.name)
-    if not m:
-        fail(f"unexpected espeak archive name: {espeak_archive.name}")
-    expected_versions["espeak"] = m.group(1)
+    expected_versions: dict[str, str] = {}
+    for engine in NATIVE_ENGINES:
+        versions: set[str] = set()
+        for arch in arches:
+            manifest = read_json(
+                staged_bundle(stage, engine, arch, arches) / "manifest.json",
+                f"{engine} {arch} manifest",
+            )
+            version = manifest.get("plugin_version")
+            if not isinstance(version, str):
+                fail(f"{engine} {arch} manifest has invalid plugin_version")
+            versions.add(version)
+        if len(versions) != 1:
+            fail(f"{engine} staged plugin versions differ across arches: {sorted(versions)}")
+        expected_versions[engine] = next(iter(versions))
+
+    espeak_versions: set[str] = set()
+    for arch in arches:
+        archive = staged_espeak_archive(stage, arch, arches)
+        m = re.fullmatch(
+            rf"espeak-([0-9]+\.[0-9]+\.[0-9]+)-linux-{re.escape(arch)}\.tar\.gz",
+            archive.name,
+        )
+        if not m:
+            fail(f"unexpected espeak archive name: {archive.name}")
+        espeak_versions.add(m.group(1))
+    if len(espeak_versions) != 1:
+        fail(f"staged espeak versions differ across arches: {sorted(espeak_versions)}")
+    expected_versions["espeak"] = next(iter(espeak_versions))
 
     def check_url(url: object, name: str) -> None:
         if not isinstance(url, str) or not url:
@@ -378,52 +487,78 @@ def verify_catalog(
         if not isinstance(version_doc, dict):
             fail(f"catalog {engine} version entry must be an object")
         assets = version_doc.get("assets")
-        if not isinstance(assets, list) or len(assets) != 1:
-            fail(f"catalog {engine} version must contain one bundle asset")
-        asset = assets[0]
-        if not isinstance(asset, dict):
-            fail(f"catalog {engine} bundle asset must be an object")
-        if asset.get("variant") != "bundled" or asset.get("os") != "linux" or asset.get("arch") != "amd64":
-            fail(f"catalog {engine} bundle asset variant/os/arch mismatch")
-        host = asset.get("host_requirements")
-        if not isinstance(host, dict):
-            fail(f"catalog {engine} bundle asset is missing host_requirements")
-        if host != sidecars[engine]:
-            fail(f"catalog {engine} host_requirements differs from staged sidecar")
-        name = f"{engine}-{expected_versions[engine]}-linux-amd64.tar.gz"
-        check_url(asset.get("url"), name)
-        sha = asset.get("sha256")
-        size = asset.get("size")
-        if not isinstance(sha, str) or not HEX64.fullmatch(sha):
-            fail(f"catalog {engine} bundle asset has invalid sha256")
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            fail(f"catalog {engine} bundle asset has invalid size")
-        path = catalog / name
-        st = check_regular(path, f"catalog {engine} archive")
-        if st.st_size != size or sha256_file(path) != sha:
-            fail(f"catalog {engine} archive mismatch: {name}")
-        try:
-            with tarfile.open(path, "r:gz") as tf:
-                member_names = tf.getnames()
-        except (OSError, tarfile.TarError) as exc:
-            fail(f"cannot inspect catalog {engine} archive: {exc}")
-        if member_names.count("plugin.json") != 1:
-            fail(f"catalog {engine} archive must contain one plugin.json")
-        has_signature = member_names.count("plugin.json.sig")
-        if signed:
-            if has_signature != 1:
-                fail(f"signed catalog {engine} archive is missing plugin.json.sig")
-        else:
-            if has_signature != 0:
-                fail(f"unsigned catalog {engine} archive unexpectedly contains plugin.json.sig")
-            if engine == "espeak" and (path.read_bytes() != espeak_archive.read_bytes()):
-                fail("catalog espeak archive differs from staged espeak archive")
-        sidecar = catalog / (name + ".sha256")
-        check_regular(sidecar, f"catalog {engine} sidecar")
-        if sidecar.read_bytes() != f"{sha}  {name}\n".encode("ascii"):
-            fail(f"catalog {engine} sidecar mismatch: {name}.sha256")
-        declared.add(name)
-        allowed_files.update({name, name + ".sha256"})
+        if not isinstance(assets, list) or len(assets) != len(arches):
+            fail(
+                f"catalog {engine} version must contain {len(arches)} bundle asset(s), "
+                f"got {len(assets) if isinstance(assets, list) else assets!r}"
+            )
+        by_arch: dict[str, dict[str, Any]] = {}
+        for asset in assets:
+            if not isinstance(asset, dict):
+                fail(f"catalog {engine} bundle asset must be an object")
+            asset_arch = asset.get("arch")
+            if asset.get("variant") != "bundled" or asset.get("os") != "linux":
+                fail(f"catalog {engine} bundle asset variant/os mismatch")
+            if asset_arch not in arches:
+                fail(f"catalog {engine} bundle asset arch {asset_arch!r} is not staged")
+            if asset_arch in by_arch:
+                fail(f"catalog {engine} has duplicate bundle assets for {asset_arch}")
+            by_arch[asset_arch] = asset
+        if set(by_arch) != set(arches):
+            fail(
+                f"catalog {engine} bundle asset arches {sorted(by_arch)} != {sorted(arches)}"
+            )
+
+        for arch in arches:
+            asset = by_arch[arch]
+            host = asset.get("host_requirements")
+            if not isinstance(host, dict):
+                fail(f"catalog {engine} {arch} bundle asset is missing host_requirements")
+            if host != sidecars[arch][engine]:
+                fail(
+                    f"catalog {engine} {arch} host_requirements differs from staged sidecar"
+                )
+            name = f"{engine}-{expected_versions[engine]}-linux-{arch}.tar.gz"
+            check_url(asset.get("url"), name)
+            sha = asset.get("sha256")
+            size = asset.get("size")
+            if not isinstance(sha, str) or not HEX64.fullmatch(sha):
+                fail(f"catalog {engine} {arch} bundle asset has invalid sha256")
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                fail(f"catalog {engine} {arch} bundle asset has invalid size")
+            path = catalog / name
+            st = check_regular(path, f"catalog {engine} {arch} archive")
+            if st.st_size != size or sha256_file(path) != sha:
+                fail(f"catalog {engine} {arch} archive mismatch: {name}")
+            try:
+                with tarfile.open(path, "r:gz") as tf:
+                    member_names = tf.getnames()
+            except (OSError, tarfile.TarError) as exc:
+                fail(f"cannot inspect catalog {engine} {arch} archive: {exc}")
+            if member_names.count("plugin.json") != 1:
+                fail(f"catalog {engine} {arch} archive must contain one plugin.json")
+            has_signature = member_names.count("plugin.json.sig")
+            if signed:
+                if has_signature != 1:
+                    fail(f"signed catalog {engine} {arch} archive is missing plugin.json.sig")
+            else:
+                if has_signature != 0:
+                    fail(
+                        f"unsigned catalog {engine} {arch} archive unexpectedly contains "
+                        "plugin.json.sig"
+                    )
+                if engine == "espeak":
+                    staged_archive = staged_espeak_archive(stage, arch, arches)
+                    if path.read_bytes() != staged_archive.read_bytes():
+                        fail(
+                            f"catalog espeak {arch} archive differs from staged espeak archive"
+                        )
+            sidecar = catalog / (name + ".sha256")
+            check_regular(sidecar, f"catalog {engine} {arch} sidecar")
+            if sidecar.read_bytes() != f"{sha}  {name}\n".encode("ascii"):
+                fail(f"catalog {engine} {arch} sidecar mismatch: {name}.sha256")
+            declared.add(name)
+            allowed_files.update({name, name + ".sha256"})
 
     def find_plugin_asset(engine: str, asset_id: str) -> dict[str, Any]:
         assets = plugins[engine].get("assets")
@@ -450,6 +585,23 @@ def verify_catalog(
             check_url(art.get("url"), archive)
             if art.get("sha256") != expected["sha256"] or art.get("size") != expected["size"]:
                 fail(f"catalog {engine} asset {asset_id} artifact differs from data manifest")
+            expected_recommended = asset_id in {
+                "rhvoice-lang-ru",
+                "rhvoice-voice-irina",
+                "espeak-data",
+                "espeak-ng-data",
+            }
+            if item.get("recommended") is not expected_recommended:
+                fail(
+                    f"catalog {engine} asset {asset_id} recommended must be "
+                    f"{expected_recommended}"
+                )
+            expected_min_voicego = "2.8.1" if engine in ("newfon", "espeak-ng") else "2.8.0"
+            if item.get("min_voicego") != expected_min_voicego:
+                fail(
+                    f"catalog {engine} asset {asset_id} min_voicego must be "
+                    f"{expected_min_voicego}"
+                )
             path = catalog / archive
             st = check_regular(path, f"catalog data archive {archive}")
             if st.st_size != expected["size"] or sha256_file(path) != expected["sha256"]:
@@ -470,6 +622,9 @@ def verify_catalog(
     espeak_data = find_plugin_asset("espeak", "espeak-data")
     if espeak_data.get("kind") != "data":
         fail("catalog espeak-data metadata mismatch")
+    espeak_ng_data = find_plugin_asset("espeak-ng", "espeak-ng-data")
+    if espeak_ng_data.get("kind") != "data":
+        fail("catalog espeak-ng-data metadata mismatch")
 
     catalog_models = plugins["piper"].get("assets")
     if not isinstance(catalog_models, list):
@@ -478,6 +633,9 @@ def verify_catalog(
     expected_ids = {
         "ru_RU-irina-medium",
         "en_US-amy-low",
+        "en_US-lessac-medium",
+        "ru_RU-dmitri-medium",
+        "de_DE-thorsten-medium",
     }
     if set(by_id) != expected_ids:
         fail(f"catalog piper model asset ids {sorted(by_id)} != {sorted(expected_ids)}")
@@ -498,7 +656,8 @@ def verify_catalog(
             fail(f"catalog piper model {model_id} differs from lock pin")
     # Model archives are downloaded from upstream at install time and are not
     # part of the catalog release file set.
-    for name in ("vits-piper-ru_RU-irina-medium.tar.bz2", "vits-piper-en_US-amy-low.tar.bz2"):
+    for model_id in expected_ids:
+        name = f"vits-piper-{model_id}.tar.bz2"
         if name not in declared and name in allowed_files:
             fail(f"unexpected model archive in catalog file set: {name}")
 
@@ -531,95 +690,125 @@ def verify_catalog(
             )
     return allowed_files
 
+def verify_native_root(
+    stage: Path,
+    native_root: Path,
+    arches: list[str],
+    sidecars: dict[str, dict[str, dict[str, Any]]],
+) -> None:
+    for arch in arches:
+        for engine in ENGINES:
+            art = native_artifact_dir(native_root, engine, arch)
+            if art.is_symlink() or not art.is_dir():
+                fail(f"missing native artifact directory: {art}")
+            bundle = art / f"{engine}-bundle"
+            if bundle.is_symlink() or not bundle.is_dir():
+                fail(f"missing native bundle directory: {bundle}")
+            host = read_json(
+                art / f"{engine}.host-requirements.json",
+                f"{engine} {arch} native host-requirements sidecar",
+            )
+            if host != sidecars[arch][engine]:
+                fail(
+                    f"{engine} {arch} staged host-requirements differs from native sidecar"
+                )
+            for name in (f"{engine}.elf-report.json", f"{engine}.smoke.txt"):
+                check_regular(art / name, f"{engine} {arch} native {name}")
+            archives = sorted(art.glob(f"{engine}-*-linux-{arch}.tar.gz"))
+            if len(archives) != 1:
+                fail(
+                    f"expected one native {engine} {arch} archive in {art}, "
+                    f"got {len(archives)}"
+                )
+            archive = archives[0]
+            check_regular(archive, f"{engine} {arch} native archive")
+            native_sha = art / (archive.name + ".sha256")
+            check_regular(native_sha, f"{engine} {arch} native archive sidecar")
+            digest = sha256_file(archive)
+            if native_sha.read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
+                fail(f"{engine} {arch} native archive sidecar mismatch")
 
-def verify_native_root(stage: Path, native_root: Path, sidecars: dict[str, dict[str, Any]]) -> None:
-    for engine in ENGINES:
-        art = native_root / f"native-{engine}"
-        if art.is_symlink() or not art.is_dir():
-            fail(f"missing native artifact directory: {art}")
-        bundle = art / f"{engine}-bundle"
-        if bundle.is_symlink() or not bundle.is_dir():
-            fail(f"missing native bundle directory: {bundle}")
-        host = read_json(
-            art / f"{engine}.host-requirements.json",
-            f"{engine} native host-requirements sidecar",
+            if engine == "espeak":
+                stage_archive = staged_espeak_archive(stage, arch, arches)
+                if stage_archive.name != archive.name or sha256_file(stage_archive) != digest:
+                    fail(f"staged espeak {arch} archive differs from native espeak archive")
+                continue
+
+            staged_plugin_bundle = staged_bundle(stage, engine, arch, arches)
+            if (bundle / "plugin.json").exists():
+                plugin = read_json(
+                    bundle / "plugin.json", f"{engine} {arch} native plugin.json"
+                )
+                if plugin.get("schema_version") != 2:
+                    fail(f"{engine} {arch} native plugin.json schema_version must be 2")
+                listed = plugin.get("files")
+                if not isinstance(listed, dict) or not listed:
+                    fail(f"{engine} {arch} native plugin.json files must be non-empty")
+                check_tree(bundle, set(listed), {"plugin.json"}, f"{engine} {arch} native bundle")
+                staged_manifest = read_json(
+                    staged_plugin_bundle / "manifest.json",
+                    f"{engine} {arch} staged manifest",
+                )
+                staged_listed = staged_manifest.get("files")
+                if not isinstance(staged_listed, dict) or set(staged_listed) != set(listed):
+                    fail(f"{engine} {arch} staged bundle file set differs from native plugin.json")
+                for name, entry in listed.items():
+                    safe_rel(name, f"{engine} {arch} native plugin.json")
+                    path = bundle.joinpath(*name.split("/"))
+                    checked = check_regular(path, f"{engine} {arch} native file {name}")
+                    sha = entry.get("sha256")
+                    size = entry.get("size")
+                    mode = entry.get("mode")
+                    if not isinstance(sha, str) or sha256_file(path) != sha:
+                        fail(f"{engine} {arch} native file content mismatch: {name}")
+                    if size is not None and checked.st_size != size:
+                        fail(f"{engine} {arch} native file size mismatch: {name}")
+                    if mode not in MODES or (checked.st_mode & 0o777) != MODES[mode]:
+                        fail(f"{engine} {arch} native file mode mismatch: {name}")
+                    staged_path = staged_plugin_bundle.joinpath(*name.split("/"))
+                    if sha256_file(staged_path) != sha:
+                        fail(
+                            f"{engine} {arch} staged file content differs from native: {name}"
+                        )
+            elif (bundle / "manifest.json").exists():
+                native_manifest = read_json(
+                    bundle / "manifest.json", f"{engine} {arch} native manifest"
+                )
+                listed = validate_manifest_files(
+                    bundle,
+                    native_manifest,
+                    engine,
+                    f"{engine} {arch} native manifest",
+                    allow_no_size=True,
+                )
+                check_tree(bundle, set(listed), {"manifest.json"}, f"{engine} {arch} native bundle")
+                staged_manifest = read_json(
+                    staged_plugin_bundle / "manifest.json",
+                    f"{engine} {arch} staged manifest",
+                )
+                staged_listed = staged_manifest.get("files")
+                if not isinstance(staged_listed, dict) or set(staged_listed) != set(listed):
+                    fail(f"{engine} {arch} staged bundle file set differs from native manifest")
+                for name, entry in listed.items():
+                    if (
+                        sha256_file(staged_plugin_bundle.joinpath(*name.split("/")))
+                        != entry["sha256"]
+                    ):
+                        fail(f"{engine} {arch} staged file content differs from native: {name}")
+            else:
+                fail(f"{engine} {arch} native bundle has neither plugin.json nor manifest.json")
+
+def verify_espeak_sidecar_vs_stage(
+    stage: Path,
+    arches: list[str],
+    sidecars: dict[str, dict[str, dict[str, Any]]],
+) -> None:
+    for arch in arches:
+        sidecar = verify_sidecar(
+            staged_sidecar(stage, "espeak", arch, arches), "espeak", arch
         )
-        if host != sidecars[engine]:
-            fail(f"{engine} staged host-requirements differs from native sidecar")
-        for name in (f"{engine}.elf-report.json", f"{engine}.smoke.txt"):
-            check_regular(art / name, f"{engine} native {name}")
-        archives = sorted(art.glob(f"{engine}-*-linux-amd64.tar.gz"))
-        if len(archives) != 1:
-            fail(f"expected one native {engine} archive in {art}, got {len(archives)}")
-        archive = archives[0]
-        check_regular(archive, f"{engine} native archive")
-        native_sha = art / (archive.name + ".sha256")
-        check_regular(native_sha, f"{engine} native archive sidecar")
-        digest = sha256_file(archive)
-        if native_sha.read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
-            fail(f"{engine} native archive sidecar mismatch")
-
-        if engine == "espeak":
-            stage_archive = sorted((stage / "espeak").glob("espeak-*-linux-amd64.tar.gz"))[0]
-            if stage_archive.name != archive.name or sha256_file(stage_archive) != digest:
-                fail("staged espeak archive differs from native espeak archive")
-            continue
-
-        staged_bundle = stage / "bundles" / engine
-        if (bundle / "plugin.json").exists():
-            plugin = read_json(bundle / "plugin.json", f"{engine} native plugin.json")
-            if plugin.get("schema_version") != 2:
-                fail(f"{engine} native plugin.json schema_version must be 2")
-            listed = plugin.get("files")
-            if not isinstance(listed, dict) or not listed:
-                fail(f"{engine} native plugin.json files must be non-empty")
-            check_tree(bundle, set(listed), {"plugin.json"}, f"{engine} native bundle")
-            staged_manifest = read_json(
-                staged_bundle / "manifest.json", f"{engine} staged manifest"
-            )
-            staged_listed = staged_manifest.get("files")
-            if not isinstance(staged_listed, dict) or set(staged_listed) != set(listed):
-                fail(f"{engine} staged bundle file set differs from native plugin.json")
-            for name, entry in listed.items():
-                safe_rel(name, f"{engine} native plugin.json")
-                path = bundle.joinpath(*name.split("/"))
-                checked = check_regular(path, f"{engine} native file {name}")
-                sha = entry.get("sha256")
-                size = entry.get("size")
-                mode = entry.get("mode")
-                if not isinstance(sha, str) or sha256_file(path) != sha:
-                    fail(f"{engine} native file content mismatch: {name}")
-                if size is not None and checked.st_size != size:
-                    fail(f"{engine} native file size mismatch: {name}")
-                if mode not in MODES or (checked.st_mode & 0o777) != MODES[mode]:
-                    fail(f"{engine} native file mode mismatch: {name}")
-                staged_path = staged_bundle.joinpath(*name.split("/"))
-                if sha256_file(staged_path) != sha:
-                    fail(f"{engine} staged file content differs from native: {name}")
-        elif (bundle / "manifest.json").exists():
-            native_manifest = read_json(bundle / "manifest.json", f"{engine} native manifest")
-            listed = validate_manifest_files(
-                bundle, native_manifest, engine, f"{engine} native manifest", allow_no_size=True
-            )
-            check_tree(bundle, set(listed), {"manifest.json"}, f"{engine} native bundle")
-            staged_manifest = read_json(
-                staged_bundle / "manifest.json", f"{engine} staged manifest"
-            )
-            staged_listed = staged_manifest.get("files")
-            if not isinstance(staged_listed, dict) or set(staged_listed) != set(listed):
-                fail(f"{engine} staged bundle file set differs from native manifest")
-            for name, entry in listed.items():
-                if sha256_file(staged_bundle.joinpath(*name.split("/"))) != entry["sha256"]:
-                    fail(f"{engine} staged file content differs from native: {name}")
-        else:
-            fail(f"{engine} native bundle has neither plugin.json nor manifest.json")
-
-
-def verify_espeak_sidecar_vs_stage(stage: Path, sidecars: dict[str, dict[str, Any]]) -> None:
-    sidecar = verify_sidecar(stage / "host-requirements" / "espeak.host-requirements.json", "espeak")
-    if sidecar != sidecars["espeak"]:
-        fail("espeak staged sidecar mismatch")
-
+        if sidecar != sidecars[arch]["espeak"]:
+            fail(f"espeak {arch} staged sidecar mismatch")
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -627,20 +816,28 @@ def main() -> int:
     parser.add_argument("--native-root", type=Path, default=None)
     parser.add_argument("--catalog-dir", type=Path, default=None)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
+    parser.add_argument(
+        "--arch",
+        action="append",
+        default=None,
+        help="target architecture (amd64 or arm64; repeatable or comma-separated; default amd64)",
+    )
     parser.add_argument("--signed", action="store_true")
     parser.add_argument("--allow-file-urls", action="store_true")
     args = parser.parse_args()
     stage = args.stage
     if stage.is_symlink() or not stage.is_dir():
         fail(f"missing stage directory: {stage}")
-    sidecars = verify_stage_bundles(stage)
-    verify_cli(stage)
+    arches = parse_arches(args.arch)
+    sidecars = verify_stage_bundles(stage, arches)
+    verify_cli(stage, arches)
     data_assets = verify_data_assets(stage)
     piper_artifacts = verify_piper_models(stage, args.lock)
     catalog = args.catalog_dir if args.catalog_dir is not None else stage / "catalog"
     verify_catalog(
         stage,
         catalog,
+        arches,
         sidecars,
         data_assets,
         piper_artifacts,
@@ -648,9 +845,10 @@ def main() -> int:
         allow_file_urls=args.allow_file_urls,
     )
     if args.native_root is not None:
-        verify_native_root(stage, args.native_root, sidecars)
+        verify_native_root(stage, args.native_root, arches, sidecars)
     print(
-        f"STAGE_OK engines={','.join(ENGINES)} signed={str(args.signed).lower()} "
+        f"STAGE_OK engines={','.join(ENGINES)} arches={','.join(arches)} "
+        f"signed={str(args.signed).lower()} "
         f"native_root={'yes' if args.native_root is not None else 'no'}"
     )
     return 0

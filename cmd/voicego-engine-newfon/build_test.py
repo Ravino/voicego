@@ -456,20 +456,25 @@ class PatchTests(BuildTestBase, CheckoutFixtureMixin):
         self.assertIn("changed while building", str(ctx.exception))
 
 
-def _make_bundle(root: Path, *, with_license: bool = True) -> Path:
+def _make_bundle(
+    root: Path, *, with_license: bool = True, with_data: bool = True
+) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o755)
     files = {
         "voicego-engine-newfon": (b"#!/bin/sh\nexit 0\n", 0o755),
-        "librulexdb-newfon.so.2": (b"fake shared library\n", 0o644),
-        "rulex.db": (b"fake rulex database\n", 0o644),
+        "lib/librulexdb-newfon.so.2": (b"fake shared library\n", 0o644),
         "newfon.example.toml": (b"[speech]\n", 0o644),
     }
+    if with_data:
+        files["rulex.db"] = (b"fake rulex database\n", 0o644)
     if with_license:
         files["Newfon_core-LICENSE.txt"] = (b"license\n", 0o644)
     for rel, (content, mode) in files.items():
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent != root:
+            os.chmod(target.parent, 0o755)
         target.write_bytes(content)
         os.chmod(target, mode)
     return root
@@ -537,7 +542,7 @@ def _test_metadata(
             "lexholder_fallback": False,
         }
     db_path = root / build.RULEX_DB
-    return {
+    metadata = {
         "engine": "newfon",
         "plugin_version": build._detect_plugin_version(repo_root),
         "newfon_revision": build.NEWFON_REVISION,
@@ -554,13 +559,17 @@ def _test_metadata(
             "source_date_epoch": 12345,
         },
         "patches": _test_patch_records(repo_root),
-        "rulex_db": {
+    }
+    if db_path.is_file():
+        metadata["rulex_db"] = {
             "path": build.RULEX_DB,
             "sha256": build.file_sha256(db_path),
             "bytes": db_path.stat().st_size,
-        },
-        "locale": locale,
-    }
+        }
+    locale_dir = root / "locale"
+    if db_path.is_file() or locale_bundled or locale_dir.exists():
+        metadata["locale"] = locale
+    return metadata
 
 
 def _write_test_manifest(
@@ -608,7 +617,7 @@ def _write_fake_link_tools(directory: Path) -> tuple[Path, Path]:
         "if is_exec and not (mode == 'lexholder_missing' and name == 'lexholder-ru'):\n"
         "    target = ('/tmp/outside/librulexdb-newfon.so.2'\n"
         "              if mode == 'outside' and name == 'lexholder-ru'\n"
-        "              else os.path.join(os.path.dirname(binary), 'librulexdb-newfon.so.2'))\n"
+        "              else os.path.join(os.path.dirname(binary), 'lib', 'librulexdb-newfon.so.2'))\n"
         "    print(f'\\tlibrulexdb-newfon.so.2 => {target} (0x0000000000000000)')\n"
         "print('\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000000000000000)')\n",
         encoding="utf-8",
@@ -634,6 +643,8 @@ def _write_fake_link_tools(directory: Path) -> tuple[Path, Path]:
         "        print(' 0x0002 (NEEDED) Shared library: [libevil.so.1]')\n"
         "    print(' 0x0003 (NEEDED) Shared library: [libc.so.6]')\n"
         "if is_exec and not (mode in ('no_rpath', 'lexholder_no_rpath') and name == 'lexholder-ru'):\n"
+        "    print(' 0x0004 (RUNPATH) Library runpath: [$ORIGIN/lib:$ORIGIN]')\n"
+        "elif not is_exec:\n"
         "    print(' 0x0004 (RUNPATH) Library runpath: [$ORIGIN]')\n",
         encoding="utf-8",
     )
@@ -666,56 +677,69 @@ def _make_license_stage(stage_root: Path) -> None:
         target.write_text(f"license text for {rel_source}\n", encoding="utf-8")
 
 
-class TrackedExampleConfigTests(BuildTestBase):
-    def test_reads_committed_head_when_worktree_is_dirty(self) -> None:
+class WorktreeExampleConfigTests(BuildTestBase):
+    def test_reads_working_tree_template_when_checkout_is_dirty(self) -> None:
         repo = self.tmp / "repo"
         _init_repo(
             repo,
             {build.EXAMPLE_CONFIG_REL.as_posix(): "committed example\n"},
         )
-        (repo / build.EXAMPLE_CONFIG_REL).write_text("dirty worktree\n", encoding="utf-8")
+        (repo / build.EXAMPLE_CONFIG_REL).write_text(
+            "dirty worktree example\n", encoding="utf-8"
+        )
         self.assertEqual(
-            build.read_tracked_example_config(repo, env=_git_env()),
-            b"committed example\n",
+            build.read_worktree_example_config(repo),
+            b"dirty worktree example\n",
         )
 
-    def test_rejects_untracked_missing_and_empty_example(self) -> None:
-        repo = self.tmp / "untracked"
-        _init_repo(repo, {"README.md": "readme\n"})
-        example = repo / build.EXAMPLE_CONFIG_REL
-        example.parent.mkdir(parents=True, exist_ok=True)
-        example.write_text("worktree only\n", encoding="utf-8")
-        with self.assertRaises(build.BuildError) as ctx:
-            build.read_tracked_example_config(repo, env=_git_env())
-        self.assertIn("not tracked at HEAD", str(ctx.exception))
+    def test_real_repository_template_is_seed_compatible(self) -> None:
+        template = REPO_ROOT / build.EXAMPLE_CONFIG_REL
+        data = build.read_worktree_example_config(REPO_ROOT)
+        self.assertTrue(data)
+        self.assertEqual(data, template.read_bytes())
 
-        empty_repo = self.tmp / "empty"
-        _init_repo(empty_repo, {build.EXAMPLE_CONFIG_REL.as_posix(): b""})
+        active: dict[str, str] = {}
+        for raw in data.decode("utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if "." in key or "[" in key:
+                continue
+            active[key] = value.split("#", 1)[0].strip()
+        self.assertEqual(active.get("use_rulex"), "false")
+        self.assertNotIn("data_path", active)
+        self.assertNotIn("rulex_dictionary", active)
+
+    def test_rejects_missing_empty_and_non_regular_example(self) -> None:
+        missing = self.tmp / "missing"
+        missing.mkdir()
         with self.assertRaises(build.BuildError) as ctx:
-            build.read_tracked_example_config(empty_repo, env=_git_env())
+            build.read_worktree_example_config(missing)
+        self.assertIn("not a regular file", str(ctx.exception))
+
+        empty = self.tmp / "empty"
+        example = empty / build.EXAMPLE_CONFIG_REL
+        example.parent.mkdir(parents=True)
+        example.write_bytes(b"")
+        with self.assertRaises(build.BuildError) as ctx:
+            build.read_worktree_example_config(empty)
         self.assertIn("is empty", str(ctx.exception))
 
-    def test_rejects_tracked_symlink_example(self) -> None:
-        repo = self.tmp / "symlink"
-        repo.mkdir()
-        subprocess.run(
-            ["git", "init", "-q", str(repo)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_git_env(),
-        )
-        _git(repo, "config", "user.name", "Build Test")
-        _git(repo, "config", "user.email", "build-test@example.invalid")
-        _git(repo, "config", "commit.gpgsign", "false")
-        (repo / "real.toml").write_text("real\n", encoding="utf-8")
-        example = repo / build.EXAMPLE_CONFIG_REL
-        example.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink("../../real.toml", example)
-        _git(repo, "add", "real.toml", build.EXAMPLE_CONFIG_REL.as_posix())
-        _git(repo, "commit", "-q", "-m", "symlink example")
+        directory = self.tmp / "directory"
+        example_dir = directory / build.EXAMPLE_CONFIG_REL
+        example_dir.mkdir(parents=True)
         with self.assertRaises(build.BuildError) as ctx:
-            build.read_tracked_example_config(repo, env=_git_env())
+            build.read_worktree_example_config(directory)
+        self.assertIn("not a regular file", str(ctx.exception))
+
+        repo = self.tmp / "symlink"
+        (repo / "cmd/voicego-engine-newfon").mkdir(parents=True)
+        (repo / "real.toml").write_text("real\n", encoding="utf-8")
+        os.symlink("../../real.toml", repo / build.EXAMPLE_CONFIG_REL)
+        with self.assertRaises(build.BuildError) as ctx:
+            build.read_worktree_example_config(repo)
         self.assertIn("not a regular file", str(ctx.exception))
 
 
@@ -898,11 +922,11 @@ class ManifestMetadataTests(BuildTestBase):
 
         # Known non-locale bundle files also have fixed expected modes.
         mode_bundle = _make_bundle(self.tmp / "mode-bundle")
-        os.chmod(mode_bundle / "librulexdb-newfon.so.2", 0o600)
+        os.chmod(mode_bundle / build.RULEX_LIB_REL, 0o600)
         _write_test_manifest(mode_bundle)
         with self.assertRaises(build.BuildError) as ctx:
             build.validate_bundle(mode_bundle)
-        self.assertIn("unexpected mode for librulexdb-newfon.so.2", str(ctx.exception))
+        self.assertIn("unexpected mode for lib/librulexdb-newfon.so.2", str(ctx.exception))
 
     def test_optional_lexholder_is_hashed_and_mode_checked(self) -> None:
         bundle = _make_bundle(self.tmp / "lex-bundle")
@@ -983,7 +1007,9 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
     def _linkage_bundle(self, root: Path, *, with_lexholder: bool = True) -> Path:
         root.mkdir(parents=True, exist_ok=True)
         (root / build.PLUGIN_BIN).write_bytes(b"plugin\n")
-        (root / build.RULEX_LIB).write_bytes(b"library\n")
+        (root / build.RULEX_LIB_DIR).mkdir(parents=True, exist_ok=True)
+        os.chmod(root / build.RULEX_LIB_DIR, 0o755)
+        (root / build.RULEX_LIB_REL).write_bytes(b"library\n")
         if with_lexholder:
             (root / build.LEXHOLDER_BIN).write_bytes(b"lexholder\n")
         return root
@@ -1025,22 +1051,22 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
             )
         self.assertIn("libevil.so.1", str(ctx.exception))
 
-    def test_assemble_bundle_uses_tracked_example_and_lexholder_manifest(self) -> None:
+    def test_assemble_bundle_uses_worktree_example_and_lexholder_manifest(self) -> None:
         repo_root = self.tmp / "repo"
         _init_repo(
             repo_root,
             {
                 "go.mod": "module voicego\n",
-                build.EXAMPLE_CONFIG_REL.as_posix(): "committed tracked example\n",
+                build.EXAMPLE_CONFIG_REL.as_posix(): "committed example\n",
             },
         )
         patch_dir = repo_root / build.PATCH_DIR_REL
         patch_dir.mkdir(parents=True)
         patch_file = patch_dir / "rulex-bounds.patch"
         patch_file.write_text("test patch\n", encoding="utf-8")
-        # Dirty worktree must never leak into the bundle.
+        # The working-tree template is bundled, not the committed HEAD copy.
         (repo_root / build.EXAMPLE_CONFIG_REL).write_text(
-            "dirty worktree example\n", encoding="utf-8"
+            "worktree example\n", encoding="utf-8"
         )
 
         artifacts = self.tmp / "artifacts"
@@ -1056,7 +1082,7 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
         stage_root = self.tmp / "licenses"
         _make_license_stage(stage_root)
         tools = _fake_link_tools(self.tmp / "tools")
-        example_config = build.read_tracked_example_config(repo_root, env=_git_env())
+        example_config = build.read_worktree_example_config(repo_root)
         metadata = build._build_metadata(
             repo_root=repo_root,
             tools=tools,
@@ -1085,6 +1111,7 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
             stage_root=stage_root,
             repo_root=repo_root,
             locale_info=locale_info,
+            with_data=True,
             keep_tools=True,
             metadata=metadata,
             tools=tools,
@@ -1093,7 +1120,7 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
         )
         self.assertEqual(
             (bundle / build.EXAMPLE_CONFIG).read_bytes(),
-            b"committed tracked example\n",
+            b"worktree example\n",
         )
         self.assertEqual(
             manifest["files"][build.EXAMPLE_CONFIG]["sha256"],
@@ -1122,6 +1149,7 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
             stage_root=stage_root,
             repo_root=repo_root,
             locale_info=locale_info,
+            with_data=True,
             keep_tools=False,
             metadata=metadata_no_lex,
             tools=tools,
@@ -1130,6 +1158,72 @@ class BundleLinkageAndAssemblyTests(BuildTestBase):
         )
         self.assertNotIn(build.LEXHOLDER_BIN, manifest_no_lex["files"])
         self.assertFalse((bundle_no_lex / build.LEXHOLDER_BIN).exists())
+
+    def test_assemble_binary_only_bundle_excludes_data(self) -> None:
+        repo_root = self.tmp / "binary-repo"
+        _init_repo(
+            repo_root,
+            {
+                "go.mod": "module voicego\n",
+                build.EXAMPLE_CONFIG_REL.as_posix(): "[speech]\n",
+            },
+        )
+        patch_dir = repo_root / build.PATCH_DIR_REL
+        patch_dir.mkdir(parents=True)
+        (patch_dir / "rulex-bounds.patch").write_text("test patch\n", encoding="utf-8")
+        artifacts = self.tmp / "binary-artifacts"
+        artifacts.mkdir()
+        plugin = artifacts / "plugin"
+        plugin.write_bytes(b"plugin bytes\n")
+        library = artifacts / "librulexdb-newfon.so.2"
+        library.write_bytes(b"library bytes\n")
+        database = artifacts / "rulex.db"
+        database.write_bytes(b"database bytes\n")
+        stage_root = self.tmp / "binary-licenses"
+        _make_license_stage(stage_root)
+        tools = _fake_link_tools(self.tmp / "binary-tools")
+        example_config = build.read_worktree_example_config(repo_root)
+        metadata = build._build_metadata(
+            repo_root=repo_root,
+            tools=tools,
+            epoch=12345,
+            patch_records=_test_patch_records(repo_root),
+            race=False,
+            asan=False,
+            skip_tests=False,
+            keep_tools=False,
+        )
+        bundle = self.tmp / "binary-bundle"
+        bundle.mkdir()
+        os.chmod(bundle, 0o755)
+        manifest = build.assemble_bundle(
+            bundle,
+            plugin=plugin,
+            rulex_library=library,
+            database=database,
+            lexholder=None,
+            stage_root=stage_root,
+            repo_root=repo_root,
+            locale_info=None,
+            with_data=False,
+            keep_tools=False,
+            metadata=metadata,
+            tools=tools,
+            env=_git_env(),
+            example_config=example_config,
+        )
+        expected_files = {
+            build.PLUGIN_BIN,
+            build.RULEX_LIB_REL,
+            build.EXAMPLE_CONFIG,
+        } | {bundle_name for _rel_source, bundle_name in build.LICENSE_FILES}
+        self.assertEqual(set(manifest["files"]), expected_files)
+        self.assertTrue((bundle / "lib" / build.RULEX_LIB).is_file())
+        self.assertFalse((bundle / build.RULEX_DB).exists())
+        self.assertFalse((bundle / "locale").exists())
+        self.assertNotIn("rulex_db", manifest)
+        self.assertNotIn("locale", manifest)
+        build.validate_bundle(bundle, repo_root=repo_root)
 
     def test_assemble_bundle_rejects_empty_example_bytes(self) -> None:
         with self.assertRaises(build.BuildError) as ctx:
@@ -1147,13 +1241,14 @@ class ManifestAndBundleTests(BuildTestBase):
         self.assertNotIn("manifest.json", manifest["files"])
         self.assertEqual(set(manifest["files"]), {
             "voicego-engine-newfon",
-            "librulexdb-newfon.so.2",
+            "lib/librulexdb-newfon.so.2",
             "rulex.db",
             "newfon.example.toml",
             "Newfon_core-LICENSE.txt",
         })
         self.assertEqual(manifest["files"]["voicego-engine-newfon"]["mode"], "0755")
         self.assertEqual(manifest["files"]["rulex.db"]["mode"], "0644")
+        self.assertEqual(manifest["files"]["lib/librulexdb-newfon.so.2"]["mode"], "0644")
         self.assertEqual(
             manifest["files"]["rulex.db"]["sha256"],
             build.file_sha256(bundle / "rulex.db"),
@@ -1859,10 +1954,37 @@ class ToolErrorTests(BuildTestBase):
             "--asan",
             "--locale",
             "--require-locale",
+            "--with-data",
             "--skip-tests",
             "--keep-tools",
         ):
             self.assertIn(option, proc.stdout)
+        parsed = build.build_parser().parse_args(["--out", str(self.tmp / "out")])
+        self.assertFalse(parsed.with_data)
+        parsed_data = build.build_parser().parse_args(
+            ["--out", str(self.tmp / "out2"), "--with-data"]
+        )
+        self.assertTrue(parsed_data.with_data)
+
+    def test_data_only_options_require_with_data(self) -> None:
+        repo = self.tmp / "repo-options"
+        repo.mkdir()
+        (repo / "go.mod").write_text("module voicego\n", encoding="utf-8")
+        locale_dir = self.tmp / "locale" / build.LOCALE_NAME
+        locale_dir.mkdir(parents=True)
+        (locale_dir / "LC_CTYPE").write_bytes(b"locale\n")
+        cases = (
+            {"require_locale": True},
+            {"locale": str(locale_dir)},
+            {"keep_tools": True},
+        )
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                out = self.tmp / ("out-" + next(iter(kwargs)))
+                with self.assertRaises(build.BuildError) as ctx:
+                    build.build(None, out, repo_root=repo, **kwargs)
+                self.assertIn("requires --with-data", str(ctx.exception))
+                self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

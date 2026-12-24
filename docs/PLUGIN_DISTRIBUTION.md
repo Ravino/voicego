@@ -28,11 +28,16 @@ https://github.com/Ravino/voicego/releases/download/plugin-catalog/plugin-index-
 Its detached Ed25519 signature is `plugin-index-v2.json.sig` beside it, signed
 with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
-project public key, so no trust flag is needed. The schema-2 assets are Linux
-`amd64` only and schema-2 catalog metadata requires voicego 2.8.0 or newer.
-The 2.8 schema-2 catalog is produced by the pipeline in §8 and published on
-the fixed `plugin-catalog` release for v2.8.0 (2026-12-24), alongside the
-frozen schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
+project public key, so no trust flag is needed. Schema-2 catalog metadata
+requires voicego 2.8.0 or newer. The published v2.8.0 schema-2 catalog on the
+fixed `plugin-catalog` release (2026-12-24) carries Linux `amd64` engine
+bundles; the checked-in 2.8-line refresh (not yet published) adds Linux
+`arm64` catalog artifacts, `espeak-ng` 1.0.0 and the `newfon` 0.5.0 schema-2
+split, and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`
+— upgrade the core to 2.8.1 before installing or updating either from the
+refreshed catalog; 2.8.0 hosts keep the published v2.8.0 catalog. The
+schema-2 catalog is produced by the pipeline in §8, alongside the frozen
+schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
 `plugin-index-v2.json`. For tests, a locally built `--index PATH` with explicit
 `--trust-key` or `--allow-unsigned` also works. There are no Windows or macOS
 bundles.
@@ -43,7 +48,10 @@ The legacy schema-1 catalog `plugin-index.json` (and `.sig`, signature domain
 their `.sha256` sidecars — are frozen for already shipped 2.7.x clients. The
 first schema-2 publish leaves that inventory byte-for-byte untouched and uses
 bumped versions (classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0, newfon
-0.4.0); collisions with frozen names are rejected. The current CLI has no
+0.4.0); the 2.8-line refresh adds `espeak-ng` 1.0.0 and emits schema-2 `newfon`
+0.5.0 with `newfon-rulex-data` 0.5.0 instead of `newfon` 0.4.0 (the 0.4.0
+archive stays hosted for pinned installs). Collisions with frozen names are
+rejected. The current CLI has no
 schema-1 catalog reader and never consults the legacy index; it reads only
 `plugin-index-v2.json`. Local model trees created by 2.7.x are
 treated as unmanaged by the asset manager (listed as `unmanaged`, never
@@ -71,23 +79,29 @@ installs as `installed <version> (unmanaged)` and reports broken, pending,
 root-config and available states consistently, so unmanaged installs are no
 longer shown as not installed.
 
-The 2.8 catalog lists four engines (run `voicego plugin search` for current
+The 2.8 catalog lists five engines (run `voicego plugin search` for current
 versions). Native engine bundles ship their private TTS libraries under
 `lib/` inside the bundle and need only glibc (and the kernel) from the host:
 
 | Engine | Version | Runtime requirements |
 |---|---|---|
 | `espeak` (classic) | 1.0.1 | bundled `libespeak.so.1` under `$ORIGIN/lib`; glibc >= 2.29; `espeak-data` recommended catalog asset (or system/user data) |
+| `espeak-ng` | 1.0.0 | bundled `libespeak-ng.so.1` under `$ORIGIN/lib`; `espeak-ng-data` recommended catalog asset (installed into `espeak-ng-data`, bound to `voice_data_path`; or system/user data) |
 | `rhvoice` | 1.0.2 | bundled `libRHVoice` plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.29; Russian language + `irina` voice recommended catalog assets (or system/user data under `/usr/share/RHVoice`) |
 | `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.18; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset (or user models) |
-| `newfon` | 0.4.0 | bundled `librulexdb-newfon.so.2`, `rulex.db` and locale; glibc >= 2.27; four Russian voices; asset-less schema-1 bundle |
+| `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
+
+Engine bundles are per-arch (`linux-amd64`, `linux-arm64`). Piper model
+artifacts declare arch-neutral `host_requirements` (`os: any`, `arch: any`);
+the three models added in the 2.8-line refresh use the `universal` variant
+while the two existing piper models keep their `linux-amd64` variant label.
 
 No system TTS library or system voice-data package is required for the 2.8
 bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (6 entries, 27 inputs, 23 expected outputs,
+in `plugins/upstreams.lock.json` (8 entries, 35 inputs, 28 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes). License metadata is
 displayed for transparency only and is never a blocking gate (§0.2, §8).
 
@@ -104,8 +118,13 @@ verified daemon unless `--no-reload` is given. Installing as root is refused
 
 After the engine, schema-2 plugins install **recommended compatible** assets by
 default (piper `ru_RU-irina-medium`; RHVoice Russian language + `irina`; classic
-eSpeak `espeak-data`), so a normal `voicego plugin install rhvoice` yields a
-ready Russian voice on a supported host. In a TTY the command previews the
+eSpeak `espeak-data`; `espeak-ng-data` for `espeak-ng`), so a normal
+`voicego plugin install rhvoice` yields a ready Russian voice on a supported
+host. `newfon-rulex-data` is optional (`recommended: false`), so a plain
+`voicego plugin install newfon` installs the binary-only bundle, leaves
+`use_rulex = false` and does not seed `data_path`; install the data asset
+explicitly (`--asset newfon-rulex-data`) to seed `data_path` and use Rulex. In
+a TTY the command previews the
 asset plan (`Host:`, actions and seeds, `runtime config: existing values
 untouched except absent-key seeds`) and prompts `Install recommended assets?`
 with default Yes (`[Y/n]`; Enter or EOF accepts); declining installs the engine
@@ -123,9 +142,15 @@ Fresh plugin+asset install is one journaled transaction; an asset failure rolls
 back the plugin, and the daemon reload runs once after the combined commit.
 Assets are downloaded from the verified catalog, cached and re-verified,
 extracted under their bound runtime root, recorded in
-`$XDG_STATE_HOME/voicego/assets/<engine>.json`, and absent-key config seeds are
-applied once through configedit; seeds whose key already exists are skipped and
-reported (`Seeds skipped:`, JSON `seeds_skipped`).
+`$XDG_STATE_HOME/voicego/assets/<engine>.json`, and config seeds are
+applied once through configedit to keys that are absent, blank, or placeholder
+values (empty, `/path/to/...`, `path/to/...`, `<...>`); seeds whose key already
+has a genuine value are skipped and
+reported (`Seeds skipped:`, JSON `seeds_skipped`). Binding-root seeds replace
+blank or placeholder values only for `data`/`data_dir`/`voice_data`
+requirement keys: a present model path (`models_path`, including the piper
+template's `models_path = ""`) is kept (`key_present`), and a binding root
+that still contains an unresolved `~` is skipped (`path_unresolved`).
 
 Catalog views are apt-style: `voicego plugin search`, `list`, `info` and
 `asset list` show descriptions, versions, sizes, license and provenance,
@@ -173,14 +198,15 @@ operational/I/O, `2` usage/policy (including a missing trust key or root
 invocation), `3` signature/validation failure, `4` runtime preflight,
 conformance or reload failure, and `5` conflict.
 
-### 0.2 Catalog data assets (piper models, RHVoice, classic eSpeak)
+### 0.2 Catalog data assets (piper models, RHVoice, eSpeak, eSpeak NG, Newfon)
 
 `voicego plugin install <engine>[@V]` and `voicego plugin asset` manage
 install-time assets declared by schema-2 manifests and the catalog (§1.1–§1.2).
-The 2.8 schema-2 catalog carries asset descriptors for `piper` (VITS
-models), `rhvoice` (Russian language data and 18 Russian voices), and classic
-`espeak` (`espeak-data`); `newfon` remains an asset-less schema-1 bundle.
-Asset
+The schema-2 catalog carries asset descriptors for `piper` (VITS models),
+`rhvoice` (Russian language data and 18 Russian voices), classic `espeak`
+(`espeak-data`), `espeak-ng` (`espeak-ng-data`, recommended) and `newfon`
+(optional `newfon-rulex-data` 0.5.0 installed at `rulex`; `newfon` is a
+schema-2 binary-only bundle). Asset
 selections are install-time only; runtime parameters (voice, language,
 `models_path`, `data_path`, `voice_data_path`, threads) stay in the engine
 config and are changed with `voicego ctl` or SSIP.
@@ -194,6 +220,9 @@ voicego plugin install piper --asset en_US-amy-low --yes
 voicego plugin install piper --no-assets           # engine only
 voicego plugin install rhvoice --yes               # engine + language + Irina
 voicego plugin install espeak --yes                # engine + espeak-data
+voicego plugin install espeak-ng --yes             # engine + espeak-ng-data
+voicego plugin install newfon --yes                # binary-only engine, no seed
+voicego plugin install newfon --asset newfon-rulex-data --yes  # + Rulex data, seeds data_path
 voicego plugin asset list rhvoice --compatible --recommended
 voicego plugin asset list --language ru --voice irina
 voicego plugin asset install rhvoice rhvoice-lang-ru rhvoice-voice-irina --yes
@@ -215,8 +244,12 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
   `--install-option` is rejected on `plugin remove`.
 - Without an explicit selection, `plugin install` selects **recommended
   compatible** assets only: piper `ru_RU-irina-medium`, RHVoice
-  `rhvoice-lang-ru` and `rhvoice-voice-irina`, and classic espeak
-  `espeak-data`. RHVoice voice assets declare `requires: ["rhvoice-lang-ru"]`,
+  `rhvoice-lang-ru` and `rhvoice-voice-irina`, classic espeak `espeak-data`
+  and `espeak-ng-data`. `newfon-rulex-data` is not recommended: a plain
+  `plugin install newfon` installs the binary-only bundle, does not seed
+  `data_path` and keeps `use_rulex = false`; install the data asset explicitly
+  (`--asset newfon-rulex-data`) to seed `data_path` and use Rulex.
+  RHVoice voice assets declare `requires: ["rhvoice-lang-ru"]`,
   so installing a voice also requires the language asset (`--cascade` removes
   dependents). In a TTY the plan (id, display name, size, license metadata,
   destination, seeds, host selection) is shown and confirmed with `Install
@@ -233,11 +266,15 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
   ids, `--dry-run` and `--yes` do not prompt. `asset update --all` follows the
   same prompt/`--yes` rule.
 - Catalog-provider preflight: for schema-2 requirements with
-  `provided_by: catalog` (`piper_models`, `rhvoice_data`, `espeak_data`), an
+  `provided_by: catalog` (`piper_models`, `rhvoice_data`, `espeak_data`,
+  `espeak_ng_data`, `newfon_data`), an
   already-installed healthy catalog asset can satisfy the requirement; during
-  install, a staged asset inside the root satisfies it. `rhvoice` and classic
-  `espeak` therefore require catalog data if no usable system/user path is
-  configured; piper still accepts user-supplied models.
+  install, a staged asset inside the root satisfies it. `rhvoice`, classic
+  `espeak` and `espeak-ng` therefore require catalog data if no usable
+  system/user path is configured; piper still accepts user-supplied models.
+  `newfon_data` is optional (`provided_by: [catalog, user]`): when configured
+  as a user path, a `data` requirement must point to a directory (regular
+  files are accepted only for `library` requirements).
 - Asset downloads require a verified catalog signature; `--allow-unsigned`
   refuses (`refusing to install assets from an unsigned or unverified
   catalog`, exit 2). Archives are cached at
@@ -250,11 +287,19 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
   - `piper` binds to requirement root `requirement:piper_models` (effective
     `models_path` when set, otherwise `~/.local/share/voicego/models`), at
     `vits-piper-<id>`;
-  - `rhvoice` and classic `espeak` bind to root `engine_data`
-    (`$XDG_DATA_HOME/voicego/engines/<engine>/data`), at `languages/Russian`,
-    `voices/<slug>` and `espeak-data` respectively. Their runtime keys
-    `data_path` and `voice_data_path` are seeded to that root when absent; the
-    shipped templates leave those keys commented out for that reason.
+  - `rhvoice`, classic `espeak`, `espeak-ng` and `newfon` bind to root
+    `engine_data` (`$XDG_DATA_HOME/voicego/engines/<engine>/data`), at
+    `languages/Russian`, `voices/<slug>`, `espeak-data`, `espeak-ng-data`
+    and `rulex` respectively. For those data/voice-data requirement kinds,
+    runtime keys `data_path` and `voice_data_path` are seeded to that root
+    when absent or blank/placeholder; the per-user plugin templates leave
+    those keys commented out or omitted for that reason. The piper binding
+    root (`models_path`, a `model_dir` requirement) is seeded only when the
+    key is absent: a fresh install keeps the template's `models_path = ""`
+    (`key_present`), and an unresolved `~` root is skipped (`path_unresolved`).
+    `espeak-ng` resolves `<voice_data_path>/espeak-ng-data`, and the `newfon`
+    engine resolves `<data_path>/rulex/rulex.db` with an adjacent
+    `rulex/locale/` lookup.
   The asset ledger is `$XDG_STATE_HOME/voicego/assets/<engine>.json` (schema 1,
   mode `0600`) and records the artifact/layout pin. States are `available`,
   `cached`, `staged`, `installed`, `modified`, `missing`, `unmanaged`,
@@ -271,20 +316,27 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
   verify` checks ledger ownership, marker, tree digest, file count/size, config
   binding, and the recorded layout pin, and exits conflict (5) when
   verification fails.
-- Seeds are one-time configedit edits for absent keys only; existing user
-  values are never overwritten, and update/reinstall never reapplies seeds. The
-  binding root key (`models_path`, `data_path`, `voice_data_path`) is seeded
-  only when absent from the config. The shipped piper template defines
-  `models_path = ""` (empty, so it resolves to the default per-user models
-  root) and leaves `default_voice`/`default_language` commented out so the
-  catalog model asset can seed them from the installed model when absent.
-  `initial_default` defaults to true for both piper models and RHVoice voices
-  and seeds `default_voice`/`default_language` only when those keys are absent
+- Seeds are one-time configedit edits for absent, blank or placeholder values
+  (empty string, `/path/to/...`, `path/to/...`, or `<...>`); genuine existing
+  user values are never overwritten, and update/reinstall never reapplies
+  seeds. The binding-root key is seeded when absent; for `data`/`voice_data`
+  requirement keys (`data_path`, `voice_data_path`) a blank or placeholder
+  value is also replaced, while a present `model_dir` key (`models_path`,
+  including the piper template's `models_path = ""`) keeps its value
+  (`key_present`). A binding root containing an unresolved `~` is skipped
+  (`path_unresolved`). The shipped piper
+  template keeps `models_path = ""` (empty, resolving to the default per-user
+  models root) and leaves `default_voice`/`default_language` commented out so
+  the catalog model asset can seed them from the installed model when
+  absent/replaceable. `initial_default` defaults to true for piper models and
+  RHVoice voices and seeds `default_voice`/`default_language` only when those
+  keys are absent or replaceable
   (a template that already set a non-empty `default_voice` blocks the seed, and
   a name absent from the model/voice catalogue fails init); the RHVoice
-  language asset has no seeds and classic `espeak-data` adds only the
-  binding-root seed. Runtime settings are always edited with `voicego ctl` or
-  SSIP.
+  language asset has no seeds, classic `espeak-data` and `espeak-ng-data` add
+  only the binding-root seed, and `newfon-rulex-data` adds only the `data_path`
+  binding-root seed (no `use_rulex` seed). Runtime settings are always edited
+  with `voicego ctl` or SSIP.
 - `plugin info <engine>` and `plugin asset list <engine>` show catalog and
   managed assets with state, size, license metadata (`license`, `license_url`,
   `license_class`; displayed, never a blocking gate), chosen/rejected host
@@ -296,38 +348,66 @@ Current catalog assets:
 
 - `piper`: `ru_RU-irina-medium` (recommended, `ru-RU`, ~67 MB,
   `license_class: unknown`, upstream `MODEL_CARD`) and `en_US-amy-low`
-  (`en-US`, ~67 MB, not recommended), both from k2-fsa/sherpa-onnx
-  `tts-models`, format `tar.bz2`, `host_requirements` os/arch `any`,
-  `requires_plugin ">=1.1.0 <2.0.0"`.
+  (`en-US`, ~67 MB, not recommended), plus the 2.8-line additions
+  `en_US-lessac-medium` (`en-US`, not recommended),
+  `ru_RU-dmitri-medium` (`ru-RU`, not recommended) and
+  `de_DE-thorsten-medium` (`de-DE`, not recommended) — all `license_class:
+  unknown`, ~67 MB. All come from k2-fsa/sherpa-onnx `tts-models`, format
+  `tar.bz2`, `host_requirements` os/arch `any`, `requires_plugin ">=1.1.0
+  <2.0.0"`. The three added models use the `universal` artifact variant; the
+  two existing models keep `linux-amd64`.
 - `rhvoice`: `rhvoice-lang-ru` (`language`, recommended, install path
   `languages/Russian`, license class `unknown`) plus 18 `voice` assets
   `rhvoice-voice-<slug>` (`voices/<slug>`; `irina` recommended, requires
   `rhvoice-lang-ru`). `rhvoice-voice-irina` is `CC-BY-NC-ND-4.0` (`nonfree`);
   other voices and the language data have license class `unknown` (displayed
   only). All come from RHVoice 1.18.5 and recipe `rhvoice-data-build-v1`.
+  RHVoice English voices are not in the catalog (deferred: license uncertainty
+  and pitch-mod gap).
 - classic `espeak`: `espeak-data` (`data`, recommended, install path
   `espeak-data`, `GPL-3.0-or-later`, `free`) from Debian espeak 1.48.04 and
   recipe `espeak-classic-data-build-v1`.
+- `espeak-ng`: `espeak-ng-data` (`data`, recommended, install path
+  `espeak-ng-data`, `GPL-3.0-or-later`, `free`, `min_voicego: 2.8.1`) from
+  eSpeak NG 1.52.0 and recipe `espeak-ng-data-build-v1`; it binds
+  `voice_data_path` to the parent directory because the engine appends
+  `espeak-ng-data`, and the `espeak_ng_data` validator requires the top-level
+  `phondata`, `phonindex`, `phontab`, `phondata-manifest`, `intonations`,
+  `*_dict` files and non-empty `voices/` while forbidding nested
+  `espeak-ng-data/` or `espeak-data/` directories.
+- `newfon`: optional `newfon-rulex-data` 0.5.0 (`data`, not recommended,
+  install path `rulex`, `min_voicego: 2.8.1`, `requires_plugin ">=0.5.0
+  <1.0.0"`) from Newfon source revision `d3e37c28` and recipe
+  `newfon-rulex-data-build-v1`; it requires `rulex.db` and
+  `locale/ru_RU.KOI8-R/LC_CTYPE`, forbids `lib/` and `*.so*`, and binds the
+  `newfon_data` requirement to `data_path`.
 
-Data asset build state: `scripts/build_rhvoice_data_assets.py` and
-`scripts/build_espeak_data_asset.py` (`--input` required; never reads host
+Data asset build state: `scripts/build_rhvoice_data_assets.py`,
+`scripts/build_espeak_data_asset.py`, `scripts/build_espeak_ng_data_asset.py`
+and `scripts/build_newfon_data_asset.py` (`--input` required; never read host
 system data implicitly; support `--out-dir`, `--manifest-out`,
 `--asset-version`, `--source-url`, `--source-revision`, `--license-map`,
-`--dry-run`, plus RHVoice `--language`/`--language-tag`/`--voices`) produce
-deterministic archives and the build manifest consumed by
-`--data-manifest ENGINE=PATH` (§8.3). `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 6 entries, 27 inputs, 23 expected
+`--dry-run`, plus RHVoice `--language`/`--language-tag`/`--voices`, and reject
+ELF/native libraries) produce deterministic archives and the build manifest
+consumed by `--data-manifest ENGINE=PATH` (§8.3).
+`plugins/upstreams.lock.json` pins the
+upstream inputs and expected outputs: 8 entries, 35 inputs, 28 expected
 outputs, 0 `needs_pin`; `scripts/plugin_upstreams.py validate --require-pinned`
 passes, and `scripts/resolve_plugin_inputs.py data|native` resolves and
 verifies inputs fail-closed (§8.3). License metadata (including
 `CC-BY-NC-ND-4.0` `nonfree` for `rhvoice-voice-irina` and `unknown` for other
 voices/language data) is displayed only and does not block publishing or
 installation. Native engine bundles carry private libraries built in a
-digest-pinned Debian 11 (glibc 2.31) container and audited by
+digest-pinned Debian 11 (glibc 2.31) container (per arch: `amd64` and `arm64`)
+and audited by
 `scripts/elf_audit.py` (§8.2). Catalog `library` assets, network voices and
 `plugin ext` extension commands remain later phases (§9). The local legacy
-`build_bundle.py` and `install-linux.sh` scripts for piper, RHVoice and classic
-espeak all use schema-2 `plugin.json` (`newfon` remains schema-1) and install
+`build_bundle.py` and `install-linux.sh` scripts for piper, RHVoice, classic
+espeak and espeak-ng all use schema-2 `plugin.json`; the local `newfon`
+builder and `install-linux.sh` remain the manual/legacy per-user path (internal
+schema-1 `manifest.json`, `--with-data` embeds `rulex.db` and locale, and the
+library lives at `lib/librulexdb-newfon.so.2`), while the catalog builds the
+schema-2 binary-only `newfon` 0.5.0 bundle. All install
 into per-engine private `plugins/<engine>/` directories with bundled libraries
 in `plugins/<engine>/lib/` and flat relative activation symlinks
 `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>` (no
@@ -493,9 +573,12 @@ Catalog schema 2 fields (abbreviated):
 
 - `schema_version` must be `2`, `asset_contract_version` must be `1`, and
   `requires_manifest_schema` must be `2`. In the schema-2 catalog produced by
-  the 2.8 build, `piper`, `rhvoice` and classic `espeak` versions resolve to
-  schema-2 manifests with catalog assets; `newfon` remains an asset-less
-  schema-1 bundle whose entry carries an empty plugin-level `assets` array.
+  the 2.8 build, `piper`, `rhvoice`, classic `espeak` and `espeak-ng` versions
+  resolve to schema-2 manifests with catalog assets.
+  In the published v2.8.0 catalog `newfon` remains an asset-less schema-1
+  bundle; in the 2.8-line refresh `newfon` 0.5.0 is a schema-2 binary-only
+  bundle with an optional `newfon-rulex-data` asset, and `newfon` 0.4.0 is no
+  longer emitted.
 - `plugins` is keyed by engine name; `versions` is keyed by plugin version,
   and plugin-level `assets` holds the asset descriptors exposed to the CLI.
   Version-level `assets` are the engine bundle artifacts (required `variant`,
@@ -521,7 +604,8 @@ Catalog schema 2 fields (abbreviated):
   may declare only `os`/`arch`. The pure-Go host probe selects the oldest
   matching compatible artifact deterministically and reports chosen/rejected
   candidates with reasons; a host mismatch fails closed. Piper model artifacts
-  currently declare `os`/`arch` `any`.
+  declare `os`/`arch` `any`; the three models added in the 2.8-line refresh use
+  the `universal` variant, while the two existing models keep `linux-amd64`.
 - Version entries also carry optional additive provenance/license metadata
   (`license`, `license_url`, `license_class`, `source_url`, `source_revision`,
   `build_recipe`, `size`), displayed by info/install and never used as a gate.
@@ -597,8 +681,14 @@ Schema-2 asset kinds (`assets.kinds.<name>`) declare:
   (`requirement` or `engine_data`), and `path_policy` (`component` or
   `relative`);
 - `layout`: allowlisted `validator` (`generic_tree`, `piper_vits`,
-  `rhvoice_data`, or `espeak_data`) plus optional `required`/`forbidden`
-  path globs;
+  `rhvoice_data`, `espeak_data`, or `espeak_ng_data`) plus optional
+  `required`/`forbidden` path globs. `espeak_ng_data` requires the top-level
+  eSpeak NG data files (`phondata`, `phonindex`, `phontab`,
+  `phondata-manifest`, `intonations`, `*_dict`) and a non-empty `voices/`
+  directory, and forbids nested `espeak-ng-data/` or `espeak-data/`
+  directories; the newfon Rulex data asset uses `generic_tree` with required
+  `rulex.db` and `locale/ru_RU.KOI8-R/LC_CTYPE` and forbidden `lib/` and
+  `*.so*`;
 - optional `install_options`: a bounded data-only schema (scalar `string`,
   `bool`, `int`, `number`; `enum`, `enum_source: "artifacts.variant"`,
   `pattern`, bounds, `default`; secret/command/path-like names rejected);
@@ -626,12 +716,15 @@ Schema-2 asset kinds (`assets.kinds.<name>`) declare:
 fields:
 
 - `kind`: `library`, `data_dir`, or `model_dir` in schema 1; schema 2 also
-  allows `voice_data` (language, voice or `espeak-data` payloads).
+  allows `voice_data` (language, voice or `espeak-data`/`espeak-ng-data`
+  payloads) and `data` (general data payloads such as Newfon's Rulex database).
 - `provided_by`: one or more of `system`, `bundled`, `user`; schema 2 also
   allows `catalog` to declare that a catalog asset can satisfy the requirement
   (an installed healthy catalog asset or a staged asset during install
   satisfies preflight, and the asset binding root is seeded into the config
-  when its key is absent).
+  when its key is absent, and for `data`/`voice_data` requirement keys also
+  when its value is blank or a placeholder; a present `model_dir` key such as
+  `models_path` is kept, and an unresolved `~` root is skipped).
 - `bundled_path`: relative path inside the bundle when `bundled` is allowed;
   the file must be listed in `files`.
 - `soname`: library filename checked against `LD_LIBRARY_PATH`, `/usr/local/lib`,
@@ -647,10 +740,21 @@ Preflight runs before installation writes and never invokes package managers.
 A missing required dependency fails with exit 4 and prints the package/URL
 hints; optional missing entries are reported only. `model_dir` checks that the
 directory exists and is non-empty (or that a managed/catalog asset lies within
-it during install). `voice_data` requirements (`rhvoice_data` for RHVoice,
-`espeak_data` for classic espeak) are satisfied by a system/user path or by a
+it during install). `data_dir` and `data` check that the configured path is a
+directory; regular files are accepted only for `library` requirements (a
+regular file at a data/model path is rejected as unsatisfied). `voice_data`
+requirements (`rhvoice_data` for RHVoice, `espeak_data` for classic espeak,
+`espeak_ng_data` for eSpeak NG) and the `data` requirement (`newfon_data`,
+optional) are satisfied by a system/user path or by a
 healthy installed catalog asset, and by a staged asset during its own install;
-`catalog` providers are passed to preflight explicitly.
+`catalog` providers are passed to preflight explicitly. `espeak_ng_data` is
+required and provided by `system`, `user`, and `catalog`; `newfon_data` is
+optional and provided by `catalog` and `user` (`catalog` only when
+`newfon-rulex-data` is selected explicitly). Seed rules replace absent, blank
+or placeholder config values (for example empty `voice_data_path` or `data_path`
+templates) and never overwrite a genuine user value; binding-root seeds
+replace blank/placeholder values only for data/voice-data requirement keys,
+so a present model path (`models_path`) keeps the template value.
 
 Schema-2 manifests bind asset kinds to these requirements (`assets.kinds.*.binding`):
 the catalog supplies downloadable descriptors, while the manifest supplies the
@@ -865,9 +969,14 @@ override this drop-in; a shadowed drop-in produces a host warning.
 
 The engine config is seeded once from `engine_defaults.config_template` if it
 does not exist. Existing user config is never overwritten. Asset seeds are a
-separate one-time event: configedit inserts only absent keys, records the
-seeded values in the asset ledger, and never rewrites an existing runtime
-value. `info` reports whether the drop-in or config was modified outside plugin
+separate one-time event: configedit inserts absent keys or replaces blank or
+placeholder values (empty string, `/path/to/...`, `path/to/...`, `<...>`),
+records the seeded values in the asset ledger, and never overwrites a genuine
+existing runtime value. Binding-root seeds replace blank or placeholder values
+only for `data`/`data_dir`/`voice_data` requirement keys (`data_path`,
+`voice_data_path`); a present model path such as the template's
+`models_path = ""` is left untouched (`key_present`), and an unresolved `~`
+binding root is skipped (`path_unresolved`). `info` reports whether the drop-in or config was modified outside plugin
 management. External modification is a conflict for `update`/`remove` unless
 explicitly forced.
 
@@ -980,23 +1089,28 @@ verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
 ## 8. Building, signing and publishing the plugin catalog
 
 The schema-2 catalog produced by the 2.8 pipeline contains the classic `espeak`
-bundle and the native RHVoice, piper and newfon bundles. Maintainer work happens
+bundle, the native RHVoice, piper, eSpeak NG and newfon bundles, and data
+assets for RHVoice, classic eSpeak, eSpeak NG and Newfon. Maintainer work happens
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
-core release (§8.4). In 2.8 the upstream inputs in
-`plugins/upstreams.lock.json` are fully pinned (6 entries, 27 inputs, 23
+core release (§8.4). The upstream inputs in
+`plugins/upstreams.lock.json` are fully pinned (8 entries, 35 inputs, 28
 expected outputs, 0 `needs_pin`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
 --require-pinned` passes. The checked-in
 `.github/workflows/plugin-catalog-publish.yml` implements the five-stage
-pipeline: secret-free lock verification, native bundle builds in a
-digest-pinned Debian 11 container, data/catalog assembly, a smoke matrix on the
-images pinned in `contrib/build/smoke-images.lock`, then signing and immutable
-upload in a protected `plugin-catalog` environment; see
-[`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md). The smoke
-matrix passed locally and on GitHub-hosted runners (nine positive distros,
-Debian 10 negative), and the workflow published the signed schema-2 catalog
-on 2026-12-24 (run 51449613263). The owner can also build, sign and publish
+pipeline: secret-free lock verification, per-arch native bundle builds
+(`amd64` on `ubuntu-24.04`, `arm64` on `ubuntu-24.04-arm`) in a
+digest-pinned Debian 11 container, data/catalog assembly, a per-arch smoke
+matrix on the images pinned in `contrib/build/smoke-images.lock`, then signing
+and immutable upload in a protected `plugin-catalog` environment; see
+[`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md). The 2.8.0
+smoke matrix passed locally and on GitHub-hosted runners (nine positive
+distros, Debian 10 negative), and the workflow published the signed schema-2
+catalog on 2026-12-24 (run 51449613263). The checked-in 2.8-line refresh (not
+yet dispatched) adds the `arm64` rows, `espeak-ng`, schema-2 `newfon` 0.5.0
+and `min_voicego: 2.8.1` gating; publish the voicego 2.8.1 core release before
+dispatching it. The owner can also build, sign and publish
 manually as described below.
 
 ### 8.1 Signing key custody and format
@@ -1082,14 +1196,17 @@ bash scripts/build_rhvoice_native.sh --source DIR --stage DIR \
 bash scripts/build_espeak_native.sh --source DIR --stage DIR \
   [--work-dir DIR] [--runtime-lib-dir DIR]... [--source-date-epoch SEC] \
   [--jobs N] [--keep-work] [--force]
+bash scripts/build_espeak_ng_native.sh --source DIR --stage DIR \
+  [--work-dir DIR] [--runtime-lib-dir DIR]... [--source-date-epoch SEC] \
+  [--jobs N] [--keep-work] [--force]
 ```
 
 Container runner:
 
 ```sh
 bash scripts/build_native_bundles_container.sh \
-  --engine rhvoice|espeak|piper|newfon --arch amd64 --distro debian11 \
-  --inputs DIR --out DIR --go-version VER \
+  --engine rhvoice|espeak|espeak-ng|piper|newfon --arch amd64|arm64 \
+  --distro debian11 --inputs DIR --out DIR --go-version VER \
   [--smoke-data DIR] [--revision REV] [--version VER] \
   [--source-date-epoch SEC] [--jobs N] [--force] [--keep-work]
 ```
@@ -1105,23 +1222,29 @@ staged inputs (`RHVOICE_INPUTS` = RHVoice source with submodules;
 `ESPEAK_INPUTS` = classic espeak source; `PIPER_INPUTS` = sherpa-onnx/ONNX
 Runtime libraries; `NEWFON_INPUTS` = Newfon/Rulex checkout, defaulting to
 `NEWFON_SRC`); optional `*_SMOKE_DATA` enables the in-container unpacked
-handshake smoke (`espeak`: parent of `espeak-data`; `rhvoice`: data root;
-`piper`: models root), and `ESPEAK_VERSION`/`RHVOICE_VERSION`/`PIPER_VERSION`
-override versions. `espeak-plugin-bundle` additionally runs
+handshake smoke (`espeak`: parent of `espeak-data`; `espeak-ng`: data root;
+`rhvoice`: data root; `piper`: models root), and
+`ESPEAK_VERSION`/`RHVOICE_VERSION`/`PIPER_VERSION` override versions.
+`espeak-plugin-bundle` additionally runs
 `scripts/build_espeak_plugin_bundle.py --input-dir` on the audited bundle to
 sign `plugin.json`, write the deterministic `.tar.gz` + `.sha256` and optional
 catalog fragment (`--signing-key` required for signed output;
-`ESPEAK_W6_FLAGS=--allow-unsigned` local tests only). The legacy
+`ESPEAK_W6_FLAGS=--allow-unsigned` local tests only). The per-arch workflow
+invokes `build_native_bundles_container.sh` directly for all five engines
+(there is no `espeak-ng-bundle` Makefile target). The legacy
 `cmd/voicego-engine-*/build_bundle.py` and `install-linux.sh` scripts remain
-for local source builds: piper, RHVoice and classic espeak use schema-2
-`plugin.json` and a private per-engine `plugins/<engine>/` layout with
-`plugins/<engine>/lib/` and a flat activation symlink (newfon stays schema-1);
-they are not the release baseline. `make plugin-coexistence-test` verifies
-cross-engine coexistence in a scratch tree, and the per-engine
-`*-install-test` targets run installer contract tests.
+for local source builds: piper, RHVoice, classic espeak and espeak-ng use
+schema-2 `plugin.json` and a private per-engine `plugins/<engine>/` layout with
+`plugins/<engine>/lib/` and a flat activation symlink; the local `newfon`
+builder and installer remain the manual legacy path (internal schema-1
+`manifest.json`, `--with-data` embeds `rulex.db` and locale, library at
+`lib/librulexdb-newfon.so.2`), while the catalog emits schema-2 `newfon` 0.5.0;
+none of these local scripts is the release baseline. `make
+plugin-coexistence-test` verifies cross-engine coexistence in a scratch tree,
+and the per-engine `*-install-test` targets run installer contract tests.
 
-Built and verified in the Debian 11 amd64 container (epoch 0, revision
-`ed2b1bc`; repeated builds byte-identical):
+Built and verified in the Debian 11 amd64 container during the 2.8.0 build
+(epoch 0, revision `ed2b1bc`; repeated builds byte-identical):
 
 | Bundle | Glibc req. | Bundled libraries | Manifest/schema |
 |---|---|---|---|
@@ -1130,23 +1253,33 @@ Built and verified in the Debian 11 amd64 container (epoch 0, revision
 | piper 1.1.0 | 2.18 | sherpa-onnx/ONNX Runtime, libstdc++, libgcc_s | schema 2 |
 | Newfon 0.4.0 | 2.27 | `librulexdb-newfon.so.2` | schema 1 (no `--version` override) |
 
+The 2.8-line refresh builds the same way per arch (`amd64`, `arm64`) and adds
+eSpeak NG 1.0.0 (`lib/libespeak-ng.so.1`, schema 2) and Newfon 0.5.0 (schema-2
+binary-only bundle with `lib/librulexdb-newfon.so.2` under RUNPATH
+`$ORIGIN/lib:$ORIGIN`); `scripts/elf_audit.py` records each arch's measured
+host requirements in the sidecar consumed by the catalog builder.
+
 Piper bundles keep models out of the archive; model directories are catalog
-assets or user-supplied under `models_path`. Newfon remains an asset-less
-schema-1 bundle inside the schema-2 catalog (its Rulex database and locale are
-bundled). None of these bundle builds downloads models, assets or host data;
-the container is network-isolated.
+assets or user-supplied under `models_path`. Newfon 0.5.0's Rulex database and
+locale are no longer bundled: they come from the optional
+`newfon-rulex-data` catalog asset or a user directory bound to `data_path`. In
+the published 2.8.0 catalog Newfon remains an asset-less schema-1 bundle with
+its data bundled. None of these bundle builds downloads models, assets or host
+data; the container is network-isolated.
 
 ### 8.3 Building, signing and publishing the full catalog
 
 `scripts/build_plugin_catalog.py` packages engine bundles (native bundle
 directories or a prebuilt classic-espeak archive) into deterministic USTAR
 `.tar.gz` bundles plus `.sha256` sidecars, emits schema-2 manifests for
-`rhvoice`, `piper` and classic `espeak` and a schema-1 manifest for `newfon`,
+`rhvoice`, `piper`, classic `espeak`, `espeak-ng`, and (in the 2.8-line
+refresh) `newfon` 0.5.0 (0.4.0 was schema-1 and asset-less),
 writes the schema-2 `plugin-index-v2.json` (`schema_version: 2`) with
-`min_voicego: "2.8.0"`, and signs the index over
+`min_voicego: "2.8.0"` at the base (the 2.8-line refresh gates `newfon` 0.5.0
+and `espeak-ng` 1.0.0 on `min_voicego: "2.8.1"`), and signs the index over
 `voicego-plugin-index-v2\n` and each unsigned inner manifest with the external
 key. Every version bundle asset must carry `host_requirements`: the builder
-reads a sidecar per engine from `--host-requirements ENGINE=PATH` or, by
+reads a sidecar per engine from `--host-requirements ENGINE[:ARCH]=PATH` or, by
 default, `<bundle-parent>/<engine>.host-requirements.json`; the sidecar must be
 valid JSON with `os: linux`, the selected `arch`, and a filename matching its
 engine, and a missing sidecar fails the build. The schema-2 cutover is
@@ -1154,9 +1287,10 @@ non-breaking: the frozen legacy `plugin-index.json`/`.sig` and legacy schema-1
 bundles (`espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0`) with
 their `.sha256` sidecars for shipped 2.7.x clients are never regenerated or
 replaced, while the new CLI reads only `plugin-index-v2.json`. The 2.8 catalog bundles
-use bumped versions (classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0, newfon
-0.4.0, which remains schema-1 in the catalog), and publication rejects names
-colliding with the frozen inventory. Its defaults match the 2.8 pipeline:
+use bumped versions (classic espeak 1.0.1, RHVoice 1.0.2, piper 1.1.0,
+`espeak-ng` 1.0.0, newfon 0.5.0 in the 2.8-line refresh), and publication
+rejects names colliding with the frozen inventory. Its defaults match the 2.8
+pipeline:
 `--engines rhvoice,piper,newfon` (classic `espeak` is added automatically when
 `--espeak-bundle` or `--espeak-legacy-dir` is given), `--out-dir
 build/catalog`, `--key-id voicego-catalog-2026`, `--url-base
@@ -1166,15 +1300,19 @@ GitHub API is used to build it.
 
 Catalog data assets are supplied as pinned data build manifests with the
 repeatable flag `--data-manifest ENGINE=PATH`. It is required for every
-selected schema-2 data engine (`rhvoice`, `espeak`) and rejected for engines
-not selected; `piper` model descriptors carry their pinned upstream digests in
-the metadata, so no data manifest is needed for piper. Each manifest is JSON
+selected schema-2 data engine (`rhvoice`, `espeak`, `espeak-ng`, `newfon`) and
+rejected for engines not selected; `piper` model descriptors carry their pinned
+upstream digests in the metadata, so no data manifest is needed for piper.
+Each manifest is JSON
 with `schema_version: 1`, `engine`, `recipe`
-(`rhvoice-data-build-v1` or `espeak-classic-data-build-v1`), and `assets[]`
+(`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
+`espeak-ng-data-build-v1`, or `newfon-rulex-data-build-v1`), and `assets[]`
 entries containing `id`, `asset_version`, optional `archive`, `path`, `sha256`,
 `size`, `license`, `license_url`, `license_class`. The builder verifies each
 archive's SHA-256 and size before assembling descriptors and stages the
-archives and `.sha256` sidecars beside the plugin bundles.
+archives and `.sha256` sidecars beside the plugin bundles. Descriptors that
+target a gated engine inherit its `min_voicego` (for example `espeak-ng-data`
+1.0.0 and `newfon-rulex-data` 0.5.0 declare `min_voicego: 2.8.1`).
 
 Build the data assets first with the recipe scripts (each requires an explicit
 `--input` and never reads host system data implicitly):
@@ -1190,17 +1328,29 @@ python3 scripts/build_espeak_data_asset.py \
   --input /path/to/espeak-1.48.04/espeak-data \
   --out-dir build/data-assets \
   --manifest-out build/data-assets/espeak-data-manifest.json
+# eSpeak NG 1.52.0 espeak-ng-data tree/archive -> espeak-ng-data
+python3 scripts/build_espeak_ng_data_asset.py \
+  --input /path/to/espeak-ng-1.52.0/espeak-ng-data \
+  --out-dir build/data-assets \
+  --manifest-out build/data-assets/espeak-ng-data-manifest.json
+# Newfon source rulex.db + locale tree -> newfon-rulex-data
+python3 scripts/build_newfon_data_asset.py \
+  --input /path/to/newfon-source-tree \
+  --out-dir build/data-assets \
+  --manifest-out build/data-assets/newfon-rulex-data-manifest.json
 ```
 
-Both scripts accept `--out-dir`, `--manifest-out`, `--asset-version`,
+All four scripts accept `--out-dir`, `--manifest-out`, `--asset-version`,
 `--source-url`, `--source-revision`, `--license-map` and `--dry-run`; RHVoice
 also accepts `--language`, `--language-tag` and `--voices`. Defaults are RHVoice
 1.18.5 / classic Debian eSpeak 1.48.04, asset version `1.0.0`, and output
 `<id>-<asset_version>.tar.gz` plus a manifest named
-`<engine>-data-manifest.json` in `--out-dir`.
+`<engine>-data-manifest.json` in `--out-dir` (`newfon-rulex-data-manifest.json`
+for Newfon). Data asset scripts reject ELF/native libraries and unexpected
+tree layouts.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (6 entries, 27 inputs, 23 expected outputs, 0
+`plugins/upstreams.lock.json` (8 entries, 35 inputs, 28 expected outputs, 0
 `needs_pin`). Validate or watch it, refresh real pins, and resolve verified
 source trees (`resolution.json` is written only with `--metadata-out`):
 
@@ -1233,7 +1383,7 @@ Run the catalog build from the repository root with the fresh bundles from
 
 ```sh
 python3 scripts/build_plugin_catalog.py \
-  --engines rhvoice,piper,newfon,espeak \
+  --engines rhvoice,piper,newfon,espeak,espeak-ng \
   --bundle rhvoice=build/rhvoice-bundle \
   --bundle piper=build/piper-bundle \
   --bundle newfon=build/newfon-bundle \
@@ -1243,27 +1393,39 @@ python3 scripts/build_plugin_catalog.py \
   --host-requirements newfon=build/newfon.host-requirements.json \
   --data-manifest rhvoice=build/data-assets/rhvoice-data-manifest.json \
   --data-manifest espeak=build/data-assets/espeak-data-manifest.json \
+  --data-manifest espeak-ng=build/data-assets/espeak-ng-data-manifest.json \
+  --data-manifest newfon=build/data-assets/newfon-rulex-data-manifest.json \
   --signing-key ~/.config/voicego/signing/plugin-catalog-ed25519.pem \
   --key-id voicego-catalog-2026 \
   --out-dir build/catalog \
   --force
 ```
 
+The multi-arch workflow scopes the native inputs per arch and passes
+`--arch amd64,arm64`; the same repeatable flags accept `ENGINE:ARCH` keys
+(`--bundle newfon:amd64=...`, `--bundle newfon:arm64=...`,
+`--host-requirements rhvoice:arm64=...`, `--espeak-bundle
+espeak:arm64=ARCHIVE`) and merge into one index with one bundle artifact per
+arch.
+
 Other flags:
 
-- `--bundle ENGINE=DIR` overrides the bundle directory for an engine
-  (repeatable for `rhvoice`, `piper`, `newfon`); `--espeak-legacy-dir DIR`
+- `--bundle ENGINE[:ARCH]=DIR` overrides the bundle directory for an engine
+  (repeatable for `rhvoice`, `piper`, `newfon`, `espeak-ng`);
+  `--espeak-legacy-dir DIR`
   converts a legacy classic-espeak directory through
   `scripts/build_espeak_plugin_bundle.py`, and `--espeak-wrapper PATH`
   overrides that wrapper. A prebuilt unsigned espeak archive is signed into a
   staged archive when `--signing-key` is given; the builder rejects a schema-1
   espeak bundle and requires the schema-2 manifest produced by the wrapper.
-- `--host-requirements ENGINE=PATH` supplies the native bundle sidecar
+- `--host-requirements ENGINE[:ARCH]=PATH` supplies the native bundle sidecar
   produced by `scripts/elf_audit.py` (§8.2); it is repeatable per engine and
   defaults to `<bundle-parent>/<engine>.host-requirements.json`. Data assets
   use `os: any`/`arch: any` and do not take a sidecar.
-- `--arch` defaults to the host architecture (catalog assets are
-  `linux/amd64`); `--revision` overrides the manifest source revision.
+- `--arch` defaults to the host architecture (the single-arch catalog assets
+  are `linux/amd64`); it accepts a comma-separated list with scoped
+  `ENGINE:ARCH` inputs for multi-arch catalogs. `--revision` overrides the
+  manifest source revision.
 - `--generated-at` records a timestamp in the index; it is omitted by default
   so identical inputs produce byte-identical catalogs.
 - `--force` overwrites existing outputs and removes a stale unsigned index
@@ -1295,9 +1457,13 @@ The checked-in 2.8 publish workflow runs secret-free lock verification, native
 and data/catalog builds in isolated containers, a distro smoke matrix and
 finally signing/immutable publication in a protected `plugin-catalog`
 environment; see [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md).
-The smoke matrix passed locally and on GitHub-hosted runners (nine positive
-distros, Debian 10 negative), and the workflow published the signed schema-2
-catalog on 2026-12-24 (run 51449613263). The `watch` workflow only reports
+The 2.8.0 smoke matrix passed locally and on GitHub-hosted runners (nine
+positive distros, Debian 10 negative), and the workflow published the signed
+schema-2 catalog on 2026-12-24 (run 51449613263). The checked-in 2.8-line
+refresh extends the build and smoke matrices to `arm64` (Mint smoke rows stay
+`amd64`-only; the piper models are arch-neutral) and is not yet dispatched; it
+pins `newfon` 0.5.0 and `espeak-ng` 1.0.0 on voicego 2.8.1, so publish the core
+2.8.1 release first. The `watch` workflow only reports
 upstream changes as a review summary.
 
 Validate the generated
@@ -1382,14 +1548,18 @@ transition lets clients verify both catalog generations.
 - **Phase 1 (implemented in 2.8.0):** schema-2 manifests/catalog,
   `plugin-index-v2.json` cutover with frozen legacy schema-1 inventory, asset
   commands/flags, asset ledger, display-only license metadata, absent-key
-  seeds, piper models as assets.
+  seeds (absent, blank or placeholder values in 2.8.1; binding-root
+  replacement is limited to data/voice-data requirement keys, model paths keep
+  template values, unresolved `~` roots are skipped), piper models as assets.
 - **Phase 2 (implemented in 2.8.0):** generic asset layer with structured
   layout validators (`generic_tree`, `piper_vits`, `rhvoice_data`,
-  `espeak_data`), catalog-provider preflight/seeding, RHVoice Russian language
+  `espeak_data`, plus `espeak_ng_data` in 2.8.1), catalog-provider
+  preflight/seeding, RHVoice Russian language
   + 18 voice assets and classic `espeak-data` descriptors, data build recipes
-  and manifests (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`),
+  and manifests (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`, plus
+  `espeak-ng-data-build-v1` and `newfon-rulex-data-build-v1` in 2.8.1),
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (6 entries, 27 inputs, 23 expected
+  espeak wrapper. Upstream pins are real (8 entries, 35 inputs, 28 expected
   outputs, 0 `needs_pin`, validation green); license metadata is displayed
   only. The signed schema-2 catalog was published 2026-12-24.
 - **Phase 3 (implemented in 2.8.0):** native bundles with private `$ORIGIN/lib`
@@ -1401,8 +1571,10 @@ transition lets clients verify both catalog generations.
   The 10-image distro smoke matrix (`contrib/build/smoke-images.lock`, nine
   positive distros plus Debian 10 negative) and the protected publish stage are
   implemented in the checked-in workflow, verified locally, and ran on
-  GitHub-hosted runners (2026-12-24). Catalog `library` assets remain rejected,
-  and non-amd64 native builds are not part of the 2.8 baseline.
+  GitHub-hosted runners (2026-12-24). Catalog `library` assets remain rejected.
+  Non-amd64 native catalog builds are not part of the 2.8 baseline; the
+  checked-in 2.8.1 refresh adds `arm64` catalog builds and smoke rows, while
+  core release packages for `arm64` remain deferred.
 - **Phase 4 (implemented; run and published 2026-12-24):** `plugins/upstreams.lock.json`,
   `scripts/plugin_upstreams.py validate|watch`, `pin_plugin_inputs.py`,
   `resolve_plugin_inputs.py`, the 2.8 e2e checks, and the runbook in
@@ -1419,16 +1591,37 @@ transition lets clients verify both catalog generations.
   docs.
 - **Phase 5 (pending):** network voices, catalog `library` assets and extension
   (`voicego plugin ext`) commands are not implemented.
-- Local/legacy builders and installers for piper, RHVoice and classic espeak
-  all emit and accept schema-2 `plugin.json` and install into per-engine
-  private `plugins/<engine>/` directories (`plugins/<engine>/lib/` plus a flat
-  relative activation symlink), so they coexist without overwriting a shared
-  `plugins/lib/` (`newfon` remains schema-1). `make plugin-coexistence-test`
+- **2.8.1 addendum (implemented in the tree; catalog refresh not yet
+  published):** additive core contract (`data` requirement kind,
+  `espeak_ng_data` validator, binding seeds replacing blank/placeholder values
+  for data/voice-data requirement keys (model paths keep template values;
+  unresolved `~` roots skipped), data
+  requirement paths checked as directories, dev host fallback version 2.8.1);
+  catalog `espeak-ng` 1.0.0 with recommended `espeak-ng-data` 1.0.0; schema-2
+  `newfon` 0.5.0 binary-only bundle with optional `newfon-rulex-data` 0.5.0
+  bound to `data_path` (`use_rulex` defaults false); three curated piper models
+  (`en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium`,
+  `recommended: false`, `universal` variant, defaults unchanged); per-arch
+  `amd64`+`arm64` catalog builds and smoke rows (Mint smoke rows stay
+  `amd64`-only); `min_voicego: 2.8.1` gating on `newfon` 0.5.0 and
+  `espeak-ng` 1.0.0. 2.8.0 hosts must upgrade core to 2.8.1 before installing
+  or updating `newfon` or `espeak-ng` from the refreshed v2 catalog, which no
+  longer emits `newfon` 0.4.0 (the previously published v2.8.0 catalog remains
+  available to 2.8.0 hosts until the refresh is published). RHVoice English
+  voices remain deferred (license uncertainty and pitch-mod gap).
+- Local/legacy builders and installers for piper, RHVoice, classic espeak and
+  eSpeak NG all emit and accept schema-2 `plugin.json` and install into
+  per-engine private `plugins/<engine>/` directories (`plugins/<engine>/lib/`
+  plus a flat relative activation symlink), so they coexist without
+  overwriting a shared `plugins/lib/`; the local `newfon` builder and installer
+  remain the manual legacy path (internal schema-1 `manifest.json`,
+  `--with-data` embeds `rulex.db` and locale). `make plugin-coexistence-test`
   verifies coexistence in a scratch XDG tree; `make espeak-install-test`,
   `make rhvoice-install-test`, `make piper-install-test` and
   `make newfon-install-test` run installer contract tests. The catalog builder
   (and the espeak wrapper) assembles schema-2 bundles for catalog publication;
-  `newfon` stays schema-1 in the schema-2 catalog.
+  `newfon` is schema-1 only in the published v2.8.0 catalog and schema-2 from
+  the 2.8-line refresh onward.
 - Asset installs rely on the signed catalog plus per-asset SHA-256
   verification; there is no separate per-asset signature. Downloads are not
   resumed.

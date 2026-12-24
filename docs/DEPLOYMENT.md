@@ -111,14 +111,27 @@ the classic template ships at `configs/engines/espeak.toml` and in the plugin
 bundle.
 Notable differences from the hand-copied source layout:
 
-- `engines/espeak-ng.toml` leaves `voice_data_path = ""` (libespeak-ng's
-  compiled-in path — portable across multiarch directories) and sets
+- `engines/espeak-ng.toml` leaves the `voice_data_path` key commented out (it
+  is omitted from the effective config, so libespeak-ng uses its compiled-in
+  path — portable across multiarch directories); when the catalog
+  `espeak-ng-data` asset is installed, the catalog binding seeds
+  `voice_data_path` with the engine data root
+  (`$XDG_DATA_HOME/voicego/engines/espeak-ng/data`, whose `espeak-ng-data/`
+  child holds the asset) unless the user already set a genuine path. It also
+  sets
   `default_voice = "English (America)"` / `default_language = "en-US"` so the
   plugin defaults match espeak-ng 1.52's real catalogue (bare `en` is not a
   catalogue voice/language name; `-lint` checks exact membership).
 - Optional classic espeak (`configs/engines/espeak.toml`, installed per user)
-  leaves `voice_data_path = ""` or sets the parent of `espeak-data/`, and
+  leaves `voice_data_path` unset (or sets the parent of `espeak-data/`; the
+  catalog `espeak-data` binding seeds that parent directory), and
   keeps classic names `default`/`en`.
+- Newfon's `newfon.example.toml` omits both `data_path` and
+  `rulex_dictionary` and sets `use_rulex = false`. Installing the catalog
+  `newfon-rulex-data` asset seeds `data_path` with the engine data root
+  (`$XDG_DATA_HOME/voicego/engines/newfon/data`, containing `rulex/rulex.db`
+  and `rulex/locale/`); a plain binary-only install leaves `data_path` unset
+  and Rulex disabled.
 - An unavailable enabled engine (missing plugin binary, `libespeak*` or, for
   optional RHVoice, `librhvoice*`, voice data, or piper model/libs) is
   excluded with a WARN and the daemon serves the remaining engines; boot is
@@ -153,13 +166,20 @@ sudo install -m0644 configs/outputs/alsa.toml /etc/voicego/outputs/alsa.toml
 ```
 
 Edit each `<name>.toml` to match the host's reality — espeak-ng's data
-path on Debian 13 is `/usr/lib/x86_64-linux-gnu/espeak-ng-data` (NOT
-`/usr/share/espeak-ng-data`). For optional plugins, the piper installer writes
+directory on Debian 13 is `/usr/lib/x86_64-linux-gnu/espeak-ng-data` (NOT
+`/usr/share/espeak-ng-data`); set `voice_data_path` to the directory containing
+`espeak-ng-data/` (e.g. `/usr/lib/x86_64-linux-gnu`) — libespeak-ng probes
+`<path>/espeak-ng-data` first and then `<path>` itself, so the data directory
+also works. For optional plugins,
+the piper installer writes
 an absolute `models_path` (default
 `${XDG_DATA_HOME:-~/.local/share}/voicego/models`; the source template's
 `/tmp/sherpapiper` is a legacy research default), and RHVoice data lives at
 `/usr/share/RHVoice` or the installer's `--data-path`, and classic espeak's
-`voice_data_path` is the parent directory containing `espeak-data/`. See
+`voice_data_path` is the parent directory containing `espeak-data/`. Newfon's
+`data_path` is the directory containing `rulex/rulex.db` (and `rulex/locale/`)
+— normally seeded to the engine data root by the `newfon-rulex-data` catalog
+binding. See
 `docs/ENGINES.md`, `configs/engines/*.toml` and `docs/INSTALL.md` §5 for
 per-host specifics.
 

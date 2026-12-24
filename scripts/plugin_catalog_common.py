@@ -59,7 +59,7 @@ MANIFEST_SCHEMA_1 = 1
 MANIFEST_SCHEMA_2 = 2
 LICENSE_CLASSES = ("free", "nonfree", "unknown")
 ASSET_CLASSES = ("data",)  # library is reserved and rejected in catalog
-ASSET_VALIDATORS = ("generic_tree", "piper_vits", "rhvoice_data", "espeak_data")
+ASSET_VALIDATORS = ("generic_tree", "piper_vits", "rhvoice_data", "espeak_data", "espeak_ng_data")
 BINDING_ROOTS = ("requirement", "engine_data")
 PATH_POLICIES = ("component", "relative")
 HOST_OS = ("linux",)
@@ -637,7 +637,7 @@ def _validate_requirement_entry(
         fail(f"{label} has an empty id")
     kinds = ("library", "data_dir", "model_dir")
     if schema_version >= MANIFEST_SCHEMA_2:
-        kinds = kinds + ("voice_data",)
+        kinds = kinds + ("voice_data", "data")
     if req.get("kind") not in kinds:
         fail(f"manifest runtime requirement {rid!r} has an invalid kind")
     providers = ("system", "bundled", "user")
@@ -663,8 +663,8 @@ def _validate_requirement_entry(
         fail(f"manifest runtime requirement {rid!r} config_key must be a non-empty string")
     if "default" in req and not isinstance(req["default"], str):
         fail(f"manifest runtime requirement {rid!r} default must be a string")
-    if req.get("kind") == "voice_data" and not req.get("config_key"):
-        fail(f"manifest runtime requirement {rid!r} voice_data requires config_key")
+    if req.get("kind") in ("voice_data", "data") and not req.get("config_key"):
+        fail(f"manifest runtime requirement {rid!r} {req.get('kind')} requires config_key")
     if "optional" in req and not isinstance(req["optional"], bool):
         fail(f"manifest runtime requirement {rid!r} optional must be boolean")
     if "system_packages" in req:
@@ -760,6 +760,18 @@ def _validate_layout_spec(layout: Any, label: str) -> None:
             fail(f"{label} espeak_data layout is missing required patterns: {', '.join(missing)}")
         if "espeak-ng-data/" not in forbidden:
             fail(f"{label} espeak_data layout must forbid espeak-ng-data/")
+    if validator == "espeak_ng_data":
+        missing = [
+            p for p in (
+                "phondata", "phonindex", "phontab", "phondata-manifest",
+                "intonations", "*_dict", "voices/",
+            ) if p not in required
+        ]
+        if missing:
+            fail(f"{label} espeak_ng_data layout is missing required patterns: {', '.join(missing)}")
+        for pattern in ("espeak-ng-data/", "espeak-data/"):
+            if pattern not in forbidden:
+                fail(f"{label} espeak_ng_data layout must forbid {pattern}")
     if validator == "rhvoice_data":
         if not required:
             fail(f"{label} rhvoice_data layout requires at least one required pattern")
@@ -993,10 +1005,10 @@ def _validate_asset_kinds_section(
             req = requirements.get(req_id)
             if req is None:
                 fail(f"{klabel} binding.requirement {req_id!r} is not declared in runtime.requirements")
-            if req.get("kind") != "voice_data":
+            if req.get("kind") not in ("voice_data", "data"):
                 fail(
                     f"{klabel} binding.requirement {req_id!r} kind {req.get('kind')!r} "
-                    "must be voice_data for engine_data bindings"
+                    "must be voice_data or data for engine_data bindings"
                 )
             if "catalog" not in req.get("provided_by", []):
                 fail(
@@ -1010,7 +1022,7 @@ def _validate_asset_kinds_section(
                 )
         _validate_layout_spec(spec.get("layout"), klabel)
         validator = spec["layout"]["validator"]
-        if validator in ("rhvoice_data", "espeak_data"):
+        if validator in ("rhvoice_data", "espeak_data", "espeak_ng_data"):
             if root != "engine_data":
                 fail(f"{klabel} layout validator {validator!r} requires binding.root engine_data")
             expected_policy = "relative" if validator == "rhvoice_data" else "component"
@@ -1018,6 +1030,12 @@ def _validate_asset_kinds_section(
                 fail(
                     f"{klabel} layout validator {validator!r} requires binding.path_policy "
                     f"{expected_policy!r}"
+                )
+        elif validator == "generic_tree" and root == "engine_data":
+            if policy != "component":
+                fail(
+                    f"{klabel} layout validator 'generic_tree' requires binding.path_policy "
+                    "'component' with binding.root engine_data"
                 )
         elif root == "engine_data":
             fail(f"{klabel} binding.root engine_data is only valid for data tree validators")
