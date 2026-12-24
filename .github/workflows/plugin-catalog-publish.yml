@@ -317,11 +317,13 @@ jobs:
           - {engine: espeak, arch: amd64, runner: ubuntu-24.04}
           - {engine: espeak-ng, arch: amd64, runner: ubuntu-24.04}
           - {engine: piper, arch: amd64, runner: ubuntu-24.04}
+          - {engine: piper-streaming, arch: amd64, runner: ubuntu-24.04}
           - {engine: newfon, arch: amd64, runner: ubuntu-24.04}
           - {engine: rhvoice, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: espeak, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: espeak-ng, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: piper, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: piper-streaming, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: newfon, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v4
@@ -348,7 +350,7 @@ jobs:
           rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
           mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
           case "${ENGINE}" in
-            rhvoice|espeak|espeak-ng)
+            rhvoice|espeak|espeak-ng|piper-streaming)
               python3 -B scripts/resolve_plugin_inputs.py native \
                 --lock plugins/upstreams.lock.json \
                 --engine "${ENGINE}" \
@@ -472,11 +474,11 @@ jobs:
         run: |
           set -euo pipefail
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 10
+          test "${count}" -eq 12
           rm -rf build/native-artifacts
           mkdir -p build/native-artifacts
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper newfon espeak-ng; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -522,6 +524,27 @@ jobs:
             --out build/data-assets \
             --force \
             --jobs 4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install piper-streaming qualification prerequisites
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -m pip install --disable-pip-version-check --no-input \
+            -r contrib/build/smoke/requirements-piper-streaming.txt
+
+      - name: Build deterministic piper-streaming model assets
+        run: |
+          set -euo pipefail
+          bash contrib/build/smoke/build_piper_streaming_assets.sh \
+            --lock plugins/upstreams.lock.json \
+            --out build/data-assets/piper-streaming \
+            --work-dir build/piper-streaming-work \
+            --version 1.0.0 \
+            --threads 4
 
       - name: Verify built data assets against manifests and lock pins
         run: |
@@ -582,6 +605,23 @@ jobs:
                       r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
+              },
+              "piper-streaming": {
+                  "recipe": "split-streaming-bundle-v1",
+                  "manifest": "piper-streaming-models-manifest.json",
+                  "required": "piper-streaming-ru_RU-irina-medium",
+                  "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
+                  "output_re": re.compile(
+                      r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "piper-streaming-de_DE-thorsten-medium",
+                      "piper-streaming-en_US-amy-low",
+                      "piper-streaming-en_US-lessac-medium",
+                      "piper-streaming-ru_RU-dmitri-medium",
+                      "piper-streaming-ru_RU-irina-medium",
+                  },
               },
           }
 
@@ -688,6 +728,8 @@ jobs:
                   fail("espeak-ng manifest must contain only espeak-ng-data")
               if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
                   fail("newfon manifest must contain only newfon-rulex-data")
+              if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
+                  fail("piper-streaming manifest asset ids do not match the expected five voices")
               actual_names = set()
               for child in root.iterdir():
                   check_regular(child, f"{engine} data dir entry")
@@ -765,6 +807,10 @@ jobs:
                               output_like = True
                           if engine == "newfon" and artifact_id == "newfon-rulex-data":
                               output_like = True
+                          if engine == "piper-streaming" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  "piper-streaming-"
+                              )
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -776,6 +822,8 @@ jobs:
                           output_like_engines.append("espeak-ng")
                       elif artifact_id == "newfon-rulex-data":
                           output_like_engines.append("newfon")
+                      elif artifact_id.startswith("piper-streaming-"):
+                          output_like_engines.append("piper-streaming")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -852,6 +900,105 @@ jobs:
           go mod download
           go mod verify
 
+      - name: Run piper-streaming contract test
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
+          archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+          if [ ! -d "${bundle}" ]; then
+            echo "missing built piper-streaming bundle: ${bundle}" >&2
+            exit 1
+          fi
+          if [ ! -f "${archive}" ]; then
+            echo "missing qualified piper-streaming voice archive: ${archive}" >&2
+            exit 1
+          fi
+          rm -rf build/piper-streaming-contract-test
+          echo "piper-streaming contract test: bundle=${bundle} archive=${archive}"
+          env \
+            PIPER_STREAMING_BUNDLE="${bundle}" \
+            PIPER_STREAMING_VOICE_ARCHIVE="${archive}" \
+            PIPER_STREAMING_CONTRACT_STRICT=1 \
+            PIPER_STREAMING_TEST_TMP="build/piper-streaming-contract-test" \
+            bash scripts/test_piper_streaming_contract.sh
+
+      - name: Stage piper-streaming real-tag runtime libs
+        run: |
+          set -euo pipefail
+          bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
+          source_root="build/data-inputs/espeak-ng/source"
+          patch_file="scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch"
+          stage="build/piper-streaming-real-stage"
+          for lib in libonnxruntime.so libespeak-ng.so.1; do
+            if [ ! -s "${bundle}/lib/${lib}" ]; then
+              echo "missing piper-streaming runtime lib: ${bundle}/lib/${lib}" >&2
+              exit 1
+            fi
+          done
+          for src in \
+            "${source_root}/src/include/espeak-ng/speak_lib.h" \
+            "${source_root}/src/libespeak-ng/speech.c" \
+            "${patch_file}"; do
+            if [ ! -f "${src}" ]; then
+              echo "missing pinned eSpeak NG real-tag input: ${src}" >&2
+              exit 1
+            fi
+          done
+          rm -rf "${stage}"
+          mkdir -p \
+            "${stage}/include/espeak-ng" \
+            "${stage}/lib" \
+            "${stage}/patch-src/src/include/espeak-ng" \
+            "${stage}/patch-src/src/libespeak-ng"
+          cp "${source_root}/src/include/espeak-ng/speak_lib.h" \
+            "${stage}/patch-src/src/include/espeak-ng/speak_lib.h"
+          cp "${source_root}/src/libespeak-ng/speech.c" \
+            "${stage}/patch-src/src/libespeak-ng/speech.c"
+          git -C "${stage}/patch-src" apply "${PWD}/${patch_file}"
+          cp "${stage}/patch-src/src/include/espeak-ng/speak_lib.h" \
+            "${stage}/include/espeak-ng/speak_lib.h"
+          cp "${bundle}/lib/libespeak-ng.so.1" "${stage}/lib/libespeak-ng.so.1"
+          grep -q 'espeak_TextToPhonemesWithTerminator' \
+            "${stage}/include/espeak-ng/speak_lib.h"
+          echo "staged piper-streaming real-tag runtime libs: ${stage}"
+
+      - name: Run piper-streaming real-tag test
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
+          archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+          stage="build/piper-streaming-real-stage"
+          if [ ! -s "${stage}/include/espeak-ng/speak_lib.h" ]; then
+            echo "missing staged patched eSpeak NG header: ${stage}/include/espeak-ng/speak_lib.h" >&2
+            exit 1
+          fi
+          if [ ! -s "${stage}/lib/libespeak-ng.so.1" ]; then
+            echo "missing staged eSpeak NG runtime lib: ${stage}/lib/libespeak-ng.so.1" >&2
+            exit 1
+          fi
+          if [ ! -s "${bundle}/lib/libonnxruntime.so" ]; then
+            echo "missing piper-streaming runtime lib: ${bundle}/lib/libonnxruntime.so" >&2
+            exit 1
+          fi
+          if [ ! -f "${archive}" ]; then
+            echo "missing qualified piper-streaming voice archive: ${archive}" >&2
+            exit 1
+          fi
+          rm -rf build/piper-streaming-real-test
+          echo "piper-streaming real-tag test: bundle=${bundle} archive=${archive}"
+          env \
+            PIPER_STREAMING_BUNDLE="${bundle}" \
+            PIPER_STREAMING_ORT_LIB_DIR="${bundle}/lib" \
+            PIPER_STREAMING_ESPEAK_STAGE="${stage}" \
+            PIPER_STREAMING_REAL_MODEL_ARCHIVE="${archive}" \
+            PIPER_STREAMING_REAL_STRICT=1 \
+            PIPER_STREAMING_SKIP_CONTRACT=1 \
+            PIPER_STREAMING_TEST_TMP="build/piper-streaming-real-test" \
+            PIPER_STREAMING_TEST_TIMEOUT="180s" \
+            bash scripts/test_piper_streaming_real.sh
+
       - name: Run quality gate
         run: |
           set -euo pipefail
@@ -887,10 +1034,10 @@ jobs:
               "${stage}/cli/${arch}"
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,newfon,espeak-ng \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng \
               --arch "${arch}" \
               --out "build/prepared-native/${arch}"
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               cp -a "build/prepared-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
               cp -a "build/prepared-native/${arch}/host-requirements/${engine}.host-requirements.json" \
@@ -934,16 +1081,19 @@ jobs:
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
+          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
+          test -s "${piper_streaming_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
+            --data-manifest "piper-streaming=${piper_streaming_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${stage}/catalog"
@@ -952,7 +1102,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -994,16 +1144,19 @@ jobs:
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
+          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
+          test -s "${piper_streaming_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
+            --data-manifest "piper-streaming=${piper_streaming_manifest}"
             --require-pinned-revisions
             --url-base http://127.0.0.1:18080/
             --out-dir build/catalog-smoke-signed
@@ -1013,7 +1166,7 @@ jobs:
             --key-id smoke-ephemeral
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1178,7 +1331,7 @@ jobs:
       (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
        github.ref_type == 'tag')
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
     environment: plugin-catalog
     permissions:
       contents: write
@@ -1207,9 +1360,9 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 10
+          test "${count}" -eq 12
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper newfon espeak-ng; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -1257,6 +1410,27 @@ jobs:
             --out build/data-assets \
             --force \
             --jobs 4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install piper-streaming qualification prerequisites
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -m pip install --disable-pip-version-check --no-input \
+            -r contrib/build/smoke/requirements-piper-streaming.txt
+
+      - name: Reproduce deterministic piper-streaming model assets
+        run: |
+          set -euo pipefail
+          bash contrib/build/smoke/build_piper_streaming_assets.sh \
+            --lock plugins/upstreams.lock.json \
+            --out build/data-assets/piper-streaming \
+            --work-dir build/piper-streaming-work \
+            --version 1.0.0 \
+            --threads 4
 
       - name: Verify staged and reproduced data assets match
         run: |
@@ -1320,6 +1494,23 @@ jobs:
                       r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
+              },
+              "piper-streaming": {
+                  "recipe": "split-streaming-bundle-v1",
+                  "manifest": "piper-streaming-models-manifest.json",
+                  "required": "piper-streaming-ru_RU-irina-medium",
+                  "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
+                  "output_re": re.compile(
+                      r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "piper-streaming-de_DE-thorsten-medium",
+                      "piper-streaming-en_US-amy-low",
+                      "piper-streaming-en_US-lessac-medium",
+                      "piper-streaming-ru_RU-dmitri-medium",
+                      "piper-streaming-ru_RU-irina-medium",
+                  },
               },
           }
 
@@ -1434,6 +1625,11 @@ jobs:
                       fail(f"{label} espeak-ng manifest must contain only espeak-ng-data")
                   if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
                       fail(f"{label} newfon manifest must contain only newfon-rulex-data")
+                  if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
+                      fail(
+                          f"{label} piper-streaming manifest asset ids do not match "
+                          "the expected five voices"
+                      )
                   actual_names = set()
                   for child in root.iterdir():
                       check_regular(child, f"{label} {engine} data dir entry")
@@ -1531,6 +1727,10 @@ jobs:
                               output_like = True
                           if engine == "newfon" and artifact_id == "newfon-rulex-data":
                               output_like = True
+                          if engine == "piper-streaming" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  "piper-streaming-"
+                              )
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -1542,6 +1742,8 @@ jobs:
                           output_like_engines.append("espeak-ng")
                       elif artifact_id == "newfon-rulex-data":
                           output_like_engines.append("newfon")
+                      elif artifact_id.startswith("piper-streaming-"):
+                          output_like_engines.append("piper-streaming")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -1605,10 +1807,10 @@ jobs:
           for arch in amd64 arm64; do
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,newfon,espeak-ng \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng \
               --arch "${arch}" \
               --out "build/reconstructed-native/${arch}"
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               diff -rq --no-dereference \
                 "build/reconstructed-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
@@ -1635,16 +1837,19 @@ jobs:
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
+          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
+          test -s "${piper_streaming_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
+            --data-manifest "piper-streaming=${piper_streaming_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${out_dir}"
@@ -1653,7 +1858,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1719,16 +1924,19 @@ jobs:
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
+          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
+          test -s "${piper_streaming_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
+            --data-manifest "piper-streaming=${piper_streaming_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
@@ -1738,7 +1946,7 @@ jobs:
             --force
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1787,7 +1995,7 @@ jobs:
           unsigned = Path("build/catalog-repro-unsigned")
           index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
           engine_asset_re = re.compile(
-              r"^(?:rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
 
           def fail(message: str) -> None:
@@ -1876,6 +2084,7 @@ jobs:
               ("espeak", "espeak-data-manifest.json"),
               ("espeak-ng", "espeak-ng-data-manifest.json"),
               ("newfon", "newfon-rulex-data-manifest.json"),
+              ("piper-streaming", "piper-streaming-models-manifest.json"),
           ):
               manifest = stage / "data-assets" / engine / name
               check_regular(manifest, f"{engine} data manifest")
@@ -1900,7 +2109,7 @@ jobs:
             --index "${signed}/plugin-index-v2.json" \
             --trust-key build/trust-key.json \
             --json > build/catalog-search.json
-          for engine in rhvoice piper newfon espeak espeak-ng; do
+          for engine in rhvoice piper piper-streaming newfon espeak espeak-ng; do
             "${cli}" plugin info "${engine}" \
               --index "${signed}/plugin-index-v2.json" \
               --trust-key build/trust-key.json >/dev/null
@@ -2021,7 +2230,7 @@ jobs:
           MUTABLE = {"plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"}
           V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
           ENGINE_ASSET_RE = re.compile(
-              r"^(?:rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
           TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
           EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
@@ -2097,6 +2306,7 @@ jobs:
               ("espeak", "espeak-data-manifest.json", "espeak-classic-data-build-v1"),
               ("espeak-ng", "espeak-ng-data-manifest.json", "espeak-ng-data-build-v1"),
               ("newfon", "newfon-rulex-data-manifest.json", "newfon-rulex-data-build-v1"),
+              ("piper-streaming", "piper-streaming-models-manifest.json", "split-streaming-bundle-v1"),
           ):
               manifest = STAGE / "data-assets" / engine / name
               check_regular(manifest, f"{engine} data manifest")
@@ -2134,6 +2344,9 @@ jobs:
                       fail(f"espeak-ng data manifest has invalid asset id {asset_id!r}")
                   elif engine == "newfon" and asset_id != "newfon-rulex-data":
                       fail(f"newfon data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "piper-streaming":
+                      if not re.fullmatch(r"piper-streaming-[A-Za-z0-9_.-]+", asset_id):
+                          fail(f"piper-streaming data manifest has invalid asset id {asset_id!r}")
                   if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
                       fail(f"{engine} data manifest has invalid asset version for {asset_id}")
                   if archive != f"{asset_id}-{version}.tar.gz":
@@ -2159,6 +2372,14 @@ jobs:
                   fail("espeak-ng data manifest must contain only espeak-ng-data")
               elif engine == "newfon" and engine_ids != {"newfon-rulex-data"}:
                   fail("newfon data manifest must contain only newfon-rulex-data")
+              elif engine == "piper-streaming" and engine_ids != {
+                  "piper-streaming-de_DE-thorsten-medium",
+                  "piper-streaming-en_US-amy-low",
+                  "piper-streaming-en_US-lessac-medium",
+                  "piper-streaming-ru_RU-dmitri-medium",
+                  "piper-streaming-ru_RU-irina-medium",
+              }:
+                  fail("piper-streaming data manifest asset ids do not match the expected five voices")
 
           local_info: dict[str, dict] = {}
           for name, path in files.items():
@@ -2405,16 +2626,19 @@ jobs:
           espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
+          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
+          test -s "${piper_streaming_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
+            --data-manifest "piper-streaming=${piper_streaming_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
@@ -2426,7 +2650,7 @@ jobs:
             --publish
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done

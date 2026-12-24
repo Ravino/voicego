@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|newfon) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -348,6 +348,21 @@ find_sherpa_lib_dir() {
     done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
     return 1
 }
+find_piper_streaming_ort_lib_dir() {
+    local triple f d
+    case "$ARCH" in
+        amd64|x86_64) triple="x86_64-unknown-linux-gnu" ;;
+        arm64|aarch64) triple="aarch64-unknown-linux-gnu" ;;
+        *) return 1 ;;
+    esac
+    while IFS= read -r f; do
+        d="$(dirname "$f")"
+        if [ "$(basename "$d")" = "$triple" ]; then
+            printf '%s\n' "$d"; return 0
+        fi
+    done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
+    return 1
+}
 find_newfon_source() {
     local mf d
     while IFS= read -r mf; do
@@ -459,6 +474,34 @@ elif engine == "piper":
             note = f"piper models_path={models} (preload disabled for handshake smoke)"
     else:
         note = "no piper VITS bundle (onnx+tokens.txt+espeak-ng-data) in --smoke-data"
+elif engine == "piper-streaming":
+    models = None
+    def is_streaming_bundle(d):
+        try:
+            if not (d / "espeak-ng-data").is_dir() or not (d / "tokens.txt").is_file():
+                return False
+            return all((d / name).is_file() for name in ("encoder.onnx", "decoder.onnx", "split.json"))
+        except OSError:
+            return False
+    if provided:
+        for d in bounded_dirs(root, 4):
+            try:
+                subs = [c for c in d.iterdir() if c.is_dir() and not c.name.startswith(".")]
+            except OSError:
+                subs = []
+            if any(is_streaming_bundle(c) for c in subs):
+                models = d
+                break
+        if models is None and is_streaming_bundle(root):
+            models = root.parent
+            note = f"piper-streaming models_path={models} (single bundle in smoke-data root)"
+    if models is not None:
+        cfg_text = f"models_path = {json.dumps(str(models))}\npreload_voices = []\nload = \"lazy\"\n"
+        found = True
+        if not note:
+            note = f"piper-streaming models_path={models} (preload disabled for handshake smoke)"
+    else:
+        note = "no piper-streaming split bundle (encoder.onnx+decoder.onnx+tokens.txt+split.json+espeak-ng-data) in --smoke-data"
 elif engine == "newfon":
     found = True
     cfg_text = ""
@@ -550,6 +593,24 @@ case "$ENGINE" in
         )
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-piper/build_bundle.py "${build_args[@]}"
+        ;;
+    piper-streaming)
+        SRC="$(find_espeak_ng_source)" || FAIL "patched eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
+        LIB_DIR="$(find_piper_streaming_ort_lib_dir)" || FAIL "onnxruntime library for arch ${ARCH} not found under /work/inputs (need */lib/*-unknown-linux-gnu/libonnxruntime.so)"
+        LOG "eSpeak NG source: $SRC"
+        LOG "onnxruntime library dir: $LIB_DIR"
+        rm -rf /work/work/piper-streaming-native
+        streaming_args=(
+            --out "$BUNDLE" --force --go "$GO_BIN"
+            --espeak-source "$SRC" --ort-lib-dir "$LIB_DIR"
+            --work-dir /work/work/piper-streaming-native
+            --source-date-epoch "$EPOCH" --jobs "$JOBS"
+            --arch "$ARCH" --revision "$REVISION"
+            --sidecar-out "$ART/piper-streaming.host-requirements.json"
+            --report "$ART/piper-streaming.elf-report.json"
+        )
+        [ -z "$PLUGIN_VERSION" ] || streaming_args+=(--version "$PLUGIN_VERSION")
+        bash /work/repo/scripts/build_piper_streaming_native.sh "${streaming_args[@]}"
         ;;
     newfon)
         SRC="$(find_newfon_source)" || FAIL "Newfon checkout (with .git and Newfon_core) not found under /work/inputs"
@@ -693,6 +754,7 @@ required = {
     "espeak": ["libespeak.so.1"],
     "espeak-ng": ["libespeak-ng.so.1"],
     "piper": ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
+    "piper-streaming": ["libespeak-ng.so.1", "libonnxruntime.so"],
     "newfon": ["librulexdb-newfon.so.2"],
 }.get(engine, [])
 found = {}

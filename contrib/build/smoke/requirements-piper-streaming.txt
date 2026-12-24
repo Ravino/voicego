@@ -1,0 +1,17 @@
+# Pinned offline dependencies for scripts/piper_streaming_models.py split/qualify.
+#
+# Used by contrib/build/smoke/build_piper_streaming_assets.sh on Python 3.12+
+# (numpy 2.x requires Python >= 3.12).  The runtime plugin never imports these
+# packages; they are only needed to split Piper VITS graphs and qualify the
+# resulting streaming bundles while building catalog data assets.
+flatbuffers==26.12.11
+ml_dtypes==0.7.0
+mpmath==1.3.0
+numpy==2.5.5
+onnx==1.24.0
+onnxruntime==1.24.4
+packaging==26.4
+pathvalidate==3.3.1
+piper-tts==1.9.2
+protobuf==7.37.1
+sympy==1.14.0

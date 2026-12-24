@@ -207,13 +207,18 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper newfon; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
     if [ "$engine" = espeak ]; then
       case "$(basename "$candidate")" in
         espeak-ng-*) continue ;;
+      esac
+    fi
+    if [ "$engine" = piper ]; then
+      case "$(basename "$candidate")" in
+        piper-streaming-*) continue ;;
       esac
     fi
     archives+=("$candidate")
@@ -513,6 +518,29 @@ else
   log "piper flow skipped: no --piper-models-dir supplied"
 fi
 
+# --- piper-streaming: bundle + recommended split model hosted by the catalog ---
+log "piper-streaming flow"
+e="$W/piper-streaming"
+write_env_config "$e" piper-streaming ru-RU ru_RU-irina-medium
+set_env_vars "$e"
+install_from_catalog "$e" piper-streaming --recommended --yes --no-reload
+# The shipped template keeps models_path empty so the plugin probes
+# ~/.local/share/voicego/models-streaming, which is also the catalog asset
+# destination for the split streaming bundle.
+check_config "$e/config/voicego/engines/piper-streaming.toml" \
+  '^[[:space:]]*default_voice[[:space:]]*=[[:space:]]*"ru_RU-irina-medium"' \
+  '^[[:space:]]*default_language[[:space:]]*=[[:space:]]*"ru-RU"' \
+  '^[[:space:]]*models_path[[:space:]]*=[[:space:]]*""'
+[ -f "$e/config/voicego/engines.d/piper-streaming.toml" ] || fail "piper-streaming drop-in missing"
+check_asset_installed piper-streaming piper-streaming-ru_RU-irina-medium "$e"
+start_daemon "$e"
+wait_runtime "$e" piper-streaming 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine piper-streaming -language ru-RU \
+  -voice ru_RU-irina-medium -text "привет" -timeout 120s | tee "$e/ssip.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
 cleanup
 trap - EXIT INT TERM HUP
 stray=""
@@ -524,4 +552,4 @@ for p in /proc/[0-9]*; do
   esac
 done
 [ -z "$stray" ] || fail "stray smoke processes:$stray"
-echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped)"
+echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped) piper_streaming=tested"

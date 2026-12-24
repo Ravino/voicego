@@ -256,6 +256,7 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "espeak").mkdir(parents=True, exist_ok=True)
     (data_stage / "espeak-ng").mkdir(parents=True, exist_ok=True)
     (data_stage / "newfon").mkdir(parents=True, exist_ok=True)
+    (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
     write_bytes(signed / "plugin-index-v2.json.sig", b"fixture-signature-bytes\n")
@@ -269,6 +270,7 @@ def build_fixture(workspace: Path) -> dict:
             ("rhvoice", "1.0.2"),
             ("newfon", "0.5.0"),
             ("piper", "1.1.0"),
+            ("piper-streaming", "1.0.0"),
         )
     )
     for name in engine_bundles:
@@ -393,6 +395,48 @@ def build_fixture(workspace: Path) -> dict:
                         "size": newfon_info["size"],
                     }
                 ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    streaming_voices = (
+        "de_DE-thorsten-medium",
+        "en_US-amy-low",
+        "en_US-lessac-medium",
+        "ru_RU-dmitri-medium",
+        "ru_RU-irina-medium",
+    )
+    streaming_entries = []
+    for voice in streaming_voices:
+        asset_id = f"piper-streaming-{voice}"
+        archive = f"{asset_id}-1.0.0.tar.gz"
+        info = write_bytes(
+            signed / archive, f"fixture streaming data {archive}\n".encode("ascii")
+        )
+        write_bytes(
+            signed / (archive + ".sha256"),
+            f"{info['sha256']}  {archive}\n".encode("ascii"),
+        )
+        streaming_entries.append(
+            {
+                "id": asset_id,
+                "asset_version": "1.0.0",
+                "archive": archive,
+                "sha256": info["sha256"],
+                "size": info["size"],
+            }
+        )
+    (data_stage / "piper-streaming" / "piper-streaming-models-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "piper-streaming",
+                "recipe": "split-streaming-bundle-v1",
+                "assets": streaming_entries,
             },
             indent=2,
             sort_keys=True,
@@ -847,6 +891,89 @@ def test_smoke_arch_forwarding(workflow: dict) -> None:
     print("smoke arch: container step forwards --arch ${SMOKE_ARCH} to smoke_install_2_8.sh")
 
 
+def test_piper_streaming_ci_tests(workflow: dict) -> None:
+    job = workflow["jobs"]["build-data-and-catalog"]
+    if job.get("permissions") != {"contents": "read"}:
+        raise AssertionError("build-data-and-catalog permissions changed")
+    steps = job.get("steps", [])
+    names = [step.get("name") for step in steps]
+    contract_name = "Run piper-streaming contract test"
+    stage_name = "Stage piper-streaming real-tag runtime libs"
+    real_name = "Run piper-streaming real-tag test"
+    for name in (contract_name, stage_name, real_name):
+        if names.count(name) != 1:
+            raise AssertionError(f"expected exactly one {name!r} step, found {names.count(name)}")
+    contract_idx = names.index(contract_name)
+    stage_idx = names.index(stage_name)
+    real_idx = names.index(real_name)
+    verify_idx = names.index("Verify built data assets against manifests and lock pins")
+    modules_idx = names.index("Download Go modules")
+    gate_idx = names.index("Run quality gate")
+    if not verify_idx < contract_idx < stage_idx < real_idx < gate_idx:
+        raise AssertionError("piper-streaming CI test step ordering changed")
+    if stage_idx < modules_idx:
+        raise AssertionError("real-tag staging runs before Go modules are downloaded")
+
+    bundle = "build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
+    archive = "build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+    contract = steps[contract_idx]
+    if "if" in contract or "continue-on-error" in contract:
+        raise AssertionError("contract test step must be unconditional and fail-closed")
+    contract_run = contract.get("run", "")
+    for needle in (
+        f'bundle="{bundle}"',
+        f'archive="{archive}"',
+        "scripts/test_piper_streaming_contract.sh",
+        'PIPER_STREAMING_BUNDLE="${bundle}"',
+        'PIPER_STREAMING_VOICE_ARCHIVE="${archive}"',
+        "PIPER_STREAMING_CONTRACT_STRICT=1",
+    ):
+        if needle not in contract_run:
+            raise AssertionError(f"contract test step missing {needle!r}")
+    if "PIPER_STREAMING_SKIP_CONTRACT" in contract_run:
+        raise AssertionError("contract test step must not skip the contract check")
+
+    stage = steps[stage_idx]
+    stage_run = stage.get("run", "")
+    for needle in (
+        f'bundle="{bundle}"',
+        'source_root="build/data-inputs/espeak-ng/source"',
+        'patch_file="scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch"',
+        'stage="build/piper-streaming-real-stage"',
+        'for lib in libonnxruntime.so libespeak-ng.so.1; do',
+        'git -C "${stage}/patch-src" apply "${PWD}/${patch_file}"',
+        "espeak_TextToPhonemesWithTerminator",
+        'cp "${bundle}/lib/libespeak-ng.so.1" "${stage}/lib/libespeak-ng.so.1"',
+    ):
+        if needle not in stage_run:
+            raise AssertionError(f"real-tag staging step missing {needle!r}")
+
+    real = steps[real_idx]
+    real_run = real.get("run", "")
+    for needle in (
+        f'bundle="{bundle}"',
+        f'archive="{archive}"',
+        'stage="build/piper-streaming-real-stage"',
+        "scripts/test_piper_streaming_real.sh",
+        'PIPER_STREAMING_BUNDLE="${bundle}"',
+        'PIPER_STREAMING_ORT_LIB_DIR="${bundle}/lib"',
+        'PIPER_STREAMING_ESPEAK_STAGE="${stage}"',
+        'PIPER_STREAMING_REAL_MODEL_ARCHIVE="${archive}"',
+        "PIPER_STREAMING_REAL_STRICT=1",
+        "PIPER_STREAMING_SKIP_CONTRACT=1",
+        'PIPER_STREAMING_TEST_TIMEOUT="180s"',
+    ):
+        if needle not in real_run:
+            raise AssertionError(f"real-tag test step missing {needle!r}")
+    for run in (contract_run, stage_run, real_run):
+        if "secrets." in run:
+            raise AssertionError("piper-streaming CI test step must not reference secrets")
+    print(
+        "piper-streaming CI: unconditional contract step; real-tag stage/test use "
+        "staged bundle libs and pinned patched eSpeak NG header"
+    )
+
+
 def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     workspace = tmp_root / "artifact-handoff"
     workspace.mkdir()
@@ -877,7 +1004,14 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         if not path.endswith(".tar"):
             raise AssertionError(f"artifact upload {key} is not tar-wrapped: {path}")
 
-    engine_names = ("espeak", "espeak-ng", "rhvoice", "piper", "newfon")
+    engine_names = (
+        "espeak",
+        "espeak-ng",
+        "rhvoice",
+        "piper",
+        "piper-streaming",
+        "newfon",
+    )
     arches = ("amd64", "arm64")
     native_names = [
         f"native-{engine}-{arch}" for arch in arches for engine in engine_names
@@ -1277,6 +1411,7 @@ def main() -> int:
         test_pinned_build_revisions(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
         test_smoke_arch_forwarding(workflow)
+        test_piper_streaming_ci_tests(workflow)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)

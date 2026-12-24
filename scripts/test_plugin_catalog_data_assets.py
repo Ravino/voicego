@@ -1169,6 +1169,10 @@ class DataManifestLoaderTest(unittest.TestCase):
     def test_parse_data_manifests_cli_format(self) -> None:
         parsed = builder.parse_data_manifests(["rhvoice=/tmp/a.json", "espeak=/tmp/b.json"])
         self.assertEqual(parsed, {"rhvoice": Path("/tmp/a.json"), "espeak": Path("/tmp/b.json")})
+        self.assertEqual(
+            builder.parse_data_manifests(["piper-streaming=/tmp/c.json"]),
+            {"piper-streaming": Path("/tmp/c.json")},
+        )
         for values in (
             ["rhvoice"],
             ["piper=/tmp/a.json"],

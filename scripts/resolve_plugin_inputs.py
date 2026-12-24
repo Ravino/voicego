@@ -67,6 +67,7 @@ NATIVE_ENGINES = {
     "espeak": "espeak-native-source",
     "espeak-ng": "espeak-ng-data",
     "newfon": "newfon-source",
+    "piper-streaming": "piper-streaming-source",
 }
 
 DownloadFn = Callable[[str, Path], None]
@@ -704,6 +705,20 @@ def _validate_espeak_ng_source(out: Path) -> None:
         _fail(f"{out}: missing espeak-ng source marker source/dictsource")
 
 
+def _validate_piper_streaming_inputs(out: Path) -> None:
+    _validate_espeak_ng_source(out)
+    ort_root = out / "sherpa-onnx-go-linux"
+    if not ort_root.is_dir() or _is_symlink(ort_root):
+        _fail(f"{out}: missing sherpa-onnx-go-linux ORT input directory")
+    for arch_dir in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        lib = ort_root / "lib" / arch_dir / "libonnxruntime.so"
+        if not lib.is_file() or _is_symlink(lib):
+            _fail(
+                f"{out}: missing ONNX Runtime library "
+                f"sherpa-onnx-go-linux/lib/{arch_dir}/libonnxruntime.so"
+            )
+
+
 def _validate_newfon_source(out: Path) -> None:
     source = out / "newfon"
     for rel in (
@@ -786,6 +801,9 @@ def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
         return
     if engine == "newfon":
         _validate_newfon_source(out)
+        return
+    if engine == "piper-streaming":
+        _validate_piper_streaming_inputs(out)
         return
     _fail(f"unsupported {kind} engine {engine!r}")
 

@@ -92,6 +92,17 @@ RHVOICE_FLAGS    ?=
 PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
 PIPER_FLAGS      ?=
 
+# piper-streaming local test inputs (optional out-of-core targets, NOT in gate).
+# Missing inputs make the scripts print a clear SKIP; set
+# PIPER_STREAMING_REAL_STRICT=1 to turn a skip into exit 3.
+PIPER_STREAMING_BUNDLE             ?= $(CURDIR)/build/piper-streaming-bundle
+PIPER_STREAMING_TEST_TMP           ?= $(CURDIR)/build/piper-streaming-test
+PIPER_STREAMING_ORT_LIB_DIR        ?=
+PIPER_STREAMING_ESPEAK_STAGE       ?=
+PIPER_STREAMING_REAL_BUNDLE        ?=
+PIPER_STREAMING_REAL_MODEL_ARCHIVE ?=
+PIPER_STREAMING_REAL_STRICT        ?= 0
+
 # Native bundle release flow (v2.8): bundle targets build inside the
 # digest-pinned Debian 11 builder image and run the ELF audit via
 # scripts/build_native_bundles_container.sh. The container build uses
@@ -205,7 +216,8 @@ PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
         newfon-bundle newfon-test newfon-install-test newfon-ci \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
-        piper-bundle piper-install-test plugin-coexistence-test
+        piper-bundle piper-install-test plugin-coexistence-test \
+        piper-streaming-contract-test piper-streaming-real-test
 
 # Shared validation for the native bundle targets (container and local modes).
 define require_native_mode
@@ -809,6 +821,35 @@ piper-install-test:
 			XDG_STATE_HOME="$$scratch/state" \
 			bash "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" --dry-run; \
 	fi
+
+## piper-streaming-contract-test: optional install-contract check for the
+## piper-streaming plugin bundle and voice asset layout (positive + negative
+## symlink/extra-root/missing-requirement cases; scratch under build/, never
+## touches live paths, daemons or audio; NOT in gate). Missing bundle or mixed
+## inputs print a clear SKIP (exit 0).
+piper-streaming-contract-test:
+	PIPER_STREAMING_BUNDLE="$(PIPER_STREAMING_BUNDLE)" \
+	PIPER_STREAMING_TEST_TMP="$(PIPER_STREAMING_TEST_TMP)" \
+	PIPER_STREAMING_CONTRACT_STRICT="$(PIPER_STREAMING_REAL_STRICT)" \
+	bash "$(CURDIR)/scripts/test_piper_streaming_contract.sh"
+
+## piper-streaming-real-test: optional install-contract check + real-tag
+## piper-streaming tests (decode-length scaling, windowed equivalence, cancel,
+## `..` state leak, native versions/backport). NOT in gate. Needs local ORT
+## 1.24.4 libonnxruntime.so, patched eSpeak NG stage and a qualified voice
+## bundle/archive (override with PIPER_STREAMING_* variables; scripts and
+## build artifacts in the catalog container provide the same inputs). Missing
+## inputs print a clear SKIP (exit 0; PIPER_STREAMING_REAL_STRICT=1 exits 3).
+## Scratch stays under build/; no network and no live daemon/audio access.
+piper-streaming-real-test:
+	PIPER_STREAMING_BUNDLE="$(PIPER_STREAMING_BUNDLE)" \
+	PIPER_STREAMING_TEST_TMP="$(PIPER_STREAMING_TEST_TMP)" \
+	PIPER_STREAMING_REAL_STRICT="$(PIPER_STREAMING_REAL_STRICT)" \
+	PIPER_STREAMING_ORT_LIB_DIR="$(PIPER_STREAMING_ORT_LIB_DIR)" \
+	PIPER_STREAMING_ESPEAK_STAGE="$(PIPER_STREAMING_ESPEAK_STAGE)" \
+	PIPER_STREAMING_REAL_BUNDLE="$(PIPER_STREAMING_REAL_BUNDLE)" \
+	PIPER_STREAMING_REAL_MODEL_ARCHIVE="$(PIPER_STREAMING_REAL_MODEL_ARCHIVE)" \
+	bash "$(CURDIR)/scripts/test_piper_streaming_real.sh"
 
 ## plugin-coexistence-test: cross-engine installer coexistence contract test
 ## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in

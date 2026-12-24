@@ -166,6 +166,14 @@ class SmokeArchHelpersTest(unittest.TestCase):
             "rhvoice-1.0.2-linux-arm64.tar.gz",
         ):
             self.assertIsNotNone(rewrite.ENGINE_ASSET_RE.fullmatch(name), name)
+        streaming = rewrite.ENGINE_ASSET_RE.fullmatch(
+            "piper-streaming-1.0.0-linux-amd64.tar.gz"
+        )
+        self.assertIsNotNone(streaming)
+        self.assertEqual(streaming.group(1), "piper-streaming")
+        classic = rewrite.ENGINE_ASSET_RE.fullmatch("piper-1.1.0-linux-arm64.tar.gz")
+        self.assertIsNotNone(classic)
+        self.assertEqual(classic.group(1), "piper")
         self.assertIsNone(rewrite.ENGINE_ASSET_RE.fullmatch("newfon-0.5.0-linux-x86_64.tar.gz"))
         doc = {"url": rewrite.DEFAULT_MODELS_PREFIX + "vits-piper-ru.tar.bz2"}
         changed = rewrite.rewrite_urls(

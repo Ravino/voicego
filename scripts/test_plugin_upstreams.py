@@ -142,6 +142,8 @@ class ValidateTests(unittest.TestCase):
                 "newfon-rulex-data",
                 "newfon-source",
                 "piper-models",
+                "piper-streaming-models",
+                "piper-streaming-source",
                 "rhvoice-data",
                 "rhvoice-source",
             ],
@@ -206,6 +208,61 @@ class ValidateTests(unittest.TestCase):
         )
         self.assertEqual(piper_by_id["ru_RU-dmitri-medium"]["size"], 67188551)
         self.assertEqual(piper_by_id["de_DE-thorsten-medium"]["size"], 67214254)
+        streaming_models = by_id["piper-streaming-models"]
+        self.assertEqual(streaming_models["kind"], "data")
+        self.assertEqual(streaming_models["artifact_source"], "built")
+        self.assertEqual(streaming_models["build_recipe_id"], "split-streaming-bundle-v1")
+        self.assertEqual(streaming_models["repo"], "k2-fsa/sherpa-onnx")
+        self.assertEqual(streaming_models["ref"], "tts-models")
+        self.assertEqual(streaming_models["track_latest"], False)
+        self.assertEqual(streaming_models["license"], by_id["piper-models"]["license"])
+        self.assertNotIn("inputs", streaming_models)
+        streaming_arts = streaming_models["expected_artifacts"]
+        self.assertEqual(
+            [art["id"] for art in streaming_arts],
+            [
+                "piper-streaming-de_DE-thorsten-medium",
+                "piper-streaming-en_US-amy-low",
+                "piper-streaming-en_US-lessac-medium",
+                "piper-streaming-ru_RU-dmitri-medium",
+                "piper-streaming-ru_RU-irina-medium",
+            ],
+        )
+        streaming_by_id = {art["id"]: art for art in streaming_arts}
+        self.assertEqual(
+            streaming_by_id["piper-streaming-ru_RU-irina-medium"],
+            {
+                "archive": "piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz",
+                "id": "piper-streaming-ru_RU-irina-medium",
+                "sha256": "63c177ebd47aeb1a9c89d4e07e10f0423588da9a3a0d796a5197068854323e47",
+                "size": 67329355,
+            },
+        )
+        for art in streaming_arts:
+            self.assertEqual(art["archive"], f"{art['id']}-1.0.0.tar.gz")
+            self.assertNotIn("url", art)
+        streaming_source = by_id["piper-streaming-source"]
+        self.assertEqual(streaming_source["kind"], "source")
+        self.assertEqual(streaming_source["repo"], "Ravino/voicego")
+        self.assertEqual(streaming_source["build_recipe_id"], "piper-streaming-source-build-v1")
+        self.assertEqual(streaming_source["commit"], "0" * 40)
+        self.assertEqual(streaming_source["ref"], "voicego-v2.8.2")
+        self.assertEqual(streaming_source["expected_artifacts"], [])
+        self.assertEqual(
+            [inp["id"] for inp in streaming_source["inputs"]],
+            ["espeak-ng-source", "sherpa-onnx-go-linux"],
+        )
+        self.assertEqual(
+            [inp["target"] for inp in streaming_source["inputs"]],
+            ["source", "sherpa-onnx-go-linux"],
+        )
+        ort_input = streaming_source["inputs"][1]
+        self.assertEqual(ort_input["commit"], "b8fe2b0a5eacb71198da811b1f4139350759c9f5")
+        self.assertEqual(ort_input["size"], 31609573)
+        self.assertEqual(
+            ort_input["sha256"],
+            "186852b16092ccac918600477960c7e2cd73101d27ff5a42995197ad70c53ebc",
+        )
         newfon_data = by_id["newfon-rulex-data"]
         newfon_source = by_id["newfon-source"]
         for entry, recipe in (

@@ -264,6 +264,85 @@
     },
     {
       "artifact_source": "built",
+      "build_recipe_id": "split-streaming-bundle-v1",
+      "expected_artifacts": [
+        {
+          "archive": "piper-streaming-de_DE-thorsten-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-de_DE-thorsten-medium",
+          "sha256": "ce6257bf37ce1916ddaa599ded44761f5fdd23c61f490eb7bc042fe85c271711",
+          "size": 67370073
+        },
+        {
+          "archive": "piper-streaming-en_US-amy-low-1.0.0.tar.gz",
+          "id": "piper-streaming-en_US-amy-low",
+          "sha256": "2d3f539c8c79d468cbc2e62cb4d87adad760e2e69460dc9fca6e9c1cc789e314",
+          "size": 67250377
+        },
+        {
+          "archive": "piper-streaming-en_US-lessac-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-en_US-lessac-medium",
+          "sha256": "cc0e420afa28c7c315d71dca48d2fa33ede6fd27f4211dcc971a0a7cd59e53ec",
+          "size": 67357314
+        },
+        {
+          "archive": "piper-streaming-ru_RU-dmitri-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-ru_RU-dmitri-medium",
+          "sha256": "ac6bb7472d2d73ecb478d68de4e5c1bf42302ed677e00e96a9c8ab60cb4f5b39",
+          "size": 67345058
+        },
+        {
+          "archive": "piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-ru_RU-irina-medium",
+          "sha256": "63c177ebd47aeb1a9c89d4e07e10f0423588da9a3a0d796a5197068854323e47",
+          "size": 67329355
+        }
+      ],
+      "id": "piper-streaming-models",
+      "kind": "data",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "notes": "Split-streaming catalog data assets for piper-streaming (recipe split-streaming-bundle-v1), derived deterministically from the pinned piper-models upstream archives (reuse piper-models sha256/size pins; no new upstream model download pins) by scripts/piper_streaming_models.py package-set. Each archive unpacks to a flat generic_tree streaming bundle (encoder.onnx, decoder.onnx, split.json, tokens.txt, <voice>.onnx.json, espeak-ng-data/) with canonical split.json and qualification status pass. Expected artifacts pinned from two identical package-set runs over the r5 qualified splits (p95 RTF gate).",
+      "ref": "tts-models",
+      "repo": "k2-fsa/sherpa-onnx",
+      "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+      "track_latest": false,
+      "watched": "releases"
+    },
+    {
+      "build_recipe_id": "piper-streaming-source-build-v1",
+      "commit": "0000000000000000000000000000000000000000",
+      "expected_artifacts": [],
+      "id": "piper-streaming-source",
+      "inputs": [
+        {
+          "commit": "4870adfa25b1a32b4361592f1be8a40337c58d6c",
+          "id": "espeak-ng-source",
+          "repo": "espeak-ng/espeak-ng",
+          "sha256": "cd83f84c4e495f281ac14e919aecf2834306ec1ea1b498de8ef6000f3a0f90de",
+          "size": 17747711,
+          "target": "source",
+          "url": "https://github.com/espeak-ng/espeak-ng/archive/4870adfa25b1a32b4361592f1be8a40337c58d6c.tar.gz"
+        },
+        {
+          "commit": "b8fe2b0a5eacb71198da811b1f4139350759c9f5",
+          "id": "sherpa-onnx-go-linux",
+          "repo": "k2-fsa/sherpa-onnx-go-linux",
+          "sha256": "186852b16092ccac918600477960c7e2cd73101d27ff5a42995197ad70c53ebc",
+          "size": 31609573,
+          "target": "sherpa-onnx-go-linux",
+          "url": "https://github.com/k2-fsa/sherpa-onnx-go-linux/archive/b8fe2b0a5eacb71198da811b1f4139350759c9f5.tar.gz"
+        }
+      ],
+      "kind": "source",
+      "license": "GPL-3.0-or-later (voicego piper-streaming engine plugin; bundled eSpeak NG GPL-3.0-or-later and ONNX Runtime MIT; metadata only, no gate)",
+      "notes": "piper-streaming 1.0.0 native plugin source recipe (piper-streaming-source-build-v1): scripts/build_piper_streaming_native.sh + scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch + cmd/voicego-engine-piper-streaming/build_bundle.py. Inputs pin eSpeak NG 1.52.0 source (same archive as espeak-ng-data) and k2-fsa/sherpa-onnx-go-linux v1.13.2 (ONNX Runtime 1.24.4 libonnxruntime.so with SONAME libonnxruntime.so for x86_64/aarch64; headers are vendored under cmd/voicego-engine-piper-streaming/third_party/onnxruntime). COMMIT PLACEHOLDER: 0000000000000000000000000000000000000000 and ref/source_url voicego-v2.8.2 must be replaced with the real commit X and release tag once the plugin source is committed and released (build-revisions.json pin for piper-streaming 1.0.0 must be updated together).",
+      "ref": "voicego-v2.8.2",
+      "repo": "Ravino/voicego",
+      "source_url": "https://github.com/Ravino/voicego/releases/tag/voicego-v2.8.2",
+      "track_latest": false,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "built",
       "build_recipe_id": "rhvoice-data-build-v1",
       "expected_artifacts": [
         {

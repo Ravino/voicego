@@ -1,0 +1,57 @@
+eSpeak NG corresponding-source offer
+====================================
+
+The voicego-engine-piper-streaming plugin bundle ships libespeak-ng.so.1
+built from eSpeak NG 1.52.0. eSpeak NG is licensed under GPL-3.0-or-later;
+the full license text is included in espeak-ng-LICENSE.txt and LICENSE.txt.
+
+Pinned upstream source
+----------------------
+
+  Project:  eSpeak NG
+  Release:  1.52.0
+  Commit:   4870adfa25b1a32b4361592f1be8a40337c58d6c
+  Archive:  https://github.com/espeak-ng/espeak-ng/archive/4870adfa25b1a32b4361592f1be8a40337c58d6c.tar.gz
+  SHA-256:  cd83f84c4e495f281ac14e919aecf2834306ec1ea1b498de8ef6000f3a0f90de
+  Size:     17747711 bytes
+  Tag:      https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0
+
+Modifications
+-------------
+
+The bundled library is built from the pinned source with one local backport:
+the upstream espeak_TextToPhonemesWithTerminator() API, added by
+scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch (applied to
+src/libespeak-ng/speech.c and src/include/espeak-ng/speak_lib.h). The
+build-time dictionary ordering tie-break in scripts/build_espeak_ng_native.sh
+is also applied for reproducible output. The plugin owns the streaming hybrid
+scheduler and eSpeak state/language serialization in Go; eSpeak NG itself is
+built with audio output (pcaudiolib) and libsonic disabled.
+
+Build recipe (voicego)
+----------------------
+
+  scripts/build_piper_streaming_native.sh \
+      --espeak-source <extracted-pinned-source> \
+      --ort-lib-dir <onnxruntime-1.24.4-lib-dir> \
+      --out <bundle-dir>
+
+The wrapper copies the source to a fresh directory, applies the patch above,
+invokes scripts/build_espeak_ng_native.sh, and then invokes
+cmd/voicego-engine-piper-streaming/build_bundle.py. The exact build scripts,
+patch and source offer live in the voicego source repository at the bundle's
+source revision:
+
+  https://github.com/Ravino/voicego
+
+Corresponding-source offer
+--------------------------
+
+For at least three years from the date this bundle is distributed, the
+complete corresponding source for the bundled eSpeak NG library (the pinned
+upstream source above plus the patch, reproducible-dictionary patch and build
+recipe) is available from the voicego source repository and release artifacts
+at https://github.com/Ravino/voicego, or upon written request to the voicego
+maintainers through the project's issue tracker. The corresponding source
+archive for the pinned revision is:
+https://github.com/espeak-ng/espeak-ng/archive/4870adfa25b1a32b4361592f1be8a40337c58d6c.tar.gz

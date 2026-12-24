@@ -2,7 +2,8 @@
 """Prepare catalog builder inputs from native bundle artifacts.
 
 The native builder emits schema-2 plugin.json bundles for rhvoice, piper,
-espeak-ng and espeak, and a schema-1 manifest.json bundle for newfon, while
+piper-streaming, espeak-ng and espeak, and a schema-1 manifest.json bundle
+for newfon, while
 build_plugin_catalog.py consumes schema-1 manifest.json directories for
 --bundle engines.  Schema-2 plugin.json bundles are adapted to schema-1
 manifest.json; schema-1 manifest.json bundles are copied and validated as-is.

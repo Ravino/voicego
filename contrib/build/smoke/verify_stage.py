@@ -19,9 +19,23 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
-ENGINES = ("rhvoice", "espeak", "piper", "newfon", "espeak-ng")
-NATIVE_ENGINES = ("rhvoice", "piper", "newfon", "espeak-ng")
+ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
+STREAMING_MODEL_IDS = {
+    "piper-streaming-de_DE-thorsten-medium",
+    "piper-streaming-en_US-amy-low",
+    "piper-streaming-en_US-lessac-medium",
+    "piper-streaming-ru_RU-dmitri-medium",
+    "piper-streaming-ru_RU-irina-medium",
+}
+STREAMING_MODEL_EXPECTED = {
+    "piper-streaming-de_DE-thorsten-medium": ("de", "thorsten"),
+    "piper-streaming-en_US-amy-low": ("en", "amy"),
+    "piper-streaming-en_US-lessac-medium": ("en", "lessac"),
+    "piper-streaming-ru_RU-dmitri-medium": ("ru", "dmitri"),
+    "piper-streaming-ru_RU-irina-medium": ("ru", "irina"),
+}
 
 
 
@@ -276,6 +290,10 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "rhvoice": ("rhvoice-data-build-v1", "rhvoice-data-manifest.json"),
         "espeak": ("espeak-classic-data-build-v1", "espeak-data-manifest.json"),
         "espeak-ng": ("espeak-ng-data-build-v1", "espeak-ng-data-manifest.json"),
+        "piper-streaming": (
+            "split-streaming-bundle-v1",
+            "piper-streaming-models-manifest.json",
+        ),
     }
     optional_recipes = {
         "newfon": ("newfon-rulex-data-build-v1", "newfon-rulex-data-manifest.json"),
@@ -334,6 +352,11 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             fail("espeak data manifest must contain only espeak-data")
         if engine == "espeak-ng" and seen_ids != {"espeak-ng-data"}:
             fail("espeak-ng data manifest must contain only espeak-ng-data")
+        if engine == "piper-streaming" and seen_ids != STREAMING_MODEL_IDS:
+            fail(
+                "piper-streaming data manifest ids "
+                f"{sorted(seen_ids)} != {sorted(STREAMING_MODEL_IDS)}"
+            )
         if engine == "newfon" and seen_ids != {"newfon-rulex-data"}:
             fail("newfon data manifest must contain only newfon-rulex-data")
         if engine == "rhvoice" and not any(
@@ -590,6 +613,7 @@ def verify_catalog(
                 "rhvoice-voice-irina",
                 "espeak-data",
                 "espeak-ng-data",
+                "piper-streaming-ru_RU-irina-medium",
             }
             if item.get("recommended") is not expected_recommended:
                 fail(
@@ -625,6 +649,38 @@ def verify_catalog(
     espeak_ng_data = find_plugin_asset("espeak-ng", "espeak-ng-data")
     if espeak_ng_data.get("kind") != "data":
         fail("catalog espeak-ng-data metadata mismatch")
+
+    streaming_models = plugins["piper-streaming"].get("assets")
+    if not isinstance(streaming_models, list):
+        fail("catalog piper-streaming has no model assets")
+    streaming_by_id = {
+        a.get("id"): a for a in streaming_models if isinstance(a, dict)
+    }
+    if set(streaming_by_id) != STREAMING_MODEL_IDS:
+        fail(
+            f"catalog piper-streaming model asset ids {sorted(streaming_by_id)} "
+            f"!= {sorted(STREAMING_MODEL_IDS)}"
+        )
+    for model_id, (language, voice) in STREAMING_MODEL_EXPECTED.items():
+        item = streaming_by_id[model_id]
+        if item.get("kind") != "piper_streaming_model":
+            fail(f"catalog {model_id} kind must be piper_streaming_model")
+        if item.get("asset_version") != "1.0.0":
+            fail(f"catalog {model_id} asset_version must be 1.0.0")
+        if item.get("requires_plugin") != ">=1.0.0 <2.0.0":
+            fail(f"catalog {model_id} requires_plugin mismatch")
+        if item.get("min_voicego") != "2.8.0":
+            fail(f"catalog {model_id} min_voicego must be 2.8.0")
+        if item.get("language") != language or item.get("voice") != voice:
+            fail(f"catalog {model_id} language/voice mismatch")
+        if item.get("source_revision") != "0" * 40:
+            fail(f"catalog {model_id} source_revision must match the source pin")
+        if item.get("build_recipe") != "split-streaming-bundle-v1":
+            fail(f"catalog {model_id} build_recipe mismatch")
+        if item.get("source_url") != "https://github.com/Ravino/voicego":
+            fail(f"catalog {model_id} source_url mismatch")
+    if streaming_by_id["piper-streaming-ru_RU-irina-medium"].get("recommended") is not True:
+        fail("catalog piper-streaming-ru_RU-irina-medium must be recommended")
 
     catalog_models = plugins["piper"].get("assets")
     if not isinstance(catalog_models, list):

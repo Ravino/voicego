@@ -1,5 +1,20 @@
 # voicego — Changelog
 
+## Unreleased — 2026-12-24
+
+- **Add separate `piper-streaming` engine plugin with pre-split ONNX
+  streaming model assets (ADR-0020).** `piper-streaming` 1.0.0
+  (`voicego-engine-piper-streaming`, `min_voicego: 2.8.0`) uses the direct
+  ONNX Runtime 1.24.4 C API and eSpeak NG 1.52.0 phonemization, with a hybrid
+  scheduler that decodes short utterances whole and streams longer ones in
+  overlapping 12-frame-context windows. Five qualified pre-split model assets
+  (`en_US-amy-low`, `en_US-lessac-medium`, `ru_RU-dmitri-medium`,
+  `de_DE-thorsten-medium`, `ru_RU-irina-medium`) ship as
+  `piper-streaming-<voice_id>-1.0.0.tar.gz` catalog assets in the signed v2
+  catalog; the r5 qualification passed all five voices under the p95 RTF
+  gate. The existing `piper` plugin is unchanged, and streaming is selected
+  explicitly.
+
 ## v2.8.2 — 2026-12-24
 
 - **Core CLI fixes.** Patch release bundling the plugin CLI dry-run preview

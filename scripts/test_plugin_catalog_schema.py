@@ -36,7 +36,7 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
         names["lib/libespeak.so.1"] = ("0644", 1)
     if engine == "newfon":
         names["lib/librulexdb-newfon.so.2"] = ("0644", 1)
-    if engine == "espeak-ng":
+    if engine in ("espeak-ng", "piper-streaming"):
         names["lib/libespeak-ng.so.1"] = ("0644", 1)
     return {
         name: {"sha256": "0" * 64, "size": size, "mode": mode}
@@ -460,6 +460,153 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaises(common.CatalogError):
             common.validate_plugin_assets_against_manifest([], manifest, "piper")
 
+    def test_piper_streaming_schema2_manifest_and_assets(self) -> None:
+        manifest = metadata.manifest_metadata(
+            "piper-streaming", "1.0.0", "testrev", _files("piper-streaming")
+        )
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertNotIn("config_schema", manifest)
+        self.assertEqual(
+            manifest["engine_defaults"],
+            {"load": "lazy", "config_template": "piper-streaming.example.toml"},
+        )
+        self.assertEqual(
+            manifest["compatibility"]["engine_protocol"],
+            {"major": common.PROTOCOL_MAJOR, "min_minor": 3},
+        )
+        self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.0")
+        fields = {f["key"]: f for f in manifest["runtime_config"]["fields"]}
+        self.assertEqual(
+            list(fields),
+            [
+                "models_path",
+                "default_voice",
+                "default_language",
+                "num_threads",
+                "preload_voices",
+                "load",
+            ],
+        )
+        self.assertEqual(fields["models_path"]["default"], "")
+        self.assertEqual(fields["default_voice"]["default"], "")
+        self.assertEqual(fields["default_language"]["default"], "")
+        self.assertEqual(fields["num_threads"]["default"], 4)
+        self.assertEqual(fields["num_threads"]["min"], 0)
+        self.assertNotIn("default", fields["preload_voices"])
+        self.assertEqual(fields["load"]["default"], "lazy")
+        self.assertEqual(fields["load"]["enum"], ["lazy", "eager"])
+        by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(
+            [r["id"] for r in manifest["runtime"]["requirements"]],
+            [
+                "piper_streaming_libespeak_ng",
+                "piper_streaming_libonnxruntime",
+                "piper_streaming_models",
+            ],
+        )
+        self.assertEqual(
+            by_id["piper_streaming_libespeak_ng"]["bundled_path"],
+            "lib/libespeak-ng.so.1",
+        )
+        self.assertEqual(
+            by_id["piper_streaming_libonnxruntime"]["bundled_path"],
+            "lib/libonnxruntime.so",
+        )
+        models = by_id["piper_streaming_models"]
+        self.assertEqual(models["kind"], "model_dir")
+        self.assertEqual(models["config_key"], "models_path")
+        self.assertEqual(
+            models["default"], "~/.local/share/voicego/models-streaming"
+        )
+        self.assertEqual(models["provided_by"], ["catalog", "user"])
+        self.assertFalse(models["optional"])
+        self.assertEqual(
+            sorted(manifest["assets"]["kinds"]), ["piper_streaming_model"]
+        )
+        kind = manifest["assets"]["kinds"]["piper_streaming_model"]
+        self.assertEqual(kind["class"], "data")
+        self.assertEqual(kind["binding"]["requirement"], "piper_streaming_models")
+        self.assertEqual(kind["binding"]["runtime_key"], "models_path")
+        self.assertEqual(kind["binding"]["root"], "requirement")
+        self.assertEqual(kind["binding"]["path_policy"], "component")
+        self.assertEqual(kind["layout"]["validator"], "generic_tree")
+        self.assertEqual(
+            kind["layout"]["required"],
+            [
+                "encoder.onnx",
+                "decoder.onnx",
+                "tokens.txt",
+                "espeak-ng-data/",
+                "split.json",
+                "*.onnx.json",
+            ],
+        )
+        self.assertEqual(kind["layout"]["forbidden"], ["*.tar*"])
+        self.assertEqual(
+            kind["install_options"]["properties"]["variant"]["enum_source"],
+            "artifacts.variant",
+        )
+        self.assertEqual(
+            kind["install_options"]["properties"]["initial_default"]["default"], True
+        )
+        self.assertEqual(len(kind["seeds"]), 2)
+        common.validate_manifest(manifest)
+
+        specs = _data_specs("piper-streaming")
+        descriptors = metadata.plugin_assets(
+            "piper-streaming",
+            url_base="https://example.com/catalog",
+            artifact_specs=specs,
+        )
+        self.assertEqual(
+            [d["id"] for d in descriptors],
+            [
+                "piper-streaming-ru_RU-irina-medium",
+                "piper-streaming-en_US-amy-low",
+                "piper-streaming-en_US-lessac-medium",
+                "piper-streaming-ru_RU-dmitri-medium",
+                "piper-streaming-de_DE-thorsten-medium",
+            ],
+        )
+        self.assertEqual([d["recommended"] for d in descriptors], [True, False, False, False, False])
+        self.assertEqual([d["license_class"] for d in descriptors], ["unknown"] * 5)
+        for descriptor in descriptors:
+            self.assertEqual(descriptor["kind"], "piper_streaming_model")
+            self.assertEqual(descriptor["asset_version"], "1.0.0")
+            self.assertEqual(descriptor["requires_plugin"], ">=1.0.0 <2.0.0")
+            self.assertEqual(descriptor["min_voicego"], "2.8.0")
+            self.assertEqual(descriptor["build_recipe"], "split-streaming-bundle-v1")
+            self.assertEqual(descriptor["install_path"], descriptor["id"])
+            self.assertEqual(
+                descriptor["tags"],
+                ["model", "piper", "piper-streaming", "streaming", "vits", descriptor["language"]],
+            )
+            self.assertEqual(descriptor["requires"], [])
+            self.assertEqual(descriptor["conflicts"], [])
+            self.assertEqual(descriptor["replaces"], [])
+            artifact = descriptor["artifacts"][0]
+            self.assertEqual(artifact["variant"], "data")
+            self.assertEqual((artifact["os"], artifact["arch"]), ("any", "any"))
+            self.assertEqual(artifact["format"], "tar.gz")
+            self.assertEqual(
+                artifact["host_requirements"], {"os": "any", "arch": "any"}
+            )
+            self.assertEqual(
+                artifact["url"],
+                "https://example.com/catalog/"
+                + f"{descriptor['id']}-1.0.0.tar.gz",
+            )
+            common.validate_asset_descriptor(descriptor, descriptor["id"])
+        common.validate_plugin_assets_against_manifest(
+            descriptors, manifest, "piper-streaming", host_version="2.8.0"
+        )
+        with self.assertRaises(common.CatalogError):
+            common.validate_plugin_assets_against_manifest(
+                descriptors, manifest, "piper-streaming", host_version="2.7.0"
+            )
+        with self.assertRaises(common.CatalogError):
+            metadata.plugin_assets("piper-streaming")
+
     def test_multi_version_descriptors_select_matching_version(self) -> None:
         manifest = metadata.manifest_metadata("piper", "1.2.0", "testrev", _files("piper"))
         descriptors = metadata.plugin_assets("piper")
@@ -506,6 +653,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(metadata.CATALOG_REFRESH_MIN_VOICEGO, "2.8.1")
         expected_min_voicego = {
             "piper": "2.8.0",
+            "piper-streaming": "2.8.0",
             "rhvoice": "2.8.0",
             "espeak": "2.8.0",
             "newfon": "2.8.1",
@@ -514,6 +662,7 @@ class ManifestTest(unittest.TestCase):
         hr = _host_requirements()
         for engine, version in (
             ("piper", "1.1.0"),
+            ("piper-streaming", "1.0.0"),
             ("rhvoice", "1.0.0"),
             ("espeak", "1.0.0"),
             ("newfon", "0.5.0"),
@@ -552,7 +701,11 @@ class ManifestTest(unittest.TestCase):
                 self.assertEqual(version[field], expected[field], (engine, field))
             self.assertEqual(version["source_revision"], expected["source_revision"])
         common.validate_catalog(catalog)
-        for engine, version in (("newfon", "0.5.0"), ("espeak-ng", "1.0.0")):
+        for engine, version in (
+            ("newfon", "0.5.0"),
+            ("espeak-ng", "1.0.0"),
+            ("piper-streaming", "1.0.0"),
+        ):
             manifest = metadata.manifest_metadata(
                 engine, version, "testrev", _files(engine)
             )
@@ -853,11 +1006,20 @@ class NewfonDataBindingTest(unittest.TestCase):
 class CatalogTest(unittest.TestCase):
     def _catalog(self) -> dict[str, object]:
         piper = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
+        piper_streaming = metadata.manifest_metadata(
+            "piper-streaming", "1.0.0", "testrev", _files("piper-streaming")
+        )
         rhvoice = metadata.manifest_metadata("rhvoice", "1.0.0", "testrev", _files("rhvoice"))
         espeak = metadata.manifest_metadata("espeak", "1.0.0", "testrev", _files("espeak"))
         return builder.build_catalog_doc(
             [
                 _result("piper", piper, metadata.ENGINE_META["piper"]["catalog_tags"]),
+                _result(
+                    "piper-streaming",
+                    piper_streaming,
+                    metadata.ENGINE_META["piper-streaming"]["catalog_tags"],
+                    data_artifacts=_data_specs("piper-streaming"),
+                ),
                 _result(
                     "rhvoice",
                     rhvoice,
@@ -887,6 +1049,15 @@ class CatalogTest(unittest.TestCase):
         plugins = catalog["plugins"]
         self.assertEqual(plugins["piper"]["assets"], metadata.plugin_assets("piper"))
         self.assertEqual(
+            plugins["piper-streaming"]["assets"],
+            metadata.plugin_assets(
+                "piper-streaming",
+                url_base="https://example.com/plugin-catalog",
+                artifact_specs=_data_specs("piper-streaming"),
+            ),
+        )
+        self.assertEqual(len(plugins["piper-streaming"]["assets"]), 5)
+        self.assertEqual(
             plugins["rhvoice"]["assets"],
             metadata.plugin_assets(
                 "rhvoice",
@@ -912,6 +1083,7 @@ class CatalogTest(unittest.TestCase):
     def test_catalog_min_voicego_gating_for_281_features(self) -> None:
         expected = {
             "piper": ("1.1.0", "2.8.0"),
+            "piper-streaming": ("1.0.0", "2.8.0"),
             "rhvoice": ("1.0.0", "2.8.0"),
             "espeak": ("1.0.0", "2.8.0"),
             "newfon": ("0.5.0", "2.8.1"),

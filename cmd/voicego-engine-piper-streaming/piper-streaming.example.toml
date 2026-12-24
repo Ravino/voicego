@@ -1,0 +1,63 @@
+# voicego-engine-piper-streaming plugin config (ADR-0020).
+#
+# Positioning: separate opt-in streaming Piper engine. It decodes a split
+# VITS model (encoder.onnx + decoder.onnx) through directly linked ONNX
+# Runtime 1.24.4 and phonemizes through a pinned eSpeak NG 1.52.0 backport
+# (espeak_TextToPhonemesWithTerminator). Short utterances (<= 2.5 s encoded)
+# use one whole-graph decode; longer ones stream adaptive decoder windows with
+# a small future-audio buffer instead of waiting for the whole utterance.
+#
+# This file is the PLUGIN's own config — voicegod NEVER parses it. The host
+# hands its path to the plugin via VOICEGO_PLUGIN_CONFIG at spawn. The matching
+# engine name is "piper-streaming"; the bundled template filename is
+# piper-streaming.example.toml.
+#
+# Every key is optional with a documented default.
+
+# Directory scanned for split streaming voice bundles at init. A bundle may be
+# models_path itself or any immediate subdirectory of it:
+#
+#   <models_path>/<bundle>/encoder.onnx
+#                          decoder.onnx
+#                          tokens.txt
+#                          <voice>.onnx.json   (exactly one sidecar)
+#                          split.json
+#                          espeak-ng-data/
+#
+# The advertised voice name is the sidecar stem (<voice>), not the directory
+# name. Invalid bundles are logged and skipped. A bundle with split.json
+# qualification.status = "fail" is rejected. Archives (*.tar*, *.tgz) and
+# symlinked required files are not allowed inside a bundle.
+#
+# Empty probes, in order:
+#   ~/.local/share/voicego/models-streaming
+#   /usr/share/voicego/models-streaming
+#   /usr/local/share/voicego/models-streaming
+# `~` is not expanded; leave empty instead of writing a tilde path.
+models_path = ""
+
+# Voice selected when a request carries neither voice nor language. Must be a
+# sidecar stem present in the catalogue or init fails. Empty selects the
+# alphabetically-first catalogue voice when a request has no language match.
+# default_voice = "ru_RU-irina-medium"
+
+# Fallback wire language (BCP-47-ish) advertised in EngineInfo when a request
+# omits both voice and language. Empty leaves it unset.
+# default_language = "ru-RU"
+
+# ONNX Runtime intra-op thread count (inter-op is always 1). Values <= 0 use
+# the documented default (4).
+num_threads = 4
+
+# Model load policy: "lazy" (default) opens no ONNX sessions at init; "eager"
+# warms either the voices in preload_voices or, if that key is omitted, the
+# configured default_voice (or first catalogue voice).
+load = "lazy"
+
+# Explicit voices to warm at init, in order. Names are catalogue voice names
+# (sidecar stems). Omitted under load="lazy" means no warm-up; omitted under
+# load="eager" warms the default/first voice. `preload_voices = []` explicitly
+# disables preloading even under eager. Unknown names log WARN and are
+# skipped; preload failures are non-fatal (the voice lazy-loads on first
+# SPEAK). The resident voice cache is capped at 4 handles internally.
+# preload_voices = ["ru_RU-irina-medium", "en_US-lessac-medium"]

@@ -2,8 +2,9 @@
 
 The engines available to voicego v2 from the operator + Orca-user
 perspective: the core release engine (`espeak-ng`) and the optional
-out-of-core plugins (classic `espeak`, `rhvoice`, `piper`, and out-of-tree
-`newfon`). Each section names the install path, the build tag, the C/C++ lib
+out-of-core plugins (classic `espeak`, `rhvoice`, `piper`, `piper-streaming`,
+and out-of-tree `newfon`). Each section names the install path, the build tag,
+the C/C++ lib
 it links, the measured first-chunk distribution, the tier positioning, the
 voice catalog with known surprises, and the named limitations.
 
@@ -20,7 +21,7 @@ per-user tarball puts them under `~/.local/libexec/voicego` and
 `~/.local/share/voicego/engines/espeak-ng/plugin.json`. Core artifacts also
 ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
 examples. Optional out-of-core plugins (classic espeak, espeak-ng catalog
-plugin, RHVoice, piper,
+plugin, RHVoice, piper, piper-streaming,
 newfon) are installed per user from the signed schema-2 plugin catalog
 (`voicego plugin install <engine>`), which verifies the manifest and Ed25519
 signature, runs the runtime preflight, places the binary in
@@ -321,7 +322,130 @@ place your own VITS bundles (`.onnx` plus
 
 ---
 
-## 4. `espeak` — optional out-of-core classic libespeak (legacy compatibility)
+## 4. `piper-streaming` — optional out-of-core streaming Piper VITS
+
+- **Plugin id / version:** `piper-streaming` 1.0.0, schema-2 manifest,
+  `min_voicego: 2.8.0` (no core release; engine protocol minor 3).
+- **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper-streaming/<version>/voicego-engine-piper-streaming`
+  with flat activation symlink `.../plugins/voicego-engine-piper-streaming`
+  (managed catalog install; not in core release packages).
+- **Build tag:** `piper_streaming_real` (default build links a stub for CI).
+- **Links:** direct ONNX Runtime 1.24.4 C API (cgo) and a bundled eSpeak NG
+  1.52.0 phonemizer; private `libonnxruntime.so` and `libespeak-ng.so.1`
+  ship under the bundle's `lib/`. The plugin is a separate process; `voicegod`
+  still links no TTS library. License is `GPL-3.0-or-later AND MIT`
+  (`GPL-3.0-or-later` plugin/eSpeak NG, `MIT` ONNX Runtime), and the bundle
+  ships `LICENSE.txt`, third-party notices and an eSpeak NG source offer.
+- **Source:** `cmd/voicego-engine-piper-streaming/`, doc-comment `doc.go`
+- **Reference example config:**
+  `cmd/voicego-engine-piper-streaming/piper-streaming.example.toml`
+  (`models_path = ""` probes `~/.local/share/voicego/models-streaming`,
+  `/usr/share/voicego/models-streaming` and
+  `/usr/local/share/voicego/models-streaming`; `load = "lazy"` by default,
+  `num_threads = 4`, optional `preload_voices`).
+
+### How it streams
+
+A streaming model is pre-split at the VITS latent `z` into `encoder.onnx`
+(phoneme ids to latent frames plus duration) and `decoder.onnx` (latent frames
+to PCM), with `tokens.txt`, `<voice>.onnx.json`, `espeak-ng-data/` and
+`split.json`. The engine encodes first and uses the predicted audio duration
+to choose a path: at most 2.5 s decodes the whole utterance in one decoder
+call, preserving short-utterance latency; longer utterances decode in
+overlapping windows with 12 frames of context on each side (`first = 32`,
+`min = 24`, `max = 256`, `share = 0.5`), emitting PCM as each window finishes.
+Deterministic decode matches the single-graph output within the qualification
+tolerance, but default stochastic sampling means runs are not bit-identical.
+
+### Voice catalog and qualification
+
+Streaming voices keep the Piper voice ids unchanged. The v2 catalog carries
+five qualified `piper_streaming_model` assets, each
+`piper-streaming-<voice_id>-1.0.0.tar.gz` (`asset_version` 1.0.0,
+`requires_plugin ">=1.0.0 <2.0.0"`, `min_voicego: 2.8.0`, `generic_tree`
+layout over `encoder.onnx`, `decoder.onnx`, `tokens.txt`, `*.onnx.json`,
+`split.json`, `espeak-ng-data/`, forbidding `*.tar*`):
+`en_US-amy-low`, `en_US-lessac-medium`, `ru_RU-dmitri-medium`,
+`de_DE-thorsten-medium` and `ru_RU-irina-medium`. Model weights inherit the
+source descriptor's `license_class: unknown` and upstream provenance.
+
+The r5 qualification run (whole-utterance vs windowed, p95 RTF gate; shared
+host; all five `pass`, all six checks true): long-phrase first-PCM p95 was
+reduced 62.0–72.9% versus the single-graph Piper baseline (medium phrases
+60.5–66.9%); the measured decoder receptive field was 10–11 frames against
+the 12-frame budget; deterministic round-trip max absolute difference was
+≤ 3.63e-6 with 0 sample drift; long-phrase total RTF ratio was 1.088–1.297×
+baseline at p50 (diagnostic) and 0.941–1.209× at the gating p95, all within
+the 1.25× ceiling; short-phrase p95 regressions were all negative (−5.0 to
+−27.4 ms, i.e. faster). Repackaging the same r5 splits produced a
+byte-identical manifest (packaging determinism); the earlier p50-gate run
+and failed attempts are retained under
+`build/piper-streaming-split/initial-p50-20261224/` and `r5-fail-load/`.
+A quiet-host rerun and arm64 timing measurement are still pending before
+these timings count as release evidence.
+
+### Model provisioning and engine selection
+
+Streaming models are schema-2 catalog assets bound to the
+`piper_streaming_models` `model_dir` requirement (`models_path`, default
+`~/.local/share/voicego/models-streaming`), installed at
+`<models_path>/piper-streaming-<voice_id>/`. `voicego plugin install
+piper-streaming` installs the recommended `piper-streaming-ru_RU-irina-medium`
+asset on consent (`--no-assets` installs the engine only); the other four are
+installed explicitly with `--asset piper-streaming-<voice_id>` or the `plugin
+asset` commands. Asset seeds may set `default_voice`/`default_language` when
+absent. The asset artifacts are arch-neutral (`variant: "data"`,
+`host_requirements` os/arch `any`), and the archives are about 67 MB each.
+
+The existing `piper` plugin, its model catalog and its config are unchanged.
+Plain Piper voices stay on `piper`; streaming is an explicit engine selection:
+`voicego ctl set defaults.engine piper-streaming` (default) or SSIP `SET
+OUTPUT_MODULE piper-streaming` (per session). Both plugins can be installed
+and run side by side in one daemon; neither falls back to the other
+automatically. The pinned source revision is recorded in
+`plugins/build-revisions.json`.
+
+### Local contract and real-tag tests
+
+`make piper-streaming-real-test` runs `scripts/test_piper_streaming_real.sh`,
+which first executes `scripts/test_piper_streaming_contract.sh` (plugin bundle
+layout/manifest/runtime-requirement contract and voice-asset flat-root contract
+with negative symlink/extra-root/missing-requirement cases; `make
+piper-streaming-contract-test` runs it alone) and then
+`go test -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming`
+(decode-length scaling, windowed equivalence, cancel/backpressure, `..` state
+leak, native versions/backport). It is not part of `make gate`. Local inputs,
+all under `build/` and no network: the built plugin bundle
+(`PIPER_STREAMING_BUNDLE`, default `build/piper-streaming-bundle`), an ORT
+1.24.4 `libonnxruntime.so` (`PIPER_STREAMING_ORT_LIB_DIR`, default bundle
+`lib/` or `build/piper-bundle/lib`), the patched eSpeak NG stage
+(`PIPER_STREAMING_ESPEAK_STAGE`, default
+`build/piper-streaming-native-work/espeak-stage` from
+`scripts/build_piper_streaming_native.sh --keep-work`), and a qualified voice
+bundle or archive (`PIPER_STREAMING_REAL_BUNDLE` /
+`PIPER_STREAMING_REAL_MODEL_ARCHIVE`, otherwise the newest
+`build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz`).
+The catalog-build container stages the same ORT/eSpeak/model inputs. Missing
+inputs print a clear SKIP and exit 0 (`PIPER_STREAMING_REAL_STRICT=1` exits 3),
+so the target is safe on hosts without ORT libraries. The arm64 ORT pin still
+requires explicit `--ort-sha256`/`--ort-size` input (see Known limitations).
+
+### Known limitations
+
+- Only the five listed voices are qualified and published; other Piper models
+  are not split, qualified or accepted by `piper-streaming`.
+- The amd64 engine bundle is built in catalog CI. There is no canonical arm64
+  ONNX Runtime pin yet; the native arm64 build requires explicit
+  `--ort-sha256`/`--ort-size` input.
+- The split/qualification tooling (`scripts/piper_streaming_models.py`) needs
+  Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is catalog-build
+  tooling and is never invoked by the engine at runtime.
+- Live streaming smoke runs only in catalog CI, not in the local unit test
+  suite.
+
+---
+
+## 5. `espeak` — optional out-of-core classic libespeak (legacy compatibility)
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/espeak/<version>/voicego-engine-espeak`
   with flat activation symlink `.../plugins/voicego-engine-espeak` (managed
@@ -410,7 +534,7 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 
 ---
 
-## 5. `newfon` — optional out-of-tree Russian engine
+## 6. `newfon` — optional out-of-tree Russian engine
 
 - **Binary:** installed per user from the signed plugin catalog
   (`voicego plugin install newfon`; the published v2.8.0 catalog is Linux
@@ -506,24 +630,27 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 
 ---
 
-## 6. Tier comparison (at a glance)
+## 7. Tier comparison (at a glance)
 
 | Engine | Tier | Steady-state first-chunk | Cold-load on 1st SPEAK | Native rate | INDEX MARK | Pitch/Vol |
 |---|---|---|---|---|---|---|
 | `espeak-ng` | Latency (Orca default) | ~1.6 ms | none | 22050 Hz | yes | yes |
 | `rhvoice` (optional out-of-core) | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
 | `piper` (optional out-of-core) | Quality (§13 carve-out) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
+| `piper-streaming` (optional out-of-core) | Quality, streaming pre-split VITS | long p50 ~101–117 ms; short p50 ~21–25 ms | not measured (`load = "lazy"` default) | per-voice (16k/22k) | NO | pitch NO (no-op + 1×WARN); volume via PCM gain |
 | `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional out-of-core) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 
 (All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run
 `TestReal_FirstChunkTiming_PerRun` logs on the owner's Debian 13 / i7-1355U,
-NOT best-of-N. `newfon` native end-to-end numbers are not yet measured; see
+NOT best-of-N. `piper-streaming` figures are r5 shared-host qualification p50
+ranges over the five voices (see §4); its cold-load time and arm64 timings are
+not yet measured. `newfon` native end-to-end numbers are not yet measured; see
 its section.)
 
 ---
 
-## 7. Warmup behaviour
+## 8. Warmup behaviour
 
 Both rhvoice (~192 ms) and piper (~1.1 s) pay a cold-load on the FIRST
 SPEAK after spawn that is intrinsic to the engine. In the current tree the
@@ -536,14 +663,16 @@ Consequences:
 
 - Eager rhvoice/piper/other engines are warm before the first user SPEAK.
 - `load = "lazy"` engines are not warmed at boot and respawned engines are
-  not re-warmed; their first SPEAK still pays the cold load.
+  not re-warmed; their first SPEAK still pays the cold load. `piper-streaming`
+  defaults to `load = "lazy"` (set `load = "eager"` and optionally
+  `preload_voices` to warm it at boot).
 - Third-party plugins must tolerate the warmup request (empty voice, short
   synthetic text) without harmful side effects — see `PLUGIN_CONTRACT.md`
   §2.3.
 
 ---
 
-## 8. Cross-references
+## 9. Cross-references
 
 | Topic | File |
 |---|---|
@@ -560,10 +689,11 @@ Consequences:
 | SDK view | `docs/PLUGIN_SDK.md` |
 | Deployment (install, systemd, paths) | `docs/DEPLOYMENT.md` |
 | Migration from Phase-1/2/3 | `docs/MIGRATION.md` |
-| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/doc.go` |
-| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,espeak}/*.example.toml` |
+| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak}/doc.go` |
+| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak}/*.example.toml` |
 | Newfon plugin guide | [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md) |
 | Newfon example config | [`cmd/voicego-engine-newfon/newfon.example.toml`](../cmd/voicego-engine-newfon/newfon.example.toml) |
 | Newfon decision record | [`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md) |
+| Piper-streaming plugin decision record | [`docs/adr/0020-piper-streaming-plugin.md`](adr/0020-piper-streaming-plugin.md) |
 | Newfon resampler measurements | [`docs/reports/2026-12-21-perf-newfon-resampler.md`](reports/2026-12-21-perf-newfon-resampler.md) |
 | Per-run latency tests | each plugin's `backend_real_test.go::TestReal_FirstChunkTiming_PerRun` |

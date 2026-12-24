@@ -56,6 +56,10 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
         "cmd/voicego-engine-espeak-ng/engine.go",
         re.compile(r'const\s+pluginVersion\s*=\s*"([^"]+)"'),
     ),
+    "piper-streaming": (
+        "cmd/voicego-engine-piper-streaming/engine.go",
+        re.compile(r'const\s+pluginVersion\s*=\s*"([^"]+)"'),
+    ),
 }
 REVISION_PIN_ENGINES = tuple(ENGINE_VERSION_SOURCES)
 
@@ -236,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         "resolve",
         help="print the pinned revision for an engine's current plugin version",
     )
-    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, rhvoice, newfon, espeak-ng)")
+    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng)")
     resolve.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     resolve.add_argument(
         "--file",

@@ -31,13 +31,13 @@ INDEX_FILENAME = "plugin-index-v2.json"
 INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 MANIFEST_FILENAME = "plugin.json"
 MANIFEST_SIG_FILENAME = "plugin.json.sig"
-ENGINES = ("rhvoice", "piper", "newfon", "espeak-ng", "espeak")
+ENGINES = ("rhvoice", "piper-streaming", "piper", "newfon", "espeak-ng", "espeak")
 SUPPORTED_ARCHES = ("amd64", "arm64")
 DEFAULT_MODELS_PREFIX = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 )
 ENGINE_ASSET_RE = re.compile(
-    r"^(rhvoice|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+    r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
 )
 
 

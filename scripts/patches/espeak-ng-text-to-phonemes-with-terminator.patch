@@ -1,0 +1,42 @@
+diff -ruN a/src/libespeak-ng/speech.c b/src/libespeak-ng/speech.c
+--- a/src/libespeak-ng/speech.c	2026-12-24 16:14:01.584272723 +0300
++++ b/src/libespeak-ng/speech.c	2026-12-24 16:14:08.185881131 +0300
+@@ -870,6 +870,22 @@
+ 	return GetTranslatedPhonemeString(phonememode);
+ }
+ 
++// Same as espeak_TextToPhonemes, but also reports the clause terminator
++// (CLAUSE_INTONATION_* and CLAUSE_TYPE_* bits) for the translated clause.
++ESPEAK_API const char *espeak_TextToPhonemesWithTerminator(const void **textptr, int textmode, int phonememode, int *terminator)
++{
++	if (p_decoder == NULL)
++		p_decoder = create_text_decoder();
++
++	if (text_decoder_decode_string_multibyte(p_decoder, *textptr, translator->encoding, textmode) != ENS_OK)
++		return NULL;
++
++	TranslateClauseWithTerminator(translator, NULL, NULL, terminator);
++	*textptr = text_decoder_get_buffer(p_decoder);
++
++	return GetTranslatedPhonemeString(phonememode);
++}
++
+ ESPEAK_NG_API espeak_ng_STATUS espeak_ng_Cancel(void)
+ {
+ #if USE_ASYNC
+diff -ruN a/src/include/espeak-ng/speak_lib.h b/src/include/espeak-ng/speak_lib.h
+--- a/src/include/espeak-ng/speak_lib.h	2026-12-24 16:14:01.586221711 +0300
++++ b/src/include/espeak-ng/speak_lib.h	2026-12-24 16:14:08.185956866 +0300
+@@ -518,6 +518,12 @@
+ extern "C"
+ #endif
+ ESPEAK_API const char *espeak_TextToPhonemes(const void **textptr, int textmode, int phonememode);
++/* Version of espeak_TextToPhonemes that also returns the clause terminator
++   (CLAUSE_INTONATION_* and CLAUSE_TYPE_* bits) via *terminator. */
++#ifdef __cplusplus
++extern "C"
++#endif
++ESPEAK_API const char *espeak_TextToPhonemesWithTerminator(const void **textptr, int textmode, int phonememode, int *terminator);
+ /* Translates text into phonemes.  Call espeak_SetVoiceByName() first, to select a language.
+ 
+    It returns a pointer to a character string which contains the phonemes for the text up to

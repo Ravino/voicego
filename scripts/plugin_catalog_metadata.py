@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "newfon", "espeak-ng")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -43,6 +43,18 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         ),
         "tags": ["piper", "piper_real"],
         "catalog_tags": ["piper"],
+        "group": "main",
+    },
+    "piper-streaming": {
+        "display_name": "Piper Streaming (split VITS, ONNX Runtime)",
+        "description": (
+            "Optional streaming Piper VITS speech engine with pre-split ONNX "
+            "encoder/decoder models, direct ONNX Runtime 1.24.4 and a pinned "
+            "eSpeak NG phonemizer; bundle libraries are private and voice "
+            "models are supplied by the catalog or the user."
+        ),
+        "tags": ["piper-streaming", "piper", "piper_streaming_real"],
+        "catalog_tags": ["piper", "piper-streaming"],
         "group": "main",
     },
     "newfon": {
@@ -91,6 +103,8 @@ ENGINE_MIN_VOICEGO = {
     "newfon": CATALOG_REFRESH_MIN_VOICEGO,
     "espeak-ng": CATALOG_REFRESH_MIN_VOICEGO,
 }
+ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3}
+ENGINE_DEFAULT_LOAD = {"piper-streaming": "lazy"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
 PIPER_MODELS_DOWNLOAD_URL = (
@@ -328,6 +342,46 @@ PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
     },
 ]
 
+# Separate piper-streaming catalog assets.  They use the plugin's declared
+# ``piper_streaming_model`` asset kind and inherit each source model's honest
+# license status from the classic Piper entries above; archive hashes/sizes
+# come from the pinned split-bundle data build manifest.
+PIPER_STREAMING_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
+PIPER_STREAMING_BUILD_RECIPE = "split-streaming-bundle-v1"
+PIPER_STREAMING_SOURCE_URL = SOURCE_URL
+PIPER_STREAMING_SOURCE_REVISION = "0000000000000000000000000000000000000000"
+PIPER_STREAMING_NATIVE_BUILD_RECIPE = "piper-streaming-source-build-v1"
+PIPER_STREAMING_MODEL_ASSETS: list[dict[str, Any]] = [
+    {
+        "id": f"piper-streaming-{entry['id']}",
+        "kind": "piper_streaming_model",
+        "asset_version": "1.0.0",
+        "requires_plugin": PIPER_STREAMING_REQUIRES_PLUGIN,
+        "min_voicego": MIN_VOICEGO,
+        "display_name": entry["display_name"],
+        "description": (
+            entry["description"].rstrip()
+            + " Split into encoder/decoder streaming bundles for the "
+            "piper-streaming engine."
+        ),
+        "language": entry["language"],
+        "voice": entry["voice"],
+        "recommended": entry["recommended"],
+        "tags": ["model", "piper", "piper-streaming", "streaming", "vits", entry["language"]],
+        "license": entry["license"],
+        "license_url": entry["license_url"],
+        "license_class": entry["license_class"],
+        "source_url": entry["source_url"],
+        "source_revision": entry["source_revision"],
+        "build_recipe": PIPER_STREAMING_BUILD_RECIPE,
+        "requires": [],
+        "conflicts": [],
+        "replaces": [],
+        "install_path": f"piper-streaming-{entry['id']}",
+    }
+    for entry in PIPER_MODEL_ASSETS
+]
+
 RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
 RHVOICE_DATA_DEFAULT = "/usr/share/RHVoice"
 RHVOICE_SOURCE_URL = "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5"
@@ -470,6 +524,14 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_url": ESPEAK_NG_SOURCE_PINNED_URL,
         "source_revision": ESPEAK_NG_SOURCE_COMMIT,
         "build_recipe": ESPEAK_NG_SOURCE_BUILD_RECIPE,
+    },
+    "piper-streaming": {
+        "license": "GPL-3.0-or-later AND MIT",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "license_class": "free",
+        "source_url": PIPER_STREAMING_SOURCE_URL,
+        "source_revision": PIPER_STREAMING_SOURCE_REVISION,
+        "build_recipe": PIPER_STREAMING_NATIVE_BUILD_RECIPE,
     },
 }
 NEWFON_VOICES = [
@@ -939,6 +1001,51 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             max=3000,
         ),
     ],
+    "piper-streaming": [
+        _field(
+            "models_path",
+            "path",
+            "Directory scanned for pre-split streaming Piper voice bundles; empty probes the documented user and system model directories.",
+            "models",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Streaming voice name (the sidecar stem) loaded when a request omits the voice; empty selects the first catalogue entry.",
+            "voices",
+            default="",
+        ),
+        _field(
+            "default_language",
+            "string",
+            "Fallback wire language (BCP-47) used when a request omits both voice and language.",
+            "voices",
+            default="",
+        ),
+        _field(
+            "num_threads",
+            "integer",
+            "ONNX Runtime intra-op thread count for VITS inference; values <= 0 select the default of 4.",
+            "latency",
+            default=4,
+            min=0,
+        ),
+        _field(
+            "preload_voices",
+            "string_list",
+            "Voice names to warm at init; omitted under lazy selects no warm-up, omitted under eager warms the default/first voice, and an explicit empty list disables preloading.",
+            "voices",
+        ),
+        _field(
+            "load",
+            "string",
+            "Model load policy: lazy opens no ONNX sessions at init; eager warms the configured default/first or preload_voices.",
+            "runtime",
+            default="lazy",
+            enum=["lazy", "eager"],
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -949,12 +1056,14 @@ VOICES_META: dict[str, dict[str, Any]] = {
 
 VOICES_META["espeak"] = {"mode": "dynamic"}
 VOICES_META["espeak-ng"] = {"mode": "dynamic"}
+VOICES_META["piper-streaming"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
     "newfon": 2,
     "espeak": 2,
     "espeak-ng": 2,
+    "piper-streaming": 2,
 }
 
 
@@ -1060,6 +1169,29 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
                 "arch": "espeak-ng",
                 "fedora": "espeak-ng",
             },
+            "optional": False,
+        }},
+    ],
+    "piper-streaming": [
+        {"entry": _bundled_library(
+            "piper_streaming_libespeak_ng", "libespeak-ng.so.1", "lib/libespeak-ng.so.1"
+        )},
+        {"entry": _bundled_library(
+            "piper_streaming_libonnxruntime", "libonnxruntime.so", "lib/libonnxruntime.so"
+        )},
+        {"entry": {
+            "id": "piper_streaming_models",
+            "kind": "model_dir",
+            "config_key": "models_path",
+            "default": "~/.local/share/voicego/models-streaming",
+            "provided_by": ["catalog", "user"],
+            "format": (
+                "pre-split Piper VITS streaming bundle directories containing "
+                "encoder.onnx, decoder.onnx, tokens.txt, one *.onnx.json sidecar, "
+                "split.json and espeak-ng-data/"
+            ),
+            "size_hint": "65 MB or more per voice bundle",
+            "hint_url": SOURCE_URL,
             "optional": False,
         }},
     ],
@@ -1363,6 +1495,53 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "piper-streaming": {
+        "contract_version": 1,
+        "kinds": {
+            "piper_streaming_model": {
+                "class": "data",
+                "display": {"singular": "streaming model", "plural": "streaming models"},
+                "binding": {
+                    "requirement": "piper_streaming_models",
+                    "runtime_key": "models_path",
+                    "root": "requirement",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": [
+                        "encoder.onnx",
+                        "decoder.onnx",
+                        "tokens.txt",
+                        "espeak-ng-data/",
+                        "split.json",
+                        "*.onnx.json",
+                    ],
+                    "forbidden": ["*.tar*"],
+                },
+                "install_options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "variant": {"type": "string", "enum_source": "artifacts.variant"},
+                        "initial_default": {"type": "bool", "default": True},
+                    },
+                },
+                "seeds": [
+                    {
+                        "runtime_key": "default_voice",
+                        "value_from": "asset.voice",
+                        "only_if_option": "initial_default",
+                    },
+                    {
+                        "runtime_key": "default_language",
+                        "value_from": "asset.language",
+                        "only_if_option": "initial_default",
+                    },
+                ],
+            }
+        },
+    },
     "espeak": {
         "contract_version": 1,
         "kinds": {
@@ -1443,6 +1622,7 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "piper": PIPER_MODEL_ASSETS,
+    "piper-streaming": PIPER_STREAMING_MODEL_ASSETS,
     "rhvoice": RHVOICE_ASSET_TEMPLATES,
     "espeak": ESPEAK_ASSET_TEMPLATES,
     "newfon": NEWFON_ASSET_TEMPLATES,
@@ -1632,9 +1812,15 @@ def manifest_metadata(
         "publisher": PUBLISHER,
         "source": {"url": SOURCE_URL, "revision": revision},
         "tags": manifest_tags(engine),
-        "engine_defaults": {"load": "eager", "config_template": template},
+        "engine_defaults": {
+            "load": ENGINE_DEFAULT_LOAD.get(engine, "eager"),
+            "config_template": template,
+        },
         "compatibility": {
-            "engine_protocol": {"major": PROTOCOL_MAJOR, "min_minor": PROTOCOL_MIN_MINOR},
+            "engine_protocol": {
+                "major": PROTOCOL_MAJOR,
+                "min_minor": ENGINE_PROTOCOL_MIN_MINOR.get(engine, PROTOCOL_MIN_MINOR),
+            },
             "min_voicego": ENGINE_MIN_VOICEGO.get(engine, MIN_VOICEGO),
         },
         "runtime": {"requirements": requirements(engine, files)},
