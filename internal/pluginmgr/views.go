@@ -1649,8 +1649,8 @@ func (m *Manager) Info(ctx context.Context, name string, opts InfoOptions) (*Inf
 			}
 			res.Voices = mf.Voices
 			res.ConfigSchema = mf.ConfigSchemaForHost()
-			if mf.ConfigSchema != nil {
-				res.SchemaSummary = schemaSummary(mf.ConfigSchema)
+			if res.ConfigSchema != nil {
+				res.SchemaSummary = schemaSummary(res.ConfigSchema)
 			}
 			if res.Manifest != nil && res.Manifest.KeyID != "" {
 				res.KeyID = res.Manifest.KeyID
