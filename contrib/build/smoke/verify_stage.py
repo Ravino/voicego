@@ -36,6 +36,7 @@ STREAMING_MODEL_EXPECTED = {
     "piper-streaming-ru_RU-dmitri-medium": ("ru", "dmitri"),
     "piper-streaming-ru_RU-irina-medium": ("ru", "irina"),
 }
+STREAMING_SOURCE_REVISION = "c03781c21a5b0f2376931709cb98f6bfbd13f14e"
 
 
 
@@ -673,7 +674,7 @@ def verify_catalog(
             fail(f"catalog {model_id} min_voicego must be 2.8.0")
         if item.get("language") != language or item.get("voice") != voice:
             fail(f"catalog {model_id} language/voice mismatch")
-        if item.get("source_revision") != "0" * 40:
+        if item.get("source_revision") != STREAMING_SOURCE_REVISION:
             fail(f"catalog {model_id} source_revision must match the source pin")
         if item.get("build_recipe") != "split-streaming-bundle-v1":
             fail(f"catalog {model_id} build_recipe mismatch")

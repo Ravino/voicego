@@ -245,8 +245,16 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(streaming_source["kind"], "source")
         self.assertEqual(streaming_source["repo"], "Ravino/voicego")
         self.assertEqual(streaming_source["build_recipe_id"], "piper-streaming-source-build-v1")
-        self.assertEqual(streaming_source["commit"], "0" * 40)
-        self.assertEqual(streaming_source["ref"], "voicego-v2.8.2")
+        self.assertEqual(
+            streaming_source["commit"], "c03781c21a5b0f2376931709cb98f6bfbd13f14e"
+        )
+        self.assertEqual(
+            streaming_source["ref"], "c03781c21a5b0f2376931709cb98f6bfbd13f14e"
+        )
+        self.assertEqual(
+            streaming_source["source_url"],
+            "https://github.com/Ravino/voicego/commit/c03781c21a5b0f2376931709cb98f6bfbd13f14e",
+        )
         self.assertEqual(streaming_source["expected_artifacts"], [])
         self.assertEqual(
             [inp["id"] for inp in streaming_source["inputs"]],
