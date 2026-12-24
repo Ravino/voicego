@@ -109,7 +109,7 @@ compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
 in `plugins/upstreams.lock.json` (10 entries, 37 inputs, 33 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes; `piper-streaming-source` is
-pinned to source commit `f5b281c19b5c46419f22a8f377d33340ccfe7900`, and its
+pinned to source commit `4a2146df0f2c5b822ca97b33bc6a680509b654fd`, and its
 `ref`/`source_url` point to that commit, not a separate plugin release tag).
 License metadata is
 displayed for transparency only and is never a blocking gate (§0.2, §8).
@@ -442,7 +442,7 @@ at runtime.
 `plugins/upstreams.lock.json` pins the
 upstream inputs and expected outputs: 10 entries, 37 inputs, 33 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
-`f5b281c19b5c46419f22a8f377d33340ccfe7900`); `scripts/plugin_upstreams.py
+`4a2146df0f2c5b822ca97b33bc6a680509b654fd`); `scripts/plugin_upstreams.py
 validate --require-pinned`
 passes, and `scripts/resolve_plugin_inputs.py data|native` resolves and
 verifies inputs fail-closed (§8.3). License metadata (including
@@ -1159,7 +1159,7 @@ build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
 `plugins/upstreams.lock.json` are pinned (10 entries, 37 inputs, 33 expected
 outputs, 0 `needs_pin`; `piper-streaming-source` is pinned to source commit
-`f5b281c19b5c46419f22a8f377d33340ccfe7900`);
+`4a2146df0f2c5b822ca97b33bc6a680509b654fd`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
 --require-pinned` passes. The checked-in
 `.github/workflows/plugin-catalog-publish.yml` implements the five-stage
@@ -1366,7 +1366,7 @@ Current pins: `espeak` 1.0.1 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`,
 `espeak` 1.0.2 -> `9670de2e591df8c5f7200ceb4e1134cc7979fa72`; `piper` 1.1.0 and
 `rhvoice` 1.0.2 -> `69ac1312e7c4439f3ad8ca4412f615c2e62ed05d`; `newfon` 0.5.0
 and `espeak-ng` 1.0.0 -> `571f5c578cf86a5f8d97cfd328d7399008f0400c`; and
-`piper-streaming` 1.0.0 -> `f5b281c19b5c46419f22a8f377d33340ccfe7900`.
+`piper-streaming` 1.0.0 -> `4a2146df0f2c5b822ca97b33bc6a680509b654fd`.
 Every new plugin version
 (and any rebuild that must be published) needs a pin entry committed before
 its first publish; an existing published version's pin must never be changed.
@@ -1507,7 +1507,7 @@ pin or split recipe.
 Upstream inputs and expected outputs are tracked in
 `plugins/upstreams.lock.json` (10 entries, 37 inputs, 33 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
-`f5b281c19b5c46419f22a8f377d33340ccfe7900`). Validate or watch it, refresh
+`4a2146df0f2c5b822ca97b33bc6a680509b654fd`). Validate or watch it, refresh
 real pins, and resolve verified
 source trees (`resolution.json` is written only with `--metadata-out`):
 
@@ -1763,7 +1763,7 @@ transition lets clients verify both catalog generations.
   espeak wrapper. Upstream pins are real (10 entries, 37 inputs, 33 expected
   outputs in the current tree, 0 `needs_pin`, validation green;
   `piper-streaming-source` is pinned to source commit
-  `f5b281c19b5c46419f22a8f377d33340ccfe7900`); license
+  `4a2146df0f2c5b822ca97b33bc6a680509b654fd`); license
   metadata is displayed
   only. The signed schema-2 catalog was published 2026-12-24.
 - **Phase 3 (implemented in 2.8.0):** native bundles with private `$ORIGIN/lib`
@@ -1836,7 +1836,7 @@ transition lets clients verify both catalog generations.
   streaming install/synthesis smoke runs only in catalog CI; the
   `piper-streaming-source` revision in `plugins/upstreams.lock.json` and the
   `piper-streaming` 1.0.0 pin in `plugins/build-revisions.json` are pinned to
-  source commit `f5b281c19b5c46419f22a8f377d33340ccfe7900` (no separate plugin
+  source commit `4a2146df0f2c5b822ca97b33bc6a680509b654fd` (no separate plugin
   release tag; `ref`/`source_url` point to that commit).
 - Local/legacy builders and installers for piper, RHVoice, classic espeak and
   eSpeak NG all emit and accept schema-2 `plugin.json` and install into

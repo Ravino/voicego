@@ -36,7 +36,7 @@ STREAMING_MODEL_EXPECTED = {
     "piper-streaming-ru_RU-dmitri-medium": ("ru", "dmitri"),
     "piper-streaming-ru_RU-irina-medium": ("ru", "irina"),
 }
-STREAMING_SOURCE_REVISION = "f5b281c19b5c46419f22a8f377d33340ccfe7900"
+STREAMING_SOURCE_REVISION = "4a2146df0f2c5b822ca97b33bc6a680509b654fd"
 
 
 
