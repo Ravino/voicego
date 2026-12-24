@@ -264,18 +264,19 @@ Phase-5 work follows.
   `library` assets, v1 retirement (Phase 5), runtime overrides as install
   flags, contract rewrites/dual-write, bundled glibc,
   static-libc workarounds and distro package builds.
-- **2.8-line catalog refresh (checked in; not yet published):**
+- **2.8-line catalog refresh (published 2026-12-24, run 51640619043):**
   ADR-0019 Addendum 1 (still schema 2, no schema bump) with core additive
   contract changes — `data` requirement kind, `espeak_ng_data` asset layout
   validator, blank/placeholder template keys replaceable by binding seeds for
   data/voice-data requirement kinds (present model paths such as
   `models_path` keep template values; unresolved `~` roots are skipped),
-  data requirement path type checks, dev host fallback version 2.8.2 — and
+  data requirement path type checks, dev host fallback version 2.8.3 — and
   catalog content: `newfon` 0.5.0 schema-2 binary-only bundle
   (`lib/librulexdb-newfon.so.2`, RUNPATH `$ORIGIN/lib:$ORIGIN`) plus optional
   `newfon-rulex-data` 0.5.0 data asset installed at `rulex` (`data_path`
   config seeded, default `use_rulex = false`); `espeak-ng` 1.0.0 catalog
-  plugin with recommended `espeak-ng-data` 1.0.0 asset; three curated piper
+  plugin with recommended `espeak-ng-data` 1.0.0 asset; `piper-streaming`
+  1.0.0 with five pre-split streaming model assets; three curated piper
   models (`en_US-lessac-medium`, `ru_RU-dmitri-medium`,
   `de_DE-thorsten-medium`, `recommended: false`, defaults unchanged,
   arch-neutral `universal` variant). Multi-arch catalog artifacts for `amd64`
@@ -283,8 +284,10 @@ Phase-5 work follows.
   `amd64`-only; lock now 8 entries, 35 inputs, 28 expected outputs).
   `min_voicego: 2.8.1` gates `newfon` 0.5.0 and `espeak-ng` 1.0.0, and the
   refreshed index no longer emits `newfon` 0.4.0, so 2.8.0 hosts must upgrade
-  core to 2.8.1 before installing or updating them; publish the core 2.8.1
-  release before dispatching the catalog workflow. RHVoice English voices
+  core to 2.8.1 before installing or updating them. The published
+  `plugin-index-v2.json` SHA-256 is
+  `b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`.
+  RHVoice English voices
   remain postponed (license uncertainty and pitch-mod gap); core release
   `arm64` packages are still deferred.
 - **Plugin assets Phase 1 and Orca parity (v2.8.0):**
@@ -612,9 +615,9 @@ ideas:
   the legacy source builders/installers, v1 catalog retirement
   (Phase 5), runtime overrides as install flags, and third-party catalog
   submission/key-management policy on top of the existing build/sign/publish
-  tooling. (`espeak-ng` plugin/data bundles, `newfon` schema-2 migration and
-  catalog `arm64` artifacts landed in the checked-in 2.8-line refresh; core
-  release `arm64` packages remain deferred.)
+  tooling. (`espeak-ng` plugin/data bundles, `newfon` schema-2 migration,
+  `piper-streaming` and catalog `arm64` artifacts landed in the published
+  2.8-line refresh; core release `arm64` packages remain deferred.)
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.
@@ -646,13 +649,13 @@ plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 
 - Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
   tests; core release arm64 builds/UPX verification (release CI currently
-  builds amd64 only; catalog artifacts gain `arm64` in the checked-in 2.8-line
+  builds amd64 only; catalog artifacts include `arm64` since the 2.8-line
   refresh); Arch source-build validation job if binary ABI drift appears;
   AUR publication is manual; `plugin-catalog` publication uses the 2.8
   protected CI pipeline (verified on GitHub-hosted runners, run 51449613263;
   the signed schema-2 catalog was published 2026-12-24; the 2.8-line refresh
-  is checked in but not yet dispatched) or the manual
-  `--publish` path.
+  and `piper-streaming` 1.0.0 were published by run 51640619043 on 2026-12-24)
+  or the manual `--publish` path.
   `install.sh --system` custom-prefix handling remains tracked in
   `docs/reports/2026-12-20-reviewer-release-packaging.md`.
 - CI hardening: run `.github/workflows/ci.yml` and

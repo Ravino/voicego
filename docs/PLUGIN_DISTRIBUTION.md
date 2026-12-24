@@ -29,15 +29,17 @@ Its detached Ed25519 signature is `plugin-index-v2.json.sig` beside it, signed
 with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. Schema-2 catalog metadata
-requires voicego 2.8.0 or newer. The published v2.8.0 schema-2 catalog on the
-fixed `plugin-catalog` release (2026-12-24) carries Linux `amd64` engine
-bundles; the checked-in 2.8-line refresh (not yet published) adds Linux
-`arm64` catalog artifacts, classic `espeak` 1.0.2 with `espeak-data` 1.0.1
-(Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.0, `piper-streaming` 1.0.0
-with five pre-split streaming model assets and the `newfon` 0.5.0
-schema-2 split, and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`
-— upgrade the core to 2.8.1 before installing or updating either from the
-refreshed catalog; 2.8.0 hosts keep the published v2.8.0 catalog. The
+requires voicego 2.8.0 or newer. The signed schema-2 catalog on the fixed
+`plugin-catalog` release (published 2026-12-24, publish run 51640619043,
+`plugin-index-v2.json` SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
+includes the 2.8-line refresh: Linux `amd64` and `arm64` catalog artifacts,
+classic `espeak` 1.0.2 with `espeak-data` 1.0.1 (Debian eSpeak
+1.48.15+dfsg-4), `espeak-ng` 1.0.0, `piper-streaming` 1.0.0 with five
+pre-split streaming model assets and the `newfon` 0.5.0 schema-2 split; it
+gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1` — upgrade
+the core to 2.8.1 before installing or updating either, and the refreshed
+index no longer emits `newfon` 0.4.0. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
 schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
 `plugin-index-v2.json`. For tests, a locally built `--index PATH` with explicit
@@ -626,11 +628,10 @@ Catalog schema 2 fields (abbreviated):
   `requires_manifest_schema` must be `2`. In the schema-2 catalog produced by
   the 2.8 build, `piper`, `piper-streaming` 1.0.0, `rhvoice`, classic `espeak`
   and `espeak-ng` versions
-  resolve to schema-2 manifests with catalog assets.
-  In the published v2.8.0 catalog `newfon` remains an asset-less schema-1
-  bundle; in the 2.8-line refresh `newfon` 0.5.0 is a schema-2 binary-only
-  bundle with an optional `newfon-rulex-data` asset, and `newfon` 0.4.0 is no
-  longer emitted.
+  resolve to schema-2 manifests with catalog assets. In the earlier v2.8.0
+  catalog `newfon` was an asset-less schema-1 bundle; in the published
+  2.8-line refresh `newfon` 0.5.0 is a schema-2 binary-only bundle with an
+  optional `newfon-rulex-data` asset, and `newfon` 0.4.0 is no longer emitted.
 - `plugins` is keyed by engine name; `versions` is keyed by plugin version,
   and plugin-level `assets` holds the asset descriptors exposed to the CLI.
   Version-level `assets` are the engine bundle artifacts (required `variant`,
@@ -1171,11 +1172,11 @@ and immutable upload in a protected `plugin-catalog` environment; see
 [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md). The 2.8.0
 smoke matrix passed locally and on GitHub-hosted runners (nine positive
 distros, Debian 10 negative), and the workflow published the signed schema-2
-catalog on 2026-12-24 (run 51449613263). The checked-in 2.8-line refresh (not
-yet dispatched) adds the `arm64` rows, `espeak-ng`, `piper-streaming` 1.0.0
-with its five pre-split model assets, schema-2 `newfon` 0.5.0
-and `min_voicego: 2.8.1` gating; publish the voicego 2.8.1 core release before
-dispatching it. The owner can also build, sign and publish
+catalog on 2026-12-24 (run 51449613263). The 2.8-line refresh was published
+on 2026-12-24 (run 51640619043) and includes the `arm64` rows, `espeak-ng`,
+`piper-streaming` 1.0.0 with its five pre-split model assets, schema-2
+`newfon` 0.5.0 and `min_voicego: 2.8.1` gating. The owner can also build,
+sign and publish
 manually as described below.
 
 ### 8.1 Signing key custody and format
@@ -1322,8 +1323,9 @@ and an ORT 1.24.4 library directory. Both arch pins are canonical
 (pre-patchelf archive inputs) and enforced by the native builder. The amd64
 bundle is built in catalog CI and a double build was deterministic (archive
 SHA-256 `6f650080cdf84020be1ae4dccde0164565572ea84437c6fea8d2dd474ffaa37f`);
-the arm64 pin is archive-verified, but the native arm64 container build is
-not yet verified locally and will be built in CI on `ubuntu-24.04-arm`. The legacy
+the arm64 pin is archive-verified; the native arm64 container build is not
+verified locally but is built in catalog CI on `ubuntu-24.04-arm` and is
+published in the catalog. The legacy
 `cmd/voicego-engine-*/build_bundle.py` and `install-linux.sh` scripts remain
 for local source builds: piper, RHVoice, classic espeak and espeak-ng use
 schema-2 `plugin.json` and a private per-engine `plugins/<engine>/` layout with
@@ -1402,8 +1404,8 @@ non-breaking: the frozen legacy `plugin-index.json`/`.sig` and legacy schema-1
 bundles (`espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0`) with
 their `.sha256` sidecars for shipped 2.7.x clients are never regenerated or
 replaced, while the new CLI reads only `plugin-index-v2.json`. The 2.8 catalog bundles
-use bumped versions (classic espeak 1.0.1 in the published v2.8.0 catalog and
-1.0.2 in the 2.8-line refresh, RHVoice 1.0.2, piper 1.1.0,
+use bumped versions (classic espeak 1.0.1 in the earlier v2.8.0 catalog and
+1.0.2 in the published 2.8-line refresh, RHVoice 1.0.2, piper 1.1.0,
 `piper-streaming` 1.0.0, `espeak-ng` 1.0.0, newfon 0.5.0 in the 2.8-line
 refresh), and publication
 rejects names colliding with the frozen inventory. Its defaults match the 2.8
@@ -1638,17 +1640,19 @@ finally signing/immutable publication in a protected `plugin-catalog`
 environment; see [`PLUGIN_CATALOG_AUTOMATION.md`](PLUGIN_CATALOG_AUTOMATION.md).
 The 2.8.0 smoke matrix passed locally and on GitHub-hosted runners (nine
 positive distros, Debian 10 negative), and the workflow published the signed
-schema-2 catalog on 2026-12-24 (run 51449613263). The checked-in 2.8-line
-refresh extends the build and smoke matrices to `arm64` (Mint smoke rows stay
+schema-2 catalog on 2026-12-24 (run 51449613263). The 2.8-line refresh
+extends the build and smoke matrices to `arm64` (Mint smoke rows stay
 `amd64`-only; the piper models are arch-neutral) and adds a
 `piper-streaming` bundle-plus-recommended-model install and SSIP synthesis
 step to the catalog CI smoke flow (it does not run in the local unit suite);
-the refresh is not yet dispatched and
-pins `newfon` 0.5.0 and `espeak-ng` 1.0.0 on voicego 2.8.1, so publish the core
-2.8.1 release first. For `piper-streaming`, the amd64 bundle is built in
-catalog CI (double build deterministic); the canonical arm64 pin is
-archive-verified, and the native arm64 container build will be built in CI
-on `ubuntu-24.04-arm` (unverified locally; see §8.2). The `watch`
+it was published on 2026-12-24 (run 51640619043; `plugin-index-v2.json`
+SHA-256
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
+and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`. For
+`piper-streaming`, the amd64 bundle is built in catalog CI (double build
+deterministic); the canonical arm64 pin is archive-verified, and the native
+arm64 container build is built in CI on `ubuntu-24.04-arm` (unverified
+locally; see §8.2). The `watch`
 workflow only reports upstream changes as a review summary.
 
 Validate the generated
@@ -1795,12 +1799,12 @@ transition lets clients verify both catalog generations.
   docs.
 - **Phase 5 (pending):** network voices, catalog `library` assets and extension
   (`voicego plugin ext`) commands are not implemented.
-- **2.8.1 addendum (implemented in the tree; catalog refresh not yet
-  published):** additive core contract (`data` requirement kind,
+- **2.8.1 addendum (implemented; catalog published 2026-12-24, run
+  51640619043):** additive core contract (`data` requirement kind,
   `espeak_ng_data` validator, binding seeds replacing blank/placeholder values
   for data/voice-data requirement keys (model paths keep template values;
   unresolved `~` roots skipped), data
-  requirement paths checked as directories, dev host fallback version 2.8.2);
+  requirement paths checked as directories, dev host fallback version 2.8.3);
   catalog classic `espeak` 1.0.2 with recommended `espeak-data` 1.0.1 (Debian
   eSpeak 1.48.15+dfsg-4) and `espeak-ng` 1.0.0 with recommended
   `espeak-ng-data` 1.0.0; schema-2
@@ -1811,12 +1815,11 @@ transition lets clients verify both catalog generations.
   `amd64`+`arm64` catalog builds and smoke rows (Mint smoke rows stay
   `amd64`-only); `min_voicego: 2.8.1` gating on `newfon` 0.5.0 and
   `espeak-ng` 1.0.0. 2.8.0 hosts must upgrade core to 2.8.1 before installing
-  or updating `newfon` or `espeak-ng` from the refreshed v2 catalog, which no
-  longer emits `newfon` 0.4.0 (the previously published v2.8.0 catalog remains
-  available to 2.8.0 hosts until the refresh is published). RHVoice English
+  or updating `newfon` or `espeak-ng` from the published refreshed v2
+  catalog, which no longer emits `newfon` 0.4.0. RHVoice English
   voices remain deferred (license uncertainty and pitch-mod gap).
-- **piper-streaming addendum (implemented in the tree; catalog refresh not yet
-  published; ADR-0020):** separate `piper-streaming` 1.0.0 engine plugin
+- **piper-streaming addendum (implemented; published in the signed v2 catalog
+  2026-12-24, run 51640619043; ADR-0020):** separate `piper-streaming` 1.0.0 engine plugin
   (`min_voicego: 2.8.0`, engine protocol `min_minor: 3`) with five
   `piper_streaming_model` catalog assets (`piper-streaming-<voice_id>-1.0.0.tar.gz`,
   ~67.3 MB each, recipe `split-streaming-bundle-v1`, r5 qualification under
@@ -1829,9 +1832,9 @@ transition lets clients verify both catalog generations.
   explicitly (`defaults.engine` or SSIP `SET OUTPUT_MODULE`; no automatic
   fallback). Known limitations: the amd64 bundle is built in catalog CI
   (double build deterministic); canonical pre-patchelf ORT 1.24.4 archive pins
-  exist for amd64 and arm64, but the native arm64 container build is not yet
-  verified locally and will be built in CI on `ubuntu-24.04-arm`; arm64 timing
-  measurement is pending (r5 evidence is x86_64 only); split/qualification
+  exist for amd64 and arm64; the native arm64 container build is not verified
+  locally but is built in catalog CI on `ubuntu-24.04-arm` and published;
+  arm64 timing measurement is pending (r5 evidence is x86_64 only); split/qualification
   tooling needs Python >= 3.12;
   streaming install/synthesis smoke runs only in catalog CI; the
   `piper-streaming-source` revision in `plugins/upstreams.lock.json` and the
@@ -1849,8 +1852,8 @@ transition lets clients verify both catalog generations.
   `make rhvoice-install-test`, `make piper-install-test` and
   `make newfon-install-test` run installer contract tests. The catalog builder
   (and the espeak wrapper) assembles schema-2 bundles for catalog publication;
-  `newfon` is schema-1 only in the published v2.8.0 catalog and schema-2 from
-  the 2.8-line refresh onward.
+  `newfon` was schema-1 only in the earlier v2.8.0 catalog and is schema-2
+  since the published 2.8-line refresh.
 - Asset installs rely on the signed catalog plus per-asset SHA-256
   verification; there is no separate per-asset signature. Downloads are not
   resumed.

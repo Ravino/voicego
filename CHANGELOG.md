@@ -1,7 +1,19 @@
 # voicego — Changelog
 
-## Unreleased — 2026-12-24
+## v2.8.3 — 2026-12-24
 
+- **New `voicego say` command.** `voicego say [options] [--] [text...]` speaks
+  text through the running `voicegod` daemon over its SSIP UNIX socket and waits
+  for completion — no `spd-say` or libspeechd setup needed. Text comes from
+  arguments, a lone `-`, or piped stdin (one trailing newline stripped; must be
+  valid UTF-8 with no NUL bytes, at most 1 MiB per SPEAK data line and 4 MiB
+  total); per-request `--engine`, `--language`, `--voice`, `--rate`, `--pitch`,
+  `--volume`, `--priority`, `--socket` and `--timeout` apply to the session
+  without changing daemon config. `--json` prints one result object with the
+  message id and 7xx events. Timeout and signals send `CANCEL self`; exit codes
+  are 0 spoken, 1 SSIP error/canceled/interrupted, 2 usage/input, 3 config
+  validation/load error, and 4 daemon unavailable or timeout. Documented in
+  `docs/CLI.md` §8.
 - **Add separate `piper-streaming` engine plugin with pre-split ONNX
   streaming model assets (ADR-0020).** `piper-streaming` 1.0.0
   (`voicego-engine-piper-streaming`, `min_voicego: 2.8.0`) uses the direct
@@ -11,7 +23,8 @@
   (`en_US-amy-low`, `en_US-lessac-medium`, `ru_RU-dmitri-medium`,
   `de_DE-thorsten-medium`, `ru_RU-irina-medium`) ship as
   `piper-streaming-<voice_id>-1.0.0.tar.gz` catalog assets in the signed v2
-  catalog; the r5 qualification passed all five voices under the p95 RTF
+  catalog (published 2026-12-24, publish run 51640619043); the r5
+  qualification passed all five voices under the p95 RTF
   gate. The existing `piper` plugin is unchanged, and streaming is selected
   explicitly.
 - **CLI download progress indicator.** `voicego plugin install`, `plugin
@@ -19,6 +32,14 @@
   fetch now show a throttled single-line TTY progress display with percent,
   bytes and transfer rate (spinner and elapsed time when the size is unknown).
   JSON, quiet and non-TTY output are unchanged.
+- **CI/CD publish pipeline optimizations.** The catalog publish workflow now
+  runs `data-assets`, `quality-gate` and `piper-streaming-tests` in parallel
+  before assembling the unsigned catalog, runs read-only `verify-reproduce`
+  in parallel with smoke, and leaves the protected `sign-publish` job
+  unchanged (smoke containers are unchanged). Lock-pinned input caches and pip
+  caches are used only in safe, read-only-aware form. CI splits stub `test`
+  and `race` into separate jobs while preserving the required `test / race`
+  check name.
 
 ## v2.8.2 — 2026-12-24
 
