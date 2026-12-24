@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -46,6 +48,37 @@ func defaultDownloadTimeout(expectedSize int64) time.Duration {
 	return defaultDownloadMinTimeout + transfer
 }
 
+// DownloadPhase identifies a lifecycle event delivered to a
+// DownloadProgressFunc.
+type DownloadPhase int
+
+const (
+	// DownloadPhaseStart is emitted once before the transfer begins.
+	DownloadPhaseStart DownloadPhase = iota
+	// DownloadPhaseProgress is emitted as bytes are read from the source.
+	DownloadPhaseProgress
+	// DownloadPhaseComplete is emitted after the verified bytes are published.
+	DownloadPhaseComplete
+	// DownloadPhaseFailed is emitted when a started transfer fails.
+	DownloadPhaseFailed
+)
+
+// DownloadProgress reports progress for a single download. Total is the
+// expected size in bytes, or 0 when unknown. Every started download emits
+// DownloadPhaseStart followed by zero or more DownloadPhaseProgress events
+// and exactly one terminal DownloadPhaseComplete or DownloadPhaseFailed event.
+type DownloadProgress struct {
+	Label string
+	Phase DownloadPhase
+	Bytes int64
+	Total int64
+}
+
+// DownloadProgressFunc receives synchronous progress events from the
+// downloading goroutine. It should render or record progress quickly and must
+// not block or panic; transfer errors are returned by DownloadAsset.
+type DownloadProgressFunc func(DownloadProgress)
+
 // DownloadOptions configures asset resolution and the download cache.
 type DownloadOptions struct {
 	HTTPClient *http.Client
@@ -60,6 +93,73 @@ type DownloadOptions struct {
 	// IdleTimeout bounds how long the response body may go without delivering
 	// data. Zero selects defaultDownloadIdleTimeout.
 	IdleTimeout time.Duration
+	// Label names the download in progress events. Empty derives a label from
+	// the asset URL basename or short hash.
+	Label string
+	// Progress, when non-nil, receives transfer progress events.
+	Progress DownloadProgressFunc
+}
+
+// downloadLabelFromURL derives a compact progress label from a URL or path.
+func downloadLabelFromURL(raw, fallback string) string {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Path != "" {
+			if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+				return base
+			}
+		}
+		if base := filepath.Base(raw); base != "" && base != "." && base != string(filepath.Separator) {
+			return base
+		}
+	}
+	if fallback = strings.TrimSpace(fallback); fallback != "" {
+		return fallback
+	}
+	return "download"
+}
+
+func downloadLabel(asset CatalogAsset, opts DownloadOptions) string {
+	if label := strings.TrimSpace(opts.Label); label != "" {
+		return label
+	}
+	return downloadLabelFromURL(asset.URL, DescribeAssetShort(asset.SHA256))
+}
+
+// pluginDownloadLabel builds a compact label for a plugin bundle download.
+func pluginDownloadLabel(engine, key, version string) string {
+	name := strings.TrimSpace(engine)
+	if name == "" {
+		name = strings.TrimSpace(key)
+	}
+	if name == "" {
+		name = "plugin"
+	}
+	if v := strings.TrimSpace(version); v != "" {
+		name += " " + v
+	}
+	return name
+}
+
+// downloadProgressReader reports bytes read from the source, so progress
+// advances even if a later write to the cache file fails.
+type downloadProgressReader struct {
+	r     io.Reader
+	fn    DownloadProgressFunc
+	label string
+	total int64
+	bytes int64
+}
+
+func (r *downloadProgressReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.bytes += int64(n)
+		if r.fn != nil {
+			r.fn(DownloadProgress{Label: r.label, Phase: DownloadPhaseProgress, Bytes: r.bytes, Total: r.total})
+		}
+	}
+	return n, err
 }
 
 // idleTimeoutReader aborts a response body that makes no progress for the
@@ -145,7 +245,7 @@ func downloadRequestError(parentCtx, reqCtx context.Context, rawURL string, budg
 // file, fsyncs, and atomically renames the verified bytes to `<sha256>`. A
 // valid cached file is reused. It returns the cache path and whether the cache
 // was hit.
-func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions) (string, bool, error) {
+func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions) (dest string, hit bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -171,7 +271,7 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return "", false, wrapErr(configedit.ExitOperational, "download", err, "chmod download cache directory")
 	}
-	dest := filepath.Join(dir, wantHash)
+	dest = filepath.Join(dir, wantHash)
 	if ok, verr := verifyCachedDownload(dest, wantHash, asset.Size); verr != nil {
 		return "", false, verr
 	} else if ok {
@@ -208,6 +308,18 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 		_ = os.Remove(part)
 	}
 
+	label := downloadLabel(asset, opts)
+	progress := &downloadProgressReader{fn: opts.Progress, label: label, total: asset.Size}
+	if opts.Progress != nil {
+		opts.Progress(DownloadProgress{Label: label, Phase: DownloadPhaseStart, Total: asset.Size})
+		defer func() {
+			phase := DownloadPhaseComplete
+			if err != nil {
+				phase = DownloadPhaseFailed
+			}
+			opts.Progress(DownloadProgress{Label: label, Phase: phase, Bytes: progress.bytes, Total: asset.Size})
+		}()
+	}
 	var src io.ReadCloser
 	var bodyReader *idleTimeoutReader
 	var parentCtxForRead, reqCtxForRead context.Context
@@ -274,8 +386,13 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 		readBudget = budget
 	}
 
+	progress.r = src
+	var srcReader io.Reader = src
+	if opts.Progress != nil {
+		srcReader = progress
+	}
 	h := sha256.New()
-	written, cerr := io.Copy(io.MultiWriter(out, h), io.LimitReader(src, asset.Size+1))
+	written, cerr := io.Copy(io.MultiWriter(out, h), io.LimitReader(srcReader, asset.Size+1))
 	closeErr := src.Close()
 	if cerr != nil {
 		cleanup()

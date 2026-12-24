@@ -328,7 +328,9 @@ func (m *Manager) resolveInstallBundle(ctx context.Context, req InstallRequest) 
 		}
 		return res, nil
 	}
-	path, hit, err := DownloadAsset(ctx, *asset, m.downloadOptions())
+	opts := m.downloadOptions()
+	opts.Label = pluginDownloadLabel(p.Engine, key, target)
+	path, hit, err := DownloadAsset(ctx, *asset, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -444,6 +446,7 @@ func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.Host
 		defer func() { _ = os.RemoveAll(tmpDir) }()
 		downloaded, _, derr := DownloadAsset(ctx, *asset, DownloadOptions{
 			HTTPClient: m.HTTPClient, Dir: tmpDir, Offline: false, Getenv: m.Getenv,
+			Progress: m.Progress, Label: pluginDownloadLabel(p.Engine, key, target),
 		})
 		if derr != nil {
 			if configedit.IsCode(derr, configedit.ExitValidation) {

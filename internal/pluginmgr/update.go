@@ -459,7 +459,9 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) (*OperationResu
 			return aerr
 		}
 		res.Warnings = append(res.Warnings, awarn...)
-		bundlePath, hit, derr := DownloadAsset(ctx, *asset, m.downloadOptions())
+		opts := m.downloadOptions()
+		opts.Label = pluginDownloadLabel(engine, "", target)
+		bundlePath, hit, derr := DownloadAsset(ctx, *asset, opts)
 		if derr != nil {
 			return derr
 		}

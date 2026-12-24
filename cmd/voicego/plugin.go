@@ -313,8 +313,9 @@ func applyPluginGlobals(p *pluginFlags, opts *ctl.Options) error {
 }
 
 type pluginCLI struct {
-	ctx  context.Context
-	opts ctl.Options
+	ctx      context.Context
+	opts     ctl.Options
+	progress *downloadProgressRenderer
 }
 
 func (c *pluginCLI) out() io.Writer    { return c.opts.Out }
@@ -387,10 +388,12 @@ func sanitizeTerminalArgs(args []any) []any {
 }
 
 func (c *pluginCLI) printf(format string, args ...any) {
+	c.progress.beforePrint()
 	fmt.Fprintf(c.out(), format, sanitizeTerminalArgs(args)...)
 }
 
 func (c *pluginCLI) eprintf(format string, args ...any) {
+	c.progress.beforePrint()
 	fmt.Fprintf(c.errOut(), format, sanitizeTerminalArgs(args)...)
 }
 
@@ -584,6 +587,7 @@ func (c *pluginCLI) manager(p *pluginFlags) (*pluginmgr.Manager, error) {
 		SelfPID:       c.opts.SelfPID,
 		Wait:          wait,
 		NoWait:        noWait,
+		Progress:      c.downloadProgressCallback(),
 	})
 	if err != nil {
 		return nil, err

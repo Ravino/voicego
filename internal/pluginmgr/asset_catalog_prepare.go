@@ -276,6 +276,7 @@ func prepareFreshInstallAssets(ctx context.Context, m *Manager, engine string, m
 		}
 		opts := m.downloadOptions()
 		opts.Offline = req.Offline || m.Offline
+		opts.Label = a.desc.ID
 		archive, _, derr := DownloadAsset(ctx, catalogAssetFromArtifact(a.artifact), opts)
 		if derr != nil {
 			return fail(derr)

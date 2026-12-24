@@ -60,6 +60,9 @@ type IndexOptions struct {
 	HostVersion   string
 	Getenv        func(string) string
 	Now           func() time.Time
+	// Progress, when non-nil, receives progress events while the remote
+	// catalog index is fetched.
+	Progress DownloadProgressFunc
 }
 
 // IndexResult is a verified catalog plus provenance and warnings.
@@ -280,7 +283,7 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 		return res, nil
 	}
 
-	data, sig, fetchErr := fetchCatalog(ctx, client, src)
+	data, sig, fetchErr := fetchCatalog(ctx, client, src, opts.Progress)
 	if fetchErr != nil {
 		if cached, cerr := loadCachedIndex(cachePath, sigPath, ring, opts.AllowUnsigned, src.Local); cerr == nil {
 			cached.Warnings = append(cached.Warnings, fmt.Sprintf("catalog fetch failed (%v); using cached catalog", fetchErr))
@@ -306,7 +309,7 @@ func LoadIndex(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
 	}, nil
 }
 
-func fetchCatalog(ctx context.Context, client *http.Client, src CatalogSource) ([]byte, []byte, error) {
+func fetchCatalog(ctx context.Context, client *http.Client, src CatalogSource, progress DownloadProgressFunc) ([]byte, []byte, error) {
 	if src.Local {
 		data, err := readBoundedFile(src.Path, MaxCatalogBytes)
 		if err != nil {
@@ -325,7 +328,7 @@ func fetchCatalog(ctx context.Context, client *http.Client, src CatalogSource) (
 	if err := validateFetchURL(sigURL, true); err != nil {
 		return nil, nil, err
 	}
-	data, err := fetchURLBytes(ctx, client, src.URL, MaxCatalogBytes)
+	data, err := fetchURLBytes(ctx, client, src.URL, MaxCatalogBytes, progress)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -336,8 +339,8 @@ func fetchCatalog(ctx context.Context, client *http.Client, src CatalogSource) (
 	return data, sig, nil
 }
 
-func fetchURLBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
-	data, found, err := fetchURLMaybe(ctx, client, rawURL, maxBytes)
+func fetchURLBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, progress DownloadProgressFunc) ([]byte, error) {
+	data, found, err := fetchURLMaybe(ctx, client, rawURL, maxBytes, progress, "")
 	if err != nil {
 		return nil, err
 	}
@@ -348,11 +351,11 @@ func fetchURLBytes(ctx context.Context, client *http.Client, rawURL string, maxB
 }
 
 func fetchURLOptional(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
-	data, _, err := fetchURLMaybe(ctx, client, rawURL, maxBytes)
+	data, _, err := fetchURLMaybe(ctx, client, rawURL, maxBytes, nil, "")
 	return data, err
 }
 
-func fetchURLMaybe(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, bool, error) {
+func fetchURLMaybe(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, progress DownloadProgressFunc, label string) (data []byte, found bool, err error) {
 	if client == nil {
 		client = DefaultHTTPClient()
 	}
@@ -385,7 +388,29 @@ func fetchURLMaybe(ctx context.Context, client *http.Client, rawURL string, maxB
 	if resp.ContentLength > maxBytes {
 		return nil, false, fmt.Errorf("response from %s exceeds size limit %d", rawURL, maxBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	body := io.Reader(resp.Body)
+	var total int64
+	var progressReader *downloadProgressReader
+	if progress != nil {
+		label = downloadLabelFromURL(rawURL, label)
+		if label == "download" {
+			label = "catalog index"
+		}
+		if resp.ContentLength > 0 && resp.ContentLength <= maxBytes {
+			total = resp.ContentLength
+		}
+		progressReader = &downloadProgressReader{r: resp.Body, fn: progress, label: label, total: total}
+		body = progressReader
+		progress(DownloadProgress{Label: label, Phase: DownloadPhaseStart, Total: total})
+		defer func() {
+			phase := DownloadPhaseComplete
+			if err != nil {
+				phase = DownloadPhaseFailed
+			}
+			progress(DownloadProgress{Label: label, Phase: phase, Bytes: progressReader.bytes, Total: total})
+		}()
+	}
+	data, err = io.ReadAll(io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return nil, false, err
 	}

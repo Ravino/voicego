@@ -2049,6 +2049,7 @@ func executeAssetActions(ctx context.Context, m *Manager, svc *configedit.Servic
 		}
 		opts := m.downloadOptions()
 		opts.Offline = offline || m.Offline
+		opts.Label = a.desc.ID
 		archive, _, derr := DownloadAsset(ctx, catalogAssetFromArtifact(a.artifact), opts)
 		if derr != nil {
 			return nil, rollbackStage(derr)

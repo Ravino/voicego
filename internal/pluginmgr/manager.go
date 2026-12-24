@@ -43,6 +43,9 @@ type Manager struct {
 	NoCheck            bool
 	ConformanceTimeout time.Duration
 	LockTimeout        time.Duration
+	// Progress, when non-nil, receives transfer progress for bundle, asset
+	// and catalog downloads performed by this manager.
+	Progress DownloadProgressFunc
 
 	// Host overrides the probed host compatibility profile (tests).
 	Host *hostcompat.HostProfile
@@ -75,6 +78,7 @@ type Options struct {
 	NoCheck            bool
 	ConformanceTimeout time.Duration
 	LockTimeout        time.Duration
+	Progress           DownloadProgressFunc
 	Host               *hostcompat.HostProfile
 	RuntimePath        string
 	EUID               int
@@ -155,6 +159,7 @@ func New(opts Options) (*Manager, error) {
 		AllowUnsigned: opts.AllowUnsigned, CatalogURL: opts.CatalogURL,
 		Variant: opts.Variant, NoCheck: opts.NoCheck,
 		ConformanceTimeout: timeout, LockTimeout: lockTimeout,
+		Progress:    opts.Progress,
 		Host:        opts.Host,
 		RuntimePath: rtPath, EUID: euid, SetEUID: opts.SetEUID,
 		ProcRoot: opts.ProcRoot, Signaler: opts.Signaler, SelfPID: opts.SelfPID,
@@ -221,6 +226,7 @@ func (m *Manager) IndexOptions(uploadURL string, allowUnsigned bool) IndexOption
 		AllowUnsigned: allowUnsigned || m.AllowUnsigned,
 		Offline:       m.Offline, HTTPClient: m.HTTPClient,
 		HostVersion: m.Version, Getenv: m.Getenv, Now: m.Now,
+		Progress: m.Progress,
 	}
 }
 
@@ -230,7 +236,7 @@ func (m *Manager) LoadCatalog(ctx context.Context) (*IndexResult, error) {
 }
 
 func (m *Manager) downloadOptions() DownloadOptions {
-	return DownloadOptions{HTTPClient: m.HTTPClient, Offline: m.Offline, Getenv: m.Getenv}
+	return DownloadOptions{HTTPClient: m.HTTPClient, Offline: m.Offline, Getenv: m.Getenv, Progress: m.Progress}
 }
 
 func (m *Manager) localTrustRing() (*KeyRing, error) {
