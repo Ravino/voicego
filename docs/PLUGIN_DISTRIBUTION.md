@@ -1528,9 +1528,23 @@ Before publishing a new plugin version, add its `(engine, plugin_version)`
 pin to `plugins/build-revisions.json` and build with
 `--require-pinned-revisions`. Then publish by adding `--publish` to the build
 command (or publish the same outputs manually to the `plugin-catalog`
-release). Keep older versioned archives on the release so pinned installs
-(`voicego plugin install <name>@<version>`) keep working; re-runs skip
-identical immutable assets and replace only the signed index/sidecar metadata.
+release). Keep older versioned archives on the release for explicit pinned
+installs; re-runs skip identical immutable assets and replace only the signed
+index, signature and `SHA256SUMS` metadata.
+
+#### Superseded and unlisted release assets
+
+Release assets are immutable and never deleted: older bundles and data archives
+(for example `espeak-1.0.1`, `espeak-data-1.0.0`, `newfon-0.4.0`) remain on the
+`plugin-catalog` release with their `.sha256` sidecars. The builder has no
+key-based supersession rule and does not merge the previous index; it rebuilds
+`plugin-index-v2.json` from the versions in the current run, so replacing the
+index unlists older versions. The replacement `SHA256SUMS` covers exactly the
+files produced by that build, not every historical release asset; frozen
+schema-1 assets are excluded and verified byte-for-byte against the frozen
+inventory. Only listed versions are supported and recommended; an unlisted
+version cannot be resolved through the catalog, though its retained artifact
+can still be installed out of band (for example `voicego plugin install --file`).
 
 ### 8.4 Embedding the catalog trust key in the core release
 
