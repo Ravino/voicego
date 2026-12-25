@@ -2,10 +2,12 @@
   "revisions": {
     "espeak": {
       "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
-      "1.0.2": "9670de2e591df8c5f7200ceb4e1134cc7979fa72"
+      "1.0.2": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
+      "1.0.3": "7c62bb4885d45ed9efb0161732760cfa56598f2e"
     },
     "espeak-ng": {
-      "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"
+      "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
+      "1.0.1": "7c62bb4885d45ed9efb0161732760cfa56598f2e"
     },
     "newfon": {
       "0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"
@@ -18,7 +20,8 @@
       "1.0.1": "2a638ec3d159cfb2f395a4e34fe8de981765cf13"
     },
     "rhvoice": {
-      "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"
+      "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
+      "1.0.3": "7c62bb4885d45ed9efb0161732760cfa56598f2e"
     }
   },
   "schema_version": 1
