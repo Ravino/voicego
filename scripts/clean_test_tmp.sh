@@ -39,26 +39,61 @@ fi
 LEGACY_TMP_ROOT="${VOICEGO_CLEAN_LEGACY_TMP_ROOT:-}"
 
 # Refuse unsafe roots outright. An explicit TEST_TMP_ROOT could point
-# anywhere, but it must never be /, $HOME or the repository root itself; a
-# symlink is resolved before comparison so these guards cannot be bypassed.
+# anywhere, but it must never be /, the user's home directory or the
+# repository root itself; a symlink is resolved before comparison so these
+# guards cannot be bypassed.
 REPO_CANON="$(realpath -m -- "${REPO}")"
+
+# Resolve the home directory even when HOME is unset (cron/systemd jobs may
+# omit it). Prefer HOME, then the passwd entry for the current uid when it can
+# be queried. If the home directory cannot be determined, skip only the
+# home-dependent guard; / and the repository root are still refused.
+resolve_home_dir() {
+    if [ -n "${HOME:-}" ]; then
+        printf '%s\n' "${HOME}"
+        return 0
+    fi
+    local uid home=""
+    uid="$(id -u)"
+    if command -v getent >/dev/null 2>&1; then
+        home="$(getent passwd "${uid}" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [ -z "${home}" ] && [ -r /etc/passwd ]; then
+        home="$(awk -F: -v uid="${uid}" '$3 == uid { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    fi
+    printf '%s\n' "${home}"
+}
+HOME_DIR="$(resolve_home_dir)"
+HOME_CANON=""
+if [ -n "${HOME_DIR}" ]; then
+    HOME_CANON="$(realpath -m -- "${HOME_DIR}" 2>/dev/null || true)"
+fi
+is_unsafe_cleanup_root() {
+    local path=$1
+    if [ "${path}" = "/" ] || [ "${path}" = "${REPO_CANON}" ]; then
+        return 0
+    fi
+    if [ -n "${HOME_CANON}" ] && [ "${path}" = "${HOME_CANON}" ]; then
+        return 0
+    fi
+    return 1
+}
+
 if [ -z "${ROOT}" ]; then
     echo "FATAL: refusing empty scratch root" >&2
     exit 2
 fi
 ROOT="$(realpath -m -- "${ROOT}")"
-case "${ROOT}" in
-    /|"${HOME}"|"${REPO_CANON}")
-        echo "FATAL: refusing unsafe cleanup root: ${ROOT}" >&2
-        exit 2;;
-esac
+if is_unsafe_cleanup_root "${ROOT}"; then
+    echo "FATAL: refusing unsafe cleanup root: ${ROOT}" >&2
+    exit 2
+fi
 if [ -n "${LEGACY_TMP_ROOT}" ]; then
     LEGACY_TMP_ROOT="$(realpath -m -- "${LEGACY_TMP_ROOT}")"
-    case "${LEGACY_TMP_ROOT}" in
-        /|"${HOME}"|"${REPO_CANON}")
-            echo "FATAL: refusing unsafe legacy cleanup root: ${LEGACY_TMP_ROOT}" >&2
-            exit 2;;
-    esac
+    if is_unsafe_cleanup_root "${LEGACY_TMP_ROOT}"; then
+        echo "FATAL: refusing unsafe legacy cleanup root: ${LEGACY_TMP_ROOT}" >&2
+        exit 2
+    fi
 fi
 
 all=0

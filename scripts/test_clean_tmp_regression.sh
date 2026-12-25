@@ -102,4 +102,38 @@ set -e
 [ "${rc_root}" -eq 2 ] || fail "unsafe root / exit ${rc_root}, want 2"
 [ "${rc_repo}" -eq 2 ] || fail "unsafe repo root exit ${rc_repo}, want 2"
 
-echo "PASS: clean_test_tmp defaults safe (age guard, shape filter, explicit legacy scan roots)"
+# HOME unset (cron/systemd): safe cleanup still succeeds; unsafe roots are
+# still refused, including the user's passwd home when it can be resolved.
+set +e
+out_no_home="$(env -u HOME VOICEGO_TEST_TMP_ROOT="${ROOT}" \
+    VOICEGO_CLEAN_LEGACY_TMP_ROOT="${LEGACY}" "${CLEAN}" --dry-run 2>&1)"
+rc_no_home=$?
+env -u HOME VOICEGO_TEST_TMP_ROOT="/" "${CLEAN}" --dry-run >/dev/null 2>&1
+rc_no_home_root=$?
+env -u HOME VOICEGO_TEST_TMP_ROOT="${REPO}" "${CLEAN}" --dry-run >/dev/null 2>&1
+rc_no_home_repo=$?
+HOME="${TMP_BASE}/fakehome" VOICEGO_TEST_TMP_ROOT="${TMP_BASE}/fakehome" \
+    "${CLEAN}" --dry-run >/dev/null 2>&1
+rc_home=$?
+pw_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+if [ -z "${pw_home}" ] && [ -r /etc/passwd ]; then
+    pw_home="$(awk -F: -v uid="$(id -u)" '$3 == uid { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+fi
+rc_no_home_pwhome=0
+if [ -n "${pw_home}" ]; then
+    env -u HOME VOICEGO_TEST_TMP_ROOT="${pw_home}" "${CLEAN}" --dry-run >/dev/null 2>&1
+    rc_no_home_pwhome=$?
+fi
+set -e
+[ "${rc_no_home}" -eq 0 ] || fail "HOME unset safe cleanup exit ${rc_no_home}: ${out_no_home}"
+if echo "${out_no_home}" | grep -qi "unbound variable"; then
+    fail "HOME unset error: ${out_no_home}"
+fi
+[ "${rc_no_home_root}" -eq 2 ] || fail "HOME unset unsafe / exit ${rc_no_home_root}, want 2"
+[ "${rc_no_home_repo}" -eq 2 ] || fail "HOME unset unsafe repo root exit ${rc_no_home_repo}, want 2"
+[ "${rc_home}" -eq 2 ] || fail "unsafe HOME root exit ${rc_home}, want 2"
+if [ -n "${pw_home}" ]; then
+    [ "${rc_no_home_pwhome}" -eq 2 ] || fail "HOME unset passwd home (${pw_home}) exit ${rc_no_home_pwhome}, want 2"
+fi
+
+echo "PASS: clean_test_tmp defaults safe (age guard, shape filter, explicit legacy scan roots, HOME unset)"

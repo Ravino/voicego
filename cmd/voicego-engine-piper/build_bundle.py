@@ -96,6 +96,27 @@ def _valid_goroot(path: Path) -> bool:
     return (path / "src/runtime").is_dir() and (path / "pkg/tool").is_dir()
 
 
+def default_tmp_dir(repo_root: Path) -> Path:
+    """Return the early build-step scratch dir under the project tmp root.
+
+    Uses scripts/vg_tmp.py (which validates the safe path and respects
+    TEST_TMP_ROOT / TMPDIR overrides) when importable, falling back to an
+    explicit TMPDIR or ``<repo>/tmp/.py``.
+    """
+    try:
+        import vg_tmp  # type: ignore[import-not-found]
+    except ImportError:
+        override = os.environ.get("TMPDIR")
+        root = (
+            _absolute(override)
+            if override
+            else _absolute(repo_root) / "tmp" / ".py"
+        )
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return root
+    return vg_tmp.tmp_root()
+
+
 def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -316,7 +337,7 @@ def build(args: argparse.Namespace) -> Path:
     except native.BundleError as exc:
         raise BuildError(str(exc)) from exc
 
-    env = build_env(repo_root, go_path, Path(tempfile.gettempdir()))
+    env = build_env(repo_root, go_path, default_tmp_dir(repo_root))
     lib_source, module_dir = locate_sherpa_libs(repo_root, go_path, env, args.sherpa_lib_dir)
     onnx_license = locate_license(
         repo_root, module_dir, (ONNXRUNTIME_LICENSE,), args.onnxruntime_license, "onnxruntime"

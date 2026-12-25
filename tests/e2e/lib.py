@@ -27,7 +27,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 import traceback
@@ -211,6 +210,8 @@ def find_scratch_base() -> Path:
         val = os.environ.get(var, "").strip()
         if val:
             candidates.append(Path(val))
+    # Project-local default (same root as scripts/vg_tmp.py); no /tmp fallback.
+    candidates.append(REPO_ROOT / "tmp")
     xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg_rt:
         candidates.append(Path(xdg_rt) / "vgt")
@@ -230,12 +231,11 @@ def find_scratch_base() -> Path:
                 continue
             if is_safe_user_dir(cand):
                 return cand
-    # Last resort: a private directory directly under root-owned sticky /tmp.
-    tmp = Path(tempfile.mkdtemp(prefix="vgt-", dir="/tmp"))
-    os.chmod(tmp, 0o700)
-    if is_safe_user_dir(tmp):
-        return tmp
-    raise SystemExit("no safe user-owned scratch directory available")
+    raise SystemExit(
+        "no safe user-owned scratch directory available; "
+        "set TEST_TMP_ROOT to a short user-owned 0700 path "
+        "or fix permissions on <repo>/tmp"
+    )
 
 
 class RunDir:
