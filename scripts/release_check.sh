@@ -37,8 +37,12 @@
 #     available for a stage dir / RELEASE_CHECK_SOURCE=0) + packaged
 #     `voicego-plugin check` (defaults and hello.toml); packaged examples and
 #     core metadata must match the source snapshot;
-#   - UPX check (`upx -t` for voicegod, the voicego CLI, voicego-plugin and
-#     every engine executable when built with UPX=1);
+#   - UPX packing-state check derived from build-info variant= (fallback:
+#     upx= for legacy artifacts): variant=upx requires `upx -t` to pass on
+#     voicegod, the voicego CLI, voicego-plugin and every built engine;
+#     variant=default requires `upx -t` to fail on all of them. Variant suffix
+#     / package name must agree with build-info; missing `upx` is fatal unless
+#     UPX_CHECK=0; `UPX_CHECK=1` or unset enforces the variant state;
 #   - linkage invariant via scripts/verify_ldd.sh stage mode (UPX binaries are
 #     decompressed to a scratch copy for ldd; no hard libpipewire/TTS libs in
 #     voicegod, voicego CLI or voicego-plugin; the core engine links only its
@@ -58,12 +62,14 @@
 #
 # Usage:
 #   scripts/release_check.sh [artifact-or-stage ...]
-#   scripts/release_check.sh            # newest build/release/*.tar.gz
+#   scripts/release_check.sh            # newest default build/release tar.gz
 #   scripts/release_check.sh --help
 #
 # Artifacts: .tar.gz, .deb, stage directory, or voicego-*-src.tar.gz (explicit
 # source-snapshot verification). Release tarballs/.debs also look for the
-# sibling voicego-<version>-src.tar.gz next to the artifact.
+# sibling voicego-<version>-src.tar.gz next to the artifact. No-argument
+# autodetection picks a default (non-UPX) tarball only; pass explicit paths
+# (or multiple artifacts) to check the upx variant.
 #
 # Environment:
 #   ALLOW_MISSING_ENGINES  1 = accept artifacts built with
@@ -78,8 +84,11 @@
 #                          for AF_UNIX socket path limits)
 #   KEEP                   1 = keep the extracted prefix/logs for inspection
 #                          (on success and on failure)
-#   UPX_CHECK              1 force the UPX check even if build-info lacks a
-#                          flag; 0 skip it (offline/no-upx inspection)
+#   UPX_CHECK              1 or unset: enforce the packing state dictated by
+#                          build-info variant= (default=unpacked, upx=packed);
+#                          requires the upx tool on PATH. 0 = explicit local
+#                          offline escape: skip UPX packing checks. CI never
+#                          sets 0.
 #   RELEASE_CHECK_SOURCE   1 (default) require and verify the source snapshot
 #                          next to .tar.gz/.deb artifacts (and use its extracted
 #                          tree for the packaged example build); 0 skip the
@@ -127,10 +136,21 @@ mkdir -p "${RC_ROOT}"
 
 if [ "$#" -eq 0 ]; then
     shopt -s nullglob
-    cands=("${REPO}"/build/release/voicego-*-linux-*.tar.gz)
+    all_cands=("${REPO}"/build/release/voicego-*-linux-*.tar.gz)
     shopt -u nullglob
+    cands=()
+    for c in "${all_cands[@]}"; do
+        case "${c}" in
+            *-upx.tar.gz) ;;
+            *) cands+=("${c}") ;;
+        esac
+    done
     if [ "${#cands[@]}" -eq 0 ]; then
-        echo "FATAL: no artifact given and no build/release/voicego-*-linux-*.tar.gz found" >&2
+        if [ "${#all_cands[@]}" -gt 0 ]; then
+            echo "FATAL: no default tarball found (only -upx artifacts exist); pass artifacts explicitly" >&2
+        else
+            echo "FATAL: no artifact given and no build/release/voicego-*-linux-*.tar.gz found" >&2
+        fi
         exit 2
     fi
     artifact="${cands[0]}"
@@ -289,6 +309,14 @@ die() {
     exit 1
 }
 
+# deb_field_has_package FIELD PKG — true when a Debian relationship field
+# lists PKG as one of its comma-separated alternatives (version constraints
+# and architecture qualifiers ignored).
+deb_field_has_package() {
+    local field="$1" want="$2"
+    printf '%s\n' "${field}" | tr ',' '\n' | awk 'NF { print $1 }' | grep -qxF -- "${want}"
+}
+
 # check_checksums FILE — verify an existing <file>.sha256 sidecar and
 # SHA256SUMS entry, creating them when absent (shared by binary artifacts and
 # source snapshots; each path is checked once per invocation).
@@ -440,6 +468,7 @@ ensure_source_snapshot() {
         packaging/deb/DEBIAN/postinst \
         packaging/rootfs/usr/lib/systemd/user/voicegod.service \
         packaging/rootfs/usr/lib/systemd/user/voicegod.socket \
+        scripts/build_source_snapshot.sh \
         packaging/arch/PKGBUILD.in \
         packaging/arch/voicego.install \
         packaging/arch/build_arch_pkg.sh \
@@ -467,6 +496,7 @@ ensure_source_snapshot() {
     fi
     local exe
     for exe in scripts/release_check.sh scripts/build_release.sh \
+        scripts/build_source_snapshot.sh \
         scripts/verify_ldd.sh scripts/build_verify_ldd.sh \
         packaging/arch/build_arch_pkg.sh \
         packaging/build_packages.sh packaging/install.sh; do
@@ -482,12 +512,12 @@ ensure_source_snapshot() {
     local pkgbuild_in="${snap_root}/packaging/arch/PKGBUILD.in"
     local aur_pkgbuild="${snap_root}/packaging/arch/aur/voicego-bin/PKGBUILD"
     local ph
-    for ph in '@PKGVER@' '@PKGREL@' '@ARCH@' '@BACKUP@'; do
+    for ph in '@PKGNAME@' '@PKGDESC@' '@PKGVER@' '@PKGREL@' '@ARCH@' '@BACKUP@' '@PKGRELATIONS@'; do
         grep -qF "${ph}" "${pkgbuild_in}" || \
             die "source snapshot PKGBUILD.in missing placeholder ${ph}"
     done
-    grep -qx 'pkgname=voicego' "${pkgbuild_in}" || \
-        die "source snapshot PKGBUILD.in does not declare pkgname=voicego"
+    grep -qx 'pkgname=@PKGNAME@' "${pkgbuild_in}" || \
+        die "source snapshot PKGBUILD.in does not declare pkgname=@PKGNAME@"
     grep -qx 'pkgname=voicego-bin' "${aur_pkgbuild}" || \
         die "source snapshot AUR PKGBUILD does not declare pkgname=voicego-bin"
     grep -qx "provides=('voicego')" "${aur_pkgbuild}" || \
@@ -507,6 +537,7 @@ ensure_source_snapshot() {
         packaging/install.sh \
         scripts/release_check.sh \
         scripts/build_release.sh \
+        scripts/build_source_snapshot.sh \
         scripts/verify_ldd.sh \
         scripts/build_verify_ldd.sh; do
         bash -n "${snap_root}/${sh_file}" || \
@@ -742,6 +773,13 @@ check_one() {
     local artifact="$1"
     local artifact_base
     artifact_base="$(basename -- "${artifact}")"
+    local artifact_variant=""
+    case "${artifact_base}" in
+        voicego-*-linux-*-upx.tar.gz) artifact_variant="upx" ;;
+        voicego-*-linux-*.tar.gz) artifact_variant="default" ;;
+        voicego-upx_*.deb) artifact_variant="upx" ;;
+        voicego_*.deb) artifact_variant="default" ;;
+    esac
     if [ -f "${artifact}" ] && [[ "${artifact_base}" == *-src.tar.gz ]]; then
         echo "== release_check: ${artifact} =="
         work=""
@@ -771,30 +809,69 @@ check_one() {
             die "tar archive contains unsafe paths"
         fi
         local first rootname strip_args=()
+        local expected_top="${artifact_base%.tar.gz}"
         first="$(sed -n '1p' "${tar_list}")"
         rootname="${first%%/*}"
-        if [ "${rootname}" != "${first}" ] && grep -qxF "${rootname}/usr/bin/voicegod" "${tar_list}"; then
-            strip_args=(--strip-components=1)
+        if [ -z "${rootname}" ] || [ "${rootname}" = "${first}" ]; then
+            die "tarball must have one top-level directory '${expected_top}' (first entry: ${first})"
         fi
+        [ "${rootname}" = "${expected_top}" ] || \
+            die "tarball top-level directory '${rootname}' != expected '${expected_top}'"
+        if ! awk -v root="${rootname}" '
+            index($0, root "/") != 1 && $0 != root && $0 != root "/" { bad=1 }
+            END { exit bad ? 1 : 0 }' "${tar_list}"; then
+            die "tarball has entries outside top-level directory ${rootname}"
+        fi
+        strip_args=(--strip-components=1)
         tar -xzf "${artifact}" -C "${root}" ${strip_args[@]+"${strip_args[@]}"} || die "tar extract failed"
     elif [[ "${artifact}" == *.deb ]]; then
         kind="deb"
         command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb not found (needed to unpack .deb)"
         dpkg-deb -x "${artifact}" "${root}" || die "dpkg-deb -x failed"
-        local pkg ver arch
+        local pkg ver arch pkg_variant
         pkg="$(dpkg-deb -f "${artifact}" Package 2>/dev/null || true)"
         ver="$(dpkg-deb -f "${artifact}" Version 2>/dev/null || true)"
         arch="$(dpkg-deb -f "${artifact}" Architecture 2>/dev/null || true)"
-        [ "${pkg}" = "voicego" ] || die "deb Package=${pkg:-<empty>}, want voicego"
+        case "${pkg}" in
+            voicego) pkg_variant="default" ;;
+            voicego-upx) pkg_variant="upx" ;;
+            *) die "deb Package=${pkg:-<empty>}, want voicego or voicego-upx" ;;
+        esac
+        if [ -n "${artifact_variant}" ] && [ "${artifact_variant}" != "${pkg_variant}" ]; then
+            die "deb filename indicates variant=${artifact_variant} but Package=${pkg} indicates variant=${pkg_variant}"
+        fi
+        artifact_variant="${pkg_variant}"
         [ -n "${ver}" ] || die "deb Version is empty"
         [ -n "${arch}" ] || die "deb Architecture is empty"
-        local c_maint c_desc c_dep ctrl_dir
+        local c_maint c_desc c_dep ctrl_dir c_provides c_conflicts c_replaces
         c_maint="$(dpkg-deb -f "${artifact}" Maintainer 2>/dev/null || true)"
         c_desc="$(dpkg-deb -f "${artifact}" Description 2>/dev/null || true)"
         c_dep="$(dpkg-deb -f "${artifact}" Depends 2>/dev/null || true)"
+        c_provides="$(dpkg-deb -f "${artifact}" Provides 2>/dev/null || true)"
+        c_conflicts="$(dpkg-deb -f "${artifact}" Conflicts 2>/dev/null || true)"
+        c_replaces="$(dpkg-deb -f "${artifact}" Replaces 2>/dev/null || true)"
         [ -n "${c_maint}" ] || die "deb Maintainer is empty"
         [ -n "${c_desc}" ] || die "deb Description is empty"
         [ -n "${c_dep}" ] || die "deb Depends is empty"
+        if [ "${pkg_variant}" = "upx" ]; then
+            deb_field_has_package "${c_provides}" voicego || \
+                die "voicego-upx .deb must Provides: voicego (got '${c_provides:-<empty>}')"
+            deb_field_has_package "${c_conflicts}" voicego || \
+                die "voicego-upx .deb must Conflicts: voicego (got '${c_conflicts:-<empty>}')"
+            deb_field_has_package "${c_replaces}" voicego || \
+                die "voicego-upx .deb must Replaces: voicego (got '${c_replaces:-<empty>}')"
+            case "${c_desc}" in
+                "SSIP-compatible speech server (UPX-packed variant)"*) ;;
+                *) die "voicego-upx .deb Description must start with 'SSIP-compatible speech server (UPX-packed variant)' (got '${c_desc%%$'\n'*}')" ;;
+            esac
+        else
+            deb_field_has_package "${c_conflicts}" voicego-upx || \
+                die "voicego .deb must Conflicts: voicego-upx (got '${c_conflicts:-<empty>}')"
+            case "${c_desc}" in
+                "SSIP-compatible speech server"*) ;;
+                *) die "voicego .deb Description must start with 'SSIP-compatible speech server' (got '${c_desc%%$'\n'*}')" ;;
+            esac
+        fi
         ctrl_dir="${work}/deb-control"
         dpkg-deb -e "${artifact}" "${ctrl_dir}" || die "dpkg-deb -e failed"
         [ -f "${ctrl_dir}/conffiles" ] || die "deb missing DEBIAN/conffiles"
@@ -808,7 +885,7 @@ check_one() {
             [ -n "${cf}" ] || continue
             [ -f "${root}${cf}" ] || die "deb conffile listed but missing from payload: ${cf}"
         done <<< "${conf_list}"
-        echo "ok:   deb control: Package=${pkg} Version=${ver} Architecture=${arch} (Depends, conffiles=${conf_list//$'\n'/ })"
+        echo "ok:   deb control: Package=${pkg} Version=${ver} Architecture=${arch} variant=${pkg_variant} (Depends, relationships, conffiles=${conf_list//$'\n'/ })"
     else
         die "unsupported artifact type (expected .tar.gz, .deb or stage dir): ${artifact}"
     fi
@@ -827,18 +904,47 @@ check_one() {
     # --- build-info / versions ----------------------------------------------
     local info_file="${root}/usr/share/voicego/build-info.txt"
     [ -f "${info_file}" ] || die "missing usr/share/voicego/build-info.txt"
-    local info_version="" info_upx="" info_built="" info_skipped="" info_src_dirty="" info_voicego=""
+    local info_version="" info_upx="" info_variant="" info_built="" info_skipped="" info_src_dirty="" info_voicego=""
     while IFS='=' read -r k v; do
         case "${k}" in
             version) info_version="${v}" ;;
             upx) info_upx="${v}" ;;
+            variant) info_variant="${v}" ;;
             engines_built) info_built="${v}" ;;
             engines_skipped) info_skipped="${v}" ;;
             source_snapshot_dirty) info_src_dirty="${v}" ;;
             voicego) info_voicego="${v}" ;;
         esac
     done < "${info_file}"
-    echo "ok:   build-info: version=${info_version:-<empty>} upx=${info_upx:-<empty>} built=${info_built:-<empty>} skipped=${info_skipped:-<none>} voicego=${info_voicego:-<empty>}"
+    local info_variant_explicit=0
+    if [ -n "${info_variant}" ]; then info_variant_explicit=1; fi
+    case "${info_variant}" in
+        ""|default|upx) ;;
+        *) die "build-info has unknown variant=${info_variant} (want default or upx)" ;;
+    esac
+    case "${info_upx}" in
+        "") ;;
+        0|1) ;;
+        *) die "build-info has invalid upx=${info_upx} (want 0 or 1)" ;;
+    esac
+    if [ -z "${info_variant}" ]; then
+        if [ "${info_upx}" = "1" ]; then info_variant="upx"; else info_variant="default"; fi
+        echo "note: build-info has no variant=; derived variant=${info_variant} from upx=${info_upx:-<empty>} (legacy artifact)"
+    fi
+    if [ "${info_variant}" = "upx" ] && [ -n "${info_upx}" ] && [ "${info_upx}" != "1" ]; then
+        die "build-info variant=upx contradicts upx=${info_upx}"
+    fi
+    if [ "${info_variant}" = "default" ] && [ -n "${info_upx}" ] && [ "${info_upx}" != "0" ]; then
+        die "build-info variant=default contradicts upx=${info_upx}"
+    fi
+    if [ -n "${artifact_variant}" ] && [ "${artifact_variant}" != "${info_variant}" ]; then
+        if [ "${info_variant_explicit}" -eq 0 ] && [ "${artifact_variant}" = "default" ] && [ "${info_variant}" = "upx" ]; then
+            echo "note: legacy UPX-packed artifact with pre-variant filename; accepting build-info upx=1"
+        else
+            die "artifact name/package indicates variant=${artifact_variant} but build-info says variant=${info_variant}"
+        fi
+    fi
+    echo "ok:   build-info: version=${info_version:-<empty>} variant=${info_variant} upx=${info_upx:-<empty>} built=${info_built:-<empty>} skipped=${info_skipped:-<none>} voicego=${info_voicego:-<empty>}"
     [ "${info_voicego}" = "1" ] || \
         die "build-info does not record voicego=1 (staged artifact predates the voicego control CLI)"
     if [ "${info_src_dirty:-0}" = "1" ]; then
@@ -1171,32 +1277,36 @@ PY
         echo "SKIP: install.sh smoke (not a tarball artifact)"
     fi
 
-    # --- UPX check -----------------------------------------------------------
-    local upx_expected="${info_upx:-}"
-    local upx_forced=0
-    if [ -n "${UPX_CHECK:-}" ]; then upx_expected="${UPX_CHECK}"; upx_forced=1; fi
-    if [ -z "${upx_expected}" ]; then
-        if command -v upx >/dev/null 2>&1 && env -u UPX upx -t "${voicegod}" >/dev/null 2>&1; then
-            upx_expected=1
-        else
-            upx_expected=0
-        fi
-    fi
-    if [ "${upx_expected}" = "1" ]; then
-        command -v upx >/dev/null 2>&1 || die "UPX check requested but upx command not found"
-        for e in "${present[@]}"; do
-            env -u UPX upx -t "${root}/usr/libexec/voicego/voicego-engine-${e}" >/dev/null 2>&1 || \
-                die "engine ${e} is not UPX-packed (upx -t failed)"
-        done
-        env -u UPX upx -t "${voicegod}" >/dev/null 2>&1 || die "voicegod is not UPX-packed (upx -t failed)"
-        env -u UPX upx -t "${voicego_cli}" >/dev/null 2>&1 || die "voicego CLI is not UPX-packed (upx -t failed)"
-        env -u UPX upx -t "${voicego_plugin}" >/dev/null 2>&1 || die "voicego-plugin is not UPX-packed (upx -t failed)"
-        echo "ok:   UPX packed: voicegod + voicego CLI + voicego-plugin + ${#present[@]} engine binaries pass upx -t"
+    # --- UPX packing-state check ---------------------------------------------
+    local pack_expected="${info_variant}"
+    local pack_check="${UPX_CHECK:-1}"
+    local pack_bins=("${voicegod}" "${voicego_cli}" "${voicego_plugin}")
+    for e in "${present[@]}"; do
+        pack_bins+=("${root}/usr/libexec/voicego/voicego-engine-${e}")
+    done
+    if [ "${pack_check}" = "0" ]; then
+        echo "SKIP: UPX packing check (UPX_CHECK=0 explicit offline escape; variant=${pack_expected} expects $([ "${pack_expected}" = "upx" ] && echo packed || echo unpacked))"
     else
-        if [ "${upx_forced}" = "1" ] && [ "${info_upx:-}" = "1" ]; then
-            echo "SKIP: UPX check (UPX_CHECK=0 forced off; artifact says upx=1)"
+        command -v upx >/dev/null 2>&1 || \
+            die "UPX verification required for variant=${pack_expected} but upx command not found (install upx or set UPX_CHECK=0 for offline inspection)"
+        local pb packed
+        for pb in "${pack_bins[@]}"; do
+            if env -u UPX upx -t "${pb}" >/dev/null 2>&1; then
+                packed=1
+            else
+                packed=0
+            fi
+            if [ "${pack_expected}" = "upx" ] && [ "${packed}" -ne 1 ]; then
+                die "$(basename "${pb}") is not UPX-packed (upx -t failed) but build-info variant=upx"
+            fi
+            if [ "${pack_expected}" = "default" ] && [ "${packed}" -ne 0 ]; then
+                die "$(basename "${pb}") is UPX-packed (upx -t succeeded) but build-info variant=default"
+            fi
+        done
+        if [ "${pack_expected}" = "upx" ]; then
+            echo "ok:   UPX packed: variant=upx, ${#pack_bins[@]} binaries pass upx -t"
         else
-            echo "SKIP: UPX check (artifact built with UPX=0)"
+            echo "ok:   UPX unpacked: variant=default, ${#pack_bins[@]} binaries fail upx -t (not packed)"
         fi
     fi
 

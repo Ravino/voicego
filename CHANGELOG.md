@@ -1,5 +1,26 @@
 # voicego — Changelog
 
+## v2.8.4 — 2026-12-25
+
+- **Unpacked default release, optional minimal UPX variant.** Default release
+  artifacts are no longer UPX-packed and keep their existing artifact and
+  package names; an additional minimal-size UPX variant ships alongside as
+  `voicego-<ver>-linux-<arch>-upx.tar.gz` and package `voicego-upx`
+  (`Provides`/`Conflicts: voicego`). Both variants share the source snapshot,
+  SBOM, `SHA256SUMS` and sidecars, and `build-info.txt` records `variant=`
+  and `upx=`. The default build never invokes UPX; `scripts/release_check.sh`
+  enforces the packed or unpacked state per variant (local escape
+  `UPX_CHECK=0`), and the Makefile rejects conflicting `RELEASE_VARIANT` /
+  `RELEASE_UPX` values. Unpacked binaries start immediately instead of paying
+  ~0.6 s of UPX decompression per CLI invocation, noticeable in shell
+  completion; UPX remains for space-constrained installs. `docs/INSTALL.md`,
+  `docs/DEPLOYMENT.md`, `README.md` and the packaging/scripts READMEs describe
+  the variants.
+- **Single catalog index fetch during `voicego plugin install`.** The catalog
+  index is fetched once per install and reused for recommended-asset
+  planning, install, dry-run and `--file` paths, removing a duplicate
+  download; offline and 404 fallback behavior is unchanged.
+
 ## v2.8.3 — 2026-12-24
 
 - **New `voicego say` command.** `voicego say [options] [--] [text...]` speaks

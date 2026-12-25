@@ -18,15 +18,34 @@ and the repository `README.md`. Packaging assets live under `packaging/` and
 
 ## 1. What you get
 
-Release artifacts (one per architecture, e.g. `amd64`):
+Release artifacts (one per architecture, e.g. `amd64`) come in two variants:
+the **default** variant has unpacked binaries (recommended: fast CLI and
+engine startup), and the **UPX** variant packs every executable with
+`upx --best --lzma` (~29% of the size) for disk- or bandwidth-constrained
+installs. Installed paths and payload are identical; only binary packing and
+the package/tarball names differ.
 
-| Artifact | Contents |
-|---|---|
-| `voicego_<version>_<arch>.deb` | FHS package: `/usr/bin/voicegod`, `/usr/bin/voicego` (control/plugin CLI) and `/usr/bin/voicego-plugin`, the core engine plugin (`espeak-ng`) in `/usr/libexec/voicego` with metadata in `/usr/share/voicego/engines`, configs in `/etc/voicego`, systemd user units in `/usr/lib/systemd/user`, docs, plugin contract docs/examples (including `examples/engines.d/`) and Orca add-on in `/usr/share/doc/voicego` |
-| `voicego-<version>-linux-<arch>.tar.gz` | Same payload tree (`usr/`, `etc/`) plus `install.sh`, `INSTALL.md`, `LICENSE` |
-| `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | Arch Linux binary package built from the same release stage (see §2 Arch Linux); also a `.sha256` sidecar |
-| `voicego-<artifact_version>-src.tar.gz` | Deterministic tracked source snapshot (for building external engine plugins offline against the local `voicego` module; it contains no vendored modules, so offline builds need a warm Go module cache) |
-| `SHA256SUMS` | Checksums for the artifacts |
+| Artifact | Default (unpacked) | UPX variant |
+|---|---|---|
+| Debian/Ubuntu package | `voicego_<version>_<arch>.deb` | `voicego-upx_<version>_<arch>.deb` |
+| Tarball | `voicego-<version>-linux-<arch>.tar.gz` (top dir `voicego-<version>-linux-<arch>/`) | `voicego-<version>-linux-<arch>-upx.tar.gz` (top dir `voicego-<version>-linux-<arch>-upx/`) |
+| Arch Linux package | `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` |
+| Source snapshot | `voicego-<artifact_version>-src.tar.gz` — shared by both variants | same file |
+| SBOM / checksums | one shared CycloneDX SBOM, one combined `SHA256SUMS` and per-asset `.sha256` sidecars | included in the same files |
+
+The `.deb` payload is the FHS package: `/usr/bin/voicegod`, `/usr/bin/voicego`
+(control/plugin CLI) and `/usr/bin/voicego-plugin`, the core engine plugin
+(`espeak-ng`) in `/usr/libexec/voicego` with metadata in
+`/usr/share/voicego/engines`, configs in `/etc/voicego`, systemd user units in
+`/usr/lib/systemd/user`, docs, plugin contract docs/examples (including
+`examples/engines.d/`) and Orca add-on in `/usr/share/doc/voicego`. The
+tarball carries the same payload tree (`usr/`, `etc/`) plus `install.sh`,
+`INSTALL.md`, `LICENSE`. The Arch package is built from the same release stage
+(see §2 Arch Linux); each Arch package also has a `.sha256` sidecar. The
+source snapshot is a deterministic tracked tree for building external engine
+plugins offline against the local `voicego` module; it contains no vendored
+modules, so offline builds need a warm Go module cache. `build-info.txt`
+records `variant=default` or `variant=upx`.
 
 Installed system layout (`.deb`, or tarball `--system`):
 
@@ -109,17 +128,43 @@ is `$XDG_RUNTIME_DIR/voicego/voicego.sock` (dir mode 0700, socket 0600).
 To remove: `sudo apt remove voicego` (keeps `/etc/voicego` edits as conffiles;
 `sudo apt purge voicego` removes them).
 
+**Variants (default vs UPX).** The default `voicego` package conflicts with
+`voicego-upx`; the UPX package is `voicego-upx_<version>_<arch>.deb` with
+`Package: voicego-upx`, `Provides: voicego` (so dependents work with either
+variant) and `Conflicts: voicego`. Only one variant can be installed at a
+time. To switch, back up `/etc/voicego` first, remove the installed package
+(`sudo apt remove voicego` or `sudo apt remove voicego-upx`), then install the
+other variant with `sudo apt install ./<other deb>`. Depending on how you
+answer dpkg's conffile prompt, edited files are kept as `.dpkg-old` or
+restored from the package; compare them against your backup afterwards.
+Verify the variant with `upx -t <binary>`: it must pass on every executable of
+`voicego-upx` and must report "not packed" on every executable of `voicego`.
+
 ### Arch Linux (`voicego` package / AUR `voicego-bin`)
 
-The release attaches `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
-(`pkgver` has hyphens replaced by dots, e.g. `2.0.5-local.1` →
-`2.0.5.local.1`) plus a `.sha256` sidecar and the merged `SHA256SUMS`. Install
-it with:
+The release attaches the default `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
+and the UPX `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (`pkgver` has
+hyphens replaced by dots, e.g. `2.0.5-local.1` → `2.0.5.local.1`), each with a
+`.sha256` sidecar and in the merged `SHA256SUMS`. The default variant is
+recommended; pick `voicego-upx` only when disk/bandwidth is constrained.
+Install the default with:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 sudo pacman -U voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
 ```
+
+The UPX package is named `voicego-upx` (`provides=('voicego')`,
+`conflicts=('voicego')`, while the default package `conflicts=('voicego-upx')`)
+and can be installed the same way from
+`voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`. Only one variant may be
+installed; back up `/etc/voicego`, `sudo pacman -R voicego` (or
+`voicego-upx`), then `sudo pacman -U` the other package. Pacman keeps
+modified configs as `.pacsave` when you remove the old package; restore or
+compare with your backup. Verify packing with `upx -t <binary>` (`upx -t`
+passes on all executables of `voicego-upx`, and fails as "not packed" on the
+default variant). The AUR `voicego-bin` template tracks the default (unpacked)
+variant only.
 
 Hard dependencies are `glibc`, `alsa-lib`, `libsamplerate`, `libjack.so=0-64`
 (`jack2` or `pipewire-jack`), `libgcc` and `libstdc++`. Optional packages
@@ -150,12 +195,22 @@ recorded in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
 
 ## 3. Install from the tarball
 
+For the default (unpacked) variant:
+
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf voicego-<version>-linux-<arch>.tar.gz
 cd voicego-<version>-linux-<arch>
 ./install.sh                 # per-user into ~/.local, no root
 ```
+
+For the UPX variant use `voicego-<version>-linux-<arch>-upx.tar.gz` and its
+top-level directory `voicego-<version>-linux-<arch>-upx/`; `install.sh` and
+the installed paths are identical. Both tarball variants can be installed over
+each other in place (same target paths, no package conflicts); to switch, back
+up your configs, run `./install.sh` from the other tarball, and verify with
+`upx -t <binary>` (`voicegod`, `voicego`, `voicego-plugin` and the core engine
+plugin under `bin/` and `libexec/voicego/`).
 
 Per-user defaults (override with `--prefix`, `--config-dir`, `--systemd-dir`):
 
@@ -1069,37 +1124,75 @@ tree) and `docs/DEPLOYMENT.md` §2.3. It is off by default.
 
 ## 9. Binary size and UPX
 
-Official release artifacts are built by `scripts/build_release.sh` with
-`-trimpath -ldflags "-s -w"` and, by default (`UPX=1`), pack every staged
-executable (`voicegod`, `voicego`, `voicego-plugin` and the core
-`voicego-engine-espeak-ng` plugin) with `upx --best --lzma` to shrink the
-download. Core release
-artifacts contain no bundled shared libraries; the optional piper plugin's
-`.so` files are installed separately by its installer and are **not**
-UPX-packed.
+Every release ships two variants built by `scripts/build_release.sh` with
+`-trimpath -ldflags "-s -w"`:
 
-- UPX decompression happens at every spawn. Core engine processes are spawned
-  by the supervisor (eager engines at boot), so packed binaries trade disk
-  size for slightly slower startup and extra RAM at exec time. If you set a
-  core engine to lazy or install an optional plugin, first use may take
-  longer. The unit's `TimeoutStartSec=120s` covers normal eager startup. If
-  startup latency matters, build with `UPX=0 scripts/build_release.sh` or
-  unpack the binaries on your system (`upx -d -o <out> <binary>`, then install
-  the unpacked file).
+- **Default (recommended):** executables are **not** UPX-packed. Local builds
+  default to `UPX=0` (and `RELEASE_UPX ?= 0` in the Makefile). `make release`
+  rejects invalid or conflicting explicit `RELEASE_VARIANT`/`RELEASE_UPX`
+  values (e.g. `RELEASE_VARIANT=default RELEASE_UPX=1`) at Makefile parse time,
+  even under `make -n`. `voicego` CLI
+  startup stays near ~0.013 s CPU, which matters for shell completion and
+  `voicego say` latency; the daemon and engine processes also start without
+  decompression.
+- **UPX variant (`-upx` / `voicego-upx`):** every staged executable
+  (`voicegod`, `voicego`, `voicego-plugin` and the core
+  `voicego-engine-espeak-ng` plugin) is packed with `upx --best --lzma`,
+  shrinking these Go binaries to ~29% of their size. Build it locally with
+  `UPX=1 scripts/build_release.sh` (or `VARIANT=upx UPX=1`); `VARIANT` and
+  `UPX` must agree (`default`/`0` or `upx`/`1`). Core release artifacts contain
+  no bundled shared libraries; the optional piper plugin's `.so` files are
+  installed separately by its installer and are **never** UPX-packed.
+
+Both variants share one `voicego-<artifact_version>-src.tar.gz` source
+snapshot, one CycloneDX SBOM, one combined `SHA256SUMS` and per-asset
+`.sha256` sidecars. `build-info.txt` records `variant=default|upx` (and
+`upx=0|1`). Installed paths are identical, so `install.sh` works with either
+tarball.
+
+- **Verification:** on the UPX variant `upx -t <binary>` must pass for
+  `voicegod`, `voicego`, `voicego-plugin` and every built engine; on the
+  default variant `upx -t` must fail because the binaries are unpacked. Release
+  verification (`scripts/release_check.sh`) checks both directions and treats
+  a missing `upx` as an error; `UPX_CHECK=0` is an explicit local offline
+  escape only and is never used in CI. Identify the installed variant from the
+  filename or `/usr/share/voicego/build-info.txt` (binary `version` output is
+  identical).
+- **Startup trade-off:** UPX decompression happens at every spawn. Core engine
+  processes are spawned by the supervisor (eager engines at boot), so packed
+  binaries trade disk size for slower startup and extra RAM at exec time; each
+  `voicego` CLI invocation costs ~0.57 s CPU packed versus ~0.013 s unpacked.
+  For desktop/accessibility installs choose the default variant; choose the
+  UPX variant only for size- or bandwidth-constrained images. The unit's
+  `TimeoutStartSec=120s` covers normal eager startup. You can also unpack a
+  packed binary with `upx -d -o <out> <binary>` and install the unpacked file.
+- **Switching variants:** `.deb` and Arch packages use different package names
+  with mutual `Conflicts`/`Provides` (`voicego` vs `voicego-upx`), so switching
+  requires removing the installed variant first and installing the other.
+  Back up `/etc/voicego` first: dpkg may keep edited conffiles as `.dpkg-old`
+  (or restore them from the package), and pacman keeps them as `.pacsave` on
+  removal. Tarball installs overwrite the same paths in place with no package
+  conflict.
 - Never UPX-pack the `.so` libraries or system libraries: unpacked `.so`
   files are required by the dynamic loader. Compress only executables.
 - `ldd` does not work on UPX-packed executables (UPX strips the outer ELF
   dynamic section). The release verification script unpacks a scratch copy
-  for the linkage invariant; keep unpacked copies for debugging and report
-  any failure that appears only with packed binaries.
+  for the linkage invariant; `verify_ldd.sh` and `release_check.sh` handle both
+  variants.
 - **UPX version:** release CI uses pinned UPX 4.2.4 (downloaded from the
   official release and verified by SHA-256), the same version used for local
-  builds and the tested artifacts. Distro `upx-ucl` 3.96 (e.g. Ubuntu 22.04)
+  builds and the tested artifacts; pinned UPX is installed only for the UPX
+  build leg and the verification step. The default build leg neither installs
+  nor invokes UPX, and the strict unpacked check (`upx -t` must fail) runs
+  during verification in `scripts/release_check.sh`; Arch packaging smoke
+  installs the distro `upx` inside its container. Distro `upx-ucl` 3.96 (e.g. Ubuntu 22.04)
   may also work — packing with 3.96 was verified on amd64 to produce working
   binaries of the same ~29% size (`upx --best --lzma`, `upx -t`, and running
   `voicegod -version` all succeed, and 4.2.4 can unpack them) — but 3.96 is
   not the release build tool. Other packer versions may vary; arm64 UPX
   behavior is not yet verified.
+- **AUR:** `voicego-bin` tracks the default (unpacked) tarball; there is no
+  separate UPX AUR package.
 
 ---
 

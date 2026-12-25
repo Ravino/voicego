@@ -1,10 +1,10 @@
 #!/bin/bash
-# build_release.sh — build the voicego release stage, UPX-pack binaries, and
-# produce the release tarball/.deb (via packaging/build_packages.sh when
-# present, otherwise a built-in fallback).
+# build_release.sh — build one voicego release variant (default or upx) stage,
+# optionally UPX-pack binaries, and produce the release tarball/.deb (via
+# packaging/build_packages.sh when present, otherwise a built-in fallback).
 #
 # Stage contract:
-#   <repo>/build/release/voicego-<artifact-version>-linux-<arch>/
+#   <repo>/build/release/voicego-<artifact-version>-linux-<arch>[-upx]/
 #     usr/bin/voicegod
 #     usr/bin/voicego                 (control/plugin CLI, static pure Go)
 #     usr/bin/voicego-plugin
@@ -16,9 +16,13 @@
 #   plus (when packaging/build_packages.sh exists) its overlays:
 #     etc/voicego/..., usr/lib/systemd/user/..., usr/share/doc/voicego/...
 #   Artifacts land in <repo>/build/release/:
-#     voicego-<artifact-version>-linux-<arch>.tar.gz
-#     voicego_<deb-version>_<arch>.deb
-#     voicego-<artifact-version>-src.tar.gz   (tracked git source snapshot)
+#     default: voicego-<artifact-version>-linux-<arch>.tar.gz
+#              voicego_<deb-version>_<arch>.deb
+#     upx:     voicego-<artifact-version>-linux-<arch>-upx.tar.gz
+#              voicego-upx_<deb-version>_<arch>.deb
+#     voicego-<artifact-version>-src.tar.gz   (tracked git source snapshot;
+#                                              shared by both variants, skipped
+#                                              with SKIP_SOURCE_SNAPSHOT=1)
 #     SHA256SUMS
 #
 # Builds:
@@ -44,10 +48,13 @@
 #     builds need a warm Go module cache.
 #
 # Flags: -trimpath, -ldflags "-s -w -X voicego/internal/server.versionOverride=<VERSION>".
-# UPX (default on) packs every staged executable with `upx --best --lzma` and
-# verifies with `upx -t`. Linkage is verified on the pre-UPX stage (UPX removes
-# the outer ELF dynamic section, so ldd must inspect a decompressed copy —
-# scripts/verify_ldd.sh and scripts/release_check.sh handle that).
+# UPX (default off) packs every staged executable with `upx --best --lzma` and
+# verifies with `upx -t`; default variant binaries stay unpacked and the build
+# does not invoke upx (the strict unpacked check runs in
+# scripts/release_check.sh). Linkage is verified on the pre-UPX
+# stage (UPX removes the outer ELF dynamic section, so ldd must inspect a
+# decompressed copy — scripts/verify_ldd.sh and scripts/release_check.sh handle
+# that).
 #
 # Environment:
 #   VERSION / RELEASE_VERSION  release version; default:
@@ -58,7 +65,12 @@
 #   ARCH                       amd64 (default) or arm64; native cgo build only
 #   GOAMD64                    amd64 micro-architecture level, default v1 for
 #                              broad Linux compatibility (v3 optional)
-#   UPX                        1 (default) pack with upx --best --lzma; 0 off
+#   VARIANT                    default (default) or upx; upx adds the -upx
+#                              artifact suffix and requires UPX=1. Derived
+#                              from UPX when unset; when both are set they
+#                              must agree (default/0, upx/1).
+#   UPX                        0 (default) unpacked binaries; 1 pack with
+#                              upx --best --lzma (requires VARIANT=upx)
 #   PGO                        auto (default: use cmd/voicegod/default.pgo or
 #                              PGO_PROFILE if present, else off), 1 (generate a
 #                              fresh profile with scripts/gen_pgo.sh), 0/off.
@@ -92,6 +104,10 @@
 #   RELEASE_ROOT               output/stage parent (default build/release)
 #   GO                         go command (default go)
 #   SKIP_PACKAGING             1 = build stage only (no tarball/.deb)
+#   SKIP_SOURCE_SNAPSHOT       1 = do not write the shared source snapshot
+#                              (used by parallel variant builds; the release
+#                              meta job builds it once via
+#                              scripts/build_source_snapshot.sh)
 #
 # Exit codes: 0 success, 1 build/packaging failure, 2 usage/tool error,
 # 3 prerequisite-limited (an engine prerequisite is missing and
@@ -188,7 +204,30 @@ if [ "${ARCH}" = "amd64" ]; then
     export GOAMD64="${GOAMD64_VALUE}"
 fi
 
-UPX="${UPX:-1}"
+VARIANT="${VARIANT:-}"
+UPX="${UPX:-}"
+case "${VARIANT}" in ""|default|upx) ;; *) echo "FATAL: VARIANT must be default or upx, got ${VARIANT}" >&2; exit 2 ;; esac
+case "${UPX}" in ""|0|1) ;; *) echo "FATAL: UPX must be 0 or 1" >&2; exit 2 ;; esac
+if [ -z "${VARIANT}" ]; then
+    if [ "${UPX}" = "1" ]; then VARIANT="upx"; else VARIANT="default"; fi
+fi
+if [ -z "${UPX}" ]; then
+    if [ "${VARIANT}" = "upx" ]; then UPX=1; else UPX=0; fi
+fi
+if [ "${VARIANT}" = "upx" ] && [ "${UPX}" != "1" ]; then
+    echo "FATAL: VARIANT=upx requires UPX=1 (got UPX=${UPX})" >&2
+    exit 2
+fi
+if [ "${VARIANT}" = "default" ] && [ "${UPX}" != "0" ]; then
+    echo "FATAL: VARIANT=default requires UPX=0 (got UPX=${UPX})" >&2
+    exit 2
+fi
+VARIANT_SUFFIX=""
+PKG_NAME="voicego"
+if [ "${VARIANT}" = "upx" ]; then
+    VARIANT_SUFFIX="-upx"
+    PKG_NAME="voicego-upx"
+fi
 ALLOW_MISSING_ENGINES="${ALLOW_MISSING_ENGINES:-0}"
 case "${ALLOW_MISSING_ENGINES}" in 0|1) ;; *) echo "FATAL: ALLOW_MISSING_ENGINES must be 0 or 1" >&2; exit 2 ;; esac
 ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-}"
@@ -197,8 +236,10 @@ if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ] && [ -z "${ALLOW_DIRTY_SOURCE}" ]; then
     ALLOW_DIRTY_SOURCE=1
 fi
 ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-0}"
-case "${UPX}" in 0|1) ;; *) echo "FATAL: UPX must be 0 or 1" >&2; exit 2 ;; esac
 SKIP_PACKAGING="${SKIP_PACKAGING:-0}"
+case "${SKIP_PACKAGING}" in 0|1) ;; *) echo "FATAL: SKIP_PACKAGING must be 0 or 1" >&2; exit 2 ;; esac
+SKIP_SOURCE_SNAPSHOT="${SKIP_SOURCE_SNAPSHOT:-0}"
+case "${SKIP_SOURCE_SNAPSHOT}" in 0|1) ;; *) echo "FATAL: SKIP_SOURCE_SNAPSHOT must be 0 or 1" >&2; exit 2 ;; esac
 
 # Source snapshot provenance: a release build must come from a clean tree so
 # the HEAD-only snapshot matches the staged binaries/docs. A dirty local
@@ -227,11 +268,12 @@ case "${RELEASE_ROOT}" in
 esac
 mkdir -p "${RELEASE_ROOT}"
 RELEASE_ROOT="$(cd "${RELEASE_ROOT}" && pwd)"
-STAGE_DIR="${RELEASE_ROOT}/voicego-${ARTIFACT_VERSION}-linux-${ARCH}"
+STAGE_DIR="${RELEASE_ROOT}/voicego-${ARTIFACT_VERSION}-linux-${ARCH}${VARIANT_SUFFIX}"
 export CGO_ENABLED=1
 
 echo "== voicego release build =="
 echo "version:   ${VERSION} (artifacts: ${ARTIFACT_VERSION})"
+echo "variant:   ${VARIANT}"
 echo "arch:      ${ARCH}${GOAMD64_VALUE:+ GOAMD64=${GOAMD64_VALUE}}"
 echo "stage:     ${STAGE_DIR}"
 echo "upx:       ${UPX}"
@@ -465,6 +507,7 @@ install -D -m 0644 "${REPO}/packaging/metadata/espeak-ng/plugin.json" \
     echo "arch=${ARCH}"
     echo "goamd64=${GOAMD64_VALUE}"
     echo "pgo=${pgo_state}"
+    echo "variant=${VARIANT}"
     echo "upx=${UPX}"
     echo "voicegod_tags=${VOICEGOD_TAGS}"
     echo "voicego=1"
@@ -497,61 +540,14 @@ rm -f "${skip_manifest}"
 trap - EXIT
 
 # --- source snapshot tarball ------------------------------------------------
-# External plugin developers need the local `voicego` module source (module
-# path `voicego` is not on a Go proxy): voicego-plugin init / go.mod replace
-# directives can point at this snapshot. On a clean tree this is a
-# deterministic `git archive HEAD` (tracked files only). On a dirty local
-# dry-run it snapshots the working tree (tracked + untracked non-ignored
-# files) so it matches the staged binaries/docs; build-info records
-# source_snapshot_dirty=1. Release builds reject dirty trees above.
-src_name="voicego-${ARTIFACT_VERSION}-src.tar.gz"
-src_path="${RELEASE_ROOT}/${src_name}"
-if [ -n "${SOURCE_COMMIT}" ]; then
-    src_tmp="${src_path}.tmp.$$"
-    src_ok=0
-    if [ "${SOURCE_SNAPSHOT_DIRTY}" -eq 1 ]; then
-        src_epoch="$(git -C "${REPO}" show -s --format=%ct HEAD 2>/dev/null || date +%s)"
-        src_list="${RELEASE_ROOT}/.src-files.$$"
-        git -C "${REPO}" ls-files -z --cached --others --exclude-standard | \
-            while IFS= read -r -d '' rel; do
-                if [ -e "${REPO}/${rel}" ] || [ -L "${REPO}/${rel}" ]; then
-                    printf '%s\0' "${rel}"
-                fi
-            done > "${src_list}"
-        if tar -C "${REPO}" --null --no-recursion --sort=name \
-                --mtime="@${src_epoch}" --owner=0 --group=0 --numeric-owner \
-                --transform="s,^,voicego-${VERSION}/," \
-                --files-from="${src_list}" -cf - | gzip -n -9 > "${src_tmp}"; then
-            src_ok=1
-        fi
-        rm -f "${src_list}"
-    else
-        if git -C "${REPO}" archive --format=tar --prefix="voicego-${VERSION}/" HEAD | gzip -n -9 > "${src_tmp}"; then
-            src_ok=1
-        fi
-    fi
-    if [ "${src_ok}" -eq 1 ] && [ -s "${src_tmp}" ]; then
-        mv -f "${src_tmp}" "${src_path}"
-        (cd "${RELEASE_ROOT}" && sha256sum "${src_name}" > "${src_name}.sha256")
-        sums_tmp="${RELEASE_ROOT}/.SHA256SUMS.tmp.$$"
-        if [ -f "${RELEASE_ROOT}/SHA256SUMS" ]; then
-            grep -vE "[[:space:]]${src_name}$" "${RELEASE_ROOT}/SHA256SUMS" > "${sums_tmp}" || true
-        else
-            : > "${sums_tmp}"
-        fi
-        (cd "${RELEASE_ROOT}" && sha256sum "${src_name}") >> "${sums_tmp}"
-        LC_ALL=C sort -k2 "${sums_tmp}" > "${RELEASE_ROOT}/SHA256SUMS"
-        rm -f "${sums_tmp}"
-        echo "SRC:     ${src_path}"
-        if [ "${SOURCE_SNAPSHOT_DIRTY}" -eq 1 ]; then
-            echo "NOTE:    source snapshot built from dirty working tree (matches staged files; NOT a reproducible release input)" >&2
-        fi
-    else
-        rm -f "${src_tmp}"
-        echo "WARN:    source snapshot creation failed; source snapshot not created" >&2
-    fi
+# Shared by both variants; built once by the release meta job or by a local
+# default build. Parallel variant builds pass SKIP_SOURCE_SNAPSHOT=1 so only
+# one writer touches the shared snapshot.
+if [ "${SKIP_SOURCE_SNAPSHOT}" -eq 1 ]; then
+    echo "SKIP:    source snapshot (SKIP_SOURCE_SNAPSHOT=1)"
 else
-    echo "WARN:    no git HEAD available; source snapshot not created" >&2
+    ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE}" \
+        "${HERE}/build_source_snapshot.sh" --release-root "${RELEASE_ROOT}" --version "${VERSION}"
 fi
 
 # --- UPX pack ---------------------------------------------------------------
@@ -582,6 +578,28 @@ if [ "${UPX}" -eq 1 ]; then
     shopt -u nullglob
 fi
 
+# --- assert packing state matches variant -----------------------------------
+# upx variant: every executable must pass `upx -t`. The default variant never
+# packs and does not invoke upx; the strict unpacked check runs in
+# scripts/release_check.sh (which requires upx on PATH, e.g. in CI verify).
+verified_bins=("${STAGE_DIR}/usr/bin/voicegod" "${STAGE_DIR}/usr/bin/voicego" "${STAGE_DIR}/usr/bin/voicego-plugin")
+shopt -s nullglob
+for ebin in "${STAGE_DIR}"/usr/libexec/voicego/voicego-engine-*; do
+    [ -f "${ebin}" ] && verified_bins+=("${ebin}")
+done
+shopt -u nullglob
+if [ "${VARIANT}" = "upx" ]; then
+    for bin in "${verified_bins[@]}"; do
+        env -u UPX upx -t "${bin}" >/dev/null 2>&1 || {
+            echo "FATAL: variant=upx but $(basename "${bin}") is not UPX-packed (upx -t failed)" >&2
+            exit 1
+        }
+    done
+    echo "PACK:    variant=upx: ${#verified_bins[@]} binaries pass upx -t"
+else
+    echo "PACK:    variant=default: ${#verified_bins[@]} binaries left unpacked (UPX=0; upx not invoked)"
+fi
+
 # --- packaging --------------------------------------------------------------
 if [ "${SKIP_PACKAGING}" -eq 1 ]; then
     echo "SKIP: packaging (SKIP_PACKAGING=1)"
@@ -590,7 +608,7 @@ if [ "${SKIP_PACKAGING}" -eq 1 ]; then
 fi
 
 if [ -x "${REPO}/packaging/build_packages.sh" ] || [ -f "${REPO}/packaging/build_packages.sh" ]; then
-    pack_args=(--stage "${STAGE_DIR}" --version "${ARTIFACT_VERSION}" --arch "${ARCH}" --out "${RELEASE_ROOT}")
+    pack_args=(--stage "${STAGE_DIR}" --version "${ARTIFACT_VERSION}" --arch "${ARCH}" --variant "${VARIANT}" --out "${RELEASE_ROOT}")
     if [ "${ALLOW_MISSING_ENGINES}" -eq 1 ]; then
         pack_args+=(--allow-missing-engines)
     fi
@@ -619,10 +637,11 @@ else
     for f in "${REPO}/LICENSE" "${REPO}/docs/INSTALL.md"; do
         [ -f "${f}" ] && install -m 0644 "${f}" "${STAGE_DIR}/usr/share/doc/voicego/"
     done
-    tar_name="voicego-${ARTIFACT_VERSION}-linux-${ARCH}.tar.gz"
+    stage_base="$(basename "${STAGE_DIR}")"
+    tar_name="${stage_base}.tar.gz"
     tar_path="${RELEASE_ROOT}/${tar_name}"
     tar --owner=0 --group=0 --numeric-owner -czf "${tar_path}" \
-        -C "${RELEASE_ROOT}" "voicego-${ARTIFACT_VERSION}-linux-${ARCH}"
+        -C "${RELEASE_ROOT}" "${stage_base}"
     echo "built:   ${tar_path}"
     if command -v dpkg-deb >/dev/null 2>&1 && dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
         deb_version="${ARTIFACT_VERSION}"
@@ -640,28 +659,45 @@ else
         rm -rf "${deb_work}/DEBIAN"
         installed_size="$(du -sk "${deb_work}" | awk '{print $1}')"
         mkdir -p "${deb_work}/DEBIAN"
-        if [ -f "${REPO}/packaging/deb/DEBIAN/control.in" ]; then
-            sed -e "s|@VERSION@|${deb_version}|g" -e "s|@ARCH@|${deb_arch}|g" \
-                -e "s|@MAINTAINER@|VoiceGo Maintainers <maintainers@voicego.invalid>|g" \
-                -e "s|@INSTALLED_SIZE@|${installed_size}|g" \
-                "${REPO}/packaging/deb/DEBIAN/control.in" > "${deb_work}/DEBIAN/control"
+        if [ "${VARIANT}" = "upx" ]; then
+            pkg_desc="SSIP-compatible speech server (UPX-packed variant)"
+            deb_relations="$(printf 'Provides: voicego\nConflicts: voicego\nReplaces: voicego')"
         else
-            cat > "${deb_work}/DEBIAN/control" <<EOF
-Package: voicego
-Version: ${deb_version}
-Architecture: ${deb_arch}
-Maintainer: VoiceGo Maintainers <maintainers@voicego.invalid>
-Installed-Size: ${installed_size}
-Section: sound
-Priority: optional
-Description: SSIP-compatible speech server
-EOF
+            pkg_desc="SSIP-compatible speech server (speech-dispatcher protocol)"
+            deb_relations="Conflicts: voicego-upx"
+        fi
+        if [ -f "${REPO}/packaging/deb/DEBIAN/control.in" ]; then
+            DEB_RELATIONS="${deb_relations}" awk -v pkgname="${PKG_NAME}" -v pkgdesc="${pkg_desc}" \
+                -v version="${deb_version}" -v arch="${deb_arch}" \
+                -v maintainer="VoiceGo Maintainers <maintainers@voicego.invalid>" \
+                -v installed_size="${installed_size}" '
+                $0 == "@DEB_RELATIONS@" { if (ENVIRON["DEB_RELATIONS"] != "") print ENVIRON["DEB_RELATIONS"]; next }
+                {
+                    gsub(/@PKGNAME@/, pkgname)
+                    gsub(/@PKGDESC@/, pkgdesc)
+                    gsub(/@VERSION@/, version)
+                    gsub(/@ARCH@/, arch)
+                    gsub(/@MAINTAINER@/, maintainer)
+                    gsub(/@INSTALLED_SIZE@/, installed_size)
+                    print
+                }' "${REPO}/packaging/deb/DEBIAN/control.in" > "${deb_work}/DEBIAN/control"
+        else
+            {
+                printf 'Package: %s\n' "${PKG_NAME}"
+                printf 'Version: %s\n' "${deb_version}"
+                printf 'Architecture: %s\n' "${deb_arch}"
+                printf 'Maintainer: %s\n' "VoiceGo Maintainers <maintainers@voicego.invalid>"
+                printf 'Installed-Size: %s\n' "${installed_size}"
+                printf 'Section: sound\nPriority: optional\n'
+                [ -n "${deb_relations}" ] && printf '%s\n' "${deb_relations}"
+                printf 'Description: %s\n' "${pkg_desc}"
+            } > "${deb_work}/DEBIAN/control"
         fi
         chmod 0644 "${deb_work}/DEBIAN/control"
         if [ -f "${REPO}/packaging/deb/DEBIAN/postinst" ]; then
             install -m 0755 "${REPO}/packaging/deb/DEBIAN/postinst" "${deb_work}/DEBIAN/postinst"
         fi
-        deb_name="voicego_${deb_version}_${deb_arch}.deb"
+        deb_name="${PKG_NAME}_${deb_version}_${deb_arch}.deb"
         deb_path="${RELEASE_ROOT}/${deb_name}"
         dpkg-deb --root-owner-group --build "${deb_work}" "${deb_path}" >/dev/null
         rm -rf "${deb_work}"
@@ -670,7 +706,7 @@ EOF
     # SHA256SUMS (merge entries for other arches, atomic replace).
     sums_tmp="${RELEASE_ROOT}/.SHA256SUMS.tmp.$$"
     if [ -f "${RELEASE_ROOT}/SHA256SUMS" ]; then
-        grep -vE "[[:space:]](voicego-${ARTIFACT_VERSION}-linux-${ARCH}\\.tar\\.gz|voicego_.*_${ARCH}\\.deb)$" \
+        grep -vE "[[:space:]](voicego-${ARTIFACT_VERSION}-linux-${ARCH}${VARIANT_SUFFIX}\\.tar\\.gz|voicego${VARIANT_SUFFIX}_.*_${ARCH}\\.deb)$" \
             "${RELEASE_ROOT}/SHA256SUMS" > "${sums_tmp}" || true
     else
         : > "${sums_tmp}"
@@ -687,8 +723,9 @@ fi
 # updates SHA256SUMS but leaves pre-existing sidecars untouched, so a rebuild
 # at the same version would otherwise leave stale checksums behind.
 shopt -s nullglob
-for side in "${RELEASE_ROOT}"/voicego-*-linux-"${ARCH}".tar.gz.sha256 \
-            "${RELEASE_ROOT}"/voicego_*_"${ARCH}".deb.sha256; do
+for side in "${RELEASE_ROOT}"/voicego-*-linux-"${ARCH}"*.tar.gz.sha256 \
+            "${RELEASE_ROOT}"/voicego_*_"${ARCH}".deb.sha256 \
+            "${RELEASE_ROOT}"/voicego-upx_*_"${ARCH}".deb.sha256; do
     base="${side%.sha256}"
     [ -f "${base}" ] || continue
     hash="$(sha256sum "${base}" | awk '{print $1}')"

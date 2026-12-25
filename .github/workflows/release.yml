@@ -4,13 +4,53 @@
 # voicego-v2.0.4) and manual workflow_dispatch. It never runs on pushes to
 # main/feature branches.
 #
+# Every core release ships two variants:
+#   default — all binaries NOT UPX-packed; artifact names/behavior unchanged
+#             (voicego-<ver>-linux-<arch>.tar.gz, voicego_<debver>_<arch>.deb,
+#             Arch package voicego);
+#   upx     — all binaries packed with UPX --best --lzma; clearly marked
+#             (voicego-<ver>-linux-<arch>-upx.tar.gz with matching top dir,
+#             voicego-upx_<debver>_<arch>.deb, Arch package voicego-upx).
+# The variants share the tracked source snapshot and one SBOM, have one
+# combined SHA256SUMS plus per-asset .sha256 sidecars, and replace each other
+# through deb Provides/Conflicts/Replaces and Arch provides/conflicts.
+#
+# Job graph:
+#   meta         — resolve version/tag/publish/PGO; build the deterministic
+#                  source snapshot once; upload voicego-source-<ver>;
+#   build        — matrix [default, upx] in parallel; each leg installs native
+#                  deps (the upx leg also installs pinned UPX 4.2.4), runs
+#                  scripts/build_release.sh with matching VARIANT/UPX and
+#                  SKIP_SOURCE_SNAPSHOT=1, checks variant metadata, tarball top
+#                  dir, deb fields, developer contract paths and (when upx is
+#                  available) packing state, and uploads
+#                  voicego-build-<ver>-<variant>;
+#   verify       — runs once with Go, native deps and pinned UPX; downloads both
+#                  build artifacts and the shared source, generates the shared
+#                  CycloneDX SBOM, prepares sidecars + combined SHA256SUMS, and
+#                  runs ONE scripts/release_check.sh over default+upx tarballs
+#                  and debs plus the source snapshot (enforcing default=not
+#                  packed and upx=packed); uploads voicego-verify-<ver>;
+#   arch-package — matrix [default, upx] in parallel with verify; each leg
+#                  builds and smoke-tests its variant package in a pinned
+#                  archlinux:base-devel container (upx installed in-container
+#                  for the packing-state check) and uploads
+#                  voicego-arch-<ver>-<variant> (package + sidecar);
+#   publish      — downloads verify + both Arch artifacts, validates the exact
+#                  expected asset set, recomputes canonical sorted SHA256SUMS
+#                  and all sidecars, writes release notes for both variants and
+#                  both Arch packages, uploads the combined superset artifacts
+#                  voicego-release-<ver> and voicego-arch-<ver>, and creates or
+#                  updates the GitHub Release (tag push always publishes;
+#                  workflow_dispatch publishes only with inputs.publish=true).
+#
 # Runner choice: ubuntu-22.04 (glibc 2.35) is preferred over ubuntu-24.04
 # (glibc 2.39) so the real-CGO release binaries run on a wider range of
 # Debian/Ubuntu-derived systems (the Debian package declares libc6 >= 2.34).
 # Retirement risk: GitHub-hosted runner images are periodically deprecated;
-# ubuntu-22.04 is on the older end. If it is retired, move this job to an
-# ubuntu:22.04 container on ubuntu-latest (preserving glibc 2.35) or accept
-# ubuntu-24.04/glibc 2.39 and update the package dependency floor.
+# ubuntu-22.04 is on the older end. If it is retired, move the build/verify
+# jobs to an ubuntu:22.04 container on ubuntu-latest (preserving glibc 2.35)
+# or accept ubuntu-24.04/glibc 2.39 and update the package dependency floor.
 # Core release ships only the core espeak-ng engine plugin plus its core
 # metadata (packaging/metadata/espeak-ng/plugin.json -> usr/share/voicego/
 # engines/espeak-ng/plugin.json). Optional out-of-core per-user plugins
@@ -22,7 +62,7 @@
 # ed25519 signing key held outside the repository (runbook in
 # docs/INSTALL.md), so no release job or secret is wired here yet.
 #
-# Build/probe steps:
+# Build/probe details:
 #   - Go 1.26.12 (keep in sync with go.mod toolchain);
 #   - optional repository variables VOICEGO_PLUGIN_TRUST_KEY_ID and
 #     VOICEGO_PLUGIN_TRUST_KEY_B64 inject the default-catalog ed25519 project
@@ -34,40 +74,36 @@
 #     libpipewire-0.3-dev (headers for the pipewire_real sink; dlopened, not
 #     linked);
 #   - pinned UPX 4.2.4 from the official release tarball with a SHA-256 check
-#     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4);
+#     (jammy's upx-ucl is 3.96-3, not the tested 4.2.4); installed only in the
+#     upx build leg and in verify (strict negative checks for default run in
+#     verify via scripts/release_check.sh; the default build does not invoke
+#     UPX). Arch smoke uses the distro upx inside the Arch container;
 #   - scripts/build_release.sh builds voicegod (-tags alsa_real,jack_real,
 #     pipewire_real; libpipewire is dlopened, no hard DT_NEEDED) + the core
 #     real espeak-ng engine plugin + the pure-Go CGO-disabled voicego
 #     control/plugin CLI + the pure-Go voicego-plugin developer CLI, stages
 #     developer docs/examples and the core espeak-ng plugin.json metadata,
 #     verifies the linkage invariant (voicegod and voicego link no TTS/audio
-#     libs), creates the tracked source snapshot
-#     voicego-<artifact_version>-src.tar.gz, UPX-packs every executable, and
-#     calls packaging/build_packages.sh for the .deb + .tar.gz + SHA256SUMS;
-#   - scripts/gen_sbom.sh writes a deterministic CycloneDX SBOM;
-#   - scripts/release_check.sh verifies all artifacts (tarball, .deb and the
-#     source snapshot) in an isolated prefix (package layout/units/docs,
-#     voicego CLI version/help/JSON output and core metadata schema/lint,
-#     tarball install.sh smoke, lint, linkage, UPX, debug.ReadBuildInfo
-#     version, isolated null-sink daemon + SSIP probe, checksums, and source
-#     snapshot extraction/offline build against a warm module cache);
+#     libs), writes build-info variant=/upx=, packs every executable only for
+#     the upx variant, and calls packaging/build_packages.sh for the .deb +
+#     .tar.gz;
+#   - scripts/gen_sbom.sh writes one deterministic CycloneDX SBOM shared by
+#     both variants;
+#   - scripts/release_check.sh verifies all artifacts (both tarballs, both
+#     debs and the source snapshot) in an isolated prefix (package
+#     layout/units/docs, voicego CLI version/help/JSON output and core
+#     metadata schema/lint, tarball install.sh smoke, lint, linkage,
+#     variant-enforced UPX packing state, debug.ReadBuildInfo version,
+#     isolated null-sink daemon + SSIP probe, checksums, source snapshot
+#     extraction/offline build against a warm module cache);
 #   - the deterministic source snapshot voicego-<artifact_version>-src.tar.gz
-#     (git archive of a clean tracked tree, built by scripts/build_release.sh)
-#     is checksum-verified, extracted and built offline by release_check.sh,
-#     and attached for building external plugins against the local voicego
-#     module; the working tree must be clean so the snapshot matches the
-#     staged binaries/docs;
-#   - artifacts are uploaded and a GitHub Release is created with gh CLI
-#     (push on voicego-v* always publishes; workflow_dispatch publishes only
-#     when inputs.publish is true and inputs.version is supplied);
-#   - the `arch-package` job (needs: release) downloads the release stage
-#     tarball, builds the Arch Linux binary package with packaging/arch/
-#     inside a pinned archlinux:base-devel container (makepkg as a non-root
-#     builder), runs the install/smoke test (voicegod -version, ldd linkage,
-#     -lint, isolated null-sink daemon + SSIP probe) in the same container,
-#     uploads the .pkg.tar.zst + sha256 as a workflow artifact, and (when
-#     publishing) attaches them plus the merged SHA256SUMS to the release.
-#     No host audio, systemd session or live service is touched.
+#     (git archive of a clean tracked tree, built once by the meta job via
+#     scripts/build_source_snapshot.sh) is checksum-verified, extracted and
+#     built offline by release_check.sh, and attached for building external
+#     plugins against the local voicego module; the working tree must be
+#     clean so the snapshot matches the staged binaries/docs;
+#   - no host audio, systemd session, live service or production voicegod is
+#     touched.
 name: release
 
 on:
@@ -108,24 +144,21 @@ env:
   RELEASE_CHECK_ROOT: /tmp/vg/rc
 
 jobs:
-  release:
-    name: build / verify / publish
+  meta:
+    name: resolve version / source snapshot
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     outputs:
-      artifact_version: ${{ steps.rel.outputs.artifact_version }}
       version: ${{ steps.rel.outputs.version }}
       tag: ${{ steps.rel.outputs.tag }}
+      artifact_version: ${{ steps.rel.outputs.artifact_version }}
+      deb_version: ${{ steps.rel.outputs.deb_version }}
       publish: ${{ steps.rel.outputs.publish }}
+      pgo: ${{ steps.rel.outputs.pgo }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # git describe / tags for the default version
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.12" # keep in sync with go.mod toolchain
-          cache: true
 
       - name: Resolve release version
         id: rel
@@ -160,6 +193,10 @@ jobs:
             publish="${INPUT_PUBLISH}"
           fi
           artifact_version="${version#v}"
+          case "${artifact_version}" in
+            *-*) deb_version="${artifact_version}" ;;
+            *)   deb_version="${artifact_version}-1" ;;
+          esac
           pgo_mode="auto"
           if [ "${INPUT_PGO}" = "true" ]; then
             pgo_mode="1"
@@ -167,9 +204,247 @@ jobs:
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "artifact_version=${artifact_version}" >> "${GITHUB_OUTPUT}"
+          echo "deb_version=${deb_version}" >> "${GITHUB_OUTPUT}"
           echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
           echo "pgo=${pgo_mode}" >> "${GITHUB_OUTPUT}"
-          echo "release tag=${tag} version=${version} artifact_version=${artifact_version} publish=${publish} pgo=${pgo_mode}"
+          echo "release tag=${tag} version=${version} artifact_version=${artifact_version} deb_version=${deb_version} publish=${publish} pgo=${pgo_mode}"
+
+      - name: Build deterministic source snapshot
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/release
+          scripts/build_source_snapshot.sh \
+            --release-root build/release \
+            --version "${VERSION}"
+          src="build/release/voicego-${ARTIFACT_VERSION}-src.tar.gz"
+          test -s "${src}"
+          (cd build/release && sha256sum -c "$(basename "${src}").sha256")
+          ls -lh "${src}"
+
+      - name: Upload source snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-source-${{ steps.rel.outputs.artifact_version }}
+          path: |
+            build/release/voicego-${{ steps.rel.outputs.artifact_version }}-src.tar.gz
+            build/release/voicego-${{ steps.rel.outputs.artifact_version }}-src.tar.gz.sha256
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.variant }})
+    needs: meta
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, upx]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          cache: true
+
+      - name: Download Go modules
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Install native build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libespeak-ng-dev \
+            libasound2-dev libjack-jackd2-dev libsamplerate0-dev \
+            libpipewire-0.3-dev
+
+      - name: Install pinned UPX 4.2.4
+        if: matrix.variant == 'upx'
+        run: |
+          set -euo pipefail
+          upx_ver="4.2.4"
+          upx_tar="upx-${upx_ver}-amd64_linux.tar.xz"
+          upx_sha256="75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193"
+          mkdir -p build/tools
+          curl -fsSL --retry 3 --retry-delay 2 -o "build/tools/${upx_tar}" \
+            "https://github.com/upx/upx/releases/download/v${upx_ver}/${upx_tar}"
+          printf '%s  %s\n' "${upx_sha256}" "build/tools/${upx_tar}" | sha256sum -c -
+          tar -xJf "build/tools/${upx_tar}" -C build/tools
+          upx_dir="${PWD}/build/tools/upx-${upx_ver}-amd64_linux"
+          upx_out="$(env -u UPX "${upx_dir}/upx" --version)"
+          printf '%s\n' "${upx_out}" | sed -n '1,2p'
+          # UPX prints "upx 4.2.4" (lowercase) on 4.x; match case-insensitively
+          # and require the exact version token (not a prefix like 4.2.40).
+          grep -Eqi '^upx[[:space:]]+4\.2\.4([[:space:]]|$)' <<< "${upx_out}" || {
+            echo "unexpected upx version" >&2; exit 1;
+          }
+          echo "${upx_dir}" >> "${GITHUB_PATH}"
+
+      - name: Build ${{ matrix.variant }} release artifacts
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          PGO: ${{ needs.meta.outputs.pgo }}
+          VARIANT: ${{ matrix.variant }}
+          ALLOW_MISSING_ENGINES: "0"
+          PLUGIN_TRUST_KEY_ID: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_ID }}
+          PLUGIN_TRUST_KEY_B64: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          case "${VARIANT}" in
+            default) upx=0 ;;
+            upx) upx=1 ;;
+            *) echo "unsupported variant: ${VARIANT}" >&2; exit 1 ;;
+          esac
+          ARCH=amd64 GOAMD64=v1 VARIANT="${VARIANT}" UPX="${upx}" \
+            SKIP_SOURCE_SNAPSHOT=1 scripts/build_release.sh
+
+      - name: Verify ${{ matrix.variant }} variant contract and packing state
+        env:
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          die() { echo "FAIL: $*" >&2; exit 1; }
+          deb_has_pkg() {
+            printf '%s\n' "$1" | tr ',' '\n' | awk 'NF { print $1 }' | grep -qxF -- "$2"
+          }
+          case "${VARIANT}" in
+            default)
+              suffix=""
+              pkg_name="voicego"
+              expected_upx=0
+              ;;
+            upx)
+              suffix="-upx"
+              pkg_name="voicego-upx"
+              expected_upx=1
+              ;;
+            *) die "unsupported variant: ${VARIANT}" ;;
+          esac
+          stage="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64${suffix}"
+          [ -d "${stage}" ] || die "stage dir missing: ${stage}"
+          info="${stage}/usr/share/voicego/build-info.txt"
+          [ -f "${info}" ] || die "build-info missing: ${info}"
+          grep -qx "variant=${VARIANT}" "${info}" || \
+            die "build-info does not record variant=${VARIANT}"
+          grep -qx "upx=${expected_upx}" "${info}" || \
+            die "build-info must record upx=${expected_upx} for variant=${VARIANT}"
+          missing=()
+          [ -x "${stage}/usr/bin/voicego" ] || missing+=("usr/bin/voicego")
+          [ -x "${stage}/usr/bin/voicego-plugin" ] || missing+=("usr/bin/voicego-plugin")
+          [ -f "${stage}/usr/share/voicego/engines/espeak-ng/plugin.json" ] || missing+=("usr/share/voicego/engines/espeak-ng/plugin.json")
+          for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
+            [ -f "${stage}/usr/share/doc/voicego/${doc}" ] || missing+=("usr/share/doc/voicego/${doc}")
+          done
+          [ -f "${stage}/usr/share/doc/voicego/examples/README.md" ] || missing+=("usr/share/doc/voicego/examples/README.md")
+          [ -f "${stage}/usr/share/doc/voicego/examples/engines.d/espeak.toml" ] || missing+=("usr/share/doc/voicego/examples/engines.d/espeak.toml")
+          [ -f "${stage}/usr/share/doc/voicego/examples/external-engine/go.mod" ] || missing+=("usr/share/doc/voicego/examples/external-engine/go.mod")
+          [ -f "${stage}/etc/voicego/outputs/pipewire.toml" ] || missing+=("etc/voicego/outputs/pipewire.toml")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            die "release stage is missing developer/CLI/core-metadata/pipewire artifacts: ${missing[*]}"
+          fi
+          tar_name="voicego-${ARTIFACT_VERSION}-linux-amd64${suffix}.tar.gz"
+          tar_path="build/release/${tar_name}"
+          [ -f "${tar_path}" ] || die "tarball missing: ${tar_path}"
+          top="${tar_name%.tar.gz}"
+          tar -tzf "${tar_path}" | awk -v root="${top}" '
+            $0 == root || index($0, root "/") == 1 { next }
+            { bad=1 }
+            END { exit bad ? 1 : 0 }' || \
+            die "tarball ${tar_name} has entries outside top directory ${top}"
+          deb_name="${pkg_name}_${DEB_VERSION}_amd64.deb"
+          deb_path="build/release/${deb_name}"
+          [ -f "${deb_path}" ] || die "deb missing: ${deb_path}"
+          [ "$(dpkg-deb -f "${deb_path}" Package)" = "${pkg_name}" ] || \
+            die "${deb_name} Package is not ${pkg_name}"
+          desc="$(dpkg-deb -f "${deb_path}" Description)"
+          if [ "${VARIANT}" = "upx" ]; then
+            for field in Provides Conflicts Replaces; do
+              val="$(dpkg-deb -f "${deb_path}" "${field}")"
+              deb_has_pkg "${val}" voicego || \
+                die "voicego-upx deb ${field} must include voicego (got '${val:-<empty>}')"
+            done
+            case "${desc}" in
+              "SSIP-compatible speech server (UPX-packed variant)"*) ;;
+              *) die "voicego-upx deb Description prefix mismatch" ;;
+            esac
+          else
+            val="$(dpkg-deb -f "${deb_path}" Conflicts)"
+            deb_has_pkg "${val}" voicego-upx || \
+              die "voicego deb Conflicts must include voicego-upx (got '${val:-<empty>}')"
+            case "${desc}" in
+              "SSIP-compatible speech server"*) ;;
+              *) die "voicego deb Description prefix mismatch" ;;
+            esac
+          fi
+          bins=(
+            "${stage}/usr/bin/voicegod"
+            "${stage}/usr/bin/voicego"
+            "${stage}/usr/bin/voicego-plugin"
+          )
+          shopt -s nullglob
+          engines=("${stage}"/usr/libexec/voicego/voicego-engine-*)
+          shopt -u nullglob
+          [ "${#engines[@]}" -ge 1 ] || die "release stage has no core engine binary"
+          bins+=("${engines[@]}")
+          for b in "${bins[@]}"; do
+            [ -f "${b}" ] || die "binary missing for packing check: ${b}"
+          done
+          if command -v upx >/dev/null 2>&1; then
+            for b in "${bins[@]}"; do
+              if env -u UPX upx -t "${b}" >/dev/null 2>&1; then
+                packed=1
+              else
+                packed=0
+              fi
+              if [ "${expected_upx}" -eq 1 ] && [ "${packed}" -ne 1 ]; then
+                die "${b} is not UPX-packed (variant=upx requires upx -t success)"
+              fi
+              if [ "${expected_upx}" -eq 0 ] && [ "${packed}" -ne 0 ]; then
+                die "${b} is UPX-packed (variant=default requires upx -t failure)"
+              fi
+            done
+          else
+            [ "${expected_upx}" -eq 0 ] || die "variant=upx requires pinned upx, but upx was not found"
+            echo "note: upx not installed in the default build leg; default-variant packing check deferred to verify scripts/release_check.sh"
+          fi
+          echo "ok: ${VARIANT} variant metadata, tarball/deb contract and packing state verified"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}
+          path: |
+            build/release/voicego-*-linux-amd64*.tar.gz
+            build/release/voicego-*.tar.gz.sha256
+            build/release/voicego*.deb
+            build/release/voicego*.deb.sha256
+          if-no-files-found: error
+
+  verify:
+    name: verify both variants / SBOM
+    needs: [meta, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12" # keep in sync with go.mod toolchain
+          cache: true
 
       - name: Download Go modules
         run: |
@@ -200,174 +475,131 @@ jobs:
           upx_dir="${PWD}/build/tools/upx-${upx_ver}-amd64_linux"
           upx_out="$(env -u UPX "${upx_dir}/upx" --version)"
           printf '%s\n' "${upx_out}" | sed -n '1,2p'
-          # UPX prints "upx 4.2.4" (lowercase) on 4.x; match case-insensitively
-          # and require the exact version token (not a prefix like 4.2.40).
           grep -Eqi '^upx[[:space:]]+4\.2\.4([[:space:]]|$)' <<< "${upx_out}" || {
             echo "unexpected upx version" >&2; exit 1;
           }
           echo "${upx_dir}" >> "${GITHUB_PATH}"
 
-      - name: Build release artifacts (core engine espeak-ng, UPX, packages)
-        env:
-          VERSION: ${{ steps.rel.outputs.version }}
-          PGO: ${{ steps.rel.outputs.pgo }}
-          ALLOW_MISSING_ENGINES: "0"
-          PLUGIN_TRUST_KEY_ID: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_ID }}
-          PLUGIN_TRUST_KEY_B64: ${{ vars.VOICEGO_PLUGIN_TRUST_KEY_B64 }}
-        run: |
-          set -euo pipefail
-          ARCH=amd64 GOAMD64=v1 UPX=1 scripts/build_release.sh
+      - name: Download default build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-build-${{ needs.meta.outputs.artifact_version }}-default
+          path: build/release
 
-      - name: Generate SBOM
+      - name: Download upx build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-build-${{ needs.meta.outputs.artifact_version }}-upx
+          path: build/release
+
+      - name: Download source snapshot artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-source-${{ needs.meta.outputs.artifact_version }}
+          path: build/release
+
+      - name: Generate shared SBOM
         env:
-          VERSION: ${{ steps.rel.outputs.version }}
-          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
         run: |
           set -euo pipefail
           sbom="build/release/voicego-${ARTIFACT_VERSION}.sbom.cdx.json"
           VOICEGO_SBOM_VERSION="${VERSION}" scripts/gen_sbom.sh "${sbom}"
-          (cd build/release && sha256sum "$(basename "${sbom}")" >> SHA256SUMS)
-          (cd build/release && LC_ALL=C sort -k2 SHA256SUMS -o SHA256SUMS)
+          test -s "${sbom}"
 
-      - name: Verify source snapshot tarball
+      - name: Prepare sidecars and combined SHA256SUMS
         env:
-          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
         run: |
           set -euo pipefail
-          src="build/release/voicego-${ARTIFACT_VERSION}-src.tar.gz"
-          test -s "${src}"
-          (cd build/release && sha256sum -c "$(basename "${src}").sha256")
-          grep -qE "[[:space:]]$(basename "${src}")$" build/release/SHA256SUMS
-          ls -lh "${src}"
-
-      - name: Verify developer contract artifacts in release stage
-        env:
-          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
-        run: |
-          set -euo pipefail
-          stage="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64"
-          missing=()
-          [ -x "${stage}/usr/bin/voicego" ] || missing+=("usr/bin/voicego")
-          [ -x "${stage}/usr/bin/voicego-plugin" ] || missing+=("usr/bin/voicego-plugin")
-          [ -f "${stage}/usr/share/voicego/engines/espeak-ng/plugin.json" ] || missing+=("usr/share/voicego/engines/espeak-ng/plugin.json")
-          for doc in PLUGIN_CONTRACT.md PLUGIN_DEV.md PLUGIN_SDK.md ENGINE_CONTRACT.md SPEC_V2.md; do
-            [ -f "${stage}/usr/share/doc/voicego/${doc}" ] || missing+=("usr/share/doc/voicego/${doc}")
+          cd build/release
+          expected=(
+            "voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz"
+            "voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz"
+            "voicego_${DEB_VERSION}_amd64.deb"
+            "voicego-upx_${DEB_VERSION}_amd64.deb"
+            "voicego-${ARTIFACT_VERSION}-src.tar.gz"
+            "voicego-${ARTIFACT_VERSION}.sbom.cdx.json"
+          )
+          for name in "${expected[@]}"; do
+            [ -s "${name}" ] || { echo "missing expected verify asset: ${name}" >&2; exit 1; }
           done
-          [ -f "${stage}/usr/share/doc/voicego/examples/README.md" ] || missing+=("usr/share/doc/voicego/examples/README.md")
-          [ -f "${stage}/usr/share/doc/voicego/examples/engines.d/espeak.toml" ] || missing+=("usr/share/doc/voicego/examples/engines.d/espeak.toml")
-          [ -f "${stage}/usr/share/doc/voicego/examples/external-engine/go.mod" ] || missing+=("usr/share/doc/voicego/examples/external-engine/go.mod")
-          [ -f "${stage}/etc/voicego/outputs/pipewire.toml" ] || missing+=("etc/voicego/outputs/pipewire.toml")
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "release stage is missing developer/CLI/core-metadata/pipewire artifacts: ${missing[*]}" >&2
-            echo "scripts/build_release.sh must build/stage cmd/voicego as usr/bin/voicego, cmd/voicego-plugin as usr/bin/voicego-plugin, packaging/metadata/espeak-ng/plugin.json as usr/share/voicego/engines/espeak-ng/plugin.json, and examples/ (including examples/engines.d/espeak.toml) as usr/share/doc/voicego/examples" >&2
-            exit 1
-          fi
-          echo "ok: release stage carries voicego, voicego-plugin, core espeak-ng metadata, plugin docs and example sources (including examples/engines.d)"
+          rm -f SHA256SUMS
+          for name in "${expected[@]}"; do
+            sha256sum "${name}" > "${name}.sha256"
+          done
+          sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-      - name: Verify release artifacts in isolated prefix
+      - name: Verify both variants and source snapshot in isolated prefix
         env:
-          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
         run: |
           set -euo pipefail
-          mapfile -t artifacts < <(find build/release -maxdepth 1 -type f \( -name 'voicego-*-linux-amd64.tar.gz' -o -name 'voicego_*_amd64.deb' \) | sort)
-          if [ "${#artifacts[@]}" -ne 2 ]; then
-            echo "expected one tarball and one .deb, found: ${artifacts[*]}" >&2
-            exit 1
-          fi
-          src="build/release/voicego-${ARTIFACT_VERSION}-src.tar.gz"
-          test -s "${src}"
-          ALLOW_MISSING_ENGINES=0 scripts/release_check.sh "${artifacts[@]}" "${src}"
+          r="build/release"
+          ALLOW_MISSING_ENGINES=0 scripts/release_check.sh \
+            "${r}/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz" \
+            "${r}/voicego_${DEB_VERSION}_amd64.deb" \
+            "${r}/voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz" \
+            "${r}/voicego-upx_${DEB_VERSION}_amd64.deb" \
+            "${r}/voicego-${ARTIFACT_VERSION}-src.tar.gz"
 
-      - name: Upload workflow artifacts
+      - name: Upload verified assets
         uses: actions/upload-artifact@v4
         with:
-          name: voicego-release-${{ steps.rel.outputs.artifact_version }}
+          name: voicego-verify-${{ needs.meta.outputs.artifact_version }}
           path: |
-            build/release/voicego-*-linux-amd64.tar.gz
-            build/release/voicego-*-src.tar.gz
-            build/release/voicego_*_amd64.deb
-            build/release/*.sha256
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-linux-amd64.tar.gz
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-linux-amd64.tar.gz.sha256
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-linux-amd64-upx.tar.gz
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-linux-amd64-upx.tar.gz.sha256
+            build/release/voicego_${{ needs.meta.outputs.deb_version }}_amd64.deb
+            build/release/voicego_${{ needs.meta.outputs.deb_version }}_amd64.deb.sha256
+            build/release/voicego-upx_${{ needs.meta.outputs.deb_version }}_amd64.deb
+            build/release/voicego-upx_${{ needs.meta.outputs.deb_version }}_amd64.deb.sha256
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-src.tar.gz
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}-src.tar.gz.sha256
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}.sbom.cdx.json
+            build/release/voicego-${{ needs.meta.outputs.artifact_version }}.sbom.cdx.json.sha256
             build/release/SHA256SUMS
-            build/release/*.sbom.cdx.json
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: steps.rel.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.rel.outputs.tag }}
-          VERSION: ${{ steps.rel.outputs.version }}
-          ARTIFACT_VERSION: ${{ steps.rel.outputs.artifact_version }}
-        run: |
-          set -euo pipefail
-          notes="build/release/RELEASE_NOTES.md"
-          {
-            echo "## VoiceGo ${VERSION}"
-            echo
-            echo "Built from commit \`${GITHUB_SHA}\` on ${RUNNER_OS} (ubuntu-22.04, glibc 2.35)."
-            echo
-            echo "### Artifacts"
-            echo
-            echo "- \`voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz\` — relocatable tarball (per-user \`install.sh\` or \`--system\`)"
-            echo "- \`voicego_*_amd64.deb\` — Debian/Ubuntu package"
-            echo "- \`voicego-${ARTIFACT_VERSION}-src.tar.gz\` — tracked source snapshot for building external plugins"
-            echo "- \`voicego-${ARTIFACT_VERSION}.sbom.cdx.json\` — CycloneDX 1.5 SBOM"
-            echo "- \`SHA256SUMS\` / \`*.sha256\` — checksums"
-            echo
-            echo "Core artifacts ship \`voicegod\`, \`voicego\` (control/plugin CLI), \`voicego-plugin\`, and the core \`espeak-ng\` engine plugin with its metadata. Optional out-of-core plugins (classic espeak, RHVoice, piper) are not included; see \`docs/INSTALL.md\` §5 for per-user installation and the classic espeak plugin-bundle signing/publication runbook."
-            echo
-            echo "### Changes"
-            echo
-            awk 'f && /^## / { exit } /^## / { f=1; next } f && n < 200 { print; n++ }' CHANGELOG.md
-          } > "${notes}"
-          assets=()
-          for f in \
-            build/release/voicego-*-linux-amd64.tar.gz \
-            build/release/voicego-*-src.tar.gz \
-            build/release/voicego_*_amd64.deb \
-            build/release/voicego-*.tar.gz.sha256 \
-            build/release/voicego_*.deb.sha256 \
-            build/release/SHA256SUMS \
-            build/release/voicego-*.sbom.cdx.json; do
-            [ -f "${f}" ] && assets+=("${f}")
-          done
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${assets[@]}" --clobber
-            gh release edit "${TAG}" --notes-file "${notes}"
-          else
-            gh release create "${TAG}" "${assets[@]}" \
-              --title "VoiceGo ${VERSION}" \
-              --notes-file "${notes}" \
-              --target "${GITHUB_SHA}"
-          fi
-
   arch-package:
-    name: Arch Linux package / smoke
-    needs: release
-    if: always() && needs.release.result == 'success'
+    name: Arch package (${{ matrix.variant }})
+    needs: [meta, build]
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, upx]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: voicego-release-${{ needs.release.outputs.artifact_version }}
+          name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}
           path: build/release
 
       - name: Build Arch package and install/smoke test in archlinux:base-devel
         env:
-          ARTIFACT_VERSION: ${{ needs.release.outputs.artifact_version }}
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          tarball="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz"
+          case "${VARIANT}" in
+            default) suffix="" ;;
+            upx) suffix="-upx" ;;
+            *) echo "unsupported variant: ${VARIANT}" >&2; exit 1 ;;
+          esac
+          tarball="build/release/voicego-${ARTIFACT_VERSION}-linux-amd64${suffix}.tar.gz"
           if [ ! -f "${tarball}" ]; then
             # download-artifact flattens to path build/release; fall back to a
             # nested search just in case a future action version changes that.
-            found="$(find build/release -type f -name "voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz" -print -quit)"
+            found="$(find build/release -type f -name "$(basename "${tarball}")" -print -quit)"
             if [ -n "${found}" ]; then
               cp -a "$(dirname "${found}")/." build/release/
             fi
@@ -377,7 +609,14 @@ jobs:
             find build/release -maxdepth 3 -type f >&2 || true
             exit 1
           }
-          [ -f build/release/SHA256SUMS ] || { echo "release artifact missing SHA256SUMS" >&2; exit 1; }
+          [ -f "${tarball}.sha256" ] || { echo "release tarball sidecar missing: ${tarball}.sha256" >&2; exit 1; }
+          (cd build/release && sha256sum -c "$(basename "${tarball}").sha256")
+          pkgver="${ARTIFACT_VERSION//-/.}"
+          if [ "${VARIANT}" = "upx" ]; then
+            expected_pkg="voicego-upx-${pkgver}-1-x86_64.pkg.tar.zst"
+          else
+            expected_pkg="voicego-${pkgver}-1-x86_64.pkg.tar.zst"
+          fi
           mkdir -p build/arch-out build/arch-work
           src_epoch="$(git show -s --format=%ct HEAD)"
           # Pinned archlinux:base-devel image digest (recorded 2026-12-20).
@@ -389,12 +628,12 @@ jobs:
             -v "${PWD}/packaging/arch:/arch:ro" \
             -e SOURCE_DATE_EPOCH="${src_epoch}" \
             "${img}" bash /arch/build_arch_pkg.sh \
-              --tarball "/release/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz" \
+              --variant "${VARIANT}" \
+              --tarball "/release/$(basename "${tarball}")" \
               --version "${ARTIFACT_VERSION}" \
               --arch x86_64 \
               --out /out \
               --work /work \
-              --checksum-base /release/SHA256SUMS \
               --require-plugin
           mapfile -t pkgs < <(find build/arch-out -maxdepth 1 -type f -name 'voicego-*.pkg.tar.zst' -print | sort)
           if [ "${#pkgs[@]}" -ne 1 ]; then
@@ -402,45 +641,173 @@ jobs:
             exit 1
           fi
           pkg="${pkgs[0]}"
+          [ "$(basename "${pkg}")" = "${expected_pkg}" ] || {
+            echo "unexpected Arch package filename: $(basename "${pkg}") (expected ${expected_pkg})" >&2
+            exit 1
+          }
           test -f "${pkg}.sha256"
-          test -f build/arch-out/SHA256SUMS
-          cp "${pkg}" "${pkg}.sha256" build/arch-out/SHA256SUMS build/release/
-          ls -lh "${pkg}" "${pkg}.sha256" build/release/SHA256SUMS
+          (cd build/arch-out && sha256sum -c "${expected_pkg}.sha256")
+          ls -lh "${pkg}" "${pkg}.sha256"
 
-      - name: Upload Arch package workflow artifact
+      - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: voicego-arch-${{ needs.release.outputs.artifact_version }}
+          name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}
           path: |
-            build/release/voicego-*.pkg.tar.zst
-            build/release/voicego-*.pkg.tar.zst.sha256
-            build/release/SHA256SUMS
+            build/arch-out/voicego-*.pkg.tar.zst
+            build/arch-out/voicego-*.pkg.tar.zst.sha256
           if-no-files-found: error
 
-      - name: Publish Arch package to GitHub Release
-        if: needs.release.outputs.publish == 'true'
+  publish:
+    name: canonical checksums / publish
+    needs: [meta, verify, arch-package]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download verified assets
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-verify-${{ needs.meta.outputs.artifact_version }}
+          path: build/verify
+
+      - name: Download default Arch package
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-default
+          path: build/arch-default
+
+      - name: Download upx Arch package
+        uses: actions/download-artifact@v4
+        with:
+          name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-upx
+          path: build/arch-upx
+
+      - name: Assemble final asset set and recompute canonical checksums
+        env:
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+          die() { echo "FAIL: $*" >&2; exit 1; }
+          pkgver="${ARTIFACT_VERSION//-/.}"
+          expected=(
+            "voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz"
+            "voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz"
+            "voicego_${DEB_VERSION}_amd64.deb"
+            "voicego-upx_${DEB_VERSION}_amd64.deb"
+            "voicego-${ARTIFACT_VERSION}-src.tar.gz"
+            "voicego-${ARTIFACT_VERSION}.sbom.cdx.json"
+            "voicego-${pkgver}-1-x86_64.pkg.tar.zst"
+            "voicego-upx-${pkgver}-1-x86_64.pkg.tar.zst"
+          )
+          rm -rf build/final
+          mkdir -p build/final
+          cp build/verify/* build/final/
+          cp build/arch-default/*.pkg.tar.zst build/final/
+          cp build/arch-default/*.pkg.tar.zst.sha256 build/final/
+          cp build/arch-upx/*.pkg.tar.zst build/final/
+          cp build/arch-upx/*.pkg.tar.zst.sha256 build/final/
+          cd build/final
+          rm -f ./*.sha256 SHA256SUMS
+          for name in "${expected[@]}"; do
+            [ -s "${name}" ] || die "missing expected release asset: ${name}"
+            sha256sum "${name}" > "${name}.sha256"
+          done
+          sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
+          want=()
+          for name in "${expected[@]}"; do
+            want+=("${name}" "${name}.sha256")
+          done
+          want+=("SHA256SUMS")
+          mapfile -t want_sorted < <(printf '%s\n' "${want[@]}" | LC_ALL=C sort)
+          mapfile -t actual < <(find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [ "${#actual[@]}" -ne "${#want_sorted[@]}" ] || \
+             ! diff -u <(printf '%s\n' "${want_sorted[@]}") <(printf '%s\n' "${actual[@]}") >/dev/null; then
+            echo "unexpected final release asset set:" >&2
+            diff -u <(printf '%s\n' "${want_sorted[@]}") <(printf '%s\n' "${actual[@]}") >&2 || true
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+          echo "ok: canonical release asset set (${#want_sorted[@]} files)"
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARTIFACT_VERSION: ${{ needs.meta.outputs.artifact_version }}
+          DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+          pkgver="${ARTIFACT_VERSION//-/.}"
+          notes="build/RELEASE_NOTES.md"
+          {
+            echo "## VoiceGo ${VERSION}"
+            echo
+            echo "Built from commit \`${GITHUB_SHA}\` on ${RUNNER_OS} (ubuntu-22.04, glibc 2.35)."
+            echo
+            echo "### Artifacts"
+            echo
+            echo "#### Default variant (binaries NOT UPX-packed)"
+            echo
+            echo "- \`voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz\` — relocatable tarball (per-user \`install.sh\` or \`--system\`)"
+            echo "- \`voicego_${DEB_VERSION}_amd64.deb\` — Debian/Ubuntu package (\`Package: voicego\`)"
+            echo "- \`voicego-${pkgver}-1-x86_64.pkg.tar.zst\` — Arch Linux package (\`voicego\`, unpacked)"
+            echo
+            echo "#### UPX-packed variant (binaries packed with UPX \`--best --lzma\`)"
+            echo
+            echo "- \`voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz\` — relocatable tarball for size-critical installs (top directory \`voicego-${ARTIFACT_VERSION}-linux-amd64-upx/\`)"
+            echo "- \`voicego-upx_${DEB_VERSION}_amd64.deb\` — Debian/Ubuntu package (\`Package: voicego-upx\`; provides, replaces and conflicts with \`voicego\`)"
+            echo "- \`voicego-upx-${pkgver}-1-x86_64.pkg.tar.zst\` — Arch Linux package (\`voicego-upx\`; provides \`voicego\`, conflicts with \`voicego\`)"
+            echo
+            echo "#### Source and metadata"
+            echo
+            echo "- \`voicego-${ARTIFACT_VERSION}-src.tar.gz\` — tracked source snapshot for building external plugins"
+            echo "- \`voicego-${ARTIFACT_VERSION}.sbom.cdx.json\` — CycloneDX 1.5 SBOM"
+            echo "- \`SHA256SUMS\` / \`*.sha256\` — checksums"
+            echo
+            echo "Core artifacts ship \`voicegod\`, \`voicego\` (control/plugin CLI), \`voicego-plugin\`, and the core \`espeak-ng\` engine plugin with its metadata. Optional out-of-core plugins (classic espeak, RHVoice, piper) are not included; see \`docs/INSTALL.md\` §5 for per-user installation and the classic espeak plugin-bundle signing/publication runbook."
+            echo
+            echo "### Changes"
+            echo
+            awk 'f && /^## / { exit } /^## / { f=1; next } f && n < 200 { print; n++ }' CHANGELOG.md
+          } > "${notes}"
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-release-${{ needs.meta.outputs.artifact_version }}
+          path: build/final/*
+          if-no-files-found: error
+
+      - name: Upload combined Arch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicego-arch-${{ needs.meta.outputs.artifact_version }}
+          path: build/final/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release.outputs.tag }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          mapfile -t pkgs < <(find build/release -maxdepth 1 -type f -name 'voicego-*.pkg.tar.zst' -print | sort)
-          if [ "${#pkgs[@]}" -ne 1 ]; then
-            echo "expected one Arch package in build/release, found: ${pkgs[*]:-none}" >&2
+          notes="build/RELEASE_NOTES.md"
+          mapfile -t assets < <(find build/final -maxdepth 1 -type f -print | LC_ALL=C sort)
+          if [ "${#assets[@]}" -ne 17 ]; then
+            echo "expected 17 release assets, found ${#assets[@]}: ${assets[*]:-none}" >&2
             exit 1
           fi
-          pkg="${pkgs[0]}"
-          pkg_base="$(basename "${pkg}")"
-          gh release upload "${TAG}" "${pkg}" "${pkg}.sha256" build/release/SHA256SUMS --clobber
-          notes="$(mktemp)"
-          gh release view "${TAG}" --json body -q .body > "${notes}"
-          if ! grep -qF 'pkg.tar.zst' "${notes}"; then
-            bullet="- \`${pkg_base}\` — Arch Linux package (x86_64, built and smoke-tested in archlinux:base-devel)"
-            awk -v line="${bullet}" '
-              { print }
-              /^- `voicego_.*\.deb`/ && !done { print line; done=1 }
-              END { if (!done) print line }
-            ' "${notes}" > "${notes}.new"
-            gh release edit "${TAG}" --notes-file "${notes}.new"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+            gh release edit "${TAG}" --notes-file "${notes}"
+          else
+            gh release create "${TAG}" "${assets[@]}" \
+              --title "VoiceGo ${VERSION}" \
+              --notes-file "${notes}" \
+              --target "${GITHUB_SHA}"
           fi

@@ -467,15 +467,24 @@ removal, and closes only its duped listener without unlinking the path.
 
 **Packaged install (release artifacts).** `scripts/build_release.sh` builds
 `voicegod`, the pure-Go `voicego` CLI, the core real engine (`espeak-ng` with
-metadata) and `voicego-plugin`, verifies
-the linkage invariant, UPX-packs the executables by
-default (`UPX=0` disables; tested with UPX 4.2.4, and release CI uses pinned
-UPX 4.2.4 verified by SHA-256; distro packer versions may differ — see
-`docs/INSTALL.md` §9), and hands the stage to
-`packaging/build_packages.sh`, which produces `voicego_<ver>_<arch>.deb` and
-`voicego-<ver>-linux-<arch>.tar.gz` (plus `SHA256SUMS`). Release CI verifies
-the artifacts in an isolated prefix with `scripts/release_check.sh` (null
-sink, private socket; no live paths). Release packaging — including the Arch
+metadata) and `voicego-plugin`, verifies the linkage invariant, and hands the
+stage to `packaging/build_packages.sh`. By default binaries are **not**
+UPX-packed (`UPX=0`, `VARIANT=default`); setting `UPX=1`/`VARIANT=upx` packs
+every executable with `upx --best --lzma` for the UPX variant (tested with UPX
+4.2.4; release CI installs pinned UPX 4.2.4 verified by SHA-256 only for the
+UPX build leg and verification — the default build leg does not invoke UPX,
+and the strict unpacked check runs in `scripts/release_check.sh`; see
+`docs/INSTALL.md` §9). Packaging runs once per variant and produces the default
+`voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` and the UPX
+`voicego-upx_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>-upx.tar.gz`, with
+one shared source snapshot, one SBOM and one combined `SHA256SUMS` (per-asset
+`.sha256` sidecars). Release CI builds both variants in parallel and verifies
+all artifacts (plus the Arch packages) in an isolated prefix with
+`scripts/release_check.sh` (null sink, private socket; no live paths),
+enforcing packing state in both directions. `.deb`/Arch variants use mutual
+`Conflicts`/`Provides` (`voicego` vs `voicego-upx`), so switches require
+remove+reinstall (back up `/etc/voicego` first); tarball installs share the
+same paths. Release packaging — including the Arch
 Linux binary package, staged `voicego-plugin`, shipped plugin docs/examples
 and the source snapshot — is recorded in ADR-0013
 (`docs/adr/0013-arch-package-and-developer-artifacts.md`). The source snapshot

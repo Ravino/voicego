@@ -6,11 +6,11 @@ Arch-specific details live in [`arch/README.md`](arch/README.md).
 
 | Path | Purpose |
 |---|---|
-| `build_packages.sh` | Validates a staged rootfs, overlays packaging assets (configs, units, docs, plugin docs/examples, Orca, systemd examples), builds `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` + `SHA256SUMS` |
+| `build_packages.sh` | Validates a staged rootfs, overlays packaging assets (configs, units, docs, plugin docs/examples, Orca, systemd examples), builds the selected variant (`--variant default` or `--variant upx`): default `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz`, or UPX `voicego-upx_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>-upx.tar.gz`, plus `SHA256SUMS` |
 | `install.sh` | Tarball installer: per-user (`--prefix`, default `~/.local`), `--system`, `--uninstall`, `--purge-config`; installs `voicegod`, `voicego` CLI, `voicego-plugin` when present, core metadata, configs/units, docs/examples (including `examples/engines.d/`), rewrites config/unit paths, backs up differing files, never starts/stops services |
 | `rootfs/` | Files overlaid into the staged rootfs: package-layout systemd user units (`/usr/lib/systemd/user/voicegod.{service,socket}`) |
 | `licenses/` | Reference license texts/notices for the optional out-of-core piper plugin's libraries (sherpa-onnx Apache-2.0, ONNX Runtime MIT). Not staged by the core release build; the optional piper plugin bundle carries its own notices |
-| `deb/DEBIAN/control.in` | Debian control template (`@VERSION@`, `@ARCH@`, `@MAINTAINER@`, `@INSTALLED_SIZE@`); Recommends include `libpipewire-0.3-0t64 \| libpipewire-0.3-0`, `pipewire`, `wireplumber` (optional; the PipeWire sink is dlopened, not a hard dependency) |
+| `deb/DEBIAN/control.in` | Debian control template (`@VERSION@`, `@ARCH@`, `@MAINTAINER@`, `@INSTALLED_SIZE@`, plus variant placeholders for package name and `Provides`/`Conflicts`/`Replaces`/`Description`); the default package is `voicego` (`Conflicts: voicego-upx`) and the UPX package is `voicego-upx` (`Provides`/`Replaces`: `voicego`, `Conflicts: voicego`); Recommends include `libpipewire-0.3-0t64 \| libpipewire-0.3-0`, `pipewire`, `wireplumber` (optional; the PipeWire sink is dlopened, not a hard dependency) |
 | `deb/DEBIAN/postinst` | Prints enable instructions only; never starts/enables a user unit |
 | `arch/` | Arch Linux binary package: `PKGBUILD.in`, `voicego.install`, `build_arch_pkg.sh` (container build + install/smoke test), `aur/voicego-bin/` template, `README.md` |
 | `../configs/release/` | Packaged configs overlaid as `/etc/voicego` (root `voicego.toml` with `output_module = "auto"`, the core engine config `espeak-ng`, output configs including `pipewire.toml` + `alsa.toml`) |
@@ -20,10 +20,13 @@ Arch-specific details live in [`arch/README.md`](arch/README.md).
 `scripts/build_release.sh` stages the binaries, then calls:
 
 ```bash
-packaging/build_packages.sh --stage <stage-dir> --version <ver> --arch <amd64|arm64> [--out <dir>]
+packaging/build_packages.sh --stage <stage-dir> --version <ver> --arch <amd64|arm64> \
+  [--variant default|upx] [--out <dir>]
 ```
 
-Positional form is also accepted:
+`--variant` defaults to `default` and is cross-checked against `build-info.txt`
+(`variant=` and `upx=` must agree with the requested variant). Positional form
+is also accepted:
 `packaging/build_packages.sh <stage-dir> <ver> <arch> [<out-dir>]`.
 
 Required in `<stage-dir>` **before** the call:
@@ -52,10 +55,15 @@ the core real engine `espeak-ng` with metadata, and the pure-Go
 `examples/engines.d/espeak.toml`) and the
 `voicego-<artifact-version>-src.tar.gz` source snapshot, verifies
 linkage (including no hard `libpipewire` DT_NEEDED), optionally UPX-packs the
-executables (`UPX=1` default; tested with UPX 4.2.4, and release CI downloads
-pinned UPX 4.2.4 verified by SHA-256; distro `upx-ucl` 3.96 may also work but
-is not the release build tool), and then calls
-`packaging/build_packages.sh`. Release builds require a clean git working
+executables (default is **unpacked**: `UPX=0`/`VARIANT=default`; `UPX=1` or
+`VARIANT=upx` packs them with `upx --best --lzma`, tested with UPX 4.2.4, and
+release CI installs pinned UPX 4.2.4 verified by SHA-256 only for the UPX
+build leg and verification — the default build leg does not invoke UPX, the
+strict unpacked check runs in `scripts/release_check.sh`, and Arch smoke uses
+the distro `upx` in its container; distro `upx-ucl`
+3.96 may also work but is not the release build tool), writes
+`variant=default|upx` to `build-info.txt`, and then calls
+`packaging/build_packages.sh --variant ...`. Release builds require a clean git working
 tree and create the deterministic snapshot from `git archive HEAD`; a dirty
 local dry-run (`ALLOW_MISSING_ENGINES=1` or `ALLOW_DIRTY_SOURCE=1`) snapshots
 the working tree, records `source_snapshot_dirty=1` in `build-info.txt`, and
@@ -80,9 +88,14 @@ preserved as deb conffiles / pacman `.pacnew`).
 
 Defaults: version leading `v` is stripped for filenames; Debian Version is
 the version plus `-1` when it has no revision hyphen (override with
-`--deb-version`). Arch aliases `x86_64→amd64`, `aarch64→arm64`. Default
-output dir is `build/release`; `SHA256SUMS` is merged across arches and any
-existing `<artifact>.sha256` sidecar is refreshed after a rebuild.
+`--deb-version`). Arch aliases `x86_64→amd64`, `aarch64→arm64`.
+`--variant default` (default) writes the historical names and
+`Package: voicego`; `--variant upx` writes `voicego-upx_<debver>_<arch>.deb`,
+`voicego-<ver>-linux-<arch>-upx.tar.gz` (top dir with `-upx`) and
+`Package: voicego-upx` with the variant `Description`. Default output dir is
+`build/release`; `SHA256SUMS` is merged across arches and variants (all
+entries in one file with per-asset `.sha256` sidecars), and any existing
+`<artifact>.sha256` sidecar is refreshed after a rebuild.
 `/etc/voicego/*` is written to `DEBIAN/conffiles` automatically so dpkg keeps
 user edits across upgrades.
 

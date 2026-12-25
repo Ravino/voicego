@@ -5,17 +5,19 @@
 # Ubuntu 22.04 / glibc 2.35 CGO build) with the same FHS layout as the .deb
 # and tarball. It does not compile sources.
 #
-# The release binaries are UPX-packed, so strip/debug options are disabled
-# and the payload modes/bytes are copied verbatim.
+# The default variant ships unpacked binaries; the upx variant (package
+# voicego-upx, built with --variant upx) ships UPX-packed binaries. Either
+# way strip/debug options are disabled and the payload modes/bytes are copied
+# verbatim.
 #
 # libpipewire is NOT a hard dependency: the native PipeWire sink dlopens
 # libpipewire-0.3.so.0 at runtime and falls back to ALSA when it is absent
 # (optdepends below).
 
-pkgname=voicego
+pkgname=@PKGNAME@
 pkgver=@PKGVER@
 pkgrel=@PKGREL@
-pkgdesc="Parallel SSIP-compatible speech server (speech-dispatcher protocol)"
+pkgdesc="@PKGDESC@"
 arch=('@ARCH@')
 url="https://github.com/Ravino/voicego"
 license=('AGPL-3.0-or-later')
@@ -37,6 +39,9 @@ optdepends=(
   'speech-dispatcher: spd-say client for testing'
   'orca: screen reader using the SSIP socket'
 )
+# The two variants replace each other: default conflicts voicego-upx, while
+# voicego-upx provides voicego so dependents resolve either variant.
+@PKGRELATIONS@
 # Every packaged file under /etc/voicego is a config file preserved across
 # upgrades (pacman saves user edits and writes .pacnew for new defaults).
 backup=(@BACKUP@)

@@ -25,9 +25,18 @@
 # and guarantees staged file modes are sane (0755 binaries, 0644 configs/docs).
 #
 # Outputs into --out (default <repo>/build/release):
-#   voicego_<deb-version>_<arch>.deb
-#   voicego-<version>-linux-<arch>.tar.gz
+#   default variant:
+#     voicego_<deb-version>_<arch>.deb
+#     voicego-<version>-linux-<arch>.tar.gz
+#   upx variant (--variant upx):
+#     voicego-upx_<deb-version>_<arch>.deb
+#     voicego-<version>-linux-<arch>-upx.tar.gz
 #   SHA256SUMS                      (merged/updated for the built files)
+#
+# Variant handling: --variant default|upx (default: default) selects the
+# package/tarball names and Debian relationships (default Conflicts
+# voicego-upx; upx Provides/Conflicts/Replaces voicego). If the stage carries
+# usr/share/voicego/build-info.txt with a variant= line it must agree.
 #
 # Usage:
 #   packaging/build_packages.sh --stage DIR --version VER --arch ARCH [options]
@@ -37,6 +46,7 @@
 #   --stage DIR              staged rootfs directory (required)
 #   --version VER            release version, e.g. 2.0.0 (leading "v" stripped)
 #   --arch ARCH              amd64/x86_64 or arm64/aarch64 (required)
+#   --variant default|upx    release variant (default: default)
 #   --out DIR                output directory (default: <repo>/build/release)
 #   --deb-version VER        override Debian Version (default: VER, or VER-1
 #                            when VER has no Debian revision hyphen)
@@ -58,6 +68,7 @@ ROOT="$(cd "${HERE}/.." && pwd)"
 STAGE=""
 VERSION=""
 ARCH=""
+VARIANT="${VARIANT:-default}"
 OUT="${ROOT}/build/release"
 DEB_VERSION_OVERRIDE=""
 MAINTAINER="${MAINTAINER:-VoiceGo Maintainers <maintainers@voicego.invalid>}"
@@ -83,6 +94,7 @@ while [ "$#" -gt 0 ]; do
         --stage) STAGE="${2:?--stage needs a value}"; shift 2 ;;
         --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
         --arch) ARCH="${2:?--arch needs a value}"; shift 2 ;;
+        --variant) VARIANT="${2:?--variant needs a value}"; shift 2 ;;
         --out) OUT="${2:?--out needs a value}"; shift 2 ;;
         --deb-version) DEB_VERSION_OVERRIDE="${2:?--deb-version needs a value}"; shift 2 ;;
         --maintainer) MAINTAINER="${2:?--maintainer needs a value}"; shift 2 ;;
@@ -111,6 +123,10 @@ if [ "${#pos[@]}" -gt 4 ]; then die "too many positional arguments"; fi
 [ -n "${ARCH}" ] || { usage >&2; die "--arch is required"; }
 [ -d "${STAGE}" ] || die "stage directory not found: ${STAGE}"
 STAGE="$(cd "${STAGE}" && pwd)"
+case "${VARIANT}" in
+    default|upx) ;;
+    *) die "--variant must be default or upx, got '${VARIANT}'" ;;
+esac
 
 for tool in dpkg-deb tar sha256sum sed install; do
     command -v "${tool}" >/dev/null 2>&1 || die "required tool not found: ${tool}"
@@ -145,6 +161,32 @@ case "${ARCH}" in
     *) DEB_ARCH="${ARCH}" ;;
 esac
 [[ "${DEB_ARCH}" =~ ^[a-z0-9-]+$ ]] || die "invalid architecture: ${ARCH}"
+
+# --- variant identity / package names ---------------------------------------
+BUILD_INFO="${STAGE}/usr/share/voicego/build-info.txt"
+if [ -f "${BUILD_INFO}" ]; then
+    bi_variant="$(sed -n 's/^variant=//p' "${BUILD_INFO}" | tail -n 1)"
+    bi_upx="$(sed -n 's/^upx=//p' "${BUILD_INFO}" | tail -n 1)"
+    if [ -n "${bi_variant}" ] && [ "${bi_variant}" != "${VARIANT}" ]; then
+        die "stage build-info variant=${bi_variant} does not match --variant ${VARIANT}"
+    fi
+    if [ "${VARIANT}" = "upx" ] && [ -n "${bi_upx}" ] && [ "${bi_upx}" != "1" ]; then
+        die "stage build-info upx=${bi_upx} contradicts variant=upx"
+    fi
+    if [ "${VARIANT}" = "default" ] && [ -n "${bi_upx}" ] && [ "${bi_upx}" != "0" ]; then
+        die "stage build-info upx=${bi_upx} contradicts variant=default"
+    fi
+fi
+VARIANT_SUFFIX=""
+PKG_NAME="voicego"
+PKG_DESC="SSIP-compatible speech server (speech-dispatcher protocol)"
+DEB_RELATIONS="Conflicts: voicego-upx"
+if [ "${VARIANT}" = "upx" ]; then
+    VARIANT_SUFFIX="-upx"
+    PKG_NAME="voicego-upx"
+    PKG_DESC="SSIP-compatible speech server (UPX-packed variant)"
+    DEB_RELATIONS="$(printf 'Provides: voicego\nConflicts: voicego\nReplaces: voicego')"
+fi
 
 # --- validate staged payload ------------------------------------------------
 [ -f "${STAGE}/usr/bin/voicegod" ] || die "missing staged binary: ${STAGE}/usr/bin/voicegod"
@@ -252,13 +294,16 @@ if [ -f "${STAGE}/usr/bin/voicego-plugin" ]; then
 else
     warn "voicego-plugin binary is not staged (scripts/build_release.sh stages usr/bin/voicego-plugin in release builds)"
 fi
-find "${STAGE}/usr/libexec/voicego" -maxdepth 1 -type f -name 'voicego-engine-*' -exec chmod 0755 {} +
+if [ -d "${STAGE}/usr/libexec/voicego" ]; then
+    find "${STAGE}/usr/libexec/voicego" -maxdepth 1 -type f -name 'voicego-engine-*' -exec chmod 0755 {} +
+fi
 
 mkdir -p "${OUT}"
 OUT="$(cd "${OUT}" && pwd)"
 
-deb_name="voicego_${DEB_VERSION}_${DEB_ARCH}.deb"
-tar_name="voicego-${TAR_VERSION}-linux-${DEB_ARCH}.tar.gz"
+deb_name="${PKG_NAME}_${DEB_VERSION}_${DEB_ARCH}.deb"
+tar_name="voicego-${TAR_VERSION}-linux-${DEB_ARCH}${VARIANT_SUFFIX}.tar.gz"
+tar_top="voicego-${TAR_VERSION}-linux-${DEB_ARCH}${VARIANT_SUFFIX}"
 deb_path="${OUT}/${deb_name}"
 tar_path="${OUT}/${tar_name}"
 
@@ -282,17 +327,22 @@ installed_size="$(du -sk "${deb_work}" | awk '{print $1}')"
 mkdir -p "${deb_work}/DEBIAN"
 chmod 0755 "${deb_work}/DEBIAN"
 
-sed_escape() {
-    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
-}
-esc_maintainer="$(sed_escape "${MAINTAINER}")"
-esc_version="$(sed_escape "${DEB_VERSION}")"
-esc_arch="$(sed_escape "${DEB_ARCH}")"
-sed -e "s|@VERSION@|${esc_version}|g" \
-    -e "s|@ARCH@|${esc_arch}|g" \
-    -e "s|@MAINTAINER@|${esc_maintainer}|g" \
-    -e "s|@INSTALLED_SIZE@|${installed_size}|g" \
-    "${HERE}/deb/DEBIAN/control.in" > "${deb_work}/DEBIAN/control"
+DEB_RELATIONS="${DEB_RELATIONS}" awk -v pkgname="${PKG_NAME}" -v pkgdesc="${PKG_DESC}" \
+    -v version="${DEB_VERSION}" -v arch="${DEB_ARCH}" -v maintainer="${MAINTAINER}" \
+    -v installed_size="${installed_size}" '
+    $0 == "@DEB_RELATIONS@" {
+        if (ENVIRON["DEB_RELATIONS"] != "") print ENVIRON["DEB_RELATIONS"]
+        next
+    }
+    {
+        gsub(/@PKGNAME@/, pkgname)
+        gsub(/@PKGDESC@/, pkgdesc)
+        gsub(/@VERSION@/, version)
+        gsub(/@ARCH@/, arch)
+        gsub(/@MAINTAINER@/, maintainer)
+        gsub(/@INSTALLED_SIZE@/, installed_size)
+        print
+    }' "${HERE}/deb/DEBIAN/control.in" > "${deb_work}/DEBIAN/control"
 chmod 0644 "${deb_work}/DEBIAN/control"
 install -m 0755 "${HERE}/deb/DEBIAN/postinst" "${deb_work}/DEBIAN/postinst"
 for extra in prerm postrm preinst; do
@@ -315,7 +365,7 @@ echo "built: ${deb_path}"
 
 # --- tarball ----------------------------------------------------------------
 tar_work="$(mktemp -d "${OUT}/.tarroot.XXXXXX")"
-tar_dir="${tar_work}/voicego-${TAR_VERSION}-linux-${DEB_ARCH}"
+tar_dir="${tar_work}/${tar_top}"
 mkdir -p "${tar_dir}"
 cp -a "${STAGE}/." "${tar_dir}/"
 rm -rf "${tar_dir}/DEBIAN"
@@ -324,10 +374,10 @@ install -m 0755 "${HERE}/install.sh" "${tar_dir}/install.sh"
 install -m 0644 "${ROOT}/docs/INSTALL.md" "${tar_dir}/INSTALL.md"
 install -m 0644 "${ROOT}/LICENSE" "${tar_dir}/LICENSE"
 
-tar_args=(--owner=0 --group=0 --numeric-owner -czf "${tar_path}" -C "${tar_work}" "voicego-${TAR_VERSION}-linux-${DEB_ARCH}")
+tar_args=(--owner=0 --group=0 --numeric-owner -czf "${tar_path}" -C "${tar_work}" "${tar_top}")
 if ! tar "${tar_args[@]}" 2>/dev/null; then
     # Some tar implementations/users cannot force ownership; fall back.
-    tar -czf "${tar_path}" -C "${tar_work}" "voicego-${TAR_VERSION}-linux-${DEB_ARCH}"
+    tar -czf "${tar_path}" -C "${tar_work}" "${tar_top}"
 fi
 echo "built: ${tar_path}"
 
@@ -354,6 +404,6 @@ for name in "${deb_name}" "${tar_name}"; do
     echo "updated: ${sidecar}"
 done
 
-echo "packages built:"
+echo "packages built (variant: ${VARIANT}):"
 echo "  deb:  ${deb_path} (Version: ${DEB_VERSION}, Architecture: ${DEB_ARCH})"
 echo "  tar:  ${tar_path} (${TAR_VERSION}, ${DEB_ARCH})"

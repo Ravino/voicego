@@ -1,26 +1,35 @@
 # Arch Linux packaging
 
-`packaging/arch/` builds the official Arch Linux **binary** package for
-VoiceGo from the same release stage as the `.deb` and tarball. No sources are
+`packaging/arch/` builds the official Arch Linux **binary** packages for
+VoiceGo from the same release stages as the `.deb` and tarball: the default
+(unpacked) package `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` and the UPX
+variant `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`. No sources are
 compiled on Arch: the canonical CGO build (Ubuntu 22.04 / glibc 2.35) is
-packaged into `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` inside a pinned
-`archlinux:base-devel` container and smoke-tested there. A separate AUR
-template (`aur/voicego-bin/PKGBUILD`) is provided for the community AUR
-package; CI does not publish it.
+packaged inside a pinned `archlinux:base-devel` container and smoke-tested
+there. A separate AUR template (`aur/voicego-bin/PKGBUILD`) is provided for
+the community AUR package (default unpacked variant only); CI does not
+publish it.
 
 | Path | Purpose |
 |---|---|
-| `PKGBUILD.in` | PKGBUILD template (`@PKGVER@`, `@PKGREL@`, `@ARCH@`, `@BACKUP@`) |
+| `PKGBUILD.in` | PKGBUILD template (`@PKGVER@`, `@PKGREL@`, `@ARCH@`, `@BACKUP@`, plus variant placeholders for `pkgname`, `provides` and `conflicts`) |
 | `voicego.install` | pacman maintainer script: prints user-unit enable instructions only; never starts/enables anything and never calls `systemctl` |
-| `build_arch_pkg.sh` | Container entrypoint: validates the release payload, generates PKGBUILD, runs `makepkg` as a non-root builder, checks metadata/file list, merges checksums, and runs the install/smoke test |
+| `build_arch_pkg.sh` | Container entrypoint: validates the release payload and `--variant default\|upx` against `build-info.txt`, generates PKGBUILD, runs `makepkg` as a non-root builder, checks metadata/file list, merges checksums, and runs the install/smoke test |
 | `aur/voicego-bin/` | AUR `voicego-bin` template (`PKGBUILD` + `.install`), not auto-published |
 
 ## Package design
 
-- **Package name:** `voicego` (the Arch package; `voicego-bin` is the AUR
-  variant with `provides=('voicego')`, `conflicts=('voicego')`).
-  Release artifact names stay unchanged (`voicego-<version>-linux-amd64.tar.gz`,
-  `voicego_<version>_amd64.deb`, `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`).
+- **Package name:** default `voicego` (`conflicts=('voicego-upx')`) and UPX
+  `voicego-upx` (`provides=('voicego')`, `conflicts=('voicego')`). The two
+  variants are mutually exclusive and interchangeable via `Provides`; switching
+  requires removing one before installing the other (back up `/etc/voicego`
+  first). `voicego-bin` is the AUR package with `provides=('voicego')`,
+  `conflicts=('voicego')`, tracking the default unpacked tarball.
+  Default artifact names remain `voicego-<version>-linux-amd64.tar.gz`,
+  `voicego_<version>_amd64.deb`, `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`;
+  the UPX variant adds `-upx` to the tarball and uses `voicego-upx` as the
+  package/file name. Installed paths (including `build-info.txt`, which records
+  `variant=default|upx`) are identical in both variants.
 - **Version mapping:** leading `voicego-`/`v` is stripped; hyphens become dots
   because Arch `pkgver` cannot contain hyphens (`2.0.5-local.1` →
   `2.0.5.local.1`). Leading digit, alphanumerics plus `. _ +` only; unsupported
@@ -47,8 +56,9 @@ package; CI does not publish it.
 - **Backup:** every file under `/etc/voicego` is generated deterministically
   into `backup=()`; pacman preserves user edits and writes `.pacnew` files on
   upgrades.
-- **makepkg options:** `options=('!strip' '!debug')` — the release binaries
-  are UPX-packed and must not be stripped; `source=()` / `sha256sums=()`
+- **makepkg options:** `options=('!strip' '!debug')` — release binaries must
+  not be stripped (they are UPX-packed in the `voicego-upx` variant and
+  unpacked in the default `voicego` variant); `source=()` / `sha256sums=()`
   because the payload is staged locally. `SOURCE_DATE_EPOCH` is passed from the
   workflow (commit time) / defaults to the payload mtime, and `PACKAGER` is
   fixed, so package metadata is reproducible-ish (`PKGEXT=.pkg.tar.zst`).
@@ -91,10 +101,17 @@ docker run --rm --network=host \
   -v "$PWD/packaging/arch:/arch:ro" \
   archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a \
   bash /arch/build_arch_pkg.sh \
+    --variant default \
     --tarball "/release/voicego-${ver}-linux-amd64.tar.gz" \
     --version "${ver}" --arch x86_64 --out /out --work /work \
     --checksum-base /release/SHA256SUMS
 ```
+
+Use `--variant upx` with
+`--tarball "/release/voicego-${ver}-linux-amd64-upx.tar.gz"` to build
+`voicego-upx-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`. The script cross-checks the
+requested variant against `build-info.txt` (`variant=`/`upx=`) and fails on
+mismatch. `--variant` defaults to `default`.
 
 For a local dry-run with incomplete engines (for example only espeak-ng
 staged), add `--allow-missing-engines`; release CI omits it. The script
@@ -105,56 +122,78 @@ only (usable on an Arch host with `base-devel`).
 What the smoke test does inside the container:
 
 1. `pacman -Sy` and installs runtime/test packages: `alsa-lib`, `libsamplerate`,
-   `jack2`, `espeak-ng`, `libpipewire`, `openbsd-netcat` and `upx`.
-2. `pacman -U --noconfirm` of the built package plus `pacman -Q voicego`.
-3. Asserts layout (binaries, core engine, configs, units, docs/examples,
-   licenses), `voicegod -version` against `build-info.txt`, linkage via
-   `ldd` on UPX-decompressed copies (no TTS libs in `voicegod`, no hard
-   `libpipewire` dependency, core espeak-ng plugin links `libespeak-ng` and no
-   classic `libespeak`), and `voicegod -lint -config /etc/voicego/voicego.toml`.
-4. Starts an isolated `voicegod` daemon with a private socket and a generated
+   `jack2`, `espeak-ng`, `libpipewire`, `openbsd-netcat` and `upx`, then
+   `pacman -U --noconfirm` of the built package plus `pacman -Q voicego` (or
+   `voicego-upx`).
+2. Asserts package metadata (`pacman -Qip`: `Name`, `Provides`, `Conflicts`),
+   expected filename, layout (binaries, core engine, configs, units,
+   docs/examples, licenses), `voicegod -version` against `build-info.txt`,
+   packing state (`upx -t` passes on every executable of `voicego-upx` and
+   fails as unpacked on every executable of `voicego`), linkage via
+   `ldd` on UPX-decompressed copies when packed (no TTS libs in `voicegod`, no
+   hard `libpipewire` dependency, core espeak-ng plugin links `libespeak-ng`
+   and no classic `libespeak`), and `voicegod -lint -config
+   /etc/voicego/voicego.toml`.
+3. Starts an isolated `voicegod` daemon with a private socket and a generated
    `null` output config, waits for `"voicegod: ready"`, probes SSIP
    `HELLO`/`X-CAPABILITIES` over `nc -U`, and terminates only its own process
    group.
 
-The script writes `voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`,
-`<package>.pkg.tar.zst.sha256`, and a merged `SHA256SUMS` into `--out`.
+The script writes `voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst` (or
+`voicego-upx-...`), `<package>.pkg.tar.zst.sha256`, and a merged `SHA256SUMS`
+into `--out`.
 
 ## Release workflow integration
 
-`.github/workflows/release.yml` adds an `arch-package` job (`needs: release`,
-runs on `ubuntu-latest`):
+`.github/workflows/release.yml` has a `meta` job (shared metadata and one
+deterministic source snapshot `voicego-<artifact_version>-src.tar.gz` built by
+`scripts/build_source_snapshot.sh`), a `build` matrix
+(`variant: [default, upx]`, runs on `ubuntu-latest`) and an `arch-package`
+matrix (`needs: [meta, build]`, runs on `ubuntu-latest`):
 
-- downloads the `voicego-release-<artifact_version>` workflow artifact (tar/deb/
-  checksums/SBOM/src snapshot);
-- runs `build_arch_pkg.sh` in the pinned `archlinux:base-devel` digest above
-  with the release tarball; the package is built from the same release stage;
-- uploads workflow artifact `voicego-arch-<version>` (`.pkg.tar.zst`,
-  `.sha256`, merged `SHA256SUMS`);
-- when `needs.release.outputs.publish == 'true'`, uploads the package,
-  sidecar checksum and merged `SHA256SUMS` to the GitHub Release
-  (`gh release upload --clobber`) and appends the package bullet to the
-  release notes.
+- each `arch-package` leg downloads its variant build artifact
+  (`voicego-build-<ver>-<variant>`: tarball, deb, sidecars; the source snapshot
+  comes from `meta`);
+- runs `build_arch_pkg.sh --variant <variant>` in the pinned
+  `archlinux:base-devel` digest above with that variant's release tarball; the
+  package is built from the same release stage;
+- the workflow uploads `voicego-arch-<ver>-<variant>` (`.pkg.tar.zst` +
+  `.sha256`) and the combined `voicego-arch-<version>` workflow artifact
+  remains a superset of both variants for existing automation;
+- when `needs.meta.outputs.publish == 'true'` (a manual dispatch requires
+  `publish=true`), the final `publish` job (needs `meta`, `verify` and
+  `arch-package`) uploads both packages, their sidecars and the one canonical
+  combined `SHA256SUMS` to the GitHub Release (`gh release upload --clobber`)
+  and includes separate Default and UPX sections plus both Arch packages in the
+  release notes. Because publication waits for both variants and Arch, an Arch
+  failure blocks core publication — accepted so there is one canonical
+  checksum set.
 
-The release job builds on Ubuntu 22.04 with libpipewire-0.3-dev headers so the
-`pipewire_real` sink compiles in the same stage. The `release` job also emits
-the deterministic source snapshot `voicego-<artifact_version>-src.tar.gz`
-(from a clean `git archive HEAD`); offline builds against it need a warm Go
-module cache because the snapshot does not vendor modules.
+The release build runs on Ubuntu 22.04 with libpipewire-0.3-dev headers so the
+`pipewire_real` sink compiles in the same stage. It builds both variants
+(default unpacked, `UPX=0`; UPX packed, `UPX=1`) in parallel with
+`SKIP_SOURCE_SNAPSHOT=1` so the `meta` job is the only source-snapshot writer.
+Offline builds against the shared source snapshot need a warm Go module cache
+because the snapshot does not vendor modules.
 
 ## Updating the AUR `voicego-bin` template
 
-`aur/voicego-bin/` is a template, not published automatically:
+`aur/voicego-bin/` is a template, not published automatically. It tracks the
+**default (unpacked)** release tarball (`voicego-<version>-linux-amd64.tar.gz`);
+the UPX variant is not offered as a separate AUR package, and the AUR package
+URL/name/`provides`/`conflicts` stay unchanged:
 
 1. Set `_artifactver` to the release artifact version (no leading `v`, used
    verbatim in the release tag/tarball name) and `pkgver` to the same version
    with hyphens normalized to dots (`2.0.5-rc1` → `2.0.5.rc1`).
-2. Put the release tarball's SHA-256 (from the release `SHA256SUMS`) into
-   `sha256sums=()`, replacing `'SKIP'`.
+2. Put the default release tarball's SHA-256 (from the release `SHA256SUMS`)
+   into `sha256sums=()`, replacing `'SKIP'`.
 3. Keep `depends`, `optdepends` and `backup` in sync with `PKGBUILD.in` /
    `voicego.install`; the source tree packaged by `build_packages.sh` now
    includes `PLUGIN_*.md` docs and `examples/`.
-4. Validate with `namcap PKGBUILD` and `makepkg -si` on an Arch system.
+4. Validate with `namcap PKGBUILD` and `makepkg -si` on an Arch system. The
+   packaged binaries are now unpacked by default; `options=('!strip' '!debug')`
+   is still kept.
 
 ## Docs handoff (`docs/INSTALL.md`, owned by tech-writer)
 
@@ -162,9 +201,11 @@ Suggested Arch subsection for `docs/INSTALL.md` §2 (adapt heading/numbering):
 
 > ### Arch Linux (`voicego` package / AUR `voicego-bin`)
 >
-> The release attaches `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
-> (`pkgver` has hyphens replaced by dots, e.g. `2.0.5-local.1` →
-> `2.0.5.local.1`). Install it with:
+> The release attaches the default `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
+> and the UPX `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (`pkgver` has
+> hyphens replaced by dots, e.g. `2.0.5-local.1` → `2.0.5.local.1`), with
+> mutual `Conflicts`/`Provides` (`voicego` vs `voicego-upx`). Install the
+> default with:
 >
 > ```bash
 > sha256sum -c SHA256SUMS --ignore-missing

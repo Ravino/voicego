@@ -14,12 +14,19 @@
 #      configs, units, docs).
 #   2. Generates PKGBUILD from PKGBUILD.in (sanitized Arch pkgver, backup=()
 #      from every file under etc/voicego).
-#   3. Builds voicego-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst with makepkg as a
-#      non-root builder user in ${startdir}/payload (no sources, no network).
+#   3. Builds voicego[-upx]-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst with makepkg
+#      as a non-root builder user in ${startdir}/payload (no sources, no
+#      network).
 #   4. Writes the .sha256 sidecar and merges the checksum into SHA256SUMS.
 #   5. Optionally smoke-tests the package in the same container: pacman -Sy
-#      runtime deps, pacman -U, layout/version/ldd/-lint checks and an
-#      isolated null-sink voicegod daemon + SSIP X-CAPABILITIES probe.
+#      runtime deps, pacman -U, layout/version/ldd/-lint checks, packing-state
+#      verification (default=unpacked, upx=packed) and an isolated null-sink
+#      voicegod daemon + SSIP X-CAPABILITIES probe.
+#
+# Variants: --variant default|upx (default: default). The upx variant builds
+# package voicego-upx (provides/conflicts voicego) from the -upx tarball or
+# stage; the default package voicego conflicts voicego-upx. build-info.txt
+# variant=/upx= lines must agree when present.
 #
 # Usage:
 #   build_arch_pkg.sh --tarball FILE --version VER --out DIR [options]
@@ -27,9 +34,10 @@
 #
 # Options:
 #   --stage DIR              staged FHS rootfs containing usr/ and etc/
-#   --tarball FILE           release tarball voicego-<ver>-linux-amd64.tar.gz
+#   --tarball FILE           release tarball voicego-<ver>-linux-amd64[-upx].tar.gz
 #   --version VER            release version (leading v/voicego- stripped)
 #   --arch ARCH              x86_64 (default; amd64 maps to x86_64) or aarch64
+#   --variant default|upx    release variant (default: default)
 #   --out DIR                output directory for package/.sha256/SHA256SUMS
 #   --work DIR               scratch directory (default: mktemp -d)
 #   --pkgrel N               Arch pkgrel (default 1)
@@ -73,6 +81,7 @@ STAGE=""
 TARBALL=""
 VERSION=""
 ARCH="x86_64"
+VARIANT="default"
 OUT=""
 WORK=""
 PKGREL="1"
@@ -87,6 +96,7 @@ while [ "$#" -gt 0 ]; do
         --tarball) TARBALL="${2:?--tarball needs a value}"; shift 2 ;;
         --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
         --arch) ARCH="${2:?--arch needs a value}"; shift 2 ;;
+        --variant) VARIANT="${2:?--variant needs a value}"; shift 2 ;;
         --out) OUT="${2:?--out needs a value}"; shift 2 ;;
         --work) WORK="${2:?--work needs a value}"; shift 2 ;;
         --pkgrel) PKGREL="${2:?--pkgrel needs a value}"; shift 2 ;;
@@ -103,6 +113,10 @@ done
 [ -n "${OUT}" ] || { usage >&2; die "--out is required"; }
 [ -n "${STAGE}" ] || [ -n "${TARBALL}" ] || { usage >&2; die "--stage or --tarball is required"; }
 [ -z "${STAGE}" ] || [ -z "${TARBALL}" ] || die "--stage and --tarball are mutually exclusive"
+case "${VARIANT}" in
+    default|upx) ;;
+    *) die "--variant must be default or upx, got '${VARIANT}'" ;;
+esac
 
 resolve_abs() {
     case "$1" in
@@ -156,10 +170,21 @@ fi
 [[ "${PKGREL}" =~ ^[1-9][0-9]*$ ]] || die "invalid --pkgrel '${PKGREL}' (positive integer required)"
 
 case "${ARCH}" in
-    x86_64|amd64) ARCH="x86_64" ;;
-    aarch64|arm64) ARCH="aarch64" ;;
+    x86_64|amd64) ARCH="x86_64"; ARTIFACT_ARCH="amd64" ;;
+    aarch64|arm64) ARCH="aarch64"; ARTIFACT_ARCH="arm64" ;;
     *) die "unsupported --arch '${ARCH}' (supported: x86_64/amd64, aarch64/arm64)" ;;
 esac
+
+VARIANT_SUFFIX=""
+PKG_NAME="voicego"
+PKG_DESC="Parallel SSIP-compatible speech server (speech-dispatcher protocol)"
+PKG_RELATIONS="conflicts=('voicego-upx')"
+if [ "${VARIANT}" = "upx" ]; then
+    VARIANT_SUFFIX="-upx"
+    PKG_NAME="voicego-upx"
+    PKG_DESC="Parallel SSIP-compatible speech server (UPX-packed variant)"
+    PKG_RELATIONS="$(printf "provides=('voicego')\nconflicts=('voicego')")"
+fi
 
 for tool in tar makepkg pacman sha256sum install sed awk grep find; do
     command -v "${tool}" >/dev/null 2>&1 || die "required tool not found: ${tool}"
@@ -167,7 +192,7 @@ done
 [ -f "${SCRIPT_DIR}/PKGBUILD.in" ] || die "missing ${SCRIPT_DIR}/PKGBUILD.in"
 [ -f "${SCRIPT_DIR}/voicego.install" ] || die "missing ${SCRIPT_DIR}/voicego.install"
 
-note "version=${VERSION} pkgver=${PKGVER} pkgrel=${PKGREL} arch=${ARCH}"
+note "version=${VERSION} pkgver=${PKGVER} pkgrel=${PKGREL} arch=${ARCH} variant=${VARIANT}"
 note "work=${WORK} out=${OUT}"
 
 # --- extract/validate payload ----------------------------------------------
@@ -178,6 +203,9 @@ if [ -n "${TARBALL}" ]; then
     tar -xzf "${TARBALL}" -C "${extract_dir}"
     mapfile -t tops < <(find "${extract_dir}" -mindepth 1 -maxdepth 1 -type d -print)
     [ "${#tops[@]}" -eq 1 ] || die "expected exactly one top-level directory in ${TARBALL}, found: ${tops[*]:-none}"
+    expected_top="${extract_dir}/voicego-${VERSION}-linux-${ARTIFACT_ARCH}${VARIANT_SUFFIX}"
+    [ "${tops[0]}" = "${expected_top}" ] || \
+        die "unexpected tarball top directory '$(basename "${tops[0]}")' (expected '$(basename "${expected_top}")' for variant=${VARIANT})"
     STAGE="${tops[0]}"
     note "extracted tarball: ${TARBALL}"
 fi
@@ -190,6 +218,22 @@ fi
 [ -f "${STAGE}/usr/share/doc/voicego/INSTALL.md" ] || die "payload missing usr/share/doc/voicego/INSTALL.md"
 [ -f "${STAGE}/usr/share/doc/voicego/LICENSE" ] || die "payload missing usr/share/doc/voicego/LICENSE"
 [ -f "${STAGE}/usr/share/voicego/build-info.txt" ] || die "payload missing usr/share/voicego/build-info.txt"
+bi_variant="$(sed -n 's/^variant=//p' "${STAGE}/usr/share/voicego/build-info.txt" | tail -n 1)"
+bi_upx="$(sed -n 's/^upx=//p' "${STAGE}/usr/share/voicego/build-info.txt" | tail -n 1)"
+if [ -z "${bi_variant}" ]; then
+    if [ "${VARIANT}" = "upx" ]; then
+        die "build-info.txt has no variant= line but --variant upx was requested"
+    fi
+    warn "build-info.txt has no variant= line (legacy payload; treating as default)"
+elif [ "${bi_variant}" != "${VARIANT}" ]; then
+    die "build-info.txt variant=${bi_variant} does not match --variant ${VARIANT}"
+fi
+if [ "${VARIANT}" = "upx" ] && [ -n "${bi_upx}" ] && [ "${bi_upx}" != "1" ]; then
+    die "build-info.txt upx=${bi_upx} contradicts variant=upx"
+fi
+if [ "${VARIANT}" = "default" ] && [ -n "${bi_upx}" ] && [ "${bi_upx}" != "0" ]; then
+    die "build-info.txt upx=${bi_upx} contradicts variant=default"
+fi
 
 present_engines=()
 missing_engines=()
@@ -267,11 +311,22 @@ for f in "${backup_files[@]}"; do
 done
 
 # --- generate PKGBUILD ------------------------------------------------------
-sed -e "s|@PKGVER@|${PKGVER}|g" \
-    -e "s|@PKGREL@|${PKGREL}|g" \
-    -e "s|@ARCH@|${ARCH}|g" \
-    -e "s|@BACKUP@|${backup_entries}|g" \
-    "${SCRIPT_DIR}/PKGBUILD.in" > "${pkgwork}/PKGBUILD"
+PKG_BACKUP="${backup_entries}" PKG_RELATIONS="${PKG_RELATIONS}" \
+    awk -v pkgname="${PKG_NAME}" -v pkgdesc="${PKG_DESC}" -v pkgver="${PKGVER}" \
+    -v pkgrel="${PKGREL}" -v pkgarch="${ARCH}" '
+    $0 == "@PKGRELATIONS@" {
+        if (ENVIRON["PKG_RELATIONS"] != "") print ENVIRON["PKG_RELATIONS"]
+        next
+    }
+    {
+        gsub(/@PKGNAME@/, pkgname)
+        gsub(/@PKGDESC@/, pkgdesc)
+        gsub(/@PKGVER@/, pkgver)
+        gsub(/@PKGREL@/, pkgrel)
+        gsub(/@ARCH@/, pkgarch)
+        gsub(/@BACKUP@/, ENVIRON["PKG_BACKUP"])
+        print
+    }' "${SCRIPT_DIR}/PKGBUILD.in" > "${pkgwork}/PKGBUILD"
 if grep -Eq '@[A-Z_]+@' "${pkgwork}/PKGBUILD"; then
     die "unsubstituted placeholder left in generated PKGBUILD"
 fi
@@ -311,15 +366,16 @@ else
         PACKAGER="${packager}" makepkg -f --nodeps --noconfirm)
 fi
 
-pkgfile="$(find "${pkgwork}" -maxdepth 1 -type f -name "voicego-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst" -print -quit)"
+expected_pkg="${PKG_NAME}-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst"
+pkgfile="$(find "${pkgwork}" -maxdepth 1 -type f -name "${expected_pkg}" -print -quit)"
 if [ -z "${pkgfile}" ]; then
-    pkgfile="$(find "${pkgwork}" -maxdepth 1 -type f -name 'voicego-*.pkg.tar.zst' -print -quit)"
+    pkgfile="$(find "${pkgwork}" -maxdepth 1 -type f -name "${PKG_NAME}-*.pkg.tar.zst" -print -quit)"
 fi
 [ -n "${pkgfile}" ] && [ -f "${pkgfile}" ] || die "makepkg produced no package file under ${pkgwork}"
 pkgname="$(basename "${pkgfile}")"
 case "${pkgname}" in
-    "voicego-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst") ;;
-    *) die "unexpected package filename '${pkgname}' (expected voicego-${PKGVER}-${PKGREL}-${ARCH}.pkg.tar.zst)" ;;
+    "${expected_pkg}") ;;
+    *) die "unexpected package filename '${pkgname}' (expected ${expected_pkg})" ;;
 esac
 install -m 0644 "${pkgfile}" "${OUT}/${pkgname}"
 note "built package: ${OUT}/${pkgname}"
@@ -344,9 +400,20 @@ meta="$(pacman -Qip "${OUT}/${pkgname}" 2>/dev/null)" || die "pacman -Qip failed
 meta_field() {
     printf '%s\n' "${meta}" | awk -F': ' -v k="$1" '$1 ~ "^"k"[[:space:]]*$" { print $2; exit }'
 }
-[ "$(meta_field Name)" = "voicego" ] || die "package Name is not voicego: $(meta_field Name)"
+[ "$(meta_field Name)" = "${PKG_NAME}" ] || die "package Name '$(meta_field Name)' != '${PKG_NAME}'"
 [ "$(meta_field Version)" = "${PKGVER}-${PKGREL}" ] || die "package Version '$(meta_field Version)' != '${PKGVER}-${PKGREL}'"
 [ "$(meta_field Architecture)" = "${ARCH}" ] || die "package Architecture '$(meta_field Architecture)' != '${ARCH}'"
+meta_provides="$(meta_field Provides)"
+meta_conflicts="$(meta_field 'Conflicts With')"
+if [ "${VARIANT}" = "upx" ]; then
+    printf '%s\n' "${meta_provides}" | grep -qw 'voicego' || \
+        die "voicego-upx package must Provides: voicego (got '${meta_provides:-<empty>}')"
+    printf '%s\n' "${meta_conflicts}" | grep -qw 'voicego' || \
+        die "voicego-upx package must Conflicts With: voicego (got '${meta_conflicts:-<empty>}')"
+else
+    printf '%s\n' "${meta_conflicts}" | grep -qw 'voicego-upx' || \
+        die "voicego package must Conflicts With: voicego-upx (got '${meta_conflicts:-<empty>}')"
+fi
 
 if ! file_list="$(pacman -Qlp "${OUT}/${pkgname}" 2>/dev/null | awk '{ print $2 }' | LC_ALL=C sort)"; then
     die "pacman -Qlp failed on ${pkgname}"
@@ -379,7 +446,7 @@ fi
 while IFS= read -r f; do
     pkg_has_file "/${f}" || die "package file list missing /${f}"
 done < <(cd "${PAYLOAD}" && find etc/voicego -type f -print | LC_ALL=C sort)
-note "metadata ok: Name=voicego Version=${PKGVER}-${PKGREL} Architecture=${ARCH} files=$(printf '%s\n' "${file_list}" | wc -l | tr -d ' ')"
+note "metadata ok: Name=${PKG_NAME} Version=${PKGVER}-${PKGREL} Architecture=${ARCH} files=$(printf '%s\n' "${file_list}" | wc -l | tr -d ' ')"
 
 # --- smoke test -------------------------------------------------------------
 if [ "${SKIP_SMOKE}" -eq 1 ]; then
@@ -472,8 +539,31 @@ fi
 if [ -f "${PAYLOAD}/usr/share/doc/voicego/PLUGIN_CONTRACT.md" ]; then
     [ -f /usr/share/doc/voicego/PLUGIN_CONTRACT.md ] || die "installed PLUGIN_CONTRACT.md missing"
 fi
-pacman -Q voicego >/dev/null 2>&1 || die "pacman -Q voicego failed after install"
+pacman -Q "${PKG_NAME}" >/dev/null 2>&1 || die "pacman -Q ${PKG_NAME} failed after install"
 note "layout ok"
+
+note "== smoke: packing state (variant=${VARIANT}) =="
+command -v upx >/dev/null 2>&1 || die "upx missing for packing-state verification"
+smoke_bins=(/usr/bin/voicegod)
+[ -e /usr/bin/voicego ] && smoke_bins+=(/usr/bin/voicego)
+[ -e /usr/bin/voicego-plugin ] && smoke_bins+=(/usr/bin/voicego-plugin)
+for e in "${present_engines[@]}"; do
+    smoke_bins+=("/usr/libexec/voicego/voicego-engine-${e}")
+done
+for b in "${smoke_bins[@]}"; do
+    if env -u UPX upx -t "${b}" >/dev/null 2>&1; then
+        packed=1
+    else
+        packed=0
+    fi
+    if [ "${VARIANT}" = "upx" ] && [ "${packed}" -ne 1 ]; then
+        die "variant=upx but ${b} is not UPX-packed (upx -t failed)"
+    fi
+    if [ "${VARIANT}" = "default" ] && [ "${packed}" -ne 0 ]; then
+        die "variant=default but ${b} is UPX-packed (upx -t succeeded)"
+    fi
+done
+note "ok: packing state matches variant=${VARIANT} for ${#smoke_bins[@]} binaries"
 
 note "== smoke: voicegod -version =="
 version_out="$(env -u LD_LIBRARY_PATH env -u LD_PRELOAD /usr/bin/voicegod -version 2>&1)" || {

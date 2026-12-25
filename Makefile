@@ -189,19 +189,44 @@ SBOM_OUT           ?= $(CURDIR)/build/sbom/voicego.cdx.json
 
 # Release packaging (scripts/build_release.sh, scripts/release_check.sh,
 # scripts/gen_pgo.sh). Defaults: VERSION from `git describe --tags --always
-# --dirty`; ARCH=amd64; GOAMD64=v1 for broad Linux compatibility; UPX=1;
-# the core real engine (espeak-ng) required unless
+# --dirty`; ARCH=amd64; GOAMD64=v1 for broad Linux compatibility; variant
+# default (binaries NOT UPX-packed, RELEASE_UPX=0). Select the UPX-packed
+# variant with RELEASE_UPX=1 or RELEASE_VARIANT=upx (marked -upx/voicego-upx).
+# The core real engine (espeak-ng) is required unless
 # ALLOW_MISSING_ENGINES=1 (local dry-run only); optional out-of-core plugins
 # (classic espeak, RHVoice, piper) are not part of the core release. See
 # scripts/README.md.
 RELEASE_VERSION    ?=
 RELEASE_ARCH       ?= amd64
 RELEASE_GOAMD64    ?= v1
-RELEASE_UPX        ?= 1
+RELEASE_UPX        ?= 0
+RELEASE_VARIANT    ?= $(if $(filter 1,$(RELEASE_UPX)),upx,default)
 RELEASE_PGO        ?= auto
 ALLOW_MISSING_ENGINES ?= 0
 RELEASE_ARTIFACT   ?=
 PGO_OUT            ?= $(CURDIR)/build/pgo/default.pgo
+
+# Reject conflicting/unknown variant settings instead of silently normalizing
+# them; VARIANT and UPX must agree (default/0 or upx/1).
+RELEASE_UPX_EXPLICIT := $(if $(filter command line environment override,$(origin RELEASE_UPX)),1,0)
+RELEASE_VARIANT_EXPLICIT := $(if $(filter command line environment override,$(origin RELEASE_VARIANT)),1,0)
+ifeq ($(strip $(RELEASE_UPX)),)
+$(error RELEASE_UPX must be 0 or 1 (got '$(RELEASE_UPX)'))
+endif
+ifneq ($(filter 0 1,$(RELEASE_UPX)),$(RELEASE_UPX))
+$(error RELEASE_UPX must be 0 or 1 (got '$(RELEASE_UPX)'))
+endif
+ifeq ($(strip $(RELEASE_VARIANT)),)
+$(error RELEASE_VARIANT must be default or upx (got '$(RELEASE_VARIANT)'))
+endif
+ifneq ($(filter default upx,$(RELEASE_VARIANT)),$(RELEASE_VARIANT))
+$(error RELEASE_VARIANT must be default or upx (got '$(RELEASE_VARIANT)'))
+endif
+ifeq ($(RELEASE_UPX_EXPLICIT)$(RELEASE_VARIANT_EXPLICIT),11)
+ifneq ($(if $(filter upx,$(RELEASE_VARIANT)),1,0),$(RELEASE_UPX))
+$(error RELEASE_VARIANT=$(RELEASE_VARIANT) conflicts with RELEASE_UPX=$(RELEASE_UPX); VARIANT and UPX must agree (default/0 or upx/1))
+endif
+endif
 
 .PHONY: all build test race ctest real-headless-tests clean-tmp-regression \
         plugin-contract client-conformance fuzz-smoke bench bench-micro bench-e2e \
@@ -475,17 +500,24 @@ pgo-profile:
 
 ## release: build the release stage + tarball/.deb (scripts/build_release.sh).
 ## Requires the core real engine prerequisite (espeak-ng) unless
-## ALLOW_MISSING_ENGINES=1 for a local dry-run. Applies UPX (RELEASE_UPX=1
-## default). Optional out-of-core plugins are not part of the core release.
+## ALLOW_MISSING_ENGINES=1 for a local dry-run. Default variant is unpacked
+## (RELEASE_UPX=0, RELEASE_VARIANT=default); RELEASE_UPX=1 or
+## RELEASE_VARIANT=upx builds the UPX-packed -upx/voicego-upx variant.
+## Conflicting explicit settings (e.g. RELEASE_VARIANT=default RELEASE_UPX=1)
+## are rejected; VARIANT and UPX must agree.
+## Optional out-of-core plugins are not part of the core release.
 release:
 	GO="$(GO)" VERSION="$(RELEASE_VERSION)" ARCH="$(RELEASE_ARCH)" \
-	    GOAMD64="$(RELEASE_GOAMD64)" UPX="$(RELEASE_UPX)" PGO="$(RELEASE_PGO)" \
+	    GOAMD64="$(RELEASE_GOAMD64)" VARIANT="$(RELEASE_VARIANT)" \
+	    UPX="$(if $(filter upx,$(RELEASE_VARIANT)),1,0)" PGO="$(RELEASE_PGO)" \
 	    ALLOW_MISSING_ENGINES="$(ALLOW_MISSING_ENGINES)" \
 	    "$(CURDIR)/scripts/build_release.sh"
 
 ## release-check: verify a release artifact in an isolated temp prefix
-## (scripts/release_check.sh). Pass RELEASE_ARTIFACT=... or default to the
-## newest build/release/*.tar.gz. Never touches live paths; null sink only.
+## (scripts/release_check.sh). Pass RELEASE_ARTIFACT=... (or several paths) or
+## default to the newest default build/release/*.tar.gz. Enforces the
+## build-info variant packing state (default=unpacked, upx=packed). Never
+## touches live paths; null sink only.
 release-check:
 	ALLOW_MISSING_ENGINES="$(ALLOW_MISSING_ENGINES)" \
 	    "$(CURDIR)/scripts/release_check.sh" $(RELEASE_ARTIFACT)

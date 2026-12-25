@@ -1,4 +1,4 @@
-Package: voicego
+Package: @PKGNAME@
 Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: @MAINTAINER@
@@ -9,7 +9,8 @@ Suggests: pipewire-alsa, python3-speechd, orca
 Section: sound
 Priority: optional
 Homepage: https://github.com/Ravino/voicego
-Description: SSIP-compatible speech server (speech-dispatcher protocol)
+@DEB_RELATIONS@
+Description: @PKGDESC@
  VoiceGo is a modern, parallel, text-to-speech daemon written in Go that
  implements the speech-dispatcher SSIP wire protocol for existing
  libspeechd clients such as Orca and spd-say.

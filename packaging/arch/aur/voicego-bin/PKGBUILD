@@ -1,8 +1,11 @@
 # Maintainer: VoiceGo Maintainers <maintainers@voicego.invalid>
 #
 # AUR template for voicego-bin (NOT published by CI). It installs the
-# upstream release tarball (same Ubuntu 22.04 / glibc 2.35 binaries as the
-# .deb and the official Arch package) without compiling.
+# upstream default (unpacked) release tarball (same Ubuntu 22.04 / glibc 2.35
+# binaries as the .deb and the official Arch package) without compiling.
+# Size-critical users can point source()/top at the separate UPX tarball
+# voicego-<artifactver>-linux-amd64-upx.tar.gz (top dir ...-upx), which is
+# named differently from the default tarball on purpose.
 #
 # Update procedure for a new upstream release:
 #   1. Set _artifactver to the release artifact version (no leading "v";
@@ -10,8 +13,8 @@
 #      Set pkgver to the same version with any hyphen replaced by a dot
 #      (Arch pkgver cannot contain hyphens: 2.0.5-rc1 -> 2.0.5.rc1).
 #   2. Replace sha256sums with the value published in the release SHA256SUMS
-#      for voicego-<artifact version>-linux-amd64.tar.gz (or leave 'SKIP'
-#      for a local check).
+#      for voicego-<artifact version>-linux-amd64.tar.gz (the default,
+#      unpacked tarball; or leave 'SKIP' for a local check).
 #   3. Keep depends/optdepends/backup in sync with packaging/arch/PKGBUILD.in.
 #
 # Build/install locally:  makepkg -si

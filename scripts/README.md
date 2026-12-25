@@ -815,20 +815,29 @@ the release workflow has no signing secret or bundle publication job.
 
 ### `build_release.sh`
 
-Builds the staged release rootfs, UPX-packs the executables, and produces the
-tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
-`RELEASE_ARCH`, `RELEASE_GOAMD64`, `RELEASE_UPX`, `RELEASE_PGO`,
-`ALLOW_MISSING_ENGINES`).
+Builds one variant of the staged release rootfs, optionally UPX-packs the
+executables, and produces the tarball/.deb/checksums. Make wrapper:
+`make release` (`RELEASE_VERSION`, `RELEASE_ARCH`, `RELEASE_GOAMD64`,
+`RELEASE_UPX` default `0`, `RELEASE_VARIANT` default derived from
+`RELEASE_UPX`, `RELEASE_PGO`, `ALLOW_MISSING_ENGINES`). Explicit invalid or
+conflicting `RELEASE_VARIANT`/`RELEASE_UPX` values (e.g.
+`RELEASE_VARIANT=default RELEASE_UPX=1`) fail at Makefile parse time, even
+under `make -n`.
 
 - **Inputs:** `VERSION`/`RELEASE_VERSION` (default
   `git describe --tags --always --dirty` with a leading `voicego-` stripped),
   `ARCH` (`amd64` default, `arm64`; native CGO build only), `GOAMD64` (default
-  `v1` for broad compatibility; `v3` optional), `UPX` (`1` default), `PGO`
-  (`auto` default, `1`, `0`/`off`, or a profile path via `PGO_PROFILE`),
+  `v1` for broad compatibility; `v3` optional), `VARIANT` (`default` or
+  `upx`; derived from `UPX` when unset and cross-validated — `default`
+  requires `UPX=0`, `upx` requires `UPX=1`), `UPX` (`0` default; `1` packs),
+  `PGO` (`auto` default, `1`, `0`/`off`, or a profile path via `PGO_PROFILE`),
   `ALLOW_MISSING_ENGINES` (`0` default; `1` is a local dry-run only),
-  `RELEASE_ROOT` (default `build/release`), `SKIP_PACKAGING=1`.
+  `SKIP_SOURCE_SNAPSHOT=1` (skip creating the shared source snapshot, e.g. in
+  parallel variant builds), `RELEASE_ROOT` (default `build/release`),
+  `SKIP_PACKAGING=1`.
 - **Stage layout:** `build/release/voicego-<artifact-version>-linux-<arch>/`
-  with `usr/bin/voicegod` (`-tags alsa_real,jack_real,pipewire_real`; no TTS
+  for the default variant or `...-<arch>-upx/` for `VARIANT=upx`, with
+  `usr/bin/voicegod` (`-tags alsa_real,jack_real,pipewire_real`; no TTS
   libraries and no hard `libpipewire` DT_NEEDED — `libpipewire-0.3.so.0` is
   dlopened at runtime), `usr/bin/voicego` (pure-Go control/plugin CLI,
   `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"`), `usr/bin/voicego-plugin`
@@ -840,9 +849,10 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   (INSTALL/LICENSE/PLUGIN_CONTRACT.md/PLUGIN_DEV.md/PLUGIN_SDK.md/
   ENGINE_CONTRACT.md/SPEC_V2.md + `examples/` source tree including
   `examples/engines.d/espeak.toml`), and
-  `usr/share/voicego/build-info.txt` (includes `voicegod_tags`,
-  `voicego_plugin=1`, `engines_built`, `engines_skipped` and source-snapshot
-  fields). Packaging then overlays `configs/release/` → `etc/voicego/`
+  `usr/share/voicego/build-info.txt` (includes `variant=default|upx`, `upx=0|1`,
+  `voicegod_tags`, `voicego_plugin=1`, `engines_built`, `engines_skipped` and
+  source-snapshot fields). Packaging then overlays `configs/release/` →
+  `etc/voicego/`
   (core engine config `espeak-ng.toml`, `outputs/pipewire.toml`,
   `output_module = "auto"`), `packaging/rootfs/`, licenses/Orca/systemd examples from
   `packaging/build_packages.sh` (when present) or a built-in fallback.
@@ -860,26 +870,36 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   output path. After packaging, existing `<artifact>.sha256` sidecars are
   refreshed so a same-version rebuild cannot leave stale checksums next to an
   updated `SHA256SUMS`.
-- **Source snapshot:** creates `voicego-<artifact-version>-src.tar.gz` with a
-  `.sha256` sidecar and a `SHA256SUMS` entry, so external plugin developers
-  can build against the local `voicego` module source. On a clean tree it is
-  deterministic `git archive HEAD` (tracked files only); release builds
+- **Source snapshot:** creates the shared
+  `voicego-<artifact-version>-src.tar.gz` (also via
+  `scripts/build_source_snapshot.sh`) with a `.sha256` sidecar and a
+  `SHA256SUMS` entry, so external plugin developers can build against the
+  local `voicego` module source. On a clean tree it is deterministic
+  `git archive HEAD` (tracked files only); release builds
   (`ALLOW_MISSING_ENGINES=0`) reject a dirty/untracked tree so the snapshot
   matches the staged binaries/docs. A dirty local dry-run
   (`ALLOW_MISSING_ENGINES=1` or `ALLOW_DIRTY_SOURCE=1`) snapshots the working
   tree (tracked + untracked non-ignored files) and records
   `source_snapshot_dirty=1` in `build-info.txt`; `release_check.sh` warns for
-  that in dry-run mode and fails it as a release artifact. The snapshot has no
-  vendored Go modules: offline builds (`GOPROXY=off`) against it need a warm
-  module cache (`go mod download` while online, including
-  `examples/external-engine`). The release workflow checksums and
-  extracts/builds it via `release_check.sh` rather than recreating it.
-- **UPX (default on):** every staged executable (`voicegod`, `voicego` CLI,
-  `voicego-plugin` and the core engine plugin) is packed with `upx --best --lzma` and
-  verified with `upx -t`; UPX 4.2.4 shrinks these Go binaries to ~29% of their
-  size. The tool parses an environment variable literally named `UPX` as
-  options, so the script invokes upx with `env -u UPX` while keeping `UPX=0/1`
-  as the build flag. Set `UPX=0` to skip. UPX removes the outer ELF dynamic
+  that in dry-run mode and fails it as a release artifact. The snapshot is
+  shared by both variants (one copy per release); `SKIP_SOURCE_SNAPSHOT=1`
+  avoids a second parallel writer. The snapshot has no vendored Go modules:
+  offline builds (`GOPROXY=off`) against it need a warm module cache
+  (`go mod download` while online, including `examples/external-engine`). The
+  release workflow checksums and extracts/builds it via `release_check.sh`
+  rather than recreating it.
+- **UPX (off by default):** with `UPX=0` (default, `VARIANT=default`) binaries
+  stay unpacked and `voicego` CLI startup stays ~0.013 s CPU instead of
+  ~0.57 s. With `UPX=1` (`VARIANT=upx`) every staged executable (`voicegod`,
+  `voicego` CLI, `voicego-plugin` and the core engine plugin) is packed with
+  `upx --best --lzma` and verified with `upx -t`; UPX 4.2.4 shrinks these Go
+  binaries to ~29% of their size. For the UPX variant the script asserts every
+  executable passes `upx -t`; the default variant does not invoke `upx`, and
+  the strict unpacked assertion (`upx -t` must fail) lives in
+  `scripts/release_check.sh` during release verification. The tool parses an
+  environment variable literally
+  named `UPX` as options, so the script invokes upx with `env -u UPX` while
+  keeping `UPX=0/1` as the build flag. UPX removes the outer ELF dynamic
   section/section headers, so external `ldd` reports "not a dynamic
   executable" and `go version -m` reports "not a Go executable" on a packed
   binary. The binaries still execute normally (the runtime `voicegod -version`
@@ -887,12 +907,14 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   verification on packed artifacts decompresses a scratch copy with `upx -d`
   (see `verify_ldd.sh`).
 - **Packaging:** if `packaging/build_packages.sh` exists it is called with
-  `--stage --version --arch --out` (plus `--allow-missing-engines` only for
-  `ALLOW_MISSING_ENGINES=1` dry-runs) and produces
-  `voicego_<deb-version>_<arch>.deb` (via `dpkg-deb --root-owner-group
-  --build`), `voicego-<version>-linux-<arch>.tar.gz`, and `SHA256SUMS`.
-  Without that script, a built-in fallback overlays configs/rootfs, builds the
-  tarball and (if supported) the .deb, and writes `SHA256SUMS`.
+  `--stage --version --arch --variant --out` (plus `--allow-missing-engines`
+  only for `ALLOW_MISSING_ENGINES=1` dry-runs) and produces
+  `voicego_<deb-version>_<arch>.deb` + `voicego-<version>-linux-<arch>.tar.gz`
+  for the default variant, or `voicego-upx_<deb-version>_<arch>.deb` +
+  `voicego-<version>-linux-<arch>-upx.tar.gz` for `upx` (via `dpkg-deb
+  --root-owner-group --build`), plus sidecars and `SHA256SUMS`. Without that
+  script, a built-in fallback overlays configs/rootfs, builds the tarball and
+  (if supported) the .deb with variant-aware names, and writes `SHA256SUMS`.
 - **Missing engines:** without `ALLOW_MISSING_ENGINES=1`, a missing native
   prerequisite or engine compile failure aborts (exit 3 prerequisite-limited /
   exit 1 compile failure): release/CI requires the core engine espeak-ng.
@@ -900,6 +922,30 @@ tarball/.deb/checksums. Make wrapper: `make release` (`RELEASE_VERSION`,
   recorded in `build-info.txt` (`engines_skipped`) for local dry-runs; a
   missing `libpipewire-0.3-dev` may likewise drop `pipewire_real` from
   `voicegod_tags` with a warning.
+
+### `build_source_snapshot.sh`
+
+Creates the shared deterministic source snapshot for a release:
+`voicego-<artifact-version>-src.tar.gz` (top-level `voicego-<version>/`) from
+`git archive --prefix ... HEAD | gzip -n -9` on a clean tree, plus its
+`.sha256` sidecar and an entry merged into a sorted `SHA256SUMS`. Extracted
+from `build_release.sh` so the release pipeline's `meta` job builds the
+snapshot once and both parallel variant build legs reuse it
+(`SKIP_SOURCE_SNAPSHOT=1` in `build_release.sh` avoids duplicate writers).
+Dirty local dry-runs (`ALLOW_DIRTY_SOURCE=1`) snapshot tracked + untracked
+non-ignored files (recorded as `source_snapshot_dirty=1` in
+`build-info.txt`), which `release_check.sh` rejects for release artifacts.
+There is one source snapshot per release, shared by default and UPX variants.
+
+Usage: `scripts/build_source_snapshot.sh [--release-root DIR] [--version
+VERSION]` (`--version` defaults to `VERSION`/`RELEASE_VERSION` or
+`git describe`; a leading `voicego-` is stripped for the top directory and a
+leading `v` for the artifact name; `RELEASE_ROOT` defaults to
+`build/release`; `-h`/`--help` prints the header). Outputs
+`voicego-<artifact-version>-src.tar.gz`,
+`voicego-<artifact-version>-src.tar.gz.sha256`, and the updated `SHA256SUMS`
+in the output directory. The snapshot contains no vendored Go modules, so
+offline builds (`GOPROXY=off`) need a warm module cache.
 
 ### `gen_pgo.sh`
 
@@ -926,10 +972,11 @@ Default `PGO=auto` therefore uses `cmd/voicegod/default.pgo` (or
 
 ### `release_check.sh`
 
-Unpacks one or more artifacts (`.tar.gz`, `.deb`, a stage directory, or a
-`voicego-*-src.tar.gz` source snapshot passed explicitly) into an isolated
-prefix under `build/rc/` (short path for AF_UNIX sockets) and checks, without
-touching live paths or audio devices:
+Unpacks one or more artifacts (default and/or `-upx` `.tar.gz`, default and/or
+`voicego-upx` `.deb`, a stage directory, or a `voicego-*-src.tar.gz` source
+snapshot passed explicitly) into an isolated prefix under `build/rc/` (short
+path for AF_UNIX sockets) and checks, without touching live paths or audio
+devices:
 
 - source snapshot verification (required next to `.tar.gz`/`.deb` artifacts;
   `RELEASE_CHECK_SOURCE=0` disables it for ad-hoc binary-only inspection):
@@ -960,8 +1007,12 @@ touching live paths or audio devices:
   tarballs must
   carry executable `install.sh`, `INSTALL.md` and `LICENSE`; `.deb` control
   must have Maintainer/Description/Depends and a conffiles list matching the
-  `etc/voicego` payload; a `source_snapshot_dirty=1` build-info fails release
-  checks and warns in dry-run mode;
+  `etc/voicego` payload, with `Package` `voicego` or `voicego-upx` and the
+  matching variant relationships (`voicego` conflicts with `voicego-upx`;
+  `voicego-upx` `Provides`/`Replaces` `voicego` and conflicts with `voicego`);
+  the artifact name, tarball top directory, `build-info.txt` (`variant=` and
+  `upx=`) and requested variant must agree; a `source_snapshot_dirty=1`
+  build-info fails release checks and warns in dry-run mode;
 - `voicego version`, `voicego --help`, `voicego --json version` against the
   version, `voicegod -version` (runtime version + embedded
   `debug.ReadBuildInfo` on a packed binary) against `build-info.txt`, and
@@ -975,8 +1026,12 @@ touching live paths or audio devices:
   (path/config/unit rewrites, plugin/docs/examples install, idempotent
   reinstall, installed `-lint`, uninstall keeps config/removes plugin,
   `--purge-config` removes config);
-- UPX packing (`upx -t` for voicegod, `voicego`, `voicego-plugin` and engine
-  binaries) when the artifact was built with `UPX=1`;
+- strict UPX packing in both directions, derived from the artifact's
+  `variant` (falling back to `upx=` for older artifacts): `upx -t` must pass
+  for voicegod, `voicego`, `voicego-plugin` and every built engine on the UPX
+  variant, and must fail ("not packed") on all of them for the default variant;
+  a missing `upx` is an error (not a skip) in auto mode, while `UPX_CHECK=0`
+  is an explicit local offline escape only and is never used in CI;
 - the linkage invariant via `verify_ldd.sh` stage mode, decompressing UPX
   copies and asserting no TTS/audio/pipewire libraries in
   voicego/voicego-plugin and that each core engine links only its own TTS
@@ -991,11 +1046,16 @@ touching live paths or audio devices:
 
 Usage: `scripts/release_check.sh [artifact ...]` or `make release-check
 RELEASE_ARTIFACT="build/release/...tar.gz build/release/...deb
-build/release/...-src.tar.gz"`. Set `ALLOW_MISSING_ENGINES=1` only for local
+build/release/...-src.tar.gz"`. Pass both variants explicitly to verify a
+complete release in one invocation (reusing the source-snapshot offline-build
+cache); with no arguments autodetect chooses the default tarball only and
+does not silently pick a variant. Set `ALLOW_MISSING_ENGINES=1` only for local
 dry-run artifacts; release/CI keeps `0` so the core engine espeak-ng is
 required. The
 source snapshot is also found automatically as the version-matched sibling of
-a tarball/.deb; pass it explicitly to verify it standalone. Offline
+a tarball/.deb (the `-upx` suffix comes after `-linux-<arch>`, so version
+parsing and source lookup stay unchanged); pass it explicitly to verify it
+standalone. Offline
 snapshot/example builds need a warm Go module cache (`GOPROXY=off` is
 enforced). The daemon is started under `setsid`
 (its `launch_pid` is recorded immediately, so cleanup kills and reaps the
@@ -1040,32 +1100,62 @@ bundle job is wired in CI. UPX 4.2.4 is
 downloaded from the official release tarball and verified by SHA-256; the
 workflow also checks `upx --version` case-insensitively for the exact `4.2.4`
 token (`upx 4.2.4` is lowercase on UPX 4.x), invoked with `env -u UPX`. This
-pinned binary is the release build tool (jammy's distro `upx-ucl` 3.96-3 may
-work for ad-hoc packing, but CI does not use it).
+pinned binary is installed only for the `upx` build leg and for `verify`
+(where `scripts/release_check.sh` runs the strict positive and negative
+packing checks). The default build leg neither installs nor invokes UPX; its
+packing check is skipped without UPX and the strict unpacked assertion runs
+in `verify`. Arch packaging smoke installs the distro `upx` inside the Arch
+container (packaging-side only). jammy's distro `upx-ucl` 3.96-3 may work
+for ad-hoc packing, but CI does not use it.
 The workflow sets `TEST_TMP_ROOT`/`VOICEGO_TEST_TMP_ROOT` to `/tmp/vg` and
 `RELEASE_CHECK_ROOT` to `/tmp/vg/rc` for short AF_UNIX socket paths.
-`scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, UPX on) requires a
-clean working tree, builds voicegod with
-`alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` CLI, the core real
-engine `espeak-ng` with metadata, and `voicego-plugin`, stages developer
-docs/examples including `examples/engines.d/espeak.toml`, verifies the
-linkage invariant on the pre-UPX stage, UPX-packs every executable, creates
-the tracked source snapshot `voicego-<artifact_version>-src.tar.gz`, and
-calls `packaging/build_packages.sh`; the workflow generates a CycloneDX SBOM
-via `scripts/gen_sbom.sh`, verifies the source snapshot checksum, verifies
-the release stage carries `voicego` CLI, core metadata,
-`voicego-plugin`/plugin docs/examples (`examples/engines.d/espeak.toml`) and
-`pipewire.toml`, verifies the tarball, .deb and source snapshot with
-`scripts/release_check.sh` (extract + offline build against the warm Go module
-cache), uploads workflow artifacts, and publishes a GitHub Release with
-`gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
-The separate `arch-package` job (`needs: release`) runs
-`packaging/arch/build_arch_pkg.sh` inside a pinned `archlinux:base-devel`
-container on the release tarball, performs the Arch install/smoke test
-(null-sink daemon only; no host audio/systemd), uploads
-`voicego-arch-<artifact_version>`, and (when publishing) attaches the
-`.pkg.tar.zst` + `.sha256` + merged `SHA256SUMS` to the release; see
-`packaging/arch/README.md`.
+
+Jobs:
+
+- **`meta`** — resolves `version`, `tag`, `artifact_version`, `publish` and
+  PGO inputs, builds the one shared deterministic source snapshot
+  `voicego-<artifact_version>-src.tar.gz` with
+  `scripts/build_source_snapshot.sh`, uploads `voicego-source-<ver>`. No
+  variant.
+- **`build`** — matrix `variant: [default, upx]` (`fail-fast: false`,
+  `needs: meta`). Each leg runs
+  `VARIANT=<variant> UPX=0|1 SKIP_SOURCE_SNAPSHOT=1 scripts/build_release.sh`
+  (`ALLOW_MISSING_ENGINES=0`, clean working tree required): builds voicegod
+  with `alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` CLI, the
+  core real engine `espeak-ng` with metadata and `voicego-plugin`, stages
+  developer docs/examples including `examples/engines.d/espeak.toml`, verifies
+  the linkage invariant, packs every executable only for `upx`, writes
+  `variant=` into `build-info.txt`, and calls
+  `packaging/build_packages.sh --variant`. The leg checks variant metadata,
+  tarball top dir, deb `Package`/relationships and exact packing state, and
+  uploads `voicego-build-<ver>-<variant>` (tarball, deb, sidecars).
+- **`verify`** — runs once (`needs: [meta, build]`), not per variant: builds
+  the shared CycloneDX SBOM via `scripts/gen_sbom.sh`, prepares sidecars and
+  the one canonical sorted `SHA256SUMS`, and runs a single
+  `scripts/release_check.sh` over both variants' tarballs and debs plus the
+  shared source snapshot (extract + offline build against the warm Go module
+  cache), covering install smoke, CLI metadata, source snapshot offline
+  build, strict UPX positive/negative checks, linkage, `-lint`, isolated
+  null-sink daemon/SSIP probe and checksums.
+- **`arch-package`** — matrix `variant: [default, upx]` (`needs: [meta,
+  build]`, runs in parallel with `verify`): runs
+  `packaging/arch/build_arch_pkg.sh --variant <variant>` in a pinned
+  `archlinux:base-devel` container on that variant's tarball, performs the
+  Arch metadata/install/smoke test (null-sink daemon only; no host
+  audio/systemd; packing state, linkage, lint), uploads
+  `voicego-arch-<ver>-<variant>` (package + `.sha256`).
+- **`publish`** — `needs: [meta, verify, arch-package]`: downloads everything,
+  validates the exact expected asset set (two tarballs, two debs, two Arch
+  packages, one src snapshot, one SBOM, sidecars), recomputes the canonical
+  `SHA256SUMS` and sidecars, writes release notes with separate Default and
+  UPX sections plus both Arch packages, and creates/updates the GitHub Release
+  with `gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
+  Combined workflow artifacts keep their old names `voicego-release-<ver>` and
+  `voicego-arch-<ver>` as supersets for existing automation. Publication
+  waits for both variants and Arch, so an Arch failure blocks core
+  publication; this keeps one canonical checksum set.
+
+See `packaging/arch/README.md` for Arch build details.
 `workflow_dispatch` takes optional `version`, `publish` and `pgo` inputs only
 (there is no `piper_smoke` input); a push on `voicego-v*` always publishes,
 while a manual dispatch publishes only when `publish=true` and `version` is

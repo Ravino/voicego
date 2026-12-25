@@ -1,6 +1,7 @@
 package pluginmgr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -131,6 +132,10 @@ type resolvedBundle struct {
 	// preview so requirement preflight sees the same staged files as a real
 	// install. The caller owns and cleans it up.
 	PreviewStage *previewBundleStage
+	// pinnedCatalogMgr is a shallow Manager view whose CatalogURL points at
+	// the verified cache entry for CatalogRes, so asset phases in the same
+	// Install reuse the already fetched catalog.
+	pinnedCatalogMgr *Manager
 }
 
 // previewBundleStage is a temporary extraction of a verified bundle for
@@ -606,7 +611,8 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 				rb.Warnings = uniqueStrings(append(rb.Warnings, warns...))
 			}
 		}
-		r, pluginJournal, err := m.installLocked(ctx, svc, req, rb, rec, assetsPlanned)
+		assetMgr := rb.catalogAssetManager(m)
+		r, pluginJournal, err := assetMgr.installLocked(ctx, svc, req, rb, rec, assetsPlanned)
 		if err != nil {
 			return err
 		}
@@ -642,7 +648,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 				}
 				rb.PreviewStage = stage
 			}
-			ar, aerr := previewInstallAssets(ctx, m, r.Engine, manifest, rb.pluginVersion(), rb.Template, rb.PreviewDeferral, rb.previewPluginDir(), ireq)
+			ar, aerr := previewInstallAssets(ctx, rb.catalogAssetManager(m), r.Engine, manifest, rb.pluginVersion(), rb.Template, rb.PreviewDeferral, rb.previewPluginDir(), ireq)
 			if aerr != nil {
 				return aerr
 			}
@@ -657,7 +663,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 			}
 			return nil
 		}
-		ar, aerr := installAssetsLocked(ctx, m, svc, ireq)
+		ar, aerr := installAssetsLocked(ctx, rb.catalogAssetManager(m), svc, ireq)
 		if aerr != nil {
 			if join.rolledBack {
 				return aerr
@@ -742,6 +748,57 @@ func (m *Manager) rollbackHeldFreshInstall(ctx context.Context, svc *configedit.
 	return cause
 }
 
+// catalogAssetManager returns the manager used for the asset phases of this
+// install. When a remote catalog was loaded and its verified cache entry holds
+// the same bytes, a shallow Manager view pins CatalogURL to that cache entry so
+// later catalog loads in the same Install do not fetch it again.
+func (rb *resolvedBundle) catalogAssetManager(m *Manager) *Manager {
+	if rb == nil || m == nil {
+		return m
+	}
+	if rb.pinnedCatalogMgr != nil {
+		return rb.pinnedCatalogMgr
+	}
+	if rb.CatalogRes == nil {
+		return m
+	}
+	pinned := m.pinnedCatalogManager(rb.CatalogRes)
+	if pinned == nil {
+		return m
+	}
+	rb.pinnedCatalogMgr = pinned
+	return pinned
+}
+
+func (m *Manager) pinnedCatalogManager(idx *IndexResult) *Manager {
+	if m == nil || idx == nil || len(idx.Bytes) == 0 {
+		return nil
+	}
+	src := ResolveCatalogSource(m.CatalogURL, m.Getenv)
+	if src.Local {
+		return nil
+	}
+	opts := m.IndexOptions("", m.AllowUnsigned || idx.Unsigned)
+	ring, err := opts.trustRing(src)
+	if err != nil || ring == nil {
+		return nil
+	}
+	cacheDir, err := opts.cacheDir()
+	if err != nil {
+		return nil
+	}
+	cachePath := filepath.Join(cacheDir, "plugin-index-v2.json")
+	data, err := os.ReadFile(cachePath)
+	if err != nil || !bytes.Equal(data, idx.Bytes) {
+		return nil
+	}
+	clone := *m
+	clone.CatalogURL = cachePath
+	clone.TrustKeyPath = ""
+	clone.TrustKeys = ring
+	return &clone
+}
+
 func (m *Manager) autoRecommendedInstallAssets(ctx context.Context, engine string, rb *resolvedBundle, req InstallRequest) (bool, []string, error) {
 	idx := rb.CatalogRes
 	var warnings []string
@@ -755,6 +812,9 @@ func (m *Manager) autoRecommendedInstallAssets(ctx context.Context, engine strin
 			return false, []string{msg}, nil
 		}
 		idx = loaded
+		// Keep the loaded catalog on the resolved bundle so the install and
+		// asset phases do not fetch it again.
+		rb.CatalogRes = idx
 	}
 	if idx.Catalog == nil {
 		if req.File != "" {
@@ -1031,7 +1091,17 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 		}
 		preflightOpts := PreflightOptions{}
 		holdForAssets := !req.NoAssets && assetsPlanned
+		if holdForAssets && rb.CatalogRes == nil {
+			// Explicit --file installs reach the catalog first here. Load it once
+			// and reuse the verified cache entry for staging and asset install.
+			idx, lerr := m.loadCatalogWithOfflineAllow(ctx, req.Offline || m.Offline, req.AllowUnsigned)
+			if lerr != nil {
+				return lerr
+			}
+			rb.CatalogRes = idx
+		}
 		if holdForAssets {
+			assetMgr := rb.catalogAssetManager(m)
 			explicit := len(req.Assets) > 0 || req.AllAssets || req.AssetKind != "" || len(req.AssetOptions) > 0 ||
 				strings.TrimSpace(req.Language) != "" || strings.TrimSpace(req.Voice) != "" || req.Recommended
 			ireq := AssetInstallRequest{
@@ -1042,7 +1112,7 @@ func (m *Manager) installLocked(ctx context.Context, svc *configedit.Service, re
 				Yes: req.Yes, Offline: req.Offline, AllowUnsigned: req.AllowUnsigned,
 				NoReload: req.NoReload, Force: req.Force,
 			}
-			stage, serr := prepareFreshInstallAssets(ctx, m, engine, vb.Manifest, rb.pluginVersion(), template, preflightConfig, ireq)
+			stage, serr := prepareFreshInstallAssets(ctx, assetMgr, engine, vb.Manifest, rb.pluginVersion(), template, preflightConfig, ireq)
 			if serr != nil {
 				return serr
 			}
