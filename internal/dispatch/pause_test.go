@@ -669,9 +669,16 @@ func TestWedgedPauseContainedAndRecovers(t *testing.T) {
 		t.Fatalf("stuck-module error = %v, want ErrSinkStuck", errs)
 	}
 
-	// Releasing the sink Pause op lets the module recover; a fresh SPEAK
-	// reopens and completes.
+	// Releasing the sink Pause op lets the module recover: the control loop
+	// clears stuck and schedules a close of the broken handle. Wait for that
+	// recovery close before enqueueing message 3; otherwise its first PCM
+	// can emit BEGIN and reach Acquire while the arbiter is still stuck,
+	// producing [begin error] instead of a clean post-recovery utterance.
 	close(sink.pauseGate)
+	waitFor(t, 3*time.Second, func() bool {
+		_, _, _, _, _, closes, _, _ := sink.snapshot()
+		return closes >= 1
+	})
 	if err := enqueuePause(t, d, Request{ClientID: 3, MessageID: 3, Events: rec}); err != nil {
 		t.Fatalf("Enqueue 3: %v", err)
 	}
