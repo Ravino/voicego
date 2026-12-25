@@ -14,7 +14,8 @@
       "1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"
     },
     "piper-streaming": {
-      "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df"
+      "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",
+      "1.0.1": "2a638ec3d159cfb2f395a4e34fe8de981765cf13"
     },
     "rhvoice": {
       "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"

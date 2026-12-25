@@ -38,7 +38,10 @@ EXPECTED_PINS = {
         "1.0.2": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
     },
     "piper": {"1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
-    "piper-streaming": {"1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df"},
+    "piper-streaming": {
+        "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",
+        "1.0.1": "2a638ec3d159cfb2f395a4e34fe8de981765cf13",
+    },
     "rhvoice": {"1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
     "newfon": {"0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
     "espeak-ng": {"1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
@@ -46,7 +49,7 @@ EXPECTED_PINS = {
 EXPECTED_RESOLVED = {
     "espeak": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
     "piper": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
-    "piper-streaming": "d79a511d0639f14db1be335f91120f1d7111b5df",
+    "piper-streaming": "2a638ec3d159cfb2f395a4e34fe8de981765cf13",
     "rhvoice": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
     "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
     "espeak-ng": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
@@ -187,7 +190,7 @@ class PinsFileTest(unittest.TestCase):
                 root, "piper", 'const pluginVersion = "1.1.0"\n'
             )
             write_engine_source(
-                root, "piper-streaming", 'const pluginVersion = "1.0.0"\n'
+                root, "piper-streaming", 'const pluginVersion = "1.0.1"\n'
             )
             write_engine_source(
                 root, "rhvoice", 'const pluginVersion = "1.0.2"\n'
