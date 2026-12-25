@@ -35,7 +35,7 @@ EXAMPLE_CONFIG = "rhvoice.example.toml"
 LICENSE_BUNDLE_NAME = "RHVoice-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-rhvoice"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-rhvoice/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.2"
+PLUGIN_VERSION_FALLBACK = "1.0.3"
 RUNTIME_SONAME = "libRHVoice.so.5"
 CORE_SONAME = "libRHVoice_core.so.10"
 

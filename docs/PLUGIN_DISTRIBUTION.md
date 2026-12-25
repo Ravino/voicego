@@ -97,11 +97,13 @@ versions). Native engine bundles ship their private TTS libraries under
 | `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
 | `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
 
-The table lists the currently published 2.8 catalog. The in-tree
-`piper-streaming` plugin is 1.0.1 (hybrid whole-decode threshold default
-1.0 s, clamped to [0.8, 1.5] s; `load = "eager"` default in both the manifest
-and plugin config, warming the default voice at boot for ~0.8 s and ~90 MiB);
-the published catalog still carries 1.0.0 until the next catalog publish.
+The table lists the currently published 2.8 catalog. The in-tree plugins are
+now `espeak` 1.0.3, `espeak-ng` 1.0.1, `rhvoice` 1.0.3 and `piper-streaming`
+1.0.1 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
+to [0.8, 1.5] s; `load = "eager"` default in both the manifest and plugin
+config, warming the default voice at boot for ~0.8 s and ~90 MiB); the
+published catalog still carries `espeak` 1.0.2, `espeak-ng` 1.0.0, `rhvoice`
+1.0.2 and `piper-streaming` 1.0.0 until the next catalog publish.
 
 Engine bundles are per-arch (`linux-amd64`, `linux-arm64`). Piper model
 artifacts declare arch-neutral `host_requirements` (`os: any`, `arch: any`);

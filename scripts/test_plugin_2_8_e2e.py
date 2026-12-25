@@ -346,10 +346,10 @@ def _bundle_files(engine: str) -> dict[str, dict[str, object]]:
 # schema-1 release assets (espeak 1.0.0, newfon 0.3.0, piper 1.0.0,
 # rhvoice 1.0.1).
 CURRENT_BUNDLE_VERSIONS = {
-    "espeak": "1.0.2",
+    "espeak": "1.0.3",
     "newfon": "0.5.0",
     "piper": "1.1.0",
-    "rhvoice": "1.0.2",
+    "rhvoice": "1.0.3",
 }
 
 
@@ -475,8 +475,8 @@ class DeterminismAndFrozenV1Test(unittest.TestCase):
             self.assertEqual((v1.stat().st_ino, v1.stat().st_mtime_ns), (v1_stat.st_ino, v1_stat.st_mtime_ns))
             self.assertEqual((v1_sig.stat().st_ino, v1_sig.stat().st_mtime_ns), (v1_sig_stat.st_ino, v1_sig_stat.st_mtime_ns))
             self.assertEqual((out / "plugin-index-v2.json").read_bytes(), index)
-            self.assertTrue((out / "espeak-1.0.2-linux-amd64.tar.gz").is_file())
-            self.assertTrue((out / "espeak-1.0.2-linux-amd64.tar.gz.sha256").is_file())
+            self.assertTrue((out / "espeak-1.0.3-linux-amd64.tar.gz").is_file())
+            self.assertTrue((out / "espeak-1.0.3-linux-amd64.tar.gz.sha256").is_file())
 
 
 if __name__ == "__main__":
