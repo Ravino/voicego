@@ -149,11 +149,10 @@ into `--out`.
 deterministic source snapshot `voicego-<artifact_version>-src.tar.gz` built by
 `scripts/build_source_snapshot.sh`), a `build` matrix
 (`variant: [default, upx]`, runs on `ubuntu-latest`) and an `arch-package`
-matrix (`needs: [meta, build]`, runs on `ubuntu-latest`):
+matrix (`needs: [meta, verify]`, runs after `verify` on `ubuntu-latest`):
 
-- each `arch-package` leg downloads its variant build artifact
-  (`voicego-build-<ver>-<variant>`: tarball, deb, sidecars; the source snapshot
-  comes from `meta`);
+- each `arch-package` leg downloads the verified `voicego-verify-<ver>`
+  artifact (tarball, deb, source, SBOM and `.sha256`/`SHA256SUMS`);
 - runs `build_arch_pkg.sh --variant <variant>` in the pinned
   `archlinux:base-devel` digest above with that variant's release tarball; the
   package is built from the same release stage;

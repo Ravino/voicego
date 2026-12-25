@@ -1138,7 +1138,9 @@ Jobs:
   build, strict UPX positive/negative checks, linkage, `-lint`, isolated
   null-sink daemon/SSIP probe and checksums.
 - **`arch-package`** — matrix `variant: [default, upx]` (`needs: [meta,
-  build]`, runs in parallel with `verify`): runs
+  verify]`, runs after `verify`): downloads the verified
+  `voicego-verify-<ver>` artifact (tarball, deb, source, SBOM and
+  `.sha256`/`SHA256SUMS`), then runs
   `packaging/arch/build_arch_pkg.sh --variant <variant>` in a pinned
   `archlinux:base-devel` container on that variant's tarball, performs the
   Arch metadata/install/smoke test (null-sink daemon only; no host

@@ -602,7 +602,7 @@ class WorkflowTests(BaseTest):
             self.jobs["verify"], r"(?m)^\s+needs:\s*\[meta,\s*build\]\s*$"
         )
         self.assertRegex(
-            self.jobs["arch-package"], r"(?m)^\s+needs:\s*\[meta,\s*build\]\s*$"
+            self.jobs["arch-package"], r"(?m)^\s+needs:\s*\[meta,\s*verify\]\s*$"
         )
         self.assertRegex(
             self.jobs["publish"],
@@ -840,11 +840,37 @@ class WorkflowTests(BaseTest):
             "expected_pkg=\"voicego-${pkgver}-1-x86_64.pkg.tar.zst\"", arch
         )
         self.assertIn(
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}", arch
+        )
+        self.assertNotIn("voicego-build-", arch)
+        self.assertIn(
             "name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}",
             arch,
         )
+        self.assertIn("build/arch-out/voicego-*.pkg.tar.zst", arch)
+        self.assertIn("build/arch-out/voicego-*.pkg.tar.zst.sha256", arch)
         self.assertNotIn("--skip-smoke", arch)
         self.assertIn("--network=host", arch)
+
+    def test_verify_arch_artifact_and_sidecar_contract(self) -> None:
+        verify = self.jobs["verify"]
+        arch = self.jobs["arch-package"]
+        verify_artifact = "voicego-verify-${{ needs.meta.outputs.artifact_version }}"
+        self.assertIn(f"name: {verify_artifact}", verify)
+        self.assertIn(f"name: {verify_artifact}", arch)
+        for variant in ("", "-upx"):
+            self.assertIn(
+                "build/release/voicego-"
+                "${{ needs.meta.outputs.artifact_version }}"
+                f"-linux-amd64{variant}.tar.gz.sha256",
+                verify,
+            )
+        # Regression guard: arch consumes verify's tarball and its sidecar.
+        self.assertIn('[ -f "${tarball}.sha256" ]', arch)
+        self.assertIn(
+            '(cd build/release && sha256sum -c "$(basename "${tarball}").sha256")',
+            arch,
+        )
 
     def test_publish_canonical_assets_notes_and_release(self) -> None:
         pub = self.jobs["publish"]

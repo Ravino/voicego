@@ -31,7 +31,7 @@
 #                  runs ONE scripts/release_check.sh over default+upx tarballs
 #                  and debs plus the source snapshot (enforcing default=not
 #                  packed and upx=packed); uploads voicego-verify-<ver>;
-#   arch-package — matrix [default, upx] in parallel with verify; each leg
+#   arch-package — matrix [default, upx] in parallel, after verify; each leg
 #                  builds and smoke-tests its variant package in a pinned
 #                  archlinux:base-devel container (upx installed in-container
 #                  for the packing-state check) and uploads
@@ -569,7 +569,7 @@ jobs:
 
   arch-package:
     name: Arch package (${{ matrix.variant }})
-    needs: [meta, build]
+    needs: [meta, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -581,7 +581,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}
+          name: voicego-verify-${{ needs.meta.outputs.artifact_version }}
           path: build/release
 
       - name: Build Arch package and install/smoke test in archlinux:base-devel

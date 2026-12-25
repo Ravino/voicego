@@ -12,7 +12,9 @@ pipeline; no code changed. Detail backing the orchestrator brief.
 > packaging smoke test installs the distro `upx` inside the Arch container
 > (packaging-side only). `make release` now rejects invalid or conflicting
 > explicit `RELEASE_VARIANT`/`RELEASE_UPX` values at parse time, even under
-> `make -n`.
+> `make -n`. `arch-package` now has `needs: [meta, verify]` and runs after
+> `verify`, downloading the verified `voicego-verify-<ver>` artifact (needed
+> because per-asset `.sha256` sidecars are created by `verify`).
 
 ## Context
 
@@ -113,8 +115,10 @@ Jobs in `.github/workflows/release.yml`:
    already decompresses UPX transparently), `-lint`, isolated null-sink
    daemon/SSIP probe, sidecar/`SHA256SUMS`. `verify_ldd.sh` needs no changes.
 4. **`arch-package`** — matrix `variant: [default, upx]`,
-   `needs: [meta, build]`, runs in parallel with `verify`. Downloads its
-   variant artifact; Arch container calls
+   `needs: [meta, verify]`, runs after `verify`. Downloads the verified
+   `voicego-verify-<ver>` artifact containing tarball, deb, source, SBOM and
+   `.sha256`/`SHA256SUMS` (per-asset sidecars are created by `verify`); Arch
+   container calls
    `build_arch_pkg.sh --variant <variant> --tarball <variant tar> ...` and
    smoke-tests package name/relationships, expected filename, version, packing
    state, linkage, lint and isolated daemon. Uploads
