@@ -350,6 +350,12 @@ jobs:
           echo "OK: system ru_RU.KOI8-R locale charmap=${charmap}"
       - name: Download Go modules
         run: go mod download
+      - name: Prepare scratch root
+        run: |
+          set -euo pipefail
+          root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+          mkdir -p "$root"
+          chmod 700 "$root"
       - name: Native Newfon/Rulex lane
         run: bash scripts/newfon_ci.sh
       - name: Upload newfon CI logs
