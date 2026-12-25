@@ -1,15 +1,16 @@
-# ADR-0009: BLOCK grouping and group-aware equal-priority preemption — deferred after v2.3
+# ADR-0009: BLOCK grouping and group-aware equal-priority preemption — implemented in v2.8.5
 
-- **Status:** Accepted (deferral decision; amended 2026-12-21: still deferred **after v2.3** — not landed in v2.3)
+- **Status:** Accepted (implemented in v2.8.5 per Amendment 2, 2026-12-25 — `blockGID`, `260`/`330`/`261`/`331`, `332` gate, `Request.GroupID`, group-aware equal-priority `TEXT`/`NOTIFICATION` eviction, immediate-cancel `NOTIFICATION`, default priority `MESSAGE`; Q4 closed from the stock speech-dispatcher probe; previously deferred after v2.3 per Amendments 1/§6)
 - **Date:** 2026-12-20
-- **Deciders:** architect (v2.2 architecture wave; v2.3 deferral amendment)
-- **Supersedes:** None (reaffirms ADR-0002 §2.2's deferral of equal-priority `TEXT`/`NOTIFICATION` preemption for v2.2 and v2.3; defines the target contract for a future release, originally drafted for v2.3)
-- **Related:** ADR-0002 (bounded priority queue; Amendment 1 STOP/CANCEL); ADR-0008 (PAUSE/RESUME); `docs/reports/2026-12-19-architect-ssip-conformance-contract.md:579-645` (G7), `:1104-1120` (§4 conflicts), `:1276-1289` (Q4/Q5); upstream speech-dispatcher `src/server/{parse.c,speaking.c}` (`687292c`; `parse.c:1091-1110`, `speaking.c:1013-1061`); `internal/server/session.go:2150-2162`; `internal/dispatch/{dispatch,triple}.go`; `docs/ROADMAP.md` "Backlog — SSIP follow-ups and client compatibility".
+- **Deciders:** architect (v2.2 architecture wave; v2.3 deferral amendment; 2026-12-25 activation after Q4 probe)
+- **Supersedes:** None (Amendment 2 lifts the deferral; defines the final BLOCK contract for the 2.8 line and supersedes conflicting wording in §0/§1/§2/§5/§6; ADR-0002 §7 Amendment 2 lifts the §2.2 equal-priority deferral)
+- **Related:** ADR-0002 (bounded priority queue; Amendment 1 STOP/CANCEL; Amendment 2 Q4/equal-priority `docs/adr/0002-bounded-priority-queue.md` §7); ADR-0008 (PAUSE/RESUME); `docs/reports/2026-12-25-testengineer-speechd-q4-probe.md` + `scripts/probe_speechd_q4.py` (Q4/BLOCK probe evidence); `docs/reports/2026-12-25-architect-audio-ssip-backlog-analysis.md` §6; `docs/reports/2026-12-19-architect-ssip-conformance-contract.md:579-645` (G7), `:1104-1120` (§4 conflicts), `:1276-1289` (Q4/Q5); upstream speech-dispatcher `src/server/{parse.c,speaking.c}` (`687292c`; `parse.c:1091-1110`, `speaking.c:1013-1061`); `internal/server/session.go`; `internal/dispatch/{dispatch,triple}.go`; `docs/ROADMAP.md` "Backlog — SSIP follow-ups and client compatibility".
 
 ## 0. Changelog
 
 - 2026-12-20 — Accepted. Decides that full `BLOCK` grouping, `332` in-block error gating and group-aware equal-priority preemption are **not** in v2.2; records the exact target contract and acceptance criteria for v2.3. `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`) in v2.2, explicitly documented as a divergence.
 - 2026-12-21 — Amendment 1 (§6): v2.3 shipped **without** `BLOCK` grouping; it remains deferred **after v2.3** (not landed in v2.3). All v2.2 behaviour is unchanged: `BLOCK BEGIN`/`END` are ack-only (`260`/`261`), no `330`/`331`/`332`, no `Request.GroupID`, no group-aware equal-priority preemption, and ADR-0002 §2.2's deferral remains in force (no Amendment 2). The §4 contract remains implementation-ready design with no release assignment; the v2.3 scheduling wording in §2/§4/§5 is superseded by §6.
+- 2026-12-25 — Amendment 2 (§7): Q4 closed from the stock speech-dispatcher 0.12.0 probe; `BLOCK` grouping is **active / implementation-ready for the 2.8 line**. Supersedes the deferral wording throughout; final contract (§7) confirms §4 with probe-verified details: per-connection `blockGID` with server-wide monotonic source, `260`/`330`/`261`/`331` replies and `332` in-block gate matrix, `Request.GroupID` snapshot, standalone/block-member equal-priority eviction (one `703` per pending victim; stock silent drop documented as divergence), `NOTIFICATION` immediate cancel while a non-`NOTIFICATION` is active, STOP/CANCEL/PAUSE/RESUME interactions, acceptance criteria, implementation inventory and task split (~4–5 engineer-days). Companion: ADR-0002 Amendment 2.
 
 ## 1. Context
 
@@ -117,3 +118,95 @@ v2.3 did **not** implement `BLOCK` grouping, `332` in-block error gating, `Reque
 - The §4 target contract remains the agreed implementation-ready design (per-connection `blockGID`, `330`/`331`/`332` codes and in-block gating table, `Request.GroupID` snapshot, group-aware equal-priority `TEXT`/`NOTIFICATION` preemption, and its acceptance criteria) for a future release with no assigned version.
 - ADR-0002 §2.2's deferral stays in force. Implementing BLOCK still requires Amendment 2 to ADR-0002 (standalone `TEXT` replacement semantics, notification-gated `703`s, queue-bound preservation), preceded by the Q4 conformance probe; the per-triple scope limitation (`(client, engine, voice)`) remains.
 - Release planning should schedule BLOCK as a standalone item (M-sized across `session.go`, `dispatch.go`, `triple.go`) rather than treating it as a v2.3 leftover.
+
+## 7. Amendment 2 (2026-12-25): Q4 closed — BLOCK grouping active / implementation-ready
+
+**Status:** active for the 2.8 line (owner/orchestrator request: close Q4 and unblock BLOCK implementation). This section supersedes the deferral wording in §0, §1, §2, §5 and §6; the §4 target contract remains the base, and §7 is the final contract where details differ. Evidence: stock `speech-dispatcher 0.12.0-5` probe on 2026-12-25 (`docs/reports/2026-12-25-testengineer-speechd-q4-probe.md`; script `scripts/probe_speechd_q4.py`), Q4 decision and equal-priority/NOTIFICATION rules in ADR-0002 Amendment 2 (`docs/adr/0002-bounded-priority-queue.md` §7), and the backlog analysis (`docs/reports/2026-12-25-architect-audio-ssip-backlog-analysis.md` §6).
+
+### 7.1 Current code state and deltas needed
+
+Existing implementation is ack-only:
+
+- `cmdBlock` (`internal/server/session.go:2317-2330`) replies `260`/`261` and `510`/`514`, keeps no state; dispatched from `handle` (`session.go:1016-1150`, `BLOCK` case `:1134-1135`, currently after STOP/CANCEL/PAUSE/RESUME).
+- `internal/ssip/codes.go:55-56` defines only `CodeOKInsideBlock = 260`, `CodeOKOutsideBlock = 261`; no `330`/`331`/`332` constants.
+- `dispatch.Request` (`internal/dispatch/dispatch.go:84-111`) has no `GroupID`; `enqueueSpeakOpts` builds it at `session.go:2221-2256` and calls `Enqueue` at `:2257`.
+- Preemption is strict-higher only: `shouldPreempt` (`internal/dispatch/triple.go:124-129`), `admitLocked` (`triple.go:140-192`), emission after unlock in `Dispatcher.Enqueue` (`dispatch.go:685-705`).
+- Session default priority is `types.PriorityText` (`session.go:300`); stock compiled default is `MESSAGE` (see §7.6).
+- `TestSession_BlockBeginEnd` (`internal/server/session_test.go:580-601`) asserts only ack-only behavior.
+
+No engine plugin proto, SDK, sink or binary-framing change: only SSIP replies/events, dispatcher admission, and docs/tests change.
+
+### 7.2 Session state and replies (final; confirms §4.1)
+
+- **Group-ID source:** add a server-wide monotonic counter on `Server` (`internal/server/server.go:112-...`; e.g. `nextBlockGID atomic.Uint64` + method), matching upstream `SpeechdStatus.max_gid`. Do not extend `types.IDSource` (keeps the public/test-mock interface additive). Gids are nonzero, unique across sessions, independent of client/message IDs, and reset only at daemon restart.
+- **Session state:** add `blockGID uint64` (0 = outside) to `session` (`session.go:41`); read/written only by the session reader goroutine via `handle`/`cmdBlock`/`enqueueSpeakOpts`.
+- **Replies (probe §3, exact):**
+  - `BLOCK BEGIN` outside -> assign new gid, `260 OK INSIDE BLOCK`; already inside -> `330 ERR ALREADY INSIDE BLOCK` (state and gid unchanged).
+  - `BLOCK END` inside -> clear gid, `261 OK OUTSIDE BLOCK`; already outside -> `331 ERR ALREADY OUTSIDE BLOCK`.
+  - Missing subcommand -> `510`/`413`; unknown subcommand -> `514`/`410` (existing behavior preserved).
+  - `QUIT`/`BYE` inside a block -> `231 HAPPY HACKING` and close (allowed).
+  - State is per connection: a second connection can `BLOCK BEGIN` independently and gets its own gid (probe §3).
+  - `BLOCK END` only clears the session's block state; already-admitted messages keep their snapshotted `GroupID`; it does not cancel or flush active/pending messages (probe §3: active keeps speaking until a control after `BLOCK END`).
+- **Codes:** add canonical constants in `internal/ssip/codes.go`: `330 ERR ALREADY INSIDE BLOCK`, `331 ERR ALREADY OUTSIDE BLOCK`, `332 ERR NOT ALLOWED INSIDE BLOCK` (phrases per upstream `msg.h`). Use the same numeric codes under the `legacy` reply profile (no upstream legacy 4xx equivalents); document in `WIRE_DIVERGENCES.md`.
+
+### 7.3 In-block gate (final, probe-confirmed; supersedes §4.2 detail)
+
+Evaluate while `blockGID != 0`, before dispatch/argument validation as upstream's parser table does:
+
+- **Disallowed top-level verbs -> `332`** on verb recognition, before argument parsing/scope validation: `HISTORY`, `STOP`, `CANCEL`, `PAUSE`, `RESUME`, `LIST`, `GET`, `HELP`. Probe: `STOP self`, bare `STOP`, `STOP nonsense`, `CANCEL self`, `CANCEL all`, `PAUSE self`, bare `PAUSE`, `RESUME self`, `HISTORY GET CLIENT_ID`, `LIST OUTPUT_MODULES`, bare `LIST`, `GET OUTPUT_MODULE`, bare `GET`, `HELP` all return `332`.
+- **Allowed top-level verbs:** `BLOCK` (`BEGIN` inside -> `330`, `END` -> `261`, invalid/missing unchanged), `SPEAK`, `CHAR`, `KEY`, `SOUND_ICON` (messages snapshot `GroupID = blockGID`), `HELLO`, `QUIT`/`BYE`, and voicego `X-*` extensions (not upstream; keep allowed and document). Unknown verbs keep `500 ERR INVALID COMMAND`.
+- **`SET` gate** in `cmdSet` (`session.go:1340-...`): after recognizing the parameter token (`args[1]`), before scope/arity/value validation, gated parameters `PRIORITY`, `CLIENT_NAME`, `OUTPUT_MODULE`, `SPELLING` -> `332`. Probe confirms `SET self PRIORITY` (missing value), `SET self PRIORITY bogus`, `SET all PRIORITY text`, `SET self CLIENT_NAME ...`, `SET self OUTPUT_MODULE dummy`, `SET self SPELLING on` all return `332` (not `510`/`514`/`301`). Missing parameter name (bare `SET`/`SET self`) keeps existing `510`/`413`; unknown parameter keeps `500`.
+- **Allowed `SET` parameters** behave exactly as outside a block (success codes per probe): `LANGUAGE` `201`, `VOICE`/`SYNTHESIS_VOICE`/`VOICE_TYPE` `209` (voicego), `RATE` `203`, `PITCH` `204`, `VOLUME` `218`, `PITCH_RANGE` `263`, `PUNCTUATION` `205`, `SSML_MODE` `219`, `NOTIFICATION` `220`, `PAUSE_CONTEXT` `217`, `CAP_LET_RECOGN` (voicego extension; stock `514`), `DEBUG` (not probed; keep allowed per §4.2 pending an extended probe). Stock/voicego verb-space differences outside gating stay as they are (`SET self VOICE dummy` stock `500`; `CAP_LET_RECOGN` stock `514`).
+- **Side effects:** rejected in-block commands leave active and pending messages untouched. Gating is per connection: another connection outside a block can `STOP all`/`CANCEL all` against the blocked client's messages (probe §3/§4).
+- Document the verb/parameter gate table in `SSIP_VERBS.md`; tests cover every disallowed verb/param and allowed params inside and outside a block.
+
+### 7.4 `Request.GroupID` snapshot (confirms §4.3)
+
+- Add `GroupID uint64` to `dispatch.Request` (`internal/dispatch/dispatch.go:84-111`), populated in `enqueueSpeakOpts` (`session.go:2221-2256`) from `s.blockGID` (0 outside). All `SPEAK`/`CHAR`/`KEY`/`SOUND_ICON` paths go through `enqueueSpeakOpts`.
+- Pending/active records carry `GroupID` automatically; no wire change to engine `SynthRequest`/proto/SDK; queue bound, lanes, aging, `225` admission barrier, format enforcement and metrics unchanged.
+- `BLOCK END`/subsequent `BLOCK BEGIN` cycles do not mutate admitted requests; they keep the gid present at admission.
+
+### 7.5 Equal-priority and `NOTIFICATION` preemption (final; details in ADR-0002 §7.2–§7.4)
+
+- **Scope:** equal-priority rule applies only to `TEXT` and `NOTIFICATION` at the same triple `(ClientID, Engine, Voice)`. Higher-priority rules are unchanged voicego `types.Preempts` (strict-higher only); block membership does not change them. Probe-confirmed stock higher-priority deltas (`MESSAGE` preempts `TEXT`; `IMPORTANT` keeps queued `MESSAGE`/`TEXT`) remain documented divergences and are a separate follow-up (ADR-0002 §7.7).
+- **Standalone new request (`GroupID == 0`):** replaces all older pending same-priority requests (standalone or block members) with one `703` each; cancels an active same-priority request regardless of gid (`703`, then new begins); keeps only the newest standalone at that priority.
+- **Block-member new request (`GroupID != 0`):** keeps pending/active same-gid requests (FIFO; members never evict each other); evicts pending different-gid requests (including standalone `0`) with one `703` each; cancels an active same-priority request if its gid differs; keeps active same-gid.
+- **Pending-victim events:** voicego emits one `703` per evicted pending victim (ADR-0002 §7.4; documented divergence: stock silently drops block-member-evicted pending different-gid/standalone victims). Delivery is gated by each victim's `Notify.Cancel` snapshot; no `701` for queued victims; active victims use the residual-cancel/one-terminal rules.
+- **`NOTIFICATION` arrival:** if active priority is not `NOTIFICATION`, the incoming notification is admitted (`225` first; needs no queue capacity), never queued, immediately canceled (`703` after `225` for the incoming id), and all pending `NOTIFICATION` requests are canceled with `703`; active untouched. Active `NOTIFICATION` uses the equal-priority rule above. Block membership does not protect a new notification while non-`NOTIFICATION` is active (ADR-0002 §7.3).
+- **Locking/order:** all eviction, admission, active `cancel()` and notification filtering happen under `stateMu`; `EventSink` callbacks never run under the lock; `225` callback runs under the lock before wake; victim `703`s are emitted after unlock in `Dispatcher.Enqueue` (`dispatch.go:685-705`). Exactly-one-terminal and `225`-before-event invariants hold; an active victim that completes first emits `702` and the new request runs next.
+- **Per-triple limitation:** a block that changes engine/voice spans triples and is not atomic across them (upstream is module/queue based); document and test.
+- **Probe mapping:** same-block members coexist (no events); new standalone `TEXT` over block active+pending -> `703` pending(s) and active, `701` new; new block member over standalone active -> `703` active, `701` new; block F member over block E active+pending -> `703` active + `703` pending (voicego divergence; stock silent pending) + `701` new; new block member while active `MESSAGE` -> `MESSAGE` unaffected (higher lane), no eviction of `MESSAGE`, member queues; `IMPORTANT` -> active non-IMPORTANT canceled per voicego table, pending per voicego table; notifications while active block `TEXT` -> each notification self-`703`.
+
+### 7.6 STOP / CANCEL / PAUSE / RESUME interactions
+
+- **STOP/CANCEL (ADR-0002 Amendment 1):** unchanged semantics and scopes (`self`/`all`/client UID across all triples). Probe §4: second connection `STOP all` while block has active `a1` + pending `a2` -> `703 a1`, pending `a2` continues (`701`); `CANCEL all` -> `703 a2` and `703 a1`. Inside a block, `STOP`/`CANCEL` return `332`; after `BLOCK END` or from another connection they work normally on block messages. Block gids are never used for scoping; `CANCEL` retires the worker as today, `STOP` leaves queues intact.
+- **PAUSE/RESUME (ADR-0008):** inside a block -> `332`. Outside/other connection, existing pause semantics apply to block messages: admission-time equal-priority eviction is evaluated regardless of the client's pause gate; the new request still waits for resume; preempting a paused active message follows ADR-0008 §2.7 (`703` after `704`, no `705`, residual cancel clears sink pause). `RESUME` does not change `GroupID`.
+- **Disconnect/`QUIT`:** existing cleanup uses the cancel-client path, cancelling active/pending messages including block members.
+- **`BLOCK END`:** clears only session block state; active continues, pending stays queued, and the messages remain addressable by normal client scope.
+
+### 7.7 Implementation inventory, size and task split
+
+**Estimate:** ~4–5 engineer-days total (M-sized: go-engineer ~2.5–3.5 d, test-engineer ~1–1.5 d, tech-writer ~0.25–0.5 d). One go-engineer owns the shared `session.go`/`dispatch.go`/`triple.go` edits; test-engineer adds disjoint test files in parallel where possible.
+
+| Task | Owner | Files / packages | Scope |
+|---|---|---|---|
+| **G1 — wire/session** (~1.5 d) | go-engineer | `internal/ssip/codes.go`; `internal/server/server.go`; `internal/server/session.go`; `internal/dispatch/dispatch.go` (`Request.GroupID` field only); `internal/server/session_test.go` (update `TestSession_BlockBeginEnd`), default-priority-sensitive server tests | Add `330`/`331`/`332` constants/phrases; server gid source; session `blockGID`, `cmdBlock` state/replies; gate in `handle` + `cmdSet`; `Request.GroupID` snapshot; default priority `TEXT`->`MESSAGE` if owner confirms (ADR-0002 §7.5). Run `/gate`. |
+| **G2 — dispatcher preemption** (~1.5–2 d; after G1's field lands, or parallel with disjoint files) | go-engineer | `internal/dispatch/triple.go`; `internal/dispatch/dispatch.go` (emission); affected dispatch tests (`queue_flow_test.go`, `stop_speak_test.go`, `pause_*_test.go`) | Replace/extend `shouldPreempt`/`admitLocked` with equal-priority `TEXT`/`NOTIFICATION` grouping, pending-victim `703`s, active cancel, immediate-cancel `NOTIFICATION` path, queue-full-with-victims, locking/order; keep strict-higher unchanged. Run `/gate`. |
+| **TE1 — conformance/tests** (~1–1.5 d; can start once contract is fixed, green after G1/G2) | test-engineer | new `internal/server/block_test.go`; new `internal/dispatch/block_preemption_test.go`; extend `internal/server/{ordering_scope,pause}_test.go` and `internal/dispatch/{queue_flow,stop_speak,pause_cancel_once}_test.go`; probe vectors from `scripts/probe_speechd_q4.py`; Python/libspeechd + Orca smoke | State/reply matrix, full gating matrix (verbs + `SET` params, malformed args, cross-connection, `QUIT`/`BYE`, no flush on END, unique gids); preemption grouping with holding fake engine, `703` counts + `Notify` gating, `NOTIFICATION` immediate cancel, STOP/CANCEL/PAUSE interactions, `-race` races, queue-full admission, 225-before-703 stress. `/gate` + `/live-test` where daemon/audio touched. |
+| **D1 — docs** (~0.25–0.5 d) | tech-writer / orchestrator | `docs/WIRE_DIVERGENCES.md` (remove G7 deferral; legacy `330`/`331`/`332` note; pending-victim `703` divergence; `225`-before-`703` for immediate notification cancel; default priority if changed; remaining strict-higher deltas); `SSIP_VERBS.md` (final BLOCK/gating tables); `docs/SPEC_V2.md`, `docs/ROADMAP.md`, `README.md`/release notes | Outside this brief's edit scope; list for orchestrator. |
+
+### 7.8 Acceptance criteria (final; supersedes/extends §4.5)
+
+1. **State/replies:** `260`/`330`/`261`/`331`/`510`/`514` exact; gid nonzero and unique across two sessions; BEGIN/END cycles assign new gids; second connection independent; `QUIT`/`BYE` inside -> `231`; `BLOCK END` does not cancel/flush; rejected in-block controls leave active/pending untouched.
+2. **Gating matrix:** every disallowed top-level verb inside block -> `332`, including malformed arguments; `SET` gated params -> `332` even with missing value/bad scope/bogus value; allowed `SET` params behave as outside with probe success codes; unknown verb -> `500`; outside block unchanged; `SET` missing-name/unknown-param precedence preserved.
+3. **`Request.GroupID`:** snapshot per message from session `blockGID`; messages before/after `BLOCK END` retain/omit gid; no engine wire change; per-triple limitation tested/documented.
+4. **Preemption (synthetic slow/holding fake engine, `-race`):** same-gid members coexist FIFO; standalone `TEXT` evicts older pending (standalone or block) and cancels active same-priority with one `703` each; block member keeps same-gid and evicts different-gid pending/active; block F vs block E; incoming `NOTIFICATION` while active non-`NOTIFICATION` (MESSAGE/TEXT/PROGRESS/block TEXT) self-cancels (`703`, no `701`) and clears queued notifications; active `NOTIFICATION` replaced; notification-subscribed-only `703` delivery; queue-full admission with preemptible victims succeeds; full queue with no victims -> `502` zero side effects; active/queued race yields exactly one terminal; `225` precedes all events; no `EventSink` under `stateMu`; PAUSE-active preemption per ADR-0008 §2.7; STOP/CANCEL/PAUSE/RESUME interactions per §7.6.
+5. **Stock conformance:** probe-derived scripts (`scripts/probe_speechd_q4.py` sequences) match stock replies/gating/grouping, with the two documented divergences asserted explicitly (pending-victim `703` vs stock silent drop; voicego `225`-before-`703` on immediate notification cancel); Python/libspeechd and Orca smoke suites remain green; existing queue/SSIP/latency tests unchanged.
+6. **Docs and gates:** docs in D1 updated; `make test`, `make race`, `make vet`, `make fmt-check`, `make verify-ldd` pass; no daemon/engine/sink plugin changes beyond SSIP/dispatch.
+
+### 7.9 Consequences
+
+- BLOCK becomes full G7 for the 2.8 line, with explicit divergences: pending-victim `703`, `225`-before-`703` on immediate notification cancel, per-triple block scope, legacy-profile numeric codes, and remaining strict-higher `types.Preempts` deltas (MESSAGE-vs-TEXT, IMPORTANT queued) until separately aligned.
+- If the default priority changes (`TEXT` -> `MESSAGE`, ADR-0002 §7.5), unconfigured sessions move to the stock default behavior; release notes and `docs/CLI.md`/SSIP docs must state it.
+- Orca/`spd-say`/Python `speechd` `say()` use `MESSAGE` and are unaffected by standalone `TEXT` replacement; clients using `BLOCK` gain correct grouping/gating.
+- Remaining G7-adjacent gaps: full `HISTORY`, strict-higher upstream parity, PROGRESS keep-last, `SET DEBUG` in-block probe.

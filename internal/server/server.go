@@ -114,6 +114,10 @@ type Server struct {
 	dispatcher *dispatch.Dispatcher
 	ids        types.IDSource
 	logger     *slog.Logger
+	// blockGIDSeq is the server-wide monotonic BLOCK group-ID source
+	// (ADR-0009 §7.2), matching upstream SpeechdStatus.max_gid. IDs are
+	// nonzero and unique across sessions; reset only at daemon restart.
+	blockGIDSeq atomic.Uint64
 	// runtime holds the latest immutable runtime snapshot (defaults, effective
 	// default engine, engine directory). Sessions load it once per command;
 	// SwapRuntimeSnapshot publishes a fresh value at reload commit (ADR-0017
@@ -310,6 +314,12 @@ func (s *Server) SetReplyCodeProfile(profile string) {
 		return
 	}
 	s.replyProfile = config.ReplyCodeProfileUpstream
+}
+
+// nextBlockGID issues a nonzero, server-wide unique BLOCK group ID
+// (ADR-0009 §7.2). The first returned value is 1.
+func (s *Server) nextBlockGID() uint64 {
+	return s.blockGIDSeq.Add(1)
 }
 
 // RuntimeSnapshot is the immutable set of live-reloadable server state

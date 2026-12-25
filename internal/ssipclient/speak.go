@@ -76,7 +76,7 @@ type Request struct {
 	Pitch    *int
 	Volume   *int
 	// Priority is one of important, message, text, notification or progress.
-	// Empty selects text.
+	// Empty selects message (the daemon default).
 	Priority string
 }
 
@@ -106,7 +106,7 @@ func ValidateRequest(req *Request) error {
 		return errOf(ErrInvalid, "", "missing request", nil)
 	}
 	if req.Priority == "" {
-		req.Priority = "text"
+		req.Priority = "message"
 	}
 	req.Priority = strings.ToLower(strings.TrimSpace(req.Priority))
 	if !validPriorities[req.Priority] {

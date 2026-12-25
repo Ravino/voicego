@@ -47,11 +47,12 @@ func ModuleRoot(t testing.TB) string {
 
 // FakeEngineBinary builds the voicego-engine-fake fixture once per test binary
 // and returns the cached binary path. Build output lives in a short temp dir
-// under TMPDIR; CleanupBuilds (or scripts/with_test_tmp.sh) removes it.
+// under the project scratch root (TmpRoot); CleanupBuilds (or
+// scripts/with_test_tmp.sh) removes it.
 func FakeEngineBinary(t testing.TB) string {
 	t.Helper()
 	fakeBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "vg-fake-")
+		dir, err := os.MkdirTemp(TmpRoot(t), "vg-fake-")
 		if err != nil {
 			fakeBuildErr = err
 			return

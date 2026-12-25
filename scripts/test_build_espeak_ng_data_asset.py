@@ -25,6 +25,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import build_espeak_ng_data_asset as builder  # noqa: E402
 import data_asset_common as common  # noqa: E402
 
@@ -105,7 +109,7 @@ class EspeakNGDataBuildTest(unittest.TestCase):
             self.assertEqual(asset["requires"], [])
             self.assertEqual(asset["conflicts"], [])
             self.assertEqual(asset["replaces"], [])
-            self.assertFalse(asset["recommended"])
+            self.assertTrue(asset["recommended"])
             payload_bytes = [
                 b"phondata", b"phonindex", b"phontab", b"# manifest\n",
                 b"intonations", b"en-dict", b"ru-dict", b"language en\n",

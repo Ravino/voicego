@@ -478,10 +478,15 @@ and the strict unpacked check runs in `scripts/release_check.sh`; see
 `voicego_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>.tar.gz` and the UPX
 `voicego-upx_<ver>_<arch>.deb` + `voicego-<ver>-linux-<arch>-upx.tar.gz`, with
 one shared source snapshot, one SBOM and one combined `SHA256SUMS` (per-asset
-`.sha256` sidecars). Release CI builds both variants in parallel and verifies
-all artifacts (plus the Arch packages) in an isolated prefix with
+`.sha256` sidecars). Release CI builds both variants for `amd64` and `arm64`
+in parallel on matching native `ubuntu-22.04` / `ubuntu-22.04-arm` runners
+(same glibc 2.35 floor), builds the `x86_64` and `aarch64` RPMs in a pinned
+multi-arch `fedora:44` container, and builds the Arch package for `x86_64`
+only (the official `archlinux:base-devel` image has no arm64 manifest); each
+architecture verifies all artifacts in an isolated prefix with
 `scripts/release_check.sh` (null sink, private socket; no live paths),
-enforcing packing state in both directions. `.deb`/Arch variants use mutual
+enforcing packing state in both directions, and the online `install.sh`
+detects `x86_64`/`amd64` or `aarch64`/`arm64`. `.deb`/Arch variants use mutual
 `Conflicts`/`Provides` (`voicego` vs `voicego-upx`), so switches require
 remove+reinstall (back up `/etc/voicego` first); tarball installs share the
 same paths. Release packaging — including the Arch
@@ -634,8 +639,10 @@ per-engine `[[engines.engine]].output_module` override) selects the sink. The
 special value `"auto"` tries loaded sinks in the fixed order
 `pipewire -> alsa -> jack2 -> null`, probing at boot and falling back on
 open/acquire failures (not on cancellation, stuck-sink or format mismatch),
-sticking to the working sink until restart; explicit sink names never fall
-back. Sink precedence is request pin (internal only) > engine override >
+sticking to the working sink until a SIGHUP reload re-probes loaded candidates
+(no mid-utterance switch; output endpoint files remain restart-required) or
+restart; explicit sink names never fall back. Sink precedence is request pin
+(internal only) > engine override >
 `[defaults].output_module`. SSIP `SET OUTPUT_MODULE` selects the **engine**,
 never the sink — there is no SSIP sink-selection verb in v2.3. See
 `docs/CONFIG.md` "Sink selection and `auto`" for the exact rules; routing is

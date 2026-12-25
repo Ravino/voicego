@@ -118,16 +118,55 @@ func TestPlanWindow_ClipsBoundariesAndContext(t *testing.T) {
 	}
 }
 
+func TestHybridThresholdDefaultAndClamp(t *testing.T) {
+	if defaultHybridThresholdSeconds != 1.0 {
+		t.Fatalf("default hybrid threshold = %v s, want 1.0 s", defaultHybridThresholdSeconds)
+	}
+	if hybridThresholdSeconds != 1.0 {
+		t.Fatalf("effective hybrid threshold = %v s, want 1.0 s", hybridThresholdSeconds)
+	}
+	if hybridThresholdMinSeconds != 0.8 || hybridThresholdMaxSeconds != 1.5 {
+		t.Fatalf("guard rail = [%v, %v] s, want [0.8, 1.5] s",
+			hybridThresholdMinSeconds, hybridThresholdMaxSeconds)
+	}
+	cases := []struct {
+		name string
+		in   float64
+		want float64
+	}{
+		{"below-min-negative", -1, 0.8},
+		{"below-min-zero", 0, 0.8},
+		{"below-min", 0.79, 0.8},
+		{"min-boundary", 0.8, 0.8},
+		{"default", 1.0, 1.0},
+		{"above-default", 1.3, 1.3},
+		{"max-boundary", 1.5, 1.5},
+		{"above-max", 1.51, 1.5},
+		{"old-default-2.5", 2.5, 1.5},
+		{"neg-inf", math.Inf(-1), 0.8},
+		{"pos-inf", math.Inf(1), 1.5},
+		{"nan-falls-back-to-default", math.NaN(), 1.0},
+	}
+	for _, tc := range cases {
+		if got := clampHybridThresholdSeconds(tc.in); got != tc.want {
+			t.Errorf("%s: clampHybridThresholdSeconds(%v) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestUseWholeDecode_ThresholdBoundary(t *testing.T) {
 	const rate = 22050
-	// Exact 2.5 s: 2.5 * rate / hop must be an integer for this rate? 2.5*22050=55125
-	// samples / 256 = 215.332... so use a rate that divides exactly.
-	const r2 = 25600 // 2.5 * 25600 = 64000 samples = 250 frames
-	if !useWholeDecode(250, r2) {
-		t.Fatal("exactly 2.5 s should use whole decode")
+	// 1.0 s * 25600 / 256 = exactly 100 frames.
+	const r2 = 25600
+	if !useWholeDecode(100, r2) {
+		t.Fatal("exactly 1.0 s should use whole decode")
 	}
-	if useWholeDecode(251, r2) {
-		t.Fatal("2.51 s should use windowed decode")
+	if useWholeDecode(101, r2) {
+		t.Fatal("1.01 s should use windowed decode")
+	}
+	// The old 2.5 s default must now route to the windowed scheduler.
+	if useWholeDecode(250, r2) {
+		t.Fatal("2.5 s should now use windowed decode (threshold lowered to 1.0 s)")
 	}
 	if !useWholeDecode(0, rate) {
 		t.Fatal("zero frames should use whole decode")
@@ -138,8 +177,12 @@ func TestUseWholeDecode_ThresholdBoundary(t *testing.T) {
 	if useWholeDecode(250, 0) == false {
 		t.Fatal("zero rate must stay on whole path")
 	}
-	// One frame over at 22050 must route to windowed.
-	framesOver := int(math.Floor(2.5*rate/float64(hopLength))) + 1
+	// At 22050 Hz, 86 frames = 0.9983 s is inside the threshold; one frame
+	// more (87 = 1.0099 s) must route to windowed.
+	if !useWholeDecode(86, rate) {
+		t.Fatal("86 frames at 22050 Hz (~0.998 s) should use whole decode")
+	}
+	framesOver := int(math.Floor(hybridThresholdSeconds*float64(rate)/float64(hopLength))) + 1
 	if useWholeDecode(framesOver, rate) {
 		t.Fatalf("frames %d at %d Hz should be windowed", framesOver, rate)
 	}

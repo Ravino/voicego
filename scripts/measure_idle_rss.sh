@@ -13,17 +13,18 @@
 # SAFETY / ISOLATION (mandatory):
 #   * Run only through the /live-test-style isolated test-daemon harness.
 #   * Builds STUB binaries (default tags; null sink, stub engine), copies them
-#     into /tmp/user/1000/voicego-test/ and starts the daemon through
+#     into the project temp root (<repo>/tmp/voicego-test by default) and
+#     starts the daemon through
 #     scripts/start_test_daemon.sh (recorded pidfile, staleness guard, no
 #     production path, no kill-by-name).
 #   * Never touches the production voicegod, ~/.config/voicego, the production
 #     socket, ALSA/JACK/PipeWire/speech-dispatcher or the live session bus.
 #   * Terminates only the process group it started, after verifying
 #     /proc/<pid>/exe is the test binary.
-#   * Plugin binaries live in a safe directory outside the group-writable
-#     /tmp/user ancestor chain (prefers ${ROOT}/libexec when safe, otherwise a
-#     unique 0700 dir under the safe root reported by scripts/with_test_tmp.sh
-#     --print-root, e.g. $XDG_RUNTIME_DIR/vgt). The isolated config's
+#   * Plugin binaries live in a directory whose ancestor chain is safe for
+#     plugin discovery (prefers ${ROOT}/libexec when safe, otherwise a unique
+#     0700 dir under the safe project root reported by
+#     scripts/with_test_tmp.sh --print-root). The isolated config's
 #     [engines].plugin_dir and --libexec both point there and it is removed on
 #     exit unless --keep.
 #   * Not wired into `make gate` (it starts a daemon); raw output + conditions
@@ -36,7 +37,8 @@
 #
 # Environment:
 #   GO               go command (default: go; source ./.envrc first)
-#   VOICEGO_TEST_DIR test daemon root (default: /tmp/user/1000/voicego-test)
+#   VOICEGO_TEST_DIR test daemon root (default: <tmp-root>/voicego-test,
+#                    where tmp-root is TEST_TMP_ROOT or <repo>/tmp)
 #   VOICEGO_RSS_KEEP 1 keeps the per-run test dir (same as --keep)
 #
 # Exit codes: 0 all budgets pass; 1 budget failure; 2 usage/startup error.
@@ -46,7 +48,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/safe_test_path.sh
 . "${REPO}/scripts/lib/safe_test_path.sh"
 GO_BIN="${GO:-go}"
-TEST_DIR="${VOICEGO_TEST_DIR:-/tmp/user/1000/voicego-test}"
+TMP_ROOT="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO}/tmp}}"
+TEST_DIR="${VOICEGO_TEST_DIR:-${TMP_ROOT}/voicego-test}"
 STAGES="0,10,50,100"
 IDLE_BUDGET_MB=30
 CONN100_BUDGET_MB=45
@@ -163,14 +166,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # Plugin discovery rejects any binary whose ancestor chain is group/world
-# writable (the default /tmp/user/1000/voicego-test has /tmp/user 0770), so
+# writable (for example a checkout under a group-writable /www/voicego), so
 # choose a safe libexec dir independent of the test-daemon socket directory.
 if vg_usable_path "${ROOT}/libexec"; then
     PLUGIN_DIR="${ROOT}/libexec"
 else
     safe_root="$("${REPO}/scripts/with_test_tmp.sh" --print-root 2>/dev/null || true)"
     if [ -z "${safe_root}" ] || ! vg_usable_path "${safe_root}"; then
-        echo "FATAL: no safe scratch root for plugin dir (set VOICEGO_TEST_TMP_ROOT to a short user-owned path outside group/world-writable ancestors)" >&2
+        echo "FATAL: no safe scratch root for plugin dir (set TEST_TMP_ROOT to a short user-owned path outside group/world-writable ancestors)" >&2
         exit 2
     fi
     PLUGIN_DIR="${safe_root}/rss-libexec-${TS}-$$"

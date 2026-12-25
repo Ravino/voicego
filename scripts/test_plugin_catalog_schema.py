@@ -468,7 +468,7 @@ class ManifestTest(unittest.TestCase):
         self.assertNotIn("config_schema", manifest)
         self.assertEqual(
             manifest["engine_defaults"],
-            {"load": "lazy", "config_template": "piper-streaming.example.toml"},
+            {"load": "eager", "config_template": "piper-streaming.example.toml"},
         )
         self.assertEqual(
             manifest["compatibility"]["engine_protocol"],
@@ -493,7 +493,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(fields["num_threads"]["default"], 4)
         self.assertEqual(fields["num_threads"]["min"], 0)
         self.assertNotIn("default", fields["preload_voices"])
-        self.assertEqual(fields["load"]["default"], "lazy")
+        self.assertEqual(fields["load"]["default"], "eager")
         self.assertEqual(fields["load"]["enum"], ["lazy", "eager"])
         by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
         self.assertEqual(

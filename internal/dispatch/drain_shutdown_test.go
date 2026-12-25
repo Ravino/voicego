@@ -30,7 +30,7 @@ func TestDispatcherDrainCancelsQueuedWaitsForActive(t *testing.T) {
 	}, Config{IdleTTL: time.Second})
 
 	// msg 1 becomes active (first chunk released) and pauses before chunk 2.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue msg1: %v", err)
 	}
 	sendGate(t, gate)
@@ -39,7 +39,7 @@ func TestDispatcherDrainCancelsQueuedWaitsForActive(t *testing.T) {
 	}
 
 	// msg 2 (same client triple) queues behind msg 1.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue msg2: %v", err)
 	}
 
@@ -54,7 +54,7 @@ func TestDispatcherDrainCancelsQueuedWaitsForActive(t *testing.T) {
 		t.Fatalf("event during drain = %+v, want cancel msg2", ev)
 	}
 	// Admission is closed.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityText, f.events)); !errors.Is(err, ErrShutdown) {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityMessage, f.events)); !errors.Is(err, ErrShutdown) {
 		t.Fatalf("Enqueue during Drain = %v, want ErrShutdown", err)
 	}
 	select {

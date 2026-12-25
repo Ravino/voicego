@@ -18,7 +18,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="${HERE}/test_harness_guard.sh"
 
-tmp_root="${VOICEGO_TEST_TMP_ROOT:-/tmp/user/1000/voicego-test}"
+tmp_root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${HERE}/../tmp}}"
+tmp_root="$(realpath -m -- "${tmp_root}")"
 mkdir -p "${tmp_root}"
 tmp=$(mktemp -d "${tmp_root}/guard-regress.XXXXXX")
 trap 'rm -rf "${tmp}"; [ -n "${parent_pid:-}" ] && kill "${parent_pid}" 2>/dev/null || true; [ -n "${child_a:-}" ] && kill "${child_a}" 2>/dev/null || true; [ -n "${child_b:-}" ] && kill "${child_b}" 2>/dev/null || true' EXIT

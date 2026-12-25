@@ -22,6 +22,10 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 

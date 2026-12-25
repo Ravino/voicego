@@ -34,6 +34,10 @@ import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 from typing import Any, Iterable, Optional
 
 sys.dont_write_bytecode = True

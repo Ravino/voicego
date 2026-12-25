@@ -187,16 +187,17 @@ func TestPriorityOrdering(t *testing.T) {
 		f.shutdown(t)
 	}()
 
-	// Enqueue TEXT(100) — it becomes active and blocks on the gate before the
-	// first chunk.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 100, types.PriorityText, f.events)); err != nil {
-		t.Fatalf("Enqueue TEXT: %v", err)
+	// Enqueue MESSAGE(100) — it becomes active and blocks on the gate before
+	// the first chunk. MESSAGE is used here so this test isolates the
+	// strict-higher IMPORTANT rule from equal-priority TEXT self-preemption.
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 100, types.PriorityMessage, f.events)); err != nil {
+		t.Fatalf("Enqueue MESSAGE: %v", err)
 	}
 	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
 
-	// Stack TEXT(101) then IMPORTANT(102). IMPORTANT preempts both.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 101, types.PriorityText, f.events)); err != nil {
-		t.Fatalf("Enqueue TEXT 101: %v", err)
+	// Stack MESSAGE(101) then IMPORTANT(102). IMPORTANT preempts both.
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 101, types.PriorityMessage, f.events)); err != nil {
+		t.Fatalf("Enqueue MESSAGE 101: %v", err)
 	}
 	if err := f.d.Enqueue(t.Context(), makeReq(1, 102, types.PriorityImportant, f.events)); err != nil {
 		t.Fatalf("Enqueue IMPORTANT: %v", err)
@@ -229,7 +230,8 @@ func TestPriorityOrdering(t *testing.T) {
 }
 
 // TestPriorityOrderingWithoutPreemption verifies lane ordering and FIFO within
-// a lane for non-preempting priority classes (ADR-0002 §2.1).
+// a lane for non-preempting priority classes (ADR-0002 §2.1). Active IMPORTANT
+// isolates queue ordering from strict-higher and equal-priority preemption.
 func TestPriorityOrderingWithoutPreemption(t *testing.T) {
 	f, gate := newGatedFixture(t, Config{})
 	release := func() { gate <- struct{}{} }
@@ -246,19 +248,22 @@ func TestPriorityOrderingWithoutPreemption(t *testing.T) {
 		f.shutdown(t)
 	}()
 
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 200, types.PriorityText, f.events)); err != nil {
-		t.Fatalf("Enqueue TEXT 200: %v", err)
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 200, types.PriorityImportant, f.events)); err != nil {
+		t.Fatalf("Enqueue IMPORTANT 200: %v", err)
 	}
 	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
 
-	// These classes do not preempt the active TEXT nor each other.
+	// These classes do not preempt the active IMPORTANT nor each other.
+	// MESSAGE is not preempted by another MESSAGE, TEXT appears once (equal
+	// TEXT would self-replace), and PROGRESS queues behind everything.
 	for _, r := range []struct {
 		id  types.MessageID
 		pri types.Priority
 	}{
 		{201, types.PriorityMessage},
-		{202, types.PriorityText},
-		{203, types.PriorityNotification},
+		{202, types.PriorityMessage},
+		{203, types.PriorityText},
+		{204, types.PriorityProgress},
 	} {
 		if err := f.d.Enqueue(t.Context(), makeReq(1, r.id, r.pri, f.events)); err != nil {
 			t.Fatalf("Enqueue %d: %v", r.id, err)
@@ -268,13 +273,13 @@ func TestPriorityOrderingWithoutPreemption(t *testing.T) {
 
 	release()
 	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == 200) {
-		t.Fatalf("expected TEXT begin 200, got %+v", ev)
+		t.Fatalf("expected IMPORTANT begin 200, got %+v", ev)
 	}
 	if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "end" && ev.MessageID == 200) {
-		t.Fatalf("expected TEXT end 200, got %+v", ev)
+		t.Fatalf("expected IMPORTANT end 200, got %+v", ev)
 	}
-	// Lane order: MESSAGE 201, then TEXT 202, then NOTIFICATION 203.
-	for _, id := range []types.MessageID{201, 202, 203} {
+	// Lane order: MESSAGE 201, 202 (FIFO), then TEXT 203, then PROGRESS 204.
+	for _, id := range []types.MessageID{201, 202, 203, 204} {
 		release()
 		if ev := mustEvent(t, f.events, time.Second); !(ev.Kind == "begin" && ev.MessageID == id) {
 			t.Fatalf("expected begin %d, got %+v", id, ev)
@@ -301,19 +306,20 @@ func TestErrQueueFull(t *testing.T) {
 		f.shutdown(t)
 	}()
 
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 1: %v", err)
 	}
 	// Wait until the worker is blocked inside the gated stream.
 	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
 
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityText, f.events)); err != nil {
+	// MESSAGE requests do not evict each other, so the queue fills normally.
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 3: %v", err)
 	}
-	err := f.d.Enqueue(t.Context(), makeReq(1, 4, types.PriorityText, f.events))
+	err := f.d.Enqueue(t.Context(), makeReq(1, 4, types.PriorityMessage, f.events))
 	if !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("Enqueue 4: err=%v want ErrQueueFull", err)
 	}
@@ -362,11 +368,11 @@ func TestCancelMessage(t *testing.T) {
 		f.shutdown(t)
 	}()
 
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 10, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 10, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 10: %v", err)
 	}
 	waitFor(t, time.Second, func() bool { return f.client.SynthCount() == 1 })
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 11, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 11, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 11: %v", err)
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -544,7 +550,7 @@ func TestRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perG; i++ {
-				req := makeReq(1, types.MessageID(i+1), types.PriorityText, f.events)
+				req := makeReq(1, types.MessageID(i+1), types.PriorityMessage, f.events)
 				err := f.d.Enqueue(t.Context(), req)
 				if err == nil {
 					enqueued.Add(1)

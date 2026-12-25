@@ -46,6 +46,10 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import plugin_upstreams as pu  # noqa: E402
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 DEFAULT_CACHE = REPO_ROOT / "build" / "pins" / "cache"

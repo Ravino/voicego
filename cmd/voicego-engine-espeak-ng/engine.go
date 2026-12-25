@@ -28,9 +28,11 @@ const pluginVersion = "1.0.0"
 
 // consumerPoll is the cadence at which the Synthesize goroutine polls the
 // per-request ringbuffer when it is momentarily empty (the producer is between
-// callback batches). 1 ms keeps first-chunk latency well inside the budget while
-// staying off a busy-loop. A non-empty ringbuffer is drained without sleeping.
-const consumerPoll = 1 * time.Millisecond
+// callback batches). 100 µs keeps the producer-to-consumer handoff well below
+// the synth-start budget: a 1 ms poll added ~0.4–0.5 ms median to espeak-ng
+// first-chunk latency (perf report 2026-12-25). The loop only sleeps when the
+// ringbuffer is empty; a non-empty ringbuffer is drained without sleeping.
+const consumerPoll = 100 * time.Microsecond
 
 // espeakEngine is the backend-agnostic EngineService implementation (it
 // implements enginesdk.Engine). libespeak-ng is process-global (Reentrant=false,

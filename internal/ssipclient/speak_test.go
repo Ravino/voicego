@@ -342,7 +342,7 @@ func TestSpeakerQuotedAndSpacedSettings(t *testing.T) {
 		"SET self NOTIFICATION all on",
 		"SET self OUTPUT_MODULE my engine",
 		`SET self SYNTHESIS_VOICE ""quoted""`,
-		"SET self PRIORITY text",
+		"SET self PRIORITY message",
 		"SPEAK",
 		"QUIT",
 	}
@@ -666,7 +666,7 @@ func TestValidateRequest(t *testing.T) {
 			}
 		})
 	}
-	// Priority defaults to text and is normalized.
+	// Priority defaults to message and is normalized.
 	req := Request{Text: "hi", Priority: " IMPORTANT "}
 	if err := ValidateRequest(&req); err != nil {
 		t.Fatalf("valid request: %v", err)

@@ -10,14 +10,19 @@ engine ProtocolMinor 2 (§7, §7.1); and the v2.2 release implements behavioural
 `PAUSE`/`RESUME` with `704`/`705` events (ADR-0008, §3) plus the plugin
 contract 1.2 / F32LE / prewarm changes (§7.2); and the v2.3 wave adds the
 text `SPEAK` body cap, catalog/reply metadata sanitization and mTLS revocation
-close semantics without changing SSIP reply codes. Remaining follow-ups are
-G7 (`BLOCK` grouping / `332` in-block error gating, deferred after v2.3 per
-ADR-0009) and full `HISTORY` (`380`/`299`; only `HISTORY GET CLIENT_ID` is
-implemented).
+close semantics without changing SSIP reply codes; and since v2.8.5 G7
+(`BLOCK` grouping, `330`/`331`/`332` in-block error gating and group-aware
+equal-priority `TEXT`/`NOTIFICATION` preemption, ADR-0009 §7) is implemented
+and the session default priority is `MESSAGE` (stock parity). Remaining
+follow-ups are strict-higher `types.Preempts` parity (stock `MESSAGE` vs
+`TEXT`, queued `IMPORTANT`), full `HISTORY` (`380`/`299`; only `HISTORY GET
+CLIENT_ID` is implemented) and paused-lease suspension.
 
 Reference: upstream speech-dispatcher 0.12.0 `src/server/msg.h`,
 `src/server/parse.c`, `src/api/c/libspeechd.c` (not vendored in this tree).
-Last reviewed: 2026-12-21 (v2.4 contract 1.3 capability enforcement,
+Last reviewed: 2026-12-25 (v2.8.5 `BLOCK` grouping/`332` gating/equal-priority
+`TEXT`/`NOTIFICATION` preemption, immediate-cancel `NOTIFICATION`, default
+priority `MESSAGE`; v2.4 contract 1.3 capability enforcement,
 `default_punctuation`/`GET PUNCTUATION`, synchronous invalid-UTF-8 SPEAK
 rejection, recoverable `DEAD`; v2.3 text-SPEAK `max_data_bytes` cap,
 catalog/reply metadata sanitization, mTLS revocation close without in-band
@@ -432,10 +437,25 @@ UTF-8 (`501`/`412`) and stores the canonical tag; `GET LANGUAGE` returns it.
   host voice-name substitution only when the plugin advertises minor >= 2 and
   `Capabilities.supports_voice_type`; otherwise the host applies the
   language/default voice tier. Per-engine behaviour is in §7.1 below.
-- `BLOCK BEGIN`/`BLOCK END` remain ack-only (`260`/`261`): no
-  `330`/`331`/`332`, no `GroupID`, and no group-aware equal-priority
-  preemption. Full BLOCK grouping remains deferred after v2.3 (ADR-0009;
-  target contract recorded there, tracked in `docs/ROADMAP.md`).
+- `BLOCK` grouping (G7) is implemented since v2.8.5 (ADR-0009 §7): a
+  per-connection `blockGID` from a server-wide monotonic source, `260`/`330`
+  for `BEGIN`, `261`/`331` for `END`, and the probe-confirmed `332` in-block
+  gate (top-level `HISTORY`/`STOP`/`CANCEL`/`PAUSE`/`RESUME`/`LIST`/`GET`/
+  `HELP`, and `SET` `PRIORITY`/`CLIENT_NAME`/`OUTPUT_MODULE`/`SPELLING`);
+  `SET DEBUG` stays allowed (not probed). Messages snapshot `Request.GroupID`
+  at admission and keep it after `BLOCK END`. Equal-priority `TEXT`/
+  `NOTIFICATION` grouping follows ADR-0002 §7.2–§7.4, and the session default
+  priority is now `MESSAGE` (stock parity). Documented divergences from stock
+  0.12.0: voicego emits one `703` for every evicted pending victim (stock
+  silently drops block-member-evicted pending requests); an incoming
+  `NOTIFICATION` while a non-`NOTIFICATION` is active is admitted and canceled
+  immediately with `225` before `703` (stock may emit events before `225`);
+  BLOCK scope is per `(client, engine, voice)` triple, so a block spanning
+  engines/voices is not atomic; the `legacy` reply profile reuses the numeric
+  `330`/`331`/`332` codes; strict-higher `types.Preempts` keeps voicego's
+  current table (stock `MESSAGE` also preempts `TEXT` and clears queued
+  `TEXT`/`NOTIFICATION`/`PROGRESS`; stock `IMPORTANT` leaves queued
+  `MESSAGE`/`TEXT`) — aligning those rows is a remaining follow-up.
 - Full `HISTORY` (`GET LAST`, client/message lists, sorting, cursors) remains
   unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is supported.
 - Behavioural `PAUSE`/`RESUME` is implemented (see §3), including the documented

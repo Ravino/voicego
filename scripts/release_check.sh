@@ -475,6 +475,10 @@ ensure_source_snapshot() {
         packaging/arch/README.md \
         packaging/arch/aur/voicego-bin/PKGBUILD \
         packaging/arch/aur/voicego-bin/voicego-bin.install \
+        packaging/rpm/voicego.spec.in \
+        packaging/rpm/build_rpm_pkg.sh \
+        packaging/rpm/README.md \
+        scripts/install_release.sh \
         configs/engines/espeak.toml \
         configs/release/voicego.toml \
         configs/release/engines/espeak-ng.toml \
@@ -499,7 +503,9 @@ ensure_source_snapshot() {
         scripts/build_source_snapshot.sh \
         scripts/verify_ldd.sh scripts/build_verify_ldd.sh \
         packaging/arch/build_arch_pkg.sh \
-        packaging/build_packages.sh packaging/install.sh; do
+        packaging/rpm/build_rpm_pkg.sh \
+        packaging/build_packages.sh packaging/install.sh \
+        scripts/install_release.sh; do
         [ -x "${snap_root}/${exe}" ] || die "source snapshot file is not executable: ${exe}"
     done
     grep -Eq '^module[[:space:]]+voicego[[:space:]]*$' "${snap_root}/go.mod" || \
@@ -533,8 +539,10 @@ ensure_source_snapshot() {
         packaging/arch/build_arch_pkg.sh \
         packaging/arch/aur/voicego-bin/PKGBUILD \
         packaging/arch/aur/voicego-bin/voicego-bin.install \
+        packaging/rpm/build_rpm_pkg.sh \
         packaging/build_packages.sh \
         packaging/install.sh \
+        scripts/install_release.sh \
         scripts/release_check.sh \
         scripts/build_release.sh \
         scripts/build_source_snapshot.sh \

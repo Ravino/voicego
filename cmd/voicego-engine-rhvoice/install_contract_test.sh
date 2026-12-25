@@ -18,7 +18,7 @@ EXAMPLE="$SCRIPT_DIR/rhvoice.example.toml"
 [[ -f $INSTALLER ]] || { printf 'error: installer not found: %s\n' "$INSTALLER" >&2; exit 1; }
 [[ -f $EXAMPLE ]] || { printf 'error: example config not found: %s\n' "$EXAMPLE" >&2; exit 1; }
 
-TMP_BASE=${TEST_TMP_ROOT:-/www/voicego/build/c-cpp-test}
+TMP_BASE=${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-$REPO_ROOT/tmp}}
 case $TMP_BASE in
   /*) ;;
   *) TMP_BASE="$REPO_ROOT/$TMP_BASE" ;;
@@ -239,7 +239,7 @@ write_seed() {
   local file=$1
   cat > "$file" <<'EOF'
 # scratch voicego config for installer contract tests
-socket = "/tmp/user/1000/voicego-test/contract.sock"
+socket = "/var/tmp/voicego-test-fixture/contract.sock"
 
 [logging]
 level = "info"
@@ -894,7 +894,7 @@ EOF
   # Replace the seed above with a valid TOML root config without rhvoice.
   cat > "$root_conf" <<'EOF'
 # existing user config
-socket = "/tmp/user/1000/voicego-test/existing.sock"
+socket = "/var/tmp/voicego-test-fixture/existing.sock"
 
 [logging]
 level = "debug"

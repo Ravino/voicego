@@ -32,8 +32,8 @@ type XDG struct {
 // check that fails the test if any stable production/user config path was
 // modified during the test.
 //
-// Use NewXDGAt instead when a short, explicit root (for example under
-// /tmp/user/1000/voicego-test/) is needed for AF_UNIX path-length limits.
+// Use NewXDGAt instead when a short, explicit root is needed for AF_UNIX
+// path-length limits (for example under the project temp root).
 func NewXDG(t testing.TB) *XDG {
 	t.Helper()
 	return NewXDGAt(t, filepath.Join(t.TempDir(), "xdg"))
@@ -147,12 +147,12 @@ func join(base string, elem []string) string {
 
 // ShortRuntimeBase returns a fresh short directory for engine-host runtime
 // sockets (AF_UNIX paths are limited to ~108 bytes on Linux). It is created
-// with os.MkdirTemp under TMPDIR (which make test points at the short hermetic
-// root) and removed on test cleanup. Callers pass it as enginehost.Config's
-// RuntimeBase.
+// with os.MkdirTemp under the project scratch root (TmpRoot: make test points
+// TMPDIR at a short hermetic run dir) and removed on test cleanup. Callers
+// pass it as enginehost.Config's RuntimeBase.
 func ShortRuntimeBase(t testing.TB) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "vg-rt-")
+	dir, err := os.MkdirTemp(TmpRoot(t), "vg-rt-")
 	if err != nil {
 		t.Fatalf("create short runtime base: %v", err)
 	}

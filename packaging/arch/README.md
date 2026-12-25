@@ -34,8 +34,12 @@ publish it.
   because Arch `pkgver` cannot contain hyphens (`2.0.5-local.1` →
   `2.0.5.local.1`). Leading digit, alphanumerics plus `. _ +` only; unsupported
   characters fail the build with a clear error. `pkgrel` defaults to `1`.
-- **Architecture:** `amd64` maps to `x86_64` (`aarch64` supported by the
-  scripts if a matching stage is built; CI publishes x86_64).
+- **Architecture:** `amd64` maps to `x86_64` (`aarch64` accepted by the
+  scripts for local Arch Linux ARM builds). CI publishes x86_64 only: the
+  official `archlinux:base-devel` image has no arm64 manifest, and Arch Linux
+  ARM's `jack2` does not provide the `libjack.so=0-64` soname dependency used
+  by `PKGBUILD.in`; arm64 release users install the arm64 `.deb`, `.rpm` or
+  tarball.
 - **Payload (same FHS layout as `.deb`/tarball):**
   - `/usr/bin/voicegod`, `/usr/bin/voicego` (control/plugin CLI) (+ `/usr/bin/voicego-plugin` when staged by the release build)
   - `/usr/libexec/voicego/voicego-engine-espeak-ng` (core engine; optional
@@ -148,11 +152,13 @@ into `--out`.
 `.github/workflows/release.yml` has a `meta` job (shared metadata and one
 deterministic source snapshot `voicego-<artifact_version>-src.tar.gz` built by
 `scripts/build_source_snapshot.sh`), a `build` matrix
-(`variant: [default, upx]`, runs on `ubuntu-latest`) and an `arch-package`
-matrix (`needs: [meta, verify]`, runs after `verify` on `ubuntu-latest`):
+(`arch: [amd64, arm64]`, `variant: [default, upx]`, on `ubuntu-22.04` /
+`ubuntu-22.04-arm`), a `verify` matrix per architecture, and an `arch-package`
+matrix (`needs: [meta, verify]`, runs after `verify` on `ubuntu-latest`,
+x86_64 only):
 
-- each `arch-package` leg downloads the verified `voicego-verify-<ver>`
-  artifact (tarball, deb, source, SBOM and `.sha256`/`SHA256SUMS`);
+- each `arch-package` leg downloads the verified `voicego-verify-<ver>-amd64`
+  artifact (amd64 tarballs, debs, source and `.sha256`/`SHA256SUMS`);
 - runs `build_arch_pkg.sh --variant <variant>` in the pinned
   `archlinux:base-devel` digest above with that variant's release tarball; the
   package is built from the same release stage;

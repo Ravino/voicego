@@ -113,9 +113,12 @@ func engineOutputOverrides(root config.Root) map[string]string {
 // handle is opened at the engine's advertised DefaultFormat when it is a
 // known format and mono; formatCompatible pins channel count and sample
 // encoding, and the arbiter's discard-and-reopen defense still covers an
-// actual chunk mismatch. Known=false means the default engine's handshake
-// catalog is unavailable (lazy never-spawned engine or excluded engine) or
-// its advertised format is unknown, so prewarm is skipped.
+// actual chunk mismatch. A lazy engine that has never spawned has no handshake
+// catalog yet; it is prewarmed at the static mono S16LE format shared by every
+// in-tree engine (and stream-configurable sinks retune input rates), so a
+// lazy default engine no longer skips startup prewarm. Known=false means the
+// engine is excluded/unknown or advertises an unknown format, so prewarm is
+// skipped.
 type prewarmEngineFormat struct {
 	Name         string
 	Known        bool
@@ -145,19 +148,37 @@ func engineInfoPrewarmFormat(name string, info *enginev1.EngineInfo) prewarmEngi
 	return f
 }
 
-// prewarmEngineFormatFor looks up the default engine's cached catalog. A lazy
-// engine that has never spawned (or an excluded engine) has no catalog, which
-// is reported as Known=false so prewarm stays lazy.
+// lazyPrewarmEngineFormat is the static device-open format assumed for a lazy
+// engine that has not spawned yet. Every in-tree engine advertises mono S16LE;
+// prewarmable sinks are stream-configurable so they retune input rates, and
+// the arbiter's discard-and-reopen defense covers an actual encoding mismatch
+// on the engine's first chunk. Prewarming the sink never spawns the engine, so
+// lazy spawn semantics are preserved.
+func lazyPrewarmEngineFormat(name string) prewarmEngineFormat {
+	return prewarmEngineFormat{
+		Name:         name,
+		Known:        true,
+		Channels:     1,
+		SampleFormat: apitypes.FormatS16LE,
+	}
+}
+
+// prewarmEngineFormatFor derives the default engine's prewarm format from its
+// cached catalog when it has spawned. A lazy engine that is still REGISTERED
+// has no catalog yet and uses the static mono S16LE format; an excluded or
+// unknown engine stays Known=false so prewarm is skipped.
 func prewarmEngineFormatFor(sup *enginehost.Supervisor, engine string) prewarmEngineFormat {
 	f := prewarmEngineFormat{Name: engine}
 	if sup == nil || engine == "" {
 		return f
 	}
-	cat, ok := sup.Catalog(engine)
-	if !ok || cat == nil || cat.Info == nil {
-		return f
+	if cat, ok := sup.Catalog(engine); ok && cat != nil && cat.Info != nil {
+		return engineInfoPrewarmFormat(engine, cat.Info)
 	}
-	return engineInfoPrewarmFormat(engine, cat.Info)
+	if st, ok := sup.State(engine); ok && st == enginehost.StateRegistered {
+		return lazyPrewarmEngineFormat(engine)
+	}
+	return f
 }
 
 // sinkPrewarmPlan decides whether the default output module should be
@@ -852,8 +873,10 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// lazy-open backoff. Non-stream-configurable modules are skipped (logged)
 	// and other output modules stay lazy. A SPEAK arriving during the
 	// prewarm open shares that single open through the output arbiter. Prewarm
-	// is skipped when the default engine's advertised format is unknown or not
-	// mono; a known mono S16LE/F32LE engine prewarms at its DefaultFormat.
+	// is skipped only when the default engine is excluded/unknown or advertises
+	// an unknown/non-mono format; a known mono engine prewarms at its
+	// DefaultFormat, and a lazy never-spawned default engine prewarms at the
+	// static mono S16LE format without being spawned.
 	engineFmt := prewarmEngineFormatFor(supervisor, loaded.Root.Defaults.Engine)
 	maybeStartSinkPrewarm(rootCtx, disp, logger, loaded.Root, sinks, engineFmt)
 

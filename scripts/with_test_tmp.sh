@@ -1,28 +1,31 @@
 #!/bin/bash
 # with_test_tmp.sh — run a command with TMPDIR inside an isolated, cleaned
-# scratch directory.
+# scratch directory under the project-local temp root.
 #
 # Why: the Go test harnesses build stub plugin binaries at runtime with
 # os.MkdirTemp("", "voicego*-bin-") and do not remove them (~200 MB per full
-# run). Pointing TMPDIR at a per-run directory under the work tree keeps that
-# scratch output out of /tmp and lets the EXIT trap remove it even when a test
-# fails. A per-run directory also avoids deleting another concurrently running
-# invocation's scratch files.
+# run). Pointing TMPDIR at a per-run directory under <repo>/tmp keeps that
+# scratch output off root /tmp and $XDG_RUNTIME_DIR and lets the EXIT trap
+# remove it even when a test fails. A per-run directory also avoids deleting
+# another concurrently running invocation's scratch files.
 #
-# The run directory is deliberately short (two hex chars): tests use
-# os.TempDir() for AF_UNIX sockets and Linux caps sockaddr_un.sun_path at 108
-# bytes (107 chars + NUL). A 2-char leaf keeps the longest integration-test
-# path at ~101 chars. If TMPDIR is overridden to something longer the script
-# refuses to run rather than letting socket binds fail later with a confusing
-# ENAMETOOLONG.
+# The run directory leaf is dot-prefixed two hex chars (".ab"): the dot keeps
+# Go package patterns (./...) and gofmt from scanning transient build files,
+# and the short name keeps AF_UNIX test socket paths under Linux's 108-byte
+# sockaddr_un.sun_path cap. If the selected run directory would be longer than
+# 31 chars the script refuses to run rather than letting socket binds fail with
+# a confusing ENAMETOOLONG.
 #
 # Plugin discovery validates every ancestor directory of a plugin binary:
 # all components must be owned by root or the current user and must not be
 # group/world writable (a root-owned sticky directory such as /tmp is allowed
-# only as a strict ancestor). When the configured scratch root cannot satisfy
-# that (for example a checkout under a group-writable /www/voicego), this
-# script falls back to a short, user-owned 0700 root under $XDG_RUNTIME_DIR or
-# /tmp. It never changes permissions of existing directories.
+# only as a strict ancestor). A project-local root such as <repo>/tmp therefore
+# requires the checkout itself not to be group/world writable (for example
+# `chmod g-w <repo>` if it was created with umask 0007). The script never
+# changes permissions of existing directories and never silently falls back to
+# /tmp or $XDG_RUNTIME_DIR; if the configured root is unusable it exits 2 with
+# an actionable message. Set TEST_TMP_ROOT to a short safe user-owned 0700
+# directory to override.
 #
 # Usage:
 #   scripts/with_test_tmp.sh <command> [args...]
@@ -33,7 +36,9 @@
 # or read/write production config/state.
 #
 # Environment:
-#   VOICEGO_TEST_TMP_ROOT  parent scratch dir (default: <repo>/build/tmp)
+#   TEST_TMP_ROOT          documented override for the parent scratch dir
+#   VOICEGO_TEST_TMP_ROOT  internal alias (wins over TEST_TMP_ROOT when set)
+#                          (default: <repo>/tmp)
 #   VOICEGO_TEST_KEEP_TMP  if 1, keep the run dir and print its path on stderr
 #
 # Exit status is the command's exit status.
@@ -44,41 +49,13 @@ REPO="$(cd "${HERE}/.." && pwd)"
 # shellcheck source=lib/safe_test_path.sh
 . "${HERE}/lib/safe_test_path.sh"
 
-SELECTED_ROOT=""
-SELECTED_FALLBACK=0
-
-select_root() {
-    local configured="$1" cand canon
-    if vg_usable_path "${configured}"; then
-        canon="$(realpath -m -- "${configured}")"
-        SELECTED_ROOT="${canon}"
-        SELECTED_FALLBACK=0
-        return 0
-    fi
-    SELECTED_FALLBACK=1
-    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-        cand="${XDG_RUNTIME_DIR%/}/vgt"
-        canon="$(realpath -m -- "${cand}" 2>/dev/null || true)"
-        if [ -n "${canon}" ] && [ "${#canon}" -le 20 ] && vg_usable_path "${cand}"; then
-            SELECTED_ROOT="${canon}"
-            return 0
-        fi
-    fi
-    cand="/tmp/vg-tmp-${VG_EUID}"
-    canon="$(realpath -m -- "${cand}" 2>/dev/null || true)"
-    if [ -n "${canon}" ] && [ "${#canon}" -le 20 ] && vg_usable_path "${cand}"; then
-        SELECTED_ROOT="${canon}"
-        return 0
-    fi
-    return 1
-}
-
-CONFIGURED_ROOT="${VOICEGO_TEST_TMP_ROOT:-${REPO}/build/tmp}"
-if ! select_root "${CONFIGURED_ROOT}"; then
-    echo "FATAL: no safe scratch root available (configured: ${CONFIGURED_ROOT}; tried \$XDG_RUNTIME_DIR/vgt and /tmp/vg-tmp-${VG_EUID})" >&2
+CONFIGURED_ROOT="$(vg_tmp_root "${REPO}")"
+if ! vg_usable_path "${CONFIGURED_ROOT}"; then
+    echo "FATAL: scratch root ${CONFIGURED_ROOT} is not usable by plugin discovery (an ancestor directory is group/world writable or not owned by the current user)." >&2
+    echo "       Fix permissions (e.g. chmod g-w \"${REPO}\" and \"${CONFIGURED_ROOT}\"), or set TEST_TMP_ROOT to a short safe user-owned 0700 path." >&2
     exit 2
 fi
-ROOT="${SELECTED_ROOT}"
+ROOT="$(realpath -m -- "${CONFIGURED_ROOT}")"
 
 if [ "$#" -eq 1 ] && [ "$1" = "--print-root" ]; then
     printf '%s\n' "${ROOT}"
@@ -88,9 +65,6 @@ if [ "$#" -lt 1 ]; then
     echo "usage: $0 <command> [args...]" >&2
     exit 2
 fi
-if [ "${SELECTED_FALLBACK}" -eq 1 ]; then
-    echo "[with_test_tmp] configured scratch root ${CONFIGURED_ROOT} has an unsafe ancestor chain; using ${ROOT}" >&2
-fi
 
 # Create missing directories owner-only regardless of the host umask, without
 # changing the umask inherited by the wrapped command.
@@ -98,7 +72,7 @@ fi
 
 run_dir=""
 for i in $(seq 0 255); do
-    cand=$(printf '%s/%02x' "${ROOT}" $(( ($$ + i) % 256 )))
+    cand=$(printf '%s/.%02x' "${ROOT}" $(( ($$ + i) % 256 )))
     if (umask 077; mkdir "${cand}" 2>/dev/null); then
         run_dir="${cand}"
         break
@@ -113,7 +87,7 @@ fi
 # up to 10 random digits + "/001/voicego.sock" (16). Keep the total <=107.
 if [ "${#run_dir}" -gt 31 ]; then
     echo "FATAL: TMPDIR ${run_dir} is ${#run_dir} chars (>31); test AF_UNIX sockets would exceed 107 bytes." >&2
-    echo "       Set VOICEGO_TEST_TMP_ROOT to a shorter path." >&2
+    echo "       Set TEST_TMP_ROOT to a shorter path." >&2
     rmdir "${run_dir}" 2>/dev/null || true
     exit 2
 fi

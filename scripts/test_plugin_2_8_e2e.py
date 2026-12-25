@@ -27,6 +27,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import build_plugin_catalog as builder  # noqa: E402
 import elf_audit as audit  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402

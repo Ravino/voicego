@@ -148,7 +148,7 @@ for the verified reload protocol.
 
 | Class | Keys/files | Behavior |
 |---|---|---|
-| Live (SIGHUP / `ctl reload`) | `[engines]` (`plugin_dir`, recovery policy, engine stanza set/fields, binary identity, engine config path/content) and `[defaults]` (engine, language, voice, output module, params); per-engine `output_module` overrides to already-loaded output endpoints | Validated and applied by the serialized reload worker; eager engine changes are prepared in isolation before atomic commit |
+| Live (SIGHUP / `ctl reload`) | `[engines]` (`plugin_dir`, recovery policy, engine stanza set/fields, binary identity, engine config path/content) and `[defaults]` (engine, language, voice, output module, params); per-engine `output_module` overrides to already-loaded output endpoints | Validated and applied by the serialized reload worker; eager engine changes are prepared in isolation before atomic commit. A committed reload also re-probes `auto` candidate availability from the fixed order and resets sticky auto selections for the next request (no mid-utterance switch); output endpoint files remain restart-required |
 | Restart-required | all `[server]`, `[transports.unix]`, `[transports.tcp]`, `[ssip.limits]`, `[mtls]` structure, `[[include.output]]` set, and output endpoint files | Reported in `last_reload.restart_required` / `restart_required_files` with file paths; the active snapshot keeps the running values until a daemon restart. A candidate whose only changes are restart-required is still accepted. mTLS server cert/key and revoked-set contents still reload through the separate mTLS reload path on SIGHUP; CA pool changes require a restart |
 
 A candidate that mixes both classes in a way where a live change depends on a
@@ -176,8 +176,8 @@ fingerprints, atomic commit, session behavior, and engine retirement are in
 | `metrics_addr` | string | `""` | Non-empty enables the dedicated Prometheus metrics HTTP server (env-expanded and validated; loopback by default). Serves only exact `/metrics` (`GET`/`HEAD`). Bound synchronously before engine boot; a bind failure is fatal to startup. Empty (default) disables it |
 | `metrics_cache_ms` | int | `1000` | Prometheus exposition cache TTL in milliseconds; absent/unset uses `1000`, explicit `0` disables caching (render per scrape, still single-flight), valid range `0..60000`. Only the current rendered body is cached (no history, persistence or background timer) |
 | `metrics_interval` | string | `"60s"` | Go duration (`30s`, `5m`) between structured INFO `msg="metrics snapshot"` log lines; `"0s"` disables the periodic summary and the final shutdown snapshot. Must parse and be `>= 0`; negative is a validation error and a malformed duration is a load error |
-| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the default engine's resolved sink route at startup (before `Serve`) so the cold device open is not on the first SPEAK path. An `"auto"` route tries its candidate chain in order and sticks to the first sink that opens; an explicit route opens the engine override or `[defaults].output_module`. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine's handshake catalog is unavailable (lazy/excluded engine), advertises an unknown format, or is not mono; otherwise it opens at the engine's advertised `default_format` (`S16LE` or `F32LE`). If an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
-| `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono, at the default engine's `S16LE` or `F32LE` format). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
+| `sink_prewarm` | bool | `true` | When true, `voicegod` asynchronously opens and warms the default engine's resolved sink route at startup (before `Serve`) so the cold device open is not on the first SPEAK path. An `"auto"` route tries its candidate chain in order and sticks to the first sink that opens; an explicit route opens the engine override or `[defaults].output_module`. Presence-aware: absent = `true`; explicit `false` restores lazy open exactly as before. Only modules whose plugin reports stream-configurable are prewarmed; others are skipped with one INFO log. Prewarm is also skipped (one INFO log) when the default engine is excluded/unknown, advertises an unknown format, or is not mono; otherwise a spawned engine opens at its advertised `default_format` (`S16LE` or `F32LE`), and a lazy never-spawned default engine prewarms at the static mono `S16LE` format without being spawned. If an engine's first chunk turns out to use an incomparable channel count/encoding, the unused prewarmed handle is discarded and reopened lazily at the chunk format. Startup readiness/Serve never block on the prewarm, and a prewarm-only open failure does not arm the lazy-open backoff. Other output modules stay lazy |
+| `sink_prewarm_rate_hz` | int | `22050` | Requested device-open sample rate for prewarm (mono, at the default engine's advertised `S16LE`/`F32LE` format, or static mono `S16LE` for an unspawned lazy engine). `0`/unset selects `22050`; explicit values must be in `8000..192000`. All in-tree sinks are stream-configurable and resample per-utterance rates to this device rate |
 | `socket` | string | `""` | **Legacy** — see "compat-alias" below |
 
 The numeric limits and duration fields are checked by `config.Validate` at
@@ -208,7 +208,10 @@ also adds Prometheus-only series for build identity
 `voicegod_go_gc_cycles_total`, `voicegod_process_resident_memory_bytes`),
 dispatch pause state (`voicegod_pause_active`, `voicegod_pause_total`) and
 `"auto"` sink fallbacks (`voicegod_sink_fallbacks_total`); these are not part
-of the periodic log snapshot (see `DESIGN_OBSERVABILITY.md` §3). Queue aging
+of the periodic log snapshot (see `DESIGN_OBSERVABILITY.md` §3). Sink underruns
+also carry bounded labels by configured output endpoint and backend kind
+(`voicegod_sink_underruns_total{module="…",kind="…"}`) alongside the unchanged
+unlabeled aggregate and `sink_underruns_total` log field. Queue aging
 uses a fixed 5 s-per-lane step and preemption follows ADR-0002; neither adds a
 config knob in this schema.
 
@@ -333,7 +336,10 @@ engine and fallback kind, and command breadcrumbs per verb.
 Startup prewarm operates only on the default engine's resolved sink route (an
 `"auto"` chain, engine override or `[defaults].output_module`) and only when
 the default engine is known to be mono with a known format (`S16LE` or `F32LE`;
-see `sink_prewarm` above). If the
+see `sink_prewarm` above). A lazy engine that has not spawned yet has no
+catalog and is prewarmed at the static mono `S16LE` format; prewarm never
+spawns the engine. Excluded or unknown engines and unknown/non-mono formats
+are skipped with one INFO log. If the
 device is down at boot, prewarm fails within `sink_open_timeout_ms` with a WARN
 log and `voicegod_sink_prewarm_total{result="fail"}`, plus
 `sink_opens_fail_total` and a `sink_open` sample; the daemon stays ready and the
@@ -383,9 +389,10 @@ Related runtime behaviour with no configuration knob (verified in
   gated by the message's admission notification snapshot. `STOP`/`CANCEL` and
   disconnect cleanup clear the gate. A paused active utterance holds its
   output-module lease until resume, STOP/CANCEL/preemption/device loss/shutdown
-  (`SSIP_VERBS.md` §3, `docs/WIRE_DIVERGENCES.md` §3). `BLOCK` remains
-  ack-only and `HISTORY` minimal (`GET CLIENT_ID` only) in v2.3 (still
-  deferred per ADR-0009).
+  (`SSIP_VERBS.md` §3, `docs/WIRE_DIVERGENCES.md` §3). `BLOCK` grouping,
+  `332` in-block gating and group-aware equal-priority `TEXT`/`NOTIFICATION`
+  preemption landed in v2.8.5 (ADR-0009 §7; session default priority is
+  `MESSAGE`); `HISTORY` stays minimal (`GET CLIENT_ID` only).
 - Numeric `SET` values clamp into `[-100, 100]`; language tags are normalized
   to canonical BCP-47 case for storage, matching and catalog output.
 - `SET OUTPUT_MODULE <unknown>` fails fast (`312` upstream / `422` legacy);
@@ -481,10 +488,19 @@ declaration order among endpoints of the same kind; unknown kinds are omitted
   success the sticky choice for that source (`defaults` or `engine:<name>`) is
   updated so later requests start at the working sink. If all candidates fail,
   the SPEAK receives the normal sink error (joined candidate errors are logged).
+- **SIGHUP re-probe:** every committed SIGHUP reload re-probes all
+  auto-configured sources from the full fixed candidate order, ignoring the
+  previous sticky choice (only currently loaded endpoints are probed, at most
+  once each per pass; same 500 ms per-probe timeout and boot fallback rules).
+  The sticky map is atomically replaced with the new selections, so a newly
+  available preferred sink (or a lost one) takes effect on the next request or
+  prewarm. Active leases and in-flight utterances are unaffected (no
+  mid-utterance switch). Output endpoint files remain restart-required, and
+  there is no periodic timer re-probe.
 - **No mid-utterance fallback:** once a lease is granted, a `Write`/`Drain`
   failure ends that utterance; the next request re-resolves starting at the
   sticky candidate. Sticky choices do not auto-revert to a higher-priority
-  sink until restart (no periodic or SIGHUP re-probe in v2.3).
+  sink until a SIGHUP re-probe or process restart.
 - **Prewarm:** startup prewarm resolves the default engine's route chain via
   the dispatcher, tries candidates in order, and records per-attempt
   `sink_open`/`sink_opens_*` metrics; it sets sticky on the first success and
@@ -1049,7 +1065,9 @@ drives the full configuration reconcile described in §1.6 and
   rejects; a rejected candidate leaves the running configuration active and
   records the error. Restart-required differences are reported in
   `restart_required`/`restart_required_files` and remain on the active
-  snapshot until restart.
+  snapshot until restart. After a successful commit the worker re-probes
+  `auto` output candidates and resets sticky auto selections for the next
+  request (no-op reloads still re-probe but report no changed keys).
 - With mTLS disabled it still processes the same `SIGHUP` config reconcile; it
   does **not** fall through to Go's default SIGHUP disposition (which would
   terminate the daemon). Logging is at the daemon's configured level, and

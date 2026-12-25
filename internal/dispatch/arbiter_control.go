@@ -1613,7 +1613,7 @@ func (a *outputArbiter) scheduleHandleClose() {
 		// shutdown/close delta is not lost from sink_underruns_total.
 		if diag != nil {
 			if cur := diag.Underruns(); cur > prevUnderruns {
-				a.metrics.SinkUnderrunsAdd(cur - prevUnderruns)
+				a.metrics.SinkUnderrunsAddFor(a.module, a.kind, cur-prevUnderruns)
 			}
 		}
 		if a.closeGen == gen {
@@ -1703,7 +1703,7 @@ func (a *outputArbiter) sampleUnderrunsLocked() {
 	}
 	cur := d.Underruns()
 	if cur > a.lastUnderruns {
-		a.metrics.SinkUnderrunsAdd(cur - a.lastUnderruns)
+		a.metrics.SinkUnderrunsAddFor(a.module, a.kind, cur-a.lastUnderruns)
 	}
 	a.lastUnderruns = cur
 }

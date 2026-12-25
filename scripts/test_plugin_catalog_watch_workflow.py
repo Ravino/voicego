@@ -25,6 +25,10 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "plugin-catalog-watch.yml"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import plugin_upstreams as pu  # noqa: E402
 
 COMMIT_A = "1" * 40
@@ -956,13 +960,10 @@ def test_pending_pin_fails_closed(tmp_root: Path) -> None:
 
 
 def main() -> int:
-    env_tmp_root = os.environ.get("VOICEGO_TEST_TMP_ROOT") or None
-    if env_tmp_root:
-        Path(env_tmp_root).mkdir(parents=True, exist_ok=True)
     tmp_root = Path(
         tempfile.mkdtemp(
             prefix="voicego-catalog-watch-workflow-sim-",
-            dir=env_tmp_root,
+            dir=str(vg_tmp.tmp_root()),
         )
     )
     try:

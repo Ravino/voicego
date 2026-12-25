@@ -17,7 +17,7 @@
 #      voicego-plugin check without native libraries or a config file.
 #
 # The root module cache must already be warm (CI runs `go mod download`).
-# Scratch binaries go to PLUGIN_CONTRACT_OUT (default ${TMPDIR:-/tmp}/vg-pc,
+# Scratch binaries go to PLUGIN_CONTRACT_OUT (default ${TMPDIR:-<repo>/tmp}/vg-pc;
 # inside the safe per-run scratch directory when invoked through
 # scripts/with_test_tmp.sh). The output directory and built binaries are made
 # owner-only/non-group-writable because plugin discovery validates the full
@@ -26,7 +26,7 @@
 #
 # Environment:
 #   GO                   go command (default: go)
-#   PLUGIN_CONTRACT_OUT  scratch output dir (default: ${TMPDIR:-/tmp}/vg-pc)
+#   PLUGIN_CONTRACT_OUT  scratch output dir (default: ${TMPDIR:-<repo>/tmp}/vg-pc)
 #
 # Exit codes: 0 all checks passed, 1 a check failed, 2 usage/tool error.
 set -euo pipefail
@@ -34,7 +34,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"
 GO_BIN="${GO:-go}"
-OUT="${PLUGIN_CONTRACT_OUT:-${TMPDIR:-/tmp}/vg-pc}"
+OUT="${PLUGIN_CONTRACT_OUT:-${TMPDIR:-${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO}/tmp}}}/vg-pc}"
 
 if [ "$#" -gt 0 ]; then
     echo "usage: $0 (no arguments; configure via GO and PLUGIN_CONTRACT_OUT)" >&2

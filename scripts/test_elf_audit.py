@@ -18,6 +18,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import elf_audit as audit  # noqa: E402
 
 HAVE_TOOLS = all(shutil.which(t) for t in ("gcc", "patchelf", "readelf", "ldd"))

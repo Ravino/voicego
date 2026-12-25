@@ -24,7 +24,7 @@ for f in "$ESPEAK_INSTALLER" "$RHVOICE_INSTALLER" "$PIPER_INSTALLER" \
   [[ -f $f ]] || { printf 'error: required file not found: %s\n' "$f" >&2; exit 1; }
 done
 
-TMP_BASE=${TEST_TMP_ROOT:-/www/voicego/build/c-cpp-test}
+TMP_BASE=${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-$REPO_ROOT/tmp}}
 case $TMP_BASE in
   /*) ;;
   *) TMP_BASE="$REPO_ROOT/$TMP_BASE" ;;
@@ -97,7 +97,7 @@ write_seed() {
   local file=$1
   cat > "$file" <<'EOF'
 # scratch voicego config for coexistence contract tests
-socket = "/tmp/user/1000/voicego-test/coexist.sock"
+socket = "/var/tmp/voicego-test-fixture/coexist.sock"
 
 [logging]
 level = "info"

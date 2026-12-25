@@ -27,12 +27,13 @@
 #                                  <repo>/build/piper-streaming-bundle)
 #   PIPER_STREAMING_VOICE_ARCHIVE  optional qualified voice asset .tar.gz
 #   PIPER_STREAMING_TEST_TMP       scratch parent (default
-#                                  <repo>/build/piper-streaming-test)
+#                                  <repo>/tmp/piper-streaming-test)
 #   PIPER_STREAMING_CONTRACT_STRICT 1 -> missing bundle is exit 3 (default 0)
 #
 # Exit codes: 0 pass (or clear SKIP), 1 contract failure, 2 tool error,
 #             3 missing bundle with PIPER_STREAMING_CONTRACT_STRICT=1.
-# Never touches live daemon/home/audio paths; scratch stays under build/.
+# Never touches live daemon/home/audio paths; scratch stays under the project
+# temp root (default <repo>/tmp/piper-streaming-test).
 set -Eeuo pipefail
 umask 022
 
@@ -40,7 +41,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${HERE}/.." && pwd)"
 BUNDLE="${1:-${PIPER_STREAMING_BUNDLE:-${REPO_ROOT}/build/piper-streaming-bundle}}"
 STRICT="${PIPER_STREAMING_CONTRACT_STRICT:-0}"
-TMP_BASE="${PIPER_STREAMING_TEST_TMP:-${REPO_ROOT}/build/piper-streaming-test}"
+TMP_BASE="${PIPER_STREAMING_TEST_TMP:-${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO_ROOT}/tmp}}/piper-streaming-test}"
 
 case "${TMP_BASE}" in
     /*) ;;
@@ -270,8 +271,8 @@ def validate_plugin_bundle(root, checks=None):
 
     want(m.get("schema_version") == 2, f"schema_version = {m.get('schema_version')!r}, want 2")
     want(m.get("engine") == "piper-streaming", f"engine = {m.get('engine')!r}")
-    want(m.get("plugin_version") == "1.0.0",
-         f"plugin_version = {m.get('plugin_version')!r}, want 1.0.0")
+    want(m.get("plugin_version") == "1.0.1",
+         f"plugin_version = {m.get('plugin_version')!r}, want 1.0.1")
     comp = m.get("compatibility") or {}
     want(comp.get("min_voicego") == "2.8.0",
          f"compatibility.min_voicego = {comp.get('min_voicego')!r}, want 2.8.0")
@@ -283,7 +284,7 @@ def validate_plugin_bundle(root, checks=None):
     want("piper-streaming" in tags, "tags missing piper-streaming")
     want("piper_streaming_real" in tags, "tags missing piper_streaming_real")
     defaults = m.get("engine_defaults") or {}
-    want(defaults.get("load") == "lazy", f"engine_defaults.load = {defaults.get('load')!r}")
+    want(defaults.get("load") == "eager", f"engine_defaults.load = {defaults.get('load')!r}")
     want(defaults.get("config_template") == "piper-streaming.example.toml",
          "engine_defaults.config_template must be piper-streaming.example.toml")
     voices = m.get("voices") or {}
@@ -403,7 +404,7 @@ def validate_plugin_bundle(root, checks=None):
                      f"BUILD-INPUTS schema_version = {prov.get('schema_version')!r}, want 1")
                 want(prov.get("engine") == "piper-streaming",
                      f"BUILD-INPUTS engine = {prov.get('engine')!r}")
-                want(prov.get("plugin_version") == "1.0.0",
+                want(prov.get("plugin_version") == "1.0.1",
                      f"BUILD-INPUTS plugin_version = {prov.get('plugin_version')!r}")
                 arch = prov.get("arch")
                 want(arch in EXPECTED_ORT_INPUT,

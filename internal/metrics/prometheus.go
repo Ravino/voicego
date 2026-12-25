@@ -198,8 +198,11 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 	fmt.Fprintf(b, "voicegod_sink_prewarm_total{result=\"fail\"} %d\n", s.SinkPrewarmsFail)
 
 	writeHelpType(b, "voicegod_sink_underruns_total", "counter",
-		"Cumulative device buffer underruns/xruns reported by the active sink.")
+		"Cumulative device buffer underruns/xruns reported by the active sink, by output module and backend kind; the unlabeled series is the aggregate.")
 	writeUint(b, "voicegod_sink_underruns_total", s.SinkUnderruns)
+	for _, c := range s.SinkUnderrunCounts {
+		fmt.Fprintf(b, "voicegod_sink_underruns_total{module=%q,kind=%q} %d\n", c.Module, c.Kind, c.Count)
+	}
 
 	writeHelpType(b, "voicegod_sink_residual_cancels_total", "counter",
 		"Residual sink Cancel calls issued by an output arbiter.")

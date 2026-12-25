@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"voicego/internal/config"
+	enginehost "voicego/internal/plugin"
 	enginev1 "voicego/pkg/api/engine/v1"
 	apisink "voicego/pkg/api/sink"
 	apitypes "voicego/pkg/api/types"
@@ -280,5 +281,49 @@ func TestMaybeStartSinkPrewarmDisabledDoesNotStart(t *testing.T) {
 	)
 	if started {
 		t.Fatal("maybeStartSinkPrewarm started while sink_prewarm=false")
+	}
+}
+
+// A lazy default engine stays REGISTERED at boot with no handshake catalog,
+// but startup prewarm must still open the default sink at the static mono
+// S16LE format instead of skipping ("default engine format unknown"). The
+// engine itself must remain unspawned; excluded/unknown engines still skip.
+func TestPrewarmEngineFormatForLazyRegistered(t *testing.T) {
+	dir := pluginDirFor(t, stubEngineSpec{name: "lazy-default", load: enginehost.LoadLazy})
+	logger := slog.New(slog.DiscardHandler)
+	sup := buildTestSupervisor(t, dir, logger,
+		enginehost.EngineSpec{
+			Name:       "lazy-default",
+			Load:       enginehost.LoadLazy,
+			ConfigPath: writeStubTOML(t, `mode = "silence"`),
+		},
+	)
+	if st, ok := sup.State("lazy-default"); !ok || st != enginehost.StateRegistered {
+		t.Fatalf("lazy engine state = %s (ok=%t), want REGISTERED", st, ok)
+	}
+	f := prewarmEngineFormatFor(sup, "lazy-default")
+	if !f.Known || f.Name != "lazy-default" || f.Channels != 1 || f.SampleFormat != apitypes.FormatS16LE {
+		t.Fatalf("prewarm format for lazy engine = %+v, want known mono S16LE", f)
+	}
+	// Lazy spawn semantics are preserved: prewarm only resolved the format.
+	if st, _ := sup.State("lazy-default"); st != enginehost.StateRegistered {
+		t.Fatalf("lazy engine state after format lookup = %s, want REGISTERED", st)
+	}
+
+	streamable := &wiringSinkPlugin{name: "null", methodSC: true, capsSC: true}
+	module, pcm, ok, reason := sinkPrewarmPlan(
+		prewarmRoot(true, config.DefaultSinkPrewarmRateHz, "null"),
+		map[string]apisink.Plugin{"null": streamable},
+		f,
+	)
+	if !ok || reason != "" || module != "null" {
+		t.Fatalf("plan for lazy engine = (%q, ok=%t, reason=%q), want allowed", module, ok, reason)
+	}
+	if pcm.SampleRate != config.DefaultSinkPrewarmRateHz || pcm.Channels != 1 || pcm.SampleFormat != apitypes.FormatS16LE {
+		t.Fatalf("pcm = %+v, want default-rate mono S16LE", pcm)
+	}
+
+	if unknown := prewarmEngineFormatFor(sup, "absent"); unknown.Known {
+		t.Fatalf("prewarm format for absent engine = %+v, want unknown", unknown)
 	}
 }

@@ -22,6 +22,10 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import build_plugin_catalog as builder  # noqa: E402
 import plugin_build_revisions as revisions  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
@@ -122,6 +126,45 @@ class PinsFileTest(unittest.TestCase):
             engine: revisions.load_pins(PIN_FILE)[engine]
             for engine in EXPECTED_PINS
         })
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_tracked_pins_are_ancestors_of_head(self) -> None:
+        try:
+            git_dir = self._git("rev-parse", "--git-dir")
+        except OSError as exc:
+            self.skipTest(f"git unavailable: {exc}")
+        if git_dir.returncode != 0:
+            self.skipTest("not a git checkout")
+        shallow = self._git("rev-parse", "--is-shallow-repository")
+        if shallow.returncode != 0:
+            self.skipTest(f"git rev-parse failed: {shallow.stderr.strip()}")
+        if shallow.stdout.strip() == "true":
+            self.skipTest(
+                "shallow clone: cannot verify pin reachability "
+                "(checkout with fetch-depth: 0)"
+            )
+        pins = revisions.load_pins(PIN_FILE)
+        unique_pins = sorted(
+            {sha for versions in pins.values() for sha in versions.values()}
+        )
+        self.assertTrue(unique_pins)
+        for sha in unique_pins:
+            with self.subTest(pin=sha):
+                proc = self._git("merge-base", "--is-ancestor", sha, "HEAD")
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"pinned revision {sha} is not an ancestor of HEAD: "
+                    f"{proc.stderr.strip()}",
+                )
 
     def test_detects_all_five_engines_and_resolves_expected_pins(self) -> None:
         pins = revisions.load_pins(PIN_FILE)

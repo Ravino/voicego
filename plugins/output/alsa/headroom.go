@@ -14,11 +14,15 @@ import "math"
 // headroom that the float SRC affords JACK for free.
 //
 // The fix is a per-sample attenuation applied to the S16LE PCM in the
-// writer's write path BEFORE snd_pcm_writei, into a preallocated scratch
-// buffer the writer owns (the caller's AudioChunk.PCM is borrowed and reused
-// by the engine, so it MUST NOT be mutated). Scaling is done in integer
-// fixed-point — one int32 multiply + arithmetic shift per sample — so the
-// hot path allocates nothing and avoids float-per-sample work.
+// writer's write path BEFORE the Variant-C resampler and before
+// snd_pcm_writei, into a preallocated scratch buffer the writer owns (the
+// caller's AudioChunk.PCM is borrowed and reused by the engine, so it MUST
+// NOT be mutated). Applying it before the resampler matters: libsamplerate
+// works in float internally but converts back with src_float_to_short_array,
+// which clamps at ±full scale, so post-resample scaling cannot undo
+// inter-sample overshoot clipping. Scaling is done in integer fixed-point —
+// one int32 multiply + arithmetic shift per sample — so the hot path
+// allocates nothing and avoids float-per-sample work.
 
 // headroomShift is the fixed-point fractional bit count. The multiplier is a
 // Q15 value: scalar ≈ multiplier / 2^15. 15 bits keeps the int32 product

@@ -269,7 +269,7 @@ Options:
   --rate N                 Speech rate in [-100,100] (SET RATE)
   --pitch N                Pitch in [-100,100] (SET PITCH)
   --volume N               Volume in [-100,100] (SET VOLUME)
-  --priority P             important|message|text|notification|progress (default text)
+  --priority P             important|message|text|notification|progress (default message)
   --socket PATH            Use this SSIP UNIX socket (bypasses config resolution)
   --timeout DURATION       Bound the whole operation, including stdin/config (0 = unbounded)
   --json                   Emit one JSON result object
@@ -450,9 +450,11 @@ func (c *sayCLI) buildRequest(p *sayInvocation) (ssipclient.Request, error) {
 	if err != nil {
 		return ssipclient.Request{}, err
 	}
+	// The default mirrors the daemon/stock speech-dispatcher MESSAGE default
+	// (ADR-0002 §7.5).
 	req := ssipclient.Request{
 		Text:     text,
-		Priority: "text",
+		Priority: "message",
 	}
 	for _, f := range []struct {
 		name string
@@ -471,7 +473,7 @@ func (c *sayCLI) buildRequest(p *sayInvocation) (ssipclient.Request, error) {
 		}
 		*f.dst = v
 	}
-	priority := "text"
+	priority := "message"
 	if p.has("priority") {
 		v, verr := sayOptionValue("priority", p.str("priority"))
 		if verr != nil {

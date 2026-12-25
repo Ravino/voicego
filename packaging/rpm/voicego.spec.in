@@ -1,0 +1,103 @@
+# Maintainer: @MAINTAINER@
+#
+# Generated from packaging/rpm/voicego.spec.in by packaging/rpm/build_rpm_pkg.sh.
+# This is a binary package: it packages the prebuilt release payload (the
+# Ubuntu 22.04 / glibc 2.35 CGO build) with the same FHS layout as the .deb,
+# tarball and Arch package. It does not compile sources.
+#
+# The default variant ships unpacked binaries; the upx variant (package
+# voicego-upx, built with --variant upx) ships UPX-packed binaries. The
+# payload modes and bytes are copied verbatim: debuginfo generation, stripping
+# and build-id/post-install scripts are disabled so UPX-packed binaries are
+# never modified.
+#
+# libpipewire is NOT a hard dependency: the native PipeWire sink dlopens
+# libpipewire-0.3.so.0 at runtime and falls back to ALSA when it is absent
+# (weak dependencies below). Hard runtime libraries are recorded as automatic
+# soname dependencies (libasound.so.2, libjack.so.0, libsamplerate.so.0, ...).
+
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+# Emit the RPM v4 package format with xz payload so packages built on a newer
+# Fedora builder stay installable on RHEL 9 / older rpm 4.14+ systems.
+%define _rpmformat 4
+%define _binary_payload w2.xzdio
+%define _buildhost voicego-builder
+%define use_source_date_epoch_as_buildtime 1
+%define clamp_mtime_to_source_date_epoch 1
+
+Name: @PKGNAME@
+Version: @RPMVERSION@
+Release: @RPMREL@
+Summary: @PKGDESC@
+License: AGPL-3.0-or-later
+URL: https://github.com/Ravino/voicego
+Vendor: VoiceGo Maintainers
+Packager: @MAINTAINER@
+Group: Applications/System
+BuildArch: @ARCH@
+
+# The prebuilt binaries link the audio libraries; automatic soname
+# dependencies record the exact runtime capabilities. Keep the same glibc
+# floor as the .deb package.
+AutoReqProv: yes
+Requires: glibc >= 2.34
+
+@PKGRELATIONS@
+
+# Optional runtime pieces: missing weak dependencies degrade gracefully (the
+# daemon starts and excludes unavailable engines/sinks).
+Recommends: espeak-ng
+Recommends: pipewire
+Recommends: wireplumber
+Suggests: pipewire-alsa
+Suggests: speech-dispatcher
+Suggests: orca
+
+%description
+VoiceGo is a modern, parallel, text-to-speech daemon written in Go that
+implements the speech-dispatcher SSIP wire protocol for existing libspeechd
+clients such as Orca and spd-say.
+
+It ships the espeak-ng engine plugin, the voicego control/plugin CLI (built
+pure Go; it links no TTS or audio library) and ALSA, PipeWire-compatible
+ALSA, native PipeWire (libpipewire is dlopened at runtime when installed) and
+JACK2 audio sinks. The core engine is enabled in the packaged configuration;
+an engine whose runtime library or voice data is unavailable is excluded at
+startup with a warning while the remaining engines keep serving. Optional
+engines (classic espeak, RHVoice, piper) are installed separately as per-user
+plugins (for classic espeak, a signed plugin bundle installed with
+`voicego plugin install espeak`).
+
+The daemon runs as a systemd user service (voicegod.service) under
+/usr/lib/systemd/user. It is not started or enabled automatically by this
+package; see /usr/share/doc/voicego/INSTALL.md.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a %{_sourcedir}/payload/. %{buildroot}/
+chmod 0755 %{buildroot}/usr/bin/voicegod
+if [ -f %{buildroot}/usr/bin/voicego ]; then
+  chmod 0755 %{buildroot}/usr/bin/voicego
+fi
+if [ -f %{buildroot}/usr/bin/voicego-plugin ]; then
+  chmod 0755 %{buildroot}/usr/bin/voicego-plugin
+fi
+if [ -d %{buildroot}/usr/libexec/voicego ]; then
+  find %{buildroot}/usr/libexec/voicego -maxdepth 1 -type f -name 'voicego-engine-*' \
+    -exec chmod 0755 {} +
+fi
+find %{buildroot}/etc/voicego -type f -exec chmod 0644 {} + 2>/dev/null || true
+find %{buildroot}/usr/share/doc/voicego -type f -exec chmod 0644 {} + 2>/dev/null || true
+find %{buildroot}/usr/share/voicego -type f -exec chmod 0644 {} + 2>/dev/null || true
+find %{buildroot}/usr/lib/systemd/user -type f -exec chmod 0644 {} + 2>/dev/null || true
+
+%files
+%defattr(-,root,root,-)
+@RPM_FILES@
+
+%changelog
+* @CHANGELOG_DATE@ @MAINTAINER@ - @RPMVERSION@-@RPMREL@
+- Release @RPMVERSION@ (@VARIANT@ variant)

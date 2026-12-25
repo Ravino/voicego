@@ -17,8 +17,8 @@ import (
 // per-engine output_module overrides, and internal Request.OutputMod values.
 // It resolves to the first available loaded sink in autoSinkOrder and falls
 // back to the next candidate on sink open/acquire failures, sticking to the
-// working sink for its source key until restart. Explicit sink names never
-// fall back.
+// working sink for its source key until a SIGHUP re-probe resets the sticky
+// selection. Explicit sink names never fall back.
 const AutoOutputModule = "auto"
 
 // autoSinkOrder is the fixed "auto" candidate preference order. Candidates
@@ -197,6 +197,25 @@ func (d *Dispatcher) setSticky(source, module string) {
 	d.stickyMu.Unlock()
 }
 
+// replaceSticky atomically replaces the sticky map with selections, dropping
+// stale entries for sources that are no longer auto-configured. A nil or empty
+// selections map clears all sticky choices.
+func (d *Dispatcher) replaceSticky(selections map[string]string) {
+	d.stickyMu.Lock()
+	if len(selections) == 0 {
+		d.sticky = make(map[string]string)
+	} else {
+		next := make(map[string]string, len(selections))
+		for source, module := range selections {
+			if source != "" && module != "" {
+				next[source] = module
+			}
+		}
+		d.sticky = next
+	}
+	d.stickyMu.Unlock()
+}
+
 // OutputCandidates returns the ordered sink candidate chain for engine and an
 // optional internal request override ("" for normal requests). It is the
 // shared route helper used by startup prewarm and tests.
@@ -236,26 +255,42 @@ func (d *Dispatcher) autoSourceKeys() []string {
 // candidate is kept as the initial choice and a WARN is logged so boot never
 // fails on a transient audio outage. Probe never opens a stream/device.
 func (d *Dispatcher) ProbeAutoSinks(ctx context.Context) {
+	d.probeAutoSinks(ctx, false)
+}
+
+// ReprobeAutoSinks re-evaluates auto candidate availability on SIGHUP. Every
+// auto-configured source is probed from the fixed candidate order (ignoring
+// the previous sticky choice, so a newly available preferred sink can win),
+// and the sticky map is atomically replaced with the new selections. Only
+// currently loaded candidates are probed; the output endpoint set itself
+// remains restart-required. Active leases are untouched: the new selection
+// applies to the next route resolution, never mid-utterance. Probe never opens
+// a stream/device.
+func (d *Dispatcher) ReprobeAutoSinks(ctx context.Context) {
+	d.probeAutoSinks(ctx, true)
+}
+
+func (d *Dispatcher) probeAutoSinks(ctx context.Context, replaceSticky bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	sources := d.autoSourceKeys()
-	if len(sources) == 0 {
+	candidates := d.autoCandidates
+	if len(sources) == 0 || len(candidates) == 0 {
+		if replaceSticky {
+			d.replaceSticky(nil)
+		}
 		return
 	}
 	type probeResult struct {
 		err error
 	}
-	cache := make(map[string]probeResult, len(d.autoCandidates))
+	cache := make(map[string]probeResult, len(candidates))
+	selections := make(map[string]string, len(sources))
 	for _, source := range sources {
-		route := sinkRoute{source: source, auto: true}
-		chain, err := d.routeChain(route)
-		if err != nil || len(chain) == 0 {
-			continue
-		}
 		var selected string
-		skipped := make([]autoSkip, 0, len(chain))
-		for _, module := range chain {
+		skipped := make([]autoSkip, 0, len(candidates))
+		for _, module := range candidates {
 			res, ok := cache[module]
 			if !ok {
 				res = probeResult{err: d.probeSink(ctx, module)}
@@ -268,19 +303,30 @@ func (d *Dispatcher) ProbeAutoSinks(ctx context.Context) {
 			skipped = append(skipped, autoSkip{Module: module, Reason: res.err.Error()})
 		}
 		if selected == "" {
-			selected = chain[0]
-			d.setSticky(source, selected)
+			selected = candidates[0]
+			if replaceSticky {
+				selections[source] = selected
+			} else {
+				d.setSticky(source, selected)
+			}
 			d.logger.Warn("voicegod: output module auto probe failed; using first candidate",
 				slog.String("source", source),
 				slog.String("selected", selected),
 				slog.Any("skipped", skipped))
 			continue
 		}
-		d.setSticky(source, selected)
+		if replaceSticky {
+			selections[source] = selected
+		} else {
+			d.setSticky(source, selected)
+		}
 		d.logger.Info("voicegod: output module auto resolved",
 			slog.String("source", source),
 			slog.String("selected", selected),
 			slog.Any("skipped", skipped))
+	}
+	if replaceSticky {
+		d.replaceSticky(selections)
 	}
 }
 

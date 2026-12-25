@@ -296,7 +296,7 @@ Prometheus names and log fields are emitted from the same `Snapshot()`.
 | `voicegod_sink_fallbacks_total{from,to}` | counter | (Prometheus only; in `Snapshot.SinkFallbacks`, not the periodic log line) | `"auto"` output-module fallback transitions after an open/acquire failure; labels are loaded sink names (not cancellation/deadline, stuck-sink or format-mismatch errors) |
 | `voicegod_sink_opens_total{result="ok"\|"fail"}` | counter | `sink_opens_ok_total`, `sink_opens_fail_total` | Sink open attempts by outcome (dispatch output arbiter, including prewarm attempts) |
 | `voicegod_sink_prewarm_total{result="ok"\|"fail"}` | counter | `sink_prewarm_ok_total`, `sink_prewarm_fail_total` | Startup/explicit prewarm outcomes (a prewarm reusing an already-open compatible handle counts `ok`; shutdown/cancellation-aborted prewarms are not counted) |
-| `voicegod_sink_underruns_total` | counter | `sink_underruns_total` | Cumulative device underruns/xruns from the active sink's optional `sink.Diagnostics` interface (global across modules; sampled on the 1 s tick, on release, and once after a handle's Close to include Close-time final drains) |
+| `voicegod_sink_underruns_total[ module="<endpoint>",kind="<backend>"]` | counter | `sink_underruns_total` (aggregate only) | Cumulative device underruns/xruns from the active sink's optional `sink.Diagnostics` interface; the unlabeled series is the aggregate (keeps existing scrapes/logs valid) and labeled series break it down by configured output endpoint (`module`) and backend kind (`kind`, e.g. pipewire/alsa/jack2/null), bounded by loaded endpoints/backend kinds. Sampled on the 1 s tick, on release, and once after a handle's Close to include Close-time final drains |
 | `voicegod_sink_residual_cancels_total` | counter | `sink_residual_cancels_total` | Residual `sink.Cancel` calls issued by an output arbiter (preemption/cancel/teardown before the next lease's first `Write`) |
 | `voicegod_sink_stuck_events_total` | counter | `sink_stuck_events_total` | Output modules marked stuck after a device operation ignored cancellation |
 | `voicegod_preemptions_queued_total` | counter | `preemptions_queued_total` | Queued requests removed by priority preemption (per-triple and device-lease preemption) |
@@ -344,7 +344,7 @@ estimates (upper bound clamped to `[min,max]`), not exact quantile math.
   device-loss/reset events, `"auto"` sink fallback transitions
   (`voicegod_sink_fallbacks_total{from,to}`, also logged at WARN `voicegod:
   output module fallback`), and optional sink underruns from the output
-  arbiter.
+  arbiter (aggregate plus bounded `{module,kind}` series).
 - **Observability endpoints** (`cmd/voicegod/observability.go`,
   `internal/obshttp`, `internal/metrics/cache.go`): `SetBuildInfo(server.Version)`
   populates `voicegod_build_info`; every `Snapshot` (including each cache
@@ -493,15 +493,16 @@ tree.
   default 1000 ms, `0` disables time-based caching).
 - **Per-sink and per-module metrics.** There are no per-sink/per-engine label
   dimensions and no sink-side histograms yet: no writer submit-wait latency,
-  per-module underrun/XRUN labels, active sink state gauge, hardware-pointer
-  progress counter or drain latency. A global `voicegod_sink_underruns_total`
-  counter is exported when the active sink implements the optional
-  `pkg/api/sink.Diagnostics` interface; the ALSA, JACK and PipeWire plugins
-  implement it,
-  and the arbiter samples deltas on the 1 s health tick, on lease release and
-  once after a handle's Close so a sink's final Close-time drain (JACK's
-  monitor) is included. Device-loss/reset events are counted per
-  module/kind (`voicegod_sink_device_loss_total{module,kind}`); residual
+  active sink state gauge, hardware-pointer progress counter or drain latency.
+  `voicegod_sink_underruns_total` is exported (unlabeled aggregate plus bounded
+  `{module,kind}` series for the configured endpoint ID and backend kind) when
+  the active sink implements the optional `pkg/api/sink.Diagnostics`
+  interface; the ALSA, JACK and PipeWire plugins implement it, and the
+  arbiter samples deltas on the 1 s health tick, on lease release and once
+  after a handle's Close so a sink's final Close-time drain (JACK's monitor) is
+  included. Endpoint-runtime (`sink.Endpoint` multi-stream) underrun diagnostics
+  are a follow-up for ADR-0016 phase 2. Device-loss/reset events are counted
+  per module/kind (`voicegod_sink_device_loss_total{module,kind}`); residual
   cancels and stuck-module events are global counters. Host-side sink open
   outcomes, open durations, prewarm outcomes and audio bytes are global.
 - **Engine lifecycle counters.** Supervisor crash detection, backoff attempts,

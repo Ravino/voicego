@@ -20,6 +20,10 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import plugin_upstreams as pu  # noqa: E402
 import resolve_plugin_inputs as resolver  # noqa: E402
 

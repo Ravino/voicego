@@ -24,6 +24,10 @@ if str(SMOKE_DIR) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import plugin_catalog_metadata as metadata  # noqa: E402
 
 import compare_native_builds as compare  # noqa: E402
@@ -34,9 +38,7 @@ import write_selection_env as selection  # noqa: E402
 
 
 def test_tmp_root() -> Path:
-    root = Path(os.environ.get("VOICEGO_TEST_TMP_ROOT") or tempfile.gettempdir())
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return vg_tmp.tmp_root()
 
 
 def test_tmp_dir() -> tempfile.TemporaryDirectory:
@@ -390,14 +392,14 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
 
-class SmokeScriptLazyEngineTest(unittest.TestCase):
+class SmokeScriptEagerEngineTest(unittest.TestCase):
     def setUp(self) -> None:
         self.script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text()
         self.lines = self.script.splitlines()
 
-    def test_piper_streaming_flow_keeps_registered_snapshot_after_probe(self) -> None:
-        # runtime.json is only written at boot and on SIGHUP reload, so a lazy
-        # engine spawning to READY in memory must not require READY on disk.
+    def test_piper_streaming_flow_expects_ready_at_boot_and_after_probe(self) -> None:
+        # piper-streaming defaults to eager loading, so it is READY at boot
+        # (generation 0) and stays READY in the runtime.json snapshot.
         try:
             start = self.lines.index('log "piper-streaming flow"')
         except ValueError:
@@ -415,37 +417,31 @@ class SmokeScriptLazyEngineTest(unittest.TestCase):
             if '"$bin/ssip-probe"' in line and "-engine piper-streaming" in line
         )
         pcm = next(i for i, line in enumerate(section) if line.startswith("wait_pcm "))
-        registered = [
+        ready = [
             i
             for i, line in enumerate(section)
-            if line == "wait_runtime \"$e\" piper-streaming 0 0 REGISTERED"
+            if line == 'wait_runtime "$e" piper-streaming 0 0'
         ]
-        self.assertEqual(len(registered), 2)
-        before_probe, after_probe = registered
+        self.assertEqual(len(ready), 2)
+        before_probe, after_probe = ready
         self.assertLess(start_daemon, before_probe)
         self.assertLess(before_probe, probe)
         self.assertLess(probe, pcm)
         self.assertLess(pcm, after_probe)
-        # No post-probe READY requirement for piper-streaming (snapshot semantics).
         for line in section:
             if line.startswith('wait_runtime "$e" piper-streaming'):
-                self.assertTrue(
+                self.assertFalse(
                     line.endswith("REGISTERED"),
-                    f"piper-streaming must not require READY in runtime.json: {line}",
+                    f"eager piper-streaming must expect READY in runtime.json: {line}",
                 )
-        post_probe_code = [line for line in section[probe:] if not line.lstrip().startswith("#")]
-        self.assertNotIn("READY", "\n".join(post_probe_code))
 
-    def test_only_piper_streaming_expects_registered_at_boot(self) -> None:
+    def test_no_flow_expects_registered_at_boot(self) -> None:
         invocations = [
             line
             for line in self.lines
             if line.startswith("wait_runtime ") and "REGISTERED" in line
         ]
-        self.assertEqual(
-            invocations,
-            ['wait_runtime "$e" piper-streaming 0 0 REGISTERED'] * 2,
-        )
+        self.assertEqual(invocations, [])
         self.assertIn('state="${5:-READY}"', self.script)
 
     def test_runtime_check_requires_ready_by_default(self) -> None:

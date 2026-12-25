@@ -10,6 +10,7 @@
 
 - 2026-12-21 — Accepted. Records v2.3 sink-selection precedence (internal request pin > effective engine `output_module` > `[defaults].output_module`), the fixed `"auto"` candidate order `pipewire -> alsa -> jack2 -> null`, additive `sink.Prober`/`sink.ErrUnavailable`, boot probing with sticky selection, request-time fallback for `"auto"` only, route-aware prewarm, validation/lint behavior, and the guarantee that SSIP `SET OUTPUT_MODULE` remains the engine selector. Supersedes the v2.2 statement that the effective sink is always `[defaults].output_module` (it was in code and docs); no SSIP wire change.
 - 2026-12-21 — Implementation notes synced with the landed review fixes: `-lint` now logs auto candidates at INFO in the default CLI (`newLintLogger` at `LevelInfo`, covered by `lint_auto_test.go`), removing the stale suppression note; prewarm no-fallback also covers `ErrSinkStuck` and format mismatch (matching request-time acquisition).
+- 2026-12-25 — Amendment (v2.8 debt batch): a committed SIGHUP reload now calls `ReprobeAutoSinks`, probing every auto source from the fixed `autoCandidates` order (ignoring the previous sticky choice, loaded candidates only) and atomically replacing sticky selections for the next route resolution; active leases are untouched and output endpoint files stay restart-required. Periodic timer re-probe, configurable auto order and per-engine sticky reset remain deferred. Sink underruns gained bounded `{module,kind}` series alongside the aggregate (see `DESIGN_OBSERVABILITY.md`).
 
 ## 1. Context
 

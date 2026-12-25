@@ -19,10 +19,42 @@ const (
 // VITS frame geometry: one predicted frame decodes to exactly 256 PCM samples.
 const hopLength = 256
 
-// hybridThresholdSeconds selects whole-graph decoding for short utterances.
-// Utterances whose encoded duration is <= the threshold are decoded in one
-// window (no seams); longer ones use the adaptive windowed scheduler.
-const hybridThresholdSeconds = 2.5
+// Hybrid whole-graph decode threshold (2026-12-25 latency model). Encoded
+// utterances at or below the effective threshold are decoded in one window (no
+// seams); longer ones use the adaptive windowed scheduler.
+//
+// 1.0 s is the latency-minimax boundary across the r5/fresh/spike calibration
+// and both common voice rates (16 and 22.05 kHz). The guard rail [0.8, 1.5] s
+// keeps any future override inside the analytically safe band: below 0.8 s
+// whole decode wins first-PCM on the shortest utterances, above 1.5 s the
+// worst-case first-PCM over the 0.5–2.5 s horizon regresses. The threshold is
+// an internal constant in plugin 1.0.x (ADR-0020); if it is ever exposed as a
+// config key, normalize() must route it through clampHybridThresholdSeconds.
+const (
+	defaultHybridThresholdSeconds = 1.0
+	hybridThresholdMinSeconds     = 0.8
+	hybridThresholdMaxSeconds     = 1.5
+)
+
+// clampHybridThresholdSeconds enforces the [0.8, 1.5] s guard rail. NaN
+// falls back to the default (defensive; config parsing rejects non-finite
+// values by the same convention as saneFloat elsewhere).
+func clampHybridThresholdSeconds(seconds float64) float64 {
+	if math.IsNaN(seconds) {
+		return defaultHybridThresholdSeconds
+	}
+	if seconds < hybridThresholdMinSeconds {
+		return hybridThresholdMinSeconds
+	}
+	if seconds > hybridThresholdMaxSeconds {
+		return hybridThresholdMaxSeconds
+	}
+	return seconds
+}
+
+// hybridThresholdSeconds is the effective whole-decode threshold after the
+// guard-rail clamp. It defaults to 1.0 s (previously 2.5 s).
+var hybridThresholdSeconds = clampHybridThresholdSeconds(defaultHybridThresholdSeconds)
 
 // decodeState is the per-utterance scheduler state (mirrors libpiper's state
 // dict in the Phase 0 spike).

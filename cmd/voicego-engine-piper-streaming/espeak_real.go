@@ -115,6 +115,10 @@ type espeakGlobal struct {
 	initialized bool
 	dataDir     string
 	rate        int
+	// voice caches the last successfully selected process-global eSpeak
+	// voice so repeated utterances skip the ~1.9 ms espeak_SetVoiceByName.
+	// Reset whenever eSpeak is terminated/re-initialised.
+	voice espeakVoiceCache
 }
 
 var espeakState espeakGlobal
@@ -137,10 +141,14 @@ func espeakEnsureLocked(dataDir string) error {
 	}
 	if espeakState.initialized {
 		C.vg_espeak_terminate()
-		espeakState.initialized = false
-		espeakState.dataDir = ""
-		espeakState.rate = 0
 	}
+	// Either first init or a dataDir change: the old eSpeak instance's
+	// process-global voice state is gone, so invalidate the cache before
+	// initialising the new instance.
+	espeakState.initialized = false
+	espeakState.dataDir = ""
+	espeakState.rate = 0
+	espeakState.voice.reset()
 	var cdir *C.char
 	if dataDir != "" {
 		cdir = C.CString(dataDir)
@@ -164,11 +172,20 @@ func espeakPhonemize(voice, text, dataDir string) ([]clause, error) {
 	if err := espeakEnsureLocked(dataDir); err != nil {
 		return nil, err
 	}
-	cvoice := C.CString(voice)
-	defer C.free(unsafe.Pointer(cvoice))
 	errbuf := make([]byte, 512)
-	if C.vg_espeak_set_voice(cvoice, (*C.char)(unsafe.Pointer(&errbuf[0])), C.size_t(len(errbuf))) != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrSynth, cStringBuf(errbuf))
+	if espeakState.voice.needsSet(voice) {
+		cvoice := C.CString(voice)
+		rc := C.vg_espeak_set_voice(cvoice, (*C.char)(unsafe.Pointer(&errbuf[0])), C.size_t(len(errbuf)))
+		C.free(unsafe.Pointer(cvoice))
+		if rc != 0 {
+			// A failed switch may leave the process-global voice in an
+			// indeterminate state; invalidate so the next call re-sets it.
+			espeakState.voice.reset()
+			return nil, fmt.Errorf("%w: %s", ErrSynth, cStringBuf(errbuf))
+		}
+		// Only cache after success: a failed switch must be retried on the
+		// next utterance.
+		espeakState.voice.markSet(voice)
 	}
 	ctext := C.CString(text)
 	defer C.free(unsafe.Pointer(ctext))

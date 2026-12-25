@@ -109,9 +109,9 @@ talk to VoiceGo over `SPEECHD_ADDRESS` once autospawn is disabled
 (`DisableAutoSpawn` or `SPEECHD_CMD=/bin/false`). That path works for basic
 speech and SSML marks; the remaining wire differences are listed in
 [`docs/WIRE_DIVERGENCES.md`](../../docs/WIRE_DIVERGENCES.md) (for example,
-notifications default off, `BLOCK` is ack-only/deferred after v2.3, and full
-`HISTORY` is unimplemented; behavioural `PAUSE`/`RESUME` is implemented in
-v2.2).
+notifications default off, strict-higher preemption rows still differ from
+stock, and full `HISTORY` is unimplemented; behavioural `PAUSE`/`RESUME` is
+implemented in v2.2 and `BLOCK` grouping in v2.8.5).
 
 ## Known limitations
 
@@ -131,10 +131,13 @@ v2.2).
   (stock Orca sends `default`; VoiceGo resolves it to the configured default
   engine). Real desktop AT-SPI apps, GUI/braille and real audio output remain
   untested, and this smoke test is not part of the automated gate.
-- **Deferred SSIP feature** (not required for basic Orca speech, and shared
-  with stock clients): `BLOCK` grouping (`332` gating) remains ack-only
-  (`260`/`261`) and is deferred after v2.3 (ADR-0009); full `HISTORY` is
-  unimplemented (only `HISTORY GET CLIENT_ID`). Behavioural `PAUSE`/`RESUME`
+- **Remaining SSIP gaps** (not required for basic Orca speech, and shared
+  with stock clients): full `HISTORY` is unimplemented (only
+  `HISTORY GET CLIENT_ID`), and strict-higher preemption parity
+  (`types.Preempts` vs stock) remains a follow-up. `BLOCK` grouping
+  (`260`/`330`/`261`/`331`, `332` gating, group-aware equal-priority
+  `TEXT`/`NOTIFICATION` preemption, default priority `MESSAGE`) landed in
+  v2.8.5 (ADR-0009 §7). Behavioural `PAUSE`/`RESUME`
   (`211`/`212`, notification-gated `704`/`705`, scoped) is implemented in v2.2
   (ADR-0008); a paused active utterance keeps the output lease until it
   resumes or is stopped/cancelled (documented limitation). Language-tag

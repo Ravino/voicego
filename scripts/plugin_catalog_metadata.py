@@ -104,7 +104,7 @@ ENGINE_MIN_VOICEGO = {
     "espeak-ng": CATALOG_REFRESH_MIN_VOICEGO,
 }
 ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3}
-ENGINE_DEFAULT_LOAD = {"piper-streaming": "lazy"}
+ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
 PIPER_MODELS_DOWNLOAD_URL = (
@@ -1042,7 +1042,7 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "string",
             "Model load policy: lazy opens no ONNX sessions at init; eager warms the configured default/first or preload_voices.",
             "runtime",
-            default="lazy",
+            default="eager",
             enum=["lazy", "eager"],
         ),
     ],

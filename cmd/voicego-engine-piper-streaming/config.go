@@ -12,7 +12,8 @@ import (
 // Config is the piper-streaming plugin's OWN config schema (schema 1). It is
 // read from the path in VOICEGO_PLUGIN_CONFIG as TOML. The schema deliberately
 // exposes only the documented knobs from ADR-0020; everything else (LRU cap,
-// streaming schedule, hybrid threshold) is an internal constant.
+// streaming schedule, hybrid threshold 1.0 s guard-railed to [0.8, 1.5] s in
+// scheduler.go) is an internal constant.
 type Config struct {
 	// ModelsPath is the directory scanned for split streaming voice bundles at
 	// init. Each bundle is a subdirectory (or the root itself) containing
@@ -34,12 +35,14 @@ type Config struct {
 	NumThreads int `toml:"num_threads"`
 
 	// PreloadVoices explicitly warms the listed voices at init. Omitted means
-	// no warm voices under load="lazy", or the default/first catalogue voice
-	// under load="eager". An empty list explicitly disables preloading.
+	// the default/first catalogue voice under load="eager" (default), or no
+	// warm voices under load="lazy". An empty list explicitly disables
+	// preloading.
 	PreloadVoices []string `toml:"preload_voices"`
 
-	// Load is "lazy" (default) or "eager". Lazy opens no ONNX sessions before
-	// the first SPEAK; eager warms the configured/default voice at init.
+	// Load is "eager" (default) or "lazy". Eager warms the configured default
+	// voice (or the first catalogue voice) at init; lazy opens no ONNX sessions
+	// before the first SPEAK. Preload failures are non-fatal in both modes.
 	Load string `toml:"load"`
 }
 
@@ -110,10 +113,10 @@ func (c Config) normalize() (*parsedConfig, error) {
 		p.numThreads = defaultNumThreads
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Load)) {
-	case "", "lazy":
-		p.load = "lazy"
-	case "eager":
+	case "", "eager":
 		p.load = "eager"
+	case "lazy":
+		p.load = "lazy"
 	default:
 		return nil, fmt.Errorf("%w: invalid load %q (want \"lazy\" or \"eager\")", ErrConfig, c.Load)
 	}

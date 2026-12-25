@@ -16,9 +16,9 @@ compression, network access, or an audio stack:
 - deterministic source snapshots, clean/dirty-tree handling and SHA256SUMS
   merging in build_source_snapshot.sh.
 
-All scratch data lives under ``$VOICEGO_TEST_TMP_ROOT``, ``$TEST_TMP_ROOT`` or
-``build/test-release-variants`` and is cleaned up.  No production daemon or
-audio service is started or signalled.
+All scratch data lives under ``$TEST_TMP_ROOT`` or the repo-local temp root
+(``<repo>/tmp``) and is cleaned up.  No production daemon or audio service is
+started or signalled.
 """
 from __future__ import annotations
 
@@ -37,6 +37,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 RELEASE_CHECK = SCRIPTS_DIR / "release_check.sh"
 BUILD_RELEASE = SCRIPTS_DIR / "build_release.sh"
@@ -44,16 +50,16 @@ BUILD_SNAPSHOT = SCRIPTS_DIR / "build_source_snapshot.sh"
 VERIFY_LDD = SCRIPTS_DIR / "verify_ldd.sh"
 BUILD_PACKAGES = REPO_ROOT / "packaging" / "build_packages.sh"
 BUILD_ARCH = REPO_ROOT / "packaging" / "arch" / "build_arch_pkg.sh"
+BUILD_RPM = REPO_ROOT / "packaging" / "rpm" / "build_rpm_pkg.sh"
+RPM_SPEC_IN = REPO_ROOT / "packaging" / "rpm" / "voicego.spec.in"
+INSTALL_RELEASE = SCRIPTS_DIR / "install_release.sh"
 MAKEFILE = REPO_ROOT / "Makefile"
 
 PACKED_MARKER = "PACKED-MARKER"
 
 
 def _tmp_parent() -> Path:
-    env = os.environ.get("VOICEGO_TEST_TMP_ROOT") or os.environ.get("TEST_TMP_ROOT")
-    root = Path(env) if env else REPO_ROOT / "build" / "test-release-variants"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return vg_tmp.tmp_root()
 
 
 def _clean_env() -> dict[str, str]:
@@ -86,6 +92,23 @@ def _clean_env() -> dict[str, str]:
                 "PACMAN_OVERRIDE_PROVIDES",
                 "PACMAN_OVERRIDE_CONFLICTS",
                 "PACMAN_OMIT_PATH",
+                "RPMBUILD_STATE",
+                "RPMBUILD_CAPTURE",
+                "RPMBUILD_WRONG_NAME",
+                "RPM_STATE",
+                "RPM_PAYLOAD",
+                "RPM_OVERRIDE_NAME",
+                "RPM_OVERRIDE_VERSION",
+                "RPM_OVERRIDE_RELEASE",
+                "RPM_OVERRIDE_ARCH",
+                "RPM_OVERRIDE_SUMMARY",
+                "RPM_OVERRIDE_PROVIDES",
+                "RPM_OVERRIDE_CONFLICTS",
+                "RPM_OVERRIDE_OBSOLETES",
+                "RPM_OMIT_PATH",
+                "RPM_OMIT_CONFIG",
+                "VOICEGO_BASE_URL",
+                "VOICEGO_VERSION",
             }
         )
     }
@@ -510,6 +533,7 @@ class ScriptSyntaxTests(BaseTest):
             VERIFY_LDD,
             BUILD_PACKAGES,
             BUILD_ARCH,
+            BUILD_RPM,
             REPO_ROOT / "packaging" / "arch" / "voicego.install",
         ]
         for script in scripts:
@@ -523,11 +547,18 @@ class ScriptSyntaxTests(BaseTest):
                 )
 
     def test_help_exits_zero_for_scripts(self) -> None:
-        for script in (BUILD_RELEASE, RELEASE_CHECK, BUILD_SNAPSHOT, BUILD_ARCH, BUILD_PACKAGES):
+        for script in (BUILD_RELEASE, RELEASE_CHECK, BUILD_SNAPSHOT, BUILD_ARCH, BUILD_RPM, BUILD_PACKAGES):
             with self.subTest(script=script.name):
                 proc = self.run_cmd([str(script), "--help"], cwd=REPO_ROOT, timeout=30)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertTrue(proc.stdout.strip())
+        self.assertTrue(INSTALL_RELEASE.is_file(), f"missing {INSTALL_RELEASE}")
+        proc = self.run_cmd(["sh", "-n", str(INSTALL_RELEASE)], cwd=REPO_ROOT, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.run_cmd(["sh", str(INSTALL_RELEASE), "--help"], cwd=REPO_ROOT, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("VOICEGO_BASE_URL", proc.stdout)
+        self.assertIn("--version", proc.stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +625,19 @@ class WorkflowTests(BaseTest):
 
     def test_jobs_and_needs_graph(self) -> None:
         self.assertEqual(
-            set(self.jobs), {"meta", "build", "verify", "arch-package", "publish"}
+            set(self.jobs),
+            {
+                "meta",
+                "sbom",
+                "build",
+                "verify",
+                "arch-package",
+                "rpm-package",
+                "publish",
+            },
         )
         self.assertNotIn("needs:", self.jobs["meta"])
+        self.assertRegex(self.jobs["sbom"], r"(?m)^\s+needs:\s*meta\s*$")
         self.assertRegex(self.jobs["build"], r"(?m)^\s+needs:\s*meta\s*$")
         self.assertRegex(
             self.jobs["verify"], r"(?m)^\s+needs:\s*\[meta,\s*build\]\s*$"
@@ -605,8 +646,12 @@ class WorkflowTests(BaseTest):
             self.jobs["arch-package"], r"(?m)^\s+needs:\s*\[meta,\s*verify\]\s*$"
         )
         self.assertRegex(
+            self.jobs["rpm-package"],
+            r"(?m)^\s+needs:\s*\[meta,\s*verify\]\s*$",
+        )
+        self.assertRegex(
             self.jobs["publish"],
-            r"(?m)^\s+needs:\s*\[meta,\s*verify,\s*arch-package\]\s*$",
+            r"(?m)^\s+needs:\s*\[meta,\s*verify,\s*sbom,\s*arch-package,\s*rpm-package\]\s*$",
         )
 
     def test_triggers_permissions_and_concurrency(self) -> None:
@@ -737,17 +782,26 @@ class WorkflowTests(BaseTest):
 
     def test_build_matrix_parallelism_and_upx_pin(self) -> None:
         build = self.jobs["build"]
+        self.assertIn("arch: [amd64, arm64]", build)
         self.assertIn("variant: [default, upx]", build)
         self.assertRegex(build, r"(?m)^\s+fail-fast:\s*false\s*$")
+        self.assertIn("runs-on: ${{ matrix.runner }}", build)
+        self.assertIn("runner: ubuntu-22.04", build)
+        self.assertIn("runner: ubuntu-22.04-arm", build)
+        self.assertIn("upx_asset: amd64_linux", build)
+        self.assertIn("upx_asset: arm64_linux", build)
         self.assertIn("VARIANT: ${{ matrix.variant }}", build)
+        self.assertIn("ARCH_NAME: ${{ matrix.arch }}", build)
         self.assertIn('default) upx=0 ;;', build)
         self.assertIn('upx) upx=1 ;;', build)
         self.assertIn(
-            'ARCH=amd64 GOAMD64=v1 VARIANT="${VARIANT}" UPX="${upx}"', build
+            'ARCH="${ARCH_NAME}" GOAMD64=v1 VARIANT="${VARIANT}" UPX="${upx}"',
+            build,
         )
+        self.assertIn('ARCH="${ARCH_NAME}" VARIANT="${VARIANT}" UPX="${upx}"', build)
         self.assertIn("SKIP_SOURCE_SNAPSHOT=1 scripts/build_release.sh", build)
         self.assertIn(
-            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}",
+            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}-${{ matrix.variant }}",
             build,
         )
         self.assertIn('upx_ver="4.2.4"', build)
@@ -755,6 +809,11 @@ class WorkflowTests(BaseTest):
             "75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193",
             build,
         )
+        self.assertIn(
+            "6bfeae6714e34a82e63245289888719c41fd6af29f749a44ae3d3d166ba6a1c9",
+            build,
+        )
+        self.assertIn('upx_tar="upx-${upx_ver}-${UPX_ASSET}.tar.xz"', build)
         self.assertIn("https://github.com/upx/upx/releases/download/v${upx_ver}/${upx_tar}", build)
         self.assertIn("grep -Eqi '^upx[[:space:]]+4\\.2\\.4([[:space:]]|$)'", build)
         self.assertIn("env -u UPX", build)
@@ -764,6 +823,11 @@ class WorkflowTests(BaseTest):
         for needle in (
             'grep -qx "variant=${VARIANT}"',
             'grep -qx "upx=${expected_upx}"',
+            'stage="build/release/voicego-${ARTIFACT_VERSION}-linux-${ARCH_NAME}${suffix}"',
+            'tar_name="voicego-${ARTIFACT_VERSION}-linux-${ARCH_NAME}${suffix}.tar.gz"',
+            'deb_name="${pkg_name}_${DEB_VERSION}_${ARCH_NAME}.deb"',
+            'dpkg-deb -f "${deb_path}" Architecture)',
+            'Architecture is not ${ARCH_NAME}',
             'suffix="-upx"',
             'pkg_name="voicego-upx"',
             'for field in Provides Conflicts Replaces; do',
@@ -782,40 +846,59 @@ class WorkflowTests(BaseTest):
         self.assertNotIn("continue-on-error", build)
         self.assertNotIn("set +e", build)
 
+    def test_sbom_job_shared_generation(self) -> None:
+        sbom = self.jobs["sbom"]
+        self.assertIn("VOICEGO_SBOM_VERSION=\"${VERSION}\" scripts/gen_sbom.sh", sbom)
+        self.assertIn("voicego-${ARTIFACT_VERSION}.sbom.cdx.json", sbom)
+        self.assertIn(
+            "name: voicego-sbom-${{ needs.meta.outputs.artifact_version }}", sbom
+        )
+        self.assertIn("needs: meta", sbom)
+
     def test_verify_job_shared_assets_and_release_check(self) -> None:
         verify = self.jobs["verify"]
+        self.assertIn("arch: amd64", verify)
+        self.assertIn("arch: arm64", verify)
+        self.assertIn("runner: ubuntu-22.04", verify)
+        self.assertIn("runner: ubuntu-22.04-arm", verify)
+        self.assertIn("runs-on: ${{ matrix.runner }}", verify)
         self.assertIn(
-            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-default",
+            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}-default",
             verify,
         )
         self.assertIn(
-            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-upx",
+            "name: voicego-build-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}-upx",
             verify,
         )
         self.assertIn(
             "name: voicego-source-${{ needs.meta.outputs.artifact_version }}", verify
         )
-        self.assertIn("VOICEGO_SBOM_VERSION=\"${VERSION}\" scripts/gen_sbom.sh", verify)
-        self.assertIn("voicego-${ARTIFACT_VERSION}.sbom.cdx.json", verify)
+        self.assertNotIn("gen_sbom.sh", verify)
         self.assertIn('rm -f SHA256SUMS', verify)
         self.assertIn('sha256sum -c SHA256SUMS', verify)
         self.assertEqual(verify.count("scripts/release_check.sh"), 1)
         self.assertIn("ALLOW_MISSING_ENGINES=0 scripts/release_check.sh", verify)
+        self.assertIn("ARCH: ${{ matrix.arch }}", verify)
         for asset in (
-            '"${r}/voicego-${ARTIFACT_VERSION}-linux-amd64.tar.gz"',
-            '"${r}/voicego_${DEB_VERSION}_amd64.deb"',
-            '"${r}/voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz"',
-            '"${r}/voicego-upx_${DEB_VERSION}_amd64.deb"',
+            '"${r}/voicego-${ARTIFACT_VERSION}-linux-${ARCH}.tar.gz"',
+            '"${r}/voicego_${DEB_VERSION}_${ARCH}.deb"',
+            '"${r}/voicego-${ARTIFACT_VERSION}-linux-${ARCH}-upx.tar.gz"',
+            '"${r}/voicego-upx_${DEB_VERSION}_${ARCH}.deb"',
             '"${r}/voicego-${ARTIFACT_VERSION}-src.tar.gz"',
         ):
             self.assertIn(asset, verify)
         self.assertIn(
-            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}", verify
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}",
+            verify,
         )
         self.assertIn("scripts/release_check.sh", verify)
         self.assertIn('upx_ver="4.2.4"', verify)
         self.assertIn(
             "75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193",
+            verify,
+        )
+        self.assertIn(
+            "6bfeae6714e34a82e63245289888719c41fd6af29f749a44ae3d3d166ba6a1c9",
             verify,
         )
         self.assertIn('env -u UPX', verify)
@@ -840,8 +923,11 @@ class WorkflowTests(BaseTest):
             "expected_pkg=\"voicego-${pkgver}-1-x86_64.pkg.tar.zst\"", arch
         )
         self.assertIn(
-            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}", arch
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-amd64",
+            arch,
         )
+        self.assertIn("Arch Linux packages are built for x86_64 only", arch)
+        self.assertNotIn("ubuntu-22.04-arm", arch)
         self.assertNotIn("voicego-build-", arch)
         self.assertIn(
             "name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-${{ matrix.variant }}",
@@ -852,17 +938,69 @@ class WorkflowTests(BaseTest):
         self.assertNotIn("--skip-smoke", arch)
         self.assertIn("--network=host", arch)
 
+    def test_rpm_package_job_matrix_image_and_contract(self) -> None:
+        rpm_job = self.jobs["rpm-package"]
+        self.assertIn("arch: [amd64, arm64]", rpm_job)
+        self.assertIn("variant: [default, upx]", rpm_job)
+        self.assertRegex(rpm_job, r"(?m)^\s+fail-fast:\s*false\s*$")
+        self.assertIn("runs-on: ${{ matrix.runner }}", rpm_job)
+        self.assertIn("runner: ubuntu-latest", rpm_job)
+        self.assertIn("runner: ubuntu-22.04-arm", rpm_job)
+        self.assertIn("rpm_arch: x86_64", rpm_job)
+        self.assertIn("rpm_arch: aarch64", rpm_job)
+        self.assertIn(
+            'img="fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e"',
+            rpm_job,
+        )
+        self.assertNotIn('img="fedora:44"', rpm_job)
+        self.assertIn('--variant "${VARIANT}"', rpm_job)
+        self.assertIn('--tarball "/release/$(basename "${tarball}")"', rpm_job)
+        self.assertIn('--version "${ARTIFACT_VERSION}"', rpm_job)
+        self.assertIn('--arch "${RPM_ARCH}"', rpm_job)
+        self.assertIn("ARCH_NAME: ${{ matrix.arch }}", rpm_job)
+        self.assertIn("RPM_ARCH: ${{ matrix.rpm_arch }}", rpm_job)
+        self.assertIn("tarball=\"build/release/voicego-${ARTIFACT_VERSION}-linux-${ARCH_NAME}${suffix}.tar.gz\"", rpm_job)
+        self.assertIn("--require-plugin", rpm_job)
+        self.assertIn(
+            'expected_rpm="voicego-upx-${rpmver}-1.${RPM_ARCH}.rpm"', rpm_job
+        )
+        self.assertIn(
+            'expected_rpm="voicego-${rpmver}-1.${RPM_ARCH}.rpm"', rpm_job
+        )
+        self.assertIn(
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}",
+            rpm_job,
+        )
+        self.assertNotIn("voicego-build-", rpm_job)
+        self.assertIn(
+            "name: voicego-rpm-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}-${{ matrix.variant }}",
+            rpm_job,
+        )
+        self.assertIn("build/rpm-out/voicego-*.rpm", rpm_job)
+        self.assertIn("build/rpm-out/voicego-*.rpm.sha256", rpm_job)
+        self.assertNotIn("--skip-smoke", rpm_job)
+        self.assertIn("--network=host", rpm_job)
+        self.assertIn("rpm-build", rpm_job)
+        self.assertIn("build/release/voicego-", rpm_job)
+        self.assertIn("packaging/rpm:/rpm:ro", rpm_job)
+        self.assertIn("[ -f \"${tarball}.sha256\" ]", rpm_job)
+
     def test_verify_arch_artifact_and_sidecar_contract(self) -> None:
         verify = self.jobs["verify"]
         arch = self.jobs["arch-package"]
-        verify_artifact = "voicego-verify-${{ needs.meta.outputs.artifact_version }}"
+        verify_artifact = (
+            "voicego-verify-${{ needs.meta.outputs.artifact_version }}-${{ matrix.arch }}"
+        )
         self.assertIn(f"name: {verify_artifact}", verify)
-        self.assertIn(f"name: {verify_artifact}", arch)
+        self.assertIn(
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-amd64",
+            arch,
+        )
         for variant in ("", "-upx"):
             self.assertIn(
                 "build/release/voicego-"
                 "${{ needs.meta.outputs.artifact_version }}"
-                f"-linux-amd64{variant}.tar.gz.sha256",
+                f"-linux-${{{{ matrix.arch }}}}{variant}.tar.gz.sha256",
                 verify,
             )
         # Regression guard: arch consumes verify's tarball and its sidecar.
@@ -875,7 +1013,15 @@ class WorkflowTests(BaseTest):
     def test_publish_canonical_assets_notes_and_release(self) -> None:
         pub = self.jobs["publish"]
         self.assertIn(
-            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}", pub
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-amd64",
+            pub,
+        )
+        self.assertIn(
+            "name: voicego-verify-${{ needs.meta.outputs.artifact_version }}-arm64",
+            pub,
+        )
+        self.assertIn(
+            "name: voicego-sbom-${{ needs.meta.outputs.artifact_version }}", pub
         )
         self.assertIn(
             "name: voicego-arch-${{ needs.meta.outputs.artifact_version }}-default", pub
@@ -888,24 +1034,62 @@ class WorkflowTests(BaseTest):
             '"voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz"',
             '"voicego_${DEB_VERSION}_amd64.deb"',
             '"voicego-upx_${DEB_VERSION}_amd64.deb"',
+            '"voicego-${ARTIFACT_VERSION}-linux-arm64.tar.gz"',
+            '"voicego-${ARTIFACT_VERSION}-linux-arm64-upx.tar.gz"',
+            '"voicego_${DEB_VERSION}_arm64.deb"',
+            '"voicego-upx_${DEB_VERSION}_arm64.deb"',
             '"voicego-${ARTIFACT_VERSION}-src.tar.gz"',
             '"voicego-${ARTIFACT_VERSION}.sbom.cdx.json"',
             '"voicego-${pkgver}-1-x86_64.pkg.tar.zst"',
             '"voicego-upx-${pkgver}-1-x86_64.pkg.tar.zst"',
+            '"voicego-${pkgver}-1.x86_64.rpm"',
+            '"voicego-upx-${pkgver}-1.x86_64.rpm"',
+            '"voicego-${pkgver}-1.aarch64.rpm"',
+            '"voicego-upx-${pkgver}-1.aarch64.rpm"',
+            '"install.sh"',
         ):
             self.assertIn(asset, pub)
+        for arch in ("amd64", "arm64"):
+            for variant in ("default", "upx"):
+                self.assertIn(
+                    f"name: voicego-rpm-${{{{ needs.meta.outputs.artifact_version }}}}-{arch}-{variant}",
+                    pub,
+                )
+            self.assertIn(f"cp build/rpm-{arch}-default/*.rpm build/final/", pub)
+            self.assertIn(
+                f"cp build/rpm-{arch}-upx/*.rpm.sha256 build/final/", pub
+            )
+        self.assertIn("cp build/verify-amd64/* build/final/", pub)
+        self.assertIn("cp build/verify-arm64/* build/final/", pub)
+        self.assertIn("cp build/sbom/voicego-*.sbom.cdx.json build/final/", pub)
+        self.assertIn(
+            "install -m 0755 scripts/install_release.sh build/final/install.sh", pub
+        )
         self.assertIn('rm -f ./*.sha256 SHA256SUMS', pub)
         self.assertIn('sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS', pub)
         self.assertIn("want+=(\"SHA256SUMS\")", pub)
         self.assertIn("${#want_sorted[@]}", pub)
-        self.assertIn("expected 17 release assets", pub)
+        self.assertIn("expected 35 release assets", pub)
         self.assertIn("### Artifacts", pub)
         self.assertIn("#### Default variant (binaries NOT UPX-packed)", pub)
         self.assertIn("#### UPX-packed variant (binaries packed with UPX", pub)
         self.assertIn("--best --lzma", pub)
+        self.assertIn("Architectures:", pub)
+        self.assertIn("Arch Linux packages are x86_64 only", pub)
+        self.assertIn("arm64 users install the arm64", pub)
+        self.assertIn("ubuntu-22.04-arm arm64", pub)
         self.assertIn("voicego-${ARTIFACT_VERSION}-linux-amd64-upx.tar.gz", pub)
         self.assertIn("voicego-upx_${DEB_VERSION}_amd64.deb", pub)
         self.assertIn("voicego-upx-${pkgver}-1-x86_64.pkg.tar.zst", pub)
+        self.assertIn("voicego-${pkgver}-1.x86_64.rpm", pub)
+        self.assertIn("voicego-upx-${pkgver}-1.x86_64.rpm", pub)
+        self.assertIn("voicego-${ARTIFACT_VERSION}-linux-arm64-upx.tar.gz", pub)
+        self.assertIn("voicego-upx_${DEB_VERSION}_arm64.deb", pub)
+        self.assertIn("voicego-${pkgver}-1.aarch64.rpm", pub)
+        self.assertIn("voicego-upx-${pkgver}-1.aarch64.rpm", pub)
+        self.assertIn("#### One-line installer", pub)
+        self.assertIn("install.sh", pub)
+        self.assertIn("detects x86_64/amd64 and aarch64/arm64", pub)
         self.assertIn("voicego-${ARTIFACT_VERSION}-src.tar.gz", pub)
         self.assertIn("voicego-${ARTIFACT_VERSION}.sbom.cdx.json", pub)
         self.assertIn("name: voicego-release-${{ needs.meta.outputs.artifact_version }}", pub)
@@ -915,9 +1099,10 @@ class WorkflowTests(BaseTest):
         self.assertIn("gh release view \"${TAG}\"", pub)
         self.assertIn("gh release upload \"${TAG}\"", pub)
         self.assertIn("gh release create \"${TAG}\"", pub)
-        # The GitHub release step uploads exactly the canonical 17 files.
+        # The GitHub release step uploads exactly the canonical 35 files
+        # (17 assets + 17 sidecars + SHA256SUMS).
         upload_step = _extract_run_step(pub, "Publish GitHub Release")
-        self.assertIn('if [ "${#assets[@]}" -ne 17 ]', upload_step)
+        self.assertIn('if [ "${#assets[@]}" -ne 35 ]', upload_step)
         self.assertIn('gh release create "${TAG}" "${assets[@]}"', upload_step)
         self.assertIn('gh release upload "${TAG}" "${assets[@]}" --clobber', upload_step)
 
@@ -2055,6 +2240,645 @@ class ArchPackageTests(BaseTest):
 
 
 # ---------------------------------------------------------------------------
+# 5b. build_rpm_pkg.sh with stubbed rpmbuild/rpm
+# ---------------------------------------------------------------------------
+
+
+def _write_rpm_stubs(bin_dir: Path, *, state: Path, payload: Path) -> None:
+    _write_exec(
+        bin_dir / "rpmbuild",
+        """#!/bin/bash
+set -euo pipefail
+spec=""
+topdir=""
+prev=""
+for a in "$@"; do
+    if [ "${prev}" = "--define" ]; then
+        case "${a}" in
+            _topdir*) topdir="${a#_topdir }" ;;
+        esac
+    fi
+    case "${a}" in
+        *.spec) spec="${a}" ;;
+    esac
+    prev="${a}"
+done
+[ -n "${spec}" ] && [ -f "${spec}" ] || { echo "stub rpmbuild: spec not found" >&2; exit 1; }
+[ -n "${topdir}" ] || topdir="$(cd "$(dirname "${spec}")/.." && pwd)"
+get() { sed -n "s/^$1:[[:space:]]*//p" "${spec}" | head -n1; }
+name="$(get Name)"
+version="$(get Version)"
+release="$(get Release)"
+arch="$(get BuildArch)"
+summary="$(get Summary)"
+expand() { sed -e "s/%{version}/${version}/g" -e "s/%{release}/${release}/g"; }
+provides="$(sed -n 's/^Provides:[[:space:]]*//p' "${spec}" | expand | paste -sd, -)"
+conflicts="$(sed -n 's/^Conflicts:[[:space:]]*//p' "${spec}" | expand | paste -sd, -)"
+obsoletes="$(sed -n 's/^Obsoletes:[[:space:]]*//p' "${spec}" | expand | paste -sd, -)"
+outname="${name}-${version}-${release}.${arch}.rpm"
+if [ -n "${RPMBUILD_WRONG_NAME:-}" ]; then outname="${RPMBUILD_WRONG_NAME}"; fi
+mkdir -p "${topdir}/RPMS/${arch}"
+printf 'fake-rpm-package\n' > "${topdir}/RPMS/${arch}/${outname}"
+if [ -n "${RPMBUILD_CAPTURE:-}" ]; then
+    cp "${spec}" "${RPMBUILD_CAPTURE}/voicego.spec"
+fi
+if [ -n "${RPMBUILD_STATE:-}" ]; then
+    printf 'name=%s\nversion=%s\nrelease=%s\narch=%s\nsummary=%s\nprovides=%s\nconflicts=%s\nobsoletes=%s\n' \
+        "${name}" "${version}" "${release}" "${arch}" "${summary}" "${provides}" "${conflicts}" "${obsoletes}" > "${RPMBUILD_STATE}"
+fi
+""",
+    )
+    _write_exec(
+        bin_dir / "rpm",
+        """#!/bin/bash
+set -euo pipefail
+state="${RPM_STATE:?}"
+get() { sed -n "s/^$1=//p" "${state}" | tail -n1; }
+payload="${RPM_PAYLOAD:?}"
+name="${RPM_OVERRIDE_NAME-$(get name)}"
+version="${RPM_OVERRIDE_VERSION-$(get version)}"
+release="${RPM_OVERRIDE_RELEASE-$(get release)}"
+arch="${RPM_OVERRIDE_ARCH-$(get arch)}"
+summary="${RPM_OVERRIDE_SUMMARY-$(get summary)}"
+provides="${RPM_OVERRIDE_PROVIDES-$(get provides)}"
+conflicts="${RPM_OVERRIDE_CONFLICTS-$(get conflicts)}"
+obsoletes="${RPM_OVERRIDE_OBSOLETES-$(get obsoletes)}"
+if [ "${1:-}" = "-qp" ] && [ "${2:-}" = "--qf" ]; then
+    printf '%s' "$3" | sed \
+        -e "s/%{NAME}/${name}/g" \
+        -e "s/%{VERSION}/${version}/g" \
+        -e "s/%{RELEASE}/${release}/g" \
+        -e "s/%{ARCH}/${arch}/g" \
+        -e "s/%{SUMMARY}/${summary}/g"
+    exit 0
+fi
+if [ "${1:-}" = "-qp" ] && [ "${2:-}" = "--provides" ]; then
+    if [ -n "${provides}" ]; then printf '%s\n' "${provides}" | tr ',' '\n'; fi
+    exit 0
+fi
+if [ "${1:-}" = "-qp" ] && [ "${2:-}" = "--conflicts" ]; then
+    if [ -n "${conflicts}" ]; then printf '%s\n' "${conflicts}" | tr ',' '\n'; fi
+    exit 0
+fi
+if [ "${1:-}" = "-qp" ] && [ "${2:-}" = "--obsoletes" ]; then
+    if [ -n "${obsoletes}" ]; then printf '%s\n' "${obsoletes}" | tr ',' '\n'; fi
+    exit 0
+fi
+if [ "${1:-}" = "-qlp" ]; then
+    (cd "${payload}" && find usr etc -type f -print | LC_ALL=C sort) | sed 's|^|/|' | {
+        if [ -n "${RPM_OMIT_PATH:-}" ]; then
+            awk -v drop="/${RPM_OMIT_PATH}" '$0 != drop'
+        else
+            cat
+        fi
+    }
+    exit 0
+fi
+if [ "${1:-}" = "-qcp" ]; then
+    (cd "${payload}" && find etc/voicego -type f -print | LC_ALL=C sort) | sed 's|^|/|' | {
+        if [ -n "${RPM_OMIT_CONFIG:-}" ]; then
+            awk -v drop="/${RPM_OMIT_CONFIG}" '$0 != drop'
+        else
+            cat
+        fi
+    }
+    exit 0
+fi
+exit 1
+""",
+    )
+
+
+class RpmPackageTests(BaseTest):
+    def _setup(self, name: str = "case") -> tuple[Path, Path, Path, Path, Path]:
+        bin_dir = self.tmp / f"{name}-bin"
+        bin_dir.mkdir()
+        work = self.tmp / f"{name}-work"
+        out = self.tmp / f"{name}-out"
+        capture = self.tmp / f"{name}-capture"
+        capture.mkdir()
+        state = capture / "state.txt"
+        payload = work / "rpmbuild" / "SOURCES" / "payload"
+        _write_rpm_stubs(bin_dir, state=state, payload=payload)
+        return bin_dir, work, out, capture, state
+
+    def run_rpm(
+        self,
+        bin_dir: Path,
+        work: Path,
+        out: Path,
+        *,
+        stage: Path | None = None,
+        tarball: Path | None = None,
+        version: str = "2.8.3",
+        arch: str = "x86_64",
+        variant: str = "default",
+        extra: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        skip_smoke: bool = True,
+    ) -> subprocess.CompletedProcess:
+        cmd = [str(BUILD_RPM)]
+        if stage is not None:
+            cmd += ["--stage", str(stage)]
+        if tarball is not None:
+            cmd += ["--tarball", str(tarball)]
+        cmd += [
+            "--version",
+            version,
+            "--arch",
+            arch,
+            "--variant",
+            variant,
+            "--out",
+            str(out),
+            "--work",
+            str(work),
+        ]
+        if skip_smoke:
+            cmd.append("--skip-smoke")
+        if extra:
+            cmd += extra
+        full_env = {
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "RPMBUILD_STATE": str(self.tmp / "dummy-state"),
+            "RPMBUILD_CAPTURE": str(self.tmp / "no-capture"),
+            "RPM_STATE": str(self.tmp / "dummy-state"),
+            "RPM_PAYLOAD": str(work / "rpmbuild" / "SOURCES" / "payload"),
+            "SOURCE_DATE_EPOCH": "1766707200",
+        }
+        if env:
+            full_env.update(env)
+        return self.run_cmd(cmd, env=full_env, cwd=REPO_ROOT, timeout=120)
+
+    def test_default_stage_spec_metadata_checksums(self) -> None:
+        bin_dir, work, out, capture, state = self._setup("default")
+        stage = make_stage(
+            self.tmp / "stage-default", variant="default", version="2.8.3", full=True
+        )
+        proc = self.run_rpm(
+            bin_dir,
+            work,
+            out,
+            stage=stage,
+            extra=["--require-plugin"],
+            env={
+                "RPMBUILD_STATE": str(state),
+                "RPMBUILD_CAPTURE": str(capture),
+                "RPM_STATE": str(state),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pkg = out / "voicego-2.8.3-1.x86_64.rpm"
+        self.assertTrue(pkg.is_file(), list(out.iterdir()))
+        self.assertTrue((out / (pkg.name + ".sha256")).is_file())
+        sums = parse_sums(out / "SHA256SUMS")
+        self.assertEqual([n for _, n in sums], [pkg.name])
+        self.assertEqual(sums[0][0], _sha256(pkg))
+        self.assertEqual(
+            (out / (pkg.name + ".sha256")).read_text(encoding="utf-8").strip(),
+            f"{_sha256(pkg)}  {pkg.name}",
+        )
+        spec = (capture / "voicego.spec").read_text(encoding="utf-8")
+        self.assertIn("Name: voicego\n", spec)
+        self.assertIn("Version: 2.8.3\n", spec)
+        self.assertIn("Release: 1\n", spec)
+        self.assertIn("BuildArch: x86_64\n", spec)
+        self.assertIn(
+            "Summary: SSIP-compatible speech server (speech-dispatcher protocol)\n",
+            spec,
+        )
+        self.assertIn("Conflicts: voicego-upx\n", spec)
+        self.assertNotIn("\nProvides: voicego", spec)
+        self.assertIn("Requires: glibc >= 2.34\n", spec)
+        self.assertIn("%global debug_package %{nil}", spec)
+        self.assertIn("%global __os_install_post %{nil}", spec)
+        self.assertIn("%define _rpmformat 4", spec)
+        self.assertIn("%define _binary_payload w2.xzdio", spec)
+        self.assertIn("%config(noreplace) /etc/voicego/voicego.toml", spec)
+        self.assertIn(
+            "%config(noreplace) /etc/voicego/outputs/pipewire.toml", spec
+        )
+        for d in (
+            "%dir /etc/voicego",
+            "%dir /usr/libexec/voicego",
+            "%dir /usr/share/voicego",
+            "%dir /usr/share/doc/voicego",
+        ):
+            self.assertIn(d, spec)
+        self.assertNotIn("%dir /etc\n", spec)
+        self.assertNotIn("%dir /usr/lib/systemd/user\n", spec)
+        self.assertNotRegex(spec, r"@[A-Z_]+@")
+        self.assertTrue((work / "rpmbuild" / "SOURCES" / "payload" / "usr" / "bin" / "voicegod").is_file())
+
+    def test_upx_tarball_checksum_base_and_plugin_contract(self) -> None:
+        bin_dir, work, out, capture, state = self._setup("upx")
+        top = "voicego-2.9.0-rc1-linux-amd64-upx"
+        stage = make_stage(
+            self.tmp / "tar-src" / top,
+            variant="upx",
+            version="2.9.0-rc1",
+            packed=True,
+            full=True,
+        )
+        tar = tar_from_stage(
+            stage, self.tmp / "voicego-2.9.0-rc1-linux-amd64-upx.tar.gz", top
+        )
+        base = self.tmp / "base-SHA256SUMS"
+        base.write_text(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  voicego-2.8.0-1-x86_64.rpm\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  voicego-upx-2.9.0.rc1-2.x86_64.rpm\n",
+            encoding="utf-8",
+        )
+        proc = self.run_rpm(
+            bin_dir,
+            work,
+            out,
+            tarball=tar,
+            version="voicego-v2.9.0-rc1",
+            variant="upx",
+            extra=[
+                "--require-plugin",
+                "--release",
+                "2",
+                "--checksum-base",
+                str(base),
+            ],
+            env={
+                "RPMBUILD_STATE": str(state),
+                "RPMBUILD_CAPTURE": str(capture),
+                "RPM_STATE": str(state),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pkg = out / "voicego-upx-2.9.0.rc1-2.x86_64.rpm"
+        self.assertTrue(pkg.is_file(), list(out.iterdir()))
+        spec = (capture / "voicego.spec").read_text(encoding="utf-8")
+        self.assertIn("Name: voicego-upx\n", spec)
+        self.assertIn("Version: 2.9.0.rc1\n", spec)
+        self.assertIn("Release: 2\n", spec)
+        self.assertIn(
+            "Summary: SSIP-compatible speech server (UPX-packed variant)\n", spec
+        )
+        self.assertIn("Provides: voicego = %{version}-%{release}\n", spec)
+        self.assertIn("Conflicts: voicego\n", spec)
+        self.assertIn("Obsoletes: voicego <= %{version}-%{release}\n", spec)
+        self.assertNotIn("Conflicts: voicego-upx", spec)
+        sums = parse_sums(out / "SHA256SUMS")
+        self.assertEqual(
+            [n for _, n in sums],
+            [
+                "voicego-2.8.0-1-x86_64.rpm",
+                pkg.name,
+            ],
+        )
+        self.assertEqual(sums[0][0], "a" * 64)
+        self.assertEqual(sums[1][0], _sha256(pkg))
+
+    def test_version_arch_and_validation_failures(self) -> None:
+        bin_dir, work, out, capture, state = self._setup("bad")
+        base_stage = make_stage(
+            self.tmp / "base", variant="default", version="2.8.3", full=True
+        )
+        env = {
+            "RPMBUILD_STATE": str(state),
+            "RPMBUILD_CAPTURE": str(capture),
+            "RPM_STATE": str(state),
+        }
+
+        def expect_fail(
+            *,
+            stage: Path | None = None,
+            tarball: Path | None = None,
+            version: str = "2.8.3",
+            variant: str = "default",
+            arch: str = "x86_64",
+            extra: list[str] | None = None,
+            env_extra: dict[str, str] | None = None,
+            needle: str,
+        ) -> None:
+            e = dict(env)
+            if env_extra:
+                e.update(env_extra)
+            proc = self.run_rpm(
+                bin_dir,
+                work,
+                out,
+                stage=stage,
+                tarball=tarball,
+                version=version,
+                arch=arch,
+                variant=variant,
+                extra=extra,
+                env=e,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn(needle, proc.stderr, proc.stderr)
+
+        upx_stage = make_stage(
+            self.tmp / "upxstage", variant="upx", version="2.8.3", full=True
+        )
+        expect_fail(
+            stage=upx_stage,
+            variant="default",
+            needle="build-info.txt variant=upx does not match --variant default",
+        )
+        expect_fail(
+            stage=base_stage,
+            variant="upx",
+            needle="build-info.txt variant=default does not match --variant upx",
+        )
+        legacy = make_stage(
+            self.tmp / "legacy",
+            variant="default",
+            version="2.8.3",
+            full=True,
+            legacy=True,
+        )
+        expect_fail(
+            stage=legacy,
+            variant="upx",
+            needle="build-info.txt has no variant= line but --variant upx was requested",
+        )
+        legacy_out = self.tmp / "legacy-out"
+        proc = self.run_rpm(
+            bin_dir,
+            self.tmp / "legacy-work",
+            legacy_out,
+            stage=legacy,
+            variant="default",
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("legacy payload; treating as default", proc.stderr)
+
+        upx_bad = make_stage(
+            self.tmp / "upxbad", variant="upx", version="2.8.3", full=True
+        )
+        info = upx_bad / "usr" / "share" / "voicego" / "build-info.txt"
+        info.write_text(
+            info.read_text(encoding="utf-8").replace("upx=1", "upx=0"),
+            encoding="utf-8",
+        )
+        expect_fail(
+            stage=upx_bad,
+            variant="upx",
+            needle="build-info.txt upx=0 contradicts variant=upx",
+        )
+        def_bad = make_stage(
+            self.tmp / "defbad", variant="default", version="2.8.3", full=True
+        )
+        info = def_bad / "usr" / "share" / "voicego" / "build-info.txt"
+        info.write_text(
+            info.read_text(encoding="utf-8").replace("upx=0", "upx=1"),
+            encoding="utf-8",
+        )
+        expect_fail(
+            stage=def_bad,
+            variant="default",
+            needle="build-info.txt upx=1 contradicts variant=default",
+        )
+
+        wrong_top_parent = self.tmp / "wrong-top-src"
+        wrong_top = "voicego-2.8.3-linux-amd64"
+        wrong_stage = make_stage(
+            wrong_top_parent / wrong_top,
+            variant="default",
+            version="2.8.3",
+            full=True,
+        )
+        wrong_tar = tar_from_stage(
+            wrong_stage, self.tmp / "wrong-top.tar.gz", wrong_top
+        )
+        expect_fail(
+            tarball=wrong_tar,
+            variant="upx",
+            needle="unexpected tarball top directory 'voicego-2.8.3-linux-amd64' (expected 'voicego-2.8.3-linux-amd64-upx' for variant=upx)",
+        )
+
+        expect_fail(
+            stage=base_stage,
+            version="2.8.3",
+            arch="mips",
+            needle="unsupported --arch 'mips'",
+        )
+        expect_fail(
+            stage=base_stage,
+            version="2.8.3",
+            arch="x86_64",
+            extra=["--release", "0"],
+            needle="invalid --release '0'",
+        )
+        expect_fail(
+            stage=base_stage,
+            version="bad/ver",
+            needle="version contains unsupported characters",
+        )
+        expect_fail(
+            stage=base_stage,
+            version="-bad",
+            needle="cannot map version",
+        )
+        expect_fail(
+            stage=base_stage,
+            extra=["--release"],
+            needle="--release needs a value",
+        )
+        expect_fail(
+            stage=base_stage,
+            extra=["--variant", "weird"],
+            needle="--variant must be default or upx",
+        )
+        proc = self.run_cmd([str(BUILD_RPM), "--help"], cwd=REPO_ROOT)
+        self.assertEqual(proc.returncode, 0)
+        proc = self.run_cmd(
+            [
+                str(BUILD_RPM),
+                "--stage",
+                str(base_stage),
+                "--tarball",
+                str(wrong_tar),
+                "--version",
+                "2.8.3",
+                "--out",
+                str(out),
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("mutually exclusive", proc.stderr)
+
+    def test_engine_plugin_and_rpm_assertion_failures(self) -> None:
+        bin_dir, work, out, capture, state = self._setup("neg")
+        env = {
+            "RPMBUILD_STATE": str(state),
+            "RPMBUILD_CAPTURE": str(capture),
+            "RPM_STATE": str(state),
+        }
+
+        def run_with(
+            stage: Path | None,
+            *,
+            variant: str = "default",
+            extra: list[str] | None = None,
+            env_extra: dict[str, str] | None = None,
+            version: str = "2.8.3",
+            skip_smoke: bool = True,
+        ) -> subprocess.CompletedProcess:
+            e = dict(env)
+            if env_extra:
+                e.update(env_extra)
+            return self.run_rpm(
+                bin_dir,
+                work,
+                out,
+                stage=stage,
+                version=version,
+                variant=variant,
+                extra=extra,
+                env=e,
+                skip_smoke=skip_smoke,
+            )
+
+        no_engine = make_stage(
+            self.tmp / "noengine", variant="default", version="2.8.3", full=True, omit=("engine",)
+        )
+        proc = run_with(no_engine)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("missing engine plugin(s): espeak-ng", proc.stderr)
+        proc = run_with(no_engine, extra=["--allow-missing-engines"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        no_plugin = make_stage(
+            self.tmp / "noplugin",
+            variant="default",
+            version="2.8.3",
+            full=True,
+            omit=("plugin",),
+        )
+        proc = run_with(no_plugin, extra=["--require-plugin"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("payload missing usr/bin/voicego-plugin", proc.stderr)
+        proc = run_with(no_plugin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("package will ship without the plugin developer CLI", proc.stderr)
+
+        no_cli = make_stage(
+            self.tmp / "nocli",
+            variant="default",
+            version="2.8.3",
+            full=True,
+            omit=("voicego",),
+        )
+        proc = run_with(no_cli, extra=["--require-plugin"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("payload missing usr/bin/voicego CLI", proc.stderr)
+
+        stage = make_stage(
+            self.tmp / "good", variant="default", version="2.8.3", full=True
+        )
+        no_meta = make_stage(
+            self.tmp / "nometa",
+            variant="default",
+            version="2.8.3",
+            full=True,
+            omit=("metadata",),
+        )
+        (no_meta / "usr" / "share" / "voicego" / "engines" / "espeak-ng" / "plugin.json").unlink()
+        proc = run_with(no_meta, extra=["--require-plugin"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("payload missing usr/share/voicego/engines/espeak-ng/plugin.json", proc.stderr)
+
+        proc = run_with(
+            stage,
+            env_extra={"RPMBUILD_WRONG_NAME": "voicego-wrong-2.8.3-1-x86_64.rpm"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(
+            "unexpected package filename 'voicego-wrong-2.8.3-1-x86_64.rpm'",
+            proc.stderr,
+        )
+
+        upx_stage = make_stage(
+            self.tmp / "upxstage2", variant="upx", version="2.8.3", full=True
+        )
+        for var, value, needle in (
+            ("RPM_OVERRIDE_NAME", "wrong", "package Name 'wrong' != 'voicego'"),
+            ("RPM_OVERRIDE_VERSION", "9.9.9", "package Version '9.9.9' != '2.8.3'"),
+            ("RPM_OVERRIDE_RELEASE", "9", "package Release '9' != '1'"),
+            ("RPM_OVERRIDE_ARCH", "noarch", "package Architecture 'noarch' != 'x86_64'"),
+            ("RPM_OVERRIDE_SUMMARY", "wrong", "package Summary 'wrong' != 'SSIP-compatible"),
+        ):
+            with self.subTest(var=var):
+                proc = run_with(
+                    stage,
+                    variant="default",
+                    env_extra={var: value},
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(needle, proc.stderr, proc.stderr)
+
+        proc = run_with(
+            stage,
+            variant="default",
+            env_extra={"RPM_OVERRIDE_CONFLICTS": "wrong"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("voicego package must Conflicts: voicego-upx", proc.stderr)
+
+        proc = run_with(
+            upx_stage,
+            variant="upx",
+            env_extra={"RPM_OVERRIDE_PROVIDES": "wrong"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("voicego-upx package must Provides: voicego", proc.stderr)
+        proc = run_with(
+            upx_stage,
+            variant="upx",
+            env_extra={"RPM_OVERRIDE_CONFLICTS": "wrong"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("voicego-upx package must Conflicts: voicego", proc.stderr)
+        proc = run_with(
+            upx_stage,
+            variant="upx",
+            env_extra={"RPM_OVERRIDE_OBSOLETES": "wrong"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("voicego-upx package must Obsoletes: voicego", proc.stderr)
+
+        proc = run_with(
+            stage,
+            env_extra={"RPM_OMIT_PATH": "usr/share/doc/voicego/LICENSE"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(
+            "package file list missing /usr/share/doc/voicego/LICENSE", proc.stderr
+        )
+        proc = run_with(
+            stage,
+            env_extra={"RPM_OMIT_CONFIG": "etc/voicego/voicego.toml"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(
+            "package config file list does not match etc/voicego payload",
+            proc.stderr,
+        )
+
+        if os.geteuid() != 0:
+            proc = self.run_rpm(
+                bin_dir,
+                work,
+                out,
+                stage=stage,
+                skip_smoke=False,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("smoke test requires root", proc.stderr)
+
+
+# ---------------------------------------------------------------------------
 # 6. build_release.sh validation and Makefile variant derivation
 # ---------------------------------------------------------------------------
 
@@ -2752,8 +3576,12 @@ class DocsSpotCheckTests(BaseTest):
             "voicego-upx_<version>_<arch>.deb",
             "voicego-<version>-linux-<arch>-upx.tar.gz",
             "voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst",
+            "voicego-upx-<version>-1.<rpmarch>.rpm",
         ):
             self.assertIn(token, install)
+        self.assertIn("latest/download/install.sh | sh", install)
+        self.assertIn("latest/download/install.sh | sh", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("voicego-<version>-1.<rpmarch>.rpm", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertIn("--variant default|upx", packaging)
         self.assertIn("RELEASE_CHECK_SOURCE", scripts)
         self.assertIn("UPX_CHECK", scripts)

@@ -366,6 +366,9 @@ type Snapshot struct {
 	// SinkUnderruns counts cumulative device underruns/xruns reported by the
 	// active sink's optional Diagnostics interface.
 	SinkUnderruns uint64
+	// SinkUnderrunCounts breaks SinkUnderruns down by output module and backend
+	// kind. It is bounded by configured output endpoints and loaded backend kinds.
+	SinkUnderrunCounts []SinkUnderrunCount
 	// SinkResidualCancels counts arbiter-issued residual Cancel calls on
 	// preemption or a missing worker terminal op.
 	SinkResidualCancels uint64
@@ -453,6 +456,13 @@ type SinkDeviceLossCount struct {
 	Count  uint64
 }
 
+// SinkUnderrunCount is one per-module/backend-kind underrun counter series.
+type SinkUnderrunCount struct {
+	Module string
+	Kind   string
+	Count  uint64
+}
+
 // SinkFallbackCount is one from->to auto sink fallback counter series.
 type SinkFallbackCount struct {
 	From  string
@@ -497,6 +507,9 @@ type Registry struct {
 
 	sinkDeviceLossMu sync.Mutex
 	sinkDeviceLoss   map[moduleKindKey]uint64
+
+	sinkUnderrunMu   sync.Mutex
+	sinkUnderrunKeys map[moduleKindKey]uint64
 
 	sinkFallbackMu sync.Mutex
 	sinkFallbacks  map[sinkFallbackKey]uint64
@@ -898,12 +911,37 @@ func (r *Registry) SinkPrewarmFail() {
 	r.sinkPrewarmsFail.Inc()
 }
 
-// SinkUnderrunsAdd adds delta to the cumulative device xrun/underrun counter.
+// SinkUnderrunsAdd adds delta to the cumulative device xrun/underrun counter
+// without a module/kind breakdown (aggregate-only callers and tests).
 func (r *Registry) SinkUnderrunsAdd(delta uint64) {
 	if r == nil || delta == 0 {
 		return
 	}
 	r.sinkUnderruns.Add(delta)
+}
+
+// SinkUnderrunsAddFor adds delta to the cumulative device xrun/underrun
+// counter and its bounded per-module/backend-kind series. module is the
+// configured output endpoint ID and kind is the backend kind; an empty module
+// updates only the aggregate (no invented labels), and an empty kind falls back
+// to module, matching outputBackendKind.
+func (r *Registry) SinkUnderrunsAddFor(module, kind string, delta uint64) {
+	if r == nil || delta == 0 {
+		return
+	}
+	r.sinkUnderruns.Add(delta)
+	if module == "" {
+		return
+	}
+	if kind == "" {
+		kind = module
+	}
+	r.sinkUnderrunMu.Lock()
+	defer r.sinkUnderrunMu.Unlock()
+	if r.sinkUnderrunKeys == nil {
+		r.sinkUnderrunKeys = make(map[moduleKindKey]uint64)
+	}
+	r.sinkUnderrunKeys[moduleKindKey{module: module, kind: kind}] += delta
 }
 
 // SinkResidualCancel records one arbiter-issued residual sink Cancel.
@@ -1189,6 +1227,24 @@ func (r *Registry) Snapshot() Snapshot {
 		})
 	}
 	r.sinkDeviceLossMu.Unlock()
+
+	r.sinkUnderrunMu.Lock()
+	urKeys := make([]moduleKindKey, 0, len(r.sinkUnderrunKeys))
+	for k := range r.sinkUnderrunKeys {
+		urKeys = append(urKeys, k)
+	}
+	sort.Slice(urKeys, func(i, j int) bool {
+		if urKeys[i].module != urKeys[j].module {
+			return urKeys[i].module < urKeys[j].module
+		}
+		return urKeys[i].kind < urKeys[j].kind
+	})
+	for _, k := range urKeys {
+		s.SinkUnderrunCounts = append(s.SinkUnderrunCounts, SinkUnderrunCount{
+			Module: k.module, Kind: k.kind, Count: r.sinkUnderrunKeys[k],
+		})
+	}
+	r.sinkUnderrunMu.Unlock()
 
 	r.sinkFallbackMu.Lock()
 	fbKeys := make([]sinkFallbackKey, 0, len(r.sinkFallbacks))

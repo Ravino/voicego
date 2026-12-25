@@ -47,7 +47,7 @@
 #                        skipped due to missing host prerequisites/not built
 #   LDD                  ldd command (default: ldd; overridable for self-tests)
 #   VERIFY_TMP_DIR       scratch parent for UPX decompression (default:
-#                        <repo>/build/verify-ldd-tmp)
+#                        ${TMPDIR:-${TEST_TMP_ROOT:-<repo>/tmp}}/verify-ldd-tmp)
 #
 # Exit codes:
 #   0  every binary built and all linkage assertions passed
@@ -90,7 +90,8 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"
-TMP_ROOT="${VERIFY_TMP_DIR:-${REPO}/build/verify-ldd-tmp}"
+VERIFY_TMP_BASE="${TMPDIR:-${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-${REPO}/tmp}}}"
+TMP_ROOT="${VERIFY_TMP_DIR:-${VERIFY_TMP_BASE}/verify-ldd-tmp}"
 declare -a tmp_dirs=()
 cleanup_tmp() {
     local d

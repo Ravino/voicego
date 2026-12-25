@@ -526,7 +526,7 @@ for e in ${engines_skipped[@]+"${engines_skipped[@]}"}; do
 done
 set +e
 VERIFY_STAGE_ROOT="${STAGE_DIR}" VERIFY_SKIPPED_FILE="${skip_manifest}" \
-    VERIFY_TMP_DIR="${REPO}/build/verify-ldd-tmp" \
+    VERIFY_TMP_DIR="${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-${REPO}/tmp}}/verify-ldd-tmp" \
     "${HERE}/verify_ldd.sh"
 vrc=$?
 set -e

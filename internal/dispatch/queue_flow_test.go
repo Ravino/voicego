@@ -99,7 +99,7 @@ func TestQueueBoundProperty(t *testing.T) {
 			<-start
 			for i := 0; i < 20; i++ {
 				id := types.MessageID(g*100 + i + 1)
-				err := enqReq(d, 1, id, types.PriorityText, events)
+				err := enqReq(d, 1, id, types.PriorityMessage, events)
 				switch {
 				case err == nil:
 					accepted.Add(1)
@@ -167,16 +167,17 @@ func TestQueuePriorityLanesAndFIFO(t *testing.T) {
 	}
 	waitFor(t, time.Second, func() bool { return client.SynthCount() >= 1 })
 	// Enqueue high-to-low so each new request preempts nothing that is pending.
+	// One MESSAGE and one TEXT keep equal-priority grouping and NOTIFICATION
+	// immediate-cancel out of the lane-ordering assertion.
 	pending := []struct {
 		id  types.MessageID
 		pri types.Priority
 	}{
 		{2, types.PriorityImportant},
 		{3, types.PriorityMessage},
-		{4, types.PriorityText},
+		{4, types.PriorityMessage},
 		{5, types.PriorityText},
-		{6, types.PriorityNotification},
-		{7, types.PriorityProgress},
+		{6, types.PriorityProgress},
 	}
 	for _, p := range pending {
 		if err := enqReq(d, 1, p.id, p.pri, events); err != nil {
@@ -187,7 +188,7 @@ func TestQueuePriorityLanesAndFIFO(t *testing.T) {
 		t.Fatalf("unexpected preemption cancels=%d", got)
 	}
 
-	for _, id := range []types.MessageID{1, 2, 3, 4, 5, 6, 7} {
+	for _, id := range []types.MessageID{1, 2, 3, 4, 5, 6} {
 		releaseGate(t, gate)
 		events.wait(t, "begin", id, 2*time.Second)
 		events.wait(t, "end", id, 2*time.Second)
@@ -204,21 +205,23 @@ func TestQueueAgingWithInjectableClock(t *testing.T) {
 	d.agingStep = 50 * time.Millisecond
 	events := newTestEventLog()
 
-	if err := enqReq(d, 1, 1, types.PriorityText, events); err != nil {
+	if err := enqReq(d, 1, 1, types.PriorityImportant, events); err != nil {
 		t.Fatalf("Enqueue 1: %v", err)
 	}
 	waitFor(t, time.Second, func() bool { return client.SynthCount() >= 1 })
-	if err := enqReq(d, 1, 2, types.PriorityProgress, events); err != nil {
-		t.Fatalf("Enqueue progress: %v", err)
+	if err := enqReq(d, 1, 2, types.PriorityText, events); err != nil {
+		t.Fatalf("Enqueue text: %v", err)
 	}
 	clk.Advance(10 * time.Millisecond)
-	// NOTIFICATION does not preempt pending PROGRESS, so both can coexist.
-	if err := enqReq(d, 1, 3, types.PriorityNotification, events); err != nil {
-		t.Fatalf("Enqueue notification: %v", err)
+	// MESSAGE does not preempt pending TEXT in voicego's strict-higher table,
+	// and the equal-priority grouping rule applies only to TEXT/NOTIFICATION,
+	// so both queue behind the active IMPORTANT.
+	if err := enqReq(d, 1, 3, types.PriorityMessage, events); err != nil {
+		t.Fatalf("Enqueue message: %v", err)
 	}
-	// +250ms: progress residence 260ms -> lane 4 - 5 -> 0; notification
-	// residence 250ms -> lane 3 - 5 -> 0. Oldest sequence (progress) wins the
-	// tie; without aging NOTIFICATION would be selected first.
+	// +250ms: text residence 260ms -> lane 2 - 5 -> 0; message residence
+	// 250ms -> lane 1 - 5 -> 0. Oldest sequence (text) wins the tie;
+	// without aging MESSAGE would be selected first.
 	clk.Advance(250 * time.Millisecond)
 
 	releaseGate(t, gate)

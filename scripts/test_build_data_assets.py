@@ -24,6 +24,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import build_espeak_data_asset as espeak_build  # noqa: E402
 import build_rhvoice_data_assets as rhvoice_build  # noqa: E402
 import data_asset_common as common  # noqa: E402

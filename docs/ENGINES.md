@@ -324,8 +324,9 @@ place your own VITS bundles (`.onnx` plus
 
 ## 4. `piper-streaming` — optional out-of-core streaming Piper VITS
 
-- **Plugin id / version:** `piper-streaming` 1.0.0, schema-2 manifest,
-  `min_voicego: 2.8.0` (no core release; engine protocol minor 3).
+- **Plugin id / version:** `piper-streaming` 1.0.1 in-tree (the published
+  catalog still carries 1.0.0 until the next catalog publish), schema-2
+  manifest, `min_voicego: 2.8.0` (no core release; engine protocol minor 3).
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper-streaming/<version>/voicego-engine-piper-streaming`
   with flat activation symlink `.../plugins/voicego-engine-piper-streaming`
   (managed catalog install; not in core release packages).
@@ -341,8 +342,17 @@ place your own VITS bundles (`.onnx` plus
   `cmd/voicego-engine-piper-streaming/piper-streaming.example.toml`
   (`models_path = ""` probes `~/.local/share/voicego/models-streaming`,
   `/usr/share/voicego/models-streaming` and
-  `/usr/local/share/voicego/models-streaming`; `load = "lazy"` by default,
-  `num_threads = 4`, optional `preload_voices`).
+  `/usr/local/share/voicego/models-streaming`; `load = "eager"` by default in
+  both the plugin config and the host manifest `engine_defaults.load`, with
+  `load = "lazy"` still supported as opt-in; `num_threads = 4`, optional
+  `preload_voices`).
+
+Under the eager default, init warms the configured default voice (or the
+first catalogue voice), or the voices listed in `preload_voices` instead, and
+the supervisor warms the engine at boot; the trade-off is roughly 0.8 s of added boot time
+and ~90 MiB resident for the warm default voice versus a cold first SPEAK
+under `load = "lazy"`. A lazy default engine still gets startup sink prewarm
+at the static mono `S16LE` format without spawning the engine.
 
 ### How it streams
 
@@ -350,10 +360,13 @@ A streaming model is pre-split at the VITS latent `z` into `encoder.onnx`
 (phoneme ids to latent frames plus duration) and `decoder.onnx` (latent frames
 to PCM), with `tokens.txt`, `<voice>.onnx.json`, `espeak-ng-data/` and
 `split.json`. The engine encodes first and uses the predicted audio duration
-to choose a path: at most 2.5 s decodes the whole utterance in one decoder
-call, preserving short-utterance latency; longer utterances decode in
-overlapping windows with 12 frames of context on each side (`first = 32`,
-`min = 24`, `max = 256`, `share = 0.5`), emitting PCM as each window finishes.
+to choose a path: at most 1.0 s of predicted audio decodes the whole utterance
+in one decoder call; longer utterances decode in overlapping windows with 12
+frames of context on each side (`first = 32`, `min = 24`, `max = 256`,
+`share = 0.5`), emitting PCM as each window finishes. The 1.0 s threshold is
+an internal default clamped to [0.8, 1.5] s, derived from an analytical
+latency cost model over 0.5–2.5 s utterances at 16 and 22.05 kHz (minimises
+worst-case first-PCM; previously 2.5 s).
 Deterministic decode matches the single-graph output within the qualification
 tolerance, but default stochastic sampling means runs are not bit-identical.
 
@@ -444,10 +457,12 @@ the chosen arch.
 
 - Only the five listed voices are qualified and published; other Piper models
   are not split, qualified or accepted by `piper-streaming`.
-- The amd64 engine bundle is built in catalog CI. The native arm64 container
-  build is not yet verified locally and will be built in CI on
-  `ubuntu-24.04-arm`; the arm64 ORT 1.24.4 archive pin is canonical, while
-  arm64 timing measurement is still pending.
+- Engine bundles are built in catalog CI: the amd64 bundle is built there
+  (double build deterministic), and the native arm64 container build runs on
+  `ubuntu-24.04-arm` and is published (`piper-streaming-1.0.0-linux-arm64.tar.gz`
+  in the signed schema-2 catalog). Both ORT 1.24.4 archive pins are canonical;
+  the arm64 container build is unverified locally, and arm64 timing
+  measurement is still pending (r5 evidence is x86_64 only).
 - The split/qualification tooling (`scripts/piper_streaming_models.py`) needs
   Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is catalog-build
   tooling and is never invoked by the engine at runtime.
@@ -648,7 +663,7 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 | `espeak-ng` | Latency (Orca default) | ~1.6 ms | none | 22050 Hz | yes | yes |
 | `rhvoice` (optional out-of-core) | Russian-native + variety | ~5 ms | ~192 ms | 24000 Hz | yes | yes |
 | `piper` (optional out-of-core) | Quality (§13 carve-out) | ~68 ms | ~1.1 s | per-voice (16k/22k) | NO | NO (no-op + 1×WARN) |
-| `piper-streaming` (optional out-of-core) | Quality, streaming pre-split VITS | long p50 ~101–117 ms; short p50 ~21–25 ms | not measured (`load = "lazy"` default) | per-voice (16k/22k) | NO | pitch NO (no-op + 1×WARN); volume via PCM gain |
+| `piper-streaming` (optional out-of-core) | Quality, streaming pre-split VITS | long p50 ~101–117 ms; short p50 ~21–25 ms | not measured (now `load = "eager"` default, warmed at boot) | per-voice (16k/22k) | NO | pitch NO (no-op + 1×WARN); volume via PCM gain |
 | `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional out-of-core) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 
@@ -674,9 +689,13 @@ Consequences:
 
 - Eager rhvoice/piper/other engines are warm before the first user SPEAK.
 - `load = "lazy"` engines are not warmed at boot and respawned engines are
-  not re-warmed; their first SPEAK still pays the cold load. `piper-streaming`
-  defaults to `load = "lazy"` (set `load = "eager"` and optionally
-  `preload_voices` to warm it at boot).
+  not re-warmed; their first SPEAK still pays the cold load. A lazy default
+  engine still gets startup sink prewarm at the static mono `S16LE` format,
+  without spawning the engine.
+- `piper-streaming` now defaults to `load = "eager"` (plugin config and host
+  manifest), warming the default/first voice (or `preload_voices` if set)
+  at boot for ~0.8 s added boot and ~90 MiB per warm default voice; set
+  `load = "lazy"` to opt out and keep the warm cost on the first SPEAK.
 - Third-party plugins must tolerate the warmup request (empty voice, short
   synthetic text) without harmful side effects — see `PLUGIN_CONTRACT.md`
   §2.3.

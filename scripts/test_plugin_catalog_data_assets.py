@@ -2,6 +2,7 @@
 """Tests for schema-2 catalog data assets (RHVoice, classic eSpeak) and staging."""
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import copy
@@ -9,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,10 +25,25 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 import build_espeak_plugin_bundle as wrapper  # noqa: E402
 import build_plugin_catalog as builder  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
+
+_STAGED_TMP_ROOT: Path | None = None
+
+
+def _staged_dir() -> Path:
+    """Fresh temporary dir under the project temp root, cleaned at exit."""
+    global _STAGED_TMP_ROOT
+    if _STAGED_TMP_ROOT is None:
+        _STAGED_TMP_ROOT = Path(tempfile.mkdtemp(prefix="voicego-data-staged-"))
+        atexit.register(shutil.rmtree, _STAGED_TMP_ROOT, True)
+    return Path(tempfile.mkdtemp(prefix="voicego-data-test-", dir=_STAGED_TMP_ROOT))
 
 
 def _files(engine: str) -> dict[str, dict[str, object]]:
@@ -73,7 +90,7 @@ def _result(
 ) -> dict[str, object]:
     if bundle_path is None:
         bundle_bytes = f"bundle:{engine}:{version}:{arch}".encode("ascii")
-        staged = Path(tempfile.mkdtemp(prefix="voicego-data-test-")) / f"{engine}-{version}-linux-{arch}.tar.gz"
+        staged = _staged_dir() / f"{engine}-{version}-linux-{arch}.tar.gz"
         staged.write_bytes(bundle_bytes)
         bundle_path = staged
     digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()

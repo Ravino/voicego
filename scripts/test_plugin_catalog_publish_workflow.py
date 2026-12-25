@@ -24,6 +24,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 
 # Snapshot of the live plugin-catalog release legacy schema-1 assets.
 LIVE_FROZEN_LEGACY = {
@@ -245,6 +251,7 @@ def build_fixture(workspace: Path) -> dict:
         "plugin_catalog_legacy_release.py",
         "plugin_catalog_common.py",
         "plugin_catalog_metadata.py",
+        "vg_tmp.py",
     ):
         shutil.copy2(SCRIPTS_DIR / name, scripts / name)
 
@@ -1805,13 +1812,10 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
 
 
 def main() -> int:
-    env_tmp_root = os.environ.get("VOICEGO_TEST_TMP_ROOT") or None
-    if env_tmp_root:
-        Path(env_tmp_root).mkdir(parents=True, exist_ok=True)
     tmp_root = Path(
         tempfile.mkdtemp(
             prefix="voicego-catalog-workflow-sim-",
-            dir=env_tmp_root,
+            dir=str(vg_tmp.tmp_root()),
         )
     )
     try:

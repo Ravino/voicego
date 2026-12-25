@@ -855,3 +855,192 @@ func TestPrewarmSinkForEngineAutoNoFallbackOnStuckSink(t *testing.T) {
 
 // Ensure pcm format used in prewarm tests matches the chunk format.
 var _ = apitypes.FormatS16LE
+
+func TestReprobeAutoSinksIgnoresStickyAndMovesSelection(t *testing.T) {
+	pwAvail := atomic.Bool{}
+	pwProbes := atomic.Int32{}
+	alsaProbes := atomic.Int32{}
+	sinks := map[string]*routeSink{
+		"pipewire": {
+			name: "pipewire", streamC: true,
+			probeFn: func(context.Context) error {
+				pwProbes.Add(1)
+				if pwAvail.Load() {
+					return nil
+				}
+				return apisink.ErrUnavailable
+			},
+		},
+		"alsa": {
+			name: "alsa", streamC: true,
+			probeFn: func(context.Context) error {
+				alsaProbes.Add(1)
+				return nil
+			},
+		},
+		"null": {name: "null", streamC: true},
+	}
+	f := newRouteFixture(t, Defaults{Engine: "eng", OutputModule: AutoOutputModule}, sinks, nil)
+	f.d.ProbeAutoSinks(t.Context())
+	got, err := f.d.OutputCandidates("eng", "")
+	if err != nil || len(got) == 0 || got[0] != "alsa" {
+		t.Fatalf("boot candidates = %v, %v; want alsa first", got, err)
+	}
+	if pwProbes.Load() != 1 || alsaProbes.Load() != 1 {
+		t.Fatalf("boot probes pw=%d alsa=%d, want 1/1", pwProbes.Load(), alsaProbes.Load())
+	}
+
+	// pipewire recovers: a re-probe must start from autoCandidates, not from
+	// the sticky alsa choice, or it would stop at alsa again.
+	pwAvail.Store(true)
+	f.d.ReprobeAutoSinks(t.Context())
+	got, err = f.d.OutputCandidates("eng", "")
+	if err != nil || len(got) == 0 || got[0] != "pipewire" {
+		t.Fatalf("candidates after reprobe = %v, %v; want pipewire first", got, err)
+	}
+	if pwProbes.Load() != 2 {
+		t.Errorf("pipewire probes after reprobe = %d, want 2", pwProbes.Load())
+	}
+	if alsaProbes.Load() != 1 {
+		t.Errorf("alsa probes after reprobe = %d, want 1 (not needed once pipewire is available)", alsaProbes.Load())
+	}
+
+	// pipewire goes away again: the next re-probe moves sticky back to alsa.
+	pwAvail.Store(false)
+	f.d.ReprobeAutoSinks(t.Context())
+	got, err = f.d.OutputCandidates("eng", "")
+	if err != nil || len(got) == 0 || got[0] != "alsa" {
+		t.Fatalf("candidates after second reprobe = %v, %v; want alsa first", got, err)
+	}
+	if pwProbes.Load() != 3 || alsaProbes.Load() != 2 {
+		t.Errorf("probes after second reprobe pw=%d alsa=%d, want 3/2", pwProbes.Load(), alsaProbes.Load())
+	}
+}
+
+func TestReprobeAutoSinksPrunesStaleStickyWhenNoAutoSource(t *testing.T) {
+	pwAvail := atomic.Bool{}
+	sinks := map[string]*routeSink{
+		"pipewire": {
+			name: "pipewire", streamC: true,
+			probeFn: func(context.Context) error {
+				if pwAvail.Load() {
+					return nil
+				}
+				return apisink.ErrUnavailable
+			},
+		},
+		"alsa": {name: "alsa", streamC: true},
+		"null": {name: "null", streamC: true},
+	}
+	f := newRouteFixture(t, Defaults{Engine: "eng", OutputModule: AutoOutputModule}, sinks, nil)
+	f.d.ProbeAutoSinks(t.Context())
+	if got, _ := f.d.OutputCandidates("eng", ""); len(got) == 0 || got[0] != "alsa" {
+		t.Fatalf("initial candidates = %v, want alsa first", got)
+	}
+
+	// A reload that removes all auto sources must drop the old sticky entry.
+	if err := f.d.UpdateDefaults(Defaults{Engine: "eng", OutputModule: "null"}); err != nil {
+		t.Fatalf("UpdateDefaults(null): %v", err)
+	}
+	f.d.ReprobeAutoSinks(t.Context())
+	pwAvail.Store(true)
+	if err := f.d.UpdateDefaults(Defaults{Engine: "eng", OutputModule: AutoOutputModule}); err != nil {
+		t.Fatalf("UpdateDefaults(auto): %v", err)
+	}
+	if got, err := f.d.OutputCandidates("eng", ""); err != nil || len(got) == 0 || got[0] != "pipewire" {
+		t.Fatalf("candidates with cleared sticky = %v, %v; want pipewire first", got, err)
+	}
+}
+
+func TestReprobeAutoSinksLeavesActiveLeaseAndNextRequestReselects(t *testing.T) {
+	pwAvail := atomic.Bool{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	sinks := map[string]*routeSink{
+		"pipewire": {
+			name: "pipewire", streamC: true,
+			probeFn: func(context.Context) error {
+				if pwAvail.Load() {
+					return nil
+				}
+				return apisink.ErrUnavailable
+			},
+		},
+		"alsa": {
+			name: "alsa", streamC: true,
+			writeFn: func(ctx context.Context, _ apisink.AudioChunk) error {
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		},
+		"null": {name: "null", streamC: true},
+	}
+	f := newRouteFixture(t, Defaults{Engine: "eng", OutputModule: AutoOutputModule}, sinks, nil)
+	f.d.ProbeAutoSinks(t.Context())
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	events := dispatchtest.NewRecordingEvents(16)
+	enqErr := make(chan error, 1)
+	go func() {
+		enqErr <- f.d.Enqueue(context.Background(), Request{
+			ClientID: 1, Priority: types.PriorityText, Engine: "eng", Voice: "v",
+			Text: "in flight", Events: events, MessageID: 1,
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("active request never started writing to alsa")
+	}
+
+	// pipewire becomes available while an alsa lease is active.
+	pwAvail.Store(true)
+	f.d.ReprobeAutoSinks(t.Context())
+	if got, err := f.d.OutputCandidates("eng", ""); err != nil || len(got) == 0 || got[0] != "pipewire" {
+		t.Fatalf("candidates during active lease = %v, %v; want pipewire first", got, err)
+	}
+	if sinks["pipewire"].opensCount() != 0 {
+		t.Errorf("pipewire opens during active alsa lease = %d, want 0 (no mid-utterance switch)", sinks["pipewire"].opensCount())
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	if err := <-enqErr; err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	deadline := time.After(5 * time.Second)
+waitEnd:
+	for {
+		select {
+		case ev := <-events.Ch:
+			if ev.Kind == "end" {
+				break waitEnd
+			}
+			if ev.Kind == "error" || ev.Kind == "cancel" {
+				t.Fatalf("in-flight request terminal event = %+v, want end", ev)
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for in-flight request end")
+		}
+	}
+	if sinks["alsa"].writesCount() == 0 {
+		t.Error("alsa received no audio for the in-flight request")
+	}
+	if sinks["pipewire"].opensCount() != 0 {
+		t.Errorf("pipewire opens after in-flight completion = %d, want 0 (lease stayed on alsa)", sinks["pipewire"].opensCount())
+	}
+
+	// The next request resolves the reselected sticky pipewire candidate.
+	ev := enqueueTerminal(t, f.d, Request{ClientID: 2, Engine: "eng", Voice: "v", Text: "next", MessageID: 2})
+	if ev.Kind != "end" {
+		t.Fatalf("next request event = %+v, want end", ev)
+	}
+	if sinks["pipewire"].opensCount() != 1 {
+		t.Errorf("pipewire opens for next request = %d, want 1", sinks["pipewire"].opensCount())
+	}
+}

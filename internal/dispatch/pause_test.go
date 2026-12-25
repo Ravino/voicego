@@ -213,7 +213,7 @@ func TestPausedClientQueuedMessagesWaitSilently(t *testing.T) {
 
 	d.PauseClient(1)
 	for _, id := range []types.MessageID{1, 2} {
-		if err := enqueuePause(t, d, Request{ClientID: 1, MessageID: id, Events: rec}); err != nil {
+		if err := enqueuePause(t, d, Request{ClientID: 1, Priority: types.PriorityMessage, MessageID: id, Events: rec}); err != nil {
 			t.Fatalf("Enqueue %d: %v", id, err)
 		}
 	}

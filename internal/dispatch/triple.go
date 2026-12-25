@@ -117,12 +117,36 @@ func (w *tripleWorker) signalWake() {
 	}
 }
 
-// shouldPreempt is the dispatcher's strict-higher preemption predicate.
-// Equal-priority rows in types.Preempts (TEXT/TEXT, NOTIFICATION/NOTIFICATION)
-// are deliberately not applied until BLOCK group IDs exist: without grouping
-// they would cancel a client's pipelined SPEAKs.
+// shouldPreempt is the dispatcher's strict-higher preemption predicate
+// (ADR-0002 §2.2 as amended by §7). Equal-priority TEXT/NOTIFICATION
+// grouping is handled separately in evicts.
 func shouldPreempt(pushed, current types.Priority) bool {
 	return pushed < current && types.Preempts(pushed, current)
+}
+
+// equalPriorityGrouping reports whether p participates in the ADR-0002 §7.2
+// equal-priority grouping rules (TEXT and NOTIFICATION only).
+func equalPriorityGrouping(p types.Priority) bool {
+	return p == types.PriorityText || p == types.PriorityNotification
+}
+
+// evicts reports whether admitting req evicts an existing same-triple request
+// (pending or active) under either the unchanged strict-higher rule or the
+// ADR-0002 §7.2 equal-priority TEXT/NOTIFICATION grouping rule:
+//   - standalone (GroupID == 0) replaces every same-priority request;
+//   - a block member keeps same-GroupID requests and evicts different-GroupID
+//     requests (including standalone 0).
+func evicts(req, existing Request) bool {
+	if shouldPreempt(req.Priority, existing.Priority) {
+		return true
+	}
+	if req.Priority != existing.Priority || !equalPriorityGrouping(req.Priority) {
+		return false
+	}
+	if req.GroupID == 0 {
+		return true
+	}
+	return existing.GroupID != req.GroupID
 }
 
 func laneIndex(p types.Priority) int {
@@ -136,14 +160,55 @@ func laneIndex(p types.Priority) int {
 // admitLocked inserts req if capacity (after any preemptible pending work is
 // removed) allows, invokes the admission callback while the state lock is still
 // held, and wakes the worker only after the callback has queued the 225 reply.
-// Called with stateMu held.
+// It returns the requests whose terminal 703 must be emitted after unlock;
+// those are queued victims, plus the incoming notification when the
+// immediate-cancel rule applies. Called with stateMu held.
 func (w *tripleWorker) admitLocked(req Request, now time.Time, onAdmitted func()) ([]Request, error) {
-	// Compute the preemptible set first so a full queue can accept a
-	// strictly-higher-priority request without dropping anything on failure.
+	// ADR-0002 §7.3: an incoming NOTIFICATION while a non-NOTIFICATION is
+	// active is admitted (225 first), never queued, and immediately canceled;
+	// every queued pending NOTIFICATION (any GroupID) is canceled as well.
+	// This path needs no queue capacity and leaves the active request alone.
+	if req.Priority == types.PriorityNotification && w.active != nil && !w.retired &&
+		w.active.req.Priority != types.PriorityNotification {
+		var removed []Request
+		for i := range w.lanes {
+			lane := w.lanes[i]
+			out := lane[:0]
+			for _, p := range lane {
+				if p.req.Priority == types.PriorityNotification {
+					removed = append(removed, p.req)
+					continue
+				}
+				out = append(out, p)
+			}
+			for j := len(out); j < len(lane); j++ {
+				lane[j] = pendingRequest{}
+			}
+			w.lanes[i] = out
+		}
+		if len(removed) > 0 {
+			w.pending -= len(removed)
+			w.d.metrics.QueueDepthAdd(-int64(len(removed)))
+			w.d.metrics.PreemptionQueued(uint64(len(removed)))
+		}
+		if onAdmitted != nil {
+			func() {
+				defer recoverEventSink(w.log, "admission_callback")
+				onAdmitted()
+			}()
+		}
+		victims := make([]Request, 0, len(removed)+1)
+		victims = append(victims, removed...)
+		victims = append(victims, req)
+		return victims, nil
+	}
+
+	// Compute the preemptible set first so a full queue can accept a request
+	// with preemptible victims without dropping anything on failure.
 	var preempted []Request
 	for i := range w.lanes {
 		for _, p := range w.lanes[i] {
-			if shouldPreempt(req.Priority, p.req.Priority) {
+			if evicts(req, p.req) {
 				preempted = append(preempted, p.req)
 			}
 		}
@@ -156,7 +221,7 @@ func (w *tripleWorker) admitLocked(req Request, now time.Time, onAdmitted func()
 			lane := w.lanes[i]
 			out := lane[:0]
 			for _, p := range lane {
-				if shouldPreempt(req.Priority, p.req.Priority) {
+				if evicts(req, p.req) {
 					continue
 				}
 				out = append(out, p)
@@ -179,7 +244,7 @@ func (w *tripleWorker) admitLocked(req Request, now time.Time, onAdmitted func()
 	w.nextSeq++
 	w.pending++
 	w.d.metrics.QueueDepthAdd(int64(1 - len(preempted)))
-	if w.active != nil && !w.retired && shouldPreempt(req.Priority, w.active.req.Priority) && w.active.cancel != nil {
+	if w.active != nil && !w.retired && evicts(req, w.active.req) && w.active.cancel != nil {
 		w.active.cancel()
 		w.d.metrics.PreemptionActive()
 	}

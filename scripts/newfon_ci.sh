@@ -24,7 +24,8 @@
 #      on the system locale; broken localedef output still fails;
 #   3. build.py unit tests (python3 -m unittest discover -s cmd/voicego-engine-newfon
 #      -p build_test.py; a path to unittest would treat the hyphenated directory
-#      name as a module and fail);
+#      name as a module and fail) and the newfon data asset builder tests
+#      (cmd/voicego-engine-newfon/newfon_data_asset_test.py);
 #   4. installer contract tests (cmd/voicego-engine-newfon/install_contract_test.sh);
 #   5. catalog bundle build via build.py --out NEWFON_OUT --race (binary-only
 #      default, auto-clones pinned upstream sources unless NEWFON_SRC is given),
@@ -128,6 +129,7 @@ for required in \
     cmd/voicego-engine-newfon/install-linux.sh \
     cmd/voicego-engine-newfon/build.py \
     cmd/voicego-engine-newfon/build_test.py \
+    cmd/voicego-engine-newfon/newfon_data_asset_test.py \
     cmd/voicego-engine-newfon/locale_probe.py \
     cmd/voicego-engine-newfon/rulex_ctest.sh \
     cmd/voicego-engine-newfon/install_contract_test.sh; do
@@ -804,6 +806,8 @@ run_step shellcheck shellcheck_step
 run_step locale-preflight locale_preflight
 run_step build-unittest "${PYTHON_BIN}" -m unittest discover -v \
     -s cmd/voicego-engine-newfon -p build_test.py
+run_step data-asset-unittest "${PYTHON_BIN}" -B \
+    cmd/voicego-engine-newfon/newfon_data_asset_test.py
 run_step install-contract bash cmd/voicego-engine-newfon/install_contract_test.sh
 
 DATA_BUNDLE_DIR="${WORK_DIR}/newfon-data-bundle"

@@ -1,9 +1,19 @@
 # voicego test-harness scripts
 
-These scripts are part of the test harness for voicegod under
-`/tmp/user/1000/voicego-test/`. They do **not** ship to production. Their
-job is to prevent silent stale-binary regressions during T1/T2/T3-style
-acceptance runs.
+These scripts are part of the test harness for voicegod. All scratch, test
+daemon and temporary files default under the repo-local temp root
+`<repo>/tmp/` (git-ignored via `/tmp/` in `.gitignore`); root `/tmp` and
+`$XDG_RUNTIME_DIR` are not used as fallbacks. They do **not** ship to
+production. Their job is to prevent silent stale-binary regressions during
+T1/T2/T3-style acceptance runs.
+
+`TEST_TMP_ROOT` is the single documented override for the project temp root
+(for example `TEST_TMP_ROOT=/var/tmp/vg make test` on a host whose checkout is
+group/world-writable or whose work-tree path is too long for AF_UNIX sockets);
+`VOICEGO_TEST_TMP_ROOT` is accepted as the internal alias used by the Makefile
+and CI. `make` exports both, plus a project-local `TMPDIR`
+(`${TEST_TMP_ROOT}/.go`, a dot-directory so Go's `./...` and `gofmt` ignore
+transient build files).
 
 > Production daemon (`pid` typically owned by user systemd at
 > `~/.local/bin/voicegod`) is **never** touched by anything in this
@@ -17,18 +27,20 @@ scratch directory and remove it on exit (including failed runs). The Go test
 harnesses build stub plugin binaries at runtime in temp dirs; `cmd/voicegod`
 and `internal/plugin` now register those dirs with a per-package `TestMain`
 cleanup, and this wrapper is the outer safety net that also cleans up crashes
-or killed runs. The leaf is two hex chars so AF_UNIX test socket paths stay
+or killed runs. The dot-prefixed leaf is two hex chars (`.ab`) so Go package patterns
+and `gofmt` ignore transient build files while AF_UNIX test socket paths stay
 under the 107-byte limit.
 
-The default parent is `build/tmp/`, but plugin discovery requires every
-ancestor directory of a plugin binary to be owned by root or the current user
-with no group/world write bits (`/tmp` is allowed only as a root-owned sticky
-strict ancestor). A checkout such as `/www/voicego` (mode 0770) makes
-`build/tmp` unusable for plugin fixtures. When the configured root fails that
-check, `with_test_tmp.sh` automatically falls back to a short, user-owned 0700
-root under `$XDG_RUNTIME_DIR/vgt` or `/tmp/vg-tmp-<uid>`; it never changes
-permissions of existing directories. `--print-root` prints the selected
-canonical parent path without running a command or warning.
+The default parent is `<repo>/tmp/`. Plugin discovery requires every ancestor
+directory of a plugin binary to be owned by root or the current user with no
+group/world write bits (`/tmp` is allowed only as a root-owned sticky strict
+ancestor). A checkout created with umask 0007 (for example mode 0770) makes
+its own `tmp/` unusable for plugin fixtures; `with_test_tmp.sh` never changes
+permissions of existing directories and no longer falls back to
+`$XDG_RUNTIME_DIR` or `/tmp`: it exits 2 with a message to run
+`chmod g-w <repo>` or set `TEST_TMP_ROOT` to a short safe user-owned path.
+`--print-root` prints the selected canonical parent path without running a
+command or warning.
 
 Each wrapped command also gets private `XDG_{DATA,CONFIG,STATE,CACHE}_HOME`
 directories under its per-run scratch dir, so tests never discover the user's
@@ -47,28 +59,43 @@ use it automatically (`TEST_TMP_ROOT` defaults to the output of
 `VOICEGO_TEST_TMP_ROOT`). Set `VOICEGO_TEST_KEEP_TMP=1` to keep the directory
 for debugging. The CI and release workflows set `TEST_TMP_ROOT=/tmp/vg`
 because GitHub-hosted runner work-tree paths
-(`/home/runner/work/.../build/tmp/xx`) exceed the 31-char limit; local runs
-keep the safe-default selection above.
+(`/home/runner/work/.../tmp/.ab`) exceed the 31-char limit; local runs keep
+`<repo>/tmp`.
 
 ## `clean_test_tmp.sh`
 
-**Purpose.** Remove stale scratch directories left by the old harness
-(`/tmp/voicego*-bin-*`, `/tmp/voicego-guard-regress.*`, abandoned
-`with_test_tmp.sh` run dirs). Only directories owned by the current user are
-touched; by default only those older than 30 minutes are removed so a
-concurrent test run is not disturbed, and only two-hex `with_test_tmp.sh` run
-dirs are considered under the run root. Legacy `voicego*-bin-*` /
-`voicego-guard-regress.*` dirs are swept under both the legacy `/tmp` root and
-the work-tree scratch root (`build/tmp`) with the same age guard. The legacy
-`/tmp` sweep is guarded by `VOICEGO_CLEAN_LEGACY_TMP_ROOT` (default `/tmp`; point
-it at a throwaway directory in tests). `make clean-test-tmp` wraps it;
-`CLEAN_ARGS="--all --dry-run"` passes flags through.
+**Purpose.** Remove stale scratch directories left under the project temp
+root (`<repo>/tmp` or `TEST_TMP_ROOT`): abandoned `.ab` run dirs from
+`with_test_tmp.sh` (and legacy unprefixed two-hex run dirs), stale Python
+temp dirs under the private `.py` helper directory, plus legacy
+`voicego*-bin-*` / `voicego-guard-regress.*` harness dirs. Only directories
+owned by the current user are touched; by default only those older than 30
+minutes are removed so a concurrent test run is not disturbed. `clean_test_tmp.sh`
+refuses unsafe roots (`/`, `$HOME`, the repo root) and never scans outside the
+configured root unless `VOICEGO_CLEAN_LEGACY_TMP_ROOT` is explicitly set to a
+legacy directory (for example `/tmp` to sweep old leftovers); it is unset by
+default. `make clean-test-tmp` wraps it; `CLEAN_ARGS="--all --dry-run"` passes
+flags through.
 
 `scripts/test_clean_tmp_regression.sh` is a self-contained regression for its
 defaults (keeps fresh dirs, removes old matching dirs, ignores unrelated and
-non-hex names, honors `--all` and rejects unknown arguments). Its scratch dir
-is created under the work-tree test root (`build/tmp`), and it never touches
-`/tmp` or real run dirs. Wired into `make clean-tmp-regression` and `make gate`.
+non-hex names, honors `--all`, rejects unknown arguments and unsafe roots). Its
+scratch dir is created under the project temp root (`<repo>/tmp` or
+`TEST_TMP_ROOT`), and it never touches `/tmp` or real run dirs. Wired into
+`make clean-tmp-regression` and `make gate`.
+
+## `vg_tmp.py`
+
+**Purpose.** Small stdlib helper imported by `scripts/test_*.py` and Python
+build helpers (`data_asset_common.py`, `elf_audit.py`,
+`plugin_catalog_common.py`, `build_plugin_catalog.py`,
+`piper_streaming_models.py`, `resolve_plugin_inputs.py`). Its `tmp_root()`
+resolves the project temp root and `configure()` points both
+`tempfile.tempdir` and child-process `TMPDIR` at it, so Python `tempfile`
+defaults, fixtures and subprocesses stay off root `/tmp` and
+`$XDG_RUNTIME_DIR`. By default the root is `<repo>/tmp/.py` (a dot-directory
+so Go's `./...` and `gofmt` ignore it); an explicit `TEST_TMP_ROOT` /
+`VOICEGO_TEST_TMP_ROOT` or per-run wrapper `TMPDIR` overrides it.
 
 ## `check_systemd_units.sh`
 
@@ -543,24 +570,26 @@ staleness. The daemon PID is recorded in `<socket>.pid` for the next run.
 (`~/.local/bin/voicegod`, `/usr/local/bin/voicegod`, `/usr/bin/voicegod`)
 or if `--procname` is `voicegod` (which would match production). It also
 validates `--libexec` before touching anything: plugin discovery rejects any
-binary with a group/world-writable ancestor directory, so the default
-`/tmp/user/1000/voicego-test/libexec` is not usable when `/tmp/user` is 0770.
-Keep the socket, daemon binary and launcher under the designated test dir, but
-put `--libexec` (and the daemon config's `[engines].plugin_dir`) under a safe
-user-owned path such as `$XDG_RUNTIME_DIR/voicego-test/libexec`:
+binary with a group/world-writable ancestor directory, so a checkout under a
+group-writable parent (for example `/www/voicego` mode 0770) is not usable for
+plugins. Fix the checkout permissions (`chmod g-w /www/voicego`) or place the
+whole test dir under a safe `TEST_TMP_ROOT`; keep the socket, daemon binary and
+launcher under the designated test dir and put `--libexec` (and the daemon
+config's `[engines].plugin_dir`) under the same safe root:
 
 **Invoke (T1 example).**
 
 ```bash
-libexec="${XDG_RUNTIME_DIR}/voicego-test/libexec"
+test_dir="${TEST_TMP_ROOT:-/www/voicego/tmp}/voicego-test"
+libexec="${test_dir}/libexec"
 scripts/start_test_daemon.sh \
   --procname vgod-t1bin \
-  --socket /tmp/user/1000/voicego-test/voicego-t1.sock \
+  --socket "${test_dir}/voicego-t1.sock" \
   --src-bin /www/voicego/voicegod \
-  --install-bin /tmp/user/1000/voicego-test/vgod-t1bin \
+  --install-bin "${test_dir}/vgod-t1bin" \
   --src-libexec /www/voicego \
   --libexec "${libexec}" \
-  --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
+  --launcher "${test_dir}/launch-t1.sh" \
   --engines espeak-ng
 ```
 
@@ -578,8 +607,8 @@ can capture it.
 
 **Purpose.** Durable, commented template for a TEST voicegod daemon that
 routes audio into **snd-aloop** so a PCM listener (`arecord`) can capture
-and analyse it. Copy to `/tmp/user/1000/voicego-test/` and edit the socket
-path / loopback subdev before a run.
+and analyse it. Copy to `${TEST_TMP_ROOT:-<repo>/tmp}/voicego-test/` and edit
+the socket path / loopback subdev before a run.
 
 **The gremlin it documents.** Multiple acceptance runs (v19 Front A most
 recently) wasted a full storm capturing pure silence because the daemon's
@@ -638,16 +667,16 @@ cannot drift from a hand-edited sidecar.
 ```bash
 # strongest check (default): SPEAK + capture + RMS assert
 scripts/assert_real_sink.sh \
-  --socket /tmp/user/1000/voicego-test/voicego.sock \
+  --socket "${TEST_TMP_ROOT:-/www/voicego/tmp}/voicego-test/voicego.sock" \
   --capture-dev plughw:CARD=Loopback,DEV=1,SUBDEV=5 \
   --pid <test_daemon_pid> \
-  --log /tmp/user/1000/voicego-test/daemon.log
+  --log "${TEST_TMP_ROOT:-/www/voicego/tmp}/voicego-test/daemon.log"
 
 # fast structural only
 scripts/assert_real_sink.sh --check-fds --pid <test_daemon_pid>
 
 # write the sidecar the .toml.example expects
-scripts/assert_real_sink.sh --emit-sidecar /tmp/user/1000/voicego-test/alsa-aloop-sub5.toml
+scripts/assert_real_sink.sh --emit-sidecar "${TEST_TMP_ROOT:-/www/voicego/tmp}/voicego-test/alsa-aloop-sub5.toml"
 
 # exit 0  → PASS (real sink, audible PCM)
 # exit 99 → FAIL (stub / silent / no sink) — DO NOT record storm numbers
@@ -729,7 +758,7 @@ scripts/measure_idle_rss.sh --keep     # keep the per-run test dir for debugging
 What it does:
 1. Builds stub `voicegod` and `cmd/voicego-engine-stub` (default tags; no
    native TTS libs, no real audio) into
-   `${VOICEGO_TEST_DIR:-/tmp/user/1000/voicego-test}/rss-<UTC ts>/`.
+   `${VOICEGO_TEST_DIR:-${TEST_TMP_ROOT:-<repo>/tmp}/voicego-test}/rss-<UTC ts>/`.
 2. Writes an isolated config with the `null` sink, the stub engine, a socket
    under that test dir, `metrics_interval = "0s"` and raised connection
    limits, then starts the daemon through `scripts/start_test_daemon.sh`
@@ -737,9 +766,7 @@ What it does:
    production paths/procnames). The plugin directory (`--libexec` and
    `[engines].plugin_dir`) prefers `${ROOT}/libexec` when safe and otherwise
    uses a unique 0700 dir under the safe root from
-   `scripts/with_test_tmp.sh --print-root` (e.g.
-   `$XDG_RUNTIME_DIR/vgt/rss-libexec-...`) because the default
-   `/tmp/user/1000/voicego-test` ancestor `/tmp/user` is group-writable.
+   `scripts/with_test_tmp.sh --print-root` (the project temp root by default).
 3. Opens 0/10/50/100 idle SSIP connections (each sends `HELLO`, reads `200`,
    then stays silent), reads `/proc/<pid>/status` `VmRSS`/`VmHWM` at each
    stage and prints a table.
@@ -751,8 +778,8 @@ What it does:
    `/proc/<pid>/exe` is the test binary; never kills by name. Raw output and
    conditions are preserved under `build/bench/runs/<UTC ts>-idle-rss/`
    (`idle_rss.txt`, `CONDITIONS.txt`, `voicegod.log`). The per-run test dir
-   under `/tmp/user/1000/voicego-test/` and any external safe plugin dir are
-   removed unless `--keep` / `VOICEGO_RSS_KEEP=1` (which prints both paths).
+   under the project temp root and any external safe plugin dir are removed
+   unless `--keep` / `VOICEGO_RSS_KEEP=1` (which prints both paths).
 
 Exit `0` pass, `1` budget failure, `2` usage/startup error.
 
@@ -812,6 +839,22 @@ targets `espeak-bundle`, `espeak-install-test`, `rhvoice-bundle`,
 `rhvoice-install-test`, `piper-bundle`, `piper-install-test`). The classic
 W6 bundle is built/signed and published manually with an external Ed25519 key;
 the release workflow has no signing secret or bundle publication job.
+
+### `install_release.sh`
+
+One-line online installer, published as the release asset `install.sh`
+(`curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh`).
+POSIX sh (`sh -n`/dash-compatible): detects Linux x86_64/amd64 or
+aarch64/arm64 (other architectures/OSes fail clearly), resolves the release
+asset directory (`latest/download`, or `download/voicego-v<ver>` for
+`--version`/`VOICEGO_VERSION`; leading `v`/`voicego-` accepted), downloads
+`SHA256SUMS`, selects the unique default (non-UPX)
+`voicego-<ver>-linux-<arch>.tar.gz` entry for the host architecture,
+downloads the tarball, verifies its SHA-256, extracts to a temporary
+directory (removed on exit), and runs the tarball's `install.sh` forwarding
+all remaining arguments (`--system`, `--prefix`, `--uninstall`, ...; exit
+status preserved). `VOICEGO_BASE_URL` overrides the releases root URL for
+local `file://` or HTTP mirrors. Tests: `scripts/test_install_release.py`.
 
 ### `build_release.sh`
 
@@ -1117,47 +1160,66 @@ Jobs:
   `voicego-<artifact_version>-src.tar.gz` with
   `scripts/build_source_snapshot.sh`, uploads `voicego-source-<ver>`. No
   variant.
-- **`build`** — matrix `variant: [default, upx]` (`fail-fast: false`,
-  `needs: meta`). Each leg runs
-  `VARIANT=<variant> UPX=0|1 SKIP_SOURCE_SNAPSHOT=1 scripts/build_release.sh`
-  (`ALLOW_MISSING_ENGINES=0`, clean working tree required): builds voicegod
-  with `alsa_real,jack_real,pipewire_real`, the pure-Go `voicego` CLI, the
-  core real engine `espeak-ng` with metadata and `voicego-plugin`, stages
-  developer docs/examples including `examples/engines.d/espeak.toml`, verifies
-  the linkage invariant, packs every executable only for `upx`, writes
-  `variant=` into `build-info.txt`, and calls
-  `packaging/build_packages.sh --variant`. The leg checks variant metadata,
-  tarball top dir, deb `Package`/relationships and exact packing state, and
-  uploads `voicego-build-<ver>-<variant>` (tarball, deb, sidecars).
-- **`verify`** — runs once (`needs: [meta, build]`), not per variant: builds
-  the shared CycloneDX SBOM via `scripts/gen_sbom.sh`, prepares sidecars and
-  the one canonical sorted `SHA256SUMS`, and runs a single
-  `scripts/release_check.sh` over both variants' tarballs and debs plus the
-  shared source snapshot (extract + offline build against the warm Go module
-  cache), covering install smoke, CLI metadata, source snapshot offline
-  build, strict UPX positive/negative checks, linkage, `-lint`, isolated
-  null-sink daemon/SSIP probe and checksums.
+- **`build`** — matrix `arch: [amd64, arm64]` × `variant: [default, upx]`
+  (`fail-fast: false`, `needs: meta`; arm64 runs on a native
+  ubuntu-22.04-arm runner with the same glibc 2.35 floor). Each leg runs
+  `ARCH=<arch> VARIANT=<variant> UPX=0|1 SKIP_SOURCE_SNAPSHOT=1
+  scripts/build_release.sh` (`ALLOW_MISSING_ENGINES=0`, clean working tree
+  required): builds voicegod with `alsa_real,jack_real,pipewire_real`, the
+  pure-Go `voicego` CLI, the core real engine `espeak-ng` with metadata and
+  `voicego-plugin`, stages developer docs/examples including
+  `examples/engines.d/espeak.toml`, verifies the linkage invariant, packs
+  every executable only for `upx`, writes `variant=` into `build-info.txt`,
+  and calls `packaging/build_packages.sh --variant`. The leg checks variant
+  metadata, tarball top dir, deb `Package`/relationships and exact packing
+  state, and uploads `voicego-build-<ver>-<arch>-<variant>` (tarball, deb,
+  sidecars).
+- **`verify`** — matrix `arch: [amd64, arm64]` in parallel on matching native
+  runners (`needs: [meta, build]`): each leg prepares sidecars and
+  `SHA256SUMS` and runs one `scripts/release_check.sh` over its arch's default
+  and upx tarballs and debs plus the shared source snapshot (extract +
+  offline build against the warm Go module cache), covering install smoke, CLI
+  metadata, source snapshot offline build, strict UPX positive/negative
+  checks, linkage, `-lint`, isolated null-sink daemon/SSIP probe and
+  checksums. The shared CycloneDX SBOM is generated once (`sbom`, arch-
+  independent).
 - **`arch-package`** — matrix `variant: [default, upx]` (`needs: [meta,
-  verify]`, runs after `verify`): downloads the verified
-  `voicego-verify-<ver>` artifact (tarball, deb, source, SBOM and
-  `.sha256`/`SHA256SUMS`), then runs
+  verify]`, runs after `verify`; **x86_64 only**): downloads the verified
+  `voicego-verify-<ver>-amd64` artifact, then runs
   `packaging/arch/build_arch_pkg.sh --variant <variant>` in a pinned
-  `archlinux:base-devel` container on that variant's tarball, performs the
+  `archlinux:base-devel` container on the amd64 tarball, performs the
   Arch metadata/install/smoke test (null-sink daemon only; no host
   audio/systemd; packing state, linkage, lint), uploads
-  `voicego-arch-<ver>-<variant>` (package + `.sha256`).
-- **`publish`** — `needs: [meta, verify, arch-package]`: downloads everything,
-  validates the exact expected asset set (two tarballs, two debs, two Arch
-  packages, one src snapshot, one SBOM, sidecars), recomputes the canonical
-  `SHA256SUMS` and sidecars, writes release notes with separate Default and
-  UPX sections plus both Arch packages, and creates/updates the GitHub Release
-  with `gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
+  `voicego-arch-<ver>-<variant>` (package + `.sha256`). The official
+  `archlinux:base-devel` image has no arm64 manifest, so arm64 users install
+  the arm64 `.deb`, `.rpm` or tarball; `build_arch_pkg.sh` still accepts
+  `--arch aarch64` for local Arch Linux ARM builds.
+- **`rpm-package`** — matrix `arch: [amd64, arm64]` × `variant: [default,
+  upx]` (`needs: [meta, verify]`, runs after `verify`): downloads the
+  matching `voicego-verify-<ver>-<arch>` artifact, then runs
+  `packaging/rpm/build_rpm_pkg.sh --variant <variant> --arch <rpmarch>` in a
+  pinned multi-arch `fedora:44` container (`rpm-build` installed
+  in-container; `upx` for the packing-state check) on that variant's tarball,
+  performs the RPM metadata/file-list/config/install/packing/version/linkage/
+  `-lint` smoke test (no host audio/systemd), uploads
+  `voicego-rpm-<ver>-<arch>-<variant>`
+  (`voicego[-upx]-<ver>-1.<x86_64|aarch64>.rpm` + `.sha256`).
+- **`publish`** — `needs: [meta, verify, sbom, arch-package, rpm-package]`:
+  downloads everything, stages `scripts/install_release.sh` as `install.sh`,
+  validates the exact expected asset set (four tarballs, four debs, two Arch
+  packages, four RPMs (amd64 + aarch64), one src snapshot, one SBOM, one
+  installer, sidecars), recomputes the canonical `SHA256SUMS` and sidecars,
+  writes release notes with separate Default and UPX sections plus both
+  architectures, the Arch (x86_64) and RPM packages and the one-line
+  installer, and creates/updates the GitHub Release with
+  `gh release create`/`upload` using `GH_TOKEN: ${{ github.token }}`.
   Combined workflow artifacts keep their old names `voicego-release-<ver>` and
   `voicego-arch-<ver>` as supersets for existing automation. Publication
-  waits for both variants and Arch, so an Arch failure blocks core
-  publication; this keeps one canonical checksum set.
+  waits for both variants, both architectures, Arch and RPM, so a packaging
+  failure blocks core publication; this keeps one canonical checksum set.
 
-See `packaging/arch/README.md` for Arch build details.
+See `packaging/arch/README.md` and `packaging/rpm/README.md` for package build
+details.
 `workflow_dispatch` takes optional `version`, `publish` and `pgo` inputs only
 (there is no `piper_smoke` input); a push on `voicego-v*` always publishes,
 while a manual dispatch publishes only when `publish=true` and `version` is

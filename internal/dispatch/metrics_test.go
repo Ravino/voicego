@@ -99,7 +99,7 @@ func TestMetricsQueueRejectionAndDepth(t *testing.T) {
 	})
 
 	// First request is picked up by the worker and blocks in the gated engine.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 1: %v", err)
 	}
 	s := waitSnapshot(t, m, func(s metrics.Snapshot) bool { return s.QueueDwell.Count == 1 })
@@ -107,14 +107,14 @@ func TestMetricsQueueRejectionAndDepth(t *testing.T) {
 		t.Errorf("queue depth after pickup = %d, want 0", s.QueueDepth)
 	}
 	// Second request fills the single-slot inbound channel.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityText, f.events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityMessage, f.events)); err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
 	if got := m.Snapshot().QueueDepth; got != 1 {
 		t.Errorf("queue depth after second enqueue = %d, want 1", got)
 	}
 	// Third request is rejected: queue full.
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityText, f.events)); !errors.Is(err, ErrQueueFull) {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 3, types.PriorityMessage, f.events)); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("Enqueue 3 err = %v, want ErrQueueFull", err)
 	}
 	if got := m.Snapshot().QueueRejections; got != 1 {
@@ -335,7 +335,7 @@ func TestMetricsQueueDepthNeverNegativeUnderTraffic(t *testing.T) {
 	// Burst traffic: mixes concurrent pickup with accepts and queue-full
 	// rejections.
 	for i := 0; i < 400; i++ {
-		req := makeReq(1, types.MessageID(i+1), types.PriorityText, events)
+		req := makeReq(1, types.MessageID(i+1), types.PriorityMessage, events)
 		if err := f.d.Enqueue(t.Context(), req); err != nil {
 			if !errors.Is(err, ErrQueueFull) {
 				t.Fatalf("Enqueue %d: %v", i, err)
@@ -353,7 +353,7 @@ func TestMetricsQueueDepthNeverNegativeUnderTraffic(t *testing.T) {
 	// the pre-fix increment-after-send ordering could expose.
 	for i := 0; i < 100; i++ {
 		before := m.Snapshot().QueueDwell.Count
-		req := makeReq(1, types.MessageID(1000+i), types.PriorityText, events)
+		req := makeReq(1, types.MessageID(1000+i), types.PriorityMessage, events)
 		if err := f.d.Enqueue(t.Context(), req); err != nil {
 			t.Fatalf("Enqueue sequential %d: %v", i, err)
 		}

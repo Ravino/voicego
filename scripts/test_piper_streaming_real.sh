@@ -16,7 +16,7 @@
 #   - a qualified flat-root voice bundle (PIPER_STREAMING_REAL_BUNDLE, or
 #     PIPER_STREAMING_REAL_MODEL_ARCHIVE, or a local
 #     build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz
-#     extracted into scratch under build/). No network is used.
+#     extracted into the project temp root). No network is used.
 #
 # Safe on hosts without ORT/eSpeak/model inputs: each missing prerequisite is
 # reported explicitly and the script exits 0 with SKIP (exit 3 with
@@ -34,7 +34,7 @@
 #   PIPER_STREAMING_REAL_MODEL_ARCHIVE
 #                                   qualified voice asset .tar.gz
 #   PIPER_STREAMING_BUNDLE          plugin bundle for the contract check
-#   PIPER_STREAMING_TEST_TMP        scratch parent (default build/piper-streaming-test)
+#   PIPER_STREAMING_TEST_TMP        scratch parent (default <repo>/tmp/piper-streaming-test)
 #   PIPER_STREAMING_REAL_STRICT     1 -> missing prerequisites exit 3 (default 0)
 #   PIPER_STREAMING_SKIP_CONTRACT   1 -> skip the contract check (default 0)
 #   PIPER_STREAMING_TEST_TIMEOUT    go test timeout (default 600s)
@@ -53,7 +53,7 @@ GO_BIN="${GO:-go}"
 STRICT="${PIPER_STREAMING_REAL_STRICT:-0}"
 SKIP_CONTRACT="${PIPER_STREAMING_SKIP_CONTRACT:-0}"
 TIMEOUT="${PIPER_STREAMING_TEST_TIMEOUT:-600s}"
-TMP_BASE="${PIPER_STREAMING_TEST_TMP:-${REPO_ROOT}/build/piper-streaming-test}"
+TMP_BASE="${PIPER_STREAMING_TEST_TMP:-${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO_ROOT}/tmp}}/piper-streaming-test}"
 BUNDLE="${PIPER_STREAMING_BUNDLE:-${REPO_ROOT}/build/piper-streaming-bundle}"
 
 case "${TMP_BASE}" in

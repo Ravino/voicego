@@ -9,6 +9,8 @@
 *.test
 build/
 !contrib/build/
+# project-local scratch/test temporary root
+/tmp/
 
 # Python bytecode
 __pycache__/

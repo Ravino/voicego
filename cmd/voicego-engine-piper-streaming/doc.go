@@ -7,14 +7,15 @@
 //
 // STREAMING MODEL.
 //
-// Encoded utterances whose duration is at most 2.5 s are decoded in one
+// Encoded utterances whose duration is at most 1.0 s are decoded in one
 // whole-graph decoder call (no window seams). Longer utterances use the
 // libpiper-derived duration-based hybrid scheduler (context 12 frames, first
 // window 32 frames, then 24..256 new frames sized from measured decoder
 // speed and buffered audio with a 0.5 s share). Each decoder window is
 // decoded with leading/trailing context and only its new frames are emitted.
 // S16LE mono PCM is written to the SDK sink in ~20 ms slices so cancellation
-// and sink backpressure stay responsive.
+// and sink backpressure stay responsive. The internal hybrid threshold
+// defaults to 1.0 s and is guard-railed to [0.8, 1.5] s (scheduler.go).
 //
 // PHONEMIZATION.
 //
@@ -40,7 +41,12 @@
 //
 // The plugin reads its own TOML from VOICEGO_PLUGIN_CONFIG (see
 // piper-streaming.example.toml): models_path, default_voice, default_language,
-// num_threads, load and preload_voices. Startup scans models_path for split
-// bundles, validates sidecar/tokens/split.json checksums and scheduler budget,
-// and fails closed when no valid bundle exists.
+// num_threads, load and preload_voices. load defaults to "eager" (preloads the
+// configured default voice or first catalogue voice at init; preload failures
+// are non-fatal); load = "lazy" opens no ONNX sessions before the first SPEAK.
+// The host plugin manifest also defaults engine load to eager, so a fresh
+// install is spawned and warmed at daemon boot and does not skip sink prewarm.
+// Startup scans models_path for split bundles, validates sidecar/tokens/
+// split.json checksums (including encoder/decoder SHA-256) and scheduler
+// budget, and fails closed when no valid bundle exists.
 package main

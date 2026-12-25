@@ -54,9 +54,17 @@ written:
     pause clearing; a paused active lease continues to hold the output module
     (documented limitation). See `SSIP_VERBS.md` and
     `docs/WIRE_DIVERGENCES.md`.
-  - **Still deferred:** `BLOCK` grouping and `332` in-block errors (G7;
-    ack-only `260`/`261` replies, still deferred after v2.3 per ADR-0009) and full
-    `HISTORY` (only minimal `HISTORY GET CLIENT_ID` is implemented). See
+  - **`BLOCK` grouping implemented (v2.8.5, ADR-0009 §7 / ADR-0002 §7):**
+    per-connection `blockGID` from a server-wide monotonic source,
+    `260`/`330`/`261`/`331` replies, probe-confirmed `332` in-block gate
+    (verbs and `SET` parameters), `Request.GroupID` snapshot, group-aware
+    equal-priority `TEXT`/`NOTIFICATION` eviction with one `703` per pending
+    victim, immediate-cancel `NOTIFICATION` (`225` before `703`), and default
+    session priority `MESSAGE` (stock parity). See `SSIP_VERBS.md` and
+    `docs/WIRE_DIVERGENCES.md`.
+  - **Still deferred:** strict-higher `types.Preempts` parity with stock
+    (MESSAGE vs TEXT, queued IMPORTANT), full `HISTORY` (only minimal
+    `HISTORY GET CLIENT_ID` is implemented) and paused-lease suspension. See
     `SSIP_VERBS.md` and `docs/WIRE_DIVERGENCES.md`.
   - **Audio:** F32LE accepted end-to-end by the ALSA/JACK/PipeWire sink
     adapters (normalised to S16LE internally; `achieved` remains S16LE);
@@ -1546,8 +1554,12 @@ defaults via `[ssip] reply_code_profile`, notifications default off, scoped
 `STOP`/`CANCEL`, and minor-2 engine parameters). **v2.2:** behavioural
 `PAUSE`/`RESUME` (`211`/`212`, `704`/`705`, notification-gated) is implemented
 (ADR-0008); a paused active lease continues to hold the output module until
-stop/cancel/completion. `BLOCK` remains ack-only (`260`/`261`), still deferred
-after v2.3 (ADR-0009), and `HISTORY` is minimal (`HISTORY GET CLIENT_ID` only).
+stop/cancel/completion. **v2.8.5:** full `BLOCK` grouping (`260`/`330`/`261`/
+`331`, `332` in-block gating, `Request.GroupID`), group-aware equal-priority
+`TEXT`/`NOTIFICATION` preemption, immediate-cancel `NOTIFICATION` (`225`
+before `703`), and default session priority `MESSAGE` (ADR-0009 §7, ADR-0002
+§7). Strict-higher `types.Preempts` parity, full `HISTORY` (`HISTORY GET
+CLIENT_ID` only) and paused-lease suspension remain open.
 F32LE is accepted end-to-end by the ALSA/JACK/PipeWire sink adapters. A per-engine crash
 now degrades to "that engine unavailable" instead of taking down the server
 (improvement, §6). Restarts do not migrate live connections or in-flight speech

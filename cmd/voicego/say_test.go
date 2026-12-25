@@ -358,6 +358,27 @@ func TestSayTranscriptFlagsAndJSON(t *testing.T) {
 	}
 }
 
+func TestSayDefaultPriorityMessage(t *testing.T) {
+	srv := newSayFake(t, standardSayHandler)
+	code, out, errOut := runSay(t, "", nil, "--socket", srv.path, "--json", "hello")
+	if code != 0 || errOut != "" {
+		t.Fatalf("default say = code %d out %q err %q", code, out, errOut)
+	}
+	var payload struct {
+		Priority string `json:"priority"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("JSON %q: %v", out, err)
+	}
+	if payload.Priority != "message" {
+		t.Fatalf("default priority = %q, want message", payload.Priority)
+	}
+	cmds, _ := srv.snapshot()
+	if got := strings.Join(cmds, "|"); !strings.Contains(got, "SET self PRIORITY message|SPEAK") {
+		t.Fatalf("default commands = %q, want SET self PRIORITY message before SPEAK", cmds)
+	}
+}
+
 func TestSayTextSources(t *testing.T) {
 	cases := []struct {
 		name     string

@@ -17,7 +17,7 @@ if [[ ! -f $INSTALLER ]]; then
   exit 1
 fi
 
-TMP_BASE=${TEST_TMP_ROOT:-/tmp/user/1000/voicego-test}
+TMP_BASE=${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-$REPO_ROOT/tmp}}
 case $TMP_BASE in
   /*) ;;
   *) TMP_BASE="$REPO_ROOT/$TMP_BASE" ;;
@@ -216,7 +216,7 @@ write_seed() {
   local file=$1
   cat > "$file" <<'EOF'
 # scratch voicego config for installer contract tests
-socket = "/tmp/user/1000/voicego-test/contract.sock"
+socket = "/var/tmp/voicego-test-fixture/contract.sock"
 
 [logging]
 level = "info"
@@ -668,7 +668,7 @@ import tomllib
 from pathlib import Path
 
 doc = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert doc.get("socket") == "/tmp/user/1000/voicego-test/contract.sock"
+assert doc.get("socket") == "/var/tmp/voicego-test-fixture/contract.sock"
 assert doc.get("logging") == {"level": "info"}
 engines = doc.get("engines", {}).get("engine", [])
 assert len(engines) == 1, engines
@@ -851,7 +851,7 @@ test_root_config_append_preserves_existing() {
   mkdir -p -- "$(dirname -- "$root_conf")"
   cat > "$root_conf" <<'EOF'
 # preserve this comment
-socket = "/tmp/user/1000/voicego-test/existing.sock"
+socket = "/var/tmp/voicego-test-fixture/existing.sock"
 
 [logging]
 level = "debug"

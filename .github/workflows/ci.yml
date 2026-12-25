@@ -199,6 +199,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build-revision pin reachability test needs full history
       - name: Install ELF fixture tools
         run: |
           sudo apt-get update

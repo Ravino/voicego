@@ -61,15 +61,16 @@ type extraConfig struct {
 	MaxChunkFrames int
 
 	// HeadroomDB is the anti-clip attenuation applied to the S16LE PCM in
-	// the writer's write path BEFORE snd_pcm_writei (ALSA_ARTIFACTS.md
-	// Artifact 1). espeak emits at amplitude 200 (wire volume 100) → a
-	// ~0 dBFS rail-level signal with no headroom; the ALSA integer plug-SRC
-	// (22050→48000) overshoots the inter-sample peaks of that rail and
-	// saturates flat-topped → clicks. Attenuating by HeadroomDB gives the
-	// integer SRC room to overshoot without hitting the int16 rail (JACK's
-	// float SRC gets this headroom for free, so this is ALSA-only). Default
-	// 3.0 dB (×0.7079). A value of 0 disables scaling entirely (the scale
-	// loop is bypassed → zero per-chunk overhead). Negative values are
+	// the writer's write path BEFORE the Variant-C resampler and before
+	// snd_pcm_writei (ALSA_ARTIFACTS.md Artifact 1). espeak emits at
+	// amplitude 200 (wire volume 100) → a ~0 dBFS rail-level signal with no
+	// headroom; the (now float-domain) resampler's inter-sample peaks
+	// overshoot that rail and saturate flat-topped when converted back to
+	// S16LE → clicks. Attenuating by HeadroomDB BEFORE the resampler gives
+	// it room to overshoot without hitting the int16 clamp; scaling after the
+	// float→S16 conversion would be unable to undo clamp-induced flat tops.
+	// Default 3.0 dB (×0.7079). A value of 0 disables scaling entirely (the
+	// scale loop is bypassed → zero per-chunk overhead). Negative values are
 	// rejected at parse time (boosting would make clipping worse).
 	HeadroomDB float64
 }

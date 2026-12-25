@@ -168,9 +168,11 @@ a `SPEAK` data block with invalid UTF-8 is rejected synchronously
 `all`, numeric client UID), `211 OK PAUSED` / `212 OK RESUMED`, notification-
 gated `704`/`705` events, dispatch parking/preemption, `PauseController` in the
 sinks (ALSA/JACK/PipeWire), and pause clearing on `STOP`/`CANCEL`; a paused
-active lease continues to hold the output module until it stops. Still
-deferred after v2.3: `BLOCK` grouping (`260`/`261` ack-only, `332` gating
-open, ADR-0009) and full `HISTORY` (only minimal `HISTORY GET CLIENT_ID`). See
+active lease continues to hold the output module until it stops. Since v2.8.5
+`BLOCK` grouping, `332` in-block gating and group-aware equal-priority
+`TEXT`/`NOTIFICATION` preemption are implemented (ADR-0009 §7; the session
+default priority is `MESSAGE`); remaining SSIP gaps are full `HISTORY` (only
+minimal `HISTORY GET CLIENT_ID`) and strict-higher preemption parity. See
 [`SSIP_VERBS.md`](SSIP_VERBS.md),
 [`docs/WIRE_DIVERGENCES.md`](docs/WIRE_DIVERGENCES.md),
 [`docs/ENGINE_CONTRACT.md`](docs/ENGINE_CONTRACT.md), and
@@ -210,7 +212,9 @@ null` filtered to loaded `[[include.output]]` sinks. A boot probe (optional
 request time an acquire/open failure falls back to the next candidate (not on
 cancellation, `ErrSinkStuck` or `ErrFormatMismatch`), logs one WARN and counts
 `voicegod_sink_fallbacks_total{from,to}`. Explicit sink names never fall back;
-sticky choices persist until restart. See
+sticky choices persist until a SIGHUP reload re-probes loaded candidates (no
+mid-utterance switch; output endpoint files remain restart-required) or
+restart. See
 [`docs/CONFIG.md`](docs/CONFIG.md) "Sink selection and `auto`".
 
 Each output module has one Output Arbiter: a single device-executor goroutine
@@ -364,8 +368,11 @@ architecture decisions in [`docs/adr/`](docs/adr/) (index in
 ### Install from a release (prebuilt)
 
 Prebuilt Linux release artifacts are attached to each
-[GitHub Release](https://github.com/Ravino/voicego/releases). Every release
-ships two variants of the same core binaries:
+[GitHub Release](https://github.com/Ravino/voicego/releases). Releases cover
+`amd64` (`x86_64`) and `arm64` (`aarch64`) — tarballs, `.deb` and `.rpm`
+packages for both (the Arch Linux package is `x86_64` only; arm64 users use
+the arm64 `.deb`, `.rpm` or tarball). Every release ships two variants of the
+same core binaries:
 
 - **Default (recommended):** binaries are **not** UPX-packed, so `voicego`
   CLI invocations and daemon/engine starts are fast — the right choice for
@@ -379,7 +386,8 @@ Default artifact names are unchanged; the UPX variant puts `-upx` after the
 architecture in tarball names and uses the `voicego-upx` package name:
 
 - `voicego_<version>_<arch>.deb` (default) or
-  `voicego-upx_<version>_<arch>.deb` (UPX) — Debian/Ubuntu package with
+  `voicego-upx_<version>_<arch>.deb` (UPX), `<arch>` = `amd64` or `arm64` —
+  Debian/Ubuntu package with
   `voicegod`, `voicego` (control/plugin CLI), `voicego-plugin` and the core
   engine plugin (`espeak-ng`) under `/usr/libexec/voicego` with metadata in
   `/usr/share/voicego/engines/espeak-ng/plugin.json`, configs in
@@ -387,15 +395,23 @@ architecture in tarball names and uses the `voicego-upx` package name:
   `/usr/lib/systemd/user/voicegod.{service,socket}`, docs, plugin contract
   docs/examples (including `examples/engines.d/`) and the Orca add-on. The
   package does not start or enable the service.
+- `voicego-<version>-1.<rpmarch>.rpm` (default) or
+  `voicego-upx-<version>-1.<rpmarch>.rpm` (UPX) — Fedora/RHEL-family RPM
+  package with the same payload as the `.deb` (automatic soname runtime
+  dependencies plus `glibc >= 2.34`, `%config(noreplace)` for `/etc/voicego`,
+  mutual `Conflicts`/`Provides`/`Obsoletes` between variants, plus `.sha256`
+  sidecar). Version hyphens are normalized to dots and `rpmarch` is `x86_64`
+  on amd64 or `aarch64` on arm64.
 - `voicego-<version>-linux-<arch>.tar.gz` (default) or
-  `voicego-<version>-linux-<arch>-upx.tar.gz` (UPX) — relocatable tarball
-  with `install.sh` (per-user into `~/.local` by default, `--system` for the
-  `/usr` + `/etc/voicego` layout; supports `--uninstall`/`--purge-config`).
-  Installed paths are identical in both variants.
+  `voicego-<version>-linux-<arch>-upx.tar.gz` (UPX), `<arch>` = `amd64` or
+  `arm64` — relocatable tarball with `install.sh` (per-user into `~/.local` by
+  default, `--system` for the `/usr` + `/etc/voicego` layout; supports
+  `--uninstall`/`--purge-config`). Installed paths are identical in both
+  variants.
 - `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (default) or
   `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (UPX) — Arch Linux binary
-  package built and smoke-tested from the same release stage in a pinned
-  `archlinux:base-devel` container (plus `.sha256` sidecar). The AUR
+  package (x86_64 only) built and smoke-tested from the same release stage in
+  a pinned `archlinux:base-devel` container (plus `.sha256` sidecar). The AUR
   `voicego-bin` package tracks the default (unpacked) variant.
 - `voicego-<artifact_version>-src.tar.gz` — shared deterministic tracked
   source snapshot (one copy per release) for building external engine plugins
@@ -410,6 +426,15 @@ can be installed at a time; switching requires removing the other variant
 first (see [`docs/INSTALL.md`](docs/INSTALL.md) §9). `build-info.txt` records
 `variant=default` or `variant=upx`.
 
+Quick install of the latest default (non-UPX) release tarball (x86_64/amd64
+and aarch64/arm64 Linux; downloads and verifies `SHA256SUMS`, then runs the
+matching tarball installer; `--version VER`, `--system` and other `install.sh`
+flags are forwarded):
+
+```sh
+curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh
+```
+
 Step-by-step install, first-run verification, engine and audio setup and
 troubleshooting are in [`docs/INSTALL.md`](docs/INSTALL.md). For the `.deb`:
 
@@ -417,6 +442,12 @@ troubleshooting are in [`docs/INSTALL.md`](docs/INSTALL.md). For the `.deb`:
 sudo apt install ./voicego_<version>_<arch>.deb
 systemctl --user daemon-reload
 systemctl --user enable --now voicegod.service
+```
+
+For the RPM (Fedora/RHEL-family):
+
+```sh
+sudo dnf install ./voicego_<version>-1.x86_64.rpm   # aarch64 on arm64
 ```
 
 For the tarball, extract it and run `./install.sh` as your user (then enable
@@ -1010,8 +1041,9 @@ and the improvement plan in
   PipeWire-JACK, piper streaming off sherpa-onnx), the engine
   concurrency/process pool (`DESIGN_ENGINE_POOL.md`), CPU features/SIMD after
   profiling evidence (`make pgo` workflow and ONNX ISA checks first), and SSIP
-  follow-ups (`BLOCK` grouping/equal-priority preemption remains deferred per
-  ADR-0009; full `HISTORY`). Behavioural `PAUSE`/`RESUME` and the v2.2 plugin
+  follow-ups (strict-higher preemption parity; full `HISTORY`). `BLOCK`
+  grouping and equal-priority `TEXT`/`NOTIFICATION` preemption landed in
+  v2.8.5 (ADR-0009 §7). Behavioural `PAUSE`/`RESUME` and the v2.2 plugin
   contract landed in v2.2 (ADR-0007/0008); see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## License

@@ -54,6 +54,10 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 from typing import Any, Iterable
 
 sys.dont_write_bytecode = True

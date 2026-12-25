@@ -405,6 +405,12 @@ func (w *reloadWorker) runPass(ctx context.Context) {
 		if dispatchErr != nil {
 			w.logger.Warn("voicegod: reload dispatch defaults update failed",
 				slog.String("err", dispatchErr.Error()))
+		} else {
+			// SIGHUP re-evaluates auto sink availability and resets sticky
+			// selections for the next route resolution; active leases stay on
+			// their current sink (no mid-utterance switch). The loaded output
+			// endpoint set itself remains restart-required.
+			w.disp.ReprobeAutoSinks(ctx)
 		}
 	}
 

@@ -2,10 +2,13 @@ package alsa
 
 // src.go is the ALSA sink's per-stream sample-rate-conversion FRONT-STAGE
 // (Variant C). It is a NEW stage that sits in front of the FROZEN Phase 2
-// write/drain path: it converts the engine's per-utterance S16LE input rate to
-// the ALSA device rate, then hands device-rate S16LE PCM to the unchanged
-// applyHeadroom → serveWrite (snd_pcm_wait / writei / xrun recovery) and to the
-// unchanged serveDrain (silence-pad / snd_pcm_drain / prepare-on-reuse) path.
+// write/drain path: the writer applies anti-clip headroom to the engine's
+// per-utterance S16LE input first, this stage converts it to the ALSA device
+// rate, then the device-rate S16LE PCM goes to the unchanged serveWrite
+// (snd_pcm_wait / writei / xrun recovery) and to the unchanged serveDrain
+// (silence-pad / snd_pcm_drain / prepare-on-reuse) path. Scaling before the
+// float→S16 conversion inside the resampler is what keeps SINC overshoot out
+// of the int16 clamp (serveWriteResampled).
 //
 // Rationale (owner's 4.5 directive): open ALSA ONCE at the device rate and
 // resample input→device with libsamplerate, exactly like the JACK sink, so a

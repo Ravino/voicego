@@ -650,11 +650,15 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
   contract (ALSA hardware pause with drop fallback, JACK RT paused gate, null
   no-op, host fallback). A paused in-audio lease holds its output module until
   resume/STOP/CANCEL/preemption/device loss/shutdown (documented limitation).
-- **ADR-0009 — `BLOCK` grouping deferred after v2.3:** ADR-0009 set the target
-  contract for v2.3, but `BLOCK` grouping did not land in v2.3. `BLOCK
-  BEGIN`/`END` remain ack-only (`260`/`261`); no `330`/`331`/`332`, no
-  `GroupID`, no group-aware equal-priority preemption. Full `HISTORY` also
-  remains minimal (only `HISTORY GET CLIENT_ID`). See `SSIP_VERBS.md`,
+- **ADR-0009 — `BLOCK` grouping landed in v2.8.5 (Amendment 2):**
+  per-connection `blockGID` from a server-wide monotonic source,
+  `260`/`330`/`261`/`331` replies, probe-confirmed `332` in-block gate,
+  `Request.GroupID` snapshot, group-aware equal-priority `TEXT`/`NOTIFICATION`
+  eviction (one `703` per evicted pending victim), immediate-cancel
+  `NOTIFICATION` (`225` before `703`) and session default priority `MESSAGE`
+  (stock parity; Q4 closed from the stock speech-dispatcher 0.12.0 probe).
+  Full `HISTORY` remains minimal (only `HISTORY GET CLIENT_ID`), and
+  strict-higher `types.Preempts` parity is a follow-up. See `SSIP_VERBS.md`,
   `docs/WIRE_DIVERGENCES.md`, and `docs/ENGINE_CONTRACT.md` §8b.
 - **ADR-0014 — engine reliability and contract v2.4 (Amendment 1):**
   recoverable `DEAD` quarantine with bounded exponential cooldown probes

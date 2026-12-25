@@ -366,6 +366,9 @@ Live-reloadable (`SIGHUP` / `ctl reload`):
   content.
 - `[defaults]`: engine, language, voice, output module, and params.
 - Per-engine `output_module` overrides to already-loaded output endpoints.
+- A committed reload re-probes `auto` sink candidates from the fixed order and
+  resets sticky auto selections for the next request (active utterances stay on
+  their current sink).
 
 Restart-required (reported as `restart_required`/`restart_required_files`;
 the running snapshot keeps its active values until a restart):
@@ -405,7 +408,9 @@ excludes that engine. Lazy engines are registered unspawned. Commit swaps an
 immutable snapshot atomically; old engine processes retire asynchronously
 after a grace period (5 s). Existing sessions keep negotiated fields; a
 session pinned to a disappeared engine falls back to the new default engine,
-and in-flight requests finish or cancel.
+and in-flight requests finish or cancel. A committed reload also re-probes
+`auto` output candidates (only loaded endpoints; per-probe timeout 500 ms) and
+resets sticky auto selections for the next route resolution.
 
 Every attempt increments `generation` and writes `last_reload` to
 `runtime.json` with outcome `accepted`, `accepted_with_warnings`, or
@@ -719,7 +724,7 @@ CLI's own SSIP session; the daemon configuration is not modified.
 | `--rate N` | Speech rate, integer in `[-100,100]` (`SET RATE`). |
 | `--pitch N` | Pitch, integer in `[-100,100]` (`SET PITCH`). |
 | `--volume N` | Volume, integer in `[-100,100]` (`SET VOLUME`). |
-| `--priority P` | `important`, `message`, `text` (default), `notification` or `progress` (`SET PRIORITY`). |
+| `--priority P` | `important`, `message` (default), `text`, `notification` or `progress` (`SET PRIORITY`). |
 | `--socket PATH` | Use this SSIP UNIX socket; bypasses config/runtime resolution. |
 | `--timeout DURATION` | Maximum duration for the whole operation, including reading stdin and resolving the config/socket, as a Go duration (`500ms`, `30s`, `2m`); `0` means unbounded (default). |
 | `--json` | Emit one JSON result object. |
@@ -732,7 +737,7 @@ CLI's own SSIP session; the daemon configuration is not modified.
 Only the supplied `--engine`, `--language`, `--voice`, `--rate`, `--pitch`,
 `--volume` and `--priority` settings are sent as `SET self <PARAM>` before
 `SPEAK`; absent options leave the daemon defaults in effect. `--priority`
-defaults to `text`. Handshake commands and replies are bounded by a 2 s
+defaults to `message`. Handshake commands and replies are bounded by a 2 s
 timeout.
 
 ### Waiting, timeout and cancellation

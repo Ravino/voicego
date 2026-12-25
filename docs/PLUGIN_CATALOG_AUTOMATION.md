@@ -566,7 +566,8 @@ with `espeak-ng-data` 1.0.0 (recommended) and schema-2 `newfon` 0.5.0 with
 `amd64`+`arm64` catalog artifacts and smoke rows (Mint smoke amd64-only;
 the three added piper models use the `universal` variant). The refreshed catalog gates `newfon`
 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`; core release `arm64`
-packages remain deferred (`release.yml` is still amd64-only). The 2.8-line
+packages ship from the 2.8-line release (`release.yml` builds `amd64` and
+`arm64`; Arch packages remain `x86_64`-only). The 2.8-line
 smoke rows and `piper-streaming` 1.0.0 were published by run 51640619043 on
 2026-12-24 on GitHub-hosted runners (all stages green). The 2.8.1 line also pins
 per-`(engine, plugin_version)` build revisions in

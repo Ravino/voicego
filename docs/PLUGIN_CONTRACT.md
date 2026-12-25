@@ -685,7 +685,7 @@ Full instructions and compatibility matrix are in `docs/PLUGIN_DEV.md`.
 | Operator config | `docs/CONFIG.md` |
 | ADR-0007 (this contract) | `docs/adr/0007-engine-plugin-contract-v1-external-extensibility.md` |
 | ADR-0008 (pause/resume) | `docs/adr/0008-pause-resume-semantics.md` |
-| ADR-0009 (BLOCK deferred) | `docs/adr/0009-block-grouping-deferred.md` |
+| ADR-0009 (BLOCK grouping) | `docs/adr/0009-block-grouping-deferred.md` |
 | ADR-0010 (output sink routing) | `docs/adr/0010-output-sink-routing.md` |
 | ADR-0011 (native PipeWire sink) | `docs/adr/0011-native-pipewire-sink-dlopen.md` |
 | ADR-0013 (Arch package and developer artifacts) | `docs/adr/0013-arch-package-and-developer-artifacts.md` |

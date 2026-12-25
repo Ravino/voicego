@@ -171,7 +171,9 @@ def build_asset(
             "requires": [],
             "conflicts": [],
             "replaces": [],
-            "recommended": False,
+            # Mirror classic espeak-data: a recommended install must produce
+            # a usable engine, so the data asset is selected by --recommended.
+            "recommended": True,
         }
         if dry_run:
             preview = dict(meta)

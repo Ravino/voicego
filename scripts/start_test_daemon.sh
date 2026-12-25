@@ -27,20 +27,20 @@
 #
 # --libexec must satisfy plugin discovery's ancestor-chain permission rule:
 # owned by the current user (or root) with no group/world-writable directory
-# all the way to /. /tmp/user/1000/voicego-test is NOT usable for plugins
-# because /tmp/user is group-writable; use a directory under
-# $XDG_RUNTIME_DIR (e.g. $XDG_RUNTIME_DIR/voicego-test/libexec) and point the
-# daemon config's [engines].plugin_dir at the same path.
+# all the way to /. A checkout under a group-writable ancestor (for example
+# /www/voicego mode 0770) is NOT usable for plugins; fix the checkout mode
+# (chmod g-w) or use a short safe user-owned directory (TEST_TMP_ROOT) and
+# point the daemon config's [engines].plugin_dir at the same path.
 #
 # Usage:
 #   scripts/start_test_daemon.sh \
 #     --procname vgod-t1bin \
-#     --socket /tmp/user/1000/voicego-test/voicego-t1.sock \
+#     --socket /www/voicego/tmp/voicego-test/voicego-t1.sock \
 #     --src-bin /www/voicego/voicegod \
-#     --install-bin /tmp/user/1000/voicego-test/vgod-t1bin \
+#     --install-bin /www/voicego/tmp/voicego-test/vgod-t1bin \
 #     --src-libexec /www/voicego/build/plugins \
-#     --libexec "${XDG_RUNTIME_DIR}/voicego-test/libexec" \
-#     --launcher /tmp/user/1000/voicego-test/launch-t1.sh \
+#     --libexec /www/voicego/tmp/voicego-test/libexec \
+#     --launcher /www/voicego/tmp/voicego-test/launch-t1.sh \
 #     [--skip-plugin-copy]    # skip if disk build not present
 #     [--engines espeak-ng]         # only copy/check matching plugin pids
 #                                   # (default: core espeak-ng; add optional
@@ -97,7 +97,7 @@ case "${libexec}" in
 esac
 if ! vg_usable_path "${libexec}"; then
     echo "FATAL: libexec ${libexec} is not usable by plugin discovery (requires a user-owned directory with no group/world-writable ancestor; /tmp may only be a root-owned sticky strict ancestor)." >&2
-    echo "       Use e.g. \${XDG_RUNTIME_DIR}/voicego-test/libexec and set [engines].plugin_dir to the same path." >&2
+    echo "       Use e.g. \${TEST_TMP_ROOT:-<repo>/tmp}/voicego-test/libexec (and chmod g-w <repo> if needed) and set [engines].plugin_dir to the same path." >&2
     exit 2
 fi
 

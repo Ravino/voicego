@@ -19,7 +19,7 @@ import (
 const engineName = "piper-streaming"
 
 // pluginVersion is the semver of this plugin binary.
-const pluginVersion = "1.0.0"
+const pluginVersion = "1.0.1"
 
 // shutdownWait bounds how long Shutdown waits for the serializer goroutine.
 const shutdownWait = 5 * time.Second

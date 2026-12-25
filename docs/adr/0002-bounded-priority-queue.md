@@ -1,10 +1,10 @@
 # ADR-0002: Bounded per-triple priority queue, overflow and preemption semantics
 
-- **Status:** Accepted (implemented with Amendment 1; equal-priority preemption remains deferred after v2.3 per ADR-0009 Amendment 1)
+- **Status:** Accepted (implemented with Amendment 1; equal-priority `TEXT`/`NOTIFICATION` preemption and BLOCK grouping implemented in v2.8.5 per Amendment 2, 2026-12-25, together with ADR-0009 Amendment 2)
 - **Date:** 2026-12-19
-- **Deciders:** architect (proposal for orchestrator/owner approval)
+- **Deciders:** architect (proposal for orchestrator/owner approval; Amendment 2 decisions from the stock speech-dispatcher Q4 probe)
 - **Supersedes:** None
-- **Related:** ADR-0001 (output sink ownership and arbiter); ADR-0006 (optional sink device events); ADR-0008 (PAUSE/RESUME worker/queue integration); ADR-0009 (BLOCK grouping and equal-priority preemption deferred after v2.3; not landed in v2.3); `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
+- **Related:** ADR-0001 (output sink ownership and arbiter); ADR-0006 (optional sink device events); ADR-0008 (PAUSE/RESUME worker/queue integration); ADR-0009 (BLOCK grouping; active per Amendment 2, `docs/adr/0009-block-grouping-deferred.md` §7); `docs/reports/2026-12-25-testengineer-speechd-q4-probe.md` and `scripts/probe_speechd_q4.py` (Q4 probe evidence); `docs/reports/2026-12-25-architect-audio-ssip-backlog-analysis.md` §6; `docs/reports/2026-12-19-architect-sink-queue-implementation-contract.md`; `docs/reports/2026-12-19-architect-prior-art-notes.md`; findings F-02, F-05, F-12, F-20 in `docs/reports/2026-12-19-architect-anamnesis.md`.
 
 ## 0. Changelog
 
@@ -13,6 +13,7 @@
 - 2026-12-20 — Accepted; implementation status recorded. The single bounded queue, aging, per-triple preemption, 225 barrier and scoped STOP/CANCEL (with Amendment 1) landed in `internal/dispatch`; see `docs/ARCHITECTURE_V2.md` "Dispatch queue and ordering status" and `docs/WIRE_DIVERGENCES.md` §3. Equal-priority `TEXT`/`NOTIFICATION` preemption remains gated on `BLOCK` grouping (G7, deferred). File/line anchors in §1 and §6 record the pre-implementation tree when those sections were written; the current implementation is in `internal/dispatch/{arbiter,arbiter_control,triple,dispatch}.go`.
 - 2026-12-20 — Amendment note (ADR-0009 / ADR-0008): §2.2's deferral of equal-priority `TEXT`/`NOTIFICATION` preemption stays in force for v2.2; ADR-0009 records the exact target contract for v2.3 (`Request.GroupID`, `BLOCK` gating, group-aware equal-priority preemption) and the required Amendment 2 to lift it. PAUSE/RESUME integration (ADR-0008, scheduled v2.2) adds a per-client pause gate in the worker and `PauseClient`/`ResumeClient`, but does not change the queue bound, lanes, aging, admission/225 ordering, strict-higher preemption, or Amendment 1 STOP/CANCEL semantics; paused active requests still occupy the active slot and remain subject to preemption/cancellation.
 - 2026-12-21 — Deferral note (ADR-0009 Amendment 1): §2.2's deferral remains in force **after v2.3**; `BLOCK` grouping and `Request.GroupID` did not land in v2.3, no Amendment 2 was made, and the target contract remains in ADR-0009 §4 for a future release. No queue/preemption semantics in this ADR changed in v2.3.
+- 2026-12-25 — Amendment 2 (§7): Q4 closed from the stock speech-dispatcher 0.12.0 probe. Lifts §2.2's deferral for equal-priority `TEXT`/`NOTIFICATION` preemption together with ADR-0009 BLOCK grouping: adopts upstream standalone `TEXT`/`NOTIFICATION` replacement and block-member eviction, emits one `703` per evicted pending victim (documented divergence from stock's silent drop), and adopts stock immediate-cancel for an incoming `NOTIFICATION` while a non-`NOTIFICATION` request is active. Recommends changing the session default priority from `TEXT` to `MESSAGE` (stock parity). Strict-higher `types.Preempts` rules, queue bound, aging, 225 ordering and Amendment 1 STOP/CANCEL remain unchanged.
 
 ## 1. Context
 
@@ -203,3 +204,89 @@ Rules:
 2. Make the engine-gate barrier wait context-aware so a gate-wait active request cancelled by STOP/CANCEL emits `703` promptly without waiting for the current gate holder (current gap: `g.mu.Lock()` at `dispatch.go:733`; `TestServer_CancelNumericIsClientUID` currently releases the gate to observe c1's `703`, `ordering_scope_test.go:316-399`). Cancelling a waiter must not cancel the healthy gate owner (`dispatch.go:714-725`).
 3. Update tests that encode old STOP==CANCEL: `TestServer_StopSelfThenSpeakFreshWorker` (`ordering_scope_test.go:488-552`) and the STOP-labelled `CancelClient` tests in `stop_speak_test.go:60-200` (keep them as CANCEL tests; add STOP counterparts); adjust `TestServer_AllScopes` (`ordering_scope_test.go:401-486`) for STOP ALL not draining queues. Add coverage: STOP self/uid/all active-only leaves queued second message running (701/702); STOP with queued-only is no-op; STOP active at pre-gate, gate wait, lease wait, in-flight -> 703 no 701; STOP between 701 and terminal -> 703 not 702; STOP vs 702 race exactly one terminal; post-STOP SPEAK queues on same worker behind pending; CANCEL drains and retires; STOP/CANCEL race; 703 after 225; unknown UID no-op.
 4. Docs outside this ADR: update `docs/WIRE_DIVERGENCES.md:118-138,189-193` and `SSIP_VERBS.md:48,140-143` to drop the provisional "STOP same as CANCEL" note, and update `session.go:879,891` comments/metrics labels.
+
+## 7. Amendment 2 (2026-12-25): Q4 closed — equal-priority preemption and BLOCK grouping active
+
+**Status:** amends §2.2 (replaces the strict-higher-only predicate and removes the equal-priority deferral), §3 alternatives that assumed deferral, and the changelog/related deferral notes. §2.1 (bound, lanes, aging), §2.3, §2.4 (225/701/702/703 ordering) and §6 (STOP/CANCEL Amendment 1) remain in force. Companion: ADR-0009 Amendment 2 (`docs/adr/0009-block-grouping-deferred.md` §7) carries the finalized BLOCK session/gating contract. Evidence: stock `speech-dispatcher 0.12.0-5` probe run on 2026-12-25 (`docs/reports/2026-12-25-testengineer-speechd-q4-probe.md`; script `scripts/probe_speechd_q4.py`) and the prior backlog analysis (`docs/reports/2026-12-25-architect-audio-ssip-backlog-analysis.md` §6).
+
+### 7.1 Q4 answer: adopt upstream standalone `TEXT` self-preemption (Option A)
+
+The probe directly observed on stock 0.12.0 (`sd_dummy`, ALSA `null`):
+
+- `SET self PRIORITY text`; `SPEAK m1` active, then `SPEAK m2`: `225-2`, `703` for active `m1`, `701 BEGIN` for `m2` (repeat for `m3`).
+- Active `MESSAGE q1`, pending `TEXT t1`, then `SPEAK t2`: `t1` gets `703` on arrival of `t2`; `t2` stays pending; `STOP self` -> `703 q1` + `701 t2`.
+- Stock compiled default priority is `MESSAGE` (2): two pipelined `SPEAK`s without `SET PRIORITY` queue normally, no cancellation.
+- Active `NOTIFICATION n1`, then `SPEAK n2`: `703 n1` + `701 n2`; active `MESSAGE`/`TEXT` + incoming `NOTIFICATION`: the incoming notification itself gets `703` immediately and nothing queues.
+- Same-block members coexist; a new standalone `TEXT` evicts block pending members and the block active message; a new block member evicts active different-gid speech; block-member admission in stock silently drops different-gid pending victims (quirk settled in §7.4).
+
+**Decision: adopt Option A** — standalone `TEXT`/`NOTIFICATION` self-preemption together with BLOCK grouping (do not implement block-immunity-only). Confidence: high for the rule itself; the edge event details are fixed below.
+
+### 7.2 Equal-priority admission rules (`TEXT` and `NOTIFICATION` only)
+
+Implemented in `tripleWorker.admitLocked` under `worker.stateMu` (`internal/dispatch/triple.go:140-192`), replacing/extending `shouldPreempt` (`internal/dispatch/triple.go:124-129`):
+
+| New request at priority P | Pending at P | Active at P | Other priorities |
+|---|---|---|---|
+| Standalone `TEXT`/`NOTIFICATION` (`GroupID == 0`) | Remove **all** pending at P (standalone and block members); one `703` each | Cancel active at P regardless of its `GroupID` (`703`; residual-cancel rules §6.4) | Present for P, then strict-higher rules only |
+| Block member `TEXT`/`NOTIFICATION` (`GroupID != 0`) | Keep pending with the **same** `GroupID` (FIFO); remove pending with a different `GroupID`, including standalone `0`; one `703` each | Keep active if same `GroupID`; cancel if different `GroupID` (`703`) | Present for P, then strict-higher rules only |
+
+Rules:
+
+- **Scope of equal-priority rule:** only `PriorityText` and `PriorityNotification`. Same-priority `MESSAGE`, `IMPORTANT` and `PROGRESS` are not evicted by this rule (equal-priority `MESSAGE` does not self-preempt, matching stock and Orca; upstream PROGRESS "keep last" remains out of scope).
+- **Strict higher priority unchanged:** `new.Priority < cur.Priority && types.Preempts(new.Priority, cur.Priority)` for pending and active (`triple.go:124-129`). Block membership does not alter strict-higher rules. (Probe-confirmed upstream deltas in `types.Preempts` are not adopted here; see §7.7.)
+- **Same-group members never evict each other** and remain FIFO by admission sequence within the lane/group.
+- **Allocation/capacity:** compute the eviction set before the `QueueSize` check; a full queue admits the new request if `pending - len(evicted) < QueueSize`, otherwise `ErrQueueFull` with zero removals/events. Removing victims and admission are atomic under `stateMu`; no `EventSink` call runs under the lock; emit victim `703`s after unlock before waking the worker, as the existing preemption path does (`internal/dispatch/dispatch.go:685-705`).
+- **Event contract:** each evicted pending victim receives exactly one terminal `703 CANCELED` (no `701`), gated by its snapshot `Notify.Cancel` (`internal/server/session.go:2999-3009`; unsubscribed -> no wire event). An evicted active victim follows the existing `active.cancel()` path and emits one terminal (`703`, or `702` if clean completion won the race) plus residual sink `Cancel` per §6.4. Never two terminals; a removed id is a no-op for later STOP/CANCEL.
+- **Scope:** per triple `(ClientID, Engine, Voice)`. A block that spans engines or voices is not atomic across triples (upstream is module/queue based); document this limitation.
+
+### 7.3 Incoming `NOTIFICATION` policy (quirk 2)
+
+Stock rule reconstructed from the probe and upstream `resolve_priorities(NOTIFICATION)` (`speaking.c:1086-1091`): an incoming `NOTIFICATION` replaces an active `NOTIFICATION` (equal-priority grouping), but when anything other than `NOTIFICATION` is speaking, the incoming notification is canceled immediately instead of being queued.
+
+**Decision: adopt stock semantics**, with voicego's ordering invariant:
+
+- Evaluated at admission under `stateMu`. If `w.active != nil && w.active.req.Priority != types.PriorityNotification`: the incoming notification is admitted (its `225` is queued by the admission callback), is **not** appended to any lane, and every queued pending `NOTIFICATION` (any `GroupID`) is removed; emit one `703` for each removed pending notification and one for the incoming request, after unlock. Active is untouched. No `701`/`702` for the incoming notification. This path needs no queue capacity (it never occupies a lane): if the dispatcher is accepting (not shutting down), it is admitted and canceled even when the queue is full; `225` still precedes its `703`.
+- If active is `NOTIFICATION`: apply the equal-priority grouping table in §7.2 (standalone new replaces active + pending notifications; block member keeps same-gid, evicts different-gid).
+- If no request is active: apply §7.2 to pending notifications only; otherwise the notification queues normally. (Probe-unverified edge: active nil with higher-priority pending queued; this mirrors upstream's insertion-time "speaking" check.)
+- Block membership does not protect a new notification from the immediate-cancel rule when a non-`NOTIFICATION` is active (probe §4).
+- Event visibility follows the message's snapshot `Notify.Cancel` as all `703`s (default notifications are off). Stock may emit `703`/`701` before replying `225` (probe §1); voicego keeps its strict `225`-before-any-event invariant (§2.4), a documented wire divergence.
+
+### 7.4 Pending-victim event decision (quirk 1): emit `703`, documented divergence
+
+**Stock 0.12.0 quirk:** standalone new `TEXT` and higher-priority `MESSAGE` emit `703` for pending victims, but block-member admission silently drops queued different-gid (and standalone) same-priority messages with no `703` event; only the active different-gid victim gets `703` (probe §4).
+
+**Decision:** voicego emits exactly one `703` for **every** evicted pending victim on all paths (standalone replacement, block-member eviction, notification immediate cancel). This is an intentional, documented divergence from stock. Rationale:
+
+1. §2.2 already defines queued preemption as "removed and receive exactly one terminal `703`"; §2.1/§2.4 forbid silent drops and overflow is an explicit `502`.
+2. Session active tracking (`markActiveWithMask` `session.go:3117`, `takeActiveMask` `session.go:3142`, `OnCancel` `session.go:2999`) needs a terminal callback to clear per-message state; a silent drop would leak entries or require a special silent path.
+3. Observability/accessibility: clients can distinguish delivered vs canceled messages; delivery is already notification-gated, so default-off clients see no wire change.
+4. The divergence is narrow: an extra `703` for block-member-evicted pending victims that stock drops silently. Record it in `WIRE_DIVERGENCES.md` and assert voicego's behavior explicitly in conformance tests.
+
+Rejected alternative: match stock's silent drop (needs a silent-cancel path, hides dropped messages, contradicts the queue invariants above).
+
+### 7.5 Default session priority (companion change; owner confirmation requested)
+
+Voicego's session default priority is `types.PriorityText` (`internal/server/session.go:300`); stock 0.12.0's compiled default is `MESSAGE` (probe §2). With Q4 adopted, keeping the default at `TEXT` would make unconfigured pipelined `SPEAK`s cancel each other — the exact breakage §2.2 originally warned about.
+
+**Recommendation:** change the session default to `types.PriorityMessage` in the same landing (stock parity; Orca and Python `speechd` already set `MESSAGE`; explicit `SET self PRIORITY text` keeps `TEXT` self-replacement). This is user-visible for clients that never send `SET PRIORITY` (a default `SPEAK` moves to the `MESSAGE` lane and preempts `TEXT`/`NOTIFICATION`/`PROGRESS` per `types.Preempts`), so owner/orchestrator confirmation is requested before coding. If rejected, keep `TEXT` and document the resulting default pipelined-`SPEAK` self-preemption divergence in `WIRE_DIVERGENCES.md` and release notes (not recommended). `voicego say --priority` (`docs/CLI.md:727`) is explicit and unchanged unless the owner asks.
+
+### 7.6 STOP / CANCEL / PAUSE / RESUME / BLOCK interactions
+
+- **STOP/CANCEL (Amendment 1) unchanged.** Scopes remain `self`/`all`/client UID and cover all triples of the target client(s); `STOP` cancels only the active request and leaves pending block members queued (probe §4: second connection's `STOP all` -> `703` active `a1`, then `701` pending `a2`); `CANCEL` cancels active and drains pending with `703` and retires the worker (probe: `CANCEL all` -> `703 a2` and `703 a1`). Messages retain `GroupID` after `BLOCK END`; scope is never filtered by gid. Gating inside a block (`STOP`/`CANCEL` -> `332`) is per connection only: another connection outside a block can stop/cancel a blocked client's messages (ADR-0009 §7.3/§7.5).
+- **PAUSE/RESUME (ADR-0008) unchanged.** Admission-time equal-priority eviction evaluates regardless of the client's pause gate (a paused client's new request can still evict its own older same-priority active/queued request), while the new request itself still waits for resume. Preempting a paused active request follows ADR-0008 §2.7 (`703` after `704`, no `705`, residual `Cancel` clears the sink pause). `PAUSE`/`RESUME` inside a block return `332`; issued from outside the block (by the client after `BLOCK END` or by another connection) they act on block messages as usual. `RESUME` does not alter `GroupID`.
+- **Shutdown/cleanup:** disconnect/`QUIT` uses the existing cancel-client path (cancels active/pending including block messages). Pending victims already removed by preemption are never double-cancelled.
+
+### 7.7 Explicit non-changes and follow-ups
+
+- **Strict-higher `types.Preempts` parity is not changed here.** The probe confirms two known upstream deltas: stock `MESSAGE` stops active `TEXT` and clears queued `TEXT`/`NOTIFICATION`/`PROGRESS` (probe §4: `MESSAGE` while block `TEXT` active+pending -> `703` pending `a2`, `703` active `a1`, `701`); stock `IMPORTANT` stops active non-`IMPORTANT` but leaves queued `MESSAGE`/`TEXT` (probe: pending `a2` survives and speaks after `IMPORTANT` stops). Voicego keeps `types.Preempts` (`internal/types/types.go:39-63`) in this amendment; aligning those rows is a separate owner decision (small follow-up, ~1 d including tests) and stays documented as a divergence until then.
+- PROGRESS equal-priority "keep last" (`last_p5_block`) and PROGRESS-clears-NOTIFICATION are out of scope.
+- Cross-client global queues and cross-triple block atomicity remain out of scope (per-triple design).
+- `SET self DEBUG` inside a block was not probed; ADR-0009 §7.3 keeps it allowed pending an updated probe.
+- New wire codes: canonical `330`/`331`/`332` only; the `legacy` reply profile uses the same numbers (no upstream legacy equivalents) and documents that.
+
+### 7.8 Consequences and validation
+
+- Lifts §2.2's deferral: equal-priority `TEXT`/`NOTIFICATION` preemption and BLOCK grouping become active in the 2.8 line (ADR-0009 Amendment 2).
+- User-visible changes: pipelined `TEXT` (and default-priority `SPEAK` if the default is not changed) replaces older same-priority messages; incoming `NOTIFICATION` while non-`NOTIFICATION` is active is canceled immediately; block members evict different-gid pending/active same-priority requests. Orca (`MESSAGE`, no BLOCK grouping for ordinary speech), `spd-say` and Python `speechd` `say()` (`MESSAGE`) are unaffected by the equal-priority rule.
+- Validation: acceptance criteria in ADR-0009 §7.8; probe-derived vectors plus `-race` tests for races (admission vs completion vs STOP/CANCEL), queue-full admission with victims, exactly-one-terminal, `225` before any event, no `EventSink` under `stateMu`, notification-gated `703`s, and metrics; `scripts/probe_speechd_q4.py` remains the reproducible stock reference; Python/libspeechd and Orca smoke suites must stay green.
+- Metrics: reuse `preemptions_total` (`PreemptionQueued`/`PreemptionActive`, `internal/metrics/metrics.go:964-978`) and request-cancel/failure counters; no config key, proto change or sink change.

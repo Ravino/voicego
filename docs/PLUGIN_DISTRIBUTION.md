@@ -94,8 +94,14 @@ versions). Native engine bundles ship their private TTS libraries under
 | `espeak-ng` | 1.0.0 | bundled `libespeak-ng.so.1` under `$ORIGIN/lib`; `espeak-ng-data` recommended catalog asset (installed into `espeak-ng-data`, bound to `voice_data_path`; or system/user data) |
 | `rhvoice` | 1.0.2 | bundled `libRHVoice` plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.29; Russian language + `irina` voice recommended catalog assets (or system/user data under `/usr/share/RHVoice`) |
 | `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.18; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset (or user models) |
-| `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "lazy"` default; `min_voicego: 2.8.0` |
+| `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
 | `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
+
+The table lists the currently published 2.8 catalog. The in-tree
+`piper-streaming` plugin is 1.0.1 (hybrid whole-decode threshold default
+1.0 s, clamped to [0.8, 1.5] s; `load = "eager"` default in both the manifest
+and plugin config, warming the default voice at boot for ~0.8 s and ~90 MiB);
+the published catalog still carries 1.0.0 until the next catalog publish.
 
 Engine bundles are per-arch (`linux-amd64`, `linux-arm64`). Piper model
 artifacts declare arch-neutral `host_requirements` (`os: any`, `arch: any`);
@@ -1781,8 +1787,8 @@ transition lets clients verify both catalog generations.
   implemented in the checked-in workflow, verified locally, and ran on
   GitHub-hosted runners (2026-12-24). Catalog `library` assets remain rejected.
   Non-amd64 native catalog builds are not part of the 2.8 baseline; the
-  checked-in 2.8.1 refresh adds `arm64` catalog builds and smoke rows, while
-  core release packages for `arm64` remain deferred.
+  checked-in 2.8.1 refresh adds `arm64` catalog builds and smoke rows, and
+  core release packages now ship `arm64` (Arch remains `x86_64`-only).
 - **Phase 4 (implemented; run and published 2026-12-24):** `plugins/upstreams.lock.json`,
   `scripts/plugin_upstreams.py validate|watch`, `pin_plugin_inputs.py`,
   `resolve_plugin_inputs.py`, the 2.8 e2e checks, and the runbook in

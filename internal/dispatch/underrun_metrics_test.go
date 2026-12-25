@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -101,13 +102,18 @@ var _ apisink.Diagnostics = (*diagSink)(nil)
 
 func newDiagDispatcher(t *testing.T, dev *diagDevice, m *metrics.Registry) *Dispatcher {
 	t.Helper()
+	return newDiagDispatcherFor(t, dev, m, testSinkName, testSinkName)
+}
+
+func newDiagDispatcherFor(t *testing.T, dev *diagDevice, m *metrics.Registry, module, kind string) *Dispatcher {
+	t.Helper()
 	client := &FakeSynthClient{Chunks: dispatchtest.SilenceChunks(1, 2)}
 	router := NewFakeRouter().AddEngine(testEngineName, client)
 	d, err := New(
 		router,
-		map[string]apisink.Plugin{testSinkName: dev.newSink()},
-		map[string]apisink.Config{testSinkName: {Name: testSinkName}},
-		Defaults{Engine: testEngineName, OutputModule: testSinkName},
+		map[string]apisink.Plugin{module: dev.newSink()},
+		map[string]apisink.Config{module: {Name: kind, EndpointID: module}},
+		Defaults{Engine: testEngineName, OutputModule: module},
 		Config{
 			Metrics:     m,
 			SinkFactory: func(string) (apisink.Plugin, error) { return dev.newSink(), nil },
@@ -247,5 +253,62 @@ func TestUnderrunFinalDrainInsideCloseFlushed(t *testing.T) {
 	}
 	if got := m.Snapshot().SinkUnderruns; got != 12 {
 		t.Fatalf("underruns after Close-time final drain = %d, want 12 (5 sampled + 7 drained in Close)", got)
+	}
+}
+
+// Underruns are attributed to the configured endpoint ID (module) and backend
+// kind, including the Close-time final delta.
+func TestUnderrunPerModuleAndKindLabels(t *testing.T) {
+	dev := &diagDevice{}
+	m := metrics.New()
+	d := newDiagDispatcherFor(t, dev, m, "ep-main", "alsa")
+	dev.setHook(func(s *diagSink) { s.ur.Add(5) })
+
+	events := dispatchtest.NewRecordingEvents(16)
+	if err := d.Enqueue(t.Context(), Request{
+		ClientID: 1, Priority: types.PriorityText, Engine: testEngineName, Voice: "v",
+		OutputMod: "ep-main", Text: "hi", Events: events, MessageID: 1,
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitEvent(t, events, "end")
+	s := waitSnapshot(t, m, func(s metrics.Snapshot) bool { return s.SinkUnderruns == 5 })
+	if len(s.SinkUnderrunCounts) != 1 {
+		t.Fatalf("SinkUnderrunCounts = %+v, want 1 series", s.SinkUnderrunCounts)
+	}
+	if got := s.SinkUnderrunCounts[0]; got.Module != "ep-main" || got.Kind != "alsa" || got.Count != 5 {
+		t.Fatalf("series = %+v, want ep-main/alsa=5", got)
+	}
+
+	// The Close-time final delta must land on the same module/kind series.
+	dev.setCloseUnderruns(7)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := shutdownDispatcher(d, ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	final := m.Snapshot()
+	if final.SinkUnderruns != 12 {
+		t.Fatalf("aggregate underruns = %d, want 12", final.SinkUnderruns)
+	}
+	if len(final.SinkUnderrunCounts) != 1 {
+		t.Fatalf("SinkUnderrunCounts after close = %+v, want 1 series", final.SinkUnderrunCounts)
+	}
+	if got := final.SinkUnderrunCounts[0]; got.Module != "ep-main" || got.Kind != "alsa" || got.Count != 12 {
+		t.Fatalf("series after close = %+v, want ep-main/alsa=12", got)
+	}
+
+	var b strings.Builder
+	if err := m.WritePrometheus(&b); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		"voicegod_sink_underruns_total 12\n",
+		`voicegod_sink_underruns_total{module="ep-main",kind="alsa"} 12`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("prometheus output missing %q\n%s", want, out)
+		}
 	}
 }

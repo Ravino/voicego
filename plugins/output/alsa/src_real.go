@@ -5,7 +5,10 @@ package alsa
 // src_real.go is the production ALSA resampler front-stage: libsamplerate
 // SRC_SINC_FASTEST, the same converter the JACK sink uses. It converts the
 // engine's per-utterance S16LE input rate to the ALSA device rate and emits
-// S16LE PCM for the FROZEN Phase 2 writei path (applyHeadroom → serveWrite).
+// S16LE PCM for the FROZEN Phase 2 writei path (serveWrite). The writer
+// applies anti-clip headroom to the input BEFORE this stage, so SINC
+// inter-sample overshoot has headroom and is not clamped by
+// src_float_to_short_array (see serveWriteResampled).
 //
 // CGO justification: libsamplerate is the quality SRC used throughout voicego's
 // audio path (the JACK sink already links it). The alternative — relying on the

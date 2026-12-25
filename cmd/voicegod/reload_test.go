@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ type reloadConfigSpec struct {
 	logLevel            string
 	language            string
 	voice               string
+	outputModule        string
 	engineOutputModule  string
 	defaultEngine       string
 	addAltEngine        bool
@@ -79,7 +81,11 @@ func (h *reloadHarness) renderConfig(spec reloadConfigSpec) string {
 	fmt.Fprintf(&b, "engine = %q\n", defaultEngine)
 	fmt.Fprintf(&b, "language = %q\n", spec.language)
 	fmt.Fprintf(&b, "voice = %q\n", spec.voice)
-	fmt.Fprintf(&b, "output_module = \"null\"\n\n")
+	outputModule := spec.outputModule
+	if outputModule == "" {
+		outputModule = "null"
+	}
+	fmt.Fprintf(&b, "output_module = %q\n\n", outputModule)
 	fmt.Fprintf(&b, "[engines]\n")
 	fmt.Fprintf(&b, "plugin_dir = %q\n", h.pluginDir)
 	if spec.recoveryCooldown != "" {
@@ -152,6 +158,11 @@ func newReloadHarness(t *testing.T) *reloadHarness {
 // before Start.
 func newReloadHarnessWith(t *testing.T, mutate func(*reloadWorkerConfig)) *reloadHarness {
 	t.Helper()
+	return newReloadHarnessSpec(t, mutate, reloadConfigSpec{logLevel: "error", language: "en", voice: "default"})
+}
+
+func newReloadHarnessSpec(t *testing.T, mutate func(*reloadWorkerConfig), initialSpec reloadConfigSpec) *reloadHarness {
+	t.Helper()
 	_ = testutil.NewXDG(t)
 
 	dir := shortActDir(t)
@@ -178,7 +189,6 @@ func newReloadHarnessWith(t *testing.T, mutate func(*reloadWorkerConfig)) *reloa
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	initialSpec := reloadConfigSpec{logLevel: "error", language: "en", voice: "default"}
 	if err := os.WriteFile(h.rootPath, []byte(h.renderConfig(initialSpec)), 0o600); err != nil {
 		t.Fatalf("write initial config: %v", err)
 	}
@@ -1909,4 +1919,112 @@ func TestReloadSession_ExcludedPinFallsBackAndReapplies(t *testing.T) {
 
 	client.send(t, "QUIT")
 	_, _ = client.expectCode(t, 2*time.Second, 231)
+}
+
+type reloadProbeSink struct {
+	name   string
+	avail  atomic.Bool
+	probes atomic.Int32
+}
+
+func (s *reloadProbeSink) Info() apisink.Info {
+	return apisink.Info{Name: s.name, Caps: apisink.Caps{StreamConfigurable: true}}
+}
+func (s *reloadProbeSink) SupportsStreamConfigurable() bool { return true }
+func (s *reloadProbeSink) Open(context.Context, apisink.Config) error {
+	return nil
+}
+func (s *reloadProbeSink) Write(context.Context, apisink.AudioChunk) error { return nil }
+func (s *reloadProbeSink) Drain(context.Context) error                     { return nil }
+func (s *reloadProbeSink) Cancel(context.Context) error                    { return nil }
+func (s *reloadProbeSink) Close() error                                    { return nil }
+func (s *reloadProbeSink) Probe(context.Context) error {
+	s.probes.Add(1)
+	if s.avail.Load() {
+		return nil
+	}
+	return apisink.ErrUnavailable
+}
+
+// SIGHUP re-probes auto sinks, resets sticky selections to the new probe
+// result, and still reports no config changes for a no-op reload.
+func TestReloadWorker_SIGHUPReprobesAutoSinks(t *testing.T) {
+	pw := &reloadProbeSink{name: "pipewire"}
+	alsa := &reloadProbeSink{name: "alsa"}
+	alsa.avail.Store(true)
+	var custom *dispatch.Dispatcher
+	h := newReloadHarnessSpec(t, func(cfg *reloadWorkerConfig) {
+		sinks := map[string]apisink.Plugin{"pipewire": pw, "alsa": alsa}
+		outputs := map[string]apisink.Config{
+			"pipewire": {Name: "pipewire", EndpointID: "pipewire"},
+			"alsa":     {Name: "alsa", EndpointID: "alsa"},
+		}
+		d, err := dispatch.New(
+			routerAdapter{sup: cfg.Supervisor, log: cfg.Logger},
+			sinks,
+			outputs,
+			dispatch.Defaults{Engine: "stub", OutputModule: dispatch.AutoOutputModule},
+			dispatch.Config{QueueSize: 8, IdleTTL: 2 * time.Second},
+			cfg.Logger,
+		)
+		if err != nil {
+			t.Fatalf("custom dispatch.New: %v", err)
+		}
+		custom = d
+		cfg.Dispatcher = d
+	}, reloadConfigSpec{
+		logLevel:     "error",
+		language:     "en",
+		voice:        "default",
+		outputModule: dispatch.AutoOutputModule,
+	})
+	if custom == nil {
+		t.Fatal("custom dispatcher not installed")
+	}
+	t.Cleanup(func() {
+		h.stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = custom.Shutdown(ctx)
+	})
+
+	custom.ProbeAutoSinks(t.Context())
+	if got, err := custom.OutputCandidates("stub", ""); err != nil || len(got) == 0 || got[0] != "alsa" {
+		t.Fatalf("boot auto candidates = %v, %v; want alsa first", got, err)
+	}
+	if pw.probes.Load() != 1 || alsa.probes.Load() != 1 {
+		t.Fatalf("boot probes pw=%d alsa=%d, want 1/1", pw.probes.Load(), alsa.probes.Load())
+	}
+
+	// pipewire becomes available; a no-op SIGHUP must still re-probe and move
+	// sticky from alsa to pipewire without reporting config changes.
+	pw.avail.Store(true)
+	sendReloadSelfSIGHUP(t)
+	rec := waitReloadRecord(t, h.status.Path(), 0)
+	if rec.Outcome != goruntime.OutcomeAccepted || len(rec.Changed) != 0 {
+		t.Fatalf("no-op reprobe reload outcome=%q changed=%v, want accepted/no changes", rec.Outcome, rec.Changed)
+	}
+	if pw.probes.Load() != 2 {
+		t.Errorf("pipewire probes after SIGHUP = %d, want 2", pw.probes.Load())
+	}
+	if alsa.probes.Load() != 1 {
+		t.Errorf("alsa probes after SIGHUP = %d, want 1", alsa.probes.Load())
+	}
+	if got, err := custom.OutputCandidates("stub", ""); err != nil || len(got) == 0 || got[0] != "pipewire" {
+		t.Fatalf("candidates after SIGHUP = %v, %v; want pipewire first", got, err)
+	}
+
+	// pipewire goes away; the next SIGHUP moves sticky back to alsa.
+	pw.avail.Store(false)
+	sendReloadSelfSIGHUP(t)
+	rec = waitReloadRecord(t, h.status.Path(), rec.Generation)
+	if rec.Outcome != goruntime.OutcomeAccepted || len(rec.Changed) != 0 {
+		t.Fatalf("second reload outcome=%q changed=%v, want accepted/no changes", rec.Outcome, rec.Changed)
+	}
+	if got, err := custom.OutputCandidates("stub", ""); err != nil || len(got) == 0 || got[0] != "alsa" {
+		t.Fatalf("candidates after second SIGHUP = %v, %v; want alsa first", got, err)
+	}
+	if pw.probes.Load() != 3 || alsa.probes.Load() != 2 {
+		t.Errorf("probes after second SIGHUP pw=%d alsa=%d, want 3/2", pw.probes.Load(), alsa.probes.Load())
+	}
 }

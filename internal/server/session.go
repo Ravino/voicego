@@ -207,6 +207,9 @@ type session struct {
 	// non-mTLS session it is the self-asserted CLIENT_NAME (legacy behaviour).
 	displayName string
 	priority    types.Priority
+	// blockGID is the active BLOCK group ID for this connection (0 = outside,
+	// ADR-0009 §7.2). Session reader goroutine only.
+	blockGID uint64
 	// engineName is the dispatcher.Request.Engine selector. SSIP does not
 	// expose a SET ENGINE verb; SET OUTPUT_MODULE updates ONLY this field
 	// (frozen D1: OUTPUT_MODULE == engine in the SSIP wire model). The sink is
@@ -297,7 +300,7 @@ func newSession(ctx context.Context, cancel context.CancelFunc, conn apitranspor
 		writerDone:    make(chan struct{}),
 		writerStarted: make(chan struct{}),
 		settings:      defaultsToWire(snap.Defaults),
-		priority:      types.PriorityText,
+		priority:      types.PriorityMessage,
 		activeMsgs:    make(map[types.MessageID]types.NotifyMask),
 	}
 
@@ -1026,6 +1029,16 @@ func (s *session) handle(line string) bool {
 		s.cmdExtension(verb, args)
 		return false
 	}
+	// In-block gate (ADR-0009 §7.3): upstream parser-table compatibility.
+	// These verbs are refused on verb recognition, before argument parsing or
+	// scope validation, while this connection is inside a BLOCK.
+	if s.blockGID != 0 {
+		switch verb {
+		case "HISTORY", "STOP", "CANCEL", "PAUSE", "RESUME", "LIST", "GET", "HELP":
+			s.reply(ssip.CodeCanonicalNotAllowedInsideBlock, "ERR NOT ALLOWED INSIDE BLOCK")
+			return false
+		}
+	}
 	switch verb {
 	case "":
 		s.replyBadSyntax()
@@ -1344,6 +1357,14 @@ func (s *session) cmdSet(args []string) {
 			"ERR MISSING PARAMETER", "ERR BAD SYNTAX")
 		return
 	}
+	param := strings.ToUpper(args[1])
+	// In-block SET gate (ADR-0009 §7.3): recognized gated parameter tokens
+	// answer 332 before scope/arity/value validation. Missing parameter names
+	// keep the 510/413 path above; unknown parameters keep 500 below.
+	if s.blockGID != 0 && blockGatedSetParams[param] {
+		s.reply(ssip.CodeCanonicalNotAllowedInsideBlock, "ERR NOT ALLOWED INSIDE BLOCK")
+		return
+	}
 	scope, serr := s.parseScope(args[0])
 	if serr != nil {
 		s.reply(serr.code, serr.msg)
@@ -1353,7 +1374,6 @@ func (s *session) cmdSet(args []string) {
 		s.replyMissingParameter()
 		return
 	}
-	param := strings.ToUpper(args[1])
 	value := unquote(strings.Join(args[2:], " "))
 
 	// selfOnlyInvalid rejects all/uid scopes for parameters that accept only
@@ -2221,6 +2241,7 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	req := dispatch.Request{
 		ClientID:     s.id,
 		Priority:     prio,
+		GroupID:      s.blockGID,
 		Engine:       engineName,
 		Voice:        voice,
 		Language:     lang,
@@ -2312,8 +2333,19 @@ func (s *session) cmdHistory(args []string) {
 	s.replyNotImplemented()
 }
 
-// cmdBlock acknowledges BLOCK BEGIN/END. Phase 1D ignores the boundary;
-// per-block grouping is a Phase 4 dispatcher feature.
+// blockGatedSetParams are the SET parameter tokens refused with 332 while the
+// connection is inside a BLOCK (ADR-0009 §7.3). All other parameters remain
+// allowed and behave exactly as outside a block.
+var blockGatedSetParams = map[string]bool{
+	"PRIORITY":      true,
+	"CLIENT_NAME":   true,
+	"OUTPUT_MODULE": true,
+	"SPELLING":      true,
+}
+
+// cmdBlock implements BLOCK BEGIN/END session state (ADR-0009 §7.2). The
+// numeric 330/331 codes are used under both reply profiles. BLOCK END only
+// clears the session state; already-admitted messages retain their GroupID.
 func (s *session) cmdBlock(args []string) {
 	if len(args) == 0 {
 		s.replyMissingParameter()
@@ -2321,8 +2353,18 @@ func (s *session) cmdBlock(args []string) {
 	}
 	switch strings.ToUpper(args[0]) {
 	case "BEGIN":
+		if s.blockGID != 0 {
+			s.reply(ssip.CodeCanonicalAlreadyInsideBlock, "ERR ALREADY INSIDE BLOCK")
+			return
+		}
+		s.blockGID = s.srv.nextBlockGID()
 		s.reply(ssip.CodeOKInsideBlock, "OK INSIDE BLOCK")
 	case "END":
+		if s.blockGID == 0 {
+			s.reply(ssip.CodeCanonicalAlreadyOutsideBlock, "ERR ALREADY OUTSIDE BLOCK")
+			return
+		}
+		s.blockGID = 0
 		s.reply(ssip.CodeOKOutsideBlock, "OK OUTSIDE BLOCK")
 	default:
 		s.replyInvalidParam()

@@ -20,7 +20,7 @@ models_path = ""
 # default_voice = "en_US-amy-low"
 # default_language = "en-US"
 num_threads = 4
-load = "lazy"
+load = "eager"
 # preload_voices = []
 `
 
@@ -33,7 +33,7 @@ func piperStreamingSchema() *enginehost.PluginConfigSchema {
 			{Key: "default_language", Type: "string", Default: json.RawMessage(`""`), Group: "voices"},
 			{Key: "num_threads", Type: "integer", Default: json.RawMessage(`4`), Min: json.RawMessage(`0`), Group: "latency"},
 			{Key: "preload_voices", Type: "string_list", Group: "voices"},
-			{Key: "load", Type: "string", Enum: json.RawMessage(`["lazy","eager"]`), Default: json.RawMessage(`"lazy"`), Group: "runtime"},
+			{Key: "load", Type: "string", Enum: json.RawMessage(`["lazy","eager"]`), Default: json.RawMessage(`"eager"`), Group: "runtime"},
 		},
 	}
 }
@@ -108,11 +108,11 @@ func piperStreamingBundle(t *testing.T, e *testEnv) (string, *Manifest) {
 	t.Helper()
 	return e.bundle(bundleSpec{
 		Engine:      piperStreamingEngine,
-		Version:     "1.0.0",
+		Version:     "1.0.1",
 		DisplayName: "Piper Streaming (split VITS, ONNX Runtime)",
 		Description: "Optional streaming Piper VITS speech engine with pre-split ONNX encoder/decoder models, direct ONNX Runtime 1.24.4 and a pinned eSpeak NG phonemizer.",
 		Sign:        true,
-		Load:        "lazy",
+		Load:        "eager",
 		MinVoicego:  "2.8.0",
 		NoTemplate:  true,
 		Voices:      &ManifestVoices{Mode: "dynamic"},
@@ -191,7 +191,7 @@ func newPiperStreamingWorld(t *testing.T) *piperStreamingWorld {
 		Description:  "Optional streaming Piper VITS speech engine.",
 		PublisherKey: e.pubB64,
 		SourceRepo:   "https://github.com/Ravino/voicego",
-		Versions:     map[string]string{"1.0.0": bundle},
+		Versions:     map[string]string{"1.0.1": bundle},
 		MinVoicego:   "2.8.0",
 		Voices:       json.RawMessage(`{"mode":"dynamic"}`),
 		ConfigSchema: mustMarshalJSON(t, piperStreamingSchema()),
@@ -247,7 +247,7 @@ func TestPiperStreamingSchema2BundleTemplateAndHostGate(t *testing.T) {
 	if vb.Manifest.Compatibility == nil || vb.Manifest.Compatibility.MinVoicego != "2.8.0" {
 		t.Fatalf("compatibility = %+v", vb.Manifest.Compatibility)
 	}
-	if vb.Manifest.EngineDefaults == nil || vb.Manifest.EngineDefaults.Load != "lazy" ||
+	if vb.Manifest.EngineDefaults == nil || vb.Manifest.EngineDefaults.Load != "eager" ||
 		vb.Manifest.EngineDefaults.ConfigTemplate != "piper-streaming.example.toml" {
 		t.Fatalf("engine_defaults = %+v", vb.Manifest.EngineDefaults)
 	}
@@ -288,7 +288,7 @@ func TestPiperStreamingFreshInstallDryRunPreview(t *testing.T) {
 	mgr := w.manager()
 
 	res, err := mgr.Install(t.Context(), InstallRequest{
-		Name: piperStreamingEngine, Version: "1.0.0", Recommended: true,
+		Name: piperStreamingEngine, Version: "1.0.1", Recommended: true,
 		AssetOptions: map[string]string{"variant": "int8"},
 		DryRun:       true, Yes: true,
 	})
@@ -297,16 +297,16 @@ func TestPiperStreamingFreshInstallDryRunPreview(t *testing.T) {
 	if !res.DryRun || res.Plan == nil || res.Changed {
 		t.Fatalf("dry-run result = dry_run=%v plan=%v changed=%v", res.DryRun, res.Plan, res.Changed)
 	}
-	if res.Plan.Engine != piperStreamingEngine || res.Plan.Version != "1.0.0" {
+	if res.Plan.Engine != piperStreamingEngine || res.Plan.Version != "1.0.1" {
 		t.Fatalf("plan identity = %+v", res.Plan)
 	}
-	if res.Plan.VersionDir != w.e.versionDir(piperStreamingEngine, "1.0.0") {
+	if res.Plan.VersionDir != w.e.versionDir(piperStreamingEngine, "1.0.1") {
 		t.Fatalf("plan version dir = %q", res.Plan.VersionDir)
 	}
 	if res.Plan.ConfigPath != w.e.paths.EngineConfigPath(piperStreamingEngine) || !res.Plan.ConfigSeed {
 		t.Fatalf("plan config = path %q seed %v", res.Plan.ConfigPath, res.Plan.ConfigSeed)
 	}
-	if res.Plan.DropInPath != w.e.dropIn(piperStreamingEngine) || !strings.Contains(res.Plan.DropInContent, "lazy") {
+	if res.Plan.DropInPath != w.e.dropIn(piperStreamingEngine) || !strings.Contains(res.Plan.DropInContent, "eager") {
 		t.Fatalf("plan drop-in = path %q content %q", res.Plan.DropInPath, res.Plan.DropInContent)
 	}
 	if len(res.Plan.Assets) != 1 {
@@ -339,10 +339,10 @@ func TestPiperStreamingFreshInstallDryRunPreview(t *testing.T) {
 	if res.Plan.Requirements == nil {
 		t.Fatal("plan has no requirement report")
 	}
-	assertPreviewNoWrites(t, w.e, piperStreamingEngine, "1.0.0")
+	assertPreviewNoWrites(t, w.e, piperStreamingEngine, "1.0.1")
 
 	noSeeds, err := mgr.Install(t.Context(), InstallRequest{
-		Name: piperStreamingEngine, Version: "1.0.0", Recommended: true,
+		Name: piperStreamingEngine, Version: "1.0.1", Recommended: true,
 		AssetOptions: map[string]string{"initial_default": "false"},
 		DryRun:       true, Yes: true,
 	})
@@ -361,7 +361,7 @@ func TestPiperStreamingFreshInstallDryRunPreview(t *testing.T) {
 		skipped["default_language"] != "condition_not_met" {
 		t.Fatalf("initial_default=false skipped seeds = %+v", noSeeds.Plan.AssetSkipped)
 	}
-	assertPreviewNoWrites(t, w.e, piperStreamingEngine, "1.0.0")
+	assertPreviewNoWrites(t, w.e, piperStreamingEngine, "1.0.1")
 }
 
 func TestPiperStreamingFreshInstallSeedsConfigInstallsModelAndReloads(t *testing.T) {
@@ -377,12 +377,12 @@ func TestPiperStreamingFreshInstallSeedsConfigInstallsModelAndReloads(t *testing
 	})
 
 	res, err := mgr.Install(t.Context(), InstallRequest{
-		Name: piperStreamingEngine, Version: "1.0.0", Recommended: true,
+		Name: piperStreamingEngine, Version: "1.0.1", Recommended: true,
 		AssetOptions: map[string]string{"variant": "int8"}, Yes: true,
 	})
 	requireNoError(t, err, "piper-streaming fresh install")
 
-	if !res.Changed || res.Engine != piperStreamingEngine || res.Version != "1.0.0" {
+	if !res.Changed || res.Engine != piperStreamingEngine || res.Version != "1.0.1" {
 		t.Fatalf("install result = %+v", res)
 	}
 	if !res.ConfigSeeded || res.ConfigPath != e.paths.EngineConfigPath(piperStreamingEngine) {
@@ -398,16 +398,16 @@ func TestPiperStreamingFreshInstallSeedsConfigInstallsModelAndReloads(t *testing
 		t.Fatalf("signal count = %d, want 1", sig.count())
 	}
 
-	if got := symlinkTarget(t, e.symlink(piperStreamingEngine)); got != symlinkTargetFor(piperStreamingEngine, "1.0.0") {
-		t.Fatalf("active symlink target = %q, want %q", got, symlinkTargetFor(piperStreamingEngine, "1.0.0"))
+	if got := symlinkTarget(t, e.symlink(piperStreamingEngine)); got != symlinkTargetFor(piperStreamingEngine, "1.0.1") {
+		t.Fatalf("active symlink target = %q, want %q", got, symlinkTargetFor(piperStreamingEngine, "1.0.1"))
 	}
-	if !pathExists(filepath.Join(e.versionDir(piperStreamingEngine, "1.0.0"), "lib", "libonnxruntime.so")) {
+	if !pathExists(filepath.Join(e.versionDir(piperStreamingEngine, "1.0.1"), "lib", "libonnxruntime.so")) {
 		t.Fatal("bundled onnxruntime library missing from version dir")
 	}
 
 	dropIn, err := os.ReadFile(e.dropIn(piperStreamingEngine))
 	requireNoError(t, err, "read piper-streaming drop-in")
-	if !strings.Contains(string(dropIn), "lazy") ||
+	if !strings.Contains(string(dropIn), "eager") ||
 		!strings.Contains(string(dropIn), e.paths.EngineConfigPath(piperStreamingEngine)) {
 		t.Fatalf("drop-in = %s", dropIn)
 	}
@@ -490,14 +490,14 @@ func TestPiperStreamingFreshInstallSeedsConfigInstallsModelAndReloads(t *testing
 		}
 	}
 	if summary == nil || !summary.Installed || !summary.Managed || !summary.Configured ||
-		summary.Version != "1.0.0" {
+		summary.Version != "1.0.1" {
 		t.Fatalf("list summary = %+v (all=%+v)", summary, list.Plugins)
 	}
 	info, err := mgr.Info(t.Context(), piperStreamingEngine, InfoOptions{})
 	requireNoError(t, err, "info piper-streaming")
 	if info.Engine != piperStreamingEngine || !info.Installed ||
 		info.Manifest == nil || info.Manifest.SchemaVersion != 2 ||
-		info.Manifest.EngineDefaults == nil || info.Manifest.EngineDefaults.Load != "lazy" ||
+		info.Manifest.EngineDefaults == nil || info.Manifest.EngineDefaults.Load != "eager" ||
 		info.SchemaSummary == nil || !info.SchemaSummary.Supported ||
 		info.SchemaSummary.SchemaVersion != 1 || info.SchemaSummary.FieldCount != 6 ||
 		info.ConfigSchema == nil {

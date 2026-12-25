@@ -3,9 +3,10 @@
 # Positioning: separate opt-in streaming Piper engine. It decodes a split
 # VITS model (encoder.onnx + decoder.onnx) through directly linked ONNX
 # Runtime 1.24.4 and phonemizes through a pinned eSpeak NG 1.52.0 backport
-# (espeak_TextToPhonemesWithTerminator). Short utterances (<= 2.5 s encoded)
+# (espeak_TextToPhonemesWithTerminator). Short utterances (<= 1.0 s encoded)
 # use one whole-graph decode; longer ones stream adaptive decoder windows with
-# a small future-audio buffer instead of waiting for the whole utterance.
+# a small future-audio buffer instead of waiting for the whole utterance. The
+# internal threshold defaults to 1.0 s and is guard-railed to [0.8, 1.5] s.
 #
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host
 # hands its path to the plugin via VOICEGO_PLUGIN_CONFIG at spawn. The matching
@@ -49,10 +50,13 @@ models_path = ""
 # the documented default (4).
 num_threads = 4
 
-# Model load policy: "lazy" (default) opens no ONNX sessions at init; "eager"
-# warms either the voices in preload_voices or, if that key is omitted, the
-# configured default_voice (or first catalogue voice).
-load = "lazy"
+# Model load policy: "eager" (default) warms either the voices in
+# preload_voices or, if that key is omitted, the configured default_voice (or
+# first catalogue voice) at init; "lazy" opens no ONNX sessions before the
+# first SPEAK. Independently, the host engine entry created by
+# `voicego plugin install` defaults to load = "eager" (manifest
+# engine_defaults.load), so the plugin is spawned and warmed at daemon boot.
+load = "eager"
 
 # Explicit voices to warm at init, in order. Names are catalogue voice names
 # (sidecar stems). Omitted under load="lazy" means no warm-up; omitted under

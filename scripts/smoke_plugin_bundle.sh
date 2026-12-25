@@ -41,7 +41,11 @@ if [ -z "$archive" ] && [ -z "$bundle_dir" ]; then usage; fi
 
 own_work=0
 if [ -z "$work" ]; then
-  work="$(mktemp -d "${TMPDIR:-/tmp}/vg-bundle.XXXXXX")"
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  repo_root="$(cd -- "${script_dir}/.." && pwd)"
+  tmp_parent="${TMPDIR:-${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-${repo_root}/tmp}}}"
+  mkdir -p "${tmp_parent}"
+  work="$(mktemp -d "${tmp_parent}/vg-bundle.XXXXXX")"
   own_work=1
 else
   mkdir -p "$work"

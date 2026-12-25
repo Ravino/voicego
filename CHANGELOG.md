@@ -1,5 +1,79 @@
 # voicego — Changelog
 
+## v2.8.5 — 2026-12-25
+
+- **Per-module underrun labels, SIGHUP `auto` re-probe and piper×ALSA crackle
+  fix.** `voicegod_sink_underruns_total{module,kind}` now breaks underruns
+  down by configured output endpoint (`module`) and backend kind (`kind`)
+  while the unlabeled aggregate series is kept for existing scrapes/logs; the
+  labeled series are bounded by loaded endpoints/backend kinds and sampled on
+  the 1 s tick, on release and once after handle Close. A committed SIGHUP
+  reload re-probes `auto` sink candidates from the fixed order and resets
+  sticky auto choices so the next request picks the new probe result (no
+  mid-utterance switch); explicit sinks never fall back. ALSA Variant-C
+  S16→S16 resampling now applies the −3 dB anti-clip headroom *before*
+  libsamplerate instead of after, so inter-sample overshoot is no longer
+  clamped at ±full scale — the root cause of mild piper crackling (on a hot
+  16 kHz piper-like signal the old order pinned 1112 SRC output samples at
+  the int16 rail; the fixed order has 0). `docs/DEPLOYMENT.md`,
+  `docs/CONFIG.md` and `DESIGN_OBSERVABILITY.md` document the behaviour.
+- **`BLOCK` grouping (G7) implemented (ADR-0009 §7, ADR-0002 §7).** `BLOCK
+  BEGIN`/`BLOCK END` use a per-connection `blockGID` from a server-wide
+  monotonic source and reply `260 OK INSIDE BLOCK`/`261 OK OUTSIDE BLOCK`
+  (`330` already inside, `331` already outside); messages snapshot
+  `Request.GroupID`. `332 ERR NOT ALLOWED INSIDE BLOCK` gates the
+  probe-confirmed in-block matrix (top-level `HISTORY`, `STOP`, `CANCEL`,
+  `PAUSE`, `RESUME`, `LIST`, `GET`, `HELP` and `SET`
+  `PRIORITY`/`CLIENT_NAME`/`OUTPUT_MODULE`/`SPELLING`), while `BLOCK`,
+  synthesis verbs, `HELLO`, `QUIT`/`BYE`, `X-*` and other `SET` parameters
+  stay allowed. Equal-priority `TEXT`/`NOTIFICATION` admission is
+  group-aware: standalone requests replace all same-priority pending/active
+  requests, block members keep same-group FIFO and evict different-group
+  requests, and one `703` is emitted per evicted pending victim (documented
+  divergence from stock's silent drop for block-member admission). An
+  incoming `NOTIFICATION` while a non-`NOTIFICATION` is active is admitted
+  and canceled immediately (`225` before `703`, no `701`). The session
+  default priority changes from `TEXT` to `MESSAGE` (stock parity). Q4 was
+  closed with a stock speech-dispatcher 0.12.0 probe
+  (`scripts/probe_speechd_q4.py`); strict-higher `types.Preempts` parity
+  remains a follow-up. See `SSIP_VERBS.md` and `docs/WIRE_DIVERGENCES.md`.
+- **Performance: piper-streaming and engine first-PCM.** `piper-streaming`
+  1.0.1 (the published catalog still carries 1.0.0 until the next catalog
+  publish) caches the selected process-global eSpeak voice state (skips
+  `espeak_SetVoiceByName` when voice and data dir are unchanged, ~1.7–2.5 ms
+  per utterance on repeated speech), lowers the hybrid whole-decode threshold
+  from 2.5 s to 1.0 s guard-railed to `[0.8, 1.5]` s (model-derived; ~50 %
+  lower worst-case short-utterance first-PCM), and defaults `load = "eager"`
+  (also `engine_defaults.load = "eager"` in the manifest), warming the
+  default/first voice bundle and ONNX Runtime session off the first SPEAK at
+  the cost of ~0.8 s added boot time and ~90 MiB resident. The ring-buffer
+  consumer poll drops from 1 ms to 100 µs in espeak-ng, espeak and rhvoice.
+  A lazy never-spawned default engine now gets startup sink prewarm at the
+  static mono `S16LE` format without being spawned. Measured
+  CPU-feature/SIMD/PGO work shows no upside on current evidence (our Go code
+  is cold in profiles, libsamplerate costs ~0.33 % of one core, and the
+  bundled ONNX Runtime already runtime-dispatches AVX2/AVX-512).
+- **RPM packages, online `install.sh`, arm64 core releases.** Releases now
+  include Fedora/RHEL-family RPM packages (`voicego-<ver>-1.<rpmarch>.rpm`
+  default and `voicego-upx-<ver>-1.<rpmarch>.rpm`, `x86_64`/`aarch64`), a
+  per-release `install.sh` asset (`curl -fsSL
+  https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh`
+  detects `x86_64`/`amd64` and `aarch64`/`arm64`, verifies SHA-256 and runs
+  the matching default tarball installer), and arm64 core builds/packages:
+  `arm64` tarballs (default and UPX), `.deb` `arm64` and RPM `aarch64`. Arch
+  packages remain `x86_64`-only. CI adds the `newfon` data-asset builder test
+  to the native lane and runs the pinned build-revision reachability test
+  with `fetch-depth: 0`; the `espeak-ng-data` catalog asset is aligned as
+  `recommended: true`. Tests and scripts use a project-local temp root
+  (`tmp/`, Makefile `TEST_TMP_ROOT`/`TMPDIR`) instead of `/tmp`.
+- **Tests and tooling.** Added the opt-in dummy-`jackd` live-test lane
+  (`scripts/test_jack_dummy_live.sh`, starts private disposable `jackd -d
+  dummy` servers, skips when jackd/native headers are absent) and the
+  reusable speech-dispatcher Q4 probe (`scripts/probe_speechd_q4.py`);
+  documentation updated across `docs/INSTALL.md`, `docs/DEPLOYMENT.md`,
+  `docs/CONFIG.md`, `docs/ENGINES.md`, `SSIP_VERBS.md`,
+  `docs/WIRE_DIVERGENCES.md`, ADR-0002 §7 and ADR-0009 §7.
+
 ## v2.8.4 — 2026-12-25
 
 - **Unpacked default release, optional minimal UPX variant.** Default release

@@ -97,6 +97,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
 from plugin_catalog_common import (  # noqa: E402
     CATALOG_TAG,
     DEFAULT_KEY_ID,

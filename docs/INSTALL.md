@@ -2,10 +2,10 @@
 
 VoiceGo is an SSIP-compatible speech server (a drop-in replacement for
 speech-dispatcher's SSIP socket for Orca, Gorca, `spd-say` and other
-libspeechd clients). This guide covers installing the `.deb` package, the Arch
-Linux package (or tarball), or the release tarball, enabling the systemd user
-service, choosing audio output, selecting or disabling engines, and connecting
-screen readers.
+libspeechd clients). This guide covers installing the `.deb` package, the RPM
+package (Fedora/RHEL-family), the Arch Linux package, the one-line online
+installer or the release tarball, enabling the systemd user service, choosing
+audio output, selecting or disabling engines, and connecting screen readers.
 
 For the configuration schema see [`docs/CONFIG.md`](CONFIG.md), for the
 `voicego` control/plugin CLI and reload semantics see [`docs/CLI.md`](CLI.md)
@@ -18,7 +18,11 @@ and the repository `README.md`. Packaging assets live under `packaging/` and
 
 ## 1. What you get
 
-Release artifacts (one per architecture, e.g. `amd64`) come in two variants:
+Release artifacts are built for two architectures: `amd64` (`x86_64`) and
+`arm64` (`aarch64`). The arm64 tarballs, `.deb` and `.rpm` packages are built
+natively on a `ubuntu-22.04-arm` runner with the same glibc 2.35 floor as
+amd64; the Arch Linux package is published for `x86_64` only (arm64 users use
+the arm64 `.deb`, `.rpm` or tarball). Each architecture comes in two variants:
 the **default** variant has unpacked binaries (recommended: fast CLI and
 engine startup), and the **UPX** variant packs every executable with
 `upx --best --lzma` (~29% of the size) for disk- or bandwidth-constrained
@@ -27,9 +31,11 @@ the package/tarball names differ.
 
 | Artifact | Default (unpacked) | UPX variant |
 |---|---|---|
-| Debian/Ubuntu package | `voicego_<version>_<arch>.deb` | `voicego-upx_<version>_<arch>.deb` |
-| Tarball | `voicego-<version>-linux-<arch>.tar.gz` (top dir `voicego-<version>-linux-<arch>/`) | `voicego-<version>-linux-<arch>-upx.tar.gz` (top dir `voicego-<version>-linux-<arch>-upx/`) |
-| Arch Linux package | `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` |
+| Debian/Ubuntu package | `voicego_<version>_<arch>.deb` (`amd64`, `arm64`) | `voicego-upx_<version>_<arch>.deb` |
+| RPM package (Fedora/RHEL) | `voicego-<version>-1.<rpmarch>.rpm` (`x86_64`, `aarch64`) | `voicego-upx-<version>-1.<rpmarch>.rpm` |
+| Tarball | `voicego-<version>-linux-<arch>.tar.gz` (`amd64`, `arm64`; top dir `voicego-<version>-linux-<arch>/`) | `voicego-<version>-linux-<arch>-upx.tar.gz` (top dir `voicego-<version>-linux-<arch>-upx/`) |
+| Arch Linux package | `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (x86_64 only) | `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` |
+| One-line installer | `install.sh` — downloads and verifies the latest default tarball, then runs its installer | n/a (always default) |
 | Source snapshot | `voicego-<artifact_version>-src.tar.gz` — shared by both variants | same file |
 | SBOM / checksums | one shared CycloneDX SBOM, one combined `SHA256SUMS` and per-asset `.sha256` sidecars | included in the same files |
 
@@ -40,14 +46,19 @@ The `.deb` payload is the FHS package: `/usr/bin/voicegod`, `/usr/bin/voicego`
 `/usr/lib/systemd/user`, docs, plugin contract docs/examples (including
 `examples/engines.d/`) and Orca add-on in `/usr/share/doc/voicego`. The
 tarball carries the same payload tree (`usr/`, `etc/`) plus `install.sh`,
-`INSTALL.md`, `LICENSE`. The Arch package is built from the same release stage
-(see §2 Arch Linux); each Arch package also has a `.sha256` sidecar. The
+`INSTALL.md`, `LICENSE`. The RPM package is built from the same release
+payload (see §2 RPM); its RPM Version replaces hyphens in the artifact version
+with dots (`2.9.0-rc1` → `2.9.0.rc1`), Release is `1`, and `rpmarch` is
+`x86_64` on amd64 or `aarch64` on arm64, so a normal release is
+`voicego-2.8.3-1.x86_64.rpm` or `voicego-2.8.3-1.aarch64.rpm`. The Arch package is built from the same release
+stage (see §2 Arch Linux); each RPM and Arch package also has a `.sha256`
+sidecar. The
 source snapshot is a deterministic tracked tree for building external engine
 plugins offline against the local `voicego` module; it contains no vendored
 modules, so offline builds need a warm Go module cache. `build-info.txt`
 records `variant=default` or `variant=upx`.
 
-Installed system layout (`.deb`, or tarball `--system`):
+Installed system layout (`.deb`, `.rpm`, or tarball `--system`):
 
 | Path | Purpose |
 |---|---|
@@ -140,13 +151,64 @@ restored from the package; compare them against your backup afterwards.
 Verify the variant with `upx -t <binary>`: it must pass on every executable of
 `voicego-upx` and must report "not packed" on every executable of `voicego`.
 
+### Fedora / RHEL-family (`.rpm`, Fedora 42+ / RHEL 9+ family)
+
+The release attaches the default `voicego-<version>-1.<rpmarch>.rpm` (for a
+normal release, `voicego-2.8.3-1.x86_64.rpm` on amd64 or
+`voicego-2.8.3-1.aarch64.rpm` on arm64) and the UPX
+`voicego-upx-<version>-1.<rpmarch>.rpm`, each with a `.sha256` sidecar and in
+the merged `SHA256SUMS`. RPM Version replaces hyphens in the artifact version
+with dots (`2.9.0-rc1` → `2.9.0.rc1`), Release is `1`, and `rpmarch` is
+`x86_64` on amd64 or `aarch64` on arm64. Install with `dnf` so hard runtime
+dependencies resolve from enabled repositories:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo dnf install ./voicego-<version>-1.<rpmarch>.rpm   # x86_64 on amd64, aarch64 on arm64
+```
+
+Hard runtime dependencies are recorded as automatic library soname requires
+(`libasound.so.2`, `libjack.so.0`, `libsamplerate.so.0`, `libstdc++.so.6`,
+`libgcc_s.so.1`, `libc.so.6`) plus `glibc >= 2.34`; `jack-audio-connection-kit`
+or `pipewire-jack-audio-connection-kit` can satisfy `libjack.so.0`. Weak
+dependencies (`Recommends: espeak-ng, pipewire, wireplumber`; `Suggests:
+pipewire-alsa, speech-dispatcher, orca`) mirror the `.deb`; `libpipewire` is
+dlopened at runtime and not a hard requirement, and a core engine whose
+runtime library or data is absent is excluded cleanly at startup. With
+`--setopt=install_weak_deps=False`, install the `espeak-ng` package separately
+if you want the core engine to load.
+
+The package does **not** start or enable any service and never runs
+`systemctl` from scriptlets. Enable the systemd user service as your desktop
+user using the commands above. Files under `/etc/voicego` are marked
+`%config(noreplace)`, so rpm preserves your edits (writing `*.rpmnew` on
+upgrades). To remove: `sudo dnf remove voicego` (or `rpm -e voicego`); rpm
+keeps modified config files as `*.rpmsave` unless removed explicitly.
+
+**Variants (default vs UPX).** The default `voicego` package declares
+`Conflicts: voicego-upx`; `voicego-upx` declares `Provides: voicego`,
+`Conflicts: voicego` and `Obsoletes: voicego` (so it can replace the default
+package). Only one variant may be installed. Back up `/etc/voicego`, remove
+the installed variant (`sudo dnf remove voicego` or `sudo dnf remove
+voicego-upx`), then install the other RPM. Verify packing with `upx -t
+<binary>` as with the other packages.
+
+The package is built and smoke-tested in a pinned multi-arch `fedora:44`
+container (amd64 on `ubuntu-latest`, arm64 on `ubuntu-22.04-arm`) by
+`packaging/rpm/build_rpm_pkg.sh` (see `packaging/rpm/README.md`). License
+texts are at `/usr/share/doc/voicego/LICENSE`.
+
 ### Arch Linux (`voicego` package / AUR `voicego-bin`)
 
-The release attaches the default `voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`
-and the UPX `voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` (`pkgver` has
-hyphens replaced by dots, e.g. `2.0.5-local.1` → `2.0.5.local.1`), each with a
-`.sha256` sidecar and in the merged `SHA256SUMS`. The default variant is
-recommended; pick `voicego-upx` only when disk/bandwidth is constrained.
+The release attaches
+`voicego-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` and
+`voicego-upx-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` for x86_64 only (`pkgver`
+has hyphens replaced by dots, e.g. `2.0.5-local.1` → `2.0.5.local.1`), each
+with a `.sha256` sidecar and in the merged `SHA256SUMS`. Arch arm64 packages
+are not published: the official `archlinux:base-devel` image has no arm64
+manifest and Arch Linux ARM's `jack2` does not provide `libjack.so=0-64`;
+arm64 users install the arm64 `.deb`, `.rpm` or tarball. The default variant
+is recommended; pick `voicego-upx` only when disk/bandwidth is constrained.
 Install the default with:
 
 ```bash
@@ -194,6 +256,35 @@ recorded in ADR-0013 (`docs/adr/0013-arch-package-and-developer-artifacts.md`).
 ---
 
 ## 3. Install from the tarball
+
+### One-line install (recommended for new installs)
+
+```bash
+curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh
+```
+
+`install.sh` (published as a release asset) detects Linux x86_64/amd64 or
+aarch64/arm64, selects the latest release's default (non-UPX) tarball for that
+architecture from `SHA256SUMS`, downloads it from the same release, verifies
+its SHA-256, extracts it to a temporary directory, runs the tarball's
+`install.sh` (per-user into `~/.local` by default), and removes the temporary
+directory. Arguments after `-s --` are forwarded to the tarball installer:
+
+```bash
+# system-wide into /usr and /etc/voicego
+curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sudo sh -s -- --system
+# pin a release version/tag (leading v/voicego- accepted)
+curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh -s -- --version 2.8.4
+# custom locations, --no-units, --uninstall and --purge-config are forwarded too
+curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh -s -- --prefix "$HOME/opt/voicego"
+```
+
+The online installer supports x86_64/amd64 and aarch64/arm64 Linux and always
+selects the default non-UPX tarball for the host architecture (use a package
+above or download the UPX tarball manually for UPX). `VOICEGO_VERSION` is
+equivalent to `--version`;
+`VOICEGO_BASE_URL` overrides the releases root URL (for a local `file://` or
+HTTP mirror in tests). It requires `curl`, `tar` and `sha256sum`.
 
 For the default (unpacked) variant:
 
@@ -687,8 +778,8 @@ assets are installed by default after the engine (TTY confirms `[Y/n]`,
 non-TTY installs automatically; `--no-assets`/`--asset` control selection).
 Catalog install also seeds `data_path`, `default_voice` and `default_language`
 when those keys are absent, blank or placeholders. The schema-2 catalog is
-published (v2.8.0, 2026-12-24; `arm64` artifacts arrive with the 2.8-line
-refresh); users can also build a signed catalog locally (`--index PATH`) or
+published (v2.8.0, 2026-12-24; the 2.8-line refresh adds `arm64` artifacts);
+users can also build a signed catalog locally (`--index PATH`) or
 use the legacy flow below. The legacy source installer also uses a schema-2
 bundle with private bundled libraries, so it needs voice data only (no system
 `librhvoice5` runtime package).
@@ -753,8 +844,8 @@ home (both optional, outside `make gate`).
 Piper is an optional out-of-core engine. The 2.8 catalog pipeline builds a
 signed schema-2 bundle with private sherpa-onnx/ONNX Runtime libraries under
 `$ORIGIN/lib`; the schema-2 catalog is published on the `plugin-catalog`
-release (v2.8.0, 2026-12-24; `arm64` engine bundles arrive with the 2.8-line
-refresh, while model artifacts are arch-neutral and use the `universal`
+release (v2.8.0, 2026-12-24; the 2.8-line refresh adds `arm64` engine bundles,
+while model artifacts are arch-neutral and use the `universal`
 variant for the three models added in that refresh); the frozen schema-1
 catalog serves shipped 2.7.x
 clients and is not read by this CLI.
@@ -878,7 +969,7 @@ tarballs, `.deb` and Arch packages do not include Newfon binaries, the Rulex
 library, `rulex.db` or its locale. The 2.8 catalog pipeline includes a signed
 newfon bundle (`voicego plugin install newfon`; release build with embedded
 trust key) published in the schema-2 catalog (v2.8.0, 2026-12-24, Linux
-`amd64` only; `arm64` follows with the 2.8-line refresh); the frozen schema-1
+`amd64` only; the 2.8-line refresh adds `arm64`); the frozen schema-1
 catalog stays for 2.7.x clients and the current CLI reads only
 `plugin-index-v2.json`. The v2.8.0 catalog ships `newfon` 0.4.0 as a schema-1
 `manifest.json` bundle with the Rulex database and locale bundled. The
@@ -943,7 +1034,9 @@ sink is chosen by `[defaults].output_module` or a per-engine
 `[[engines.engine]].output_module` override (precedence: internal request pin
 > engine override > defaults). `"auto"` tries loaded sinks in the fixed order
 `pipewire -> alsa -> jack2 -> null` and falls back on open failures, sticking
-to the working sink until restart; explicit sink names never fall back. SSIP
+to the working sink until a SIGHUP reload re-probes loaded candidates (the new
+selection applies to the next request; output endpoint files remain
+restart-required) or restart; explicit sink names never fall back. SSIP
 `SET OUTPUT_MODULE` selects the **engine** only, never the sink. Routing is
 recorded in ADR-0010 (`docs/adr/0010-output-sink-routing.md`) and the native
 PipeWire dlopen sink in ADR-0011
@@ -1166,13 +1259,14 @@ tarball.
   UPX variant only for size- or bandwidth-constrained images. The unit's
   `TimeoutStartSec=120s` covers normal eager startup. You can also unpack a
   packed binary with `upx -d -o <out> <binary>` and install the unpacked file.
-- **Switching variants:** `.deb` and Arch packages use different package names
-  with mutual `Conflicts`/`Provides` (`voicego` vs `voicego-upx`), so switching
-  requires removing the installed variant first and installing the other.
-  Back up `/etc/voicego` first: dpkg may keep edited conffiles as `.dpkg-old`
-  (or restore them from the package), and pacman keeps them as `.pacsave` on
-  removal. Tarball installs overwrite the same paths in place with no package
-  conflict.
+- **Switching variants:** `.deb`, `.rpm` and Arch packages use different
+  package names with mutual relationships (`voicego` vs `voicego-upx`), so
+  switching requires removing the installed variant first and installing the
+  other. Back up `/etc/voicego` first: dpkg may keep edited conffiles as
+  `.dpkg-old` (or restore them from the package), rpm writes `.rpmnew` on
+  upgrade and keeps edited configs as `.rpmsave` on removal, and pacman keeps
+  them as `.pacsave` on removal. Tarball installs overwrite the same paths in
+  place with no package conflict.
 - Never UPX-pack the `.so` libraries or system libraries: unpacked `.so`
   files are required by the dynamic loader. Compress only executables.
 - `ldd` does not work on UPX-packed executables (UPX strips the outer ELF
@@ -1184,13 +1278,16 @@ tarball.
   builds and the tested artifacts; pinned UPX is installed only for the UPX
   build leg and the verification step. The default build leg neither installs
   nor invokes UPX, and the strict unpacked check (`upx -t` must fail) runs
-  during verification in `scripts/release_check.sh`; Arch packaging smoke
-  installs the distro `upx` inside its container. Distro `upx-ucl` 3.96 (e.g. Ubuntu 22.04)
+  during verification in `scripts/release_check.sh`; Arch and RPM packaging
+  smoke install the distro `upx` inside their containers. Distro `upx-ucl` 3.96 (e.g. Ubuntu 22.04)
   may also work — packing with 3.96 was verified on amd64 to produce working
   binaries of the same ~29% size (`upx --best --lzma`, `upx -t`, and running
   `voicegod -version` all succeed, and 4.2.4 can unpack them) — but 3.96 is
-  not the release build tool. Other packer versions may vary; arm64 UPX
-  behavior is not yet verified.
+  not the release build tool. Other packer versions may vary. UPX 4.2.4
+  arm64 (`upx-4.2.4-arm64_linux.tar.xz`, SHA-256 pinned in the workflow)
+  packs and passes `upx -t` on Go linux/arm64 binaries (verified locally
+  under `qemu-aarch64` on both a pure-Go CLI and a CGO-linked binary); the
+  arm64 release legs confirm it natively in CI.
 - **AUR:** `voicego-bin` tracks the default (unpacked) tarball; there is no
   separate UPX AUR package.
 

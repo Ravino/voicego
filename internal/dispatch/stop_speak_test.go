@@ -292,10 +292,10 @@ func TestStopActiveOnlyLeavesQueuedRequest(t *testing.T) {
 	defer f.shutdown(t)
 	events := newTestEventLog()
 
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityText, events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 1, types.PriorityMessage, events)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityText, events)); err != nil {
+	if err := f.d.Enqueue(t.Context(), makeReq(1, 2, types.PriorityMessage, events)); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, time.Second, func() bool { return client.SynthCount() >= 1 })

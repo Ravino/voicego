@@ -167,7 +167,12 @@ const (
 	CodeCanonicalCouldntSetSsmlMode     = 315
 	CodeCanonicalCouldntSetNotification = 316
 	CodeCanonicalCouldntSetDebugging    = 317
-	CodeCanonicalCouldntSetPitchRange   = 340
+	// BLOCK grouping reply codes (ADR-0009 §7.2). The legacy reply profile
+	// reuses these same numeric codes; upstream has no 4xx legacy equivalents.
+	CodeCanonicalAlreadyInsideBlock    = 330
+	CodeCanonicalAlreadyOutsideBlock   = 331
+	CodeCanonicalNotAllowedInsideBlock = 332
+	CodeCanonicalCouldntSetPitchRange  = 340
 
 	CodeCanonicalNotYetImplemented = 380
 	CodeCanonicalUnknownPriority   = 408

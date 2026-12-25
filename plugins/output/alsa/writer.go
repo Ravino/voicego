@@ -125,12 +125,13 @@ type writer struct {
 
 	// resampler is the Variant C front-stage: it converts the engine's
 	// per-utterance S16LE input rate to the ALSA device rate BEFORE the FROZEN
-	// Phase 2 write path (applyHeadroom → serveWrite). It is a NEW stage in
-	// front of that path; it does NOT alter the tuned writei/drain/headroom
-	// math. On the identity path (input rate == device rate) it returns the
-	// caller's PCM verbatim, so a device-rate engine pays zero cost and the
-	// Phase 2 behaviour is preserved bit-for-bit. Touched only by the writer
-	// goroutine.
+	// Phase 2 writei path (serveWrite). Anti-clip headroom is applied to the
+	// input BEFORE this stage (see serveWriteResampled) so libsamplerate's
+	// float→S16 conversion cannot clamp inter-sample overshoot; the tuned
+	// writei/drain math is untouched. On the identity path (input rate ==
+	// device rate) it returns the scaled PCM verbatim, so a device-rate engine
+	// pays zero cost and the Phase 2 behaviour is preserved bit-for-bit.
+	// Touched only by the writer goroutine.
 	resampler alsaResampler
 
 	// pendingRate is the input rate (Hz) the NEXT stream should resample FROM
@@ -467,15 +468,22 @@ func (w *writer) runShutdown() {
 
 // serveWriteResampled is the Variant C FRONT-STAGE entry for a real-audio
 // Write. It (1) arms the per-utterance input rate on the resampler at stream
-// start, (2) resamples the engine's S16LE input to the device rate, then hands
-// the device-rate PCM to the UNCHANGED Phase 2 path applyHeadroom → serveWrite.
+// start, (2) applies the anti-clip headroom to the engine's S16LE input,
+// (3) resamples to the device rate, then hands the device-rate PCM to the
+// UNCHANGED Phase 2 path serveWrite.
 //
-// Everything downstream of the resample call — the headroom Q15 scale, the
-// snd_pcm_wait/-EAGAIN loop, xrun recovery, prepare-on-reuse, the per-utterance
-// frame tally — is byte-identical to Phase 2. This method only changes the
-// SAMPLE RATE of the PCM before it reaches that path; an identity resampler
-// (input rate == device rate) returns the caller's slice verbatim so the Phase
-// 2 no-resample behaviour is preserved exactly.
+// Headroom MUST precede the resampler: libsamplerate computes in float but
+// converts back with src_float_to_short_array, which clamps at ±full scale.
+// A hot input (e.g. piper's rail-level peaks) can overshoot 0 dBFS between
+// samples; clamping that overshoot into a flat top and only then attenuating
+// cannot undo the distortion. Attenuating first leaves 3 dB of headroom for
+// the inter-sample peaks. On the identity path (and with no resampler) the
+// resampler returns the already-scaled slice verbatim, so the output is
+// byte-identical to the old post-resample scale.
+//
+// Everything downstream of the resample call — the snd_pcm_wait/-EAGAIN
+// loop, xrun recovery, prepare-on-reuse, the per-utterance frame tally — is
+// byte-identical to Phase 2.
 func (w *writer) serveWriteResampled(pcm []byte) error {
 	if !w.streamArmed {
 		// Stream start: apply the per-utterance input rate (if changed) and
@@ -505,15 +513,18 @@ func (w *writer) serveWriteResampled(pcm []byte) error {
 		w.pendingRate = 0
 		w.streamArmed = true
 	}
-	dev := pcm
+	// Apply anti-clip headroom BEFORE the resampler's float→S16 clamp (see
+	// the method comment). With a nil or identity resampler this is the same
+	// bytes the old post-resample scale produced.
+	dev := w.applyHeadroom(pcm)
 	if w.resampler != nil {
-		out, err := w.resampler.process(pcm, false)
+		out, err := w.resampler.process(dev, false)
 		if err != nil {
 			return err
 		}
 		dev = out
 	}
-	return w.serveWrite(w.applyHeadroom(dev))
+	return w.serveWrite(dev)
 }
 
 // servePause implements the PauseController.Pause command on the pinned writer
@@ -606,9 +617,13 @@ func (w *writer) serveSetRate(rate int) error {
 	return nil
 }
 
-// applyHeadroom returns the PCM the writei loop should write: either the
+// applyHeadroom returns the PCM to feed the resampler/writei loop: either the
 // caller's borrowed chunk verbatim (when headroomBypass is set) or a
 // headroom-attenuated copy in the writer-owned scratch buffer (Artifact 1).
+// serveWriteResampled calls it BEFORE the resampler so the resampler's
+// float→S16 conversion cannot clamp inter-sample overshoot; on the identity
+// path (and with no resampler) the downstream result is byte-identical to the
+// old post-resample scale.
 //
 // The caller's AudioChunk.PCM is BORROWED — the engine reuses it after Write
 // returns — so we MUST NOT scale in place. We scale into scaleScratch, growing
@@ -636,9 +651,10 @@ func (w *writer) applyHeadroom(pcm []byte) []byte {
 // serveWrite is the writei loop with -EAGAIN waitWritable handling and
 // XRUN recovery per DESIGN_PHASE2.md §3.3 / §3.5. Returns nil on
 // completion, ctx.Err if the writer was signalled to cancel, or a
-// wrapped backend error. pcm is either the caller's chunk (headroom bypassed)
-// or the headroom-scaled scratch (see applyHeadroom); either way it is
-// consumed synchronously and never retained past return.
+// wrapped backend error. pcm is the device-rate PCM to write: the caller's
+// chunk (headroom bypassed), the headroom-scaled scratch (see applyHeadroom),
+// or the resampler's output scratch; either way it is consumed synchronously
+// and never retained past return.
 func (w *writer) serveWrite(pcm []byte) error {
 	if w.bpf == 0 {
 		return errors.New("alsa: zero bytes per frame; sink misconfigured")
@@ -753,12 +769,14 @@ func (w *writer) serveDrain(_ chan error) error {
 	// then unchanged): flush libsamplerate's internal filter tail (~10-20
 	// samples) into the writei path so the last few ms of the utterance are
 	// played, not dropped. This mirrors the JACK sink's serveDrain tail-flush.
-	// It routes through the SAME serveWrite path (so it gets headroom + the
-	// snd_pcm_wait loop + the uttFrames tally), then we clear streamArmed so the
-	// next utterance re-arms the resampler. On the identity path the resampler
-	// returns nothing to flush. A flush error MUST be surfaced (wrapped as
-	// ErrSRCProcessFailed) after dropping/clearing the stream state, not
-	// silently discard the tail and report success.
+	// It routes through the SAME serveWrite path (so it gets the snd_pcm_wait
+	// loop + the uttFrames tally), then we clear streamArmed so the next
+	// utterance re-arms the resampler. The input chunks were already scaled by
+	// applyHeadroom BEFORE the resampler, so the flushed tail is already at the
+	// attenuated level — scaling it again here would double-attenuate it. On
+	// the identity path the resampler returns nothing to flush. A flush error
+	// MUST be surfaced (wrapped as ErrSRCProcessFailed) after dropping/clearing
+	// the stream state, not silently discard the tail and report success.
 	if w.streamArmed && w.resampler != nil {
 		tail, ferr := w.resampler.process(nil, true)
 		if ferr != nil {
@@ -769,7 +787,7 @@ func (w *writer) serveDrain(_ chan error) error {
 			return fmt.Errorf("%w: drain resampler flush: %w", ErrSRCProcessFailed, ferr)
 		}
 		if len(tail) > 0 {
-			if werr := w.serveWrite(w.applyHeadroom(tail)); werr != nil {
+			if werr := w.serveWrite(tail); werr != nil {
 				w.abortStream()
 				return werr
 			}

@@ -42,7 +42,7 @@ ESPEAK_SOURCE_OFFER = "espeak-ng-SOURCE-OFFER.txt"
 ORT_LICENSE = "onnxruntime-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-piper-streaming"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-piper-streaming/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.0"
+PLUGIN_VERSION_FALLBACK = "1.0.1"
 ESPEAK_SONAME = "libespeak-ng.so.1"
 ORT_SONAME = "libonnxruntime.so"
 LIB_FILES = (ESPEAK_SONAME, ORT_SONAME)
@@ -726,7 +726,7 @@ def _config_fields() -> list[dict]:
                 "warms the configured default/first or preload_voices."
             ),
             "group": "runtime",
-            "default": "lazy",
+            "default": "eager",
             "enum": ["lazy", "eager"],
         },
     ]
@@ -828,7 +828,7 @@ def build_manifest(
         "publisher": common.PUBLISHER,
         "source": {"url": SOURCE_URL, "revision": revision},
         "tags": [ENGINE, "piper", "piper_streaming_real"],
-        "engine_defaults": {"load": "lazy", "config_template": EXAMPLE_CONFIG},
+        "engine_defaults": {"load": "eager", "config_template": EXAMPLE_CONFIG},
         "compatibility": {
             "engine_protocol": {"major": common.PROTOCOL_MAJOR, "min_minor": 3},
             "min_voicego": common.MIN_VOICEGO,

@@ -9,6 +9,39 @@
 # or PipeWire library (verify with `make verify-ldd`).
 
 GO        ?= go
+
+# Project-local scratch/temp root. Every scratch file created by tests, build
+# helpers and scripts defaults under $(CURDIR)/tmp (git-ignored); root /tmp
+# and $XDG_RUNTIME_DIR are not used as fallbacks. TEST_TMP_ROOT is the single
+# documented override; VOICEGO_TEST_TMP_ROOT is accepted as the internal alias
+# for compatibility with existing CI/workflow settings. The path is kept short
+# so AF_UNIX test sockets stay under Linux's 107-byte sun_path limit.
+TMP_ROOT ?= $(CURDIR)/tmp
+ifeq ($(strip $(TEST_TMP_ROOT)),)
+TEST_TMP_ROOT := $(shell VOICEGO_TEST_TMP_ROOT="$${VOICEGO_TEST_TMP_ROOT:-$(TMP_ROOT)}" "$(CURDIR)/scripts/with_test_tmp.sh" --print-root)
+endif
+ifeq ($(strip $(TEST_TMP_ROOT)),)
+$(error could not resolve TEST_TMP_ROOT; run scripts/with_test_tmp.sh --print-root for details)
+endif
+TEST_TMP_ROOT := $(abspath $(TEST_TMP_ROOT))
+# Non-wrapped build/vet steps get a project-local TMPDIR too (Go uses TMPDIR
+# when GOTMPDIR is unset; GOTMPDIR is deliberately not exported because go test
+# propagates it to test binaries and would bypass with_test_tmp's per-run TMPDIR).
+# The .go leaf is a dot-directory so Go package patterns (./...) and gofmt never
+# scan transient go-build*/cgo temp files. An explicit TMPDIR override is left
+# untouched and not created here.
+ifeq ($(origin TMPDIR),undefined)
+TMPDIR := $(TEST_TMP_ROOT)/.go
+$(shell umask 077; mkdir -p -- "$(TMPDIR)" 2>/dev/null || true)
+endif
+export TEST_TMP_ROOT
+export VOICEGO_TEST_TMP_ROOT := $(TEST_TMP_ROOT)
+export TMPDIR
+# Test runs get a per-run TMPDIR under TEST_TMP_ROOT (scripts/with_test_tmp.sh)
+# that is removed on exit. The runtime harnesses build stub plugins with
+# os.MkdirTemp("", ...) and never delete them; the wrapper stops ~200 MB/run
+# leaks from root /tmp or tmpfs and survives failed tests.
+HERMETIC_RUN   = VOICEGO_TEST_TMP_ROOT="$(TEST_TMP_ROOT)" "$(CURDIR)/scripts/with_test_tmp.sh"
 PREFIX    ?= /usr
 LIBEXEC   ?= $(PREFIX)/libexec/voicego
 BINDIR    ?= $(DESTDIR)$(LIBEXEC)
@@ -45,11 +78,11 @@ REAL_TAGS ?= espeak_ng_real,alsa_real,jack_real,pipewire_real
 VOICEGOD_TAGS ?= alsa_real,jack_real,pipewire_real
 
 # Scratch dir for verify-ldd's throwaway binaries. Inside the work tree (NOT
-# /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
+# root /tmp) so owner's "no /tmp" rule is preserved and CI artefacts stay local.
 VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
 # Scratch dir for plugin-contract (external example binary + voicego-plugin CLI).
 # Default (empty) lets scripts/plugin_contract_check.sh use the safe per-run
-# TMPDIR supplied by with_test_tmp.sh instead of an unsafe repo path.
+# TMPDIR supplied by with_test_tmp.sh (under the project temp root).
 PLUGIN_CONTRACT_OUT ?=
 
 # Optional native Newfon/Rulex targets (NOT part of `make build`, `make test`
@@ -96,7 +129,7 @@ PIPER_FLAGS      ?=
 # Missing inputs make the scripts print a clear SKIP; set
 # PIPER_STREAMING_REAL_STRICT=1 to turn a skip into exit 3.
 PIPER_STREAMING_BUNDLE             ?= $(CURDIR)/build/piper-streaming-bundle
-PIPER_STREAMING_TEST_TMP           ?= $(CURDIR)/build/piper-streaming-test
+PIPER_STREAMING_TEST_TMP           ?= $(TEST_TMP_ROOT)/piper-streaming-test
 PIPER_STREAMING_ORT_LIB_DIR        ?=
 PIPER_STREAMING_ESPEAK_STAGE       ?=
 PIPER_STREAMING_REAL_BUNDLE        ?=
@@ -138,16 +171,6 @@ PIPER_SMOKE_DATA   ?=
 PIPER_VERSION      ?=
 NEWFON_INPUTS      ?= $(NEWFON_SRC)
 
-# Test runs get a per-run TMPDIR under the work tree (scripts/with_test_tmp.sh)
-# that is removed on exit. The runtime test harnesses build stub plugins with
-# os.MkdirTemp("", "voicego*-bin-") and never delete them; this stops the
-# ~200 MB/run leak under /tmp and survives failed tests. The directory name is
-# kept short so AF_UNIX test sockets stay under the 107-byte path limit.
-# Default root is resolved by with_test_tmp.sh: it keeps build/tmp when the
-# whole ancestor chain is safe for plugin discovery, and otherwise falls back
-# to a short user-owned 0700 root under $XDG_RUNTIME_DIR or /tmp.
-TEST_TMP_ROOT ?= $(shell "$(CURDIR)/scripts/with_test_tmp.sh" --print-root)
-HERMETIC_RUN   = VOICEGO_TEST_TMP_ROOT="$(TEST_TMP_ROOT)" "$(CURDIR)/scripts/with_test_tmp.sh"
 FUZZTIME      ?= 5s
 BENCH_PKGS    ?= ./...
 # Benchmark runs (serialized, timed, stub backends only; no daemon/audio).
@@ -342,10 +365,10 @@ pipewire-tests:
 	fi
 
 ## clean-tmp-regression: self-contained regression for scripts/clean_test_tmp.sh
-## (age guard, shape filter, legacy roots) using a scratch dir under the work
-## tree; never touches /tmp.
+## (age guard, shape filter, explicit legacy roots) using a scratch dir under
+## the project temp root; never touches root /tmp by default.
 clean-tmp-regression:
-	@bash "$(CURDIR)/scripts/test_clean_tmp_regression.sh"
+	@TEST_TMP_ROOT="$(TEST_TMP_ROOT)" bash "$(CURDIR)/scripts/test_clean_tmp_regression.sh"
 
 ## client-conformance: real Python speechd / libspeechd (spd-say + C probe)
 ## matrix against the isolated stub harness (null sink, temp socket). Each test
@@ -446,7 +469,7 @@ lint:
 	$$HOME/go/bin/golangci-lint run ./...
 
 fmt-check:
-	@out=$$(find . \( -path ./.git -o -path ./.toolchain -o -path ./.claude -o -path ./build \) -prune -o -name '*.go' -print | xargs gofmt -l); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
+	@out=$$(find . \( -path ./.git -o -path ./.toolchain -o -path ./.claude -o -path ./build -o -path ./tmp \) -prune -o -name '*.go' -print | xargs gofmt -l); if [ -n "$$out" ]; then echo "gofmt needs:"; echo "$$out"; exit 1; fi
 
 ## vuln: run pinned govulncheck (golang.org/x/vuln v$(GOVULNCHECK_VERSION)
 ## via scripts/check_vuln.sh) against the default build. The tool is built

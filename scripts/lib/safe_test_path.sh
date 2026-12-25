@@ -86,3 +86,19 @@ vg_usable_path() {
     [ -w "${existing}" ] && [ -x "${existing}" ] || return 1
     return 0
 }
+
+
+# vg_tmp_root REPO: resolve the project-local scratch root for test harnesses.
+# Precedence: VOICEGO_TEST_TMP_ROOT (internal/Makefile), TEST_TMP_ROOT
+# (documented override), then <repo>/tmp. The resolved path is not created
+# here; callers that write into it create it owner-only (umask 077).
+vg_tmp_root() {
+    local repo="${1:?vg_tmp_root requires a repo path}"
+    if [ -n "${VOICEGO_TEST_TMP_ROOT:-}" ]; then
+        printf '%s\n' "${VOICEGO_TEST_TMP_ROOT}"
+    elif [ -n "${TEST_TMP_ROOT:-}" ]; then
+        printf '%s\n' "${TEST_TMP_ROOT}"
+    else
+        printf '%s/tmp\n' "${repo}"
+    fi
+}

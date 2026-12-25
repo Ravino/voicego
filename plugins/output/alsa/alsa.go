@@ -70,7 +70,8 @@ func (p *Plugin) Open(ctx context.Context, cfg sink.OutputConfig, pcm sink.PCMFo
 	}
 
 	// Precompute the anti-clip headroom multiplier ONCE (ALSA_ARTIFACTS.md
-	// Artifact 1). headroom_db == 0 → bypass: serveWrite skips the scale loop.
+	// Artifact 1). headroom_db == 0 → bypass: applyHeadroom skips the scale
+	// loop and serveWrite/resampler see the input verbatim.
 	headroomMul, headroomBypass := headroomScale(extra.HeadroomDB)
 	if headroomBypass {
 		logger.Debug("alsa: headroom scaling disabled", "headroom_db", extra.HeadroomDB)

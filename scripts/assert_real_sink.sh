@@ -25,14 +25,18 @@
 set -uo pipefail
 
 # ---- defaults --------------------------------------------------------------
-SOCKET="/tmp/user/1000/voicego-test/voicego.sock"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "${HERE}/.." && pwd)"
+TEST_TMP_BASE="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-${REPO}/tmp}}"
+TEST_DIR="${VOICEGO_ASSERT_TEST_DIR:-${TEST_TMP_BASE}/voicego-test}"
+SOCKET="${TEST_DIR}/voicego.sock"
 CAPTURE_DEV="plughw:CARD=Loopback,DEV=1,SUBDEV=5"   # matches DEV=0 playback in the daemon
 PHRASE="real sink self test one two three four five"
 RMS_MIN=500          # int16 RMS floor; storm-spec threshold. Silence ~ 0-5.
 CAP_SECONDS=3        # capture window; SPEAK fires ~0.3s in
 DAEMON_PID=""        # optional: enables the /proc/<pid>/fd pre-check
 LOG_PATH=""          # optional daemon log; scanned for real-vs-stub log line
-WAV="/tmp/user/1000/voicego-test/assert_real_sink_$$.wav"
+WAV="${TEST_DIR}/assert_real_sink_$$.wav"
 FDS_ONLY=0
 
 usage() {
@@ -245,6 +249,7 @@ if [ -n "${DAEMON_PID}" ]; then
 fi
 [ -n "${LOG_PATH}" ] && scan_log "${LOG_PATH}"
 
+mkdir -p -- "$(dirname -- "${WAV}")"
 echo "CAPTURE: arecord ${CAPTURE_DEV} ${CAP_SECONDS}s -> ${WAV}"
 # Start capture FIRST, then SPEAK ~0.3s in, so the utterance lands inside the
 # window. S16LE mono 22050 matches the engine native rate; plug converts.

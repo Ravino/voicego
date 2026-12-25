@@ -82,8 +82,12 @@ type WireParams struct {
 // over gRPC (Synthesize) verbatim — there is no host-side Normalize (SPEC_V2
 // §1.7). The worker assigns a unique UtteranceID for Cancel correlation (§2.3).
 type Request struct {
-	ClientID     types.ClientID
-	Priority     types.Priority
+	ClientID types.ClientID
+	Priority types.Priority
+	// GroupID is the BLOCK group snapshotted at admission (0 = outside a
+	// block; ADR-0009 §7.4). Session-owned; zero value preserves semantics
+	// for callers that do not use BLOCK.
+	GroupID      uint64
 	Engine       string
 	Voice        string
 	Language     string
@@ -689,13 +693,15 @@ func (d *Dispatcher) Enqueue(ctx context.Context, req Request, onAdmitted ...fun
 			d.metrics.QueueRejected()
 			return err
 		}
-		// Emit preemption 703s for queued victims before waking the worker.
-		// Per-message ordering (225 before any event for the same id) holds
-		// because admission already queued 225 for the new request; note the
-		// worker, if already active, does not need the wake and may pop the
-		// new request and emit its 701 before these 703s, so cross-message
-		// 703-before-701 ordering is NOT guaranteed (conformance contract G8
-		// accepts either order). signalWake only wakes an idle worker.
+		// Emit one terminal 703 for every evicted pending victim (and for the
+		// incoming notification itself on the immediate-cancel path) before
+		// waking the worker. Per-message ordering (225 before any event for
+		// the same id) holds because admission already queued 225 for the new
+		// request; note the worker, if already active, does not need the wake
+		// and may pop the new request and emit its 701 before these 703s, so
+		// cross-message 703-before-701 ordering is NOT guaranteed
+		// (conformance contract G8 accepts either order). signalWake only
+		// wakes an idle worker.
 		for _, p := range preempted {
 			safeOnCancel(p.Events, p.MessageID, w.log)
 		}

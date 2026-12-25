@@ -20,6 +20,10 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
 from typing import Callable, Iterable, Optional
 
 # Mirror internal/pluginmgr/archive limits and asset extractor limits.

@@ -226,7 +226,7 @@ actual="$(stat -c %s "$ORT_FILE")"
 [ "$actual" = "$ORT_SIZE" ] || die "libonnxruntime.so size mismatch: $actual (expected $ORT_SIZE)"
 
 if [ -z "$WORK_DIR" ]; then
-    TMP_BASE="${TMPDIR:-$REPO_ROOT/build/native}"
+    TMP_BASE="${TMPDIR:-${TEST_TMP_ROOT:-${VOICEGO_TEST_TMP_ROOT:-$REPO_ROOT/tmp/native}}}"
     mkdir -p "$TMP_BASE"
     WORK_DIR="$(mktemp -d "$TMP_BASE/piper-streaming-native.XXXXXX")"
     CLEAN_WORK=1

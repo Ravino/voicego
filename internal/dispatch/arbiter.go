@@ -318,6 +318,7 @@ type lateOpenResult struct {
 type outputArbiter struct {
 	d        *Dispatcher
 	module   string
+	kind     string // backend kind for metric labels (cfg.Name, falling back to module)
 	cfg      apisink.Config
 	configed apisink.Plugin
 	logger   *slog.Logger
@@ -409,6 +410,7 @@ func newOutputArbiter(d *Dispatcher, module string, cfg apisink.Config, plugin a
 	return &outputArbiter{
 		d:              d,
 		module:         module,
+		kind:           outputBackendKind(module, cfg),
 		cfg:            cfg,
 		configed:       plugin,
 		logger:         logger,

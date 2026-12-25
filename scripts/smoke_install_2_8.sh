@@ -95,7 +95,7 @@ elif [ "$glibc_expected" != "rolling" ]; then
   fi
 fi
 
-S=/tmp/vg-smoke
+S="${TMPDIR:-/tmp}/vg-smoke"
 [ ! -L "$S" ] || fail "refusing symlink scratch root: $S"
 mkdir -p "$S"
 chmod 755 "$S"
@@ -542,17 +542,13 @@ check_config "$e/config/voicego/engines/piper-streaming.toml" \
 [ -f "$e/config/voicego/engines.d/piper-streaming.toml" ] || fail "piper-streaming drop-in missing"
 check_asset_installed piper-streaming piper-streaming-ru_RU-irina-medium "$e"
 start_daemon "$e"
-# piper-streaming defaults to lazy loading (engine_defaults.load = "lazy"):
-# it stays REGISTERED at boot and is spawned by the first SSIP request.
-wait_runtime "$e" piper-streaming 0 0 REGISTERED
+# piper-streaming defaults to eager loading (engine_defaults.load = "eager"):
+# the daemon spawns it at boot and it is READY before the first SSIP request.
+wait_runtime "$e" piper-streaming 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine piper-streaming -language ru-RU \
   -voice ru_RU-irina-medium -text "привет" -timeout 120s | tee "$e/ssip.txt"
-# runtime.json is only rewritten at boot and on SIGHUP reload, so the lazy
-# engine spawning to READY in memory is not reflected on disk.  With no reload
-# the snapshot must still show generation 0 and the piper-streaming entry
-# REGISTERED; probe success + PCM below cover the actual lazy spawn.
 wait_pcm "$e/daemon.log" 0
-wait_runtime "$e" piper-streaming 0 0 REGISTERED
+wait_runtime "$e" piper-streaming 0 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 

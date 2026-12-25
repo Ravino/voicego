@@ -19,11 +19,30 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	if p.numThreads != defaultNumThreads {
 		t.Errorf("numThreads = %d, want %d", p.numThreads, defaultNumThreads)
 	}
+	if p.load != "eager" {
+		t.Errorf("load = %q, want eager", p.load)
+	}
+	if p.preloadVoices != nil || !p.preloadDefault {
+		t.Errorf("preload defaults = %v / %v, want nil/true", p.preloadVoices, p.preloadDefault)
+	}
+}
+
+// Explicit load="lazy" (and an explicit preload_voices list) remain
+// supported: lazy opens no ONNX sessions before the first SPEAK.
+func TestConfigNormalize_ExplicitLazyBackCompat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("load = \"lazy\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if p.load != "lazy" {
 		t.Errorf("load = %q, want lazy", p.load)
 	}
-	if p.preloadVoices != nil || p.preloadDefault {
-		t.Errorf("preload defaults = %v / %v, want nil/false", p.preloadVoices, p.preloadDefault)
+	if p.preloadDefault || p.preloadVoices != nil {
+		t.Errorf("lazy preload defaults = %v / %v, want nil/false", p.preloadVoices, p.preloadDefault)
 	}
 }
 

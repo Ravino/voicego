@@ -115,7 +115,8 @@ voice = "en"
 # "auto". "auto" tries the loaded sinks in the fixed order pipewire -> alsa ->
 # jack2 -> null (first available via Probe wins); if the chosen sink fails to
 # open at request time it falls back to the next candidate and sticks to the
-# working sink until restart. Explicit sink names never silently fall back.
+# working sink until a SIGHUP reload re-probes auto candidates (next request
+# only) or restart. Explicit sink names never silently fall back.
 # Per-engine overrides: set output_module in [[engines.engine]] to override
 # the global default for utterances on that engine. SSIP SET OUTPUT_MODULE
 # selects the ENGINE, never the sink.

@@ -218,6 +218,10 @@ func newTestEngine(t *testing.T, modelsPath string, cfgMod func(*parsedConfig)) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Most unit tests exercise on-demand lazy open; pin lazy independently of
+	// the production eager default (dedicated tests cover both load modes).
+	cfg.load = "lazy"
+	cfg.preloadDefault = false
 	if cfgMod != nil {
 		cfgMod(cfg)
 	}
@@ -281,7 +285,7 @@ func TestEngineInfoAndValidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.GetName() != "piper-streaming" || info.GetPluginVersion() != "1.0.0" {
+	if info.GetName() != "piper-streaming" || info.GetPluginVersion() != "1.0.1" {
 		t.Errorf("identity = %q / %q", info.GetName(), info.GetPluginVersion())
 	}
 	if info.GetLibraryVersion() != "fake-piper-streaming 1.0.0" {
@@ -657,17 +661,47 @@ func TestEnginePreloadModes(t *testing.T) {
 	writeVoice(t, dir, "en_US-amy")
 	writeVoice(t, dir, "ru_RU-irina")
 
-	// Lazy default opens nothing at init.
-	_, fb, _ := newTestEngine(t, dir, nil)
-	if fb.openCalls != 0 {
-		t.Errorf("lazy open calls = %d, want 0", fb.openCalls)
+	initEngine := func(c Config) (*piperEngine, *fakeBackend) {
+		t.Helper()
+		fb := newFakeBackend()
+		withFakeBackend(t, fb)
+		cfg, err := c.normalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newEngine(cfg, quietLogger())
+		if err := e.init(); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		t.Cleanup(func() { _ = e.Shutdown(context.Background()) })
+		return e, fb
+	}
+
+	// Omitted load defaults to eager and preloads the configured default voice.
+	_, fbDefault := initEngine(Config{ModelsPath: dir, DefaultLanguage: "en-US", DefaultVoice: "ru_RU-irina"})
+	fbDefault.mu.Lock()
+	if fbDefault.openCalls != 1 || fbDefault.specs[0].VoiceName != "ru_RU-irina" {
+		t.Errorf("default eager preload: calls=%d specs=%+v", fbDefault.openCalls, fbDefault.specs)
+	}
+	fbDefault.mu.Unlock()
+
+	// Omitted load with no default_voice preloads the first catalogue voice.
+	_, fbFirst := initEngine(Config{ModelsPath: dir, DefaultLanguage: "en-US"})
+	fbFirst.mu.Lock()
+	if fbFirst.openCalls != 1 || fbFirst.specs[0].VoiceName != "en_US-amy" {
+		t.Errorf("default eager first-voice preload: calls=%d specs=%+v", fbFirst.openCalls, fbFirst.specs)
+	}
+	fbFirst.mu.Unlock()
+
+	// Explicit lazy opens nothing at init (back-compat).
+	_, fbLazy := initEngine(Config{ModelsPath: dir, DefaultLanguage: "en-US", Load: "lazy"})
+	if fbLazy.openCalls != 0 {
+		t.Errorf("lazy open calls = %d, want 0", fbLazy.openCalls)
 	}
 
 	// Eager without list preloads default voice.
-	_, fb2, _ := newTestEngine(t, dir, func(c *parsedConfig) {
-		c.load = "eager"
-		c.preloadDefault = true
-		c.defaultVoice = "ru_RU-irina"
+	_, fb2 := initEngine(Config{
+		ModelsPath: dir, DefaultLanguage: "en-US", DefaultVoice: "ru_RU-irina", Load: "eager",
 	})
 	fb2.mu.Lock()
 	if fb2.openCalls != 1 || fb2.specs[0].VoiceName != "ru_RU-irina" {
@@ -676,9 +710,9 @@ func TestEnginePreloadModes(t *testing.T) {
 	fb2.mu.Unlock()
 
 	// Explicit list preloads each known voice; unknown names are skipped.
-	_, fb3, _ := newTestEngine(t, dir, func(c *parsedConfig) {
-		c.load = "lazy"
-		c.preloadVoices = []string{"en_US-amy", "nope", "ru_RU-irina"}
+	_, fb3 := initEngine(Config{
+		ModelsPath: dir, DefaultLanguage: "en-US", Load: "lazy",
+		PreloadVoices: []string{"en_US-amy", "nope", "ru_RU-irina"},
 	})
 	fb3.mu.Lock()
 	if fb3.openCalls != 2 {

@@ -289,7 +289,7 @@ Phase-5 work follows.
   `b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`.
   RHVoice English voices
   remain postponed (license uncertainty and pitch-mod gap); core release
-  `arm64` packages are still deferred.
+  `arm64` packages shipped in v2.8.5 (Arch packages remain `x86_64`-only).
 - **Plugin assets Phase 1 and Orca parity (v2.8.0):**
   - **Plugin assets Phase 1 (ADR-0019):** schema-2 `plugin.json` (strict,
     `runtime_config` + `assets` kinds, metadata catalog descriptors with host
@@ -321,11 +321,18 @@ Phase-5 work follows.
     stock `speechdispatcherfactory` paths (real audio/desktop/AT-SPI remain
     untested).
 
-**Explicitly deferred:** `BLOCK` grouping and group-aware equal-priority
-preemption (ADR-0009) — still open after v2.7.3; full `HISTORY`; paused-lease
-suspension (yielding the output module while paused, still open after
-v2.7.3); further audio device lifecycle work (native Pulse sink only if
-demand appears). This file lists the remaining work.
+- **BLOCK grouping (v2.8.5, ADR-0009 §7 / ADR-0002 §7):** G7 landed —
+  per-connection `blockGID` from a server-wide monotonic source,
+  `260`/`330`/`261`/`331` replies, probe-confirmed `332` in-block gate,
+  `Request.GroupID` snapshot, group-aware equal-priority `TEXT`/`NOTIFICATION`
+  eviction with one `703` per pending victim, immediate-cancel `NOTIFICATION`
+  (`225` before `703`), and default session priority `MESSAGE` (stock parity).
+
+**Explicitly deferred:** strict-higher `types.Preempts` parity with stock
+(MESSAGE vs TEXT, queued IMPORTANT); full `HISTORY`; paused-lease suspension
+(yielding the output module while paused, still open after v2.7.3); further
+audio device lifecycle work (native Pulse sink only if demand appears). This
+file lists the remaining work.
 
 ---
 
@@ -460,12 +467,14 @@ named `[[include.output]].endpoint` IDs). Remaining audio work:
 1. **Native Pulse sink** — only if a concrete non-PipeWire demand appears
    (no libpulse sink exists; `alsa-pipewire.toml` remains the pipewire-alsa
    compatibility path).
-2. **PipeWire follow-ups:** default-sink hot-switch, periodic/SIGHUP `auto`
-   re-probe, configurable auto candidate order, per-module underrun labels,
-   live private-PipeWire profile test in CI (optional/non-blocking first).
+2. **PipeWire follow-ups:** default-sink hot-switch, periodic `auto`
+   re-probe, configurable auto candidate order, live private-PipeWire
+   profile test in CI (optional/non-blocking first). SIGHUP `auto` re-probe
+   with sticky reset and per-module underrun labels landed in v2.8.5.
 3. **JACK/audio lifecycle:** live dummy-`jackd` stop/restart/reconnect
-   validation (partially covered by ADR-0006 device events), PipeWire-JACK
-   bridge validation, hotplug tests.
+   validation (partially covered by ADR-0006 device events; opt-in
+   `scripts/test_jack_dummy_live.sh` lane added in v2.8.5, not part of the
+   default gate), PipeWire-JACK bridge validation, hotplug tests.
 
 ---
 
@@ -506,14 +515,15 @@ after profiling evidence**:
 
 ## Backlog — SSIP follow-ups and client compatibility
 
-- **`BLOCK` grouping (G7) — still deferred after v2.7.3 (ADR-0009).** `BLOCK
-  BEGIN`/`END` remain ack-only (`260`/`261`); no `330`/`331`/`332`, no
-  `GroupID`, no group-aware equal-priority preemption. The implementation-ready
-  target contract (session gid, in-block gating table, GroupID snapshot,
-  standalone/block-member same-priority eviction, acceptance criteria) is in
-  `docs/adr/0009-block-grouping-deferred.md` §4. Open input: Q4 (standalone
-  `TEXT` self-preemption vs block-immunity-only) confirmed by a client
-  conformance probe against stock speech-dispatcher.
+- **`BLOCK` grouping (G7) — landed in v2.8.5 (ADR-0009 §7, ADR-0002 §7).**
+  Per-connection `blockGID` from a server-wide monotonic source,
+  `260`/`330`/`261`/`331` replies, probe-confirmed `332` in-block gate,
+  `Request.GroupID` snapshot, group-aware equal-priority `TEXT`/`NOTIFICATION`
+  eviction with one `703` per pending victim, immediate-cancel `NOTIFICATION`
+  (`225` before `703`), and default session priority `MESSAGE` (stock parity).
+  Q4 was closed from the stock speech-dispatcher 0.12.0 probe. Remaining
+  follow-up: strict-higher `types.Preempts` parity with stock (MESSAGE vs
+  TEXT, queued IMPORTANT; ~1 day including tests), tracked below.
 - **Full `HISTORY` operations** (`GET LAST`, client/message lists, sorting,
   cursors) — unimplemented (`380`/`299`); only `HISTORY GET CLIENT_ID` is
   supported. No target release assigned.
@@ -525,13 +535,14 @@ after profiling evidence**:
 - **Client conformance matrix** beyond the current raw-frame,
   Python/libspeechd and isolated Orca 48.1 checks (add-on and stock
   `speechdispatcherfactory` smoke passed; real desktop/AT-SPI apps untested);
-  probe stock speech-dispatcher for `STOP`/`CANCEL`/`PAUSE`/`RESUME`/`BLOCK`
-  edge behaviour and confirmation for Q4.
+  broad stock speech-dispatcher `STOP`/`CANCEL`/`PAUSE`/`RESUME`/`BLOCK` edge
+  probes beyond the closed Q4/BLOCK probe.
 - `speechd.conf` migration tooling for `DefaultLanguage`/`DefaultModule`/client
   rules.
-- `BLOCK`-dependent equal-priority `TEXT`/`NOTIFICATION` preemption (ADR-0002
-  deferral remains in force; `BLOCK` grouping and `Request.GroupID` did not
-  land in v2.3 and remain open after v2.7.3).
+- **Strict-higher `types.Preempts` parity with stock** — stock `MESSAGE` also
+  preempts `TEXT` and clears queued `TEXT`/`NOTIFICATION`/`PROGRESS`, and stock
+  `IMPORTANT` leaves queued `MESSAGE`/`TEXT`; aligning those rows is a
+  separate follow-up (~1 day including tests; ADR-0002 §7.7).
 
 ---
 
@@ -574,10 +585,11 @@ and rewrites `runtime.json`.
   returns the effective engine's canonical `EngineInfo.default_punctuation`
   (field 11, contract MINOR 3) before an explicit `SET`; `SPEAK` bodies are
   UTF-8 validated synchronously (`501`/`412`).
-- **`BLOCK` and `HISTORY` status unchanged:** `BLOCK` grouping remains
-  deferred (ADR-0009) with ack-only `260`/`261`; `HISTORY` remains minimal
-  (`HISTORY GET CLIENT_ID` only; other forms `380`/`299`). Both are tracked
-  under SSIP follow-ups above, not as audit items.
+- **`BLOCK` landed in v2.8.5; `HISTORY` status unchanged:** `BLOCK` grouping,
+  `332` gating and group-aware equal-priority preemption are implemented
+  (ADR-0009 §7, ADR-0002 §7); `HISTORY` remains minimal (`HISTORY GET
+  CLIENT_ID` only; other forms `380`/`299`). Both are tracked under SSIP
+  follow-ups above, not as audit items.
 
 ---
 
@@ -616,8 +628,8 @@ ideas:
   (Phase 5), runtime overrides as install flags, and third-party catalog
   submission/key-management policy on top of the existing build/sign/publish
   tooling. (`espeak-ng` plugin/data bundles, `newfon` schema-2 migration,
-  `piper-streaming` and catalog `arm64` artifacts landed in the published
-  2.8-line refresh; core release `arm64` packages remain deferred.)
+  `piper-streaming`, catalog `arm64` artifacts and core release `arm64`
+  packages landed in the 2.8-line release.)
 - Third-party conformance matrix and real external (language-agnostic) plugin
   smoke coverage; the contract is language-agnostic but Go is the only
   exercised path.
@@ -648,9 +660,7 @@ RHVoice, piper, classic espeak), core release trimmed to `espeak-ng` only,
 plugin catalog tooling plus the published `plugin-catalog` release. Remaining:
 
 - Packaging: man pages, RPM/Flatpak packages, SELinux/AppArmor notes, upgrade
-  tests; core release arm64 builds/UPX verification (release CI currently
-  builds amd64 only; catalog artifacts include `arm64` since the 2.8-line
-  refresh); Arch source-build validation job if binary ABI drift appears;
+  tests; Arch source-build validation job if binary ABI drift appears;
   AUR publication is manual; `plugin-catalog` publication uses the 2.8
   protected CI pipeline (verified on GitHub-hosted runners, run 51449613263;
   the signed schema-2 catalog was published 2026-12-24; the 2.8-line refresh
