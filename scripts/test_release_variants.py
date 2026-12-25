@@ -2470,6 +2470,18 @@ class RpmPackageTests(BaseTest):
         self.assertNotRegex(spec, r"@[A-Z_]+@")
         self.assertTrue((work / "rpmbuild" / "SOURCES" / "payload" / "usr" / "bin" / "voicegod").is_file())
 
+    def test_smoke_overrides_container_nodocs_and_checks_all_files(self) -> None:
+        script = BUILD_RPM.read_text(encoding="utf-8")
+        self.assertIn("--setopt=tsflags=", script)
+        self.assertIn(
+            'done < <(cd "${PAYLOAD}" && find usr etc -type f -print | LC_ALL=C sort)',
+            script,
+        )
+        self.assertIn('die "installed layout missing /${f}"', script)
+        self.assertIn(
+            "The official Fedora container image sets `tsflags=nodocs`", script
+        )
+
     def test_upx_tarball_checksum_base_and_plugin_contract(self) -> None:
         bin_dir, work, out, capture, state = self._setup("upx")
         top = "voicego-2.9.0-rc1-linux-amd64-upx"

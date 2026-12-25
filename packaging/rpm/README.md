@@ -68,10 +68,17 @@ non-root `builder` user. The smoke test runs only inside a container (or with
 
 1. `dnf install` of the package with `espeak-ng`, `jack-audio-connection-kit`,
    `alsa-lib`, `libsamplerate` and `upx` (weak deps disabled for the package
-   install itself; engine/audio packages installed explicitly);
+   install itself; engine/audio packages installed explicitly). The smoke
+   transaction passes `--setopt=tsflags=` because the official Fedora
+   container image sets `tsflags=nodocs`, which would otherwise make rpm skip
+   every `%doc` file under `/usr/share/doc/voicego/`; the package payload still
+   matches the `.deb`/Arch payload (desktop Fedora/RHEL installs extract docs
+   normally);
 2. installed layout, metadata (`Name`/`Version`/`Release`/`Arch`/`Summary`),
    provides/conflicts/obsoletes, complete `etc/voicego` config list and
-   `%config` registration;
+   `%config` registration, plus a check that every file in the staged payload
+   exists at the same absolute path after install (all docs/examples/configs/
+   units/binaries/metadata, not just a fixed list);
 3. packing state (`upx -t` fails for default, passes for upx) on all shipped
    executables;
 4. `voicegod -version`, `voicego version`/`--help`/`--json version`,

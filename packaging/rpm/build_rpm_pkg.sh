@@ -534,7 +534,12 @@ chmod 0700 "${smoke}/run"
 note "== smoke: dnf install runtime dependencies and package =="
 command -v dnf >/dev/null 2>&1 || die "dnf not found (needed for the install smoke test)"
 smoke_deps=(espeak-ng jack-audio-connection-kit alsa-lib libsamplerate upx)
-dnf install -y --setopt=install_weak_deps=False "${OUT}/${pkgname}" "${smoke_deps[@]}"
+# The official Fedora container image sets `tsflags=nodocs` in
+# /etc/dnf/dnf.conf, which makes rpm skip every %doc file (including
+# /usr/share/doc/voicego/*). The package payload must match the .deb/Arch
+# payload, so override tsflags for the smoke transaction and verify every
+# packaged file is installed.
+dnf install -y --setopt=tsflags= --setopt=install_weak_deps=False "${OUT}/${pkgname}" "${smoke_deps[@]}"
 rpm -q "${PKG_NAME}" >/dev/null 2>&1 || die "rpm -q ${PKG_NAME} failed after install"
 command -v upx >/dev/null 2>&1 || die "upx not found after installing smoke dependencies"
 command -v ldd >/dev/null 2>&1 || die "ldd not found (needed for linkage verification)"
@@ -575,6 +580,12 @@ fi
 if [ -f "${PAYLOAD}/usr/share/doc/voicego/PLUGIN_CONTRACT.md" ]; then
     [ -f /usr/share/doc/voicego/PLUGIN_CONTRACT.md ] || die "installed PLUGIN_CONTRACT.md missing"
 fi
+# Every packaged payload file (docs/examples/orca, configs, units, binaries,
+# metadata) must land at the same absolute path (covers nodocs/NoExtract-like
+# install filters too).
+while IFS= read -r f; do
+    [ -f "/${f}" ] || die "installed layout missing /${f}"
+done < <(cd "${PAYLOAD}" && find usr etc -type f -print | LC_ALL=C sort)
 installed_configs="$(rpm -qc "${PKG_NAME}" 2>/dev/null | LC_ALL=C sort)" || die "rpm -qc ${PKG_NAME} failed"
 [ "${installed_configs}" = "${expected_configs}" ] || \
     die "installed package config file list does not match etc/voicego payload"
