@@ -273,6 +273,113 @@ esac
                 self.assertIn("marker=pinned", log)
                 self.assert_tmp_clean()
 
+    def test_empty_or_missing_version_value_is_rejected(self) -> None:
+        fixture = ReleaseFixture(self.base)
+        fixture.add_release(version="2.8.4", latest=True, marker="latest")
+        for args in (
+            ("--version=",),
+            ("--version", ""),
+            ("--system", "--version=", "--prefix", "/tmp/x"),
+            ("--prefix", "/tmp/x", "--version", "", "--no-units"),
+            ("--version",),
+            ("--system", "--version"),
+        ):
+            with self.subTest(args=args):
+                if self.log.exists():
+                    self.log.unlink()
+                proc = self.run_installer(*args, base=self.tmp / "missing")
+                self.assertNotEqual(proc.returncode, 0)
+                if args in (("--version",), ("--system", "--version")):
+                    self.assertIn("--version needs a value", proc.stderr)
+                else:
+                    self.assertIn(
+                        "--version needs a non-empty value", proc.stderr
+                    )
+                self.assertFalse(self.log.exists())
+                self.assert_tmp_clean()
+
+    def test_version_flag_anywhere_and_forwarded_args_order(self) -> None:
+        fixture = ReleaseFixture(self.base)
+        fixture.add_release(version="2.8.4", latest=True, marker="latest")
+        fixture.add_release(version="2.7.9", marker="pinned")
+        cases = [
+            (
+                ("--system", "--version", "2.7.9", "--prefix", "/tmp/x", "--no-units"),
+                ["arg=--system", "arg=--prefix", "arg=/tmp/x", "arg=--no-units"],
+            ),
+            (
+                ("--prefix", "/tmp/a", "--version=v2.7.9", "--uninstall", "--prefix", "/tmp/b"),
+                ["arg=--prefix", "arg=/tmp/a", "arg=--uninstall", "arg=--prefix", "arg=/tmp/b"],
+            ),
+            (
+                ("--system", "--version", "2.7.9"),
+                ["arg=--system"],
+            ),
+        ]
+        for args, expected_args in cases:
+            with self.subTest(args=args):
+                if self.log.exists():
+                    self.log.unlink()
+                proc = self.run_installer(*args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                log = self.log.read_text(encoding="utf-8").splitlines()
+                self.assertIn("installed-version=2.7.9", log)
+                self.assertIn("marker=pinned", log)
+                self.assertEqual(
+                    [line for line in log if line.startswith("arg=")],
+                    expected_args,
+                )
+                self.assert_tmp_clean()
+
+    def test_double_dash_stops_option_parsing_and_forwards_literals(self) -> None:
+        fixture = ReleaseFixture(self.base)
+        fixture.add_release(version="2.8.4", latest=True, marker="latest")
+        fixture.add_release(version="2.7.9", marker="pinned")
+        proc = self.run_installer("--", "--version", "2.7.9", "--no-units")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("installed-version=2.8.4", log)
+        self.assertIn("marker=latest", log)
+        self.assertEqual(
+            [line for line in log if line.startswith("arg=")],
+            ["arg=--version", "arg=2.7.9", "arg=--no-units"],
+        )
+        self.assert_tmp_clean()
+
+    def test_required_tools_include_awk_and_tr(self) -> None:
+        fixture = ReleaseFixture(self.base)
+        fixture.add_release(version="2.8.4", latest=True)
+        for omitted in ("awk", "tr"):
+            with self.subTest(omitted=omitted):
+                tool_dir = self.tmp / f"tools-omit-{omitted}"
+                tool_dir.mkdir()
+                for name in (
+                    "curl",
+                    "tar",
+                    "sha256sum",
+                    "uname",
+                    "mktemp",
+                    "awk",
+                    "tr",
+                ):
+                    if name == omitted:
+                        continue
+                    found = shutil.which(name)
+                    self.assertIsNotNone(found, name)
+                    os.symlink(found, tool_dir / name)
+                if self.log.exists():
+                    self.log.unlink()
+                proc = self.run_installer(
+                    base=self.tmp / "missing",
+                    env={"PATH": str(tool_dir)},
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(
+                    f"required tool not found: {omitted}", proc.stderr
+                )
+                self.assertFalse(self.log.exists())
+                self.assert_tmp_clean()
+
     def test_http_mirror_success(self) -> None:
         fixture = ReleaseFixture(self.base)
         fixture.add_release(version="2.8.4", latest=True, marker="http")
@@ -402,6 +509,7 @@ esac
         self.assertEqual(proc.returncode, 0)
         self.assertIn("VOICEGO_BASE_URL", proc.stdout)
         self.assertIn("--version", proc.stdout)
+        self.assertIn("anywhere before a literal --", proc.stdout)
         self.assertFalse(self.log.exists())
         self.assert_tmp_clean()
 

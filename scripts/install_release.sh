@@ -13,8 +13,8 @@
 #   curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh -s -- --version 2.8.4
 #   curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sudo sh -s -- --system
 #
-# Options consumed by this script (everything else is forwarded to the
-# tarball's install.sh):
+# Options consumed by this script anywhere before `--` (everything else is
+# forwarded to the tarball's install.sh unchanged and in order):
 #   --version VER    release version/tag (e.g. 2.8.4, v2.8.4, voicego-v2.8.4);
 #                    default: latest GitHub release
 #   -h, --help       show this help
@@ -26,7 +26,7 @@
 #                     point it at a local file:// or HTTP mirror
 #   TMPDIR            temporary directory root
 #
-# Requires: POSIX sh, curl, tar, sha256sum, uname.
+# Requires: POSIX sh, curl, tar, sha256sum, uname, mktemp, awk, tr.
 set -eu
 umask 022
 
@@ -38,16 +38,21 @@ install.sh — download, verify and install a VoiceGo release tarball.
 
 Usage:
   curl -fsSL https://github.com/Ravino/voicego/releases/latest/download/install.sh | sh
-  curl -fsSL .../install.sh | sh -s -- [--version VER] [INSTALL.SH OPTIONS...]
+  curl -fsSL .../install.sh | sh -s -- [INSTALL.SH OPTIONS...] [--version VER]
 
-Options consumed here:
+Options consumed here (recognized anywhere before a literal --, and removed
+from the forwarded argument list):
   --version VER    release version/tag (e.g. 2.8.4, v2.8.4, voicego-v2.8.4);
-                   default: latest GitHub release
+                   default: latest GitHub release; may appear before or after
+                   installer options
   -h, --help       show this help
 
-All other arguments are forwarded to the tarball's install.sh:
+All other arguments are forwarded to the tarball's install.sh unchanged and
+in order:
   (per-user default into ~/.local, --system, --prefix DIR, --config-dir DIR,
    --systemd-dir DIR, --no-units, --uninstall, --purge-config)
+  Use -- to stop parsing options here; arguments after it (including a
+  literal --version or --help) are forwarded.
 
 Environment:
   VOICEGO_VERSION   same as --version
@@ -70,32 +75,47 @@ die() {
 VERSION="${VOICEGO_VERSION:-}"
 BASE_URL="${VOICEGO_BASE_URL:-${DEFAULT_BASE_URL}}"
 
-while [ "$#" -gt 0 ]; do
-    case "$1" in
+# Parse our options anywhere in the argument list, removing only the consumed
+# --version/-h/--help/-- tokens and keeping forwarded arguments in order. We
+# rotate each processed argument to the end of "$@" (POSIX sh has no arrays);
+# after remaining original arguments have been visited, "$@" holds exactly the
+# arguments to forward unchanged to the tarball installer.
+remaining=$#
+options_done=0
+while [ "${remaining}" -gt 0 ]; do
+    arg=$1
+    shift
+    remaining=$((remaining - 1))
+    if [ "${options_done}" -eq 1 ]; then
+        set -- "$@" "${arg}"
+        continue
+    fi
+    case "${arg}" in
         --version)
-            [ "$#" -ge 2 ] || die "--version needs a value"
-            VERSION="$2"
-            shift 2
+            [ "${remaining}" -gt 0 ] || die "--version needs a value"
+            VERSION=$1
+            shift
+            remaining=$((remaining - 1))
+            [ -n "${VERSION}" ] || die "--version needs a non-empty value"
             ;;
         --version=*)
-            VERSION="${1#--version=}"
-            shift
+            VERSION=${arg#--version=}
+            [ -n "${VERSION}" ] || die "--version needs a non-empty value"
             ;;
         -h|--help)
             usage
             exit 0
             ;;
         --)
-            shift
-            break
+            options_done=1
             ;;
         *)
-            break
+            set -- "$@" "${arg}"
             ;;
     esac
 done
 
-for tool in curl tar sha256sum uname mktemp; do
+for tool in curl tar sha256sum uname mktemp awk tr; do
     command -v "${tool}" >/dev/null 2>&1 || die "required tool not found: ${tool}"
 done
 
