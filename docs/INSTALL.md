@@ -1177,6 +1177,10 @@ tree) and `docs/DEPLOYMENT.md` §2.3. It is off by default.
   PipeWire/ALSA device still requires the audio session to be available.
 - User units cannot raise `LimitNOFILE`/`LimitMEMLOCK`/`LimitRTPRIO` above the
   inherited hard limits; see `contrib/systemd/README.md` for PAM limits.
+- The shipped units set `Environment=GOMEMLIMIT=36MiB` (Go soft heap limit,
+  inherited per process by engine plugins; does not bound native/ONNX Runtime
+  memory). Override or set `GOMEMLIMIT=off` in a drop-in and restart if you
+  run a large-heap Go engine.
 - By default logs go to stderr → journald (`journalctl --user -u voicegod`).
   Optionally set `[server].log_file` (env-expanded; parent directory must
   exist) to write the same structured logs, including relayed engine stderr,

@@ -53,6 +53,9 @@ StateDirectoryMode=0700
 LimitNOFILE=8192
 LimitMEMLOCK=64M
 LimitRTPRIO=95
+# Soft Go heap limit; engine plugins inherit it (each gets its own limit).
+# Does not bound native/ONNX Runtime memory. Override in a drop-in if needed.
+Environment=GOMEMLIMIT=36MiB
 
 # Sandboxing. The daemon needs write access only to the runtime/state dirs
 # (plus read/execute for the binary, engine plugins, model files and config).

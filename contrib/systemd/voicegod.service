@@ -67,6 +67,10 @@ LimitRTPRIO=95
 # Nice=0 (default). Do NOT set a negative Nice unless the user's RLIMIT_NICE
 # is raised; Go audio writer goroutines are not RT-scheduled anyway (the JACK
 # callback thread is).
+# Soft Go heap limit (Go runtime). Trims steady/idle heap a few MiB with no
+# latency regression; engine plugins inherit it (each gets its own limit). It
+# does not bound native/ONNX Runtime memory. Override in a drop-in if needed.
+Environment=GOMEMLIMIT=36MiB
 
 # Sandboxing. The daemon needs write access only to the runtime/state dirs
 # (plus read/execute for the binary, core and optional per-user engine plugins

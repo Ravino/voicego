@@ -297,6 +297,11 @@ manager/session.
 - `MemoryMax`/`MemoryHigh` are unset by default because engines (including
   optional Piper voice models, ~50 MiB each) share the cgroup; add only after
   measuring.
+- `Environment=GOMEMLIMIT=36MiB` is set by default (Go soft heap limit): it
+  lowers steady/idle daemon heap by a few MiB without latency regression.
+  Engine plugins inherit it and each gets its own limit; it does **not** bound
+  native/ONNX Runtime memory. Override it in a drop-in (e.g.
+  `20-limits.conf`) for a large-heap Go engine.
 
 ## Security notes
 

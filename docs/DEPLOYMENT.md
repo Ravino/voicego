@@ -454,6 +454,12 @@ removal, and closes only its duped listener without unlinking the path.
   so a tight cap can
   OOM-kill the whole speech stack; add limits after measuring with
   `contrib/systemd/voicegod-limits.conf`.
+- Both shipped units set `Environment=GOMEMLIMIT=36MiB` (Go soft heap limit,
+  the measured knee): steady/idle daemon heap drops a few MiB with no latency
+  regression and no GC thrash. Engine plugins inherit the variable, each with
+  its own soft limit; it does **not** bound native/ONNX Runtime allocations or
+  file-backed RSS. Override or disable it (`GOMEMLIMIT=off`) in a drop-in if
+  you add a large-heap Go engine; a restart is required.
 - **Verification status:** static `systemd-analyze --user verify` passes for
   both units (systemd 257 on Debian 13) once the `ExecStart` binary is
   installed. The strict sandbox with go-plugin spawning, `StateDirectory`
