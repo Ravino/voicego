@@ -461,14 +461,17 @@ for pack in miron16ct miron16 miron11; do
 done
 [ -f "$e/config/voicego/engines.d/granit.toml" ] || fail "granit drop-in missing"
 "$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/granit/1.0.0" --engine granit --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
-start_daemon "$e"
-wait_runtime "$e" granit 0 0
 for voice in miron16ct miron16 miron11; do
+  sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
+  chmod 644 "$e/config/voicego/voicego.toml"
+  grep -qF "voice = \"$voice\"" "$e/config/voicego/voicego.toml" || fail "granit default voice $voice not set"
+  start_daemon "$e"
+  wait_runtime "$e" granit 0 0
   "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine granit -language ru \
     -voice "$voice" -text "привет" -timeout 30s | tee "$e/ssip-$voice.txt"
+  wait_pcm "$e/daemon.log" 0
+  stop_daemon
 done
-wait_pcm "$e/daemon.log" 0
-stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---
