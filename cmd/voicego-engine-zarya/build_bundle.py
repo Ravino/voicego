@@ -247,6 +247,7 @@ def build(args: argparse.Namespace) -> Path:
             abi_major=abi_major,
             abi_minor=abi_minor,
             max_glibc=max_glibc,
+            engine=ENGINE,
         )
     except esa.EngineAuditError as exc:
         raise BuildError(f"engine input audit failed: {exc}") from exc
