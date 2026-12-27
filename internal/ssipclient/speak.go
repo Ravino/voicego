@@ -31,6 +31,12 @@ const (
 	MaxDataLineBytes = 1 << 20
 	// DefaultCommandTimeout bounds one handshake command/reply exchange.
 	DefaultCommandTimeout = 2 * time.Second
+	// speakWriteTimeoutPerMiB is added to the SPEAK write deadline for each
+	// MiB of dot-stuffed data. A full 4 MiB utterance takes measurably longer
+	// than a handshake reply on a loaded host (and under the race detector);
+	// the reply/wait deadlines remain the base timeout, and a caller context
+	// deadline still caps the write in setDeadline.
+	speakWriteTimeoutPerMiB = 2 * time.Second
 	// cancelDrainTimeout bounds the best-effort CANCEL/QUIT cleanup after a
 	// context timeout, cancellation or signal.
 	cancelDrainTimeout = 500 * time.Millisecond
@@ -202,6 +208,19 @@ func quoteSetValue(v string) string {
 	return v
 }
 
+// speakWriteTimeout scales the SPEAK data-write deadline for large payloads
+// while leaving the reply and wait deadlines bounded by the base command
+// timeout.
+func speakWriteTimeout(base time.Duration, dataLen int) time.Duration {
+	if base <= 0 {
+		base = DefaultCommandTimeout
+	}
+	if dataLen <= 0 {
+		return base
+	}
+	return base + time.Duration(dataLen/(1<<20))*speakWriteTimeoutPerMiB
+}
+
 // Speak connects to the daemon, applies settings, queues the text and waits
 // for the message's terminal event. On context cancellation or deadline it
 // sends CANCEL self and performs a bounded drain before closing.
@@ -320,14 +339,15 @@ func (s *Speaker) Speak(ctx context.Context, req Request) (*Result, error) {
 	// written, so cancellation interrupts by closing rather than injecting a
 	// command into the data stream.
 	sp.atBoundary = false
-	if err := sp.setDeadline(cmdTimeout); err != nil {
+	data := encodeSpeakData(req.Text)
+	if err := sp.setDeadline(speakWriteTimeout(cmdTimeout, len(data))); err != nil {
 		return fail("SPEAK", errOf(ErrProtocol, "SPEAK", "set deadline", err))
 	}
 	if _, err := io.WriteString(sp.bw, "SPEAK\r\n"); err != nil {
 		sp.atBoundary = false
 		return fail("SPEAK", wrapIO("SPEAK", "write", err))
 	}
-	if _, err := sp.bw.Write(encodeSpeakData(req.Text)); err != nil {
+	if _, err := sp.bw.Write(data); err != nil {
 		sp.atBoundary = false
 		return fail("SPEAK", wrapIO("SPEAK", "write", err))
 	}

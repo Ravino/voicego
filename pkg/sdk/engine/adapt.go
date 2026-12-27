@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -163,21 +164,31 @@ func (a *adapter) Synthesize(req *enginev1.SynthRequest, stream enginev1.EngineS
 	})
 	s := &sdkSink{ctx: ctx, ck: ck}
 	synthErr := a.eng.Synthesize(ctx, req, s)
+	// Detach the Sink under its mutex: a cancellable engine (for example
+	// piper's cold-load grace path) may return from Synthesize while a
+	// background synth goroutine is still winding down its emit callback.
+	// Closing the Sink first makes any late write fail without touching the
+	// chunker, stream, or diagnostic counters after the gRPC handler returns.
+	s.mu.Lock()
 	if synthErr == nil {
 		synthErr = ck.close()
 	}
+	s.closed = true
+	chunksSnap := chunks
+	pcmBytesSnap := pcmBytes
+	s.mu.Unlock()
 	durMS := time.Since(start).Milliseconds()
 	switch {
 	case synthErr == nil:
 		log.Debug("engine synthesize complete",
 			"utterance_id", utteranceID,
-			"chunks", chunks,
-			"bytes", pcmBytes,
+			"chunks", chunksSnap,
+			"bytes", pcmBytesSnap,
 			"duration_ms", durMS)
 	case isSynthCanceled(synthErr, ctx):
 		log.Debug("engine synthesize canceled",
 			"utterance_id", utteranceID,
-			"chunks", chunks,
+			"chunks", chunksSnap,
 			"duration_ms", durMS,
 			"err", truncateErrorMessage(synthErr.Error()))
 	default:
@@ -250,14 +261,29 @@ func (a *adapter) Shutdown(ctx context.Context, _ *enginev1.Empty) (resp *engine
 	return &enginev1.Empty{}, nil
 }
 
+// errSinkClosed reports a Sink call made after its Synthesize RPC returned.
+var errSinkClosed = errors.New("enginesdk: synth sink closed")
+
 // sdkSink is the Sink handed to Engine.Synthesize. It feeds the chunker and
 // short-circuits on stream-context cancel so the engine stops promptly.
+//
+// Synthesize and the Sink methods are serialized by mu so an engine whose
+// cancellation path returns while a background emit is still in flight cannot
+// race the handler's return and diagnostic counters, and a late callback
+// after the gRPC handler returns never touches the stream.
 type sdkSink struct {
-	ctx context.Context
-	ck  *chunker
+	ctx    context.Context
+	ck     *chunker
+	mu     sync.Mutex
+	closed bool
 }
 
 func (s *sdkSink) WritePCM(pcm []byte, sampleRate, channels uint32, format enginev1.PCMFormat) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errSinkClosed
+	}
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -265,6 +291,11 @@ func (s *sdkSink) WritePCM(pcm []byte, sampleRate, channels uint32, format engin
 }
 
 func (s *sdkSink) Mark(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errSinkClosed
+	}
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -272,6 +303,11 @@ func (s *sdkSink) Mark(name string) error {
 }
 
 func (s *sdkSink) Progress(percent uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errSinkClosed
+	}
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}

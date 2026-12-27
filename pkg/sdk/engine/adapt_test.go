@@ -7,7 +7,9 @@ import (
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	enginev1 "voicego/pkg/api/engine/v1"
 )
@@ -429,4 +431,69 @@ func TestAdapt_Synthesize_ErrorPaths(t *testing.T) {
 			t.Fatalf("emitted %d chunks after ctx cancel, want 0", len(stream.chunks()))
 		}
 	})
+}
+
+func TestAdapt_Synthesize_LateSinkCallsAfterReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var saved Sink
+	fe := &fakeEngine{
+		synthFn: func(_ context.Context, _ *enginev1.SynthRequest, sink Sink) error {
+			saved = sink
+			cancel()
+			return ctx.Err()
+		},
+	}
+	stream := &fakeSynthStream{ctx: ctx}
+	if err := Adapt(fe).Synthesize(&enginev1.SynthRequest{}, stream); status.Code(err) != codes.Canceled {
+		t.Fatalf("Synthesize error = %v, want grpc Canceled", err)
+	}
+	if err := saved.WritePCM([]byte{1, 2}, 1000, 1, enginev1.PCMFormat_PCM_S16LE); !errors.Is(err, errSinkClosed) {
+		t.Fatalf("late WritePCM error = %v, want errSinkClosed", err)
+	}
+	if err := saved.Mark("late"); !errors.Is(err, errSinkClosed) {
+		t.Fatalf("late Mark error = %v, want errSinkClosed", err)
+	}
+	if err := saved.Progress(50); !errors.Is(err, errSinkClosed) {
+		t.Fatalf("late Progress error = %v, want errSinkClosed", err)
+	}
+	if got := len(stream.chunks()); got != 0 {
+		t.Fatalf("late sink calls emitted %d chunks, want 0", got)
+	}
+}
+
+func TestAdapt_Synthesize_BackgroundSinkWriterAfterReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	var wg sync.WaitGroup
+	var writerErr error
+	fe := &fakeEngine{
+		synthFn: func(_ context.Context, _ *enginev1.SynthRequest, sink Sink) error {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; ; i++ {
+					err := sink.WritePCM([]byte{1, 2}, 1000, 1, enginev1.PCMFormat_PCM_S16LE)
+					if i == 0 {
+						close(started)
+					}
+					if err != nil {
+						writerErr = err
+						return
+					}
+				}
+			}()
+			<-started
+			cancel()
+			return ctx.Err()
+		},
+	}
+	stream := &fakeSynthStream{ctx: ctx}
+	if err := Adapt(fe).Synthesize(&enginev1.SynthRequest{}, stream); status.Code(err) != codes.Canceled {
+		t.Fatalf("Synthesize error = %v, want grpc Canceled", err)
+	}
+	wg.Wait()
+	if !errors.Is(writerErr, errSinkClosed) && !errors.Is(writerErr, context.Canceled) {
+		t.Fatalf("background writer error = %v, want errSinkClosed or context.Canceled", writerErr)
+	}
 }

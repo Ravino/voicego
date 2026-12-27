@@ -762,3 +762,25 @@ func TestSpeakerUnavailableAndDialTimeout(t *testing.T) {
 		t.Fatalf("blank socket err = %v, want ErrUnavailable", err)
 	}
 }
+
+func TestSpeakWriteTimeoutScalesWithPayload(t *testing.T) {
+	base := DefaultCommandTimeout
+	cases := []struct {
+		name string
+		size int
+		want time.Duration
+	}{
+		{"empty", 0, base},
+		{"small", 4096, base},
+		{"one MiB", 1 << 20, base + speakWriteTimeoutPerMiB},
+		{"four MiB", 4 << 20, base + 4*speakWriteTimeoutPerMiB},
+	}
+	for _, tc := range cases {
+		if got := speakWriteTimeout(base, tc.size); got != tc.want {
+			t.Errorf("%s: speakWriteTimeout(%v, %d) = %v, want %v", tc.name, base, tc.size, got, tc.want)
+		}
+	}
+	if got := speakWriteTimeout(0, 1<<20); got != DefaultCommandTimeout+speakWriteTimeoutPerMiB {
+		t.Errorf("zero base = %v, want default base scaled", got)
+	}
+}
