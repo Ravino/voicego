@@ -26,8 +26,13 @@ duration_per_char = "10ms"
 min_duration = "10ms"
 `
 
+// pauseFastStub is the no-first-chunk-delay sibling of pauseSlowStub. It still
+// sizes audio by text length (duration_per_char=10ms) so longPauseText keeps an
+// utterance in audio across many chunks after the first sink Write; a zero
+// duration collapses it to a single 10ms chunk whose EOF races the test's
+// PAUSE/Poll round-trip under -race (observed as a 4s timeout in CI).
 const pauseFastStub = `mode = "silence"
-duration_per_char = "0s"
+duration_per_char = "10ms"
 min_duration = "10ms"
 `
 
