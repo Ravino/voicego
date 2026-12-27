@@ -27,6 +27,7 @@ vg_tmp.configure()
 
 import engine_staticlib_audit as esa  # noqa: E402
 import pin_engine_release as pin  # noqa: E402
+import plugin_build_revisions as pbr  # noqa: E402
 import plugin_upstreams as pu  # noqa: E402
 import resolve_plugin_inputs as resolver  # noqa: E402
 
@@ -452,7 +453,10 @@ class EngineResolverAndPinTest(unittest.TestCase):
         self.assertTrue(summary["lock_changed"])
         self.assertTrue(summary["revisions_changed"])
         revisions = json.loads(revisions_path.read_text(encoding="utf-8"))
-        self.assertEqual(revisions["revisions"]["granit"]["1.0.0"], COMMIT_A)
+        expected_version = pbr.detect_plugin_version("granit", REPO_ROOT)
+        self.assertEqual(
+            revisions["revisions"]["granit"], {expected_version: COMMIT_A}
+        )
 
         # A different commit for the same plugin version is rejected.
         rc = pin.main(
