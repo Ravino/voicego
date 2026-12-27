@@ -541,7 +541,7 @@ for pack in $vesper_packs; do
   [ -f "$vesper_data/$pack/${pack}.vspk" ] || fail "vesper asset $pack ${pack}.vspk missing at $vesper_data/$pack"
 done
 [ -f "$e/config/voicego/engines.d/vesper.toml" ] || fail "vesper drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/vesper/1.0.0" --engine vesper --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/vesper/1.0.1" --engine vesper --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 for voice in $vesper_packs; do
   sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
   chmod 644 "$e/config/voicego/voicego.toml"

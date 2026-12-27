@@ -596,10 +596,10 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
     },
     "vesper": {
         "license": "MIT OR Apache-2.0",
-        "license_url": "https://github.com/Ravino/voicego-engine-vesper/blob/v0.1.0/LICENSE",
+        "license_url": "https://github.com/Ravino/voicego-engine-vesper/blob/v0.1.1/LICENSE",
         "license_class": "free",
-        "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/v0.1.0",
-        "source_revision": "214d62f3f89d282870d2b0a47152195beff0c672",
+        "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/v0.1.1",
+        "source_revision": "6f4d798704215e6eb501ca933f6848b23c584647",
         "build_recipe": "vesper-engine-release-v1",
     },
 }

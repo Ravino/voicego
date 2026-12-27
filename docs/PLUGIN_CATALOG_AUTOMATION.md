@@ -169,7 +169,7 @@ checkout in the main repository:
   `granit-tts-0.1.0-linux-{amd64,arm64}.tar.gz`; the release also ships
   `.sha256`/`.manifest.json` sidecars. `lumen-engine`
   (`Ravino/voicego-engine-lumen` `v0.1.0`) and `vesper-engine`
-  (`Ravino/voicego-engine-vesper` `v0.1.0`) use the same contract. Their data
+  (`Ravino/voicego-engine-vesper` `v0.1.1`) use the same contract. Their data
   lock entries `lumen-voice-packs` and `vesper-voice-packs` pin six Lumen
   VGTTSIX1 packs and two Vesper VSPK1 banks from each upstream `voicepacks-v1`
   release; `build_engine_voice_assets.py` and `pin_voicepack_release.py`

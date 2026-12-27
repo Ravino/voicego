@@ -1,6 +1,6 @@
 # Vesper engine plugin for VoiceGo
 
-`voicego-engine-vesper` (`PluginVersion` `1.0.0`) is the VoiceGo engine plugin
+`voicego-engine-vesper` (`PluginVersion` `1.0.1`) is the VoiceGo engine plugin
 for the Vesper Russian speech engine (`Ravino/voicego-engine-vesper`). It is an
 integration wrapper only: synthesis, prosody and VSPK1 unit-bank decoding live
 in the engine's pinned staticlib (`libvesper_tts.a`), reached through the

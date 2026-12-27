@@ -98,7 +98,7 @@ versions). Native engine bundles ship their private TTS libraries under
 | `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
 | `granit` | 1.0.0 | external `Ravino/voicego-engine-granit` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 pilot bundle (`min_voicego: 2.8.1`); three recommended voice data assets (`granit-voice-miron16ct`, `granit-voice-miron16`, `granit-voice-miron11`, VGV1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/granit/data` with a `data_path` seed |
 | `lumen` | 1.0.0 | external `Ravino/voicego-engine-lumen` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); six recommended voice data assets (`lumen-voice-yar`, `lumen-voice-yar_premium`, `lumen-voice-kira`, `lumen-voice-kira_premium`, `lumen-voice-mila`, `lumen-voice-mila_premium`, VGTTSIX1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/lumen/data` with a `data_path` seed |
-| `vesper` | 1.0.0 | external `Ravino/voicego-engine-vesper` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`vesper-voice-mark`, `vesper-voice-taya`, VSPK1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/vesper/data` with a `data_path` seed |
+| `vesper` | 1.0.1 | external `Ravino/voicego-engine-vesper` v0.1.1 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`vesper-voice-mark`, `vesper-voice-taya`, VSPK1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/vesper/data` with a `data_path` seed |
 
 The table lists the 2.8 catalog including the external engine entries
 (`granit`, `lumen` and `vesper`, published from their pinned upstream releases).
@@ -281,7 +281,7 @@ the signed schema-2 catalog lists all three as `recommended: true`.
 ### Lumen and Vesper (external engine releases, catalog voice-pack assets)
 
 `lumen` 1.0.0 (`Ravino/voicego-engine-lumen` v0.1.0, `liblumen_tts.a`) and
-`vesper` 1.0.0 (`Ravino/voicego-engine-vesper` v0.1.0, `libvesper_tts.a`)
+`vesper` 1.0.1 (`Ravino/voicego-engine-vesper` v0.1.1, `libvesper_tts.a`)
 follow the same external engine release protocol as Granit: pinned
 `kind: "engine"` lock entries (`lumen-engine`, `vesper-engine`), audited
 static libraries linked into schema-2 plugin bundles, and no TTS library in

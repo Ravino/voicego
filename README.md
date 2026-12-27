@@ -859,7 +859,7 @@ Granit installs its three recommended Miron VGV1 voice-pack catalog assets
 `$XDG_DATA_HOME/voicego/engines/granit/data` via the `data_path` seed.
 Lumen 1.0.0 installs six recommended VGTTSIX1 voice packs (`yar`, `yar_premium`,
 `kira`, `kira_premium`, `mila`, `mila_premium`) into
-`$XDG_DATA_HOME/voicego/engines/lumen/data`, and Vesper 1.0.0 installs two
+`$XDG_DATA_HOME/voicego/engines/lumen/data`, and Vesper 1.0.1 installs two
 recommended VSPK1 banks (`mark`, `taya`) into
 `$XDG_DATA_HOME/voicego/engines/vesper/data`, both via the `data_path` seed.
 `plugin search`/`list`/`info` share

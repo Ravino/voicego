@@ -886,46 +886,46 @@
       "artifact_source": "upstream",
       "asset_watch": "all",
       "build_recipe_id": "vesper-engine-release-v1",
-      "commit": "214d62f3f89d282870d2b0a47152195beff0c672",
+      "commit": "6f4d798704215e6eb501ca933f6848b23c584647",
       "engine": {
         "c_abi": {
           "major": 1,
           "minor": 0
         },
-        "header_sha256": "bbf6f6381fd6b207d65600b801dcc836e1336585911dc94c70beea436fb61849",
+        "header_sha256": "2eae501b3a2e13834d6351f8cc111535b814bef1a67f96f145aa9d59e14ea342",
         "min_glibc": "2.31",
         "name": "vesper",
         "supported_arches": [
           "amd64",
           "arm64"
         ],
-        "version": "0.1.0"
+        "version": "0.1.1"
       },
       "expected_artifacts": [
         {
           "arch": "amd64",
-          "archive": "vesper-tts-0.1.0-linux-amd64.tar.gz",
+          "archive": "vesper-tts-0.1.1-linux-amd64.tar.gz",
           "id": "vesper-engine-amd64",
-          "sha256": "d6337e0e809ce744863db35ff0b8ee9a3ddd9907d711d2fd68d46e06111d0a9d",
-          "size": 8490656,
-          "url": "https://github.com/Ravino/voicego-engine-vesper/releases/download/v0.1.0/vesper-tts-0.1.0-linux-amd64.tar.gz"
+          "sha256": "d809d61edd75c11ef4ba8a970067e7c7505e57c4d9eace55b6bb2d417e203e2a",
+          "size": 8532389,
+          "url": "https://github.com/Ravino/voicego-engine-vesper/releases/download/v0.1.1/vesper-tts-0.1.1-linux-amd64.tar.gz"
         },
         {
           "arch": "arm64",
-          "archive": "vesper-tts-0.1.0-linux-arm64.tar.gz",
+          "archive": "vesper-tts-0.1.1-linux-arm64.tar.gz",
           "id": "vesper-engine-arm64",
-          "sha256": "65da1541689f75b52931bf0e698189299050a59ed5c23ba26b9076a3da25a2d1",
-          "size": 8514372,
-          "url": "https://github.com/Ravino/voicego-engine-vesper/releases/download/v0.1.0/vesper-tts-0.1.0-linux-arm64.tar.gz"
+          "sha256": "d10cff3b8c2cee8d29611146fc9be25e116073f7f2dedb53c2a34ad262196d38",
+          "size": 8558012,
+          "url": "https://github.com/Ravino/voicego-engine-vesper/releases/download/v0.1.1/vesper-tts-0.1.1-linux-arm64.tar.gz"
         }
       ],
       "id": "vesper-engine",
       "kind": "engine",
       "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
       "notes": "Pinned vesper-tts staticlib release consumed by cmd/voicego-engine-vesper; artifacts are upstream GitHub release tarballs. The resolver stages only the header, libvesper_tts.a, runtime dictionaries and licenses; libvesper_tts.so and CLI executables are never extracted or linked. Voice packs are delivered separately as pinned data assets from the vesper-voice-packs lock entry.",
-      "ref": "v0.1.0",
+      "ref": "v0.1.1",
       "repo": "Ravino/voicego-engine-vesper",
-      "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/v0.1.0",
+      "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/v0.1.1",
       "track_latest": true,
       "watched": "releases"
     },
