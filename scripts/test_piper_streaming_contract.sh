@@ -271,8 +271,8 @@ def validate_plugin_bundle(root, checks=None):
 
     want(m.get("schema_version") == 2, f"schema_version = {m.get('schema_version')!r}, want 2")
     want(m.get("engine") == "piper-streaming", f"engine = {m.get('engine')!r}")
-    want(m.get("plugin_version") == "1.0.1",
-         f"plugin_version = {m.get('plugin_version')!r}, want 1.0.1")
+    want(m.get("plugin_version") == "1.0.2",
+         f"plugin_version = {m.get('plugin_version')!r}, want 1.0.2")
     comp = m.get("compatibility") or {}
     want(comp.get("min_voicego") == "2.8.0",
          f"compatibility.min_voicego = {comp.get('min_voicego')!r}, want 2.8.0")
@@ -404,7 +404,7 @@ def validate_plugin_bundle(root, checks=None):
                      f"BUILD-INPUTS schema_version = {prov.get('schema_version')!r}, want 1")
                 want(prov.get("engine") == "piper-streaming",
                      f"BUILD-INPUTS engine = {prov.get('engine')!r}")
-                want(prov.get("plugin_version") == "1.0.1",
+                want(prov.get("plugin_version") == "1.0.2",
                      f"BUILD-INPUTS plugin_version = {prov.get('plugin_version')!r}")
                 arch = prov.get("arch")
                 want(arch in EXPECTED_ORT_INPUT,
