@@ -36,7 +36,7 @@ SHERPA_LICENSE = "sherpa-onnx-LICENSE.txt"
 PACKAGE = "./cmd/voicego-engine-piper"
 SHERPA_MODULE = "github.com/k2-fsa/sherpa-onnx-go-linux"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-piper/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.1.0"
+PLUGIN_VERSION_FALLBACK = "1.1.1"
 LIB_FILES = (
     "libsherpa-onnx-c-api.so",
     "libsherpa-onnx-cxx-api.so",

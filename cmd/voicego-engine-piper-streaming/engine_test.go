@@ -285,7 +285,7 @@ func TestEngineInfoAndValidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.GetName() != "piper-streaming" || info.GetPluginVersion() != "1.0.1" {
+	if info.GetName() != "piper-streaming" || info.GetPluginVersion() != "1.0.2" {
 		t.Errorf("identity = %q / %q", info.GetName(), info.GetPluginVersion())
 	}
 	if info.GetLibraryVersion() != "fake-piper-streaming 1.0.0" {
