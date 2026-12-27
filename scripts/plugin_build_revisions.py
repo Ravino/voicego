@@ -64,6 +64,14 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
         "cmd/voicego-engine-granit/engine.go",
         re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
     ),
+    "lumen": (
+        "cmd/voicego-engine-lumen/engine.go",
+        re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
+    ),
+    "vesper": (
+        "cmd/voicego-engine-vesper/engine.go",
+        re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
+    ),
 }
 REVISION_PIN_ENGINES = tuple(ENGINE_VERSION_SOURCES)
 

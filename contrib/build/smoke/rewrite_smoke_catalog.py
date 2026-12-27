@@ -31,13 +31,13 @@ INDEX_FILENAME = "plugin-index-v2.json"
 INDEX_SIG_FILENAME = INDEX_FILENAME + ".sig"
 MANIFEST_FILENAME = "plugin.json"
 MANIFEST_SIG_FILENAME = "plugin.json.sig"
-ENGINES = ("rhvoice", "piper-streaming", "piper", "newfon", "espeak-ng", "espeak", "granit")
+ENGINES = ("rhvoice", "piper-streaming", "piper", "newfon", "espeak-ng", "espeak", "granit", "lumen", "vesper")
 SUPPORTED_ARCHES = ("amd64", "arm64")
 DEFAULT_MODELS_PREFIX = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 )
 ENGINE_ASSET_RE = re.compile(
-    r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+    r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
 )
 
 
@@ -109,6 +109,76 @@ def rewrite_urls(obj: object, *, models_prefix: str, url_base: str) -> int:
     return changed
 
 
+def limit_smoke_assets(index: dict, limits: dict[str, set[str]]) -> int:
+    """Limit data assets for engines to an explicit smoke subset."""
+    removed = 0
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        return 0
+    for engine, allowed in limits.items():
+        plugin = plugins.get(engine)
+        if not isinstance(plugin, dict):
+            continue
+        assets = plugin.get("assets")
+        if not isinstance(assets, list):
+            continue
+        kept = []
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("id") not in allowed:
+                removed += 1
+                continue
+            kept.append(asset)
+        plugin["assets"] = kept
+    return removed
+
+
+def prune_missing_data_assets(index: dict, stage: Path) -> int:
+    """Drop catalog data assets whose archive is not staged for smoke.
+
+    The slim smoke stage intentionally carries only a representative subset of
+    large voice packs (for example one Lumen pack); production catalog
+    verification runs against the full staged tree before this rewrite.
+    """
+    pruned = 0
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        return 0
+    for plugin in plugins.values():
+        if not isinstance(plugin, dict):
+            continue
+        assets = plugin.get("assets")
+        if not isinstance(assets, list):
+            continue
+        kept: list[object] = []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                kept.append(asset)
+                continue
+            artifacts = asset.get("artifacts")
+            if not isinstance(artifacts, list) or not artifacts:
+                kept.append(asset)
+                continue
+            missing = False
+            for artifact in artifacts:
+                if not isinstance(artifact, dict):
+                    continue
+                url = artifact.get("url")
+                if not isinstance(url, str):
+                    continue
+                name = url.rsplit("/", 1)[-1]
+                if name.startswith("vits-piper-"):
+                    continue
+                if not (stage / "catalog" / name).is_file():
+                    missing = True
+                    break
+            if missing:
+                pruned += 1
+            else:
+                kept.append(asset)
+        plugin["assets"] = kept
+    return pruned
+
+
 def collect_asset_urls(index: dict) -> list[str]:
     urls: list[str] = []
     plugins = index.get("plugins")
@@ -146,6 +216,13 @@ def main() -> int:
     parser.add_argument("--url-base", required=True)
     parser.add_argument("--models-prefix", default=DEFAULT_MODELS_PREFIX)
     parser.add_argument("--arches", default="amd64")
+    parser.add_argument(
+        "--limit-assets",
+        action="append",
+        default=[],
+        metavar="ENGINE=ID[,ID...]",
+        help="limit an engine's smoke catalog data assets to the given ids",
+    )
     args = parser.parse_args()
     requested_arches = [a.strip() for a in args.arches.split(",") if a.strip()]
     if not requested_arches or any(a not in SUPPORTED_ARCHES for a in requested_arches):
@@ -153,6 +230,16 @@ def main() -> int:
     if len(set(requested_arches)) != len(requested_arches):
         fail(f"duplicate --arches value: {args.arches!r}")
 
+    asset_limits: dict[str, set[str]] = {}
+    for raw in args.limit_assets:
+        if "=" not in raw:
+            fail(f"--limit-assets expects ENGINE=ID[,ID...], got {raw!r}")
+        engine, ids = raw.split("=", 1)
+        engine = engine.strip()
+        chosen = {item.strip() for item in ids.split(",") if item.strip()}
+        if engine not in ENGINES or not chosen:
+            fail(f"invalid --limit-assets value {raw!r}")
+        asset_limits.setdefault(engine, set()).update(chosen)
     if not args.url_base.startswith("http://127.0.0.1:"):
         fail("smoke catalog URL base must be a loopback HTTP URL")
     if not args.models_prefix.endswith("/"):
@@ -193,6 +280,8 @@ def main() -> int:
         if plugin.get("publisher_key") != public_key_b64:
             fail(f"{engine} publisher_key does not match the ephemeral key")
 
+    pruned = limit_smoke_assets(index, asset_limits)
+    pruned += prune_missing_data_assets(index, args.stage)
     changed = rewrite_urls(
         index, models_prefix=args.models_prefix, url_base=args.url_base
     )
@@ -269,7 +358,7 @@ def main() -> int:
     print(
         f"SMOKE_CATALOG_OK key_id={args.key_id} engines={len(ENGINES)} "
         f"arches={','.join(requested_arches)} "
-        f"urls={len(urls)} rewritten_models={changed}"
+        f"urls={len(urls)} rewritten_models={changed} pruned_assets={pruned}"
     )
     return 0
 

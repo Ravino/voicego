@@ -108,9 +108,9 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The current lock is fully pinned: 12 entries (including the external
-  `granit-engine` entry and the `granit-voice-packs` data entry), 37 inputs,
-  38 expected outputs, 0 `needs_pin`;
+  valid. The current lock is fully pinned: 16 entries (including the external
+  `granit`, `lumen` and `vesper` engine entries and their voice-pack data
+  entries), 37 inputs, 50 expected outputs, 0 `needs_pin`;
   validation with `--require-pinned` passes:
 
   ```sh
@@ -155,7 +155,7 @@ The workflows deliberately do not run on `pull_request`, `push` or fork refs.
 They are guarded on `github.repository == 'Ravino/voicego'` and on the
 canonical default branch (publish also permits a tag ref).
 
-## External engine repositories (granit pilot)
+## External engine repositories (granit, lumen, vesper)
 
 External engine releases are pinned and consumed without a local Rust/source
 checkout in the main repository:
@@ -164,10 +164,16 @@ checkout in the main repository:
   `kind: "engine"` with strict `engine` metadata (`name`, `version`, `c_abi
   {major, minor}`, `header_sha256`, sorted `supported_arches`, `min_glibc`)
   and one pinned artifact per arch (`id`, `arch`, `archive`, `url`, `sha256`,
-  `size`). The pilot entry is `granit-engine`: `Ravino/voicego-engine-granit`
+  `size`). The initial entry is `granit-engine`: `Ravino/voicego-engine-granit`
   `v0.1.0`, commit `8a58f03158e6bef11410dc337468bc3546e8bc45`, artifacts
   `granit-tts-0.1.0-linux-{amd64,arm64}.tar.gz`; the release also ships
-  `.sha256`/`.manifest.json` sidecars. `source_url` must be the exact release
+  `.sha256`/`.manifest.json` sidecars. `lumen-engine`
+  (`Ravino/voicego-engine-lumen` `v0.1.0`) and `vesper-engine`
+  (`Ravino/voicego-engine-vesper` `v0.1.0`) use the same contract. Their data
+  lock entries `lumen-voice-packs` and `vesper-voice-packs` pin six Lumen
+  VGTTSIX1 packs and two Vesper VSPK1 banks from each upstream `voicepacks-v1`
+  release; `build_engine_voice_assets.py` and `pin_voicepack_release.py`
+  reproduce and verify them. `source_url` must be the exact release
   tag URL and artifact URLs must be exact `releases/download/<ref>/<archive>`
   paths. `plugins/build-revisions.json` pins `granit` plugin version `1.0.0`
   to the same engine commit; `plugin_build_revisions.py check-lock --engine
@@ -377,9 +383,9 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (12 entries, 37
-   inputs, 38 expected outputs, 0 `needs_pin`) plus the `granit` build-revision
-   lock cross-check, and checks that every frozen
+   `scripts/plugin_upstreams.py validate --require-pinned` (16 entries, 37
+   inputs, 50 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen` and
+   `vesper` build-revision lock cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
    the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundles
    with `.sha256` sidecars) is present and matches the frozen inventory
@@ -488,9 +494,11 @@ keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng`, the
 `newfon` data-asset split and `piper-streaming`; it was published by run
 51640619043 on 2026-12-24 (see "Manual publish procedure"). The
 2026-12-27 granit pilot adds the external engine lock/resolver/pin/audit flow
-and the 14-row native matrix; see "External engine repositories (granit
-pilot)" above. The public catalog ships granit as a schema-2 entry with three
-recommended Miron voice data assets pinned from the `voicepacks-v1` release.
+and the external engine matrix, extended to lumen and vesper with an 18-row
+native matrix; see "External engine repositories (granit, lumen, vesper)"
+above. The public catalog ships granit, lumen and vesper as schema-2 entries
+with recommended voice data assets pinned from their `voicepacks-v1`
+releases.
 
 ### Adding or bumping a plugin version
 

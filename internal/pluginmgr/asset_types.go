@@ -12,7 +12,7 @@ const (
 	AssetFormatTarGz         = "tar.gz"
 	AssetFormatTarBz2        = "tar.bz2"
 
-	MaxAssetFileSize      int64 = 512 << 20
+	MaxAssetFileSize      int64 = 2 << 30
 	MaxAssetExtractedSize int64 = 2 << 30
 	MaxAssetArchiveSize   int64 = 2 << 30
 )

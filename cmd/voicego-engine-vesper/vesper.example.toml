@@ -1,0 +1,88 @@
+# voicego-engine-vesper — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# The host passes this file's path through VOICEGO_PLUGIN_CONFIG; voicegod never
+# parses it. Every key is optional and an absent file yields the built-in
+# defaults below. Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice banks are installed separately (never bundled in the plugin): flat
+# VSPK1 files in the voices directory, or per-pack catalog directories:
+#
+#   ~/.local/share/voicego/engines/vesper/data/mark/mark.vspk
+#   ~/.local/share/voicego/engines/vesper/data/taya/taya.vspk
+#
+# When data_path contains nested <pack>/<pack>.vspk directories the plugin
+# maintains a flat symlink view under $XDG_CACHE_HOME/voicego/vesper/voices
+# and passes it to the engine.
+#
+# The voices root resolves to: explicit voices_dir, then data_path, then
+# $VESPER_VOICES_DIR, a bank-containing `vesper` subdirectory or the voices
+# root under $VOICEGO_VOICES_DIR, the XDG engine data directory
+# ($XDG_DATA_HOME/voicego/engines/vesper/data), and legacy voices roots.
+# Catalog asset installs seed data_path to that XDG engine data directory.
+#
+# Per-user engine data root (catalog voice banks and optional dictionaries):
+# data_path = "/home/you/.local/share/voicego/engines/vesper/data"
+#
+# Optional voices directory override (absolute path recommended):
+# voices_dir = "/home/you/.local/share/voicego/engines/vesper/data"
+
+# Bank id used when a SPEAK carries no voice. Empty selects mark when
+# installed, then taya, then the first discovered bank. A configured value
+# that is not installed fails plugin initialisation with the available list.
+# default_voice = "mark"
+
+# Synthesis backend: auto (default: native bank when present, formant fallback
+# otherwise), native or pack (require a native bank), formant (fallback-only;
+# the engine rejects it when a bank exists for the selected voice).
+backend = "auto"
+
+# Optional spectral tilt: -1.0 (dark) .. 0.0 (neutral) .. +1.0 (bright).
+# Design: SSIP PITCH selects pitch per utterance; SSIP has no spectral-tone,
+# persona or breath field, so those timbre controls are configuration here
+# (global or per-voice tables). This is a deliberate design boundary, not an
+# omission: per-voice options/presets live in the engine TOML.
+# tone = 0.0
+
+# Optional per-voice tone overrides (keys are bank ids; same [-1.0, 1.0] range).
+# [voice_tones]
+# mark = 0.1
+# taya = -0.1
+
+# Optional native timbre persona: controls spectral colour/formant/pitch/tone
+# shaping as a named preset. Canonical names: neutral (default), warm, bright,
+# soft, young, deep, radio, resonant, whisper, velvet, warmbreath, softlow,
+# older, breath, open. Aliases: default/none/normal -> neutral, smooth ->
+# velvet, youthful -> young, warm-breath/warm_breath/warm+breath ->
+# warmbreath, soft-low/soft_low/soft+low -> softlow.
+# default_preset = "neutral"
+
+# Optional per-voice persona overrides (keys are bank ids).
+# [voice_presets]
+# mark = "warm"
+# taya = "soft"
+
+# Optional aspiration-noise amount: 0.0 (off, default) .. 1.0, and per-voice
+# overrides. The engine composes explicit breath on top of the persona's own
+# breathiness.
+# breath = 0.0
+# [voice_breaths]
+# mark = 0.2
+
+# Optional native formant scale: 0 (natural, default) or 0.7 .. 1.5, and
+# per-voice overrides. 1.0 is natural; values below 1.0 darken/soften the
+# vocal tract, above 1.0 brighten/shrink it. The engine composes it with the
+# persona's own formant factor.
+# formant_scale = 0.0
+# [voice_formant_scales]
+# taya = 1.05
+
+# Optional dictionary overlays. The built-in Russian dictionary is always
+# active; these layers are loaded after it:
+#   dict_dir  - directory of *.dict, *.txt and *.tsv files (params.dict_dir)
+#   dict_path - ':'-separated files/directories loaded after dict_dir
+#               (params.dict_path; later entries win)
+# Empty fields leave the engine's VESPER_DICT_DIR / VESPER_DICT_PATH env vars in
+# control. Explicit paths must exist (dict_dir as a directory; each dict_path
+# entry as a file or directory).
+# dict_dir = "/home/you/.local/share/voicego/dicts/vesper"
+# dict_path = "/home/you/.local/share/voicego/dicts/extra.dict:/home/you/.local/share/voicego/dicts/more"

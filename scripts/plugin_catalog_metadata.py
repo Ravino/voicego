@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -104,6 +104,34 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "group": "main",
         "source_repo": "https://github.com/Ravino/voicego-engine-granit",
     },
+    "lumen": {
+        "display_name": "Lumen",
+        "description": (
+            "Clean-room Russian speech engine from the external "
+            "Ravino/voicego-engine-lumen repository, linked as a pinned "
+            "staticlib; Russian Yar, Kira and Mila voice packs (base and "
+            "Premium) are delivered as recommended catalog data assets pinned "
+            "from the voicepacks-v1 release."
+        ),
+        "tags": ["lumen", "ru"],
+        "catalog_tags": ["lumen", "ru"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-lumen",
+    },
+    "vesper": {
+        "display_name": "Vesper",
+        "description": (
+            "Clean-room Russian speech engine from the external "
+            "Ravino/voicego-engine-vesper repository, linked as a pinned "
+            "staticlib; Russian Mark and Taya VSPK1 voice banks are delivered "
+            "as recommended catalog data assets pinned from the voicepacks-v1 "
+            "release."
+        ),
+        "tags": ["vesper", "ru"],
+        "catalog_tags": ["vesper", "ru"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-vesper",
+    },
 }
 
 # The 2.8.1 catalog refresh introduces the data asset kind and the
@@ -117,8 +145,10 @@ ENGINE_MIN_VOICEGO = {
     "newfon": CATALOG_REFRESH_MIN_VOICEGO,
     "espeak-ng": CATALOG_REFRESH_MIN_VOICEGO,
     "granit": CATALOG_REFRESH_MIN_VOICEGO,
+    "lumen": CATALOG_REFRESH_MIN_VOICEGO,
+    "vesper": CATALOG_REFRESH_MIN_VOICEGO,
 }
-ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0}
+ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0, "lumen": 0, "vesper": 0}
 ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -556,6 +586,22 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_revision": "8a58f03158e6bef11410dc337468bc3546e8bc45",
         "build_recipe": "granit-engine-release-v1",
     },
+    "lumen": {
+        "license": "MIT OR Apache-2.0",
+        "license_url": "https://github.com/Ravino/voicego-engine-lumen/blob/v0.1.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.0",
+        "source_revision": "1a25075c072923e67cfb15671b0f56e1f89e1507",
+        "build_recipe": "lumen-engine-release-v1",
+    },
+    "vesper": {
+        "license": "MIT OR Apache-2.0",
+        "license_url": "https://github.com/Ravino/voicego-engine-vesper/blob/v0.1.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/v0.1.0",
+        "source_revision": "214d62f3f89d282870d2b0a47152195beff0c672",
+        "build_recipe": "vesper-engine-release-v1",
+    },
 }
 GRANIT_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-granit/releases/tag/voicepacks-v1"
@@ -576,6 +622,46 @@ GRANIT_VOICE_LICENSE: dict[str, str] = {
     "license_url": GRANIT_VOICE_SOURCE_URL,
 }
 GRANIT_VOICE_REQUIREMENT_ID = "granit_voices"
+LUMEN_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-lumen/releases/tag/voicepacks-v1"
+)
+LUMEN_VOICE_SOURCE_REVISION = "voicepacks-v1"
+LUMEN_VOICE_DATA_BUILD_RECIPE = "lumen-voice-pack-release-v1"
+LUMEN_VOICE_ASSET_VERSION = "1.0.0"
+LUMEN_VOICE_LOCK_ENTRY = "lumen-voice-packs"
+# (pack id, display name) in catalog order.
+LUMEN_VOICE_PACKS: list[tuple[str, str]] = [
+    ("yar", "Yar"),
+    ("yar_premium", "Yar Premium"),
+    ("kira", "Kira"),
+    ("kira_premium", "Kira Premium"),
+    ("mila", "Mila"),
+    ("mila_premium", "Mila Premium"),
+]
+LUMEN_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Lumen voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": LUMEN_VOICE_SOURCE_URL,
+}
+LUMEN_VOICE_REQUIREMENT_ID = "lumen_voices"
+VESPER_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-vesper/releases/tag/voicepacks-v1"
+)
+VESPER_VOICE_SOURCE_REVISION = "voicepacks-v1"
+VESPER_VOICE_DATA_BUILD_RECIPE = "vesper-voice-pack-release-v1"
+VESPER_VOICE_ASSET_VERSION = "1.0.0"
+VESPER_VOICE_LOCK_ENTRY = "vesper-voice-packs"
+# (pack id, display name) in catalog order.
+VESPER_VOICE_PACKS: list[tuple[str, str]] = [
+    ("mark", "Mark"),
+    ("taya", "Taya"),
+]
+VESPER_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Vesper voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": VESPER_VOICE_SOURCE_URL,
+}
+VESPER_VOICE_REQUIREMENT_ID = "vesper_voices"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -1135,6 +1221,302 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "prosody",
         ),
     ],
+    "lumen": [
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices root override; empty resolves data_path, then LUMEN_VOICES_DIR and default roots.",
+            "data",
+            default="",
+        ),
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for voice packs (<data_path>/<pack>/); empty resolves to $XDG_DATA_HOME/voicego/engines/lumen/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Optional dictionary overlay file, directory or ':'-separated list applied by the engine.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_path",
+            "path",
+            "Accepted alias for dict_dir; set at most one.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Voice pack id used when a request omits the voice; empty selects yar_premium, yar, kira_premium, kira, mila_premium, mila, then the first installed pack.",
+            "voices",
+            default="yar_premium",
+        ),
+        _field(
+            "default_preset",
+            "string",
+            "Timbre preset applied to voices without a voice_presets entry.",
+            "prosody",
+            default="neutral",
+            enum=[
+                "neutral", "warm", "bright", "soft", "young", "deep",
+                "radio", "resonant", "whisper", "velvet", "warmbreath",
+                "softlow",
+            ],
+        ),
+        _field(
+            "voice_presets",
+            "table",
+            "Optional per-voice timbre presets keyed by pack id.",
+            "prosody",
+        ),
+        _field(
+            "voice_tones",
+            "table",
+            "Optional per-voice tone overrides keyed by pack id (0.5 to 2.0).",
+            "prosody",
+        ),
+        _field(
+            "output_rate",
+            "integer",
+            "Engine output sample rate: 0 native, or 22050/48000 where the pack supports it.",
+            "audio",
+            default=0,
+            enum=[0, 22050, 48000],
+        ),
+        _field(
+            "normalize",
+            "boolean",
+            "Enable utterance peak normalization (0.92); buffers the utterance before the first callback.",
+            "prosody",
+            default=False,
+        ),
+        _field(
+            "tone",
+            "number",
+            "Engine voice tone in [0.5, 2.0]; 1.0 neutral.",
+            "prosody",
+            default=1.0,
+            min=0.5,
+            max=2.0,
+        ),
+        _field(
+            "formant_shift",
+            "number",
+            "Formant shift override in [0.75, 1.35]; overrides the selected preset.",
+            "prosody",
+            min=0.75,
+            max=1.35,
+        ),
+        _field(
+            "brightness_db",
+            "number",
+            "High-shelf brightness override in [-12, 12] dB.",
+            "prosody",
+            min=-12,
+            max=12,
+        ),
+        _field(
+            "warmth_db",
+            "number",
+            "Low-shelf warmth override in [-12, 12] dB.",
+            "prosody",
+            min=-12,
+            max=12,
+        ),
+        _field(
+            "resonance_db",
+            "number",
+            "Resonance peak override in [-12, 12] dB.",
+            "prosody",
+            min=-12,
+            max=12,
+        ),
+        _field(
+            "breathiness",
+            "number",
+            "Aspiration-noise override in [0, 1].",
+            "prosody",
+            min=0,
+            max=1,
+        ),
+        _field(
+            "dsp_smooth",
+            "number",
+            "Classical spectral smoother level in [0, 1]; values above 0 buffer the utterance.",
+            "prosody",
+            default=0.0,
+            min=0,
+            max=1,
+        ),
+        _field(
+            "duration_scale",
+            "number",
+            "Unit duration scale in [0.25, 4]; engine default 1.15.",
+            "prosody",
+            default=1.15,
+            min=0.25,
+            max=4,
+        ),
+        _field(
+            "chunk_samples",
+            "integer",
+            "PCM callback chunk size in samples.",
+            "latency",
+            default=512,
+            min=64,
+            max=8192,
+        ),
+        _field(
+            "threads",
+            "integer",
+            "Unit-selection thread count; 0 selects the engine default (available CPUs capped at 8).",
+            "latency",
+            default=0,
+            min=0,
+            max=64,
+        ),
+        _field(
+            "beam_width",
+            "integer",
+            "Selection beam width; 0 selects the engine default of 32.",
+            "latency",
+            default=0,
+            min=0,
+            max=256,
+        ),
+        _field(
+            "top_k",
+            "integer",
+            "Selection top-k candidate count; 0 selects the engine default of 160.",
+            "latency",
+            default=0,
+            min=0,
+            max=1024,
+        ),
+        _field(
+            "crossfade_samples",
+            "integer",
+            "PCM chunk crossfade samples; 0 selects the engine default.",
+            "latency",
+            default=0,
+            min=0,
+            max=4096,
+        ),
+    ],
+    "vesper": [
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices root override; empty resolves data_path, then VESPER_VOICES_DIR and default roots.",
+            "data",
+            default="",
+        ),
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for voice banks (<data_path>/<voice>/<voice>.vspk); empty resolves to $XDG_DATA_HOME/voicego/engines/vesper/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Bank id used when a request omits the voice; empty selects mark, then taya, then the first discovered bank.",
+            "voices",
+            default="mark",
+        ),
+        _field(
+            "backend",
+            "string",
+            "Synthesis backend: auto (native bank when present, formant fallback otherwise), native/pack (require a native bank), or formant (fallback only).",
+            "runtime",
+            default="auto",
+            enum=["auto", "native", "pack", "formant"],
+        ),
+        _field(
+            "tone",
+            "number",
+            "Engine spectral tilt in [-1.0, 1.0] (negative dark, positive bright).",
+            "prosody",
+            default=0.0,
+            min=-1.0,
+            max=1.0,
+        ),
+        _field(
+            "voice_tones",
+            "table",
+            "Optional per-voice tone overrides keyed by bank id.",
+            "prosody",
+        ),
+        _field(
+            "default_preset",
+            "string",
+            "Native timbre persona for banks without a voice_presets entry.",
+            "prosody",
+            default="neutral",
+            enum=[
+                "neutral", "warm", "bright", "soft", "young", "deep",
+                "radio", "resonant", "whisper", "velvet", "warmbreath",
+                "softlow", "older", "breath", "open",
+            ],
+        ),
+        _field(
+            "voice_presets",
+            "table",
+            "Optional per-voice timbre personas keyed by bank id.",
+            "prosody",
+        ),
+        _field(
+            "breath",
+            "number",
+            "Aspiration-noise amount in [0, 1] (0 off).",
+            "prosody",
+            default=0.0,
+            min=0,
+            max=1,
+        ),
+        _field(
+            "voice_breaths",
+            "table",
+            "Optional per-voice breath overrides keyed by bank id.",
+            "prosody",
+        ),
+        _field(
+            "formant_scale",
+            "number",
+            "Vocal-tract scale: 0 keeps natural formants, otherwise [0.7, 1.5].",
+            "prosody",
+            default=0.0,
+            min=0,
+            max=1.5,
+        ),
+        _field(
+            "voice_formant_scales",
+            "table",
+            "Optional per-voice formant_scale overrides keyed by bank id.",
+            "prosody",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Optional dictionary directory layer; empty leaves VESPER_DICT_DIR in control.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_path",
+            "path",
+            "Optional ':'-separated list of dictionary files/directories loaded after dict_dir.",
+            "data",
+            default="",
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -1147,6 +1529,8 @@ VOICES_META["espeak"] = {"mode": "dynamic"}
 VOICES_META["espeak-ng"] = {"mode": "dynamic"}
 VOICES_META["piper-streaming"] = {"mode": "dynamic"}
 VOICES_META["granit"] = {"mode": "dynamic"}
+VOICES_META["lumen"] = {"mode": "dynamic"}
+VOICES_META["vesper"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
@@ -1157,6 +1541,8 @@ MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     # Schema 2 carries the granit voice-pack asset contract and the catalog
     # data descriptors for the three Miron VGV1 packs.
     "granit": 2,
+    "lumen": 2,
+    "vesper": 2,
 }
 
 
@@ -1291,6 +1677,26 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "granit": [
         {"entry": {
             "id": GRANIT_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": False,
+        }},
+    ],
+    "lumen": [
+        {"entry": {
+            "id": LUMEN_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": False,
+        }},
+    ],
+    "vesper": [
+        {"entry": {
+            "id": VESPER_VOICE_REQUIREMENT_ID,
             "kind": "voice_data",
             "config_key": "data_path",
             "default": "",
@@ -1522,11 +1928,71 @@ def _granit_voice_asset_templates() -> list[dict[str, Any]]:
     return templates
 
 
+def _lumen_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display in LUMEN_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"lumen-voice-{pack}",
+                kind="voice",
+                asset_version=LUMEN_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Lumen Russian voice: {display}",
+                description=(
+                    f"Lumen voice pack {pack} ({display}, 22050 Hz) installed "
+                    "under the engine data directory as a Lumen voice pack."
+                ),
+                license_info=LUMEN_VOICE_LICENSE,
+                tags=["data", "voice", "lumen", "ru", pack],
+                install_path=pack,
+                source_url=LUMEN_VOICE_SOURCE_URL,
+                source_revision=LUMEN_VOICE_SOURCE_REVISION,
+                build_recipe=LUMEN_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["lumen"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
+def _vesper_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display in VESPER_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"vesper-voice-{pack}",
+                kind="voice",
+                asset_version=VESPER_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Vesper Russian voice: {display}",
+                description=(
+                    f"Vesper VSPK1 voice bank {pack} ({display}, 22050 Hz) "
+                    "installed under the engine data directory as a Vesper voice pack."
+                ),
+                license_info=VESPER_VOICE_LICENSE,
+                tags=["data", "voice", "vesper", "ru", pack],
+                install_path=pack,
+                source_url=VESPER_VOICE_SOURCE_URL,
+                source_revision=VESPER_VOICE_SOURCE_REVISION,
+                build_recipe=VESPER_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["vesper"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
 RHVOICE_ASSET_TEMPLATES = _rhvoice_asset_templates()
 ESPEAK_ASSET_TEMPLATES = _espeak_asset_templates()
 NEWFON_ASSET_TEMPLATES = _newfon_asset_templates()
 ESPEAK_NG_ASSET_TEMPLATES = _espeak_ng_asset_templates()
 GRANIT_ASSET_TEMPLATES = _granit_voice_asset_templates()
+LUMEN_ASSET_TEMPLATES = _lumen_voice_asset_templates()
+VESPER_ASSET_TEMPLATES = _vesper_voice_asset_templates()
 
 ASSET_KINDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
@@ -1772,6 +2238,46 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "lumen": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": LUMEN_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["manifest.json", "index.bin", "corpus.pcm"],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
+    "vesper": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": VESPER_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["*.vspk"],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
 
 }
 
@@ -1783,6 +2289,8 @@ PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "newfon": NEWFON_ASSET_TEMPLATES,
     "espeak-ng": ESPEAK_NG_ASSET_TEMPLATES,
     "granit": GRANIT_ASSET_TEMPLATES,
+    "lumen": LUMEN_ASSET_TEMPLATES,
+    "vesper": VESPER_ASSET_TEMPLATES,
 }
 
 def _copy_json(value: Any) -> Any:

@@ -109,6 +109,20 @@ GRANIT_TEST_VOICES_DIR ?=
 GRANIT_TEST_DICT_DIR   ?=
 GRANIT_STATICLIB        = $(if $(wildcard $(GRANIT_ENGINE_DIR)/libgranit_tts.a),$(GRANIT_ENGINE_DIR)/libgranit_tts.a,$(GRANIT_ENGINE_DIR)/lib/libgranit_tts.a)
 
+# Optional native lumen/vesper (external engine release) plugin targets (NOT
+# part of `make build`, `make test` or `make gate`; require Linux, cgo, the
+# project Go toolchain and a normalized staticlib input directory produced by
+# scripts/resolve_plugin_inputs.py engine --engine lumen|vesper). Voice packs
+# are catalog data assets and are never bundled.
+LUMEN_ENGINE_DIR       ?= $(CURDIR)/build/native-inputs/lumen-amd64
+LUMEN_OUT              ?= $(CURDIR)/build/lumen-plugin
+LUMEN_TEST_VOICES_DIR  ?=
+LUMEN_STATICLIB         = $(if $(wildcard $(LUMEN_ENGINE_DIR)/liblumen_tts.a),$(LUMEN_ENGINE_DIR)/liblumen_tts.a,$(LUMEN_ENGINE_DIR)/lib/liblumen_tts.a)
+VESPER_ENGINE_DIR      ?= $(CURDIR)/build/native-inputs/vesper-amd64
+VESPER_OUT             ?= $(CURDIR)/build/vesper-plugin
+VESPER_TEST_VOICES_DIR ?=
+VESPER_STATICLIB        = $(if $(wildcard $(VESPER_ENGINE_DIR)/libvesper_tts.a),$(VESPER_ENGINE_DIR)/libvesper_tts.a,$(VESPER_ENGINE_DIR)/lib/libvesper_tts.a)
+
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
 # native prerequisites and Linux). cmd/voicego-engine-<name>/ owns the bundle
@@ -274,6 +288,8 @@ endif
         verify-ldd clean-test-tmp clean \
         newfon-bundle newfon-test newfon-install-test newfon-ci \
         granit-engine-input granit-bundle granit-bundle-arm64 granit-test granit-smoke \
+        lumen-engine-input lumen-bundle lumen-bundle-arm64 lumen-test lumen-smoke \
+        vesper-engine-input vesper-bundle vesper-bundle-arm64 vesper-test vesper-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
@@ -681,6 +697,63 @@ granit-smoke:
 		GRANIT_TEST_VOICES_DIR="$(GRANIT_TEST_VOICES_DIR)" \
 		GRANIT_TEST_DICT_DIR="$(GRANIT_TEST_DICT_DIR)" \
 		bash "$(CURDIR)/scripts/granit_smoke.sh"
+
+## lumen-engine-input / vesper-engine-input: resolve a pinned external engine
+## release into the normalized staticlib input directory (NOT in gate).
+lumen-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine lumen --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/lumen-$(GRANIT_INPUT_ARCH)"
+
+vesper-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine vesper --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/vesper-$(GRANIT_INPUT_ARCH)"
+
+## lumen-bundle / vesper-bundle: build the native plugin binary + signed local
+## bundle under LUMEN_OUT / VESPER_OUT (NOT in gate). The *_ENGINE_DIR must
+## point at a normalized engine input directory; voice packs are never bundled.
+lumen-bundle:
+	@LUMEN_ENGINE_DIR="$(LUMEN_ENGINE_DIR)" LUMEN_OUT="$(LUMEN_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-lumen/build_native.sh"
+
+lumen-bundle-arm64:
+	@LUMEN_ENGINE_DIR="$(LUMEN_ENGINE_DIR)" LUMEN_OUT="$(LUMEN_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-lumen/build_native.sh" --arch arm64
+
+vesper-bundle:
+	@VESPER_ENGINE_DIR="$(VESPER_ENGINE_DIR)" VESPER_OUT="$(VESPER_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-vesper/build_native.sh"
+
+vesper-bundle-arm64:
+	@VESPER_ENGINE_DIR="$(VESPER_ENGINE_DIR)" VESPER_OUT="$(VESPER_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-vesper/build_native.sh" --arch arm64
+
+## lumen-test / vesper-test: native cgo tests (NOT in gate). Tests skip when
+## test voice packs are absent (override *_TEST_VOICES_DIR).
+lumen-test:
+	@CGO_CFLAGS="-I$(LUMEN_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(LUMEN_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		LUMEN_TEST_VOICES_DIR="$(LUMEN_TEST_VOICES_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags lumen_real -v ./cmd/voicego-engine-lumen
+
+vesper-test:
+	@CGO_CFLAGS="-I$(VESPER_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(VESPER_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		VESPER_TEST_VOICES_DIR="$(VESPER_TEST_VOICES_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags vesper_real -v ./cmd/voicego-engine-vesper
+
+## lumen-smoke / vesper-smoke: isolated test-daemon SSIP smoke (null sink, own
+## socket/pid under project tmp; never touches production voicegod or audio).
+lumen-smoke:
+	@LUMEN_ENGINE_DIR="$(LUMEN_ENGINE_DIR)" LUMEN_OUT="$(LUMEN_OUT)" \
+		LUMEN_TEST_VOICES_DIR="$(LUMEN_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/lumen_smoke.sh"
+
+vesper-smoke:
+	@VESPER_ENGINE_DIR="$(VESPER_ENGINE_DIR)" VESPER_OUT="$(VESPER_OUT)" \
+		VESPER_TEST_VOICES_DIR="$(VESPER_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/vesper_smoke.sh"
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned

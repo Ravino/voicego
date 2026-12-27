@@ -53,6 +53,8 @@ EXPECTED_PINS = {
         "1.0.1": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
     },
     "granit": {"1.0.0": "8a58f03158e6bef11410dc337468bc3546e8bc45"},
+    "lumen": {"1.0.0": "1a25075c072923e67cfb15671b0f56e1f89e1507"},
+    "vesper": {"1.0.0": "214d62f3f89d282870d2b0a47152195beff0c672"},
 }
 EXPECTED_RESOLVED = {
     "espeak": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
@@ -62,8 +64,10 @@ EXPECTED_RESOLVED = {
     "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
     "espeak-ng": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
     "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
+    "lumen": "1a25075c072923e67cfb15671b0f56e1f89e1507",
+    "vesper": "214d62f3f89d282870d2b0a47152195beff0c672",
 }
-EXTERNAL_PIN_ENGINES = {"granit"}
+EXTERNAL_PIN_ENGINES = {"granit", "lumen", "vesper"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -232,6 +236,12 @@ class PinsFileTest(unittest.TestCase):
                 "granit",
                 'const (\n\tengineName = "granit"\n\tpluginVersion = "1.0.0"\n)\n',
             )
+            for engine in ("lumen", "vesper"):
+                write_engine_source(
+                    root,
+                    engine,
+                    f'const (\n\tengineName = "{engine}"\n\tpluginVersion = "1.0.0"\n)\n',
+                )
             for engine, expected in EXPECTED_RESOLVED.items():
                 version = revisions.detect_plugin_version(engine, root)
                 self.assertEqual(revisions.resolve_revision(

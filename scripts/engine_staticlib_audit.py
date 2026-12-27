@@ -47,11 +47,28 @@ import elf_audit  # noqa: E402
 REPORT_SCHEMA_VERSION = 1
 ELF_MAGIC = b"\x7fELF"
 ET_REL = 1
+DEFAULT_ENGINE = "granit"
 HEADER_REL = "include/granit_tts.h"
 STATICLIB_NAMES = ("libgranit_tts.a", "lib/libgranit_tts.a")
-ABI_VERSION_RE = re.compile(r"^\s*#define\s+GRANIT_TTS_ABI_VERSION\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE)
-ABI_MAJOR_RE = re.compile(r"^\s*#define\s+GRANIT_TTS_ABI_MAJOR\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE)
-ABI_MINOR_RE = re.compile(r"^\s*#define\s+GRANIT_TTS_ABI_MINOR\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE)
+
+
+def _engine_contract(engine: str) -> tuple[str, tuple[str, ...], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    if not re.fullmatch(r"[a-z][a-z0-9]*", engine):
+        raise EngineAuditError(f"invalid engine name {engine!r}")
+    prefix = engine.upper() + "_TTS"
+    header = f"include/{engine}_tts.h"
+    lib = f"lib{engine}_tts.a"
+    names = (lib, f"lib/{lib}")
+    version_re = re.compile(
+        rf"^\s*#define\s+{prefix}_ABI_VERSION\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE
+    )
+    major_re = re.compile(
+        rf"^\s*#define\s+{prefix}_ABI_MAJOR\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE
+    )
+    minor_re = re.compile(
+        rf"^\s*#define\s+{prefix}_ABI_MINOR\s+(\d+)(?:u|U|ul|UL)?\b", re.MULTILINE
+    )
+    return header, names, version_re, major_re, minor_re
 GLIBC_SCAN_RE = re.compile(rb"GLIBC_([0-9]+(?:\.[0-9]+)+)")
 
 
@@ -127,23 +144,25 @@ def _parse_ar(data: bytes, what: str) -> list[tuple[str, bytes]]:
     return members
 
 
-def _parse_header(data: bytes, path: Path) -> dict[str, Any]:
+def _parse_header(data: bytes, path: Path, engine: str = DEFAULT_ENGINE) -> dict[str, Any]:
+    _, _, version_re, major_re, minor_re = _engine_contract(engine)
+    prefix = engine.upper() + "_TTS"
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise EngineAuditError(f"{path}: header is not valid UTF-8: {exc}") from exc
-    version_match = ABI_VERSION_RE.search(text)
-    major_match = ABI_MAJOR_RE.search(text)
-    minor_match = ABI_MINOR_RE.search(text)
+    version_match = version_re.search(text)
+    major_match = major_re.search(text)
+    minor_match = minor_re.search(text)
     if not version_match and not major_match:
         raise EngineAuditError(
-            f"{path}: no GRANIT_TTS_ABI_VERSION or GRANIT_TTS_ABI_MAJOR macro found"
+            f"{path}: no {prefix}_ABI_VERSION or {prefix}_ABI_MAJOR macro found"
         )
     abi_version = int(version_match.group(1)) if version_match else None
     if major_match or minor_match:
         if not (major_match and minor_match):
             raise EngineAuditError(
-                f"{path}: GRANIT_TTS_ABI_MAJOR and GRANIT_TTS_ABI_MINOR must appear together"
+                f"{path}: {prefix}_ABI_MAJOR and {prefix}_ABI_MINOR must appear together"
             )
         major = int(major_match.group(1))
         minor = int(minor_match.group(1))
@@ -159,9 +178,11 @@ def _parse_header(data: bytes, path: Path) -> dict[str, Any]:
     }
 
 
-def _locate_staticlib(engine_dir: Path, violations: list[str]) -> Optional[Path]:
+def _locate_staticlib(
+    engine_dir: Path, violations: list[str], staticlib_names: tuple[str, ...] = STATICLIB_NAMES
+) -> Optional[Path]:
     found = []
-    for rel in STATICLIB_NAMES:
+    for rel in staticlib_names:
         path = engine_dir / rel
         if path.is_symlink():
             violations.append(f"staticlib path must not be a symlink: {rel}")
@@ -172,18 +193,23 @@ def _locate_staticlib(engine_dir: Path, violations: list[str]) -> Optional[Path]
             else:
                 found.append(path)
     if not found:
-        violations.append("missing libgranit_tts.a (expected at top level or under lib/)")
+        violations.append(f"missing {staticlib_names[0]} (expected at top level or under lib/)")
         return None
     if len(found) > 1:
-        violations.append("ambiguous staticlib: both libgranit_tts.a and lib/libgranit_tts.a exist")
+        violations.append(f"ambiguous staticlib: both {staticlib_names[0]} and {staticlib_names[1]} exist")
         return None
     return found[0]
 
 
-def _scan_engine_dir(engine_dir: Path, staticlib: Optional[Path], violations: list[str]) -> None:
-    header = engine_dir / HEADER_REL
+def _scan_engine_dir(
+    engine_dir: Path,
+    staticlib: Optional[Path],
+    violations: list[str],
+    header_rel: str = HEADER_REL,
+) -> None:
+    header = engine_dir / header_rel
     if header.is_symlink() or not header.is_file():
-        violations.append(f"missing regular header {HEADER_REL}")
+        violations.append(f"missing regular header {header_rel}")
     for root, dirs, files in os.walk(engine_dir, followlinks=False):
         for d in dirs:
             p = Path(root) / d
@@ -219,6 +245,7 @@ def audit_engine_dir(
     abi_minor: Optional[int] = None,
     max_glibc: str = "2.31",
     readelf: str = "readelf",
+    engine: str = DEFAULT_ENGINE,
 ) -> dict[str, Any]:
     """Return an audit report; ``report["ok"]`` is False on violations."""
     if arch not in ("amd64", "arm64"):
@@ -251,20 +278,21 @@ def audit_engine_dir(
         "violations": violations,
         "ok": False,
     }
-    header_rel = engine_dir / HEADER_REL
+    header_name, staticlib_names, _, _, _ = _engine_contract(engine)
+    header_rel = engine_dir / header_name
     if header_rel.is_symlink() or not header_rel.is_file():
-        violations.append(f"missing regular header {HEADER_REL}")
+        violations.append(f"missing regular header {header_name}")
     else:
         try:
             raw_header = header_rel.read_bytes()
-            header_info = _parse_header(raw_header, header_rel)
+            header_info = _parse_header(raw_header, header_rel, engine)
         except OSError as exc:
             raise EngineAuditError(f"cannot read {header_rel}: {exc}") from exc
         except EngineAuditError as exc:
             violations.append(str(exc))
             header_info = None
         if header_info is not None:
-            header_info["path"] = HEADER_REL
+            header_info["path"] = header_name
             report["header"] = header_info
             if header_sha256 and header_info["sha256"] != header_sha256:
                 violations.append(
@@ -278,8 +306,8 @@ def audit_engine_dir(
                 violations.append(
                     f"header ABI minor {header_info['abi_minor']} != expected {abi_minor}"
                 )
-    staticlib = _locate_staticlib(engine_dir, violations)
-    _scan_engine_dir(engine_dir, staticlib, violations)
+    staticlib = _locate_staticlib(engine_dir, violations, staticlib_names)
+    _scan_engine_dir(engine_dir, staticlib, violations, header_name)
     if staticlib is not None:
         try:
             data = staticlib.read_bytes()
@@ -356,6 +384,7 @@ def audit_engine_dir(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--engine", default=DEFAULT_ENGINE, help="engine name (default: granit)")
     p.add_argument("--engine-dir", required=True, help="normalized engine input directory")
     p.add_argument("--arch", required=True, choices=["amd64", "arm64"], help="target architecture")
     p.add_argument("--header-sha256", default=None, help="expected include/granit_tts.h SHA-256")
@@ -379,6 +408,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             abi_minor=args.abi_minor,
             max_glibc=args.max_glibc,
             readelf=args.readelf,
+            engine=args.engine,
         )
     except EngineAuditError as exc:
         print(f"error: {exc}", file=sys.stderr)

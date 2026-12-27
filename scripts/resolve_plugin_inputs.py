@@ -85,7 +85,23 @@ ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
         "staticlib_candidates": ("libgranit_tts.a", "lib/libgranit_tts.a"),
         "staticlib_out": "libgranit_tts.a",
         "dicts_prefix": "dicts/",
-        "dicts_suffix": ".tsv",
+        "dicts_suffix": (".tsv",),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
+    "lumen": {
+        "header": "include/lumen_tts.h",
+        "staticlib_candidates": ("liblumen_tts.a", "lib/liblumen_tts.a"),
+        "staticlib_out": "liblumen_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": (".dict",),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
+    "vesper": {
+        "header": "include/vesper_tts.h",
+        "staticlib_candidates": ("libvesper_tts.a", "lib/libvesper_tts.a"),
+        "staticlib_out": "libvesper_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": (".dict", ".tsv"),
         "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
     },
 }
@@ -992,7 +1008,8 @@ def _extract_engine_artifact(
     staticlib_candidates = tuple(contract["staticlib_candidates"])
     staticlib_out = contract["staticlib_out"]
     dicts_prefix = contract["dicts_prefix"]
-    dicts_suffix = contract["dicts_suffix"]
+    dicts_suffixes = tuple(contract["dicts_suffix"])
+    dict_suffix = None
     licenses = set(contract["licenses"])
     wanted: dict[str, str] = {}
     dicts: dict[str, str] = {}
@@ -1034,9 +1051,12 @@ def _extract_engine_artifact(
                     wanted[name] = staticlib_out
                 elif (
                     name.startswith(dicts_prefix)
-                    and name.endswith(dicts_suffix)
                     and "/" not in name[len(dicts_prefix) :]
-                    and name[len(dicts_prefix) : len(name) - len(dicts_suffix)]
+                    and any(
+                        name.endswith(sfx)
+                        and name[len(dicts_prefix) : len(name) - len(sfx)]
+                        for sfx in dicts_suffixes
+                    )
                 ):
                     dicts[name] = name
                 elif name in licenses:
@@ -1187,6 +1207,7 @@ def resolve_engine_entry(
             abi_major=c_abi["major"],
             abi_minor=c_abi["minor"],
             max_glibc=engine_meta["min_glibc"],
+            engine=engine,
         )
         if not report.get("ok"):
             problems = "; ".join(report.get("violations") or ["unknown audit failure"])

@@ -1,0 +1,81 @@
+# voicego-engine-lumen — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# The host passes this file's path through VOICEGO_PLUGIN_CONFIG; voicegod never
+# parses it. Every key is optional and an absent file yields the built-in
+# defaults below. Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice packs are installed separately (never bundled in the plugin): each pack
+# is a directory containing manifest.json, index.bin, corpus.pcm and optional
+# features.bin, for example a catalog-installed pack:
+#
+#   ~/.local/share/voicego/engines/lumen/data/yar/manifest.json + index.bin + corpus.pcm
+#   ~/.local/share/voicego/engines/lumen/data/kira/...
+#   ~/.local/share/voicego/engines/lumen/data/mila/...
+#   ~/.local/share/voicego/engines/lumen/data/*_premium/...
+#
+# The voices root resolves to: explicit voices_dir, then data_path, then
+# $LUMEN_VOICES_DIR, a pack-containing `lumen` subdirectory or the voices root
+# under $VOICEGO_VOICES_DIR, the XDG engine data directory
+# ($XDG_DATA_HOME/voicego/engines/lumen/data), and legacy voices roots.
+# Catalog asset installs seed data_path to that XDG engine data directory.
+#
+# Per-user engine data root (catalog voice packs and optional dictionaries):
+# data_path = "/home/you/.local/share/voicego/engines/lumen/data"
+#
+# Optional voices directory override (absolute path recommended):
+# voices_dir = "/home/you/.local/share/voicego/engines/lumen/data"
+
+# Optional dictionary overlay passed to params.dict_dir and engine_new:
+# one .dict/.txt file, a directory, or a ':'-separated list (later wins).
+# Empty keeps built-in/pack/environment dictionaries. Every explicit path must
+# exist and be a regular file or directory.
+# dict_dir = "/home/you/.local/share/voicego/dicts"
+# dict_path = "/home/you/.local/share/voicego/dicts/extra.dict"  # alias; use one
+
+# Voice pack id used when a SPEAK carries no voice. Empty prefers
+# yar_premium, yar, kira_premium, kira, mila_premium, mila, then the
+# first installed pack. A configured value that is not installed fails plugin
+# initialisation with the list of available packs.
+# default_voice = "yar_premium"
+
+# Timbre preset applied when a voice has no entry in [voice_presets].
+# Canonical: neutral, warm, bright, soft, young, deep, radio, resonant,
+# whisper, velvet, warmbreath, softlow.
+# Accepted engine aliases: none/default -> neutral, youthful -> young,
+# smooth -> velvet, warm+breath/warm-breath/warm_breath -> warmbreath,
+# soft+low/soft-low/soft_low -> softlow.
+default_preset = "neutral"
+
+# Optional per-voice timbre presets (keys are pack ids; unknown keys fail init).
+# SSIP PITCH selects pitch per utterance; spectral tone/persona timbre is not an
+# SSIP field, so use default_preset/[voice_presets]/tone/[voice_tones] here.
+# [voice_presets]
+# yar_premium = "warm"
+# kira = "bright"
+
+# Engine output sample rate: 0 (native per pack, normally 22050) or 22050 /
+# 48000. The reported voice sample rate and PCM chunk rate follow this value.
+# output_rate = 22050
+
+# Peak-normalize each utterance to 0.92 (buffers the whole utterance before
+# the first callback). Default false keeps the raw streaming path and uses
+# `volume` linear gain only.
+# normalize = false
+
+# Engine parameter extensions (optional; values are passed to the C ABI):
+# tone = 1.0                 # [0.5, 2.0], default 1.0 (global; SSIP has no tone field)
+# [voice_tones]              # optional per-voice tone override (same range)
+# yar_premium = 1.1
+# kira = 0.9
+# formant_shift = 1.0        # [0.75, 1.35]; set also forces FORMANT_SET
+# brightness_db = 0.0        # [-12, 12] high shelf; forces BRIGHTNESS_SET
+# warmth_db = 0.0            # [-12, 12] low shelf; forces WARMTH_SET
+# resonance_db = 0.0         # [-12, 12] peak ~2.8 kHz; forces RESONANCE_SET
+# breathiness = 0.0          # [0, 1]; set also forces BREATH_SET
+# dsp_smooth = 0.0           # [0, 1]; >0 buffers the utterance
+# duration_scale = 1.15      # [0.25, 4]; use SSIP rate for tempo
+# chunk_samples = 512        # [64, 8192] max samples per PCM callback
+# threads = 0                # [0, 64]; 0 = engine default
+# beam_width = 0             # 0 = 32; valid [1, 256]
+# top_k = 0                  # 0 = 160; valid [1, 1024]
+# crossfade_samples = 0      # 0 = 64; valid [2, 4096]

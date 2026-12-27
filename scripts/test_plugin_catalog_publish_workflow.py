@@ -264,6 +264,8 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "espeak-ng").mkdir(parents=True, exist_ok=True)
     (data_stage / "newfon").mkdir(parents=True, exist_ok=True)
     (data_stage / "granit").mkdir(parents=True, exist_ok=True)
+    (data_stage / "lumen").mkdir(parents=True, exist_ok=True)
+    (data_stage / "vesper").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
@@ -280,6 +282,8 @@ def build_fixture(workspace: Path) -> dict:
             ("piper", "1.1.0"),
             ("piper-streaming", "1.0.0"),
             ("granit", "1.0.0"),
+            ("lumen", "1.0.0"),
+            ("vesper", "1.0.0"),
         )
     )
     for name in engine_bundles:
@@ -446,6 +450,47 @@ def build_fixture(workspace: Path) -> dict:
         + "\n",
         encoding="utf-8",
     )
+
+    voice_engine_fixtures = (
+        ("lumen", "lumen-voice-pack-release-v1", ("yar", "yar_premium", "kira", "kira_premium", "mila", "mila_premium")),
+        ("vesper", "vesper-voice-pack-release-v1", ("mark", "taya")),
+    )
+    for engine, recipe, packs in voice_engine_fixtures:
+        entries = []
+        for pack in packs:
+            asset_id = f"{engine}-voice-{pack}"
+            archive = f"{asset_id}-1.0.0.tar.gz"
+            info = write_bytes(
+                signed / archive,
+                f"fixture {engine} voice data {archive}\n".encode("ascii"),
+            )
+            write_bytes(
+                signed / (archive + ".sha256"),
+                f"{info['sha256']}  {archive}\n".encode("ascii"),
+            )
+            entries.append(
+                {
+                    "id": asset_id,
+                    "asset_version": "1.0.0",
+                    "archive": archive,
+                    "sha256": info["sha256"],
+                    "size": info["size"],
+                }
+            )
+        (data_stage / engine / f"{engine}-voice-data-manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "engine": engine,
+                    "recipe": recipe,
+                    "assets": entries,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     streaming_voices = (
         "de_DE-thorsten-medium",
@@ -694,23 +739,30 @@ def test_pinned_build_revisions(workflow: dict) -> None:
         if job_name == "verify-lock"
     ]
     if not any(
-        "plugin_build_revisions.py check-lock" in run and "--engine granit" in run
+        "plugin_build_revisions.py check-lock" in run
+        and "for engine in granit lumen vesper" in run
+        and '--engine "${engine}"' in run
         for run in verify_lock_runs
     ):
-        raise AssertionError("verify-lock does not cross-check the granit engine pin")
+        raise AssertionError("verify-lock does not cross-check the external engine pins")
     rows = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
-    if len(rows) != 14:
-        raise AssertionError(f"expected 14 native matrix rows, found {len(rows)}")
-    granit_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == "granit"}
-    if granit_rows != {("granit", "amd64"), ("granit", "arm64")}:
-        raise AssertionError(f"granit matrix rows mismatch: {granit_rows!r}")
+    if len(rows) != 18:
+        raise AssertionError(f"expected 18 native matrix rows, found {len(rows)}")
+    for engine in ("granit", "lumen", "vesper"):
+        engine_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == engine}
+        if engine_rows != {(engine, "amd64"), (engine, "arm64")}:
+            raise AssertionError(f"{engine} matrix rows mismatch: {engine_rows!r}")
     prepare_run = find_step(workflow, "build-native", "Prepare pinned native inputs")["run"]
-    if "resolve_plugin_inputs.py engine" not in prepare_run or "--engine granit" not in prepare_run:
-        raise AssertionError("build-native does not resolve the granit engine input")
+    if (
+        "resolve_plugin_inputs.py engine" not in prepare_run
+        or "granit|lumen|vesper)" not in prepare_run
+        or '--engine "${ENGINE}"' not in prepare_run
+    ):
+        raise AssertionError("build-native does not resolve the external engine inputs")
     print(
-        "pinned revisions: native builder resolves per-engine pin; all 7 catalog "
+        "pinned revisions: native builder resolves per-engine pin; all 9 catalog "
         "builds require pinned revisions, never stamp GITHUB_SHA, and cross-check "
-        "the granit engine lock pin"
+        "the external engine lock pins"
     )
 
 
@@ -1221,6 +1273,8 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         "piper-streaming",
         "newfon",
         "granit",
+        "lumen",
+        "vesper",
     )
     arches = ("amd64", "arm64")
     native_names = [
@@ -1717,6 +1771,23 @@ DATA_ASSET_MANIFEST_FIXTURES = (
         True,
     ),
     (
+        "lumen",
+        "lumen-voice-data-manifest.json",
+        "lumen-voice-pack-release-v1",
+        tuple(
+            (f"lumen-voice-{pack}", "1.0.0")
+            for pack in ("yar", "yar_premium", "kira", "kira_premium", "mila", "mila_premium")
+        ),
+        True,
+    ),
+    (
+        "vesper",
+        "vesper-voice-data-manifest.json",
+        "vesper-voice-pack-release-v1",
+        (("vesper-voice-mark", "1.0.0"), ("vesper-voice-taya", "1.0.0")),
+        True,
+    ),
+    (
         "piper-streaming",
         "piper-streaming-models-manifest.json",
         "split-streaming-bundle-v1",
@@ -1819,6 +1890,24 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
                 ("granit-voice-miron16ct", "1.0.0", True),
                 ("granit-voice-miron16", "1.0.0", True),
                 ("granit-voice-miron11", "1.0.0", True),
+            ),
+        ),
+        "lumen": (
+            "lumen-voice-data-manifest.json",
+            (
+                ("lumen-voice-yar", "1.0.0", True),
+                ("lumen-voice-yar_premium", "1.0.0", False),
+                ("lumen-voice-kira", "1.0.0", False),
+                ("lumen-voice-kira_premium", "1.0.0", False),
+                ("lumen-voice-mila", "1.0.0", False),
+                ("lumen-voice-mila_premium", "1.0.0", False),
+            ),
+        ),
+        "vesper": (
+            "vesper-voice-data-manifest.json",
+            (
+                ("vesper-voice-mark", "1.0.0", True),
+                ("vesper-voice-taya", "1.0.0", True),
             ),
         ),
         "piper-streaming": (

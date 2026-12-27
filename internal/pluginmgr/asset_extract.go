@@ -2,6 +2,7 @@ package pluginmgr
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/bzip2"
 	"compress/gzip"
 	"errors"
@@ -83,31 +84,6 @@ type AssetExtraction struct {
 type assetTarEntry struct {
 	name  string
 	isDir bool
-}
-
-type assetByteTracker struct {
-	f   *os.File
-	off int64
-}
-
-func (b *assetByteTracker) Read(p []byte) (int, error) {
-	n, err := b.f.Read(p)
-	b.off += int64(n)
-	return n, err
-}
-
-func (b *assetByteTracker) ReadByte() (byte, error) {
-	var one [1]byte
-	for {
-		n, err := b.f.Read(one[:])
-		if n == 1 {
-			b.off++
-			return one[0], nil
-		}
-		if err != nil {
-			return 0, err
-		}
-	}
 }
 
 type assetCountingReader struct {
@@ -195,12 +171,15 @@ func walkAssetArchive(archivePath, format string, lim assetArchiveLimits, visit 
 	}
 	defer f.Close()
 
-	tracker := &assetByteTracker{f: f}
+	// Buffer compressed reads so gzip's ReadByte does not issue one read
+	// syscall per byte; the buffer also retains any bytes appended after the
+	// compressed stream for the trailing-data check below.
+	br := bufio.NewReaderSize(f, 64<<10)
 	var decomp io.Reader
 	var closeDecomp func() error
 	switch format {
 	case AssetFormatTarGz:
-		gz, gerr := gzip.NewReader(tracker)
+		gz, gerr := gzip.NewReader(br)
 		if gerr != nil {
 			if errors.Is(gerr, io.EOF) || errors.Is(gerr, io.ErrUnexpectedEOF) {
 				return nil, validationf("asset archive has a truncated or empty gzip stream: %v", gerr)
@@ -211,7 +190,7 @@ func walkAssetArchive(archivePath, format string, lim assetArchiveLimits, visit 
 		decomp = gz
 		closeDecomp = gz.Close
 	case AssetFormatTarBz2:
-		decomp = bzip2.NewReader(tracker)
+		decomp = bzip2.NewReader(br)
 		closeDecomp = func() error { return nil }
 	}
 	defer closeDecomp()
@@ -385,7 +364,7 @@ func walkAssetArchive(archivePath, format string, lim assetArchiveLimits, visit 
 	}
 	// No compressed bytes may follow the single compressed stream.
 	var one [1]byte
-	if _, rerr := tracker.Read(one[:]); rerr != io.EOF {
+	if _, rerr := br.Read(one[:]); rerr != io.EOF {
 		if rerr == nil {
 			return nil, validationf("asset archive has trailing data after the compressed stream")
 		}

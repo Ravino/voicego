@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"voicego/internal/configedit"
-	"voicego/internal/pluginmgr/archive"
 )
 
 // errDownloadStalled marks a transfer aborted because the response body made
@@ -283,7 +282,7 @@ func DownloadAsset(ctx context.Context, asset CatalogAsset, opts DownloadOptions
 	if err != nil || len(rawHash) != sha256.Size {
 		return "", false, validationf("asset has invalid sha256 %q", asset.SHA256)
 	}
-	if asset.Size <= 0 || asset.Size > archive.MaxCompressedSize {
+	if asset.Size <= 0 || asset.Size > MaxAssetArchiveSize {
 		return "", false, validationf("asset has invalid size %d", asset.Size)
 	}
 	dir := strings.TrimSpace(opts.Dir)

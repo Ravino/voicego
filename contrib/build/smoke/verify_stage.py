@@ -19,8 +19,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
-ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
-NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
+ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -321,6 +321,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "espeak": ("espeak-classic-data-build-v1", "espeak-data-manifest.json"),
         "espeak-ng": ("espeak-ng-data-build-v1", "espeak-ng-data-manifest.json"),
         "granit": ("granit-voice-pack-release-v1", "granit-voice-data-manifest.json"),
+        "lumen": ("lumen-voice-pack-release-v1", "lumen-voice-data-manifest.json"),
+        "vesper": ("vesper-voice-pack-release-v1", "vesper-voice-data-manifest.json"),
         "piper-streaming": (
             "split-streaming-bundle-v1",
             "piper-streaming-models-manifest.json",
@@ -378,7 +380,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
-            if engine in ("piper-streaming", "granit"):
+            if engine in ("piper-streaming", "granit", "lumen", "vesper"):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar
                 check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
@@ -403,6 +405,14 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             "granit-voice-miron11",
         }:
             fail("granit data manifest must contain exactly the three Miron voice packs")
+        if engine == "lumen" and seen_ids != {
+            "lumen-voice-yar", "lumen-voice-yar_premium",
+            "lumen-voice-kira", "lumen-voice-kira_premium",
+            "lumen-voice-mila", "lumen-voice-mila_premium",
+        }:
+            fail("lumen data manifest must contain exactly the six Lumen voice packs")
+        if engine == "vesper" and seen_ids != {"vesper-voice-mark", "vesper-voice-taya"}:
+            fail("vesper data manifest must contain exactly the two Vesper voice packs")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -605,6 +615,20 @@ def verify_catalog(
                 fail("catalog granit must expose the three Miron voice-pack assets")
             if not isinstance(version_doc.get("config_schema"), dict):
                 fail("catalog granit version must carry config_schema")
+        if engine == "lumen":
+            if version_doc.get("min_voicego") != "2.8.1":
+                fail("catalog lumen min_voicego must be 2.8.1")
+            if not isinstance(plugin.get("assets"), list) or len(plugin["assets"]) != 6:
+                fail("catalog lumen must expose the six Lumen voice-pack assets")
+            if not isinstance(version_doc.get("config_schema"), dict):
+                fail("catalog lumen version must carry config_schema")
+        if engine == "vesper":
+            if version_doc.get("min_voicego") != "2.8.1":
+                fail("catalog vesper min_voicego must be 2.8.1")
+            if not isinstance(plugin.get("assets"), list) or len(plugin["assets"]) != 2:
+                fail("catalog vesper must expose the two Vesper voice-pack assets")
+            if not isinstance(version_doc.get("config_schema"), dict):
+                fail("catalog vesper version must carry config_schema")
         assets = version_doc.get("assets")
         if not isinstance(assets, list) or len(assets) != len(arches):
             fail(
@@ -713,6 +737,14 @@ def verify_catalog(
                 "granit-voice-miron16ct",
                 "granit-voice-miron16",
                 "granit-voice-miron11",
+                "lumen-voice-yar",
+                "lumen-voice-yar_premium",
+                "lumen-voice-kira",
+                "lumen-voice-kira_premium",
+                "lumen-voice-mila",
+                "lumen-voice-mila_premium",
+                "vesper-voice-mark",
+                "vesper-voice-taya",
             }
             if item.get("recommended") is not expected_recommended:
                 fail(
@@ -721,7 +753,7 @@ def verify_catalog(
                 )
             expected_min_voicego = (
                 "2.8.1"
-                if engine in ("newfon", "espeak-ng", "granit")
+                if engine in ("newfon", "espeak-ng", "granit", "lumen", "vesper")
                 else "2.8.0"
             )
             if item.get("min_voicego") != expected_min_voicego:

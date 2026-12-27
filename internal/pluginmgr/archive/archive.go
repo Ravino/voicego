@@ -7,6 +7,7 @@ package archive
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,7 +26,7 @@ const (
 	MaxCompressedSize = 256 << 20
 	MaxExtractedSize  = 2 << 30
 	MaxFiles          = 4096
-	MaxSingleFileSize = 512 << 20
+	MaxSingleFileSize = 2 << 30
 	MaxPathLength     = 1024
 	MaxPathComponent  = 255
 	ManifestName      = "plugin.json"
@@ -91,35 +92,6 @@ func ValidatePath(name string, isDir bool) (string, error) {
 	return name, nil
 }
 
-// byteTracker counts bytes consumed from the underlying file and implements
-// io.ByteReader so compress/gzip does not add its own read-ahead buffer. That
-// lets us detect bytes appended after the gzip member (a second stream or
-// arbitrary trailing data).
-type byteTracker struct {
-	f   *os.File
-	off int64
-}
-
-func (b *byteTracker) Read(p []byte) (int, error) {
-	n, err := b.f.Read(p)
-	b.off += int64(n)
-	return n, err
-}
-
-func (b *byteTracker) ReadByte() (byte, error) {
-	var one [1]byte
-	for {
-		n, err := b.f.Read(one[:])
-		if n == 1 {
-			b.off++
-			return one[0], nil
-		}
-		if err != nil {
-			return 0, err
-		}
-	}
-}
-
 func openBundle(bundlePath string) (*os.File, int64, error) {
 	fi, err := os.Lstat(bundlePath)
 	if err != nil {
@@ -148,8 +120,11 @@ func scanArchive(bundlePath string, visit func(hdr *tar.Header, name string, r i
 		return err
 	}
 	defer f.Close()
-	tracker := &byteTracker{f: f}
-	gz, err := gzip.NewReader(tracker)
+	// Buffer compressed reads so gzip's ReadByte does not issue one read
+	// syscall per byte; the buffer also retains any bytes appended after the
+	// member for the trailing-data check below.
+	br := bufio.NewReaderSize(f, 64<<10)
+	gz, err := gzip.NewReader(br)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return invalidf("truncated or empty gzip stream: %v", err)
@@ -272,7 +247,7 @@ func scanArchive(bundlePath string, visit func(hdr *tar.Header, name string, r i
 	// Ensure the gzip member reached its end and no compressed trailing bytes
 	// follow (for example a second gzip member or appended data).
 	var one [1]byte
-	if _, rerr := tracker.Read(one[:]); rerr != io.EOF {
+	if _, rerr := br.Read(one[:]); rerr != io.EOF {
 		if rerr == nil {
 			return invalidf("archive has trailing data after the gzip stream")
 		}

@@ -1250,43 +1250,47 @@ supplied.
   `voicego-plugin check` when qemu-user is available.
 
 
-## External engine releases (granit pilot)
+## External engine releases (granit, lumen, vesper)
 
 - **`pin_engine_release.py`** — maintainer-only pinning tool for a
   `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
   of already downloaded release assets (`--from-dir`, offline dry-run),
   verifies `.sha256`/`.manifest.json` sidecars when present, inspects the
-  archive for `include/granit_tts.h` and `libgranit_tts.a`, checks header/C ABI
+  archive for `include/<engine>_tts.h` and `lib<engine>_tts.a`, checks header/C ABI
   consistency across arches, and emits a validated lock entry plus the
   `plugins/build-revisions.json` pin for the current plugin version.
   `--write-lock` atomically updates both files (refuses to reuse a plugin
   version with a different commit); `--write-revisions` updates only the pin.
 - **`engine_staticlib_audit.py`** — audits a normalized engine input directory
-  (`include/granit_tts.h`, `libgranit_tts.a`) for header SHA-256 and C ABI
+  (`include/<engine>_tts.h`, `lib<engine>_tts.a`) for header SHA-256 and C ABI
   major/minor, ELF64 little-endian relocatable members of the requested
   architecture, no `.so`/stray ELF files, and GLIBC symbol versions at or below
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine granit --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, `dicts/*.tsv` and
   licenses (ignoring upstream CLI and shared libraries), audits the result
   with `engine_staticlib_audit.py` and writes the normalized input directory
   plus optional metadata JSON.
-- **`build_granit_voice_assets.py pack-release|build-catalog`** — validates
-  clean-room metadata and archive layout for the three Miron VGV1 voice packs,
-  builds deterministic release assets (`pack-release`) or catalog data assets
-  plus `granit-voice-data-manifest.json` (`build-catalog`) from lock-pinned
-  upstream archives (or `--release-dir`), and refuses forbidden vendor terms,
-  redistribution restrictions, tampered checksums and mismatched pack ids.
-  Used by the catalog publish `data-assets` and `verify-reproduce` stages.
-- **`build_native_bundles_container.sh --engine granit`** — links the
-  normalized staticlib into the Go plugin with `-tags granit_real` inside the
+- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py pack-release|build-catalog`** —
+  validates clean-room metadata and archive layout for Granit VGV1, Lumen
+  VGTTSIX1 and Vesper VSPK1 voice packs, builds deterministic release assets
+  (`pack-release`) or catalog data assets plus `<engine>-voice-data-manifest.json`
+  (`build-catalog`) from lock-pinned upstream archives (or `--release-dir`),
+  and refuses forbidden vendor terms, redistribution restrictions, tampered
+  checksums and mismatched pack ids. Used by the catalog publish `data-assets`
+  and `verify-reproduce` stages.
+- **`pin_voicepack_release.py --engine lumen|vesper --release-dir DIR --write-lock`** —
+  verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`
+  or `vesper-voice-packs` lock entry with every archive URL, SHA-256 and size.
+- **`build_native_bundles_container.sh --engine granit|lumen|vesper`** — links the
+  normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
   Debian 11 builder container, stages the bundled dictionaries and licenses,
   emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke
   log and deterministic archive. Local equivalents:
-  `cmd/voicego-engine-granit/build_native.sh` and `make granit-*`.
+  `cmd/voicego-engine-<engine>/build_native.sh` and `make <engine>-*`.
 - **`contrib/build/smoke/granit-synthetic-pack/`** — tiny synthetic VGV1 test
   fixture (one sine unit, not speech, not derived from recordings, never a
   catalog asset) used only by local `granit_smoke.sh` runs; the catalog smoke

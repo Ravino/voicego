@@ -52,14 +52,30 @@ DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 DEFAULT_REVISIONS = REPO_ROOT / "plugins" / "build-revisions.json"
 DEFAULT_WORK_DIR = REPO_ROOT / "build" / "pins"
 DEFAULT_ENGINE = "granit"
+DEFAULT_ENGINE_PREFIX = "granit"
 DEFAULT_LICENSE = "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)"
-DEFAULT_NOTES = (
-    "Pinned granit-tts staticlib release consumed by cmd/voicego-engine-granit; "
-    "artifacts are upstream GitHub release tarballs. The resolver stages only the "
-    "header, libgranit_tts.a, runtime dictionaries and licenses; libgranit_tts.so "
-    "and CLI executables are never extracted or linked. Voice packs are user-local "
-    "data and are not catalog assets."
-)
+
+
+def _contract(engine: str) -> tuple[str, tuple[str, ...], str]:
+    if not re.fullmatch(r"[a-z][a-z0-9]*", engine):
+        raise PinError(f"invalid engine name {engine!r}")
+    header = f"include/{engine}_tts.h"
+    lib = f"lib{engine}_tts.a"
+    return header, (lib, f"lib/{lib}"), engine.upper() + "_TTS"
+
+
+def _default_notes(engine: str) -> str:
+    return (
+        f"Pinned {engine}-tts staticlib release consumed by cmd/voicego-engine-{engine}; "
+        "artifacts are upstream GitHub release tarballs. The resolver stages only the "
+        f"header, lib{engine}_tts.a, runtime dictionaries and licenses; "
+        f"lib{engine}_tts.so and CLI executables are never extracted or linked. "
+        "Voice packs are delivered separately as pinned data assets from the "
+        f"{engine}-voice-packs lock entry."
+    )
+
+
+DEFAULT_NOTES = _default_notes(DEFAULT_ENGINE)
 ARCH_RE = re.compile(r"linux-(amd64|arm64)\.tar\.gz$")
 SEMVER_RE = re.compile(r"^v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$")
 
@@ -122,28 +138,28 @@ def _safe_members(tf: tarfile.TarFile, archive: Path) -> list[tuple[tarfile.TarI
     return out
 
 
-def _inspect_archive(archive: Path, arch: str) -> dict[str, Any]:
+def _inspect_archive(archive: Path, arch: str, engine: str = DEFAULT_ENGINE) -> dict[str, Any]:
     """Inspect a release tarball for the engine header and staticlib."""
+    header_name, static_candidates, _ = _contract(engine)
     _is_regular(archive, "engine archive")
     try:
         with tarfile.open(archive, "r:*") as tf:
             members = _safe_members(tf, archive)
             by_name = {name: member for member, name in members}
-            header_name = "include/granit_tts.h"
             if header_name not in by_name:
                 raise PinError(f"{archive}: missing {header_name}")
             staticlib_name = None
-            for cand in ("libgranit_tts.a", "lib/libgranit_tts.a"):
+            for cand in static_candidates:
                 if cand in by_name:
                     staticlib_name = cand
                     break
             if staticlib_name is None:
-                raise PinError(f"{archive}: missing libgranit_tts.a")
+                raise PinError(f"{archive}: missing one of {', '.join(static_candidates)}")
             header_info = tf.extractfile(by_name[header_name])
             if header_info is None:
                 raise PinError(f"{archive}: header has no data")
             header_bytes = header_info.read()
-            info = esa._parse_header(header_bytes, Path(header_name))
+            info = esa._parse_header(header_bytes, Path(header_name), engine)
             has_dicts = any(
                 name.startswith("dicts/") and name.endswith(".tsv") for name in by_name
             )
@@ -315,15 +331,16 @@ def collect_release_assets(
                 raise PinError(f"{manifest_path}: manifest platform mismatch")
             _verify_manifest_files(archive_path, manifest, archive_name)
         _verify_sha_sidecar(archive_path, archive_name, sha)
-        info = _inspect_archive(archive_path, arch)
+        info = _inspect_archive(archive_path, arch, engine)
         if manifest is not None:
             files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
-            listed = files.get("include/granit_tts.h")
+            header_name, static_name_candidates, _ = _contract(engine)
+            listed = files.get(header_name)
             if listed is not None and listed != info["header_sha256"]:
                 raise PinError(
                     f"{manifest_path}: header hash {listed} != archive header {info['header_sha256']}"
                 )
-            static_candidates = [c for c in ("libgranit_tts.a", "lib/libgranit_tts.a") if c in files]
+            static_candidates = [c for c in static_name_candidates if c in files]
             if static_candidates:
                 expected_static = files[static_candidates[0]]
                 with tarfile.open(archive_path, "r:*") as tf:
@@ -602,7 +619,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             artifacts=artifacts,
             min_glibc=args.min_glibc,
             license_value=args.license,
-            notes=args.notes,
+            notes=args.notes if args.notes is not None else (None if existing else _default_notes(args.engine)),
         )
         new_lock = dict(lock)
         entries = [e for e in lock.get("entries", []) if not (isinstance(e, dict) and e.get("id") == new_entry["id"])]

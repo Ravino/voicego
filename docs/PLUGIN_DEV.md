@@ -499,9 +499,9 @@ For the complete operator and publisher reference see
 - **Safe extraction and layout.** Extraction accepts only regular files and
   explicit directories under canonical relative POSIX paths, rejects
   links/devices/special bits/duplicate entries and enforces file/dir modes
-  and size limits (bundles: ≤4096 files, ≤512 MiB/file, ≤2 GiB extracted,
-  ≤256 MiB compressed, only `.tar.gz`; assets: `tar.gz`/`tar.bz2`, ≤512 MiB
-  compressed, ≤2 GiB extracted, no zstd). Installed files live under
+  and size limits (bundles: ≤4096 files, ≤2 GiB/file, ≤2 GiB extracted,
+  ≤256 MiB compressed, only `.tar.gz`; assets: `tar.gz`/`tar.bz2`, ≤2 GiB
+  per file, ≤2 GiB compressed, ≤2 GiB extracted, no zstd). Installed files live under
   `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with an activation
   symlink; `plugin.json` and the plugin ledger
   `$XDG_STATE_HOME/voicego/plugins/<engine>.json` live under the XDG data/state

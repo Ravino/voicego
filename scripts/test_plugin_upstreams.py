@@ -311,6 +311,8 @@ class ValidateTests(unittest.TestCase):
                 "espeak-ng-data",
                 "granit-engine",
                 "granit-voice-packs",
+                "lumen-engine",
+                "lumen-voice-packs",
                 "newfon-rulex-data",
                 "newfon-source",
                 "piper-models",
@@ -318,6 +320,8 @@ class ValidateTests(unittest.TestCase):
                 "piper-streaming-source",
                 "rhvoice-data",
                 "rhvoice-source",
+                "vesper-engine",
+                "vesper-voice-packs",
             ],
         )
         by_id = {entry["id"]: entry for entry in data["entries"]}

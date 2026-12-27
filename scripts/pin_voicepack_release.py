@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Pin a packed engine voice-pack release into the plugin upstreams lock.
+
+Reads the ``voicepacks-manifest.json`` and archives produced by
+``build_engine_voice_assets.py pack-release``, verifies archive SHA-256/size
+and sidecars, and writes the matching ``kind: "data"`` lock entry
+(``<engine>-voice-packs``) with pinned URLs, digests and sizes.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import plugin_catalog_metadata as metadata  # noqa: E402
+import plugin_upstreams as pu  # noqa: E402
+
+REPO_ROOT = SCRIPT_DIR.parent
+DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
+
+
+class PinError(RuntimeError):
+    """The voice-pack release cannot be pinned safely."""
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _engine_config(engine: str) -> dict[str, Any]:
+    if engine == "lumen":
+        return {
+            "packs": metadata.LUMEN_VOICE_PACKS,
+            "version": metadata.LUMEN_VOICE_ASSET_VERSION,
+            "tag": metadata.LUMEN_VOICE_SOURCE_REVISION,
+            "recipe": metadata.LUMEN_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.LUMEN_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-lumen",
+            "license": metadata.LUMEN_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Lumen VGTTSIX1 voice packs (yar, yar_premium, kira, "
+                "kira_premium, mila, mila_premium) published as the voicepacks-v1 "
+                "data-only release of the external engine repository; consumed as "
+                "schema-2 catalog data assets installed under the lumen engine "
+                "data_path. Archives are deterministic and contain no vendor "
+                "identifiers."
+            ),
+        }
+    if engine == "vesper":
+        return {
+            "packs": metadata.VESPER_VOICE_PACKS,
+            "version": metadata.VESPER_VOICE_ASSET_VERSION,
+            "tag": metadata.VESPER_VOICE_SOURCE_REVISION,
+            "recipe": metadata.VESPER_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.VESPER_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-vesper",
+            "license": metadata.VESPER_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Vesper VSPK1 voice banks (mark, taya) published as the "
+                "voicepacks-v1 data-only release of the external engine "
+                "repository; consumed as schema-2 catalog data assets installed "
+                "under the vesper engine data_path. Archives are deterministic "
+                "and contain no vendor identifiers."
+            ),
+        }
+    raise PinError(f"unsupported engine {engine!r}")
+
+
+def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Optional[str]) -> dict[str, Any]:
+    cfg = _engine_config(engine)
+    tag = tag or cfg["tag"]
+    version = version or cfg["version"]
+    if tag != cfg["tag"] or version != cfg["version"]:
+        raise PinError(
+            f"{engine}: release tag/version {tag}/{version} != metadata "
+            f"{cfg['tag']}/{cfg['version']}"
+        )
+    if release_dir.is_symlink() or not release_dir.is_dir():
+        raise PinError(f"release directory is not a real directory: {release_dir}")
+    manifest_path = release_dir / "voicepacks-manifest.json"
+    try:
+        st = manifest_path.lstat()
+    except OSError as exc:
+        raise PinError(f"cannot stat release manifest {manifest_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PinError(f"release manifest is not a regular file: {manifest_path}")
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PinError(f"invalid release manifest JSON: {exc}") from exc
+    if doc.get("engine") != engine or doc.get("tag") != tag or doc.get("asset_version") != version:
+        raise PinError("release manifest engine/tag/version mismatch")
+    assets = doc.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise PinError("release manifest has no assets")
+    expected_packs = [pack for pack, _display in cfg["packs"]]
+    artifacts: list[dict[str, Any]] = []
+    seen: list[str] = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise PinError("release manifest asset must be an object")
+        pack = asset.get("id")
+        asset_id = asset.get("asset_id")
+        archive = asset.get("archive")
+        sha = asset.get("sha256")
+        size = asset.get("size")
+        if pack not in expected_packs:
+            raise PinError(f"unexpected voice pack {pack!r}")
+        seen.append(pack)
+        if asset_id != f"{engine}-voice-{pack}":
+            raise PinError(f"asset_id {asset_id!r} does not match pack {pack!r}")
+        expected_archive = f"{asset_id}-{version}.tar.gz"
+        if archive != expected_archive:
+            raise PinError(f"archive {archive!r} != expected {expected_archive!r}")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise PinError(f"invalid sha256 for {pack!r}")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise PinError(f"invalid size for {pack!r}")
+        archive_path = release_dir / archive
+        try:
+            ast = archive_path.lstat()
+        except OSError as exc:
+            raise PinError(f"cannot stat archive {archive_path}: {exc}") from exc
+        if stat.S_ISLNK(ast.st_mode) or not stat.S_ISREG(ast.st_mode):
+            raise PinError(f"archive is not a regular file: {archive_path}")
+        if ast.st_size != size or _sha256_file(archive_path) != sha:
+            raise PinError(f"archive {archive_path} does not match manifest digest/size")
+        sidecar = release_dir / (archive + ".sha256")
+        if not sidecar.is_file() or sidecar.is_symlink():
+            raise PinError(f"missing sidecar {sidecar.name}")
+        if sidecar.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+            raise PinError(f"sidecar {sidecar.name} does not match archive digest")
+        artifacts.append(
+            {
+                "archive": archive,
+                "id": asset_id,
+                "sha256": sha,
+                "size": size,
+                "url": f"https://github.com/{cfg['repo']}/releases/download/{tag}/{archive}",
+            }
+        )
+    if sorted(seen) != sorted(expected_packs):
+        raise PinError(
+            f"release packs {sorted(seen)} != expected {sorted(expected_packs)}"
+        )
+    return {
+        "artifact_source": "upstream",
+        "asset_watch": "pinned-only",
+        "build_recipe_id": cfg["recipe"],
+        "expected_artifacts": sorted(artifacts, key=lambda a: a["id"]),
+        "id": cfg["entry"],
+        "kind": "data",
+        "license": cfg["license"],
+        "notes": cfg["notes"],
+        "ref": tag,
+        "release_tag_pattern": "^voicepacks-v[0-9]+$",
+        "repo": cfg["repo"],
+        "source_url": f"https://github.com/{cfg['repo']}/releases/tag/{tag}",
+        "track_latest": True,
+        "watched": "releases",
+    }
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    if path.is_symlink():
+        raise PinError(f"refusing to write symlink path {path}")
+    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", required=True, choices=("lumen", "vesper"))
+    parser.add_argument("--release-dir", required=True, type=Path)
+    parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
+    parser.add_argument("--tag", default=None)
+    parser.add_argument("--version", default=None)
+    parser.add_argument("--write-lock", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        lock = pu.load_lock(args.lock)
+        entry = build_entry(args.engine, args.release_dir, args.tag, args.version)
+        entries = [
+            e
+            for e in lock.get("entries", [])
+            if not (isinstance(e, dict) and e.get("id") == entry["id"])
+        ]
+        entries.append(entry)
+        entries.sort(key=lambda e: e["id"])
+        new_lock = dict(lock)
+        new_lock["entries"] = entries
+        errors = pu.validate_lock(new_lock)
+        if errors:
+            raise PinError(f"updated lock is invalid: {errors[0]}")
+        if args.write_lock:
+            _write_json_atomic(args.lock, new_lock)
+            print(f"pinned {entry['id']} ({args.engine} {entry['ref']}) into {args.lock}")
+        else:
+            print(json.dumps(entry, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+    except (PinError, pu.LockError, OSError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

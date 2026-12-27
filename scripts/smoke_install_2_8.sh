@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -469,6 +469,87 @@ for voice in miron16ct miron16 miron11; do
   wait_runtime "$e" granit 0 0
   "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine granit -language ru \
     -voice "$voice" -text "привет" -timeout 30s | tee "$e/ssip-$voice.txt"
+  wait_pcm "$e/daemon.log" 0
+  stop_daemon
+done
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Lumen: schema-2 bundle + recommended catalog voice packs ---
+log "lumen flow"
+lumen_packs=""
+for pack in yar yar_premium kira kira_premium mila mila_premium; do
+  if grep -qF "\"lumen-voice-$pack\"" "$INDEX"; then lumen_packs="$lumen_packs $pack"; fi
+done
+[ -n "$lumen_packs" ] || fail "smoke catalog has no lumen voice assets"
+lumen_default="yar"
+case " $lumen_packs " in *" yar_premium "*) lumen_default="yar_premium" ;; esac
+e="$W/lumen"
+write_env_config "$e" lumen ru "$lumen_default"
+set_env_vars "$e"
+run_cli plugin info lumen --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "lumen"' "$e/info.json" || grep -qF '"name": "lumen"' "$e/info.json" || fail "lumen info output unexpected"
+install_from_catalog "$e" lumen --yes --no-reload
+[ -f "$e/config/voicego/engines/lumen.toml" ] || fail "lumen engine config missing"
+check_config "$e/config/voicego/engines/lumen.toml" \
+  '^[[:space:]]*default_preset[[:space:]]*=[[:space:]]*"neutral"' \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+lumen_data="$e/data/voicego/engines/lumen/data"
+grep -qF "data_path = \"$lumen_data\"" "$e/config/voicego/engines/lumen.toml" || \
+  fail "lumen data_path was not seeded to $lumen_data"
+for pack in $lumen_packs; do
+  check_asset_installed lumen "lumen-voice-$pack" "$e"
+  [ -f "$lumen_data/$pack/manifest.json" ] || fail "lumen asset $pack manifest.json missing at $lumen_data/$pack"
+  [ -f "$lumen_data/$pack/index.bin" ] || fail "lumen asset $pack index.bin missing at $lumen_data/$pack"
+  [ -f "$lumen_data/$pack/corpus.pcm" ] || fail "lumen asset $pack corpus.pcm missing at $lumen_data/$pack"
+done
+[ -f "$e/config/voicego/engines.d/lumen.toml" ] || fail "lumen drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/lumen/1.0.0" --engine lumen --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+for voice in $lumen_packs; do
+  sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
+  chmod 644 "$e/config/voicego/voicego.toml"
+  grep -qF "voice = \"$voice\"" "$e/config/voicego/voicego.toml" || fail "lumen default voice $voice not set"
+  start_daemon "$e"
+  wait_runtime "$e" lumen 0 0
+  "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine lumen -language ru \
+    -voice "$voice" -text "привет" -timeout 120s | tee "$e/ssip-$voice.txt"
+  wait_pcm "$e/daemon.log" 0
+  stop_daemon
+done
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Vesper: schema-2 bundle + recommended catalog VSPK1 voice packs ---
+log "vesper flow"
+vesper_packs=""
+for pack in mark taya; do
+  if grep -qF "\"vesper-voice-$pack\"" "$INDEX"; then vesper_packs="$vesper_packs $pack"; fi
+done
+[ -n "$vesper_packs" ] || fail "smoke catalog has no vesper voice assets"
+e="$W/vesper"
+write_env_config "$e" vesper ru mark
+set_env_vars "$e"
+run_cli plugin info vesper --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "vesper"' "$e/info.json" || grep -qF '"name": "vesper"' "$e/info.json" || fail "vesper info output unexpected"
+install_from_catalog "$e" vesper --yes --no-reload
+[ -f "$e/config/voicego/engines/vesper.toml" ] || fail "vesper engine config missing"
+check_config "$e/config/voicego/engines/vesper.toml" \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+vesper_data="$e/data/voicego/engines/vesper/data"
+grep -qF "data_path = \"$vesper_data\"" "$e/config/voicego/engines/vesper.toml" || \
+  fail "vesper data_path was not seeded to $vesper_data"
+for pack in $vesper_packs; do
+  check_asset_installed vesper "vesper-voice-$pack" "$e"
+  [ -f "$vesper_data/$pack/${pack}.vspk" ] || fail "vesper asset $pack ${pack}.vspk missing at $vesper_data/$pack"
+done
+[ -f "$e/config/voicego/engines.d/vesper.toml" ] || fail "vesper drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/vesper/1.0.0" --engine vesper --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+for voice in $vesper_packs; do
+  sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
+  chmod 644 "$e/config/voicego/voicego.toml"
+  grep -qF "voice = \"$voice\"" "$e/config/voicego/voicego.toml" || fail "vesper default voice $voice not set"
+  start_daemon "$e"
+  wait_runtime "$e" vesper 0 0
+  "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine vesper -language ru \
+    -voice "$voice" -text "привет" -timeout 120s | tee "$e/ssip-$voice.txt"
   wait_pcm "$e/daemon.log" 0
   stop_daemon
 done

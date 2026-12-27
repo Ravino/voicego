@@ -29,7 +29,7 @@ from typing import Callable, Iterable, Optional
 # Mirror internal/pluginmgr/archive limits and asset extractor limits.
 MAX_FILES = 4096
 MAX_DIRS = 4096
-MAX_FILE = 512 << 20
+MAX_FILE = 2 << 30
 MAX_TOTAL = 2 << 30
 MAX_ARCHIVE = 2 << 30
 MAX_PATH_LENGTH = 1024
@@ -217,7 +217,12 @@ def sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def write_deterministic_tar_gz(archive_path: Path, entries: list[PayloadEntry]) -> tuple[str, int]:
+def write_deterministic_tar_gz(
+    archive_path: Path,
+    entries: list[PayloadEntry],
+    *,
+    compresslevel: int = 9,
+) -> tuple[str, int]:
     """Write a deterministic USTAR tar.gz and return (sha256, byte size).
 
     Metadata is fixed: sorted members, mtime 0, uid/gid 0, empty owner names,
@@ -234,7 +239,7 @@ def write_deterministic_tar_gz(archive_path: Path, entries: list[PayloadEntry]) 
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as raw:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=FIXED_MTIME, compresslevel=9) as gz:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=FIXED_MTIME, compresslevel=compresslevel) as gz:
                 with tarfile.open(fileobj=gz, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
                     for entry in ordered:
                         if entry.rel in seen:

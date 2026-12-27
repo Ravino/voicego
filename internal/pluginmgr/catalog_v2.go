@@ -21,7 +21,7 @@ import (
 const (
 	CatalogAssetContractVersion = 1
 	CatalogRequiresManifest     = 2
-	MaxCatalogAssetSize         = 256 << 20
+	MaxCatalogAssetSize         = 2 << 30
 	MaxCatalogArtifactSize      = 2 << 30
 	MaxAssetInstallPathBytes    = 1024
 )

@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit --arch amd64|arm64 \
+#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper --arch amd64|arm64 \
 #     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -385,6 +385,18 @@ find_granit_engine_dir() {
     done < <(find /work/inputs -maxdepth 4 -type f -path '*/include/granit_tts.h' | sort)
     return 1
 }
+find_external_engine_dir() {
+    local engine="$1" header h d lib
+    header="include/${engine}_tts.h"
+    lib="lib${engine}_tts.a"
+    while IFS= read -r h; do
+        d="${h%/${header}}"
+        if [ -f "$d/$lib" ] || [ -f "$d/lib/$lib" ]; then
+            printf '%s\n' "$d"; return 0
+        fi
+    done < <(find /work/inputs -maxdepth 4 -type f -path "*/${header}" | sort)
+    return 1
+}
 
 discover_smoke() {
     python3 - "$ENGINE" "${SMOKE_PROVIDED:-0}" <<'PY_SMOKE_EOF'
@@ -522,6 +534,14 @@ elif engine == "granit":
     found = True
     cfg_text = ""
     note = "granit initialized with empty config (VGV1 voice packs are catalog data assets)"
+elif engine == "lumen":
+    found = True
+    cfg_text = ""
+    note = "lumen initialized with empty config (VGTTSIX1 voice packs are catalog data assets)"
+elif engine == "vesper":
+    found = True
+    cfg_text = ""
+    note = "vesper initialized with empty config (VSPK1 voice packs are catalog data assets)"
 else:
     raise SystemExit(f"unknown engine: {engine}")
 
@@ -670,6 +690,37 @@ PY_GRANIT_LOCK
         )
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
+        ;;
+    lumen|vesper)
+        ENGINE_INPUT_DIR="$(find_external_engine_dir "$ENGINE")" || FAIL "normalized ${ENGINE} engine input (include/${ENGINE}_tts.h + lib${ENGINE}_tts.a) not found under /work/inputs"
+        LOG "${ENGINE} engine input: $ENGINE_INPUT_DIR"
+        mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$ENGINE" <<'PY_ENGINE_LOCK'
+import json, sys
+lock = json.load(open(sys.argv[1], encoding="utf-8"))
+engine = sys.argv[2]
+matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
+if len(matches) != 1:
+    raise SystemExit(f"lock has {len(matches)} engine entries for {engine}")
+meta = matches[0]["engine"]
+print(meta["header_sha256"])
+print(meta["c_abi"]["major"])
+print(meta["c_abi"]["minor"])
+print(meta["min_glibc"])
+PY_ENGINE_LOCK
+        )
+        [ "${#engine_meta[@]}" -eq 4 ] || FAIL "could not read ${ENGINE} metadata from plugins/upstreams.lock.json"
+        build_args=(
+            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
+            --engine-dir "$ENGINE_INPUT_DIR"
+            --arch "$ARCH" --revision "$REVISION"
+            --header-sha256 "${engine_meta[0]}"
+            --abi-major "${engine_meta[1]}" --abi-minor "${engine_meta[2]}"
+            --max-glibc "${engine_meta[3]}"
+            --sidecar-out "$ART/${ENGINE}.host-requirements.json"
+            --report "$ART/${ENGINE}.elf-report.json"
+        )
+        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
+        python3 "/work/repo/cmd/voicego-engine-${ENGINE}/build_bundle.py" "${build_args[@]}"
         ;;
 esac
 
