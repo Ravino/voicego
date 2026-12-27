@@ -37,22 +37,35 @@ EXPECTED_PINS = {
         "1.0.1": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
         "1.0.2": "9670de2e591df8c5f7200ceb4e1134cc7979fa72",
         "1.0.3": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
+        "1.0.4": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     },
-    "piper": {"1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d"},
+    "piper": {
+        "1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
+        "1.1.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    },
     "piper-streaming": {
         "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",
         "1.0.1": "2a638ec3d159cfb2f395a4e34fe8de981765cf13",
+        "1.0.2": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     },
     "rhvoice": {
         "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
         "1.0.3": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
+        "1.0.4": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     },
-    "newfon": {"0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c"},
+    "newfon": {
+        "0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
+        "0.5.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    },
     "espeak-ng": {
         "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
         "1.0.1": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
+        "1.0.2": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     },
-    "granit": {"1.0.0": "8a58f03158e6bef11410dc337468bc3546e8bc45"},
+    "granit": {
+        "1.0.0": "8a58f03158e6bef11410dc337468bc3546e8bc45",
+        "1.0.1": "8a58f03158e6bef11410dc337468bc3546e8bc45",
+    },
     "lumen": {
         "1.0.0": "1a25075c072923e67cfb15671b0f56e1f89e1507",
         "1.0.1": "260533453040ccc9ddb90cdc9bb041b70bcae585",
@@ -63,12 +76,12 @@ EXPECTED_PINS = {
     },
 }
 EXPECTED_RESOLVED = {
-    "espeak": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
-    "piper": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
-    "piper-streaming": "2a638ec3d159cfb2f395a4e34fe8de981765cf13",
-    "rhvoice": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
-    "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
-    "espeak-ng": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
+    "espeak": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "piper": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "piper-streaming": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "rhvoice": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "newfon": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "espeak-ng": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
     "lumen": "260533453040ccc9ddb90cdc9bb041b70bcae585",
     "vesper": "6f4d798704215e6eb501ca933f6848b23c584647",
@@ -218,29 +231,29 @@ class PinsFileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="voicego-revisions-detect-") as raw:
             root = Path(raw)
             write_engine_source(
-                root, "espeak", 'const pluginVersion = "1.0.3"\n'
+                root, "espeak", 'const pluginVersion = "1.0.4"\n'
             )
             write_engine_source(
-                root, "piper", 'const pluginVersion = "1.1.0"\n'
+                root, "piper", 'const pluginVersion = "1.1.1"\n'
             )
             write_engine_source(
-                root, "piper-streaming", 'const pluginVersion = "1.0.1"\n'
+                root, "piper-streaming", 'const pluginVersion = "1.0.2"\n'
             )
             write_engine_source(
-                root, "rhvoice", 'const pluginVersion = "1.0.3"\n'
+                root, "rhvoice", 'const pluginVersion = "1.0.4"\n'
             )
             write_engine_source(
-                root, "espeak-ng", 'const pluginVersion = "1.0.1"\n'
+                root, "espeak-ng", 'const pluginVersion = "1.0.2"\n'
             )
             write_engine_source(
                 root,
                 "newfon",
-                'var meta = EngineMeta{PluginVersion: "0.5.0"}\n',
+                'var meta = EngineMeta{PluginVersion: "0.5.1"}\n',
             )
             write_engine_source(
                 root,
                 "granit",
-                'const (\n\tengineName = "granit"\n\tpluginVersion = "1.0.0"\n)\n',
+                'const (\n\tengineName = "granit"\n\tpluginVersion = "1.0.1"\n)\n',
             )
             write_engine_source(
                 root,
