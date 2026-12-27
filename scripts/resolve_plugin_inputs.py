@@ -45,6 +45,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import plugin_upstreams as pu  # noqa: E402
+import engine_staticlib_audit as esa  # noqa: E402
 
 import vg_tmp  # noqa: E402
 
@@ -73,6 +74,24 @@ NATIVE_ENGINES = {
     "newfon": "newfon-source",
     "piper-streaming": "piper-streaming-source",
 }
+
+# External engine release contracts consumed by the engine resolver.  Only
+# files declared here are staged into the normalized engine input directory;
+# upstream CLI executables, shared libraries and docs are validated for archive
+# safety but never copied.
+ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
+    "granit": {
+        "header": "include/granit_tts.h",
+        "staticlib_candidates": ("libgranit_tts.a", "lib/libgranit_tts.a"),
+        "staticlib_out": "libgranit_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": ".tsv",
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
+}
+ENGINE_MAX_FILES = 64
+ENGINE_MAX_MEMBER_BYTES = 256 * 1024 * 1024
+ENGINE_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 
 DownloadFn = Callable[[str, Path], None]
 
@@ -840,11 +859,24 @@ def resolve_entry(
     cache_dir: Optional[Path] = None,
     download_fn: Optional[DownloadFn] = None,
     no_network: bool = False,
+    arch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Resolve one engine's pinned inputs into ``out_dir`` atomically."""
     errors = pu.validate_lock(lock)
     if errors:
         _fail(f"invalid lock: {errors[0]}")
+    if kind == "engine":
+        if arch is None:
+            _fail("engine resolution requires --arch")
+        return resolve_engine_entry(
+            lock=lock,
+            engine=engine,
+            arch=arch,
+            out_dir=out_dir,
+            cache_dir=cache_dir,
+            download_fn=download_fn,
+            no_network=no_network,
+        )
     if kind not in ("data", "native"):
         _fail(f"unsupported resolution kind {kind!r}")
     entry = _entry_for_engine(lock, engine, kind)
@@ -934,9 +966,305 @@ def resolve_entry(
             temp_cache_ctx.cleanup()
 
 
+def _engine_entry_for(lock: dict[str, Any], engine: str) -> dict[str, Any]:
+    matches = [
+        entry
+        for entry in lock.get("entries", [])
+        if isinstance(entry, dict)
+        and entry.get("kind") == "engine"
+        and isinstance(entry.get("engine"), dict)
+        and entry["engine"].get("name") == engine
+    ]
+    if len(matches) != 1:
+        _fail(
+            f"lock has {len(matches)} kind='engine' entries for {engine!r} (want exactly 1)"
+        )
+    return matches[0]
+
+
+def _extract_engine_artifact(
+    archive: Path,
+    staging: Path,
+    contract: dict[str, Any],
+    arch: str,
+) -> list[str]:
+    header_rel = contract["header"]
+    staticlib_candidates = tuple(contract["staticlib_candidates"])
+    staticlib_out = contract["staticlib_out"]
+    dicts_prefix = contract["dicts_prefix"]
+    dicts_suffix = contract["dicts_suffix"]
+    licenses = set(contract["licenses"])
+    wanted: dict[str, str] = {}
+    dicts: dict[str, str] = {}
+    seen_any: set[str] = set()
+    members_seen = 0
+    total_bytes = 0
+    try:
+        with tarfile.open(archive, "r:*") as tf:
+            for raw in tf.getmembers():
+                members_seen += 1
+                if members_seen > MAX_FILES:
+                    _fail(f"engine archive {archive}: too many members")
+                if raw.islnk() or raw.issym():
+                    _fail(
+                        f"engine archive {archive}: links are not allowed ({raw.name!r})"
+                    )
+                if not (raw.isdir() or raw.isreg()):
+                    _fail(
+                        f"engine archive {archive}: unsupported member type {raw.type!r} ({raw.name!r})"
+                    )
+                name = _normalize_member(raw.name)
+                if name is None:
+                    if raw.isdir():
+                        continue
+                    _fail(f"engine archive {archive}: empty member name")
+                _internal_relpath(name, what=f"engine archive {archive}")
+                if name in seen_any:
+                    _fail(f"engine archive {archive}: duplicate member {name!r}")
+                seen_any.add(name)
+                if raw.isdir():
+                    if raw.size != 0:
+                        _fail(f"engine archive {archive}: directory {name!r} has data")
+                    continue
+                if raw.size < 0 or raw.size > ENGINE_MAX_MEMBER_BYTES:
+                    _fail(f"engine archive {archive}: member {name!r} exceeds size limit")
+                if name == header_rel:
+                    wanted[name] = header_rel
+                elif name in staticlib_candidates:
+                    wanted[name] = staticlib_out
+                elif (
+                    name.startswith(dicts_prefix)
+                    and name.endswith(dicts_suffix)
+                    and "/" not in name[len(dicts_prefix) :]
+                    and name[len(dicts_prefix) : len(name) - len(dicts_suffix)]
+                ):
+                    dicts[name] = name
+                elif name in licenses:
+                    wanted[name] = name
+            extracted = 0
+            total_bytes = 0
+            staged: set[str] = set()
+            extracted_names: list[str] = []
+            for src, dst in sorted(wanted.items()):
+                raw = tf.getmember(src)
+                if raw.size < 0 or raw.size > ENGINE_MAX_MEMBER_BYTES:
+                    _fail(f"engine archive {archive}: member {src!r} exceeds size limit")
+                total_bytes += raw.size
+                if total_bytes > ENGINE_MAX_TOTAL_BYTES:
+                    _fail(f"engine archive {archive}: extracted size exceeds limit")
+                out_path = staging / Path(dst)
+                if dst in staged or out_path.exists() or _is_symlink(out_path):
+                    _fail(f"engine archive {archive}: duplicate extraction target {dst!r}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                data_stream = tf.extractfile(raw)
+                if data_stream is None:
+                    _fail(f"engine archive {archive}: member {src!r} has no data")
+                with data_stream, out_path.open("xb") as out:
+                    remaining = raw.size
+                    while remaining:
+                        chunk = data_stream.read(min(1 << 20, remaining))
+                        if not chunk:
+                            _fail(f"engine archive {archive}: member {src!r} is truncated")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                os.chmod(out_path, 0o644)
+                staged.add(dst)
+                extracted += 1
+                extracted_names.append(dst)
+                if extracted > ENGINE_MAX_FILES:
+                    _fail(f"engine archive {archive}: too many extracted files")
+            for src, dst in sorted(dicts.items()):
+                raw = tf.getmember(src)
+                if raw.size < 0 or raw.size > ENGINE_MAX_MEMBER_BYTES:
+                    _fail(f"engine archive {archive}: member {src!r} exceeds size limit")
+                total_bytes += raw.size
+                if total_bytes > ENGINE_MAX_TOTAL_BYTES:
+                    _fail(f"engine archive {archive}: extracted size exceeds limit")
+                out_path = staging / "dicts" / src[len(dicts_prefix) :]
+                if dst in staged or out_path.exists() or _is_symlink(out_path):
+                    _fail(f"engine archive {archive}: duplicate extraction target {dst!r}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                data_stream = tf.extractfile(raw)
+                if data_stream is None:
+                    _fail(f"engine archive {archive}: member {src!r} has no data")
+                with data_stream, out_path.open("xb") as out:
+                    remaining = raw.size
+                    while remaining:
+                        chunk = data_stream.read(min(1 << 20, remaining))
+                        if not chunk:
+                            _fail(f"engine archive {archive}: member {src!r} is truncated")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                os.chmod(out_path, 0o644)
+                staged.add(dst)
+                extracted += 1
+                extracted_names.append(dst)
+            if header_rel not in staged:
+                _fail(f"engine archive {archive}: missing required header {header_rel}")
+            if staticlib_out not in staged:
+                _fail(
+                    f"engine archive {archive}: missing required staticlib one of "
+                    f"{', '.join(staticlib_candidates)}"
+                )
+            return sorted(extracted_names)
+    except ResolveError:
+        raise
+    except (tarfile.TarError, OSError) as exc:
+        _fail(f"engine archive {archive}: cannot inspect/extract: {exc}")
+
+
+def resolve_engine_entry(
+    *,
+    lock: dict[str, Any],
+    engine: str,
+    arch: str,
+    out_dir: Path,
+    cache_dir: Optional[Path] = None,
+    download_fn: Optional[DownloadFn] = None,
+    no_network: bool = False,
+) -> dict[str, Any]:
+    """Resolve a pinned engine release archive into a normalized input tree."""
+    errors = pu.validate_lock(lock)
+    if errors:
+        _fail(f"invalid lock: {errors[0]}")
+    if arch not in pu.ENGINE_ARCHES:
+        _fail(f"unsupported engine arch {arch!r} (choose from {', '.join(pu.ENGINE_ARCHES)})")
+    contract = ENGINE_CONTRACTS.get(engine)
+    if contract is None:
+        _fail(
+            f"unsupported engine {engine!r} (known contracts: {', '.join(sorted(ENGINE_CONTRACTS))})"
+        )
+    entry = _engine_entry_for(lock, engine)
+    engine_meta = entry["engine"]
+    if arch not in engine_meta.get("supported_arches", []):
+        _fail(f"engine {engine}: arch {arch!r} is not in supported_arches")
+    artifacts = validate_expected_artifacts_pinned(entry)
+    by_arch = [a for a in artifacts if a.get("arch") == arch]
+    if len(by_arch) != 1:
+        _fail(
+            f"engine {engine}: expected exactly one pinned artifact for arch {arch!r}, found {len(by_arch)}"
+        )
+    artifact = by_arch[0]
+    archive_name = artifact.get("archive")
+    if not isinstance(archive_name, str) or not archive_name:
+        _fail(f"engine {engine}: artifact for {arch} has no archive name")
+    arch_sha = artifact.get("sha256")
+    arch_size = artifact.get("size")
+    if not isinstance(arch_sha, str) or not pu.SHA256_RE.match(arch_sha):
+        _fail(f"engine {engine}: artifact for {arch} has unpinned sha256")
+    if isinstance(arch_size, bool) or not isinstance(arch_size, int) or arch_size <= 0:
+        _fail(f"engine {engine}: artifact for {arch} has unpinned size")
+    archive_url = artifact.get("url")
+    if not isinstance(archive_url, str) or not pu._is_https_url(archive_url):
+        _fail(f"engine {engine}: artifact for {arch} has a non-https url")
+    out = Path(out_dir)
+    parent = _prepare_output_parent(out)
+    temp_cache_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+    if cache_dir is None:
+        temp_cache_ctx = tempfile.TemporaryDirectory(
+            prefix=".resolve-cache-", dir=str(parent)
+        )
+        cache = Path(temp_cache_ctx.name)
+    else:
+        cache = Path(cache_dir)
+    staging = Path(tempfile.mkdtemp(prefix=f".resolve-{engine}-", dir=str(parent)))
+    try:
+        archive = fetch_verified(
+            url=archive_url,
+            sha256=arch_sha,
+            size=arch_size,
+            cache_dir=cache,
+            what=f"{entry['id']}:{artifact['id']}",
+            download_fn=download_fn,
+            no_network=no_network,
+        )
+        files = _extract_engine_artifact(archive, staging, contract, arch)
+        c_abi = engine_meta["c_abi"]
+        report = esa.audit_engine_dir(
+            staging,
+            arch,
+            header_sha256=engine_meta["header_sha256"],
+            abi_major=c_abi["major"],
+            abi_minor=c_abi["minor"],
+            max_glibc=engine_meta["min_glibc"],
+        )
+        if not report.get("ok"):
+            problems = "; ".join(report.get("violations") or ["unknown audit failure"])
+            _fail(f"engine {engine} ({arch}) staticlib audit failed: {problems}")
+        if out.exists():
+            try:
+                out.rmdir()
+            except OSError as exc:
+                _fail(f"cannot replace empty output directory {out}: {exc}")
+        try:
+            os.rename(staging, out)
+        except OSError as exc:
+            _fail(f"cannot install resolved engine tree at {out}: {exc}")
+        metadata: dict[str, Any] = {
+            "schema_version": 1,
+            "kind": "engine",
+            "engine": engine,
+            "entry": entry["id"],
+            "entry_ref": entry.get("ref"),
+            "entry_commit": entry.get("commit"),
+            "source_url": entry.get("source_url"),
+            "source_revision": entry.get("commit") or entry.get("ref"),
+            "arch": arch,
+            "input_root": str(out.resolve()),
+            "artifact": {
+                "id": artifact["id"],
+                "arch": arch,
+                "archive": archive_name,
+                "url": archive_url,
+                "sha256": arch_sha,
+                "size": arch_size,
+            },
+            "engine_metadata": {
+                "name": engine_meta["name"],
+                "version": engine_meta["version"],
+                "c_abi": dict(c_abi),
+                "header_sha256": engine_meta["header_sha256"],
+                "min_glibc": engine_meta["min_glibc"],
+            },
+            "files": files,
+            "staticlib_audit": {
+                "ok": True,
+                "header_sha256": report["header"]["sha256"]
+                if report.get("header")
+                else None,
+                "staticlib_sha256": report["staticlib"]["sha256"]
+                if report.get("staticlib")
+                else None,
+                "glibc": report.get("glibc"),
+            },
+        }
+        return metadata
+    finally:
+        if staging.exists() or _is_symlink(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        if temp_cache_ctx is not None:
+            temp_cache_ctx.cleanup()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    engine_cmd = sub.add_parser("engine", help="resolve a pinned external engine release artifact")
+    engine_cmd.add_argument("--lock", default=str(DEFAULT_LOCK), help="upstream lock path")
+    engine_cmd.add_argument("--engine", required=True, help="external engine name (for example granit)")
+    engine_cmd.add_argument("--arch", required=True, choices=("amd64", "arm64"), help="target architecture")
+    engine_cmd.add_argument("--out", required=True, help="output normalized engine input directory")
+    engine_cmd.add_argument(
+        "--cache-dir",
+        default=str(DEFAULT_CACHE),
+        help=f"verified archive cache directory (default: {DEFAULT_CACHE})",
+    )
+    engine_cmd.add_argument("--metadata-out", default=None, help="optional resolution JSON path")
+    engine_cmd.add_argument(
+        "--no-network",
+        action="store_true",
+        help="fail if an archive is not already present in --cache-dir",
+    )
     for kind in ("data", "native"):
         cmd = sub.add_parser(kind, help=f"resolve {kind} recipe inputs")
         cmd.add_argument("--lock", default=str(DEFAULT_LOCK), help="upstream lock path")
@@ -992,6 +1320,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             out_dir=Path(args.out),
             cache_dir=Path(args.cache_dir),
             no_network=args.no_network,
+            arch=getattr(args, "arch", None),
         )
         if args.metadata_out:
             _write_json(Path(args.metadata_out), metadata)

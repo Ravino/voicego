@@ -52,6 +52,7 @@ EXPECTED_PINS = {
         "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
         "1.0.1": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
     },
+    "granit": {"1.0.0": "8a58f03158e6bef11410dc337468bc3546e8bc45"},
 }
 EXPECTED_RESOLVED = {
     "espeak": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
@@ -60,7 +61,9 @@ EXPECTED_RESOLVED = {
     "rhvoice": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
     "newfon": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
     "espeak-ng": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
+    "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
 }
+EXTERNAL_PIN_ENGINES = {"granit"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -163,7 +166,12 @@ class PinsFileTest(unittest.TestCase):
             )
         pins = revisions.load_pins(PIN_FILE)
         unique_pins = sorted(
-            {sha for versions in pins.values() for sha in versions.values()}
+            {
+                sha
+                for engine, versions in pins.items()
+                if engine not in EXTERNAL_PIN_ENGINES
+                for sha in versions.values()
+            }
         )
         self.assertTrue(unique_pins)
         for sha in unique_pins:
@@ -175,6 +183,15 @@ class PinsFileTest(unittest.TestCase):
                     f"pinned revision {sha} is not an ancestor of HEAD: "
                     f"{proc.stderr.strip()}",
                 )
+
+    def test_granit_pin_matches_engine_lock(self) -> None:
+        pins = revisions.load_pins(PIN_FILE)
+        lock = json.loads(
+            (REPO_ROOT / "plugins" / "upstreams.lock.json").read_text(encoding="utf-8")
+        )
+        revisions.check_engine_lock(lock, "granit", pins["granit"]["1.0.0"])
+        with self.assertRaisesRegex(revisions.BuildRevisionError, "does not match"):
+            revisions.check_engine_lock(lock, "granit", PIN_NEW)
 
     def test_detects_all_five_engines_and_resolves_expected_pins(self) -> None:
         pins = revisions.load_pins(PIN_FILE)
@@ -209,6 +226,11 @@ class PinsFileTest(unittest.TestCase):
                 root,
                 "newfon",
                 'var meta = EngineMeta{PluginVersion: "0.5.0"}\n',
+            )
+            write_engine_source(
+                root,
+                "granit",
+                'const (\n\tengineName = "granit"\n\tpluginVersion = "1.0.0"\n)\n',
             )
             for engine, expected in EXPECTED_RESOLVED.items():
                 version = revisions.detect_plugin_version(engine, root)

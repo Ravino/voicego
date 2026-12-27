@@ -336,6 +336,12 @@ enginetest.CheckBinary(t, "./voicego-engine-hello", "./hello.toml")
   runs the same checks, and verifies the process exits after `Shutdown`.
 - `CheckBinary` never touches audio, a daemon or production paths; it only
   terminates its own child.
+- Probe language: the Synthesize checks choose their phrase from the catalog
+  language (`ru`/`ru-*` → Cyrillic `Проверка синтеза речи`, cancel and
+  after-cancel probes derived from the same phrase; all other languages keep
+  the historical English phrases). `CheckOptions.ProbeText` overrides the
+  phrase for an engine with a nonstandard frontend. This makes install-time
+  conformance work for Russian-only native engines without `--no-check`.
 
 ### 3.2 `voicego-plugin check` and the CLI
 
@@ -474,6 +480,22 @@ For the complete operator and publisher reference see
   trust-key environment variable is passed. A catalog `publisher_key` is
   optional; when present it must be a valid Ed25519 public key and pins that
   plugin's bundle key.
+- **Local bundle signing helper.** `scripts/plugin_bundle_sign.py` implements
+  the same `plugin.json.sig` envelope for local/offline bundles:
+  `keygen --key ~/.config/voicego/trust/local-signing.key --pub
+  ~/.config/voicego/trust/local-trust.pub --key-id ID` (PKCS#8 PEM Ed25519
+  private key mode `0600`, JSON trust file), `sign-manifest --manifest
+  plugin.json --key ... --key-id ID` and `verify-manifest`. The local
+  build scripts (including the `granit` external-release staticlib) sign
+  every bundle and support `--arch arm64`
+  (`make <engine>-bundle-arm64`); the in-tree Rust scripts use
+  `scripts/build_plugin_rust_arm64.sh` and the project-local Rust target
+  `aarch64-unknown-linux-gnu`, while `granit` links the pinned upstream
+  `libgranit_tts.a` with `aarch64-linux-gnu-gcc`; bundles are named
+  `voicego-engine-<engine>-<version>-linux-{amd64,arm64}.tar.gz`. Install with
+  `--trust-key ~/.config/voicego/trust/local-trust.pub` (or set
+  `VOICEGO_PLUGIN_TRUST_KEYS`); remove the trust file and omit the flag to
+  untrust. The private key stays outside the repository.
 - **Safe extraction and layout.** Extraction accepts only regular files and
   explicit directories under canonical relative POSIX paths, rejects
   links/devices/special bits/duplicate entries and enforces file/dir modes
@@ -531,7 +553,8 @@ For the complete operator and publisher reference see
   (a staged asset inside the root satisfies a `catalog`-provided requirement)
   and validate the staged tree with the kind's layout validator, recording the
   artifact/layout pin. `asset verify` re-checks that pin and manifest
-  kind/binding. `--no-check` skips only the conformance run. `voicego-plugin
+  kind/binding. `--no-check` skips only the conformance run (including the
+  language-aware probe; Russian-only plugins pass without it). `voicego-plugin
   check <binary> [--config PATH] [--json]` runs the same black-box suite for
   authors, exiting `0` ok, `1` check failure, `2` usage error; `--json` emits
   `{ok, binary, config, errors}`. Auto-reload after a plugin mutation targets

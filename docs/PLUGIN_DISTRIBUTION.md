@@ -84,7 +84,7 @@ installs as `installed <version> (unmanaged)` and reports broken, pending,
 root-config and available states consistently, so unmanaged installs are no
 longer shown as not installed.
 
-The 2.8 catalog lists six engines (run `voicego plugin search` for current
+The 2.8 catalog lists seven engines (run `voicego plugin search` for current
 versions). Native engine bundles ship their private TTS libraries under
 `lib/` inside the bundle and need only glibc (and the kernel) from the host:
 
@@ -96,8 +96,11 @@ versions). Native engine bundles ship their private TTS libraries under
 | `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.18; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset (or user models) |
 | `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
 | `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
+| `granit` | 1.0.0 | external `Ravino/voicego-engine-granit` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 pilot bundle (`min_voicego: 2.8.1`); three recommended voice data assets (`granit-voice-miron16ct`, `granit-voice-miron16`, `granit-voice-miron11`, VGV1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/granit/data` with a `data_path` seed |
 
-The table lists the currently published 2.8 catalog. The in-tree plugins are
+The table lists the 2.8 catalog including the new `granit` pilot entry
+(published on the first owner-dispatched `plugin-catalog-publish.yml` run).
+The in-tree plugins are
 now `espeak` 1.0.3, `espeak-ng` 1.0.1, `rhvoice` 1.0.3 and `piper-streaming`
 1.0.1 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
 to [0.8, 1.5] s; `load = "eager"` default in both the manifest and plugin
@@ -117,7 +120,7 @@ bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (10 entries, 37 inputs, 33 expected outputs,
+in `plugins/upstreams.lock.json` (12 entries, 37 inputs, 38 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes; `piper-streaming-source` is
 pinned to source commit `d79a511d0639f14db1be335f91120f1d7111b5df`, and its
 `ref`/`source_url` point to that commit, not a separate plugin release tag).
@@ -220,6 +223,58 @@ operational/I/O, `2` usage/policy (including a missing trust key or root
 invocation), `3` signature/validation failure, `4` runtime preflight,
 conformance or reload failure, and `5` conflict.
 
+### Granit (external engine release, catalog voice-pack assets)
+
+`granit` 1.0.0 is the pilot for the external engine repository protocol:
+the engine release (`Ravino/voicego-engine-granit` `v0.1.0`, C ABI major 1) is
+pinned in `plugins/upstreams.lock.json` (`kind: "engine"`), audited and linked
+as `libgranit_tts.a` into the schema-2 plugin bundle. No TTS library links
+`voicegod`. Dictionaries are bundled from the pinned engine release; optional
+overlays use `dict_dir` / `GRANIT_DICT_DIR`.
+
+The three Russian Miron voice packs are delivered as recommended catalog
+**data assets** (`granit-voice-miron16ct`, `granit-voice-miron16`,
+`granit-voice-miron11`, asset version 1.0.0, kind `voice`) rather than being
+bundled in the plugin binary or committed to git. Their archives (`pack.ini` +
+`voice.vgv`, VGV1) are pinned with URL, SHA-256 and size in the
+`granit-voice-packs` data lock entry from the public `voicepacks-v1` release
+of `Ravino/voicego-engine-granit` (recipe
+`granit-voice-pack-release-v1`). The publish workflow verifies the pinned
+upstream archives, rebuilds deterministic catalog copies plus
+`.sha256`/manifest sidecars and hosts them on the `plugin-catalog` release;
+the signed schema-2 catalog lists all three as `recommended: true`.
+
+- Install `voicego plugin install granit --yes` (or accept the recommended
+  assets at the TTY prompt). The CLI installs the host-compatible engine
+  bundle plus the three recommended voice assets into
+  `$XDG_DATA_HOME/voicego/engines/granit/data/<pack>/` (override the root
+  with `data_path`, `voices_dir` or `GRANIT_VOICES_DIR` in the engine config),
+  seeds `data_path` when absent, and records the assets in the asset ledger
+  (`$XDG_STATE_HOME/voicego/assets/granit.json`). `voicego plugin asset
+  list|install|verify|remove granit` manages them individually. A
+  `--no-assets` install needs packs supplied manually under the default data
+  root or a `voices_dir`.
+- Without installed packs the engine starts with an empty catalogue and
+  `Validate`/conformance fails with an actionable message naming the pack
+  directory and layout. Catalog install satisfies the `granit_voices`
+  requirement before conformance; use `--no-check` only as an explicit escape
+  (it skips validation, not a missing data path). Never relax the engine to
+  accept an empty catalog as healthy.
+- Migration from a local prototype or non-catalog pack tree: back up/remove old
+  unmanaged `$XDG_DATA_HOME/voicego/engines/granit/data/<pack>/` directories,
+  remove any old local bundle/drop-in, then install `granit` from the catalog
+  so the managed voice assets and ledger are created cleanly; or keep your
+  packs and point `data_path` / `voices_dir` at them. No shipped alias exists;
+  old state directories are inert. Existing engine configuration values are
+  preserved unless a required seed key is absent.
+- Rollback: the plugin ledger and `voicego plugin rollback granit` manage
+  installed bundle versions; installed assets remain unless removed with
+  `voicego plugin remove --purge` or `voicego plugin asset remove`. A failed
+  catalog publish changes no mutable pointer and leaves immutable
+  `voicepacks-v1`/catalog archives untouched (see
+  `docs/PLUGIN_CATALOG_AUTOMATION.md` rollback notes). Restore engine config
+  and data from backups if a pack layout is undesirable.
+
 ### 0.2 Catalog data assets (piper and piper-streaming models, RHVoice, eSpeak, eSpeak NG, Newfon)
 
 `voicego plugin install <engine>[@V]` and `voicego plugin asset` manage
@@ -227,9 +282,11 @@ install-time assets declared by schema-2 manifests and the catalog (§1.1–§1.
 The schema-2 catalog carries asset descriptors for `piper` (VITS models),
 `piper-streaming` (five pre-split ONNX streaming VITS models, `piper_streaming_model`),
 `rhvoice` (Russian language data and 18 Russian voices), classic `espeak`
-(`espeak-data`), `espeak-ng` (`espeak-ng-data`, recommended) and `newfon`
+(`espeak-data`), `espeak-ng` (`espeak-ng-data`, recommended), `newfon`
 (optional `newfon-rulex-data` 0.5.0 installed at `rulex`; `newfon` is a
-schema-2 binary-only bundle). Asset
+schema-2 binary-only bundle) and `granit` (three recommended Miron VGV1
+voice packs `granit-voice-miron16ct`, `granit-voice-miron16` and
+`granit-voice-miron11`). Asset
 selections are install-time only; runtime parameters (voice, language,
 `models_path`, `data_path`, `voice_data_path`, threads) stay in the engine
 config and are changed with `voicego ctl` or SSIP.
@@ -249,6 +306,10 @@ voicego plugin install espeak --yes                # engine + espeak-data
 voicego plugin install espeak-ng --yes             # engine + espeak-ng-data
 voicego plugin install newfon --yes                # binary-only engine, no seed
 voicego plugin install newfon --asset newfon-rulex-data --yes  # + Rulex data, seeds data_path
+voicego plugin install granit --yes                # engine + 3 recommended Miron voice assets
+voicego plugin install granit --no-assets --yes    # engine only; supply packs under data_path/voices_dir
+voicego plugin asset list granit --compatible --recommended
+voicego plugin asset install granit --recommended --yes
 voicego plugin asset list rhvoice --compatible --recommended
 voicego plugin asset list --language ru --voice irina
 voicego plugin asset install rhvoice rhvoice-lang-ru rhvoice-voice-irina --yes
@@ -450,7 +511,7 @@ with `onnx`, `onnxruntime` and `numpy`, while `verify`/`package` are stdlib-only
 on Python 3.10+. It is catalog-build tooling and is never invoked by the engine
 at runtime.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 10 entries, 37 inputs, 33 expected
+upstream inputs and expected outputs: 12 entries, 37 inputs, 38 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`); `scripts/plugin_upstreams.py
 validate --require-pinned`
@@ -636,10 +697,14 @@ Catalog schema 2 fields (abbreviated):
   `requires_manifest_schema` must be `2`. In the schema-2 catalog produced by
   the 2.8 build, `piper`, `piper-streaming` 1.0.0, `rhvoice`, classic `espeak`
   and `espeak-ng` versions
-  resolve to schema-2 manifests with catalog assets. In the earlier v2.8.0
-  catalog `newfon` was an asset-less schema-1 bundle; in the published
+  resolve to schema-2 manifests with catalog assets. `granit` 1.0.0 is a
+  schema-2 pilot (`min_voicego: 2.8.1`) with bundled dictionaries and three
+  recommended Miron voice data assets (`granit-voice-miron16ct`,
+  `granit-voice-miron16`, `granit-voice-miron11`); in the published
   2.8-line refresh `newfon` 0.5.0 is a schema-2 binary-only bundle with an
   optional `newfon-rulex-data` asset, and `newfon` 0.4.0 is no longer emitted.
+  The earlier v2.8.0 catalog shipped `newfon` 0.4.0 as an asset-less schema-1
+  bundle.
 - `plugins` is keyed by engine name; `versions` is keyed by plugin version,
   and plugin-level `assets` holds the asset descriptors exposed to the CLI.
   Version-level `assets` are the engine bundle artifacts (required `variant`,
@@ -1129,8 +1194,12 @@ against the manifest `runtime_config` (schema 2) or `config_schema` (schema 1)
 black-box conformance suite (`enginetest.CheckBinaryContext`, default 60 s
 timeout) against the staged binary. Conformance checks the binary basename,
 `VOICEGO_PLUGIN_CONFIG` handling, handshake/catalog contract, including
-language-scoped voice uniqueness. `--no-check` skips the conformance run but
-still performs file preflight; a preflight failure is exit 4. Asset installs
+language-scoped voice uniqueness. Synthesize probe phrases are language-aware:
+`ru*` languages use Cyrillic probes (`Проверка синтеза речи`) and other
+languages keep the English probes (`CheckOptions.ProbeText` overrides them),
+so Russian-only native engines pass install-time conformance without
+`--no-check`. `--no-check` skips the conformance run but still performs file
+preflight; a preflight failure is exit 4. Asset installs
 preflight host requirements and the bound runtime root (an installed healthy
 catalog asset or a staged asset inside the root satisfies a `catalog`-provided
 requirement), validate the staged tree with the kind's layout validator, and
@@ -1140,6 +1209,33 @@ mismatches as fatal, and warns if runtime config points away from the bound
 `engine_data` root). Conformance accepts a staged model/data tree inside the
 configured root; a fresh plugin+asset install reloads the daemon once after
 both are committed.
+
+Local/offline bundles can be signed with `scripts/plugin_bundle_sign.py`
+(Ed25519 over `voicego-plugin-manifest-v1\n` + `plugin.json`, envelope in
+`plugin.json.sig`):
+
+```sh
+python3 scripts/plugin_bundle_sign.py keygen \
+  --key ~/.config/voicego/trust/local-signing.key \
+  --pub ~/.config/voicego/trust/local-trust.pub --key-id voicego-local-2026
+python3 scripts/plugin_bundle_sign.py verify-manifest \
+  --manifest build/<engine>-plugin/plugin.json \
+  --sig build/<engine>-plugin/plugin.json.sig \
+  --pub ~/.config/voicego/trust/local-trust.pub
+voicego plugin install --file build/<engine>-plugin/voicego-engine-<engine>-<version>-linux-amd64.tar.gz \
+  --trust-key ~/.config/voicego/trust/local-trust.pub
+```
+
+The private key is mode `0600` and stays outside the repo; the trust file is a
+regular JSON public-key file accepted by `--trust-key` and
+`VOICEGO_PLUGIN_TRUST_KEYS`. To untrust, delete the trust file (and private
+key if discarded) and omit `--trust-key`; installed plugins remain until
+removed. Rotate by running `keygen --force`, re-signing bundles and replacing
+the trust file. The Granit external-engine bundle also builds for `arm64`
+with `make granit-bundle-arm64` (pinned `aarch64` staticlib input,
+`aarch64-linux-gnu-gcc`, staging under `<OUT>/arm64`, signed tarball
+`<OUT>/voicego-engine-granit-<version>-linux-arm64.tar.gz`); verify with
+`file`/`readelf` and qemu-aarch64 conformance when available.
 
 After a successful mutation, `voicego plugin` may notify a verified running
 `voicegod` by sending `SIGHUP` directly (never through systemd or process-name
@@ -1161,12 +1257,12 @@ verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
 ## 8. Building, signing and publishing the plugin catalog
 
 The schema-2 catalog produced by the 2.8 pipeline contains the classic `espeak`
-bundle, the native RHVoice, piper, eSpeak NG and newfon bundles, and data
-assets for RHVoice, classic eSpeak, eSpeak NG and Newfon. Maintainer work happens
+bundle, the native RHVoice, piper, eSpeak NG, newfon and granit bundles, and
+data assets for RHVoice, classic eSpeak, eSpeak NG, Newfon and Granit. Maintainer work happens
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
-`plugins/upstreams.lock.json` are pinned (10 entries, 37 inputs, 33 expected
+`plugins/upstreams.lock.json` are pinned (12 entries, 37 inputs, 38 expected
 outputs, 0 `needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
@@ -1323,9 +1419,11 @@ handshake smoke (`espeak`: parent of `espeak-data`; `espeak-ng`: data root;
 sign `plugin.json`, write the deterministic `.tar.gz` + `.sha256` and optional
 catalog fragment (`--signing-key` required for signed output;
 `ESPEAK_W6_FLAGS=--allow-unsigned` local tests only). The per-arch workflow
-invokes `build_native_bundles_container.sh` directly for all six engines
-(there are no `espeak-ng-bundle` or `piper-streaming-bundle` Makefile
-targets); the container's `piper-streaming` branch runs
+invokes `build_native_bundles_container.sh` directly for all seven engines
+(there are no `espeak-ng-bundle`, `piper-streaming-bundle` or
+`granit-container-bundle` Makefile targets); the `granit` branch links the
+normalized pinned staticlib and never stages the upstream `.so`/CLI, while
+the container's `piper-streaming` branch runs
 `scripts/build_piper_streaming_native.sh` from the patched eSpeak NG source
 and an ORT 1.24.4 library directory. Both arch pins are canonical
 (pre-patchelf archive inputs) and enforced by the native builder. The amd64
@@ -1515,7 +1613,7 @@ qualification and refresh the evidence directory before changing an upstream
 pin or split recipe.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (10 entries, 37 inputs, 33 expected outputs,
+`plugins/upstreams.lock.json` (12 entries, 37 inputs, 38 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`). Validate or watch it, refresh
 real pins, and resolve verified
@@ -1770,9 +1868,10 @@ transition lets clients verify both catalog generations.
   preflight/seeding, RHVoice Russian language
   + 18 voice assets and classic `espeak-data` descriptors, data build recipes
   and manifests (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`, plus
-  `espeak-ng-data-build-v1` and `newfon-rulex-data-build-v1` in 2.8.1),
+  `espeak-ng-data-build-v1` and `newfon-rulex-data-build-v1` in 2.8.1, and
+  `granit-voice-pack-release-v1` for the three Granit voice packs),
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (10 entries, 37 inputs, 33 expected
+  espeak wrapper. Upstream pins are real (12 entries, 37 inputs, 38 expected
   outputs in the current tree, 0 `needs_pin`, validation green;
   `piper-streaming-source` is pinned to source commit
   `d79a511d0639f14db1be335f91120f1d7111b5df`); license

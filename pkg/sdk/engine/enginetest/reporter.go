@@ -46,6 +46,11 @@ type CheckOptions struct {
 	// It backs CLI --no-check preflight where process execution is skipped but
 	// the file checks still apply.
 	SkipExecution bool
+	// ProbeText overrides the normal Synthesize probe phrase. When empty the
+	// kit selects a built-in phrase matching the chosen voice's language
+	// (Russian for ru*, English otherwise). The cancel/after-cancel probes are
+	// derived from the same base phrase.
+	ProbeText string
 }
 
 // ErrorCollector is a Reporter that records diagnostics in memory. It never
@@ -98,8 +103,9 @@ func (c *ErrorCollector) Err() error {
 // checkRun carries the context and reporter through the conformance checks and
 // records every diagnostic so CheckBinaryContext can return a combined error.
 type checkRun struct {
-	ctx context.Context
-	rep Reporter
+	ctx       context.Context
+	rep       Reporter
+	probeText string
 
 	mu   sync.Mutex
 	msgs []string

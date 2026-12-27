@@ -60,6 +60,10 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
         "cmd/voicego-engine-piper-streaming/engine.go",
         re.compile(r'const\s+pluginVersion\s*=\s*"([^"]+)"'),
     ),
+    "granit": (
+        "cmd/voicego-engine-granit/engine.go",
+        re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
+    ),
 }
 REVISION_PIN_ENGINES = tuple(ENGINE_VERSION_SOURCES)
 
@@ -231,6 +235,43 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_engine_lock(lock: dict[str, Any], engine: str, revision: str) -> None:
+    """Verify the upstreams lock pins the engine's build revision and name."""
+    entries = lock.get("entries") if isinstance(lock, dict) else None
+    if not isinstance(entries, list):
+        raise BuildRevisionError("lock: entries must be a list")
+    matches = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("kind") == "engine"
+        and isinstance(entry.get("engine"), dict)
+        and entry["engine"].get("name") == engine
+    ]
+    if len(matches) != 1:
+        raise BuildRevisionError(
+            f"lock: expected exactly one kind='engine' entry for {engine!r}, found {len(matches)}"
+        )
+    entry = matches[0]
+    if entry.get("commit") != revision:
+        raise BuildRevisionError(
+            f"lock: {entry.get('id')} commit {entry.get('commit')!r} does not match "
+            f"build-revisions pin {revision!r} for {engine}"
+        )
+
+
+def _cmd_check_lock(args: argparse.Namespace) -> int:
+    try:
+        revision = resolve_engine_revision(args.engine, args.repo, args.file)
+        lock_path = Path(args.lock) if args.lock else Path(args.repo) / "plugins" / "upstreams.lock.json"
+        lock = _load_json(lock_path)
+        check_engine_lock(lock, args.engine, revision)
+    except BuildRevisionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"{args.engine}@{detect_plugin_version(args.engine, Path(args.repo))}: {revision}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Resolve pinned plugin build revisions from plugins/build-revisions.json",
@@ -240,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         "resolve",
         help="print the pinned revision for an engine's current plugin version",
     )
-    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng)")
+    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng, granit)")
     resolve.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     resolve.add_argument(
         "--file",
@@ -249,6 +290,25 @@ def main(argv: list[str] | None = None) -> int:
         help="revision pins file (default: <repo>/plugins/build-revisions.json)",
     )
     resolve.set_defaults(func=_cmd_resolve)
+    check = sub.add_parser(
+        "check-lock",
+        help="verify an engine's build revision matches the upstreams lock commit",
+    )
+    check.add_argument("--engine", required=True, help="engine name (granit)")
+    check.add_argument("--repo", type=Path, required=True, help="voicego repository root")
+    check.add_argument(
+        "--file",
+        type=Path,
+        default=None,
+        help="revision pins file (default: <repo>/plugins/build-revisions.json)",
+    )
+    check.add_argument(
+        "--lock",
+        type=Path,
+        default=None,
+        help="upstreams lock file (default: <repo>/plugins/upstreams.lock.json)",
+    )
+    check.set_defaults(func=_cmd_check_lock)
     args = parser.parse_args(argv)
     return int(args.func(args))
 

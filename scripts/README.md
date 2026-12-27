@@ -1224,3 +1224,70 @@ details.
 (there is no `piper_smoke` input); a push on `voicego-v*` always publishes,
 while a manual dispatch publishes only when `publish=true` and `version` is
 supplied.
+
+## Local plugin bundle signing and ARM64 cross-builds
+
+- **`plugin_bundle_sign.py`** — local Ed25519 signing helper matching
+  `internal/pluginmgr` bundle signatures (`plugin.json.sig` over
+  `voicego-plugin-manifest-v1\n` + `plugin.json`). Commands:
+  `keygen --key ~/.config/voicego/trust/local-signing.key --pub
+  ~/.config/voicego/trust/local-trust.pub --key-id voicego-local-2026`,
+  `sign-manifest --manifest plugin.json --key ... --key-id ...` and
+  `verify-manifest --manifest ... --sig ... --pub ...`. The private key is
+  mode `0600` and stays outside the repository; install signed bundles with
+  `voicego plugin install --file <bundle> --trust-key <local-trust.pub>`.
+  Unit tests: `python3 -m unittest scripts/test_plugin_bundle_sign.py`.
+- **`build_plugin_rust_arm64.sh`** — builds an engine plugin's dependency-free
+  Rust staticlib for `aarch64-unknown-linux-gnu` and stages it under
+  `<engine>/dist/lib/aarch64-unknown-linux-gnu/`. Requires the project-local
+  Rust target (`RUSTUP_HOME=.toolchain/rust/rustup
+  CARGO_HOME=.toolchain/rust/cargo rustup target add aarch64-unknown-linux-gnu`)
+  and `aarch64-linux-gnu-gcc`; no sudo/network at build time. Invoked by the
+  in-tree source-build engine scripts' `build_native.sh --arch arm64`
+  (`make <engine>-bundle-arm64`), which stage under `<OUT>/arm64` and emit
+  `voicego-engine-<engine>-<version>-linux-arm64.tar.gz`. Run the arm64
+  conformance via a `qemu-aarch64 -L /usr/aarch64-linux-gnu` wrapper with
+  `voicego-plugin check` when qemu-user is available.
+
+
+## External engine releases (granit pilot)
+
+- **`pin_engine_release.py`** — maintainer-only pinning tool for a
+  `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
+  of already downloaded release assets (`--from-dir`, offline dry-run),
+  verifies `.sha256`/`.manifest.json` sidecars when present, inspects the
+  archive for `include/granit_tts.h` and `libgranit_tts.a`, checks header/C ABI
+  consistency across arches, and emits a validated lock entry plus the
+  `plugins/build-revisions.json` pin for the current plugin version.
+  `--write-lock` atomically updates both files (refuses to reuse a plugin
+  version with a different commit); `--write-revisions` updates only the pin.
+- **`engine_staticlib_audit.py`** — audits a normalized engine input directory
+  (`include/granit_tts.h`, `libgranit_tts.a`) for header SHA-256 and C ABI
+  major/minor, ELF64 little-endian relocatable members of the requested
+  architecture, no `.so`/stray ELF files, and GLIBC symbol versions at or below
+  the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
+  `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
+  violations, 2 usage/I-O.
+- **`resolve_plugin_inputs.py engine --engine granit --arch amd64|arm64`** —
+  resolves the pinned engine artifact from the lock, verifies cache
+  SHA-256/size, safely extracts only the header, staticlib, `dicts/*.tsv` and
+  licenses (ignoring upstream CLI and shared libraries), audits the result
+  with `engine_staticlib_audit.py` and writes the normalized input directory
+  plus optional metadata JSON.
+- **`build_granit_voice_assets.py pack-release|build-catalog`** — validates
+  clean-room metadata and archive layout for the three Miron VGV1 voice packs,
+  builds deterministic release assets (`pack-release`) or catalog data assets
+  plus `granit-voice-data-manifest.json` (`build-catalog`) from lock-pinned
+  upstream archives (or `--release-dir`), and refuses forbidden vendor terms,
+  redistribution restrictions, tampered checksums and mismatched pack ids.
+  Used by the catalog publish `data-assets` and `verify-reproduce` stages.
+- **`build_native_bundles_container.sh --engine granit`** — links the
+  normalized staticlib into the Go plugin with `-tags granit_real` inside the
+  Debian 11 builder container, stages the bundled dictionaries and licenses,
+  emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke
+  log and deterministic archive. Local equivalents:
+  `cmd/voicego-engine-granit/build_native.sh` and `make granit-*`.
+- **`contrib/build/smoke/granit-synthetic-pack/`** — tiny synthetic VGV1 test
+  fixture (one sine unit, not speech, not derived from recordings, never a
+  catalog asset) used only by local `granit_smoke.sh` runs; the catalog smoke
+  container installs the real signed catalog voice assets instead.

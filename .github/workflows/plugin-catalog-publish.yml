@@ -73,6 +73,12 @@ jobs:
             --lock plugins/upstreams.lock.json \
             --require-pinned
 
+      - name: Cross-check external engine build revision pin
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin_build_revisions.py check-lock \
+            --engine granit --repo .
+
       - name: Validate smoke image lock and emit matrix
         id: smoke_lock
         run: |
@@ -324,12 +330,14 @@ jobs:
           - {engine: piper, arch: amd64, runner: ubuntu-24.04}
           - {engine: piper-streaming, arch: amd64, runner: ubuntu-24.04}
           - {engine: newfon, arch: amd64, runner: ubuntu-24.04}
+          - {engine: granit, arch: amd64, runner: ubuntu-24.04}
           - {engine: rhvoice, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: espeak, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: espeak-ng, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: piper, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: piper-streaming, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: newfon, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: granit, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -385,6 +393,14 @@ jobs:
               python3 -B contrib/build/smoke/prepare_native_inputs.py \
                 --engine newfon \
                 --out "build/native-inputs/newfon-${ARCH}"
+              ;;
+            granit)
+              python3 -B scripts/resolve_plugin_inputs.py engine \
+                --lock plugins/upstreams.lock.json \
+                --engine granit \
+                --arch "${ARCH}" \
+                --out "build/native-inputs/granit-${ARCH}" \
+                --cache-dir build/pins/cache
               ;;
           esac
 
@@ -524,6 +540,14 @@ jobs:
             --force \
             --jobs 4
 
+      - name: Build granit voice data assets from the pinned release
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_granit_voice_assets.py build-catalog \
+            --lock plugins/upstreams.lock.json \
+            --cache-dir build/pins/cache \
+            --out build/data-assets/granit
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.5"
@@ -607,6 +631,22 @@ jobs:
                       r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
+              },
+              "granit": {
+                  "recipe": "granit-voice-pack-release-v1",
+                  "manifest": "granit-voice-data-manifest.json",
+                  "required": "granit-voice-miron16ct",
+                  "sidecars": True,
+                  "pattern": re.compile(r"^granit-voice-(?:miron16ct|miron16|miron11)$"),
+                  "output_re": re.compile(
+                      r"^granit-voice-(?:miron16ct|miron16|miron11)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "granit-voice-miron16ct",
+                      "granit-voice-miron16",
+                      "granit-voice-miron11",
+                  },
               },
               "piper-streaming": {
                   "recipe": "split-streaming-bundle-v1",
@@ -743,6 +783,8 @@ jobs:
                   fail("newfon manifest must contain only newfon-rulex-data")
               if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
                   fail("piper-streaming manifest asset ids do not match the expected five voices")
+              if engine == "granit" and set(engine_assets) != spec["expected_ids"]:
+                  fail("granit manifest asset ids do not match the expected three Miron voices")
               actual_names = set()
               for child in root.iterdir():
                   check_regular(child, f"{engine} data dir entry")
@@ -824,6 +866,10 @@ jobs:
                               output_like = output_like or artifact_id.startswith(
                                   "piper-streaming-"
                               )
+                          if engine == "granit" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  "granit-voice-"
+                              )
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -837,6 +883,8 @@ jobs:
                           output_like_engines.append("newfon")
                       elif artifact_id.startswith("piper-streaming-"):
                           output_like_engines.append("piper-streaming")
+                      elif artifact_id.startswith("granit-voice-"):
+                          output_like_engines.append("granit")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -1169,11 +1217,11 @@ jobs:
         run: |
           set -euo pipefail
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 12
+          test "${count}" -eq 14
           rm -rf build/native-artifacts
           mkdir -p build/native-artifacts
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -1238,10 +1286,10 @@ jobs:
               "${stage}/cli/${arch}"
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit \
               --arch "${arch}" \
               --out "build/prepared-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               cp -a "build/prepared-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
               cp -a "build/prepared-native/${arch}/host-requirements/${engine}.host-requirements.json" \
@@ -1290,18 +1338,21 @@ jobs:
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
+          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
           test -s "${piper_streaming_manifest}"
+          test -s "${granit_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
             --data-manifest "piper-streaming=${piper_streaming_manifest}"
+            --data-manifest "granit=${granit_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${stage}/catalog"
@@ -1310,7 +1361,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1353,18 +1404,21 @@ jobs:
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
+          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
           test -s "${piper_streaming_manifest}"
+          test -s "${granit_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
             --data-manifest "piper-streaming=${piper_streaming_manifest}"
+            --data-manifest "granit=${granit_manifest}"
             --require-pinned-revisions
             --url-base http://127.0.0.1:18080/
             --out-dir build/catalog-smoke-signed
@@ -1374,7 +1428,7 @@ jobs:
             --key-id smoke-ephemeral
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1479,9 +1533,9 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 12
+          test "${count}" -eq 14
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -1554,6 +1608,14 @@ jobs:
             --version 1.0.0 \
             --threads 4
 
+      - name: Reproduce granit voice data assets from the pinned release
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_granit_voice_assets.py build-catalog \
+            --lock plugins/upstreams.lock.json \
+            --cache-dir build/pins/cache \
+            --out build/data-assets/granit
+
       - name: Verify staged and reproduced data assets match
         run: |
           set -euo pipefail
@@ -1616,6 +1678,22 @@ jobs:
                       r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
                   ),
                   "need_voice": False,
+              },
+              "granit": {
+                  "recipe": "granit-voice-pack-release-v1",
+                  "manifest": "granit-voice-data-manifest.json",
+                  "required": "granit-voice-miron16ct",
+                  "sidecars": True,
+                  "pattern": re.compile(r"^granit-voice-(?:miron16ct|miron16|miron11)$"),
+                  "output_re": re.compile(
+                      r"^granit-voice-(?:miron16ct|miron16|miron11)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "granit-voice-miron16ct",
+                      "granit-voice-miron16",
+                      "granit-voice-miron11",
+                  },
               },
               "piper-streaming": {
                   "recipe": "split-streaming-bundle-v1",
@@ -1765,6 +1843,11 @@ jobs:
                           f"{label} piper-streaming manifest asset ids do not match "
                           "the expected five voices"
                       )
+                  if engine == "granit" and set(engine_assets) != spec["expected_ids"]:
+                      fail(
+                          f"{label} granit manifest asset ids do not match "
+                          "the expected three Miron voices"
+                      )
                   actual_names = set()
                   for child in root.iterdir():
                       check_regular(child, f"{label} {engine} data dir entry")
@@ -1866,6 +1949,10 @@ jobs:
                               output_like = output_like or artifact_id.startswith(
                                   "piper-streaming-"
                               )
+                          if engine == "granit" and isinstance(artifact_id, str):
+                              output_like = output_like or artifact_id.startswith(
+                                  "granit-voice-"
+                              )
                           if output_like:
                               output_like_engines.append(engine)
                   elif isinstance(artifact_id, str):
@@ -1879,6 +1966,8 @@ jobs:
                           output_like_engines.append("newfon")
                       elif artifact_id.startswith("piper-streaming-"):
                           output_like_engines.append("piper-streaming")
+                      elif artifact_id.startswith("granit-voice-"):
+                          output_like_engines.append("granit")
 
                   if target_engine is None:
                       if output_like_engines:
@@ -1942,10 +2031,10 @@ jobs:
           for arch in amd64 arm64; do
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit \
               --arch "${arch}" \
               --out "build/reconstructed-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               diff -rq --no-dereference \
                 "build/reconstructed-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
@@ -1973,18 +2062,21 @@ jobs:
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
+          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
           test -s "${piper_streaming_manifest}"
+          test -s "${granit_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
             --data-manifest "piper-streaming=${piper_streaming_manifest}"
+            --data-manifest "granit=${granit_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --out-dir "${out_dir}"
@@ -1993,7 +2085,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -2185,9 +2277,9 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 12
+          test "${count}" -eq 14
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -2253,18 +2345,21 @@ jobs:
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
+          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
           test -s "${piper_streaming_manifest}"
+          test -s "${granit_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
             --data-manifest "piper-streaming=${piper_streaming_manifest}"
+            --data-manifest "granit=${granit_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
@@ -2274,7 +2369,7 @@ jobs:
             --force
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -2323,7 +2418,7 @@ jobs:
           unsigned = Path("build/catalog-repro-unsigned")
           index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
           engine_asset_re = re.compile(
-              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
 
           def fail(message: str) -> None:
@@ -2412,6 +2507,7 @@ jobs:
               ("espeak", "espeak-data-manifest.json"),
               ("espeak-ng", "espeak-ng-data-manifest.json"),
               ("newfon", "newfon-rulex-data-manifest.json"),
+              ("granit", "granit-voice-data-manifest.json"),
               ("piper-streaming", "piper-streaming-models-manifest.json"),
           ):
               manifest = stage / "data-assets" / engine / name
@@ -2437,7 +2533,7 @@ jobs:
             --index "${signed}/plugin-index-v2.json" \
             --trust-key build/trust-key.json \
             --json > build/catalog-search.json
-          for engine in rhvoice piper piper-streaming newfon espeak espeak-ng; do
+          for engine in rhvoice piper piper-streaming newfon espeak espeak-ng granit; do
             "${cli}" plugin info "${engine}" \
               --index "${signed}/plugin-index-v2.json" \
               --trust-key build/trust-key.json >/dev/null
@@ -2558,7 +2654,7 @@ jobs:
           MUTABLE = {"plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"}
           V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
           ENGINE_ASSET_RE = re.compile(
-              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
           TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
           EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
@@ -2634,6 +2730,7 @@ jobs:
               ("espeak", "espeak-data-manifest.json", "espeak-classic-data-build-v1"),
               ("espeak-ng", "espeak-ng-data-manifest.json", "espeak-ng-data-build-v1"),
               ("newfon", "newfon-rulex-data-manifest.json", "newfon-rulex-data-build-v1"),
+              ("granit", "granit-voice-data-manifest.json", "granit-voice-pack-release-v1"),
               ("piper-streaming", "piper-streaming-models-manifest.json", "split-streaming-bundle-v1"),
           ):
               manifest = STAGE / "data-assets" / engine / name
@@ -2675,6 +2772,9 @@ jobs:
                   elif engine == "piper-streaming":
                       if not re.fullmatch(r"piper-streaming-[A-Za-z0-9_.-]+", asset_id):
                           fail(f"piper-streaming data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "granit":
+                      if not re.fullmatch(r"granit-voice-(?:miron16ct|miron16|miron11)", asset_id):
+                          fail(f"granit data manifest has invalid asset id {asset_id!r}")
                   if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
                       fail(f"{engine} data manifest has invalid asset version for {asset_id}")
                   if archive != f"{asset_id}-{version}.tar.gz":
@@ -2708,6 +2808,12 @@ jobs:
                   "piper-streaming-ru_RU-irina-medium",
               }:
                   fail("piper-streaming data manifest asset ids do not match the expected five voices")
+              elif engine == "granit" and engine_ids != {
+                  "granit-voice-miron16ct",
+                  "granit-voice-miron16",
+                  "granit-voice-miron11",
+              }:
+                  fail("granit data manifest asset ids do not match the expected three Miron voices")
 
           local_info: dict[str, dict] = {}
           for name, path in files.items():
@@ -2955,18 +3061,21 @@ jobs:
           espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
           newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
           piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
+          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
           test -s "${espeak_ng_manifest}"
           test -s "${newfon_manifest}"
           test -s "${piper_streaming_manifest}"
+          test -s "${granit_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
             --data-manifest "newfon=${newfon_manifest}"
             --data-manifest "piper-streaming=${piper_streaming_manifest}"
+            --data-manifest "granit=${granit_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
             --signing-key "${key_path}"
@@ -2978,7 +3087,7 @@ jobs:
             --publish
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done

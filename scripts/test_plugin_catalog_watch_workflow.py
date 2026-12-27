@@ -781,6 +781,106 @@ def test_partial_report_other_entries_and_error_issue(tmp_root: Path) -> None:
     print("partial: error isolation, tag pattern, pinned-only assets, issue update and fail-closed passed")
 
 
+def test_engine_watch_issue_checklist(tmp_root: Path) -> None:
+    fixture = make_fixture(tmp_root, "engine")
+    workflow = load_workflow()
+    fixture["workflow"] = workflow
+    amd = {
+        "id": "granit-engine-amd64",
+        "arch": "amd64",
+        "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/granit-tts-0.1.0-linux-amd64.tar.gz",
+        "archive": "granit-tts-0.1.0-linux-amd64.tar.gz",
+        "sha256": SHA_A,
+        "size": 100,
+    }
+    engine = base_entry(
+        "granit-engine",
+        kind="engine",
+        repo="Ravino/voicego-engine-granit",
+        ref="v0.1.0",
+        commit=COMMIT_A,
+        source_url="https://github.com/Ravino/voicego-engine-granit/releases/tag/v0.1.0",
+        build_recipe_id="granit-engine-release-v1",
+        expected_artifacts=[amd],
+        engine={
+            "name": "granit",
+            "version": "0.1.0",
+            "c_abi": {"major": 1, "minor": 0},
+            "header_sha256": SHA_B,
+            "supported_arches": ["amd64"],
+            "min_glibc": "2.31",
+        },
+    )
+    latest_url = "https://api.github.com/repos/Ravino/voicego-engine-granit/releases/latest"
+    ref_url = "https://api.github.com/repos/Ravino/voicego-engine-granit/git/ref/tags/v0.1.0"
+    observed = [
+        {
+            "name": amd["archive"],
+            "browser_download_url": amd["url"],
+            "size": amd["size"],
+            "digest": "sha256:" + SHA_A,
+        },
+        {
+            "name": amd["archive"] + ".sha256",
+            "browser_download_url": "https://github.com/x/amd.sha256",
+            "size": 80,
+        },
+        {
+            "name": "granit-tts-0.1.0-linux-amd64.manifest.json",
+            "browser_download_url": "https://github.com/x/amd.manifest.json",
+            "size": 400,
+        },
+    ]
+    report = pu.watch_lock(
+        make_lock(engine),
+        fetcher=FakeFetcher(
+            {latest_url: release_payload("v0.1.0", observed), ref_url: tag_ref_payload(COMMIT_A)}
+        ),
+    )
+    if report["changed"] or report["errors"]:
+        raise AssertionError(f"engine sidecars changed the report: {report!r}")
+    paths = write_watch_report(fixture, report)
+    outputs = parse_outputs(run_parser(fixture, paths["json"]), "engine")
+    if outputs != {"changed": "false", "errors": "false", "pending_pin": "false"}:
+        raise AssertionError(f"unexpected engine outputs: {outputs!r}")
+    bumped = pu.watch_lock(
+        make_lock(engine),
+        fetcher=FakeFetcher(
+            {
+                latest_url: release_payload(
+                    "v0.2.0",
+                    observed
+                    + [
+                        {
+                            "name": "granit-tts-0.2.0-linux-amd64.tar.gz",
+                            "browser_download_url": "https://github.com/x/0.2.0.tar.gz",
+                            "size": 10,
+                        }
+                    ],
+                ),
+                ref_url: tag_ref_payload(COMMIT_B),
+            }
+        ),
+    )
+    if not bumped["changed"]:
+        raise AssertionError("new engine release must be reported")
+    paths = write_watch_report(fixture, bumped)
+    outputs = parse_outputs(run_parser(fixture, paths["json"]), "engine-bump")
+    results = run_report_job(fixture, outputs, validate_ok="success", run_id="501")
+    if results[0][1] != 0:
+        raise AssertionError(f"engine issue creation failed: {results[0][2].stderr}")
+    state = read_gh_state(fixture)
+    if len(state["issues"]) != 1:
+        raise AssertionError("engine bump did not open one issue")
+    body = state["issues"][0]["body"]
+    for needle in ("### granit-engine", "kind: engine", "Engine bump checklist:"):
+        if needle not in body:
+            raise AssertionError(f"engine issue body missing {needle!r}: {body[:2000]!r}")
+    if "granit-tts-0.1.0-linux-amd64.tar.gz.sha256" in body:
+        raise AssertionError("engine sidecar reported as added in issue body")
+    print("engine-watch: sidecars ignored, engine bump checklist rendered")
+
+
 def test_clean_run_skips_report_and_closes_stale_issue(tmp_root: Path) -> None:
     stale = {
         "number": 7,
@@ -972,6 +1072,7 @@ def main() -> int:
         test_workflow_structure(workflow)
         test_watch_parser_fail_closed(tmp_root)
         test_partial_report_other_entries_and_error_issue(tmp_root)
+        test_engine_watch_issue_checklist(tmp_root)
         test_clean_run_skips_report_and_closes_stale_issue(tmp_root)
         test_pending_pin_fails_closed(tmp_root)
     finally:

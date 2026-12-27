@@ -183,6 +183,11 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertEqual(streaming.group(1), "piper-streaming")
         classic = rewrite.ENGINE_ASSET_RE.fullmatch("piper-1.1.0-linux-arm64.tar.gz")
         self.assertIsNotNone(classic)
+        granit = rewrite.ENGINE_ASSET_RE.fullmatch("granit-1.0.0-linux-amd64.tar.gz")
+        self.assertIsNotNone(granit)
+        self.assertIn("granit", rewrite.ENGINES)
+        self.assertIn("granit", verify_stage.ENGINES)
+        self.assertIn("granit", verify_stage.NATIVE_ENGINES)
         self.assertEqual(classic.group(1), "piper")
         self.assertIsNone(rewrite.ENGINE_ASSET_RE.fullmatch("newfon-0.5.0-linux-x86_64.tar.gz"))
         doc = {"url": rewrite.DEFAULT_MODELS_PREFIX + "vits-piper-ru.tar.bz2"}
@@ -390,6 +395,30 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertIn("unsupported --arch: riscv64", result.stderr)
         syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+
+class GranitSmokeFixtureTest(unittest.TestCase):
+    def test_synthetic_pack_fixture_and_smoke_wiring(self) -> None:
+        fixture = REPO_ROOT / "contrib" / "build" / "smoke" / "granit-synthetic-pack"
+        self.assertTrue((fixture / "pack.ini").is_file())
+        vgv = (fixture / "voice.vgv").read_bytes()
+        self.assertGreater(len(vgv), 28)
+        self.assertEqual(vgv[:4], b"VGV1")
+        pack_ini = (fixture / "pack.ini").read_text(encoding="utf-8")
+        self.assertIn("id = miron16ct", pack_ini)
+        self.assertIn("language = ru", pack_ini)
+        self.assertNotIn("miron16", pack_ini.replace("miron16ct", ""))
+        script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text(encoding="utf-8")
+        self.assertNotIn("--granit-pack-dir", script)
+        self.assertIn("for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit", script)
+        self.assertIn('log "granit flow (three catalog voice packs)"', script)
+        self.assertIn('check_asset_installed granit "granit-voice-$pack"', script)
+        self.assertIn("for voice in miron16ct miron16 miron11", script)
+        self.assertIn('granit_data="$e/data/voicego/engines/granit/data"', script)
+        workflow = (REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml").read_text(encoding="utf-8")
+        self.assertNotIn("granit-synthetic-pack:/smoke/granit-pack:ro", workflow)
+        self.assertIn("build_granit_voice_assets.py build-catalog", workflow)
+        self.assertIn('--data-manifest "granit=${granit_manifest}"', workflow)
 
 
 class SmokeScriptEagerEngineTest(unittest.TestCase):

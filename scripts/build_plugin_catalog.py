@@ -10,17 +10,18 @@ by default.  RHVoice, Piper and classic eSpeak manifests are emitted as schema
 eSpeak-ng); Newfon and eSpeak-ng require voicego 2.8.1.
 
 Catalog-hosted data archives (RHVoice language/voice packs, classic
-``espeak-data``, ``espeak-ng-data``, ``newfon-rulex-data`` and the five
-pre-split ``piper-streaming`` voice bundles) are supplied by
-a pinned data build manifest passed with ``--data-manifest ENGINE=PATH``.  The
-manifest JSON contract is::
+``espeak-data``, ``espeak-ng-data``, ``newfon-rulex-data``, the three Granit
+Miron voice packs and the five pre-split ``piper-streaming`` voice bundles)
+are supplied by a pinned data build manifest passed with ``--data-manifest
+ENGINE=PATH``.  The manifest JSON contract is::
 
     {
       "schema_version": 1,
-      "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon" | "piper-streaming",
+      "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon" | "granit" |
+                "piper-streaming",
       "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1" |
                 "espeak-ng-data-build-v1" | "newfon-rulex-data-build-v1" |
-                "split-streaming-bundle-v1",
+                "granit-voice-pack-release-v1" | "split-streaming-bundle-v1",
       "assets": [
         {
           "id": "rhvoice-lang-ru",
@@ -139,6 +140,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_ORDER,
     ESPEAK_DATA_BUILD_RECIPE,
     ESPEAK_NG_DATA_BUILD_RECIPE,
+    GRANIT_VOICE_DATA_BUILD_RECIPE,
     NEWFON_DATA_BUILD_RECIPE,
     PIPER_STREAMING_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
@@ -444,6 +446,7 @@ DATA_MANIFEST_RECIPES = {
     "espeak": ESPEAK_DATA_BUILD_RECIPE,
     "espeak-ng": ESPEAK_NG_DATA_BUILD_RECIPE,
     "newfon": NEWFON_DATA_BUILD_RECIPE,
+    "granit": GRANIT_VOICE_DATA_BUILD_RECIPE,
     "piper-streaming": PIPER_STREAMING_BUILD_RECIPE,
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (

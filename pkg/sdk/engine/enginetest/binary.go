@@ -67,7 +67,9 @@ func CheckBinaryContext(ctx context.Context, opts CheckOptions, r Reporter) erro
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
-	return checkBinary(newCheckRun(ctx, r), opts)
+	run := newCheckRun(ctx, r)
+	run.probeText = strings.TrimSpace(opts.ProbeText)
+	return checkBinary(run, opts)
 }
 
 func checkBinary(run *checkRun, opts CheckOptions) error {

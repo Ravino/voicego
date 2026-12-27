@@ -15,8 +15,9 @@
 //	CheckBinaryContext(ctx, opts, r)
 //	                           test-independent form of CheckBinary with a
 //	                           Reporter, CheckOptions (ExpectedEngine, Timeout,
-//	                           Env, SkipExecution) and a returned error; used by
-//	                           CLI conformance runners outside go test.
+//	                           Env, SkipExecution, ProbeText) and a returned
+//	                           error; used by CLI conformance runners outside go
+//	                           test.
 //
 // Checks performed (ADR-0007 §2.8.2, §2.11; ADR-0014): GetInfo identity,
 // versions, capabilities, default format and default_punctuation canonicality;
@@ -25,7 +26,9 @@
 // consistency;
 // default_voice/default_language membership; Validate; Synthesize PCM chunk
 // contract (known format, mono, rate > 0, frame alignment, constant format per
-// utterance, mark/progress sanity, clean EOF, at least one PCM chunk); Cancel
+// utterance, mark/progress sanity, clean EOF, at least one PCM chunk); the
+// Synthesize probe text is language-aware (ru* catalogs use a built-in Cyrillic
+// phrase, others the English phrase; ProbeText overrides it); Cancel
 // RPC safety for unknown/finished/in-flight IDs only when the engine advertises
 // supports_cancel=true, plus stream-context cancellation, bounded termination
 // and subsequent synthesis for every engine; Shutdown; and panic containment (a

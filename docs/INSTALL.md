@@ -649,7 +649,12 @@ local tests only: it permits an unsigned bundle/catalog after an explicit
 warning and records the install as unsigned in the plugin ledger; never use it
 for release assets or catalogs. Inspect first with `voicego plugin search
 espeak --json` or `voicego plugin info espeak`, and add `--dry-run` to preview
-an install.
+an install. Offline bundles can be signed locally with
+`scripts/plugin_bundle_sign.py` (`keygen` → PKCS#8 Ed25519 key mode `0600` +
+JSON trust file, `sign-manifest` → `plugin.json.sig`) and installed with
+`--trust-key <trust-file>`; the conformance probe picks a Cyrillic phrase
+automatically for `ru*` engine catalogs, so Russian-only native plugins install
+without `--no-check` or `--allow-unsigned` once signed.
 
 `voicego plugin install` verifies the archive signature, schema-2 manifest and
 file hashes/modes, checks host requirements (selecting the oldest compatible

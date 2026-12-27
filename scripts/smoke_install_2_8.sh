@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -435,6 +435,38 @@ start_daemon "$e"
 wait_runtime "$e" newfon 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine newfon -language ru \
   -voice newfon-male-1 -text "привет" -timeout 30s | tee "$e/ssip.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Granit: schema-2 bundle + recommended catalog voice packs ---
+log "granit flow (three catalog voice packs)"
+e="$W/granit"
+write_env_config "$e" granit ru miron16ct
+set_env_vars "$e"
+run_cli plugin info granit --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "granit"' "$e/info.json" || grep -qF '"name": "granit"' "$e/info.json" || fail "granit info output unexpected"
+install_from_catalog "$e" granit --yes --no-reload
+[ -f "$e/config/voicego/engines/granit.toml" ] || fail "granit engine config missing"
+check_config "$e/config/voicego/engines/granit.toml" \
+  '^[[:space:]]*default_preset[[:space:]]*=[[:space:]]*"neutral"' \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+granit_data="$e/data/voicego/engines/granit/data"
+grep -qF "data_path = \"$granit_data\"" "$e/config/voicego/engines/granit.toml" || \
+  fail "granit data_path was not seeded to $granit_data"
+for pack in miron16ct miron16 miron11; do
+  check_asset_installed granit "granit-voice-$pack" "$e"
+  [ -f "$granit_data/$pack/pack.ini" ] || fail "granit asset $pack pack.ini missing at $granit_data/$pack"
+  [ -f "$granit_data/$pack/voice.vgv" ] || fail "granit asset $pack voice.vgv missing at $granit_data/$pack"
+done
+[ -f "$e/config/voicego/engines.d/granit.toml" ] || fail "granit drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/granit/1.0.0" --engine granit --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+start_daemon "$e"
+wait_runtime "$e" granit 0 0
+for voice in miron16ct miron16 miron11; do
+  "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine granit -language ru \
+    -voice "$voice" -text "привет" -timeout 30s | tee "$e/ssip-$voice.txt"
+done
 wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e

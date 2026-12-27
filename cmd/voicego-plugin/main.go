@@ -88,7 +88,9 @@ func checkUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: voicego-plugin check <binary> [--config PATH] [--json]
 
 Run the v1.3 black-box conformance checks against a built
-voicego-engine-<name> plugin binary.
+voicego-engine-<name> plugin binary. Synthesize probe phrases are selected
+from the catalog language: ru* languages use Cyrillic phrases, others keep
+the English phrase.
 `)
 }
 

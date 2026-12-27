@@ -1,0 +1,50 @@
+# voicego-engine-granit — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# voicegod passes this file path through VOICEGO_PLUGIN_CONFIG and never parses
+# it. Every key is optional; an absent file yields the built-in defaults below.
+# Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice packs are never bundled in the plugin binary; the public catalog installs
+# the three Miron packs as recommended data assets under this root. The
+# expected layout under the voices root is:
+#
+#   <root>/miron16ct/pack.ini + voice.vgv
+#   <root>/miron16/pack.ini   + voice.vgv
+#   <root>/miron11/pack.ini   + voice.vgv
+#
+# The default voices root is <data_path>, which resolves to
+# $XDG_DATA_HOME/voicego/engines/granit/data (or
+# ~/.local/share/voicego/engines/granit/data). An explicit voices_dir wins over
+# GRANIT_VOICES_DIR / VOICEGO_VOICES_DIR and data_path.
+
+# Per-user engine data root: <data_path>/<pack>/ for voice packs and optional
+# <data_path>/dicts/ dictionary overrides. Leave empty for the XDG default.
+# data_path = "/home/you/.local/share/voicego/engines/granit/data"
+
+# Optional voices root override; empty uses GRANIT_VOICES_DIR, then
+# VOICEGO_VOICES_DIR, then data_path.
+# voices_dir = "/home/you/.local/share/voicego/engines/granit/data"
+
+# Optional dictionary overlay directory (TSV files). Empty probes
+# GRANIT_DICT_DIR, the dicts/ directory bundled beside the plugin binary,
+# <data_path>/dicts, $XDG_DATA_HOME/voicego/dicts and
+# ~/.local/share/voicego/dicts. An explicit path must exist and be a directory.
+# dict_dir = "/home/you/.local/share/voicego/dicts"
+
+# Voice pack id used when a SPEAK request carries no voice. Empty selects
+# miron16ct when installed, then miron16, then miron11, then the first pack. A
+# configured value that is not installed fails plugin initialisation with the
+# list of available packs.
+# default_voice = "miron16ct"
+
+# Timbre preset applied when a voice has no entry in [voice_presets].
+# One of: neutral, warm, bright, deep, soft, open, young, older, breath,
+# whisper, female.
+default_preset = "neutral"
+
+# Optional per-voice timbre presets (keys are pack ids; unknown keys fail
+# initialisation). SSIP PITCH controls pitch per utterance; SSIP has no timbre
+# field, so timbre presets are engine configuration here.
+# [voice_presets]
+# miron16ct = "open"
+# miron11 = "warm"

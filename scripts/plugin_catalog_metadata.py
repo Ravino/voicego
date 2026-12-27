@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -90,6 +90,20 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "catalog_tags": ["espeak-ng"],
         "group": "main",
     },
+    "granit": {
+        "display_name": "Granit",
+        "description": (
+            "Clean-room Russian speech engine from the external "
+            "Ravino/voicego-engine-granit repository, linked as a pinned "
+            "staticlib; the three Russian Miron VGV1 voice packs are "
+            "delivered as recommended catalog data assets pinned from the "
+            "voicepacks-v1 release."
+        ),
+        "tags": ["granit", "ru"],
+        "catalog_tags": ["granit", "ru"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-granit",
+    },
 }
 
 # The 2.8.1 catalog refresh introduces the data asset kind and the
@@ -102,8 +116,9 @@ CATALOG_REFRESH_MIN_VOICEGO = "2.8.1"
 ENGINE_MIN_VOICEGO = {
     "newfon": CATALOG_REFRESH_MIN_VOICEGO,
     "espeak-ng": CATALOG_REFRESH_MIN_VOICEGO,
+    "granit": CATALOG_REFRESH_MIN_VOICEGO,
 }
-ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3}
+ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0}
 ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -533,7 +548,34 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_revision": PIPER_STREAMING_SOURCE_REVISION,
         "build_recipe": PIPER_STREAMING_NATIVE_BUILD_RECIPE,
     },
+    "granit": {
+        "license": "AGPL-3.0-or-later AND (MIT OR Apache-2.0)",
+        "license_url": "https://github.com/Ravino/voicego-engine-granit/blob/v0.1.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-granit/releases/tag/v0.1.0",
+        "source_revision": "8a58f03158e6bef11410dc337468bc3546e8bc45",
+        "build_recipe": "granit-engine-release-v1",
+    },
 }
+GRANIT_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-granit/releases/tag/voicepacks-v1"
+)
+GRANIT_VOICE_SOURCE_REVISION = "voicepacks-v1"
+GRANIT_VOICE_DATA_BUILD_RECIPE = "granit-voice-pack-release-v1"
+GRANIT_VOICE_ASSET_VERSION = "1.0.0"
+GRANIT_VOICE_LOCK_ENTRY = "granit-voice-packs"
+# (pack id, display name, native sample rate) in catalog/default order.
+GRANIT_VOICE_PACKS: list[tuple[str, str, int]] = [
+    ("miron16ct", "Miron (CT 16 kHz)", 16000),
+    ("miron16", "Miron (16 kHz)", 16000),
+    ("miron11", "Miron (11 kHz)", 11025),
+]
+GRANIT_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Granit voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": GRANIT_VOICE_SOURCE_URL,
+}
+GRANIT_VOICE_REQUIREMENT_ID = "granit_voices"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -1046,6 +1088,53 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             enum=["lazy", "eager"],
         ),
     ],
+    "granit": [
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for voice packs (<data_path>/<pack>/) and optional dictionary overlays (<data_path>/dicts/); empty resolves to $XDG_DATA_HOME/voicego/engines/granit/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices root override; empty uses GRANIT_VOICES_DIR, VOICEGO_VOICES_DIR, then data_path.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Optional dictionary overlay directory; empty probes GRANIT_DICT_DIR, bundled dicts beside the plugin binary, <data_path>/dicts and per-user voicego dicts directories.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Voice pack id used when a request omits the voice; empty selects miron16ct, then miron16, then miron11, then the first installed pack.",
+            "voices",
+            default="miron16ct",
+        ),
+        _field(
+            "default_preset",
+            "string",
+            "Timbre preset applied to voices without a voice_presets entry.",
+            "prosody",
+            default="neutral",
+            enum=[
+                "neutral", "warm", "bright", "deep", "soft", "open",
+                "young", "older", "breath", "whisper", "female",
+            ],
+        ),
+        _field(
+            "voice_presets",
+            "table",
+            "Optional per-voice timbre presets keyed by pack id (miron16ct, miron16, miron11).",
+            "prosody",
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -1057,6 +1146,7 @@ VOICES_META: dict[str, dict[str, Any]] = {
 VOICES_META["espeak"] = {"mode": "dynamic"}
 VOICES_META["espeak-ng"] = {"mode": "dynamic"}
 VOICES_META["piper-streaming"] = {"mode": "dynamic"}
+VOICES_META["granit"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
@@ -1064,6 +1154,9 @@ MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "espeak": 2,
     "espeak-ng": 2,
     "piper-streaming": 2,
+    # Schema 2 carries the granit voice-pack asset contract and the catalog
+    # data descriptors for the three Miron VGV1 packs.
+    "granit": 2,
 }
 
 
@@ -1192,6 +1285,16 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
             ),
             "size_hint": "65 MB or more per voice bundle",
             "hint_url": SOURCE_URL,
+            "optional": False,
+        }},
+    ],
+    "granit": [
+        {"entry": {
+            "id": GRANIT_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
             "optional": False,
         }},
     ],
@@ -1389,10 +1492,41 @@ def _espeak_ng_asset_templates() -> list[dict[str, Any]]:
     ]
 
 
+def _granit_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display, sample_rate in GRANIT_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"granit-voice-{pack}",
+                kind="voice",
+                asset_version=GRANIT_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Granit Russian voice: {display}",
+                description=(
+                    f"Granit VGV1 voice pack {pack} ({display}, "
+                    f"{sample_rate} Hz) installed under the engine data "
+                    "directory as a Miron voice pack."
+                ),
+                license_info=GRANIT_VOICE_LICENSE,
+                tags=["data", "voice", "granit", "ru", pack],
+                install_path=pack,
+                source_url=GRANIT_VOICE_SOURCE_URL,
+                source_revision=GRANIT_VOICE_SOURCE_REVISION,
+                build_recipe=GRANIT_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["granit"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
 RHVOICE_ASSET_TEMPLATES = _rhvoice_asset_templates()
 ESPEAK_ASSET_TEMPLATES = _espeak_asset_templates()
 NEWFON_ASSET_TEMPLATES = _newfon_asset_templates()
 ESPEAK_NG_ASSET_TEMPLATES = _espeak_ng_asset_templates()
+GRANIT_ASSET_TEMPLATES = _granit_voice_asset_templates()
 
 ASSET_KINDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
@@ -1618,6 +1752,27 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "granit": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": GRANIT_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["pack.ini", "voice.vgv"],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
+
 }
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
@@ -1627,6 +1782,7 @@ PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "espeak": ESPEAK_ASSET_TEMPLATES,
     "newfon": NEWFON_ASSET_TEMPLATES,
     "espeak-ng": ESPEAK_NG_ASSET_TEMPLATES,
+    "granit": GRANIT_ASSET_TEMPLATES,
 }
 
 def _copy_json(value: Any) -> Any:
@@ -1849,7 +2005,7 @@ def catalog_plugin(
         "engine": engine,
         "display_name": meta["display_name"],
         "description": meta["description"],
-        "source_repo": SOURCE_URL,
+        "source_repo": meta.get("source_repo", SOURCE_URL),
         "publisher_key": publisher_key,
         "tags": list(meta["catalog_tags"]),
         "versions": {},

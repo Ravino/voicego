@@ -44,6 +44,22 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
     }
 
 
+def _granit_files() -> dict[str, dict[str, object]]:
+    names = {
+        "voicego-engine-granit": ("0755", 1),
+        "granit.example.toml": ("0644", 1),
+        "LICENSE.txt": ("0644", 1),
+        "LICENSE-ENGINE.txt": ("0644", 1),
+        "LICENSE-MIT.txt": ("0644", 1),
+        "LICENSE-APACHE.txt": ("0644", 1),
+        "dicts/ru.tsv": ("0644", 1),
+    }
+    return {
+        name: {"sha256": "0" * 64, "size": size, "mode": mode}
+        for name, (mode, size) in names.items()
+    }
+
+
 def _legacy_espeak_schema1_manifest() -> dict[str, object]:
     """Legacy schema-1 manifest fixture; central espeak metadata is schema 2."""
     files = _files("espeak")
@@ -1079,6 +1095,133 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(plugins["rhvoice"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)
         self.assertEqual(plugins["piper"]["versions"]["1.1.0"]["config_schema"]["fields"][0]["key"], "models_path")
         self.assertFalse(_contains_key(catalog, {"model_assets", "model_requirements"}))
+
+    def test_granit_schema2_voice_asset_catalog_pilot(self) -> None:
+        self.assertEqual(metadata.MANIFEST_SCHEMA_VERSIONS["granit"], 2)
+        templates = metadata.asset_templates("granit")
+        self.assertEqual(
+            [asset["id"] for asset in templates],
+            [
+                "granit-voice-miron16ct",
+                "granit-voice-miron16",
+                "granit-voice-miron11",
+            ],
+        )
+        self.assertEqual([asset["recommended"] for asset in templates], [True, True, True])
+        self.assertEqual(
+            [asset["install_path"] for asset in templates],
+            ["miron16ct", "miron16", "miron11"],
+        )
+        self.assertEqual([asset["license_class"] for asset in templates], ["unknown"] * 3)
+        manifest = metadata.manifest_metadata(
+            "granit", "1.0.0", "testrev", _granit_files()
+        )
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.1")
+        self.assertNotIn("config_schema", manifest)
+        self.assertIn("assets", manifest)
+        fields = {f["key"]: f for f in manifest["runtime_config"]["fields"]}
+        self.assertEqual(
+            list(fields),
+            [
+                "data_path",
+                "voices_dir",
+                "dict_dir",
+                "default_voice",
+                "default_preset",
+                "voice_presets",
+            ],
+        )
+        by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(list(by_id), ["granit_voices"])
+        self.assertEqual(by_id["granit_voices"]["kind"], "voice_data")
+        self.assertEqual(by_id["granit_voices"]["config_key"], "data_path")
+        self.assertEqual(by_id["granit_voices"]["provided_by"], ["catalog", "user"])
+        kind = manifest["assets"]["kinds"]["voice"]
+        self.assertEqual(kind["binding"]["requirement"], "granit_voices")
+        self.assertEqual(kind["binding"]["runtime_key"], "data_path")
+        self.assertEqual(kind["binding"]["root"], "engine_data")
+        self.assertEqual(kind["binding"]["path_policy"], "component")
+        self.assertEqual(kind["layout"]["validator"], "generic_tree")
+        self.assertEqual(kind["layout"]["required"], ["pack.ini", "voice.vgv"])
+        self.assertEqual(manifest["voices"], {"mode": "dynamic"})
+        common.validate_manifest(manifest)
+        specs = _data_specs("granit", seed=500)
+        result = _result(
+            "granit",
+            manifest,
+            metadata.ENGINE_META["granit"]["catalog_tags"],
+            data_artifacts=specs,
+        )
+        result["host_requirements"] = {
+            "os": "linux",
+            "arch": "amd64",
+            "libc": {"type": "glibc", "min_version": "2.31"},
+            "glibcxx_max": None,
+            "kernel_min": "5.10",
+            "bundled_libs": [],
+        }
+        catalog = builder.build_catalog_doc(
+            [result],
+            arch="amd64",
+            url_base="https://example.com/plugin-catalog",
+            signer=None,
+            generated_at="2026-12-23T00:00:00Z",
+        )
+        common.validate_catalog(catalog)
+        plugin = catalog["plugins"]["granit"]
+        self.assertEqual(len(plugin["assets"]), 3)
+        self.assertEqual(
+            [asset["id"] for asset in plugin["assets"]],
+            [
+                "granit-voice-miron16ct",
+                "granit-voice-miron16",
+                "granit-voice-miron11",
+            ],
+        )
+        for asset in plugin["assets"]:
+            self.assertEqual(asset["kind"], "voice")
+            self.assertEqual(asset["install_path"], asset["voice"])
+            self.assertEqual(asset["language"], "ru")
+            self.assertEqual(asset["min_voicego"], "2.8.1")
+            self.assertTrue(asset["recommended"])
+            self.assertEqual(asset["license_class"], "unknown")
+            self.assertEqual(asset["build_recipe"], "granit-voice-pack-release-v1")
+            self.assertEqual(
+                asset["artifacts"][0]["url"],
+                "https://example.com/plugin-catalog/"
+                + metadata.data_archive_name(asset["id"], asset["asset_version"]),
+            )
+        self.assertEqual(
+            plugin["source_repo"],
+            "https://github.com/Ravino/voicego-engine-granit",
+        )
+        version = plugin["versions"]["1.0.0"]
+        self.assertEqual(version["min_voicego"], "2.8.1")
+        self.assertEqual(len(version["assets"]), 1)
+        self.assertEqual(version["assets"][0]["variant"], "bundled")
+        self.assertEqual(
+            version["source_revision"], "8a58f03158e6bef11410dc337468bc3546e8bc45"
+        )
+        keys = [field["key"] for field in version["config_schema"]["fields"]]
+        self.assertEqual(
+            keys,
+            [
+                "data_path",
+                "voices_dir",
+                "dict_dir",
+                "default_voice",
+                "default_preset",
+                "voice_presets",
+            ],
+        )
+        common.validate_plugin_assets_against_manifest(
+            plugin["assets"], manifest, "granit", host_version="2.8.1"
+        )
+        with self.assertRaises(common.CatalogError):
+            common.validate_plugin_assets_against_manifest(
+                plugin["assets"], manifest, "granit", host_version="2.8.0"
+            )
 
     def test_catalog_min_voicego_gating_for_281_features(self) -> None:
         expected = {

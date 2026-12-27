@@ -796,7 +796,16 @@ Release builds embed the project Ed25519 public key (key id
 without an embedded project key fail on the default catalog with exit 2; pass
 `--trust-key FILE` (a JSON public-key file),
 set a trust-key environment variable, use a custom `--index` with explicit
-trust, or opt in to `--allow-unsigned` for local tests only.
+trust, or opt in to `--allow-unsigned` for local tests only. Local/offline
+bundles can be signed with `scripts/plugin_bundle_sign.py` (Ed25519 private key
+`~/.config/voicego/trust/local-signing.key`, mode 0600, and JSON trust file
+`local-trust.pub`); install them with `voicego plugin install --file
+<bundle.tar.gz> --trust-key ~/.config/voicego/trust/local-trust.pub`. The
+conformance probe selects a Cyrillic phrase automatically for `ru*` catalogs,
+so Russian-only native plugins need neither `--no-check` nor `--allow-unsigned`
+when signed. The Granit external-engine bundle (`make granit-bundle`) builds
+for `amd64` and `arm64` (`make granit-bundle` / `make granit-bundle-arm64`),
+and signs every bundle with the local key flow.
 
 `plugin install ENGINE` installs the host-compatible bundle plus its
 recommended compatible assets: an interactive terminal previews the asset plan
@@ -845,6 +854,9 @@ VITS model (or you can supply your own under `models_path`, default
 `librulexdb-newfon.so.2`, with the optional `newfon-rulex-data` asset
 (`data_path` seed, default `use_rulex = false`; the earlier v2.8.0 catalog
 shipped newfon 0.4.0 as an asset-less schema-1 bundle with data bundled).
+Granit installs its three recommended Miron VGV1 voice-pack catalog assets
+(`miron16ct`, `miron16`, `miron11`) into
+`$XDG_DATA_HOME/voicego/engines/granit/data` via the `data_path` seed.
 `plugin search`/`list`/`info` share
 one installed state and report discovered but unmanaged binaries distinctly.
 

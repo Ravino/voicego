@@ -19,8 +19,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
-ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng")
-NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng")
+ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -320,6 +320,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "rhvoice": ("rhvoice-data-build-v1", "rhvoice-data-manifest.json"),
         "espeak": ("espeak-classic-data-build-v1", "espeak-data-manifest.json"),
         "espeak-ng": ("espeak-ng-data-build-v1", "espeak-ng-data-manifest.json"),
+        "granit": ("granit-voice-pack-release-v1", "granit-voice-data-manifest.json"),
         "piper-streaming": (
             "split-streaming-bundle-v1",
             "piper-streaming-models-manifest.json",
@@ -377,7 +378,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
-            if engine == "piper-streaming":
+            if engine in ("piper-streaming", "granit"):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar
                 check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
@@ -396,6 +397,12 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             )
         if engine == "newfon" and seen_ids != {"newfon-rulex-data"}:
             fail("newfon data manifest must contain only newfon-rulex-data")
+        if engine == "granit" and seen_ids != {
+            "granit-voice-miron16ct",
+            "granit-voice-miron16",
+            "granit-voice-miron11",
+        }:
+            fail("granit data manifest must contain exactly the three Miron voice packs")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -591,6 +598,13 @@ def verify_catalog(
         version_doc = versions[expected_versions[engine]]
         if not isinstance(version_doc, dict):
             fail(f"catalog {engine} version entry must be an object")
+        if engine == "granit":
+            if version_doc.get("min_voicego") != "2.8.1":
+                fail("catalog granit min_voicego must be 2.8.1")
+            if not isinstance(plugin.get("assets"), list) or len(plugin["assets"]) != 3:
+                fail("catalog granit must expose the three Miron voice-pack assets")
+            if not isinstance(version_doc.get("config_schema"), dict):
+                fail("catalog granit version must carry config_schema")
         assets = version_doc.get("assets")
         if not isinstance(assets, list) or len(assets) != len(arches):
             fail(
@@ -696,13 +710,20 @@ def verify_catalog(
                 "espeak-data",
                 "espeak-ng-data",
                 "piper-streaming-ru_RU-irina-medium",
+                "granit-voice-miron16ct",
+                "granit-voice-miron16",
+                "granit-voice-miron11",
             }
             if item.get("recommended") is not expected_recommended:
                 fail(
                     f"catalog {engine} asset {asset_id} recommended must be "
                     f"{expected_recommended}"
                 )
-            expected_min_voicego = "2.8.1" if engine in ("newfon", "espeak-ng") else "2.8.0"
+            expected_min_voicego = (
+                "2.8.1"
+                if engine in ("newfon", "espeak-ng", "granit")
+                else "2.8.0"
+            )
             if item.get("min_voicego") != expected_min_voicego:
                 fail(
                     f"catalog {engine} asset {asset_id} min_voicego must be "

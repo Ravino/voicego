@@ -96,15 +96,30 @@ ENTRY_OPTIONAL_KEYS = {
     "needs_pin",
     "track_latest",
     "tag_pattern",
+    "release_tag_pattern",
     "asset_watch",
     "artifact_source",
     "inputs",
+    "engine",
 }
 ARTIFACT_REQUIRED_KEYS = {"id"}
 ARTIFACT_OPTIONAL_KEYS = {"url", "archive", "sha256", "size", "needs_pin"}
+ARTIFACT_ENGINE_REQUIRED_KEYS = {"id", "arch", "url", "archive", "sha256", "size"}
+ENGINE_OBJECT_KEYS = {
+    "name",
+    "version",
+    "c_abi",
+    "header_sha256",
+    "supported_arches",
+    "min_glibc",
+}
+ENGINE_C_ABI_KEYS = {"major", "minor"}
 INPUT_REQUIRED_KEYS = {"id", "repo", "commit", "target", "url", "sha256", "size"}
 INPUT_OPTIONAL_KEYS = {"needs_pin"}
-KINDS = ("source", "data", "models")
+KINDS = ("source", "data", "models", "engine")
+ENGINE_ARCHES = ("amd64", "arm64")
+ENGINE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+ENGINE_GLIBC_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 ARTIFACT_SOURCES = ("upstream", "built")
 WATCHED = ("releases", "tags", "debian")
 ASSET_WATCH = ("all", "pinned-only")
@@ -178,19 +193,41 @@ def _artifact_name(artifact: dict[str, Any]) -> Optional[str]:
 
 
 def _validate_artifact(
-    raw: Any, where: str, *, built: bool, errors: list[str]
+    raw: Any,
+    where: str,
+    *,
+    built: bool,
+    errors: list[str],
+    engine: bool = False,
 ) -> Optional[str]:
     """Validate one expected artifact; return its file name when valid."""
     if not isinstance(raw, dict):
         errors.append(f"{where}: must be an object")
         return None
     keys = set(raw)
-    required = ARTIFACT_REQUIRED_KEYS
-    optional = ARTIFACT_OPTIONAL_KEYS
-    for missing in sorted(required - keys):
-        errors.append(f"{where}: missing required field '{missing}'")
-    for unknown in sorted(keys - required - optional):
-        errors.append(f"{where}: unknown field '{unknown}'")
+    if engine:
+        required = ARTIFACT_ENGINE_REQUIRED_KEYS
+        optional = set()
+        for missing in sorted(required - keys):
+            errors.append(f"{where}: missing required field '{missing}'")
+        for unknown in sorted(keys - required - optional):
+            errors.append(f"{where}: unknown field '{unknown}'")
+        arch = raw.get("arch")
+        if arch not in ENGINE_ARCHES:
+            errors.append(
+                f"{where}.arch: must be one of {', '.join(ENGINE_ARCHES)}"
+            )
+        if raw.get("needs_pin") is not None:
+            errors.append(f"{where}.needs_pin: not supported for engine artifacts")
+    else:
+        required = ARTIFACT_REQUIRED_KEYS
+        optional = ARTIFACT_OPTIONAL_KEYS
+        for missing in sorted(required - keys):
+            errors.append(f"{where}: missing required field '{missing}'")
+        for unknown in sorted(keys - required - optional):
+            errors.append(f"{where}: unknown field '{unknown}'")
+        if "arch" in keys:
+            errors.append(f"{where}.arch: only supported for kind='engine' artifacts")
 
     artifact_id = raw.get("id")
     if not isinstance(artifact_id, str) or not ARTIFACT_ID_RE.match(artifact_id):
@@ -339,6 +376,60 @@ def _validate_input(
     return target if target_ok else None
 
 
+def _validate_engine_object(raw: Any, where: str, errors: list[str]) -> None:
+    if not isinstance(raw, dict):
+        errors.append(f"{where}: must be an object")
+        return
+    keys = set(raw)
+    for missing in sorted(ENGINE_OBJECT_KEYS - keys):
+        errors.append(f"{where}: missing required field '{missing}'")
+    for unknown in sorted(keys - ENGINE_OBJECT_KEYS):
+        errors.append(f"{where}: unknown field '{unknown}'")
+    name = raw.get("name")
+    if not isinstance(name, str) or not ID_RE.match(name):
+        errors.append(f"{where}.name: must match {ID_RE.pattern}")
+    version = raw.get("version")
+    if not isinstance(version, str) or not ENGINE_SEMVER_RE.match(version):
+        errors.append(f"{where}.version: must be a semantic version")
+    c_abi = raw.get("c_abi")
+    if not isinstance(c_abi, dict):
+        errors.append(f"{where}.c_abi: must be an object")
+    else:
+        ckeys = set(c_abi)
+        for missing in sorted(ENGINE_C_ABI_KEYS - ckeys):
+            errors.append(f"{where}.c_abi: missing required field '{missing}'")
+        for unknown in sorted(ckeys - ENGINE_C_ABI_KEYS):
+            errors.append(f"{where}.c_abi: unknown field '{unknown}'")
+        major = c_abi.get("major")
+        minor = c_abi.get("minor")
+        if isinstance(major, bool) or not isinstance(major, int) or major < 1:
+            errors.append(f"{where}.c_abi.major: must be a positive integer")
+        if isinstance(minor, bool) or not isinstance(minor, int) or minor < 0:
+            errors.append(f"{where}.c_abi.minor: must be a non-negative integer")
+    header = raw.get("header_sha256")
+    if not isinstance(header, str) or not SHA256_RE.match(header):
+        errors.append(
+            f"{where}.header_sha256: must be 64 lowercase hex characters"
+        )
+    arches = raw.get("supported_arches")
+    if not isinstance(arches, list) or not arches:
+        errors.append(f"{where}.supported_arches: must be a non-empty list")
+    else:
+        for idx, arch in enumerate(arches):
+            if arch not in ENGINE_ARCHES:
+                errors.append(
+                    f"{where}.supported_arches[{idx}]: must be one of "
+                    f"{', '.join(ENGINE_ARCHES)}"
+                )
+        if len(arches) != len(set(arches)):
+            errors.append(f"{where}.supported_arches: duplicate architecture")
+        if arches != sorted(arches):
+            errors.append(f"{where}.supported_arches: must be sorted")
+    min_glibc = raw.get("min_glibc")
+    if not isinstance(min_glibc, str) or not ENGINE_GLIBC_RE.match(min_glibc):
+        errors.append(f"{where}.min_glibc: must look like '2.31'")
+
+
 def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
     where = f"entries[{index}]"
     if not isinstance(raw, dict):
@@ -424,6 +515,32 @@ def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
                 errors.append(
                     f"{where}.tag_pattern: invalid regular expression: {exc}"
                 )
+    release_tag_pattern = raw.get("release_tag_pattern")
+    if release_tag_pattern is not None:
+        if watched != "releases":
+            errors.append(
+                f"{where}.release_tag_pattern: only supported with watched='releases'"
+            )
+        if not track_latest:
+            errors.append(
+                f"{where}.release_tag_pattern: only supported when track_latest is true"
+            )
+        if (
+            not isinstance(release_tag_pattern, str)
+            or not release_tag_pattern
+            or len(release_tag_pattern) > TAG_PATTERN_MAX_LENGTH
+        ):
+            errors.append(
+                f"{where}.release_tag_pattern: must be a non-empty string of at most "
+                f"{TAG_PATTERN_MAX_LENGTH} characters"
+            )
+        else:
+            try:
+                re.compile(release_tag_pattern)
+            except re.error as exc:
+                errors.append(
+                    f"{where}.release_tag_pattern: invalid regular expression: {exc}"
+                )
     asset_watch = raw.get("asset_watch", "all")
     if "asset_watch" in raw and not isinstance(asset_watch, str):
         errors.append(f"{where}.asset_watch: must be a string")
@@ -465,6 +582,40 @@ def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
         if not isinstance(commit, str) or not COMMIT_RE.match(commit):
             errors.append(f"{where}.commit: must be 40 lowercase hex characters")
 
+    if kind == "engine":
+        if "engine" not in raw:
+            errors.append(f"{where}: kind='engine' requires field 'engine'")
+        else:
+            _validate_engine_object(raw.get("engine"), f"{where}.engine", errors)
+        if "inputs" in raw:
+            errors.append(f"{where}.inputs: not supported for kind='engine'")
+        if "needs_pin" in raw:
+            errors.append(f"{where}.needs_pin: not supported for kind='engine'")
+        if watched != "releases":
+            errors.append(f"{where}.watched: kind='engine' requires watched='releases'")
+        if artifact_source != "upstream":
+            errors.append(
+                f"{where}.artifact_source: kind='engine' requires artifact_source='upstream'"
+            )
+        if "commit" not in raw:
+            errors.append(f"{where}: kind='engine' requires field 'commit'")
+        engine_obj = raw.get("engine") if isinstance(raw.get("engine"), dict) else {}
+        version = engine_obj.get("version")
+        if isinstance(ref, str) and isinstance(version, str):
+            if ref not in (version, "v" + version):
+                errors.append(
+                    f"{where}.ref: must equal engine.version (optionally prefixed with 'v')"
+                )
+        source_url = raw.get("source_url")
+        repo = raw.get("repo")
+        if isinstance(source_url, str) and isinstance(repo, str) and isinstance(ref, str):
+            expected_source = f"https://github.com/{repo}/releases/tag/{ref}"
+            if source_url != expected_source:
+                errors.append(
+                    f"{where}.source_url: must be {expected_source!r}"
+                )
+    elif "engine" in raw:
+        errors.append(f"{where}.engine: only supported for kind='engine'")
     if "inputs" in raw:
         inputs = raw.get("inputs")
         if not isinstance(inputs, list):
@@ -496,12 +647,21 @@ def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
         errors.append(
             f"{where}.expected_artifacts: must not be empty for artifact_source='built'"
         )
+    if kind == "engine" and not artifacts:
+        errors.append(
+            f"{where}.expected_artifacts: must not be empty for kind='engine'"
+        )
     artifact_ids: list[str] = []
     basenames: list[str] = []
+    engine_arches: list[str] = []
     for art_index, artifact in enumerate(artifacts):
         art_where = f"{where}.expected_artifacts[{art_index}]"
         base = _validate_artifact(
-            artifact, art_where, built=artifact_source == "built", errors=errors
+            artifact,
+            art_where,
+            built=artifact_source == "built",
+            errors=errors,
+            engine=kind == "engine",
         )
         if isinstance(artifact, dict):
             art_id = artifact.get("id")
@@ -509,6 +669,38 @@ def _validate_entry(raw: Any, index: int, errors: list[str]) -> None:
                 artifact_ids.append(art_id)
             if base:
                 basenames.append(base)
+            if kind == "engine":
+                arch = artifact.get("arch")
+                if isinstance(arch, str) and arch in ENGINE_ARCHES:
+                    engine_arches.append(arch)
+                url = artifact.get("url")
+                archive = artifact.get("archive")
+                if (
+                    isinstance(url, str)
+                    and isinstance(repo, str)
+                    and isinstance(ref, str)
+                    and isinstance(archive, str)
+                ):
+                    expected_url = (
+                        f"https://github.com/{repo}/releases/download/{ref}/{archive}"
+                    )
+                    if url != expected_url:
+                        errors.append(
+                            f"{art_where}.url: must be {expected_url!r}"
+                        )
+    if kind == "engine":
+        if len(engine_arches) != len(set(engine_arches)):
+            errors.append(
+                f"{where}.expected_artifacts: duplicate architecture"
+            )
+        engine_obj = raw.get("engine") if isinstance(raw.get("engine"), dict) else {}
+        supported = engine_obj.get("supported_arches")
+        if isinstance(supported, list):
+            expected_arches = sorted(a for a in supported if a in ENGINE_ARCHES)
+            if sorted(engine_arches) != expected_arches:
+                errors.append(
+                    f"{where}.expected_artifacts: architectures must match engine.supported_arches"
+                )
     if len(artifact_ids) != len(set(artifact_ids)):
         errors.append(f"{where}.expected_artifacts: duplicate artifact ids")
     if len(basenames) != len(set(basenames)):
@@ -662,10 +854,66 @@ def _normalize_release_assets(raw: Any, url: str) -> list[dict[str, Any]]:
     return assets
 
 
+def _release_payload_for_latest(
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    encoded_repo: str,
+    release_tag_pattern: str,
+) -> tuple[str, dict[str, Any]]:
+    try:
+        pattern = re.compile(release_tag_pattern)
+    except re.error as exc:
+        raise UpstreamError(
+            f"invalid release_tag_pattern {release_tag_pattern!r}: {exc}"
+        ) from None
+    page = 1
+    while True:
+        url = f"{base}/repos/{encoded_repo}/releases?per_page=100&page={page}"
+        payload = _request_json(fetcher, url, headers)
+        if not isinstance(payload, list):
+            raise UpstreamError(
+                f"GitHub API response for {url}: expected a list of releases"
+            )
+        for item in payload:
+            if not isinstance(item, dict):
+                raise UpstreamError(
+                    f"GitHub API response for {url}: release entry is not an object"
+                )
+            if item.get("draft") or item.get("prerelease"):
+                continue
+            tag = item.get("tag_name")
+            if not isinstance(tag, str) or not tag:
+                raise UpstreamError(
+                    f"GitHub API response for {url}: tag_name is missing"
+                )
+            if pattern.search(tag):
+                return tag, item
+        if len(payload) < 100:
+            raise UpstreamNotFoundError(
+                f"no published release matching {release_tag_pattern!r} for {encoded_repo}"
+            )
+        page += 1
+        if page > 50:
+            raise UpstreamError("GitHub releases pagination exceeded safety limit")
+
+
 def _get_release(
-    fetcher: FetchFn, base: str, headers: dict[str, str], repo: str, ref: Optional[str]
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    repo: str,
+    ref: Optional[str],
+    *,
+    release_tag_pattern: Optional[str] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     encoded_repo = urllib.parse.quote(repo, safe="/")
+    if ref is None and release_tag_pattern is not None:
+        tag, payload = _release_payload_for_latest(
+            fetcher, base, headers, encoded_repo, release_tag_pattern
+        )
+        url = f"{base}/repos/{encoded_repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"
+        return tag, _normalize_release_assets(payload.get("assets", []), url)
     if ref is None:
         url = f"{base}/repos/{encoded_repo}/releases/latest"
     else:
@@ -843,6 +1091,24 @@ def _compare_assets(
     return added, removed, sorted(mutated)
 
 
+def _is_engine_sidecar(name: str, expected_archives: set[str]) -> bool:
+    """Return True for engine release sidecars of pinned archives."""
+    if name.endswith(".sha256") and name[:-7] in expected_archives:
+        return True
+    suffix = ".manifest.json"
+    if name.endswith(suffix):
+        stem = name[: -len(suffix)]
+        for archive in expected_archives:
+            candidate = archive
+            for ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tar", ".zip"):
+                if candidate.endswith(ext):
+                    candidate = candidate[: -len(ext)]
+                    break
+            if stem == candidate:
+                return True
+    return False
+
+
 def _normalize_debian_version(version: Any, url: str) -> Optional[str]:
     if not isinstance(version, str):
         return None
@@ -912,6 +1178,7 @@ def _entry_result_base(entry: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "id": entry["id"],
+        "kind": entry.get("kind", "plugin"),
         "status": "ok",
         "locked_ref": locked_ref,
         "locked_commit": locked_commit,
@@ -989,8 +1256,14 @@ def _watch_entry(
     else:
         track_latest = entry.get("track_latest", True)
         release_ref = None if track_latest else str(locked_ref)
+        release_tag_pattern = entry.get("release_tag_pattern") if track_latest else None
         observed_ref, observed_assets = _get_release(
-            fetcher, base, headers, entry["repo"], release_ref
+            fetcher,
+            base,
+            headers,
+            entry["repo"],
+            release_ref,
+            release_tag_pattern=release_tag_pattern,
         )
         added: list[str] = []
         removed: list[str] = []
@@ -1007,6 +1280,13 @@ def _watch_entry(
                     observed_assets,
                     pinned_only=entry.get("asset_watch", "all") == "pinned-only",
                 )
+                if entry.get("kind") == "engine":
+                    expected_names = {_expected_name(art) for art in expected}
+                    added = [
+                        name
+                        for name in added
+                        if not _is_engine_sidecar(name, expected_names)
+                    ]
         ref_changed = observed_ref != locked_ref
         commit_changed = False
         if locked_commit:
@@ -1205,6 +1485,8 @@ def render_summary_md(report: dict[str, Any]) -> str:
         lines.append(f"### {entry['id']}")
         lines.append("")
         lines.append(f"- status: {_md_value(entry.get('status', 'ok'))}")
+        if entry.get("kind") == "engine":
+            lines.append("- kind: engine")
         lines.append(f"- locked_ref: {_md_value(entry['locked_ref'])}")
         lines.append(f"- observed_ref: {_md_value(entry['observed_ref'])}")
         if entry.get("locked_commit") is not None:
@@ -1235,6 +1517,17 @@ def render_summary_md(report: dict[str, Any]) -> str:
         )
         if entry.get("inputs"):
             lines.append(f"- inputs: {len(entry['inputs'])}")
+        if entry.get("kind") == "engine" and entry.get("changed"):
+            lines.extend(
+                [
+                    "",
+                    "Engine bump checklist:",
+                    "- Update plugins/upstreams.lock.json engine ref/commit, artifact sha256/size, and engine metadata after auditing the release.",
+                    "- Run scripts/pin_engine_release.py --write-lock --write-revisions (or update plugins/build-revisions.json) and review the diff.",
+                    "- Run scripts/engine_staticlib_audit.py, resolver tests, and make gate/race.",
+                    "- Dispatch the publish workflow manually; the watch workflow is read-only.",
+                ]
+            )
         lines.append("")
     text = "\n".join(lines).rstrip("\n") + "\n"
     if len(text) > SUMMARY_MAX_LENGTH:

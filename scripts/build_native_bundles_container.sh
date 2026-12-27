@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|espeak-ng|piper|newfon --arch amd64|arm64 \
+#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit --arch amd64|arm64 \
 #     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -257,6 +257,7 @@ trap 'exit 129' HUP
 
 # Workdir layout: everything the container can see lives under /work.
 mkdir -p "$WORKDIR"/{repo,inputs,smoke-data,stage,work,workout,artifacts,smoke,unpacked,home,tmp,gopath/pkg,gocache}
+chmod 0700 "$WORKDIR/tmp"
 mkdir -p "$WORKDIR/gopath/pkg"
 MODCACHE=""
 for candidate in "$REPO_ROOT/.toolchain/gopath/pkg/mod" "${GOPATH:-}/pkg/mod" "${HOME:-/nonexistent}/go/pkg/mod"; do
@@ -264,7 +265,7 @@ for candidate in "$REPO_ROOT/.toolchain/gopath/pkg/mod" "${GOPATH:-}/pkg/mod" "$
 done
 [ -n "$MODCACHE" ] || die "Go module cache not found (expected .toolchain/gopath/pkg/mod or GOPATH/pkg/mod)"
 printf '==> copying repo, inputs, module cache and scratch data into %s\n' "$WORKDIR" >&2
-for item in go.mod go.sum cmd internal pkg plugins scripts packaging contrib; do
+for item in go.mod go.sum LICENSE cmd internal pkg plugins scripts packaging contrib; do
     [ -e "$REPO_ROOT/$item" ] || continue
     cp -a --reflink=auto "$REPO_ROOT/$item" "$WORKDIR/repo/"
 done
@@ -372,6 +373,16 @@ find_newfon_source() {
             printf '%s\n' "$d"; return 0
         fi
     done < <(find /work/inputs -maxdepth 5 -type f -path '*/src/Makefile' | sort)
+    return 1
+}
+find_granit_engine_dir() {
+    local h d
+    while IFS= read -r h; do
+        d="${h%/include/granit_tts.h}"
+        if [ -f "$d/libgranit_tts.a" ] || [ -f "$d/lib/libgranit_tts.a" ]; then
+            printf '%s\n' "$d"; return 0
+        fi
+    done < <(find /work/inputs -maxdepth 4 -type f -path '*/include/granit_tts.h' | sort)
     return 1
 }
 
@@ -507,6 +518,10 @@ elif engine == "newfon":
     found = True
     cfg_text = ""
     note = "newfon initialized with empty config (no Rulex locale/dictionary required)"
+elif engine == "granit":
+    found = True
+    cfg_text = ""
+    note = "granit initialized with empty config (VGV1 voice packs are catalog data assets)"
 else:
     raise SystemExit(f"unknown engine: {engine}")
 
@@ -624,6 +639,37 @@ case "$ENGINE" in
         python3 /work/repo/cmd/voicego-engine-newfon/build.py "${newfon_build[@]}"
         cp /work/workout/newfon.host-requirements.json "$ART/newfon.host-requirements.json"
         cp /work/workout/newfon.elf-report.json "$ART/newfon.elf-report.json"
+        ;;
+    granit)
+        GRANIT_INPUT_DIR="$(find_granit_engine_dir)" || FAIL "normalized Granit engine input (include/granit_tts.h + libgranit_tts.a) not found under /work/inputs"
+        LOG "Granit engine input: $GRANIT_INPUT_DIR"
+        mapfile -t granit_meta < <(python3 - /work/repo/plugins/upstreams.lock.json granit <<'PY_GRANIT_LOCK'
+import json, sys
+lock = json.load(open(sys.argv[1], encoding="utf-8"))
+engine = sys.argv[2]
+matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
+if len(matches) != 1:
+    raise SystemExit(f"lock has {len(matches)} engine entries for {engine}")
+meta = matches[0]["engine"]
+print(meta["header_sha256"])
+print(meta["c_abi"]["major"])
+print(meta["c_abi"]["minor"])
+print(meta["min_glibc"])
+PY_GRANIT_LOCK
+        )
+        [ "${#granit_meta[@]}" -eq 4 ] || FAIL "could not read granit metadata from plugins/upstreams.lock.json"
+        build_args=(
+            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
+            --engine-dir "$GRANIT_INPUT_DIR"
+            --arch "$ARCH" --revision "$REVISION"
+            --header-sha256 "${granit_meta[0]}"
+            --abi-major "${granit_meta[1]}" --abi-minor "${granit_meta[2]}"
+            --max-glibc "${granit_meta[3]}"
+            --sidecar-out "$ART/granit.host-requirements.json"
+            --report "$ART/granit.elf-report.json"
+        )
+        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
+        python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
         ;;
 esac
 

@@ -88,6 +88,52 @@ def make_lock(*entries: dict) -> dict:
     }
 
 
+def make_engine_entry(**overrides: object) -> dict:
+    entry = {
+        "id": "granit-engine",
+        "kind": "engine",
+        "repo": "Ravino/voicego-engine-granit",
+        "ref": "v0.1.0",
+        "commit": COMMIT_A,
+        "watched": "releases",
+        "track_latest": True,
+        "asset_watch": "all",
+        "source_url": "https://github.com/Ravino/voicego-engine-granit/releases/tag/v0.1.0",
+        "license": "MIT OR Apache-2.0",
+        "build_recipe_id": "granit-engine-release-v1",
+        "artifact_source": "upstream",
+        "notes": "test engine entry",
+        "engine": {
+            "name": "granit",
+            "version": "0.1.0",
+            "c_abi": {"major": 1, "minor": 0},
+            "header_sha256": SHA_A,
+            "supported_arches": ["amd64", "arm64"],
+            "min_glibc": "2.31",
+        },
+        "expected_artifacts": [
+            {
+                "id": "granit-engine-amd64",
+                "arch": "amd64",
+                "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/granit-tts-0.1.0-linux-amd64.tar.gz",
+                "archive": "granit-tts-0.1.0-linux-amd64.tar.gz",
+                "sha256": SHA_A,
+                "size": 100,
+            },
+            {
+                "id": "granit-engine-arm64",
+                "arch": "arm64",
+                "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/granit-tts-0.1.0-linux-arm64.tar.gz",
+                "archive": "granit-tts-0.1.0-linux-arm64.tar.gz",
+                "sha256": SHA_B,
+                "size": 200,
+            },
+        ],
+    }
+    entry.update(overrides)
+    return entry
+
+
 def release_payload(tag: str, assets: list[dict] | None = None) -> dict:
     return {"tag_name": tag, "assets": assets or []}
 
@@ -128,6 +174,126 @@ class FakeFetcher:
 
 
 class ValidateTests(unittest.TestCase):
+    def test_engine_entry_validation(self) -> None:
+        valid = pu.validate_lock(make_lock(make_engine_entry()))
+        self.assertEqual(valid, [])
+        mutations = {
+            "missing engine": lambda e: e.pop("engine"),
+            "engine inputs": lambda e: e.__setitem__("inputs", []),
+            "needs pin": lambda e: e.__setitem__("needs_pin", True),
+            "built source": lambda e: e.__setitem__("artifact_source", "built"),
+            "tags watch": lambda e: e.__setitem__("watched", "tags"),
+            "missing commit": lambda e: e.pop("commit"),
+            "ref mismatch": lambda e: e.__setitem__("ref", "v0.2.0"),
+            "source url mismatch": lambda e: e.__setitem__(
+                "source_url", "https://github.com/Ravino/voicego-engine-granit/releases/tag/v0.2.0"
+            ),
+            "bad header sha": lambda e: e["engine"].__setitem__("header_sha256", "abc"),
+            "bad abi major": lambda e: e["engine"]["c_abi"].__setitem__("major", 0),
+            "bad min glibc": lambda e: e["engine"].__setitem__("min_glibc", "new"),
+            "unknown engine field": lambda e: e["engine"].__setitem__("extra", 1),
+            "arch mismatch": lambda e: e["engine"].__setitem__(
+                "supported_arches", ["amd64", "arm64", "riscv64"]
+            ),
+            "missing arm64 artifact": lambda e: e["expected_artifacts"].pop(),
+            "duplicate arch": lambda e: e["expected_artifacts"][1].__setitem__(
+                "arch", "amd64"
+            ),
+            "url mismatch": lambda e: e["expected_artifacts"][0].__setitem__(
+                "url", "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/other.tar.gz"
+            ),
+            "needs pin artifact": lambda e: e["expected_artifacts"][0].__setitem__(
+                "needs_pin", False
+            ),
+            "artifact arch on plugin": lambda e: e["expected_artifacts"][0].pop("arch"),
+            "duplicate artifact id": lambda e: e["expected_artifacts"][1].__setitem__(
+                "id", "granit-engine-amd64"
+            ),
+        }
+        for label, mutate in mutations.items():
+            entry = make_engine_entry()
+            mutate(entry)
+            with self.subTest(label=label):
+                errors = pu.validate_lock(make_lock(entry))
+                self.assertTrue(errors, label)
+
+        plugin = make_entry(
+            expected_artifacts=[artifact("a", "a.tar.gz")],
+        )
+        plugin["expected_artifacts"][0]["arch"] = "amd64"
+        self.assertTrue(pu.validate_lock(make_lock(plugin)))
+
+    def test_engine_sidecars_are_not_reported_as_added(self) -> None:
+        entry = make_engine_entry()
+        amd = entry["expected_artifacts"][0]
+        arm = entry["expected_artifacts"][1]
+        observed = [
+            observed_asset(amd["archive"], amd),
+            observed_asset(arm["archive"], arm),
+            {
+                "name": amd["archive"] + ".sha256",
+                "browser_download_url": "https://github.com/x/amd.sha256",
+                "size": 80,
+            },
+            {
+                "name": "granit-tts-0.1.0-linux-amd64.manifest.json",
+                "browser_download_url": "https://github.com/x/amd.manifest.json",
+                "size": 500,
+            },
+            {
+                "name": "granit-tts-0.1.0-linux-arm64.tar.gz.sha256",
+                "browser_download_url": "https://github.com/x/arm.sha256",
+                "size": 80,
+            },
+            {
+                "name": "granit-tts-0.1.0-linux-arm64.manifest.json",
+                "browser_download_url": "https://github.com/x/arm.manifest.json",
+                "size": 500,
+            },
+            {
+                "name": "granit-tts-0.1.1-linux-amd64.tar.gz",
+                "browser_download_url": "https://github.com/x/new.tar.gz",
+                "size": 10,
+            },
+        ]
+        url = "https://api.github.com/repos/Ravino/voicego-engine-granit/releases/latest"
+        ref_url = (
+            "https://api.github.com/repos/Ravino/voicego-engine-granit/git/ref/tags/v0.1.0"
+        )
+        fetcher = FakeFetcher(
+            {
+                url: release_payload("v0.1.0", observed),
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        result = report["entries"][0]
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["assets_added"], ["granit-tts-0.1.1-linux-amd64.tar.gz"])
+        self.assertEqual(result["assets_removed"], [])
+        summary = pu.render_summary_md(report)
+        self.assertIn("kind: engine", summary)
+        self.assertIn("Engine bump checklist:", summary)
+        clean = [
+            observed_asset(amd["archive"], amd),
+            observed_asset(arm["archive"], arm),
+            observed[2],
+            observed[3],
+            observed[4],
+            observed[5],
+        ]
+        clean_report = pu.watch_lock(
+            make_lock(entry),
+            fetcher=FakeFetcher(
+                {
+                    url: release_payload("v0.1.0", clean),
+                    ref_url: tag_ref_payload(COMMIT_A),
+                }
+            ),
+        )
+        self.assertFalse(clean_report["changed"])
+        self.assertEqual(clean_report["entries"][0]["assets_added"], [])
+
     def test_repo_lock_is_valid_and_canonical(self) -> None:
         lock_path = REPO_ROOT / "plugins" / "upstreams.lock.json"
         text = lock_path.read_text(encoding="utf-8")
@@ -143,6 +309,8 @@ class ValidateTests(unittest.TestCase):
                 "espeak-data",
                 "espeak-native-source",
                 "espeak-ng-data",
+                "granit-engine",
+                "granit-voice-packs",
                 "newfon-rulex-data",
                 "newfon-source",
                 "piper-models",
@@ -170,6 +338,25 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(by_id["piper-models"]["asset_watch"], "pinned-only")
         self.assertEqual(
             by_id["espeak-ng-data"]["tag_pattern"], r"^[0-9]+\.[0-9]+(\.[0-9]+)?$"
+        )
+        self.assertEqual(
+            by_id["granit-engine"]["release_tag_pattern"],
+            r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+        )
+        voicepacks = by_id["granit-voice-packs"]
+        self.assertEqual(voicepacks["kind"], "data")
+        self.assertEqual(voicepacks["repo"], "Ravino/voicego-engine-granit")
+        self.assertEqual(voicepacks["ref"], "voicepacks-v1")
+        self.assertEqual(voicepacks["track_latest"], True)
+        self.assertEqual(voicepacks["asset_watch"], "pinned-only")
+        self.assertEqual(voicepacks["release_tag_pattern"], r"^voicepacks-v[0-9]+$")
+        self.assertEqual(
+            [art["id"] for art in voicepacks["expected_artifacts"]],
+            [
+                "granit-voice-miron11",
+                "granit-voice-miron16",
+                "granit-voice-miron16ct",
+            ],
         )
         self.assertEqual(
             by_id["newfon-rulex-data"]["tag_pattern"],
@@ -854,6 +1041,40 @@ class ValidateTests(unittest.TestCase):
                 "only supported with watched='tags'",
             ),
             (
+                "release_tag_pattern on tags",
+                make_lock(
+                    make_entry(
+                        id="data",
+                        watched="tags",
+                        tag_pattern="^1\\.",
+                        release_tag_pattern="^v1",
+                    )
+                ),
+                "only supported with watched='releases'",
+            ),
+            (
+                "release_tag_pattern with track_latest false",
+                make_lock(
+                    make_entry(
+                        id="data",
+                        watched="releases",
+                        track_latest=False,
+                        release_tag_pattern="^v1",
+                    )
+                ),
+                "only supported when track_latest is true",
+            ),
+            (
+                "invalid release_tag_pattern regex",
+                make_lock(make_entry(release_tag_pattern="[")),
+                "invalid regular expression",
+            ),
+            (
+                "empty release_tag_pattern",
+                make_lock(make_entry(release_tag_pattern="")),
+                "non-empty string",
+            ),
+            (
                 "empty tag_pattern",
                 make_lock(make_entry(id="data", watched="tags", tag_pattern="")),
                 "non-empty string",
@@ -1066,6 +1287,56 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(captured["headers"])
         for name in captured["headers"]:
             self.assertNotIn(name.lower(), ("authorization", "proxy-authorization"))
+
+    def test_release_tag_pattern_selects_matching_latest_release(self) -> None:
+        entry = make_engine_entry(
+            release_tag_pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+$"
+        )
+        amd = entry["expected_artifacts"][0]
+        arm = entry["expected_artifacts"][1]
+        clean = [
+            observed_asset(amd["archive"], amd),
+            observed_asset(arm["archive"], arm),
+        ]
+        url = (
+            "https://api.github.com/repos/Ravino/voicego-engine-granit/"
+            "releases?per_page=100&page=1"
+        )
+        ref_url = (
+            "https://api.github.com/repos/Ravino/voicego-engine-granit/"
+            "git/ref/tags/v0.1.0"
+        )
+        fetcher = FakeFetcher(
+            {
+                url: [
+                    {
+                        "tag_name": "voicepacks-v1",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [
+                            {
+                                "name": "granit-voice-miron16ct-1.0.0.tar.gz",
+                                "browser_download_url": "https://github.com/x/v.tar.gz",
+                                "size": 10,
+                            }
+                        ],
+                    },
+                    {
+                        "tag_name": "v0.1.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": clean,
+                    },
+                ],
+                ref_url: tag_ref_payload(COMMIT_A),
+            }
+        )
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        self.assertFalse(report["changed"])
+        result = report["entries"][0]
+        self.assertEqual(result["observed_ref"], "v0.1.0")
+        self.assertEqual(result["assets_added"], [])
+        self.assertEqual(fetcher.calls[0][0], url)
 
     def test_release_latest_change_detection(self) -> None:
         rhvoice = make_entry(

@@ -82,9 +82,10 @@ func checkClient(run *checkRun, c enginev1.EngineServiceClient, obs *observeStat
 
 	// --- Synthesize: normal utterance ---
 	voice, lang := pickSynthVoice(info, voices, langs)
+	probes := probesForLanguage(run.probeText, lang, info.GetDefaultLanguage(), langs)
 	finishedID := ""
 	req := &enginev1.SynthRequest{
-		Text:        "voicego enginetest hello",
+		Text:        probes.hello,
 		Voice:       voice,
 		Language:    lang,
 		UtteranceId: nextUtteranceID("synth"),
@@ -95,7 +96,7 @@ func checkClient(run *checkRun, c enginev1.EngineServiceClient, obs *observeStat
 	}
 
 	// --- Cancel ---
-	checkCancel(run, c, obs, info.GetCaps().GetSupportsCancel(), voice, lang, finishedID)
+	checkCancel(run, c, obs, info.GetCaps().GetSupportsCancel(), voice, lang, probes, finishedID)
 
 	// --- Shutdown (must be last: no RPC runs after it by contract) ---
 	checkShutdown(run, c)
@@ -594,7 +595,7 @@ func validateAudioChunk(run *checkRun, label string, idx int, ch *enginev1.Audio
 // Cancel RPC assertions run only for engines advertising supports_cancel=true;
 // stream-context cancellation, bounded termination and subsequent synthesis
 // are checked for every engine.
-func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeState, supportsCancel bool, voice, lang, finishedID string) {
+func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeState, supportsCancel bool, voice, lang string, probes conformanceProbes, finishedID string) {
 	run.rep.Helper()
 
 	if supportsCancel {
@@ -614,7 +615,7 @@ func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeStat
 	// In-flight / bounded-cancellation check.
 	longID := nextUtteranceID("cancel")
 	req := &enginev1.SynthRequest{
-		Text:        strings.Repeat("voicego enginetest cancel ", 40),
+		Text:        probes.cancel,
 		Voice:       voice,
 		Language:    lang,
 		UtteranceId: longID,
@@ -645,7 +646,7 @@ func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeStat
 			if supportsCancel {
 				cancelExpectFalse(run, c, longID, "finished utterance id (fast engine)")
 			}
-			checkSynthesizeAfterCancel(run, c, voice, lang)
+			checkSynthesizeAfterCancel(run, c, voice, lang, probes.after)
 			return
 		}
 		run.errorf("Cancel: long Synthesize failed before cancellation: %v", r.err)
@@ -704,15 +705,15 @@ func checkCancel(run *checkRun, c enginev1.EngineServiceClient, obs *observeStat
 		cancelExpectFalse(run, c, longID, "already cancelled utterance id")
 	}
 
-	checkSynthesizeAfterCancel(run, c, voice, lang)
+	checkSynthesizeAfterCancel(run, c, voice, lang, probes.after)
 }
 
 // checkSynthesizeAfterCancel verifies a Cancel (or stream cancellation) never
 // disturbs a subsequent utterance.
-func checkSynthesizeAfterCancel(run *checkRun, c enginev1.EngineServiceClient, voice, lang string) {
+func checkSynthesizeAfterCancel(run *checkRun, c enginev1.EngineServiceClient, voice, lang, text string) {
 	run.rep.Helper()
 	afterReq := &enginev1.SynthRequest{
-		Text:        "voicego enginetest after cancel",
+		Text:        text,
 		Voice:       voice,
 		Language:    lang,
 		UtteranceId: nextUtteranceID("after-cancel"),
@@ -886,13 +887,13 @@ func pickSynthVoice(info *enginev1.EngineInfo, voices []*enginev1.Voice, langs [
 		if dv := info.GetDefaultVoice(); dv != "" {
 			for _, v := range voices {
 				if v != nil && v.GetName() == dv {
-					return v.GetName(), v.GetLanguage()
+					return v.GetName(), voiceLanguage(v.GetLanguage(), info, langs)
 				}
 			}
 		}
 	}
 	if len(voices) > 0 && voices[0] != nil {
-		return voices[0].GetName(), voices[0].GetLanguage()
+		return voices[0].GetName(), voiceLanguage(voices[0].GetLanguage(), info, langs)
 	}
 	if info != nil && info.GetDefaultLanguage() != "" {
 		return "", info.GetDefaultLanguage()
@@ -903,6 +904,75 @@ func pickSynthVoice(info *enginev1.EngineInfo, voices []*enginev1.Voice, langs [
 		}
 	}
 	return "", ""
+}
+
+// voiceLanguage prefers the voice's declared language, falling back to the
+// engine default language and the first catalog language so probe selection
+// still sees the engine's language when a catalog entry omits it.
+func voiceLanguage(voiceLang string, info *enginev1.EngineInfo, langs []*enginev1.Language) string {
+	if voiceLang != "" {
+		return voiceLang
+	}
+	if info != nil && info.GetDefaultLanguage() != "" {
+		return info.GetDefaultLanguage()
+	}
+	for _, l := range langs {
+		if l != nil && l.GetCode() != "" {
+			return l.GetCode()
+		}
+	}
+	return ""
+}
+
+// conformanceProbes are the three Synthesize texts used by the kit.
+type conformanceProbes struct {
+	hello  string
+	cancel string
+	after  string
+}
+
+// probesForLanguage returns the Synthesize probe phrases for an engine: an
+// explicit override wins; otherwise Russian catalog languages get Cyrillic
+// phrases and everything else keeps the historical English phrases. This lets
+// Russian-only native frontends pass install-time conformance instead of
+// requiring --no-check. The English phrases are kept byte-identical for
+// compatibility with existing helpers and fixtures.
+func probesForLanguage(override, lang, defaultLang string, langs []*enginev1.Language) conformanceProbes {
+	if override != "" {
+		return conformanceProbes{
+			hello:  override,
+			cancel: strings.Repeat(override+" ", 40),
+			after:  override,
+		}
+	}
+	candidates := []string{lang, defaultLang}
+	for _, l := range langs {
+		if l != nil {
+			candidates = append(candidates, l.GetCode())
+		}
+	}
+	for _, candidate := range candidates {
+		if primaryLanguage(candidate) == "ru" {
+			return conformanceProbes{
+				hello:  "Проверка синтеза речи",
+				cancel: strings.Repeat("проверка синтеза речи ", 40),
+				after:  "Проверка после отмены",
+			}
+		}
+	}
+	return conformanceProbes{
+		hello:  "voicego enginetest hello",
+		cancel: strings.Repeat("voicego enginetest cancel ", 40),
+		after:  "voicego enginetest after cancel",
+	}
+}
+
+func primaryLanguage(tag string) string {
+	tag = strings.TrimSpace(strings.ToLower(tag))
+	if i := strings.IndexAny(tag, "-_"); i >= 0 {
+		tag = tag[:i]
+	}
+	return tag
 }
 
 func formatName(f enginev1.PCMFormat) string {

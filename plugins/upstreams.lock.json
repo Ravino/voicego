@@ -106,6 +106,92 @@
       "watched": "tags"
     },
     {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "granit-engine-release-v1",
+      "commit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "d4a844a7bf562e3247358348fe12e66bfe307d5a8e151d93022f82496ff5de20",
+        "min_glibc": "2.31",
+        "name": "granit",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "granit-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "granit-engine-amd64",
+          "sha256": "fdf871959024f7905cdb7e15b2aab2012d74a58242b34da8981d512c879ca4a5",
+          "size": 8031425,
+          "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/granit-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "granit-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "granit-engine-arm64",
+          "sha256": "78c9ea6a0824ea17519e7a460357b5e8588270dfdb1903e6e0bbf32d6dde66a0",
+          "size": 8067187,
+          "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/v0.1.0/granit-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "granit-engine",
+      "kind": "engine",
+      "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
+      "notes": "Pinned granit-tts staticlib release consumed by cmd/voicego-engine-granit; artifacts are upstream GitHub release tarballs (header, libgranit_tts.a, runtime dictionaries and docs); bundle builder stages only header/staticlib/dicts/licenses and never links libgranit_tts.so. Voice packs are delivered separately as pinned data assets from the voicepacks-v1 release (lock entry granit-voice-packs).",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-granit",
+      "source_url": "https://github.com/Ravino/voicego-engine-granit/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "granit-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "granit-voice-miron11-1.0.0.tar.gz",
+          "id": "granit-voice-miron11",
+          "sha256": "20569e2abaf81ea07791e20968689b706e08af25a0e12a6becc5d69364fdf224",
+          "size": 3904797,
+          "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/voicepacks-v1/granit-voice-miron11-1.0.0.tar.gz"
+        },
+        {
+          "archive": "granit-voice-miron16-1.0.0.tar.gz",
+          "id": "granit-voice-miron16",
+          "sha256": "d68f37193d712267f80cb2c610fb55332ce7e4d27459b1cd44bd3bd5555db03c",
+          "size": 5491739,
+          "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/voicepacks-v1/granit-voice-miron16-1.0.0.tar.gz"
+        },
+        {
+          "archive": "granit-voice-miron16ct-1.0.0.tar.gz",
+          "id": "granit-voice-miron16ct",
+          "sha256": "590bc97b2886c3c7999cce2b79cdb90136f3f66057c0dc1ac93e74725d6c5a66",
+          "size": 10254028,
+          "url": "https://github.com/Ravino/voicego-engine-granit/releases/download/voicepacks-v1/granit-voice-miron16ct-1.0.0.tar.gz"
+        }
+      ],
+      "id": "granit-voice-packs",
+      "kind": "data",
+      "license": "Unknown (Granit voice pack data v1; see release notes)",
+      "notes": "Pinned Granit Miron VGV1 voice packs (miron16ct, miron16, miron11) published as the voicepacks-v1 data-only release of the external engine repository; consumed as schema-2 catalog data assets installed under the granit engine data_path (<pack>/pack.ini + voice.vgv). Archives are deterministic and contain no vendor identifiers.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-granit",
+      "source_url": "https://github.com/Ravino/voicego-engine-granit/releases/tag/voicepacks-v1",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
       "artifact_source": "built",
       "build_recipe_id": "newfon-rulex-data-build-v1",
       "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",

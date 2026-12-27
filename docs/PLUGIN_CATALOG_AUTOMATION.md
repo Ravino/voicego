@@ -108,8 +108,10 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The 2.8-line lock is fully pinned: 8 entries, 35 inputs, 28 expected
-  outputs, 0 `needs_pin`; validation with `--require-pinned` passes:
+  valid. The current lock is fully pinned: 12 entries (including the external
+  `granit-engine` entry and the `granit-voice-packs` data entry), 37 inputs,
+  38 expected outputs, 0 `needs_pin`;
+  validation with `--require-pinned` passes:
 
   ```sh
   python3 -I scripts/plugin_upstreams.py validate \
@@ -131,7 +133,9 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   voice outputs, recipe `rhvoice-data-build-v1`), classic eSpeak data (recipe
   `espeak-classic-data-build-v1`), `espeak-ng-data` (recipe
   `espeak-ng-data-build-v1`), `newfon-rulex-data` (recipe
-  `newfon-rulex-data-build-v1`), native sources for the Debian 11 bundle
+  `newfon-rulex-data-build-v1`), the three Granit voice-pack release assets
+  pinned from `Ravino/voicego-engine-granit` `voicepacks-v1` (recipe
+  `granit-voice-pack-release-v1`), native sources for the Debian 11 bundle
   builds, and piper model digests. Pinned outputs carry real SHA-256/size
   values computed from reproducible builds; `needs_pin` is not accepted by the
   resolver or catalog builder in the 2.8 pipeline. Pin refresh uses
@@ -150,6 +154,89 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
 The workflows deliberately do not run on `pull_request`, `push` or fork refs.
 They are guarded on `github.repository == 'Ravino/voicego'` and on the
 canonical default branch (publish also permits a tag ref).
+
+## External engine repositories (granit pilot)
+
+External engine releases are pinned and consumed without a local Rust/source
+checkout in the main repository:
+
+- **Lock entry.** `plugins/upstreams.lock.json` supports
+  `kind: "engine"` with strict `engine` metadata (`name`, `version`, `c_abi
+  {major, minor}`, `header_sha256`, sorted `supported_arches`, `min_glibc`)
+  and one pinned artifact per arch (`id`, `arch`, `archive`, `url`, `sha256`,
+  `size`). The pilot entry is `granit-engine`: `Ravino/voicego-engine-granit`
+  `v0.1.0`, commit `8a58f03158e6bef11410dc337468bc3546e8bc45`, artifacts
+  `granit-tts-0.1.0-linux-{amd64,arm64}.tar.gz`; the release also ships
+  `.sha256`/`.manifest.json` sidecars. `source_url` must be the exact release
+  tag URL and artifact URLs must be exact `releases/download/<ref>/<archive>`
+  paths. `plugins/build-revisions.json` pins `granit` plugin version `1.0.0`
+  to the same engine commit; `plugin_build_revisions.py check-lock --engine
+  granit --repo .` enforces the cross-check in `verify-lock`.
+- **Release layout normalization.** Upstream tarballs may include a CLI,
+  shared libraries, docs and tools. `resolve_plugin_inputs.py engine` reads
+  only the header, staticlib (`libgranit_tts.a` at top level or `lib/`),
+  `dicts/*.tsv` and licenses; everything else is ignored after archive safety
+  validation. `engine_staticlib_audit.py` verifies header SHA-256, C ABI
+  major/minor, ELF64 little-endian relocatable members for the requested
+  arch, no `.so`/stray ELF files, and GLIBC versions <= `min_glibc`. The build
+  container links the staticlib into the plugin bundle with
+  `-static-libgcc`; the upstream `.so` is never staged or linked.
+- **Pinning procedure.** On a reviewed bump run:
+  `python3 scripts/pin_engine_release.py --engine granit --ref vX.Y.Z
+  --commit <40-hex> --from-dir <downloaded-release-dir> --write-lock`
+  (offline; omit `--from-dir` to download via GitHub API with
+  `GITHUB_TOKEN`). It verifies sidecar/manifest hashes, extracts header/ABI
+  values, updates the lock artifact hashes/sizes and the matching
+  `plugins/build-revisions.json` pin, and refuses to reuse an already pinned
+  plugin version with a different engine commit. Bump `pluginVersion` in
+  `cmd/voicego-engine-granit/engine.go` when the engine commit changes.
+  The publish workflow never downloads `releases/latest`; it resolves only the
+  pinned lock URL and SHA-256.
+- **Voice data assets.** The three Miron VGV1 voice packs (`miron16ct`,
+  `miron16`, `miron11`) are published as normal release assets of
+  `Ravino/voicego-engine-granit` release `voicepacks-v1`:
+  `granit-voice-<pack>-1.0.0.tar.gz` archives plus `.sha256`,
+  `.manifest.json`, `voicepacks-manifest.json` and `SHA256SUMS`. Lock entry
+  `granit-voice-packs` (`kind: "data"`, `artifact_source: "upstream"`,
+  `repo: "Ravino/voicego-engine-granit"`, `ref: "voicepacks-v1"`,
+  `track_latest: true`, `release_tag_pattern: "^voicepacks-v[0-9]+$"`,
+  `asset_watch: "pinned-only"`) pins each archive URL, SHA-256 and size;
+  recipe `granit-voice-pack-release-v1`. `granit-engine` uses
+  `release_tag_pattern: "^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$"`
+  so voice-pack releases never register as a new engine version.
+- **Metadata.** `plugin_catalog_metadata.py` registers `granit` as schema-2
+  with `min_voicego: 2.8.1`, protocol minor 0, clean-room provenance
+  (`AGPL-3.0-or-later AND (MIT OR Apache-2.0)`, engine release tag/commit,
+  build recipe `granit-engine-release-v1`), runtime requirement
+  `granit_voices` (`kind: "voice_data"`, `config_key: "data_path"`,
+  providers catalog/user), asset kind `voice` bound to that requirement under
+  root `engine_data` (layout `generic_tree` requiring `pack.ini` and
+  `voice.vgv`), and three recommended assets `granit-voice-miron16ct`,
+  `granit-voice-miron16`, `granit-voice-miron11` installed at `<pack>/`.
+  Version-level bundle artifacts are normal signed catalog archives; the
+  public release ships schema-2 `plugin.json` manifests.
+- **Watch.** The same read-only watch workflow checks the `granit-engine`
+  and `granit-voice-packs` releases/tags/commits and pinned asset
+  names/hashes. `release_tag_pattern` selects the newest matching non-draft,
+  non-prerelease release via the paginated releases API, so the
+  `voicepacks-v1` release is ignored for `granit-engine` and tracked by
+  `granit-voice-packs`; `asset_watch: "pinned-only"` filters release sidecars
+  and unpinned assets. The issue renders engine/data bump checklists. Watch
+  never writes the repository or publishes.
+- **Manual publish and rollback.** `workflow_dispatch` remains the only
+  publish trigger; secrets stay in the protected `plugin-catalog`
+  environment. `data-assets` builds the Granit voice archives and
+  `granit-voice-data-manifest.json` with
+  `scripts/build_granit_voice_assets.py build-catalog` from lock-pinned
+  upstream assets in `build/pins/cache`; `verify-reproduce` repeats it and
+  compares deterministic outputs. Smoke installs the signed granit bundle
+  with the real catalog voice assets (no synthetic pack mount) and speaks all
+  three voices. Published Granit voice archives and `.sha256` sidecars join
+  `SHA256SUMS` on `plugin-catalog`; immutable upstream `voicepacks-v1`
+  archives remain untouched. Rollback follows the existing pointer procedure:
+  re-run from the last good commit or restore the prior
+  `plugin-index-v2.json(.sig)`/`SHA256SUMS` pointers; immutable versioned
+  archives and installed voice packs are untouched.
 
 ## Upstream watch workflow
 
@@ -290,22 +377,26 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (8 entries, 35
-   inputs, 28 expected outputs, 0 `needs_pin`), and checks that every frozen
+   `scripts/plugin_upstreams.py validate --require-pinned` (12 entries, 37
+   inputs, 38 expected outputs, 0 `needs_pin`) plus the `granit` build-revision
+   lock cross-check, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
    the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundles
    with `.sha256` sidecars) is present and matches the frozen inventory
    byte-for-byte. No secret is available at this stage.
 2. **`build-native` (secret-free, matrix over engines and arches):** resolves
-   each engine's pinned native source tree with
-   `scripts/resolve_plugin_inputs.py native` and builds RHVoice, classic
-   eSpeak, espeak-ng, piper and newfon for `amd64` (on `ubuntu-24.04`) and
-   `arm64` (on `ubuntu-24.04-arm`) inside the digest-pinned Debian 11
-   (glibc 2.31) container (`contrib/build/builder-images.lock`,
-   `--network none`, `--read-only` workdir mount). It builds the native
-   libraries and cgo engine plugins, emits schema-2 bundles (classic espeak
-   1.0.2, RHVoice 1.0.2, piper 1.1.0, espeak-ng 1.0.0, newfon 0.5.0
-   binary-only), runs `scripts/elf_audit.py` to produce
+   each engine's pinned native source tree (`resolve_plugin_inputs.py native`
+   for source/data engines, `resolve_plugin_inputs.py engine --engine granit
+   --arch ...` for the external staticlib release) and builds RHVoice, classic
+   eSpeak, espeak-ng, piper, piper-streaming, newfon and granit for `amd64`
+   (on `ubuntu-24.04`) and `arm64` (on `ubuntu-24.04-arm`) — 14 matrix rows —
+   inside the digest-pinned Debian 11 (glibc 2.31) container
+   (`contrib/build/builder-images.lock`, `--network none`, `--read-only`
+   workdir mount). It builds the native libraries and cgo engine plugins,
+   emits schema-2 bundles (classic espeak 1.0.2, RHVoice 1.0.2, piper 1.1.0,
+   espeak-ng 1.0.0, newfon 0.5.0 binary-only) and the schema-2 `granit`
+   1.0.0 pilot bundle (pinned `libgranit_tts.a`, static `-static-libgcc`),
+   runs `scripts/elf_audit.py` to produce
    `*.host-requirements.json` and ELF audit reports, and performs a
    reproducibility double build that must be byte-identical. It resolves the
    engine's pinned build revision with `scripts/plugin_build_revisions.py
@@ -316,12 +407,16 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
    (RHVoice language + 18 voice assets, classic eSpeak data,
-   `espeak-ng-data`, `newfon-rulex-data`), runs the deterministic data
-   recipes (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
-   `espeak-ng-data-build-v1`, `newfon-rulex-data-build-v1`), validates every
-   data manifest and archive digest/size, and assembles the unsigned schema-2
-   catalog with `scripts/build_plugin_catalog.py --engines
-   rhvoice,piper,newfon,espeak,espeak-ng` and four `--data-manifest` inputs,
+   `espeak-ng-data`, `newfon-rulex-data`, and the three `granit-voice-packs`
+   release archives), runs the deterministic data recipes
+   (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
+   `espeak-ng-data-build-v1`, `newfon-rulex-data-build-v1`,
+   `granit-voice-pack-release-v1`), validates every data manifest
+   (`granit-voice-data-manifest.json` included) and archive digest/size, and
+   assembles the unsigned schema-2 catalog with
+   `scripts/build_plugin_catalog.py --engines
+   rhvoice,piper,newfon,espeak,espeak-ng,piper-streaming,granit` and the
+   per-engine data-manifest inputs (`--data-manifest granit=...`),
    passing per-arch `--bundle ENGINE:ARCH=...`, `--host-requirements` and
    `--espeak-bundle` inputs, `--require-pinned-revisions` (pins resolved from
    `plugins/build-revisions.json` by each engine's bundle version; no
@@ -344,7 +439,8 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    bundles/assets through a loopback asset server, and runs short null-sink
    synthesis checks (including absent-key seeds, default voice/language,
    newfon with and without `newfon-rulex-data`, espeak-ng with
-   `espeak-ng-data`, and a single reload). The matrix is per arch: on `amd64`
+   `espeak-ng-data`, granit with the three recommended catalog voice assets,
+   and a single reload). The matrix is per arch: on `amd64`
    Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Mint 21/22 and Arch; on `arm64`
    Debian 11/12/13 and Ubuntu 20.04/22.04/24.04 (Mint and Arch arm64 rows are
    omitted, Mint smoke remains amd64-only). A negative job on Debian 10
@@ -390,7 +486,11 @@ approval and release upload; independent verification is recorded in
 `docs/reports/2026-12-24-test-published-v2-catalog.md`. The 2.8-line refresh
 keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng`, the
 `newfon` data-asset split and `piper-streaming`; it was published by run
-51640619043 on 2026-12-24 (see "Manual publish procedure").
+51640619043 on 2026-12-24 (see "Manual publish procedure"). The
+2026-12-27 granit pilot adds the external engine lock/resolver/pin/audit flow
+and the 14-row native matrix; see "External engine repositories (granit
+pilot)" above. The public catalog ships granit as a schema-2 entry with three
+recommended Miron voice data assets pinned from the `voicepacks-v1` release.
 
 ### Adding or bumping a plugin version
 
@@ -405,8 +505,8 @@ keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng`, the
    `scripts/plugin_build_revisions.py resolve --engine E --repo DIR` prints
    the pin. A prebuilt classic-espeak archive must carry the same revision in
    `plugin.json.source.revision`. Explicit `--revision` is local/test only.
-4. **Publish.** Dispatch `plugin-catalog-publish.yml`; all five catalog builds
-   run fail-closed with `--require-pinned-revisions`, and existing versioned
+4. **Publish.** Dispatch `plugin-catalog-publish.yml`; all catalog builds run
+   fail-closed with `--require-pinned-revisions`, and existing versioned
    release assets are only accepted when byte-identical.
 
 ### Manual publish procedure
@@ -512,9 +612,13 @@ Default policy for this phase:
 - External model/data assets are referenced by immutable upstream URLs where
   the lock pins them (for example, versioned release assets with recorded
   SHA-256/size); the catalog build does not silently fetch or mirror them.
+  Granit voice packs are the deliberate exception: they are deterministically
+  repacked from lock-pinned `voicepacks-v1` archives and hosted on
+  `plugin-catalog` with verified `.sha256` sidecars.
 - The engine bundles built by this repository and data archives built by the
   workflow from lock-pinned upstream inputs (RHVoice language/voices, classic
-  eSpeak data, `espeak-ng-data` and `newfon-rulex-data`), with their `.sha256`
+  eSpeak data, `espeak-ng-data`, `newfon-rulex-data` and the three Granit
+  voice packs), with their `.sha256`
   sidecars, are hosted on the fixed
   `plugin-catalog` release tag with URL base
   `https://github.com/Ravino/voicego/releases/download/plugin-catalog/`,
@@ -543,8 +647,8 @@ Default policy for this phase:
 As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
-deterministic archives, real fully pinned upstream lock entries (8 entries, 35
-inputs, 28 expected outputs, 0 `needs_pin`),
+deterministic archives, real fully pinned upstream lock entries (now 11
+entries, 37 inputs, 38 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the
@@ -572,7 +676,7 @@ smoke rows and `piper-streaming` 1.0.0 were published by run 51640619043 on
 2026-12-24 on GitHub-hosted runners (all stages green). The 2.8.1 line also pins
 per-`(engine, plugin_version)` build revisions in
 `plugins/build-revisions.json` (ADR-0019 Addendum 2): `build-native` resolves
-the pin with `plugin_build_revisions.py` and all five catalog builds use
+the pin with `plugin_build_revisions.py` and all catalog builds use
 `--require-pinned-revisions` instead of `--revision "${GITHUB_SHA}"`.
 
 Verified locally (2.8.0, amd64):

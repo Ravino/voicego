@@ -98,6 +98,17 @@ NEWFON_FLAGS       ?=
 NEWFON_TEST_FLAGS  ?= --race
 NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
 
+# Optional native granit (external engine release) plugin targets (NOT part of
+# `make build`, `make test` or `make gate`; require Linux, cgo, the project Go
+# toolchain and a normalized staticlib input directory produced by
+# scripts/resolve_plugin_inputs.py engine --engine granit). Voice packs remain
+# user-installed local data and are never bundled.
+GRANIT_ENGINE_DIR      ?= $(CURDIR)/build/native-inputs/granit-amd64
+GRANIT_OUT             ?= $(CURDIR)/build/granit-plugin
+GRANIT_TEST_VOICES_DIR ?=
+GRANIT_TEST_DICT_DIR   ?=
+GRANIT_STATICLIB        = $(if $(wildcard $(GRANIT_ENGINE_DIR)/libgranit_tts.a),$(GRANIT_ENGINE_DIR)/libgranit_tts.a,$(GRANIT_ENGINE_DIR)/lib/libgranit_tts.a)
+
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
 # native prerequisites and Linux). cmd/voicego-engine-<name>/ owns the bundle
@@ -262,6 +273,7 @@ endif
         install-core-metadata install \
         verify-ldd clean-test-tmp clean \
         newfon-bundle newfon-test newfon-install-test newfon-ci \
+        granit-engine-input granit-bundle granit-bundle-arm64 granit-test granit-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
@@ -624,6 +636,51 @@ newfon-ci:
 		NEWFON_SRC="$(NEWFON_SRC)" \
 		NEWFON_WORK_DIR="$(NEWFON_WORK_DIR)" \
 		bash "$(CURDIR)/scripts/newfon_ci.sh"
+
+## granit-engine-input: resolve the pinned granit engine release into the
+## normalized staticlib input directory (downloads/caches the release archive;
+## NOT in gate). Use GRANIT_INPUT_ARCH=arm64 for the arm64 input tree.
+GRANIT_INPUT_ARCH ?= amd64
+granit-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine granit --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/granit-$(GRANIT_INPUT_ARCH)"
+
+## granit-bundle: build the native granit plugin binary + signed local plugin
+## bundle under GRANIT_OUT (NOT in gate). GRANIT_ENGINE_DIR must point at a
+## normalized engine input directory; never includes voice packs. Signed with
+## the local Ed25519 key (~/.config/voicego/trust/local-signing.key, key_id
+## voicego-local-2026); install normally with
+## `voicego plugin install --file <bundle> --trust-key ~/.config/voicego/trust/local-trust.pub`
+## (the conformance probe selects a Cyrillic phrase from the ru catalog, no --no-check).
+granit-bundle:
+	@GRANIT_ENGINE_DIR="$(GRANIT_ENGINE_DIR)" GRANIT_OUT="$(GRANIT_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-granit/build_native.sh"
+
+## granit-bundle-arm64: aarch64 cross-build of the same signed bundle under
+## GRANIT_OUT (staging in GRANIT_OUT/arm64; tarball GRANIT_OUT/*-linux-arm64.tar.gz).
+granit-bundle-arm64:
+	@GRANIT_ENGINE_DIR="$(GRANIT_ENGINE_DIR)" GRANIT_OUT="$(GRANIT_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-granit/build_native.sh" --arch arm64
+
+## granit-test: native cgo tests for the granit plugin (NOT in gate). The
+## real-backend tests skip cleanly when test voice packs are absent (override
+## with GRANIT_TEST_VOICES_DIR / GRANIT_TEST_DICT_DIR).
+granit-test:
+	@CGO_CFLAGS="-I$(GRANIT_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(GRANIT_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		GRANIT_TEST_VOICES_DIR="$(GRANIT_TEST_VOICES_DIR)" \
+		GRANIT_TEST_DICT_DIR="$(GRANIT_TEST_DICT_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags granit_real -v ./cmd/voicego-engine-granit
+
+## granit-smoke: isolated test-daemon SSIP smoke (null sink, own socket/pid
+## under project tmp; never touches production voicegod or audio). Builds the
+## native plugin + voicegod test daemon in scripts/granit_smoke.sh.
+granit-smoke:
+	@GRANIT_ENGINE_DIR="$(GRANIT_ENGINE_DIR)" GRANIT_OUT="$(GRANIT_OUT)" \
+		GRANIT_TEST_VOICES_DIR="$(GRANIT_TEST_VOICES_DIR)" \
+		GRANIT_TEST_DICT_DIR="$(GRANIT_TEST_DICT_DIR)" \
+		bash "$(CURDIR)/scripts/granit_smoke.sh"
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned

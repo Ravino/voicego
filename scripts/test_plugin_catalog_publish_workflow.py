@@ -263,6 +263,7 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "espeak").mkdir(parents=True, exist_ok=True)
     (data_stage / "espeak-ng").mkdir(parents=True, exist_ok=True)
     (data_stage / "newfon").mkdir(parents=True, exist_ok=True)
+    (data_stage / "granit").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
@@ -278,6 +279,7 @@ def build_fixture(workspace: Path) -> dict:
             ("newfon", "0.5.0"),
             ("piper", "1.1.0"),
             ("piper-streaming", "1.0.0"),
+            ("granit", "1.0.0"),
         )
     )
     for name in engine_bundles:
@@ -402,6 +404,41 @@ def build_fixture(workspace: Path) -> dict:
                         "size": newfon_info["size"],
                     }
                 ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    granit_entries = []
+    for pack in ("miron16ct", "miron16", "miron11"):
+        asset_id = f"granit-voice-{pack}"
+        archive = f"{asset_id}-1.0.0.tar.gz"
+        info = write_bytes(
+            signed / archive, f"fixture granit voice data {archive}\n".encode("ascii")
+        )
+        write_bytes(
+            signed / (archive + ".sha256"),
+            f"{info['sha256']}  {archive}\n".encode("ascii"),
+        )
+        granit_entries.append(
+            {
+                "id": asset_id,
+                "asset_version": "1.0.0",
+                "archive": archive,
+                "sha256": info["sha256"],
+                "size": info["size"],
+            }
+        )
+    (data_stage / "granit" / "granit-voice-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "granit",
+                "recipe": "granit-voice-pack-release-v1",
+                "assets": granit_entries,
             },
             indent=2,
             sort_keys=True,
@@ -651,9 +688,29 @@ def test_pinned_build_revisions(workflow: dict) -> None:
             raise AssertionError(
                 f"{job_name}/{step_name} catalog build overrides --revision-pins"
             )
+    verify_lock_runs = [
+        run
+        for job_name, _step_name, run in all_runs
+        if job_name == "verify-lock"
+    ]
+    if not any(
+        "plugin_build_revisions.py check-lock" in run and "--engine granit" in run
+        for run in verify_lock_runs
+    ):
+        raise AssertionError("verify-lock does not cross-check the granit engine pin")
+    rows = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
+    if len(rows) != 14:
+        raise AssertionError(f"expected 14 native matrix rows, found {len(rows)}")
+    granit_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == "granit"}
+    if granit_rows != {("granit", "amd64"), ("granit", "arm64")}:
+        raise AssertionError(f"granit matrix rows mismatch: {granit_rows!r}")
+    prepare_run = find_step(workflow, "build-native", "Prepare pinned native inputs")["run"]
+    if "resolve_plugin_inputs.py engine" not in prepare_run or "--engine granit" not in prepare_run:
+        raise AssertionError("build-native does not resolve the granit engine input")
     print(
-        "pinned revisions: native builder resolves per-engine pin; all 5 catalog "
-        "builds require pinned revisions and never stamp GITHUB_SHA"
+        "pinned revisions: native builder resolves per-engine pin; all 7 catalog "
+        "builds require pinned revisions, never stamp GITHUB_SHA, and cross-check "
+        "the granit engine lock pin"
     )
 
 
@@ -1162,6 +1219,7 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         "piper",
         "piper-streaming",
         "newfon",
+        "granit",
     )
     arches = ("amd64", "arm64")
     native_names = [
@@ -1639,6 +1697,17 @@ DATA_ASSET_MANIFEST_FIXTURES = (
         "newfon-rulex-data-build-v1",
         (("newfon-rulex-data", "0.5.0"),),
         False,
+    ),
+    (
+        "granit",
+        "granit-voice-data-manifest.json",
+        "granit-voice-pack-release-v1",
+        (
+            ("granit-voice-miron16ct", "1.0.0"),
+            ("granit-voice-miron16", "1.0.0"),
+            ("granit-voice-miron11", "1.0.0"),
+        ),
+        True,
     ),
     (
         "piper-streaming",
