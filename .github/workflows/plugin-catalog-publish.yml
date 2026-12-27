@@ -1500,21 +1500,128 @@ jobs:
             shred -u "${key}" 2>/dev/null || rm -f "${key}"
           fi
 
+      - name: Build slim smoke staging tree
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          slimroot="build/smoke-pack"
+          slim="${slimroot}/plugin-catalog-build"
+          rm -rf "${slimroot}"
+          mkdir -p "${slim}/catalog" "${slim}/smoke-assets/piper"
+          if [ -d "${stage}/smoke-catalog" ]; then
+            cp -al "${stage}/smoke-catalog" "${slim}/smoke-catalog"
+          fi
+          if [ -d "${stage}/cli" ]; then
+            cp -al "${stage}/cli" "${slim}/cli"
+          fi
+          piper_model="${stage}/smoke-assets/piper/vits-piper-ru_RU-irina-medium.tar.bz2"
+          if [ -f "${piper_model}" ]; then
+            cp -al "${piper_model}" "${slim}/smoke-assets/piper/"
+          fi
+          if [ -d "${stage}/data-assets" ]; then
+            python3 -B - "${stage}" "${slim}" <<'PY'
+          import json
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          stage = Path(sys.argv[1])
+          slim = Path(sys.argv[2])
+          needed = {
+              "rhvoice": (
+                  "rhvoice-data-manifest.json",
+                  ("rhvoice-lang-ru", "rhvoice-voice-irina"),
+              ),
+              "espeak": ("espeak-data-manifest.json", ("espeak-data",)),
+              "espeak-ng": ("espeak-ng-data-manifest.json", ("espeak-ng-data",)),
+              "newfon": ("newfon-rulex-data-manifest.json", ("newfon-rulex-data",)),
+              "granit": (
+                  "granit-voice-data-manifest.json",
+                  ("granit-voice-miron16ct", "granit-voice-miron16", "granit-voice-miron11"),
+              ),
+              "piper-streaming": (
+                  "piper-streaming-models-manifest.json",
+                  ("piper-streaming-ru_RU-irina-medium",),
+              ),
+          }
+
+          def link_or_copy(src: Path, dest: Path) -> None:
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              try:
+                  os.link(src, dest)
+              except OSError:
+                  shutil.copyfile(src, dest)
+              os.chmod(dest, 0o644)
+
+          for engine, (manifest_name, asset_ids) in needed.items():
+              manifest_path = stage / "data-assets" / engine / manifest_name
+              doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+              by_id = {asset.get("id"): asset for asset in doc.get("assets", [])}
+              for asset_id in asset_ids:
+                  asset = by_id.get(asset_id)
+                  if not isinstance(asset, dict):
+                      raise SystemExit(f"smoke staging: missing {asset_id} in {manifest_name}")
+                  archive = asset.get("archive")
+                  if not isinstance(archive, str) or not archive:
+                      raise SystemExit(f"smoke staging: {asset_id} has no archive")
+                  src = stage / "data-assets" / engine / archive
+                  if not src.is_file():
+                      src = stage / "catalog" / archive
+                  if not src.is_file():
+                      raise SystemExit(f"smoke staging: missing data archive {archive}")
+                  link_or_copy(src, slim / "catalog" / archive)
+                  for sidecar in (
+                      stage / "data-assets" / engine / (archive + ".sha256"),
+                      stage / "catalog" / (archive + ".sha256"),
+                  ):
+                      if sidecar.is_file():
+                          link_or_copy(sidecar, slim / "catalog" / (archive + ".sha256"))
+                          break
+          PY
+          elif [ -d "${stage}/catalog" ]; then
+            # Lightweight workflow-simulation fixtures only provide the catalog index.
+            cp -al "${stage}/catalog/." "${slim}/catalog/"
+          fi
+          test -d "${slim}/catalog"
+
       - name: Pack catalog staging and smoke tools artifacts
         run: |
           set -euo pipefail
           rm -rf build/artifact-tars
           mkdir -p build/artifact-tars
+          # Deduplicate identical data archives that appear in both the
+          # data-assets tree and the catalog output so the artifact tar stores
+          # each archive once (GNU tar encodes hardlinks as references).
+          for archive in build/plugin-catalog-build/data-assets/*/*.tar.gz; do
+            [ -f "${archive}" ] || continue
+            dest="build/plugin-catalog-build/catalog/$(basename "${archive}")"
+            if [ -f "${dest}" ] && [ ! -L "${dest}" ] && cmp -s "${archive}" "${dest}"; then
+              ln -f "${archive}" "${dest}"
+            fi
+          done
           bash contrib/build/smoke/artifact_handoff.sh pack \
             build plugin-catalog-build build/artifact-tars/plugin-catalog-build.tar
           bash contrib/build/smoke/artifact_handoff.sh pack \
             build smoke-tools build/artifact-tars/plugin-smoke-tools.tar
+          test -d build/smoke-pack/plugin-catalog-build
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build/smoke-pack plugin-catalog-build \
+            build/artifact-tars/plugin-smoke-stage.tar
 
       - name: Upload catalog staging tree
         uses: actions/upload-artifact@v4
         with:
           name: plugin-catalog-build
           path: build/artifact-tars/plugin-catalog-build.tar
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload smoke staging tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-smoke-stage
+          path: build/artifact-tars/plugin-smoke-stage.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -2207,8 +2314,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: plugin-catalog-build
-          path: build/artifact-downloads/plugin-catalog-build
+          name: plugin-smoke-stage
+          path: build/artifact-downloads/plugin-smoke-stage
 
       - uses: actions/download-artifact@v4
         with:
@@ -2223,7 +2330,7 @@ jobs:
           rm -rf build/plugin-catalog-build build/smoke-tools
           mkdir -p build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
+            build/artifact-downloads/plugin-smoke-stage/plugin-smoke-stage.tar \
             build plugin-catalog-build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
             build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \

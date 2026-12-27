@@ -1205,6 +1205,7 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         ("build-native", "Upload native build artifact"),
         ("data-assets", "Upload data assets artifact"),
         ("build-data-and-catalog", "Upload catalog staging tree"),
+        ("build-data-and-catalog", "Upload smoke staging tree"),
         ("build-data-and-catalog", "Upload smoke tools"),
         ("verify-reproduce", "Upload reproduced unsigned catalog"),
     ):
@@ -1346,11 +1347,17 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
             path.write_bytes(b"#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
 
+    build_smoke_stage = find_step(
+        workflow, "build-data-and-catalog", "Build slim smoke staging tree"
+    )
+    expect_success(
+        run_shell_step(build_smoke_stage, workspace), "build slim smoke staging tree"
+    )
     pack_artifacts = find_step(
         workflow, "build-data-and-catalog", "Pack catalog staging and smoke tools artifacts"
     )
     expect_success(run_shell_step(pack_artifacts, workspace), "pack catalog/smoke artifacts")
-    for name in ("plugin-catalog-build", "plugin-smoke-tools"):
+    for name in ("plugin-catalog-build", "plugin-smoke-tools", "plugin-smoke-stage"):
         dst = downloads / name / f"{name}.tar"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(workspace / "build" / "artifact-tars" / f"{name}.tar", dst)
@@ -1767,6 +1774,128 @@ def write_data_asset_fixture_tree(data_root: Path) -> None:
         )
 
 
+def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
+    workspace = tmp_root / "slim-smoke-stage"
+    workspace.mkdir()
+    stage = workspace / "build" / "plugin-catalog-build"
+    smoke_catalog = stage / "smoke-catalog"
+    smoke_catalog.mkdir(parents=True)
+    write_bytes(
+        smoke_catalog / "plugin-index-v2.json",
+        b'{"schema_version":2,"fixture":true}\n',
+    )
+    cli = stage / "cli" / "amd64" / "voicego"
+    write_bytes(cli, b"#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+    piper_models = stage / "smoke-assets" / "piper"
+    piper_models.mkdir(parents=True)
+    write_bytes(piper_models / "vits-piper-ru_RU-irina-medium.tar.bz2", b"irina\n")
+    write_bytes(piper_models / "vits-piper-en_US-amy-low.tar.bz2", b"amy\n")
+
+    specs = {
+        "rhvoice": (
+            "rhvoice-data-manifest.json",
+            (
+                ("rhvoice-lang-ru", "1.0.0", True),
+                ("rhvoice-voice-anna", "1.0.0", False),
+                ("rhvoice-voice-irina", "1.0.0", True),
+            ),
+        ),
+        "espeak": (
+            "espeak-data-manifest.json",
+            (("espeak-data", "1.0.1", True),),
+        ),
+        "espeak-ng": (
+            "espeak-ng-data-manifest.json",
+            (("espeak-ng-data", "1.0.0", True),),
+        ),
+        "newfon": (
+            "newfon-rulex-data-manifest.json",
+            (("newfon-rulex-data", "0.5.0", True),),
+        ),
+        "granit": (
+            "granit-voice-data-manifest.json",
+            (
+                ("granit-voice-miron16ct", "1.0.0", True),
+                ("granit-voice-miron16", "1.0.0", True),
+                ("granit-voice-miron11", "1.0.0", True),
+            ),
+        ),
+        "piper-streaming": (
+            "piper-streaming-models-manifest.json",
+            (
+                ("piper-streaming-ru_RU-irina-medium", "1.0.0", True),
+                ("piper-streaming-de_DE-thorsten-medium", "1.0.0", False),
+            ),
+        ),
+    }
+    catalog = stage / "catalog"
+    catalog.mkdir(parents=True)
+    write_bytes(catalog / "unreferenced-data.tar.gz", b"unused\n")
+    expected: set[str] = set()
+    for engine, (manifest_name, assets) in specs.items():
+        engine_dir = stage / "data-assets" / engine
+        engine_dir.mkdir(parents=True)
+        entries = []
+        for asset_id, version, selected in assets:
+            archive = f"{asset_id}-{version}.tar.gz"
+            payload = f"fixture {engine} {asset_id}\n".encode("ascii")
+            write_bytes(engine_dir / archive, payload)
+            write_bytes(engine_dir / (archive + ".sha256"), b"fixture\n")
+            write_bytes(catalog / archive, payload)
+            write_bytes(catalog / (archive + ".sha256"), b"fixture\n")
+            entries.append({"id": asset_id, "archive": archive})
+            if selected:
+                expected.update((archive, archive + ".sha256"))
+        (engine_dir / manifest_name).write_text(
+            json.dumps({"schema_version": 1, "assets": entries}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    step = find_step(
+        workflow, "build-data-and-catalog", "Build slim smoke staging tree"
+    )
+    expect_success(
+        run_shell_step(step, workspace), "build slim smoke staging tree with assets"
+    )
+    slim = workspace / "build" / "smoke-pack" / "plugin-catalog-build"
+    actual = {
+        str(path.relative_to(slim / "catalog"))
+        for path in (slim / "catalog").rglob("*")
+        if path.is_file()
+    }
+    if actual != expected:
+        raise AssertionError(
+            f"slim catalog selection mismatch: extra={sorted(actual - expected)}, "
+            f"missing={sorted(expected - actual)}"
+        )
+    slim_piper = sorted(
+        path.name for path in (slim / "smoke-assets" / "piper").iterdir()
+    )
+    if slim_piper != ["vits-piper-ru_RU-irina-medium.tar.bz2"]:
+        raise AssertionError(f"slim piper models unexpected: {slim_piper}")
+    for rel in expected:
+        mode = ((slim / "catalog" / rel).stat().st_mode) & 0o777
+        if mode != 0o644:
+            raise AssertionError(f"slim catalog {rel} mode {oct(mode)} != 0o644")
+    if not (slim / "smoke-catalog" / "plugin-index-v2.json").is_file():
+        raise AssertionError("slim stage missing smoke catalog index")
+    if ((slim / "cli" / "amd64" / "voicego").stat().st_mode & 0o777) != 0o755:
+        raise AssertionError("slim stage changed CLI executable mode")
+
+    (stage / "data-assets" / "espeak" / "espeak-data-1.0.1.tar.gz").unlink()
+    (catalog / "espeak-data-1.0.1.tar.gz").unlink()
+    expect_failure(
+        run_shell_step(step, workspace),
+        "missing selected smoke archive",
+        "missing data archive espeak-data-1.0.1.tar.gz",
+    )
+    print(
+        "slim smoke stage: selected assets/sidecar copy, unused piper and catalog "
+        "entries excluded, and missing required assets fail closed"
+    )
+
+
 def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None:
     built_script = extract_heredoc(
         find_step(
@@ -1896,6 +2025,7 @@ def main() -> int:
         test_smoke_arch_forwarding(workflow)
         test_piper_streaming_asset_build_steps(workflow)
         test_piper_streaming_ci_tests(workflow)
+        test_slim_smoke_stage_real_assets(workflow, tmp_root)
         test_data_asset_sidecar_verification(workflow, tmp_root)
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)

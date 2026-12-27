@@ -68,6 +68,12 @@ name: ci
 on:
   push:
     branches: [main]
+    # Documentation-only pushes cannot affect the build or tests. Keep pull
+    # requests unfiltered so every PR head still gets the full check suite.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
   pull_request:
   workflow_dispatch:
     inputs:
