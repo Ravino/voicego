@@ -239,6 +239,8 @@ RuntimeDirectory=voicego
 RuntimeDirectoryMode=0700
 StateDirectory=voicego
 StateDirectoryMode=0700
+CacheDirectory=voicego
+CacheDirectoryMode=0700
 
 LimitNOFILE=8192
 LimitMEMLOCK=64M
@@ -247,7 +249,7 @@ LimitRTPRIO=95
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%S/voicego %t/voicego
+ReadWritePaths=%S/voicego %t/voicego %C/voicego
 PrivateTmp=false
 ProtectControlGroups=true
 ProtectKernelModules=true
@@ -439,10 +441,13 @@ removal, and closes only its duped listener without unlinking the path.
   unless `RLIMIT_NICE` is raised.
 - `RestrictRealtime=false` is required for libjack's RT callback thread.
 - `ProtectSystem=strict` + `ProtectHome=read-only` with
-  `ReadWritePaths=%S/voicego %t/voicego`: binaries, engine plugins, configs and
-  model files stay readable/executable; writes are limited to the runtime and
-  state directories. go-plugin sockets live under `%t/voicego/plugins`, not
-  `/tmp`. The sample units keep `PrivateTmp=false` for legacy piper configs
+  `ReadWritePaths=%S/voicego %t/voicego %C/voicego`: binaries, engine plugins,
+  configs and model files stay readable/executable; writes are limited to the
+  runtime, state and cache directories. `CacheDirectory=voicego`
+  (`CacheDirectoryMode=0700`) keeps `%C/voicego` (`~/.cache/voicego`) writable
+  so engine plugins can build cache views of catalog-installed data, such as
+  Vesper's symlink view of nested voice packs (`~/.cache/voicego/vesper/voices`).
+  go-plugin sockets live under `%t/voicego/plugins`, not `/tmp`. The sample units keep `PrivateTmp=false` for legacy piper configs
   whose `models_path` is under `/tmp`; `/tmp` is read-only under
   `ProtectSystem=strict`, so engine stack/pprof dumps under `/tmp` are
   best-effort—use the daemon's SIGUSR2 profiles in

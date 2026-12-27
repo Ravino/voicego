@@ -75,6 +75,11 @@ RuntimeDirectory=voicego
 RuntimeDirectoryMode=0700
 StateDirectory=voicego
 StateDirectoryMode=0700
+# CacheDirectory creates ~/.cache/voicego (0700). Engine plugins that build
+# runtime views under the user cache (e.g. Vesper's flat symlink view of
+# catalog-installed voice packs) need it writable under ProtectHome=read-only.
+CacheDirectory=voicego
+CacheDirectoryMode=0700
 
 # Limits. The service is a systemd *user* unit, so these cannot exceed the
 # hard limits the user manager inherited (login/PAM limits). Paths that render
@@ -111,7 +116,7 @@ Environment=GOMEMLIMIT=36MiB
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%S/voicego %t/voicego
+ReadWritePaths=%S/voicego %t/voicego %C/voicego
 PrivateTmp=false
 ProtectControlGroups=true
 ProtectKernelModules=true

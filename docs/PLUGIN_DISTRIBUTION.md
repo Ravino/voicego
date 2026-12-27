@@ -296,7 +296,10 @@ VGTTSIX1 directories (`lumen-voice-yar`, `lumen-voice-yar_premium`,
 `vesper-voice-taya`) containing `<pack>.vspk`. Assets install under
 `$XDG_DATA_HOME/voicego/engines/<engine>/data/<pack>/` and seed `data_path`;
 Vesper also exposes a flat symlink view under
-`$XDG_CACHE_HOME/voicego/vesper/voices/<pack>.vspk` for nested pack layouts.
+`$XDG_CACHE_HOME/voicego/vesper/voices/<pack>.vspk` for nested pack layouts;
+the shipped systemd user unit creates `~/.cache/voicego` via
+`CacheDirectory=voicego` (`CacheDirectoryMode=0700`) and includes `%C/voicego`
+in `ReadWritePaths` so this view also works under `ProtectHome=read-only`.
 Install with `voicego plugin install lumen --yes` or
 `voicego plugin install vesper --yes`; `voicego plugin asset` manages the
 packs. Back up/remove old unmanaged engine drop-ins, config files and pack
@@ -1135,6 +1138,7 @@ XDG values fall back to `HOME/.config`, `HOME/.local/share`,
 | `$XDG_STATE_HOME/voicego/runtime.json` | Daemon runtime state when `$XDG_RUNTIME_DIR` is unavailable (otherwise `$XDG_RUNTIME_DIR/voicego/runtime.json`). |
 | `$XDG_CACHE_HOME/voicego/catalog/` | Verified catalog cache and signature. |
 | `$XDG_CACHE_HOME/voicego/downloads/` | Verified plugin and catalog-model asset downloads keyed by SHA-256. |
+| `$XDG_CACHE_HOME/voicego/tmp/` | Private staging trees for plugin install, asset extraction and previews (removed on success/failure). An explicit absolute `TMPDIR` is honored when usable; otherwise staging stays under the XDG cache instead of shared `/tmp`. |
 
 `voicego plugin` refuses to run as root. The root policy for `voicego ctl` is
 described in [`CLI.md`](CLI.md).

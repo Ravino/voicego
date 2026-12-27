@@ -269,6 +269,9 @@ func TestResolvePathsFromEnvXDGRules(t *testing.T) {
 	if p != want {
 		t.Fatalf("paths = %+v, want %+v", p, want)
 	}
+	if got := p.StagingDir(); got != "/x/cache/voicego/tmp" {
+		t.Fatalf("StagingDir = %q, want /x/cache/voicego/tmp", got)
+	}
 
 	// Relative, empty and root XDG values fall back to HOME defaults.
 	p, err = ResolvePathsFromEnv(envMap(map[string]string{

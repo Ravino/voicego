@@ -882,8 +882,10 @@ func assetPatternMatchesPath(pattern, rel string, isDir bool) bool {
 }
 
 // ExtractAssetArchive verifies and extracts a asset archive into a new private
-// staging directory under stageParent (os.TempDir when empty) and returns it.
-// The returned directory contains the Piper bundle at its root: a single
+// staging directory under stageParent and returns it. When stageParent is
+// empty it uses a voicego-owned directory under the XDG cache root (honoring
+// an explicit absolute TMPDIR when usable) instead of os.TempDir(). The
+// returned directory contains the Piper bundle at its root: a single
 // wrapping top-level directory is unwrapped. On any failure the staging
 // directory is removed and nothing is left behind.
 func ExtractAssetArchive(archivePath, format, stageParent string) (*AssetExtraction, error) {
@@ -910,19 +912,24 @@ func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec
 		}
 	}
 	var total int64
+	var stageDir string
 	if stageParent == "" {
-		stageParent = os.TempDir()
-	}
-	if err := os.MkdirAll(stageParent, 0o700); err != nil {
-		return nil, wrapErr(configedit.ExitOperational, "extract", err, "create asset staging parent %s", stageParent)
-	}
-	stageDir, err := os.MkdirTemp(stageParent, ".voicego-asset-*")
-	if err != nil {
-		return nil, wrapErr(configedit.ExitOperational, "extract", err, "create asset staging directory")
-	}
-	if err := os.Chmod(stageDir, 0o700); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return nil, wrapErr(configedit.ExitOperational, "extract", err, "chmod asset staging directory")
+		stageDir, err = newPrivateStagingDir(os.Getenv, defaultStagingDir(), ".voicego-asset-")
+		if err != nil {
+			return nil, wrapErr(configedit.ExitOperational, "extract", err, "create asset staging directory")
+		}
+	} else {
+		if err := os.MkdirAll(stageParent, 0o700); err != nil {
+			return nil, wrapErr(configedit.ExitOperational, "extract", err, "create asset staging parent %s", stageParent)
+		}
+		stageDir, err = os.MkdirTemp(stageParent, ".voicego-asset-*")
+		if err != nil {
+			return nil, wrapErr(configedit.ExitOperational, "extract", err, "create asset staging directory")
+		}
+		if err := os.Chmod(stageDir, 0o700); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return nil, wrapErr(configedit.ExitOperational, "extract", err, "chmod asset staging directory")
+		}
 	}
 	cleanup := func() { _ = os.RemoveAll(stageDir) }
 

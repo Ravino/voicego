@@ -202,9 +202,9 @@ must survive reboot, enable persistent journal storage in
 expanded; see the rotation keys `log_rotate_mb` 1..1024 default 10 and
 `log_rotate_keep` 0..100 default 5 in `configs/release/voicego.toml`).
 `voicegod` does not create the parent directory. Under the unit's
-`ProtectSystem=strict`, only `%S/voicego` and `%t/voicego` are writable;
-`StateDirectory=voicego` already creates `~/.local/state/voicego` (0700), so
-the packaged configuration recommends:
+`ProtectSystem=strict`, only `%S/voicego`, `%t/voicego` and `%C/voicego` are
+writable; `StateDirectory=voicego` already creates `~/.local/state/voicego`
+(0700), so the packaged configuration recommends:
 
 ```toml
 [server]
@@ -308,9 +308,15 @@ manager/session.
 `voicegod.service` applies a strict sandbox:
 
 - `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=read-only`,
-  `ReadWritePaths=%S/voicego %t/voicego`, `ProtectControlGroups=true`,
+  `ReadWritePaths=%S/voicego %t/voicego %C/voicego`, `ProtectControlGroups=true`,
   `ProtectKernelModules=true`, `ProtectKernelTunables=true`,
   `RestrictRealtime=false`.
+- `CacheDirectory=voicego` (`CacheDirectoryMode=0700`) creates and keeps
+  `%C/voicego` (`~/.cache/voicego`) writable. Engine plugins may build runtime
+  views under the user cache: for example, Vesper's flat symlink view of
+  catalog-installed nested voice packs (`~/.cache/voicego/vesper/voices`)
+  fails init under `ProtectHome=read-only` without this directory. Keeping the
+  cache path writable lets the published plugin work unchanged.
 - Read/execute access is preserved for `~/.local/bin/voicegod`,
   `~/.local/libexec/voicego/voicego-engine-*`, `~/.config/voicego/**` and
   model directories under `~/.local/share/voicego` (or `/usr/share/...`).

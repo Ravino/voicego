@@ -230,13 +230,9 @@ func prepareFreshInstallAssets(ctx context.Context, m *Manager, engine string, m
 			return nil, err
 		}
 	}
-	tempBase, err := os.MkdirTemp("", "voicego-install-asset-stage-")
+	tempBase, err := m.newStagingDir("voicego-install-asset-stage-")
 	if err != nil {
 		return nil, wrapErr(configedit.ExitOperational, "install", err, "create private asset staging root")
-	}
-	if err := os.Chmod(tempBase, 0o700); err != nil {
-		_ = removeTreeSafely(tempBase)
-		return nil, wrapErr(configedit.ExitOperational, "install", err, "chmod private asset staging root")
 	}
 	cleanup := func() { _ = removeTreeSafely(tempBase) }
 	fail := func(cause error) (*freshInstallAssetStage, error) {

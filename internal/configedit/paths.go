@@ -169,6 +169,11 @@ func (p Paths) LedgerDir() string { return filepath.Join(p.StateDir(), "plugins"
 // TmpDir is $XDG_STATE_HOME/voicego/tmp (staged deep-lint configs).
 func (p Paths) TmpDir() string { return filepath.Join(p.StateDir(), "tmp") }
 
+// StagingDir is $XDG_CACHE_HOME/voicego/tmp: private temporary trees for
+// plugin install, asset extraction and preview staging. Keeping this under the
+// XDG cache avoids large catalog assets filling a small shared /tmp tmpfs.
+func (p Paths) StagingDir() string { return filepath.Join(p.CacheHome, "voicego", "tmp") }
+
 // DownloadsDir is $XDG_CACHE_HOME/voicego/downloads.
 func (p Paths) DownloadsDir() string { return filepath.Join(p.CacheHome, "voicego", "downloads") }
 

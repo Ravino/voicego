@@ -25,6 +25,7 @@ svc="contrib/systemd/voicegod.service"
 hard="contrib/systemd/voicegod.service.hardened"
 sock="contrib/systemd/voicegod.socket"
 conf="contrib/systemd/voicegod-socket.conf"
+pkg_svc="packaging/rootfs/usr/lib/systemd/user/voicegod.service"
 readme="contrib/systemd/README.md"
 deploy="docs/DEPLOYMENT.md"
 config_doc="docs/CONFIG.md"
@@ -32,7 +33,7 @@ config_doc="docs/CONFIG.md"
 fail=0
 note_fail() { echo "FAIL: $*" >&2; fail=1; }
 
-for f in "$svc" "$hard" "$sock" "$conf" "$readme" "$deploy" "$config_doc"; do
+for f in "$svc" "$hard" "$sock" "$conf" "$pkg_svc" "$readme" "$deploy" "$config_doc"; do
     [ -r "$f" ] || { echo "FATAL: missing $f" >&2; exit 2; }
 done
 
@@ -56,6 +57,8 @@ assert_key "$svc" '^RuntimeDirectory=voicego$' 'RuntimeDirectory=voicego'
 assert_key "$svc" '^RuntimeDirectoryMode=0700$' 'RuntimeDirectoryMode=0700'
 assert_key "$svc" '^StateDirectory=voicego$' 'StateDirectory=voicego'
 assert_key "$svc" '^StateDirectoryMode=0700$' 'StateDirectoryMode=0700'
+assert_key "$svc" '^CacheDirectory=voicego$' 'CacheDirectory=voicego'
+assert_key "$svc" '^CacheDirectoryMode=0700$' 'CacheDirectoryMode=0700'
 assert_key "$svc" '^LimitNOFILE=8192$' 'LimitNOFILE=8192'
 assert_key "$svc" '^LimitMEMLOCK=64M$' 'LimitMEMLOCK=64M'
 assert_key "$svc" '^LimitRTPRIO=95$' 'LimitRTPRIO=95'
@@ -67,6 +70,10 @@ assert_key "$svc" '^PrivateTmp=false$' 'PrivateTmp=false'
 assert_key "$svc" '^RestrictRealtime=false$' 'RestrictRealtime=false'
 assert_key "$svc" '^ReadWritePaths=.*%S/voicego' 'ReadWritePaths state dir'
 assert_key "$svc" '^ReadWritePaths=.*%t/voicego' 'ReadWritePaths runtime dir'
+assert_key "$svc" '^ReadWritePaths=.*%C/voicego' 'ReadWritePaths cache dir'
+assert_key "$pkg_svc" '^CacheDirectory=voicego$' 'packaged CacheDirectory=voicego'
+assert_key "$pkg_svc" '^CacheDirectoryMode=0700$' 'packaged CacheDirectoryMode=0700'
+assert_key "$pkg_svc" '^ReadWritePaths=.*%C/voicego' 'packaged ReadWritePaths cache dir'
 exec_line=$(grep -E '^ExecStart=' "$svc" || true)
 if [ -z "$exec_line" ]; then
     note_fail "$svc missing ExecStart="

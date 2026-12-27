@@ -191,11 +191,11 @@ func manifestNeedsStagedDir(mf *Manifest) bool {
 
 // extractPreviewBundle unpacks a verified bundle into a private temporary
 // directory for dry-run preflight. The caller must call Cleanup.
-func extractPreviewBundle(vb *VerifiedBundle) (*previewBundleStage, error) {
+func (m *Manager) extractPreviewBundle(vb *VerifiedBundle) (*previewBundleStage, error) {
 	if vb == nil {
 		return nil, validationf("preview requires a verified bundle")
 	}
-	dir, err := os.MkdirTemp("", "voicego-preview-stage-")
+	dir, err := m.newStagingDir("voicego-preview-stage-")
 	if err != nil {
 		return nil, wrapErr(configedit.ExitOperational, "preview", err, "create preview stage directory")
 	}
@@ -444,7 +444,7 @@ func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.Host
 		if offline || m.Offline {
 			return nil, nil, nil, "asset is not in the offline download cache", nil, nil
 		}
-		tmpDir, terr := os.MkdirTemp("", "voicego-preview-bundle-")
+		tmpDir, terr := m.newStagingDir("voicego-preview-bundle-")
 		if terr != nil {
 			return nil, nil, nil, "preview temp directory: " + terr.Error(), nil, nil
 		}
@@ -481,7 +481,7 @@ func (m *Manager) previewCatalogBundle(ctx context.Context, host hostcompat.Host
 	// downloaded uncached bundle lives only inside tmpDir.
 	if vb.TemplateRelPath() != "" || manifestNeedsStagedDir(vb.Manifest) {
 		var serr error
-		stage, serr = extractPreviewBundle(vb)
+		stage, serr = m.extractPreviewBundle(vb)
 		if serr != nil {
 			return nil, nil, nil, "", nil, serr
 		}
@@ -642,7 +642,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*OperationRe
 				manifest = rb.Bundle.Manifest
 			}
 			if rb.PreviewStage == nil && rb.Bundle != nil && manifestNeedsStagedDir(manifest) {
-				stage, serr := extractPreviewBundle(rb.Bundle)
+				stage, serr := m.extractPreviewBundle(rb.Bundle)
 				if serr != nil {
 					return serr
 				}
