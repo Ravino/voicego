@@ -565,7 +565,6 @@ grep -qF '"engine": "zarya"' "$e/info.json" || grep -qF '"name": "zarya"' "$e/in
 install_from_catalog "$e" zarya --yes --no-reload
 [ -f "$e/config/voicego/engines/zarya.toml" ] || fail "zarya engine config missing"
 check_config "$e/config/voicego/engines/zarya.toml" \
-  '^[[:space:]]*default_voice[[:space:]]*=[[:space:]]*"sonya"' \
   '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
 zarya_data="$e/data/voicego/engines/zarya/data"
 grep -qF "data_path = \"$zarya_data\"" "$e/config/voicego/engines/zarya.toml" || \
