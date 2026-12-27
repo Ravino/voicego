@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper --arch amd64|arm64 \
+#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya --arch amd64|arm64 \
 #     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -542,6 +542,10 @@ elif engine == "vesper":
     found = True
     cfg_text = ""
     note = "vesper initialized with empty config (VSPK1 voice packs are catalog data assets)"
+elif engine == "zarya":
+    found = True
+    cfg_text = ""
+    note = "zarya initialized with empty config (meta.tsv/unitdb.dat/samples.pcm voice pack is a catalog data asset)"
 else:
     raise SystemExit(f"unknown engine: {engine}")
 
@@ -691,7 +695,7 @@ PY_GRANIT_LOCK
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
         ;;
-    lumen|vesper)
+    lumen|vesper|zarya)
         ENGINE_INPUT_DIR="$(find_external_engine_dir "$ENGINE")" || FAIL "normalized ${ENGINE} engine input (include/${ENGINE}_tts.h + lib${ENGINE}_tts.a) not found under /work/inputs"
         LOG "${ENGINE} engine input: $ENGINE_INPUT_DIR"
         mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$ENGINE" <<'PY_ENGINE_LOCK'

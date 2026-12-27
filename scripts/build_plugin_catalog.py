@@ -18,11 +18,12 @@ ENGINE=PATH``.  The manifest JSON contract is::
     {
       "schema_version": 1,
       "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon" | "granit" |
-                "lumen" | "vesper" | "piper-streaming",
+                "lumen" | "vesper" | "zarya" | "piper-streaming",
       "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1" |
                 "espeak-ng-data-build-v1" | "newfon-rulex-data-build-v1" |
                 "granit-voice-pack-release-v1" | "lumen-voice-pack-release-v1" |
-                "vesper-voice-pack-release-v1" | "split-streaming-bundle-v1",
+                "vesper-voice-pack-release-v1" | "zarya-voice-pack-release-v1" |
+                "split-streaming-bundle-v1",
       "assets": [
         {
           "id": "rhvoice-lang-ru",
@@ -147,6 +148,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     PIPER_STREAMING_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
     VESPER_VOICE_DATA_BUILD_RECIPE,
+    ZARYA_VOICE_DATA_BUILD_RECIPE,
     asset_template_ids,
     asset_templates,
     catalog_plugin,
@@ -452,6 +454,7 @@ DATA_MANIFEST_RECIPES = {
     "granit": GRANIT_VOICE_DATA_BUILD_RECIPE,
     "lumen": LUMEN_VOICE_DATA_BUILD_RECIPE,
     "vesper": VESPER_VOICE_DATA_BUILD_RECIPE,
+    "zarya": ZARYA_VOICE_DATA_BUILD_RECIPE,
     "piper-streaming": PIPER_STREAMING_BUILD_RECIPE,
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (

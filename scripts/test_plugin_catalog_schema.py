@@ -1223,6 +1223,90 @@ class CatalogTest(unittest.TestCase):
                 plugin["assets"], manifest, "granit", host_version="2.8.0"
             )
 
+    def test_zarya_schema2_voice_asset_catalog(self) -> None:
+        self.assertEqual(metadata.MANIFEST_SCHEMA_VERSIONS["zarya"], 2)
+        templates = metadata.asset_templates("zarya")
+        self.assertEqual([asset["id"] for asset in templates], ["zarya-voice-sonya"])
+        self.assertEqual(templates[0]["install_path"], "sonya")
+        self.assertEqual(templates[0]["voice"], "sonya")
+        self.assertEqual(templates[0]["language"], "ru")
+        self.assertEqual(templates[0]["license_class"], "unknown")
+        self.assertTrue(templates[0]["recommended"])
+        files = {
+            "voicego-engine-zarya": {"sha256": "0" * 64, "size": 1, "mode": "0755"},
+            "zarya.example.toml": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE-ENGINE.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "dicts/ru_stress.tsv": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+        }
+        manifest = metadata.manifest_metadata("zarya", "1.0.0", "testrev", files)
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.1")
+        keys = [field["key"] for field in manifest["runtime_config"]["fields"]]
+        self.assertEqual(
+            keys,
+            [
+                "data_path",
+                "voices_dir",
+                "dict_path",
+                "dict_dir",
+                "default_voice",
+                "default_preset",
+                "voice_presets",
+                "tone",
+                "voice_tones",
+                "pitch_semitones",
+                "formant_scale",
+                "eq_low_db",
+                "eq_presence_db",
+                "eq_high_db",
+                "breath_db",
+                "pause_scale",
+                "chunk_samples",
+            ],
+        )
+        reqs = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(list(reqs), ["zarya_voices"])
+        self.assertEqual(reqs["zarya_voices"]["kind"], "voice_data")
+        self.assertEqual(reqs["zarya_voices"]["config_key"], "data_path")
+        kind = manifest["assets"]["kinds"]["voice"]
+        self.assertEqual(kind["binding"]["requirement"], "zarya_voices")
+        self.assertEqual(kind["binding"]["runtime_key"], "data_path")
+        self.assertEqual(
+            kind["layout"]["required"], ["meta.tsv", "unitdb.dat", "samples.pcm"]
+        )
+        common.validate_manifest(manifest)
+        specs = _data_specs("zarya", seed=700)
+        result = _result(
+            "zarya",
+            manifest,
+            metadata.ENGINE_META["zarya"]["catalog_tags"],
+            data_artifacts=specs,
+        )
+        result["host_requirements"] = {
+            "os": "linux",
+            "arch": "amd64",
+            "libc": {"type": "glibc", "min_version": "2.31"},
+            "glibcxx_max": None,
+            "kernel_min": "5.10",
+            "bundled_libs": [],
+        }
+        catalog = builder.build_catalog_doc(
+            [result],
+            arch="amd64",
+            url_base="https://example.com/plugin-catalog",
+            signer=None,
+            generated_at=None,
+        )
+        common.validate_catalog(catalog)
+        plugin = catalog["plugins"]["zarya"]
+        self.assertEqual([asset["id"] for asset in plugin["assets"]], ["zarya-voice-sonya"])
+        self.assertEqual(plugin["assets"][0]["min_voicego"], "2.8.1")
+        self.assertEqual(plugin["source_repo"], "https://github.com/Ravino/voicego-engine-zarya")
+        common.validate_plugin_assets_against_manifest(
+            plugin["assets"], manifest, "zarya", host_version="2.8.1"
+        )
+
     def test_catalog_min_voicego_gating_for_281_features(self) -> None:
         expected = {
             "piper": ("1.1.0", "2.8.0"),

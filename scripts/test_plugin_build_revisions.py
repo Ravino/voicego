@@ -68,11 +68,14 @@ EXPECTED_PINS = {
     },
     "lumen": {
         "1.0.0": "1a25075c072923e67cfb15671b0f56e1f89e1507",
-        "1.0.1": "260533453040ccc9ddb90cdc9bb041b70bcae585",
+        "1.0.1": "acf5e0286b493ccd9d4a7f78bab65c4af91370b1",
     },
     "vesper": {
         "1.0.0": "214d62f3f89d282870d2b0a47152195beff0c672",
         "1.0.1": "6f4d798704215e6eb501ca933f6848b23c584647",
+    },
+    "zarya": {
+        "1.0.0": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
     },
 }
 EXPECTED_RESOLVED = {
@@ -83,10 +86,11 @@ EXPECTED_RESOLVED = {
     "newfon": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "espeak-ng": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
-    "lumen": "260533453040ccc9ddb90cdc9bb041b70bcae585",
+    "lumen": "acf5e0286b493ccd9d4a7f78bab65c4af91370b1",
     "vesper": "6f4d798704215e6eb501ca933f6848b23c584647",
+    "zarya": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
 }
-EXTERNAL_PIN_ENGINES = {"granit", "lumen", "vesper"}
+EXTERNAL_PIN_ENGINES = {"granit", "lumen", "vesper", "zarya"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -215,6 +219,7 @@ class PinsFileTest(unittest.TestCase):
         revisions.check_engine_lock(lock, "granit", pins["granit"]["1.0.0"])
         with self.assertRaisesRegex(revisions.BuildRevisionError, "does not match"):
             revisions.check_engine_lock(lock, "granit", PIN_NEW)
+        revisions.check_engine_lock(lock, "zarya", pins["zarya"]["1.0.0"])
 
     def test_detects_all_five_engines_and_resolves_expected_pins(self) -> None:
         pins = revisions.load_pins(PIN_FILE)
@@ -264,6 +269,11 @@ class PinsFileTest(unittest.TestCase):
                 root,
                 "vesper",
                 'const (\n\tengineName = "vesper"\n\tpluginVersion = "1.0.1"\n)\n',
+            )
+            write_engine_source(
+                root,
+                "zarya",
+                'const (\n\tengineName = "zarya"\n\tpluginVersion = "1.0.0"\n)\n',
             )
             for engine, expected in EXPECTED_RESOLVED.items():
                 version = revisions.detect_plugin_version(engine, root)

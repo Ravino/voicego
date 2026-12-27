@@ -19,8 +19,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
-ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper")
-NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper")
+ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -323,6 +323,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "granit": ("granit-voice-pack-release-v1", "granit-voice-data-manifest.json"),
         "lumen": ("lumen-voice-pack-release-v1", "lumen-voice-data-manifest.json"),
         "vesper": ("vesper-voice-pack-release-v1", "vesper-voice-data-manifest.json"),
+        "zarya": ("zarya-voice-pack-release-v1", "zarya-voice-data-manifest.json"),
         "piper-streaming": (
             "split-streaming-bundle-v1",
             "piper-streaming-models-manifest.json",
@@ -380,7 +381,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
-            if engine in ("piper-streaming", "granit", "lumen", "vesper"):
+            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya"):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar
                 check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
@@ -413,6 +414,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             fail("lumen data manifest must contain exactly the six Lumen voice packs")
         if engine == "vesper" and seen_ids != {"vesper-voice-mark", "vesper-voice-taya"}:
             fail("vesper data manifest must contain exactly the two Vesper voice packs")
+        if engine == "zarya" and seen_ids != {"zarya-voice-sonya"}:
+            fail("zarya data manifest must contain exactly the Sonya voice pack")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -629,6 +632,13 @@ def verify_catalog(
                 fail("catalog vesper must expose the two Vesper voice-pack assets")
             if not isinstance(version_doc.get("config_schema"), dict):
                 fail("catalog vesper version must carry config_schema")
+        if engine == "zarya":
+            if version_doc.get("min_voicego") != "2.8.1":
+                fail("catalog zarya min_voicego must be 2.8.1")
+            if not isinstance(plugin.get("assets"), list) or len(plugin["assets"]) != 1:
+                fail("catalog zarya must expose the Sonya voice-pack asset")
+            if not isinstance(version_doc.get("config_schema"), dict):
+                fail("catalog zarya version must carry config_schema")
         assets = version_doc.get("assets")
         if not isinstance(assets, list) or len(assets) != len(arches):
             fail(
@@ -745,6 +755,7 @@ def verify_catalog(
                 "lumen-voice-mila_premium",
                 "vesper-voice-mark",
                 "vesper-voice-taya",
+                "zarya-voice-sonya",
             }
             if item.get("recommended") is not expected_recommended:
                 fail(
@@ -753,7 +764,7 @@ def verify_catalog(
                 )
             expected_min_voicego = (
                 "2.8.1"
-                if engine in ("newfon", "espeak-ng", "granit", "lumen", "vesper")
+                if engine in ("newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya")
                 else "2.8.0"
             )
             if item.get("min_voicego") != expected_min_voicego:

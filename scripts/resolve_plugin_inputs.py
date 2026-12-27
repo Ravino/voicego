@@ -104,6 +104,14 @@ ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
         "dicts_suffix": (".dict", ".tsv"),
         "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
     },
+    "zarya": {
+        "header": "include/zarya_tts.h",
+        "staticlib_candidates": ("libzarya_tts.a", "lib/libzarya_tts.a"),
+        "staticlib_out": "libzarya_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": (".tsv",),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
 }
 ENGINE_MAX_FILES = 64
 ENGINE_MAX_MEMBER_BYTES = 256 * 1024 * 1024
@@ -1272,7 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     engine_cmd = sub.add_parser("engine", help="resolve a pinned external engine release artifact")
     engine_cmd.add_argument("--lock", default=str(DEFAULT_LOCK), help="upstream lock path")
-    engine_cmd.add_argument("--engine", required=True, help="external engine name (for example granit)")
+    engine_cmd.add_argument("--engine", required=True, help="external engine name (for example granit, lumen, vesper, zarya)")
     engine_cmd.add_argument("--arch", required=True, choices=("amd64", "arm64"), help="target architecture")
     engine_cmd.add_argument("--out", required=True, help="output normalized engine input directory")
     engine_cmd.add_argument(

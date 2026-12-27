@@ -97,11 +97,12 @@ versions). Native engine bundles ship their private TTS libraries under
 | `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
 | `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
 | `granit` | 1.0.0 | external `Ravino/voicego-engine-granit` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 pilot bundle (`min_voicego: 2.8.1`); three recommended voice data assets (`granit-voice-miron16ct`, `granit-voice-miron16`, `granit-voice-miron11`, VGV1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/granit/data` with a `data_path` seed |
-| `lumen` | 1.0.1 | external `Ravino/voicego-engine-lumen` v0.1.1 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); six recommended voice data assets (`lumen-voice-yar`, `lumen-voice-yar_premium`, `lumen-voice-kira`, `lumen-voice-kira_premium`, `lumen-voice-mila`, `lumen-voice-mila_premium`, VGTTSIX1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/lumen/data` with a `data_path` seed |
+| `lumen` | 1.0.1 | external `Ravino/voicego-engine-lumen` v0.1.2 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); six recommended voice data assets (`lumen-voice-yar`, `lumen-voice-yar_premium`, `lumen-voice-kira`, `lumen-voice-kira_premium`, `lumen-voice-mila`, `lumen-voice-mila_premium`, VGTTSIX1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/lumen/data` with a `data_path` seed |
 | `vesper` | 1.0.1 | external `Ravino/voicego-engine-vesper` v0.1.1 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`vesper-voice-mark`, `vesper-voice-taya`, VSPK1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/vesper/data` with a `data_path` seed |
+| `zarya` | 1.0.0 | external `Ravino/voicego-engine-zarya` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`zarya-voice-sonya`, meta.tsv/unitdb.dat/samples.pcm, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/zarya/data` with a `data_path` seed |
 
 The table lists the 2.8 catalog including the external engine entries
-(`granit`, `lumen` and `vesper`, published from their pinned upstream releases).
+(`granit`, `lumen`, `vesper` and `zarya`, published from their pinned upstream releases).
 The in-tree plugins are
 now `espeak` 1.0.3, `espeak-ng` 1.0.1, `rhvoice` 1.0.3 and `piper-streaming`
 1.0.1 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
@@ -122,7 +123,7 @@ bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (16 entries, 37 inputs, 50 expected outputs,
+in `plugins/upstreams.lock.json` (18 entries, 37 inputs, 53 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes; `piper-streaming-source` is
 pinned to source commit `d79a511d0639f14db1be335f91120f1d7111b5df`, and its
 `ref`/`source_url` point to that commit, not a separate plugin release tag).
@@ -228,7 +229,7 @@ conformance or reload failure, and `5` conflict.
 ### Granit (external engine release, catalog voice-pack assets)
 
 `granit` 1.0.0 is the pilot for the external engine repository protocol
-(extended to `lumen` and `vesper` below):
+(extended to `lumen`, `vesper` and `zarya` below):
 the engine release (`Ravino/voicego-engine-granit` `v0.1.0`, C ABI major 1) is
 pinned in `plugins/upstreams.lock.json` (`kind: "engine"`), audited and linked
 as `libgranit_tts.a` into the schema-2 plugin bundle. No TTS library links
@@ -280,7 +281,7 @@ the signed schema-2 catalog lists all three as `recommended: true`.
 
 ### Lumen and Vesper (external engine releases, catalog voice-pack assets)
 
-`lumen` 1.0.1 (`Ravino/voicego-engine-lumen` v0.1.1, `liblumen_tts.a`) and
+`lumen` 1.0.1 (`Ravino/voicego-engine-lumen` v0.1.2, `liblumen_tts.a`) and
 `vesper` 1.0.1 (`Ravino/voicego-engine-vesper` v0.1.1, `libvesper_tts.a`)
 follow the same external engine release protocol as Granit: pinned
 `kind: "engine"` lock entries (`lumen-engine`, `vesper-engine`), audited
@@ -301,6 +302,26 @@ Install with `voicego plugin install lumen --yes` or
 packs. Back up/remove old unmanaged engine drop-ins, config files and pack
 directories before switching from a previous local build.
 
+### Zarya (external engine release, catalog voice-pack asset)
+
+`zarya` 1.0.0 (`Ravino/voicego-engine-zarya` v0.2.0, `libzarya_tts.a`, C ABI
+major 1) follows the same external engine release protocol as Granit and
+Lumen/Vesper: pinned `kind: "engine"` lock entry `zarya-engine`, audited
+static library linked into the schema-2 plugin bundle (glibc >= 2.31), and no
+TTS library in `voicegod`. The v0.2.0 C ABI extension adds timbre
+presets/personas (12 canonical built-ins plus aliases, `zarya_tts_preset_names`)
+and style overrides (`pitch_semitones`, `formant_scale`, EQ shelves/presence,
+`breath_db`, `pause_scale`); the plugin exposes them as config-level
+`default_preset` / `voice_presets` and optional style fields. The Russian
+Sonya voice pack (`meta.tsv` + `unitdb.dat` + `samples.pcm`) is delivered only
+as the recommended catalog **data asset** `zarya-voice-sonya` (asset version
+1.0.0, kind `voice`) pinned from the repository's public `voicepacks-v1`
+release (recipe `zarya-voice-pack-release-v1`) and installed under
+`$XDG_DATA_HOME/voicego/engines/zarya/data/sonya/`, seeding `data_path`.
+Opted packs may add or override personas in an optional `presets.toml`.
+Install with `voicego plugin install zarya --yes`; `voicego plugin asset`
+manages the pack.
+
 ### 0.2 Catalog data assets (piper and piper-streaming models, RHVoice, eSpeak, eSpeak NG, Newfon)
 
 `voicego plugin install <engine>[@V]` and `voicego plugin asset` manage
@@ -312,8 +333,8 @@ The schema-2 catalog carries asset descriptors for `piper` (VITS models),
 (optional `newfon-rulex-data` 0.5.0 installed at `rulex`; `newfon` is a
 schema-2 binary-only bundle) and `granit` (three recommended Miron VGV1
 voice packs `granit-voice-miron16ct`, `granit-voice-miron16` and
-`granit-voice-miron11`), `lumen` (six recommended VGTTSIX1 packs) and
-`vesper` (two recommended VSPK1 banks). Asset
+`granit-voice-miron11`), `lumen` (six recommended VGTTSIX1 packs), `vesper`
+(two recommended VSPK1 banks) and `zarya` (one recommended Sonya pack). Asset
 selections are install-time only; runtime parameters (voice, language,
 `models_path`, `data_path`, `voice_data_path`, threads) stay in the engine
 config and are changed with `voicego ctl` or SSIP.
@@ -337,6 +358,7 @@ voicego plugin install granit --yes                # engine + 3 recommended Miro
 voicego plugin install granit --no-assets --yes    # engine only; supply packs under data_path/voices_dir
 voicego plugin install lumen --yes                 # engine + 6 recommended Lumen voice packs
 voicego plugin install vesper --yes                # engine + 2 recommended Vesper voice banks
+voicego plugin install zarya --yes                 # engine + recommended Sonya voice pack
 voicego plugin asset list granit --compatible --recommended
 voicego plugin asset install granit --recommended --yes
 voicego plugin asset list rhvoice --compatible --recommended
@@ -540,7 +562,7 @@ with `onnx`, `onnxruntime` and `numpy`, while `verify`/`package` are stdlib-only
 on Python 3.10+. It is catalog-build tooling and is never invoked by the engine
 at runtime.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 16 entries, 37 inputs, 50 expected
+upstream inputs and expected outputs: 18 entries, 37 inputs, 53 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`); `scripts/plugin_upstreams.py
 validate --require-pinned`
@@ -1286,12 +1308,13 @@ verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
 ## 8. Building, signing and publishing the plugin catalog
 
 The schema-2 catalog produced by the 2.8 pipeline contains the classic `espeak`
-bundle, the native RHVoice, piper, eSpeak NG, newfon and granit bundles, and
-data assets for RHVoice, classic eSpeak, eSpeak NG, Newfon and Granit. Maintainer work happens
+bundle, the native RHVoice, piper, eSpeak NG, newfon, granit, lumen, vesper
+and zarya bundles, and data assets for RHVoice, classic eSpeak, eSpeak NG,
+Newfon, Granit, Lumen, Vesper and Zarya. Maintainer work happens
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
-`plugins/upstreams.lock.json` are pinned (16 entries, 37 inputs, 50 expected
+`plugins/upstreams.lock.json` are pinned (18 entries, 37 inputs, 53 expected
 outputs, 0 `needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
@@ -1642,7 +1665,7 @@ qualification and refresh the evidence directory before changing an upstream
 pin or split recipe.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (16 entries, 37 inputs, 50 expected outputs,
+`plugins/upstreams.lock.json` (18 entries, 37 inputs, 53 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`). Validate or watch it, refresh
 real pins, and resolve verified
@@ -1898,9 +1921,10 @@ transition lets clients verify both catalog generations.
   + 18 voice assets and classic `espeak-data` descriptors, data build recipes
   and manifests (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`, plus
   `espeak-ng-data-build-v1` and `newfon-rulex-data-build-v1` in 2.8.1, and
-  `granit-voice-pack-release-v1`, and the Lumen/Vesper voice-pack recipes),
+  `granit-voice-pack-release-v1`, and the Lumen/Vesper/Zarya voice-pack
+  recipes),
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (16 entries, 37 inputs, 50 expected
+  espeak wrapper. Upstream pins are real (18 entries, 37 inputs, 53 expected
   outputs in the current tree, 0 `needs_pin`, validation green;
   `piper-streaming-source` is pinned to source commit
   `d79a511d0639f14db1be335f91120f1d7111b5df`); license

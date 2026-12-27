@@ -1,10 +1,10 @@
 #!/bin/bash
 # voice_engine_smoke.sh — isolated test-daemon SSIP smoke for a native Russian
-# engine plugin (lumen or vesper). Null sink, own socket/pid/runtime under the
-# project tmp root; never touches production voicegod, ~/.local or any audio
-# device.
+# engine plugin (lumen, vesper or zarya). Null sink, own socket/pid/runtime
+# under the project tmp root; never touches production voicegod, ~/.local or
+# any audio device.
 #
-# Usage: voice_engine_smoke.sh <lumen|vesper>
+# Usage: voice_engine_smoke.sh <lumen|vesper|zarya>
 # Env overrides:
 #   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR (normalized release input directory)
 #   LUMEN_OUT / VESPER_OUT (plugin bundle output directory)
@@ -60,8 +60,24 @@ case "${ENGINE}" in
         # emitted audio bytes (cancellation still returns 703 cleanly).
         ALLOW_ZERO_CANCEL_BYTES=1
         ;;
+    zarya)
+        ENV_PREFIX=ZARYA
+        ENGINE_DIR="${ZARYA_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/zarya-amd64}"
+        OUT="${ZARYA_OUT:-}"
+        VOICES_DIR="${ZARYA_TEST_VOICES_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/zarya-voice-src}"
+        DEFAULT_VOICE="sonya"
+        EXPECTED_VOICES="sonya"
+        EXPECTED_RATE="22050"
+        CONFIG_EXTRA='default_voice = "sonya"
+default_preset = "warm"'
+        ROOT_PREFIX="zy"
+        # Zarya streams ~300x realtime, so a short utterance can finish before
+        # STOP arrives; use long/slow inputs to guarantee a mid-stream STOP.
+        CANCEL_REPEATS=1000
+        ALLOW_ZERO_CANCEL_BYTES=0
+        ;;
     *)
-        echo "usage: $0 <lumen|vesper>" >&2
+        echo "usage: $0 <lumen|vesper|zarya>" >&2
         exit 2
         ;;
 esac
@@ -103,6 +119,12 @@ case "${ENGINE}" in
     vesper)
         if ! find "${VOICES_DIR}" -maxdepth 1 -type f -name '*.vspk' | grep -q .; then
             echo "SKIP: vesper voice banks not found under ${VOICES_DIR} (set VESPER_TEST_VOICES_DIR)" >&2
+            exit 0
+        fi
+        ;;
+    zarya)
+        if [ ! -f "${VOICES_DIR}/meta.tsv" ] && [ ! -f "${VOICES_DIR}/sonya/meta.tsv" ]; then
+            echo "SKIP: zarya voice pack not found under ${VOICES_DIR} (set ZARYA_TEST_VOICES_DIR)" >&2
             exit 0
         fi
         ;;

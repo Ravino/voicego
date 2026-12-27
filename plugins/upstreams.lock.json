@@ -195,7 +195,7 @@
       "artifact_source": "upstream",
       "asset_watch": "all",
       "build_recipe_id": "lumen-engine-release-v1",
-      "commit": "260533453040ccc9ddb90cdc9bb041b70bcae585",
+      "commit": "acf5e0286b493ccd9d4a7f78bab65c4af91370b1",
       "engine": {
         "c_abi": {
           "major": 1,
@@ -208,33 +208,33 @@
           "amd64",
           "arm64"
         ],
-        "version": "0.1.1"
+        "version": "0.1.2"
       },
       "expected_artifacts": [
         {
           "arch": "amd64",
-          "archive": "lumen-tts-0.1.1-linux-amd64.tar.gz",
+          "archive": "lumen-tts-0.1.2-linux-amd64.tar.gz",
           "id": "lumen-engine-amd64",
-          "sha256": "8b3b628758f556f3253b6a8907d145702ef962d3f2d4e52e80d6b2a26496024d",
-          "size": 10544631,
-          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.1/lumen-tts-0.1.1-linux-amd64.tar.gz"
+          "sha256": "b59584a257cc624f2efc18ee5d26e6bee96607f0662d14e54e3fa407fa5be0f7",
+          "size": 10557619,
+          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.2/lumen-tts-0.1.2-linux-amd64.tar.gz"
         },
         {
           "arch": "arm64",
-          "archive": "lumen-tts-0.1.1-linux-arm64.tar.gz",
+          "archive": "lumen-tts-0.1.2-linux-arm64.tar.gz",
           "id": "lumen-engine-arm64",
-          "sha256": "906cccddfd9fcee0e2269f3d11165a4258d53c38c207a16d5276c64c2b1bf50e",
-          "size": 10192856,
-          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.1/lumen-tts-0.1.1-linux-arm64.tar.gz"
+          "sha256": "051f0d873017bd940e322af7bf967e2c86ceb43ba5074e9a40c4b59a668c0b67",
+          "size": 10205323,
+          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.2/lumen-tts-0.1.2-linux-arm64.tar.gz"
         }
       ],
       "id": "lumen-engine",
       "kind": "engine",
       "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
       "notes": "Pinned lumen-tts staticlib release consumed by cmd/voicego-engine-lumen; artifacts are upstream GitHub release tarballs. The resolver stages only the header, liblumen_tts.a, runtime dictionaries and licenses; liblumen_tts.so and CLI executables are never extracted or linked. Voice packs are delivered separately as pinned data assets from the lumen-voice-packs lock entry.",
-      "ref": "v0.1.1",
+      "ref": "v0.1.2",
       "repo": "Ravino/voicego-engine-lumen",
-      "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.1",
+      "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.2",
       "track_latest": true,
       "watched": "releases"
     },
@@ -957,6 +957,78 @@
       "release_tag_pattern": "^voicepacks-v[0-9]+$",
       "repo": "Ravino/voicego-engine-vesper",
       "source_url": "https://github.com/Ravino/voicego-engine-vesper/releases/tag/voicepacks-v1",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "zarya-engine-release-v1",
+      "commit": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "54500e095b84160aa24c6f084f31a91859e9bbd4f4d6df4b6f9f21b4b778769c",
+        "min_glibc": "2.31",
+        "name": "zarya",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.2.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "zarya-tts-0.2.0-linux-amd64.tar.gz",
+          "id": "zarya-engine-amd64",
+          "sha256": "994fa11c4f4d1a472a5894a00902f7d397359ac5e55e058fb8dc5d8eda592a90",
+          "size": 8337409,
+          "url": "https://github.com/Ravino/voicego-engine-zarya/releases/download/v0.2.0/zarya-tts-0.2.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "zarya-tts-0.2.0-linux-arm64.tar.gz",
+          "id": "zarya-engine-arm64",
+          "sha256": "84729e70d0e02bef5571168214e03cf7e015e193e480276e499dc36856927772",
+          "size": 8350474,
+          "url": "https://github.com/Ravino/voicego-engine-zarya/releases/download/v0.2.0/zarya-tts-0.2.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "zarya-engine",
+      "kind": "engine",
+      "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
+      "notes": "Pinned zarya-tts staticlib release consumed by cmd/voicego-engine-zarya; artifacts are upstream GitHub release tarballs. The resolver stages only the header, libzarya_tts.a, runtime dictionaries and licenses; libzarya_tts.so and CLI executables are never extracted or linked. Voice packs are delivered separately as pinned data assets from the zarya-voice-packs lock entry.",
+      "ref": "v0.2.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-zarya",
+      "source_url": "https://github.com/Ravino/voicego-engine-zarya/releases/tag/v0.2.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "zarya-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "zarya-voice-sonya-1.0.0.tar.gz",
+          "id": "zarya-voice-sonya",
+          "sha256": "3a9bb3ac757e11a91f5be0f481433f19fe9f7267deed4398ffbc4096a47e976f",
+          "size": 429117153,
+          "url": "https://github.com/Ravino/voicego-engine-zarya/releases/download/voicepacks-v1/zarya-voice-sonya-1.0.0.tar.gz"
+        }
+      ],
+      "id": "zarya-voice-packs",
+      "kind": "data",
+      "license": "Unknown (Zarya voice pack data; see release notes)",
+      "notes": "Pinned Zarya Sonya voice pack (meta.tsv, unitdb.dat, samples.pcm) published as the voicepacks-v1 data-only release of the external engine repository; consumed as a schema-2 catalog data asset installed under the zarya engine data_path (<pack>/). The archive is deterministic and contains no vendor identifiers.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-zarya",
+      "source_url": "https://github.com/Ravino/voicego-engine-zarya/releases/tag/voicepacks-v1",
       "track_latest": true,
       "watched": "releases"
     }

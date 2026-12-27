@@ -78,6 +78,23 @@ def _engine_config(engine: str) -> dict[str, Any]:
                 "and contain no vendor identifiers."
             ),
         }
+    if engine == "zarya":
+        return {
+            "packs": [(pack, display) for pack, display, _rate in metadata.ZARYA_VOICE_PACKS],
+            "version": metadata.ZARYA_VOICE_ASSET_VERSION,
+            "tag": metadata.ZARYA_VOICE_SOURCE_REVISION,
+            "recipe": metadata.ZARYA_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.ZARYA_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-zarya",
+            "license": metadata.ZARYA_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Zarya Sonya voice pack (meta.tsv, unitdb.dat, "
+                "samples.pcm) published as the voicepacks-v1 data-only release "
+                "of the external engine repository; consumed as a schema-2 "
+                "catalog data asset installed under the zarya engine data_path. "
+                "The archive is deterministic and contains no vendor identifiers."
+            ),
+        }
     raise PinError(f"unsupported engine {engine!r}")
 
 
@@ -199,7 +216,7 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", required=True, choices=("lumen", "vesper"))
+    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya"))
     parser.add_argument("--release-dir", required=True, type=Path)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--tag", default=None)

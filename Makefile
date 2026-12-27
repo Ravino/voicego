@@ -122,6 +122,11 @@ VESPER_ENGINE_DIR      ?= $(CURDIR)/build/native-inputs/vesper-amd64
 VESPER_OUT             ?= $(CURDIR)/build/vesper-plugin
 VESPER_TEST_VOICES_DIR ?=
 VESPER_STATICLIB        = $(if $(wildcard $(VESPER_ENGINE_DIR)/libvesper_tts.a),$(VESPER_ENGINE_DIR)/libvesper_tts.a,$(VESPER_ENGINE_DIR)/lib/libvesper_tts.a)
+ZARYA_ENGINE_DIR       ?= $(CURDIR)/build/native-inputs/zarya-amd64
+ZARYA_OUT              ?= $(CURDIR)/build/zarya-plugin
+ZARYA_TEST_VOICES_DIR  ?=
+ZARYA_TEST_DICT_DIR    ?=
+ZARYA_STATICLIB         = $(if $(wildcard $(ZARYA_ENGINE_DIR)/libzarya_tts.a),$(ZARYA_ENGINE_DIR)/libzarya_tts.a,$(ZARYA_ENGINE_DIR)/lib/libzarya_tts.a)
 
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
@@ -290,6 +295,7 @@ endif
         granit-engine-input granit-bundle granit-bundle-arm64 granit-test granit-smoke \
         lumen-engine-input lumen-bundle lumen-bundle-arm64 lumen-test lumen-smoke \
         vesper-engine-input vesper-bundle vesper-bundle-arm64 vesper-test vesper-smoke \
+        zarya-engine-input zarya-bundle zarya-bundle-arm64 zarya-test zarya-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
@@ -754,6 +760,34 @@ vesper-smoke:
 	@VESPER_ENGINE_DIR="$(VESPER_ENGINE_DIR)" VESPER_OUT="$(VESPER_OUT)" \
 		VESPER_TEST_VOICES_DIR="$(VESPER_TEST_VOICES_DIR)" \
 		bash "$(CURDIR)/scripts/vesper_smoke.sh"
+
+## zarya-engine-input / zarya-bundle / zarya-bundle-arm64 / zarya-test /
+## zarya-smoke: optional native Zarya plugin targets (NOT in gate). Voice
+## packs are catalog data assets and are never bundled.
+zarya-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine zarya --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/zarya-$(GRANIT_INPUT_ARCH)"
+
+zarya-bundle:
+	@ZARYA_ENGINE_DIR="$(ZARYA_ENGINE_DIR)" ZARYA_OUT="$(ZARYA_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-zarya/build_native.sh"
+
+zarya-bundle-arm64:
+	@ZARYA_ENGINE_DIR="$(ZARYA_ENGINE_DIR)" ZARYA_OUT="$(ZARYA_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-zarya/build_native.sh" --arch arm64
+
+zarya-test:
+	@CGO_CFLAGS="-I$(ZARYA_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(ZARYA_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		ZARYA_TEST_VOICES_DIR="$(ZARYA_TEST_VOICES_DIR)" \
+		ZARYA_TEST_DICT_DIR="$(ZARYA_TEST_DICT_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags zarya_real -v ./cmd/voicego-engine-zarya
+
+zarya-smoke:
+	@ZARYA_ENGINE_DIR="$(ZARYA_ENGINE_DIR)" ZARYA_OUT="$(ZARYA_OUT)" \
+		ZARYA_TEST_VOICES_DIR="$(ZARYA_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/zarya_smoke.sh"
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned

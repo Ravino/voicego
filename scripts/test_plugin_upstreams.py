@@ -322,6 +322,8 @@ class ValidateTests(unittest.TestCase):
                 "rhvoice-source",
                 "vesper-engine",
                 "vesper-voice-packs",
+                "zarya-engine",
+                "zarya-voice-packs",
             ],
         )
         by_id = {entry["id"]: entry for entry in data["entries"]}
@@ -361,6 +363,60 @@ class ValidateTests(unittest.TestCase):
                 "granit-voice-miron16",
                 "granit-voice-miron16ct",
             ],
+        )
+        zarya_engine = by_id["zarya-engine"]
+        self.assertEqual(zarya_engine["kind"], "engine")
+        self.assertEqual(zarya_engine["repo"], "Ravino/voicego-engine-zarya")
+        self.assertEqual(zarya_engine["ref"], "v0.2.0")
+        self.assertEqual(
+            zarya_engine["commit"], "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f"
+        )
+        self.assertEqual(zarya_engine["engine"]["name"], "zarya")
+        self.assertEqual(zarya_engine["engine"]["version"], "0.2.0")
+        self.assertEqual(zarya_engine["engine"]["c_abi"], {"major": 1, "minor": 0})
+        self.assertEqual(
+            zarya_engine["engine"]["header_sha256"],
+            "54500e095b84160aa24c6f084f31a91859e9bbd4f4d6df4b6f9f21b4b778769c",
+        )
+        self.assertEqual(zarya_engine["engine"]["supported_arches"], ["amd64", "arm64"])
+        self.assertEqual(
+            [
+                (art["arch"], art["sha256"], art["size"])
+                for art in zarya_engine["expected_artifacts"]
+            ],
+            [
+                (
+                    "amd64",
+                    "994fa11c4f4d1a472a5894a00902f7d397359ac5e55e058fb8dc5d8eda592a90",
+                    8337409,
+                ),
+                (
+                    "arm64",
+                    "84729e70d0e02bef5571168214e03cf7e015e193e480276e499dc36856927772",
+                    8350474,
+                ),
+            ],
+        )
+        self.assertEqual(
+            zarya_engine["release_tag_pattern"],
+            r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+        )
+        zarya_voicepacks = by_id["zarya-voice-packs"]
+        self.assertEqual(zarya_voicepacks["kind"], "data")
+        self.assertEqual(zarya_voicepacks["repo"], "Ravino/voicego-engine-zarya")
+        self.assertEqual(zarya_voicepacks["ref"], "voicepacks-v1")
+        self.assertEqual(zarya_voicepacks["track_latest"], True)
+        self.assertEqual(zarya_voicepacks["asset_watch"], "pinned-only")
+        self.assertEqual(
+            zarya_voicepacks["release_tag_pattern"], r"^voicepacks-v[0-9]+$"
+        )
+        self.assertEqual(
+            [art["id"] for art in zarya_voicepacks["expected_artifacts"]],
+            ["zarya-voice-sonya"],
+        )
+        self.assertEqual(
+            zarya_voicepacks["expected_artifacts"][0]["sha256"],
+            "3a9bb3ac757e11a91f5be0f481433f19fe9f7267deed4398ffbc4096a47e976f",
         )
         self.assertEqual(
             by_id["newfon-rulex-data"]["tag_pattern"],

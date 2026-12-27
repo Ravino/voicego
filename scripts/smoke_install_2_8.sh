@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -553,6 +553,35 @@ for voice in $vesper_packs; do
   wait_pcm "$e/daemon.log" 0
   stop_daemon
 done
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Zarya: schema-2 bundle + recommended catalog Sonya voice pack ---
+log "zarya flow"
+e="$W/zarya"
+write_env_config "$e" zarya ru sonya
+set_env_vars "$e"
+run_cli plugin info zarya --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "zarya"' "$e/info.json" || grep -qF '"name": "zarya"' "$e/info.json" || fail "zarya info output unexpected"
+install_from_catalog "$e" zarya --yes --no-reload
+[ -f "$e/config/voicego/engines/zarya.toml" ] || fail "zarya engine config missing"
+check_config "$e/config/voicego/engines/zarya.toml" \
+  '^[[:space:]]*default_voice[[:space:]]*=[[:space:]]*"sonya"' \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+zarya_data="$e/data/voicego/engines/zarya/data"
+grep -qF "data_path = \"$zarya_data\"" "$e/config/voicego/engines/zarya.toml" || \
+  fail "zarya data_path was not seeded to $zarya_data"
+check_asset_installed zarya zarya-voice-sonya "$e"
+for file in meta.tsv unitdb.dat samples.pcm; do
+  [ -f "$zarya_data/sonya/$file" ] || fail "zarya asset sonya $file missing at $zarya_data/sonya"
+done
+[ -f "$e/config/voicego/engines.d/zarya.toml" ] || fail "zarya drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/zarya/1.0.0" --engine zarya --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+start_daemon "$e"
+wait_runtime "$e" zarya 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine zarya -language ru \
+  -voice sonya -text "привет" -timeout 120s | tee "$e/ssip-sonya.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---
