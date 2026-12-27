@@ -213,6 +213,7 @@ func TestEnginePresetsAndMapping(t *testing.T) {
 	cfg.DictDir = "/data/dicts"
 	cfg.OutputRate = 48000
 	cfg.Normalize = true
+	cfg.EarlyStream = true
 	cfg.Tone = 1.25
 	cfg.DSPSmooth = 0.5
 	cfg.DurationScale = 1.25
@@ -261,7 +262,7 @@ func TestEnginePresetsAndMapping(t *testing.T) {
 		t.Fatalf("mapped rates = %v/%v, want 4.0/1.0", calls[1].Rate, calls[2].Rate)
 	}
 	for _, c := range calls {
-		if c.VoiceRate != 48000 || c.OutputRate != 48000 || !c.Normalize || c.DictDir != "/data/dicts" {
+		if c.VoiceRate != 48000 || c.OutputRate != 48000 || !c.Normalize || !c.EarlyStream || c.DictDir != "/data/dicts" {
 			t.Fatalf("call = %+v", c)
 		}
 		if c.Tone != 1.25 || c.DSPSmooth != 0.5 || c.DurationScale != 1.25 ||
@@ -285,7 +286,7 @@ func TestEnginePresetsAndMapping(t *testing.T) {
 	if err := raw.Synthesize(context.Background(), &enginev1.SynthRequest{Text: "Привет"}, &testSink{}); err != nil {
 		t.Fatalf("Synthesize(raw): %v", err)
 	}
-	if c := rawFake.calls()[0]; c.Normalize || c.OutputRate != 0 || c.Preset != "neutral" || c.VoiceRate != 22050 {
+	if c := rawFake.calls()[0]; c.Normalize || c.EarlyStream || c.OutputRate != 0 || c.Preset != "neutral" || c.VoiceRate != 22050 {
 		t.Fatalf("raw call = %+v", c)
 	}
 

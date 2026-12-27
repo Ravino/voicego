@@ -62,6 +62,12 @@ default_preset = "neutral"
 # `volume` linear gain only.
 # normalize = false
 
+# Phrase-wise early streaming (LUMEN_TTS_PARAM_EARLY_STREAM): emit the first
+# chunk after the first phrase is selected/rendered instead of the whole
+# utterance, lowering first-chunk latency on long text. Duration may differ
+# ~0.3-2.5% from offline; default false keeps PCM byte-identical to offline.
+# early_stream = false
+
 # Engine parameter extensions (optional; values are passed to the C ABI):
 # tone = 1.0                 # [0.5, 2.0], default 1.0 (global; SSIP has no tone field)
 # [voice_tones]              # optional per-voice tone override (same range)

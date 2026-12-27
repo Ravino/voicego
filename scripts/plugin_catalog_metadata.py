@@ -588,10 +588,10 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
     },
     "lumen": {
         "license": "MIT OR Apache-2.0",
-        "license_url": "https://github.com/Ravino/voicego-engine-lumen/blob/v0.1.0/LICENSE",
+        "license_url": "https://github.com/Ravino/voicego-engine-lumen/blob/v0.1.1/LICENSE",
         "license_class": "free",
-        "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.0",
-        "source_revision": "1a25075c072923e67cfb15671b0f56e1f89e1507",
+        "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.1",
+        "source_revision": "260533453040ccc9ddb90cdc9bb041b70bcae585",
         "build_recipe": "lumen-engine-release-v1",
     },
     "vesper": {
@@ -1293,6 +1293,13 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "normalize",
             "boolean",
             "Enable utterance peak normalization (0.92); buffers the utterance before the first callback.",
+            "prosody",
+            default=False,
+        ),
+        _field(
+            "early_stream",
+            "boolean",
+            "Enable phrase-wise early streaming (LUMEN_TTS_PARAM_EARLY_STREAM): lower first-chunk latency on long text; duration may differ ~0.3-2.5% from offline.",
             "prosody",
             default=False,
         ),

@@ -195,46 +195,46 @@
       "artifact_source": "upstream",
       "asset_watch": "all",
       "build_recipe_id": "lumen-engine-release-v1",
-      "commit": "1a25075c072923e67cfb15671b0f56e1f89e1507",
+      "commit": "260533453040ccc9ddb90cdc9bb041b70bcae585",
       "engine": {
         "c_abi": {
           "major": 1,
           "minor": 0
         },
-        "header_sha256": "b9c7403b97dff2beae3caf9ec28cd491f7eabb559c516482e9f338a079c0b407",
+        "header_sha256": "bd98d59982395454fa35072b276780df5e3af771370c677d7949eaf9a6c88d07",
         "min_glibc": "2.31",
         "name": "lumen",
         "supported_arches": [
           "amd64",
           "arm64"
         ],
-        "version": "0.1.0"
+        "version": "0.1.1"
       },
       "expected_artifacts": [
         {
           "arch": "amd64",
-          "archive": "lumen-tts-0.1.0-linux-amd64.tar.gz",
+          "archive": "lumen-tts-0.1.1-linux-amd64.tar.gz",
           "id": "lumen-engine-amd64",
-          "sha256": "d8efd90f72122232f682cfa088e91747582da989c861160d906e2c6f61f1d5d4",
-          "size": 10529572,
-          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.0/lumen-tts-0.1.0-linux-amd64.tar.gz"
+          "sha256": "8b3b628758f556f3253b6a8907d145702ef962d3f2d4e52e80d6b2a26496024d",
+          "size": 10544631,
+          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.1/lumen-tts-0.1.1-linux-amd64.tar.gz"
         },
         {
           "arch": "arm64",
-          "archive": "lumen-tts-0.1.0-linux-arm64.tar.gz",
+          "archive": "lumen-tts-0.1.1-linux-arm64.tar.gz",
           "id": "lumen-engine-arm64",
-          "sha256": "b5d72ac5a096710e53402eb6da74a5e4179e7ade9eba3e3ba21d93f6e796d759",
-          "size": 10173176,
-          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.0/lumen-tts-0.1.0-linux-arm64.tar.gz"
+          "sha256": "906cccddfd9fcee0e2269f3d11165a4258d53c38c207a16d5276c64c2b1bf50e",
+          "size": 10192856,
+          "url": "https://github.com/Ravino/voicego-engine-lumen/releases/download/v0.1.1/lumen-tts-0.1.1-linux-arm64.tar.gz"
         }
       ],
       "id": "lumen-engine",
       "kind": "engine",
       "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
       "notes": "Pinned lumen-tts staticlib release consumed by cmd/voicego-engine-lumen; artifacts are upstream GitHub release tarballs. The resolver stages only the header, liblumen_tts.a, runtime dictionaries and licenses; liblumen_tts.so and CLI executables are never extracted or linked. Voice packs are delivered separately as pinned data assets from the lumen-voice-packs lock entry.",
-      "ref": "v0.1.0",
+      "ref": "v0.1.1",
       "repo": "Ravino/voicego-engine-lumen",
-      "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.0",
+      "source_url": "https://github.com/Ravino/voicego-engine-lumen/releases/tag/v0.1.1",
       "track_latest": true,
       "watched": "releases"
     },

@@ -266,6 +266,9 @@ func (b *nativeBackend) synthesize(ctx context.Context, req synthRequest, sink e
 	if req.Normalize {
 		params.flags |= C.LUMEN_TTS_PARAM_NORMALIZE
 	}
+	if req.EarlyStream {
+		params.flags |= C.LUMEN_TTS_PARAM_EARLY_STREAM
+	}
 	if req.FormantSet {
 		params.formant_shift = C.float(req.FormantShift)
 		params.flags |= C.LUMEN_TTS_PARAM_FORMANT_SET

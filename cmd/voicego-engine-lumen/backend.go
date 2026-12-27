@@ -70,6 +70,9 @@ type synthRequest struct {
 	OutputRate uint32
 	// Normalize requests utterance peak normalization (buffers the utterance).
 	Normalize bool
+	// EarlyStream sets LUMEN_TTS_PARAM_EARLY_STREAM for phrase-wise lazy
+	// selection/emission (lower first-chunk latency on long text).
+	EarlyStream bool
 }
 
 // backend isolates the synthesis core (linked Rust staticlib under

@@ -23,7 +23,7 @@ const (
 	languageCode = "ru"
 
 	// pluginVersion is the semver of this plugin BINARY.
-	pluginVersion = "1.0.0"
+	pluginVersion = "1.0.1"
 
 	pcmFormat = enginev1.PCMFormat_PCM_S16LE
 
@@ -315,6 +315,7 @@ func (e *lumenEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest
 		"crossfade_samples", e.cfg.CrossfadeSamples,
 		"dict_dir", dictDir,
 		"output_rate", e.cfg.OutputRate,
+		"early_stream", e.cfg.EarlyStream,
 	)
 	e.warner.warnIfSeen(e.logger,
 		req.GetPunctuation(), req.GetCapLetRecogn(), req.GetPitchRange(),
@@ -340,6 +341,7 @@ func (e *lumenEngine) Synthesize(ctx context.Context, req *enginev1.SynthRequest
 		DictDir:          dictDir,
 		OutputRate:       uint32(e.cfg.OutputRate),
 		Normalize:        e.cfg.Normalize,
+		EarlyStream:      e.cfg.EarlyStream,
 	}
 	if v := e.cfg.FormantShift; v != nil {
 		sr.FormantShift, sr.FormantSet = float32(*v), true

@@ -13,7 +13,7 @@ func TestParseConfigDefaults(t *testing.T) {
 		t.Fatalf("parseConfig(empty) = %v", err)
 	}
 	if cfg.DefaultPreset != "neutral" || cfg.DefaultVoice != "" || cfg.VoicesDir != "" ||
-		cfg.DictDir != "" || cfg.DictPath != "" || cfg.OutputRate != 0 || cfg.Normalize ||
+		cfg.DictDir != "" || cfg.DictPath != "" || cfg.OutputRate != 0 || cfg.Normalize || cfg.EarlyStream ||
 		cfg.Tone != 1.0 || cfg.DSPSmooth != 0 || cfg.DurationScale != 1.15 ||
 		cfg.ChunkSamples != defaultChunkSamples || cfg.Threads != 0 || cfg.BeamWidth != 0 ||
 		cfg.TopK != 0 || cfg.CrossfadeSamples != 0 || cfg.FormantShift != nil ||
@@ -30,6 +30,7 @@ default_voice = " kira "
 default_preset = " Warm "
 output_rate = 48000
 normalize = true
+early_stream = true
 tone = 1.25
 formant_shift = 1
 brightness_db = 2.5
@@ -54,7 +55,7 @@ yar = "soft"
 	if cfg.VoicesDir != "/data/voices" || cfg.DictDir != "/data/dicts" {
 		t.Fatalf("paths not trimmed: %+v", cfg)
 	}
-	if cfg.DefaultVoice != "kira" || cfg.DefaultPreset != "warm" || cfg.OutputRate != 48000 || !cfg.Normalize {
+	if cfg.DefaultVoice != "kira" || cfg.DefaultPreset != "warm" || cfg.OutputRate != 48000 || !cfg.Normalize || !cfg.EarlyStream {
 		t.Fatalf("config = %+v", cfg)
 	}
 	if cfg.VoicePresets["yar_premium"] != "deep" || cfg.VoicePresets["yar"] != "soft" {

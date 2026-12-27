@@ -282,8 +282,8 @@ def build_fixture(workspace: Path) -> dict:
             ("piper", "1.1.0"),
             ("piper-streaming", "1.0.0"),
             ("granit", "1.0.0"),
-            ("lumen", "1.0.0"),
-            ("vesper", "1.0.0"),
+            ("lumen", "1.0.1"),
+            ("vesper", "1.0.1"),
         )
     )
     for name in engine_bundles:

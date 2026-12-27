@@ -1,6 +1,6 @@
 # Lumen engine plugin for VoiceGo
 
-`voicego-engine-lumen` (`PluginVersion` `1.0.0`) is the VoiceGo engine plugin
+`voicego-engine-lumen` (`PluginVersion` `1.0.1`) is the VoiceGo engine plugin
 for the Lumen Russian speech engine (`Ravino/voicego-engine-lumen`). It is an
 integration wrapper only: synthesis, prosody, timbre presets and voice-pack
 decoding live in the engine's pinned staticlib (`liblumen_tts.a`), reached
@@ -26,6 +26,10 @@ Voices are discovered from installed packs (`<pack>/manifest.json`,
 `index.bin`, `corpus.pcm`, optional `features.bin`). Language: `ru` (Russian);
 gender follows the frontend profile (`yar` male, `kira`/`mila` female).
 `output_rate = 48000` negotiates 48 kHz output; default is native 22050 Hz.
+`early_stream = true` enables the engine's opt-in phrase-wise streaming
+(`LUMEN_TTS_PARAM_EARLY_STREAM`), lowering first-chunk latency on long text at
+the cost of a ~0.3-2.5% duration difference from offline output; it is off by
+default so normal streaming PCM stays byte-identical to offline.
 `Validate` reports an actionable error when no packs are installed.
 
 ## Capabilities and wire mapping
@@ -39,7 +43,7 @@ gender follows the frontend profile (`yar` male, `kira`/`mila` female).
   voice type, spelling.
 - Config fields: `data_path`, `voices_dir`, `dict_dir`, `dict_path`,
   `default_voice`, `default_preset`, `voice_presets`, `voice_tones`,
-  `output_rate`, `normalize`, `tone`, `formant_shift`, `brightness_db`,
+  `output_rate`, `normalize`, `early_stream`, `tone`, `formant_shift`, `brightness_db`,
   `warmth_db`, `resonance_db`, `breathiness`, `dsp_smooth`, `duration_scale`,
   `chunk_samples`, `threads`, `beam_width`, `top_k`, `crossfade_samples`.
   See `lumen.example.toml` for ranges and defaults; unknown keys fail start.
@@ -58,7 +62,7 @@ gender follows the frontend profile (`yar` male, `kira`/`mila` female).
 . ./.envrc
 make lumen-engine-input     # resolve pinned release into build/native-inputs/lumen-amd64
 make lumen-bundle           # signed local bundle under build/lumen-plugin
-make lumen-bundle-arm64     # cross-built arm64 bundle (aarch64-linux-gnu-gcc)
+make lumen-bundle-arm64     # cross-built arm64 bundle (aarch64-linux-gnu-gcc; set LUMEN_ENGINE_DIR=build/native-inputs/lumen-arm64, or --engine-dir, after resolving arm64 input)
 go test ./cmd/voicego-engine-lumen/
 go test -race ./cmd/voicego-engine-lumen/
 make lumen-test             # native cgo tests (skip without voice packs)

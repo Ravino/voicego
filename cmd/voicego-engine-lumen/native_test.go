@@ -206,6 +206,37 @@ func TestNativeOutputRate48000(t *testing.T) {
 	}
 }
 
+func TestNativeEarlyStream(t *testing.T) {
+	dir := testVoicesDir(t)
+	text := "Привет! Это проверка длинного текста для раннего потока: несколько фраз, пауза и ещё одна фраза в конце."
+	render := func(early bool) ([]byte, uint32) {
+		eng := newNativeTestEngine(t, config{VoicesDir: dir, DefaultPreset: "neutral", EarlyStream: early})
+		sink := &nativeSink{}
+		if err := eng.Synthesize(context.Background(), &enginev1.SynthRequest{Voice: "mila_premium", Text: text}, sink); err != nil {
+			t.Fatalf("Synthesize(early=%v): %v", early, err)
+		}
+		chunks, bytesWritten, nonzero, rate := sink.stats()
+		if chunks == 0 || bytesWritten < 1000 || nonzero == 0 || rate != 22050 {
+			t.Fatalf("PCM stats early=%v chunks=%d bytes=%d nonzero=%d rate=%d", early, chunks, bytesWritten, nonzero, rate)
+		}
+		return sink.pcm(), rate
+	}
+	normal, normalRate := render(false)
+	early, earlyRate := render(true)
+	if normalRate != earlyRate {
+		t.Fatalf("rate normal=%d early=%d", normalRate, earlyRate)
+	}
+	if bytes.Equal(normal, early) {
+		t.Fatal("early_stream produced byte-identical PCM to normal streaming")
+	}
+	// Phrase-wise streaming may differ slightly in duration (documented
+	// ~0.3-2.5%) but must stay within a reasonable bound of offline output.
+	ratio := float64(len(early)) / float64(len(normal))
+	if ratio < 0.90 || ratio > 1.10 {
+		t.Fatalf("early/normal PCM byte ratio = %.4f, want within [0.90, 1.10]", ratio)
+	}
+}
+
 func TestNativePresetChangesOutput(t *testing.T) {
 	dir := testVoicesDir(t)
 	cfg := config{VoicesDir: dir, DefaultPreset: "neutral"}

@@ -503,7 +503,7 @@ for pack in $lumen_packs; do
   [ -f "$lumen_data/$pack/corpus.pcm" ] || fail "lumen asset $pack corpus.pcm missing at $lumen_data/$pack"
 done
 [ -f "$e/config/voicego/engines.d/lumen.toml" ] || fail "lumen drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/lumen/1.0.0" --engine lumen --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/lumen/1.0.1" --engine lumen --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 for voice in $lumen_packs; do
   sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
   chmod 644 "$e/config/voicego/voicego.toml"

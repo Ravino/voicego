@@ -62,6 +62,16 @@ type config struct {
 	// the whole utterance before the first callback.
 	Normalize bool `toml:"normalize"`
 
+	// EarlyStream enables the engine's opt-in phrase-wise early streaming
+	// (LUMEN_TTS_PARAM_EARLY_STREAM, 0x200): the first chunk is emitted after
+	// the first phrase is selected and rendered instead of the whole utterance,
+	// cutting first-chunk latency on long text. Duration may differ ~0.3-2.5%
+	// from offline depending on phrase/pause split. Default false keeps normal
+	// streaming PCM byte-identical to offline. When Normalize, non-zero
+	// DSPSmooth or a non-default volume envelope buffers the full utterance,
+	// those stages still wait for the complete phrase stream.
+	EarlyStream bool `toml:"early_stream"`
+
 	// Tone is the engine voice tone in [0.5, 2.0] (default 1.0; maps to
 	// (tone-1)*2 semitones around pitch).
 	Tone float64 `toml:"tone"`
