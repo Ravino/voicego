@@ -1,5 +1,36 @@
 # voicego — Changelog
 
+## v2.8.6 — 2026-12-28
+
+- **External engine repository support and Granit, Lumen, Vesper and Zarya
+  engine plugins.** Added pinned external-engine resolver/audit/pin tooling,
+  schema-2 catalog voice data assets from the `voicepacks-v1` release, and the
+  initial Granit 1.0.0 pilot with its signed local bundle flow; added the
+  Lumen, Vesper and Zarya engine plugins with `voicego-engine-lumen` pinned to
+  engine v0.1.2 (early streaming) and `voicego-engine-vesper` pinned to v0.1.1
+  / `voicego-engine-zarya` v0.1.0. The catalog publish workflow and smoke
+  scripts cover the new external engines and every Granit voice default.
+- **Writable engine cache and XDG-cache install staging.** Shipped systemd
+  user units now set `CacheDirectory=voicego` (`%C/voicego`) so engines with
+  cache views (Vesper) start under `ProtectHome=read-only`, and plugin
+  install/asset extraction stages under `$XDG_CACHE_HOME/voicego/tmp` instead
+  of shared `/tmp` (honoring a usable explicit `TMPDIR`, falling back on
+  unusable overrides). Added `GOMEMLIMIT=36MiB` to the shipped and
+  packaged/hardened units with its evaluation report.
+- **Plugin version bumps for changed catalog bundles.** Bumped espeak 1.0.4,
+  espeak-ng 1.0.2, rhvoice 1.0.4, newfon 0.5.1, piper 1.1.1,
+  piper-streaming 1.0.2 and granit 1.0.1, and pinned their build revisions in
+  `plugins/build-revisions.json`. The CLI host-version fallback reports 2.8.6.
+- **SDK and SSIP client fixes.** `pkg/sdk/engine` closes the sink under its
+  mutex before `Synthesize` returns so a late callback cannot race teardown,
+  and the SSIP client scales the `SPEAK` write deadline with payload size so
+  large utterances no longer hit a fixed timeout.
+- **Installer, test and tooling hardening.** `scripts/install_release.sh`
+  validates the `--version` argument and required tools; project-local temp
+  root guards/defaults were hardened; pause integration and recovery tests
+  were synchronized against fixture races; catalog publish tooling prepares
+  its scratch root first and CI skips unnecessary runs on docs-only changes.
+
 ## v2.8.5 — 2026-12-25
 
 - **Per-module underrun labels, SIGHUP `auto` re-probe and piper×ALSA crackle
