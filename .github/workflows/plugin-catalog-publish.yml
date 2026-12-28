@@ -2669,7 +2669,7 @@ jobs:
           docker run --rm \
             --network none \
             --read-only \
-            --tmpfs /tmp:rw,nosuid,exec,size=4g,mode=1777 \
+            --tmpfs /tmp:rw,nosuid,exec,size=8g,mode=1777 \
             --cap-drop ALL \
             --security-opt no-new-privileges \
             --pids-limit 2048 \
