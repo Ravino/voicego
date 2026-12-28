@@ -181,6 +181,123 @@ func TestAssetExtractLayoutAndLimits(t *testing.T) {
 		assertExitCode(t, err, configedit.ExitValidation)
 	})
 
+	t.Run("single-pass wrapped and unwrapped extraction are equivalent", func(t *testing.T) {
+		payload := []rawTarEntry{
+			{hdr: tar.Header{Name: "sub", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "sub/data.bin", Mode: 0o644}, data: []byte("model-bytes")},
+			{hdr: tar.Header{Name: "run.sh", Mode: 0o755}, data: []byte("#!/bin/sh\nexit 0\n")},
+			{hdr: tar.Header{Name: "private", Typeflag: tar.TypeDir, Mode: 0o700}},
+			{hdr: tar.Header{Name: "private/secret.bin", Mode: 0o644}, data: []byte("s3cr3t")},
+		}
+		wrapped := make([]rawTarEntry, 0, len(payload)+1)
+		wrapped = append(wrapped, rawTarEntry{hdr: tar.Header{Name: "bundle", Typeflag: tar.TypeDir, Mode: 0o755}})
+		for _, e := range payload {
+			hdr := e.hdr
+			hdr.Name = "bundle/" + hdr.Name
+			wrapped = append(wrapped, rawTarEntry{hdr: hdr, data: e.data})
+		}
+		unwrappedExt, err := ExtractAssetArchive(writeRawTarGz(t, payload), AssetFormatTarGz, t.TempDir())
+		if err != nil {
+			t.Fatalf("extract unwrapped: %v", err)
+		}
+		wrappedExt, err := ExtractAssetArchive(writeRawTarGz(t, wrapped), AssetFormatTarGz, t.TempDir())
+		if err != nil {
+			t.Fatalf("extract wrapped: %v", err)
+		}
+		if unwrappedExt.Wrapped || !wrappedExt.Wrapped {
+			t.Fatalf("Wrapped flags = %v/%v, want false/true", unwrappedExt.Wrapped, wrappedExt.Wrapped)
+		}
+		if unwrappedExt.Files != 3 || wrappedExt.Files != 3 || unwrappedExt.Bytes != wrappedExt.Bytes {
+			t.Fatalf("extractions differ: %+v vs %+v", unwrappedExt, wrappedExt)
+		}
+		if _, err := os.Stat(filepath.Join(wrappedExt.Dir, "bundle")); !os.IsNotExist(err) {
+			t.Fatalf("wrapper directory still present after unwrap (err=%v)", err)
+		}
+		tree := func(dir string) map[string]string {
+			out := map[string]string{}
+			if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				rel, err := filepath.Rel(dir, p)
+				if err != nil {
+					return err
+				}
+				if rel == "." {
+					return nil
+				}
+				fi, err := d.Info()
+				if err != nil {
+					return err
+				}
+				mode := fi.Mode().Perm()
+				if d.IsDir() {
+					out[filepath.ToSlash(rel)] = "dir:" + mode.String()
+					return nil
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				out[filepath.ToSlash(rel)] = "file:" + mode.String() + ":" + string(data)
+				return nil
+			}); err != nil {
+				t.Fatalf("walk %s: %v", dir, err)
+			}
+			return out
+		}
+		a, b := tree(unwrappedExt.Dir), tree(wrappedExt.Dir)
+		if len(a) != len(b) {
+			t.Fatalf("tree sizes differ: %v vs %v", a, b)
+		}
+		for rel, va := range a {
+			if vb, ok := b[rel]; !ok || vb != va {
+				t.Fatalf("tree entry %q differs: %q vs %q (present=%v)", rel, va, vb, ok)
+			}
+		}
+	})
+
+	t.Run("single-pass failure removes staging directory", func(t *testing.T) {
+		parent := t.TempDir()
+		// The first regular file is written during the pass; the later symlink
+		// entry must reject the archive and remove the whole staging directory.
+		bad := writeRawTarGz(t, []rawTarEntry{
+			{hdr: tar.Header{Name: "a.bin"}, data: []byte("partial")},
+			{hdr: tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "a.bin"}},
+		})
+		_, err := ExtractAssetArchive(bad, AssetFormatTarGz, parent)
+		assertExitCode(t, err, configedit.ExitValidation)
+		if left, rerr := os.ReadDir(parent); rerr != nil || len(left) != 0 {
+			t.Fatalf("staging leftovers after failed extraction: %v, err=%v", left, rerr)
+		}
+
+		// A total-size limit tripped by the second file also removes the
+		// already-extracted first file.
+		over := writeRawTarGz(t, []rawTarEntry{
+			{hdr: tar.Header{Name: "a.bin"}, data: []byte("12345678")},
+			{hdr: tar.Header{Name: "b.bin"}, data: []byte("12345678")},
+		})
+		_, err = extractAssetArchiveWithLimits(over, AssetFormatTarGz, parent, assetLayoutSpec{Validator: "generic_tree"}, assetArchiveLimits{maxTotal: 10})
+		assertExitCode(t, err, configedit.ExitValidation)
+		if left, rerr := os.ReadDir(parent); rerr != nil || len(left) != 0 {
+			t.Fatalf("staging leftovers after limit failure: %v, err=%v", left, rerr)
+		}
+	})
+
+	t.Run("decompressed size limit bounds streaming extraction", func(t *testing.T) {
+		parent := t.TempDir()
+		// 2 MiB of zeros compresses to a few KiB; the streaming limiter must
+		// reject it at 1 MiB before materializing the whole payload.
+		bomb := writeRawTarGz(t, []rawTarEntry{
+			{hdr: tar.Header{Name: "zeros.bin"}, data: make([]byte, 2<<20)},
+		})
+		_, err := extractAssetArchiveWithLimits(bomb, AssetFormatTarGz, parent, assetLayoutSpec{Validator: "generic_tree"}, assetArchiveLimits{maxDecompressed: 1 << 20})
+		assertExitCode(t, err, configedit.ExitValidation)
+		if left, rerr := os.ReadDir(parent); rerr != nil || len(left) != 0 {
+			t.Fatalf("staging leftovers after decompressed-limit failure: %v, err=%v", left, rerr)
+		}
+	})
+
 	t.Run("validate tree rejects symlink and special file", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "a.bin"), []byte("x"), 0o644); err != nil {

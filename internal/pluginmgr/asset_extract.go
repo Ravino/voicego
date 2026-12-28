@@ -896,20 +896,16 @@ func ExtractAssetArchiveWithLayout(archivePath, format, stageParent string, spec
 	return extractAssetArchiveWithLimits(archivePath, format, stageParent, spec, defaultAssetArchiveLimits())
 }
 
+// extractAssetArchiveWithLimits validates and extracts an asset archive in a
+// single decompression pass. Entries are written to the private staging
+// directory under their archive paths while walkAssetArchive validates them;
+// once the archive is fully verified, a single wrapping top-level directory
+// (if any) is unwrapped by renaming its children to the staging root and the
+// extracted tree is validated and fsynced. Any failure removes the whole
+// staging directory, so nothing is left behind.
 func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec assetLayoutSpec, lim assetArchiveLimits) (*AssetExtraction, error) {
-	entries, err := walkAssetArchive(archivePath, format, lim, nil)
-	if err != nil {
-		return nil, err
-	}
-	prefix := assetArchiveUnwrapPrefix(entries)
-	if err := validateAssetLayoutEntries(entries, prefix, spec); err != nil {
-		return nil, err
-	}
-	var files int
-	for _, e := range entries {
-		if !e.isDir {
-			files++
-		}
+	if !validAssetFormat(format) {
+		return nil, validationf("unsupported asset archive format %q", format)
 	}
 	var total int64
 	var stageDir string
@@ -986,54 +982,47 @@ func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec
 		return nil
 	}
 
-	_, err = walkAssetArchive(archivePath, format, lim, func(hdr *tar.Header, name string, r io.Reader) error {
-		rel, skip, rerr := stripAssetPrefix(name, prefix, r == nil)
-		if rerr != nil {
-			return rerr
-		}
-		if skip {
-			return nil
-		}
+	entries, err := walkAssetArchive(archivePath, format, lim, func(hdr *tar.Header, name string, r io.Reader) error {
 		perm := os.FileMode(hdr.Mode) & 0o777
 		if r == nil {
-			return ensureDir(rel, perm, true)
+			return ensureDir(name, perm, true)
 		}
-		relDir := path.Dir(rel)
+		relDir := path.Dir(name)
 		if relDir == "." {
 			relDir = ""
 		}
 		if derr := ensureDir(relDir, 0o755, false); derr != nil {
 			return derr
 		}
-		full := filepath.Join(stageDir, filepath.FromSlash(rel))
+		full := filepath.Join(stageDir, filepath.FromSlash(name))
 		if !strings.HasPrefix(full, stageDir+string(filepath.Separator)) {
-			return validationf("asset archive file %q escapes staging directory", rel)
+			return validationf("asset archive file %q escapes staging directory", name)
 		}
 		f, oerr := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 		if oerr != nil {
 			if errors.Is(oerr, os.ErrExist) {
-				return validationf("asset archive duplicate or pre-existing target %q", rel)
+				return validationf("asset archive duplicate or pre-existing target %q", name)
 			}
-			return wrapErr(configedit.ExitOperational, "extract", oerr, "create asset file %s", rel)
+			return wrapErr(configedit.ExitOperational, "extract", oerr, "create asset file %s", name)
 		}
 		written, werr := io.Copy(f, io.LimitReader(r, hdr.Size+1))
 		if werr != nil {
 			_ = f.Close()
-			return validationf("asset archive file %q is corrupt: %v", rel, werr)
+			return validationf("asset archive file %q is corrupt: %v", name, werr)
 		}
 		if written != hdr.Size {
 			_ = f.Close()
-			return validationf("asset archive file %q size mismatch (got %d, expected %d)", rel, written, hdr.Size)
+			return validationf("asset archive file %q size mismatch (got %d, expected %d)", name, written, hdr.Size)
 		}
 		if serr := f.Sync(); serr != nil {
 			_ = f.Close()
-			return wrapErr(configedit.ExitOperational, "extract", serr, "fsync asset file %s", rel)
+			return wrapErr(configedit.ExitOperational, "extract", serr, "fsync asset file %s", name)
 		}
 		if cerr := f.Close(); cerr != nil {
-			return wrapErr(configedit.ExitOperational, "extract", cerr, "close asset file %s", rel)
+			return wrapErr(configedit.ExitOperational, "extract", cerr, "close asset file %s", name)
 		}
 		if cerr := os.Chmod(full, perm); cerr != nil {
-			return wrapErr(configedit.ExitOperational, "extract", cerr, "chmod asset file %s", rel)
+			return wrapErr(configedit.ExitOperational, "extract", cerr, "chmod asset file %s", name)
 		}
 		total += written
 		return nil
@@ -1041,6 +1030,21 @@ func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec
 	if err != nil {
 		cleanup()
 		return nil, err
+	}
+	prefix := assetArchiveUnwrapPrefix(entries)
+	if err := validateAssetLayoutEntries(entries, prefix, spec); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := unwrapAssetStagePrefix(stageDir, prefix); err != nil {
+		cleanup()
+		return nil, err
+	}
+	var files int
+	for _, e := range entries {
+		if !e.isDir {
+			files++
+		}
 	}
 	if err := ValidateAssetTreeLayout(stageDir, spec); err != nil {
 		cleanup()
@@ -1056,6 +1060,37 @@ func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec
 		Bytes:   total,
 		Wrapped: prefix != "",
 	}, nil
+}
+
+// unwrapAssetStagePrefix moves the children of a single wrapping top-level
+// directory (already extracted under stageDir/prefix) up to stageDir and
+// removes the now-empty wrapper. Renames stay on one filesystem, so this
+// costs metadata operations only and never re-reads the compressed archive.
+func unwrapAssetStagePrefix(stageDir, prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	prefixDir := filepath.Join(stageDir, filepath.FromSlash(prefix))
+	children, err := os.ReadDir(prefixDir)
+	if err != nil {
+		return wrapErr(configedit.ExitOperational, "extract", err, "read asset archive top-level directory %s", prefix)
+	}
+	for _, child := range children {
+		src := filepath.Join(prefixDir, child.Name())
+		dst := filepath.Join(stageDir, child.Name())
+		if _, lerr := os.Lstat(dst); lerr == nil {
+			return validationf("asset archive layout conflicts with top-level directory %q", prefix)
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return wrapErr(configedit.ExitOperational, "extract", lerr, "stat asset staging path %s", dst)
+		}
+		if rerr := os.Rename(src, dst); rerr != nil {
+			return wrapErr(configedit.ExitOperational, "extract", rerr, "unwrap asset archive top-level directory %s", prefix)
+		}
+	}
+	if rerr := os.Remove(prefixDir); rerr != nil {
+		return wrapErr(configedit.ExitOperational, "extract", rerr, "remove asset archive top-level directory %s", prefix)
+	}
+	return nil
 }
 
 // ValidateAssetTreeLayout checks an extracted tree against a validator and
