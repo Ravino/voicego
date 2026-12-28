@@ -173,20 +173,20 @@ func TestWriteCancelOnAgain(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Pre-fill the stub's buffer so the first writeFrames returns
-	// errAgain and the writer parks on waitWritable.
+	// Pre-fill the stub's buffer and freeze its playback clock so the first
+	// writeFrames returns errAgain and the writer parks on waitWritable until
+	// the cancellation arrives. Without stall, the wall-clock drainer can free
+	// a period before the cancel fires (e.g. under scheduler contention),
+	// letting the one-period write complete and return nil instead of
+	// context.Canceled.
 	stub := stubFromSink(t, s)
 	stub.mu.Lock()
+	stub.stall = true
 	stub.pending = ach.BufferFrames
 	stub.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	// Cancel shortly after the Write call kicks off so the writer is
-	// guaranteed to be inside waitWritable.
-	go func() {
-		time.Sleep(5 * time.Millisecond)
-		cancel()
-	}()
+	ctx, cancel := cancelWhenWriterParked(t.Context(), stub)
+	defer cancel()
 
 	// One period of S16LE mono.
 	pcm := make([]byte, ach.PeriodFrames*2)
@@ -317,11 +317,8 @@ func TestDrainPadWriteIsCancellable(t *testing.T) {
 	stub.pending = ach.BufferFrames
 	stub.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
+	ctx, cancel := cancelWhenWriterParked(t.Context(), stub)
+	defer cancel()
 
 	start := time.Now()
 	err = s.Drain(ctx)
@@ -420,11 +417,8 @@ func TestDrainCancelDropsResidual(t *testing.T) {
 	stub.pending = ach.BufferFrames
 	stub.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
+	ctx, cancel := cancelWhenWriterParked(t.Context(), stub)
+	defer cancel()
 	if err := s.Drain(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Drain err=%v, want context.Canceled", err)
 	}
@@ -1051,6 +1045,25 @@ func TestSinkCancelClearsStaleCancelSignal(t *testing.T) {
 		t.Fatal("signalCh still carries a stale cancel after Cancel; clearCancel did not run on the Cancel boundary")
 	default:
 	}
+}
+
+// cancelWhenWriterParked derives a cancelable context that is cancelled once
+// the stub's writer has actually parked in waitWritable with a full buffer.
+// Synchronizing on stub.waitEntered replaces fixed sleeps: it guarantees the
+// writer is on the EAGAIN path (past serveWriteResampled's stream-start
+// clearCancel, so the cancel signal cannot be drained as stale) and races
+// neither the wall-clock playback drainer nor goroutine scheduling. Callers
+// must defer the returned CancelFunc.
+func cancelWhenWriterParked(parent context.Context, stub *stubBackend) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		select {
+		case <-stub.waitEntered:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // stubFromSink reaches through alsaSink to its writer's stubBackend so

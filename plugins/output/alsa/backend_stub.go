@@ -104,6 +104,13 @@ type stubBackend struct {
 	// signal is not lost if the writer isn't currently waiting.
 	signalCh chan struct{}
 
+	// waitEntered receives a non-blocking notification whenever waitWritable
+	// parks with a full buffer (avail == 0), immediately before blocking on
+	// signalCh/check/deadline. Tests synchronize ctx cancellation on this
+	// instead of sleeping a fixed interval, which otherwise races both the
+	// wall-clock playback drainer and goroutine scheduling.
+	waitEntered chan struct{}
+
 	// drainStop terminates the simulated playback drainer goroutine.
 	drainStop chan struct{}
 	drainDone chan struct{}
@@ -165,11 +172,12 @@ func openStubBackend(cfg extraConfig, pcm sink.PCMFormat, logger *slog.Logger) *
 		ach: ach,
 		// Mirror the real backend: defaultOpenBackend issues snd_pcm_prepare
 		// at open, so a freshly-opened stub starts PREPARED (writable).
-		pcmState:  stubStatePrepared,
-		signalCh:  make(chan struct{}, 1),
-		drainStop: make(chan struct{}),
-		drainDone: make(chan struct{}),
-		logger:    logger,
+		pcmState:    stubStatePrepared,
+		signalCh:    make(chan struct{}, 1),
+		waitEntered: make(chan struct{}, 1),
+		drainStop:   make(chan struct{}),
+		drainDone:   make(chan struct{}),
+		logger:      logger,
 	}
 	// drainer goroutine. Owner: stubBackend. Stop: close(drainStop).
 	// Observation point: stubBackend.drainer for-select loop.
@@ -326,6 +334,12 @@ func (b *stubBackend) waitWritable() (bool, error) {
 			return true, nil
 		}
 		b.mu.Unlock()
+		// The writer is now parked with a full buffer; notify tests before
+		// blocking on the cancel signal or the next check tick.
+		select {
+		case b.waitEntered <- struct{}{}:
+		default:
+		}
 		select {
 		case <-b.signalCh:
 			return false, nil
