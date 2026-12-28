@@ -1,5 +1,22 @@
 # voicego — Changelog
 
+## v2.8.7 — 2026-12-28
+
+- **Engine state metrics survive reload replacement.** A config reload that
+  replaces engine supervisors now carries forward the current engine state
+  metric series instead of publishing stale `dead` labels (for example
+  `largo=dead` or `piper-streaming=dead`) for engines that are actually
+  running after the reload.
+- **Largo external engine plugin.** Added the Largo 1.0.0 engine
+  (`Ravino/voicego-engine-largo` v0.2.0, Lina/Dan LGP1 voice packs as
+  recommended catalog data assets), with catalog publish wiring and an
+  increased catalog smoke-container tmpfs for the voice packs.
+- **Faster asset archive extraction.** Asset archives are extracted in a
+  single decompression pass instead of two, roughly 1.7× faster in the catalog
+  smoke path, with a follow-up fix for the extractor's error declaration.
+- **Perf gate stability.** The E2E first-sink-write performance gate now
+  checks the median instead of the noisy p99 latency.
+
 ## v2.8.6 — 2026-12-28
 
 - **External engine repository support and Granit, Lumen, Vesper and Zarya
