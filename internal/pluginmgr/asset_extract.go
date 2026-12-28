@@ -909,6 +909,7 @@ func extractAssetArchiveWithLimits(archivePath, format, stageParent string, spec
 	}
 	var total int64
 	var stageDir string
+	var err error
 	if stageParent == "" {
 		stageDir, err = newPrivateStagingDir(os.Getenv, defaultStagingDir(), ".voicego-asset-")
 		if err != nil {
