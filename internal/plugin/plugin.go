@@ -210,6 +210,10 @@ type enginePlugin struct {
 	load Load
 	cfg  Config
 	log  *slog.Logger
+	// owner is the supervisor that created/lifecycles this generation (nil for
+	// standalone enginePlugin instances in unit tests). Shared per-engine state
+	// metrics are published only while owner's current map points at p.
+	owner *Supervisor
 
 	// strict is true when [[engines.engine]].validate = "strict" (ADR-0007
 	// §2.7). It changes only diagnostics/log severity here (Boot itself turns an
@@ -518,6 +522,53 @@ func stateLabel(s State) string {
 	}
 }
 
+// publishStateMetrics writes the shared per-engine state gauges only when this
+// generation is the supervisor's current generation for its engine name.
+// Staged (Prepare) and superseded (retiring) generations must never clobber the
+// current generation's state; Commit publishes the newly current generation's
+// snapshot once the map swap is visible.
+func (p *enginePlugin) publishStateMetrics(s State, recoverable bool) {
+	p.withCurrentPublication(func() {
+		p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(s))
+		p.cfg.Metrics.EngineDead(p.disc.Name, s == StateDead)
+		p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, recoverable)
+	})
+}
+
+// publishCurrentStateSnapshot writes the per-engine gauges for this generation
+// assuming the caller holds the supervisor publish lock and has already made
+// this generation current. Used by reconcile Commit after the map swap.
+func (p *enginePlugin) publishCurrentStateSnapshot() {
+	p.mu.RLock()
+	st := p.state
+	recoverable := p.deadRecoverable
+	p.mu.RUnlock()
+	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(st))
+	p.cfg.Metrics.EngineDead(p.disc.Name, st == StateDead)
+	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, recoverable)
+}
+
+// logStateTransition emits the engine state-transition log line. A retiring
+// generation is a superseded instance: its internal terminal transition is
+// kept for snapshot/invariant purposes but must not emit a misleading
+// READY/...→DEAD "shutdown" transition for the engine name now owned by its
+// replacement.
+func (p *enginePlugin) logStateTransition(prev, next State, err error) {
+	if prev == next || p.isRetiring() {
+		return
+	}
+	attrs := []any{"from", prev.String(), "to", next.String()}
+	if err != nil {
+		attrs = append(attrs, "cause", err.Error())
+	}
+	switch next {
+	case StateReady, StateCrashed, StateRestarting, StateDead, StateExcluded:
+		p.log.Info("state transition", attrs...)
+	default:
+		p.log.Debug("state transition", attrs...)
+	}
+}
+
 // setState publishes a new state (manager only). It wakes parked waiters when
 // the state is terminal-for-EnsureReady (READY / DEAD / EXCLUDED) and updates
 // the engine state/dead metrics.
@@ -552,21 +603,8 @@ func (p *enginePlugin) setState(s State, err error) {
 	le := p.lastErr
 	p.mu.Unlock()
 
-	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(s))
-	p.cfg.Metrics.EngineDead(p.disc.Name, s == StateDead)
-	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, recoverable)
-	if prev != s {
-		attrs := []any{"from", prev.String(), "to", s.String()}
-		if err != nil {
-			attrs = append(attrs, "cause", err.Error())
-		}
-		switch s {
-		case StateReady, StateCrashed, StateRestarting, StateDead, StateExcluded:
-			p.log.Info("state transition", attrs...)
-		default:
-			p.log.Debug("state transition", attrs...)
-		}
-	}
+	p.publishStateMetrics(s, recoverable)
+	p.logStateTransition(prev, s, err)
 	for _, w := range wake {
 		if w.ctx != nil && w.ctx.Err() != nil {
 			continue // caller already gave up; its channel is buffered so a send would be safe but useless
@@ -603,13 +641,8 @@ func (p *enginePlugin) commitReady(epoch *genEpoch, catalog *Catalog, kind ready
 	le := p.lastErr
 	p.mu.Unlock()
 
-	p.cfg.Metrics.EngineState(p.disc.Name, stateLabel(StateReady))
-	p.cfg.Metrics.EngineDead(p.disc.Name, false)
-	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, false)
-	if prev != StateReady {
-		attrs := []any{"from", prev.String(), "to", StateReady.String()}
-		p.log.Info("state transition", attrs...)
-	}
+	p.publishStateMetrics(StateReady, false)
+	p.logStateTransition(prev, StateReady, nil)
 	_ = kind
 	for _, w := range wake {
 		if w.ctx != nil && w.ctx.Err() != nil {
@@ -687,7 +720,9 @@ func (p *enginePlugin) setDeadRecoverable(v bool) {
 	p.mu.Lock()
 	p.deadRecoverable = v
 	p.mu.Unlock()
-	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, v)
+	p.withCurrentPublication(func() {
+		p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, v)
+	})
 }
 
 // recoveryDelay computes min(base * 2^attempt, max) without overflow. Once the
@@ -2047,9 +2082,12 @@ func (p *enginePlugin) teardownOnExit() {
 	// child (including a staged/probe child never published as READY).
 	p.clearEpoch()
 	// Shutdown is not a "dead" state for the engine_dead gauge (contract §1.4)
-	// and never leaves a pending-recovery gauge set, even with no client.
-	p.cfg.Metrics.EngineDead(p.disc.Name, false)
-	p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, false)
+	// and never leaves a pending-recovery gauge set, even with no client. A
+	// superseded generation skips these shared per-engine gauges entirely.
+	p.withCurrentPublication(func() {
+		p.cfg.Metrics.EngineDead(p.disc.Name, false)
+		p.cfg.Metrics.EngineRecoveryPending(p.disc.Name, false)
+	})
 }
 
 // killClientBounded bounds go-plugin Kill by KillTimeout, logs/records a

@@ -278,6 +278,35 @@ func normalizeDesiredEngine(d DesiredEngine) (DesiredEngine, error) {
 	return d, nil
 }
 
+// currentGenerationLocked reports whether p is the supervisor's current
+// published generation for its engine name. Caller holds s.mu at least RLock.
+func (s *Supervisor) currentGenerationLocked(p *enginePlugin) bool {
+	return p != nil && s.plugins[p.disc.Name] == p
+}
+
+// withCurrentPublication runs fn under the supervisor publish lock only when
+// p is the current generation for its engine name. Standalone enginePlugin
+// instances (owner == nil, used by unit tests) always publish. Lock order is
+// publishMu -> mu; CommitContext holds publishMu across the map swap so an
+// in-flight publication from a superseded generation can never land after the
+// replacement's gauges.
+func (p *enginePlugin) withCurrentPublication(fn func()) {
+	s := p.owner
+	if s == nil {
+		fn()
+		return
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	s.mu.RLock()
+	current := s.currentGenerationLocked(p)
+	s.mu.RUnlock()
+	if !current {
+		return
+	}
+	fn()
+}
+
 // PlanReconcile classifies desired against the supervisor's current engine
 // map without spawning or mutating anything. EXCLUDED names are always Retry
 // (even when their fingerprint is unchanged, ADR-0017 §2.6). A missing binary
@@ -643,6 +672,7 @@ func (s *Supervisor) newStagedGeneration(d DesiredEngine) (*enginePlugin, error)
 	}
 
 	p := newEnginePlugin(d.Binary, d.Load, effectiveConfigPath, s.cfg, &s.wg)
+	p.owner = s
 	s.applyCurrentRecoveryPolicy(p)
 	p.logicalConfigPath = d.ConfigPath
 	p.strict = d.Validate == ValidateModeStrict
@@ -711,6 +741,7 @@ func writeStagedConfig(path string, data []byte) error {
 // from Engines() and reported EXCLUDED in status until the next retry.
 func (s *Supervisor) newExcludedMarker(d DesiredEngine, cause error) *enginePlugin {
 	p := newEnginePlugin(d.Binary, d.Load, "", s.cfg, nil)
+	p.owner = s
 	s.applyCurrentRecoveryPolicy(p)
 	p.logicalConfigPath = d.ConfigPath
 	p.strict = d.Validate == ValidateModeStrict
@@ -769,9 +800,11 @@ func (s *Supervisor) CommitContext(ctx context.Context, prep *Prepared) (*Retire
 	removed := prep.removed
 	keepDesired := prep.keepDesired
 
+	s.publishMu.Lock()
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
+		s.publishMu.Unlock()
 		prep.mu.Unlock()
 		return &Retired{}, err
 	}
@@ -787,6 +820,7 @@ func (s *Supervisor) CommitContext(ctx context.Context, prep *Prepared) (*Retire
 			}
 		}
 		s.mu.Unlock()
+		s.publishMu.Unlock()
 		prep.mu.Unlock()
 		return &Retired{gens: leftover}, ErrSupervisorClosed
 	}
@@ -839,6 +873,16 @@ func (s *Supervisor) CommitContext(ctx context.Context, prep *Prepared) (*Retire
 	s.plugins = next
 	s.snapshot = newDirectorySnapshot(s, next)
 	s.mu.Unlock()
+	// Staged generations became current at the swap; publish their state
+	// gauges now that they are no longer suppressed. The publish lock stays
+	// held across swap + publication so no superseded generation's in-flight
+	// state update can land between them.
+	for _, p := range staged {
+		if p != nil {
+			p.publishCurrentStateSnapshot()
+		}
+	}
+	s.publishMu.Unlock()
 	prep.mu.Unlock()
 
 	return &Retired{gens: retiring}, nil

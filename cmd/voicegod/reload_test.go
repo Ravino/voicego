@@ -20,6 +20,7 @@ import (
 	"voicego/internal/config"
 	"voicego/internal/dispatch"
 	"voicego/internal/dispatch/dispatchtest"
+	"voicego/internal/metrics"
 	enginehost "voicego/internal/plugin"
 	goruntime "voicego/internal/runtime"
 	"voicego/internal/server"
@@ -53,6 +54,7 @@ type reloadHarness struct {
 	logger      *slog.Logger
 	logs        *runtimeLogBuffer
 	loaded      *config.Loaded
+	metrics     *metrics.Registry
 	supervisor  *enginehost.Supervisor
 	dispatcher  *dispatch.Dispatcher
 	server      *server.Server
@@ -210,8 +212,10 @@ func newReloadHarnessSpec(t *testing.T, mutate func(*reloadWorkerConfig), initia
 	}
 	runtimeBase := shortRuntimeBase(t)
 	h.runtimeBase = runtimeBase
+	h.metrics = metrics.New()
 	baseCfg := enginehost.Config{
 		Logger:           h.logger,
+		Metrics:          h.metrics,
 		RuntimeBase:      runtimeBase,
 		HealthInterval:   20 * time.Millisecond,
 		HandshakeTimeout: 10 * time.Second,
@@ -2026,5 +2030,91 @@ func TestReloadWorker_SIGHUPReprobesAutoSinks(t *testing.T) {
 	}
 	if pw.probes.Load() != 3 || alsa.probes.Load() != 2 {
 		t.Errorf("probes after second SIGHUP pw=%d alsa=%d, want 3/2", pw.probes.Load(), alsa.probes.Load())
+	}
+}
+
+// TestReloadWorker_ReplaceRestoreKeepsEngineReadyMetrics reproduces the
+// superseded-generation stale shutdown that marked a warmed, serving engine
+// DEAD in engine_states after a config replacement (including restoring the
+// prior engine config value). The current generation must stay READY with
+// ready/no-dead gauges after the old generation is retired.
+func TestReloadWorker_ReplaceRestoreKeepsEngineReadyMetrics(t *testing.T) {
+	h := newReloadHarness(t)
+	stubCfgPath := filepath.Join(h.dir, "stub.toml")
+
+	assertReady := func(gen uint64) {
+		t.Helper()
+		found := false
+		for _, st := range h.supervisor.EngineStatuses() {
+			if st.Name != "stub" {
+				continue
+			}
+			found = true
+			if st.State != enginehost.StateReady.String() {
+				t.Fatalf("generation %d engine status = %+v, want READY", gen, st)
+			}
+		}
+		if !found {
+			t.Fatalf("generation %d: stub missing from engine statuses", gen)
+		}
+		snap := h.metrics.Snapshot()
+		var active []string
+		for _, e := range snap.EngineStates {
+			if e.Engine == "stub" && e.Active {
+				active = append(active, e.State)
+			}
+		}
+		if len(active) != 1 || active[0] != "ready" {
+			t.Fatalf("generation %d engine_states for stub = %v, want [ready] (all: %s)",
+				gen, active, snap.EngineStatesString())
+		}
+		for _, d := range snap.EngineDead {
+			if d.Engine == "stub" && d.Dead {
+				t.Fatalf("generation %d: engine_dead{engine=stub}=1, want 0", gen)
+			}
+		}
+	}
+
+	assertReady(0)
+
+	// Replace the engine config (fingerprint change), then restore the exact
+	// initial bytes (the generation-6-style restore path).
+	for i, wantGen := range []uint64{1, 2} {
+		body := "mode = \"silence\"\nmin_duration = \"10ms\"\n"
+		if i == 0 {
+			body = "mode = \"silence\"\nmin_duration = \"14ms\"\n"
+		}
+		writeReloadAtomic(t, stubCfgPath, []byte(body))
+		sendReloadSelfSIGHUP(t)
+		rec := waitReloadRecord(t, h.status.Path(), wantGen-1)
+		if rec.Generation != wantGen || !rec.Accepted() {
+			t.Fatalf("reload %d: generation=%d outcome=%q errors=%v, want accepted",
+				wantGen, rec.Generation, rec.Outcome, rec.Errors)
+		}
+		if want := []string{goruntime.TokenEnginesReplaced("stub")}; !reflect.DeepEqual(rec.Changed, want) {
+			t.Fatalf("reload %d changed = %v, want %v", wantGen, rec.Changed, want)
+		}
+		// Wait until only the current generation's g-* dir remains, proving the
+		// superseded manager finished teardown before checking gauges.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if dirs := stagedGenerationDirs(t, h.runtimeBase); len(dirs) == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("reload %d: retired generation not released; g-* dirs = %v",
+					wantGen, stagedGenerationDirs(t, h.runtimeBase))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		assertReady(wantGen)
+	}
+
+	for _, line := range strings.Split(h.logs.String(), "\n") {
+		if strings.Contains(line, "state transition") &&
+			strings.Contains(line, "engine=stub") &&
+			strings.Contains(line, "to=DEAD") {
+			t.Fatalf("superseded engine emitted misleading DEAD transition: %s", line)
+		}
 	}
 }

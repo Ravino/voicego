@@ -69,6 +69,13 @@ type Supervisor struct {
 	plugins map[string]*enginePlugin // by <name>
 	closed  bool
 
+	// publishMu serializes per-engine state/metrics publication against
+	// reconcile Commit map swaps (lock order: publishMu -> mu). Only the
+	// current generation in plugins[name] may write the shared per-engine
+	// state gauges, so a staged or retired generation can never overwrite its
+	// replacement's metrics.
+	publishMu sync.Mutex
+
 	// retired tracks generations handed to background Retire so shutdown
 	// timeout kills/kill-abandoned checks include them. Guarded by mu.
 	retired map[*enginePlugin]struct{}
@@ -169,6 +176,7 @@ func New(cfg Config, pluginDir string, specs []EngineSpec) (*Supervisor, error) 
 				spec.Name, binaryPrefix, spec.Name)
 		}
 		p := newEnginePlugin(d, spec.Load, spec.ConfigPath, cfg, &s.wg)
+		p.owner = s
 		p.strict = spec.Validate == ValidatePolicyStrict
 		p.launcher = launcher
 		p.runtimePluginDir = runtimeDir
