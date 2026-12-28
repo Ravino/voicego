@@ -95,6 +95,23 @@ def _engine_config(engine: str) -> dict[str, Any]:
                 "The archive is deterministic and contains no vendor identifiers."
             ),
         }
+    if engine == "largo":
+        return {
+            "packs": [(pack, display) for pack, display, _rate in metadata.LARGO_VOICE_PACKS],
+            "version": metadata.LARGO_VOICE_ASSET_VERSION,
+            "tag": metadata.LARGO_VOICE_SOURCE_REVISION,
+            "recipe": metadata.LARGO_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.LARGO_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-largo",
+            "license": metadata.LARGO_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Largo LGP1 voice packs (lina, dan) published as the "
+                "voicepacks-v1 data-only release of the external engine "
+                "repository; consumed as schema-2 catalog data assets installed "
+                "under the largo engine data_path. Archives are deterministic "
+                "and contain no vendor identifiers."
+            ),
+        }
     raise PinError(f"unsupported engine {engine!r}")
 
 
@@ -216,7 +233,7 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya"))
+    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya", "largo"))
     parser.add_argument("--release-dir", required=True, type=Path)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--tag", default=None)

@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "largo")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -146,6 +146,20 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "group": "main",
         "source_repo": "https://github.com/Ravino/voicego-engine-zarya",
     },
+    "largo": {
+        "display_name": "Largo",
+        "description": (
+            "Clean-room Russian speech engine from the external "
+            "Ravino/voicego-engine-largo repository, linked as a pinned "
+            "staticlib; the Russian Lina and Dan .lgp voice packs are "
+            "delivered as recommended catalog data assets pinned from the "
+            "voicepacks-v1 release."
+        ),
+        "tags": ["largo", "ru"],
+        "catalog_tags": ["largo", "ru"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-largo",
+    },
 }
 
 # The 2.8.1 catalog refresh introduces the data asset kind and the
@@ -162,8 +176,9 @@ ENGINE_MIN_VOICEGO = {
     "lumen": CATALOG_REFRESH_MIN_VOICEGO,
     "vesper": CATALOG_REFRESH_MIN_VOICEGO,
     "zarya": CATALOG_REFRESH_MIN_VOICEGO,
+    "largo": CATALOG_REFRESH_MIN_VOICEGO,
 }
-ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0, "lumen": 0, "vesper": 0, "zarya": 0}
+ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0, "lumen": 0, "vesper": 0, "zarya": 0, "largo": 0}
 ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -625,6 +640,14 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_revision": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
         "build_recipe": "zarya-engine-release-v1",
     },
+    "largo": {
+        "license": "MIT OR Apache-2.0",
+        "license_url": "https://github.com/Ravino/voicego-engine-largo/blob/v0.2.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-largo/releases/tag/v0.2.0",
+        "source_revision": "285745170c286ed3b9139e0d6b5a76e2552a0161",
+        "build_recipe": "largo-engine-release-v1",
+    },
 }
 GRANIT_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-granit/releases/tag/voicepacks-v1"
@@ -702,6 +725,24 @@ ZARYA_VOICE_LICENSE: dict[str, str] = {
     "license_url": ZARYA_VOICE_SOURCE_URL,
 }
 ZARYA_VOICE_REQUIREMENT_ID = "zarya_voices"
+LARGO_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-largo/releases/tag/voicepacks-v1"
+)
+LARGO_VOICE_SOURCE_REVISION = "voicepacks-v1"
+LARGO_VOICE_DATA_BUILD_RECIPE = "largo-voice-pack-release-v1"
+LARGO_VOICE_ASSET_VERSION = "1.0.0"
+LARGO_VOICE_LOCK_ENTRY = "largo-voice-packs"
+# (pack id, display name, native sample rate) in catalog order.
+LARGO_VOICE_PACKS: list[tuple[str, str, int]] = [
+    ("lina", "Lina", 44000),
+    ("dan", "Dan", 44000),
+]
+LARGO_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Largo voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": LARGO_VOICE_SOURCE_URL,
+}
+LARGO_VOICE_REQUIREMENT_ID = "largo_voices"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -1699,6 +1740,141 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             max=8192,
         ),
     ],
+    "largo": [
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for .lgp voice packs (<data_path>/<pack>/<pack>.lgp) and optional dictionary overlays (<data_path>/dicts/); empty resolves to $XDG_DATA_HOME/voicego/engines/largo/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices root override; empty uses LARGO_VOICES_DIR, VOICEGO_VOICES_DIR, then data_path.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_path",
+            "path",
+            "Optional dictionary overlay file or directory passed as params.dict_path; empty probes bundled dicts beside the plugin binary, <data_path>/dicts and per-user voicego dicts directories unless LARGO_DICT_DIR is set.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Accepted alias for dict_path; set at most one.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Voice pack id used when a request omits the voice; empty selects lina, then dan, then the first installed pack.",
+            "voices",
+            default="lina",
+        ),
+        _field(
+            "default_preset",
+            "string",
+            "Timbre preset/persona applied to voices without a voice_presets entry.",
+            "prosody",
+            default="neutral",
+            enum=[
+                "neutral", "warm", "bright", "soft", "young", "deep",
+                "radio", "resonant", "whisper", "velvet", "warmbreath",
+                "softlow",
+            ],
+        ),
+        _field(
+            "voice_presets",
+            "table",
+            "Optional per-voice timbre presets keyed by pack id.",
+            "prosody",
+        ),
+        _field(
+            "tone",
+            "number",
+            "Engine spectral tilt in [-1.0, 1.0] (negative dark, positive bright).",
+            "prosody",
+            default=0.0,
+            min=-1.0,
+            max=1.0,
+        ),
+        _field(
+            "voice_tones",
+            "table",
+            "Optional per-voice tone overrides keyed by pack id.",
+            "prosody",
+        ),
+        _field(
+            "pitch_semitones",
+            "number",
+            "Pitch-offset style override in [-5, 7] semitones; overrides the selected preset.",
+            "prosody",
+            min=-5,
+            max=7,
+        ),
+        _field(
+            "formant_scale",
+            "number",
+            "Formant-envelope scale override in [0.90, 1.10]; overrides the selected preset.",
+            "prosody",
+            min=0.90,
+            max=1.10,
+        ),
+        _field(
+            "eq_low_db",
+            "number",
+            "Low-shelf EQ override in [-3, 3] dB (~200 Hz).",
+            "prosody",
+            min=-3,
+            max=3,
+        ),
+        _field(
+            "eq_presence_db",
+            "number",
+            "Presence-peak EQ override in [-2.5, 2.5] dB (~3 kHz).",
+            "prosody",
+            min=-2.5,
+            max=2.5,
+        ),
+        _field(
+            "eq_high_db",
+            "number",
+            "High-shelf EQ override in [-3, 3] dB (~5 kHz).",
+            "prosody",
+            min=-3,
+            max=3,
+        ),
+        _field(
+            "breath_db",
+            "number",
+            "Breath-noise level override: 0 disables, or [-30, -12] dB relative to voiced RMS.",
+            "prosody",
+            min=-30,
+            max=0,
+        ),
+        _field(
+            "pause_scale",
+            "number",
+            "Pause-duration multiplier override in [0.5, 1.5].",
+            "prosody",
+            min=0.5,
+            max=1.5,
+        ),
+        _field(
+            "chunk_samples",
+            "integer",
+            "PCM callback chunk size in samples requested from the engine (256 is the low-latency setting).",
+            "latency",
+            default=512,
+            min=64,
+            max=8192,
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -1714,6 +1890,7 @@ VOICES_META["granit"] = {"mode": "dynamic"}
 VOICES_META["lumen"] = {"mode": "dynamic"}
 VOICES_META["vesper"] = {"mode": "dynamic"}
 VOICES_META["zarya"] = {"mode": "dynamic"}
+VOICES_META["largo"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
@@ -1727,6 +1904,7 @@ MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "lumen": 2,
     "vesper": 2,
     "zarya": 2,
+    "largo": 2,
 }
 
 
@@ -1891,6 +2069,16 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "zarya": [
         {"entry": {
             "id": ZARYA_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": False,
+        }},
+    ],
+    "largo": [
+        {"entry": {
+            "id": LARGO_VOICE_REQUIREMENT_ID,
             "kind": "voice_data",
             "config_key": "data_path",
             "default": "",
@@ -2219,6 +2407,39 @@ LUMEN_ASSET_TEMPLATES = _lumen_voice_asset_templates()
 VESPER_ASSET_TEMPLATES = _vesper_voice_asset_templates()
 ZARYA_ASSET_TEMPLATES = _zarya_voice_asset_templates()
 
+
+def _largo_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display, sample_rate in LARGO_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"largo-voice-{pack}",
+                kind="voice",
+                asset_version=LARGO_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Largo Russian voice: {display}",
+                description=(
+                    f"Largo LGP1 voice pack {pack} ({display}, {sample_rate} Hz) "
+                    "installed under the engine data directory as an "
+                    "LGP1 .lgp voice pack."
+                ),
+                license_info=LARGO_VOICE_LICENSE,
+                tags=["data", "voice", "largo", "ru", pack],
+                install_path=pack,
+                source_url=LARGO_VOICE_SOURCE_URL,
+                source_revision=LARGO_VOICE_SOURCE_REVISION,
+                build_recipe=LARGO_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["largo"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
+LARGO_ASSET_TEMPLATES = _largo_voice_asset_templates()
+
 ASSET_KINDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "contract_version": 1,
@@ -2523,6 +2744,26 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "largo": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": LARGO_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["*.lgp"],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
 
 }
 
@@ -2537,6 +2778,7 @@ PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "lumen": LUMEN_ASSET_TEMPLATES,
     "vesper": VESPER_ASSET_TEMPLATES,
     "zarya": ZARYA_ASSET_TEMPLATES,
+    "largo": LARGO_ASSET_TEMPLATES,
 }
 
 def _copy_json(value: Any) -> Any:

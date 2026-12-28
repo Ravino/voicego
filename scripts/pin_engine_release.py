@@ -507,6 +507,8 @@ def build_lock_entry(
             "commit": commit,
             "watched": "releases",
             "track_latest": True,
+            "release_tag_pattern": (existing or {}).get("release_tag_pattern")
+            or r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
             "asset_watch": "all",
             "source_url": f"https://github.com/{repo}/releases/tag/{ref}",
             "license": license_value

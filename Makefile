@@ -127,6 +127,11 @@ ZARYA_OUT              ?= $(CURDIR)/build/zarya-plugin
 ZARYA_TEST_VOICES_DIR  ?=
 ZARYA_TEST_DICT_DIR    ?=
 ZARYA_STATICLIB         = $(if $(wildcard $(ZARYA_ENGINE_DIR)/libzarya_tts.a),$(ZARYA_ENGINE_DIR)/libzarya_tts.a,$(ZARYA_ENGINE_DIR)/lib/libzarya_tts.a)
+LARGO_ENGINE_DIR       ?= $(CURDIR)/build/native-inputs/largo-amd64
+LARGO_OUT              ?= $(CURDIR)/build/largo-plugin
+LARGO_TEST_VOICES_DIR  ?=
+LARGO_TEST_DICT_DIR    ?=
+LARGO_STATICLIB         = $(if $(wildcard $(LARGO_ENGINE_DIR)/liblargo_tts.a),$(LARGO_ENGINE_DIR)/liblargo_tts.a,$(LARGO_ENGINE_DIR)/lib/liblargo_tts.a)
 
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
@@ -296,6 +301,7 @@ endif
         lumen-engine-input lumen-bundle lumen-bundle-arm64 lumen-test lumen-smoke \
         vesper-engine-input vesper-bundle vesper-bundle-arm64 vesper-test vesper-smoke \
         zarya-engine-input zarya-bundle zarya-bundle-arm64 zarya-test zarya-smoke \
+        largo-engine-input largo-bundle largo-bundle-arm64 largo-test largo-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
@@ -788,6 +794,34 @@ zarya-smoke:
 	@ZARYA_ENGINE_DIR="$(ZARYA_ENGINE_DIR)" ZARYA_OUT="$(ZARYA_OUT)" \
 		ZARYA_TEST_VOICES_DIR="$(ZARYA_TEST_VOICES_DIR)" \
 		bash "$(CURDIR)/scripts/zarya_smoke.sh"
+
+## largo-engine-input / largo-bundle / largo-bundle-arm64 / largo-test /
+## largo-smoke: optional native Largo plugin targets (NOT in gate). Voice
+## packs are catalog data assets and are never bundled.
+largo-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine largo --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/largo-$(GRANIT_INPUT_ARCH)"
+
+largo-bundle:
+	@LARGO_ENGINE_DIR="$(LARGO_ENGINE_DIR)" LARGO_OUT="$(LARGO_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-largo/build_native.sh"
+
+largo-bundle-arm64:
+	@LARGO_ENGINE_DIR="$(LARGO_ENGINE_DIR)" LARGO_OUT="$(LARGO_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-largo/build_native.sh" --arch arm64
+
+largo-test:
+	@CGO_CFLAGS="-I$(LARGO_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(LARGO_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		LARGO_TEST_VOICES_DIR="$(LARGO_TEST_VOICES_DIR)" \
+		LARGO_TEST_DICT_DIR="$(LARGO_TEST_DICT_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags largo_real -v ./cmd/voicego-engine-largo
+
+largo-smoke:
+	@LARGO_ENGINE_DIR="$(LARGO_ENGINE_DIR)" LARGO_OUT="$(LARGO_OUT)" \
+		LARGO_TEST_VOICES_DIR="$(LARGO_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/largo_smoke.sh"
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned

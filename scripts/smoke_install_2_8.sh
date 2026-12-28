@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya largo; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -581,6 +581,39 @@ wait_runtime "$e" zarya 0 0
   -voice sonya -text "привет" -timeout 120s | tee "$e/ssip-sonya.txt"
 wait_pcm "$e/daemon.log" 0
 stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Largo: schema-2 bundle + recommended catalog Lina/Dan voice packs ---
+log "largo flow"
+e="$W/largo"
+write_env_config "$e" largo ru lina
+set_env_vars "$e"
+run_cli plugin info largo --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "largo"' "$e/info.json" || grep -qF '"name": "largo"' "$e/info.json" || fail "largo info output unexpected"
+install_from_catalog "$e" largo --yes --no-reload
+[ -f "$e/config/voicego/engines/largo.toml" ] || fail "largo engine config missing"
+check_config "$e/config/voicego/engines/largo.toml" \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+largo_data="$e/data/voicego/engines/largo/data"
+grep -qF "data_path = \"$largo_data\"" "$e/config/voicego/engines/largo.toml" || \
+  fail "largo data_path was not seeded to $largo_data"
+for pack in lina dan; do
+  check_asset_installed largo "largo-voice-$pack" "$e"
+  [ -f "$largo_data/$pack/$pack.lgp" ] || fail "largo asset $pack $pack.lgp missing at $largo_data/$pack"
+done
+[ -f "$e/config/voicego/engines.d/largo.toml" ] || fail "largo drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/largo/1.0.0" --engine largo --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+for voice in lina dan; do
+  sed -i "s/^voice = \".*\"$/voice = \"$voice\"/" "$e/config/voicego/voicego.toml"
+  chmod 644 "$e/config/voicego/voicego.toml"
+  grep -qF "voice = \"$voice\"" "$e/config/voicego/voicego.toml" || fail "largo default voice $voice not set"
+  start_daemon "$e"
+  wait_runtime "$e" largo 0 0
+  "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine largo -language ru \
+    -voice "$voice" -text "привет" -timeout 120s | tee "$e/ssip-$voice.txt"
+  wait_pcm "$e/daemon.log" 0
+  stop_daemon
+done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---

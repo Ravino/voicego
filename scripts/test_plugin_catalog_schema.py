@@ -1307,6 +1307,104 @@ class CatalogTest(unittest.TestCase):
             plugin["assets"], manifest, "zarya", host_version="2.8.1"
         )
 
+    def test_largo_schema2_voice_asset_catalog(self) -> None:
+        self.assertEqual(metadata.MANIFEST_SCHEMA_VERSIONS["largo"], 2)
+        templates = metadata.asset_templates("largo")
+        self.assertEqual(
+            [asset["id"] for asset in templates],
+            ["largo-voice-lina", "largo-voice-dan"],
+        )
+        self.assertEqual([t["install_path"] for t in templates], ["lina", "dan"])
+        self.assertEqual([t["voice"] for t in templates], ["lina", "dan"])
+        for template in templates:
+            self.assertEqual(template["language"], "ru")
+            self.assertEqual(template["license_class"], "unknown")
+            self.assertEqual(template["build_recipe"], "largo-voice-pack-release-v1")
+            self.assertTrue(template["recommended"])
+        files = {
+            "voicego-engine-largo": {"sha256": "0" * 64, "size": 1, "mode": "0755"},
+            "largo.example.toml": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE-ENGINE.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE-MIT.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "LICENSE-APACHE.txt": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+            "dicts/ru_stress.tsv": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
+        }
+        manifest = metadata.manifest_metadata("largo", "1.0.0", "testrev", files)
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.1")
+        keys = [field["key"] for field in manifest["runtime_config"]["fields"]]
+        self.assertEqual(
+            keys,
+            [
+                "data_path",
+                "voices_dir",
+                "dict_path",
+                "dict_dir",
+                "default_voice",
+                "default_preset",
+                "voice_presets",
+                "tone",
+                "voice_tones",
+                "pitch_semitones",
+                "formant_scale",
+                "eq_low_db",
+                "eq_presence_db",
+                "eq_high_db",
+                "breath_db",
+                "pause_scale",
+                "chunk_samples",
+            ],
+        )
+        reqs = {r["id"]: r for r in manifest["runtime"]["requirements"]}
+        self.assertEqual(list(reqs), ["largo_voices"])
+        self.assertEqual(reqs["largo_voices"]["kind"], "voice_data")
+        self.assertEqual(reqs["largo_voices"]["config_key"], "data_path")
+        kind = manifest["assets"]["kinds"]["voice"]
+        self.assertEqual(kind["binding"]["requirement"], "largo_voices")
+        self.assertEqual(kind["binding"]["runtime_key"], "data_path")
+        self.assertEqual(kind["layout"]["validator"], "generic_tree")
+        self.assertEqual(kind["layout"]["required"], ["*.lgp"])
+        self.assertEqual(kind["layout"]["forbidden"], ["*.tar*", "*.so*", "lib/"])
+        common.validate_manifest(manifest)
+        specs = _data_specs("largo", seed=800)
+        result = _result(
+            "largo",
+            manifest,
+            metadata.ENGINE_META["largo"]["catalog_tags"],
+            data_artifacts=specs,
+        )
+        result["host_requirements"] = {
+            "os": "linux",
+            "arch": "amd64",
+            "libc": {"type": "glibc", "min_version": "2.31"},
+            "glibcxx_max": None,
+            "kernel_min": "5.10",
+            "bundled_libs": [],
+        }
+        catalog = builder.build_catalog_doc(
+            [result],
+            arch="amd64",
+            url_base="https://example.com/plugin-catalog",
+            signer=None,
+            generated_at=None,
+        )
+        common.validate_catalog(catalog)
+        plugin = catalog["plugins"]["largo"]
+        self.assertEqual(
+            [asset["id"] for asset in plugin["assets"]],
+            ["largo-voice-lina", "largo-voice-dan"],
+        )
+        for descriptor in plugin["assets"]:
+            self.assertEqual(descriptor["min_voicego"], "2.8.1")
+            self.assertTrue(descriptor["recommended"])
+        self.assertEqual(
+            plugin["source_repo"], "https://github.com/Ravino/voicego-engine-largo"
+        )
+        common.validate_plugin_assets_against_manifest(
+            plugin["assets"], manifest, "largo", host_version="2.8.1"
+        )
+
     def test_catalog_min_voicego_gating_for_281_features(self) -> None:
         expected = {
             "piper": ("1.1.0", "2.8.0"),

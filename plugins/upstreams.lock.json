@@ -194,6 +194,85 @@
     {
       "artifact_source": "upstream",
       "asset_watch": "all",
+      "build_recipe_id": "largo-engine-release-v1",
+      "commit": "285745170c286ed3b9139e0d6b5a76e2552a0161",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "f03efe4a054e7a7b583a8af0b2dd339e2b7011857ead9d9506eb61fe522339b9",
+        "min_glibc": "2.31",
+        "name": "largo",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.2.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "largo-tts-0.2.0-linux-amd64.tar.gz",
+          "id": "largo-engine-amd64",
+          "sha256": "37dece02f366300c52eaae1eeacc0d8a7073fb759948871e830469c13edf80ff",
+          "size": 8932478,
+          "url": "https://github.com/Ravino/voicego-engine-largo/releases/download/v0.2.0/largo-tts-0.2.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "largo-tts-0.2.0-linux-arm64.tar.gz",
+          "id": "largo-engine-arm64",
+          "sha256": "c36361904f5e9f04c0dcab904fa3919630f2893fc2df5092051d0204416f6f8b",
+          "size": 8934416,
+          "url": "https://github.com/Ravino/voicego-engine-largo/releases/download/v0.2.0/largo-tts-0.2.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "largo-engine",
+      "kind": "engine",
+      "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
+      "notes": "Pinned largo-tts staticlib release consumed by cmd/voicego-engine-largo; artifacts are upstream GitHub release tarballs. The resolver stages only the header, liblargo_tts.a, runtime dictionaries and licenses; liblargo_tts.so and CLI executables are never extracted or linked. Voice packs are delivered separately as pinned data assets from the largo-voice-packs lock entry.",
+      "ref": "v0.2.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-largo",
+      "source_url": "https://github.com/Ravino/voicego-engine-largo/releases/tag/v0.2.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "largo-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "largo-voice-dan-1.0.0.tar.gz",
+          "id": "largo-voice-dan",
+          "sha256": "af4862b95fa2fa2888fb2d8851e00acf71a108c9d0042d81840e292b055e5dc8",
+          "size": 507199296,
+          "url": "https://github.com/Ravino/voicego-engine-largo/releases/download/voicepacks-v1/largo-voice-dan-1.0.0.tar.gz"
+        },
+        {
+          "archive": "largo-voice-lina-1.0.0.tar.gz",
+          "id": "largo-voice-lina",
+          "sha256": "0aeb03dfa2dfd0ab643bd460e278cf310b4f663b6ee0051c8b35e59c9cd9825f",
+          "size": 471390623,
+          "url": "https://github.com/Ravino/voicego-engine-largo/releases/download/voicepacks-v1/largo-voice-lina-1.0.0.tar.gz"
+        }
+      ],
+      "id": "largo-voice-packs",
+      "kind": "data",
+      "license": "Unknown (Largo voice pack data; see release notes)",
+      "notes": "Pinned Largo LGP1 voice packs (lina, dan) published as the voicepacks-v1 data-only release of the external engine repository; consumed as schema-2 catalog data assets installed under the largo engine data_path. Archives are deterministic and contain no vendor identifiers.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-largo",
+      "source_url": "https://github.com/Ravino/voicego-engine-largo/releases/tag/voicepacks-v1",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
       "build_recipe_id": "lumen-engine-release-v1",
       "commit": "acf5e0286b493ccd9d4a7f78bab65c4af91370b1",
       "engine": {

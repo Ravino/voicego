@@ -1,0 +1,82 @@
+# voicego-engine-largo — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# voicegod passes this file path through VOICEGO_PLUGIN_CONFIG and never parses
+# it. Every key is optional; an absent file yields the built-in defaults below.
+# Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice packs are never bundled in the plugin binary; the public catalog installs
+# the Lina and Dan packs as recommended data assets under this root. The expected
+# layout under the voices root is:
+#
+#   <root>/lina/lina.lgp
+#   <root>/dan/dan.lgp
+#
+# Flat <root>/<id>.lgp packs are also accepted; an optional presets.toml
+# sidecar beside a single installed pack adds or overrides personas.
+#
+# The default voices root is <data_path>, which resolves to
+# $XDG_DATA_HOME/voicego/engines/largo/data (or
+# ~/.local/share/voicego/engines/largo/data). An explicit voices_dir wins over
+# LARGO_VOICES_DIR / VOICEGO_VOICES_DIR and data_path.
+
+# Per-user engine data root: <data_path>/<pack>/ for voice packs and optional
+# <data_path>/dicts/ dictionary overlays. Leave empty for the XDG default.
+# data_path = "/home/you/.local/share/voicego/engines/largo/data"
+
+# Optional voices root override; empty uses LARGO_VOICES_DIR, then
+# VOICEGO_VOICES_DIR (with a largo/ subdir when it holds packs), then data_path.
+# voices_dir = "/home/you/.local/share/voicego/engines/largo/data"
+
+# Optional dictionary overlay file or directory passed as params.dict_path.
+# Empty probes the bundled dicts/ directory beside the plugin binary,
+# <data_path>/dicts, $XDG_DATA_HOME/voicego/dicts and
+# ~/.local/share/voicego/dicts, unless LARGO_DICT_DIR is set (the engine
+# itself applies LARGO_DICT_DIR when opening a stream). An explicit path must
+# exist and be a regular file or directory.
+# dict_path = "/home/you/.local/share/voicego/dicts"
+# dict_dir is an accepted alias for dict_path (set at most one).
+
+# Voice pack id used when a SPEAK request carries no voice. Empty selects
+# lina when installed, then dan, then the first pack. A configured value that
+# is not installed fails plugin initialisation with the list of available packs.
+# default_voice = "lina"
+
+# Timbre preset/persona applied when a voice has no entry in [voice_presets].
+# Canonical: neutral, warm, bright, soft, young, deep, radio, resonant,
+# whisper, velvet, warmbreath, softlow.
+# Accepted engine aliases: none/default -> neutral, youthful -> young,
+# smooth -> velvet, warm+breath/warm-breath/warm_breath -> warmbreath,
+# soft+low/soft-low/soft_low -> softlow.
+default_preset = "neutral"
+
+# Optional per-voice timbre presets (keys are pack ids; unknown keys fail init).
+# SSIP PITCH selects pitch per utterance; timbre presets/personas and style
+# overrides are not SSIP fields, so configure them here.
+# [voice_presets]
+# lina = "warm"
+# dan = "deep"
+
+# Engine spectral tilt in [-1.0, 1.0] (0.0 neutral, negative dark, positive
+# bright). SSIP has no tone field, so tone is engine configuration here.
+tone = 0.0
+
+# Optional per-voice tone overrides (keys are pack ids; unknown keys fail
+# initialisation).
+# [voice_tones]
+# lina = 0.2
+# dan = -0.2
+
+# Optional style overrides; a set value overrides the selected preset and
+# forces the matching C ABI *_SET flag (so a neutral value — 0.0, or 1.0 for
+# the scale fields — can override a preset):
+# pitch_semitones = 0.0    # [-5, 7] semitones
+# formant_scale = 1.0      # [0.90, 1.10]
+# eq_low_db = 0.0          # [-3, 3] dB, low shelf ~200 Hz
+# eq_presence_db = 0.0     # [-2.5, 2.5] dB, peak ~3 kHz
+# eq_high_db = 0.0         # [-3, 3] dB, high shelf ~5 kHz
+# breath_db = 0.0          # 0 off, or [-30, -12] dB rel. voiced RMS
+# pause_scale = 1.0        # [0.5, 1.5]
+
+# PCM callback chunk size requested from the engine (default 512 samples =
+# 11.6 ms at 44,000 Hz; 256 is the engine low-latency setting). Valid [64, 8192].
+# chunk_samples = 512

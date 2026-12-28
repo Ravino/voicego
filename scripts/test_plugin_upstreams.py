@@ -311,6 +311,8 @@ class ValidateTests(unittest.TestCase):
                 "espeak-ng-data",
                 "granit-engine",
                 "granit-voice-packs",
+                "largo-engine",
+                "largo-voice-packs",
                 "lumen-engine",
                 "lumen-voice-packs",
                 "newfon-rulex-data",
@@ -417,6 +419,63 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(
             zarya_voicepacks["expected_artifacts"][0]["sha256"],
             "3a9bb3ac757e11a91f5be0f481433f19fe9f7267deed4398ffbc4096a47e976f",
+        )
+        largo_engine = by_id["largo-engine"]
+        self.assertEqual(largo_engine["kind"], "engine")
+        self.assertEqual(largo_engine["repo"], "Ravino/voicego-engine-largo")
+        self.assertEqual(largo_engine["ref"], "v0.2.0")
+        self.assertEqual(
+            largo_engine["commit"], "285745170c286ed3b9139e0d6b5a76e2552a0161"
+        )
+        self.assertEqual(largo_engine["engine"]["name"], "largo")
+        self.assertEqual(largo_engine["engine"]["version"], "0.2.0")
+        self.assertEqual(largo_engine["engine"]["c_abi"], {"major": 1, "minor": 0})
+        self.assertEqual(
+            largo_engine["engine"]["header_sha256"],
+            "f03efe4a054e7a7b583a8af0b2dd339e2b7011857ead9d9506eb61fe522339b9",
+        )
+        self.assertEqual(largo_engine["engine"]["supported_arches"], ["amd64", "arm64"])
+        self.assertEqual(
+            [
+                (art["arch"], art["sha256"], art["size"])
+                for art in largo_engine["expected_artifacts"]
+            ],
+            [
+                (
+                    "amd64",
+                    "37dece02f366300c52eaae1eeacc0d8a7073fb759948871e830469c13edf80ff",
+                    8932478,
+                ),
+                (
+                    "arm64",
+                    "c36361904f5e9f04c0dcab904fa3919630f2893fc2df5092051d0204416f6f8b",
+                    8934416,
+                ),
+            ],
+        )
+        self.assertEqual(
+            largo_engine["release_tag_pattern"],
+            r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+        )
+        largo_voicepacks = by_id["largo-voice-packs"]
+        self.assertEqual(largo_voicepacks["kind"], "data")
+        self.assertEqual(largo_voicepacks["repo"], "Ravino/voicego-engine-largo")
+        self.assertEqual(largo_voicepacks["ref"], "voicepacks-v1")
+        self.assertEqual(largo_voicepacks["track_latest"], True)
+        self.assertEqual(largo_voicepacks["asset_watch"], "pinned-only")
+        self.assertEqual(
+            largo_voicepacks["release_tag_pattern"], r"^voicepacks-v[0-9]+$"
+        )
+        self.assertEqual(
+            [art["id"] for art in largo_voicepacks["expected_artifacts"]],
+            ["largo-voice-dan", "largo-voice-lina"],
+        )
+        self.assertEqual(
+            [art["sha256"] for art in largo_voicepacks["expected_artifacts"]],
+            [
+                "af4862b95fa2fa2888fb2d8851e00acf71a108c9d0042d81840e292b055e5dc8",
+                "0aeb03dfa2dfd0ab643bd460e278cf310b4f663b6ee0051c8b35e59c9cd9825f",
+            ],
         )
         self.assertEqual(
             by_id["newfon-rulex-data"]["tag_pattern"],

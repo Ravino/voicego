@@ -1250,7 +1250,7 @@ supplied.
   `voicego-plugin check` when qemu-user is available.
 
 
-## External engine releases (granit, lumen, vesper)
+## External engine releases (granit, lumen, vesper, zarya, largo)
 
 - **`pin_engine_release.py`** — maintainer-only pinning tool for a
   `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
@@ -1268,24 +1268,25 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|largo --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, `dicts/*.tsv` and
   licenses (ignoring upstream CLI and shared libraries), audits the result
   with `engine_staticlib_audit.py` and writes the normalized input directory
   plus optional metadata JSON.
-- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py pack-release|build-catalog`** —
+- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_largo_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
-  VGTTSIX1 and Vesper VSPK1 voice packs, builds deterministic release assets
+  VGTTSIX1, Vesper VSPK1, Zarya pack and Largo LGP1 voice packs, builds deterministic release assets
   (`pack-release`) or catalog data assets plus `<engine>-voice-data-manifest.json`
   (`build-catalog`) from lock-pinned upstream archives (or `--release-dir`),
   and refuses forbidden vendor terms, redistribution restrictions, tampered
   checksums and mismatched pack ids. Used by the catalog publish `data-assets`
   and `verify-reproduce` stages.
-- **`pin_voicepack_release.py --engine lumen|vesper --release-dir DIR --write-lock`** —
-  verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`
-  or `vesper-voice-packs` lock entry with every archive URL, SHA-256 and size.
-- **`build_native_bundles_container.sh --engine granit|lumen|vesper`** — links the
+- **`pin_voicepack_release.py --engine lumen|vesper|zarya|largo --release-dir DIR --write-lock`** —
+  verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`,
+  `vesper-voice-packs`, `zarya-voice-packs` or `largo-voice-packs` lock entry
+  with every archive URL, SHA-256 and size.
+- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|largo`** — links the
   normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
   Debian 11 builder container, stages the bundled dictionaries and licenses,
   emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke

@@ -10,6 +10,8 @@
   engine v0.1.2 (early streaming) and `voicego-engine-vesper` pinned to v0.1.1
   / `voicego-engine-zarya` v0.1.0. The catalog publish workflow and smoke
   scripts cover the new external engines and every Granit voice default.
+  Added the Largo 1.0.0 external engine (`Ravino/voicego-engine-largo`
+  v0.2.0, Lina/Dan LGP1 voice packs as recommended catalog data assets).
 - **Writable engine cache and XDG-cache install staging.** Shipped systemd
   user units now set `CacheDirectory=voicego` (`%C/voicego`) so engines with
   cache views (Vesper) start under `ProtectHome=read-only`, and plugin

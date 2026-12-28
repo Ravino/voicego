@@ -1,14 +1,15 @@
 #!/bin/bash
 # voice_engine_smoke.sh — isolated test-daemon SSIP smoke for a native Russian
-# engine plugin (lumen, vesper or zarya). Null sink, own socket/pid/runtime
+# engine plugin (lumen, vesper, zarya or largo). Null sink, own socket/pid/runtime
 # under the project tmp root; never touches production voicegod, ~/.local or
 # any audio device.
 #
-# Usage: voice_engine_smoke.sh <lumen|vesper|zarya>
+# Usage: voice_engine_smoke.sh <lumen|vesper|zarya|largo>
 # Env overrides:
-#   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR (normalized release input directory)
-#   LUMEN_OUT / VESPER_OUT (plugin bundle output directory)
-#   LUMEN_TEST_VOICES_DIR / VESPER_TEST_VOICES_DIR (clean test voice packs)
+#   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR / ZARYA_ENGINE_DIR / LARGO_ENGINE_DIR
+#       (normalized release input directory)
+#   LUMEN_OUT / VESPER_OUT / ZARYA_OUT / LARGO_OUT (plugin bundle output directory)
+#   LUMEN_TEST_VOICES_DIR / ... / LARGO_TEST_VOICES_DIR (clean test voice packs)
 #   <ENGINE>_SMOKE_KEEP=1 keeps the scratch directory and prints its path.
 #
 # Steps:
@@ -76,8 +77,25 @@ default_preset = "warm"'
         CANCEL_REPEATS=1000
         ALLOW_ZERO_CANCEL_BYTES=0
         ;;
+    largo)
+        ENV_PREFIX=LARGO
+        ENGINE_DIR="${LARGO_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/largo-amd64}"
+        OUT="${LARGO_OUT:-}"
+        VOICES_DIR="${LARGO_TEST_VOICES_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/largo-voice-src}"
+        DEFAULT_VOICE="lina"
+        EXPECTED_VOICES="dan,lina"
+        EXPECTED_RATE="44000"
+        CONFIG_EXTRA='default_voice = "lina"
+default_preset = "warm"'
+        ROOT_PREFIX="lg"
+        # Largo synthesizes many times faster than realtime, so a short
+        # utterance can finish before STOP arrives; use long/slow inputs so
+        # the mid-stream cancel path is reliably exercised.
+        CANCEL_REPEATS=1000
+        ALLOW_ZERO_CANCEL_BYTES=0
+        ;;
     *)
-        echo "usage: $0 <lumen|vesper|zarya>" >&2
+        echo "usage: $0 <lumen|vesper|zarya|largo>" >&2
         exit 2
         ;;
 esac
@@ -125,6 +143,13 @@ case "${ENGINE}" in
     zarya)
         if [ ! -f "${VOICES_DIR}/meta.tsv" ] && [ ! -f "${VOICES_DIR}/sonya/meta.tsv" ]; then
             echo "SKIP: zarya voice pack not found under ${VOICES_DIR} (set ZARYA_TEST_VOICES_DIR)" >&2
+            exit 0
+        fi
+        ;;
+    largo)
+        if ! { [ -f "${VOICES_DIR}/lina.lgp" ] || [ -f "${VOICES_DIR}/lina/lina.lgp" ]; } ||
+           ! { [ -f "${VOICES_DIR}/dan.lgp" ] || [ -f "${VOICES_DIR}/dan/dan.lgp" ]; }; then
+            echo "SKIP: largo voice packs not found under ${VOICES_DIR} (set LARGO_TEST_VOICES_DIR)" >&2
             exit 0
         fi
         ;;

@@ -803,9 +803,9 @@ bundles can be signed with `scripts/plugin_bundle_sign.py` (Ed25519 private key
 <bundle.tar.gz> --trust-key ~/.config/voicego/trust/local-trust.pub`. The
 conformance probe selects a Cyrillic phrase automatically for `ru*` catalogs,
 so Russian-only native plugins need neither `--no-check` nor `--allow-unsigned`
-when signed. The Granit, Lumen, Vesper and Zarya external-engine bundles
+when signed. The Granit, Lumen, Vesper, Zarya and Largo external-engine bundles
 (`make granit-bundle`, `make lumen-bundle`, `make vesper-bundle`,
-`make zarya-bundle`) build for `amd64` and `arm64` (`*-bundle-arm64`) and sign
+`make zarya-bundle`, `make largo-bundle`) build for `amd64` and `arm64` (`*-bundle-arm64`) and sign
 every bundle with the local key flow.
 
 `plugin install ENGINE` installs the host-compatible bundle plus its
@@ -862,9 +862,11 @@ Lumen 1.0.1 installs six recommended VGTTSIX1 voice packs (`yar`, `yar_premium`,
 `kira`, `kira_premium`, `mila`, `mila_premium`) into
 `$XDG_DATA_HOME/voicego/engines/lumen/data`, Vesper 1.0.1 installs two
 recommended VSPK1 banks (`mark`, `taya`) into
-`$XDG_DATA_HOME/voicego/engines/vesper/data`, and Zarya 1.0.0 installs one
+`$XDG_DATA_HOME/voicego/engines/vesper/data`, Zarya 1.0.0 installs one
 recommended Sonya voice pack (`zarya-voice-sonya`) into
-`$XDG_DATA_HOME/voicego/engines/zarya/data`, all via the `data_path` seed.
+`$XDG_DATA_HOME/voicego/engines/zarya/data`, and Largo 1.0.0 installs two
+recommended LGP1 voice packs (`lina`, `dan`, 44000 Hz) into
+`$XDG_DATA_HOME/voicego/engines/largo/data`, all via the `data_path` seed.
 `plugin search`/`list`/`info` share
 one installed state and report discovered but unmanaged binaries distinctly.
 
