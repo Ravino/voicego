@@ -1,5 +1,28 @@
 # voicego — Changelog
 
+## v2.8.8 — 2026-12-30
+
+- **Engine health resilience under host CPU load (ADR-0022).** Health and
+  spawn timeouts are now classified as soft load failures instead of hard
+  crashes: the daemon detects its own scheduling starvation from timer
+  lateness/overshoot, jitters health probes with consecutive-failure
+  hysteresis, and moves timeout-class failures into a recoverable quarantine
+  with capped exponential backoff without consuming hard crash/recovery
+  budgets or entering terminal `DEAD`. Initial handshake timeouts are
+  recoverable, the systemd watchdog is gated on daemon liveness plus
+  `Supervisor.Alive()` with notify retries on a write deadline, and new
+  health/timeout metrics and logs expose starvation and recovery.
+- **Dynamic effective default engine with transient fallback.** The effective
+  default engine is resolved dynamically instead of being fixed at startup:
+  when the configured default engine (espeak-ng) is transiently unavailable
+  or `RESTARTING` at boot, the daemon temporarily falls back to the first
+  available engine instead of permanently resolving to it, and reverts to the
+  configured default once it recovers.
+- **Test flake fixes.** The ALSA cancel tests use deterministic wait
+  synchronization instead of fixed sleeps/frozen-clock assumptions, and the
+  pause tests assert RESUME `212`/resumed-event ordering independently so CI
+  load no longer flakes `TestServer_PauseResumeAllScope`.
+
 ## v2.8.7 — 2026-12-28
 
 - **Engine state metrics survive reload replacement.** A config reload that
