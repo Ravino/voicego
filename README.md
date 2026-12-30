@@ -476,10 +476,10 @@ prerequisites and voice/model setup, and
 for installing classic espeak, espeak-ng, RHVoice, piper, piper-streaming,
 Newfon, Granit, Lumen, Vesper, Zarya, Kadet and Largo from the
 default signed plugin catalog (`voicego plugin search`/`info`/`install`; the
-schema-2 catalog requires voicego 2.8+; the published catalog includes the
-2.8-line refresh with Linux `amd64` and `arm64` artifacts, `piper-streaming`
-1.0.0, plus `espeak-ng` and schema-2 `newfon` 0.5.0 gated on `min_voicego:
-2.8.1`) or
+schema-2 catalog requires voicego 2.8+; the published catalog includes Linux
+`amd64` and `arm64` artifacts, external `newfon` 0.6.0 and `kadet` 1.0.0
+(with `kadet-voice-egor` 1.0.0), and `espeak-ng` 1.0.2 gated on
+`min_voicego: 2.8.1`) or
 from local bundles; the
 catalog and bundle build/sign/publish runbook is in
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8.
@@ -789,14 +789,13 @@ transaction with a single deferred reload; seeds skipped because the key
 already holds a genuine value are reported. The schema-2 `plugin-index-v2.json`
 (voicego 2.8+) lists `espeak` (classic), `espeak-ng`, `rhvoice`, `piper`,
 `piper-streaming`, `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet` and
-`largo`; the published catalog includes the 2.8-line
-refresh with `newfon` 0.5.0 and Linux `amd64`/`arm64` artifacts, with
-`min_voicego: 2.8.1` gating `espeak-ng` 1.0.0 and `newfon` 0.5.0 (2.8.0 hosts
-must upgrade core before installing or updating them; newfon 0.4.0 is no
-longer emitted). The refreshed signed catalog is published on the
-`plugin-catalog` release (2026-12-24, publish run 51640619043;
-`plugin-index-v2.json` SHA-256
-`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
+`largo`; the published catalog includes Linux `amd64`/`arm64` artifacts,
+external `newfon` 0.6.0, external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0,
+and `min_voicego: 2.8.1` gating on `espeak-ng` 1.0.2, `newfon` 0.6.0 and
+`kadet` 1.0.0 (2.8.0 hosts must upgrade core before installing or updating
+them). The signed catalog is published on the `plugin-catalog` release
+(2026-12-30, publish run 52832296402; `plugin-index-v2.json` SHA-256
+`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`)
 alongside the frozen schema-1 `plugin-index.json` and its legacy schema-1
 bundle assets, which remain published for 2.7.x clients and are never read by
 the current CLI.

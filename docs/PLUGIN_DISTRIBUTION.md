@@ -30,16 +30,18 @@ with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. Schema-2 catalog metadata
 requires voicego 2.8.0 or newer. The signed schema-2 catalog on the fixed
-`plugin-catalog` release (published 2026-12-24, publish run 51640619043,
+`plugin-catalog` release (published 2026-12-30, publish run 52832296402,
 `plugin-index-v2.json` SHA-256
-`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
-includes the 2.8-line refresh: Linux `amd64` and `arm64` catalog artifacts,
-classic `espeak` 1.0.2 with `espeak-data` 1.0.1 (Debian eSpeak
-1.48.15+dfsg-4), `espeak-ng` 1.0.0, `piper-streaming` 1.0.0 with five
-pre-split streaming model assets and the `newfon` 0.5.0 schema-2 split; it
-gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1` — upgrade
-the core to 2.8.1 before installing or updating either, and the refreshed
-index no longer emits `newfon` 0.4.0. The
+`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`)
+includes Linux `amd64` and `arm64` catalog artifacts, classic `espeak` 1.0.4
+with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.2,
+`rhvoice` 1.0.4, `piper` 1.1.1, `piper-streaming` 1.0.2 with five pre-split
+streaming model assets, external `newfon` 0.6.0 with the optional
+`newfon-rulex-data` 0.5.0 data asset, external `kadet` 1.0.0 with
+`kadet-voice-egor` 1.0.0, and the existing Granit, Lumen, Vesper, Zarya and
+Largo releases; it gates `newfon` 0.6.0, `kadet` 1.0.0, `espeak-ng` 1.0.2 and
+`lumen` 1.0.1 on `min_voicego: 2.8.1` — upgrade the core to 2.8.1 before
+installing or updating them. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
 schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
 `plugin-index-v2.json`. For tests, a locally built `--index PATH` with explicit
@@ -107,12 +109,11 @@ The table lists the 2.8 catalog including the external engine entries
 (`granit`, `lumen`, `vesper`, `zarya`, `kadet` and `largo`, plus the rewritten
 external `newfon`, published from their pinned upstream releases).
 The in-tree plugins are
-now `espeak` 1.0.3, `espeak-ng` 1.0.1, `rhvoice` 1.0.3 and `piper-streaming`
-1.0.1 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
+now `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice` 1.0.4 and `piper-streaming`
+1.0.2 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
 to [0.8, 1.5] s; `load = "eager"` default in both the manifest and plugin
 config, warming the default voice at boot for ~0.8 s and ~90 MiB); the
-published catalog still carries `espeak` 1.0.2, `espeak-ng` 1.0.0, `rhvoice`
-1.0.2 and `piper-streaming` 1.0.0 until the next catalog publish.
+published catalog carries the same versions after the 2026-12-30 publish.
 
 Engine bundles are per-arch (`linux-amd64`, `linux-arm64`). Piper model
 artifacts declare arch-neutral `host_requirements` (`os: any`, `arch: any`);
@@ -1872,8 +1873,12 @@ extends the build and smoke matrices to `arm64` (Mint smoke rows stay
 step to the catalog CI smoke flow (it does not run in the local unit suite);
 it was published on 2026-12-24 (run 51640619043; `plugin-index-v2.json`
 SHA-256
-`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
-and gates `newfon` 0.5.0 and `espeak-ng` 1.0.0 on `min_voicego: 2.8.1`. For
+`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`).
+The 2026-12-30 publish (run 52832296402; `plugin-index-v2.json` SHA-256
+`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`) adds
+external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0 and external `newfon`
+0.6.0, and gates `newfon` 0.6.0, `kadet` 1.0.0, `espeak-ng` 1.0.2 and
+`lumen` 1.0.1 on `min_voicego: 2.8.1`. For
 `piper-streaming`, the amd64 bundle is built in catalog CI (double build
 deterministic); the canonical arm64 pin is archive-verified, and the native
 arm64 container build is built in CI on `ubuntu-24.04-arm` (unverified

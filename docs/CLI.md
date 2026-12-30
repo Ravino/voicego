@@ -486,14 +486,15 @@ options:
 GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
 `plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
 for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is
-published on the `plugin-catalog` release (2026-12-24, refresh publish run
-51640619043; `plugin-index-v2.json` SHA-256
-`b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`)
-alongside the frozen schema-1 assets; it includes the 2.8-line refresh with
-`arm64` artifacts, `espeak-ng` 1.0.0, schema-2 Newfon 0.5.0, `piper-streaming`
-1.0.0 and `min_voicego: 2.8.1` gating on Newfon and eSpeak NG (2.8.0 hosts
-must upgrade core before installing or updating those two). For testing, use
-a locally built `--index PATH` with explicit trust.
+published on the `plugin-catalog` release (2026-12-30, publish run 52832296402;
+`plugin-index-v2.json` SHA-256
+`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`)
+alongside the frozen schema-1 assets; it includes `arm64` artifacts, external
+Newfon 0.6.0, external Kadet 1.0.0 with `kadet-voice-egor` 1.0.0, the
+`espeak` 1.0.4 / `espeak-ng` 1.0.2 / `rhvoice` 1.0.4 / `piper-streaming` 1.0.2
+bundles and `min_voicego: 2.8.1` gating on Newfon, Kadet, eSpeak NG and Lumen
+(2.8.0 hosts must upgrade core before installing or updating them). For
+testing, use a locally built `--index PATH` with explicit trust.
 
 The old `voicego plugin model` commands and the `--model`, `--all-models` and
 `--no-models` flags are removed with no backward compatibility; plugin data

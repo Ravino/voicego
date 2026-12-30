@@ -33,6 +33,15 @@ or updating either); the refreshed index no longer emits `newfon` 0.4.0.
 Independent verification is recorded in
 `docs/reports/2026-12-24-catalog-publish-verification.md`.
 
+**Published external Kadet and Newfon (2026-12-30, publish run 52832296402):**
+the signed `plugin-index-v2.json` (SHA-256
+`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`) adds
+external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0 and external `newfon`
+0.6.0 (retaining `newfon-rulex-data` 0.5.0), alongside the existing catalog
+entries, including the in-tree `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice`
+1.0.4 and `piper-streaming` 1.0.2 artifacts; `newfon` 0.6.0, `kadet` 1.0.0,
+`espeak-ng` 1.0.2 and `lumen` 1.0.1 are gated on `min_voicego: 2.8.1`.
+
 The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
 `plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
 and `newfon-0.3.0` `linux-amd64` bundles with their `.sha256` sidecars — is

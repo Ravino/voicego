@@ -13,9 +13,13 @@
   staticlib, `newfon_real` tag, `newfon_tts_core_version()`), removed the
   `newfon-source`/`newfon_rulex_library` build path and legacy source
   installer, retained the `newfon-rulex-data` 0.5.0 catalog asset and four
-  voice names/config, and staged upstream license notices. Added native,
-  conformance, parity, startup/shutdown and smoke coverage for both engines;
-  `voicegod` still links no TTS library.
+  voice names/config, and staged upstream license notices; added a hidden
+  C23 `strtol` compatibility shim so the pinned Newfon static library links on
+  the Debian 11/glibc 2.31 catalog builder. Added native, conformance, parity,
+  startup/shutdown and smoke coverage for both engines; `voicegod` still
+  links no TTS library. Published in the signed catalog on 2026-12-30 (run
+  52832296402; `plugin-index-v2.json` SHA-256
+  `363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`).
 
 ## v2.8.8 — 2026-12-30
 
