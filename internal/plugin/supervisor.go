@@ -274,9 +274,15 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 					strictMu.Unlock()
 					return
 				}
-				// Eager failure is warn-and-exclude (D-V2-3); the manager has
-				// already set EXCLUDED. Logged there; nothing fatal yet.
-				p.log.Warn("eager engine failed boot; excluded", "err", err)
+				// Eager failure is warn-and-quarantine/exclude (D-V2-3,
+				// ADR-0022 §2.3): a timeout-class spawn failure leaves the
+				// engine DEAD(recoverable) with a timer armed, while permanent
+				// failures are EXCLUDED. Logged there; nothing fatal yet.
+				if p.getState() == StateDead {
+					p.log.Warn("eager engine failed boot; quarantined for recovery", "err", err)
+				} else {
+					p.log.Warn("eager engine failed boot; excluded", "err", err)
+				}
 				return
 			}
 			// Eager engines pay the cold-load NOW (boot) rather than on the first
@@ -303,7 +309,7 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 			len(strictFailures), strings.Join(strictFailures, "; "))
 	}
 
-	if !s.anyAvailable() {
+	if !s.bootUsable() {
 		// No engine can ever serve → boot FATAL (D-V2-3, §5.3). Tear down.
 		s.teardownAfterBootFailure(ctx)
 		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
@@ -446,6 +452,36 @@ func (s *Supervisor) anyAvailable() bool {
 			return true
 		case StateRegistered:
 			if p.load == LoadLazy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bootUsable reports whether the supervisor can start serving after Boot: any
+// engine is READY/BUSY, any lazy engine is still REGISTERED (may spawn later),
+// any engine is DEAD with recovery pending (timeout quarantine armed), or an
+// engine that already reached READY is actively restarting/handshaking after a
+// warmup-time crash. All-EXCLUDED or terminal DEAD is not usable and Boot stays
+// fatal (ADR-0022 §2.3, §4.5).
+func (s *Supervisor) bootUsable() bool {
+	s.mu.RLock()
+	plugins := make([]*enginePlugin, 0, len(s.plugins))
+	for _, p := range s.plugins {
+		plugins = append(plugins, p)
+	}
+	s.mu.RUnlock()
+	for _, p := range plugins {
+		switch p.getState() {
+		case StateReady, StateBusy, StateCrashed, StateRestarting, StateHandshaking, StateDiscovered:
+			return true
+		case StateRegistered:
+			if p.load == LoadLazy {
+				return true
+			}
+		case StateDead:
+			if p.isDeadRecoverable() {
 				return true
 			}
 		}
@@ -781,11 +817,9 @@ func (p *enginePlugin) healthyContrib() bool {
 // Healthy reports whether the supervisor is running and at least one engine
 // is healthy: READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, lazy REGISTERED, or
 // DEAD with recovery pending (quarantined/probing). Terminal DEAD and EXCLUDED
-// are unhealthy. Used by the systemd watchdog predicate: all-terminal/excluded
-// withholds keepalive so systemd restarts the daemon after WatchdogSec and
-// resets process budgets, while recoverable DEAD keeps the daemon alive so
-// sessions and other engines survive (ADR-0014 §1.5). A closed supervisor is
-// never healthy.
+// are unhealthy. This is the engine-availability diagnostic matrix preserved
+// from ADR-0014 §1.5; since ADR-0022 §2.4 it is no longer the systemd watchdog
+// predicate (that uses Alive()). A closed supervisor is never healthy.
 func (s *Supervisor) Healthy() bool {
 	if s == nil {
 		return false
@@ -806,6 +840,20 @@ func (s *Supervisor) Healthy() bool {
 		}
 	}
 	return false
+}
+
+// Alive reports supervisor process liveness for the systemd watchdog predicate
+// (ADR-0022 §2.4): true while the supervisor has not begun shutdown,
+// independent of engine states (terminal DEAD/EXCLUDED no longer withholds the
+// keepalive). A nil or closed supervisor is not alive.
+func (s *Supervisor) Alive() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	return !closed
 }
 
 // Shutdown gracefully stops all plugins (SPEC_V2 §3 graceful shutdown). It

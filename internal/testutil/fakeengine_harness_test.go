@@ -417,14 +417,20 @@ func TestFakeEngineHangingHandshakeBoundedAndKilled(t *testing.T) {
 	if st, _ := s.State("good"); st != enginehost.StateReady {
 		t.Fatalf("good state = %v, want READY", st)
 	}
-	if st, _ := s.State("hang"); st != enginehost.StateExcluded {
-		t.Fatalf("hang state = %v, want EXCLUDED", st)
+	// ADR-0022: a handshake timeout is timeout-class and quarantines the
+	// engine as recoverable DEAD instead of permanent EXCLUDED.
+	if st, _ := s.State("hang"); st != enginehost.StateDead {
+		t.Fatalf("hang state = %v, want DEAD (recoverable timeout quarantine)", st)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	start := time.Now()
 	_, err := s.EnsureReady(ctx, "hang")
 	cancel()
-	if !errors.Is(err, enginehost.ErrEngineExcluded) {
-		t.Fatalf("EnsureReady(hang) = %v, want ErrEngineExcluded", err)
+	if !errors.Is(err, enginehost.ErrEngineDead) {
+		t.Fatalf("EnsureReady(hang) = %v, want ErrEngineDead", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("EnsureReady(hang) fast-fail took %s, want fast 503 path", elapsed)
 	}
 
 	report := readEchoReport(t, echoPath, 2*time.Second)

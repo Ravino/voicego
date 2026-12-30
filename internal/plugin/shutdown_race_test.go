@@ -112,9 +112,19 @@ func TestLateStartAfterHandshakeTimeoutIsKilled(t *testing.T) {
 		c.HandshakeTimeout = 120 * time.Millisecond
 		c.KillTimeout = 100 * time.Millisecond
 		c.ShutdownRPCTimeout = 100 * time.Millisecond
+		// Timeout quarantine is recoverable even with DisableRecovery (timeout
+		// backoff base floors at 1s); keep the recovery cooldown long so no
+		// probe starts during this focused late-start test.
+		c.DisableRecovery = false
+		c.RecoveryCooldown = 10 * time.Hour
+		c.RecoveryCooldownMax = 10 * time.Hour
+		c.TimeoutBackoffMax = 10 * time.Hour
+		var starts atomic.Int32
 		c.startCmd = func(cmd *exec.Cmd) error {
-			close(startEntered)
-			<-releaseStart
+			if starts.Add(1) == 1 {
+				close(startEntered)
+				<-releaseStart
+			}
 			err := cmd.Start()
 			if err == nil && cmd.Process != nil {
 				startedPID.Store(int64(cmd.Process.Pid))
@@ -144,11 +154,14 @@ func TestLateStartAfterHandshakeTimeoutIsKilled(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("EnsureReady did not return after handshake timeout")
 	}
-	if !errors.Is(ensureErr, ErrEngineExcluded) {
-		t.Fatalf("EnsureReady err = %v, want ErrEngineExcluded", ensureErr)
+	if !errors.Is(ensureErr, ErrEngineDead) {
+		t.Fatalf("EnsureReady err = %v, want ErrEngineDead (timeout-class quarantine, ADR-0022)", ensureErr)
 	}
-	if st, _ := s.State("stub"); st != StateExcluded {
-		t.Fatalf("state = %s, want EXCLUDED", st)
+	if st, _ := s.State("stub"); st != StateDead {
+		t.Fatalf("state = %s, want DEAD recoverable (timeout-class quarantine)", st)
+	}
+	if !s.plugins["stub"].isDeadRecoverable() {
+		t.Fatal("handshake-timeout engine is not recoverable")
 	}
 	if pid := startedPID.Load(); pid != 0 {
 		t.Fatalf("child started before start was released: pid=%d", pid)
@@ -177,11 +190,13 @@ func TestLateStartAfterHandshakeTimeoutIsKilled(t *testing.T) {
 	}
 }
 
-// TestBootZeroEngineBoundedWhenStartBlocked is the MF-5 residual regression
-// for the zero-engine Boot failure path: Boot must not block indefinitely in
-// launcher.close when a failed spawn still has a blocked cmd.Start on the
-// pinned launcher thread.
-func TestBootZeroEngineBoundedWhenStartBlocked(t *testing.T) {
+// TestBootStrictTimeoutBoundedWhenStartBlocked is the MF-5 residual
+// regression for the Boot failure cleanup path: under validate=strict a spawn
+// handshake timeout is still fatal (ADR-0022 §2.3), and Boot must not block
+// indefinitely in launcher.close when the failed spawn still has a blocked
+// cmd.Start on the pinned launcher thread. (Under validate=warn the same
+// timeout quarantines recoverable DEAD and Boot starts serving 503.)
+func TestBootStrictTimeoutBoundedWhenStartBlocked(t *testing.T) {
 	dir := stubDir(t)
 	cfgPath := writeStubConfig(t, `mode = "silence"`)
 	startEntered := make(chan struct{})
@@ -193,15 +208,18 @@ func TestBootZeroEngineBoundedWhenStartBlocked(t *testing.T) {
 		}
 	})
 	var startedPID atomic.Int64
+	var starts atomic.Int32
 	s := newSupervisionSupervisor(t, dir, cfgPath, []EngineSpec{
-		{Name: "stub", Load: LoadEager, ConfigPath: cfgPath},
+		{Name: "stub", Load: LoadEager, ConfigPath: cfgPath, Validate: ValidatePolicyStrict},
 	}, func(c *Config) {
 		c.HandshakeTimeout = 100 * time.Millisecond
 		c.KillTimeout = 100 * time.Millisecond
 		c.ShutdownRPCTimeout = 80 * time.Millisecond
 		c.startCmd = func(cmd *exec.Cmd) error {
-			close(startEntered)
-			<-releaseStart
+			if starts.Add(1) == 1 {
+				close(startEntered)
+				<-releaseStart
+			}
 			err := cmd.Start()
 			if err == nil && cmd.Process != nil {
 				startedPID.Store(int64(cmd.Process.Pid))
@@ -229,8 +247,8 @@ func TestBootZeroEngineBoundedWhenStartBlocked(t *testing.T) {
 		t.Fatal("Boot did not return while cmd.Start was blocked")
 	}
 	elapsed := time.Since(start)
-	if bootErr == nil || !strings.Contains(bootErr.Error(), "no engine available") {
-		t.Fatalf("Boot err = %v, want zero-engine error", bootErr)
+	if bootErr == nil || !strings.Contains(bootErr.Error(), "validate=strict") {
+		t.Fatalf("Boot err = %v, want validate=strict failure (ADR-0022 keeps strict fatal on timeout)", bootErr)
 	}
 	if elapsed > 1500*time.Millisecond {
 		t.Fatalf("Boot zero-engine cleanup took %s, want bounded near KillTimeout", elapsed)

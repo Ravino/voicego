@@ -14,7 +14,9 @@ StartLimitBurst=10
 Type=notify
 NotifyAccess=main
 # The daemon pings WATCHDOG=1 every WatchdogSec/2 (15 s) while the accept
-# loops and at least one engine are healthy. See contrib/systemd/README.md.
+# loops and supervisor are alive (ADR-0022: engine states never withhold the
+# keepalive; notify write errors retry and the write timeout is 1 s). See
+# contrib/systemd/README.md.
 WatchdogSec=30s
 # Eager boot waits for engine handshake (30 s) + warmup (30 s) in parallel.
 TimeoutStartSec=120s

@@ -710,8 +710,10 @@ min_duration = "10ms"
 	waitProcGone(t, int(startedPID.Load()), 2*time.Second)
 	waitForCond(t, "re-quarantine warning log", time.Second, func() bool {
 		logs := logBuf.String()
-		return strings.Contains(logs, `"msg":"engine recovery attempt failed; re-quarantining"`) &&
-			strings.Contains(logs, `"backoff_ms":800`)
+		return strings.Contains(logs, `"msg":"engine recovery probe timed out; re-quarantining"`) &&
+			strings.Contains(logs, `"timeout_streak":1`) &&
+			strings.Contains(logs, `"backoff_ms":400`) &&
+			strings.Contains(logs, `"budget_charged":false`)
 	})
 	if !s.Healthy() {
 		t.Error("Healthy() = false while re-quarantined, want true")

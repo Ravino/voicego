@@ -1,8 +1,14 @@
 package enginehost
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Sentinel errors the dispatcher (4.4) branches on to pick the SSIP reply code
@@ -32,6 +38,65 @@ var (
 	// ErrUnknownEngine so callers keep the unknown-engine mapping.
 	ErrEngineRetired = fmt.Errorf("%w: generation retired", ErrUnknownEngine)
 )
+
+// Timeout-class crash/health cause sentinels (ADR-0022 §2.1, §2.3). A
+// timeout-class failure never consumes the hard restart/recovery budget and
+// never enters terminal DEAD; it enters a recoverable timeout quarantine.
+var (
+	// errTimeoutCause marks a crash/health cause as timeout-class so
+	// isTimeoutCause and crashReasonOf keep the existing reason mapping.
+	errTimeoutCause = errors.New("timeout cause")
+
+	// errHealthNotServing reports a gRPC health response whose status is not
+	// SERVING; classifyHealth treats it as a hard failure.
+	errHealthNotServing = errors.New("engine health status not serving")
+)
+
+// isLoadTimeout reports whether err is a load/timeout-class failure: context
+// or OS deadline exceeded, gRPC DeadlineExceeded/ResourceExhausted, or already
+// wrapped with errTimeoutCause. Unavailable and Canceled are intentionally
+// excluded here; the health watcher handles stop/cancel and process exit
+// separately (ADR-0022 §2.1).
+func isLoadTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, errTimeoutCause) {
+		return true
+	}
+	// hashicorp/go-plugin's StartTimeout fires on the same deadline as
+	// HandshakeTimeout and returns a plain errors.New (no sentinel/type), so
+	// match its message to keep the start-timeout race timeout-class.
+	if strings.Contains(err.Error(), "timeout while waiting for plugin to start") {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+// timeoutCause wraps a confirmed unresponsive health failure as a timeout-class
+// health crash cause (reason "health" via crashReasonOf).
+func timeoutCause(cause error) error {
+	return fmt.Errorf("%w: %w: %v", errCrashHealth, errTimeoutCause, cause)
+}
+
+// spawnTimeoutCause wraps a spawn/respawn/probe handshake timeout as a
+// timeout-class spawn crash cause (reason "spawn" via crashReasonOf).
+func spawnTimeoutCause(err error) error {
+	return fmt.Errorf("%w: %w: %v", errCrashSpawn, errTimeoutCause, err)
+}
+
+// isTimeoutCause reports whether err carries the timeout-class marker.
+func isTimeoutCause(err error) bool {
+	return errors.Is(err, errTimeoutCause)
+}
 
 // SpawnError wraps a failure to bring a plugin to READY (handshake, GetInfo,
 // version negotiation, or cascade Validate). It carries the engine name and the

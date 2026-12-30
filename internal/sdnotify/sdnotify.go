@@ -15,8 +15,10 @@ import (
 )
 
 // notifyTimeout bounds one notification send so a stalled or invalid socket
-// can never block startup or shutdown.
-const notifyTimeout = 100 * time.Millisecond
+// can never block startup or shutdown. ADR-0022 §2.4 raises it from 100ms to
+// 1s so a keepalive write is not lost to brief host scheduling starvation
+// (still bounded; applies to all notifications).
+const notifyTimeout = 1 * time.Second
 
 // Watchdog interval clamp bounds (contract §2.1).
 const (

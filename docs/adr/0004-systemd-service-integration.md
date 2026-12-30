@@ -1,6 +1,6 @@
 # ADR-0004: systemd readiness/watchdog and UNIX socket activation
 
-- **Status:** Accepted (implemented 2026-12-19)
+- **Status:** Accepted (implemented 2026-12-19); amended by ADR-0022 (2026-12-30)
 - **Date:** 2026-12-20
 - **Deciders:** architect (supervision contract), implemented by go-engineer / linux-platform-engineer / test-engineer
 - **Supersedes:** None
@@ -8,6 +8,7 @@
 
 ## 0. Changelog
 
+- 2026-12-30 — Amendment (ADR-0022 §2.4): `WATCHDOG=1` is gated by server accept-loop liveness plus `Supervisor.Alive()` (supervisor not closed), not engine state; a failed notify write retries (up to 3 attempts, `clamp(interval/4, 1ms, 1s)`) and the sdnotify write timeout is 1 s.
 - 2026-12-20 — Accepted. Defines `sd_notify` readiness/stopping/watchdog semantics, the user-unit layout (runtime/state dirs, limits, sandbox, `KillMode=mixed`) and optional systemd socket activation for the UNIX transport, including the explicit mTLS-plus-activation rejection. The supervision contract numbered the service-integration decision ADR-007; filed as ADR-0004.
 
 ## 1. Context

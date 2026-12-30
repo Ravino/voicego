@@ -11,6 +11,20 @@ detailed config schema see `docs/CONFIG.md`.
 
 ---
 
+## Engine health resilience (ADR-0022)
+
+No config-schema, SSIP-wire, engine-contract or public-state changes. Defaults
+remain internal to `enginehost.Config` (`HealthPingTimeout` 2 s, hysteresis
+3 failures + 8 s grace, 250 ms starvation threshold, timeout cooldown cap
+5 min). Timeout-class failures no longer crash/restart engines or consume hard
+crash/recovery budgets, initial-spawn timeouts quarantine instead of permanent
+`EXCLUDED`, and the systemd watchdog gate is server accept loops + supervisor
+liveness (engine states no longer withhold `WATCHDOG=1`). New additive metrics:
+`voicegod_engine_health_starved_total`, `voicegod_engine_health_unresponsive_total`,
+`voicegod_engine_timeout_failures_total`.
+
+---
+
 ## v2.6 → v2.7 migration (CLI, drop-ins, distribution, reload)
 
 v2.7 is additive for existing configs and SSIP clients, but operators gain

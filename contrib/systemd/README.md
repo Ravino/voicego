@@ -97,9 +97,12 @@ The unit uses `Type=notify`, `NotifyAccess=main` and `WatchdogSec=30s`:
   process never becomes ready, `TimeoutStartSec=120s` bounds startup (30 s
   engine handshake + 30 s warmup per eager engine, in parallel).
 - `WATCHDOG=1` is sent every `WatchdogSec/2` (15 s) only while the accept loops
-  are alive and at least one engine is non-terminal (or lazy/registered).
-  When every engine is DEAD, the keepalive is withheld and systemd restarts the
-  daemon, resetting the restart budget.
+  are alive and the supervisor has not begun shutdown (`Supervisor.Alive()`).
+  Engine state — including terminal `DEAD`/`EXCLUDED` — never withholds the
+  keepalive (ADR-0022): engine faults stay in-process and visible via
+  state/metrics/`503` instead of restarting the daemon under load. Failed
+  notify writes retry (up to 3 attempts, delay `clamp(interval/4, 1ms, 1s)`);
+  each write has a 1 s timeout.
 - On SIGTERM/SIGINT the daemon sends `STOPPING=1` before bounded drain phases;
   `TimeoutStopSec=15s` leaves room for the default 5 s `-shutdown-grace` plus
   teardown before `KillMode=mixed` sends SIGKILL to the cgroup (engine plugins

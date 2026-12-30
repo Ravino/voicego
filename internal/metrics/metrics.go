@@ -358,6 +358,15 @@ type Snapshot struct {
 	EngineKillAbandoned []EngineCount
 	// EngineRestartBackoff observes the backoff duration before each respawn.
 	EngineRestartBackoff HistogramSnapshot
+	// EngineHealthStarved counts health-probe deadlines skipped because the
+	// daemon itself was scheduling-starved, by engine (ADR-0022).
+	EngineHealthStarved []EngineCount
+	// EngineHealthUnresponsive counts confirmed non-starved unresponsive events
+	// that triggered timeout quarantine, by engine (ADR-0022).
+	EngineHealthUnresponsive []EngineCount
+	// EngineTimeoutFailures counts timeout-class spawn/probe failures by
+	// engine and bounded kind (spawn|probe) (ADR-0022).
+	EngineTimeoutFailures []EngineKindCount
 
 	SinkOpensOK      uint64
 	SinkOpensFail    uint64
@@ -437,6 +446,13 @@ type EngineCount struct {
 	Count  uint64
 }
 
+// EngineKindCount is one per-engine/bounded-kind counter series.
+type EngineKindCount struct {
+	Engine string
+	Kind   string
+	Count  uint64
+}
+
 // EngineDeadSample is one per-engine DEAD gauge series.
 type EngineDeadSample struct {
 	Engine string
@@ -471,6 +487,7 @@ type SinkFallbackCount struct {
 }
 
 type engineReasonKey struct{ engine, reason string }
+type engineKindKey struct{ engine, kind string }
 type moduleKindKey struct{ module, kind string }
 type sinkFallbackKey struct{ from, to string }
 
@@ -491,19 +508,22 @@ type Registry struct {
 
 	// Cold-path labeled engine metrics, guarded by engineMu (never touched on
 	// the audio hot path).
-	engineMu               sync.Mutex
-	engineStateMap         map[string]map[string]bool // engine -> state -> active (key exists once seen)
-	engineCrashes          map[engineReasonKey]uint64
-	engineRestartAttempts  map[string]uint64
-	engineRestartsOK       map[string]uint64
-	engineDeadMap          map[string]bool
-	engineRecoveryAttempts map[string]uint64
-	engineRecoveryFailures map[string]uint64
-	engineRecoveries       map[string]uint64
-	engineRecoveryPending  map[string]bool
-	engineRecoveryCooldown Histogram
-	engineKillAbandonedMap map[string]uint64
-	engineRestartBackoff   Histogram
+	engineMu                 sync.Mutex
+	engineStateMap           map[string]map[string]bool // engine -> state -> active (key exists once seen)
+	engineCrashes            map[engineReasonKey]uint64
+	engineRestartAttempts    map[string]uint64
+	engineRestartsOK         map[string]uint64
+	engineDeadMap            map[string]bool
+	engineRecoveryAttempts   map[string]uint64
+	engineRecoveryFailures   map[string]uint64
+	engineRecoveries         map[string]uint64
+	engineRecoveryPending    map[string]bool
+	engineRecoveryCooldown   Histogram
+	engineKillAbandonedMap   map[string]uint64
+	engineRestartBackoff     Histogram
+	engineHealthStarved      map[string]uint64
+	engineHealthUnresponsive map[string]uint64
+	engineTimeoutFailures    map[engineKindKey]uint64
 
 	sinkDeviceLossMu sync.Mutex
 	sinkDeviceLoss   map[moduleKindKey]uint64
@@ -824,6 +844,48 @@ func (r *Registry) ObserveEngineRecoveryCooldown(d time.Duration) {
 	r.engineMu.Lock()
 	r.engineRecoveryCooldown.Observe(d)
 	r.engineMu.Unlock()
+}
+
+// EngineHealthStarved records a health probe deadline skipped because the
+// daemon itself was scheduling-starved (ADR-0022 §2.2).
+func (r *Registry) EngineHealthStarved(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineHealthStarved == nil {
+		r.engineHealthStarved = make(map[string]uint64)
+	}
+	r.engineHealthStarved[engine]++
+}
+
+// EngineHealthUnresponsive records a confirmed non-starved unresponsive event
+// that triggered timeout quarantine (ADR-0022 §2.2).
+func (r *Registry) EngineHealthUnresponsive(engine string) {
+	if r == nil || engine == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineHealthUnresponsive == nil {
+		r.engineHealthUnresponsive = make(map[string]uint64)
+	}
+	r.engineHealthUnresponsive[engine]++
+}
+
+// EngineTimeoutFailure records one timeout-class spawn/probe failure for
+// engine; kind is bounded to spawn|probe (ADR-0022 §2.3).
+func (r *Registry) EngineTimeoutFailure(engine, kind string) {
+	if r == nil || engine == "" || kind == "" {
+		return
+	}
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engineTimeoutFailures == nil {
+		r.engineTimeoutFailures = make(map[engineKindKey]uint64)
+	}
+	r.engineTimeoutFailures[engineKindKey{engine: engine, kind: kind}]++
 }
 
 // EngineKillAbandoned records one bounded-kill timeout that escalated to a
@@ -1148,6 +1210,15 @@ func (r *Registry) Snapshot() Snapshot {
 	for eng := range r.engineKillAbandonedMap {
 		seen[eng] = true
 	}
+	for eng := range r.engineHealthStarved {
+		seen[eng] = true
+	}
+	for eng := range r.engineHealthUnresponsive {
+		seen[eng] = true
+	}
+	for k := range r.engineTimeoutFailures {
+		seen[k.engine] = true
+	}
 	for eng := range seen {
 		engines = append(engines, eng)
 	}
@@ -1205,6 +1276,27 @@ func (r *Registry) Snapshot() Snapshot {
 		if n, ok := r.engineKillAbandonedMap[eng]; ok {
 			s.EngineKillAbandoned = append(s.EngineKillAbandoned, EngineCount{Engine: eng, Count: n})
 		}
+		if n, ok := r.engineHealthStarved[eng]; ok {
+			s.EngineHealthStarved = append(s.EngineHealthStarved, EngineCount{Engine: eng, Count: n})
+		}
+		if n, ok := r.engineHealthUnresponsive[eng]; ok {
+			s.EngineHealthUnresponsive = append(s.EngineHealthUnresponsive, EngineCount{Engine: eng, Count: n})
+		}
+	}
+	timeoutKeys := make([]engineKindKey, 0, len(r.engineTimeoutFailures))
+	for k := range r.engineTimeoutFailures {
+		timeoutKeys = append(timeoutKeys, k)
+	}
+	sort.Slice(timeoutKeys, func(i, j int) bool {
+		if timeoutKeys[i].engine != timeoutKeys[j].engine {
+			return timeoutKeys[i].engine < timeoutKeys[j].engine
+		}
+		return timeoutKeys[i].kind < timeoutKeys[j].kind
+	})
+	for _, k := range timeoutKeys {
+		s.EngineTimeoutFailures = append(s.EngineTimeoutFailures, EngineKindCount{
+			Engine: k.engine, Kind: k.kind, Count: r.engineTimeoutFailures[k],
+		})
 	}
 	s.EngineRestartBackoff = r.engineRestartBackoff.snapshot()
 	s.EngineRecoveryCooldown = r.engineRecoveryCooldown.snapshot()

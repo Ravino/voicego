@@ -38,22 +38,25 @@ func snapshotPublished(p *enginePlugin) publishedSnapshot {
 // snapshot at the top of a manage loop iteration. Copying it through the
 // observer avoids data races with tests reading fields the manager mutates.
 type managerSnapshot struct {
-	seq              uint64
-	pub              publishedSnapshot
-	epochNil         bool
-	stableTimerNil   bool
-	stableTimerGen   uint64
-	recoveryTimerNil bool
-	recoveryTimerGen uint64
-	recoveryPhase    recoveryPhase
-	healthStop       chan struct{}
-	healthDone       chan struct{}
-	healthDoneClosed bool
-	healthCrashNil   bool
-	healthGen        uint64
-	attempts         int
-	recoveryAttempts int
-	pid              int64
+	seq               uint64
+	pub               publishedSnapshot
+	epochNil          bool
+	stableTimerNil    bool
+	stableTimerGen    uint64
+	recoveryTimerNil  bool
+	recoveryTimerGen  uint64
+	recoveryPhase     recoveryPhase
+	healthStop        chan struct{}
+	healthDone        chan struct{}
+	healthDoneClosed  bool
+	healthCrashNil    bool
+	healthGen         uint64
+	attempts          int
+	recoveryAttempts  int
+	pid               int64
+	timeoutStreak     int
+	timeoutQuarantine bool
+	timeoutPending    bool
 }
 
 type managerObserver struct {
@@ -96,18 +99,21 @@ func (o *managerObserver) violationsCopy() []string {
 // managerObserveHook), so reading manager-owned fields is race-free.
 func captureManagerSnapshot(p *enginePlugin) managerSnapshot {
 	ms := managerSnapshot{
-		pub:              snapshotPublished(p),
-		epochNil:         p.epoch == nil,
-		stableTimerNil:   p.stableTimer == nil,
-		recoveryTimerNil: p.recoveryTimer == nil,
-		recoveryPhase:    p.recoveryPhase,
-		healthStop:       p.healthStop,
-		healthDone:       p.healthDone,
-		healthCrashNil:   p.healthCrash == nil,
-		healthGen:        p.healthGen,
-		attempts:         p.attempts,
-		recoveryAttempts: p.recoveryAttempts,
-		pid:              p.pid.Load(),
+		pub:               snapshotPublished(p),
+		epochNil:          p.epoch == nil,
+		stableTimerNil:    p.stableTimer == nil,
+		recoveryTimerNil:  p.recoveryTimer == nil,
+		recoveryPhase:     p.recoveryPhase,
+		healthStop:        p.healthStop,
+		healthDone:        p.healthDone,
+		healthCrashNil:    p.healthCrash == nil,
+		healthGen:         p.healthGen,
+		attempts:          p.attempts,
+		recoveryAttempts:  p.recoveryAttempts,
+		pid:               p.pid.Load(),
+		timeoutStreak:     p.timeoutStreak,
+		timeoutQuarantine: p.timeoutQuarantine,
+		timeoutPending:    p.timeoutPending,
 	}
 	if p.stableTimer != nil {
 		ms.stableTimerGen = p.stableTimer.gen

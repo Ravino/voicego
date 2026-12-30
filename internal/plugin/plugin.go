@@ -298,6 +298,26 @@ type enginePlugin struct {
 	recoveryTimer    *genTimer // armed only in recoveryQuarantined (gen-tagged)
 	deadSince        time.Time // when DEAD was entered (for dead_for_ms)
 
+	// timeout-class failure state (manager-owned; ADR-0022 §2.3):
+	// timeoutStreak counts consecutive timeout-class failures; it resets only
+	// on the stable READY window (or a successful initial spawn) and drives the
+	// capped exponential quarantine cooldowns. timeoutPending/timeoutDelay/
+	// timeoutCausePending mirror restartPending so a contained panic cannot
+	// double-increment timeoutStreak or duplicate the timer. timeoutQuarantine
+	// marks a recoverable DEAD whose cause is timeout-class (never terminal
+	// from budget checks).
+	timeoutStreak       int
+	timeoutQuarantine   bool
+	timeoutPending      bool
+	timeoutDelay        time.Duration
+	timeoutCausePending error
+
+	// Test-only deterministic health watcher seams (set before start; the
+	// watcher goroutine is the only reader after launch).
+	healthProbeHook  func(ctx context.Context, timeout time.Duration) healthProbeResult
+	healthTimerHook  func(wait time.Duration, stop <-chan struct{}, pingDone <-chan struct{}) (bool, time.Duration)
+	healthJitterHook func(max time.Duration) time.Duration
+
 	// health watcher control (manager-owned):
 	healthStop   chan struct{}      // closed by the manager to stop the health watcher
 	healthDone   chan struct{}      // closed by the health watcher when it returns
@@ -634,6 +654,7 @@ func (p *enginePlugin) commitReady(epoch *genEpoch, catalog *Catalog, kind ready
 	p.liveEpoch = epoch
 	p.deadRecoverable = false
 	p.recoveryPhase = recoveryNone
+	p.timeoutQuarantine = false
 	p.readyGen++
 	wake := p.waiters
 	p.waiters = nil
@@ -842,17 +863,121 @@ func (p *enginePlugin) armRecoveryTimer(delay time.Duration) {
 	p.cfg.Metrics.ObserveEngineRecoveryCooldown(delay)
 }
 
+// clearTimeoutPending clears the persisted timeout-decision guard fields used
+// across a contained manager panic (manager-only).
+func (p *enginePlugin) clearTimeoutPending() {
+	p.timeoutPending = false
+	p.timeoutDelay = 0
+	p.timeoutCausePending = nil
+}
+
+// cappedExp computes min(base * 2^shift, max) without overflow. A max below
+// base clamps the result to max (unlike recoveryDelay which floors max at
+// base) so timeout backoff caps set below 1s in tests are honored.
+func cappedExp(base time.Duration, shift int, max time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if shift < 0 {
+		shift = 0
+	}
+	d := base
+	for i := 0; i < shift; i++ {
+		if d >= max {
+			return max
+		}
+		if d > max-d {
+			return max
+		}
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return d
+}
+
+// healthTimeoutBackoff is the cooldown after a confirmed unresponsive live
+// engine: min(1s * 2^(streak-1), TimeoutBackoffMax) (ADR-0022 §2.3).
+func (p *enginePlugin) healthTimeoutBackoff(streak int) time.Duration {
+	if streak < 1 {
+		streak = 1
+	}
+	return cappedExp(1*time.Second, streak-1, p.cfg.timeoutBackoffMax())
+}
+
+// probeTimeoutBackoff is the cooldown after an initial-spawn, respawn or
+// recovery-probe handshake timeout: min(base * 2^(streak-1), max(base,
+// TimeoutBackoffMax)) with base = recoveryCooldown() floored at 1s when
+// recovery is disabled (ADR-0022 §2.3).
+func (p *enginePlugin) probeTimeoutBackoff(streak int) time.Duration {
+	if streak < 1 {
+		streak = 1
+	}
+	base := p.recoveryCooldown()
+	if base <= 0 {
+		base = 1 * time.Second
+	}
+	max := p.cfg.timeoutBackoffMax()
+	if max < base {
+		max = base
+	}
+	return cappedExp(base, streak-1, max)
+}
+
+// requarantineWithDelay re-arms the recovery timer with an explicit delay
+// after a timeout-class or failed probe: phase quarantined, deadRecoverable
+// true, one fresh generation-tagged timer, public state DEAD. Returns delay.
+// Manager-only.
+func (p *enginePlugin) requarantineWithDelay(cause error, delay time.Duration) time.Duration {
+	p.recoveryPhase = recoveryQuarantined
+	p.setDeadRecoverable(true)
+	p.armRecoveryTimer(delay)
+	p.setState(StateDead, cause)
+	return delay
+}
+
 // requarantine re-arms the recovery cooldown after a failed/pending probe or a
 // manager panic in the recovery branch: phase quarantined, deadRecoverable
 // true, one fresh generation-tagged timer, public state DEAD. Returns the
 // armed delay. Manager-only.
 func (p *enginePlugin) requarantine(cause error) time.Duration {
+	delay := recoveryDelay(p.recoveryCooldown(), p.recoveryCooldownMax(), p.recoveryAttempts)
+	p.timeoutQuarantine = false
+	return p.requarantineWithDelay(cause, delay)
+}
+
+// enterTimeoutQuarantine publishes a recoverable DEAD quarantine for a
+// timeout-class failure (ADR-0022 §2.3). It stops the stable timer and health
+// watcher, clears the epoch, arms one generation-tagged recovery timer for
+// delay, preserves deadSince across re-quarantine, and never touches
+// attempts/recoveryAttempts or calls enterDead/enterTerminalDead.
+// Manager-only.
+func (p *enginePlugin) enterTimeoutQuarantine(cause error, delay time.Duration) {
+	// Mark timeout quarantine first so a contained panic mid-transition is
+	// handled as a timeout re-arm, never via the hard recovery budget.
+	p.timeoutQuarantine = true
+	p.stopStableTimer()
+	p.stopHealthWatcher()
+	p.clearEpoch()
+	if p.getState() != StateDead || p.deadSince.IsZero() {
+		p.deadSince = time.Now()
+	}
 	p.recoveryPhase = recoveryQuarantined
 	p.setDeadRecoverable(true)
-	delay := recoveryDelay(p.recoveryCooldown(), p.recoveryCooldownMax(), p.recoveryAttempts)
 	p.armRecoveryTimer(delay)
 	p.setState(StateDead, cause)
-	return delay
+	p.log.Error("engine dead",
+		"state", "dead",
+		"terminal", false,
+		"recoverable", true,
+		"reason", "timeout",
+		"timeout_streak", p.timeoutStreak,
+		"recovery_in_ms", delay.Milliseconds(),
+		"attempts", p.attempts,
+		"max_attempts", len(p.cfg.Backoff),
+		"last_err", cause,
+	)
 }
 
 // killClientForTeardown kills gpClient bounded by the supervisor shutdown
@@ -915,6 +1040,7 @@ func (p *enginePlugin) discardStagedEpoch() {
 	p.stopStableTimer()
 	p.stopHealthWatcher()
 	p.clearEpoch()
+	p.clearTimeoutPending()
 }
 
 // manage is the per-plugin manager goroutine (goroutine #1 in the inventory).
@@ -1052,12 +1178,20 @@ func (p *enginePlugin) handleStableTimerFire(st *genTimer) bool {
 		return false
 	}
 	prevRecovery := p.recoveryAttempts
+	prevTimeout := p.timeoutStreak
 	p.attempts = 0
 	p.recoveryAttempts = 0
+	p.timeoutStreak = 0
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	attrs := []any{
 		"stable_after_ms", p.cfg.StableResetAfter.Milliseconds(),
 		"attempt", 0,
 		"max_attempts", len(p.cfg.Backoff),
+		"timeout_streak", 0,
+	}
+	if prevTimeout > 0 {
+		attrs = append(attrs, "timeout_streak_prev", prevTimeout)
 	}
 	if prevRecovery > 0 {
 		attrs = append(attrs, "recovery_attempt", 0)
@@ -1166,6 +1300,20 @@ func (p *enginePlugin) handleStepPanic(err error) {
 		if wasProbing {
 			p.cfg.Metrics.EngineRecoveryFailure(p.disc.Name)
 		}
+		if !wasProbing && p.timeoutQuarantine {
+			// A panic while quarantined by a timeout-class failure must not
+			// turn into terminal DEAD via the hard recovery budget; re-arm the
+			// timeout cooldown and stay recoverable. The timeout decision was
+			// consumed by entering quarantine, so clear its pending guard.
+			p.clearTimeoutPending()
+			p.crashCause = nil
+			delay := p.probeTimeoutBackoff(p.timeoutStreak)
+			p.timeoutQuarantine = true
+			p.requarantineWithDelay(err, delay)
+			p.log.Warn("engine timeout quarantine panic; re-arming recovery timer",
+				"timeout_streak", p.timeoutStreak, "backoff_ms", delay.Milliseconds(), "err", err)
+			return
+		}
 		if p.recoveryBudgetExhausted() {
 			p.enterTerminalDead(err, "max_recovery_attempts")
 			return
@@ -1198,6 +1346,8 @@ func (p *enginePlugin) handleStepPanic(err error) {
 func (p *enginePlugin) markDead(cause error) {
 	p.stopStableTimer()
 	p.stopRecoveryTimer()
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	p.recoveryPhase = recoveryTerminal
 	p.setDeadRecoverable(false)
 	p.setState(StateDead, cause)
@@ -1216,6 +1366,8 @@ func (p *enginePlugin) enterDead(cause error) {
 	p.stopHealthWatcher()
 	p.clearEpoch()
 	p.stopRecoveryTimer()
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	p.deadSince = time.Now()
 	if !p.recoveryEnabled() {
 		p.enterTerminalDead(cause, "disabled")
@@ -1244,6 +1396,8 @@ func (p *enginePlugin) enterTerminalDead(cause error, reason string) {
 	p.stopStableTimer()
 	p.stopRecoveryTimer()
 	p.stopHealthWatcher()
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	p.recoveryPhase = recoveryTerminal
 	p.setDeadRecoverable(false)
 	p.setState(StateDead, cause)
@@ -1291,6 +1445,27 @@ func (p *enginePlugin) probeRecovery(ctx context.Context) {
 	}
 	if err != nil {
 		p.discardStagedEpoch()
+		if isLoadTimeout(err) {
+			// Timeout-class probe failure: refund the probe charge, never
+			// consume the recovery budget or go terminal, and re-quarantine
+			// with probeTimeoutBackoff (ADR-0022 §2.3).
+			if p.recoveryAttempts > 0 {
+				p.recoveryAttempts--
+			}
+			p.cfg.Metrics.EngineRecoveryFailure(p.disc.Name)
+			p.cfg.Metrics.EngineTimeoutFailure(p.disc.Name, "probe")
+			p.timeoutStreak++
+			delay := p.probeTimeoutBackoff(p.timeoutStreak)
+			p.timeoutQuarantine = true
+			p.requarantineWithDelay(spawnTimeoutCause(err), delay)
+			p.log.Warn("engine recovery probe timed out; re-quarantining",
+				"attempt", attempt,
+				"timeout_streak", p.timeoutStreak,
+				"backoff_ms", delay.Milliseconds(),
+				"budget_charged", false,
+				"err", err)
+			return
+		}
 		p.cfg.Metrics.EngineRecoveryFailure(p.disc.Name)
 		if p.recoveryBudgetExhausted() {
 			p.enterTerminalDead(err, "max_recovery_attempts")
@@ -1417,6 +1592,22 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	d, err := p.dispenseAndCatalog(ctx, gpClient)
 	if err != nil {
 		p.discardStagedEpoch()
+		if isLoadTimeout(err) {
+			// Load-induced handshake timeout is timeout-class: quarantine for
+			// recovery instead of permanent EXCLUDED (ADR-0022 §2.3).
+			p.timeoutStreak++
+			delay := p.probeTimeoutBackoff(p.timeoutStreak)
+			p.cfg.Metrics.EngineTimeoutFailure(p.disc.Name, "spawn")
+			p.enterTimeoutQuarantine(spawnTimeoutCause(err), delay)
+			p.timeoutQuarantine = true
+			p.clearTimeoutPending()
+			p.log.Warn("engine spawn timed out; quarantining for recovery",
+				"phase", spawnPhase(err),
+				"timeout_streak", p.timeoutStreak,
+				"recovery_in_ms", delay.Milliseconds(),
+				"err", err)
+			return
+		}
 		if p.strict {
 			p.log.Error("engine spawn failed under validate=strict; excluding",
 				"phase", spawnPhase(err), "err", err)
@@ -1437,6 +1628,9 @@ func (p *enginePlugin) spawn(ctx context.Context) {
 	d.client.gen = ep.id
 	ep.client = d.client
 	p.attempts = 0 // successful initial handshake resets the restart counter
+	p.timeoutStreak = 0
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	p.stopStableTimer()
 	p.startHealthWatcher()
 	p.commitReady(ep, d.catalog, readySpawn)
@@ -1611,12 +1805,14 @@ func (p *enginePlugin) negotiateVersion(info *enginev1.EngineInfo) error {
 	return nil
 }
 
-// startHealthWatcher launches goroutine #2 (manager-only). It pings the plugin
-// on a ticker; a failed ping (process crashed/wedged) sends one crash to the
-// manager on a fresh per-generation healthCrash channel. Replacing the channel
-// on each start detaches any previous (possibly abandoned) watcher so its late
-// crash report can never be delivered to a respawned engine (P2-4). The
-// manager stops it (via healthStop) before any restart or shutdown.
+// startHealthWatcher launches goroutine #2 (manager-only). It runs the
+// ADR-0022 health watcher: jittered timer probes with error classification,
+// self-starvation discrimination and failure hysteresis. A confirmed hard
+// failure/exit or a timeout-class unresponsive signal is sent once on a fresh
+// per-generation healthCrash channel. Replacing the channel on each start
+// detaches any previous (possibly abandoned) watcher so its late crash report
+// can never be delivered to a respawned engine (P2-4). The manager stops it
+// (via healthStop) before any restart or shutdown.
 func (p *enginePlugin) startHealthWatcher() {
 	p.healthStop = make(chan struct{})
 	p.healthDone = make(chan struct{})
@@ -1628,79 +1824,14 @@ func (p *enginePlugin) startHealthWatcher() {
 		gpClient = p.epoch.gp
 		p.healthGen = p.epoch.id
 	}
-	interval := p.cfg.HealthInterval
-	if interval <= 0 {
-		interval = 1 * time.Second
-	}
-	pingTimeout := p.cfg.healthPingTimeout()
 	stop := p.healthStop
 	done := p.healthDone
 	crashCh := make(chan error, 1)
 	p.healthCrash = crashCh // per-generation channel; old watchers keep theirs
-	log := p.log
-
-	go func() {
-		defer close(done)
-		defer pingCancel()
-		defer safego.Recover(log, "plugin.health_watcher", func(v any) {
-			select {
-			case crashCh <- fmt.Errorf("%w: health watcher panic: %v", errCrashHealth, v):
-			case <-stop:
-			}
-		})
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-pingCtx.Done():
-				return
-			case <-t.C:
-				if gpClient == nil {
-					continue
-				}
-				if gpClient.Exited() {
-					select {
-					case crashCh <- fmt.Errorf("%w: plugin process exited", errCrashExit):
-					case <-stop:
-					}
-					return
-				}
-				ctx, cancel := context.WithTimeout(pingCtx, pingTimeout)
-				err := pingPlugin(ctx, gpClient)
-				cancel()
-				if err != nil {
-					// A crashing child can make the ping fail just before
-					// go-plugin's wait observer marks Exited; give it a brief
-					// bounded moment so a real process exit is classified as
-					// reason=exit instead of reason=health.
-					reason, detail := errCrashHealth, fmt.Sprintf("health ping failed: %v", err)
-					// Bounded grace for go-plugin's Wait observer to publish
-					// Exited after the process died; generous enough that a
-					// real exit is classified as reason=exit even under load.
-					exitWait := time.Now().Add(100 * time.Millisecond)
-					for !gpClient.Exited() && time.Now().Before(exitWait) {
-						select {
-						case <-stop:
-							return
-						case <-pingCtx.Done():
-							return
-						case <-time.After(2 * time.Millisecond):
-						}
-					}
-					if gpClient.Exited() {
-						reason, detail = errCrashExit, "plugin process exited"
-					}
-					select {
-					case crashCh <- fmt.Errorf("%w: %s", reason, detail):
-					case <-stop:
-					}
-					return
-				}
-			}
-		}
-	}()
+	// Goroutine #2: health watcher. Owner: manager via startHealthWatcher.
+	// Stop: healthStop/pingCtx cancel (stopHealthWatcher) or after one signal.
+	// Observed via healthDone. Panic contained by safego inside the watcher.
+	go p.runHealthWatcher(stop, done, pingCtx, pingCancel, gpClient, crashCh)
 }
 
 // pingPlugin performs one bounded health check of the go-plugin process.
@@ -1715,11 +1846,18 @@ func pingPlugin(ctx context.Context, gpClient *plugin.Client) error {
 	return pingProtocolBounded(ctx, proto)
 }
 
-// healthCheck issues go-plugin's gRPC health check on conn, bounded by ctx.
+// healthCheck issues go-plugin's gRPC health check on conn, bounded by ctx,
+// and validates the response status is SERVING (ADR-0022 §2.1).
 func healthCheck(ctx context.Context, conn *grpc.ClientConn) error {
-	_, err := grpc_health_v1.NewHealthClient(conn).Check(ctx,
+	resp, err := grpc_health_v1.NewHealthClient(conn).Check(ctx,
 		&grpc_health_v1.HealthCheckRequest{Service: plugin.GRPCServiceName})
-	return err
+	if err != nil {
+		return err
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+		return fmt.Errorf("%w: status %s", errHealthNotServing, resp.GetStatus())
+	}
+	return nil
 }
 
 func pingProtocolBounded(ctx context.Context, proto plugin.ClientProtocol) error {
@@ -1886,6 +2024,8 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 		p.crashCause = nil
 		p.restartPending = false
 		p.restartBackoff = 0
+		p.clearTimeoutPending()
+		p.timeoutQuarantine = false
 		p.stopStableTimer()
 		p.stopHealthWatcher()
 		p.setState(StateDead, ErrEngineRetired)
@@ -1900,6 +2040,7 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 		p.crashCause = cause
 		p.restartPending = false
 		p.restartBackoff = 0
+		p.clearTimeoutPending()
 		reason := crashReasonOf(cause)
 		p.stopStableTimer()
 		p.stopHealthWatcher()
@@ -1923,6 +2064,29 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 	crashCause := p.crashCause
 	if crashCause == nil {
 		crashCause = cause
+	}
+
+	// Timeout-class causes (ADR-0022 §2.3) never consume the hard restart
+	// budget and never enter terminal DEAD: enter/return to a recoverable DEAD
+	// quarantine with a capped exponential cooldown. The decision is guarded
+	// by timeoutPending so a contained panic resumes the same timeoutStreak
+	// increment and timer.
+	if isTimeoutCause(crashCause) {
+		if !p.timeoutPending {
+			p.timeoutStreak++
+			p.timeoutDelay = p.healthTimeoutBackoff(p.timeoutStreak)
+			p.timeoutCausePending = crashCause
+			p.timeoutPending = true
+		}
+		tc := p.timeoutCausePending
+		if tc == nil {
+			tc = crashCause
+		}
+		p.enterTimeoutQuarantine(tc, p.timeoutDelay)
+		p.clearTimeoutPending()
+		p.timeoutQuarantine = true
+		p.crashCause = nil
+		return
 	}
 
 	// Decide the restart/DEAD outcome at most once. Persist restartPending and
@@ -1985,8 +2149,24 @@ func (p *enginePlugin) handleCrash(ctx context.Context, cause error) {
 	p.restartBackoff = 0
 	// Respawn. On failure here we treat it as another crash (the restart
 	// attempt itself failed) and recurse the backoff via a synthetic crash, so
-	// the budget is honoured exactly (5 attempts total).
+	// the budget is honoured exactly (5 attempts total). A load/handshake
+	// timeout is timeout-class: it does not charge another hard attempt; it
+	// enters a recoverable timeout quarantine with probeTimeoutBackoff.
 	if err := p.respawn(ctx); err != nil {
+		if isLoadTimeout(err) {
+			p.timeoutStreak++
+			delay := p.probeTimeoutBackoff(p.timeoutStreak)
+			p.cfg.Metrics.EngineTimeoutFailure(p.disc.Name, "spawn")
+			p.enterTimeoutQuarantine(spawnTimeoutCause(err), delay)
+			p.timeoutQuarantine = true
+			p.clearTimeoutPending()
+			p.log.Warn("engine respawn timed out; quarantining",
+				"timeout_streak", p.timeoutStreak,
+				"backoff_ms", delay.Milliseconds(),
+				"err", err)
+			p.crashCause = nil
+			return
+		}
 		p.handleCrash(ctx, fmt.Errorf("%w: %v", errCrashSpawn, err))
 		return
 	}
@@ -2042,6 +2222,8 @@ func (p *enginePlugin) teardownOnExit() {
 	p.crashCause = nil
 	p.restartPending = false
 	p.restartBackoff = 0
+	p.clearTimeoutPending()
+	p.timeoutQuarantine = false
 	p.stopStableTimer()
 	p.stopRecoveryTimer()
 	p.stopHealthWatcher()

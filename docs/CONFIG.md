@@ -540,9 +540,15 @@ so keep every `[engines]` key (including the recovery keys) above the first
 After the crash-restart budget is exhausted an engine enters recoverable
 `DEAD`: its public state stays `DEAD` (requests fast-fail `503`/`703`, the
 cached catalog is retained, no warmup on recovery) while voicegod probes it
-with bounded exponential cooldown. A recoverable `DEAD` counts as healthy for
-the systemd watchdog; only terminal `DEAD`/`EXCLUDED` withholds keepalives
-(see §6). Recovery budgets reset only after the engine stays READY for 60 s.
+with bounded exponential cooldown. `Supervisor.Healthy()` (diagnostic) counts a
+recoverable `DEAD` as healthy; the systemd watchdog gate uses
+`Supervisor.Alive()` (server accept loops + supervisor not closed), so engine
+states never withhold keepalives (ADR-0022; see §6). Recovery budgets reset
+only after the engine stays READY for 60 s. Timeout-class failures
+(unresponsive health, initial-spawn/respawn/probe handshake timeouts) use
+recoverable timeout quarantine with capped exponential cooldown and never
+consume the hard crash/recovery budgets or become terminal, even with
+`recovery_cooldown = "0s"` (which still makes hard crashes terminal).
 
 | Key | Type / default | Validation | Meaning |
 |---|---|---|---|
@@ -918,15 +924,16 @@ Notification sequence:
 - `READY=1` is sent once, after `Server.Serve` has launched every accept loop
   (`<-srv.Started()`) and before the first client is served. `-lint` never sends
   READY or STOPPING.
-- `WATCHDOG=1` is withheld while the health predicate is false: the accept loops
-  are not all alive, or no engine is healthy. Healthy means any engine
-  `READY`/`BUSY`/`HANDSHAKING`/`RESTARTING`/`DISCOVERED`, a lazy `REGISTERED`
-  engine, or a recoverable `DEAD` still in quarantine/probe (v2.4, ADR-0014).
-  Only terminal `DEAD`/`EXCLUDED` for every engine (recovery disabled with
-  `recovery_cooldown = "0s"`, `recovery_max_attempts` exhausted, or nothing
-  ever started) withholds keepalives; systemd then restarts the daemon after
-  `WatchdogSec` (the daemon never exits itself). `recovery_max_attempts = -1`
-  disables that escalation. The predicate failure is logged at WARN.
+- `WATCHDOG=1` is withheld while the predicate is false: the server accept
+  loops are not all alive or the supervisor has begun shutdown (`Alive()`
+  false). Engine state — including terminal `DEAD`/`EXCLUDED` — never withholds
+  keepalives (ADR-0022 §2.4, amending ADR-0014 §1.5/ADR-0004 §2.2); engine
+  faults stay visible via state/metrics/`503` and are retried in-process.
+  `Supervisor.Healthy()` remains the engine-availability diagnostic matrix
+  (READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, lazy REGISTERED, or
+  recoverable `DEAD`). A failed notify write retries up to 3 attempts with
+  `clamp(interval/4, 1ms, 1s)` delay; `sdnotify` bounds each write to 1 s. The
+  predicate failure is logged at WARN.
 - `STOPPING=1` is sent immediately on SIGTERM/SIGINT (before the drain phases)
   and stops the watchdog pinger.
 

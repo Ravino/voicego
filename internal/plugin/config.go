@@ -38,10 +38,33 @@ type Config struct {
 	HealthInterval time.Duration
 
 	// HealthPingTimeout bounds each health-check Ping and the bounded wait for
-	// the health watcher to exit on stop. Default 1s. go-plugin's Ping uses
-	// context.Background(), so the supervisor issues its own context-bound
-	// gRPC health Check instead of calling it unbounded.
+	// the health watcher to exit on stop. Default 2s (ADR-0022 §2.5). go-plugin's
+	// Ping uses context.Background(), so the supervisor issues its own
+	// context-bound gRPC health Check instead of calling it unbounded.
 	HealthPingTimeout time.Duration
+
+	// HealthFailureThreshold is the number of consecutive non-starved deadline
+	// failures required before a live engine is declared unresponsive
+	// (ADR-0022 §2.2). Zero selects the default 3. Advanced/test override only;
+	// not TOML-backed.
+	HealthFailureThreshold int
+
+	// HealthUnresponsiveGrace is the minimum elapsed time since the first
+	// non-starved deadline failure before declaring the engine unresponsive;
+	// both threshold and grace are required (ADR-0022 §2.2). Zero selects the
+	// default 8s. Advanced/test override only; not TOML-backed.
+	HealthUnresponsiveGrace time.Duration
+
+	// HealthStarvationThreshold is the timer lateness or deadline overshoot
+	// above which a health timeout is attributed to host scheduling starvation
+	// instead of engine unresponsiveness (ADR-0022 §2.2). Zero selects the
+	// default 250ms. Advanced/test override only; not TOML-backed.
+	HealthStarvationThreshold time.Duration
+
+	// TimeoutBackoffMax caps the exponential quarantine/retry cooldown for
+	// timeout-class failures (ADR-0022 §2.3). Zero selects the default 5m.
+	// Advanced/test override only; not TOML-backed.
+	TimeoutBackoffMax time.Duration
 
 	// HandshakeTimeout bounds the DISCOVERED→READY sequence (go-plugin start +
 	// GetInfo + cascade Validate). A plugin that does not reach READY in this
@@ -135,7 +158,19 @@ func (c Config) withDefaults() Config {
 		c.HealthInterval = 1 * time.Second
 	}
 	if c.HealthPingTimeout <= 0 {
-		c.HealthPingTimeout = 1 * time.Second
+		c.HealthPingTimeout = 2 * time.Second
+	}
+	if c.HealthFailureThreshold <= 0 {
+		c.HealthFailureThreshold = defaultHealthFailureThreshold
+	}
+	if c.HealthUnresponsiveGrace <= 0 {
+		c.HealthUnresponsiveGrace = defaultHealthUnresponsiveGrace
+	}
+	if c.HealthStarvationThreshold <= 0 {
+		c.HealthStarvationThreshold = defaultHealthStarvationThreshold
+	}
+	if c.TimeoutBackoffMax <= 0 {
+		c.TimeoutBackoffMax = defaultTimeoutBackoffMax
 	}
 	if c.HandshakeTimeout <= 0 {
 		c.HandshakeTimeout = 30 * time.Second
@@ -177,6 +212,14 @@ const (
 	defaultRecoveryCooldown    = 10 * time.Second
 	defaultRecoveryCooldownMax = 5 * time.Minute
 	defaultRecoveryMaxAttempts = 5
+)
+
+// Health resilience defaults (ADR-0022 §2.5).
+const (
+	defaultHealthFailureThreshold    = 3
+	defaultHealthUnresponsiveGrace   = 8 * time.Second
+	defaultHealthStarvationThreshold = 250 * time.Millisecond
+	defaultTimeoutBackoffMax         = 5 * time.Minute
 )
 
 // recoveryEnabled reports whether automatic post-DEAD recovery is enabled.
@@ -357,7 +400,43 @@ func (c Config) clientConfigFor(
 // default when a caller built Config by hand without withDefaults.
 func (c Config) healthPingTimeout() time.Duration {
 	if c.HealthPingTimeout <= 0 {
-		return 1 * time.Second
+		return 2 * time.Second
 	}
 	return c.HealthPingTimeout
+}
+
+// healthFailureThreshold returns the effective consecutive non-starved
+// deadline-failure threshold (ADR-0022 §2.2).
+func (c Config) healthFailureThreshold() int {
+	if c.HealthFailureThreshold <= 0 {
+		return defaultHealthFailureThreshold
+	}
+	return c.HealthFailureThreshold
+}
+
+// healthUnresponsiveGrace returns the effective minimum elapsed time since the
+// first non-starved deadline failure (ADR-0022 §2.2).
+func (c Config) healthUnresponsiveGrace() time.Duration {
+	if c.HealthUnresponsiveGrace <= 0 {
+		return defaultHealthUnresponsiveGrace
+	}
+	return c.HealthUnresponsiveGrace
+}
+
+// healthStarvationThreshold returns the effective timer-lateness/overshoot
+// threshold above which a health timeout is load-attributed (ADR-0022 §2.2).
+func (c Config) healthStarvationThreshold() time.Duration {
+	if c.HealthStarvationThreshold <= 0 {
+		return defaultHealthStarvationThreshold
+	}
+	return c.HealthStarvationThreshold
+}
+
+// timeoutBackoffMax returns the effective cap for timeout-class quarantine
+// cooldowns (ADR-0022 §2.3).
+func (c Config) timeoutBackoffMax() time.Duration {
+	if c.TimeoutBackoffMax <= 0 {
+		return defaultTimeoutBackoffMax
+	}
+	return c.TimeoutBackoffMax
 }

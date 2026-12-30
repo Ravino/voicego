@@ -317,8 +317,10 @@ duration_per_char = "0s"
 }
 
 // TestIntegration_RecoveryTerminalWatchdog covers the terminal recovery limit
-// and truthful watchdog liveness: recoverable DEAD counts healthy, terminal
-// DEAD (max attempts exhausted) is unhealthy and clears the pending gauge.
+// and watchdog liveness: recoverable DEAD counts healthy, terminal DEAD (max
+// attempts exhausted) clears the pending gauge and is diagnostically unhealthy
+// (Supervisor.Healthy false), while the watchdog predicate uses Supervisor.Alive
+// and therefore keeps WATCHDOG=1 flowing (ADR-0022 §2.4).
 func TestIntegration_RecoveryTerminalWatchdog(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "terminal.marker")
 	eng := config.EnginesSection{
@@ -354,8 +356,11 @@ duration_per_char = "0s"
 		return a == 1 && f == 1 && r == 0 && !pending && dead &&
 			!h.supervisor.Healthy()
 	})
-	if daemonHealthy(srvHealthy, h.supervisor)() {
-		t.Fatal("daemonHealthy = true after terminal DEAD, want false (watchdog withholds)")
+	if h.supervisor.Alive() != true {
+		t.Fatal("Supervisor.Alive() = false after terminal DEAD, want true")
+	}
+	if !daemonHealthy(srvHealthy, h.supervisor)() {
+		t.Fatal("daemonHealthy = false after terminal DEAD, want true (keepalive kept while daemon alive; ADR-0022 §2.4)")
 	}
 	waitRecoveryCond(t, "terminal log", time.Second, func() bool {
 		logs := h.logs.String()

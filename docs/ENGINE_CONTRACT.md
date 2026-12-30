@@ -406,12 +406,14 @@ Default probe deadlines are ≈10/30/70/150/310 s. A recovered engine stays
 `DEAD` publicly while quarantined/probing (catalog retained, fast-fail
 `503`/`703`); a successful probe returns to READY without resetting budgets
 until it stays READY for 60 s, which resets both crash and recovery attempts.
-Initial spawn failure stays EXCLUDED and is never retried. The host counts a
-recoverable `DEAD` as healthy for the systemd watchdog (`WATCHDOG=1` kept);
-only terminal `DEAD`/`EXCLUDED` (all engines) withholds keepalive, making
-systemd restart the daemon after `WatchdogSec` (`-1` recovery attempts
-disables that escalation). Shutdown stops recovery timers, bounds in-flight
-probe cleanup, and clears dead/pending gauges.
+Permanent initial spawn failure stays EXCLUDED and is never retried; since
+ADR-0022 a spawn/handshake timeout is timeout-class and enters recoverable
+timeout quarantine instead. Timeout-class health/spawn/respawn/probe failures
+have capped exponential cooldown (`TimeoutBackoffMax` 5 min) and never become
+terminal. The systemd watchdog gate is server accept loops + supervisor
+liveness (`Alive()`); engine states never withhold `WATCHDOG=1`. Shutdown stops
+recovery timers, bounds in-flight probe cleanup, and clears dead/pending
+gauges.
 
 Reference engine behaviour:
 

@@ -292,7 +292,13 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   removes remaining entries; a killed/abandoned Kill leaves its entry for the
   next startup reap.
 - **Health, crash and restart.** Health pings are bounded by
-  `HealthPingTimeout`; a hung ping, process exit or dispatcher wedge feeds the
+  `HealthPingTimeout` (default 2 s, jittered 1–2 s cadence) and use ADR-0022
+  classification: process exit/transport/non-SERVING errors are hard and feed
+  the `CRASHED → RESTARTING` 1,2,4,8,16 s backoff; deadline/timeout-class errors
+  are load-attributed when daemon timer lateness or probe overshoot exceeds
+  250 ms (metric `engine_health_starved_total`, no streak change), otherwise
+  require 3 consecutive non-starved failures + 8 s grace before a confirmed
+  unresponsive timeout quarantine. A hung ping, process exit or dispatcher wedge feeds the
   same `CRASHED → RESTARTING` path with the 1,2,4,8,16 s backoff. Crashes are
   classified `exit`/`health`/`wedge`/`spawn` (a `RestartOnWedge` error wraps the
   wedge sentinel and logs `cause=wedge`); successful restarts are counted per
@@ -328,9 +334,10 @@ change from Phase 3; the interface mirrors the sink shape for future plugin-hood
   returning without shutdown and serve panics surface as a non-nil `run` error
   (non-zero exit) instead of a silent exit 0.
 - **systemd integration.** When `NOTIFY_SOCKET` is set, voicegod sends
-  `READY=1` after all accept loops are running, keeps `WATCHDOG=1` alive only
-  while the accept loops and at least one engine are healthy, and sends
-  `STOPPING=1` on SIGTERM/SIGINT. With `LISTEN_FDS`/`LISTEN_PID` set it adopts
+  `READY=1` after all accept loops are running, keeps `WATCHDOG=1` alive while
+  the accept loops and supervisor are alive (ADR-0022: engine states never
+  withhold keepalives; notify write errors retry up to 3 times, 1 s write
+  timeout), and sends `STOPPING=1` on SIGTERM/SIGINT. With `LISTEN_FDS`/`LISTEN_PID` set it adopts
   the inherited UNIX listener (sidecar lock, socket-identity verification
   against the configured path, no unlink on Close) and falls back to a normal
   bind on PID mismatch. See `docs/CONFIG.md` §6.
@@ -385,10 +392,11 @@ serving the other engines (graceful degradation — the screen reader does not g
 silent because one engine misbehaves). A SPEAK routed to a dead engine returns a
 clean SSIP error, not a hang.
 
-Health checks are bounded by `HealthPingTimeout` (default 1 s) using a
-context-bound gRPC health `Check`; stopping the health watcher cancels an
-in-flight ping and is itself bounded (kill the plugin if the watcher does not
-return). `KickSpawn` uses a buffered, non-blocking coalescing request, so the
+Health checks are bounded by `HealthPingTimeout` (default 2 s) using a
+context-bound gRPC health `Check` with ADR-0022 error classification,
+self-starvation discrimination and hysteresis; stopping the health watcher
+cancels an in-flight ping and is itself bounded (kill the plugin if the watcher
+does not return). `KickSpawn` uses a buffered, non-blocking coalescing request, so the
 SSIP session loop never blocks on a spawning or backing-off manager.
 
 ### Panic containment
@@ -618,12 +626,12 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
   launcher thread, bounded group kills, sanitized child env with
   `SkipHostEnv`, per-daemon runtime plugin dirs, `StableResetAfter=60 s`, and
   per-phase `-shutdown-grace` shutdown budgets.
-- **ADR-0004 — systemd service integration:** `Type=notify` readiness, health-
-  gated watchdog, `STOPPING=1`, runtime/state dirs, limits/sandbox, optional
-  UNIX socket activation with `LISTEN_FDS`/`LISTEN_FDNAMES` claim before engine
-  spawn and explicit mTLS+activation rejection. Amended by ADR-0014: a
-  recoverable `DEAD` engine (quarantine or probe in progress) counts as healthy
-  for keepalives; only terminal all-`DEAD`/`EXCLUDED` withholds them.
+- **ADR-0004 — systemd service integration:** `Type=notify` readiness,
+  watchdog, `STOPPING=1`, runtime/state dirs, limits/sandbox, optional UNIX
+  socket activation with `LISTEN_FDS`/`LISTEN_FDNAMES` claim before engine
+  spawn and explicit mTLS+activation rejection. Amended by ADR-0014 and
+  ADR-0022: the keepalive gate is server accept loops + `Supervisor.Alive()`
+  (engine states never withhold it); `Supervisor.Healthy()` is diagnostic.
 - **ADR-0005 — zero-downtime restart / session handoff non-goal:** restart
   resilience comes from socket activation + bounded drain; live connections
   and in-flight speech are not migrated.

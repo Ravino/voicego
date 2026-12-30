@@ -61,6 +61,41 @@ func TestHealthCheckContextTimeout(t *testing.T) {
 	}
 }
 
+type notServingHealthServer struct {
+	grpc_health_v1.UnimplementedHealthServer
+}
+
+func (notServingHealthServer) Check(ctx context.Context, _ *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_NOT_SERVING}, nil
+}
+
+// TestHealthCheckRequiresServing proves healthCheck rejects a non-SERVING
+// gRPC health response (ADR-0022 §2.1).
+func TestHealthCheckRequiresServing(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	grpc_health_v1.RegisterHealthServer(srv, notServingHealthServer{})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() { srv.Stop(); _ = lis.Close() })
+
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err = healthCheck(ctx, conn)
+	if err == nil || !errors.Is(err, errHealthNotServing) {
+		t.Fatalf("healthCheck NOT_SERVING = %v, want errHealthNotServing", err)
+	}
+}
+
 type blockingProtocol struct{}
 
 func (blockingProtocol) Close() error                         { return nil }

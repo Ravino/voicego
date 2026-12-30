@@ -429,6 +429,12 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 		c.Metrics = reg
 		c.HealthInterval = 10 * time.Millisecond
 		c.HealthPingTimeout = 80 * time.Millisecond
+		c.HealthFailureThreshold = 3
+		c.HealthUnresponsiveGrace = 50 * time.Millisecond
+		// Host is responsive here: keep the starvation threshold well above
+		// normal test scheduling jitter so the timeouts stay engine-attributed.
+		c.HealthStarvationThreshold = 5 * time.Second
+		c.TimeoutBackoffMax = 200 * time.Millisecond
 		c.Backoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
 		c.runnerFor = func(d Discovered, _ string) *exec.Cmd {
 			return exec.Command("/bin/sh", "-c", `echo $$ > "$1"; exec "$2"`, "sh", pidFile, d.Path)
@@ -447,20 +453,23 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse pid: %v", err)
 	}
-	// Freeze the engine: health pings time out and the supervisor must treat
-	// it as a health crash, kill the stopped process and respawn it.
+	// Freeze the engine: non-starved health pings time out past threshold+grace
+	// and the supervisor must classify it as a confirmed unresponsive health
+	// failure (READY->CRASHED->DEAD recoverable timeout quarantine, ADR-0022),
+	// kill the stopped process, and recover it via the recovery probe path.
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		t.Fatalf("SIGSTOP stub: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		text := scrapeMetrics(t, reg)
-		if strings.Contains(text, `voicegod_engine_crashes_total{engine="stub",reason="health"} 1`) {
+		if strings.Contains(text, `voicegod_engine_health_unresponsive_total{engine="stub"} 1`) &&
+			strings.Contains(text, `voicegod_engine_crashes_total{engine="stub",reason="health"} 1`) {
 			break
 		}
 		if time.Now().After(deadline) {
 			st, _ := s.State("stub")
-			t.Fatalf("health crash not recorded (state=%s):\n%s", st, text)
+			t.Fatalf("health unresponsive event not recorded (state=%s):\n%s", st, text)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -468,11 +477,19 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 	waitProcGone(t, pid, time.Second)
 	text := scrapeMetrics(t, reg)
 	for _, want := range []string{
-		`voicegod_engine_restart_attempts_total{engine="stub"} 1`,
-		`voicegod_engine_restarts_total{engine="stub"} 1`,
+		`voicegod_engine_recovery_attempts_total{engine="stub"} 1`,
+		`voicegod_engine_recoveries_total{engine="stub"} 1`,
+		`voicegod_engine_recovery_pending{engine="stub"} 0`,
+		`voicegod_engine_restarts_total 0`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("metrics missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, `voicegod_engine_restart_attempts_total{engine="stub"}`) {
+		t.Errorf("timeout-class health failure consumed a hard restart attempt:\n%s", text)
+	}
+	if strings.Contains(text, `voicegod_engine_timeout_failures_total{engine="stub"}`) {
+		t.Errorf("health timeout counted as spawn/probe timeout failure:\n%s", text)
 	}
 }

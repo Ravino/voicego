@@ -569,10 +569,13 @@ Enforcement:
   shutdown budgets (drain 5 s / Shutdown RPC 3 s / kill 3 s). Per ADR-0014,
   post-READY `DEAD` is recoverable (quarantine → bounded exponential cooldown
   probes → READY or terminal `DEAD`) with the global `[engines]` recovery
-  policy (§2.2). A recoverable `DEAD` counts as healthy for the systemd
-  watchdog (`WATCHDOG=1` kept); terminal `DEAD`/`EXCLUDED` (all engines) withholds
-  keepalive so systemd restarts the daemon after `WatchdogSec`. go-plugin
-  sockets stay in the per-daemon `0700` runtime directory. Plugins never
+  policy (§2.2). Since ADR-0022 the systemd keepalive gate is server accept
+  loops + `Supervisor.Alive()` (supervisor not closed): engine states never
+  withhold `WATCHDOG=1`, timeout-class failures never consume hard budgets or
+  reach terminal `DEAD`, and an initial-spawn handshake timeout quarantines
+  recoverable `DEAD` instead of permanent `EXCLUDED`. `Supervisor.Healthy()`
+  remains the engine-availability diagnostic matrix. go-plugin sockets stay in
+  the per-daemon `0700` runtime directory. Plugins never
   receive the daemon's SSIP listener socket.
 - Only engine plugin binaries may link a TTS library; `voicegod` links none
   (`make verify-ldd`).

@@ -113,10 +113,31 @@ func (c *notifyController) stopWatchdog() {
 	}
 }
 
+// maxWatchdogNotifyAttempts bounds consecutive WATCHDOG=1 send attempts
+// (initial + retries) on a real notify error before waiting for the next
+// regular interval (ADR-0022 §2.4).
+const maxWatchdogNotifyAttempts = 3
+
+// watchdogRetryDelay returns clamp(watchdogInterval/4, 1ms, 1s).
+func watchdogRetryDelay(interval time.Duration) time.Duration {
+	d := interval / 4
+	if d < time.Millisecond {
+		d = time.Millisecond
+	}
+	if d > time.Second {
+		d = time.Second
+	}
+	return d
+}
+
 // runWatchdog sends WATCHDOG=1 on every tick only while healthy() is true.
 // A failed predicate logs a rate-limited WARN (at most once per tick) and
-// withholds the keepalive; the process is never terminated by us.
+// withholds the keepalive; the process is never terminated by us. On a real
+// Notify error (err != nil) it retries after watchdogRetryDelay, up to
+// maxWatchdogNotifyAttempts total attempts before the next regular interval;
+// sent=false with nil error (no notify socket) does not retry (ADR-0022 §2.4).
 func (c *notifyController) runWatchdog(ctx context.Context, ticks <-chan time.Time) {
+	retryDelay := watchdogRetryDelay(c.watchdogInterval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -126,26 +147,42 @@ func (c *notifyController) runWatchdog(ctx context.Context, ticks <-chan time.Ti
 				c.logger.Warn("watchdog: health predicate failed; withholding keepalive")
 				continue
 			}
-			if sent, err := c.n.Notify("WATCHDOG=1"); err != nil {
-				c.logger.Debug("watchdog notify failed", "err", err)
-			} else if !sent {
-				c.logger.Debug("watchdog notify not sent (no notify socket)")
+			for attempt := 0; attempt < maxWatchdogNotifyAttempts; attempt++ {
+				sent, err := c.n.Notify("WATCHDOG=1")
+				if err == nil {
+					if !sent {
+						c.logger.Debug("watchdog notify not sent (no notify socket)")
+					}
+					break
+				}
+				c.logger.Debug("watchdog notify failed", "err", err, "attempt", attempt+1)
+				if attempt == maxWatchdogNotifyAttempts-1 {
+					break
+				}
+				timer := time.NewTimer(retryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}
 	}
 }
 
 // daemonHealthy is the watchdog health predicate: the server accept loops are
-// alive and at least one engine is healthy. Supervisor.Healthy() treats
-// recoverable DEAD (quarantine/probing pending) as healthy and terminal
-// DEAD/EXCLUDED as unhealthy (ADR-0014 §1.5); the predicate itself is
-// unchanged.
-func daemonHealthy(srv healthyServer, sup healthySupervisor) func() bool {
+// alive and the supervisor has not begun shutdown. Engine state (including
+// terminal DEAD/EXCLUDED) never withholds WATCHDOG=1; systemd supervises
+// daemon/accept-loop liveness while engine faults stay in-process and visible
+// via state/metrics/503 (ADR-0022 §2.4, amending ADR-0014 §1.5 and ADR-0004
+// §2.2).
+func daemonHealthy(srv healthyServer, sup aliveSupervisor) func() bool {
 	return func() bool {
 		if srv == nil || !srv.Healthy() {
 			return false
 		}
-		if sup == nil || !sup.Healthy() {
+		if sup == nil || !sup.Alive() {
 			return false
 		}
 		return true
@@ -153,4 +190,4 @@ func daemonHealthy(srv healthyServer, sup healthySupervisor) func() bool {
 }
 
 type healthyServer interface{ Healthy() bool }
-type healthySupervisor interface{ Healthy() bool }
+type aliveSupervisor interface{ Alive() bool }

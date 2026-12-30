@@ -1,6 +1,6 @@
 # ADR-0014: Engine reliability and contract (v2.4.0) — recoverable DEAD, normative capabilities, SDK/SSIP fixes
 
-- **Status:** Accepted (implemented in v2.4.0, 2026-12-21)
+- **Status:** Accepted (implemented in v2.4.0, 2026-12-21); amended by ADR-0022 (2026-12-30)
 - **Date:** 2026-12-21
 - **Deciders:** architect (design); owner/orchestrator approval for v2.4.0 release
 - **Supersedes:** ADR-0003 §2.4 "then terminal `DEAD`" and §4 invariant "a crash-looping engine reaches `DEAD` instead of thrashing" (extended: crash loop reaches `DEAD` quarantine; bounded recovery probes follow, terminal after the recovery budget); amends ADR-0004 §2.2 watchdog semantics (recoverable DEAD counts healthy); amends ADR-0007 §2.1/§2.2 contract MINOR 3 / SDK `1.3.0` and rules 5/7 (capability semantics; Cancel RPC gated by `supports_cancel`).
@@ -9,6 +9,7 @@
 ## 0. Changelog
 
 - 2026-12-21 — Accepted. Defines v2.4.0: (A) recoverable `DEAD` quarantine with bounded exponential cooldown probes, stability-coupled reset, terminal give-up and truthful systemd watchdog liveness; (B) normative host behavior for engine capability bits (`supports_cancel`, `supports_ssml`, `supports_index_marks`, `supports_progress`, `supports_spelling`, `reentrant_synthesis` deferred concurrency, `supports_voice_type` conservative unknown), plus protocol MINOR 3 / SDK `1.3.0` (`EngineInfo.default_punctuation`); (C) `CGoExecutor` double-`Start` error, worker panic recovery, bounded `Stop`/`StopContext`, public `ValidateCatalog` helper, `GET PUNCTUATION` plugin default, synchronous `SPEAK` UTF-8 validation.
+- 2026-12-30 — Amendment (ADR-0022): the systemd watchdog predicate now uses `Supervisor.Alive()` (server accept loops + supervisor not closed); timeout-class health/initial-spawn/respawn/recovery-probe failures enter a recoverable timeout quarantine and never consume hard restart/recovery budgets or reach terminal `DEAD`; an initial-spawn handshake timeout is quarantined for recovery instead of permanent `EXCLUDED`; `Supervisor.Healthy()` remains the engine-availability diagnostic matrix.
 - 2026-12-21 — Amendment A1 (§6): generation fencing and atomic READY commit — per-generation epoch mailbox fencing of crash/wedge restarts, atomic READY publication, generation-validated timers, staged-probe panic cleanup, and optional client-bound `RestartOnWedgeClient` (`WedgeRestarter`). Public `StateDead`, recovery phases, config, metrics and wire behavior are unchanged.
 
 ## 1. Context

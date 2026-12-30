@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -144,24 +145,35 @@ type fakeHealthy struct{ ok atomic.Bool }
 
 func (f *fakeHealthy) Healthy() bool { return f.ok.Load() }
 
+type fakeAlive struct {
+	alive   atomic.Bool
+	healthy atomic.Bool
+}
+
+func (f *fakeAlive) Alive() bool   { return f.alive.Load() }
+func (f *fakeAlive) Healthy() bool { return f.healthy.Load() }
+
 func TestDaemonHealthyPredicate(t *testing.T) {
 	srv := &fakeHealthy{}
-	sup := &fakeHealthy{}
+	sup := &fakeAlive{}
 	pred := daemonHealthy(srv, sup)
 	cases := []struct {
-		name     string
-		srv, sup bool
-		want     bool
+		name       string
+		srv, alive bool
+		supHealthy bool
+		want       bool
 	}{
-		{"both healthy", true, true, true},
-		{"server loop dead", false, true, false},
-		{"engines all dead", true, false, false},
-		{"both unhealthy", false, false, false},
+		{"server alive + supervisor alive", true, true, true, true},
+		{"server accept loop dead", false, true, true, false},
+		{"supervisor closed", true, false, true, false},
+		{"all engines terminal dead (Healthy false, Alive true)", true, true, false, true},
+		{"both down", false, false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv.ok.Store(tc.srv)
-			sup.ok.Store(tc.sup)
+			sup.alive.Store(tc.alive)
+			sup.healthy.Store(tc.supHealthy)
 			if got := pred(); got != tc.want {
 				t.Errorf("daemonHealthy = %v, want %v", got, tc.want)
 			}
@@ -172,6 +184,144 @@ func TestDaemonHealthyPredicate(t *testing.T) {
 	}
 	if daemonHealthy(srv, nil)() {
 		t.Error("nil supervisor reported healthy")
+	}
+}
+
+// scriptedNotifier records WATCHDOG attempts and can fail the first N calls.
+type scriptedNotifier struct {
+	mu           sync.Mutex
+	attempts     int
+	sentCount    int
+	failRemain   int
+	noSocket     bool
+	attemptTimes []time.Time
+}
+
+func (s *scriptedNotifier) Notify(state string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state == "WATCHDOG=1" {
+		s.attempts++
+		s.attemptTimes = append(s.attemptTimes, time.Now())
+		if s.failRemain > 0 {
+			s.failRemain--
+			return false, errors.New("notify failed")
+		}
+		if s.noSocket {
+			return false, nil
+		}
+		s.sentCount++
+	}
+	return true, nil
+}
+
+func (s *scriptedNotifier) stats() (attempts, sent int, times []time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempts, s.sentCount, append([]time.Time(nil), s.attemptTimes...)
+}
+
+func TestWatchdogNotifyRetrySucceedsBeforeNextInterval(t *testing.T) {
+	n := &scriptedNotifier{failRemain: 1}
+	c := newNotifyController(n, slog.New(slog.DiscardHandler), func() bool { return true }, 40*time.Millisecond, true)
+	c.watchdogInterval = 40 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); c.runWatchdog(ctx, ticks) }()
+	ticks <- time.Now()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		a, sent, _ := n.stats()
+		if sent == 1 && a == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	attempts, sent, times := n.stats()
+	if attempts != 2 || sent != 1 {
+		t.Fatalf("retry result attempts=%d sent=%d, want 2/1", attempts, sent)
+	}
+	if gap := times[1].Sub(times[0]); gap >= 40*time.Millisecond {
+		t.Errorf("retry gap = %s, want < interval 40ms", gap)
+	}
+	// One manual tick only: no further attempts after the retry succeeds.
+	time.Sleep(30 * time.Millisecond)
+	if attempts2, _, _ := n.stats(); attempts2 != 2 {
+		t.Errorf("attempts after success = %d, want 2", attempts2)
+	}
+	cancel()
+	<-done
+}
+
+func TestWatchdogNotifyRetryBounded(t *testing.T) {
+	n := &scriptedNotifier{failRemain: 100}
+	c := newNotifyController(n, slog.New(slog.DiscardHandler), func() bool { return true }, 40*time.Millisecond, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); c.runWatchdog(ctx, ticks) }()
+	ticks <- time.Now()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if a, _, _ := n.stats(); a >= maxWatchdogNotifyAttempts {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	attempts, sent, _ := n.stats()
+	if attempts != maxWatchdogNotifyAttempts || sent != 0 {
+		t.Fatalf("bounded retry attempts=%d sent=%d, want %d/0", attempts, sent, maxWatchdogNotifyAttempts)
+	}
+	cancel()
+	<-done
+}
+
+func TestWatchdogNotifyNoSocketDoesNotRetry(t *testing.T) {
+	n := &scriptedNotifier{noSocket: true}
+	c := newNotifyController(n, slog.New(slog.DiscardHandler), func() bool { return true }, 40*time.Millisecond, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); c.runWatchdog(ctx, ticks) }()
+	ticks <- time.Now()
+	time.Sleep(30 * time.Millisecond)
+	if attempts, _, _ := n.stats(); attempts != 1 {
+		t.Fatalf("sent=false attempts=%d, want 1 (no retry)", attempts)
+	}
+	cancel()
+	<-done
+}
+
+func TestWatchdogRetryCancelsPromptly(t *testing.T) {
+	n := &scriptedNotifier{failRemain: 100}
+	// interval/4 clamps to 1s; cancel while sleeping between retry attempts.
+	c := newNotifyController(n, slog.New(slog.DiscardHandler), func() bool { return true }, 4*time.Second, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	ticks := make(chan time.Time, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); c.runWatchdog(ctx, ticks) }()
+	ticks <- time.Now()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if a, _, _ := n.stats(); a >= 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("runWatchdog did not cancel promptly during retry backoff")
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Errorf("cancel latency = %s, want <100ms", elapsed)
 	}
 }
 

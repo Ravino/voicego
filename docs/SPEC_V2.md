@@ -27,8 +27,11 @@ written:
     READY or terminal `DEAD`) with global `[engines]` keys `recovery_cooldown`
     (default `10s`; `0s` disables recovery), `recovery_cooldown_max` (default
     `5m`) and `recovery_max_attempts` (default `5`; `-1` unlimited).
-    Watchdog-healthy includes recoverable `DEAD`; only terminal `DEAD`/`EXCLUDED`
-    (all engines) withholds keepalive. Details in §5.1, §6.
+    Since ADR-0022 (v2.8.x) the watchdog gate is server accept loops +
+    `Supervisor.Alive()` (engine states never withhold keepalive);
+    `Supervisor.Healthy()` remains the availability diagnostic. Timeout-class
+    health/spawn/respawn/probe failures enter recoverable timeout quarantine
+    and never consume hard budgets or reach terminal `DEAD`. Details in §5.1, §6.
 - **Engine ProtocolMinor 2 (parameter wave G2–G6, G13):** `SynthRequest` fields
   11–14 + `UtteranceKind`, `Capabilities` fields 7–11, host minor-gating and
   minor-1 `CHAR`/`KEY "space"` restoration (`docs/ENGINE_CONTRACT.md` §8b).
@@ -835,8 +838,11 @@ reserve, engine shutdown, sink close, auxiliary), not the older fixed ~5 s +
 ~3 s deadlines above. Restart backoff is 1/2/4/8/16 s (max 5, then `DEAD`);
 the attempt budget resets only after the engine stays READY for
 `StableResetAfter` (default 60 s). Crash causes are classified as
-`exit`/`health`/`wedge`/`spawn`; health checks are context-bounded (default 1 s
-interval/timeout). See ADR-0003 for the exact contract.
+`exit`/`health`/`wedge`/`spawn`; health checks are context-bounded (default
+1 s jittered 1–2 s interval, 2 s ping timeout; ADR-0022 adds error
+classification, self-starvation discrimination (250 ms threshold), 3-failure +
+8 s hysteresis and timeout-class quarantine). See ADR-0003/ADR-0014/ADR-0022
+for the exact contract.
 
 ---
 
@@ -1167,8 +1173,9 @@ With defaults, probe deadlines fall at roughly 10, 30, 70, 150 and 310 s after
 `DEAD` (after the crash-backoff attempts), then terminal. A successful probe
 returns the engine to READY without resetting the crash or recovery attempt
 counters until it stays READY for 60 s (`StableResetAfter`), which resets both;
-so repeatedly unstable recoveries still reach terminal `DEAD`. Initial spawn
-failure remains `EXCLUDED` and is never retried.
+so repeatedly unstable recoveries still reach terminal `DEAD`. Permanent
+initial spawn failure remains `EXCLUDED` and is never retried; since ADR-0022 a
+handshake timeout is timeout-class and quarantines recoverable `DEAD` instead.
 
 The cascade policy defaults to **warn-and-exclude** (D-V2-3, §12): a plugin
 that fails `Validate`/handshake is excluded + logged, the rest serve —
@@ -1272,9 +1279,11 @@ Preserves SPEC §7.4 intent over the plugin boundary:
   after the respawned engine stays `READY` for `StableResetAfter` (default
   60 s), so a crash-looping engine still reaches `DEAD`. Initial successful
   boot resets the counter.
-- **Detection and containment (ADR-0003):** crash causes are classified as
-  `exit`, `health`, `wedge`, or `spawn`; health checks are bounded by
-  `HealthInterval`/`HealthPingTimeout` (default 1 s); a bounded `Kill`
+- **Detection and containment (ADR-0003, ADR-0022):** crash causes are
+  classified as `exit`, `health`, `wedge`, or `spawn`; health checks are bounded
+  by `HealthInterval`/`HealthPingTimeout` (default 1 s/2 s) and classify
+  hard/exit failures vs timeout-class failures (starvation-discriminated,
+  3-failure + 8 s hysteresis); a bounded `Kill`
   escalates to a process-group `SIGKILL` after `KillTimeout` (default 3 s);
   children run with `Pdeathsig=SIGKILL`, `Setpgid`, and a sanitized env.
 - **Mark dead:** after the 5th failed restart, the plugin → public state `DEAD`:
@@ -1296,17 +1305,21 @@ Preserves SPEC §7.4 intent over the plugin boundary:
   timer, returns to READY, and logs `engine recovered` (`dead_for_ms`); both
   crash and recovery counters reset only after 60 s stable READY, so unstable
   recoveries eventually reach terminal `DEAD`. `recovery_cooldown = 0s`
-  disables recovery (`Terminal` immediately = v2.3 behavior). Initial spawn
-  failure is `EXCLUDED` and never retried.
-- **Watchdog-healthy (v2.4):** the supervisor reports healthy when any engine
-  is READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, a lazy engine is still
-  REGISTERED, or an engine is `DEAD` with recovery still possible
-  (`deadRecoverable=true`). All engines terminal `DEAD`/`EXCLUDED` (or zero
-  engines / closed supervisor) withholds the systemd keepalive, so systemd
-  restarts the daemon after `WatchdogSec`; `recovery_max_attempts = -1`
-  (unlimited) keeps recoverable health forever and disables this escalation.
-  Shutdown stops recovery timers, bounds in-flight probe cleanup (cancel/fence/
-  kill, fenced late children killed), and clears dead/pending gauges.
+  disables recovery (`Terminal` immediately = v2.3 behavior). Permanent initial
+  spawn failure is `EXCLUDED` and never retried; timeout-class failures
+  (confirmed unresponsive, initial-spawn/respawn/recovery-probe handshake
+  timeouts) always use recoverable timeout quarantine with capped exponential
+  cooldown (base 1 s health / `recovery_cooldown` probe, cap 5 min), never
+  consume attempts/recovery attempts, and never become terminal (ADR-0022).
+- **Watchdog-healthy (v2.4, amended ADR-0022 §2.4):** the systemd keepalive is
+  gated by server accept-loop liveness and `Supervisor.Alive()` (supervisor not
+  closed); engine states (including terminal `DEAD`/`EXCLUDED`) never withhold
+  `WATCHDOG=1`. `Supervisor.Healthy()` remains the diagnostic matrix (any engine
+  READY/BUSY/HANDSHAKING/RESTARTING/DISCOVERED, lazy REGISTERED, or recoverable
+  `DEAD`). On a notify write error the watchdog retries up to 3 attempts with
+  `clamp(interval/4, 1ms, 1s)` delay. Shutdown stops recovery timers, bounds
+  in-flight probe cleanup (cancel/fence/kill, fenced late children killed), and
+  clears dead/pending gauges.
 - **In-flight loss:** a crash mid-`Synthesize` loses that utterance. The host
   reports it as a post-admission failure for the message (§1.6: `703 CANCELED`
   on text sessions, id-carrying `502-<id>` / `502 ERR INTERNAL` on

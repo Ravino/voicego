@@ -86,6 +86,9 @@ func (r *Registry) LogSnapshot(logger *slog.Logger) {
 		slog.Uint64("engine_recoveries", sumEngineCounts(s.EngineRecoveries)),
 		slog.Int64("engine_recovery_pending", countEnginePending(s.EngineRecoveryPending)),
 		slog.Uint64("engine_kill_abandoned_total", sumEngineCounts(s.EngineKillAbandoned)),
+		slog.Uint64("engine_health_starved_total", sumEngineCounts(s.EngineHealthStarved)),
+		slog.Uint64("engine_health_unresponsive_total", sumEngineCounts(s.EngineHealthUnresponsive)),
+		slog.Uint64("engine_timeout_failures_total", sumEngineKindCounts(s.EngineTimeoutFailures)),
 		slog.String("engine_states", s.EngineStatesString()),
 		slog.Uint64("engine_exclusions_total", s.EngineExclusions),
 		slog.Uint64("sink_opens_ok_total", s.SinkOpensOK),
@@ -151,6 +154,14 @@ func sumEngineCounts(in []EngineCount) uint64 {
 }
 
 func sumEngineReasonCounts(in []EngineReasonCount) uint64 {
+	var n uint64
+	for _, e := range in {
+		n += e.Count
+	}
+	return n
+}
+
+func sumEngineKindCounts(in []EngineKindCount) uint64 {
 	var n uint64
 	for _, e := range in {
 		n += e.Count

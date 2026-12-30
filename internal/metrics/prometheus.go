@@ -183,6 +183,24 @@ func (r *Registry) writePrometheus(b *strings.Builder) {
 		"Backoff duration observed before each engine respawn attempt in seconds.",
 		s.EngineRestartBackoff)
 
+	writeHelpType(b, "voicegod_engine_health_starved_total", "counter",
+		"Health probe deadlines skipped because the daemon itself was scheduling-starved, by engine.")
+	for _, c := range s.EngineHealthStarved {
+		fmt.Fprintf(b, "voicegod_engine_health_starved_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_health_unresponsive_total", "counter",
+		"Confirmed non-starved unresponsive health events that triggered timeout quarantine, by engine.")
+	for _, c := range s.EngineHealthUnresponsive {
+		fmt.Fprintf(b, "voicegod_engine_health_unresponsive_total{engine=%q} %d\n", c.Engine, c.Count)
+	}
+
+	writeHelpType(b, "voicegod_engine_timeout_failures_total", "counter",
+		"Timeout-class spawn/probe failures (never consuming hard budgets), by engine and kind (spawn|probe).")
+	for _, c := range s.EngineTimeoutFailures {
+		fmt.Fprintf(b, "voicegod_engine_timeout_failures_total{engine=%q,kind=%q} %d\n", c.Engine, c.Kind, c.Count)
+	}
+
 	writeHelpType(b, "voicegod_engine_exclusions_total", "counter",
 		"Engine exclusions observed (boot or first-use validation failures).")
 	writeUint(b, "voicegod_engine_exclusions_total", s.EngineExclusions)
