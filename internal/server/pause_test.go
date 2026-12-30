@@ -541,9 +541,12 @@ func TestServer_InAudioPauseResumeOrdering(t *testing.T) {
 	}
 
 	c.sendLine("RESUME self")
+	// 212 vs the resumed 705/702 order is unspecified (ADR-0008 §2.2), so
+	// collect until both the reply and the terminal END have arrived.
 	rest := readUntil(t, c.frames, 2*time.Second, func(got []ssipFrame) bool {
-		_, ok := hasCode(got, 702)
-		return ok
+		_, has212 := hasCode(got, 212)
+		_, has702 := hasCode(got, 702)
+		return has212 && has702
 	})
 	if fr, ok := hasCode(rest, 212); !ok || len(rest) < 2 {
 		t.Fatalf("RESUME frames = %v, want 212 plus 705 + 702", rest)
@@ -845,22 +848,50 @@ func TestServer_PauseResumeAllScope(t *testing.T) {
 	}
 
 	// RESUME all releases c1 and c2; each retry needs an engine chunk token.
+	// Reply-vs-event order for 212 against the caller's resumed 701/702 is
+	// unspecified (ADR-0008 §2.2; WIRE_DIVERGENCES "Events"): the reply
+	// acknowledges the gate without waiting for worker progress, so the
+	// worker can enqueue BEGIN/END before the session enqueues 212.
 	c1.sendLine("RESUME all")
-	if fr := nextFrame(t, c1.frames); fr.code != 212 {
-		t.Fatalf("RESUME all reply=%d want 212", fr.code)
+	f.engine.gate <- struct{}{}
+	f.engine.gate <- struct{}{}
+	gotC1 := readUntil(t, c1.frames, 2*time.Second, func(got []ssipFrame) bool {
+		n212, n701, n702 := 0, 0, 0
+		for _, fr := range got {
+			switch {
+			case fr.code == 212:
+				n212++
+			case fr.code == 701 && frameMatchesID(fr, id1):
+				n701++
+			case fr.code == 702 && frameMatchesID(fr, id1):
+				n702++
+			}
+		}
+		return n212 >= 1 && n702 >= 1
+	})
+	idx701, idx702, n212, n701, n702 := -1, -1, 0, 0, 0
+	for i, fr := range gotC1 {
+		switch {
+		case fr.code == 212:
+			n212++
+		case fr.code == 701 && frameMatchesID(fr, id1):
+			n701++
+			idx701 = i
+		case fr.code == 702 && frameMatchesID(fr, id1):
+			n702++
+			idx702 = i
+		default:
+			t.Fatalf("c1 unexpected frame while resuming: %d %v", fr.code, fr.body)
+		}
 	}
-	f.engine.gate <- struct{}{}
-	f.engine.gate <- struct{}{}
-	for _, tc := range []struct {
-		ws *wireSession
-		id string
-	}{{c1, id1}, {c2, id2}} {
-		if b := nextFrame(t, tc.ws.frames); b.code != 701 || !frameMatchesID(b, tc.id) {
-			t.Fatalf("resumed frame=%d body=%v, want 701 id %s", b.code, b.body, tc.id)
-		}
-		if e := nextFrame(t, tc.ws.frames); e.code != 702 || !frameMatchesID(e, tc.id) {
-			t.Fatalf("resumed end=%d body=%v, want 702 id %s", e.code, e.body, tc.id)
-		}
+	if n212 != 1 || n701 != 1 || n702 != 1 || idx701 > idx702 {
+		t.Fatalf("c1 resumed frames=%v, want one 212 and 701 before 702 for id %s", gotC1, id1)
+	}
+	if b := nextFrame(t, c2.frames); b.code != 701 || !frameMatchesID(b, id2) {
+		t.Fatalf("c2 resumed frame=%d body=%v, want 701 id %s", b.code, b.body, id2)
+	}
+	if e := nextFrame(t, c2.frames); e.code != 702 || !frameMatchesID(e, id2) {
+		t.Fatalf("c2 resumed end=%d body=%v, want 702 id %s", e.code, e.body, id2)
 	}
 	c1.quit()
 	c2.quit()
