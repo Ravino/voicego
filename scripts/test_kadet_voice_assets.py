@@ -129,6 +129,18 @@ class KadetVoiceAssetsTest(unittest.TestCase):
             digest, name = line.split("  ", 1)
             self.assertEqual(digest, packer._sha256_file(release / name))
 
+        # The catalog builder must accept the kadet data manifest recipe;
+        # otherwise the publish pipeline fails after building the asset.
+        import build_plugin_catalog as catalog_builder
+        from plugin_catalog_metadata import KADET_VOICE_DATA_BUILD_RECIPE
+
+        self.assertEqual(
+            catalog_builder.DATA_MANIFEST_RECIPES.get("kadet"),
+            KADET_VOICE_DATA_BUILD_RECIPE,
+        )
+        parsed = catalog_builder.parse_data_manifests(["kadet=manifest.json"])
+        self.assertEqual(parsed, {"kadet": Path("manifest.json")})
+
         # Deterministic rebuild produces identical bytes.
         release2 = self.root / "release2"
         packer.pack_release(
