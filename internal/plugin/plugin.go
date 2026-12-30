@@ -720,9 +720,18 @@ func (p *enginePlugin) resultFor(s State, client *Client, lastErr error) waitRes
 	case StateReady:
 		return waitRes{client: client}
 	case StateDead:
-		return waitRes{err: fmt.Errorf("%w: %v", ErrEngineDead, lastErr)}
+		if lastErr == nil {
+			return waitRes{err: ErrEngineDead}
+		}
+		// Preserve the cause chain: reload reconciliation distinguishes a
+		// recoverable timeout quarantine from a hard spawn failure via
+		// errors.Is(err, errTimeoutCause).
+		return waitRes{err: fmt.Errorf("%w: %w", ErrEngineDead, lastErr)}
 	case StateExcluded:
-		return waitRes{err: fmt.Errorf("%w: %v", ErrEngineExcluded, lastErr)}
+		if lastErr == nil {
+			return waitRes{err: ErrEngineExcluded}
+		}
+		return waitRes{err: fmt.Errorf("%w: %w", ErrEngineExcluded, lastErr)}
 	default:
 		return waitRes{err: fmt.Errorf("engine %q not ready (state %s)", p.disc.Name, s)}
 	}
@@ -733,6 +742,14 @@ func (p *enginePlugin) isDeadRecoverable() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.deadRecoverable
+}
+
+// isTimeoutQuarantined reports whether the published state is a recoverable
+// DEAD quarantine entered for a timeout-class cause (ADR-0022 §2.3).
+func (p *enginePlugin) isTimeoutQuarantined() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.state == StateDead && p.deadRecoverable && errors.Is(p.lastErr, errTimeoutCause)
 }
 
 // setDeadRecoverable publishes the recoverability bit and updates the
@@ -1307,7 +1324,10 @@ func (p *enginePlugin) handleStepPanic(err error) {
 			// consumed by entering quarantine, so clear its pending guard.
 			p.clearTimeoutPending()
 			p.crashCause = nil
-			delay := p.probeTimeoutBackoff(p.timeoutStreak)
+			// This quarantine came from a health timeout (base 1s), not a
+			// spawn/probe handshake (probe cooldown base), so keep the health
+			// backoff schedule.
+			delay := p.healthTimeoutBackoff(p.timeoutStreak)
 			p.timeoutQuarantine = true
 			p.requarantineWithDelay(err, delay)
 			p.log.Warn("engine timeout quarantine panic; re-arming recovery timer",

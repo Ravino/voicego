@@ -312,4 +312,7 @@ func TestIsLoadTimeoutGoPluginStartTimeout(t *testing.T) {
 	if isLoadTimeout(errors.New("plugin exited before we could connect")) {
 		t.Error("process exit during start must stay hard-class")
 	}
+	if !isLoadTimeout(timeoutNetError{}) {
+		t.Error("net.Error.Timeout() not classified as load timeout")
+	}
 }

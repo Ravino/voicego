@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -431,15 +432,19 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 		c.HealthPingTimeout = 80 * time.Millisecond
 		c.HealthFailureThreshold = 3
 		c.HealthUnresponsiveGrace = 50 * time.Millisecond
-		// Host is responsive here: keep the starvation threshold well above
-		// normal test scheduling jitter so the timeouts stay engine-attributed.
-		c.HealthStarvationThreshold = 5 * time.Second
 		c.TimeoutBackoffMax = 200 * time.Millisecond
 		c.Backoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
 		c.runnerFor = func(d Discovered, _ string) *exec.Cmd {
 			return exec.Command("/bin/sh", "-c", `echo $$ > "$1"; exec "$2"`, "sh", pidFile, d.Path)
 		}
 	})
+	// Inject a deterministic non-starved health hook: the real SIGSTOP
+	// process is the unresponsive target, while timer lateness/overshoot are
+	// forced to zero so classification never depends on host scheduling or a
+	// large wall-clock starvation threshold.
+	p := s.plugins["stub"]
+	var unresponsive atomic.Bool
+	nonStarvedHook(p, &unresponsive)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := s.Boot(ctx); err != nil {
@@ -460,6 +465,7 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		t.Fatalf("SIGSTOP stub: %v", err)
 	}
+	unresponsive.Store(true)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		text := scrapeMetrics(t, reg)
@@ -473,6 +479,7 @@ func TestHealthFailureDetectedAsCrash(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	unresponsive.Store(false)
 	waitState(t, s, "stub", StateReady, 5*time.Second)
 	waitProcGone(t, pid, time.Second)
 	text := scrapeMetrics(t, reg)

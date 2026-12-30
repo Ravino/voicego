@@ -1,14 +1,14 @@
 # ADR-0022: Engine health and watchdog resilience under host CPU starvation
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-30
-- **Deciders:** architect (design); owner/orchestrator approval pending
+- **Deciders:** architect (design); owner/orchestrator approved 2026-12-30
 - **Supersedes:** Amends ADR-0014 §1.5 (watchdog predicate), §2.1 (initial-spawn `EXCLUDED` rule and timeout accounting), §2.1 recovery-budget give-up; amends ADR-0004 §2.2 (`WATCHDOG=1` gate and notify send bounds). Does not supersede the ADR-0014 state machine, recoverable `DEAD` quarantine, generation fencing, capability rules, or SDK/SSIP contract.
 - **Related:** ADR-0003 `docs/adr/0003-plugin-process-lifecycle.md`, ADR-0004 `docs/adr/0004-systemd-service-integration.md`, ADR-0014 `docs/adr/0014-engine-reliability-and-contract-v2.4.md`; incident evidence `tmp/vg-20261230-1323.log`, live log `~/.config/voicego/voicegod.log` 2026-12-30T13:20:17–13:24:40; report `docs/reports/2026-12-30-architect-engine-health-resilience.md`; `docs/SPEC_V2.md` §3/§6; `internal/plugin/{config.go,plugin.go,supervisor.go}`, `cmd/voicegod/notify.go`, `internal/sdnotify/sdnotify.go`, `contrib/systemd/voicegod.service`.
 
 ## 0. Changelog
 
-- 2026-12-30 — Proposed. Defines load-resilient engine health supervision and a process-liveness systemd watchdog gate: classify health-probe failures (hard process/transport failure vs deadline/timeout), distinguish host scheduling starvation from engine-specific unresponsiveness via the daemon's own scheduler delay, stagger probes with jitter, require consecutive non-starved deadline failures plus an unresponsive grace, move deadline/timeout-class failures onto a non-budget-exhausting recoverable quarantine with capped exponential cooldown, make initial/respawn/probe handshake timeouts recoverable quarantines instead of permanent `EXCLUDED` or budget spend, and decouple `WATCHDOG=1` from engine state while hardening the notify retry path.
+- 2026-12-30 — Accepted. Defines load-resilient engine health supervision and a process-liveness systemd watchdog gate: classify health-probe failures (hard process/transport failure vs deadline/timeout), distinguish host scheduling starvation from engine-specific unresponsiveness via the daemon's own scheduler delay, stagger probes with jitter, require consecutive non-starved deadline failures plus an unresponsive grace, move deadline/timeout-class failures onto a non-budget-exhausting recoverable quarantine with capped exponential cooldown, make initial/respawn/probe handshake timeouts recoverable quarantines instead of permanent `EXCLUDED` or budget spend, and decouple `WATCHDOG=1` from engine state while hardening the notify retry path.
 
 ## 1. Context
 

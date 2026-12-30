@@ -807,6 +807,46 @@ func TestReconcileEagerAddFailureModes(t *testing.T) {
 					if err != nil {
 						t.Fatalf("warn Prepare: %v", err)
 					}
+					if tc.name == "handshake_hang" {
+						// ADR-0022: a handshake timeout is timeout-class. Warn
+						// keeps the staged generation in recoverable DEAD
+						// quarantine (never an EXCLUDED marker) and warns.
+						if len(prep.Excluded()) != 0 {
+							t.Fatalf("Excluded = %v, want none for timeout quarantine", prep.Excluded())
+						}
+						if len(prep.Warnings()) != 1 || !strings.Contains(prep.Warnings()[0].Message, "timeout-class") {
+							t.Fatalf("Warnings = %+v, want one timeout-class warning", prep.Warnings())
+						}
+						if dirs := genDirs(t, s); len(dirs) != 1 {
+							t.Fatalf("timeout staged gen dirs = %v, want kept generation", dirs)
+						}
+						retired := s.Commit(prep)
+						if retired.Len() != 0 {
+							t.Fatalf("timeout add retired %v", retired.Names())
+						}
+						snap := s.DirectorySnapshot()
+						if snap.IsExcluded("alpha") || s.IsExcluded("alpha") {
+							t.Fatalf("timeout-class engine alpha marked EXCLUDED")
+						}
+						if st := findStatusInSnapshot(t, snap, "alpha"); st.State != StateDead.String() {
+							t.Fatalf("timeout status = %+v, want DEAD/recoverable", st)
+						}
+						if p := pluginByName(t, s, "alpha"); p.marker || !p.isDeadRecoverable() || !p.isTimeoutQuarantined() {
+							t.Fatalf("timeout generation marker=%v recoverable=%v timeoutQ=%v, want kept recoverable quarantine",
+								p.marker, p.isDeadRecoverable(), p.isTimeoutQuarantined())
+						}
+						if _, err := s.EnsureReady(ctx, "alpha"); !errors.Is(err, ErrEngineDead) || errors.Is(err, ErrEngineExcluded) {
+							t.Fatalf("EnsureReady(timeout) = %v, want ErrEngineDead (not EXCLUDED)", err)
+						}
+						tryPlan, err := s.PlanReconcile([]DesiredEngine{anchorDesiredFor(t, s), d})
+						if err != nil {
+							t.Fatalf("PlanReconcile after timeout quarantine: %v", err)
+						}
+						if slices.Equal(desiredNames(tryPlan.Retry), []string{"alpha"}) {
+							t.Fatalf("replan treated timeout-quarantined engine as Retry: %+v", tryPlan)
+						}
+						return
+					}
 					if !slices.Equal(prep.Excluded(), []string{"alpha"}) {
 						t.Fatalf("Excluded = %v, want [alpha]", prep.Excluded())
 					}

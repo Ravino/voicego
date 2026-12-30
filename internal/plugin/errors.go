@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
@@ -71,6 +72,10 @@ func isLoadTimeout(err error) bool {
 	// HandshakeTimeout and returns a plain errors.New (no sentinel/type), so
 	// match its message to keep the start-timeout race timeout-class.
 	if strings.Contains(err.Error(), "timeout while waiting for plugin to start") {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
 	switch status.Code(err) {

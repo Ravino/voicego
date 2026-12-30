@@ -674,8 +674,10 @@ Recorded in full as ADRs in `docs/adr/` (index: `docs/decisions.md`):
   `recovery_max_attempts` `5`, `0s` disables, `-1` unlimited), public state
   stays `DEAD` while probing (fast `503`/`703`, catalog retained, atomic
   replace on success, no warmup), stability-coupled budget reset after 60 s
-  READY, terminal give-up and watchdog escalation only for terminal
-  all-`DEAD`/`EXCLUDED`, recovery metrics; contract MINOR 3 / SDK 1.3.0 with
+  READY, terminal give-up for hard failures (ADR-0022 removed the terminal
+  all-`DEAD`/`EXCLUDED` watchdog escalation: the keepalive gate is server
+  accept loops + `Supervisor.Alive()`, and timeout-class failures never reach
+  terminal), recovery metrics; contract MINOR 3 / SDK 1.3.0 with
   normative capability bits, `default_punctuation`, `ValidateCatalog` and
   `--lint`, `GET PUNCTUATION` plugin default, synchronous `SPEAK` UTF-8
   validation (canonical `501` / legacy `412`), and `CGoExecutor`

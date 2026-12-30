@@ -219,8 +219,10 @@ validate = "warn"                     # "warn" (default) | "strict"
   (SPEAK gets `503 ERR ENGINE_DEAD`/`703` fast, catalog retained); a
   successful probe returns to READY without resetting the crash or recovery
   budgets until the engine stays READY for 60 s (`stableResetAfter`), so five
-  unstable probes reach terminal `DEAD`. Only post-READY failures enter
-  recovery: an initial spawn failure stays `EXCLUDED` and is never retried.
+  unstable probes reach terminal `DEAD` (hard failures). Only post-READY
+  hard failures enter recovery: a permanent initial spawn failure stays
+  `EXCLUDED` and is never retried; since ADR-0022 a load/handshake timeout
+  instead enters recoverable timeout quarantine.
   Shutdown stops the recovery timer and bounds any in-flight probe kill.
 - `config` is optional. When non-empty the host validates that it is a readable
   regular file and passes its path in `VOICEGO_PLUGIN_CONFIG`; when empty the

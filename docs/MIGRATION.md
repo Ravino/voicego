@@ -297,9 +297,10 @@ these operator-visible differences:
   (`recovery_cooldown`/`recovery_cooldown_max`/`recovery_max_attempts`;
   `503`/`703` fast-fail while probing, public state stays `DEAD`), and may
   return to READY on its own; `recovery_cooldown = "0s"` restores the v2.3
-  terminal `DEAD`. Only terminal all-`DEAD`/`EXCLUDED` withholds watchdog
-  keepalives so systemd restarts the daemon (or `recovery_max_attempts = -1`
-  disables that escalation).
+  terminal `DEAD` for hard crashes. Since ADR-0022 engine state (including
+  terminal `DEAD`/`EXCLUDED`) never withholds watchdog keepalives: systemd
+  supervises server accept-loop liveness + `Supervisor.Alive()` while engine
+  faults are retried in-process.
 - v2.4 plugin contract 1.3 (`docs/PLUGIN_CONTRACT.md`): capability bits are
   now enforced by the host rather than advisory. A plugin advertising
   `supports_cancel=false` no longer receives `Cancel` RPCs (stream-context

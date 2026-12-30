@@ -256,13 +256,19 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 	var bootWG sync.WaitGroup
 	var strictMu sync.Mutex
 	var strictFailures []string
-	for _, p := range plugins {
+	// bootReachedReady records engines that actually reached READY during this
+	// Boot. A warmup-time crash may move one to CRASHED/RESTARTING/HANDSHAKING
+	// before the zero-engines check below; only such previously-ready,
+	// actively-restarting engines count as boot-usable (never a never-ready
+	// engine stuck in a transient state).
+	bootReachedReady := make([]bool, len(plugins))
+	for i, p := range plugins {
 		if p.load != LoadEager {
 			p.log.Info("engine registered (lazy); will spawn on first use")
 			continue
 		}
 		bootWG.Add(1)
-		go func(p *enginePlugin) {
+		go func(i int, p *enginePlugin) {
 			defer bootWG.Done()
 			defer safego.Recover(p.log, "plugin.eager_boot", nil)
 			client, err := s.ensureReadyOn(ctx, p)
@@ -285,6 +291,7 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 				}
 				return
 			}
+			bootReachedReady[i] = client != nil
 			// Eager engines pay the cold-load NOW (boot) rather than on the first
 			// user keypress: rhvoice voice-data lazy-load ~192ms, piper
 			// onnxruntime handle open ~1.1s, espeak-ng/espeak ~few ms. The fix
@@ -298,7 +305,7 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 			// here WARN-logs and the engine stays READY (it will pay the cold-
 			// load at first user SPEAK, matching the pre-warmup behaviour).
 			s.warmup(ctx, p, client)
-		}(p)
+		}(i, p)
 	}
 	bootWG.Wait()
 
@@ -309,7 +316,7 @@ func (s *Supervisor) Boot(ctx context.Context) error {
 			len(strictFailures), strings.Join(strictFailures, "; "))
 	}
 
-	if !s.bootUsable() {
+	if !s.bootUsable(plugins, bootReachedReady) {
 		// No engine can ever serve → boot FATAL (D-V2-3, §5.3). Tear down.
 		s.teardownAfterBootFailure(ctx)
 		return fmt.Errorf("no engine available after boot: voicegod cannot start with zero engines")
@@ -459,23 +466,23 @@ func (s *Supervisor) anyAvailable() bool {
 	return false
 }
 
-// bootUsable reports whether the supervisor can start serving after Boot: any
-// engine is READY/BUSY, any lazy engine is still REGISTERED (may spawn later),
-// any engine is DEAD with recovery pending (timeout quarantine armed), or an
-// engine that already reached READY is actively restarting/handshaking after a
-// warmup-time crash. All-EXCLUDED or terminal DEAD is not usable and Boot stays
-// fatal (ADR-0022 §2.3, §4.5).
-func (s *Supervisor) bootUsable() bool {
-	s.mu.RLock()
-	plugins := make([]*enginePlugin, 0, len(s.plugins))
-	for _, p := range s.plugins {
-		plugins = append(plugins, p)
-	}
-	s.mu.RUnlock()
-	for _, p := range plugins {
+// bootUsable reports whether the supervisor can start serving after Boot
+// (ADR-0022 §2.3): any engine is READY/BUSY, any lazy engine is still
+// REGISTERED (may spawn later), any engine is DEAD with recovery pending
+// (timeout quarantine armed), or an engine that reached READY during this Boot
+// is in a non-live lifecycle state after a warmup-time crash (it is actively
+// restarting under its hard budget). All-EXCLUDED, terminal DEAD, and any
+// never-ready engine in a transient state are not usable, so zero usable
+// engines remain boot-fatal.
+func (s *Supervisor) bootUsable(plugins []*enginePlugin, bootReachedReady []bool) bool {
+	for i, p := range plugins {
 		switch p.getState() {
-		case StateReady, StateBusy, StateCrashed, StateRestarting, StateHandshaking, StateDiscovered:
+		case StateReady, StateBusy:
 			return true
+		case StateCrashed, StateRestarting, StateHandshaking, StateDiscovered:
+			if i < len(bootReachedReady) && bootReachedReady[i] {
+				return true
+			}
 		case StateRegistered:
 			if p.load == LoadLazy {
 				return true
@@ -675,9 +682,15 @@ func (p *enginePlugin) deadOrExcludedErr() error {
 	}
 	switch p.state {
 	case StateDead:
-		return fmt.Errorf("%w: %v", ErrEngineDead, p.lastErr)
+		if p.lastErr == nil {
+			return ErrEngineDead
+		}
+		return fmt.Errorf("%w: %w", ErrEngineDead, p.lastErr)
 	case StateExcluded:
-		return fmt.Errorf("%w: %v", ErrEngineExcluded, p.lastErr)
+		if p.lastErr == nil {
+			return ErrEngineExcluded
+		}
+		return fmt.Errorf("%w: %w", ErrEngineExcluded, p.lastErr)
 	default:
 		return nil
 	}

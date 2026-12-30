@@ -307,19 +307,25 @@ min_duration = "10ms"`)
 		logMessageWithAttr("engine dead", "reason", "timeout"),
 	)
 	logger := slog.New(handler)
-	// DisableRecovery makes the hard recovery budget 0: an old budget check
-	// during a panic in timeout quarantine would have gone terminal.
+	// Recovery is enabled with a 10 s probe base while the panic path must
+	// re-arm using the 1 s health-timeout base. The old probeTimeoutBackoff
+	// call would re-arm at 10 s and fail the 4 s recovery assertion; a small
+	// TimeoutBackoffMax used to mask the difference, so keep it large.
 	s := newSupervisionSupervisor(t, dir, cfgPath, []EngineSpec{
 		{Name: "stub", Load: LoadEager, ConfigPath: cfgPath},
 	}, func(c *Config) {
 		c.Logger = logger
 		c.Metrics = reg
+		c.DisableRecovery = false
+		c.RecoveryCooldown = 10 * time.Second
+		c.RecoveryCooldownMax = 5 * time.Minute
+		c.RecoveryMaxAttempts = 5
+		c.TimeoutBackoffMax = 5 * time.Minute
 		c.HealthInterval = 5 * time.Millisecond
 		c.HealthPingTimeout = 20 * time.Millisecond
 		c.HealthFailureThreshold = 2
 		c.HealthUnresponsiveGrace = 15 * time.Millisecond
 		c.HealthStarvationThreshold = 5 * time.Second
-		c.TimeoutBackoffMax = 100 * time.Millisecond
 	})
 	p := s.plugins["stub"]
 	var fail atomic.Bool
@@ -328,7 +334,9 @@ min_duration = "10ms"`)
 	fail.Store(true)
 
 	waitForCond(t, "timeout quarantine panic contained and re-armed", 3*time.Second, func() bool {
-		return strings.Contains(logBuf.String(), `"msg":"engine timeout quarantine panic; re-arming recovery timer"`)
+		logs := logBuf.String()
+		return strings.Contains(logs, `"msg":"engine timeout quarantine panic; re-arming recovery timer"`) &&
+			strings.Contains(logs, `"backoff_ms":1000`)
 	})
 	if !handler.panicked() {
 		t.Fatal("timeout quarantine log panic was not injected")
@@ -978,5 +986,138 @@ func TestSupervisorAlive(t *testing.T) {
 	}
 	if live.Alive() {
 		t.Error("Alive() = true after Shutdown")
+	}
+}
+
+func TestReloadEagerHandshakeTimeoutQuarantinesAndRecovers(t *testing.T) {
+	dir := fakeEngineDir(t, "anchor", "alpha")
+	reg := metrics.New()
+	s := newReconcileSupervisor(t, dir, []EngineSpec{
+		{Name: "anchor", Load: LoadLazy},
+	}, func(c *Config) {
+		c.Metrics = reg
+		c.HandshakeTimeout = 150 * time.Millisecond
+		c.KillTimeout = 200 * time.Millisecond
+		c.DisableRecovery = false
+		c.RecoveryCooldown = 300 * time.Millisecond
+		c.RecoveryCooldownMax = 600 * time.Millisecond
+		c.RecoveryMaxAttempts = 5
+		c.TimeoutBackoffMax = 600 * time.Millisecond
+		c.HealthInterval = 20 * time.Millisecond
+	})
+	fastNormal := fakeengine.Config{
+		Mode:            fakeengine.ModeNormal,
+		MinDuration:     "1ms",
+		DurationPerChar: "0s",
+	}
+	hang := fastNormal
+	hang.HandshakeHang = true
+	d := fakeDesired(t, dir, "alpha", LoadEager, ValidateModeWarn, hang)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	plan, err := s.PlanReconcile([]DesiredEngine{anchorDesiredFor(t, s), d})
+	if err != nil {
+		t.Fatalf("PlanReconcile: %v", err)
+	}
+	prep, err := s.Prepare(ctx, plan)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if len(prep.Excluded()) != 0 {
+		t.Fatalf("Excluded = %v, want none", prep.Excluded())
+	}
+	if len(prep.Warnings()) != 1 || !strings.Contains(prep.Warnings()[0].Message, "timeout-class") {
+		t.Fatalf("Warnings = %+v, want one timeout-class warning", prep.Warnings())
+	}
+	p := prep.staged["alpha"]
+	if p == nil || p.marker {
+		t.Fatalf("staged alpha = %+v, want live generation (not EXCLUDED marker)", p)
+	}
+	if st := p.getState(); st != StateDead || !p.isDeadRecoverable() || !p.isTimeoutQuarantined() {
+		t.Fatalf("staged alpha state=%s recoverable=%v timeoutQ=%v, want DEAD timeout quarantine",
+			st, p.isDeadRecoverable(), p.isTimeoutQuarantined())
+	}
+	if got := timeoutFailureCount(reg, "alpha", "spawn"); got != 1 {
+		t.Errorf("EngineTimeoutFailures{alpha,spawn} = %d, want 1", got)
+	}
+
+	retired := s.Commit(prep)
+	if retired.Len() != 0 {
+		t.Fatalf("timeout add retired %v", retired.Names())
+	}
+	if s.IsExcluded("alpha") || s.DirectorySnapshot().IsExcluded("alpha") {
+		t.Fatal("alpha marked EXCLUDED after reload timeout quarantine")
+	}
+	if st, _ := s.State("alpha"); st != StateDead {
+		t.Fatalf("alpha state = %s, want DEAD recoverable", st)
+	}
+	if _, err := s.EnsureReady(ctx, "alpha"); !errors.Is(err, ErrEngineDead) ||
+		errors.Is(err, ErrEngineExcluded) || !errors.Is(err, errTimeoutCause) {
+		t.Fatalf("EnsureReady(alpha) = %v, want ErrEngineDead/timeout-class (not EXCLUDED)", err)
+	}
+
+	// Release the hang at the generation's staged config path: the armed
+	// recovery timer must still fire and bring the committed engine READY.
+	writeFakeConfigFile(t, p.configPath, fastNormal)
+	waitState(t, s, "alpha", StateReady, 5*time.Second)
+	if s.IsExcluded("alpha") {
+		t.Fatal("alpha became EXCLUDED during timeout quarantine recovery")
+	}
+	client, err := s.EnsureReady(ctx, "alpha")
+	if err != nil || client == nil {
+		t.Fatalf("EnsureReady after reload timeout recovery = %v, %v", client, err)
+	}
+}
+
+func TestBootUsableTransientRequiresReachedReady(t *testing.T) {
+	p := &enginePlugin{}
+	s := &Supervisor{}
+	plugins := []*enginePlugin{p}
+
+	withState := func(st State, recoverable bool) {
+		p.mu.Lock()
+		p.state = st
+		p.deadRecoverable = recoverable
+		p.mu.Unlock()
+	}
+
+	// A never-ready transient engine must keep Boot fatal.
+	for _, st := range []State{StateCrashed, StateRestarting, StateHandshaking, StateDiscovered} {
+		withState(st, false)
+		if s.bootUsable(plugins, []bool{false}) {
+			t.Errorf("bootUsable(%s, never reached READY) = true, want false", st)
+		}
+		// An engine that reached READY during Boot and is restarting after a
+		// warmup crash counts as usable.
+		if !s.bootUsable(plugins, []bool{true}) {
+			t.Errorf("bootUsable(%s, reached READY) = false, want true", st)
+		}
+	}
+
+	withState(StateExcluded, false)
+	if s.bootUsable(plugins, []bool{true}) {
+		t.Error("bootUsable(EXCLUDED) = true, want false")
+	}
+	withState(StateDead, false)
+	if s.bootUsable(plugins, []bool{true}) {
+		t.Error("bootUsable(terminal DEAD) = true, want false")
+	}
+	withState(StateDead, true)
+	if !s.bootUsable(plugins, []bool{false}) {
+		t.Error("bootUsable(recoverable DEAD) = false, want true")
+	}
+	withState(StateRegistered, false)
+	p.load = LoadEager
+	if s.bootUsable(plugins, []bool{false}) {
+		t.Error("bootUsable(eager REGISTERED) = true, want false")
+	}
+	p.load = LoadLazy
+	if !s.bootUsable(plugins, []bool{false}) {
+		t.Error("bootUsable(lazy REGISTERED) = false, want true")
+	}
+	withState(StateReady, false)
+	if !s.bootUsable(plugins, []bool{false}) {
+		t.Error("bootUsable(READY) = false, want true")
 	}
 }

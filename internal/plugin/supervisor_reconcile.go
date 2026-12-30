@@ -94,7 +94,8 @@ type Prepared struct {
 	excluded    []string
 }
 
-// Warnings returns a copy of the validate=warn exclusions recorded by Prepare.
+// Warnings returns a copy of the validate=warn preparation warnings (hard
+// exclusions and timeout-class failures kept for recovery) recorded by Prepare.
 func (p *Prepared) Warnings() []ReconcileWarning {
 	if p == nil {
 		return nil
@@ -371,11 +372,12 @@ func (s *Supervisor) PlanReconcile(desired []DesiredEngine) (*Plan, error) {
 
 // prepareOutcome is the per-action result of the parallel Prepare pass.
 type prepareOutcome struct {
-	name     string
-	desired  DesiredEngine
-	gen      *enginePlugin
-	loadErr  error // engine load failure (strict aborts; warn becomes EXCLUDED)
-	setupErr error // host/resource/ctx failure (always aborts the whole pass)
+	name       string
+	desired    DesiredEngine
+	gen        *enginePlugin
+	loadErr    error // hard engine load failure (strict aborts; warn becomes EXCLUDED)
+	timeoutErr error // timeout-class load failure (strict aborts; warn keeps gen recoverable)
+	setupErr   error // host/resource/ctx failure (always aborts the whole pass)
 }
 
 // Prepare executes plan: eager Add/Replace/Retry generations are staged and
@@ -383,8 +385,12 @@ type prepareOutcome struct {
 // the old generation; lazy actions only build their staged generation. Keep
 // entries are untouched. On any strict or setup failure all staged generations
 // of this pass are stopped and cleaned and an error is returned. On validate=
-// warn load failures the staged generation is discarded and a resource-free
-// EXCLUDED marker with a warning is recorded in the Prepared result.
+// warn hard load failures the staged generation is discarded and a resource-
+// free EXCLUDED marker with a warning is recorded in the Prepared result.
+// Timeout-class failures (ADR-0022) keep the staged generation recoverable:
+// a spawn/respawn handshake timeout keeps the armed timeout-quarantine timer
+// (public DEAD, recoverable) and a warmup timeout keeps the READY generation;
+// both record a warning and are never converted to EXCLUDED.
 func (s *Supervisor) Prepare(ctx context.Context, plan *Plan) (*Prepared, error) {
 	if s == nil {
 		return nil, errors.New("enginehost: nil supervisor")
@@ -474,7 +480,8 @@ func (s *Supervisor) Prepare(ctx context.Context, plan *Plan) (*Prepared, error)
 			defer wg.Done()
 			o := s.prepareOneSafe(passCtx, d)
 			out[idx] = o
-			strictFailure := o.loadErr != nil && d.Validate == ValidateModeStrict
+			strictFailure := (o.loadErr != nil || o.timeoutErr != nil) &&
+				d.Validate == ValidateModeStrict
 			if o.setupErr != nil || strictFailure {
 				cancelPass()
 			}
@@ -492,6 +499,9 @@ func (s *Supervisor) Prepare(ctx context.Context, plan *Plan) (*Prepared, error)
 		if o.loadErr != nil && o.desired.Validate == ValidateModeStrict {
 			abortErrs = append(abortErrs, fmt.Errorf("engine %q (validate=strict): %w", o.name, o.loadErr))
 		}
+		if o.timeoutErr != nil && o.desired.Validate == ValidateModeStrict {
+			abortErrs = append(abortErrs, fmt.Errorf("engine %q (validate=strict): %w", o.name, o.timeoutErr))
+		}
 	}
 	if len(abortErrs) > 0 {
 		// Stop/clean every staged generation, including ones that succeeded
@@ -505,13 +515,32 @@ func (s *Supervisor) Prepare(ctx context.Context, plan *Plan) (*Prepared, error)
 		return nil, errors.Join(abortErrs...)
 	}
 
-	// No abort: collect staged generations and convert warn load errors into
-	// resource-free EXCLUDED markers (prepared result; old map untouched).
+	// No abort: collect staged generations. Hard warn load errors become
+	// resource-free EXCLUDED markers; timeout-class failures keep their staged
+	// generation (recoverable quarantine or READY after warmup timeout) and
+	// only record a warning (prepared result; old map untouched).
 	for i := range out {
 		o := &out[i]
+		if o.timeoutErr != nil {
+			if o.gen == nil {
+				for j := range out {
+					if out[j].gen != nil {
+						s.discardGeneration(out[j].gen)
+						out[j].gen = nil
+					}
+				}
+				return nil, fmt.Errorf("enginehost: internal error: no staged generation for timeout engine %q", o.name)
+			}
+			prep.staged[o.name] = o.gen
+			prep.warnings = append(prep.warnings, ReconcileWarning{
+				Path:    fmt.Sprintf("engines.engine[%s]", o.name),
+				Message: fmt.Sprintf("validate=warn: timeout-class load failure; kept recoverable: %v", o.timeoutErr),
+			})
+			continue
+		}
 		if o.loadErr != nil {
-			// validate=warn: discard any staged generation (prepareOne already
-			// cleaned it on load failure) and mark EXCLUDED.
+			// validate=warn hard failure: discard any staged generation
+			// (prepareOne already cleaned it) and mark EXCLUDED.
 			if o.gen != nil {
 				s.discardGeneration(o.gen)
 				o.gen = nil
@@ -585,6 +614,14 @@ func (s *Supervisor) prepareOneSafe(ctx context.Context, d DesiredEngine) (o pre
 			o.setupErr = fmt.Errorf("prepare canceled: %w", ctxErr)
 			return o
 		}
+		if isLoadTimeout(err) || p.isTimeoutQuarantined() {
+			// ADR-0022: do not discard the generation or its armed timeout-
+			// quarantine recovery timer, and do not mark it EXCLUDED; Commit
+			// publishes it as DEAD(recoverable) so probes can recover it.
+			o.gen = p
+			o.timeoutErr = err
+			return o
+		}
 		s.discardGeneration(p)
 		p = nil
 		o.loadErr = err
@@ -595,6 +632,13 @@ func (s *Supervisor) prepareOneSafe(ctx context.Context, d DesiredEngine) (o pre
 			s.discardGeneration(p)
 			p = nil
 			o.setupErr = fmt.Errorf("prepare canceled: %w", ctxErr)
+			return o
+		}
+		if isLoadTimeout(err) {
+			// Timeout-class warmup failure (host load): keep the READY
+			// generation (boot warmup is warn-only) instead of excluding it.
+			o.gen = p
+			o.timeoutErr = fmt.Errorf("warmup: %w", err)
 			return o
 		}
 		s.discardGeneration(p)
@@ -736,7 +780,7 @@ func writeStagedConfig(path string, data []byte) error {
 }
 
 // newExcludedMarker creates a resource-free EXCLUDED placeholder for a
-// validate=warn prepare failure. It has no manager, no process, no sockets and
+// validate=warn hard prepare failure. It has no manager, no process, no sockets and
 // no staged config; Commit swaps it into the current map so the name is hidden
 // from Engines() and reported EXCLUDED in status until the next retry.
 func (s *Supervisor) newExcludedMarker(d DesiredEngine, cause error) *enginePlugin {

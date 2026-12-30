@@ -554,17 +554,25 @@ consume the hard crash/recovery budgets or become terminal, even with
 |---|---|---|---|
 | `recovery_cooldown` | duration `"10s"` | `0s..24h`; `0s` disables automatic recovery (engine reaches terminal `DEAD` after the crash budget, i.e. v2.3 behaviour) | Base cooldown after entering `DEAD` and after a failed probe; doubles per failed probe up to `recovery_cooldown_max` |
 | `recovery_cooldown_max` | duration `"5m"` | `1s..24h`; must be `>= recovery_cooldown` when recovery is enabled | Cap on the exponential probe cooldown |
-| `recovery_max_attempts` | int `5` | `-1` (unlimited) or `1..1000`; an explicit `0` is rejected | Probe attempts per unstable episode before the engine becomes terminal `DEAD`; `-1` also disables watchdog escalation |
+| `recovery_max_attempts` | int `5` | `-1` (unlimited) or `1..1000`; an explicit `0` is rejected | Probe attempts per unstable hard-failure episode before the engine becomes terminal `DEAD`; `-1` means unlimited probes |
 
-With the defaults the probe deadlines are roughly 10, 30, 70, 150 and 310 s
-after `DEAD` (following the 1/2/4/8/16 s crash backoff), so a permanently
-broken engine becomes terminal about 5 minutes after `DEAD`. Initial spawn
-failure at boot stays `EXCLUDED` and is never retried. Recovery activity is
-exported as `voicegod_engine_recovery_attempts_total{engine}`,
+With the defaults the hard-failure probe deadlines are roughly 10, 30, 70,
+150 and 310 s after `DEAD` (following the 1/2/4/8/16 s crash backoff), so a
+permanently broken engine becomes terminal about 5 minutes after `DEAD`.
+Permanent hard initial-spawn/validation failure at boot stays `EXCLUDED` and is
+never retried; since ADR-0022 a spawn/handshake timeout is timeout-class and
+enters recoverable timeout quarantine instead. In live reload reconciliation
+(`validate = "warn"`), timeout-class failures keep the staged generation
+recoverable (timeout quarantine, or READY after a warmup timeout) instead of
+installing an `EXCLUDED` marker. Recovery activity is exported as
+`voicegod_engine_recovery_attempts_total{engine}`,
 `voicegod_engine_recovery_failures_total{engine}`,
 `voicegod_engine_recoveries_total{engine}`,
 `voicegod_engine_recovery_pending{engine}` and the
-`voicegod_engine_recovery_cooldown_seconds{engine}` histogram.
+`voicegod_engine_recovery_cooldown_seconds{engine}` histogram; timeout/load
+activity is exported as `voicegod_engine_health_starved_total{engine}`,
+`voicegod_engine_health_unresponsive_total{engine}` and
+`voicegod_engine_timeout_failures_total{engine,kind}`.
 
 #### `[engines].plugin_dir`
 
