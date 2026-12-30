@@ -108,9 +108,9 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The current lock is fully pinned: 20 entries (including the external
-  `granit`, `lumen`, `vesper`, `zarya` and `largo` engine entries and their voice-pack
-  data entries), 37 inputs, 57 expected outputs, 0 `needs_pin`;
+  valid. The current lock is fully pinned: 22 entries (including the external
+  `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo` and `newfon` engine
+  entries and their voice-pack data entries), 33 inputs, 62 expected outputs, 0 `needs_pin`;
   validation with `--require-pinned` passes:
 
   ```sh
@@ -133,11 +133,12 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   voice outputs, recipe `rhvoice-data-build-v1`), classic eSpeak data (recipe
   `espeak-classic-data-build-v1`), `espeak-ng-data` (recipe
   `espeak-ng-data-build-v1`), `newfon-rulex-data` (recipe
-  `newfon-rulex-data-build-v1`), the Granit, Lumen, Vesper, Zarya and Largo
-  voice-pack release assets pinned from each repository's `voicepacks-v1`
-  release (recipes `granit-voice-pack-release-v1`,
+  `newfon-rulex-data-build-v1`), the Granit, Lumen, Vesper, Zarya, Kadet and
+  Largo voice-pack release assets pinned from each repository's
+  `voicepacks-v1` release (recipes `granit-voice-pack-release-v1`,
   `lumen-voice-pack-release-v1`, `vesper-voice-pack-release-v1`,
-  `zarya-voice-pack-release-v1` and `largo-voice-pack-release-v1`), native sources for the Debian 11 bundle
+  `zarya-voice-pack-release-v1`, `kadet-voice-pack-release-v1` and
+  `largo-voice-pack-release-v1`), native sources for the Debian 11 bundle
   builds, and piper model digests. Pinned outputs carry real SHA-256/size
   values computed from reproducible builds; `needs_pin` is not accepted by the
   resolver or catalog builder in the 2.8 pipeline. Pin refresh uses
@@ -157,7 +158,7 @@ The workflows deliberately do not run on `pull_request`, `push` or fork refs.
 They are guarded on `github.repository == 'Ravino/voicego'` and on the
 canonical default branch (publish also permits a tag ref).
 
-## External engine repositories (granit, lumen, vesper, zarya, largo)
+## External engine repositories (granit, lumen, vesper, zarya, kadet, largo, newfon)
 
 External engine releases are pinned and consumed without a local Rust/source
 checkout in the main repository:
@@ -172,14 +173,19 @@ checkout in the main repository:
   `.sha256`/`.manifest.json` sidecars. `lumen-engine`
   (`Ravino/voicego-engine-lumen` `v0.1.2`), `vesper-engine`
   (`Ravino/voicego-engine-vesper` `v0.1.1`), `zarya-engine`
-  (`Ravino/voicego-engine-zarya` `v0.2.0`) and `largo-engine`
-  (`Ravino/voicego-engine-largo` `v0.2.0`) use the same contract. Their data
+  (`Ravino/voicego-engine-zarya` `v0.2.0`), `largo-engine`
+  (`Ravino/voicego-engine-largo` `v0.2.0`), `kadet-engine`
+  (`Ravino/voicego-engine-kadet` `v0.1.0`) and `newfon-engine`
+  (`Ravino/voicego-engine-newfon` `v0.1.0`) use the same contract. Their data
   lock entries `lumen-voice-packs`, `vesper-voice-packs`,
-  `zarya-voice-packs` and `largo-voice-packs` pin six Lumen VGTTSIX1 packs, two Vesper VSPK1 banks,
-  one Zarya Sonya pack (meta.tsv/unitdb.dat/samples.pcm) and two Largo LGP1 packs (Lina/Dan, 44000 Hz) from each
-  upstream `voicepacks-v1` release; `build_engine_voice_assets.py`,
-  `build_zarya_voice_assets.py`, `build_largo_voice_assets.py` and
-  `pin_voicepack_release.py` reproduce and verify them. `source_url` must be the exact release
+  `zarya-voice-packs`, `largo-voice-packs` and `kadet-voice-packs` pin six
+  Lumen VGTTSIX1 packs, two Vesper VSPK1 banks, one Zarya Sonya pack
+  (meta.tsv/unitdb.dat/samples.pcm), two Largo LGP1 packs (Lina/Dan, 44000 Hz)
+  and one Kadet Egor pack (meta.tsv/pack.json/units.pcm) from each upstream
+  `voicepacks-v1` release; `build_engine_voice_assets.py`,
+  `build_zarya_voice_assets.py`, `build_largo_voice_assets.py`,
+  `build_kadet_voice_assets.py` and `pin_voicepack_release.py` reproduce and
+  verify them. `source_url` must be the exact release
   tag URL and artifact URLs must be exact `releases/download/<ref>/<archive>`
   paths. `plugins/build-revisions.json` pins each external engine's current
   plugin version to the same engine commit; `plugin_build_revisions.py
@@ -187,9 +193,10 @@ checkout in the main repository:
   `verify-lock`.
 - **Release layout normalization.** Upstream tarballs may include a CLI,
   shared libraries, docs and tools. `resolve_plugin_inputs.py engine` reads
-  only the header, staticlib (`libgranit_tts.a` at top level or `lib/`),
-  `dicts/*.tsv` and licenses; everything else is ignored after archive safety
-  validation. `engine_staticlib_audit.py` verifies header SHA-256, C ABI
+  only the header, staticlib (`lib<engine>_tts.a` at top level or `lib/`),
+  dictionaries (`dicts/*.tsv`, or `dicts/*.txt` for Kadet), top-level licenses
+  and, for Newfon, `licenses/*.txt`; everything else is ignored after archive
+  safety validation. `engine_staticlib_audit.py` verifies header SHA-256, C ABI
   major/minor, ELF64 little-endian relocatable members for the requested
   arch, no `.so`/stray ELF files, and GLIBC versions <= `min_glibc`. The build
   container links the staticlib into the plugin bundle with
@@ -334,7 +341,8 @@ commits, builds, signs or publishes catalog assets.
 - `tag_pattern` (optional, `watched: "tags"`): regular expression matched
   against the full tag name. The default matches plain version-like tags
   (`1.52.0`, `v1.2`) and ignores non-version prefixes such as
-  `android/1.48.15`; `espeak-ng-data` and `newfon-*` carry explicit patterns.
+  `android/1.48.15`; `espeak-ng-data` and `newfon-*`/`newfon-engine` carry
+  explicit patterns.
   All tag pages (bounded) are scanned and matching tags are ordered by numeric
   version, never by API page order. When the entry has `commit`, the locked
   tag ref is resolved (annotated tags dereferenced) and compared with the
@@ -390,9 +398,10 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (20 entries, 37
-   inputs, 57 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen`,
-   `vesper`, `zarya` and `largo` build-revision lock cross-checks, and checks that every frozen
+   `scripts/plugin_upstreams.py validate --require-pinned` (22 entries, 33
+   inputs, 62 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen`,
+   `vesper`, `zarya`, `kadet`, `largo` and `newfon` build-revision lock
+   cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
    the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundles
    with `.sha256` sidecars) is present and matches the frozen inventory
@@ -402,13 +411,15 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    for source/data engines, `resolve_plugin_inputs.py engine --engine <name>
    --arch ...` for the external staticlib releases) and builds RHVoice, classic
    eSpeak, espeak-ng, piper, piper-streaming, newfon, granit, lumen, vesper,
-   zarya and largo for `amd64` (on `ubuntu-24.04`) and `arm64` (on `ubuntu-24.04-arm`)
-   — 22 matrix rows — inside the digest-pinned Debian 11 (glibc 2.31) container
+   zarya, kadet and largo for `amd64` (on `ubuntu-24.04`) and `arm64` (on
+   `ubuntu-24.04-arm`) — 24 matrix rows — inside the digest-pinned Debian 11
+   (glibc 2.31) container
    (`contrib/build/builder-images.lock`, `--network none`, `--read-only`
    workdir mount). It builds the native libraries and cgo engine plugins,
    emits schema-2 bundles (classic espeak 1.0.2, RHVoice 1.0.2, piper 1.1.0,
-   espeak-ng 1.0.0, newfon 0.5.0 binary-only) and the schema-2 `granit`
-   1.0.0 pilot bundle (pinned `libgranit_tts.a`, static `-static-libgcc`),
+   espeak-ng 1.0.0, newfon 0.6.0 external staticlib, kadet 1.0.0 external
+   staticlib) and the schema-2 `granit` 1.0.0 pilot bundle (pinned
+   `libgranit_tts.a`, static `-static-libgcc`),
    runs `scripts/elf_audit.py` to produce
    `*.host-requirements.json` and ELF audit reports, and performs a
    reproducibility double build that must be byte-identical. It resolves the
@@ -420,18 +431,20 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
    (RHVoice language + 18 voice assets, classic eSpeak data,
-   `espeak-ng-data`, `newfon-rulex-data`, and the Granit, Lumen, Vesper and
-   Zarya voice-pack release archives), runs the deterministic data recipes
-   (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
+   `espeak-ng-data`, `newfon-rulex-data`, and the Granit, Lumen, Vesper,
+   Zarya, Kadet and Largo voice-pack release archives), runs the deterministic
+   data recipes (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
    `espeak-ng-data-build-v1`, `newfon-rulex-data-build-v1`,
    `granit-voice-pack-release-v1`, `lumen-voice-pack-release-v1`,
-   `vesper-voice-pack-release-v1`, `zarya-voice-pack-release-v1`), validates
+   `vesper-voice-pack-release-v1`, `zarya-voice-pack-release-v1`,
+   `kadet-voice-pack-release-v1`, `largo-voice-pack-release-v1`), validates
    every data manifest (`granit-voice-data-manifest.json`,
-   `lumen-voice-data-manifest.json`, `vesper-voice-data-manifest.json` and
-   `zarya-voice-data-manifest.json` included) and archive digest/size, and
+   `lumen-voice-data-manifest.json`, `vesper-voice-data-manifest.json`,
+   `zarya-voice-data-manifest.json` and `kadet-voice-data-manifest.json`
+   included) and archive digest/size, and
    assembles the unsigned schema-2 catalog with
    `scripts/build_plugin_catalog.py --engines
-   rhvoice,piper,newfon,espeak,espeak-ng,piper-streaming,granit,lumen,vesper,zarya,largo`
+   rhvoice,piper,newfon,espeak,espeak-ng,piper-streaming,granit,lumen,vesper,zarya,kadet,largo`
    and the per-engine data-manifest inputs (`--data-manifest <engine>=...`),
    passing per-arch `--bundle ENGINE:ARCH=...`, `--host-requirements` and
    `--espeak-bundle` inputs, `--require-pinned-revisions` (pins resolved from
@@ -456,7 +469,7 @@ branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
    synthesis checks (including absent-key seeds, default voice/language,
    newfon with and without `newfon-rulex-data`, espeak-ng with
    `espeak-ng-data`, granit with the three recommended catalog voice assets,
-   and a single reload). The matrix is per arch: on `amd64`
+   kadet with the recommended `kadet-voice-egor` pack, and a single reload). The matrix is per arch: on `amd64`
    Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Mint 21/22 and Arch; on `arm64`
    Debian 11/12/13 and Ubuntu 20.04/22.04/24.04 (Mint and Arch arm64 rows are
    omitted, Mint smoke remains amd64-only). A negative job on Debian 10
@@ -504,11 +517,12 @@ keeps the same five jobs, adds the `arm64` matrix rows, `espeak-ng`, the
 `newfon` data-asset split and `piper-streaming`; it was published by run
 51640619043 on 2026-12-24 (see "Manual publish procedure"). The
 2026-12-27 granit pilot adds the external engine lock/resolver/pin/audit flow
-and the external engine matrix, extended to lumen, vesper, zarya and largo with a
-22-row native matrix; see "External engine repositories (granit, lumen,
-vesper, zarya, largo)" above. The public catalog ships granit, lumen, vesper,
-zarya and largo as schema-2 entries with recommended voice data assets pinned
-from their `voicepacks-v1` releases.
+and the external engine matrix, extended to lumen, vesper, zarya, kadet and
+largo, plus the external newfon 0.6.0 engine, with a 24-row native matrix; see
+"External engine repositories (granit, lumen, vesper, zarya, kadet, largo,
+newfon)" above. The public catalog ships granit, lumen, vesper, zarya, kadet
+and largo as schema-2 entries with recommended voice data assets pinned from
+their `voicepacks-v1` releases.
 
 ### Adding or bumping a plugin version
 
@@ -666,7 +680,7 @@ As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
 deterministic archives, real fully pinned upstream lock entries (now 20
-entries, 37 inputs, 57 expected outputs, 0 `needs_pin`),
+entries, 33 inputs, 62 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the

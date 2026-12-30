@@ -1,4 +1,4 @@
-//go:build !linux || !newfon || !cgo
+//go:build !linux || !newfon_real || !cgo
 
 package main
 

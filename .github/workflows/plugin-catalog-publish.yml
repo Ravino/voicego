@@ -20,10 +20,10 @@
 # and the frozen schema-1 fingerprint. Configure environment secret
 # VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables VOICEGO_PLUGIN_TRUST_KEY_ID /
 # VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch. Human ordering for a release:
-# publish the voicego 2.8.1 core release first (the refreshed catalog gates
-# newfon 0.5.0 and espeak-ng 1.0.0 on min_voicego 2.8.1; 2.8.0 hosts keep the
-# previously published catalog), then dispatch this workflow, wait for green
-# sign-publish and verify the served v2 catalog.
+# publish the voicego 2.8.1+ core release first (the refreshed catalog gates
+# newfon 0.6.0, kadet 1.0.0 and espeak-ng 1.0.0 on min_voicego 2.8.1; 2.8.0
+# hosts keep the previously published catalog), then dispatch this workflow,
+# wait for green sign-publish and verify the served v2 catalog.
 name: plugin-catalog-publish
 
 on:
@@ -83,7 +83,7 @@ jobs:
       - name: Cross-check external engine build revision pin
         run: |
           set -euo pipefail
-          for engine in granit lumen vesper zarya largo; do
+          for engine in granit lumen vesper zarya kadet largo newfon; do
             python3 scripts/plugin_build_revisions.py check-lock \
               --engine "${engine}" --repo .
           done
@@ -343,6 +343,7 @@ jobs:
           - {engine: lumen, arch: amd64, runner: ubuntu-24.04}
           - {engine: vesper, arch: amd64, runner: ubuntu-24.04}
           - {engine: zarya, arch: amd64, runner: ubuntu-24.04}
+          - {engine: kadet, arch: amd64, runner: ubuntu-24.04}
           - {engine: largo, arch: amd64, runner: ubuntu-24.04}
           - {engine: rhvoice, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: espeak, arch: arm64, runner: ubuntu-24.04-arm}
@@ -354,6 +355,7 @@ jobs:
           - {engine: lumen, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: vesper, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: zarya, arch: arm64, runner: ubuntu-24.04-arm}
+          - {engine: kadet, arch: arm64, runner: ubuntu-24.04-arm}
           - {engine: largo, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v4
@@ -413,12 +415,7 @@ jobs:
                 test -s "build/native-inputs/piper-${ARCH}/${lib}"
               done
               ;;
-            newfon)
-              python3 -B contrib/build/smoke/prepare_native_inputs.py \
-                --engine newfon \
-                --out "build/native-inputs/newfon-${ARCH}"
-              ;;
-            granit|lumen|vesper|zarya|largo)
+            granit|lumen|vesper|zarya|kadet|newfon|largo)
               python3 -B scripts/resolve_plugin_inputs.py engine \
                 --lock plugins/upstreams.lock.json \
                 --engine "${ENGINE}" \
@@ -605,6 +602,14 @@ jobs:
             --cache-dir build/pins/cache \
             --out build/data-assets/zarya
 
+      - name: Build kadet voice data assets from the pinned release
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_kadet_voice_assets.py build-catalog \
+            --lock plugins/upstreams.lock.json \
+            --cache-dir build/pins/cache \
+            --out build/data-assets/kadet
+
       - name: Build largo voice data assets from the pinned release
         run: |
           set -euo pipefail
@@ -761,6 +766,20 @@ jobs:
                   "need_voice": False,
                   "expected_ids": {
                       "zarya-voice-sonya",
+                  },
+              },
+              "kadet": {
+                  "recipe": "kadet-voice-pack-release-v1",
+                  "manifest": "kadet-voice-data-manifest.json",
+                  "required": "kadet-voice-egor",
+                  "sidecars": True,
+                  "pattern": re.compile(r"^kadet-voice-egor$"),
+                  "output_re": re.compile(
+                      r"^kadet-voice-egor-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "kadet-voice-egor",
                   },
               },
               "largo": {
@@ -921,6 +940,8 @@ jobs:
                   fail("vesper manifest asset ids do not match the expected two Vesper voices")
               if engine == "zarya" and set(engine_assets) != spec["expected_ids"]:
                   fail("zarya manifest asset ids do not match the expected Sonya voice")
+              if engine == "kadet" and set(engine_assets) != spec["expected_ids"]:
+                  fail("kadet manifest asset ids do not match the expected Egor voice")
               if engine == "largo" and set(engine_assets) != spec["expected_ids"]:
                   fail("largo manifest asset ids do not match the expected Lina and Dan voices")
               actual_names = set()
@@ -1008,7 +1029,7 @@ jobs:
                               output_like = output_like or artifact_id.startswith(
                                   "granit-voice-"
                               )
-                          if engine in ("lumen", "vesper", "zarya", "largo") and isinstance(artifact_id, str):
+                          if engine in ("lumen", "vesper", "zarya", "kadet", "largo") and isinstance(artifact_id, str):
                               output_like = output_like or artifact_id.startswith(f"{engine}-voice-")
                           if output_like:
                               output_like_engines.append(engine)
@@ -1025,7 +1046,7 @@ jobs:
                           output_like_engines.append("piper-streaming")
                       elif artifact_id.startswith("granit-voice-"):
                           output_like_engines.append("granit")
-                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-")):
+                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-", "kadet-voice-")):
                           output_like_engines.append(artifact_id.split("-", 1)[0])
 
                   if target_engine is None:
@@ -1380,11 +1401,11 @@ jobs:
         run: |
           set -euo pipefail
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 22
+          test "${count}" -eq 24
           rm -rf build/native-artifacts
           mkdir -p build/native-artifacts
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -1449,10 +1470,10 @@ jobs:
               "${stage}/cli/${arch}"
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,largo \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,kadet,largo \
               --arch "${arch}" \
               --out "build/prepared-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               cp -a "build/prepared-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
               cp -a "build/prepared-native/${arch}/host-requirements/${engine}.host-requirements.json" \
@@ -1505,6 +1526,7 @@ jobs:
           lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
           vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
           zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
+          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
           largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
@@ -1515,9 +1537,10 @@ jobs:
           test -s "${lumen_manifest}"
           test -s "${vesper_manifest}"
           test -s "${zarya_manifest}"
+          test -s "${kadet_manifest}"
           test -s "${largo_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,largo
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
@@ -1527,6 +1550,7 @@ jobs:
             --data-manifest "lumen=${lumen_manifest}"
             --data-manifest "vesper=${vesper_manifest}"
             --data-manifest "zarya=${zarya_manifest}"
+            --data-manifest "kadet=${kadet_manifest}"
             --data-manifest "largo=${largo_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
@@ -1536,7 +1560,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1583,6 +1607,7 @@ jobs:
           lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
           vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
           zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
+          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
           largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
@@ -1593,9 +1618,10 @@ jobs:
           test -s "${lumen_manifest}"
           test -s "${vesper_manifest}"
           test -s "${zarya_manifest}"
+          test -s "${kadet_manifest}"
           test -s "${largo_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,largo
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
@@ -1605,6 +1631,7 @@ jobs:
             --data-manifest "lumen=${lumen_manifest}"
             --data-manifest "vesper=${vesper_manifest}"
             --data-manifest "zarya=${zarya_manifest}"
+            --data-manifest "kadet=${kadet_manifest}"
             --data-manifest "largo=${largo_manifest}"
             --require-pinned-revisions
             --url-base http://127.0.0.1:18080/
@@ -1615,7 +1642,7 @@ jobs:
             --key-id smoke-ephemeral
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -1697,6 +1724,10 @@ jobs:
               "zarya": (
                   "zarya-voice-data-manifest.json",
                   ("zarya-voice-sonya",),
+              ),
+              "kadet": (
+                  "kadet-voice-data-manifest.json",
+                  ("kadet-voice-egor",),
               ),
               "largo": (
                   "largo-voice-data-manifest.json",
@@ -1851,9 +1882,9 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 22
+          test "${count}" -eq 24
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -1959,6 +1990,14 @@ jobs:
             --lock plugins/upstreams.lock.json \
             --cache-dir build/pins/cache \
             --out build/data-assets/zarya
+
+      - name: Reproduce kadet voice data assets from the pinned release
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_kadet_voice_assets.py build-catalog \
+            --lock plugins/upstreams.lock.json \
+            --cache-dir build/pins/cache \
+            --out build/data-assets/kadet
 
       - name: Reproduce largo voice data assets from the pinned release
         run: |
@@ -2095,6 +2134,20 @@ jobs:
                   "need_voice": False,
                   "expected_ids": {
                       "zarya-voice-sonya",
+                  },
+              },
+              "kadet": {
+                  "recipe": "kadet-voice-pack-release-v1",
+                  "manifest": "kadet-voice-data-manifest.json",
+                  "required": "kadet-voice-egor",
+                  "sidecars": True,
+                  "pattern": re.compile(r"^kadet-voice-egor$"),
+                  "output_re": re.compile(
+                      r"^kadet-voice-egor-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+                  ),
+                  "need_voice": False,
+                  "expected_ids": {
+                      "kadet-voice-egor",
                   },
               },
               "largo": {
@@ -2280,6 +2333,11 @@ jobs:
                           f"{label} zarya manifest asset ids do not match "
                           "the expected Sonya voice"
                       )
+                  if engine == "kadet" and set(engine_assets) != spec["expected_ids"]:
+                      fail(
+                          f"{label} kadet manifest asset ids do not match "
+                          "the expected Egor voice"
+                      )
                   if engine == "largo" and set(engine_assets) != spec["expected_ids"]:
                       fail(
                           f"{label} largo manifest asset ids do not match "
@@ -2390,7 +2448,7 @@ jobs:
                               output_like = output_like or artifact_id.startswith(
                                   "granit-voice-"
                               )
-                          if engine in ("lumen", "vesper", "zarya", "largo") and isinstance(artifact_id, str):
+                          if engine in ("lumen", "vesper", "zarya", "kadet", "largo") and isinstance(artifact_id, str):
                               output_like = output_like or artifact_id.startswith(f"{engine}-voice-")
                           if output_like:
                               output_like_engines.append(engine)
@@ -2407,7 +2465,7 @@ jobs:
                           output_like_engines.append("piper-streaming")
                       elif artifact_id.startswith("granit-voice-"):
                           output_like_engines.append("granit")
-                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-")):
+                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-", "kadet-voice-")):
                           output_like_engines.append(artifact_id.split("-", 1)[0])
 
                   if target_engine is None:
@@ -2472,10 +2530,10 @@ jobs:
           for arch in amd64 arm64; do
             python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
               --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,largo \
+              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,kadet,largo \
               --arch "${arch}" \
               --out "build/reconstructed-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               diff -rq --no-dereference \
                 "build/reconstructed-native/${arch}/${engine}" \
                 "${stage}/bundles/${arch}/${engine}"
@@ -2507,6 +2565,7 @@ jobs:
           lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
           vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
           zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
+          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
           largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
@@ -2517,9 +2576,10 @@ jobs:
           test -s "${lumen_manifest}"
           test -s "${vesper_manifest}"
           test -s "${zarya_manifest}"
+          test -s "${kadet_manifest}"
           test -s "${largo_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,largo
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
@@ -2529,6 +2589,7 @@ jobs:
             --data-manifest "lumen=${lumen_manifest}"
             --data-manifest "vesper=${vesper_manifest}"
             --data-manifest "zarya=${zarya_manifest}"
+            --data-manifest "kadet=${kadet_manifest}"
             --data-manifest "largo=${largo_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
@@ -2538,7 +2599,7 @@ jobs:
             --allow-unsigned
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -2744,9 +2805,9 @@ jobs:
             build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
             build plugin-catalog-build
           count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 22
+          test "${count}" -eq 24
           for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               name="native-${engine}-${arch}"
               archive="build/artifact-downloads/native/${name}.tar"
               test -f "${archive}"
@@ -2816,6 +2877,7 @@ jobs:
           lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
           vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
           zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
+          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
           largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
@@ -2826,9 +2888,10 @@ jobs:
           test -s "${lumen_manifest}"
           test -s "${vesper_manifest}"
           test -s "${zarya_manifest}"
+          test -s "${kadet_manifest}"
           test -s "${largo_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,largo
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
@@ -2838,6 +2901,7 @@ jobs:
             --data-manifest "lumen=${lumen_manifest}"
             --data-manifest "vesper=${vesper_manifest}"
             --data-manifest "zarya=${zarya_manifest}"
+            --data-manifest "kadet=${kadet_manifest}"
             --data-manifest "largo=${largo_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
@@ -2848,7 +2912,7 @@ jobs:
             --force
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done
@@ -2897,7 +2961,7 @@ jobs:
           unsigned = Path("build/catalog-repro-unsigned")
           index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
           engine_asset_re = re.compile(
-              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|largo)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
 
           def fail(message: str) -> None:
@@ -2990,6 +3054,7 @@ jobs:
               ("lumen", "lumen-voice-data-manifest.json"),
               ("vesper", "vesper-voice-data-manifest.json"),
               ("zarya", "zarya-voice-data-manifest.json"),
+              ("kadet", "kadet-voice-data-manifest.json"),
               ("largo", "largo-voice-data-manifest.json"),
               ("piper-streaming", "piper-streaming-models-manifest.json"),
           ):
@@ -3016,7 +3081,7 @@ jobs:
             --index "${signed}/plugin-index-v2.json" \
             --trust-key build/trust-key.json \
             --json > build/catalog-search.json
-          for engine in rhvoice piper piper-streaming newfon espeak espeak-ng granit lumen vesper zarya largo; do
+          for engine in rhvoice piper piper-streaming newfon espeak espeak-ng granit lumen vesper zarya kadet largo; do
             "${cli}" plugin info "${engine}" \
               --index "${signed}/plugin-index-v2.json" \
               --trust-key build/trust-key.json >/dev/null
@@ -3137,7 +3202,7 @@ jobs:
           MUTABLE = {"plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"}
           V1_NAMES = {"plugin-index.json", "plugin-index.json.sig"}
           ENGINE_ASSET_RE = re.compile(
-              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|largo)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
           )
           TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
           EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
@@ -3217,6 +3282,7 @@ jobs:
               ("lumen", "lumen-voice-data-manifest.json", "lumen-voice-pack-release-v1"),
               ("vesper", "vesper-voice-data-manifest.json", "vesper-voice-pack-release-v1"),
               ("zarya", "zarya-voice-data-manifest.json", "zarya-voice-pack-release-v1"),
+              ("kadet", "kadet-voice-data-manifest.json", "kadet-voice-pack-release-v1"),
               ("largo", "largo-voice-data-manifest.json", "largo-voice-pack-release-v1"),
               ("piper-streaming", "piper-streaming-models-manifest.json", "split-streaming-bundle-v1"),
           ):
@@ -3271,6 +3337,9 @@ jobs:
                   elif engine == "zarya":
                       if asset_id != "zarya-voice-sonya":
                           fail(f"zarya data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "kadet":
+                      if asset_id != "kadet-voice-egor":
+                          fail(f"kadet data manifest has invalid asset id {asset_id!r}")
                   elif engine == "largo":
                       if asset_id not in {"largo-voice-lina", "largo-voice-dan"}:
                           fail(f"largo data manifest has invalid asset id {asset_id!r}")
@@ -3326,6 +3395,8 @@ jobs:
                   fail("vesper data manifest asset ids do not match the expected two Vesper voices")
               elif engine == "zarya" and engine_ids != {"zarya-voice-sonya"}:
                   fail("zarya data manifest asset ids do not match the expected Sonya voice")
+              elif engine == "kadet" and engine_ids != {"kadet-voice-egor"}:
+                  fail("kadet data manifest asset ids do not match the expected Egor voice")
               elif engine == "largo" and engine_ids != {"largo-voice-lina", "largo-voice-dan"}:
                   fail("largo data manifest asset ids do not match the expected Lina and Dan voices")
 
@@ -3579,6 +3650,7 @@ jobs:
           lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
           vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
           zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
+          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
           largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
           test -s "${rhvoice_manifest}"
           test -s "${espeak_manifest}"
@@ -3589,9 +3661,10 @@ jobs:
           test -s "${lumen_manifest}"
           test -s "${vesper_manifest}"
           test -s "${zarya_manifest}"
+          test -s "${kadet_manifest}"
           test -s "${largo_manifest}"
           catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,largo
+            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo
             --data-manifest "rhvoice=${rhvoice_manifest}"
             --data-manifest "espeak=${espeak_manifest}"
             --data-manifest "espeak-ng=${espeak_ng_manifest}"
@@ -3601,6 +3674,7 @@ jobs:
             --data-manifest "lumen=${lumen_manifest}"
             --data-manifest "vesper=${vesper_manifest}"
             --data-manifest "zarya=${zarya_manifest}"
+            --data-manifest "kadet=${kadet_manifest}"
             --data-manifest "largo=${largo_manifest}"
             --require-pinned-revisions
             --url-base "${CATALOG_URL_BASE}"
@@ -3613,7 +3687,7 @@ jobs:
             --publish
           )
           for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya largo; do
+            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo; do
               catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
               catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
             done

@@ -147,12 +147,6 @@ def configure_runpaths(
                 raise BundleError(f"symlink in lib/: {p}")
             if p.is_file() and p.read_bytes()[:4] == b"\x7fELF":
                 set_runpath(p, "$ORIGIN", patchelf=patchelf, readelf=readelf)
-    if engine == "newfon":
-        for p in sorted(bundle_dir.iterdir()):
-            if p.name == f"voicego-engine-{engine}" or not p.is_file() or p.is_symlink():
-                continue
-            if p.name.startswith("librulexdb-newfon.so") and p.read_bytes()[:4] == b"\x7fELF":
-                set_runpath(p, "$ORIGIN", patchelf=patchelf, readelf=readelf)
 
 
 def collect_staged_files(

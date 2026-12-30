@@ -578,7 +578,7 @@ class ResolveInputsTest(unittest.TestCase):
         source_entry["build_recipe_id"] = "newfon-source-build-v1"
         return _lock(data_entry, source_entry), FakeDownloads(urls)
 
-    def test_resolves_newfon_data_and_native_with_pinned_artifact(self) -> None:
+    def test_resolves_newfon_data_and_external_engine_contract(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
             root = Path(raw)
             lock, downloads = self._newfon_lock(root)
@@ -590,61 +590,76 @@ class ResolveInputsTest(unittest.TestCase):
             self.assertEqual(
                 [item["id"] for item in artifacts], ["newfon-rulex-data"]
             )
-            for kind, entry_id in (
-                ("data", "newfon-rulex-data"),
-                ("native", "newfon-source"),
-            ):
-                with self.subTest(kind=kind):
-                    out = root / kind
-                    meta = resolver.resolve_entry(
-                        lock=lock,
-                        kind=kind,
-                        engine="newfon",
-                        out_dir=out,
-                        cache_dir=root / "cache",
-                        download_fn=downloads,
-                        no_network=kind == "native",
-                    )
-                    self.assertEqual(meta["kind"], kind)
-                    self.assertEqual(meta["engine"], "newfon")
-                    self.assertEqual(meta["entry"], entry_id)
-                    self.assertEqual(meta["source_revision"], "1" * 40)
-                    self.assertEqual(
-                        meta["source_url"], "https://example.invalid/newfon-tag"
-                    )
-                    self.assertEqual(
-                        [item["id"] for item in meta["inputs"]],
-                        ["lmdb", "newfon", "newfon-core", "rulex"],
-                    )
-                    self.assertTrue((out / "newfon" / "src" / "Makefile").is_file())
-                    self.assertTrue(
-                        (
-                            out
-                            / "newfon"
-                            / "external"
-                            / "rulex"
-                            / "data"
-                            / "correction.rules"
-                        ).is_file()
-                    )
-                    self.assertTrue(
-                        (
-                            out
-                            / "newfon"
-                            / "external"
-                            / "lmdb"
-                            / "libraries"
-                            / "liblmdb"
-                            / "mdb.c"
-                        ).is_file()
-                    )
+            out = root / "data"
+            meta = resolver.resolve_entry(
+                lock=lock,
+                kind="data",
+                engine="newfon",
+                out_dir=out,
+                cache_dir=root / "cache",
+                download_fn=downloads,
+            )
+            self.assertEqual(meta["kind"], "data")
+            self.assertEqual(meta["engine"], "newfon")
+            self.assertEqual(meta["entry"], "newfon-rulex-data")
+            self.assertEqual(meta["source_revision"], "1" * 40)
+            self.assertEqual(
+                meta["source_url"], "https://example.invalid/newfon-tag"
+            )
+            self.assertEqual(
+                [item["id"] for item in meta["inputs"]],
+                ["lmdb", "newfon", "newfon-core", "rulex"],
+            )
+            self.assertTrue((out / "newfon" / "src" / "Makefile").is_file())
+            self.assertTrue(
+                (
+                    out
+                    / "newfon"
+                    / "external"
+                    / "rulex"
+                    / "data"
+                    / "correction.rules"
+                ).is_file()
+            )
+            self.assertTrue(
+                (
+                    out
+                    / "newfon"
+                    / "external"
+                    / "lmdb"
+                    / "libraries"
+                    / "liblmdb"
+                    / "mdb.c"
+                ).is_file()
+            )
             self.assertEqual(len(downloads.calls), 4)
-            parser = resolver.build_parser()
-            for kind in ("data", "native"):
-                args = parser.parse_args(
-                    [kind, "--engine", "newfon", "--out", str(root / "cli")]
+            # The native build no longer resolves an upstream source tree: newfon
+            # is consumed through the pinned staticlib engine release contract.
+            self.assertNotIn("newfon", resolver.NATIVE_ENGINES)
+            contract = resolver.ENGINE_CONTRACTS["newfon"]
+            self.assertEqual(contract["header"], "include/newfon_tts.h")
+            self.assertEqual(contract["staticlib_out"], "libnewfon_tts.a")
+            self.assertEqual(contract["licenses_prefix"], "licenses/")
+            with self.assertRaisesRegex(
+                resolver.ResolveError, "unsupported native engine 'newfon'"
+            ):
+                resolver.resolve_entry(
+                    lock=lock,
+                    kind="native",
+                    engine="newfon",
+                    out_dir=root / "native",
+                    cache_dir=root / "cache",
+                    download_fn=downloads,
                 )
-                self.assertEqual(args.engine, "newfon")
+            parser = resolver.build_parser()
+            args = parser.parse_args(
+                ["data", "--engine", "newfon", "--out", str(root / "cli")]
+            )
+            self.assertEqual(args.engine, "newfon")
+            with self.assertRaises(SystemExit):
+                parser.parse_args(
+                    ["native", "--engine", "newfon", "--out", str(root / "cli")]
+                )
 
     def test_newfon_rejects_incomplete_source_tree(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
@@ -668,20 +683,19 @@ class ResolveInputsTest(unittest.TestCase):
                     lock, downloads = self._newfon_lock(
                         case_root, omitted=omitted
                     )
-                    for kind in ("data", "native"):
-                        kind_out = case_root / f"{kind}-out"
-                        with self.assertRaisesRegex(
-                            resolver.ResolveError, pattern
-                        ):
-                            resolver.resolve_entry(
-                                lock=lock,
-                                kind=kind,
-                                engine="newfon",
-                                out_dir=kind_out,
-                                cache_dir=case_root / "cache",
-                                download_fn=downloads,
-                            )
-                        self.assertFalse(kind_out.exists())
+                    kind_out = case_root / "data-out"
+                    with self.assertRaisesRegex(
+                        resolver.ResolveError, pattern
+                    ):
+                        resolver.resolve_entry(
+                            lock=lock,
+                            kind="data",
+                            engine="newfon",
+                            out_dir=kind_out,
+                            cache_dir=case_root / "cache",
+                            download_fn=downloads,
+                        )
+                    self.assertFalse(kind_out.exists())
 
     def test_rejects_unpinned_expected_artifacts(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:

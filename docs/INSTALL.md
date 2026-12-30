@@ -419,17 +419,19 @@ speech-dispatcher on the same socket path. Prevent that (see §7):
 Release packages ship and enable only the core engine `espeak-ng` in
 `configs/release/voicego.toml` (`/etc/voicego/voicego.toml`, or
 `~/.config/voicego/voicego.toml` for a per-user install). Classic espeak,
-RHVoice, piper and newfon are **optional out-of-core plugins**: their binaries,
-configs and libraries are not in release artifacts. The catalog also offers an
+RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet
+and largo are **optional out-of-core plugins**: their binaries, configs and
+libraries are not in release artifacts. The catalog also offers an
 `espeak-ng` plugin bundle with the recommended `espeak-ng-data` asset for
 hosts that prefer a self-contained per-user engine over the system
 `libespeak-ng1` package (the core release already ships the same engine).
 Install them for the current
 user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; the published
-catalog includes the 2.8-line refresh with Linux `amd64`/`arm64` artifacts,
-`espeak-ng`, `piper-streaming` and schema-2 Newfon 0.5.0 with `min_voicego:
-2.8.1` gating, and the schema-2 catalog needs voicego 2.8+; see
+catalog includes Linux `amd64`/`arm64` artifacts for `espeak-ng`,
+`piper-streaming`, Newfon 0.6.0 (external staticlib), Kadet 1.0.0 (external
+staticlib) and the other external engines with `min_voicego: 2.8.1` gating;
+the schema-2 catalog needs voicego 2.8+; see
 [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md)) or from a local signed bundle. Catalog installs bundle
 the engine's private libraries under `$ORIGIN/lib` and offer recommended data
 assets (classic `espeak-data`, eSpeak NG `espeak-ng-data`, RHVoice Russian
@@ -464,7 +466,8 @@ required):
 | `espeak-ng` (catalog plugin) | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/espeak-ng.toml` (seeded) | Bundled `libespeak-ng.so.1` + voice data: recommended `espeak-ng-data` catalog asset, system `espeak-ng-data` package (Debian/Ubuntu) or `espeak-ng` (Arch/Fedora), or user `voice_data_path` | Same engine as the core release, installable per user from the catalog (`min_voicego: 2.8.1` in the 2.8-line refresh) |
 | `rhvoice` | eager (managed drop-in or installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/rhvoice.toml` (seeded by `voicego plugin install` or generated) | Bundled RHVoice libraries (catalog or schema-2 legacy bundle) + voice data: catalog language/voice assets, `rhvoice-*` voice packages, or user `--data-path` (default `/usr/share/RHVoice`) | Recommended install adds Russian language + Irina voice; see [RHVoice (optional)](#rhvoice-optional) |
 | `piper` | eager (managed drop-in; plugin config supports lazy) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (seeded or generated) | plugin-bundled sherpa-onnx/ONNX Runtime libs; VITS models from catalog assets or user-supplied | Models are not shipped; recommended asset install adds `ru_RU-irina-medium`, or supply your own under `models_path`; see [Piper (optional)](#piper-optional) |
-| `newfon` | eager (managed drop-in or installer stanza) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` (seeded or generated) | Bundled `librulexdb-newfon.so.2` (under `$ORIGIN/lib`); speech works without Rulex; optional `newfon-rulex-data` catalog asset or user `data_path` enables Rulex (`use_rulex = true`) | Catalog `newfon` 0.5.0 is a schema-2 binary-only bundle (`min_voicego: 2.8.1` in the 2.8-line refresh); see [Newfon (optional)](#newfon-optional) |
+| `newfon` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` (seeded) | Pinned external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked into the plugin (no host TTS library); speech works without Rulex; optional `newfon-rulex-data` catalog asset or user `data_path` enables Rulex (`use_rulex = true`) | Catalog `newfon` 0.6.0 is a schema-2 bundle (`min_voicego: 2.8.1`); see [Newfon (optional)](#newfon-optional) |
+| `kadet` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/kadet.toml` (seeded) | Pinned external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (no host TTS library); recommended `kadet-voice-egor` catalog voice pack under `data_path` | Early streaming enabled by default (22050 Hz, Russian/Ukrainian); see [`cmd/voicego-engine-kadet/README.md`](../cmd/voicego-engine-kadet/README.md) |
 
 Install the core engine dependency explicitly if you skipped Recommends:
 
@@ -941,9 +944,10 @@ repository, `make piper-bundle` builds the bundle and
 `make piper-install-test` runs the installer contract test against a scratch
 home (both optional, outside `make gate`). The installer contract targets are
 `make espeak-install-test`, `make rhvoice-install-test`,
-`make piper-install-test` and `make newfon-install-test`; together with
+`make piper-install-test`; together with
 `make plugin-coexistence-test` they work only in scratch HOME/XDG trees and are
-outside `make gate`.
+outside `make gate`. Newfon and the other external engines have no local
+source installer.
 
 Piper latency is higher than espeak-ng (~68 ms steady at 4 threads, ~1 s cold
 load per voice); it is a quality option, not the latency default.
@@ -969,65 +973,42 @@ provide `/usr/bin/voicego-plugin`, the plugin docs under
 
 ### Newfon (optional)
 
-`newfon` is an optional out-of-tree Russian (`ru`) engine. Core release
-tarballs, `.deb` and Arch packages do not include Newfon binaries, the Rulex
-library, `rulex.db` or its locale. The 2.8 catalog pipeline includes a signed
-newfon bundle (`voicego plugin install newfon`; release build with embedded
-trust key) published in the schema-2 catalog (v2.8.0, 2026-12-24, Linux
-`amd64` only; the 2.8-line refresh adds `arm64`); the frozen schema-1
-catalog stays for 2.7.x clients and the current CLI reads only
-`plugin-index-v2.json`. The v2.8.0 catalog ships `newfon` 0.4.0 as a schema-1
-`manifest.json` bundle with the Rulex database and locale bundled. The
-2.8-line refresh moves to `newfon` 0.5.0, a schema-2 binary-only bundle
-(`lib/librulexdb-newfon.so.2` with RUNPATH `$ORIGIN/lib:$ORIGIN`, no bundled
-data) gated on `min_voicego: 2.8.1`:
-hosts on core 2.8.0 must upgrade to 2.8.1 before installing or updating
-newfon from a refreshed catalog (0.4.0 is no longer emitted in the refreshed
-index). `newfon` 0.5.0 speaks without a Rulex database; the optional
-`newfon-rulex-data` 0.5.0 catalog asset (not installed by default, select with
-`voicego plugin asset install newfon newfon-rulex-data`) installs the database
-and locale at `$XDG_DATA_HOME/voicego/engines/newfon/data/rulex/`
-(`rulex.db`, `locale/ru_RU.KOI8-R/LC_CTYPE`) and seeds `data_path` with that
-engine data root when the key is absent, blank or a placeholder. Then set
-`use_rulex = true` in `engines/newfon.toml`; the refreshed example template
+`newfon` is an optional out-of-tree Russian (`ru`) engine and now follows the
+external engine release protocol. Plugin 0.6.0 links the pinned
+`Ravino/voicego-engine-newfon` v0.1.0 staticlib `libnewfon_tts.a` (C ABI v1);
+the bundle carries upstream license notices under `licenses/`, links no system
+TTS library and bundles no shared library or data. Core release tarballs, `.deb`
+and Arch packages do not include Newfon binaries, `rulex.db` or its locale.
+The signed schema-2 catalog publishes Linux `amd64` and `arm64` artifacts
+(`voicego plugin install newfon` with the embedded trust key); update an
+existing 0.5.x install with `voicego plugin update newfon --yes`. The four
+voices and configuration schema are unchanged.
+
+The optional `newfon-rulex-data` 0.5.0 catalog asset (not installed by default;
+select with `voicego plugin asset install newfon newfon-rulex-data` or
+`voicego plugin install newfon --asset newfon-rulex-data --yes`) installs
+`rulex.db` and the `ru_RU.KOI8-R` locale at
+`$XDG_DATA_HOME/voicego/engines/newfon/data/rulex/` and seeds `data_path` with
+that engine data root when the key is absent, blank or a placeholder. Set
+`use_rulex = true` in `engines/newfon.toml` to use it; the example template
 leaves `data_path` and `rulex_dictionary` omitted and defaults
-`use_rulex = false`, so a plain binary-only install stays speech-enabled
+`use_rulex = false`, so a plain engine-only install stays speech-enabled
 without Rulex.
-Alternatively, build a native bundle from the source tree (or source snapshot)
-and install it for the current user. The local installer remains the manual
-legacy path (internal schema-1 `manifest.json`; `--with-data` embeds
-`rulex.db` and the locale):
 
-```bash
-# build from pinned upstream sources and install (no root, XDG paths only)
-bash cmd/voicego-engine-newfon/install-linux.sh
-# or preview the planned actions without writing anything
-bash cmd/voicego-engine-newfon/install-linux.sh --dry-run
-```
-
-The installer writes the plugin and `librulexdb-newfon.so.2` into
-`${XDG_DATA_HOME:-~/.local/share}/voicego/plugins`, puts `rulex.db`,
-licenses and the bundled locale under `.../voicego/newfon` (with
-`--with-data`), generates
-`${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml`, and appends one
-`enabled = true` `newfon` stanza to your user `voicego.toml` (existing
-configs are left untouched; changes are backed up under
-`$XDG_STATE_HOME/voicego/backups/` and rolled back on failure). It never
-starts, stops or reloads services or plays audio; restart your voicego user
-service yourself. There is no uninstall command — roll back manually from
-the printed backup manifest.
-
-The Newfon core is fixed at 10 kHz; `sample_rate` in the engine config emits
-PCM at 8000–96000 Hz (default 10000). A sink at another rate may resample
-again. The default `go build` of the plugin is a synthetic stub ("not for
-production speech"); only the `newfon`/cgo Linux build produces real speech.
-Rulex lookup is disabled by default (`use_rulex = false`); enabling it
-requires `data_path` or `rulex_dictionary`, and the engine degrades with a
-warning at runtime if the database or the `ru_RU.KOI8-R` locale is
-unavailable. Build flags, bundle layout, installer
-options, Rulex fallback and troubleshooting are documented in
+The Newfon core is fixed at 10 kHz; `sample_rate` emits PCM at 8000–96000 Hz
+(default 10000) through the C ABI. A sink at another rate may resample again.
+The default `go build` of the plugin is a synthetic stub ("not for production
+speech"); native builds use `-tags newfon_real` and are produced with
+`make newfon-engine-input` plus `make newfon-bundle`/`newfon-bundle-arm64`
+(or `build_native.sh`/`build_bundle.py`), which take a normalized input staged
+by `scripts/resolve_plugin_inputs.py engine --engine newfon`. There is no
+local source installer. Rulex lookup is disabled by default
+(`use_rulex = false`); enabling it requires `data_path` or
+`rulex_dictionary`, and the engine degrades with a warning at runtime if the
+database or the `ru_RU.KOI8-R` locale is unavailable. Build flags, bundle
+layout and troubleshooting are documented in
 [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md);
-the design record is ADR-0015
+the original design record is ADR-0015
 ([`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md)).
 
 ---

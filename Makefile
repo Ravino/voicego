@@ -85,18 +85,15 @@ VERIFY_BUILD ?= $(CURDIR)/build/verify-ldd
 # TMPDIR supplied by with_test_tmp.sh (under the project temp root).
 PLUGIN_CONTRACT_OUT ?=
 
-# Optional native Newfon/Rulex targets (NOT part of `make build`, `make test`
-# or `make gate`; require Linux, network, gcc/binutils/python3/git/locales and
-# Go). cmd/voicego-engine-newfon/build.py owns the pinned upstream revisions
-# and bundle layout; these variables only select local paths/flags. NEWFON_OUT
-# and NEWFON_TEST_OUT must be absent or empty when build.py starts.
-NEWFON_OUT         ?= $(CURDIR)/build/newfon-bundle
-NEWFON_TEST_OUT    ?= $(CURDIR)/build/newfon-test-bundle
-NEWFON_SRC         ?=
-NEWFON_WORK_DIR    ?=
-NEWFON_FLAGS       ?=
-NEWFON_TEST_FLAGS  ?= --race
-NEWFON_CI_LOG_DIR  ?= $(CURDIR)/build/newfon-ci-logs
+# Optional native Newfon (external engine release) plugin targets (NOT part of
+# `make build`, `make test` or `make gate`; require Linux, cgo, the project Go
+# toolchain and a normalized staticlib input directory produced by
+# scripts/resolve_plugin_inputs.py engine --engine newfon). The RuLex data
+# asset remains the separate newfon-rulex-data catalog data asset.
+NEWFON_ENGINE_DIR      ?= $(CURDIR)/build/native-inputs/newfon-amd64
+NEWFON_OUT             ?= $(CURDIR)/build/newfon-plugin
+NEWFON_TEST_RULEX_DB   ?=
+NEWFON_STATICLIB        = $(if $(wildcard $(NEWFON_ENGINE_DIR)/libnewfon_tts.a),$(NEWFON_ENGINE_DIR)/libnewfon_tts.a,$(NEWFON_ENGINE_DIR)/lib/libnewfon_tts.a)
 
 # Optional native granit (external engine release) plugin targets (NOT part of
 # `make build`, `make test` or `make gate`; require Linux, cgo, the project Go
@@ -132,6 +129,11 @@ LARGO_OUT              ?= $(CURDIR)/build/largo-plugin
 LARGO_TEST_VOICES_DIR  ?=
 LARGO_TEST_DICT_DIR    ?=
 LARGO_STATICLIB         = $(if $(wildcard $(LARGO_ENGINE_DIR)/liblargo_tts.a),$(LARGO_ENGINE_DIR)/liblargo_tts.a,$(LARGO_ENGINE_DIR)/lib/liblargo_tts.a)
+KADET_ENGINE_DIR       ?= $(CURDIR)/build/native-inputs/kadet-amd64
+KADET_OUT              ?= $(CURDIR)/build/kadet-plugin
+KADET_TEST_VOICES_DIR  ?=
+KADET_TEST_DICT_DIR    ?=
+KADET_STATICLIB         = $(if $(wildcard $(KADET_ENGINE_DIR)/libkadet_tts.a),$(KADET_ENGINE_DIR)/libkadet_tts.a,$(KADET_ENGINE_DIR)/lib/libkadet_tts.a)
 
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
@@ -296,11 +298,12 @@ endif
         voicegod-real install-voicegod voicego-cli install-voicego-cli \
         install-core-metadata install \
         verify-ldd clean-test-tmp clean \
-        newfon-bundle newfon-test newfon-install-test newfon-ci \
+        newfon-engine-input newfon-bundle newfon-bundle-arm64 newfon-test newfon-smoke \
         granit-engine-input granit-bundle granit-bundle-arm64 granit-test granit-smoke \
         lumen-engine-input lumen-bundle lumen-bundle-arm64 lumen-test lumen-smoke \
         vesper-engine-input vesper-bundle vesper-bundle-arm64 vesper-test vesper-smoke \
         zarya-engine-input zarya-bundle zarya-bundle-arm64 zarya-test zarya-smoke \
+        kadet-engine-input kadet-bundle kadet-bundle-arm64 kadet-test kadet-smoke \
         largo-engine-input largo-bundle largo-bundle-arm64 largo-test largo-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
@@ -601,69 +604,32 @@ plugin-contract:
 	@GO="$(GO)" PLUGIN_CONTRACT_OUT="$(PLUGIN_CONTRACT_OUT)" \
 	    $(HERMETIC_RUN) "$(CURDIR)/scripts/plugin_contract_check.sh"
 
-## newfon-bundle: optional native Linux Newfon/Rulex bundle (NOT in gate).
-## Default NATIVE_BUNDLE_MODE=container builds in the digest-pinned Debian 11
-## image via scripts/build_native_bundles_container.sh and audits the result;
-## NEWFON_INPUTS must point at a Newfon/Rulex checkout (defaults to NEWFON_SRC).
-## Set NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-newfon/build.py
-## directly on the host (development; clones the pinned upstream sources
-## unless NEWFON_SRC points at an existing checkout, applies tracked patches,
-## builds the locale, Rulex library and Go plugin, runs native tests and writes
-## the bundle to NEWFON_OUT, which must be absent/empty; extra build.py flags go
-## in NEWFON_FLAGS, NEWFON_WORK_DIR reuses a persistent work dir).
+## newfon-engine-input / newfon-bundle / newfon-bundle-arm64 / newfon-test /
+## newfon-smoke: optional native Newfon plugin targets (NOT in gate). The
+## engine is a pinned external release staticlib; RuLex data remains the
+## separate newfon-rulex-data catalog data asset.
+newfon-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine newfon --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/newfon-$(GRANIT_INPUT_ARCH)"
+
 newfon-bundle:
-	$(call require_native_mode)
-	$(call require_container_input,$(NEWFON_INPUTS),NEWFON_INPUTS)
-	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
-		bash "$(NATIVE_BUNDLE_RUNNER)" \
-			--engine newfon \
-			--arch "$(NATIVE_BUNDLE_ARCH)" \
-			--distro "$(NATIVE_BUNDLE_DISTRO)" \
-			--inputs "$(NEWFON_INPUTS)" \
-			--out "$(NEWFON_OUT)" \
-			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
-			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
-			--jobs "$(NATIVE_BUNDLE_JOBS)" \
-			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
-			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
-	else \
-		python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
-			--out "$(NEWFON_OUT)" \
-			$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
-			$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
-			$(NEWFON_FLAGS); \
-	fi
+	@NEWFON_ENGINE_DIR="$(NEWFON_ENGINE_DIR)" NEWFON_OUT="$(NEWFON_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-newfon/build_native.sh"
 
-## newfon-test: optional native Newfon build + native/race tests via build.py
-## into NEWFON_TEST_OUT (must be absent/empty). Same prerequisites as
-## newfon-bundle; never part of `make test` or `make gate`.
+newfon-bundle-arm64:
+	@NEWFON_ENGINE_DIR="$(NEWFON_ENGINE_DIR)" NEWFON_OUT="$(NEWFON_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-newfon/build_native.sh" --arch arm64
+
 newfon-test:
-	python3 "$(CURDIR)/cmd/voicego-engine-newfon/build.py" \
-		--out "$(NEWFON_TEST_OUT)" \
-		$(if $(NEWFON_SRC),--newfon "$(NEWFON_SRC)") \
-		$(if $(NEWFON_WORK_DIR),--work-dir "$(NEWFON_WORK_DIR)") \
-		$(NEWFON_TEST_FLAGS)
+	@CGO_CFLAGS="-I$(NEWFON_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(NEWFON_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		NEWFON_TEST_RULEX_DB="$(NEWFON_TEST_RULEX_DB)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags newfon_real -v ./cmd/voicego-engine-newfon
 
-## newfon-install-test: installer contract tests (scratch HOME/XDG only; no
-## live paths, daemons, systemd units or audio devices).
-newfon-install-test:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-newfon/install_contract_test.sh" ]; then \
-		echo "FATAL: cmd/voicego-engine-newfon/install_contract_test.sh is missing" >&2; \
-		exit 2; \
-	fi
-	bash "$(CURDIR)/cmd/voicego-engine-newfon/install_contract_test.sh"
-
-## newfon-ci: optional native Newfon CI lane locally (scripts/newfon_ci.sh):
-## build.py unit tests, native bundle build with race tests, Rulex ASan
-## harness, plugin checks (bundled locale + graceful negative), installer
-## contract test, ldd/go-list linkage invariants and shellcheck. Requires
-## network + native prerequisites; never part of gate.
-newfon-ci:
-	@NEWFON_CI_LOG_DIR="$(NEWFON_CI_LOG_DIR)" \
-		NEWFON_OUT="$(NEWFON_OUT)" \
-		NEWFON_SRC="$(NEWFON_SRC)" \
-		NEWFON_WORK_DIR="$(NEWFON_WORK_DIR)" \
-		bash "$(CURDIR)/scripts/newfon_ci.sh"
+newfon-smoke:
+	@NEWFON_ENGINE_DIR="$(NEWFON_ENGINE_DIR)" NEWFON_OUT="$(NEWFON_OUT)" \
+		bash "$(CURDIR)/scripts/newfon_smoke.sh"
 
 ## granit-engine-input: resolve the pinned granit engine release into the
 ## normalized staticlib input directory (downloads/caches the release archive;
@@ -794,6 +760,34 @@ zarya-smoke:
 	@ZARYA_ENGINE_DIR="$(ZARYA_ENGINE_DIR)" ZARYA_OUT="$(ZARYA_OUT)" \
 		ZARYA_TEST_VOICES_DIR="$(ZARYA_TEST_VOICES_DIR)" \
 		bash "$(CURDIR)/scripts/zarya_smoke.sh"
+
+## kadet-engine-input / kadet-bundle / kadet-bundle-arm64 / kadet-test /
+## kadet-smoke: optional native Kadet plugin targets (NOT in gate). Voice
+## packs are catalog data assets and are never bundled.
+kadet-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine kadet --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/kadet-$(GRANIT_INPUT_ARCH)"
+
+kadet-bundle:
+	@KADET_ENGINE_DIR="$(KADET_ENGINE_DIR)" KADET_OUT="$(KADET_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-kadet/build_native.sh"
+
+kadet-bundle-arm64:
+	@KADET_ENGINE_DIR="$(KADET_ENGINE_DIR)" KADET_OUT="$(KADET_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-kadet/build_native.sh" --arch arm64
+
+kadet-test:
+	@CGO_CFLAGS="-I$(KADET_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(KADET_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		KADET_TEST_VOICES_DIR="$(KADET_TEST_VOICES_DIR)" \
+		KADET_TEST_DICT_DIR="$(KADET_TEST_DICT_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags kadet_real -v ./cmd/voicego-engine-kadet
+
+kadet-smoke:
+	@KADET_ENGINE_DIR="$(KADET_ENGINE_DIR)" KADET_OUT="$(KADET_OUT)" \
+		KADET_TEST_VOICES_DIR="$(KADET_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/kadet_smoke.sh"
 
 ## largo-engine-input / largo-bundle / largo-bundle-arm64 / largo-test /
 ## largo-smoke: optional native Largo plugin targets (NOT in gate). Voice
@@ -1225,12 +1219,13 @@ install-core-metadata:
 ## stub backends — the stub-bug that produced 220 Hz sine instead of speech
 ## (v2.0.4 RC build mistake, 2026-06-03) cannot happen via this target because
 ## install-engine-espeak-ng depends on its -real sub-target. Optional
-## out-of-core plugins (classic espeak, RHVoice, piper, Newfon) are installed
-## per-user from their own bundle (classic espeak: espeak-plugin-bundle then
-## `voicego plugin install --file`; legacy espeak-bundle + install-linux.sh
-## still works; rhvoice-bundle + cmd/voicego-engine-rhvoice/install-linux.sh;
-## piper-bundle + cmd/voicego-engine-piper/install-linux.sh; newfon-*), not by
-## this target.
+## out-of-core plugins (classic espeak, RHVoice, piper, Newfon, Kadet) are
+## installed per-user from their own bundle (classic espeak:
+## espeak-plugin-bundle then `voicego plugin install --file`; legacy
+## espeak-bundle + install-linux.sh still works; rhvoice-bundle +
+## cmd/voicego-engine-rhvoice/install-linux.sh; piper-bundle +
+## cmd/voicego-engine-piper/install-linux.sh; newfon-bundle/kadet-bundle and
+## the other external-engine bundles), not by this target.
 install: install-voicegod install-voicego-cli install-core-metadata install-engine-espeak-ng
 	@echo ""
 	@echo "voicego installed:"

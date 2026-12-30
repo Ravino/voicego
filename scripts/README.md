@@ -418,10 +418,7 @@ the 107-byte limit. Jobs: `build-vet-fmt` (`go mod download` before
 `make race`, `GOMAXPROCS=6`), `plugin-contract` (`go mod download`, then
 `make plugin-contract`: boundary scan, enginetest/CLI/lint tests, offline
 external nested module build/test, `voicego-plugin check` smoke),
-`newfon-native` (Newfon/Rulex optional-plugin native lane via
-`scripts/newfon_ci.sh`: pinned upstream build, native tests, Rulex ASan
-harness, plugin checks, installer contract and ldd/readelf linkage
-invariants; network required), `ctest` (apt installs the core native
+`ctest` (apt installs the core native
 prerequisites `pkg-config libespeak-ng-dev libasound2-dev libjack-jackd2-dev
 libsamplerate0-dev libpipewire-0.3-dev`; `CTEST_STRICT=1 make ctest`; `make
 verify-ldd`), `real-headless-tests` (apt installs only the
@@ -1250,7 +1247,7 @@ supplied.
   `voicego-plugin check` when qemu-user is available.
 
 
-## External engine releases (granit, lumen, vesper, zarya, largo)
+## External engine releases (granit, lumen, vesper, zarya, kadet, largo, newfon)
 
 - **`pin_engine_release.py`** — maintainer-only pinning tool for a
   `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
@@ -1268,30 +1265,36 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|largo --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|kadet|largo|newfon --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
-  SHA-256/size, safely extracts only the header, staticlib, `dicts/*.tsv` and
-  licenses (ignoring upstream CLI and shared libraries), audits the result
+  SHA-256/size, safely extracts only the header, staticlib, dictionaries,
+  top-level licenses and (for Newfon) `licenses/*.txt` (ignoring upstream CLI
+  and shared libraries), audits the result
   with `engine_staticlib_audit.py` and writes the normalized input directory
   plus optional metadata JSON.
-- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_largo_voice_assets.py pack-release|build-catalog`** —
+- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
-  VGTTSIX1, Vesper VSPK1, Zarya pack and Largo LGP1 voice packs, builds deterministic release assets
+  VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`)
+  and Largo LGP1 voice packs, builds deterministic release assets
   (`pack-release`) or catalog data assets plus `<engine>-voice-data-manifest.json`
   (`build-catalog`) from lock-pinned upstream archives (or `--release-dir`),
   and refuses forbidden vendor terms, redistribution restrictions, tampered
   checksums and mismatched pack ids. Used by the catalog publish `data-assets`
   and `verify-reproduce` stages.
-- **`pin_voicepack_release.py --engine lumen|vesper|zarya|largo --release-dir DIR --write-lock`** —
+- **`pin_voicepack_release.py --engine lumen|vesper|zarya|kadet|largo --release-dir DIR --write-lock`** —
   verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`,
-  `vesper-voice-packs`, `zarya-voice-packs` or `largo-voice-packs` lock entry
+  `vesper-voice-packs`, `zarya-voice-packs`, `kadet-voice-packs` or
+  `largo-voice-packs` lock entry
   with every archive URL, SHA-256 and size.
-- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|largo`** — links the
+- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|kadet|largo|newfon`** — links the
   normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
   Debian 11 builder container, stages the bundled dictionaries and licenses,
   emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke
   log and deterministic archive. Local equivalents:
   `cmd/voicego-engine-<engine>/build_native.sh` and `make <engine>-*`.
+- **`scripts/voice_engine_smoke.sh`, `scripts/kadet_smoke.sh`, `scripts/newfon_smoke.sh`** —
+  isolated extracted-bundle smoke checks (null sink) for the external engines
+  including real voice/data pack validation.
 - **`contrib/build/smoke/granit-synthetic-pack/`** — tiny synthetic VGV1 test
   fixture (one sine unit, not speech, not derived from recordings, never a
   catalog asset) used only by local `granit_smoke.sh` runs; the catalog smoke

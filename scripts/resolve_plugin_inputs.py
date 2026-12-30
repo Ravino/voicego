@@ -71,7 +71,6 @@ NATIVE_ENGINES = {
     "rhvoice": "rhvoice-source",
     "espeak": "espeak-native-source",
     "espeak-ng": "espeak-ng-data",
-    "newfon": "newfon-source",
     "piper-streaming": "piper-streaming-source",
 }
 
@@ -119,6 +118,24 @@ ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
         "dicts_prefix": "dicts/",
         "dicts_suffix": (".tsv",),
         "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
+    "kadet": {
+        "header": "include/kadet_tts.h",
+        "staticlib_candidates": ("libkadet_tts.a", "lib/libkadet_tts.a"),
+        "staticlib_out": "libkadet_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": (".txt",),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+    },
+    "newfon": {
+        "header": "include/newfon_tts.h",
+        "staticlib_candidates": ("libnewfon_tts.a", "lib/libnewfon_tts.a"),
+        "staticlib_out": "libnewfon_tts.a",
+        "dicts_prefix": "dicts/",
+        "dicts_suffix": (".tsv",),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+        "licenses_prefix": "licenses/",
+        "licenses_suffix": (".txt",),
     },
 }
 ENGINE_MAX_FILES = 64
@@ -854,9 +871,6 @@ def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
     if engine == "espeak-ng":
         _validate_espeak_ng_source(out)
         return
-    if engine == "newfon":
-        _validate_newfon_source(out)
-        return
     if engine == "piper-streaming":
         _validate_piper_streaming_inputs(out)
         return
@@ -1027,8 +1041,11 @@ def _extract_engine_artifact(
     dicts_suffixes = tuple(contract["dicts_suffix"])
     dict_suffix = None
     licenses = set(contract["licenses"])
+    licenses_prefix = contract.get("licenses_prefix", "")
+    licenses_suffixes = tuple(contract.get("licenses_suffix", ()))
     wanted: dict[str, str] = {}
     dicts: dict[str, str] = {}
+    extra_licenses: dict[str, str] = {}
     seen_any: set[str] = set()
     members_seen = 0
     total_bytes = 0
@@ -1077,11 +1094,22 @@ def _extract_engine_artifact(
                     dicts[name] = name
                 elif name in licenses:
                     wanted[name] = name
+                elif (
+                    licenses_prefix
+                    and name.startswith(licenses_prefix)
+                    and "/" not in name[len(licenses_prefix) :]
+                    and any(
+                        name.endswith(sfx)
+                        and name[len(licenses_prefix) : len(name) - len(sfx)]
+                        for sfx in licenses_suffixes
+                    )
+                ):
+                    extra_licenses[name] = name
             extracted = 0
             total_bytes = 0
             staged: set[str] = set()
             extracted_names: list[str] = []
-            for src, dst in sorted(wanted.items()):
+            for src, dst in sorted({**wanted, **extra_licenses}.items()):
                 raw = tf.getmember(src)
                 if raw.size < 0 or raw.size > ENGINE_MAX_MEMBER_BYTES:
                     _fail(f"engine archive {archive}: member {src!r} exceeds size limit")
@@ -1288,7 +1316,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     engine_cmd = sub.add_parser("engine", help="resolve a pinned external engine release artifact")
     engine_cmd.add_argument("--lock", default=str(DEFAULT_LOCK), help="upstream lock path")
-    engine_cmd.add_argument("--engine", required=True, help="external engine name (for example granit, lumen, vesper, zarya, largo)")
+    engine_cmd.add_argument("--engine", required=True, help="external engine name (for example granit, lumen, vesper, zarya, kadet, largo, newfon)")
     engine_cmd.add_argument("--arch", required=True, choices=("amd64", "arm64"), help="target architecture")
     engine_cmd.add_argument("--out", required=True, help="output normalized engine input directory")
     engine_cmd.add_argument(

@@ -328,7 +328,7 @@ def _bundle_files(engine: str) -> dict[str, dict[str, object]]:
         "LICENSE.txt": {"sha256": "3" * 64, "size": 1, "mode": "0644"},
     }
     if engine == "newfon":
-        files["lib/librulexdb-newfon.so.2"] = {
+        files["licenses/rulex.txt"] = {
             "sha256": "4" * 64,
             "size": 1,
             "mode": "0644",
@@ -347,7 +347,7 @@ def _bundle_files(engine: str) -> dict[str, dict[str, object]]:
 # rhvoice 1.0.1).
 CURRENT_BUNDLE_VERSIONS = {
     "espeak": "1.0.4",
-    "newfon": "0.5.1",
+    "newfon": "0.6.0",
     "piper": "1.1.1",
     "rhvoice": "1.0.4",
 }

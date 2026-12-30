@@ -35,7 +35,8 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
     if engine == "espeak":
         names["lib/libespeak.so.1"] = ("0644", 1)
     if engine == "newfon":
-        names["lib/librulexdb-newfon.so.2"] = ("0644", 1)
+        names["LICENSE-ENGINE.txt"] = ("0644", 1)
+        names["licenses/rulex.txt"] = ("0644", 1)
     if engine in ("espeak-ng", "piper-streaming"):
         names["lib/libespeak-ng.so.1"] = ("0644", 1)
     return {
@@ -331,7 +332,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(metadata.MANIFEST_SCHEMA_VERSIONS["newfon"], 2)
 
     def test_newfon_schema2_manifest_and_asset(self) -> None:
-        manifest = metadata.manifest_metadata("newfon", "0.5.0", "testrev", _files("newfon"))
+        manifest = metadata.manifest_metadata("newfon", "0.6.0", "testrev", _files("newfon"))
         self.assertEqual(manifest["schema_version"], 2)
         self.assertNotIn("config_schema", manifest)
         fields = {f["key"]: f for f in manifest["runtime_config"]["fields"]}
@@ -339,11 +340,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(fields["data_path"]["type"], "path")
         self.assertEqual(fields["data_path"]["default"], "")
         by_id = {r["id"]: r for r in manifest["runtime"]["requirements"]}
-        self.assertEqual(sorted(by_id), ["newfon_data", "newfon_rulex_library"])
-        self.assertEqual(
-            by_id["newfon_rulex_library"]["bundled_path"],
-            "lib/librulexdb-newfon.so.2",
-        )
+        self.assertEqual(sorted(by_id), ["newfon_data"])
         self.assertEqual(by_id["newfon_data"]["kind"], "data")
         self.assertEqual(by_id["newfon_data"]["config_key"], "data_path")
         self.assertEqual(by_id["newfon_data"]["provided_by"], ["catalog", "user"])
@@ -937,7 +934,7 @@ class EspeakNGDataLayoutTest(unittest.TestCase):
 
 class NewfonDataBindingTest(unittest.TestCase):
     def _manifest(self, kind: str = "data") -> dict[str, object]:
-        manifest = metadata.manifest_metadata("newfon", "0.5.0", "testrev", _files("newfon"))
+        manifest = metadata.manifest_metadata("newfon", "0.6.0", "testrev", _files("newfon"))
         for req in manifest["runtime"]["requirements"]:
             if req["id"] == "newfon_data":
                 req["kind"] = kind

@@ -56,6 +56,7 @@ EXPECTED_PINS = {
     "newfon": {
         "0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
         "0.5.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+        "0.6.0": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
     },
     "espeak-ng": {
         "1.0.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
@@ -77,6 +78,9 @@ EXPECTED_PINS = {
     "zarya": {
         "1.0.0": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
     },
+    "kadet": {
+        "1.0.0": "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
+    },
     "largo": {
         "1.0.0": "285745170c286ed3b9139e0d6b5a76e2552a0161",
     },
@@ -86,15 +90,16 @@ EXPECTED_RESOLVED = {
     "piper": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "piper-streaming": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "rhvoice": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
-    "newfon": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "newfon": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
     "espeak-ng": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
     "lumen": "acf5e0286b493ccd9d4a7f78bab65c4af91370b1",
     "vesper": "6f4d798704215e6eb501ca933f6848b23c584647",
     "zarya": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
+    "kadet": "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
     "largo": "285745170c286ed3b9139e0d6b5a76e2552a0161",
 }
-EXTERNAL_PIN_ENGINES = {"granit", "lumen", "vesper", "zarya", "largo"}
+EXTERNAL_PIN_ENGINES = {"granit", "lumen", "vesper", "zarya", "kadet", "largo", "newfon"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -224,6 +229,8 @@ class PinsFileTest(unittest.TestCase):
         with self.assertRaisesRegex(revisions.BuildRevisionError, "does not match"):
             revisions.check_engine_lock(lock, "granit", PIN_NEW)
         revisions.check_engine_lock(lock, "zarya", pins["zarya"]["1.0.0"])
+        revisions.check_engine_lock(lock, "kadet", pins["kadet"]["1.0.0"])
+        revisions.check_engine_lock(lock, "newfon", pins["newfon"]["0.6.0"])
         revisions.check_engine_lock(lock, "largo", pins["largo"]["1.0.0"])
 
     def test_detects_all_five_engines_and_resolves_expected_pins(self) -> None:
@@ -258,7 +265,7 @@ class PinsFileTest(unittest.TestCase):
             write_engine_source(
                 root,
                 "newfon",
-                'var meta = EngineMeta{PluginVersion: "0.5.1"}\n',
+                'const pluginVersion = "0.6.0"\n',
             )
             write_engine_source(
                 root,
@@ -279,6 +286,11 @@ class PinsFileTest(unittest.TestCase):
                 root,
                 "zarya",
                 'const (\n\tengineName = "zarya"\n\tpluginVersion = "1.0.0"\n)\n',
+            )
+            write_engine_source(
+                root,
+                "kadet",
+                'const (\n\tengineName = "kadet"\n\tpluginVersion = "1.0.0"\n)\n',
             )
             write_engine_source(
                 root,

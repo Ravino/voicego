@@ -311,12 +311,14 @@ class ValidateTests(unittest.TestCase):
                 "espeak-ng-data",
                 "granit-engine",
                 "granit-voice-packs",
+                "kadet-engine",
+                "kadet-voice-packs",
                 "largo-engine",
                 "largo-voice-packs",
                 "lumen-engine",
                 "lumen-voice-packs",
+                "newfon-engine",
                 "newfon-rulex-data",
-                "newfon-source",
                 "piper-models",
                 "piper-streaming-models",
                 "piper-streaming-source",
@@ -482,8 +484,8 @@ class ValidateTests(unittest.TestCase):
             r"^V[0-9]{4}\.[0-9]{2}\.[0-9]{2}$",
         )
         self.assertEqual(
-            by_id["newfon-source"]["tag_pattern"],
-            r"^V[0-9]{4}\.[0-9]{2}\.[0-9]{2}$",
+            by_id["newfon-engine"]["release_tag_pattern"],
+            r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
         )
         self.assertEqual(by_id["espeak-ng-data"]["ref"], "1.52.0")
         self.assertFalse(by_id["espeak-ng-data"].get("needs_pin", False))
@@ -581,30 +583,101 @@ class ValidateTests(unittest.TestCase):
             ort_input["sha256"],
             "186852b16092ccac918600477960c7e2cd73101d27ff5a42995197ad70c53ebc",
         )
+        newfon_engine = by_id["newfon-engine"]
+        self.assertEqual(newfon_engine["kind"], "engine")
+        self.assertEqual(newfon_engine["repo"], "Ravino/voicego-engine-newfon")
+        self.assertEqual(newfon_engine["ref"], "v0.1.0")
+        self.assertEqual(
+            newfon_engine["commit"],
+            "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
+        )
+        self.assertEqual(newfon_engine["engine"]["name"], "newfon")
+        self.assertEqual(newfon_engine["engine"]["version"], "0.1.0")
+        self.assertEqual(
+            newfon_engine["engine"]["header_sha256"],
+            "7fd4b7bef3c7332766ff00a9df892dcf558f348a6dcb6ff695c6bb4f0344caf7",
+        )
+        self.assertEqual(
+            [
+                (art["arch"], art["sha256"], art["size"])
+                for art in newfon_engine["expected_artifacts"]
+            ],
+            [
+                (
+                    "amd64",
+                    "d0f8136dc20b0a7d8ce287929c1642b8b900b3cec37fe2b8d07ef60f65873601",
+                    8020746,
+                ),
+                (
+                    "arm64",
+                    "cea6b7c608ef4db8172b5c6534815f703db77d3592a0a7629cb0605786be28df",
+                    8076863,
+                ),
+            ],
+        )
+        kadet_engine = by_id["kadet-engine"]
+        self.assertEqual(kadet_engine["kind"], "engine")
+        self.assertEqual(kadet_engine["repo"], "Ravino/voicego-engine-kadet")
+        self.assertEqual(kadet_engine["ref"], "v0.1.0")
+        self.assertEqual(
+            kadet_engine["commit"],
+            "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
+        )
+        self.assertEqual(kadet_engine["engine"]["name"], "kadet")
+        self.assertEqual(kadet_engine["engine"]["version"], "0.1.0")
+        self.assertEqual(
+            kadet_engine["engine"]["header_sha256"],
+            "fc781a6091bda6193925a047e463052c802bef6ec64118511b9e96f0e4e8e28e",
+        )
+        self.assertEqual(
+            [
+                (art["arch"], art["sha256"], art["size"])
+                for art in kadet_engine["expected_artifacts"]
+            ],
+            [
+                (
+                    "amd64",
+                    "f33f26cb5450e9d574c9bb32d23e5ac613c61df3def97c76f02080d6048eca2f",
+                    7587486,
+                ),
+                (
+                    "arm64",
+                    "58d6b04eb93ec1a7b646ba0faaa3a81c3359ee2270736e2222ca6138fdb48331",
+                    7632072,
+                ),
+            ],
+        )
+        kadet_voicepacks = by_id["kadet-voice-packs"]
+        self.assertEqual(kadet_voicepacks["kind"], "data")
+        self.assertEqual(kadet_voicepacks["repo"], "Ravino/voicego-engine-kadet")
+        self.assertEqual(kadet_voicepacks["ref"], "voicepacks-v1")
+        self.assertEqual(
+            [art["id"] for art in kadet_voicepacks["expected_artifacts"]],
+            ["kadet-voice-egor"],
+        )
+        self.assertEqual(
+            kadet_voicepacks["expected_artifacts"][0]["sha256"],
+            "50a7fefa625def6b7f2b2126957c0986b4c7513049d027db34a9ef83eb23cfeb",
+        )
+        self.assertEqual(kadet_voicepacks["expected_artifacts"][0]["size"], 52988)
         newfon_data = by_id["newfon-rulex-data"]
-        newfon_source = by_id["newfon-source"]
-        for entry, recipe in (
-            (newfon_data, "newfon-rulex-data-build-v1"),
-            (newfon_source, "newfon-source-build-v1"),
-        ):
-            self.assertEqual(entry["repo"], "nikkov199525/newfon")
-            self.assertEqual(entry["ref"], "V2026.10.26")
-            self.assertEqual(entry["commit"], "d3e37c282ae8ce87e7008db9d74a4a252faa19a3")
-            self.assertEqual(entry["build_recipe_id"], recipe)
-            self.assertEqual(
-                [inp["id"] for inp in entry["inputs"]],
-                ["lmdb", "newfon", "newfon-core", "rulex"],
-            )
-            self.assertEqual(
-                [inp["target"] for inp in entry["inputs"]],
-                [
-                    "newfon/external/lmdb",
-                    "newfon",
-                    "newfon/Newfon_core",
-                    "newfon/external/rulex",
-                ],
-            )
-        self.assertEqual(newfon_source["expected_artifacts"], [])
+        self.assertEqual(newfon_data["repo"], "nikkov199525/newfon")
+        self.assertEqual(newfon_data["ref"], "V2026.10.26")
+        self.assertEqual(newfon_data["commit"], "d3e37c282ae8ce87e7008db9d74a4a252faa19a3")
+        self.assertEqual(newfon_data["build_recipe_id"], "newfon-rulex-data-build-v1")
+        self.assertEqual(
+            [inp["id"] for inp in newfon_data["inputs"]],
+            ["lmdb", "newfon", "newfon-core", "rulex"],
+        )
+        self.assertEqual(
+            [inp["target"] for inp in newfon_data["inputs"]],
+            [
+                "newfon/external/lmdb",
+                "newfon",
+                "newfon/Newfon_core",
+                "newfon/external/rulex",
+            ],
+        )
         self.assertEqual(newfon_data["artifact_source"], "built")
         self.assertEqual(
             newfon_data["expected_artifacts"],

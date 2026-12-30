@@ -84,7 +84,7 @@ installs as `installed <version> (unmanaged)` and reports broken, pending,
 root-config and available states consistently, so unmanaged installs are no
 longer shown as not installed.
 
-The 2.8 catalog lists ten engines (run `voicego plugin search` for current
+The 2.8 catalog lists twelve engines (run `voicego plugin search` for current
 versions). Native engine bundles ship their private TTS libraries under
 `lib/` inside the bundle and need only glibc (and the kernel) from the host:
 
@@ -95,15 +95,17 @@ versions). Native engine bundles ship their private TTS libraries under
 | `rhvoice` | 1.0.2 | bundled `libRHVoice` plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.29; Russian language + `irina` voice recommended catalog assets (or system/user data under `/usr/share/RHVoice`) |
 | `piper` | 1.1.0 | bundled sherpa-onnx/ONNX Runtime plus libstdc++/libgcc_s under `$ORIGIN/lib`; glibc >= 2.18; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset (or user models) |
 | `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
-| `newfon` | 0.5.0 | bundled `librulexdb-newfon.so.2` under `$ORIGIN/lib`; glibc >= 2.27; four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 binary-only bundle |
+| `newfon` | 0.6.0 | external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 bundle with upstream license notices |
 | `granit` | 1.0.0 | external `Ravino/voicego-engine-granit` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 pilot bundle (`min_voicego: 2.8.1`); three recommended voice data assets (`granit-voice-miron16ct`, `granit-voice-miron16`, `granit-voice-miron11`, VGV1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/granit/data` with a `data_path` seed |
 | `lumen` | 1.0.1 | external `Ravino/voicego-engine-lumen` v0.1.2 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); six recommended voice data assets (`lumen-voice-yar`, `lumen-voice-yar_premium`, `lumen-voice-kira`, `lumen-voice-kira_premium`, `lumen-voice-mila`, `lumen-voice-mila_premium`, VGTTSIX1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/lumen/data` with a `data_path` seed |
 | `vesper` | 1.0.1 | external `Ravino/voicego-engine-vesper` v0.1.1 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`vesper-voice-mark`, `vesper-voice-taya`, VSPK1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/vesper/data` with a `data_path` seed |
 | `zarya` | 1.0.0 | external `Ravino/voicego-engine-zarya` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`zarya-voice-sonya`, meta.tsv/unitdb.dat/samples.pcm, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/zarya/data` with a `data_path` seed |
+| `kadet` | 1.0.0 | external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`kadet-voice-egor`, meta.tsv/pack.json/units.pcm, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/kadet/data` with a `data_path` seed |
 | `largo` | 1.0.0 | external `Ravino/voicego-engine-largo` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`largo-voice-lina`, `largo-voice-dan`, LGP1 .lgp, 44000 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/largo/data` with a `data_path` seed |
 
 The table lists the 2.8 catalog including the external engine entries
-(`granit`, `lumen`, `vesper`, `zarya` and `largo`, published from their pinned upstream releases).
+(`granit`, `lumen`, `vesper`, `zarya`, `kadet` and `largo`, plus the rewritten
+external `newfon`, published from their pinned upstream releases).
 The in-tree plugins are
 now `espeak` 1.0.3, `espeak-ng` 1.0.1, `rhvoice` 1.0.3 and `piper-streaming`
 1.0.1 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
@@ -124,7 +126,7 @@ bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (20 entries, 37 inputs, 57 expected outputs,
+in `plugins/upstreams.lock.json` (22 entries, 33 inputs, 62 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes; `piper-streaming-source` is
 pinned to source commit `d79a511d0639f14db1be335f91120f1d7111b5df`, and its
 `ref`/`source_url` point to that commit, not a separate plugin release tag).
@@ -145,7 +147,8 @@ verified daemon unless `--no-reload` is given. Installing as root is refused
 After the engine, schema-2 plugins install **recommended compatible** assets by
 default (piper `ru_RU-irina-medium`; `piper-streaming` `piper-streaming-ru_RU-irina-medium`;
 RHVoice Russian language + `irina`; classic
-eSpeak `espeak-data`; `espeak-ng-data` for `espeak-ng`), so a normal
+eSpeak `espeak-data`; `espeak-ng-data` for `espeak-ng`; `kadet-voice-egor` for
+`kadet`), so a normal
 `voicego plugin install rhvoice` yields a ready Russian voice on a supported
 host. `newfon-rulex-data` is optional (`recommended: false`), so a plain
 `voicego plugin install newfon` installs the binary-only bundle, leaves
@@ -347,6 +350,37 @@ repository's public `voicepacks-v1` release (recipe
 sidecar. Install with `voicego plugin install largo --yes`; `voicego plugin
 asset` manages the packs.
 
+### Newfon (external engine release, optional RuLex data asset)
+
+`newfon` 0.6.0 (`Ravino/voicego-engine-newfon` v0.1.0, `libnewfon_tts.a`, C ABI
+major 1) uses the same external engine release protocol as Granit: pinned
+`kind: "engine"` lock entry `newfon-engine` (`newfon-tts-0.1.0-linux-{amd64,arm64}.tar.gz`),
+audited static library linked into the schema-2 plugin bundle (glibc >= 2.31),
+and no TTS library in `voicegod`. The four Russian voices
+(`newfon-male-1`, `newfon-female-1`, `newfon-male-2`, `newfon-female-2`) and
+the existing configuration schema are unchanged. Upstream MIT/LGPL-2.1/GPL-2.0
+and other license notices are staged under the bundle `licenses/` directory.
+The optional `newfon-rulex-data` 0.5.0 catalog asset is unchanged and remains
+the separate source of `rulex/rulex.db` and the `ru_RU.KOI8-R` locale; a plain
+`voicego plugin install newfon` installs the engine with `use_rulex = false`,
+and `--asset newfon-rulex-data` seeds `data_path`. Update an existing 0.5.x
+installation with `voicego plugin update newfon --yes`.
+
+### Kadet (external engine release, catalog voice-pack asset)
+
+`kadet` 1.0.0 (`Ravino/voicego-engine-kadet` v0.1.0, `libkadet_tts.a`, C ABI
+major 1) is a clean-room Russian/Ukrainian engine with early streaming enabled
+by default (`early_stream = true`, `chunk_samples = 1024`, 22050 Hz mono S16LE).
+The engine release is pinned in the `kadet-engine` lock entry, audited and
+linked statically; dictionaries are bundled from the pinned release. The Egor
+voice pack (`meta.tsv`, `pack.json`, `units.pcm`) is delivered only as the
+recommended catalog **data asset** `kadet-voice-egor` (asset version 1.0.0,
+kind `voice`) pinned in the `kadet-voice-packs` lock entry from the public
+`voicepacks-v1` release (recipe `kadet-voice-pack-release-v1`) and installed
+under `$XDG_DATA_HOME/voicego/engines/kadet/data/egor/`, seeding `data_path`.
+Install with `voicego plugin install kadet --yes`; `voicego plugin asset`
+manages the pack.
+
 ### 0.2 Catalog data assets (piper and piper-streaming models, RHVoice, eSpeak, eSpeak NG, Newfon)
 
 `voicego plugin install <engine>[@V]` and `voicego plugin asset` manage
@@ -356,11 +390,12 @@ The schema-2 catalog carries asset descriptors for `piper` (VITS models),
 `rhvoice` (Russian language data and 18 Russian voices), classic `espeak`
 (`espeak-data`), `espeak-ng` (`espeak-ng-data`, recommended), `newfon`
 (optional `newfon-rulex-data` 0.5.0 installed at `rulex`; `newfon` is a
-schema-2 binary-only bundle) and `granit` (three recommended Miron VGV1
+schema-2 external-engine bundle) and `granit` (three recommended Miron VGV1
 voice packs `granit-voice-miron16ct`, `granit-voice-miron16` and
 `granit-voice-miron11`), `lumen` (six recommended VGTTSIX1 packs), `vesper`
-(two recommended VSPK1 banks), `zarya` (one recommended Sonya pack) and
-`largo` (two recommended LGP1 packs, `lina` and `dan`, 44000 Hz). Asset
+(two recommended VSPK1 banks), `zarya` (one recommended Sonya pack), `kadet`
+(one recommended Egor pack) and `largo` (two recommended LGP1 packs, `lina`
+and `dan`, 44000 Hz). Asset
 selections are install-time only; runtime parameters (voice, language,
 `models_path`, `data_path`, `voice_data_path`, threads) stay in the engine
 config and are changed with `voicego ctl` or SSIP.
@@ -385,6 +420,7 @@ voicego plugin install granit --no-assets --yes    # engine only; supply packs u
 voicego plugin install lumen --yes                 # engine + 6 recommended Lumen voice packs
 voicego plugin install vesper --yes                # engine + 2 recommended Vesper voice banks
 voicego plugin install zarya --yes                 # engine + recommended Sonya voice pack
+voicego plugin install kadet --yes                 # engine + recommended Egor voice pack
 voicego plugin install largo --yes                 # engine + 2 recommended Largo LGP1 voice packs
 voicego plugin asset list granit --compatible --recommended
 voicego plugin asset install granit --recommended --yes
@@ -410,8 +446,8 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
 - Without an explicit selection, `plugin install` selects **recommended
   compatible** assets only: piper `ru_RU-irina-medium`, `piper-streaming`
   `piper-streaming-ru_RU-irina-medium`, RHVoice
-  `rhvoice-lang-ru` and `rhvoice-voice-irina`, classic espeak `espeak-data`
-  and `espeak-ng-data`. `newfon-rulex-data` is not recommended: a plain
+  `rhvoice-lang-ru` and `rhvoice-voice-irina`, classic espeak `espeak-data`,
+  `espeak-ng-data` and `kadet-voice-egor`. `newfon-rulex-data` is not recommended: a plain
   `plugin install newfon` installs the binary-only bundle, does not seed
   `data_path` and keeps `use_rulex = false`; install the data asset explicitly
   (`--asset newfon-rulex-data`) to seed `data_path` and use Rulex.
@@ -434,7 +470,7 @@ voicego plugin asset remove rhvoice rhvoice-voice-irina --yes
 - Catalog-provider preflight: for schema-2 requirements with
   `provided_by: catalog` (`piper_models`, `piper_streaming_models`,
   `rhvoice_data`, `espeak_data`,
-  `espeak_ng_data`, `newfon_data`), an
+  `espeak_ng_data`, `newfon_data`, `kadet_voices`), an
   already-installed healthy catalog asset can satisfy the requirement; during
   install, a staged asset inside the root satisfies it. `rhvoice`, classic
   `espeak` and `espeak-ng` therefore require catalog data if no usable
@@ -589,7 +625,7 @@ with `onnx`, `onnxruntime` and `numpy`, while `verify`/`package` are stdlib-only
 on Python 3.10+. It is catalog-build tooling and is never invoked by the engine
 at runtime.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 20 entries, 37 inputs, 57 expected
+upstream inputs and expected outputs: 22 entries, 33 inputs, 62 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`); `scripts/plugin_upstreams.py
 validate --require-pinned`
@@ -603,18 +639,17 @@ and audited by
 `scripts/elf_audit.py` (§8.2). Catalog `library` assets, network voices and
 `plugin ext` extension commands remain later phases (§9). The local legacy
 `build_bundle.py` and `install-linux.sh` scripts for piper, RHVoice, classic
-espeak and espeak-ng all use schema-2 `plugin.json`; the local `newfon`
-builder and `install-linux.sh` remain the manual/legacy per-user path (internal
-schema-1 `manifest.json`, `--with-data` embeds `rulex.db` and locale, and the
-library lives at `lib/librulexdb-newfon.so.2`), while the catalog builds the
-schema-2 binary-only `newfon` 0.5.0 bundle. All install
+espeak and espeak-ng all use schema-2 `plugin.json`; `newfon` and the other
+external engines are built with `build_native.sh`/`build_bundle.py` from
+normalized engine inputs (no local source installer), and the catalog builds
+the schema-2 `newfon` 0.6.0 bundle. All install
 into per-engine private `plugins/<engine>/` directories with bundled libraries
 in `plugins/<engine>/lib/` and flat relative activation symlinks
 `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>` (no
 shared `plugins/lib` overwrite). `make plugin-coexistence-test` checks
 cross-engine coexistence in a scratch tree; `make espeak-install-test`,
-`make rhvoice-install-test`, `make piper-install-test` and
-`make newfon-install-test` run the installer contract tests.
+`make rhvoice-install-test` and `make piper-install-test` run the installer
+contract tests.
 
 ### 0.3 Verification, trust and key rotation
 
@@ -1336,13 +1371,13 @@ verified-target rules; see [`CLI.md`](CLI.md) and [`CONFIG.md`](CONFIG.md).
 ## 8. Building, signing and publishing the plugin catalog
 
 The schema-2 catalog produced by the 2.8 pipeline contains the classic `espeak`
-bundle, the native RHVoice, piper, eSpeak NG, newfon, granit, lumen, vesper
-zarya and largo bundles, and data assets for RHVoice, classic eSpeak, eSpeak NG,
-Newfon, Granit, Lumen, Vesper, Zarya and Largo. Maintainer work happens
+bundle, the native RHVoice, piper, eSpeak NG, newfon, granit, lumen, vesper,
+zarya, kadet and largo bundles, and data assets for RHVoice, classic eSpeak,
+eSpeak NG, Newfon, Granit, Lumen, Vesper, Zarya, Kadet and Largo. Maintainer work happens
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
-`plugins/upstreams.lock.json` are pinned (20 entries, 37 inputs, 57 expected
+`plugins/upstreams.lock.json` are pinned (22 entries, 33 inputs, 62 expected
 outputs, 0 `needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
@@ -1474,7 +1509,7 @@ Container runner:
 
 ```sh
 bash scripts/build_native_bundles_container.sh \
-  --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon --arch amd64|arm64 \
+  --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo --arch amd64|arm64 \
   --distro debian11 --inputs DIR --out DIR --go-version VER \
   [--smoke-data DIR] [--revision REV] [--version VER] \
   [--source-date-epoch SEC] [--jobs N] [--force] [--keep-work]
@@ -1483,14 +1518,15 @@ bash scripts/build_native_bundles_container.sh \
 Makefile bundle targets default to container mode (`NATIVE_BUNDLE_MODE ?=
 container`; `NATIVE_BUNDLE_MODE=local` keeps the old host builders for
 development): `espeak-bundle`, `espeak-plugin-bundle`, `rhvoice-bundle`,
-`piper-bundle`, `newfon-bundle`. Variables: `NATIVE_BUNDLE_ARCH` (amd64),
+`piper-bundle`, `newfon-bundle`, plus external-engine `kadet-bundle` and
+`lumen-bundle`/`vesper-bundle`/`zarya-bundle`/`largo-bundle`. Variables: `NATIVE_BUNDLE_ARCH` (amd64),
 `NATIVE_BUNDLE_DISTRO` (debian11), `NATIVE_BUNDLE_GO_VERSION` (must match
 `builder-images.lock`), `NATIVE_BUNDLE_REVISION`, `NATIVE_BUNDLE_EPOCH` (0),
 `NATIVE_BUNDLE_JOBS`, `NATIVE_BUNDLE_FORCE`. Per-engine `*_INPUTS` point at
 staged inputs (`RHVOICE_INPUTS` = RHVoice source with submodules;
 `ESPEAK_INPUTS` = classic espeak source; `PIPER_INPUTS` = sherpa-onnx/ONNX
-Runtime libraries; `NEWFON_INPUTS` = Newfon/Rulex checkout, defaulting to
-`NEWFON_SRC`); optional `*_SMOKE_DATA` enables the in-container unpacked
+Runtime libraries; external engines use normalized engine inputs from
+`resolve_plugin_inputs.py engine`); optional `*_SMOKE_DATA` enables the in-container unpacked
 handshake smoke (`espeak`: parent of `espeak-data`; `espeak-ng`: data root;
 `rhvoice`: data root; `piper`: models root), and
 `ESPEAK_VERSION`/`RHVOICE_VERSION`/`PIPER_VERSION` override versions.
@@ -1515,13 +1551,13 @@ published in the catalog. The legacy
 `cmd/voicego-engine-*/build_bundle.py` and `install-linux.sh` scripts remain
 for local source builds: piper, RHVoice, classic espeak and espeak-ng use
 schema-2 `plugin.json` and a private per-engine `plugins/<engine>/` layout with
-`plugins/<engine>/lib/` and a flat activation symlink; the local `newfon`
-builder and installer remain the manual legacy path (internal schema-1
-`manifest.json`, `--with-data` embeds `rulex.db` and locale, library at
-`lib/librulexdb-newfon.so.2`), while the catalog emits schema-2 `newfon` 0.5.0;
-none of these local scripts is the release baseline. `make
+`plugins/<engine>/lib/` and a flat activation symlink; `newfon` and the other
+external engines are built with `build_native.sh`/`build_bundle.py` from
+normalized engine inputs (no local source installer); none of these local
+scripts is the release baseline. `make
 plugin-coexistence-test` verifies cross-engine coexistence in a scratch tree,
-and the per-engine `*-install-test` targets run installer contract tests.
+and the per-engine `*-install-test` targets run installer contract tests for
+the remaining legacy installers.
 
 Built and verified in the Debian 11 amd64 container during the 2.8.0 build
 (epoch 0, revision `ed2b1bc`; repeated builds byte-identical):
@@ -1537,10 +1573,11 @@ The 2.8-line refresh builds the same way per arch (`amd64`, `arm64`) with
 classic eSpeak 1.0.2 from Debian eSpeak 1.48.15+dfsg-4 and adds
 eSpeak NG 1.0.0 (`lib/libespeak-ng.so.1`, schema 2), `piper-streaming` 1.0.0
 (bundled `libonnxruntime.so` and `libespeak-ng.so.1`, schema 2, canonical
-pre-patchelf ORT 1.24.4 pins for amd64 and arm64) and Newfon 0.5.0 (schema-2
-binary-only bundle with `lib/librulexdb-newfon.so.2` under RUNPATH
-`$ORIGIN/lib:$ORIGIN`); `scripts/elf_audit.py` records each arch's measured
-host requirements in the sidecar consumed by the catalog builder.
+pre-patchelf ORT 1.24.4 pins for amd64 and arm64), external Newfon 0.6.0
+(`libnewfon_tts.a` staticlib linked into the plugin, upstream licenses under
+`licenses/`) and external Kadet 1.0.0 (`libkadet_tts.a` staticlib plus
+dictionaries); `scripts/elf_audit.py` records each arch's measured host
+requirements in the sidecar consumed by the catalog builder.
 
 Build revisions are pinned per `(engine, plugin_version)` in
 `plugins/build-revisions.json` (`schema_version: 1`; shape
@@ -1563,20 +1600,22 @@ Piper bundles keep models out of the archive; model directories are catalog
 assets or user-supplied under `models_path`. `piper-streaming` bundles likewise
 carry no models; its five catalog assets are pre-split streaming bundles
 derived from the pinned single-graph Piper model archives (recipe
-`split-streaming-bundle-v1`). Newfon 0.5.0's Rulex database and
-locale are no longer bundled: they come from the optional
-`newfon-rulex-data` catalog asset or a user directory bound to `data_path`. In
-the published 2.8.0 catalog Newfon remains an asset-less schema-1 bundle with
-its data bundled. None of these bundle builds downloads models, assets or host
-data; the container is network-isolated.
+`split-streaming-bundle-v1`). Newfon's Rulex database and locale are not
+bundled: they come from the optional `newfon-rulex-data` catalog asset or a
+user directory bound to `data_path`; Newfon 0.6.0 links the external staticlib
+instead of `lib/librulexdb-newfon.so.2`. Kadet's Egor voice pack is likewise
+supplied by the recommended `kadet-voice-egor` catalog asset. None of these
+bundle builds downloads models, assets or host data; the container is
+network-isolated.
 
 ### 8.3 Building, signing and publishing the full catalog
 
 `scripts/build_plugin_catalog.py` packages engine bundles (native bundle
 directories or a prebuilt classic-espeak archive) into deterministic USTAR
 `.tar.gz` bundles plus `.sha256` sidecars, emits schema-2 manifests for
-`rhvoice`, `piper`, classic `espeak`, `espeak-ng`, `piper-streaming` 1.0.0 and
-(in the 2.8-line refresh) `newfon` 0.5.0 (0.4.0 was schema-1 and asset-less),
+`rhvoice`, `piper`, classic `espeak`, `espeak-ng`, `piper-streaming` 1.0.0,
+`newfon` 0.6.0, `granit`, `lumen`, `vesper`, `zarya`, `kadet` 1.0.0 and
+`largo`,
 writes the schema-2 `plugin-index-v2.json` (`schema_version: 2`) with
 `min_voicego: "2.8.0"` at the base (the 2.8-line refresh gates `newfon` 0.5.0
 and `espeak-ng` 1.0.0 on `min_voicego: "2.8.1"`), and signs the index over
@@ -1693,7 +1732,7 @@ qualification and refresh the evidence directory before changing an upstream
 pin or split recipe.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (20 entries, 37 inputs, 57 expected outputs,
+`plugins/upstreams.lock.json` (22 entries, 33 inputs, 62 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`). Validate or watch it, refresh
 real pins, and resolve verified
@@ -1949,10 +1988,10 @@ transition lets clients verify both catalog generations.
   + 18 voice assets and classic `espeak-data` descriptors, data build recipes
   and manifests (`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`, plus
   `espeak-ng-data-build-v1` and `newfon-rulex-data-build-v1` in 2.8.1, and
-  `granit-voice-pack-release-v1`, and the Lumen/Vesper/Zarya/Largo voice-pack
-  recipes),
+  `granit-voice-pack-release-v1`, the Lumen/Vesper/Zarya/Kadet/Largo
+  voice-pack recipes),
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (20 entries, 37 inputs, 57 expected
+  espeak wrapper. Upstream pins are real (22 entries, 33 inputs, 62 expected
   outputs in the current tree, 0 `needs_pin`, validation green;
   `piper-streaming-source` is pinned to source commit
   `d79a511d0639f14db1be335f91120f1d7111b5df`); license
@@ -1997,7 +2036,8 @@ transition lets clients verify both catalog generations.
   eSpeak 1.48.15+dfsg-4) and `espeak-ng` 1.0.0 with recommended
   `espeak-ng-data` 1.0.0; schema-2
   `newfon` 0.5.0 binary-only bundle with optional `newfon-rulex-data` 0.5.0
-  bound to `data_path` (`use_rulex` defaults false); three curated piper models
+  bound to `data_path` (`use_rulex` defaults false; superseded by external
+  `newfon` 0.6.0 and `kadet` 1.0.0); three curated piper models
   (`en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium`,
   `recommended: false`, `universal` variant, defaults unchanged); per-arch
   `amd64`+`arm64` catalog builds and smoke rows (Mint smoke rows stay
@@ -2033,15 +2073,12 @@ transition lets clients verify both catalog generations.
   eSpeak NG all emit and accept schema-2 `plugin.json` and install into
   per-engine private `plugins/<engine>/` directories (`plugins/<engine>/lib/`
   plus a flat relative activation symlink), so they coexist without
-  overwriting a shared `plugins/lib/`; the local `newfon` builder and installer
-  remain the manual legacy path (internal schema-1 `manifest.json`,
-  `--with-data` embeds `rulex.db` and locale). `make plugin-coexistence-test`
-  verifies coexistence in a scratch XDG tree; `make espeak-install-test`,
-  `make rhvoice-install-test`, `make piper-install-test` and
-  `make newfon-install-test` run installer contract tests. The catalog builder
-  (and the espeak wrapper) assembles schema-2 bundles for catalog publication;
-  `newfon` was schema-1 only in the earlier v2.8.0 catalog and is schema-2
-  since the published 2.8-line refresh.
+  overwriting a shared `plugins/lib/`; `newfon` is now an external engine
+  release built with `build_native.sh`/`build_bundle.py` (no local
+  `install-linux.sh`). `make plugin-coexistence-test` verifies coexistence in a
+  scratch XDG tree; `make espeak-install-test`, `make rhvoice-install-test` and
+  `make piper-install-test` run installer contract tests. The catalog builder
+  (and the espeak wrapper) assembles schema-2 bundles for catalog publication.
 - Asset installs rely on the signed catalog plus per-asset SHA-256
   verification; there is no separate per-asset signature. Downloads are not
   resumed.

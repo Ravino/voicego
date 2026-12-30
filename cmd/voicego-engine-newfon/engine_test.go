@@ -1,3 +1,5 @@
+//go:build !linux || !newfon_real || !cgo
+
 package main
 
 import (
@@ -266,7 +268,7 @@ func TestEngineMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.GetName() != "newfon" || info.GetPluginVersion() != "0.5.1" {
+	if info.GetName() != "newfon" || info.GetPluginVersion() != "0.6.0" {
 		t.Errorf("identity = %q %q", info.GetName(), info.GetPluginVersion())
 	}
 	if info.GetLibraryVersion() != "fake-newfon-library 1.2.3" {

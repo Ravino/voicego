@@ -267,6 +267,7 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "lumen").mkdir(parents=True, exist_ok=True)
     (data_stage / "vesper").mkdir(parents=True, exist_ok=True)
     (data_stage / "zarya").mkdir(parents=True, exist_ok=True)
+    (data_stage / "kadet").mkdir(parents=True, exist_ok=True)
     (data_stage / "largo").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
@@ -280,13 +281,14 @@ def build_fixture(workspace: Path) -> dict:
             ("espeak", "1.0.1"),
             ("espeak-ng", "1.0.0"),
             ("rhvoice", "1.0.2"),
-            ("newfon", "0.5.0"),
+            ("newfon", "0.6.0"),
             ("piper", "1.1.0"),
             ("piper-streaming", "1.0.0"),
             ("granit", "1.0.0"),
             ("lumen", "1.0.1"),
             ("vesper", "1.0.1"),
             ("zarya", "1.0.0"),
+            ("kadet", "1.0.0"),
             ("largo", "1.0.0"),
         )
     )
@@ -459,6 +461,7 @@ def build_fixture(workspace: Path) -> dict:
         ("lumen", "lumen-voice-pack-release-v1", ("yar", "yar_premium", "kira", "kira_premium", "mila", "mila_premium")),
         ("vesper", "vesper-voice-pack-release-v1", ("mark", "taya")),
         ("zarya", "zarya-voice-pack-release-v1", ("sonya",)),
+        ("kadet", "kadet-voice-pack-release-v1", ("egor",)),
         ("largo", "largo-voice-pack-release-v1", ("lina", "dan")),
     )
     for engine, recipe, packs in voice_engine_fixtures:
@@ -746,22 +749,22 @@ def test_pinned_build_revisions(workflow: dict) -> None:
     ]
     if not any(
         "plugin_build_revisions.py check-lock" in run
-        and "for engine in granit lumen vesper zarya largo" in run
+        and "for engine in granit lumen vesper zarya kadet largo newfon" in run
         and '--engine "${engine}"' in run
         for run in verify_lock_runs
     ):
         raise AssertionError("verify-lock does not cross-check the external engine pins")
     rows = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
-    if len(rows) != 22:
-        raise AssertionError(f"expected 22 native matrix rows, found {len(rows)}")
-    for engine in ("granit", "lumen", "vesper", "zarya", "largo"):
+    if len(rows) != 24:
+        raise AssertionError(f"expected 24 native matrix rows, found {len(rows)}")
+    for engine in ("granit", "lumen", "vesper", "zarya", "kadet", "largo"):
         engine_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == engine}
         if engine_rows != {(engine, "amd64"), (engine, "arm64")}:
             raise AssertionError(f"{engine} matrix rows mismatch: {engine_rows!r}")
     prepare_run = find_step(workflow, "build-native", "Prepare pinned native inputs")["run"]
     if (
         "resolve_plugin_inputs.py engine" not in prepare_run
-        or "granit|lumen|vesper|zarya|largo)" not in prepare_run
+        or "granit|lumen|vesper|zarya|kadet|newfon|largo)" not in prepare_run
         or '--engine "${ENGINE}"' not in prepare_run
     ):
         raise AssertionError("build-native does not resolve the external engine inputs")
@@ -1282,6 +1285,7 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         "lumen",
         "vesper",
         "zarya",
+        "kadet",
         "largo",
     )
     arches = ("amd64", "arm64")
@@ -1803,6 +1807,13 @@ DATA_ASSET_MANIFEST_FIXTURES = (
         True,
     ),
     (
+        "kadet",
+        "kadet-voice-data-manifest.json",
+        "kadet-voice-pack-release-v1",
+        (("kadet-voice-egor", "1.0.0"),),
+        True,
+    ),
+    (
         "largo",
         "largo-voice-data-manifest.json",
         "largo-voice-pack-release-v1",
@@ -1936,6 +1947,12 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
             "zarya-voice-data-manifest.json",
             (
                 ("zarya-voice-sonya", "1.0.0", True),
+            ),
+        ),
+        "kadet": (
+            "kadet-voice-data-manifest.json",
+            (
+                ("kadet-voice-egor", "1.0.0", True),
             ),
         ),
         "largo": (

@@ -1,5 +1,22 @@
 # voicego — Changelog
 
+## Unreleased
+
+- **Kadet external engine plugin and Newfon 0.6.0 migration.** Added the
+  `kadet` 1.0.0 engine plugin (`Ravino/voicego-engine-kadet` v0.1.0 staticlib,
+  C ABI v1, voice `egor`, early streaming defaults, full rate/pitch/volume,
+  language/variant/dictionary/pause controls) with pinned
+  `kadet-engine`/`kadet-voice-packs` lock entries, resolver/audit support,
+  catalog metadata, the recommended `kadet-voice-egor` data asset and
+  catalog smoke wiring. Rewrote `cmd/voicego-engine-newfon` to the external
+  engine model at plugin version 0.6.0 (`Ravino/voicego-engine-newfon` v0.1.0
+  staticlib, `newfon_real` tag, `newfon_tts_core_version()`), removed the
+  `newfon-source`/`newfon_rulex_library` build path and legacy source
+  installer, retained the `newfon-rulex-data` 0.5.0 catalog asset and four
+  voice names/config, and staged upstream license notices. Added native,
+  conformance, parity, startup/shutdown and smoke coverage for both engines;
+  `voicegod` still links no TTS library.
+
 ## v2.8.8 — 2026-12-30
 
 - **Engine health resilience under host CPU load (ADR-0022).** Health and

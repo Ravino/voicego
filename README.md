@@ -342,7 +342,8 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
   voicego-engine-espeak-ng              voicego-engine-espeak (optional)
    (libespeak-ng)                        (libespeak)
 
-  other optional per-user plugins: rhvoice, piper, newfon (subprocesses)
+  optional per-user plugins: rhvoice, piper, piper-streaming, newfon, granit,
+  lumen, vesper, zarya, kadet, largo (separate subprocesses)
 ```
 
 - **`voicegod`** is the daemon. It terminates SSIP, routes requests, supervises
@@ -456,10 +457,10 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 
 **Engines.** Core release artifacts ship and enable only `espeak-ng` in
 `configs/release/voicego.toml`; classic espeak, espeak-ng (catalog plugin),
-RHVoice, piper and newfon are
-**optional out-of-core plugins** installed per user (no root) from native
-plugin bundles, and their binaries, configs and libraries are not in release
-packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
+RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet
+and largo are **optional out-of-core plugins** installed per user (no root)
+from native plugin bundles, and their binaries, configs and libraries are not
+in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
 installed alongside the engine. Classic espeak ships as a signed v2.8 plugin
 bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed with
@@ -472,7 +473,8 @@ the configured default engine is excluded, voicego falls back to the first
 available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for
 prerequisites and voice/model setup, and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
-for installing classic espeak, espeak-ng, RHVoice, piper and Newfon from the
+for installing classic espeak, espeak-ng, RHVoice, piper, piper-streaming,
+Newfon, Granit, Lumen, Vesper, Zarya, Kadet and Largo from the
 default signed plugin catalog (`voicego plugin search`/`info`/`install`; the
 schema-2 catalog requires voicego 2.8+; the published catalog includes the
 2.8-line refresh with Linux `amd64` and `arm64` artifacts, `piper-streaming`
@@ -485,16 +487,19 @@ catalog and bundle build/sign/publish runbook is in
 bundle with the recommended `espeak-ng-data` asset instead of relying on system
 `libespeak-ng1`/`espeak-ng-data`. Newfon
 (`voicego-engine-newfon` under
-[`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md)) is
-buildable and installable from the source tree with its `install-linux.sh`,
-which uses XDG paths, appends one stanza to the user `voicego.toml`, backs up
-changes and never touches services or audio; the catalog `newfon` 0.5.0 bundle
-is a schema-2 binary-only package (Rulex library only) with an optional
-`newfon-rulex-data` asset installed at `rulex`; speech works without it, and
-the template defaults `use_rulex = false` and omits `data_path` so the asset
-binding can seed it when selected. Newfon's core is fixed at 10 kHz;
-`sample_rate` selects the emitted rate from 8000 to 96000 Hz (default 10000),
-and the default build is a synthetic stub ("not for production speech").
+[`cmd/voicego-engine-newfon/`](cmd/voicego-engine-newfon/README.md)) is now an
+external engine linking the pinned `Ravino/voicego-engine-newfon` v0.1.0
+staticlib `libnewfon_tts.a` (plugin version 0.6.0); the catalog bundle keeps
+the optional `newfon-rulex-data` asset installed at `rulex`, speech works
+without it, and the template defaults `use_rulex = false` and omits
+`data_path` so the asset binding can seed it when selected. Newfon's core is
+fixed at 10 kHz; `sample_rate` selects the emitted rate from 8000 to 96000 Hz
+(default 10000), and the default build is a synthetic stub ("not for
+production speech"). Kadet (`voicego-engine-kadet`, plugin version 1.0.0) is
+an external engine linking `Ravino/voicego-engine-kadet` v0.1.0
+`libkadet_tts.a`, exposes Russian/Ukrainian with `egor`, enables early
+streaming by default, and installs the recommended `kadet-voice-egor` catalog
+asset under `data_path`.
 `voicego plugin install piper` provisions curated VITS models as schema-2
 assets from the signed catalog
 (`ru_RU-irina-medium` recommended; `en_US-amy-low`, plus the 2.8-line additions
@@ -517,16 +522,14 @@ classic espeak and espeak-ng; each installer stages the engine under its own pri
 `plugins/<engine>/` directory with a private `lib/` and a flat activation
 symlink, so the engines coexist without overwriting a shared `plugins/lib/`.
 Bundled libraries replace the system runtime dependencies (`libespeak1`,
-`librhvoice5`); voice data is still required. Newfon's local installer keeps
-an internal schema-1 `manifest.json` legacy bundle (`--with-data` embeds the
-Rulex database and locale); the 2.8-line catalog assembles schema-2 bundles
-for piper, RHVoice, classic espeak, `espeak-ng` and `newfon` 0.5.0 (the
-earlier v2.8.0 catalog shipped newfon 0.4.0 schema-1, and the published
-refreshed index no longer emits 0.4.0). `make
+`librhvoice5`); voice data is still required. Newfon no longer has a local
+source installer: it is built via `build_native.sh`/`build_bundle.py` like the
+other external engines. The catalog assembles schema-2 bundles for piper,
+RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
+`vesper`, `zarya`, `kadet` 1.0.0 and `largo`. `make
 plugin-coexistence-test` checks side-by-side installation of the schema-2
-legacy bundles, and `make espeak-install-test`, `rhvoice-install-test`,
-`piper-install-test` and `newfon-install-test` run each installer contract
-test in scratch trees. The distributed piper template leaves `default_voice`
+legacy bundles, and `make espeak-install-test`, `rhvoice-install-test` and
+`piper-install-test` run each installer contract test in scratch trees. The distributed piper template leaves `default_voice`
 and `default_language` commented out so catalog asset installs can seed them
 once for the installed model. See [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
 [`docs/ENGINES.md`](docs/ENGINES.md) for piper details.
@@ -577,10 +580,13 @@ variant, or unpack a packed binary with `upx -d`.
     Local source builds need Go, a C compiler, `readelf`, `ldd` and the
     sherpa-onnx Go module (or `--sherpa-lib-dir`); release bundles build with
     `make piper-bundle` in the digest-pinned Debian 11 container
-  - newfon: catalog bundles the Newfon engine and `librulexdb-newfon.so.2`
-    (optional `newfon-rulex-data` asset for Rulex); local source builds need
-    Go, a C compiler, `readelf`, `ldd`, git and network access for the pinned
-    upstream sources cloned by `cmd/voicego-engine-newfon/build.py`
+  - newfon: external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked
+    into the plugin (C ABI v1); optional `newfon-rulex-data` asset for Rulex;
+    built with `make newfon-bundle` (or `make newfon-bundle-arm64`) from the
+    pinned release input
+  - kadet: external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into
+    the plugin (C ABI v1); the recommended `kadet-voice-egor` voice pack is a
+    catalog asset; built with `make kadet-bundle` (or `make kadet-bundle-arm64`)
 
 ### One-shot real build + install (recommended)
 
@@ -601,27 +607,26 @@ This installs:
 - core engine metadata → `$PREFIX/share/voicego/engines/espeak-ng/plugin.json`
 - example engine configs alongside the plugins
 
-Optional classic espeak, espeak-ng, RHVoice, piper and newfon plugins are not
-installed by
-`make install`. Install them per user from the default catalog with
-`voicego plugin install espeak`, `voicego plugin install espeak-ng`,
-`voicego plugin install rhvoice` or
-`voicego plugin install piper` (recommended compatible assets are installed by
-default; see the install flow above), or from local bundles with
-`voicego plugin install --file ... --trust-key ...`. Classic espeak can also
-be built into a signed bundle with `make espeak-plugin-bundle`; RHVoice, piper
-and newfon have `make rhvoice-bundle`, `make piper-bundle` and
-`make newfon-bundle` (all default to the Debian 11 container with staged
-`*_INPUTS`; `NATIVE_BUNDLE_ARCH` selects `amd64` or `arm64`;
+Optional classic espeak, espeak-ng, RHVoice, piper, newfon and kadet plugins
+are not installed by `make install`. Install them per user from the default
+catalog with `voicego plugin install <name>` (for example `espeak`,
+`espeak-ng`, `rhvoice`, `piper`, `newfon`, `kadet`; recommended compatible
+assets are installed by default; see the install flow above), or from local
+bundles with `voicego plugin install --file ... --trust-key ...`. Classic
+espeak can also be built into a signed bundle with `make espeak-plugin-bundle`;
+RHVoice, piper, newfon and kadet have `make rhvoice-bundle`,
+`make piper-bundle`, `make newfon-bundle` and `make kadet-bundle` (external
+engines use `make <name>-engine-input` plus `make <name>-bundle` or
+`<name>-bundle-arm64`; `NATIVE_BUNDLE_ARCH` selects `amd64` or `arm64`;
 `NATIVE_BUNDLE_MODE=local` keeps host builds for development). The catalog
 workflow builds the `espeak-ng` bundle through
 `scripts/build_native_bundles_container.sh` directly (there is no
 `espeak-ng-bundle` Makefile target).
 Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain for the local
 source flow: schema-2 installers for piper, RHVoice, classic espeak and
-espeak-ng (private
-per-engine layout, activated by a flat symlink) and a schema-1 installer for
-Newfon (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
+espeak-ng (private per-engine layout, activated by a flat symlink); Newfon is
+now built as an external engine and has no local source installer (see
+[`docs/INSTALL.md`](docs/INSTALL.md) §5).
 
 ### Building pieces individually
 
@@ -633,12 +638,15 @@ make espeak-plugin-bundle     # optional classic espeak v2.8 bundle (+ sign/cata
 make espeak-bundle            # optional out-of-core classic espeak bundle
 make rhvoice-bundle           # optional out-of-core RHVoice bundle
 make piper-bundle             # optional out-of-core piper bundle
+make newfon-engine-input      # pin/resolve external Newfon release input
 make newfon-bundle            # optional out-of-core Newfon bundle
+make kadet-engine-input       # pin/resolve external Kadet release input
+make kadet-bundle             # optional out-of-core Kadet bundle
 ```
 
 Optional bundle targets are outside `make gate`; they build in the
 digest-pinned Debian 11 container by default from staged `RHVOICE_INPUTS`,
-`ESPEAK_INPUTS`, `PIPER_INPUTS` and `NEWFON_INPUTS`, and emit bundles with
+`ESPEAK_INPUTS`, `PIPER_INPUTS` and normalized external-engine inputs, and emit bundles with
 `*.host-requirements.json` sidecars and ELF audit reports. Install the
 resulting bundles per user as described in
 [`docs/INSTALL.md`](docs/INSTALL.md) §5. Each
@@ -780,7 +788,8 @@ asset/update/rollback/remove, and notifies a matching running daemon unless
 transaction with a single deferred reload; seeds skipped because the key
 already holds a genuine value are reported. The schema-2 `plugin-index-v2.json`
 (voicego 2.8+) lists `espeak` (classic), `espeak-ng`, `rhvoice`, `piper`,
-`piper-streaming` and `newfon`; the published catalog includes the 2.8-line
+`piper-streaming`, `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet` and
+`largo`; the published catalog includes the 2.8-line
 refresh with `newfon` 0.5.0 and Linux `amd64`/`arm64` artifacts, with
 `min_voicego: 2.8.1` gating `espeak-ng` 1.0.0 and `newfon` 0.5.0 (2.8.0 hosts
 must upgrade core before installing or updating them; newfon 0.4.0 is no
@@ -803,10 +812,11 @@ bundles can be signed with `scripts/plugin_bundle_sign.py` (Ed25519 private key
 <bundle.tar.gz> --trust-key ~/.config/voicego/trust/local-trust.pub`. The
 conformance probe selects a Cyrillic phrase automatically for `ru*` catalogs,
 so Russian-only native plugins need neither `--no-check` nor `--allow-unsigned`
-when signed. The Granit, Lumen, Vesper, Zarya and Largo external-engine bundles
+when signed. The Granit, Lumen, Vesper, Zarya, Kadet and Largo external-engine bundles
 (`make granit-bundle`, `make lumen-bundle`, `make vesper-bundle`,
-`make zarya-bundle`, `make largo-bundle`) build for `amd64` and `arm64` (`*-bundle-arm64`) and sign
-every bundle with the local key flow.
+`make zarya-bundle`, `make kadet-bundle`, `make largo-bundle`) and the
+rewritten external Newfon bundle (`make newfon-bundle`) build for `amd64` and
+`arm64` (`*-bundle-arm64`) and sign every bundle with the local key flow.
 
 `plugin install ENGINE` installs the host-compatible bundle plus its
 recommended compatible assets: an interactive terminal previews the asset plan
@@ -851,10 +861,11 @@ Runtime prerequisites in 2.8 are mostly handled by the bundles and catalog
 assets: classic espeak, espeak-ng and RHVoice bundles carry their own libraries
 and the recommended data/voice assets; Piper downloads the recommended catalog
 VITS model (or you can supply your own under `models_path`, default
-`~/.local/share/voicego/models`); Newfon 0.5.0 bundles only the engine and
-`librulexdb-newfon.so.2`, with the optional `newfon-rulex-data` asset
-(`data_path` seed, default `use_rulex = false`; the earlier v2.8.0 catalog
-shipped newfon 0.4.0 as an asset-less schema-1 bundle with data bundled).
+`~/.local/share/voicego/models`); Newfon 0.6.0 links the pinned external
+`libnewfon_tts.a` staticlib and keeps the optional `newfon-rulex-data` asset
+(`data_path` seed, default `use_rulex = false`); Kadet 1.0.0 links the pinned
+external `libkadet_tts.a` staticlib and installs the recommended
+`kadet-voice-egor` voice pack under `$XDG_DATA_HOME/voicego/engines/kadet/data`.
 Granit installs its three recommended Miron VGV1 voice-pack catalog assets
 (`miron16ct`, `miron16`, `miron11`) into
 `$XDG_DATA_HOME/voicego/engines/granit/data` via the `data_path` seed.
@@ -864,7 +875,9 @@ Lumen 1.0.1 installs six recommended VGTTSIX1 voice packs (`yar`, `yar_premium`,
 recommended VSPK1 banks (`mark`, `taya`) into
 `$XDG_DATA_HOME/voicego/engines/vesper/data`, Zarya 1.0.0 installs one
 recommended Sonya voice pack (`zarya-voice-sonya`) into
-`$XDG_DATA_HOME/voicego/engines/zarya/data`, and Largo 1.0.0 installs two
+`$XDG_DATA_HOME/voicego/engines/zarya/data`, Kadet 1.0.0 installs the
+recommended `kadet-voice-egor` pack into
+`$XDG_DATA_HOME/voicego/engines/kadet/data`, and Largo 1.0.0 installs two
 recommended LGP1 voice packs (`lina`, `dan`, 44000 Hz) into
 `$XDG_DATA_HOME/voicego/engines/largo/data`, all via the `data_path` seed.
 `plugin search`/`list`/`info` share
@@ -1024,9 +1037,10 @@ writable) in a plugin search directory (per-user
 `/usr/libexec/voicego`, or set `[engines].plugin_dir`), add an enabled
 `[[engines.engine]]` entry in `voicego.toml`, and voicego will launch and
 supervise it. `config` is optional; `validate = "strict"` makes eager boot
-failures fatal. Unconfigured binaries are never executed. The five in-tree
+failures fatal. Unconfigured binaries are never executed. The in-tree
 engine plugins under `cmd/` (core espeak-ng and optional
-espeak/rhvoice/piper/newfon, plus a stub) are working references;
+espeak/rhvoice/piper/piper-streaming/newfon/kadet plus the external-engine
+plugins granit/lumen/vesper/zarya/largo, and a stub) are working references;
 `cmd/voicego-engine-espeak-ng/main.go` is the canonical shape.
 
 Full docs: [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md) (normative),

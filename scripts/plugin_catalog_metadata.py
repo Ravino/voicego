@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "largo")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -60,13 +60,16 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "newfon": {
         "display_name": "Newfon",
         "description": (
-            "Built-in Newfon Russian speech engine with four voices; Rulex "
+            "External Newfon Russian speech engine from the "
+            "Ravino/voicego-engine-newfon repository, linked as a pinned "
+            "staticlib with four built-in voices; the optional RuLex "
             "dictionary and locale data are supplied by the catalog "
             "newfon-rulex-data asset, the user or the system."
         ),
         "tags": ["newfon"],
         "catalog_tags": ["newfon"],
         "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-newfon",
     },
     "espeak": {
         "display_name": "eSpeak (classic)",
@@ -146,6 +149,20 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "group": "main",
         "source_repo": "https://github.com/Ravino/voicego-engine-zarya",
     },
+    "kadet": {
+        "display_name": "Kadet",
+        "description": (
+            "Clean-room Russian and Ukrainian speech engine from the external "
+            "Ravino/voicego-engine-kadet repository, linked as a pinned "
+            "staticlib; the Russian/Ukrainian Egor voice pack is delivered as "
+            "a recommended catalog data asset pinned from the voicepacks-v1 "
+            "release."
+        ),
+        "tags": ["kadet", "ru", "uk"],
+        "catalog_tags": ["kadet", "ru", "uk"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-kadet",
+    },
     "largo": {
         "display_name": "Largo",
         "description": (
@@ -163,10 +180,10 @@ ENGINE_META: dict[str, dict[str, Any]] = {
 }
 
 # The 2.8.1 catalog refresh introduces the data asset kind and the
-# espeak_ng_data layout validator, which 2.8.0 hosts reject.  Newfon 0.5.0 and
-# eSpeak NG 1.0.0 are therefore gated on voicego 2.8.1.  Trade-off: the refresh
-# only emits newfon 0.5.0, so 2.8.0 hosts cannot install newfon from the
-# refreshed catalog until they upgrade; publish the 2.8.1 core release before
+# espeak_ng_data layout validator, which 2.8.0 hosts reject. Newfon 0.6.0,
+# Kadet 1.0.0 and eSpeak NG 1.0.0 are therefore gated on voicego 2.8.1.
+# Trade-off: the refreshed catalog emits newer versions, so 2.8.0 hosts cannot
+# install them until they upgrade; publish the 2.8.1+ core release before
 # dispatching this catalog workflow (an old catalog remains available to 2.8.0).
 CATALOG_REFRESH_MIN_VOICEGO = "2.8.1"
 ENGINE_MIN_VOICEGO = {
@@ -176,9 +193,19 @@ ENGINE_MIN_VOICEGO = {
     "lumen": CATALOG_REFRESH_MIN_VOICEGO,
     "vesper": CATALOG_REFRESH_MIN_VOICEGO,
     "zarya": CATALOG_REFRESH_MIN_VOICEGO,
+    "kadet": CATALOG_REFRESH_MIN_VOICEGO,
     "largo": CATALOG_REFRESH_MIN_VOICEGO,
 }
-ENGINE_PROTOCOL_MIN_MINOR = {"piper-streaming": 3, "granit": 0, "lumen": 0, "vesper": 0, "zarya": 0, "largo": 0}
+ENGINE_PROTOCOL_MIN_MINOR = {
+    "piper-streaming": 3,
+    "newfon": 0,
+    "granit": 0,
+    "lumen": 0,
+    "vesper": 0,
+    "zarya": 0,
+    "kadet": 0,
+    "largo": 0,
+}
 ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
 PIPER_MODELS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -585,12 +612,12 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "build_recipe": PIPER_NATIVE_BUILD_RECIPE,
     },
     "newfon": {
-        "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8",
-        "license_url": NEWFON_SOURCE_URL,
+        "license": "MIT OR Apache-2.0 AND MIT AND LGPL-2.1-or-later AND GPL-2.0-or-later AND OpenLDAP-2.8",
+        "license_url": "https://github.com/Ravino/voicego-engine-newfon/blob/v0.1.0/LICENSE",
         "license_class": "free",
-        "source_url": NEWFON_SOURCE_URL,
-        "source_revision": NEWFON_SOURCE_REVISION,
-        "build_recipe": NEWFON_NATIVE_BUILD_RECIPE,
+        "source_url": "https://github.com/Ravino/voicego-engine-newfon/releases/tag/v0.1.0",
+        "source_revision": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
+        "build_recipe": "newfon-engine-release-v1",
     },
     "espeak-ng": {
         "license": "GPL-3.0-or-later",
@@ -639,6 +666,14 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_url": "https://github.com/Ravino/voicego-engine-zarya/releases/tag/v0.2.0",
         "source_revision": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
         "build_recipe": "zarya-engine-release-v1",
+    },
+    "kadet": {
+        "license": "MIT OR Apache-2.0",
+        "license_url": "https://github.com/Ravino/voicego-engine-kadet/blob/v0.1.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-kadet/releases/tag/v0.1.0",
+        "source_revision": "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
+        "build_recipe": "kadet-engine-release-v1",
     },
     "largo": {
         "license": "MIT OR Apache-2.0",
@@ -743,6 +778,23 @@ LARGO_VOICE_LICENSE: dict[str, str] = {
     "license_url": LARGO_VOICE_SOURCE_URL,
 }
 LARGO_VOICE_REQUIREMENT_ID = "largo_voices"
+KADET_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-kadet/releases/tag/voicepacks-v1"
+)
+KADET_VOICE_SOURCE_REVISION = "voicepacks-v1"
+KADET_VOICE_DATA_BUILD_RECIPE = "kadet-voice-pack-release-v1"
+KADET_VOICE_ASSET_VERSION = "1.0.0"
+KADET_VOICE_LOCK_ENTRY = "kadet-voice-packs"
+# (pack id, display name, native sample rate) in catalog order.
+KADET_VOICE_PACKS: list[tuple[str, str, int]] = [
+    ("egor", "Egor", 22050),
+]
+KADET_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Kadet voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": KADET_VOICE_SOURCE_URL,
+}
+KADET_VOICE_REQUIREMENT_ID = "kadet_voices"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -1875,6 +1927,192 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             max=8192,
         ),
     ],
+    "kadet": [
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for voice packs (<data_path>/<pack>/) and optional dictionary overlays (<data_path>/dicts/); empty resolves to $XDG_DATA_HOME/voicego/engines/kadet/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices root override; empty uses KADET_VOICES_DIR, KADET_VOICE_DIR, VOICEGO_VOICES_DIR, then data_path.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_path",
+            "path",
+            "Optional dictionary file or directory passed as params.dict_path; empty probes bundled dicts beside the plugin binary, <data_path>/dicts and per-user voicego dicts directories unless KADET_DICT_DIR is set.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Accepted alias for dict_path; set at most one.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Voice pack id used when a request omits the voice; empty selects egor, then the first installed pack.",
+            "voices",
+            default="egor",
+        ),
+        _field(
+            "early_stream",
+            "boolean",
+            "Document that the engine streams PCM as soon as chunks are finalized (always on); keep true for out-of-box low latency.",
+            "latency",
+            default=True,
+        ),
+        _field(
+            "chunk_samples",
+            "integer",
+            "PCM callback chunk size in samples requested from the engine (256 is the low-latency setting).",
+            "latency",
+            default=1024,
+            min=64,
+            max=65536,
+        ),
+        _field(
+            "speed",
+            "integer",
+            "Native speed grid value (0..100, default 50); effective rate is max(0.3, speed/50).",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "pitch",
+            "integer",
+            "Native pitch grid value (0..100, default 50); pitch factor is 1 + (pitch-50)/250.",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "volume",
+            "integer",
+            "Native volume grid value (0..100, default 100); linear factor is max(0.1, volume/100).",
+            "audio",
+            default=100,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "rate",
+            "number",
+            "Optional multiplicative rate factor override mapped to speed as round(rate*50).",
+            "prosody",
+            min=0.2,
+            max=4.0,
+        ),
+        _field(
+            "pitch_scale",
+            "number",
+            "Optional multiplicative pitch factor override mapped to pitch as round(50+(pitch_scale-1)*250).",
+            "prosody",
+            min=0.5,
+            max=2.0,
+        ),
+        _field(
+            "volume_scale",
+            "number",
+            "Optional multiplicative volume factor override mapped to volume as round(volume_scale*100).",
+            "audio",
+            min=0.0,
+            max=2.0,
+        ),
+        _field(
+            "lang",
+            "string",
+            "Default frontend language: ru or uk; an explicit uk request selects Ukrainian.",
+            "text",
+            default="ru",
+            enum=["ru", "uk"],
+        ),
+        _field(
+            "variant",
+            "string",
+            "Latin reading variant: latin or pseudo.",
+            "text",
+            default="latin",
+            enum=["latin", "pseudo"],
+        ),
+        _field(
+            "dict_on",
+            "boolean",
+            "Apply loaded dictionaries.",
+            "text",
+            default=True,
+        ),
+        _field(
+            "abbreviations",
+            "boolean",
+            "Expand vowel-less abbreviations to letter names.",
+            "text",
+            default=True,
+        ),
+        _field(
+            "single_preposition",
+            "boolean",
+            "Preserve single-letter prepositions instead of naming the letter.",
+            "text",
+            default=True,
+        ),
+        _field(
+            "punctuation_level",
+            "integer",
+            "Symbol/punctuation reading level: 0 none, 1 some, 2 most, 3 all.",
+            "text",
+            default=0,
+            min=0,
+            max=3,
+        ),
+        _field(
+            "number_size",
+            "integer",
+            "Distinct-digit threshold above which numbers are read digit-by-digit (0 selects the engine default 12).",
+            "text",
+            default=12,
+            min=0,
+            max=1000000,
+        ),
+        _field(
+            "word_pause_ms",
+            "integer",
+            "Word pause length in milliseconds.",
+            "prosody",
+            default=10,
+            min=0,
+            max=10000,
+        ),
+        _field(
+            "comma_pause_ms",
+            "integer",
+            "Comma pause length in milliseconds.",
+            "prosody",
+            default=50,
+            min=0,
+            max=10000,
+        ),
+        _field(
+            "dot_pause_ms",
+            "integer",
+            "Dot pause length in milliseconds.",
+            "prosody",
+            default=100,
+            min=0,
+            max=10000,
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -1890,6 +2128,7 @@ VOICES_META["granit"] = {"mode": "dynamic"}
 VOICES_META["lumen"] = {"mode": "dynamic"}
 VOICES_META["vesper"] = {"mode": "dynamic"}
 VOICES_META["zarya"] = {"mode": "dynamic"}
+VOICES_META["kadet"] = {"mode": "dynamic"}
 VOICES_META["largo"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
@@ -1904,6 +2143,7 @@ MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "lumen": 2,
     "vesper": 2,
     "zarya": 2,
+    "kadet": 2,
     "largo": 2,
 }
 
@@ -1965,9 +2205,6 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         {"entry": _catalog_model_requirement()},
     ],
     "newfon": [
-        {"entry": _bundled_library(
-            "newfon_rulex_library", "librulexdb-newfon.so.2", "lib/librulexdb-newfon.so.2"
-        )},
         {"entry": {
             "id": "newfon_data",
             "kind": "data",
@@ -2069,6 +2306,16 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "zarya": [
         {"entry": {
             "id": ZARYA_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": False,
+        }},
+    ],
+    "kadet": [
+        {"entry": {
+            "id": KADET_VOICE_REQUIREMENT_ID,
             "kind": "voice_data",
             "config_key": "data_path",
             "default": "",
@@ -2408,6 +2655,39 @@ VESPER_ASSET_TEMPLATES = _vesper_voice_asset_templates()
 ZARYA_ASSET_TEMPLATES = _zarya_voice_asset_templates()
 
 
+def _kadet_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display, sample_rate in KADET_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"kadet-voice-{pack}",
+                kind="voice",
+                asset_version=KADET_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Kadet Russian/Ukrainian voice: {display}",
+                description=(
+                    f"Kadet voice pack {pack} ({display}, {sample_rate} Hz) "
+                    "installed under the engine data directory as a "
+                    "meta.tsv/pack.json/units.pcm voice pack."
+                ),
+                license_info=KADET_VOICE_LICENSE,
+                tags=["data", "voice", "kadet", "ru", "uk", pack],
+                install_path=pack,
+                source_url=KADET_VOICE_SOURCE_URL,
+                source_revision=KADET_VOICE_SOURCE_REVISION,
+                build_recipe=KADET_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["kadet"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
+KADET_ASSET_TEMPLATES = _kadet_voice_asset_templates()
+
+
 def _largo_voice_asset_templates() -> list[dict[str, Any]]:
     templates: list[dict[str, Any]] = []
     for pack, display, sample_rate in LARGO_VOICE_PACKS:
@@ -2744,6 +3024,26 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
+    "kadet": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": KADET_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": ["meta.tsv", "pack.json", "units.pcm"],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
     "largo": {
         "contract_version": 1,
         "kinds": {
@@ -2778,6 +3078,7 @@ PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "lumen": LUMEN_ASSET_TEMPLATES,
     "vesper": VESPER_ASSET_TEMPLATES,
     "zarya": ZARYA_ASSET_TEMPLATES,
+    "kadet": KADET_ASSET_TEMPLATES,
     "largo": LARGO_ASSET_TEMPLATES,
 }
 

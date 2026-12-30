@@ -1,15 +1,18 @@
 #!/bin/bash
 # voice_engine_smoke.sh — isolated test-daemon SSIP smoke for a native Russian
-# engine plugin (lumen, vesper, zarya or largo). Null sink, own socket/pid/runtime
+# engine plugin (lumen, vesper, zarya, kadet, newfon or largo). Null sink, own socket/pid/runtime
 # under the project tmp root; never touches production voicegod, ~/.local or
 # any audio device.
 #
-# Usage: voice_engine_smoke.sh <lumen|vesper|zarya|largo>
+# Usage: voice_engine_smoke.sh <lumen|vesper|zarya|kadet|newfon|largo>
 # Env overrides:
-#   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR / ZARYA_ENGINE_DIR / LARGO_ENGINE_DIR
+#   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR / ZARYA_ENGINE_DIR / KADET_ENGINE_DIR /
+#   NEWFON_ENGINE_DIR / LARGO_ENGINE_DIR
 #       (normalized release input directory)
-#   LUMEN_OUT / VESPER_OUT / ZARYA_OUT / LARGO_OUT (plugin bundle output directory)
-#   LUMEN_TEST_VOICES_DIR / ... / LARGO_TEST_VOICES_DIR (clean test voice packs)
+#   LUMEN_OUT / VESPER_OUT / ZARYA_OUT / KADET_OUT / NEWFON_OUT / LARGO_OUT
+#       (plugin bundle output directory)
+#   LUMEN_TEST_VOICES_DIR / ... / KADET_TEST_VOICES_DIR / LARGO_TEST_VOICES_DIR
+#       (clean test voice packs)
 #   <ENGINE>_SMOKE_KEEP=1 keeps the scratch directory and prints its path.
 #
 # Steps:
@@ -77,6 +80,33 @@ default_preset = "warm"'
         CANCEL_REPEATS=1000
         ALLOW_ZERO_CANCEL_BYTES=0
         ;;
+    kadet)
+        ENV_PREFIX=KADET
+        ENGINE_DIR="${KADET_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/kadet-amd64}"
+        OUT="${KADET_OUT:-}"
+        VOICES_DIR="${KADET_TEST_VOICES_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/kadet-voice-src}"
+        DEFAULT_VOICE="egor"
+        EXPECTED_VOICES="egor"
+        EXPECTED_RATE="22050"
+        CONFIG_EXTRA='default_voice = "egor"'
+        ROOT_PREFIX="kd"
+        CANCEL_REPEATS=1000
+        ALLOW_ZERO_CANCEL_BYTES=0
+        ;;
+    newfon)
+        ENV_PREFIX=NEWFON
+        ENGINE_DIR="${NEWFON_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/newfon-amd64}"
+        OUT="${NEWFON_OUT:-}"
+        VOICES_DIR=""
+        DEFAULT_VOICE="newfon-male-1"
+        EXPECTED_VOICES="newfon-female-1,newfon-female-2,newfon-male-1,newfon-male-2"
+        EXPECTED_RATE="10000"
+        CONFIG_EXTRA='default_voice = "newfon-male-1"'
+        CONFIG_WITH_VOICES_DIR=0
+        ROOT_PREFIX="nf"
+        CANCEL_REPEATS=1000
+        ALLOW_ZERO_CANCEL_BYTES=0
+        ;;
     largo)
         ENV_PREFIX=LARGO
         ENGINE_DIR="${LARGO_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/largo-amd64}"
@@ -95,7 +125,7 @@ default_preset = "warm"'
         ALLOW_ZERO_CANCEL_BYTES=0
         ;;
     *)
-        echo "usage: $0 <lumen|vesper|zarya|largo>" >&2
+        echo "usage: $0 <lumen|vesper|zarya|kadet|newfon|largo>" >&2
         exit 2
         ;;
 esac
@@ -145,6 +175,14 @@ case "${ENGINE}" in
             echo "SKIP: zarya voice pack not found under ${VOICES_DIR} (set ZARYA_TEST_VOICES_DIR)" >&2
             exit 0
         fi
+        ;;
+    kadet)
+        if [ ! -f "${VOICES_DIR}/meta.tsv" ] && [ ! -f "${VOICES_DIR}/egor/meta.tsv" ]; then
+            echo "SKIP: kadet voice pack not found under ${VOICES_DIR} (set KADET_TEST_VOICES_DIR)" >&2
+            exit 0
+        fi
+        ;;
+    newfon)
         ;;
     largo)
         if ! { [ -f "${VOICES_DIR}/lina.lgp" ] || [ -f "${VOICES_DIR}/lina/lina.lgp" ]; } ||
@@ -239,11 +277,18 @@ echo "[2/5] building stub voicegod test binary and isolated config…"
 ( cd "${REPO}" && "${GO_BIN}" build -o "${ROOT}/bin/voicegod" ./cmd/voicegod )
 
 printf 'name = "null"\n' > "${ROOT}/outputs/null.toml"
-cat > "${ROOT}/engines/${ENGINE}.toml" <<EOF
+if [ "${CONFIG_WITH_VOICES_DIR:-1}" = "1" ]; then
+    cat > "${ROOT}/engines/${ENGINE}.toml" <<EOF
 # Isolated smoke config for the ${ENGINE} plugin (local test packs, never shipped).
 voices_dir = "${VOICES_DIR}"
 ${CONFIG_EXTRA}
 EOF
+else
+    cat > "${ROOT}/engines/${ENGINE}.toml" <<EOF
+# Isolated smoke config for the ${ENGINE} plugin.
+${CONFIG_EXTRA}
+EOF
+fi
 cat > "${ROOT}/voicego.toml" <<EOF
 # Isolated test-daemon config: null sink, ${ENGINE} engine, own socket/paths.
 [server]

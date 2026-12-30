@@ -49,8 +49,8 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
         re.compile(r'const\s+pluginVersion\s*=\s*"([^"]+)"'),
     ),
     "newfon": (
-        "cmd/voicego-engine-newfon/engine.go",
-        re.compile(r'PluginVersion\s*:\s*"([^"]+)"'),
+        "cmd/voicego-engine-newfon/version.go",
+        re.compile(r'^\s*const\s+pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
     ),
     "espeak-ng": (
         "cmd/voicego-engine-espeak-ng/engine.go",
@@ -74,6 +74,10 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
     ),
     "zarya": (
         "cmd/voicego-engine-zarya/engine.go",
+        re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
+    ),
+    "kadet": (
+        "cmd/voicego-engine-kadet/engine.go",
         re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
     ),
     "largo": (
@@ -297,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         "resolve",
         help="print the pinned revision for an engine's current plugin version",
     )
-    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng, granit, lumen, vesper, zarya, largo)")
+    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng, granit, lumen, vesper, zarya, kadet, largo)")
     resolve.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     resolve.add_argument(
         "--file",
@@ -310,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         "check-lock",
         help="verify an engine's build revision matches the upstreams lock commit",
     )
-    check.add_argument("--engine", required=True, help="engine name (granit, lumen, vesper, zarya, largo)")
+    check.add_argument("--engine", required=True, help="engine name (granit, lumen, vesper, zarya, kadet, largo, newfon)")
     check.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     check.add_argument(
         "--file",

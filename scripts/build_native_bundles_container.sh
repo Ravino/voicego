@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|largo --arch amd64|arm64 \
+#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo --arch amd64|arm64 \
 #     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|largo) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -77,7 +77,6 @@ case "$JOBS" in ''|*[!0-9]*|0) die "--jobs must be a positive integer" ;; esac
 [ -f "$LOCK_FILE" ] || die "missing builder lock file: $LOCK_FILE"
 [ -f "$DOCKERFILE" ] || die "missing builder Dockerfile: $DOCKERFILE"
 if [ -n "$SMOKE_DATA" ]; then [ -d "$SMOKE_DATA" ] || die "--smoke-data is not a directory: $SMOKE_DATA"; SMOKE_DATA="$(cd "$SMOKE_DATA" && pwd)"; fi
-if [ "$ENGINE" = "newfon" ] && [ -n "$PLUGIN_VERSION" ]; then die "--version is not supported for newfon (its version comes from the pinned source)"; fi
 
 # Validate the lock against the requested distro/arch/go version and the
 # Dockerfile content. The lock is the single source for the image tag and pins.
@@ -269,11 +268,6 @@ for item in go.mod go.sum LICENSE cmd internal pkg plugins scripts packaging con
     [ -e "$REPO_ROOT/$item" ] || continue
     cp -a --reflink=auto "$REPO_ROOT/$item" "$WORKDIR/repo/"
 done
-# The Newfon builder reads its tracked example config and patch set from the
-# repo HEAD via git (never from the worktree), so it needs the repo gitdir.
-if [ "$ENGINE" = "newfon" ] && [ -d "$REPO_ROOT/.git" ]; then
-    cp -a --reflink=auto "$REPO_ROOT/.git" "$WORKDIR/repo/.git"
-fi
 cp -a --reflink=auto "$INPUTS/." "$WORKDIR/inputs/"
 SMOKE_PROVIDED=0
 if [ -n "$SMOKE_DATA" ]; then
@@ -363,16 +357,6 @@ find_piper_streaming_ort_lib_dir() {
             printf '%s\n' "$d"; return 0
         fi
     done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
-    return 1
-}
-find_newfon_source() {
-    local mf d
-    while IFS= read -r mf; do
-        d="${mf%/src/Makefile}"
-        if [ -d "$d/Newfon_core" ] && { [ -d "$d/.git" ] || [ -f "$d/.git" ]; }; then
-            printf '%s\n' "$d"; return 0
-        fi
-    done < <(find /work/inputs -maxdepth 5 -type f -path '*/src/Makefile' | sort)
     return 1
 }
 find_granit_engine_dir() {
@@ -526,6 +510,19 @@ elif engine == "piper-streaming":
             note = f"piper-streaming models_path={models} (preload disabled for handshake smoke)"
     else:
         note = "no piper-streaming split bundle (encoder.onnx+decoder.onnx+tokens.txt+split.json+espeak-ng-data) in --smoke-data"
+elif engine == "kadet":
+    voices_dir = None
+    if provided:
+        for d in bounded_dirs(root, 5):
+            if (d / "meta.tsv").is_file() and (d / "pack.json").is_file() and (d / "units.pcm").is_file():
+                voices_dir = d.parent if d.name == "egor" else d
+                break
+    if voices_dir is not None:
+        cfg_text = f"voices_dir = {json.dumps(str(voices_dir))}\n"
+        found = True
+        note = f"kadet voices_dir={voices_dir}"
+    else:
+        note = "no kadet voice pack (meta.tsv+pack.json+units.pcm) in --smoke-data"
 elif engine == "newfon":
     found = True
     cfg_text = ""
@@ -656,18 +653,6 @@ case "$ENGINE" in
         [ -z "$PLUGIN_VERSION" ] || streaming_args+=(--version "$PLUGIN_VERSION")
         bash /work/repo/scripts/build_piper_streaming_native.sh "${streaming_args[@]}"
         ;;
-    newfon)
-        SRC="$(find_newfon_source)" || FAIL "Newfon checkout (with .git and Newfon_core) not found under /work/inputs"
-        LOG "Newfon checkout: $SRC"
-        rm -rf /work/work/newfon "$BUNDLE"
-        newfon_build=(--newfon "$SRC" --out "$BUNDLE" --work-dir /work/work/newfon --locale auto --skip-tests)
-        if python3 /work/repo/cmd/voicego-engine-newfon/build.py --help 2>&1 | grep -q -- '--arch'; then
-            newfon_build+=(--arch "$ARCH")
-        fi
-        python3 /work/repo/cmd/voicego-engine-newfon/build.py "${newfon_build[@]}"
-        cp /work/workout/newfon.host-requirements.json "$ART/newfon.host-requirements.json"
-        cp /work/workout/newfon.elf-report.json "$ART/newfon.elf-report.json"
-        ;;
     granit)
         GRANIT_INPUT_DIR="$(find_granit_engine_dir)" || FAIL "normalized Granit engine input (include/granit_tts.h + libgranit_tts.a) not found under /work/inputs"
         LOG "Granit engine input: $GRANIT_INPUT_DIR"
@@ -699,7 +684,7 @@ PY_GRANIT_LOCK
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
         ;;
-    lumen|vesper|zarya|largo)
+    lumen|vesper|zarya|kadet|newfon|largo)
         ENGINE_INPUT_DIR="$(find_external_engine_dir "$ENGINE")" || FAIL "normalized ${ENGINE} engine input (include/${ENGINE}_tts.h + lib${ENGINE}_tts.a) not found under /work/inputs"
         LOG "${ENGINE} engine input: $ENGINE_INPUT_DIR"
         mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$ENGINE" <<'PY_ENGINE_LOCK'
@@ -818,12 +803,6 @@ if [ -d /work/unpacked/lib ]; then
         fi
     done
 fi
-if [ "$ENGINE" = newfon ]; then
-    for f in /work/unpacked/librulexdb-newfon.so*; do
-        [ -f "$f" ] || continue
-        check_runpath "$f" '$ORIGIN'
-    done
-fi
 
 LOG "no bundled glibc / dynamic loader check"
 if find /work/unpacked -type f -printf '%f\n' | grep -qE '^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|ld-linux|ld-musl)'; then
@@ -861,7 +840,6 @@ required = {
     "espeak-ng": ["libespeak-ng.so.1"],
     "piper": ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
     "piper-streaming": ["libespeak-ng.so.1", "libonnxruntime.so"],
-    "newfon": ["librulexdb-newfon.so.2"],
 }.get(engine, [])
 found = {}
 violations = []
@@ -879,8 +857,6 @@ for raw in text.splitlines():
         if resolved == libdir or str(resolved).startswith(str(libdir) + os.sep):
             continue
         if resolved == bundle or str(resolved).startswith(str(bundle) + os.sep):
-            if engine == "newfon" and resolved.name.startswith("librulexdb-newfon.so"):
-                continue
             violations.append(f"non-lib bundled resolution {name} => {path}")
             continue
         if name in glibc_allow and (path.startswith("/lib/") or path.startswith("/lib64/") or path.startswith("/usr/lib/")):
@@ -898,12 +874,8 @@ for name in required:
         violations.append(f"required bundled dependency {name} not reported by ldd")
         continue
     resolved = Path(path).resolve()
-    if engine == "newfon":
-        if not (resolved == bundle or str(resolved).startswith(str(bundle) + os.sep)):
-            violations.append(f"{name} resolved outside bundle: {path}")
-    else:
-        if not str(resolved).startswith(str(libdir) + os.sep):
-            violations.append(f"{name} resolved outside bundle lib/: {path}")
+    if not str(resolved).startswith(str(libdir) + os.sep):
+        violations.append(f"{name} resolved outside bundle lib/: {path}")
 if violations:
     raise SystemExit("ldd policy violations:\n  " + "\n  ".join(violations))
 print("LDD_POLICY_OK found=" + ",".join(sorted(found)))

@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya largo; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -404,7 +404,7 @@ if grep -Eq '^[[:space:]]*data_path[[:space:]]*=' "$e/config/voicego/engines/new
 fi
 check_asset_not_installed newfon newfon-rulex-data "$e"
 [ -f "$e/config/voicego/engines.d/newfon.toml" ] || fail "newfon drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.1" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.6.0" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 start_daemon "$e"
 wait_runtime "$e" newfon 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine newfon -language ru \
@@ -427,7 +427,7 @@ check_asset_installed newfon newfon-rulex-data "$e"
 rulex_data="$e/data/voicego/engines/newfon/data"
 [ -f "$rulex_data/rulex/rulex.db" ] || fail "newfon rulex.db missing at $rulex_data/rulex/rulex.db"
 [ -f "$rulex_data/rulex/locale/ru_RU.KOI8-R/LC_CTYPE" ] || fail "newfon rulex locale missing under $rulex_data/rulex/locale"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.5.1" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/newfon/0.6.0" --engine newfon --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 sed -i 's/^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*false/use_rulex = true/' "$e/config/voicego/engines/newfon.toml"
 check_config "$e/config/voicego/engines/newfon.toml" \
   '^[[:space:]]*use_rulex[[:space:]]*=[[:space:]]*true'
@@ -579,6 +579,34 @@ start_daemon "$e"
 wait_runtime "$e" zarya 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine zarya -language ru \
   -voice sonya -text "привет" -timeout 120s | tee "$e/ssip-sonya.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Kadet: schema-2 bundle + recommended catalog Egor voice pack ---
+log "kadet flow"
+e="$W/kadet"
+write_env_config "$e" kadet ru egor
+set_env_vars "$e"
+run_cli plugin info kadet --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "kadet"' "$e/info.json" || grep -qF '"name": "kadet"' "$e/info.json" || fail "kadet info output unexpected"
+install_from_catalog "$e" kadet --yes --no-reload
+[ -f "$e/config/voicego/engines/kadet.toml" ] || fail "kadet engine config missing"
+check_config "$e/config/voicego/engines/kadet.toml" \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+kadet_data="$e/data/voicego/engines/kadet/data"
+grep -qF "data_path = \"$kadet_data\"" "$e/config/voicego/engines/kadet.toml" || \
+  fail "kadet data_path was not seeded to $kadet_data"
+check_asset_installed kadet kadet-voice-egor "$e"
+for file in meta.tsv pack.json units.pcm; do
+  [ -f "$kadet_data/egor/$file" ] || fail "kadet asset egor $file missing at $kadet_data/egor"
+done
+[ -f "$e/config/voicego/engines.d/kadet.toml" ] || fail "kadet drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/kadet/1.0.0" --engine kadet --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+start_daemon "$e"
+wait_runtime "$e" kadet 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine kadet -language ru \
+  -voice egor -text "привет" -timeout 120s | tee "$e/ssip-egor.txt"
 wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e

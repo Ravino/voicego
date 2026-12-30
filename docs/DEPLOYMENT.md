@@ -130,8 +130,11 @@ Notable differences from the hand-copied source layout:
   `rulex_dictionary` and sets `use_rulex = false`. Installing the catalog
   `newfon-rulex-data` asset seeds `data_path` with the engine data root
   (`$XDG_DATA_HOME/voicego/engines/newfon/data`, containing `rulex/rulex.db`
-  and `rulex/locale/`); a plain binary-only install leaves `data_path` unset
-  and Rulex disabled.
+  and `rulex/locale/`); a plain engine install leaves `data_path` unset and
+  Rulex disabled.
+- Kadet's `kadet.example.toml` uses `data_path` for voice packs; installing
+  the recommended `kadet-voice-egor` asset seeds
+  `$XDG_DATA_HOME/voicego/engines/kadet/data` with `egor/{meta.tsv,pack.json,units.pcm}`.
 - An unavailable enabled engine (missing plugin binary, `libespeak*` or, for
   optional RHVoice, `librhvoice*`, voice data, or piper model/libs) is
   excluded with a WARN and the daemon serves the remaining engines; boot is

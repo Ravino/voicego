@@ -420,15 +420,15 @@ For the complete operator and publisher reference see
   bounded at 1 MiB and 256 KiB, and contained metadata/template reads are
   capped at 1 MiB without following symlinks. The catalog builder
   (`scripts/build_plugin_catalog.py`) emits schema-2 manifests for `piper`,
-  `rhvoice`, classic `espeak`, `espeak-ng` and `newfon` 0.5.0 (with catalog
+  `rhvoice`, classic `espeak`, `espeak-ng` and `newfon` 0.6.0 (with catalog
   data assets supplied by
   `--data-manifest`; four manifests are required: `rhvoice`, `espeak`,
   `espeak-ng`, `newfon`);
   `scripts/build_espeak_plugin_bundle.py` emits schema-2 classic espeak
   bundles. The legacy per-engine `build_bundle.py` and `install-linux.sh`
   scripts for piper, RHVoice, classic espeak and espeak-ng all use schema-2
-  `plugin.json`
-  (`newfon` remains schema-1 on the local source installer). Their installers stage each engine into its own
+  `plugin.json` (Newfon now uses the external-engine
+  `build_native.sh`/`build_bundle.py` flow). Their installers stage each engine into its own
   private `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/<engine>/`
   directory with bundled libraries in `plugins/<engine>/lib/` and a relative
   flat activation symlink `plugins/voicego-engine-<engine> ->
@@ -437,8 +437,8 @@ For the complete operator and publisher reference see
   `LD_LIBRARY_PATH`). `make plugin-coexistence-test` installs schema-2 classic
   espeak, RHVoice and piper bundles in several orders into one scratch XDG tree
   and checks their private lib digests and resolution; `make
-  espeak-install-test`, `make rhvoice-install-test`, `make piper-install-test`
-  and `make newfon-install-test` run the per-engine installer contract tests.
+  espeak-install-test`, `make rhvoice-install-test` and `make piper-install-test`
+  run the per-engine installer contract tests.
   All are scratch-only and outside `make gate`.
 - **Requirements, host compatibility and licenses.**
   `runtime.requirements` entries (`id`, `kind` = `library`/`data_dir`/
@@ -539,7 +539,7 @@ For the complete operator and publisher reference see
   forced. `remove` keeps config by default; `--purge` removes plugin state and
   managed assets but keeps the runtime config (with a warning) for schema-2
   plugins and any plugin with an asset ledger. Only legacy schema-1 plugins
-  (pre-2.8 catalog or the local `newfon` source installer) retain the old
+  (pre-2.8 catalog) retain the old
   `--purge` deletion of an unchanged config (modified
   legacy config needs `--force`); non-interactive purge requires
   `--yes`/`--force`. `rollback` swaps to the previous version after hash,

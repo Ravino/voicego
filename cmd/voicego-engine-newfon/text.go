@@ -1,3 +1,5 @@
+//go:build !linux || !newfon_real || !cgo
+
 package main
 
 import (
@@ -356,21 +358,6 @@ func sourceSegments(text string) []string {
 }
 
 func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
-
-// isRussianWord reports whether word is a non-empty Russian word using basic
-// Cyrillic letters, matching dictionary key validation.
-func isRussianWord(word string) bool {
-	if word == "" {
-		return false
-	}
-	for _, r := range word {
-		r = unicode.ToLower(r)
-		if (r < 'а' || r > 'я') && r != 'ё' {
-			return false
-		}
-	}
-	return true
-}
 
 // replaceCharacters mirrors upstream _replaceCharacters: keys are looked up
 // lowercased and values replace the original rune.

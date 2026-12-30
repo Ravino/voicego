@@ -1,0 +1,77 @@
+# voicego-engine-kadet — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# voicegod passes this file path through VOICEGO_PLUGIN_CONFIG and never parses
+# it. Every key is optional; an absent file yields the built-in defaults below.
+# Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice packs are never bundled in the plugin binary; the public catalog installs
+# the Egor pack as a recommended data asset under this root. The expected
+# layout under the voices root is:
+#
+#   <root>/egor/meta.tsv + pack.json + units.pcm
+#
+# The default voices root is <data_path>, which resolves to
+# $XDG_DATA_HOME/voicego/engines/kadet/data (or
+# ~/.local/share/voicego/engines/kadet/data). An explicit voices_dir wins over
+# KADET_VOICES_DIR / KADET_VOICE_DIR / VOICEGO_VOICES_DIR and data_path.
+
+# Per-user engine data root: <data_path>/<pack>/ for voice packs and optional
+# <data_path>/dicts/ dictionary overlays. Leave empty for the XDG default.
+# data_path = "/home/you/.local/share/voicego/engines/kadet/data"
+
+# Optional voices root override; empty uses KADET_VOICES_DIR, then
+# KADET_VOICE_DIR, then VOICEGO_VOICES_DIR, then data_path.
+# voices_dir = "/home/you/.local/share/voicego/engines/kadet/data"
+
+# Optional dictionary file or directory passed as params.dict_path. Empty probes
+# the bundled dicts/ directory beside the plugin binary, <data_path>/dicts,
+# $XDG_DATA_HOME/voicego/dicts and ~/.local/share/voicego/dicts, or uses
+# KADET_DICT_DIR when set. An explicit path must exist and be a regular file or
+# directory.
+# dict_path = "/home/you/.local/share/voicego/dicts"
+# dict_dir is an accepted alias for dict_path (set at most one).
+
+# Voice pack id used when a SPEAK request carries no voice. Empty selects egor
+# when installed, then the first pack. A configured value that is not installed
+# fails plugin initialisation with the list of available packs.
+# default_voice = "egor"
+
+# The engine streams PCM as soon as chunks are finalized; early streaming is
+# always enabled in the C ABI. This flag documents the default and must remain
+# true for out-of-box low latency.
+early_stream = true
+
+# PCM callback chunk size requested from the engine (default 1024 samples =
+# 46 ms at 22,050 Hz; 256 is the engine low-latency setting). Valid [64, 65536].
+chunk_samples = 1024
+
+# Native engine grid defaults (0..100): speed 50 (1.0x), pitch 50 (1.0x),
+# volume 100 (1.0x). SSIP rate/pitch/volume request offsets modulate these.
+speed = 50
+pitch = 50
+volume = 100
+
+# Optional multiplicative factor overrides mapped to the 0..100 grid as
+# documented by the engine C ABI:
+#   speed  = clamp(round(rate * 50), 0, 100)
+#   pitch  = clamp(round(50 + (pitch_scale - 1) * 250), 0, 100)
+#   volume = clamp(round(volume_scale * 100), 0, 100)
+# rate is in [0.2, 4.0], pitch_scale in [0.5, 2.0], volume_scale in [0, 2].
+# rate = 1.0
+# pitch_scale = 1.0
+# volume_scale = 1.0
+
+# Frontend language (ru or uk) and Latin reading variant (latin or pseudo).
+lang = "ru"
+variant = "latin"
+
+# Dictionary and frontend options passed through the C ABI params struct.
+dict_on = true
+abbreviations = true
+single_preposition = true
+# 0 none, 1 some, 2 most, 3 all.
+punctuation_level = 0
+number_size = 12
+word_pause_ms = 10
+comma_pause_ms = 50
+dot_pause_ms = 100

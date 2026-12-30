@@ -282,7 +282,7 @@ Phase-5 work follows.
   arch-neutral `universal` variant). Multi-arch catalog artifacts for `amd64`
   and `arm64` built on hosted arm64 runners (Mint smoke rows stay
   `amd64`-only; lock now 8 entries, 35 inputs, 28 expected outputs).
-  `min_voicego: 2.8.1` gates `newfon` 0.5.0 and `espeak-ng` 1.0.0, and the
+  `min_voicego: 2.8.1` gates `newfon` 0.5.0/0.6.0 and `espeak-ng` 1.0.0, and the
   refreshed index no longer emits `newfon` 0.4.0, so 2.8.0 hosts must upgrade
   core to 2.8.1 before installing or updating them. The published
   `plugin-index-v2.json` SHA-256 is
@@ -312,8 +312,8 @@ Phase-5 work follows.
     per-engine `plugins/<engine>/` layout (`plugins/<engine>/lib/` plus a flat
     relative activation symlink), so they coexist without overwriting a
     shared `plugins/lib/`; `make plugin-coexistence-test` and the per-engine
-    `*-install-test` targets verify this in scratch trees (`newfon` remains
-    schema-1).
+    `*-install-test` targets verify this in scratch trees (Newfon is now an
+    external engine built with `build_native.sh`/`build_bundle.py`).
   - Installed-state parity in `plugin search`/`list`/`info` (managed vs
     discovered unmanaged, shared status labels and JSON fields);
     `SET OUTPUT_MODULE default` resetting to the configured default engine for

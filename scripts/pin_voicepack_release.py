@@ -95,6 +95,23 @@ def _engine_config(engine: str) -> dict[str, Any]:
                 "The archive is deterministic and contains no vendor identifiers."
             ),
         }
+    if engine == "kadet":
+        return {
+            "packs": [(pack, display) for pack, display, _rate in metadata.KADET_VOICE_PACKS],
+            "version": metadata.KADET_VOICE_ASSET_VERSION,
+            "tag": metadata.KADET_VOICE_SOURCE_REVISION,
+            "recipe": metadata.KADET_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.KADET_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-kadet",
+            "license": metadata.KADET_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Kadet Egor voice pack (meta.tsv, pack.json, units.pcm) "
+                "published as the voicepacks-v1 data-only release of the "
+                "external engine repository; consumed as a schema-2 catalog "
+                "data asset installed under the kadet engine data_path. The "
+                "archive is deterministic and contains no vendor identifiers."
+            ),
+        }
     if engine == "largo":
         return {
             "packs": [(pack, display) for pack, display, _rate in metadata.LARGO_VOICE_PACKS],
@@ -233,7 +250,7 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya", "largo"))
+    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya", "kadet", "largo"))
     parser.add_argument("--release-dir", required=True, type=Path)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--tag", default=None)

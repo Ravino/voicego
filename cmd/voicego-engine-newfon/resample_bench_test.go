@@ -1,3 +1,5 @@
+//go:build !linux || !newfon_real || !cgo
+
 package main
 
 import (

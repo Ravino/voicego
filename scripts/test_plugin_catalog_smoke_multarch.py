@@ -188,7 +188,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertIn("granit", rewrite.ENGINES)
         self.assertIn("granit", verify_stage.ENGINES)
         self.assertIn("granit", verify_stage.NATIVE_ENGINES)
-        for engine in ("lumen", "vesper", "zarya", "largo"):
+        for engine in ("lumen", "vesper", "zarya", "kadet", "largo"):
             self.assertIsNotNone(
                 rewrite.ENGINE_ASSET_RE.fullmatch(f"{engine}-1.0.0-linux-amd64.tar.gz")
             )
@@ -417,7 +417,7 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertNotIn("miron16", pack_ini.replace("miron16ct", ""))
         script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text(encoding="utf-8")
         self.assertNotIn("--granit-pack-dir", script)
-        self.assertIn("for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya largo", script)
+        self.assertIn("for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo", script)
         self.assertIn('log "granit flow (three catalog voice packs)"', script)
         self.assertIn('check_asset_installed granit "granit-voice-$pack"', script)
         self.assertIn("for voice in miron16ct miron16 miron11", script)
@@ -429,6 +429,9 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('log "zarya flow"', script)
         self.assertIn('check_asset_installed zarya zarya-voice-sonya "$e"', script)
         self.assertIn('zarya_data="$e/data/voicego/engines/zarya/data"', script)
+        self.assertIn('log "kadet flow"', script)
+        self.assertIn('check_asset_installed kadet kadet-voice-egor "$e"', script)
+        self.assertIn('kadet_data="$e/data/voicego/engines/kadet/data"', script)
         self.assertIn('log "largo flow"', script)
         self.assertIn('check_asset_installed largo "largo-voice-$pack" "$e"', script)
         self.assertIn('largo_data="$e/data/voicego/engines/largo/data"', script)
@@ -441,6 +444,8 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('--data-manifest "granit=${granit_manifest}"', workflow)
         self.assertIn("build_zarya_voice_assets.py build-catalog", workflow)
         self.assertIn('--data-manifest "zarya=${zarya_manifest}"', workflow)
+        self.assertIn("build_kadet_voice_assets.py build-catalog", workflow)
+        self.assertIn('--data-manifest "kadet=${kadet_manifest}"', workflow)
         self.assertIn("build_largo_voice_assets.py build-catalog", workflow)
         self.assertIn('--data-manifest "largo=${largo_manifest}"', workflow)
 

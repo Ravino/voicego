@@ -1,3 +1,5 @@
+//go:build !linux || !newfon_real || !cgo
+
 package main
 
 import (
@@ -5,35 +7,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	enginev1 "voicego/pkg/api/engine/v1"
 	"voicego/pkg/api/ssml"
-	apitypes "voicego/pkg/api/types"
 	enginesdk "voicego/pkg/sdk/engine"
 )
-
-const (
-	engineName   = "newfon"
-	languageCode = "ru"
-	pcmFormat    = enginev1.PCMFormat_PCM_S16LE
-
-	// backendShutdownTimeout bounds backend resource cleanup once in-flight
-	// work has drained. It is independent of any single Shutdown caller's
-	// context so a short deadline cannot permanently skip cleanup.
-	backendShutdownTimeout = 5 * time.Second
-)
-
-// Ordered as in newfon_core.h. These IDs are part of the advertised catalog.
-var voices = [...]struct{ name, gender string }{
-	{"newfon-male-1", "male"},
-	{"newfon-female-1", "female"},
-	{"newfon-male-2", "male"},
-	{"newfon-female-2", "female"},
-}
 
 type newfon struct {
 	cfg    config
@@ -98,7 +79,7 @@ func (e *newfon) Info(context.Context) (*enginev1.EngineInfo, error) {
 	b := e.getBackend()
 	return &enginev1.EngineInfo{
 		Name:            engineName,
-		PluginVersion:   "0.5.1",
+		PluginVersion:   pluginVersion,
 		LibraryVersion:  b.libraryVersion(),
 		DefaultFormat:   pcmFormat,
 		DefaultVoice:    e.cfg.DefaultVoice,
@@ -129,22 +110,6 @@ func (e *newfon) Voices(_ context.Context, language string) ([]*enginev1.Voice, 
 		})
 	}
 	return result, nil
-}
-
-func supportsLanguage(language string) bool {
-	return language == "" || apitypes.MatchLanguage(language, languageCode)
-}
-
-func voiceIndex(name string) int {
-	if name == "" {
-		return 0
-	}
-	for i, voice := range voices {
-		if strings.EqualFold(name, voice.name) {
-			return i
-		}
-	}
-	return -1
 }
 
 func (e *newfon) Validate(_ context.Context, req *enginev1.ValidateRequest) (*enginev1.ValidationResult, error) {

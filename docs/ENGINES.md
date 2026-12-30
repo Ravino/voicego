@@ -3,7 +3,8 @@
 The engines available to voicego v2 from the operator + Orca-user
 perspective: the core release engine (`espeak-ng`) and the optional
 out-of-core plugins (classic `espeak`, `rhvoice`, `piper`, `piper-streaming`,
-and out-of-tree `newfon`). Each section names the install path, the build tag,
+and external-engine `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`
+and `largo`). Each section names the install path, the build tag,
 the C/C++ lib
 it links, the measured first-chunk distribution, the tier positioning, the
 voice catalog with known surprises, and the named limitations.
@@ -21,8 +22,8 @@ per-user tarball puts them under `~/.local/libexec/voicego` and
 `~/.local/share/voicego/engines/espeak-ng/plugin.json`. Core artifacts also
 ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
 examples. Optional out-of-core plugins (classic espeak, espeak-ng catalog
-plugin, RHVoice, piper, piper-streaming,
-newfon) are installed per user from the signed schema-2 plugin catalog
+plugin, RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya,
+kadet, largo) are installed per user from the signed schema-2 plugin catalog
 (`voicego plugin install <engine>`), which verifies the manifest and Ed25519
 signature, runs the runtime preflight, places the binary in
 `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with a flat activation
@@ -41,7 +42,8 @@ stage into
 private `plugins/<engine>/` directories with libraries in
 `plugins/<engine>/lib/` and a flat relative activation symlink
 `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`
-(`newfon` remains a schema-1 bundle there); they generate the config and append
+(newfon and the other external engines have no local source installer; they
+are built with `build_native.sh`/`build_bundle.py`); they generate the config and append
 enabled stanzas to the user `voicego.toml` directly and will be removed or
 replaced in a later phase. `make plugin-coexistence-test` checks cross-engine
 coexistence in a scratch tree. The same per-user plugin directory holds
@@ -563,53 +565,51 @@ when espeak-ng 1.52's SetParameter path is broken on a given distro build.
 ## 6. `newfon` — optional out-of-tree Russian engine
 
 - **Binary:** installed per user from the signed plugin catalog
-  (`voicego plugin install newfon`; the published catalog carries Linux
-  `amd64` and `arm64` artifacts) under
-  `$XDG_DATA_HOME/voicego/plugins/newfon/<version>/`, or by the source
-  installer at `$XDG_DATA_HOME/voicego/plugins/voicego-engine-newfon`; core
-  release artifacts do not include Newfon binaries. The 2.8-line catalog
-  bundle is `newfon` 0.5.0, a schema-2 binary-only package (`min_voicego:
-  2.8.1`) with `librulexdb-newfon.so.2` under `$ORIGIN/lib`; the optional
-  `newfon-rulex-data` 0.5.0 asset installs `rulex/rulex.db` and
+  (`voicego plugin install newfon`; Linux `amd64` and `arm64` artifacts) under
+  `$XDG_DATA_HOME/voicego/plugins/newfon/<version>/`. The 0.6.0 bundle links
+  the pinned external `Ravino/voicego-engine-newfon` v0.1.0 staticlib
+  `libnewfon_tts.a` (C ABI v1) with no host TTS library; upstream
+  MIT/LGPL-2.1/GPL-2.0 and other notices are bundled under `licenses/`. The
+  optional `newfon-rulex-data` 0.5.0 asset installs `rulex/rulex.db` and
   `rulex/locale/` under the engine data root and seeds `data_path`; the
-  shipped template omits `data_path` and defaults `use_rulex = false`
+  shipped template omits `data_path` and defaults `use_rulex = false`.
 - **Build tags:** default build is a pure-Go synthetic stub
-  (`!linux || !newfon || !cgo`); native backend is `linux && newfon && cgo`,
-  built from pinned upstream sources by `build.py`
-- **Links:** native bundle links only its bundled `librulexdb-newfon.so.2`
-  (Rulex + LMDB) and libc/libm/libpthread/libdl/librt/libgcc_s; no system TTS
-  library
-- **Source:** `cmd/voicego-engine-newfon/` (`README.md`, plugin code)
+  (`!linux || !newfon_real || !cgo`); native backend is
+  `linux && newfon_real && cgo`, built from the normalized pinned engine
+  release input by `build_native.sh`/`build_bundle.py` and linked into
+  `voicego` via `-tags newfon_real`.
+- **Links:** the native plugin links only the staticlib; no shared
+  `librulexdb-newfon.so.2`, no system TTS library, and `voicegod` links no TTS
+  library.
+- **Source:** `cmd/voicego-engine-newfon/` (`README.md`, plugin code,
+  `build_native.sh`, `build_bundle.py`)
 - **Reference example config:** `cmd/voicego-engine-newfon/newfon.example.toml`
-- **Installer:** `cmd/voicego-engine-newfon/install-linux.sh` (per-user XDG,
-  no root, no service/audio actions)
+- **Data:** `newfon-rulex-data` 0.5.0 remains a separate catalog data asset
+  (shell parser unchanged); the plugin keeps four voices and all existing
+  config keys.
 
 ### Latency
 
 | Phase | Value | Source |
 |---|---|---|
-| Steady-state first-chunk (native end-to-end) | not measured | see resampler report |
-| Resampler-added first-chunk p99 at 96 kHz | ≤ 0.203 ms (stub), ≤ 0.182 ms (PCM stream) | `docs/reports/2026-12-21-perf-newfon-resampler.md` |
-| Filter-table warmup at engine creation | ~1.2–1.8 ms | `resample.go`/`engine.go`, resampler report |
+| Steady-state first-chunk (native end-to-end) | not measured | catalog smoke uses null sink |
+| Core synthesis rate | fixed 10 kHz | C ABI v1 |
+| Resampler | handled by the C ABI | `sample_rate` 8000–96000 Hz (default 10000) |
 
-The Newfon core synthesizes at a fixed 10 kHz in 200-sample (20 ms)
-callbacks; the plugin resampler emits output as soon as 48 input samples of
-lookahead are available. Full native end-to-end first-chunk latency has not
-been benchmarked yet, so no tier comparison number is claimed here.
+The Newfon core synthesizes at a fixed 10 kHz; the C ABI handles int8→S16
+scaling, volume and resampling. Full native end-to-end first-chunk latency has
+not been benchmarked yet, so no tier comparison number is claimed here.
 
 ### Tier positioning — optional Russian engine, opt-in
 
-Opt-in engine for Russian (`ru`) speech. Prebuilt Linux `amd64` bundles are
-published in the default signed plugin catalog (`voicego plugin install
-newfon`; `amd64` and `arm64` artifacts are in the catalog); alternatively build a
-native bundle with `build.py` or the installer,
-or use the default stub for contract/CI checks only — the stub reports
-`Newfon_core stub (synthetic tone; not for production speech)` and is not
-speech. A native build requires Linux, cgo, the pinned Newfon core/Rulex/LMDB
-sources and the `ru_RU.KOI8-R` locale (system or bundled, or from the
-`newfon-rulex-data` catalog asset via `data_path`). The per-user
-installer installs under XDG paths, backs up and rolls back changes, and
-never restarts services or plays audio. See
+Opt-in engine for Russian (`ru`) speech. Prebuilt Linux `amd64` and `arm64`
+bundles are published in the default signed plugin catalog (`voicego plugin
+install newfon`); local builds use `make newfon-engine-input` and
+`make newfon-bundle` (or `build_native.sh`/`build_bundle.py`), or the default
+stub for contract/CI checks only — the stub reports `Newfon_core stub
+(synthetic tone; not for production speech)` and is not speech. The catalog
+`schema-2` data binding seeds `data_path`; `use_rulex = true` enables Rulex
+when a database and the `ru_RU.KOI8-R` locale are present. See
 [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md)
 and ADR-0015.
 
@@ -617,44 +617,52 @@ and ADR-0015.
 
 The Newfon core always synthesizes at **10000 Hz** mono S16LE. `sample_rate`
 in the engine config sets the emitted PCM rate from **8000 to 96000 Hz**
-(default 10000) and every catalog voice reports it. At 10000 Hz the resampler
-is an exact passthrough; at other rates a pure-Go streaming windowed-sinc
-polyphase resampler runs (96 taps, Kaiser β = 8.6, 512 phases, cutoff
-`0.45 * min(in, out) / in`, chunks ≤ 2048 frames, per-rate cached tables).
-If the output sink opens at a different rate it may resample again; align
-the sink rate with `sample_rate` when possible.
+(default 10000) through the C ABI and every catalog voice reports it. If the
+output sink opens at a different rate it may resample again; align the sink
+rate with `sample_rate` when possible.
 
 Catalog: language `ru` (`Russian`), voices `newfon-male-1` (default),
 `newfon-female-1`, `newfon-male-2`, `newfon-female-2`. The engine supports
-SSIP rate, pitch, pitch range, volume, spelling and cancellation; volume is
-applied linearly before resampling. `supports_ssml` is false: markup is
-stripped, not interpreted. Rulex is optional and off by default
-(`use_rulex = false`); when enabled, an explicit `rulex_dictionary` wins over
-`data_path`, which names the directory holding `rulex/rulex.db` and
-`rulex/locale/`. The plugin tries the system `ru_RU.KOI8-R` locale, then
-bundled locale candidates via a temporary `LOCPATH`; a missing locale/database
-logs one warning
-(`voicego-engine-newfon: Rulex disabled: ...`) and synthesis continues
-without it. The staged Rulex build applies
-`cmd/voicego-engine-newfon/patches/rulex-bounds.patch` and checks it with an
-ASan/UBSan harness (`rulex_ctest.sh`).
+SSIP rate, pitch, pitch range, volume, spelling and cancellation.
+`supports_ssml` is false: markup is stripped, not interpreted. Rulex is
+optional and off by default (`use_rulex = false`); when enabled, an explicit
+`rulex_dictionary` wins over `data_path`, which names the directory holding
+`rulex/rulex.db` and `rulex/locale/`. A missing locale/database logs one
+warning (`voicego-engine-newfon: Rulex disabled: ...`) and synthesis continues
+without it.
 
 ### Known limitations
 
 - **Default build is a synthetic stub**, not speech; only a native bundle
-  (`linux && newfon && cgo`) produces real Russian speech.
-- **Source-only in v2.5.0** — no Newfon binaries, Rulex library, dictionary
-  or locale in release tarballs, `.deb` or Arch packages.
+  (`linux && newfon_real && cgo`) produces real Russian speech.
 - **Russian only.** No non-Russian NVDA frontends, no SSML marks or SSML
   prosody (`SupportsIndexMarks = false`).
-- **Native end-to-end first-chunk latency is unmeasured**; only the resampler
-  cost and synthetic PCM-stream figures are available.
-- **No uninstall command** in `install-linux.sh`; rollback is manual from
-  the printed backup directory (`manifest.tsv`).
+- **Native end-to-end first-chunk latency is unmeasured**.
 - **Resampling is not the same as a sink rate match**: a sink at another rate
   may convert a second time.
 
 ---
+
+## 6a. `kadet` — optional out-of-tree Russian/Ukrainian engine
+
+- **Binary:** installed per user from the signed plugin catalog
+  (`voicego plugin install kadet`; Linux `amd64` and `arm64` artifacts) under
+  `$XDG_DATA_HOME/voicego/plugins/kadet/<version>/`. The 1.0.0 bundle links
+  the pinned external `Ravino/voicego-engine-kadet` v0.1.0 staticlib
+  `libkadet_tts.a` (C ABI v1) with bundled dictionaries and no host TTS
+  library; early streaming is enabled by default (`early_stream = true`,
+  `chunk_samples = 1024`, 22050 Hz mono S16LE).
+- **Data:** the recommended `kadet-voice-egor` catalog data asset
+  (`meta.tsv`, `pack.json`, `units.pcm`) installs under
+  `$XDG_DATA_HOME/voicego/engines/kadet/data/egor/` and seeds `data_path`.
+- **Build tags:** default build is a synthetic stub
+  (`!linux || !kadet_real || !cgo`); native backend is
+  `linux && kadet_real && cgo`.
+- **Source:** `cmd/voicego-engine-kadet/` (`README.md`, plugin code,
+  `build_native.sh`, `build_bundle.py`, `kadet.example.toml`).
+- **Controls:** SSIP rate/pitch/volume, language `ru`/`uk`, variants,
+  dictionaries, pause/punctuation/number options and cancellation; SSML is
+  stripped, not interpreted.
 
 ## 7. Tier comparison (at a glance)
 
@@ -666,6 +674,7 @@ ASan/UBSan harness (`rulex_ctest.sh`).
 | `piper-streaming` (optional out-of-core) | Quality, streaming pre-split VITS | long p50 ~101–117 ms; short p50 ~21–25 ms | not measured (now `load = "eager"` default, warmed at boot) | per-voice (16k/22k) | NO | pitch NO (no-op + 1×WARN); volume via PCM gain |
 | `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional out-of-core) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
+| `kadet` (optional out-of-core) | Opt-in Russian/Ukrainian, early streaming | not measured (native) | not measured | 22050 Hz | NO | yes |
 
 (All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run
 `TestReal_FirstChunkTiming_PerRun` logs on the owner's Debian 13 / i7-1355U,
@@ -719,9 +728,10 @@ Consequences:
 | SDK view | `docs/PLUGIN_SDK.md` |
 | Deployment (install, systemd, paths) | `docs/DEPLOYMENT.md` |
 | Migration from Phase-1/2/3 | `docs/MIGRATION.md` |
-| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak}/doc.go` |
-| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak}/*.example.toml` |
+| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,granit,lumen,vesper,zarya,largo}/doc.go` |
+| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,lumen,vesper,zarya,largo}/*.example.toml` |
 | Newfon plugin guide | [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md) |
+| Kadet plugin guide | [`cmd/voicego-engine-kadet/README.md`](../cmd/voicego-engine-kadet/README.md) |
 | Newfon example config | [`cmd/voicego-engine-newfon/newfon.example.toml`](../cmd/voicego-engine-newfon/newfon.example.toml) |
 | Newfon decision record | [`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md) |
 | Piper-streaming plugin decision record | [`docs/adr/0020-piper-streaming-plugin.md`](adr/0020-piper-streaming-plugin.md) |

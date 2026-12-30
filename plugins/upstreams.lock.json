@@ -194,6 +194,78 @@
     {
       "artifact_source": "upstream",
       "asset_watch": "all",
+      "build_recipe_id": "kadet-engine-release-v1",
+      "commit": "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "fc781a6091bda6193925a047e463052c802bef6ec64118511b9e96f0e4e8e28e",
+        "min_glibc": "2.31",
+        "name": "kadet",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "kadet-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "kadet-engine-amd64",
+          "sha256": "f33f26cb5450e9d574c9bb32d23e5ac613c61df3def97c76f02080d6048eca2f",
+          "size": 7587486,
+          "url": "https://github.com/Ravino/voicego-engine-kadet/releases/download/v0.1.0/kadet-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "kadet-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "kadet-engine-arm64",
+          "sha256": "58d6b04eb93ec1a7b646ba0faaa3a81c3359ee2270736e2222ca6138fdb48331",
+          "size": 7632072,
+          "url": "https://github.com/Ravino/voicego-engine-kadet/releases/download/v0.1.0/kadet-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "kadet-engine",
+      "kind": "engine",
+      "license": "MIT OR Apache-2.0 (engine code and dictionaries; voice packs licensed separately)",
+      "notes": "Pinned kadet-tts staticlib release consumed by cmd/voicego-engine-kadet; artifacts are upstream GitHub release tarballs (header, libkadet_tts.a, runtime dictionaries and licenses); bundle builder stages only header/staticlib/dicts/licenses and never links libkadet_tts.so. Voice packs are delivered separately as pinned data assets from the kadet-voice-packs lock entry.",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-kadet",
+      "source_url": "https://github.com/Ravino/voicego-engine-kadet/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "kadet-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "kadet-voice-egor-1.0.0.tar.gz",
+          "id": "kadet-voice-egor",
+          "sha256": "50a7fefa625def6b7f2b2126957c0986b4c7513049d027db34a9ef83eb23cfeb",
+          "size": 52988,
+          "url": "https://github.com/Ravino/voicego-engine-kadet/releases/download/voicepacks-v1/kadet-voice-egor-1.0.0.tar.gz"
+        }
+      ],
+      "id": "kadet-voice-packs",
+      "kind": "data",
+      "license": "Unknown (Kadet voice pack data; see release notes)",
+      "notes": "Pinned Kadet Egor voice pack (meta.tsv, pack.json, units.pcm) published as the voicepacks-v1 data-only release of the external engine repository; consumed as a schema-2 catalog data asset installed under the kadet engine data_path. The archive is deterministic and contains no vendor identifiers.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-kadet",
+      "source_url": "https://github.com/Ravino/voicego-engine-kadet/releases/tag/voicepacks-v1",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
       "build_recipe_id": "largo-engine-release-v1",
       "commit": "285745170c286ed3b9139e0d6b5a76e2552a0161",
       "engine": {
@@ -377,6 +449,54 @@
       "watched": "releases"
     },
     {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "newfon-engine-release-v1",
+      "commit": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "7fd4b7bef3c7332766ff00a9df892dcf558f348a6dcb6ff695c6bb4f0344caf7",
+        "min_glibc": "2.31",
+        "name": "newfon",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "newfon-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "newfon-engine-amd64",
+          "sha256": "d0f8136dc20b0a7d8ce287929c1642b8b900b3cec37fe2b8d07ef60f65873601",
+          "size": 8020746,
+          "url": "https://github.com/Ravino/voicego-engine-newfon/releases/download/v0.1.0/newfon-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "newfon-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "newfon-engine-arm64",
+          "sha256": "cea6b7c608ef4db8172b5c6534815f703db77d3592a0a7629cb0605786be28df",
+          "size": 8076863,
+          "url": "https://github.com/Ravino/voicego-engine-newfon/releases/download/v0.1.0/newfon-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "newfon-engine",
+      "kind": "engine",
+      "license": "MIT OR Apache-2.0 AND MIT AND LGPL-2.1-or-later AND GPL-2.0-or-later AND OpenLDAP-2.8 (engine wrapper plus bundled components)",
+      "notes": "Pinned newfon-tts staticlib release consumed by cmd/voicego-engine-newfon; artifacts are upstream GitHub release tarballs. The resolver stages only the header, libnewfon_tts.a, upstream license notices under licenses/ and top-level licenses; libnewfon_tts.so, CLI executables and upstream source trees are never extracted or linked. RuLex dictionary and locale data remain the separate newfon-rulex-data catalog asset (0.5.0).",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-newfon",
+      "source_url": "https://github.com/Ravino/voicego-engine-newfon/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
       "artifact_source": "built",
       "build_recipe_id": "newfon-rulex-data-build-v1",
       "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
@@ -430,58 +550,6 @@
       "kind": "data",
       "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8 (newfon, Newfon_core, rulex, lmdb; metadata only, no gate)",
       "notes": "newfon-rulex-data catalog data asset source (recipe newfon-rulex-data-build-v1): pinned newfon V2026.10.26 source tree with Newfon_core, rulex and lmdb inputs. Catalog asset id newfon-rulex-data, asset version 0.5.0, archive newfon-rulex-data-0.5.0.tar.gz; payload rulex.db and locale/. Built outputs pinned from two identical builds inside the digest-pinned Debian 11 builder image (contrib/build/Dockerfile.builder-debian11, exact locales/glibc package pins) using the helper payload and scripts/build_newfon_data_asset.py; the same image reproduces these bytes in CI on ubuntu-24.04.",
-      "ref": "V2026.10.26",
-      "repo": "nikkov199525/newfon",
-      "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
-      "tag_pattern": "^V[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$",
-      "watched": "tags"
-    },
-    {
-      "build_recipe_id": "newfon-source-build-v1",
-      "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
-      "expected_artifacts": [],
-      "id": "newfon-source",
-      "inputs": [
-        {
-          "commit": "ba47717cc87753f86f24135c17bfaaa82d5daf53",
-          "id": "lmdb",
-          "repo": "LMDB/lmdb",
-          "sha256": "d0bb2923614252b9985c666754e37e1130fb98be4f7f83fa25b9bf8424daf820",
-          "size": 179041,
-          "target": "newfon/external/lmdb",
-          "url": "https://github.com/LMDB/lmdb/archive/ba47717cc87753f86f24135c17bfaaa82d5daf53.tar.gz"
-        },
-        {
-          "commit": "d3e37c282ae8ce87e7008db9d74a4a252faa19a3",
-          "id": "newfon",
-          "repo": "nikkov199525/newfon",
-          "sha256": "e55c28d095fa48a601d6fd1ccbefe6763a9cd25cc3331610e3dae64dcefd84b9",
-          "size": 59599,
-          "target": "newfon",
-          "url": "https://github.com/nikkov199525/newfon/archive/d3e37c282ae8ce87e7008db9d74a4a252faa19a3.tar.gz"
-        },
-        {
-          "commit": "a1ea7e1d3347e08a8d75f485a7c9235ea3998241",
-          "id": "newfon-core",
-          "repo": "nikkov199525/Newfon_core",
-          "sha256": "22edd59b97e4305e99d940b3bf2964d2c4a7a61364c0bbdd676c8b09732a4f18",
-          "size": 80815,
-          "target": "newfon/Newfon_core",
-          "url": "https://github.com/nikkov199525/Newfon_core/archive/a1ea7e1d3347e08a8d75f485a7c9235ea3998241.tar.gz"
-        },
-        {
-          "commit": "3569d696088082da15f4c184da03041f83733fbb",
-          "id": "rulex",
-          "repo": "poretsky/rulex",
-          "sha256": "ef2698159f261751fceec061baae6d4e89806315ae085a2df140da1f1d174282",
-          "size": 3077396,
-          "target": "newfon/external/rulex",
-          "url": "https://github.com/poretsky/rulex/archive/3569d696088082da15f4c184da03041f83733fbb.tar.gz"
-        }
-      ],
-      "kind": "source",
-      "license": "MIT AND LGPL-2.1-only AND GPL-2.0-only AND OpenLDAP-2.8 (newfon, Newfon_core, rulex, lmdb; metadata only, no gate)",
-      "notes": "newfon native source build (recipe newfon-source-build-v1) for the schema-2 newfon 0.5.0 catalog binary bundle. Inputs pin newfon V2026.10.26 plus Newfon_core, rulex and lmdb checkouts matching cmd/voicego-engine-newfon/build.py; target layout is resolved by scripts/resolve_plugin_inputs.py and the per-arch native archive is built and published by the catalog workflow.",
       "ref": "V2026.10.26",
       "repo": "nikkov199525/newfon",
       "source_url": "https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
