@@ -220,9 +220,12 @@ func startStubHarness(t *testing.T, defaultEngine string, specs ...stubEngineSpe
 	if err := sup.Boot(bootCtx); err != nil {
 		t.Fatalf("supervisor Boot: %v", err)
 	}
-	// Mirror run(): if the configured default engine was excluded at boot,
-	// the harness wires every downstream consumer with the effective default.
-	defaultEngine = resolveEffectiveDefaultEngine(defaultEngine, sup, logger)
+	// Mirror run(): the configured default is resolved dynamically from live
+	// supervisor state via the server snapshot resolver (transient states keep
+	// it; terminal-unavailable falls back and reverts when usable).
+	configuredDefault := defaultEngine
+	resolver := newEffectiveDefaultResolver(configuredDefault, sup, logger)
+	_ = resolver.Effective()
 
 	nullPlugin, err := sinkfactory.New("null", logger)
 	if err != nil {
@@ -232,7 +235,7 @@ func startStubHarness(t *testing.T, defaultEngine string, specs ...stubEngineSpe
 	outputs := map[string]apisink.Config{"null": {Name: "null"}}
 
 	disp, err := dispatch.New(routerAdapter{sup: sup}, sinks, outputs, dispatch.Defaults{
-		Engine:       defaultEngine,
+		Engine:       configuredDefault,
 		OutputModule: "null",
 	}, dispatch.Config{QueueSize: 8, IdleTTL: 2 * time.Second}, logger)
 	if err != nil {
@@ -241,11 +244,12 @@ func startStubHarness(t *testing.T, defaultEngine string, specs ...stubEngineSpe
 
 	socketPath := filepath.Join(t.TempDir(), "voicego.sock")
 	srv, err := server.New(t.Context(), []server.Listener{server.NewListener(transport.NewUnix(socketPath), server.Policy{})},
-		disp, types.NewAtomicIDSource(), logger, configDefaults(defaultEngine), 0)
+		disp, types.NewAtomicIDSource(), logger, configDefaults(configuredDefault), 0)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
 	srv.SetEngineDirectory(engineDirAdapter{sup: sup})
+	srv.SetEffectiveDefaultEngine(resolver.Effective)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(t.Context()) }()

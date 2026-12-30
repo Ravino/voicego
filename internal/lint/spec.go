@@ -168,27 +168,28 @@ func engineConfigSnippet(name string) string {
 	return fmt.Sprintf("[[engines.engine]]\nname = %q\nenabled = true", name)
 }
 
-// engineAvailableForDefault reports whether an engine can serve requests now
-// or on first use: READY/BUSY (spawned+validated) or REGISTERED (a lazy engine
-// that spawns on first use). Terminal EXCLUDED/DEAD and in-flight transient
-// states are not treated as available at post-boot selection time.
-func engineAvailableForDefault(st enginehost.State) bool {
+// engineKeepsConfiguredDefault reports whether an engine in state st keeps the
+// configured [defaults].engine instead of triggering a fallback. READY/BUSY/
+// REGISTERED can serve now or on first use; DISCOVERED/HANDSHAKING/CRASHED/
+// RESTARTING are transient boot/recovery states that soon become READY. Only
+// terminal/absent states (EXCLUDED, DEAD, not discovered/disabled) allow a
+// temporary fallback. Kept in sync with cmd/voicegod/enginedefault.go.
+func engineKeepsConfiguredDefault(st enginehost.State) bool {
 	switch st {
-	case enginehost.StateReady, enginehost.StateBusy, enginehost.StateRegistered:
+	case enginehost.StateReady, enginehost.StateBusy, enginehost.StateRegistered,
+		enginehost.StateDiscovered, enginehost.StateHandshaking,
+		enginehost.StateCrashed, enginehost.StateRestarting:
 		return true
 	}
 	return false
 }
 
-// resolveEffectiveDefaultEngine resolves the daemon's effective [defaults]
-// engine after supervisor.Boot. When the configured engine is available it is
-// returned unchanged. If it is EXCLUDED/unavailable, the first available
-// enabled engine is selected instead and a WARN is logged: READY/BUSY engines
-// win over lazy REGISTERED ones, sorted by name for determinism. The caller
-// substitutes the result into loaded.Root.Defaults.Engine BEFORE constructing
-// the dispatcher and server so X-ENGINES' default marker, GET OUTPUT_MODULE,
-// prewarm and SPEAK resolution all agree. It returns configured unchanged when
-// no fallback is available (Boot normally rejects that case).
+// resolveEffectiveDefaultEngine mirrors the daemon's effective-default
+// resolution for --lint. Transient/registered configured engines keep the
+// configured default; only a terminal/absent configured engine falls back:
+// READY/BUSY win over lazy REGISTERED, with transient engines as a last
+// resort, sorted by name for determinism. Returns configured unchanged when no
+// fallback is available.
 func resolveEffectiveDefaultEngine(configured string, sup *enginehost.Supervisor, logger *slog.Logger) string {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -197,7 +198,7 @@ func resolveEffectiveDefaultEngine(configured string, sup *enginehost.Supervisor
 		return configured
 	}
 	st, ok := sup.State(configured)
-	if ok && engineAvailableForDefault(st) {
+	if ok && engineKeepsConfiguredDefault(st) {
 		return configured
 	}
 	reason := "not-discovered"
@@ -207,28 +208,34 @@ func resolveEffectiveDefaultEngine(configured string, sup *enginehost.Supervisor
 		stateLabel = st.String()
 	}
 	names := sup.Engines() // sorted
-	fallback := ""
-	// Prefer a spawned/ready engine over a lazy registered one: the ready
-	// engine has already passed the boot cascade and needs no cold spawn.
-	for _, name := range names {
-		if name == configured {
-			continue
-		}
-		if nst, nok := sup.State(name); nok && (nst == enginehost.StateReady || nst == enginehost.StateBusy) {
-			fallback = name
-			break
-		}
-	}
-	if fallback == "" {
+	tier := func(match func(enginehost.State) bool) string {
 		for _, name := range names {
 			if name == configured {
 				continue
 			}
-			if nst, nok := sup.State(name); nok && nst == enginehost.StateRegistered {
-				fallback = name
-				break
+			if nst, nok := sup.State(name); nok && match(nst) {
+				return name
 			}
 		}
+		return ""
+	}
+	fallback := tier(func(nst enginehost.State) bool {
+		return nst == enginehost.StateReady || nst == enginehost.StateBusy
+	})
+	if fallback == "" {
+		fallback = tier(func(nst enginehost.State) bool {
+			return nst == enginehost.StateRegistered
+		})
+	}
+	if fallback == "" {
+		fallback = tier(func(nst enginehost.State) bool {
+			switch nst {
+			case enginehost.StateDiscovered, enginehost.StateHandshaking,
+				enginehost.StateCrashed, enginehost.StateRestarting:
+				return true
+			}
+			return false
+		})
 	}
 	if fallback == "" {
 		logger.Warn("voicegod: configured default engine unavailable; no fallback engine available",

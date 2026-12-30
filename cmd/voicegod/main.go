@@ -636,18 +636,18 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	if err := supervisor.Boot(rootCtx); err != nil {
 		return fmt.Errorf("voicegod: boot engine supervisor: %w", err)
 	}
-	// SPEC_V2 §7.4: if the configured [defaults].engine ended up
-	// EXCLUDED/unavailable after boot, fall back to the first available
-	// engine and warn. Substituting it here (before the dispatcher and server
-	// are constructed) makes X-ENGINES' default marker, GET OUTPUT_MODULE,
-	// sink prewarm and SPEAK resolution all use the same effective default.
-	// config.Validate still required the configured name to be an enabled
-	// [[engines.engine]] entry; an explicit SET OUTPUT_MODULE to an excluded
-	// engine keeps its existing error semantics.
+	// SPEC_V2 §7.4: the effective [defaults].engine is resolved dynamically
+	// from live engine state (see enginedefault.go). A configured engine in a
+	// transient boot state (DISCOVERED/HANDSHAKING/RESTARTING/CRASHED) or lazy
+	// REGISTERED keeps its role; only a terminal-unavailable configured engine
+	// temporarily falls back, and the fallback reverts automatically once the
+	// configured engine becomes usable again. loaded.Root.Defaults.Engine is
+	// never overwritten with a fallback. The resolver is wired into the server
+	// snapshot so X-ENGINES' default marker, GET OUTPUT_MODULE, SPEAK/voice
+	// resolution and reload all use the same live effective default.
 	configuredDefaultEngine := loaded.Root.Defaults.Engine
-	if effective := resolveEffectiveDefaultEngine(configuredDefaultEngine, supervisor, logger); effective != configuredDefaultEngine {
-		loaded.Root.Defaults.Engine = effective
-	}
+	defaultResolver := newEffectiveDefaultResolver(configuredDefaultEngine, supervisor, logger)
+	_ = defaultResolver.Effective() // log the boot-time decision (if any)
 	// Supervisor shutdown is sequenced in the drain phase below (after the
 	// server stops accepting + the dispatcher drains in-flight SPEAK).
 	excl := newExclusionTracker()
@@ -697,7 +697,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// forwards the SSIP wire params verbatim to the plugin, so Defaults carries
 	// no Params.
 	dispatchDefaults := dispatch.Defaults{
-		Engine:              loaded.Root.Defaults.Engine,
+		Engine:              configuredDefaultEngine,
 		Language:            loaded.Root.Defaults.Language,
 		Voice:               loaded.Root.Defaults.Voice,
 		OutputModule:        loaded.Root.Defaults.OutputModule,
@@ -789,6 +789,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// OUTPUT_MODULE read the supervisor's cached snapshots (§7.6). Set BEFORE
 	// Serve so every session goroutine observes it (happens-before edge).
 	srv.SetEngineDirectory(engineDirAdapter{sup: supervisor})
+	srv.SetEffectiveDefaultEngine(defaultResolver.Effective)
 	srv.SetMetrics(metricsReg)
 	srv.SetReplyCodeProfile(loaded.Root.SSIP.ReplyCodeProfile)
 
@@ -877,7 +878,7 @@ func run(ctx context.Context, cfgPath string, grace time.Duration) (retErr error
 	// an unknown/non-mono format; a known mono engine prewarms at its
 	// DefaultFormat, and a lazy never-spawned default engine prewarms at the
 	// static mono S16LE format without being spawned.
-	engineFmt := prewarmEngineFormatFor(supervisor, loaded.Root.Defaults.Engine)
+	engineFmt := prewarmEngineFormatFor(supervisor, defaultResolver.Effective())
 	maybeStartSinkPrewarm(rootCtx, disp, logger, loaded.Root, sinks, engineFmt)
 
 	// Periodic metrics summary reporter. Logs one INFO "metrics snapshot" line

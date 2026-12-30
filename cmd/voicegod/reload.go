@@ -388,20 +388,25 @@ func (w *reloadWorker) runPass(ctx context.Context) {
 		return
 	}
 
-	effectiveDefault := resolveEffectiveDefaultEngine(candidateDefaults.Engine, w.sup, w.logger)
+	// Resolve the effective default dynamically from live engine state: the
+	// configured [defaults].engine stays in Defaults.Engine, and the resolver
+	// keeps it for transient states, falls back only while it is terminally
+	// unavailable, and reverts automatically once it becomes usable again.
+	defaultResolver := newEffectiveDefaultResolver(candidateDefaults.Engine, w.sup, w.logger)
+	_ = defaultResolver.Effective() // log the reload-time decision (if any)
 	snapshotDefaults := candidateDefaults
-	snapshotDefaults.Engine = effectiveDefault
 	dirSnap := w.sup.DirectorySnapshot()
 	w.srv.SwapRuntimeSnapshot(server.RuntimeSnapshot{
-		Defaults:      snapshotDefaults,
-		DefaultEngine: effectiveDefault,
-		Engines:       snapshotDirAdapter{snap: dirSnap},
+		Defaults:               snapshotDefaults,
+		DefaultEngine:          candidateDefaults.Engine,
+		EffectiveDefaultEngine: defaultResolver.Effective,
+		Engines:                snapshotDirAdapter{snap: dirSnap},
 	})
 
 	w.sup.UpdateRecoveryPolicy(applyEngineRecoveryConfig(w.baseEngineCfg, eff.Root.Engines))
 	var dispatchErr error
 	if w.disp != nil {
-		dispatchErr = w.disp.UpdateDefaults(dispatcherDefaults(eff.Root, effectiveDefault))
+		dispatchErr = w.disp.UpdateDefaults(dispatcherDefaults(eff.Root, candidateDefaults.Engine))
 		if dispatchErr != nil {
 			w.logger.Warn("voicegod: reload dispatch defaults update failed",
 				slog.String("err", dispatchErr.Error()))

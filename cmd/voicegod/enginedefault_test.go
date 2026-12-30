@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -107,6 +109,200 @@ func TestResolveEffectiveDefaultEngine_LazyFallback(t *testing.T) {
 	}
 	if got := resolveEffectiveDefaultEngine("bad", sup, logger); got != "lazy" {
 		t.Fatalf("effective default = %q, want lazy", got)
+	}
+}
+
+// fakeDefaultEngineView is a deterministic state machine implementing
+// defaultEngineStateView so effective-default tests do not depend on real
+// plugin crash timing.
+type fakeDefaultEngineView struct {
+	mu     sync.Mutex
+	states map[string]enginehost.State
+}
+
+func newFakeDefaultEngineView(states map[string]enginehost.State) *fakeDefaultEngineView {
+	cp := make(map[string]enginehost.State, len(states))
+	for k, v := range states {
+		cp[k] = v
+	}
+	return &fakeDefaultEngineView{states: cp}
+}
+
+func (f *fakeDefaultEngineView) State(name string) (enginehost.State, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.states[name]
+	return st, ok
+}
+
+func (f *fakeDefaultEngineView) set(name string, st enginehost.State) {
+	f.mu.Lock()
+	f.states[name] = st
+	f.mu.Unlock()
+}
+
+func (f *fakeDefaultEngineView) remove(name string) {
+	f.mu.Lock()
+	delete(f.states, name)
+	f.mu.Unlock()
+}
+
+func (f *fakeDefaultEngineView) Engines() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	names := make([]string, 0, len(f.states))
+	for name := range f.states {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// TestEffectiveDefaultResolver_TransientBootStateKeepsConfigured is the
+// regression for the persistent-default bug: a configured default engine in a
+// transient boot/recovery state (DISCOVERED/HANDSHAKING/RESTARTING/CRASHED) or
+// lazy REGISTERED must stay the effective default even when a sibling is READY,
+// and must remain configured once it becomes READY. No fallback WARN/INFO is
+// emitted for transient states.
+func TestEffectiveDefaultResolver_TransientBootStateKeepsConfigured(t *testing.T) {
+	transient := []enginehost.State{
+		enginehost.StateDiscovered,
+		enginehost.StateHandshaking,
+		enginehost.StateCrashed,
+		enginehost.StateRestarting,
+	}
+	for _, st := range transient {
+		t.Run(st.String(), func(t *testing.T) {
+			view := newFakeDefaultEngineView(map[string]enginehost.State{
+				"espeak-ng":       st,
+				"piper-streaming": enginehost.StateReady,
+			})
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			r := newEffectiveDefaultResolver("espeak-ng", view, logger)
+
+			if got := r.Effective(); got != "espeak-ng" {
+				t.Fatalf("effective default with configured %s = %q, want espeak-ng", st, got)
+			}
+			logs := logBuf.String()
+			if strings.Contains(logs, "using fallback engine") {
+				t.Fatalf("transient state %s triggered fallback warning:\n%s", st, logs)
+			}
+			if !strings.Contains(logs, "keeping configured default") ||
+				!strings.Contains(logs, "state="+st.String()) {
+				t.Errorf("expected INFO log keeping configured default for %s:\n%s", st, logs)
+			}
+
+			// When the configured engine finishes booting it is still default.
+			view.set("espeak-ng", enginehost.StateReady)
+			if got := r.Effective(); got != "espeak-ng" {
+				t.Fatalf("effective default after READY = %q, want espeak-ng", got)
+			}
+		})
+	}
+
+	// Lazy REGISTERED configured default is available and stays configured,
+	// with no transient/fallback log.
+	view := newFakeDefaultEngineView(map[string]enginehost.State{
+		"espeak-ng":       enginehost.StateRegistered,
+		"piper-streaming": enginehost.StateReady,
+	})
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if got := newEffectiveDefaultResolver("espeak-ng", view, logger).Effective(); got != "espeak-ng" {
+		t.Fatalf("effective default for lazy configured = %q, want espeak-ng", got)
+	}
+	if strings.Contains(logBuf.String(), "fallback") || strings.Contains(logBuf.String(), "not ready") {
+		t.Errorf("lazy REGISTERED configured default logged a warning/transient line:\n%s", logBuf.String())
+	}
+}
+
+// TestEffectiveDefaultResolver_TerminalFallbackReverts verifies that a
+// terminal-unavailable configured default (EXCLUDED/DEAD/not discovered)
+// temporarily falls back to an available sibling, logs a WARN once, and
+// automatically reverts to the configured engine once it becomes usable again
+// (recovery/reload). It also checks no-fallback handling.
+func TestEffectiveDefaultResolver_TerminalFallbackReverts(t *testing.T) {
+	for _, terminal := range []enginehost.State{enginehost.StateExcluded, enginehost.StateDead} {
+		t.Run(terminal.String(), func(t *testing.T) {
+			view := newFakeDefaultEngineView(map[string]enginehost.State{
+				"espeak-ng":       terminal,
+				"piper-streaming": enginehost.StateReady,
+			})
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			r := newEffectiveDefaultResolver("espeak-ng", view, logger)
+
+			if got := r.Effective(); got != "piper-streaming" {
+				t.Fatalf("effective default with %s configured = %q, want piper-streaming", terminal, got)
+			}
+			// Repeated reads must not re-log the same fallback decision.
+			if got := r.Effective(); got != "piper-streaming" {
+				t.Fatalf("second effective default = %q, want piper-streaming", got)
+			}
+			logs := logBuf.String()
+			if n := strings.Count(logs, "using fallback engine"); n != 1 {
+				t.Errorf("fallback WARN count = %d, want 1:\n%s", n, logs)
+			}
+			if !strings.Contains(logs, "configured_default=espeak-ng") ||
+				!strings.Contains(logs, "effective_default=piper-streaming") {
+				t.Errorf("fallback WARN missing fields:\n%s", logs)
+			}
+
+			// Recovery/reload brings the configured engine back: same resolver
+			// immediately returns it again without any explicit refresh call.
+			view.set("espeak-ng", enginehost.StateReady)
+			if got := r.Effective(); got != "espeak-ng" {
+				t.Fatalf("effective default after recovery = %q, want espeak-ng", got)
+			}
+			if !strings.Contains(logBuf.String(), "available again; restoring effective default") {
+				t.Errorf("restore log missing:\n%s", logBuf.String())
+			}
+
+			// Not-discovered (e.g. missing binary) also falls back and reverts
+			// when the engine appears again.
+			view.remove("espeak-ng")
+			if got := r.Effective(); got != "piper-streaming" {
+				t.Fatalf("effective default for not-discovered = %q, want piper-streaming", got)
+			}
+			view.set("espeak-ng", enginehost.StateReady)
+			if got := r.Effective(); got != "espeak-ng" {
+				t.Fatalf("effective default after re-discover = %q, want espeak-ng", got)
+			}
+		})
+	}
+
+	// No fallback available: configured name is returned and a no-fallback WARN
+	// is logged.
+	view := newFakeDefaultEngineView(map[string]enginehost.State{
+		"espeak-ng": enginehost.StateExcluded,
+	})
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if got := resolveEffectiveDefaultEngine("espeak-ng", view, logger); got != "espeak-ng" {
+		t.Fatalf("effective default with no fallback = %q, want configured espeak-ng", got)
+	}
+	if !strings.Contains(logBuf.String(), "no fallback engine available") {
+		t.Errorf("no-fallback WARN missing:\n%s", logBuf.String())
+	}
+}
+
+// TestChooseFallbackDefaultEngine_TransientLastResort pins the fallback tier
+// order: READY/BUSY preferred, then lazy REGISTERED, then a transient sibling
+// (terminal DEAD/EXCLUDED siblings are skipped).
+func TestChooseFallbackDefaultEngine_TransientLastResort(t *testing.T) {
+	view := newFakeDefaultEngineView(map[string]enginehost.State{
+		"espeak-ng":     enginehost.StateExcluded,
+		"aaa-dead":      enginehost.StateDead,
+		"bbb-transient": enginehost.StateRestarting,
+		"zzz-lazy":      enginehost.StateRegistered,
+	})
+	if got := chooseFallbackDefaultEngine("espeak-ng", view); got != "zzz-lazy" {
+		t.Fatalf("fallback = %q, want zzz-lazy (REGISTERED preferred over transient)", got)
+	}
+	view.set("zzz-lazy", enginehost.StateDead)
+	if got := chooseFallbackDefaultEngine("espeak-ng", view); got != "bbb-transient" {
+		t.Fatalf("fallback = %q, want bbb-transient (transient last resort)", got)
 	}
 }
 

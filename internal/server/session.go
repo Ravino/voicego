@@ -2038,9 +2038,9 @@ func (s *session) enqueueSpeakOpts(text string, opts enqueueOpts) (types.Message
 	requestedLang := settings.Language
 	if engineName == "" || !enginePresent(snap.Engines, engineName) {
 		// Explicit pin absent/removed/EXCLUDED from this snapshot, or no pin:
-		// fall back to the live default without mutating the pin (a later
-		// reload that lists the pinned engine again makes it effective).
-		engineName = snap.Defaults.Engine
+		// fall back to the live effective default without mutating the pin (a
+		// later reload that lists the pinned engine again makes it effective).
+		engineName = snap.effectiveDefaultEngine()
 	}
 	// G5: when VOICE_TYPE is set and no explicit voice is set, let the engine
 	// resolve the symbolic type rather than substituting a host voice name —
@@ -2564,13 +2564,15 @@ func (s *session) effectiveEngineName() string {
 	return s.configuredDefaultEngineName()
 }
 
-// configuredDefaultEngineName resolves the server-wide default output module
-// (engine) without consulting any session pin: [defaults].engine, else the
-// first enabled engine. Used by GET OUTPUT_MODULE / effective-engine verbs and
-// to warm the default engine on `SET OUTPUT_MODULE default` (the upstream
-// speech-dispatcher sentinel for the configured default module).
+// configuredDefaultEngineName resolves the server-wide effective default
+// output module (engine) without consulting any session pin: the live
+// effective default (configured [defaults].engine, or a temporary fallback for
+// a terminal unavailable one), else the first enabled engine. Used by GET
+// OUTPUT_MODULE / effective-engine verbs and to warm the default engine on
+// `SET OUTPUT_MODULE default` (the upstream speech-dispatcher sentinel for the
+// configured default module).
 func (s *session) configuredDefaultEngineName() string {
-	if def := s.snapshot().Defaults.Engine; def != "" {
+	if def := s.snapshot().effectiveDefaultEngine(); def != "" {
 		return def
 	}
 	if names := s.engineNames(); len(names) > 0 {
@@ -2595,7 +2597,7 @@ func (s *session) resolveCurrentCatalog() (EngineCatalogSnapshot, bool) {
 			return cat, true
 		}
 	}
-	if def := s.snapshot().Defaults.Engine; def != "" && def != current {
+	if def := s.snapshot().effectiveDefaultEngine(); def != "" && def != current {
 		if cat, ok := s.lookupEngineCatalog(def); ok {
 			return cat, true
 		}
@@ -2724,10 +2726,7 @@ func (s *session) cmdXEngines() {
 	names := s.engineNames()
 	lines := make([]string, 0, len(names))
 	snap := s.snapshot()
-	defaultEngine := snap.DefaultEngine
-	if defaultEngine == "" {
-		defaultEngine = snap.Defaults.Engine
-	}
+	defaultEngine := snap.effectiveDefaultEngine()
 	for _, n := range names {
 		line := sanitizeMetadata(n) + " enabled"
 		if n == defaultEngine {

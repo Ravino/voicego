@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 
 	"voicego/internal/config"
 	enginehost "voicego/internal/plugin"
@@ -203,10 +204,17 @@ func engineConfigSnippet(name string) string {
 	return fmt.Sprintf("[[engines.engine]]\nname = %q\nenabled = true", name)
 }
 
+// defaultEngineStateView is the supervisor surface effective-default
+// resolution reads. *enginehost.Supervisor implements it; tests can substitute
+// a deterministic state machine.
+type defaultEngineStateView interface {
+	State(name string) (enginehost.State, bool)
+	Engines() []string
+}
+
 // engineAvailableForDefault reports whether an engine can serve requests now
-// or on first use: READY/BUSY (spawned+validated) or REGISTERED (a lazy engine
-// that spawns on first use). Terminal EXCLUDED/DEAD and in-flight transient
-// states are not treated as available at post-boot selection time.
+// or on first use without waiting: READY/BUSY (spawned+validated) or REGISTERED
+// (a lazy engine that spawns on first use).
 func engineAvailableForDefault(st enginehost.State) bool {
 	switch st {
 	case enginehost.StateReady, enginehost.StateBusy, enginehost.StateRegistered:
@@ -215,68 +223,210 @@ func engineAvailableForDefault(st enginehost.State) bool {
 	return false
 }
 
-// resolveEffectiveDefaultEngine resolves the daemon's effective [defaults]
-// engine after supervisor.Boot. When the configured engine is available it is
-// returned unchanged. If it is EXCLUDED/unavailable (e.g. its shared library or
-// voice data failed at boot, or its binary was missing), the first available
-// enabled engine is selected instead and a WARN is logged: READY/BUSY engines
-// win over lazy REGISTERED ones, sorted by name for determinism. The caller
-// substitutes the result into loaded.Root.Defaults.Engine BEFORE constructing
-// the dispatcher and server so X-ENGINES' default marker, GET OUTPUT_MODULE,
-// prewarm and SPEAK resolution all agree. It returns configured unchanged when
-// no fallback is available (Boot normally rejects that case).
-func resolveEffectiveDefaultEngine(configured string, sup *enginehost.Supervisor, logger *slog.Logger) string {
-	if logger == nil {
-		logger = slog.New(slog.DiscardHandler)
+// engineKeepsConfiguredDefault reports whether an engine in state st must keep
+// the configured [defaults].engine instead of triggering a fallback.
+//
+// READY/BUSY/REGISTERED can serve now or on first use. DISCOVERED, HANDSHAKING,
+// CRASHED and RESTARTING are transient boot/recovery states that soon resolve
+// to READY (or a terminal state); treating them as unavailable at boot used to
+// permanently replace a restarting default engine with a sibling. Only terminal
+// or absent engines (EXCLUDED, DEAD, not discovered/disabled) allow a fallback.
+func engineKeepsConfiguredDefault(st enginehost.State) bool {
+	switch st {
+	case enginehost.StateReady, enginehost.StateBusy, enginehost.StateRegistered,
+		enginehost.StateDiscovered, enginehost.StateHandshaking,
+		enginehost.StateCrashed, enginehost.StateRestarting:
+		return true
 	}
-	if sup == nil || configured == "" {
-		return configured
-	}
-	st, ok := sup.State(configured)
-	if ok && engineAvailableForDefault(st) {
-		return configured
-	}
-	reason := "not-discovered"
-	stateLabel := ""
-	if ok {
-		reason = "unavailable"
-		stateLabel = st.String()
-	}
-	names := sup.Engines() // sorted
-	fallback := ""
-	// Prefer a spawned/ready engine over a lazy registered one: the ready
-	// engine has already passed the boot cascade and needs no cold spawn.
-	for _, name := range names {
-		if name == configured {
-			continue
-		}
-		if nst, nok := sup.State(name); nok && (nst == enginehost.StateReady || nst == enginehost.StateBusy) {
-			fallback = name
-			break
-		}
-	}
-	if fallback == "" {
+	return false
+}
+
+// chooseFallbackDefaultEngine selects a temporary fallback for a configured
+// default that is genuinely unavailable. READY/BUSY engines win over lazy
+// REGISTERED ones; a transient engine is the last resort. Sorted by name for
+// determinism (view.Engines() is sorted).
+func chooseFallbackDefaultEngine(configured string, view defaultEngineStateView) string {
+	names := view.Engines()
+	tier := func(match func(enginehost.State) bool) string {
 		for _, name := range names {
 			if name == configured {
 				continue
 			}
-			if nst, nok := sup.State(name); nok && nst == enginehost.StateRegistered {
-				fallback = name
-				break
+			if st, ok := view.State(name); ok && match(st) {
+				return name
 			}
 		}
+		return ""
 	}
+	if name := tier(func(st enginehost.State) bool {
+		return st == enginehost.StateReady || st == enginehost.StateBusy
+	}); name != "" {
+		return name
+	}
+	if name := tier(func(st enginehost.State) bool {
+		return st == enginehost.StateRegistered
+	}); name != "" {
+		return name
+	}
+	return tier(func(st enginehost.State) bool {
+		switch st {
+		case enginehost.StateDiscovered, enginehost.StateHandshaking,
+			enginehost.StateCrashed, enginehost.StateRestarting:
+			return true
+		}
+		return false
+	})
+}
+
+// defaultEngineResolution is one effective-default decision.
+type defaultEngineResolution struct {
+	effective  string
+	configured string
+	stateLabel string
+	reason     string
+	fallback   bool // configured is terminal/absent and another engine was chosen
+	noFallback bool // configured is terminal/absent and no fallback exists
+	transient  bool // configured is kept but not ready yet (transient state)
+}
+
+// resolveDefaultEngine computes the effective default engine from the
+// configured default and the live engine state. Transient states keep the
+// configured default; only a terminal/absent configured engine falls back, and
+// the decision is recomputed on every call so it reverts automatically once
+// the configured engine becomes usable again.
+func resolveDefaultEngine(configured string, view defaultEngineStateView) defaultEngineResolution {
+	res := defaultEngineResolution{effective: configured, configured: configured}
+	if view == nil || configured == "" {
+		return res
+	}
+	st, ok := view.State(configured)
+	if ok {
+		res.stateLabel = st.String()
+		if engineKeepsConfiguredDefault(st) {
+			res.transient = !engineAvailableForDefault(st)
+			return res
+		}
+		res.reason = "unavailable"
+	} else {
+		res.reason = "not-discovered"
+	}
+	fallback := chooseFallbackDefaultEngine(configured, view)
 	if fallback == "" {
-		logger.Warn("voicegod: configured default engine unavailable; no fallback engine available",
-			slog.String("configured_default", configured),
-			slog.String("state", stateLabel),
-			slog.String("reason", reason))
-		return configured
+		res.noFallback = true
+		return res
 	}
-	logger.Warn("voicegod: configured default engine unavailable; using fallback engine",
-		slog.String("configured_default", configured),
-		slog.String("effective_default", fallback),
-		slog.String("state", stateLabel),
-		slog.String("reason", reason))
-	return fallback
+	res.effective = fallback
+	res.fallback = true
+	return res
+}
+
+// logDefaultEngineResolution emits the decision log for a resolution. Fallback
+// and no-fallback decisions are WARNs; a transient configured default is an
+// INFO (no fallback). A kept+usable default logs nothing here.
+func logDefaultEngineResolution(logger *slog.Logger, res defaultEngineResolution) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	switch {
+	case res.fallback:
+		logger.Warn("voicegod: configured default engine unavailable; using fallback engine",
+			slog.String("configured_default", res.configured),
+			slog.String("effective_default", res.effective),
+			slog.String("state", res.stateLabel),
+			slog.String("reason", res.reason))
+	case res.noFallback:
+		logger.Warn("voicegod: configured default engine unavailable; no fallback engine available",
+			slog.String("configured_default", res.configured),
+			slog.String("state", res.stateLabel),
+			slog.String("reason", res.reason))
+	case res.transient:
+		logger.Info("voicegod: configured default engine not ready; keeping configured default",
+			slog.String("configured_default", res.configured),
+			slog.String("state", res.stateLabel))
+	}
+}
+
+// resolveEffectiveDefaultEngine resolves the daemon's effective [defaults]
+// engine once and logs the decision. It is used by --lint and tests; the
+// daemon uses effectiveDefaultResolver, which re-resolves on every call so a
+// temporary fallback reverts when the configured engine recovers.
+func resolveEffectiveDefaultEngine(configured string, sup defaultEngineStateView, logger *slog.Logger) string {
+	res := resolveDefaultEngine(configured, sup)
+	logDefaultEngineResolution(logger, res)
+	return res.effective
+}
+
+// effectiveDefaultResolver resolves the effective default engine dynamically
+// from live supervisor state. Transient boot/recovery states keep the
+// configured default; a terminal-unavailable configured engine temporarily
+// falls back and automatically returns to the configured default once it
+// becomes usable again. Logging is deduplicated across repeated reads and
+// reports only transitions.
+type effectiveDefaultResolver struct {
+	configured string
+	view       defaultEngineStateView
+	logger     *slog.Logger
+
+	mu         sync.Mutex
+	logged     bool
+	lastKind   string
+	lastEff    string
+	lastState  string
+	lastReason string
+}
+
+// newEffectiveDefaultResolver builds a resolver over view (usually
+// *enginehost.Supervisor). logger may be nil (discard).
+func newEffectiveDefaultResolver(configured string, view defaultEngineStateView, logger *slog.Logger) *effectiveDefaultResolver {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &effectiveDefaultResolver{configured: configured, view: view, logger: logger}
+}
+
+// Effective returns the live effective default engine. Safe for concurrent use.
+func (r *effectiveDefaultResolver) Effective() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res := resolveDefaultEngine(r.configured, r.view)
+	r.logTransitionLocked(res)
+	r.lastEff = res.effective
+	r.lastState = res.stateLabel
+	r.lastReason = res.reason
+	r.logged = true
+	return res.effective
+}
+
+func (r *effectiveDefaultResolver) logTransitionLocked(res defaultEngineResolution) {
+	kind := "ok"
+	switch {
+	case res.fallback:
+		kind = "fallback"
+	case res.noFallback:
+		kind = "no-fallback"
+	case res.transient:
+		kind = "transient"
+	}
+	if r.logged && r.lastKind == kind && r.lastEff == res.effective &&
+		r.lastState == res.stateLabel && r.lastReason == res.reason {
+		return
+	}
+	prevKind := r.lastKind
+	r.lastKind = kind
+	switch kind {
+	case "fallback", "no-fallback", "transient":
+		logDefaultEngineResolution(r.logger, res)
+	case "ok":
+		// Report restoration only when returning from a fallback / terminal
+		// unavailability decision to the usable configured default.
+		if r.logged && (prevKind == "fallback" || prevKind == "no-fallback") {
+			r.logger.Info("voicegod: configured default engine available again; restoring effective default",
+				slog.String("configured_default", res.configured),
+				slog.String("previous_effective", r.lastEff),
+				slog.String("state", res.stateLabel))
+		}
+	}
 }

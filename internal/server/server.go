@@ -326,9 +326,34 @@ func (s *Server) nextBlockGID() uint64 {
 // (ADR-0017 §7.5). Sessions observe one snapshot per command; the reload
 // worker publishes a new value atomically at Commit.
 type RuntimeSnapshot struct {
-	Defaults      config.DefaultsSection
+	Defaults config.DefaultsSection
+	// DefaultEngine is the configured default engine for this snapshot (or the
+	// static effective default when EffectiveDefaultEngine is nil).
 	DefaultEngine string
-	Engines       EngineDirectory // immutable directory view for this generation
+	// EffectiveDefaultEngine, when non-nil, resolves the live effective default
+	// engine from current engine state (cmd/voicegod wires it to the supervisor).
+	// It is consulted per command/request so a temporary fallback for a terminal
+	// configured engine reverts automatically once that engine is usable again.
+	EffectiveDefaultEngine func() string
+	Engines                EngineDirectory // immutable directory view for this generation
+}
+
+// effectiveDefaultEngine returns the live effective default engine for this
+// snapshot: the dynamic resolver when installed, else DefaultEngine, else
+// Defaults.Engine.
+func (snap *RuntimeSnapshot) effectiveDefaultEngine() string {
+	if snap == nil {
+		return ""
+	}
+	if snap.EffectiveDefaultEngine != nil {
+		if name := snap.EffectiveDefaultEngine(); name != "" {
+			return name
+		}
+	}
+	if snap.DefaultEngine != "" {
+		return snap.DefaultEngine
+	}
+	return snap.Defaults.Engine
 }
 
 // snapshot returns the current runtime snapshot (never nil).
@@ -351,6 +376,16 @@ func (s *Server) SwapRuntimeSnapshot(snap RuntimeSnapshot) {
 		snap.DefaultEngine = snap.Defaults.Engine
 	}
 	s.runtime.Store(&snap)
+}
+
+// SetEffectiveDefaultEngine installs a dynamic effective-default resolver on
+// the current runtime snapshot (startup wiring). The resolver is consulted per
+// command/request so the effective default follows live engine state without a
+// reload. Reload commits supply the resolver inside SwapRuntimeSnapshot.
+func (s *Server) SetEffectiveDefaultEngine(fn func() string) {
+	cur := *s.snapshot()
+	cur.EffectiveDefaultEngine = fn
+	s.runtime.Store(&cur)
 }
 
 // SetEngineDirectory injects the engine-plugin directory the catalog verbs and

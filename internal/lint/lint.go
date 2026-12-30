@@ -361,7 +361,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	result.Defaults.EffectiveEngine = effectiveEngine
 	if configured := loaded.Root.Defaults.Engine; configured != "" {
 		st, ok := supervisor.State(configured)
-		if !ok || !engineAvailableForDefault(st) {
+		if !ok || !engineKeepsConfiguredDefault(st) {
 			if effectiveEngine != configured {
 				addDiag(SeverityWarning, "defaults.engine",
 					fmt.Sprintf("configured default engine %q unavailable; using fallback engine %q",

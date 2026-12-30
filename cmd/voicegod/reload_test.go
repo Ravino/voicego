@@ -238,10 +238,8 @@ func newReloadHarnessSpec(t *testing.T, mutate func(*reloadWorkerConfig), initia
 	}
 
 	configuredDefault := loaded.Root.Defaults.Engine
-	effectiveDefault := resolveEffectiveDefaultEngine(configuredDefault, sup, h.logger)
-	if effectiveDefault != configuredDefault {
-		loaded.Root.Defaults.Engine = effectiveDefault
-	}
+	resolver := newEffectiveDefaultResolver(configuredDefault, sup, h.logger)
+	_ = resolver.Effective()
 
 	nullPlugin, err := sinkfactory.New("null", h.logger)
 	if err != nil {
@@ -274,6 +272,7 @@ func newReloadHarnessSpec(t *testing.T, mutate func(*reloadWorkerConfig), initia
 		t.Fatalf("server.New: %v", err)
 	}
 	srv.SetEngineDirectory(engineDirAdapter{sup: sup})
+	srv.SetEffectiveDefaultEngine(resolver.Effective)
 	srv.SetReplyCodeProfile(loaded.Root.SSIP.ReplyCodeProfile)
 	h.server = srv
 	h.serveErr = make(chan error, 1)
@@ -1918,6 +1917,111 @@ func TestReloadSession_ExcludedPinFallsBackAndReapplies(t *testing.T) {
 	for _, code := range []int{225, 701, 702} {
 		if _, err := client.expectCode(t, 3*time.Second, code); err != nil {
 			t.Fatalf("SPEAK after relist: expect %d: %v", code, err)
+		}
+	}
+
+	client.send(t, "QUIT")
+	_, _ = client.expectCode(t, 2*time.Second, 231)
+}
+
+// TestReloadSession_FallbackDefaultRevertsOnConfiguredRecovery pins the
+// dynamic effective-default contract across reloads: the configured default
+// "stub" becomes EXCLUDED after a reload while sibling "alt" is READY, so the
+// effective default temporarily falls back to alt (X-ENGINES/GET OUTPUT_MODULE)
+// without changing the configured default; a second reload restores "stub" to
+// READY and the effective default reverts to "stub" automatically.
+func TestReloadSession_FallbackDefaultRevertsOnConfiguredRecovery(t *testing.T) {
+	initialSpec := reloadConfigSpec{
+		logLevel:      "error",
+		language:      "en-US",
+		voice:         "stub-en-us",
+		defaultEngine: "stub",
+	}
+	h := newReloadHarnessSpec(t, nil, initialSpec)
+	installPluginBinary(t, h.pluginDir, buildStubBinary(t), "voicego-engine-alt")
+	if err := os.WriteFile(filepath.Join(h.dir, "alt-engine.toml"),
+		[]byte("mode = \"silence\"\nmin_duration = \"10ms\"\n"), 0o600); err != nil {
+		t.Fatalf("write alt-engine.toml: %v", err)
+	}
+	spec := initialSpec
+	spec.addAltEngine = true
+
+	client := dialReloadSSIP(t, h.socketPath)
+	expectXEnginesDefault := func(wantDefault string, mustNotDefault []string) {
+		t.Helper()
+		client.send(t, "X-ENGINES")
+		fr, err := client.expectCode(t, 3*time.Second, 282)
+		if err != nil {
+			t.Fatalf("X-ENGINES: %v", err)
+		}
+		body := strings.Join(fr.body, "\n")
+		if !strings.Contains(body, wantDefault+" enabled default") {
+			t.Fatalf("X-ENGINES default marker missing %q:\n%s", wantDefault, body)
+		}
+		for _, name := range mustNotDefault {
+			if strings.Contains(body, name+" enabled default") {
+				t.Fatalf("X-ENGINES still marks %q default:\n%s", name, body)
+			}
+		}
+	}
+
+	// Initial config: stub is the configured AND effective default.
+	expectXEnginesDefault("stub", []string{"alt"})
+	if got := getReloadSetting(t, client, "OUTPUT_MODULE"); got != "stub" {
+		t.Fatalf("initial GET OUTPUT_MODULE = %q, want stub", got)
+	}
+
+	// Reload 1: stub's plugin fails init (EXCLUDED); configured default stays
+	// "stub" but effective default temporarily falls back to READY "alt".
+	if err := os.WriteFile(filepath.Join(h.dir, "stub.toml"),
+		[]byte("mode = \"crash_on_init\"\n"), 0o600); err != nil {
+		t.Fatalf("write stub.toml: %v", err)
+	}
+	h.writeConfig(spec)
+	sendReloadSelfSIGHUP(t)
+	rec := waitReloadRecord(t, h.status.Path(), 0)
+	if rec.Generation != 1 || rec.Outcome != goruntime.OutcomeAcceptedWithWarnings {
+		t.Fatalf("reload 1: generation=%d outcome=%q, want 1/accepted_with_warnings (warnings=%v)",
+			rec.Generation, rec.Outcome, rec.Warnings)
+	}
+	if st, ok := h.supervisor.State("stub"); !ok || st != enginehost.StateExcluded {
+		t.Fatalf("supervisor state(stub) = %v (ok=%v), want EXCLUDED", st, ok)
+	}
+	expectXEnginesDefault("alt", []string{"stub"})
+	if got := getReloadSetting(t, client, "OUTPUT_MODULE"); got != "alt" {
+		t.Fatalf("GET OUTPUT_MODULE during fallback = %q, want alt", got)
+	}
+	client.sendSpeak(t, "fallback speaks")
+	for _, code := range []int{225, 701, 702} {
+		if _, err := client.expectCode(t, 3*time.Second, code); err != nil {
+			t.Fatalf("SPEAK during fallback: expect %d: %v", code, err)
+		}
+	}
+
+	// Reload 2: stub recovers (READY) under the same configured default; the
+	// effective default must revert to stub with no extra SET/reload.
+	if err := os.WriteFile(filepath.Join(h.dir, "stub.toml"),
+		[]byte("mode = \"silence\"\nmin_duration = \"10ms\"\n"), 0o600); err != nil {
+		t.Fatalf("restore stub.toml: %v", err)
+	}
+	h.writeConfig(spec)
+	sendReloadSelfSIGHUP(t)
+	rec2 := waitReloadRecord(t, h.status.Path(), 1)
+	if rec2.Generation != 2 || rec2.Outcome != goruntime.OutcomeAccepted {
+		t.Fatalf("reload 2: generation=%d outcome=%q, want 2/accepted (warnings=%v)",
+			rec2.Generation, rec2.Outcome, rec2.Warnings)
+	}
+	if st, ok := h.supervisor.State("stub"); !ok || st != enginehost.StateReady {
+		t.Fatalf("supervisor state(stub) = %v (ok=%v), want READY", st, ok)
+	}
+	expectXEnginesDefault("stub", []string{"alt"})
+	if got := getReloadSetting(t, client, "OUTPUT_MODULE"); got != "stub" {
+		t.Fatalf("GET OUTPUT_MODULE after recovery = %q, want stub", got)
+	}
+	client.sendSpeak(t, "configured speaks")
+	for _, code := range []int{225, 701, 702} {
+		if _, err := client.expectCode(t, 3*time.Second, code); err != nil {
+			t.Fatalf("SPEAK after recovery: expect %d: %v", code, err)
 		}
 	}
 
