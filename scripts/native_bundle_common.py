@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import elf_audit  # noqa: E402
+import engine_contracts as ec  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
 
@@ -431,6 +433,88 @@ def collect_runtime_libraries(
             if dep not in copied:
                 queue.append((dep, name))
     return sorted(copied)
+
+
+def engine_header_rel(engine: str) -> str:
+    try:
+        return ec.header_name_for(engine)
+    except ec.EngineContractError as exc:
+        raise BundleError(str(exc)) from exc
+
+
+def locate_engine_header(engine_dir: Path, engine: str) -> Path:
+    rel = engine_header_rel(engine)
+    candidate = engine_dir / rel
+    if not candidate.is_file() or candidate.is_symlink():
+        raise BundleError(f"missing {rel} under engine dir {engine_dir}")
+    return candidate
+
+
+def locate_engine_staticlib(engine_dir: Path, engine: str) -> Path:
+    try:
+        candidates = ec.staticlib_names_for(engine)
+        out_name = ec.staticlib_out_for(engine)
+    except ec.EngineContractError as exc:
+        raise BundleError(str(exc)) from exc
+    for rel in candidates:
+        candidate = engine_dir / rel
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    raise BundleError(f"missing {out_name} under engine dir {engine_dir}")
+
+
+def engine_link_flags(engine: str) -> list[str]:
+    try:
+        return list(ec.link_flags_for(engine))
+    except ec.EngineContractError as exc:
+        raise BundleError(str(exc)) from exc
+
+
+def engine_runtime_libs(engine: str) -> list[str]:
+    try:
+        return list(ec.runtime_libs_for(engine))
+    except ec.EngineContractError as exc:
+        raise BundleError(str(exc)) from exc
+
+
+def engine_cgo_ldflags(engine: str, engine_dir: Path, staticlib_path: Path) -> str:
+    """Return CGO_LDFLAGS for a contract engine input directory.
+
+    Declared ``runtime_libs`` are linked dynamically from the normalized
+    ``lib/`` directory (``-L`` + rpath-link + ``-l:<soname>``) before the
+    contract ``link_flags``; static-only engines keep their C/C++ link flags.
+    """
+    flags = [str(staticlib_path)]
+    runtime_libs = engine_runtime_libs(engine)
+    if runtime_libs:
+        lib_dir = engine_dir / "lib"
+        flags.extend(
+            [
+                f"-L{lib_dir}",
+                f"-Wl,-rpath-link,{lib_dir}",
+                *[f"-l:{name}" for name in runtime_libs],
+            ]
+        )
+    flags.extend(engine_link_flags(engine))
+    return " ".join(flags)
+
+
+def stage_runtime_libs(engine_dir: Path, dest_lib_dir: Path, engine: str) -> list[str]:
+    """Copy exactly the contract's declared runtime libs into ``dest_lib_dir``."""
+    runtime_libs = engine_runtime_libs(engine)
+    dest_lib_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for name in runtime_libs:
+        src = engine_dir / "lib" / name
+        if src.is_symlink() or not src.is_file():
+            raise BundleError(f"missing declared runtime library lib/{name} under {engine_dir}")
+        if src.stat().st_size == 0:
+            raise BundleError(f"declared runtime library lib/{name} is empty")
+        dst = dest_lib_dir / name
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o644)
+        copied.append(name)
+    return copied
 
 
 def _is_glibc_dep(name: str) -> bool:

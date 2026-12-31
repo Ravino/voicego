@@ -234,6 +234,39 @@ operational/I/O, `2` usage/policy (including a missing trust key or root
 invocation), `3` signature/validation failure, `4` runtime preflight,
 conformance or reload failure, and `5` conflict.
 
+### ADR-0024 Phase 0 contract enablers (pre-migration)
+
+ADR-0024 moves `rhvoice`, classic `espeak`, `piper` and `piper-streaming` to
+external `Ravino/voicego-engine-*` repositories. Phase 0 lands the shared
+build/automation enablers without changing any published catalog version in
+the table above: the legacy in-repo lock entries, source/data recipes and
+plugin versions stay frozen and dual-accepted during the migration window.
+
+- **Engine contract fields** (`scripts/engine_contracts.py`, consumed by
+  `resolve_plugin_inputs.py`, `pin_engine_release.py`,
+  `engine_staticlib_audit.py`, `native_bundle_common.py`, the external plugin
+  `build_bundle.py` templates and `build_native_bundles_container.sh`) are
+  extended additively with `c_name`, `runtime_libs` and `link_flags`.
+  `piper-streaming` maps through `c_name: "piper_streaming"` to
+  `include/piper_streaming_tts.h`, `libpiper_streaming_tts.a` and the
+  `PIPER_STREAMING_TTS_*` ABI macros. `piper` and `piper-streaming` declare
+  their permitted shared runtime library closure (`runtime_libs`), staged
+  only under `lib/` and audited for SONAME, ELF64 architecture, RPATH/RUNPATH,
+  `DT_NEEDED` closure and GLIBC/GLIBCXX/CXXABI floors. C++ staticlibs
+  (`rhvoice`, `espeak`) link with static libstdc++/libgcc flags validated in
+  the Debian 11 builder fixture (no dynamic `libstdc++`/`libgcc_s` dependency,
+  max `GLIBC_2.14`); existing external engines keep
+  `-lpthread -ldl -lm -static-libgcc`.
+- **Data auto-bump allowlist** (`configs/data-auto-bump-allowlist.json`):
+  `plugin_catalog_bump.py` can plan/apply data-only `voicepacks-vN` updates
+  for explicitly allowlisted engines/assets, calling
+  `pin_voicepack_release.py --allow-release-change --write-lock`, updating
+  the engine's data metadata constants, and leaving plugin binary versions and
+  build revisions unchanged. New voices/models, license changes, changed
+  engine entries or anything outside the allowlist fail closed to the manual
+  watch checklist. The pinner accepts mixed per-asset `asset_version` values
+  in generic `asset_id` mode for partial immutable snapshots.
+
 ### Granit (external engine release, catalog voice-pack assets)
 
 `granit` 1.0.0 is the pilot for the external engine repository protocol

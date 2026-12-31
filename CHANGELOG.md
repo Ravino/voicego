@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 0 shared contract enablers.** Added the shared engine
+  contract allowlist (`scripts/engine_contracts.py`) with additive `c_name`,
+  `runtime_libs` and `link_flags`; resolver, pinner, staticlib audit, native
+  bundle helpers, plugin `build_bundle.py` templates and
+  `build_native_bundles_container.sh` now handle hyphenated names
+  (`piper-streaming` -> `piper_streaming`), stage/audit declared runtime
+  libraries for piper/piper-streaming (SONAME, architecture, RPATH/RUNPATH,
+  `DT_NEEDED` closure, GLIBC/GLIBCXX/CXXABI floors), and use the validated
+  Debian 11 static C++ runtime link flags for rhvoice/espeak (fixture: no
+  dynamic libstdc++/libgcc_s, max GLIBC 2.14). Added
+  `configs/data-auto-bump-allowlist.json` and extended
+  `plugin_catalog_bump.py`/`pin_voicepack_release.py` for fail-closed
+  `voicepacks-vN` data-only auto-bumps (including mixed per-asset versions)
+  without plugin version bumps, plus dual-accept lock/recipe tests. No catalog
+  publish or published asset change in this phase.
 - **Tremola engine v0.1.1 and voice pack 1.0.1.** Bumped the `tremola`
   engine plugin to 1.0.1 linking `Ravino/voicego-engine-tremola` v0.1.1
   (commit `614dc8c`, C ABI v1 unchanged), refreshed the pinned engine lock

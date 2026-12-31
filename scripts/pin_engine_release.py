@@ -46,6 +46,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import plugin_upstreams as pu  # noqa: E402
 import plugin_build_revisions as pbr  # noqa: E402
 import engine_staticlib_audit as esa  # noqa: E402
+import engine_contracts as ec  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
@@ -57,19 +58,35 @@ DEFAULT_LICENSE = "MIT OR Apache-2.0 (engine code and dictionaries; voice packs 
 
 
 def _contract(engine: str) -> tuple[str, tuple[str, ...], str]:
-    if not re.fullmatch(r"[a-z][a-z0-9]*", engine):
-        raise PinError(f"invalid engine name {engine!r}")
-    header = f"include/{engine}_tts.h"
-    lib = f"lib{engine}_tts.a"
-    return header, (lib, f"lib/{lib}"), engine.upper() + "_TTS"
+    try:
+        contract = ec.contract_for(engine)
+    except ec.EngineContractError as exc:
+        raise PinError(str(exc)) from exc
+    return (
+        contract["header"],
+        tuple(contract["staticlib_candidates"]),
+        ec.c_prefix_for(engine),
+    )
 
 
 def _default_notes(engine: str) -> str:
+    try:
+        lib = ec.staticlib_out_for(engine)
+        cname = ec.c_name_for(engine)
+    except ec.EngineContractError as exc:
+        raise PinError(str(exc)) from exc
+    runtime = ec.runtime_libs_for(engine) if engine in ec.ENGINE_CONTRACTS else ()
+    runtime_note = (
+        f", declared runtime libraries ({', '.join('lib/' + name for name in runtime)})"
+        if runtime
+        else ""
+    )
     return (
         f"Pinned {engine}-tts staticlib release consumed by cmd/voicego-engine-{engine}; "
         "artifacts are upstream GitHub release tarballs. The resolver stages only the "
-        f"header, lib{engine}_tts.a, runtime dictionaries and licenses; "
-        f"lib{engine}_tts.so and CLI executables are never extracted or linked. "
+        f"header include/{cname}_tts.h, {lib}{runtime_note}, runtime dictionaries "
+        "and licenses; other shared libraries and CLI executables are never "
+        "extracted or linked. "
         "Voice packs are delivered separately as pinned data assets from the "
         f"{engine}-voice-packs lock entry."
     )
@@ -155,6 +172,34 @@ def _inspect_archive(archive: Path, arch: str, engine: str = DEFAULT_ENGINE) -> 
                     break
             if staticlib_name is None:
                 raise PinError(f"{archive}: missing one of {', '.join(static_candidates)}")
+            declared_runtime = ec.runtime_libs_for(engine)
+            missing_runtime = [
+                name for name in declared_runtime if f"lib/{name}" not in by_name
+            ]
+            if missing_runtime:
+                raise PinError(
+                    f"{archive}: missing declared runtime librar"
+                    f"{'y' if len(missing_runtime) == 1 else 'ies'} "
+                    f"{', '.join('lib/' + name for name in missing_runtime)}"
+                )
+            # Only dynamic-runtime contracts restrict lib/*.so to an explicit
+            # allowlist. Static-only engines ignore upstream shared libraries
+            # (resolver stages only the staticlib/contract files).
+            if declared_runtime:
+                unexpected_runtime = sorted(
+                    name
+                    for name in by_name
+                    if name.startswith("lib/")
+                    and ("/" not in name[4:])
+                    and (name.endswith(".so") or ".so." in name)
+                    and name[4:] not in declared_runtime
+                )
+                if unexpected_runtime:
+                    raise PinError(
+                        f"{archive}: undeclared shared runtime librar"
+                        f"{'y' if len(unexpected_runtime) == 1 else 'ies'} in lib/: "
+                        f"{', '.join(unexpected_runtime)}"
+                    )
             header_info = tf.extractfile(by_name[header_name])
             if header_info is None:
                 raise PinError(f"{archive}: header has no data")
@@ -169,6 +214,7 @@ def _inspect_archive(archive: Path, arch: str, engine: str = DEFAULT_ENGINE) -> 
                 "abi_minor": info["abi_minor"],
                 "abi_version": info["abi_version"],
                 "staticlib": staticlib_name,
+                "runtime_libs": list(declared_runtime),
                 "has_dicts": has_dicts,
                 "file_names": sorted(by_name),
             }
@@ -354,6 +400,26 @@ def collect_release_assets(
                     if digest.hexdigest() != expected_static:
                         raise PinError(f"{manifest_path}: staticlib hash mismatch")
                     info["staticlib_sha256"] = digest.hexdigest()
+                    runtime_hashes: dict[str, str] = {}
+                    for runtime_name in ec.runtime_libs_for(engine):
+                        rel = f"lib/{runtime_name}"
+                        expected_runtime = files.get(rel)
+                        if expected_runtime is None:
+                            continue
+                        runtime_member = tf.getmember(rel)
+                        runtime_stream = tf.extractfile(runtime_member)
+                        if runtime_stream is None:
+                            raise PinError(f"{archive_path}: runtime library {rel} unreadable")
+                        runtime_digest = hashlib.sha256()
+                        for chunk in iter(lambda: runtime_stream.read(1 << 20), b""):
+                            runtime_digest.update(chunk)
+                        if runtime_digest.hexdigest() != expected_runtime:
+                            raise PinError(
+                                f"{manifest_path}: runtime library {rel} hash mismatch"
+                            )
+                        runtime_hashes[rel] = runtime_digest.hexdigest()
+                    if runtime_hashes:
+                        info["runtime_lib_sha256"] = runtime_hashes
         results.append(
             {
                 "arch": arch,
@@ -670,6 +736,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "abi_major": a["info"]["abi_major"],
                     "abi_minor": a["info"]["abi_minor"],
                     "staticlib": a["info"]["staticlib"],
+                    "runtime_libs": a["info"].get("runtime_libs", []),
+                    "runtime_lib_sha256": a["info"].get("runtime_lib_sha256", {}),
                     "has_dicts": a["info"]["has_dicts"],
                 }
                 for a in artifacts

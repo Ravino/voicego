@@ -359,20 +359,28 @@ find_piper_streaming_ort_lib_dir() {
     done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
     return 1
 }
-find_granit_engine_dir() {
-    local h d
-    while IFS= read -r h; do
-        d="${h%/include/granit_tts.h}"
-        if [ -f "$d/libgranit_tts.a" ] || [ -f "$d/lib/libgranit_tts.a" ]; then
-            printf '%s\n' "$d"; return 0
-        fi
-    done < <(find /work/inputs -maxdepth 4 -type f -path '*/include/granit_tts.h' | sort)
-    return 1
+contract_field() {
+    python3 /work/repo/scripts/engine_contracts.py --engine "$1" --field "$2"
+}
+contract_list() {
+    python3 /work/repo/scripts/engine_contracts.py --engine "$1" --field "$2"
+}
+has_engine_release_entry() {
+    python3 - /work/repo/plugins/upstreams.lock.json "$1" <<'PY_ENGINE_ENTRY'
+import json, sys
+try:
+    lock = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+engine = sys.argv[2]
+matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
+raise SystemExit(0 if len(matches) == 1 else 1)
+PY_ENGINE_ENTRY
 }
 find_external_engine_dir() {
     local engine="$1" header h d lib
-    header="include/${engine}_tts.h"
-    lib="lib${engine}_tts.a"
+    header="$(contract_field "$engine" header)" || return 1
+    lib="$(contract_field "$engine" staticlib_out)" || return 1
     while IFS= read -r h; do
         d="${h%/${header}}"
         if [ -f "$d/$lib" ] || [ -f "$d/lib/$lib" ]; then
@@ -380,6 +388,47 @@ find_external_engine_dir() {
         fi
     done < <(find /work/inputs -maxdepth 4 -type f -path "*/${header}" | sort)
     return 1
+}
+find_granit_engine_dir() {
+    find_external_engine_dir granit
+}
+build_external_engine_release() {
+    local engine="$1" input_dir runtime_libs link_flags c_name header lib
+    local -a engine_meta build_args
+    input_dir="$(find_external_engine_dir "$engine")" || FAIL "normalized ${engine} engine input ($(contract_field "$engine" header) + $(contract_field "$engine" staticlib_out)) not found under /work/inputs"
+    c_name="$(contract_field "$engine" c_name)" || FAIL "no engine contract for $engine"
+    header="$(contract_field "$engine" header)" || FAIL "no header contract for $engine"
+    lib="$(contract_field "$engine" staticlib_out)" || FAIL "no staticlib contract for $engine"
+    mapfile -t runtime_libs < <(contract_list "$engine" runtime_libs)
+    link_flags="$(contract_list "$engine" link_flags | tr '\n' ' ')"
+    LOG "${engine} engine input: $input_dir (c_name=$c_name header=$header lib=$lib runtime_libs=${runtime_libs[*]:-none} link_flags=${link_flags% })"
+    mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$engine" <<'PY_ENGINE_LOCK'
+import json, sys
+lock = json.load(open(sys.argv[1], encoding="utf-8"))
+engine = sys.argv[2]
+matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
+if len(matches) != 1:
+    raise SystemExit(f"lock has {len(matches)} engine entries for {engine}")
+meta = matches[0]["engine"]
+print(meta["header_sha256"])
+print(meta["c_abi"]["major"])
+print(meta["c_abi"]["minor"])
+print(meta["min_glibc"])
+PY_ENGINE_LOCK
+    )
+    [ "${#engine_meta[@]}" -eq 4 ] || FAIL "could not read ${engine} metadata from plugins/upstreams.lock.json"
+    build_args=(
+        --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
+        --engine-dir "$input_dir"
+        --arch "$ARCH" --revision "$REVISION"
+        --header-sha256 "${engine_meta[0]}"
+        --abi-major "${engine_meta[1]}" --abi-minor "${engine_meta[2]}"
+        --max-glibc "${engine_meta[3]}"
+        --sidecar-out "$ART/${engine}.host-requirements.json"
+        --report "$ART/${engine}.elf-report.json"
+    )
+    [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
+    python3 "/work/repo/cmd/voicego-engine-${engine}/build_bundle.py" "${build_args[@]}"
 }
 
 discover_smoke() {
@@ -579,6 +628,9 @@ ART="/work/artifacts"
 
 case "$ENGINE" in
     rhvoice)
+        if has_engine_release_entry rhvoice && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-rhvoice/build_bundle.py; then
+            build_external_engine_release rhvoice
+        else
         SRC="$(find_rhvoice_source)" || FAIL "RHVoice source not found under /work/inputs (need CMakeLists.txt with project(RHVoice))"
         LOG "RHVoice source: $SRC"
         rm -rf /work/stage/rhvoice /work/work/rhvoice-native
@@ -597,8 +649,12 @@ case "$ENGINE" in
         )
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-rhvoice/build_bundle.py "${build_args[@]}"
+        fi
         ;;
     espeak)
+        if has_engine_release_entry espeak && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-espeak/build_bundle.py; then
+            build_external_engine_release espeak
+        else
         SRC="$(find_espeak_source)" || FAIL "classic espeak source not found under /work/inputs (need src/Makefile + src/espeak.cpp)"
         LOG "classic espeak source: $SRC"
         rm -rf /work/stage/espeak /work/work/espeak-native
@@ -617,6 +673,7 @@ case "$ENGINE" in
         )
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-espeak/build_bundle.py "${build_args[@]}"
+        fi
         ;;
     espeak-ng)
         SRC="$(find_espeak_ng_source)" || FAIL "eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
@@ -638,6 +695,9 @@ case "$ENGINE" in
         python3 /work/repo/scripts/build_espeak_ng_plugin_bundle.py "${build_args[@]}"
         ;;
     piper)
+        if has_engine_release_entry piper && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-piper/build_bundle.py; then
+            build_external_engine_release piper
+        else
         LIB_DIR="$(find_sherpa_lib_dir)" || FAIL "sherpa-onnx/onnxruntime libraries not found under /work/inputs"
         LOG "sherpa-onnx library dir: $LIB_DIR"
         build_args=(
@@ -649,8 +709,12 @@ case "$ENGINE" in
         )
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-piper/build_bundle.py "${build_args[@]}"
+        fi
         ;;
     piper-streaming)
+        if has_engine_release_entry piper-streaming && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-piper-streaming/build_bundle.py; then
+            build_external_engine_release piper-streaming
+        else
         SRC="$(find_espeak_ng_source)" || FAIL "patched eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
         LIB_DIR="$(find_piper_streaming_ort_lib_dir)" || FAIL "onnxruntime library for arch ${ARCH} not found under /work/inputs (need */lib/*-unknown-linux-gnu/libonnxruntime.so)"
         LOG "eSpeak NG source: $SRC"
@@ -667,68 +731,10 @@ case "$ENGINE" in
         )
         [ -z "$PLUGIN_VERSION" ] || streaming_args+=(--version "$PLUGIN_VERSION")
         bash /work/repo/scripts/build_piper_streaming_native.sh "${streaming_args[@]}"
+        fi
         ;;
-    granit)
-        GRANIT_INPUT_DIR="$(find_granit_engine_dir)" || FAIL "normalized Granit engine input (include/granit_tts.h + libgranit_tts.a) not found under /work/inputs"
-        LOG "Granit engine input: $GRANIT_INPUT_DIR"
-        mapfile -t granit_meta < <(python3 - /work/repo/plugins/upstreams.lock.json granit <<'PY_GRANIT_LOCK'
-import json, sys
-lock = json.load(open(sys.argv[1], encoding="utf-8"))
-engine = sys.argv[2]
-matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
-if len(matches) != 1:
-    raise SystemExit(f"lock has {len(matches)} engine entries for {engine}")
-meta = matches[0]["engine"]
-print(meta["header_sha256"])
-print(meta["c_abi"]["major"])
-print(meta["c_abi"]["minor"])
-print(meta["min_glibc"])
-PY_GRANIT_LOCK
-        )
-        [ "${#granit_meta[@]}" -eq 4 ] || FAIL "could not read granit metadata from plugins/upstreams.lock.json"
-        build_args=(
-            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
-            --engine-dir "$GRANIT_INPUT_DIR"
-            --arch "$ARCH" --revision "$REVISION"
-            --header-sha256 "${granit_meta[0]}"
-            --abi-major "${granit_meta[1]}" --abi-minor "${granit_meta[2]}"
-            --max-glibc "${granit_meta[3]}"
-            --sidecar-out "$ART/granit.host-requirements.json"
-            --report "$ART/granit.elf-report.json"
-        )
-        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
-        python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
-        ;;
-    lumen|vesper|zarya|kadet|newfon|largo|tremola)
-        ENGINE_INPUT_DIR="$(find_external_engine_dir "$ENGINE")" || FAIL "normalized ${ENGINE} engine input (include/${ENGINE}_tts.h + lib${ENGINE}_tts.a) not found under /work/inputs"
-        LOG "${ENGINE} engine input: $ENGINE_INPUT_DIR"
-        mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$ENGINE" <<'PY_ENGINE_LOCK'
-import json, sys
-lock = json.load(open(sys.argv[1], encoding="utf-8"))
-engine = sys.argv[2]
-matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
-if len(matches) != 1:
-    raise SystemExit(f"lock has {len(matches)} engine entries for {engine}")
-meta = matches[0]["engine"]
-print(meta["header_sha256"])
-print(meta["c_abi"]["major"])
-print(meta["c_abi"]["minor"])
-print(meta["min_glibc"])
-PY_ENGINE_LOCK
-        )
-        [ "${#engine_meta[@]}" -eq 4 ] || FAIL "could not read ${ENGINE} metadata from plugins/upstreams.lock.json"
-        build_args=(
-            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
-            --engine-dir "$ENGINE_INPUT_DIR"
-            --arch "$ARCH" --revision "$REVISION"
-            --header-sha256 "${engine_meta[0]}"
-            --abi-major "${engine_meta[1]}" --abi-minor "${engine_meta[2]}"
-            --max-glibc "${engine_meta[3]}"
-            --sidecar-out "$ART/${ENGINE}.host-requirements.json"
-            --report "$ART/${ENGINE}.elf-report.json"
-        )
-        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
-        python3 "/work/repo/cmd/voicego-engine-${ENGINE}/build_bundle.py" "${build_args[@]}"
+    granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+        build_external_engine_release "$ENGINE"
         ;;
 esac
 

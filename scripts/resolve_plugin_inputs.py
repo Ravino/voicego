@@ -46,6 +46,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import plugin_upstreams as pu  # noqa: E402
 import engine_staticlib_audit as esa  # noqa: E402
+import engine_contracts as ec  # noqa: E402
 
 import vg_tmp  # noqa: E402
 
@@ -74,82 +75,9 @@ NATIVE_ENGINES = {
     "piper-streaming": "piper-streaming-source",
 }
 
-# External engine release contracts consumed by the engine resolver.  Only
-# files declared here are staged into the normalized engine input directory;
-# upstream CLI executables, shared libraries and docs are validated for archive
-# safety but never copied.
-ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
-    "granit": {
-        "header": "include/granit_tts.h",
-        "staticlib_candidates": ("libgranit_tts.a", "lib/libgranit_tts.a"),
-        "staticlib_out": "libgranit_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".tsv",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "lumen": {
-        "header": "include/lumen_tts.h",
-        "staticlib_candidates": ("liblumen_tts.a", "lib/liblumen_tts.a"),
-        "staticlib_out": "liblumen_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".dict",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "vesper": {
-        "header": "include/vesper_tts.h",
-        "staticlib_candidates": ("libvesper_tts.a", "lib/libvesper_tts.a"),
-        "staticlib_out": "libvesper_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".dict", ".tsv"),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "zarya": {
-        "header": "include/zarya_tts.h",
-        "staticlib_candidates": ("libzarya_tts.a", "lib/libzarya_tts.a"),
-        "staticlib_out": "libzarya_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".tsv",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "largo": {
-        "header": "include/largo_tts.h",
-        "staticlib_candidates": ("liblargo_tts.a", "lib/liblargo_tts.a"),
-        "staticlib_out": "liblargo_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".tsv",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "kadet": {
-        "header": "include/kadet_tts.h",
-        "staticlib_candidates": ("libkadet_tts.a", "lib/libkadet_tts.a"),
-        "staticlib_out": "libkadet_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".txt",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-    },
-    "newfon": {
-        "header": "include/newfon_tts.h",
-        "staticlib_candidates": ("libnewfon_tts.a", "lib/libnewfon_tts.a"),
-        "staticlib_out": "libnewfon_tts.a",
-        "dicts_prefix": "dicts/",
-        "dicts_suffix": (".tsv",),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-        "licenses_prefix": "licenses/",
-        "licenses_suffix": (".txt",),
-    },
-    "tremola": {
-        "header": "include/tremola_tts.h",
-        "staticlib_candidates": ("libtremola_tts.a", "lib/libtremola_tts.a"),
-        "staticlib_out": "libtremola_tts.a",
-        "dicts_prefix": "",
-        "dicts_suffix": (),
-        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
-        "extra_prefixes": (
-            ("configs/", (".json",)),
-            ("docs/", (".md",)),
-        ),
-    },
-}
+# External engine release contracts are defined once in engine_contracts.py
+# (single allowlist, including explicit c_name, runtime_libs and link_flags).
+ENGINE_CONTRACTS: dict[str, dict[str, Any]] = ec.ENGINE_CONTRACTS
 ENGINE_MAX_FILES = 64
 ENGINE_MAX_MEMBER_BYTES = 256 * 1024 * 1024
 ENGINE_MAX_TOTAL_BYTES = 512 * 1024 * 1024
@@ -1052,6 +980,8 @@ def _extract_engine_artifact(
     dicts_prefix = contract.get("dicts_prefix", "")
     dicts_suffixes = tuple(contract.get("dicts_suffix", ()))
     dict_suffix = None
+    runtime_libs = tuple(contract.get("runtime_libs", ()))
+    runtime_lib_members = {f"lib/{name}": f"lib/{name}" for name in runtime_libs}
     licenses = set(contract["licenses"])
     licenses_prefix = contract.get("licenses_prefix", "")
     licenses_suffixes = tuple(contract.get("licenses_suffix", ()))
@@ -1095,6 +1025,8 @@ def _extract_engine_artifact(
                     wanted[name] = header_rel
                 elif name in staticlib_candidates:
                     wanted[name] = staticlib_out
+                elif name in runtime_lib_members:
+                    wanted[name] = runtime_lib_members[name]
                 elif (
                     name.startswith(dicts_prefix)
                     and "/" not in name[len(dicts_prefix) :]
@@ -1193,6 +1125,15 @@ def _extract_engine_artifact(
                     f"engine archive {archive}: missing required staticlib one of "
                     f"{', '.join(staticlib_candidates)}"
                 )
+            missing_runtime = [
+                f"lib/{name}" for name in runtime_libs if f"lib/{name}" not in staged
+            ]
+            if missing_runtime:
+                _fail(
+                    f"engine archive {archive}: missing declared runtime librar"
+                    f"{'y' if len(missing_runtime) == 1 else 'ies'} "
+                    f"{', '.join(missing_runtime)}"
+                )
             return sorted(extracted_names)
     except ResolveError:
         raise
@@ -1274,6 +1215,8 @@ def resolve_engine_entry(
             abi_major=c_abi["major"],
             abi_minor=c_abi["minor"],
             max_glibc=engine_meta["min_glibc"],
+            max_glibcxx=ec.MAX_GLIBCXX,
+            max_cxxabi=ec.MAX_CXXABI,
             engine=engine,
         )
         if not report.get("ok"):
@@ -1324,6 +1267,8 @@ def resolve_engine_entry(
                 if report.get("staticlib")
                 else None,
                 "glibc": report.get("glibc"),
+                "glibcxx": report.get("glibcxx"),
+                "runtime_libs": report.get("runtime_libs", []),
             },
         }
         return metadata

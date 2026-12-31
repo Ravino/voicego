@@ -244,14 +244,52 @@ checkout in the main repository:
   `verify-lock`.
 - **Release layout normalization.** Upstream tarballs may include a CLI,
   shared libraries, docs and tools. `resolve_plugin_inputs.py engine` reads
-  only the header, staticlib (`lib<engine>_tts.a` at top level or `lib/`),
-  dictionaries (`dicts/*.tsv`, or `dicts/*.txt` for Kadet), top-level licenses
-  and, for Newfon, `licenses/*.txt`; everything else is ignored after archive
-  safety validation. `engine_staticlib_audit.py` verifies header SHA-256, C ABI
+  only the contract header, staticlib (`lib<engine>_tts.a` at top level or
+  `lib/`), declared `runtime_libs`, dictionaries (`dicts/*.tsv`, or
+  `dicts/*.txt` for Kadet), top-level licenses and, for Newfon,
+  `licenses/*.txt`; everything else is ignored after archive safety
+  validation. `engine_staticlib_audit.py` verifies header SHA-256, C ABI
   major/minor, ELF64 little-endian relocatable members for the requested
-  arch, no `.so`/stray ELF files, and GLIBC versions <= `min_glibc`. The build
-  container links the staticlib into the plugin bundle with
-  `-static-libgcc`; the upstream `.so` is never staged or linked.
+  arch, no undeclared `.so`/stray ELF files, and GLIBC/GLIBCXX/CXXABI floors
+  (`min_glibc`, builder GLIBCXX 3.4.28, CXXABI 1.3.12). Declared runtime
+  libraries are validated for SONAME, ELF64 machine, empty/`$ORIGIN` RUNPATH,
+  no RPATH, non-glibc `DT_NEEDED` closure and version floors. Static-only
+  engines link the staticlib into the plugin bundle with `-static-libgcc` and
+  never stage an upstream `.so`.
+- **Engine contracts (`scripts/engine_contracts.py`).** Engine build metadata
+  is one allowlist keyed by engine ID, extended additively for ADR-0024 with
+  `c_name`, `runtime_libs` and `link_flags`:
+  - `c_name` derives the header `include/<c_name>_tts.h`, staticlib
+    `lib<c_name>_tts.a`, and uppercase `ABI_*` macro prefix; for example
+    `piper-streaming` maps to `piper_streaming` /
+    `include/piper_streaming_tts.h` / `libpiper_streaming_tts.a` /
+    `PIPER_STREAMING_TTS_*` instead of using the hyphenated engine ID.
+  - `runtime_libs` is the exact allowlist of shared libraries permitted under
+    `lib/` in the normalized input and plugin bundle. `piper` declares
+    `libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`,
+    `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`;
+    `piper-streaming` declares `libonnxruntime.so`, `libespeak-ng.so.1`,
+    `libstdc++.so.6`, `libgcc_s.so.1`. The resolver and pinner fail if a
+    declared library is missing and reject undeclared `lib/*.so*` archives;
+    `native_bundle_common.py` and the plugin `build_bundle.py` templates stage
+    only these files and link them with `-L<engine>/lib`,
+    `-Wl,-rpath-link,<engine>/lib` and `-l:<soname>`.
+  - `link_flags` are the per-engine CGO link flags. Existing external engines
+    use `-lpthread -ldl -lm -static-libgcc`; `rhvoice` and `espeak` use the
+    static C++ runtime flags validated in the Debian 11 builder
+    (`-Wl,--push-state,-Bstatic -lstdc++ -lgcc -lgcc_eh -Wl,--pop-state -lm
+    -lpthread -ldl`); `piper` and `piper-streaming` use the dynamic runtime
+    flags (`-Wl,--no-as-needed -lm -lpthread -ldl` plus the declared library
+    closure). The minimal C++ staticlib fixture run in
+    `voicego-builder-debian11:2.8.0-amd64` exited 0, printed `7`, had no
+    `DT_NEEDED` `libstdc++`/`libgcc_s`, and required only `GLIBC_2.14`.
+  `build_native_bundles_container.sh` reads these fields from the shared
+  contract CLI and routes an engine to the generic external-engine branch when
+  its lock engine entry exists and its `build_bundle.py` accepts
+  `--engine-dir`. ADR-0024 Phase 0 defines contracts for `rhvoice`, `espeak`,
+  `piper` and `piper-streaming` while their existing in-repo lock entries and
+  recipes stay frozen and dual-accepted; the new `*-engine`/`*-voice-packs`
+  entries are added per engine in the migration phases.
 - **Pinning procedure.** On a reviewed bump run:
   `python3 scripts/pin_engine_release.py --engine granit --ref vX.Y.Z
   --commit <40-hex> --from-dir <downloaded-release-dir> --write-lock`
@@ -279,7 +317,9 @@ checkout in the main repository:
   immutable; when a new asset version is added alongside older archives,
   `pin_voicepack_release.py` reads a versioned
   `voicepacks-manifest-<version>.json` or the per-asset
-  `<asset_id>-<version>.manifest.json` sidecars instead of rewriting them.
+  `<asset_id>-<version>.manifest.json` sidecars instead of rewriting them; in
+  generic `asset_id` mode it also accepts mixed per-asset `asset_version`
+  values for partial snapshot updates.
 - **Metadata.** `plugin_catalog_metadata.py` registers `granit` as schema-2
   with `min_voicego: 2.8.1`, protocol minor 0, clean-room provenance
   (`AGPL-3.0-or-later AND (MIT OR Apache-2.0)`, engine release tag/commit,
@@ -341,20 +381,33 @@ or publishes the catalog (publish runs only from a merged `main` push or
 Eligible engine-release changes (changed engine entries only, no watch errors,
 no pending pins, semver bump with complete added amd64/arm64 archives, no
 changed bytes and no contract flags) are planned by
-`scripts/plugin_catalog_bump.py`. The separate `auto-bump` job runs in the
-`catalog-automation` environment, requires the GitHub App secrets
+`scripts/plugin_catalog_bump.py`. The planner also handles changed
+`kind: "data"` entries (`voicepacks-vN` immutable snapshot releases) when the
+engine is listed in `configs/data-auto-bump-allowlist.json`: eligibility
+requires `track_latest: true`, `asset_watch: "pinned-only"`, a
+`release_tag_pattern` matching both refs, a numerically newer `voicepacks-vN`,
+an unchanged engine lock entry, removed archives limited to pinned superseded
+versions, added archive names matching the allowlist patterns and mapping to
+existing asset IDs with one bumped semver `asset_version`, and unchanged
+asset IDs/license/repo/recipe. `apply` runs
+`pin_voicepack_release.py --allow-release-change --write-lock`, verifies
+protected lock fields, updates the allowlisted
+`*_VOICE_SOURCE_URL`/`*_VOICE_SOURCE_REVISION`/`*_VOICE_DATA_BUILD_RECIPE`/
+`*_VOICE_ASSET_VERSION` metadata constants, and leaves plugin binary versions
+and `plugins/build-revisions.json` untouched. The separate `auto-bump` job runs
+in the `catalog-automation` environment, requires the GitHub App secrets
 `CATALOG_AUTOMATION_APP_ID` / `CATALOG_AUTOMATION_PRIVATE_KEY` (App permissions:
 contents write, pull-requests write, metadata read; no signing capability),
-runs `pin_engine_release.py --write-lock --write-revisions`, bumps the plugin
-binary version, compares the lock's header/ABI/supported-arches/license
-contract before and after pinning (fail-closed for manual review), updates the
-engine's `ENGINE_VERSION_PROVENANCE` source revision/URL in
-`scripts/plugin_catalog_metadata.py`, pushes one `auto-bump/<engine>-<ref>`
-branch per engine with the scoped App token and opens/updates the PR. It never
-merges and never signs. Pinned data-asset entries remain on the issue checklist
-fallback rather than being auto-bumped. If the App is not configured, the
-job fails closed; the existing tracking issue is
-still created/updated as the manual fallback for both ineligible and failed
+runs the engine or data pin flow, compares the engine lock's
+header/ABI/supported-arches/license contract before and after engine pinning
+(fail-closed for manual review), updates the engine provenance or data
+metadata constants in `scripts/plugin_catalog_metadata.py`, pushes one
+`auto-bump/<engine>-<ref>` branch per engine with the scoped App token and
+opens/updates the PR. It never merges and never signs. New voices/models,
+license changes or other non-allowlisted data changes remain on the watch issue
+checklist fallback rather than being auto-bumped. If the App is not
+configured, the job fails closed; the existing tracking issue is still
+created/updated as the manual fallback for both ineligible and failed
 auto-bump cases. Preferred setup: set the App secrets in the
 `catalog-automation` environment (branch restricted to `main`) or repository
 secrets, keep `plugin-catalog` environment secrets separate, and enable branch
@@ -450,6 +503,23 @@ commits, builds, signs or publishes catalog assets.
   commit, such as main-repo `piper-streaming-source`) resolve `ref` through
   the GitHub commits API and compare it with the locked `commit`; they do not
   request a release/tag endpoint.
+
+### Data auto-bump allowlist
+
+`configs/data-auto-bump-allowlist.json` (`schema_version` 1) is the explicit,
+fail-closed allowlist for `kind: "data"` auto-bump. Each engine entry carries
+`entry_id`, `engine_lock_entry`, `repo`, `recipe`, sorted unique `asset_ids`,
+non-empty `archive_patterns` regexes, `metadata_constants` (all four of
+`source_url`, `source_revision`, `build_recipe`, `asset_version`) and
+`allow_release_change`; engines without built-in pinner metadata
+(`rhvoice`, `espeak`, `piper`, `piper-streaming`) also declare `license`,
+`notes`, `tag` and `version`. A missing or malformed config, an unlisted data
+entry, or an added/removed asset outside the allowlist fails closed
+(`allowlist-error`, `data-entry-not-allowlisted`, `archive-not-allowlisted`,
+`new-or-ambiguous-asset-id`, `non-bump-asset-version`, etc.) and falls back to
+the manual watch issue. In `asset_id` mode the pinner accepts per-asset
+`asset_version` values for mixed immutable snapshots (for example a single
+updated model alongside unchanged archives).
 
 ### Triage procedure
 

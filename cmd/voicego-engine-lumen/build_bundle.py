@@ -205,18 +205,11 @@ def copy_regular_file(source: Path, destination: Path, mode: int, what: str) -> 
 
 
 def locate_staticlib(engine_dir: Path) -> Path:
-    for rel in ("liblumen_tts.a", "lib/liblumen_tts.a"):
-        candidate = engine_dir / rel
-        if candidate.is_file() and not candidate.is_symlink():
-            return candidate
-    raise BuildError(f"missing liblumen_tts.a under engine dir {engine_dir}")
+    return native.locate_engine_staticlib(engine_dir, ENGINE)
 
 
 def locate_header(engine_dir: Path) -> Path:
-    candidate = engine_dir / "include/lumen_tts.h"
-    if not candidate.is_file() or candidate.is_symlink():
-        raise BuildError(f"missing include/lumen_tts.h under engine dir {engine_dir}")
-    return candidate
+    return native.locate_engine_header(engine_dir, ENGINE)
 
 
 def build(args: argparse.Namespace) -> Path:
@@ -287,7 +280,7 @@ def build(args: argparse.Namespace) -> Path:
     env["GOARCH"] = args.arch
     env["CGO_ENABLED"] = "1"
     env["CGO_CFLAGS"] = f"-I{header_path.parent}"
-    env["CGO_LDFLAGS"] = f"{staticlib_path} -lpthread -ldl -lm -static-libgcc"
+    env["CGO_LDFLAGS"] = native.engine_cgo_ldflags(ENGINE, engine_dir, staticlib_path)
     env["TZ"] = "UTC"
     env["SOURCE_DATE_EPOCH"] = "0"
 
@@ -321,6 +314,10 @@ def build(args: argparse.Namespace) -> Path:
         lib_dir = stage / "lib"
         lib_dir.mkdir(mode=0o755)
         os.chmod(lib_dir, 0o755)
+        try:
+            native.stage_runtime_libs(engine_dir, lib_dir, ENGINE)
+        except native.BundleError as exc:
+            raise BuildError(str(exc)) from exc
 
         copy_regular_file(example_path, stage / EXAMPLE_CONFIG, 0o644, "example config")
         copy_regular_file(main_license, stage / "LICENSE.txt", 0o644, "main license")

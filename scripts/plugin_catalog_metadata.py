@@ -836,6 +836,37 @@ TREMOLA_VOICE_LICENSE: dict[str, str] = {
     "license_url": TREMOLA_VOICE_SOURCE_URL,
 }
 TREMOLA_VOICE_REQUIREMENT_ID = "tremola_voices"
+# ADR-0024 external-standard-engine data release contracts (Phase 0).  The
+# catalog asset templates for these engines move to these constants in the
+# migration phases; the watch auto-bump updates the source/version values.
+RHVOICE_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1"
+)
+RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v1"
+RHVOICE_VOICE_DATA_BUILD_RECIPE = "rhvoice-voice-pack-release-v1"
+RHVOICE_VOICE_ASSET_VERSION = "1.0.0"
+RHVOICE_VOICE_LOCK_ENTRY = "rhvoice-voice-packs"
+ESPEAK_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-espeak/releases/tag/voicepacks-v1"
+)
+ESPEAK_VOICE_SOURCE_REVISION = "voicepacks-v1"
+ESPEAK_VOICE_DATA_BUILD_RECIPE = "espeak-voice-pack-release-v1"
+ESPEAK_VOICE_ASSET_VERSION = "1.0.1"
+ESPEAK_VOICE_LOCK_ENTRY = "espeak-voice-packs"
+PIPER_MODEL_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1"
+)
+PIPER_MODEL_SOURCE_REVISION = "voicepacks-v1"
+PIPER_MODEL_DATA_BUILD_RECIPE = "piper-model-release-v1"
+PIPER_MODEL_ASSET_VERSION = "1.1.0"
+PIPER_MODEL_LOCK_ENTRY = "piper-voice-packs"
+PIPER_STREAMING_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
+)
+PIPER_STREAMING_VOICE_SOURCE_REVISION = "voicepacks-v1"
+PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE = "piper-streaming-voice-pack-release-v1"
+PIPER_STREAMING_VOICE_ASSET_VERSION = "1.0.0"
+PIPER_STREAMING_VOICE_LOCK_ENTRY = "piper-streaming-voice-packs"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},

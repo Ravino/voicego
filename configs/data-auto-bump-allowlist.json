@@ -1,0 +1,266 @@
+{
+  "engines": {
+    "espeak": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^espeak-data-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "espeak-data"
+      ],
+      "engine_lock_entry": "espeak-engine",
+      "entry_id": "espeak-voice-packs",
+      "license": "GPL-3.0-or-later (classic espeak data; metadata only, no gate)",
+      "metadata_constants": {
+        "asset_version": "ESPEAK_VOICE_ASSET_VERSION",
+        "build_recipe": "ESPEAK_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "ESPEAK_VOICE_SOURCE_REVISION",
+        "source_url": "ESPEAK_VOICE_SOURCE_URL"
+      },
+      "notes": "Pinned classic eSpeak data published by Ravino/voicego-engine-espeak as immutable voicepacks-vN snapshot releases; consumed as the espeak-data schema-2 catalog asset installed under the espeak engine voice_data_path.",
+      "recipe": "espeak-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-espeak",
+      "tag": "voicepacks-v1",
+      "version": "1.0.1"
+    },
+    "granit": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^granit-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "granit-voice-miron11",
+        "granit-voice-miron16",
+        "granit-voice-miron16ct"
+      ],
+      "engine_lock_entry": "granit-engine",
+      "entry_id": "granit-voice-packs",
+      "license": "Unknown (Granit voice pack data v1; see release notes)",
+      "metadata_constants": {
+        "asset_version": "GRANIT_VOICE_ASSET_VERSION",
+        "build_recipe": "GRANIT_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "GRANIT_VOICE_SOURCE_REVISION",
+        "source_url": "GRANIT_VOICE_SOURCE_URL"
+      },
+      "recipe": "granit-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-granit"
+    },
+    "kadet": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^kadet-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "kadet-voice-egor"
+      ],
+      "engine_lock_entry": "kadet-engine",
+      "entry_id": "kadet-voice-packs",
+      "metadata_constants": {
+        "asset_version": "KADET_VOICE_ASSET_VERSION",
+        "build_recipe": "KADET_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "KADET_VOICE_SOURCE_REVISION",
+        "source_url": "KADET_VOICE_SOURCE_URL"
+      },
+      "recipe": "kadet-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-kadet"
+    },
+    "largo": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^largo-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "largo-voice-dan",
+        "largo-voice-lina"
+      ],
+      "engine_lock_entry": "largo-engine",
+      "entry_id": "largo-voice-packs",
+      "metadata_constants": {
+        "asset_version": "LARGO_VOICE_ASSET_VERSION",
+        "build_recipe": "LARGO_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "LARGO_VOICE_SOURCE_REVISION",
+        "source_url": "LARGO_VOICE_SOURCE_URL"
+      },
+      "recipe": "largo-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-largo"
+    },
+    "lumen": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^lumen-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "lumen-voice-kira",
+        "lumen-voice-kira_premium",
+        "lumen-voice-mila",
+        "lumen-voice-mila_premium",
+        "lumen-voice-yar",
+        "lumen-voice-yar_premium"
+      ],
+      "engine_lock_entry": "lumen-engine",
+      "entry_id": "lumen-voice-packs",
+      "metadata_constants": {
+        "asset_version": "LUMEN_VOICE_ASSET_VERSION",
+        "build_recipe": "LUMEN_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "LUMEN_VOICE_SOURCE_REVISION",
+        "source_url": "LUMEN_VOICE_SOURCE_URL"
+      },
+      "recipe": "lumen-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-lumen"
+    },
+    "piper": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-(?:low|medium|high)-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "de_DE-thorsten-medium",
+        "en_US-amy-low",
+        "en_US-lessac-medium",
+        "ru_RU-dmitri-medium",
+        "ru_RU-irina-medium"
+      ],
+      "engine_lock_entry": "piper-engine",
+      "entry_id": "piper-voice-packs",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "metadata_constants": {
+        "asset_version": "PIPER_MODEL_ASSET_VERSION",
+        "build_recipe": "PIPER_MODEL_DATA_BUILD_RECIPE",
+        "source_revision": "PIPER_MODEL_SOURCE_REVISION",
+        "source_url": "PIPER_MODEL_SOURCE_URL"
+      },
+      "notes": "Pinned hosted classic Piper VITS models published by Ravino/voicego-engine-piper as immutable voicepacks-vN snapshot releases; consumed as schema-2 catalog data assets with unchanged model IDs, install paths and licenses.",
+      "recipe": "piper-model-release-v1",
+      "repo": "Ravino/voicego-engine-piper",
+      "tag": "voicepacks-v1",
+      "version": "1.1.0"
+    },
+    "piper-streaming": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^piper-streaming-[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-(?:low|medium|high)-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "piper-streaming-de_DE-thorsten-medium",
+        "piper-streaming-en_US-amy-low",
+        "piper-streaming-en_US-lessac-medium",
+        "piper-streaming-ru_RU-dmitri-medium",
+        "piper-streaming-ru_RU-irina-medium"
+      ],
+      "engine_lock_entry": "piper-streaming-engine",
+      "entry_id": "piper-streaming-voice-packs",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "metadata_constants": {
+        "asset_version": "PIPER_STREAMING_VOICE_ASSET_VERSION",
+        "build_recipe": "PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "PIPER_STREAMING_VOICE_SOURCE_REVISION",
+        "source_url": "PIPER_STREAMING_VOICE_SOURCE_URL"
+      },
+      "notes": "Pinned split streaming VITS models (encoder/decoder split bundles) published by Ravino/voicego-engine-piper-streaming as immutable voicepacks-vN snapshot releases; consumed as schema-2 piper_streaming_model data assets with unchanged IDs, install paths and licenses.",
+      "recipe": "piper-streaming-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-piper-streaming",
+      "tag": "voicepacks-v1",
+      "version": "1.0.0"
+    },
+    "rhvoice": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^rhvoice-(?:lang|voice)-[a-z0-9_-]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "rhvoice-lang-ru",
+        "rhvoice-voice-aleksandr",
+        "rhvoice-voice-aleksandr-hq",
+        "rhvoice-voice-anna",
+        "rhvoice-voice-arina",
+        "rhvoice-voice-artemiy",
+        "rhvoice-voice-elena",
+        "rhvoice-voice-evgeniy-rus",
+        "rhvoice-voice-irina",
+        "rhvoice-voice-mikhail",
+        "rhvoice-voice-pavel",
+        "rhvoice-voice-tatiana",
+        "rhvoice-voice-timofey",
+        "rhvoice-voice-umka",
+        "rhvoice-voice-victoria",
+        "rhvoice-voice-vitaliy",
+        "rhvoice-voice-vitaliy-ng",
+        "rhvoice-voice-vsevolod",
+        "rhvoice-voice-yuriy"
+      ],
+      "engine_lock_entry": "rhvoice-engine",
+      "entry_id": "rhvoice-voice-packs",
+      "license": "Heterogeneous per-voice directions from pinned RHVoice 1.18.5 data (Irina CC-BY-NC-ND-4.0 nonfree, others unknown; metadata only, no gate)",
+      "metadata_constants": {
+        "asset_version": "RHVOICE_VOICE_ASSET_VERSION",
+        "build_recipe": "RHVOICE_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "RHVOICE_VOICE_SOURCE_REVISION",
+        "source_url": "RHVOICE_VOICE_SOURCE_URL"
+      },
+      "notes": "Pinned RHVoice language and voice data archived by Ravino/voicego-engine-rhvoice as immutable voicepacks-vN snapshot releases; consumed as schema-2 catalog data assets installed under the rhvoice engine data_path.",
+      "recipe": "rhvoice-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-rhvoice",
+      "tag": "voicepacks-v1",
+      "version": "1.0.0"
+    },
+    "tremola": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^tremola-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "tremola-voice-full"
+      ],
+      "engine_lock_entry": "tremola-engine",
+      "entry_id": "tremola-voice-packs",
+      "metadata_constants": {
+        "asset_version": "TREMOLA_VOICE_ASSET_VERSION",
+        "build_recipe": "TREMOLA_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "TREMOLA_VOICE_SOURCE_REVISION",
+        "source_url": "TREMOLA_VOICE_SOURCE_URL"
+      },
+      "recipe": "tremola-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-tremola"
+    },
+    "vesper": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^vesper-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "vesper-voice-mark",
+        "vesper-voice-taya"
+      ],
+      "engine_lock_entry": "vesper-engine",
+      "entry_id": "vesper-voice-packs",
+      "metadata_constants": {
+        "asset_version": "VESPER_VOICE_ASSET_VERSION",
+        "build_recipe": "VESPER_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "VESPER_VOICE_SOURCE_REVISION",
+        "source_url": "VESPER_VOICE_SOURCE_URL"
+      },
+      "recipe": "vesper-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-vesper"
+    },
+    "zarya": {
+      "allow_release_change": true,
+      "archive_patterns": [
+        "^zarya-voice-[a-z0-9_]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+      ],
+      "asset_ids": [
+        "zarya-voice-sonya"
+      ],
+      "engine_lock_entry": "zarya-engine",
+      "entry_id": "zarya-voice-packs",
+      "metadata_constants": {
+        "asset_version": "ZARYA_VOICE_ASSET_VERSION",
+        "build_recipe": "ZARYA_VOICE_DATA_BUILD_RECIPE",
+        "source_revision": "ZARYA_VOICE_SOURCE_REVISION",
+        "source_url": "ZARYA_VOICE_SOURCE_URL"
+      },
+      "recipe": "zarya-voice-pack-release-v1",
+      "repo": "Ravino/voicego-engine-zarya"
+    }
+  },
+  "schema_version": 1
+}

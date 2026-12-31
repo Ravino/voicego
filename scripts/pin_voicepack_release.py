@@ -22,6 +22,8 @@ import re
 import stat
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
@@ -48,7 +50,24 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _engine_config(engine: str) -> dict[str, Any]:
+def _metadata_engine_config(engine: str) -> dict[str, Any]:
+    if engine == "granit":
+        return {
+            "packs": [(pack, display) for pack, display, _rate in metadata.GRANIT_VOICE_PACKS],
+            "version": metadata.GRANIT_VOICE_ASSET_VERSION,
+            "tag": metadata.GRANIT_VOICE_SOURCE_REVISION,
+            "recipe": metadata.GRANIT_VOICE_DATA_BUILD_RECIPE,
+            "entry": metadata.GRANIT_VOICE_LOCK_ENTRY,
+            "repo": "Ravino/voicego-engine-granit",
+            "license": metadata.GRANIT_VOICE_LICENSE["license"],
+            "notes": (
+                "Pinned Granit VGV1 voice packs (miron16ct, miron16, miron11) "
+                "published as voicepacks-vN data-only releases of the external "
+                "engine repository; consumed as schema-2 catalog data assets "
+                "installed under the granit engine data_path. Archives are "
+                "deterministic and contain no vendor identifiers."
+            ),
+        }
     if engine == "lumen":
         return {
             "packs": metadata.LUMEN_VOICE_PACKS,
@@ -157,6 +176,160 @@ def _engine_config(engine: str) -> dict[str, Any]:
     raise PinError(f"unsupported engine {engine!r}")
 
 
+DEFAULT_ALLOWLIST = REPO_ROOT / "configs" / "data-auto-bump-allowlist.json"
+ALLOWLIST_SCHEMA_VERSION = 1
+ALLOWLIST_ENGINE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+ALLOWLIST_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ALLOWLIST_METADATA_KEYS = ("source_url", "source_revision", "build_recipe", "asset_version")
+
+
+def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Load and strictly validate the data auto-bump allowlist config."""
+    chosen = Path(path) if path is not None else DEFAULT_ALLOWLIST
+    if not chosen.exists():
+        if path is None:
+            return {}
+        raise PinError(f"allowlist config not found: {chosen}")
+    if chosen.is_symlink() or not chosen.is_file():
+        raise PinError(f"allowlist config is not a regular file: {chosen}")
+    try:
+        doc = json.loads(chosen.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PinError(f"cannot read allowlist config {chosen}: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schema_version") != ALLOWLIST_SCHEMA_VERSION:
+        raise PinError(f"{chosen}: schema_version must be {ALLOWLIST_SCHEMA_VERSION}")
+    engines = doc.get("engines")
+    if not isinstance(engines, dict) or not engines:
+        raise PinError(f"{chosen}: engines must be a non-empty object")
+    known_keys = {
+        "entry_id", "engine_lock_entry", "repo", "recipe", "asset_ids",
+        "archive_patterns", "metadata_constants", "allow_release_change",
+        "license", "notes", "tag", "version",
+    }
+    result: dict[str, dict[str, Any]] = {}
+    for engine, raw in sorted(engines.items()):
+        where = f"{chosen}: engines.{engine}"
+        if not isinstance(engine, str) or not ALLOWLIST_ENGINE_RE.match(engine):
+            raise PinError(f"{chosen}: invalid engine name {engine!r}")
+        if not isinstance(raw, dict):
+            raise PinError(f"{where}: must be an object")
+        unknown = sorted(set(raw) - known_keys)
+        if unknown:
+            raise PinError(f"{where}: unknown field {unknown[0]!r}")
+        for field in ("entry_id", "repo", "recipe"):
+            if not isinstance(raw.get(field), str) or not raw[field]:
+                raise PinError(f"{where}.{field}: must be a non-empty string")
+        if not pu.REPO_RE.match(raw["repo"]):
+            raise PinError(f"{where}.repo: must be owner/name")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", raw["recipe"]):
+            raise PinError(f"{where}.recipe: invalid recipe id")
+        asset_ids = raw.get("asset_ids")
+        if (
+            not isinstance(asset_ids, list)
+            or not asset_ids
+            or any(not isinstance(item, str) or not item for item in asset_ids)
+            or len(asset_ids) != len(set(asset_ids))
+            or asset_ids != sorted(asset_ids)
+        ):
+            raise PinError(f"{where}.asset_ids: must be a sorted list of unique strings")
+        patterns = raw.get("archive_patterns")
+        if not isinstance(patterns, list) or not patterns or len(patterns) > 16:
+            raise PinError(f"{where}.archive_patterns: must be a non-empty list")
+        for pattern in patterns:
+            if not isinstance(pattern, str) or not pattern:
+                raise PinError(f"{where}.archive_patterns: entries must be non-empty strings")
+            try:
+                compiled = re.compile(pattern)
+            except re.error as exc:
+                raise PinError(f"{where}.archive_patterns: invalid regex: {exc}") from exc
+            if compiled.fullmatch("") or compiled.match("") is not None:
+                raise PinError(f"{where}.archive_patterns: pattern must not match empty")
+        if not isinstance(raw.get("allow_release_change", False), bool):
+            raise PinError(f"{where}.allow_release_change: must be a boolean")
+        constants = raw.get("metadata_constants")
+        if not isinstance(constants, dict):
+            raise PinError(f"{where}.metadata_constants: must be an object")
+        if set(constants) != set(ALLOWLIST_METADATA_KEYS):
+            raise PinError(
+                f"{where}.metadata_constants: must define exactly "
+                f"{', '.join(ALLOWLIST_METADATA_KEYS)}"
+            )
+        for key, value in constants.items():
+            if not isinstance(value, str) or not ALLOWLIST_IDENT_RE.match(value):
+                raise PinError(f"{where}.metadata_constants.{key}: invalid identifier")
+        for optional in ("engine_lock_entry", "license", "notes", "tag", "version"):
+            if optional in raw and (not isinstance(raw[optional], str) or not raw[optional]):
+                raise PinError(f"{where}.{optional}: must be a non-empty string")
+        entry = dict(raw)
+        entry["archive_patterns"] = list(patterns)
+        entry["asset_ids"] = list(asset_ids)
+        entry["metadata_constants"] = dict(constants)
+        result[engine] = entry
+    return result
+
+
+def _engine_config(engine: str, allowlist_path: Optional[Path] = None) -> dict[str, Any]:
+    """Return the pin config for *engine* from metadata or the allowlist."""
+    allowlist = load_allowlist(allowlist_path)
+    allow = allowlist.get(engine)
+    try:
+        base = _metadata_engine_config(engine)
+    except PinError:
+        base = None
+    if base is None:
+        if allow is None:
+            raise PinError(f"unsupported engine {engine!r}")
+        for required in ("license", "notes", "tag", "version"):
+            if not isinstance(allow.get(required), str) or not allow[required]:
+                raise PinError(
+                    f"allowlist entry for {engine}: missing required {required!r} "
+                    "for an engine without built-in metadata config"
+                )
+        base = {
+            "packs": [],
+            "version": allow["version"],
+            "tag": allow["tag"],
+            "recipe": allow["recipe"],
+            "entry": allow["entry_id"],
+            "repo": allow["repo"],
+            "license": allow["license"],
+            "notes": allow["notes"],
+            "asset_mode": "asset_id",
+        }
+    else:
+        if allow is not None:
+            for field, key in (("repo", "repo"), ("recipe", "recipe"), ("entry_id", "entry")):
+                if allow.get(field) != base.get(key):
+                    raise PinError(
+                        f"allowlist entry for {engine}: {field} {allow.get(field)!r} "
+                        f"does not match built-in metadata {base.get(key)!r}"
+                    )
+    cfg = dict(base)
+    if allow is not None:
+        cfg["allowlist"] = allow
+        if "license" in allow:
+            cfg["license"] = allow["license"]
+        if "notes" in allow:
+            cfg["notes"] = allow["notes"]
+        cfg["asset_ids"] = list(allow["asset_ids"])
+        cfg["archive_patterns"] = list(allow["archive_patterns"])
+        cfg["metadata_constants"] = dict(allow["metadata_constants"])
+        cfg["allow_release_change"] = bool(allow.get("allow_release_change", False))
+        if "engine_lock_entry" in allow:
+            cfg["engine_lock_entry"] = allow["engine_lock_entry"]
+    else:
+        derived = [f"{engine}-voice-{pack}" for pack, _display in cfg["packs"]]
+        cfg["asset_ids"] = sorted(derived)
+        cfg["archive_patterns"] = []
+        cfg["metadata_constants"] = {}
+        cfg["allow_release_change"] = False
+    cfg.setdefault("entry_id", cfg.get("entry"))
+    if "asset_mode" not in cfg:
+        cfg["asset_mode"] = "voice_pack"
+    if cfg.get("asset_ids") != sorted(cfg.get("asset_ids") or []):
+        raise PinError(f"{engine}: asset_ids must be sorted")
+    return cfg
+
 def _read_release_manifest(path: Path) -> dict[str, Any]:
     try:
         st = path.lstat()
@@ -183,6 +356,16 @@ def _manifest_matches(doc: dict[str, Any], engine: str, tag: str, version: str) 
     )
 
 
+def _expected_asset_pairs(engine: str, cfg: dict[str, Any]) -> list[tuple[str, Optional[str]]]:
+    if cfg.get("asset_mode") == "voice_pack":
+        packs = [pack for pack, _display in cfg.get("packs", [])]
+        pairs = [(f"{engine}-voice-{pack}", pack) for pack in packs]
+    else:
+        pairs = [(asset_id, None) for asset_id in cfg["asset_ids"]]
+    pairs.sort(key=lambda item: item[0])
+    return pairs
+
+
 def _per_asset_manifest_assets(
     engine: str,
     release_dir: Path,
@@ -190,19 +373,28 @@ def _per_asset_manifest_assets(
     version: str,
     cfg: dict[str, Any],
 ) -> Optional[list[dict[str, Any]]]:
-    expected_packs = [pack for pack, _display in cfg["packs"]]
     assets: list[dict[str, Any]] = []
-    for pack in expected_packs:
-        asset_id = f"{engine}-voice-{pack}"
+    generic = cfg.get("asset_mode") != "voice_pack"
+    for asset_id, pack in _expected_asset_pairs(engine, cfg):
         path = release_dir / f"{asset_id}-{version}.manifest.json"
         if not path.exists() and not path.is_symlink():
-            return None
+            if not generic:
+                return None
+            candidates = sorted(release_dir.glob(f"{asset_id}-*.manifest.json"))
+            if len(candidates) != 1:
+                return None
+            path = candidates[0]
         doc = _read_release_manifest(path)
-        if doc.get("engine") != engine or doc.get("asset_version") != version:
+        asset_version = doc.get("asset_version")
+        if doc.get("engine") != engine or not isinstance(asset_version, str):
             raise PinError(f"per-asset manifest engine/version mismatch: {path.name}")
-        if doc.get("id") not in (None, pack) or doc.get("asset_id") != asset_id:
+        if not generic and asset_version != version:
+            raise PinError(f"per-asset manifest engine/version mismatch: {path.name}")
+        if doc.get("asset_id") != asset_id:
+            raise PinError(f"per-asset manifest asset_id mismatch: {path.name}")
+        if pack is not None and doc.get("id") not in (None, pack):
             raise PinError(f"per-asset manifest pack/asset_id mismatch: {path.name}")
-        expected_archive = f"{asset_id}-{version}.tar.gz"
+        expected_archive = f"{asset_id}-{asset_version}.tar.gz"
         if doc.get("archive") != expected_archive:
             raise PinError(f"per-asset manifest archive mismatch: {path.name}")
         source_revision = doc.get("source_revision")
@@ -210,8 +402,9 @@ def _per_asset_manifest_assets(
             raise PinError(f"per-asset manifest source_revision mismatch: {path.name}")
         assets.append(
             {
-                "id": pack,
+                "id": pack if pack is not None else doc.get("id"),
                 "asset_id": asset_id,
+                "asset_version": asset_version,
                 "archive": doc.get("archive"),
                 "sha256": doc.get("sha256"),
                 "size": doc.get("size"),
@@ -255,41 +448,87 @@ def _release_assets(
     raise PinError(f"release manifest not found: {manifest_path}")
 
 
-def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Optional[str]) -> dict[str, Any]:
-    cfg = _engine_config(engine)
+def build_entry(
+    engine: str,
+    release_dir: Path,
+    tag: Optional[str],
+    version: Optional[str],
+    *,
+    allowlist_path: Optional[Path] = None,
+    expected_asset_ids: Optional[list[str]] = None,
+    allow_release_change: bool = False,
+) -> dict[str, Any]:
+    cfg = _engine_config(engine, allowlist_path)
     tag = tag or cfg["tag"]
     version = version or cfg["version"]
-    if tag != cfg["tag"] or version != cfg["version"]:
+    allow_change = (
+        allow_release_change
+        or bool(cfg.get("allow_release_change"))
+        or cfg.get("asset_mode") == "asset_id"
+    )
+    if (tag != cfg["tag"] or version != cfg["version"]) and not allow_change:
         raise PinError(
             f"{engine}: release tag/version {tag}/{version} != metadata "
             f"{cfg['tag']}/{cfg['version']}"
         )
     if release_dir.is_symlink() or not release_dir.is_dir():
         raise PinError(f"release directory is not a real directory: {release_dir}")
+    pairs = _expected_asset_pairs(engine, cfg)
+    expected_ids = [asset_id for asset_id, _pack in pairs]
+    by_asset_id = {asset_id: pack for asset_id, pack in pairs}
+    if expected_asset_ids is not None:
+        locked = sorted(expected_asset_ids)
+        if locked != expected_ids:
+            raise PinError(
+                f"{engine}: locked asset IDs {locked} != allowlist {expected_ids}; "
+                "new or removed asset IDs require manual review"
+            )
     assets = _release_assets(engine, release_dir, tag, version, cfg)
-    expected_packs = [pack for pack, _display in cfg["packs"]]
+    mode = cfg.get("asset_mode", "voice_pack")
     artifacts: list[dict[str, Any]] = []
     seen: list[str] = []
     for asset in assets:
         if not isinstance(asset, dict):
             raise PinError("release manifest asset must be an object")
-        pack = asset.get("id")
+        declared_id = asset.get("id")
         asset_id = asset.get("asset_id")
         archive = asset.get("archive")
         sha = asset.get("sha256")
         size = asset.get("size")
-        if pack not in expected_packs:
-            raise PinError(f"unexpected voice pack {pack!r}")
-        seen.append(pack)
-        if asset_id != f"{engine}-voice-{pack}":
-            raise PinError(f"asset_id {asset_id!r} does not match pack {pack!r}")
-        expected_archive = f"{asset_id}-{version}.tar.gz"
+        if mode == "voice_pack":
+            pack = declared_id
+            if pack not in {pack for _asset_id, pack in pairs}:
+                raise PinError(f"unexpected voice pack {pack!r}")
+            derived_asset_id = f"{engine}-voice-{pack}"
+            if asset_id != derived_asset_id:
+                raise PinError(f"asset_id {asset_id!r} does not match pack {pack!r}")
+            asset_id = derived_asset_id
+            label = repr(pack)
+        else:
+            if not isinstance(asset_id, str) or not asset_id:
+                raise PinError("release manifest asset is missing asset_id")
+            if asset_id not in by_asset_id:
+                raise PinError(f"unexpected voice pack or asset id {asset_id!r}")
+            label = repr(asset_id)
+        if asset_id in seen:
+            raise PinError(f"duplicate release asset {asset_id!r}")
+        seen.append(asset_id)
+        asset_version = version
+        if mode != "voice_pack":
+            declared_version = asset.get("asset_version", version)
+            if (
+                not isinstance(declared_version, str)
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", declared_version)
+            ):
+                raise PinError(f"invalid asset_version for {label}")
+            asset_version = declared_version
+        expected_archive = f"{asset_id}-{asset_version}.tar.gz"
         if archive != expected_archive:
             raise PinError(f"archive {archive!r} != expected {expected_archive!r}")
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-            raise PinError(f"invalid sha256 for {pack!r}")
+            raise PinError(f"invalid sha256 for {label}")
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-            raise PinError(f"invalid size for {pack!r}")
+            raise PinError(f"invalid size for {label}")
         archive_path = release_dir / archive
         try:
             ast = archive_path.lstat()
@@ -313,9 +552,10 @@ def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Opt
                 "url": f"https://github.com/{cfg['repo']}/releases/download/{tag}/{archive}",
             }
         )
-    if sorted(seen) != sorted(expected_packs):
+    if sorted(seen) != expected_ids:
+        kind_label = "release packs" if mode == "voice_pack" else "release assets"
         raise PinError(
-            f"release packs {sorted(seen)} != expected {sorted(expected_packs)}"
+            f"{kind_label} {sorted(seen)} != expected {expected_ids}"
         )
     return {
         "artifact_source": "upstream",
@@ -333,7 +573,6 @@ def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Opt
         "track_latest": True,
         "watched": "releases",
     }
-
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
     if path.is_symlink():
@@ -356,18 +595,138 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         raise
 
 
+def download_release_assets(
+    *, repo: str, tag: str, out_dir: Path, token: str = ""
+) -> Path:
+    """Download all assets of a GitHub data release into ``out_dir``."""
+    headers = pu._exchange_headers(token)
+    try:
+        fetched_tag, assets = pu._get_release(
+            pu._fetch_json, pu.DEFAULT_GITHUB_API_URL, headers, repo, tag
+        )
+    except pu.UpstreamError as exc:
+        raise PinError(f"cannot resolve release {repo}@{tag}: {exc}") from exc
+    if fetched_tag != tag:
+        raise PinError(f"GitHub release tag {fetched_tag!r} != requested {tag!r}")
+    if not assets:
+        raise PinError(f"release {repo}@{tag} has no assets")
+    if out_dir.is_symlink():
+        raise PinError(f"download directory must not be a symlink: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not out_dir.is_dir():
+        raise PinError(f"download directory is not a directory: {out_dir}")
+    for asset in assets:
+        name = asset.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or "\x00" in name
+        ):
+            raise PinError(f"release {repo}@{tag} has an unsafe asset name {name!r}")
+        url = asset.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise PinError(f"release asset {name!r} has no https download URL")
+        dest = out_dir / name
+        request = urllib.request.Request(
+            url, headers={"User-Agent": pu.USER_AGENT}, method="GET"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=pu.HTTP_TIMEOUT) as response:
+                final = response.geturl()
+                if not final.startswith("https://"):
+                    raise PinError(f"download redirected to non-https URL: {final}")
+                with dest.open("wb") as fh:
+                    while True:
+                        chunk = response.read(1 << 20)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+        except PinError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise PinError(f"cannot download {url}: {exc}") from exc
+        if isinstance(asset.get("size"), int) and dest.stat().st_size != asset["size"]:
+            raise PinError(
+                f"downloaded {name} size {dest.stat().st_size} != API size {asset['size']}"
+            )
+    return out_dir
+
+
+def _protected_entry_fields(entry: dict[str, Any]) -> dict[str, Any]:
+    artifacts = entry.get("expected_artifacts")
+    artifact_ids = sorted(
+        str(item.get("id"))
+        for item in artifacts
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    ) if isinstance(artifacts, list) else []
+    return {
+        "id": entry.get("id"),
+        "kind": entry.get("kind"),
+        "repo": entry.get("repo"),
+        "build_recipe_id": entry.get("build_recipe_id"),
+        "license": entry.get("license"),
+        "track_latest": entry.get("track_latest"),
+        "asset_watch": entry.get("asset_watch"),
+        "release_tag_pattern": entry.get("release_tag_pattern"),
+        "artifact_ids": artifact_ids,
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", required=True, choices=("lumen", "vesper", "zarya", "kadet", "largo", "tremola"))
-    parser.add_argument("--release-dir", required=True, type=Path)
+    parser.add_argument("--engine", required=True)
+    parser.add_argument("--release-dir", type=Path, default=None)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
+    parser.add_argument("--allowlist", type=Path, default=None)
+    parser.add_argument("--work-dir", type=Path, default=REPO_ROOT / "build" / "voicepacks")
     parser.add_argument("--tag", default=None)
     parser.add_argument("--version", default=None)
+    parser.add_argument("--allow-release-change", action="store_true")
     parser.add_argument("--write-lock", action="store_true")
     args = parser.parse_args(argv)
     try:
         lock = pu.load_lock(args.lock)
-        entry = build_entry(args.engine, args.release_dir, args.tag, args.version)
+        cfg = _engine_config(args.engine, args.allowlist)
+        tag = args.tag or cfg["tag"]
+        existing = None
+        for item in lock.get("entries", []):
+            if isinstance(item, dict) and item.get("id") == cfg["entry"]:
+                existing = item
+                break
+        expected_asset_ids: Optional[list[str]] = None
+        if existing is not None:
+            expected_asset_ids = sorted(
+                str(art["id"])
+                for art in existing.get("expected_artifacts", [])
+                if isinstance(art, dict) and isinstance(art.get("id"), str)
+            )
+        if args.release_dir is not None:
+            release_dir = args.release_dir
+        else:
+            release_dir = args.work_dir / args.engine / tag
+            download_release_assets(
+                repo=cfg["repo"],
+                tag=tag,
+                out_dir=release_dir,
+                token=os.environ.get(pu.DEFAULT_TOKEN_ENV, ""),
+            )
+        entry = build_entry(
+            args.engine,
+            release_dir,
+            args.tag,
+            args.version,
+            allowlist_path=args.allowlist,
+            expected_asset_ids=expected_asset_ids,
+            allow_release_change=args.allow_release_change,
+        )
+        if existing is not None and _protected_entry_fields(existing) != _protected_entry_fields(entry):
+            raise PinError(
+                f"{entry['id']}: data update would change protected lock metadata "
+                "(repo/recipe/license/watch flags/asset IDs); manual review is required"
+            )
         entries = [
             e
             for e in lock.get("entries", [])
@@ -389,7 +748,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (PinError, pu.LockError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

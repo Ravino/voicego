@@ -17,12 +17,24 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import pin_voicepack_release as pinner  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERSION_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9.-]+)?$')
 ENTRY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ARCHIVE_RE = re.compile(r"-linux-(amd64|arm64)\.(?:tar\.gz|tar\.xz)$")
+VOICEPACKS_TAG_RE = re.compile(r"^voicepacks-v([0-9]+)$")
+ASSET_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][A-Za-z0-9.-]+)?$")
+DEFAULT_ALLOWLIST_REL = Path("configs") / "data-auto-bump-allowlist.json"
 
 
 class BumpError(Exception):
@@ -73,6 +85,230 @@ def _read_plugin_version(repo: Path, engine: str) -> tuple[Path, str]:
     raise BumpError(f"cannot locate pluginVersion for engine {engine}")
 
 
+def _load_repo_allowlist(
+    repo: Path, allowlist_path: Optional[Path]
+) -> tuple[dict[str, dict[str, Any]], Optional[Path], Optional[str]]:
+    path = allowlist_path
+    if path is None:
+        candidate = repo / DEFAULT_ALLOWLIST_REL
+        if candidate.exists():
+            path = candidate
+    try:
+        allowlist = pinner.load_allowlist(path)
+    except pinner.PinError as exc:
+        return {}, path, str(exc)
+    seen_entries: dict[str, str] = {}
+    for engine, cfg in allowlist.items():
+        entry_id = cfg["entry_id"]
+        if entry_id in seen_entries:
+            return {}, path, (
+                f"allowlist entry_id {entry_id!r} is used by both "
+                f"{seen_entries[entry_id]} and {engine}"
+            )
+        seen_entries[entry_id] = engine
+    return allowlist, path, None
+
+
+def _data_body(
+    engine: str,
+    entry_id: str,
+    old_ref: str,
+    new_ref: str,
+    asset_version: str,
+    bump: dict[str, Any],
+) -> str:
+    lines = [
+        f"Automated data-only upstream bump for `{engine}` ({entry_id}).",
+        "",
+        f"- data release: `{old_ref}` -> `{new_ref}`",
+        f"- updated asset version: `{asset_version}`",
+        f"- upstream repo: `{bump.get('repo', '')}`",
+        "- plugin binary version unchanged (no engine rebuild; data-only update).",
+        "- Metadata updated: source URL/revision, build recipe and asset version constants.",
+        "- Updated by the watch workflow under the data auto-bump allowlist; no signing",
+        "  key or catalog publish was used.",
+        "",
+        "Please review the verified lock/metadata diff and let CI run. Merging to",
+        "`main` triggers the targeted catalog publish workflow, which pauses at",
+        "the protected `plugin-catalog` environment for signing approval.",
+        "",
+        "Checklist:",
+        "- [ ] pin_voicepack_release verification (manifests/digests allowlist/immutable snapshot) passed in this PR's CI",
+        "- [ ] no new asset IDs; removed archives are superseded versions of pinned assets",
+        "- [ ] plugin binary version and build-revisions entries unchanged",
+        "- [ ] publish plan selects only the affected data group",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _plan_data_bump(
+    *,
+    entry: dict[str, Any],
+    lock_entry: dict[str, Any],
+    engine: str,
+    cfg: dict[str, Any],
+    allowlist_path: Optional[Path],
+    changed_engine_names: set[str],
+    report_entries_by_id: dict[str, dict[str, Any]],
+) -> tuple[Optional[dict[str, Any]], list[str]]:
+    entry_id = lock_entry["id"]
+    reasons: list[str] = []
+    if entry.get("status") != "ok" or entry.get("skipped") or entry.get("error"):
+        return None, [f"incomplete-entry:{entry_id}"]
+    if entry.get("locked_tag_missing"):
+        return None, [f"locked-tag-missing:{entry_id}"]
+    if engine in changed_engine_names:
+        return None, [f"engine-changed:{engine}"]
+    if lock_entry.get("track_latest") is not True:
+        return None, [f"not-track-latest:{entry_id}"]
+    if lock_entry.get("asset_watch") != "pinned-only":
+        return None, [f"not-pinned-only:{entry_id}"]
+    tag_pattern = lock_entry.get("release_tag_pattern")
+    if not isinstance(tag_pattern, str) or not tag_pattern:
+        return None, [f"missing-release-tag-pattern:{entry_id}"]
+    try:
+        compiled_pattern = re.compile(tag_pattern)
+    except re.error:
+        return None, [f"invalid-release-tag-pattern:{entry_id}"]
+    old_ref = entry.get("locked_ref")
+    new_ref = entry.get("observed_ref")
+    if not isinstance(old_ref, str) or not isinstance(new_ref, str):
+        return None, [f"missing-refs:{entry_id}"]
+    old_match = VOICEPACKS_TAG_RE.fullmatch(old_ref)
+    new_match = VOICEPACKS_TAG_RE.fullmatch(new_ref)
+    if (
+        old_match is None
+        or new_match is None
+        or int(new_match.group(1)) <= int(old_match.group(1))
+    ):
+        return None, [f"non-bump-ref:{entry_id}"]
+    if (
+        compiled_pattern.fullmatch(old_ref) is None
+        or compiled_pattern.fullmatch(new_ref) is None
+    ):
+        return None, [f"release-tag-pattern-mismatch:{entry_id}"]
+    if lock_entry.get("repo") != cfg["repo"] or lock_entry.get("build_recipe_id") != cfg["recipe"]:
+        return None, [f"allowlist-metadata-mismatch:{entry_id}"]
+    lock_engine_entry = cfg.get("engine_lock_entry")
+    if lock_engine_entry:
+        engine_report = report_entries_by_id.get(lock_engine_entry)
+        if engine_report is not None and engine_report.get("changed"):
+            return None, [f"engine-changed:{engine}"]
+    try:
+        pin_cfg = pinner._engine_config(engine, allowlist_path)
+    except pinner.PinError as exc:
+        return None, [f"allowlist-config-error:{entry_id}:{exc}"]
+    if lock_entry.get("license") != pin_cfg.get("license"):
+        return None, [f"license-mismatch:{entry_id}"]
+    expected_artifacts = lock_entry.get("expected_artifacts")
+    if not isinstance(expected_artifacts, list) or not expected_artifacts:
+        return None, [f"missing-expected-artifacts:{entry_id}"]
+    expected_by_archive: dict[str, str] = {}
+    expected_ids: list[str] = []
+    expected_versions: dict[str, str] = {}
+    for art in expected_artifacts:
+        if not isinstance(art, dict):
+            return None, [f"malformed-expected-artifact:{entry_id}"]
+        art_id = art.get("id")
+        archive = art.get("archive") or art.get("name")
+        if not isinstance(art_id, str) or not isinstance(archive, str) or not archive:
+            return None, [f"malformed-expected-artifact:{entry_id}"]
+        expected_ids.append(art_id)
+        if archive in expected_by_archive:
+            return None, [f"duplicate-expected-archive:{entry_id}"]
+        expected_by_archive[archive] = art_id
+        suffix_prefix = art_id + "-"
+        version_part = archive[len(suffix_prefix):] if archive.startswith(suffix_prefix) else ""
+        version_match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", version_part)
+        if version_match:
+            expected_versions[art_id] = version_match.group(1)
+    if sorted(expected_ids) != sorted(cfg["asset_ids"]):
+        return None, [f"asset-allowlist-mismatch:{entry_id}"]
+    if entry.get("assets_changed"):
+        return None, [f"assets-changed:{entry_id}"]
+    added = entry.get("assets_added") or []
+    removed = entry.get("assets_removed") or []
+    if not isinstance(added, list) or not isinstance(removed, list):
+        return None, [f"malformed-asset-lists:{entry_id}"]
+    if any(not isinstance(name, str) or not name for name in added + removed):
+        return None, [f"malformed-asset-lists:{entry_id}"]
+    if len(added) != len(set(added)) or len(removed) != len(set(removed)):
+        return None, [f"duplicate-asset-lists:{entry_id}"]
+    if not added:
+        return None, [f"no-added-assets:{entry_id}"]
+    if not removed:
+        return None, [f"no-removed-assets:{entry_id}"]
+    if any(name not in expected_by_archive for name in removed):
+        return None, [f"unexpected-removed-assets:{entry_id}"]
+    patterns = []
+    for pattern in cfg["archive_patterns"]:
+        try:
+            patterns.append(re.compile(pattern))
+        except re.error as exc:
+            return None, [f"invalid-allowlist-pattern:{entry_id}:{exc}"]
+    added_versions: dict[str, str] = {}
+    for name in added:
+        if name in expected_by_archive:
+            return None, [f"reused-archive-name:{entry_id}"]
+        if not any(pattern.fullmatch(name) for pattern in patterns):
+            return None, [f"archive-not-allowlisted:{entry_id}:{name}"]
+        matched: list[tuple[str, str]] = []
+        for asset_id in cfg["asset_ids"]:
+            prefix = asset_id + "-"
+            if not name.startswith(prefix):
+                continue
+            version_match = re.fullmatch(
+                r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", name[len(prefix):]
+            )
+            if version_match:
+                matched.append((asset_id, version_match.group(1)))
+        if len(matched) != 1:
+            return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
+        asset_id, version = matched[0]
+        if asset_id in added_versions:
+            return None, [f"ambiguous-asset-version:{entry_id}"]
+        added_versions[asset_id] = version
+    if len(set(added_versions.values())) != 1:
+        return None, [f"ambiguous-asset-version:{entry_id}"]
+    asset_version = next(iter(added_versions.values()))
+    removed_ids = {expected_by_archive[name] for name in removed}
+    if removed_ids != set(added_versions):
+        return None, [f"removed-added-asset-mismatch:{entry_id}"]
+    for asset_id in removed_ids:
+        old_version = expected_versions.get(asset_id)
+        if old_version is None:
+            return None, [f"unparseable-old-asset-version:{entry_id}"]
+        if parse_semver_tuple(asset_version) <= parse_semver_tuple(old_version):
+            return None, [f"non-bump-asset-version:{entry_id}"]
+    bump = {
+        "kind": "data",
+        "engine": engine,
+        "entry_id": entry_id,
+        "repo": cfg["repo"],
+        "old_ref": old_ref,
+        "new_ref": new_ref,
+        "observed_commit": entry.get("observed_commit"),
+        "old_plugin_version": None,
+        "new_plugin_version": None,
+        "asset_version": asset_version,
+        "version_file": None,
+        "branch": f"auto-bump/{engine}-{new_ref}",
+        "title": f"Auto-bump {engine} data to {new_ref}",
+        "metadata_file": "scripts/plugin_catalog_metadata.py",
+        "metadata_constants": dict(cfg["metadata_constants"]),
+        "body": "",
+    }
+    bump["body"] = _data_body(engine, entry_id, old_ref, new_ref, asset_version, bump)
+    return bump, []
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
+    if not match:
+        raise BumpError(f"invalid semantic version {version!r}")
+    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
 def _body(
     engine: str,
     entry_id: str,
@@ -108,6 +344,7 @@ def analyze(
     report: dict[str, Any],
     lock: dict[str, Any],
     repo: Path,
+    allowlist_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     if not isinstance(report, dict) or not isinstance(lock, dict):
         raise BumpError("report and lock must be JSON objects")
@@ -131,102 +368,156 @@ def analyze(
     if not isinstance(entries, list):
         raise BumpError("report has no entries list")
     engine_entries = _engine_entries(lock)
+    lock_by_id: dict[str, dict[str, Any]] = {}
+    for item in lock.get("entries", []):
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            lock_by_id[item["id"]] = item
+    report_entries_by_id = {
+        item["id"]: item
+        for item in entries
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    allowlist, resolved_allowlist_path, allowlist_error = _load_repo_allowlist(
+        repo, allowlist_path
+    )
+    allowlist_entries = {
+        cfg["entry_id"]: (engine, cfg) for engine, cfg in allowlist.items()
+    }
     changed = [entry for entry in entries if isinstance(entry, dict) and entry.get("changed")]
     if not changed:
         reasons.append("no-changed-entries")
+    changed_engine_names = {
+        (lock_by_id[eid].get("engine") or {}).get("name")
+        for eid in report_entries_by_id
+        if eid in lock_by_id
+        and lock_by_id[eid].get("kind") == "engine"
+        and report_entries_by_id[eid].get("changed")
+    }
     bumps: list[dict[str, Any]] = []
     for entry in changed:
         entry_id = entry.get("id")
-        if not isinstance(entry_id, str) or entry_id not in engine_entries:
+        if not isinstance(entry_id, str) or entry_id not in lock_by_id:
             reasons.append(f"unsupported-entry:{entry_id}")
             continue
-        if entry.get("kind") != "engine":
-            reasons.append(f"not-engine:{entry_id}")
-            continue
-        if entry.get("status") != "ok" or entry.get("skipped") or entry.get("error"):
-            reasons.append(f"incomplete-entry:{entry_id}")
-            continue
-        if entry.get("locked_tag_missing"):
-            reasons.append(f"locked-tag-missing:{entry_id}")
-            continue
-        if entry.get("assets_changed"):
-            reasons.append(f"assets-changed:{entry_id}")
-            continue
-        lock_entry = engine_entries[entry_id]
-        old_ref = entry.get("locked_ref")
-        new_ref = entry.get("observed_ref")
-        if not isinstance(old_ref, str) or not isinstance(new_ref, str):
-            reasons.append(f"missing-refs:{entry_id}")
-            continue
-        old_version = parse_version(old_ref)
-        new_version = parse_version(new_ref)
-        if old_version is None or new_version is None or new_version <= old_version:
-            reasons.append(f"non-bump-ref:{entry_id}")
-            continue
-        engine = lock_entry["engine"]["name"]
-        if not ENTRY_RE.fullmatch(engine):
-            reasons.append(f"bad-engine-name:{entry_id}")
-            continue
-        supported = [
-            arch
-            for arch in lock_entry.get("engine", {}).get("supported_arches", [])
-            if arch in ("amd64", "arm64")
-        ]
-        if set(supported) != {"amd64", "arm64"}:
-            reasons.append(f"incomplete-supported-arches:{entry_id}")
-            continue
-        added = entry.get("assets_added") or []
-        removed = entry.get("assets_removed") or []
-        expected_names = {
-            str(artifact.get("archive") or artifact.get("name") or "")
-            for artifact in lock_entry.get("expected_artifacts") or []
-            if isinstance(artifact, dict)
-        }
-        if any(name not in expected_names for name in removed):
-            reasons.append(f"unexpected-removed-assets:{entry_id}")
-            continue
-        added_arches = set()
-        for name in added:
-            if not isinstance(name, str):
+        lock_entry = lock_by_id[entry_id]
+        lock_kind = lock_entry.get("kind")
+        if lock_kind == "engine":
+            if entry.get("kind") != "engine":
+                reasons.append(f"not-engine:{entry_id}")
                 continue
-            match = ARCHIVE_RE.search(name)
-            if match:
-                added_arches.add(match.group(1))
-        if added and not {"amd64", "arm64"} <= added_arches:
-            reasons.append(f"missing-added-arches:{entry_id}")
-            continue
-        try:
-            version_path, old_plugin = _read_plugin_version(repo, engine)
-        except BumpError as exc:
-            reasons.append(f"missing-plugin-version:{engine}:{exc}")
-            continue
-        new_plugin = bump_patch(old_plugin)
-        branch = f"auto-bump/{engine}-{new_ref.lstrip('v')}"
-        bump = {
-            "engine": engine,
-            "entry_id": entry_id,
-            "repo": lock_entry.get("repo", ""),
-            "old_ref": old_ref,
-            "new_ref": new_ref,
-            "observed_commit": entry.get("observed_commit"),
-            "old_plugin_version": old_plugin,
-            "new_plugin_version": new_plugin,
-            "version_file": str(version_path.relative_to(repo)),
-            "branch": branch,
-            "title": f"Auto-bump {engine} to {new_ref}",
-            "metadata_file": "scripts/plugin_catalog_metadata.py",
-            "metadata_provenance_key": engine,
-            "body": _body(
-                engine,
-                entry_id,
-                old_ref,
-                new_ref,
-                old_plugin,
-                new_plugin,
-                {**entry, "repo": lock_entry.get("repo", "")},
-            ),
-        }
-        bumps.append(bump)
+            if entry_id not in engine_entries:
+                reasons.append(f"unsupported-entry:{entry_id}")
+                continue
+            if entry.get("status") != "ok" or entry.get("skipped") or entry.get("error"):
+                reasons.append(f"incomplete-entry:{entry_id}")
+                continue
+            if entry.get("locked_tag_missing"):
+                reasons.append(f"locked-tag-missing:{entry_id}")
+                continue
+            if entry.get("assets_changed"):
+                reasons.append(f"assets-changed:{entry_id}")
+                continue
+            old_ref = entry.get("locked_ref")
+            new_ref = entry.get("observed_ref")
+            if not isinstance(old_ref, str) or not isinstance(new_ref, str):
+                reasons.append(f"missing-refs:{entry_id}")
+                continue
+            old_version = parse_version(old_ref)
+            new_version = parse_version(new_ref)
+            if old_version is None or new_version is None or new_version <= old_version:
+                reasons.append(f"non-bump-ref:{entry_id}")
+                continue
+            engine = lock_entry["engine"]["name"]
+            if not ENTRY_RE.fullmatch(engine):
+                reasons.append(f"bad-engine-name:{entry_id}")
+                continue
+            supported = [
+                arch
+                for arch in lock_entry.get("engine", {}).get("supported_arches", [])
+                if arch in ("amd64", "arm64")
+            ]
+            if set(supported) != {"amd64", "arm64"}:
+                reasons.append(f"incomplete-supported-arches:{entry_id}")
+                continue
+            added = entry.get("assets_added") or []
+            removed = entry.get("assets_removed") or []
+            expected_names = {
+                str(artifact.get("archive") or artifact.get("name") or "")
+                for artifact in lock_entry.get("expected_artifacts") or []
+                if isinstance(artifact, dict)
+            }
+            if any(name not in expected_names for name in removed):
+                reasons.append(f"unexpected-removed-assets:{entry_id}")
+                continue
+            added_arches = set()
+            for name in added:
+                if not isinstance(name, str):
+                    continue
+                match = ARCHIVE_RE.search(name)
+                if match:
+                    added_arches.add(match.group(1))
+            if added and not {"amd64", "arm64"} <= added_arches:
+                reasons.append(f"missing-added-arches:{entry_id}")
+                continue
+            try:
+                version_path, old_plugin = _read_plugin_version(repo, engine)
+            except BumpError as exc:
+                reasons.append(f"missing-plugin-version:{engine}:{exc}")
+                continue
+            new_plugin = bump_patch(old_plugin)
+            branch = f"auto-bump/{engine}-{new_ref.lstrip('v')}"
+            bump = {
+                "kind": "engine",
+                "engine": engine,
+                "entry_id": entry_id,
+                "repo": lock_entry.get("repo", ""),
+                "old_ref": old_ref,
+                "new_ref": new_ref,
+                "observed_commit": entry.get("observed_commit"),
+                "old_plugin_version": old_plugin,
+                "new_plugin_version": new_plugin,
+                "version_file": str(version_path.relative_to(repo)),
+                "branch": branch,
+                "title": f"Auto-bump {engine} to {new_ref}",
+                "metadata_file": "scripts/plugin_catalog_metadata.py",
+                "metadata_provenance_key": engine,
+                "body": _body(
+                    engine,
+                    entry_id,
+                    old_ref,
+                    new_ref,
+                    old_plugin,
+                    new_plugin,
+                    {**entry, "repo": lock_entry.get("repo", "")},
+                ),
+            }
+            bumps.append(bump)
+        elif lock_kind == "data":
+            if entry.get("kind") != "data":
+                reasons.append(f"not-data:{entry_id}")
+                continue
+            if allowlist_error is not None:
+                reasons.append(f"allowlist-error:{entry_id}:{allowlist_error}")
+                continue
+            if entry_id not in allowlist_entries:
+                reasons.append(f"data-entry-not-allowlisted:{entry_id}")
+                continue
+            engine, cfg = allowlist_entries[entry_id]
+            data_bump, data_reasons = _plan_data_bump(
+                entry=entry,
+                lock_entry=lock_entry,
+                engine=engine,
+                cfg=cfg,
+                allowlist_path=resolved_allowlist_path,
+                changed_engine_names=changed_engine_names,
+                report_entries_by_id=report_entries_by_id,
+            )
+            if data_bump is None:
+                reasons.extend(data_reasons)
+                continue
+            bumps.append(data_bump)
+        else:
+            reasons.append(f"unsupported-entry:{entry_id}")
     eligible = not reasons and bool(bumps)
     if eligible and any(not ENTRY_RE.fullmatch(b["engine"]) for b in bumps):
         eligible = False
@@ -327,12 +618,187 @@ def _update_provenance(
     return path
 
 
+def _update_metadata_constants(
+    path: Path,
+    mapping: dict[str, str],
+    values: dict[str, str],
+) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise BumpError(f"metadata file is not a regular file: {path}")
+    text = path.read_text(encoding="utf-8")
+    for semantic in sorted(mapping):
+        if semantic not in values:
+            continue
+        const = mapping[semantic]
+        if not isinstance(const, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", const):
+            raise BumpError(f"invalid metadata constant name {const!r}")
+        pattern = re.compile(
+            r"(?m)^" + re.escape(const) + r"[ \t]*=[ \t]*(?:\"[^\"\n]*\"|\(\s*\"[^\"\n]*\"\s*\))[ \t]*$"
+        )
+        matches = list(pattern.finditer(text))
+        if len(matches) != 1:
+            raise BumpError(
+                f"expected exactly one {const} assignment in {path}, found {len(matches)}"
+            )
+        match = matches[0]
+        replacement = f"{const} = {json.dumps(values[semantic])}"
+        text = text[: match.start()] + replacement + text[match.end() :]
+    path.write_text(text, encoding="utf-8")
+
+
+def _apply_data_bump(
+    *,
+    bump: dict[str, Any],
+    repo: Path,
+    dry_run: bool,
+    allowlist_path: Optional[Path] = None,
+    release_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    engine = bump.get("engine")
+    entry_id = bump.get("entry_id")
+    if not isinstance(engine, str) or not ENTRY_RE.fullmatch(engine):
+        raise BumpError(f"invalid engine name {engine!r}")
+    if not isinstance(entry_id, str):
+        raise BumpError("data bump plan has no entry_id")
+    new_ref = bump.get("new_ref")
+    asset_version = bump.get("asset_version")
+    if not isinstance(new_ref, str) or VOICEPACKS_TAG_RE.fullmatch(new_ref) is None:
+        raise BumpError(f"invalid data release ref {new_ref!r}")
+    if not isinstance(asset_version, str) or ASSET_VERSION_RE.fullmatch(asset_version) is None:
+        raise BumpError(f"invalid asset version {asset_version!r}")
+    resolved_allowlist = allowlist_path
+    if resolved_allowlist is None:
+        candidate = repo / DEFAULT_ALLOWLIST_REL
+        if candidate.exists():
+            resolved_allowlist = candidate
+    if resolved_allowlist is None or not resolved_allowlist.exists():
+        raise BumpError("data auto-bump allowlist config is missing")
+    cfg = pinner._engine_config(engine, resolved_allowlist)
+    if cfg.get("entry_id") != entry_id:
+        raise BumpError(
+            f"allowlist entry for {engine} is {cfg.get('entry_id')!r}, expected {entry_id!r}"
+        )
+    lock_path = repo / "plugins" / "upstreams.lock.json"
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    old_entry = None
+    for item in lock.get("entries", []):
+        if isinstance(item, dict) and item.get("id") == entry_id:
+            old_entry = item
+            break
+    if old_entry is None or old_entry.get("kind") != "data":
+        raise BumpError(f"lock entry {entry_id!r} is not a data entry")
+    old_protected = pinner._protected_entry_fields(old_entry)
+    old_ids = sorted(
+        str(art.get("id"))
+        for art in old_entry.get("expected_artifacts", [])
+        if isinstance(art, dict) and isinstance(art.get("id"), str)
+    )
+    if old_ids != sorted(cfg.get("asset_ids", [])):
+        raise BumpError(
+            f"{entry_id}: lock asset IDs {old_ids} != allowlist {sorted(cfg.get('asset_ids', []))}"
+        )
+    metadata_path = repo / bump.get("metadata_file", "scripts/plugin_catalog_metadata.py")
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        raise BumpError(f"metadata file is not a regular file: {metadata_path}")
+    mapping = cfg.get("metadata_constants") or {}
+    values = {
+        "source_url": f"https://github.com/{cfg['repo']}/releases/tag/{new_ref}",
+        "source_revision": new_ref,
+        "build_recipe": cfg["recipe"],
+        "asset_version": asset_version,
+    }
+    pin_cmd = [
+        sys.executable,
+        "-B",
+        str(repo / "scripts" / "pin_voicepack_release.py"),
+        "--engine",
+        engine,
+        "--tag",
+        new_ref,
+        "--version",
+        asset_version,
+        "--lock",
+        str(lock_path),
+        "--work-dir",
+        str(repo / "build" / "auto-bump" / engine),
+        "--allowlist",
+        str(resolved_allowlist),
+        "--allow-release-change",
+        "--write-lock",
+    ]
+    if release_dir is not None:
+        pin_cmd.extend(["--release-dir", str(release_dir)])
+    summary = {
+        "kind": "data",
+        "engine": engine,
+        "entry_id": entry_id,
+        "branch": bump.get("branch"),
+        "title": bump.get("title"),
+        "body": bump.get("body"),
+        "version_file": None,
+        "metadata_file": str(metadata_path.relative_to(repo)),
+        "old_plugin_version": None,
+        "new_plugin_version": None,
+        "old_ref": bump.get("old_ref"),
+        "new_ref": new_ref,
+        "asset_version": asset_version,
+        "metadata_updates": values,
+        "pin_command": pin_cmd,
+        "dry_run": dry_run,
+    }
+    if dry_run:
+        return summary
+    old_lock_text = lock_path.read_text(encoding="utf-8")
+    old_metadata_text = metadata_path.read_text(encoding="utf-8")
+    try:
+        proc = subprocess.run(pin_cmd, cwd=repo)
+        if proc.returncode != 0:
+            raise BumpError(
+                f"pin_voicepack_release failed for {engine} {new_ref} (exit {proc.returncode})"
+            )
+        new_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        new_entry = None
+        for item in new_lock.get("entries", []):
+            if isinstance(item, dict) and item.get("id") == entry_id:
+                new_entry = item
+                break
+        if new_entry is None:
+            raise BumpError(f"pinned lock has no {entry_id!r} entry")
+        if pinner._protected_entry_fields(new_entry) != old_protected:
+            raise BumpError(
+                f"{entry_id}: data update changed protected lock metadata; "
+                "manual review is required"
+            )
+        if new_entry.get("ref") != new_ref:
+            raise BumpError(f"{entry_id}: pinned ref {new_entry.get('ref')!r} != {new_ref!r}")
+        _update_metadata_constants(metadata_path, mapping, values)
+        # Engine plugin version files must remain untouched by data-only bumps.
+        version_dir = repo / "cmd" / f"voicego-engine-{engine}"
+        if version_dir.is_dir():
+            _read_plugin_version(repo, engine)
+    except Exception:
+        lock_path.write_text(old_lock_text, encoding="utf-8")
+        metadata_path.write_text(old_metadata_text, encoding="utf-8")
+        raise
+    return summary
+
+
 def apply_bump(
     *,
     bump: dict[str, Any],
     repo: Path,
     dry_run: bool,
+    allowlist_path: Optional[Path] = None,
+    release_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
+    if bump.get("kind") == "data":
+        return _apply_data_bump(
+            bump=bump,
+            repo=repo,
+            dry_run=dry_run,
+            allowlist_path=allowlist_path,
+            release_dir=release_dir,
+        )
     engine = bump["engine"]
     if not ENTRY_RE.fullmatch(engine):
         raise BumpError(f"invalid engine name {engine!r}")
@@ -428,10 +894,14 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--lock", type=Path, required=True)
     plan.add_argument("--repo", type=Path, default=REPO_ROOT)
     plan.add_argument("--out", type=Path, default=None)
+    plan.add_argument("--allowlist", type=Path, default=None)
     apply = sub.add_parser("apply", help="apply one planned bump")
     apply.add_argument("--plan", type=Path, required=True)
     apply.add_argument("--repo", type=Path, default=REPO_ROOT)
     apply.add_argument("--engine", default="")
+    apply.add_argument("--entry", default="")
+    apply.add_argument("--allowlist", type=Path, default=None)
+    apply.add_argument("--release-dir", type=Path, default=None)
     apply.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -442,7 +912,12 @@ def main() -> int:
         if args.command == "plan":
             report = json.loads(args.report.read_text(encoding="utf-8"))
             lock = json.loads(args.lock.read_text(encoding="utf-8"))
-            plan = analyze(report=report, lock=lock, repo=args.repo.resolve())
+            plan = analyze(
+                report=report,
+                lock=lock,
+                repo=args.repo.resolve(),
+                allowlist_path=args.allowlist,
+            )
             text = json.dumps(plan, indent=2, sort_keys=True) + "\n"
             if args.out is not None:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -456,7 +931,11 @@ def main() -> int:
             bumps = plan.get("bumps")
             if not isinstance(bumps, list) or not bumps:
                 raise BumpError("plan contains no bumps")
-            if args.engine:
+            if getattr(args, "entry", ""):
+                selected = [b for b in bumps if b.get("entry_id") == args.entry]
+                if len(selected) != 1:
+                    raise BumpError(f"entry {args.entry!r} not found uniquely in plan")
+            elif args.engine:
                 selected = [b for b in bumps if b.get("engine") == args.engine]
                 if len(selected) != 1:
                     raise BumpError(f"engine {args.engine!r} not found uniquely in plan")
@@ -465,7 +944,11 @@ def main() -> int:
                     raise BumpError("plan contains multiple bumps; pass --engine")
                 selected = bumps
             info = apply_bump(
-                bump=selected[0], repo=args.repo.resolve(), dry_run=args.dry_run
+                bump=selected[0],
+                repo=args.repo.resolve(),
+                dry_run=args.dry_run,
+                allowlist_path=args.allowlist,
+                release_dir=getattr(args, "release_dir", None),
             )
             print(json.dumps(info, sort_keys=True))
             return 0
