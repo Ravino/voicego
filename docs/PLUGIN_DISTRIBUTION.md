@@ -30,17 +30,18 @@ with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. Schema-2 catalog metadata
 requires voicego 2.8.0 or newer. The signed schema-2 catalog on the fixed
-`plugin-catalog` release (published 2026-12-30, publish run 52832296402,
+`plugin-catalog` release (published 2026-12-31, publish run 52949389301,
 `plugin-index-v2.json` SHA-256
-`363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`)
+`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`)
 includes Linux `amd64` and `arm64` catalog artifacts, classic `espeak` 1.0.4
 with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.2,
 `rhvoice` 1.0.4, `piper` 1.1.1, `piper-streaming` 1.0.2 with five pre-split
 streaming model assets, external `newfon` 0.6.0 with the optional
 `newfon-rulex-data` 0.5.0 data asset, external `kadet` 1.0.0 with
-`kadet-voice-egor` 1.0.0, external `tremola` 1.0.0 with `tremola-voice-full`
-1.0.0, and the existing Granit, Lumen, Vesper, Zarya and Largo releases; it
-gates `newfon` 0.6.0, `kadet` 1.0.0, `tremola` 1.0.0, `espeak-ng` 1.0.2 and
+`kadet-voice-egor` 1.0.0, external `tremola` 1.0.1 with `tremola-voice-full`
+1.0.1 (the `tremola` 1.0.0 and `tremola-voice-full` 1.0.0 archives remain
+published), and the existing Granit, Lumen, Vesper, Zarya and Largo releases; it
+gates `newfon` 0.6.0, `kadet` 1.0.0, `tremola` 1.0.1, `espeak-ng` 1.0.2 and
 `lumen` 1.0.1 on `min_voicego: 2.8.1` — upgrade the core to 2.8.1 before
 installing or updating them. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
@@ -1900,7 +1901,11 @@ The 2026-12-30 publish (run 52832296402; `plugin-index-v2.json` SHA-256
 `363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`) adds
 external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0 and external `newfon`
 0.6.0, and gates `newfon` 0.6.0, `kadet` 1.0.0, `espeak-ng` 1.0.2 and
-`lumen` 1.0.1 on `min_voicego: 2.8.1`. For
+`lumen` 1.0.1 on `min_voicego: 2.8.1`. The 2026-12-31 publish (run
+52949389301; `plugin-index-v2.json` SHA-256
+`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`) adds external `tremola` 1.0.1 with
+`tremola-voice-full` 1.0.1 while retaining the 1.0.0 archives, and gates
+`tremola` 1.0.1 on `min_voicego: 2.8.1`. For
 `piper-streaming`, the amd64 bundle is built in catalog CI (double build
 deterministic); the canonical arm64 pin is archive-verified, and the native
 arm64 container build is built in CI on `ubuntu-24.04-arm` (unverified

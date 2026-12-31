@@ -8,7 +8,10 @@
   and build revision, and updated the recommended `tremola-voice-full`
   catalog data asset to 1.0.1 (same 14-file layout, 22050 Hz PCM; updated
   dictionaries and `frontend_tables.upper_alphabet`). `voicegod` still
-  links no TTS library.
+  links no TTS library. Published in the signed catalog on 2026-12-31 (run
+  52949389301; `plugin-index-v2.json` SHA-256
+  `7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`); the `tremola` 1.0.0 and `tremola-voice-full` 1.0.0
+  archives remain published.
 - **Tremola external engine plugin.** Added the `tremola` 1.0.0 engine plugin
   (`Ravino/voicego-engine-tremola` v0.1.0 staticlib, C ABI v1, ten Russian
   character voices with default `diktor`, early streaming defaults, full

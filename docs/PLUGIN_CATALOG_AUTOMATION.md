@@ -42,6 +42,13 @@ entries, including the in-tree `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice`
 1.0.4 and `piper-streaming` 1.0.2 artifacts; `newfon` 0.6.0, `kadet` 1.0.0,
 `espeak-ng` 1.0.2 and `lumen` 1.0.1 are gated on `min_voicego: 2.8.1`.
 
+**Published Tremola 1.0.1 and voice pack 1.0.1 (2026-12-31, publish run
+52949389301):** the signed `plugin-index-v2.json` (SHA-256
+`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`) adds external `tremola` 1.0.1
+(amd64/arm64) with the recommended `tremola-voice-full` 1.0.1 data asset;
+the earlier `tremola` 1.0.0 and `tremola-voice-full` 1.0.0 archives remain
+published unchanged, and `tremola` 1.0.1 is gated on `min_voicego: 2.8.1`.
+
 The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
 `plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
 and `newfon-0.3.0` `linux-amd64` bundles with their `.sha256` sidecars — is
