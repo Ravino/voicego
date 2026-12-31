@@ -2,6 +2,8 @@
 """Offline tests for the targeted monorepo CI planner and workflows."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -272,8 +275,16 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("mode", inputs)
         self.assertEqual(workflow["jobs"]["ci"]["if"], "inputs.mode == 'ci'")
         self.assertEqual(workflow["jobs"]["build"]["if"], "inputs.mode != 'ci'")
+        ci_job = workflow["jobs"]["ci"]
+        ci_env = ci_job.get("env", {})
+        for key in ("TEST_TMP_ROOT", "VOICEGO_TEST_TMP_ROOT"):
+            value = ci_env.get(key, "")
+            self.assertTrue(value.startswith("/tmp/vg"), (key, value))
+            self.assertLessEqual(
+                len(value) + 3, 31, "with_test_tmp appends '/.xx' and allows <=31 chars"
+            )
         ci_runs = "\n".join(
-            step.get("run", "") for step in workflow["jobs"]["ci"]["steps"] if step.get("run")
+            step.get("run", "") for step in ci_job["steps"] if step.get("run")
         )
         for needle in (
             "scripts/plugin_ci_commands.py info",
@@ -283,6 +294,72 @@ class CiWorkflowTest(unittest.TestCase):
             "scripts/plugin_ci_commands.py smoke",
         ):
             self.assertIn(needle, ci_runs)
+        for step in ci_job["steps"]:
+            env = step.get("env") or {}
+            for key in ("TEST_TMP_ROOT", "VOICEGO_TEST_TMP_ROOT"):
+                if key in env:
+                    value = env[key]
+                    self.assertTrue(value.startswith("/tmp/vg"), (step.get("name"), value))
+                    self.assertLessEqual(len(value) + 3, 31)
+
+    def test_ci_engine_commands_use_short_test_tmp_root(self) -> None:
+        captured: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append((list(cmd), dict(kwargs["env"])))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        long_root = "/home/runner/work/voicego/voicego/tmp"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_ACTIONS": "true",
+                "TEST_TMP_ROOT": long_root,
+                "VOICEGO_TEST_TMP_ROOT": long_root,
+            },
+            clear=True,
+        ):
+            with mock.patch.object(commands.subprocess, "run", side_effect=fake_run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                for engine in planner.ENGINES:
+                    commands.run_phase(engine, "test", repo=REPO_ROOT)
+                    commands.run_phase(engine, "smoke", repo=REPO_ROOT)
+        self.assertTrue(captured)
+        make_calls = [cmd for cmd, _ in captured if cmd and cmd[0] == "make"]
+        self.assertTrue(make_calls)
+        for engine in planner.ENGINES:
+            spec = commands.engine_spec(engine)
+            commands_for_engine = spec["commands"] + spec["smoke"]
+            captured_cmds = [cmd for cmd, _ in captured if cmd in commands_for_engine]
+            self.assertEqual(
+                sorted(map(tuple, captured_cmds)),
+                sorted(map(tuple, commands_for_engine)),
+                engine,
+            )
+            if any(cmd[0] == "make" for cmd in commands_for_engine):
+                self.assertTrue(
+                    any(cmd[0] == "make" for cmd in captured_cmds),
+                    f"no make command captured for {engine}",
+                )
+        for cmd, env in captured:
+            root = env.get("TEST_TMP_ROOT", "")
+            self.assertEqual(root, commands.CI_TEST_TMP_ROOT, cmd)
+            self.assertEqual(env.get("VOICEGO_TEST_TMP_ROOT"), root, cmd)
+            self.assertLessEqual(len(root) + 3, 31, cmd)
+        # The long inherited root is replaced; a local invocation is untouched.
+        with mock.patch.dict(
+            os.environ,
+            {"TEST_TMP_ROOT": "/www/voicego/tmp/cg"},
+            clear=True,
+        ):
+            captured.clear()
+            with mock.patch.object(commands.subprocess, "run", side_effect=fake_run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                commands.run_phase("espeak-ng", "test", repo=REPO_ROOT)
+        self.assertTrue(captured)
+        for _, env in captured:
+            self.assertEqual(env.get("TEST_TMP_ROOT"), "/www/voicego/tmp/cg")
+            self.assertNotIn("VOICEGO_TEST_TMP_ROOT", env)
 
     def test_yaml_and_shell_syntax(self) -> None:
         import yaml

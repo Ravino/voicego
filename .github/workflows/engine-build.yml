@@ -47,6 +47,12 @@ jobs:
         timeout-minutes: 60
         permissions:
             contents: read
+        env:
+            # GitHub-hosted work-tree paths are too long for AF_UNIX test sockets.
+            # Ephemeral runner VMs can share a fixed short root; the local Makefile
+            # guard/default remains unchanged.
+            TEST_TMP_ROOT: /tmp/vg-ci
+            VOICEGO_TEST_TMP_ROOT: /tmp/vg-ci
         steps:
             - uses: actions/checkout@v4
               with:
@@ -116,8 +122,6 @@ jobs:
             - name: Run isolated engine smoke when available
               env:
                   ENGINE: ${{ inputs.engine }}
-                  VOICEGO_TEST_TMP_ROOT: /tmp/vg
-                  TEST_TMP_ROOT: /tmp/vg
               run: |
                   set -euo pipefail
                   python3 -B scripts/plugin_ci_commands.py smoke --engine "${ENGINE}"

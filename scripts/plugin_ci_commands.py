@@ -26,6 +26,13 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = "plugins/upstreams.lock.json"
 CACHE_DIR = "build/pins/cache"
+# GitHub-hosted work-tree paths are too long for AF_UNIX test sockets
+# (with_test_tmp appends "/.xx", keeping the total at <=31 chars).  Reusable CI
+# jobs run on ephemeral runners, so a fixed short root is safe.  This is only
+# applied when CI/GITHUB_ACTIONS is present; local Makefile defaults and guards
+# are left untouched.
+CI_TEST_TMP_ROOT = "/tmp/vg-ci"
+MAX_TEST_TMP_ROOT_LEN = 28
 
 # engine -> {resolver, packages, commands, smoke}
 ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
@@ -244,10 +251,34 @@ def prepare_engine(engine: str, *, arch: str, repo: Path, cache_dir: Path) -> di
     return {"engine": engine, "resolver": resolver, "out": str(out)}
 
 
+def _apply_ci_test_tmp_root(env: dict[str, str]) -> None:
+    """Ensure CI runs use a short ephemeral TEST_TMP_ROOT for make/test wrappers."""
+    if (
+        env.get("GITHUB_ACTIONS", "").lower() != "true"
+        and env.get("CI", "").lower() != "true"
+    ):
+        return
+    root = ""
+    for key in ("VOICEGO_TEST_TMP_ROOT", "TEST_TMP_ROOT"):
+        value = env.get(key)
+        if (
+            isinstance(value, str)
+            and value.startswith("/")
+            and len(value) <= MAX_TEST_TMP_ROOT_LEN
+        ):
+            root = value
+            break
+    if not root:
+        root = CI_TEST_TMP_ROOT
+    env["TEST_TMP_ROOT"] = root
+    env["VOICEGO_TEST_TMP_ROOT"] = root
+
+
 def run_phase(engine: str, phase: str, *, repo: Path) -> int:
     spec = engine_spec(engine)
     commands = list(spec["commands"] if phase == "test" else spec["smoke"])
     env = dict(os.environ)
+    _apply_ci_test_tmp_root(env)
     if phase == "test":
         # Native Make targets expect the resolved input directory and build
         # output under build/, matching Makefile defaults.
