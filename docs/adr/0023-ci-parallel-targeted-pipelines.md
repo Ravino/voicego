@@ -1,6 +1,6 @@
 # ADR-0023: Parallel, targeted CI and incremental catalog publishing on GitHub Actions
 
-- **Status:** Proposed (pending owner/orchestrator approval; no workflow or repository-setting change made by this ADR)
+- **Status:** Implemented in the worktree branch (Phase 0-3 code/workflow/tests/docs; repository settings and a live pilot still require owner action)
 - **Date:** 2026-12-31
 - **Deciders:** architect (design); owner/orchestrator to approve
 - **Supersedes:** Amends the manual all-engine publish procedure of ADR-0019 Addendum 2 and the read-only issue-only watch of ADR-0019 Addendum 1/ADR-0021 for the 2.9 line; it does not supersede the single signed schema-2 catalog, immutable versioned assets, `build-revisions.json` pins, protected `plugin-catalog` environment, or the `voicegod` no-TTS-link invariant. Adds an ADR-0019 Addendum 3 (base-index merge, per-target dispatch, optimistic base check, rollback trio artifact) when implemented.
@@ -9,6 +9,7 @@
 ## 0. Changelog
 
 - 2026-12-31 — Proposed. Split monorepo CI into an always-run planner plus reusable per-engine builds; make catalog publish plan-driven with base-index merge and targeted builds/smoke; move watch from issue-only to eligible auto-bump PRs and push-triggered targeted publish, retaining the protected environment as the signing gate; keep one signed index, immutable versioned assets and a serialized pointer update.
+- 2026-12-31 — Implemented locally (worktree): `scripts/plugin_catalog_plan.py` + base-index merge in `scripts/build_plugin_catalog.py`; reusable `engine-build.yml` (build + `mode: ci`) and `data-assets.yml`; helpers `plugin_catalog_{assemble,verify,reproduce,smoke_stage,base_release}.py`; targeted `plugin-catalog-publish.yml` with small contract/smoke artifacts, protected signing base-digest barrier and rollback trio; `scripts/ci_target_plan.py`, `scripts/plugin_ci_commands.py`, `ci.yml` planner/engine-ci/ci-summary; watch 6h schedule, validated `repository_dispatch` and `scripts/plugin_catalog_bump.py` auto-bump job (scoped App token, catalog-automation environment, fail-closed when unconfigured). Offline tests cover planner/merge/verify/smoke/CI/watch/bump; live pilot and repository environment/App/tag protection settings remain owner actions.
 
 ## 1. Context
 

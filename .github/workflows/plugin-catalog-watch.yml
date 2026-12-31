@@ -1,29 +1,39 @@
 # voicego plugin catalog upstream watch — GitHub Actions.
 #
 # Status: authored and YAML-validated only; not yet executed on GitHub-hosted
-# runners. This workflow is read-only with respect to the repository: it never
-# edits plugins/upstreams.lock.json, never commits, never signs and never
-# publishes catalog assets. Its only mutation is maintaining the single open
-# tracking issue labeled `plugin-catalog-watch` (create/update when upstream
-# differences, watch errors, unpinned entries or a fatal watch job failure are
-# reported; close with a short comment when a clean run confirms the lock
-# matches upstream again).
+# runners. The watch and report jobs are read-only with respect to the
+# repository: they never edit plugins/upstreams.lock.json, commit, sign or
+# publish. Their only mutation is maintaining the single tracking issue labeled
+# `plugin-catalog-watch` (used as the manual fallback for ineligible changes).
 #
-# Triggers: weekly schedule on the repository default branch and manual
-# workflow_dispatch (optionally limited to one lock entry id). It deliberately
-# has no pull_request/push trigger, so fork pull requests cannot run it or
-# obtain issue-write credentials. The job guard additionally requires the
-# canonical repository and the default branch.
+# The separate auto-bump job runs only for eligible engine-release changes and
+# requires the `catalog-automation` environment and GitHub App credentials
+# (CATALOG_AUTOMATION_APP_ID / CATALOG_AUTOMATION_PRIVATE_KEY). It opens or
+# updates one PR per engine branch using the scoped App token, never merges,
+# never signs and never receives the catalog signing key. If the App is not
+# configured the job fails closed while the report issue still records the
+# change.
 #
-# Permissions: the workflow default is contents: read only; only the separate
-# report job receives issues: write. The watch job uses its read-only
-# GITHUB_TOKEN solely for read-only upstream API calls.
+# Triggers: every 6 hours at :17 (GitHub may delay scheduled runs; public
+# repositories auto-disable schedules after 60 days without activity), manual
+# workflow_dispatch (optionally limited to one lock entry id), and the optional
+# repository_dispatch event `engine-release` whose payload `entry` must name
+# an allowlisted lock entry. It deliberately has no pull_request/push trigger,
+# so fork pull requests cannot run it or obtain write credentials. The job
+# guard requires the canonical repository and default branch.
+#
+# Permissions: the workflow default is contents: read only; only the report
+# job receives issues: write. The watch job uses its read-only GITHUB_TOKEN
+# for upstream API calls; auto-bump uses only the scoped App token from the
+# protected environment and no repository secrets beyond the App key.
 name: plugin-catalog-watch
 
 on:
   schedule:
-    # Weekly, Monday 04:17 UTC.
-    - cron: "17 4 * * 1"
+    # Every 6 hours at :17 UTC (avoid top-of-hour load; polling remains primary).
+    - cron: "17 */6 * * *"
+  repository_dispatch:
+    types: [engine-release]
   workflow_dispatch:
     inputs:
       entry:
@@ -75,11 +85,35 @@ jobs:
           python3 scripts/plugin_upstreams.py validate \
             --lock "${WATCH_LOCK}" --require-pinned
 
+      - name: Validate repository_dispatch payload
+        if: github.event_name == 'repository_dispatch'
+        env:
+          PAYLOAD_ENTRY: ${{ github.event.client_payload.entry }}
+        run: |
+          set -euo pipefail
+          python3 -B - "${WATCH_LOCK}" "${PAYLOAD_ENTRY}" <<'PY'
+          import json
+          import re
+          import sys
+
+          lock_path, entry = sys.argv[1], sys.argv[2]
+          if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", entry or ""):
+              print("invalid repository_dispatch entry payload", file=sys.stderr)
+              raise SystemExit(1)
+          with open(lock_path, "r", encoding="utf-8") as fh:
+              lock = json.load(fh)
+          ids = {item.get("id") for item in lock.get("entries", []) if isinstance(item, dict)}
+          if entry not in ids:
+              print(f"repository_dispatch entry is not in the lock allowlist: {entry}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"repository_dispatch accepted entry={entry}")
+          PY
+
       - name: Watch upstreams (read-only API token)
         id: watch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          WATCH_ENTRY: ${{ github.event.inputs.entry }}
+          WATCH_ENTRY: ${{ github.event.inputs.entry || github.event.client_payload.entry || '' }}
         run: |
           set -euo pipefail
           mkdir -p build/upstreams-watch
@@ -176,6 +210,148 @@ jobs:
           path: build/upstreams-watch/
           retention-days: 30
           if-no-files-found: warn
+
+  auto-bump:
+    name: auto-bump eligible engine releases
+    needs: watch
+    if: >-
+      needs.watch.result == 'success' &&
+      needs.watch.outputs.changed == 'true' &&
+      needs.watch.outputs.errors != 'true' &&
+      needs.watch.outputs.pending_pin != 'true' &&
+      needs.watch.outputs.validate_ok == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: catalog-automation
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download watch report
+        uses: actions/download-artifact@v4
+        with:
+          name: plugin-catalog-watch
+          path: build/upstreams-watch
+
+      - name: Plan eligible engine bumps
+        id: plan
+        run: |
+          set -euo pipefail
+          mkdir -p build/auto-bump
+          python3 -B scripts/plugin_catalog_bump.py plan \
+            --report build/upstreams-watch/upstreams-watch.json \
+            --lock plugins/upstreams.lock.json \
+            --repo . \
+            --out build/auto-bump/plan.json >/dev/null
+          python3 -B - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          plan = json.load(open("build/auto-bump/plan.json", encoding="utf-8"))
+          print(f"eligible={'true' if plan.get('eligible') else 'false'}")
+          print(f"bumps={len(plan.get('bumps') or [])}")
+          PY
+
+      - name: Require automation App credentials
+        if: steps.plan.outputs.eligible == 'true'
+        env:
+          APP_ID: ${{ secrets.CATALOG_AUTOMATION_APP_ID }}
+          APP_KEY: ${{ secrets.CATALOG_AUTOMATION_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          import sys
+
+          if not os.environ.get("APP_ID", "").strip() or not os.environ.get("APP_KEY", "").strip():
+              print(
+                  "auto-bump credentials are not configured: set CATALOG_AUTOMATION_APP_ID and "
+                  "CATALOG_AUTOMATION_PRIVATE_KEY in the catalog-automation environment; "
+                  "the manual watch issue remains available",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          PY
+
+      - name: Create scoped App token
+        id: app
+        if: steps.plan.outputs.eligible == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CATALOG_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.CATALOG_AUTOMATION_PRIVATE_KEY }}
+
+      - name: Checkout with App token
+        if: steps.plan.outputs.eligible == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Apply bumps and open one PR per engine
+        if: steps.plan.outputs.eligible == 'true'
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          export GH_TOKEN="${APP_TOKEN}"
+          git config user.name "voicego-catalog-bot"
+          git config user.email "voicego-catalog-bot@users.noreply.github.com"
+          mapfile -t engines < <(python3 -B - <<'PY'
+          import json
+          plan = json.load(open("build/auto-bump/plan.json", encoding="utf-8"))
+          for bump in plan.get("bumps") or []:
+              print(bump["engine"])
+          PY
+          )
+          for engine in "${engines[@]}"; do
+            [ -n "${engine}" ] || continue
+            result="$(python3 -B scripts/plugin_catalog_bump.py apply \
+              --plan build/auto-bump/plan.json --repo . --engine "${engine}" --dry-run)"
+            branch="$(python3 -B - "${result}" <<'PY'
+          import json
+          import sys
+          print(json.loads(sys.argv[1])["branch"])
+          PY
+          )"
+            title="$(python3 -B - "${result}" <<'PY'
+          import json
+          import sys
+          print(json.loads(sys.argv[1])["title"])
+          PY
+          )"
+            python3 -B - "${result}" > build/auto-bump/pr-body.md <<'PY'
+          import json
+          import sys
+          print(json.loads(sys.argv[1])["body"], end="")
+          PY
+            git checkout -q -B "${branch}" "origin/${DEFAULT_BRANCH}"
+            python3 -B scripts/plugin_catalog_bump.py apply \
+              --plan build/auto-bump/plan.json --repo . --engine "${engine}" >/dev/null
+            if git diff --quiet && git diff --cached --quiet; then
+              echo "${engine}: no changes produced; skipping PR"
+              continue
+            fi
+            git add -A
+            git commit -m "Auto-bump ${engine} from watched upstream release"
+            git push --force-with-lease origin "${branch}"
+            existing="$(gh pr list --head "${branch}" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "${existing}" ]; then
+              gh pr edit "${existing}" --title "${title}" --body-file build/auto-bump/pr-body.md
+              echo "${engine}: updated PR #${existing}"
+            else
+              gh pr create --head "${branch}" --base "${DEFAULT_BRANCH}" \
+                --title "${title}" --body-file build/auto-bump/pr-body.md
+            fi
+          done
 
   report:
     name: update tracking issue

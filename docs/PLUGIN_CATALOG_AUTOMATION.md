@@ -74,6 +74,28 @@ repository variables. Older draft documentation used
 `VOICEGO_PLUGIN_CATALOG_PUBLIC_KEY_B64`; the publish workflow no longer reads
 it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
 
+### Auto-bump App and protection checklist
+
+1. Create a GitHub App with repository permissions **Contents: write**,
+   **Pull requests: write**, **Metadata: read** and no access to the
+   `plugin-catalog` environment or its signing secret.
+2. Store the App id and private key as `CATALOG_AUTOMATION_APP_ID` and
+   `CATALOG_AUTOMATION_PRIVATE_KEY` in the `catalog-automation` environment
+   (recommended, branch restricted to `main`), or as repository secrets. The
+   watch workflow uses `actions/create-github-app-token@v1` only in the
+   `auto-bump` job; missing credentials fail that job closed while the report
+   issue remains.
+3. Protect `main` with required status check `ci-summary` (the always-run
+   planner + summary accepts skipped engine/core jobs); add `merge_group` only
+   if a merge queue is enabled. Protect `voicego-v*` tags for `release.yml`.
+4. On the `plugin-catalog` environment require reviewers, enable
+   prevent-self-review, restrict deployment branches to `main` (and protected
+   catalog tags if used), and disable admin bypass. Keep
+   `VOICEGO_PLUGIN_SIGNING_KEY_PEM` only there.
+5. Keep repo-wide immutable releases disabled so the fixed `plugin-catalog`
+   mutable pointer trio can be updated; versioned assets remain immutable and
+   no-clobber.
+
 ### Signing key and protected environment
 
 1. Create a GitHub environment named `plugin-catalog` in **Settings →
@@ -259,8 +281,8 @@ checkout in the main repository:
   `granit-voice-packs`; `asset_watch: "pinned-only"` filters release sidecars
   and unpinned assets. The issue renders engine/data bump checklists. Watch
   never writes the repository or publishes.
-- **Manual publish and rollback.** `workflow_dispatch` remains the only
-  publish trigger; secrets stay in the protected `plugin-catalog`
+- **Manual publish and rollback.** `workflow_dispatch` and pin/metadata
+  pushes to `main` trigger publishing; secrets stay in the protected `plugin-catalog`
   environment. `data-assets` builds the Granit voice archives and
   `granit-voice-data-manifest.json` with
   `scripts/build_granit_voice_assets.py build-catalog` from lock-pinned
@@ -269,19 +291,52 @@ checkout in the main repository:
   with the real catalog voice assets (no synthetic pack mount) and speaks all
   three voices. Published Granit voice archives and `.sha256` sidecars join
   `SHA256SUMS` on `plugin-catalog`; immutable upstream `voicepacks-v1`
-  archives remain untouched. Rollback follows the existing pointer procedure:
-  re-run from the last good commit or restore the prior
-  `plugin-index-v2.json(.sig)`/`SHA256SUMS` pointers; immutable versioned
-  archives and installed voice packs are untouched.
+  archives remain untouched. Rollback uses the prior pointer trio: download
+  the `plugin-catalog-previous` artifact from the last good or failed run
+  (`gh run download <run-id> --repo Ravino/voicego --name plugin-catalog-previous
+  --dir build/rollback`), unpack it with
+  `bash contrib/build/smoke/artifact_handoff.sh unpack
+  build/rollback/plugin-catalog-previous.tar build/rollback/unpacked
+  plugin-catalog-previous`, check `rollback.json` and the recorded digests, and
+  upload `plugin-index-v2.json`, `plugin-index-v2.json.sig` and `SHA256SUMS`
+  from `build/rollback/unpacked/plugin-catalog-previous/` to the `plugin-catalog`
+  release with `gh release upload ... --clobber` (upload `SHA256SUMS` last).
+  Immutable versioned archives and installed voice packs are untouched; after
+  restoring pointers, re-plan or re-dispatch the publish from the restored base.
 
 ## Upstream watch workflow
 
 ### What it does
 
-`plugin-catalog-watch.yml` runs weekly (`17 4 * * 1`, Monday 04:17 UTC) and on
-manual `workflow_dispatch`, only on the default branch of `Ravino/voicego`.
-The dispatch input `entry` optionally limits the watch to one lock entry id
-(empty watches all entries; `validate` always checks the full lock).
+`plugin-catalog-watch.yml` polls every 6 hours (`17 */6 * * *`) and on manual
+`workflow_dispatch`, only on the default branch of `Ravino/voicego`. It also
+accepts the optional `repository_dispatch` event `engine-release`; the payload
+`entry` is validated against the lock entry id allowlist and is never
+shell-interpolated. The manual dispatch input `entry` optionally limits the
+watch to one lock entry id (empty watches all entries; `validate` always checks
+the full lock).
+
+Eligible engine-release changes (changed engine entries only, no watch errors,
+no pending pins, semver bump with complete added amd64/arm64 archives, no
+changed bytes and no contract flags) are planned by
+`scripts/plugin_catalog_bump.py`. The separate `auto-bump` job runs in the
+`catalog-automation` environment, requires the GitHub App secrets
+`CATALOG_AUTOMATION_APP_ID` / `CATALOG_AUTOMATION_PRIVATE_KEY` (App permissions:
+contents write, pull-requests write, metadata read; no signing capability),
+runs `pin_engine_release.py --write-lock --write-revisions`, bumps the plugin
+binary version, compares the lock's header/ABI/supported-arches/license
+contract before and after pinning (fail-closed for manual review), updates the
+engine's `ENGINE_VERSION_PROVENANCE` source revision/URL in
+`scripts/plugin_catalog_metadata.py`, pushes one `auto-bump/<engine>-<ref>`
+branch per engine with the scoped App token and opens/updates the PR. It never
+merges and never signs. Pinned data-asset entries remain on the issue checklist
+fallback rather than being auto-bumped. If the App is not configured, the
+job fails closed; the existing tracking issue is
+still created/updated as the manual fallback for both ineligible and failed
+auto-bump cases. Preferred setup: set the App secrets in the
+`catalog-automation` environment (branch restricted to `main`) or repository
+secrets, keep `plugin-catalog` environment secrets separate, and enable branch
+protection requiring `ci-summary`.
 
 The workflow default permission is `contents: read`. The watch job is
 `contents: read` only and uses its read-only token for upstream API queries;
@@ -407,10 +462,34 @@ commits, builds, signs or publishes catalog assets.
 
 ### Trigger and approval flow
 
-The 2.8 `plugin-catalog-publish.yml` pipeline is `workflow_dispatch` only,
-guarded on `github.repository == 'Ravino/voicego'` and the protected default
-branch or an allowed tag, with concurrency group `plugin-catalog-publish` and
-`cancel-in-progress: false`. Its stages are:
+`plugin-catalog-publish.yml` now follows ADR-0023: it triggers on manual
+`workflow_dispatch` (`targets` default `auto`, `arches` default `amd64,arm64`,
+`mode` `publish|plan-only`) and on `push` to `main` for pin/metadata/engine
+version paths, guarded on the canonical repository and default branch. The
+`plan` job verifies the published signed catalog/trio and remote asset metadata
+via `scripts/plugin_catalog_base_release.py`/`plugin_catalog_plan.py`; reusable
+`engine-build.yml` and `data-assets.yml` build only changed targets;
+`assemble-catalog` merges untouched entries verbatim onto the verified base and
+publishes a small `catalog-contract` plus slim `smoke-assets`/`catalog-tools`
+artifacts; `smoke` runs only selected engines/arches (classic piper smoke fetches
+and retains only `ru_RU-irina-medium`, while changed engines keep all published
+data assets in the smoke download set and the negative glibc row selects an
+engine actually present in the staged catalog); `reproduce-native`/
+`reproduce-data`/`verify-reproduce` verify selected targets and the merged
+index byte-for-byte; `sign-publish` re-verifies the base digest barrier,
+archives the previous mutable trio as `plugin-catalog-previous` (30-day
+rollback artifact; restore by unpacking it and uploading the trio with
+`--clobber`, `SHA256SUMS` last), uploads new versioned assets no-clobber, then
+re-fetches release metadata and aborts before any mutable write if the trio or
+unexpected assets changed during upload, otherwise replaces the mutable trio in
+deterministic order (`plugin-index-v2.json`, `.sig`, `SHA256SUMS` last) with
+`--clobber`. Native rebuilds require both published architectures
+(`targets=all`/partial-arch rebuilds fail closed instead of dropping an
+architecture); piper native rebuilds keep current metadata model templates.
+`mode=plan-only` stops after planning; an eligible push from a merged auto-bump
+PR pauses at the protected `plugin-catalog` environment for signing approval.
+The legacy full-run description below remains the reference checklist for
+`targets=all`/manual manifests:
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with

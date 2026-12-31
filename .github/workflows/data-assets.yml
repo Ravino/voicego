@@ -1,0 +1,256 @@
+# Reusable deterministic data asset build for one planner target.
+#
+# Secret-free reusable workflow (contents: read).  The publish workflow calls
+# it for each stale data target in parallel; the core target builds the
+# pinned-builder-image family and uploads only the selected engine dirs.
+name: data-assets
+
+on:
+    workflow_call:
+        inputs:
+            target:
+                description: Planner data target (core, granit, lumen, ..., piper-streaming)
+                required: true
+                type: string
+            engines:
+                description: Comma-separated engine names produced by this target
+                required: true
+                type: string
+            runner:
+                description: GitHub Actions runner label
+                required: false
+                type: string
+                default: ubuntu-24.04
+            upload:
+                description: Upload the packed data artifact
+                required: false
+                type: boolean
+                default: true
+            artifact_prefix:
+                description: Artifact name prefix (data or repro-data)
+                required: false
+                type: string
+                default: data
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        name: data assets / ${{ inputs.target }}
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 60
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Prepare CI scratch root
+              run: |
+                  set -euo pipefail
+                  root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+                  mkdir -p "$root"
+                  chmod 700 "$root"
+
+            - name: Validate data build request
+              env:
+                  TARGET: ${{ inputs.target }}
+                  ENGINES: ${{ inputs.engines }}
+              run: |
+                  set -euo pipefail
+                  python3 -B - <<'PY'
+                  import os
+                  import sys
+                  target = os.environ["TARGET"]
+                  engines = [e.strip() for e in os.environ["ENGINES"].split(",") if e.strip()]
+                  groups = {
+                      "core": {"rhvoice", "espeak", "espeak-ng", "newfon"},
+                      "granit": {"granit"},
+                      "lumen": {"lumen"},
+                      "vesper": {"vesper"},
+                      "zarya": {"zarya"},
+                      "kadet": {"kadet"},
+                      "largo": {"largo"},
+                      "tremola": {"tremola"},
+                      "piper-streaming": {"piper-streaming"},
+                  }
+                  if target not in groups:
+                      sys.exit(f"unsupported data target: {target}")
+                  if not engines or set(engines) - groups[target]:
+                      sys.exit(f"invalid engines for target {target}: {engines!r}")
+                  if len(set(engines)) != len(engines):
+                      sys.exit(f"duplicate engines for target {target}")
+                  PY
+
+            - name: Cache lock-pinned input archives
+              uses: actions/cache@v4
+              with:
+                  path: build/pins/cache
+                  key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+                  restore-keys: |
+                      voicego-pins-${{ runner.os }}-
+
+            - name: Cache lock-pinned piper model archives
+              if: inputs.target == 'piper-streaming'
+              uses: actions/cache@v4
+              with:
+                  path: build/piper-streaming-work/upstream
+                  key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+                  restore-keys: |
+                      voicego-piper-models-${{ runner.os }}-
+
+            - name: Validate pinned upstream lock
+              run: |
+                  set -euo pipefail
+                  python3 scripts/plugin_upstreams.py validate \
+                    --lock plugins/upstreams.lock.json \
+                    --require-pinned
+
+            - uses: actions/setup-python@v5
+              if: inputs.target == 'piper-streaming'
+              with:
+                  python-version: "3.13.5"
+                  cache: 'pip'
+                  cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
+
+            - name: Install piper-streaming split prerequisites
+              if: inputs.target == 'piper-streaming'
+              run: |
+                  set -euo pipefail
+                  python3 --version
+                  python3 -m pip install --disable-pip-version-check --no-input \
+                    -r contrib/build/smoke/requirements-piper-streaming.txt
+
+            - name: Build selected data assets
+              env:
+                  TARGET: ${{ inputs.target }}
+                  ENGINES: ${{ inputs.engines }}
+              run: |
+                  set -euo pipefail
+                  rm -rf build/data-assets build/data-assets-all build/data-inputs
+                  case "${TARGET}" in
+                    core)
+                      mkdir -p build/data-inputs
+                      for engine in rhvoice espeak espeak-ng newfon; do
+                        python3 -B scripts/resolve_plugin_inputs.py data \
+                          --lock plugins/upstreams.lock.json \
+                          --engine "${engine}" \
+                          --out "build/data-inputs/${engine}" \
+                          --cache-dir build/pins/cache \
+                          --metadata-out "build/data-inputs/${engine}.resolution.json"
+                      done
+                      python3 -B contrib/build/smoke/write_selection_env.py \
+                        --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
+                        --metadata espeak=build/data-inputs/espeak.resolution.json \
+                        --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
+                        --metadata newfon=build/data-inputs/newfon.resolution.json \
+                        --out build/data-inputs/selection.env
+                      bash contrib/build/smoke/build_data_assets_container.sh \
+                        --inputs build/data-inputs \
+                        --selection-env build/data-inputs/selection.env \
+                        --out build/data-assets-all \
+                        --force \
+                        --jobs 4
+                      mkdir -p build/data-assets
+                      IFS=',' read -r -a selected <<< "${ENGINES}"
+                      for engine in "${selected[@]}"; do
+                        test -d "build/data-assets-all/${engine}"
+                        cp -a "build/data-assets-all/${engine}" "build/data-assets/${engine}"
+                      done
+                      rm -rf build/data-assets-all
+                      ;;
+                    granit)
+                      mkdir -p build/data-assets/granit
+                      python3 -B scripts/build_granit_voice_assets.py build-catalog \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out build/data-assets/granit
+                      ;;
+                    lumen|vesper)
+                      mkdir -p "build/data-assets/${TARGET}"
+                      python3 -B scripts/build_engine_voice_assets.py build-catalog \
+                        --engine "${TARGET}" \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out "build/data-assets/${TARGET}"
+                      ;;
+                    zarya|kadet|largo|tremola)
+                      mkdir -p "build/data-assets/${TARGET}"
+                      python3 -B "scripts/build_${TARGET}_voice_assets.py" build-catalog \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out "build/data-assets/${TARGET}"
+                      ;;
+                    piper-streaming)
+                      mkdir -p build/data-assets/piper-streaming
+                      bash contrib/build/smoke/build_piper_streaming_assets.sh \
+                        --lock plugins/upstreams.lock.json \
+                        --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
+                        --out build/data-assets/piper-streaming \
+                        --work-dir build/piper-streaming-work \
+                        --version 1.0.0 \
+                        --threads 4
+                      ;;
+                    *)
+                      echo "unsupported data target: ${TARGET}" >&2
+                      exit 1
+                      ;;
+                  esac
+                  test -d build/data-assets
+
+            - name: Verify built data assets against manifests and lock pins
+              env:
+                  ENGINES: ${{ inputs.engines }}
+              run: |
+                  set -euo pipefail
+                  python3 -B scripts/verify_data_assets.py --engines "${ENGINES}"
+
+            - name: Pack data assets artifact
+              env:
+                  TARGET: ${{ inputs.target }}
+                  ENGINES: ${{ inputs.engines }}
+              run: |
+                  set -euo pipefail
+                  rm -rf build/data-pack build/artifact-tars
+                  mkdir -p build/data-pack/data-assets build/artifact-tars
+                  IFS=',' read -r -a selected <<< "${ENGINES}"
+                  for engine in "${selected[@]}"; do
+                    cp -al "build/data-assets/${engine}" "build/data-pack/data-assets/${engine}"
+                  done
+                  bash contrib/build/smoke/artifact_handoff.sh pack \
+                    build/data-pack data-assets \
+                    "build/artifact-tars/data-${TARGET}.tar"
+
+            - name: Upload data assets artifact
+              if: inputs.upload
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ${{ inputs.artifact_prefix }}-${{ inputs.target }}
+                  path: build/artifact-tars/data-${{ inputs.target }}.tar
+                  retention-days: 14
+                  if-no-files-found: error
+
+            - name: Pack piper-streaming test input
+              if: inputs.target == 'piper-streaming' && inputs.artifact_prefix == 'data'
+              run: |
+                  set -euo pipefail
+                  rm -rf build/piper-test-stage build/piper-test-tar
+                  mkdir -p build/piper-test-stage/data-assets/piper-streaming build/piper-test-tar
+                  archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+                  test -f "${archive}"
+                  cp -a "${archive}" "${archive}.sha256" \
+                    build/piper-test-stage/data-assets/piper-streaming/
+                  bash contrib/build/smoke/artifact_handoff.sh pack \
+                    build/piper-test-stage data-assets \
+                    build/piper-test-tar/piper-test-inputs.tar
+
+            - name: Upload piper-streaming test input
+              if: inputs.target == 'piper-streaming' && inputs.artifact_prefix == 'data' && inputs.upload
+              uses: actions/upload-artifact@v4
+              with:
+                  name: piper-test-inputs
+                  path: build/piper-test-tar/piper-test-inputs.tar
+                  retention-days: 14
+                  if-no-files-found: error

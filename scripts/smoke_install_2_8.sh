@@ -9,12 +9,13 @@ image_id="unknown"
 role="positive"
 glibc_expected=""
 piper_models_dir=""
+engines_filter=""
 arch="amd64"
 url_prefix="https://github.com/Ravino/voicego/releases/download/plugin-catalog/"
 models_prefix="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 
 usage() {
-  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR]" >&2
+  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR] [--engines all|ENGINE,ENGINE...]" >&2
   exit 2
 }
 
@@ -27,6 +28,7 @@ while [ "$#" -gt 0 ]; do
     --role) role="${2:-}"; shift 2 ;;
     --glibc) glibc_expected="${2:-}"; shift 2 ;;
     --piper-models-dir) piper_models_dir="${2:-}"; shift 2 ;;
+    --engines) engines_filter="${2:-}"; shift 2 ;;
     --arch) arch="${2:-}"; shift 2 ;;
     --url-prefix) url_prefix="${2:-}"; shift 2 ;;
     --models-url-prefix) models_prefix="${2:-}"; shift 2 ;;
@@ -34,6 +36,30 @@ while [ "$#" -gt 0 ]; do
     *) echo "smoke_install_2_8: unknown argument: $1" >&2; usage ;;
   esac
 done
+selected_engines=()
+if [ -n "$engines_filter" ] && [ "$engines_filter" != "all" ]; then
+  IFS=',' read -r -a selected_engines <<< "$engines_filter"
+  for engine in "${selected_engines[@]}"; do
+    case "$engine" in
+      rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo|tremola) ;;
+      *) echo "smoke_install_2_8: unknown engine in --engines: $engine" >&2; exit 2 ;;
+    esac
+  done
+fi
+
+engine_selected() {
+  local engine="$1"
+  if [ "${#selected_engines[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local item
+  for item in "${selected_engines[@]}"; do
+    if [ "$item" = "$engine" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 for req in stage bin scripts image_id glibc_expected; do
   [ -n "${!req}" ] || usage
 done
@@ -77,6 +103,9 @@ fi
 [ -x "$bin/smoke-elfcheck" ] || fail "missing smoke-elfcheck"
 [ -x "$bin/smoke-runtime-check" ] || fail "missing smoke-runtime-check"
 [ -x "$scripts/smoke_plugin_bundle.sh" ] || fail "missing smoke_plugin_bundle.sh"
+[ -f "$scripts/smoke_select.sh" ] || fail "missing smoke_select.sh"
+# shellcheck source=smoke_select.sh
+. "$scripts/smoke_select.sh"
 
 # Verify the container matches the expected glibc baseline.
 actual_glibc="$(ldd --version 2>&1 | sed -n '1s/.* //p')"
@@ -161,7 +190,10 @@ TRUST_KEY="$smoke_catalog/trust-key.json"
 start_asset_server
 
 if [ "$role" = negative ]; then
-  log "negative host compatibility: $image_id glibc=$actual_glibc"
+  if ! neg_engine="$(smoke_choose_negative_engine "$arch" "$smoke_catalog" "${selected_engines[@]}")"; then
+    fail "negative smoke found no selected engine with exactly one $arch archive in smoke catalog"
+  fi
+  log "negative host compatibility: engine=$neg_engine image=$image_id glibc=$actual_glibc"
   e="$W/neg"
   mkdir -p "$e"/{home,config/voicego/engines.d,config/voicego/engines,data,state,cache,runtime,tmp}
   chmod 755 "$e" "$e"/{home,config,config/voicego,config/voicego/engines.d,config/voicego/engines,data,state,cache,runtime,tmp}
@@ -173,7 +205,7 @@ if [ "$role" = negative ]; then
       TMPDIR="$e/tmp" PATH="$PATH" LC_ALL=C "$cli_dir/voicego" "$@"
   }
   set +e
-  info_out="$(run_cli plugin info rhvoice --index "$INDEX" --trust-key "$TRUST_KEY" --json 2>"$e/info.err")"
+  info_out="$(run_cli plugin info "$neg_engine" --index "$INDEX" --trust-key "$TRUST_KEY" --json 2>"$e/info.err")"
   info_rc=$?
   set -e
   combined="$info_out
@@ -187,27 +219,28 @@ $(cat "$e/info.err")"
       fail "negative info failed without compatibility reason: $combined"
   fi
   set +e
-  install_out="$(run_cli plugin install rhvoice --index "$INDEX" --trust-key "$TRUST_KEY" --yes --json 2>"$e/install.err")"
+  install_out="$(run_cli plugin install "$neg_engine" --index "$INDEX" --trust-key "$TRUST_KEY" --yes --json 2>"$e/install.err")"
   install_rc=$?
   set -e
   install_combined="$install_out
 $(cat "$e/install.err")"
   printf '%s\n' "$install_combined" > "$e/install.combined"
-  [ "$install_rc" -ne 0 ] || fail "rhvoice install succeeded on glibc 2.28 host"
+  [ "$install_rc" -ne 0 ] || fail "$neg_engine install succeeded on glibc 2.28 host"
   printf '%s\n' "$install_combined" | grep -Eqi 'unmet|incompatible|glibc|host libc|host requirement' || \
-    fail "rhvoice refusal lacked unmet compatibility reason: $install_combined"
-  [ ! -e "$e/config/voicego/engines/rhvoice.toml" ] || fail "rhvoice engine config was written on refusal"
-  [ ! -e "$e/config/voicego/engines.d/rhvoice.toml" ] || fail "rhvoice drop-in was written on refusal"
+    fail "$neg_engine refusal lacked unmet compatibility reason: $install_combined"
+  [ ! -e "$e/config/voicego/engines/${neg_engine}.toml" ] || fail "$neg_engine engine config was written on refusal"
+  [ ! -e "$e/config/voicego/engines.d/${neg_engine}.toml" ] || fail "$neg_engine drop-in was written on refusal"
   sleep 0.2
-  if grep -Eq 'GET /[^ ]*rhvoice-[^ ]*\.tar\.gz' "$W/asset-server.log" 2>/dev/null; then
-    fail "rhvoice archive was downloaded before compatibility refusal"
+  if grep -Eq "GET /[^ ]*${neg_engine}-[^ ]*\.tar\.gz" "$W/asset-server.log" 2>/dev/null; then
+    fail "$neg_engine archive was downloaded before compatibility refusal"
   fi
-  echo "NEGATIVE_OK image=$image_id glibc=$actual_glibc rc=$install_rc"
+  echo "NEGATIVE_OK engine=$neg_engine image=$image_id glibc=$actual_glibc rc=$install_rc"
   exit 0
 fi
 
 # Check every catalog engine archive on this distro before install flows.
 for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo tremola; do
+  engine_selected "$engine" || continue
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -388,6 +421,7 @@ check_asset_not_installed() {
   fi
 }
 
+if engine_selected newfon; then
 # --- Newfon default install: no data asset, installs and speaks without Rulex ---
 log "newfon default flow (no rulex data)"
 e="$W/newfon"
@@ -439,6 +473,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected granit; then
 # --- Granit: schema-2 bundle + recommended catalog voice packs ---
 log "granit flow (three catalog voice packs)"
 e="$W/granit"
@@ -474,6 +510,8 @@ for voice in miron16ct miron16 miron11; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected lumen; then
 # --- Lumen: schema-2 bundle + recommended catalog voice packs ---
 log "lumen flow"
 lumen_packs=""
@@ -517,6 +555,8 @@ for voice in $lumen_packs; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected vesper; then
 # --- Vesper: schema-2 bundle + recommended catalog VSPK1 voice packs ---
 log "vesper flow"
 vesper_packs=""
@@ -555,6 +595,8 @@ for voice in $vesper_packs; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected zarya; then
 # --- Zarya: schema-2 bundle + recommended catalog Sonya voice pack ---
 log "zarya flow"
 e="$W/zarya"
@@ -583,6 +625,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected kadet; then
 # --- Kadet: schema-2 bundle + recommended catalog Egor voice pack ---
 log "kadet flow"
 e="$W/kadet"
@@ -611,6 +655,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected largo; then
 # --- Largo: schema-2 bundle + recommended catalog Lina/Dan voice packs ---
 log "largo flow"
 e="$W/largo"
@@ -644,6 +690,8 @@ for voice in lina dan; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected tremola; then
 # --- Tremola: schema-2 bundle + recommended catalog full voice pack ---
 log "tremola flow"
 e="$W/tremola"
@@ -673,6 +721,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected rhvoice; then
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---
 log "rhvoice flow"
 e="$W/rhvoice"
@@ -700,6 +750,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected espeak; then
 # --- Classic eSpeak: bundle + espeak-data asset + synth ---
 log "espeak flow"
 e="$W/espeak"
@@ -717,6 +769,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected espeak-ng; then
 # --- eSpeak NG: bundle + espeak-ng-data asset + synth ---
 log "espeak-ng flow"
 e="$W/espeak-ng"
@@ -734,6 +788,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected piper; then
 # --- Piper: default Russian recommended model when pinned model archives are mounted ---
 if [ -n "$piper_models_dir" ]; then
   log "piper flow"
@@ -760,6 +816,8 @@ else
   log "piper flow skipped: no --piper-models-dir supplied"
 fi
 
+fi
+if engine_selected piper-streaming; then
 # --- piper-streaming: bundle + recommended split model hosted by the catalog ---
 log "piper-streaming flow"
 e="$W/piper-streaming"
@@ -786,6 +844,7 @@ wait_runtime "$e" piper-streaming 0 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
 cleanup
 trap - EXIT INT TERM HUP
 stray=""
@@ -797,4 +856,4 @@ for p in /proc/[0-9]*; do
   esac
 done
 [ -z "$stray" ] || fail "stray smoke processes:$stray"
-echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped) piper_streaming=tested"
+echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && engine_selected piper && echo tested || echo skipped) piper_streaming=$(engine_selected piper-streaming && echo tested || echo skipped)"

@@ -397,6 +397,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="optional catalog generated_at timestamp (omitted by default for deterministic output)",
     )
     parser.add_argument(
+        "--write-checksums",
+        action="store_true",
+        help=(
+            "write SHA256SUMS for a signed build without publishing; used by "
+            "the protected publish workflow between signing and preflight"
+        ),
+    )
+    parser.add_argument(
         "--publish",
         action="store_true",
         help=(
@@ -409,6 +417,52 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--release-repo",
         default=DEFAULT_RELEASE_REPO,
         help=f"GitHub repository for --publish (default: {DEFAULT_RELEASE_REPO})",
+    )
+    parser.add_argument(
+        "--base-index",
+        type=Path,
+        default=None,
+        help=(
+            "verified published schema-2 plugin-index-v2.json to merge with; "
+            "engines not selected for rebuild/refresh are copied verbatim and "
+            "reused asset digests are included in SHA256SUMS"
+        ),
+    )
+    parser.add_argument(
+        "--base-sums",
+        type=Path,
+        default=None,
+        help=(
+            "verified published SHA256SUMS matching --base-index; required to "
+            "carry reused asset digests into the merged SHA256SUMS"
+        ),
+    )
+    parser.add_argument(
+        "--expected-base-index-sha256",
+        default="",
+        help=(
+            "expected published base plugin-index-v2.json sha256; --publish "
+            "fails before any mutable pointer update if the release differs"
+        ),
+    )
+    parser.add_argument(
+        "--expected-base-trio-sha256",
+        default="",
+        help=(
+            "expected published base mutable trio digest; --publish re-checks "
+            "it immediately before clobbering the pointer files"
+        ),
+    )
+    parser.add_argument(
+        "--data-only-engine",
+        action="append",
+        default=[],
+        choices=ALL_ENGINES,
+        help=(
+            "engine refreshed without rebuilding its native bundle (metadata/"
+            "data asset update); requires --base-index and an existing base "
+            "plugin entry (repeatable)"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -447,7 +501,8 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
         if engine in seen:
             usage_error(f"engine {engine!r} listed more than once")
         seen.add(engine)
-    if "espeak" in seen and not (espeak_bundles or args.espeak_legacy_dir):
+    data_only = set(getattr(args, "data_only_engine", None) or [])
+    if "espeak" in seen and "espeak" not in data_only and not (espeak_bundles or args.espeak_legacy_dir):
         usage_error("engine espeak requires --espeak-bundle or --espeak-legacy-dir")
     return selected
 
@@ -1217,6 +1272,142 @@ def _data_spec_identity(spec: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     )
 
 
+def load_base_catalog(index_path: Path) -> tuple[dict[str, Any], bytes]:
+    """Load and validate a published schema-2 catalog index for base merging."""
+    raw = read_regular(index_path, "base catalog index")
+    try:
+        catalog = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"base catalog index is not valid JSON: {exc}")
+    if not isinstance(catalog, dict) or catalog.get("schema_version") != 2:
+        fail("base catalog index must be schema_version 2")
+    if canonical_json(catalog) != raw:
+        fail("base catalog index is not canonical JSON")
+    validate_catalog(catalog)
+    plugins = catalog.get("plugins")
+    if not isinstance(plugins, dict):
+        fail("base catalog index has no plugins mapping")
+    return catalog, raw
+
+
+def _base_asset_references(catalog: dict[str, Any]) -> dict[str, str]:
+    """Return archive name -> sha256 for every asset referenced by the index."""
+    refs: dict[str, str] = {}
+    plugins = catalog.get("plugins") or {}
+
+    def add(name: str, sha: Any, where: str) -> None:
+        if not isinstance(name, str) or not name or "/" in name or name in {".", ".."}:
+            fail(f"{where}: invalid referenced asset name {name!r}")
+        if not isinstance(sha, str) or len(sha) != 64 or any(
+            ch not in "0123456789abcdef" for ch in sha
+        ):
+            fail(f"{where}: invalid referenced asset sha256 for {name!r}")
+        existing = refs.get(name)
+        if existing is not None and existing != sha:
+            fail(f"{where}: conflicting referenced asset digest for {name!r}")
+        refs[name] = sha
+
+    def from_url(url: Any, where: str) -> str:
+        if not isinstance(url, str) or not url or "/" not in url:
+            fail(f"{where}: invalid asset URL {url!r}")
+        return url.rsplit("/", 1)[1]
+
+    for engine, plugin in sorted(plugins.items()):
+        if not isinstance(plugin, dict):
+            fail(f"base catalog plugin {engine!r} is not an object")
+        for version, vdoc in sorted((plugin.get("versions") or {}).items()):
+            if not isinstance(vdoc, dict):
+                continue
+            for asset in vdoc.get("assets") or []:
+                if not isinstance(asset, dict):
+                    continue
+                if asset.get("variant") != "bundled":
+                    continue
+                name = from_url(asset.get("url"), f"base {engine}@{version}")
+                add(name, asset.get("sha256"), f"base {engine}@{version}")
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
+                continue
+            for art in desc.get("artifacts") or []:
+                if not isinstance(art, dict):
+                    continue
+                if art.get("variant") != "data":
+                    continue
+                name = from_url(art.get("url"), f"base {engine} asset {desc.get('id')}")
+                add(name, art.get("sha256"), f"base {engine} asset {desc.get('id')}")
+    return refs
+
+
+def _checksums_with_sidecars(refs: dict[str, str]) -> dict[str, str]:
+    entries = dict(refs)
+    for name, digest in refs.items():
+        sidecar = name + ".sha256"
+        if sidecar in entries:
+            fail(f"referenced asset name collides with sidecar path: {sidecar}")
+        entries[sidecar] = sha256_bytes(f"{digest}  {name}\n".encode("ascii"))
+    return entries
+
+
+def _base_descriptor_specs(
+    engine: str, plugin: dict[str, Any], url_base: str
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct data artifact specs from base catalog descriptors.
+
+    Used when a native-only rebuild or metadata refresh keeps previously
+    published data assets: the archive names, digests and sizes are taken from
+    the verified base index and checked against the current metadata templates.
+    """
+    descriptors = plugin.get("assets") or []
+    templates = {template["id"]: template for template in asset_templates(engine)}
+    specs: dict[str, dict[str, Any]] = {}
+    base = url_base.rstrip("/")
+    for desc in descriptors:
+        if not isinstance(desc, dict):
+            fail(f"base {engine} asset descriptor is not an object")
+        asset_id = desc.get("id")
+        template = templates.get(asset_id) if isinstance(asset_id, str) else None
+        if template is None:
+            fail(f"base {engine} asset descriptor has unknown id {asset_id!r}")
+        if desc.get("asset_version") != template.get("asset_version"):
+            fail(
+                f"base {engine} asset {asset_id!r} version {desc.get('asset_version')!r} "
+                f"!= metadata template version {template.get('asset_version')!r}; "
+                "build the data target instead of refreshing metadata"
+            )
+        artifacts = desc.get("artifacts") or []
+        data_artifacts = [a for a in artifacts if isinstance(a, dict) and a.get("variant") == "data"]
+        if len(data_artifacts) != 1:
+            fail(f"base {engine} asset {asset_id!r} must have exactly one data artifact")
+        art = data_artifacts[0]
+        archive_name = data_archive_name(asset_id, template["asset_version"])
+        if art.get("url") != f"{base}/{archive_name}":
+            fail(
+                f"base {engine} asset {asset_id!r} URL {art.get('url')!r} "
+                f"!= expected {base}/{archive_name}; build the data target instead"
+            )
+        sha = art.get("sha256")
+        size = art.get("size")
+        if not isinstance(sha, str) or len(sha) != 64:
+            fail(f"base {engine} asset {asset_id!r} has invalid sha256")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            fail(f"base {engine} asset {asset_id!r} has invalid size")
+        specs[asset_id] = {
+            "id": asset_id,
+            "asset_version": template["asset_version"],
+            "archive_name": archive_name,
+            "sha256": sha,
+            "size": size,
+        }
+    missing = sorted(set(templates) - set(specs))
+    extra = sorted(set(specs) - set(templates))
+    if missing or extra:
+        fail(
+            f"base {engine} data descriptors do not match metadata templates: "
+            f"missing={missing} extra={extra}"
+        )
+    return specs
+
+
 def build_catalog_doc(
     results: list[dict[str, Any]],
     *,
@@ -1224,6 +1415,8 @@ def build_catalog_doc(
     url_base: str,
     signer: Optional[Ed25519Signer],
     generated_at: Optional[str],
+    base_plugins: Optional[dict[str, Any]] = None,
+    data_only_engines: Optional[dict[str, Optional[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     # Normalize every result to its target architecture and the bundled asset
     # descriptor it contributes.  ``arch`` is kept for single-architecture
@@ -1303,6 +1496,7 @@ def build_catalog_doc(
         by_engine.setdefault(entry[0]["engine"], []).append(entry)
 
     plugins: dict[str, Any] = {}
+    base_plugins = base_plugins or {}
     for engine in sorted(by_engine):
         engine_entries = by_engine[engine]
         merged_data: dict[str, dict[str, Any]] = {}
@@ -1327,6 +1521,19 @@ def build_catalog_doc(
                         )
                 else:
                     merged_data[asset_id] = spec
+        base_plugin = base_plugins.get(engine)
+        preserve_base_assets = False
+        if not merged_data and isinstance(base_plugin, dict):
+            # Native-only rebuild: keep the verified data descriptors verbatim.
+            # Classic piper model descriptors are upstream metadata templates
+            # (variant linux-amd64/arm64, archive tar.bz2), not catalog-hosted
+            # data archives, so they must not go through data-spec
+            # reconstruction.  The freshly generated metadata templates stay
+            # authoritative so a metadata refresh is not lost when a piper
+            # native bundle is rebuilt in the same transaction.
+            if engine != "piper":
+                merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
+                preserve_base_assets = True
         plugin = catalog_plugin(
             engine,
             signer.public_key_b64 if signer is not None else "",
@@ -1366,7 +1573,75 @@ def build_catalog_doc(
             versions[version] = catalog_version(
                 engine, version, version_manifest, assets=assets
             )
+            if isinstance(base_plugin, dict):
+                base_versions = base_plugin.get("versions") or {}
+                base_version = base_versions.get(version)
+                if isinstance(base_version, dict):
+                    base_by_arch = {
+                        a.get("arch"): a
+                        for a in base_version.get("assets") or []
+                        if isinstance(a, dict) and a.get("variant") == "bundled"
+                    }
+                    for asset in assets:
+                        base_asset = base_by_arch.get(asset["arch"])
+                        if base_asset is None:
+                            fail(
+                                f"{engine}@{version} adds arch {asset['arch']} already "
+                                "published under the same version; bump pluginVersion"
+                            )
+                        if (
+                            base_asset.get("sha256") != asset["sha256"]
+                            or base_asset.get("size") != asset["size"]
+                        ):
+                            fail(
+                                f"{engine}@{version} ({asset['arch']}) built bytes differ "
+                                "from the published same-version asset; bump "
+                                "pluginVersion and pin instead of reusing a version"
+                            )
+        if isinstance(base_plugin, dict):
+            base_versions = base_plugin.get("versions") or {}
+            # Preserve unchanged architecture assets inside a partially
+            # rebuilt version (for example an amd64-only dispatch).  Older
+            # versions of a rebuilt engine are replaced exactly as in a full
+            # from-scratch build.
+            for base_version_name, base_version_doc in sorted(base_versions.items()):
+                if not isinstance(base_version_doc, dict):
+                    continue
+                if base_version_name not in versions:
+                    continue
+                rebuilt = versions[base_version_name]
+                existing_assets = rebuilt.get("assets")
+                if not isinstance(existing_assets, list):
+                    continue
+                seen_keys = {
+                    (asset.get("variant"), asset.get("os"), asset.get("arch"))
+                    for asset in existing_assets
+                    if isinstance(asset, dict)
+                }
+                for base_asset in base_version_doc.get("assets") or []:
+                    if not isinstance(base_asset, dict):
+                        continue
+                    key = (
+                        base_asset.get("variant"),
+                        base_asset.get("os"),
+                        base_asset.get("arch"),
+                    )
+                    if key in seen_keys:
+                        continue
+                    existing_assets.append(json.loads(json.dumps(base_asset)))
+                    seen_keys.add(key)
+                existing_assets.sort(
+                    key=lambda asset: (
+                        str(asset.get("variant", "")),
+                        str(asset.get("os", "")),
+                        str(asset.get("arch", "")),
+                    )
+                    if isinstance(asset, dict)
+                    else ("", "", "")
+                )
         plugin["versions"] = versions
+        if preserve_base_assets and isinstance(base_plugin, dict):
+            plugin["assets"] = json.loads(json.dumps(base_plugin.get("assets") or []))
         # Verify the materialized data descriptors still match the staged
         # archives (URL base, archive name, SHA-256 and size).
         specs = merged_data
@@ -1406,6 +1681,57 @@ def build_catalog_doc(
         if baseline_manifest is not None:
             validate_plugin_assets_against_manifest(plugin["assets"], baseline_manifest, engine)
         plugins[engine] = plugin
+
+    for engine, data_specs in sorted((data_only_engines or {}).items()):
+        if engine in plugins:
+            fail(f"engine {engine} was selected both for a native build and a data-only refresh")
+        base_plugin = base_plugins.get(engine)
+        if not isinstance(base_plugin, dict):
+            fail(f"data-only engine {engine} requires a matching base catalog plugin entry")
+        if data_specs is not None:
+            if not isinstance(data_specs, dict):
+                fail(f"data-only engine {engine} specs must be a mapping")
+            if signer is None and data_specs:
+                pass
+            plugin = catalog_plugin(
+                engine,
+                signer.public_key_b64 if signer is not None else "",
+                url_base=url_base,
+                artifact_specs=data_specs if data_specs else None,
+            )
+        elif engine == "piper":
+            # Piper model descriptors are upstream URLs defined by metadata.
+            plugin = catalog_plugin(
+                engine,
+                signer.public_key_b64 if signer is not None else "",
+                url_base=url_base,
+                artifact_specs=None,
+            )
+        else:
+            specs = _base_descriptor_specs(engine, base_plugin, url_base)
+            plugin = catalog_plugin(
+                engine,
+                signer.public_key_b64 if signer is not None else "",
+                url_base=url_base,
+                artifact_specs=specs,
+            )
+        plugin["versions"] = json.loads(json.dumps(base_plugin.get("versions") or {}))
+        # A data-only refresh keeps the previously published engine archive,
+        # whose manifest signature was made by the base catalog key.  Preserve
+        # that plugin publisher key even when the new index is signed by a
+        # different key (for example the ephemeral smoke catalog key).
+        base_publisher_key = base_plugin.get("publisher_key")
+        if isinstance(base_publisher_key, str) and base_publisher_key:
+            plugin["publisher_key"] = base_publisher_key
+        if signer is None and "publisher_key" in plugin:
+            del plugin["publisher_key"]
+        plugins[engine] = plugin
+
+    for engine, base_plugin in sorted(base_plugins.items()):
+        if engine not in plugins:
+            # Untouched engines are copied verbatim from the verified base index.
+            plugins[engine] = json.loads(json.dumps(base_plugin))
+
     catalog: dict[str, Any] = {
         "schema_version": 2,
         "asset_contract_version": 1,
@@ -1610,6 +1936,9 @@ def write_outputs(
     index_sig: Optional[bytes],
     force: bool,
     generate_checksums: bool = True,
+    extra_data_specs: Optional[list[dict[str, Any]]] = None,
+    reused_checksums: Optional[dict[str, str]] = None,
+    required_checksum_names: Optional[set[str]] = None,
 ) -> tuple[list[Path], list[Path]]:
     out_dir = out_dir.resolve()
     # Signed catalog outputs include SHA256SUMS covering every produced file.
@@ -1646,6 +1975,35 @@ def write_outputs(
             }
         )
 
+    def add_data_spec(asset_id: str, spec: dict[str, Any]) -> None:
+        data_name = spec.get("archive_name") or data_archive_name(
+            asset_id, spec.get("asset_version", "1.0.0")
+        )
+        staged_path = spec.get("staged_path")
+        if not isinstance(staged_path, Path):
+            fail(f"data artifact {asset_id!r} is missing staged_path")
+        dest = out_dir / data_name
+        existing = next((p for p in data_plans if p["dest"] == dest), None)
+        if existing is not None:
+            if _data_spec_identity(existing["spec"]) != _data_spec_identity(spec):
+                fail(
+                    f"conflicting data artifact specs for {asset_id!r} "
+                    f"at output path {dest}"
+                )
+            return
+        data_plans.append(
+            {
+                "dest": dest,
+                "kind": "data",
+                "source": staged_path,
+                "expected_sha256": spec.get("sha256"),
+                "expected_size": spec.get("size"),
+                "spec": spec,
+                "asset_id": asset_id,
+                "existed": dest.exists() or dest.is_symlink(),
+            }
+        )
+
     for result in results:
         archive_name = result["archive_name"]
         staged = result.get("staged_path")
@@ -1671,34 +2029,12 @@ def write_outputs(
             expected_size=len(sidecar_bytes),
         )
         for asset_id in sorted(result.get("data_artifacts") or {}):
-            spec = result["data_artifacts"][asset_id]
-            data_name = spec.get("archive_name") or data_archive_name(
-                asset_id, spec.get("asset_version", "1.0.0")
-            )
-            staged_path = spec.get("staged_path")
-            if not isinstance(staged_path, Path):
-                fail(f"data artifact {asset_id!r} is missing staged_path")
-            dest = out_dir / data_name
-            existing = next((p for p in data_plans if p["dest"] == dest), None)
-            if existing is not None:
-                if _data_spec_identity(existing["spec"]) != _data_spec_identity(spec):
-                    fail(
-                        f"conflicting data artifact specs for {asset_id!r} "
-                        f"at output path {dest}"
-                    )
-                continue
-            data_plans.append(
-                {
-                    "dest": dest,
-                    "kind": "data",
-                    "source": staged_path,
-                    "expected_sha256": spec.get("sha256"),
-                    "expected_size": spec.get("size"),
-                    "spec": spec,
-                    "asset_id": asset_id,
-                    "existed": dest.exists() or dest.is_symlink(),
-                }
-            )
+            add_data_spec(asset_id, result["data_artifacts"][asset_id])
+
+    for spec in extra_data_specs or []:
+        if not isinstance(spec, dict) or not isinstance(spec.get("id"), str):
+            fail("extra data artifact spec must be an object with a string id")
+        add_data_spec(spec["id"], spec)
 
     index_path = out_dir / INDEX_FILENAME
     sig_path = out_dir / INDEX_SIG_FILENAME
@@ -1830,18 +2166,40 @@ def write_outputs(
             fail(f"duplicate catalog checksum output path {checksum_path}")
         seen_paths.add(checksum_path)
         checksum_entries: dict[str, str] = {}
+        for name, digest in sorted((reused_checksums or {}).items()):
+            if not isinstance(name, str) or not isinstance(digest, str):
+                fail(f"invalid reused checksum entry {name!r}")
+            checksum_entries[name] = digest
+        local_entries: dict[str, str] = {}
         for plan in plans:
             if plan["action"] == "remove":
                 continue
             digest = plan.get("expected_sha256")
             if not isinstance(digest, str):
                 fail(f"missing digest for catalog output {plan['dest'].name!r}")
-            checksum_entries[plan["dest"].name] = digest
+            local_entries[plan["dest"].name] = digest
         for plan in data_actions:
             digest = plan.get("expected_sha256")
             if not isinstance(digest, str):
                 fail(f"missing digest for catalog output {plan['dest'].name!r}")
-            checksum_entries[plan["dest"].name] = digest
+            local_entries[plan["dest"].name] = digest
+        for name, digest in local_entries.items():
+            reused = checksum_entries.get(name)
+            if reused is not None and reused != digest:
+                fail(
+                    f"local output {name!r} conflicts with reused base asset digest: "
+                    f"{digest} != {reused}"
+                )
+            checksum_entries[name] = digest
+        if required_checksum_names is not None:
+            required = set(required_checksum_names)
+            missing = sorted(required - set(checksum_entries))
+            extra = sorted(set(checksum_entries) - required)
+            if missing or extra:
+                fail(
+                    "merged SHA256SUMS coverage mismatch: "
+                    f"missing={missing} extra={extra}"
+                )
         sums_bytes = _format_sha256sums(checksum_entries)
         add_plan(
             checksum_path,
@@ -2094,7 +2452,9 @@ def _remote_asset_sha256(
 
 
 def _verify_publish_metadata(
-    local: dict[str, dict[str, Any]], public_key_b64: Optional[str]
+    local: dict[str, dict[str, Any]],
+    public_key_b64: Optional[str],
+    reused_checksums: Optional[dict[str, str]] = None,
 ) -> None:
     index_present = INDEX_FILENAME in local
     sig_present = INDEX_SIG_FILENAME in local
@@ -2134,10 +2494,17 @@ def _verify_publish_metadata(
         fail(f"refusing to publish invalid SHA256SUMS: {exc}")
     recorded = _parse_sha256sums(text, context="SHA256SUMS")
     expected_digests = {
-        name: info["sha256"]
-        for name, info in local.items()
-        if name != SHA256SUMS_FILENAME
+        name: digest
+        for name, digest in (reused_checksums or {}).items()
+        if name != SHA256SUMS_FILENAME and name not in {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
     }
+    for name, info in local.items():
+        if name == SHA256SUMS_FILENAME:
+            continue
+        existing = expected_digests.get(name)
+        if existing is not None and existing != info["sha256"]:
+            fail(f"local publish asset {name!r} conflicts with reused base digest")
+        expected_digests[name] = info["sha256"]
     _verify_sha256sums_coverage(recorded, expected_digests, context="SHA256SUMS")
 
 
@@ -2318,12 +2685,123 @@ def _verify_remote_publish_metadata(
             )
 
 
+def _remote_trio_state(
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+) -> tuple[str, str] | None:
+    """Return (index_sha256, trio_digest) for the remote mutable trio."""
+    if not any(name in existing for name in PUBLISH_MUTABLE_METADATA):
+        return None
+    missing = [name for name in PUBLISH_MUTABLE_METADATA if name not in existing]
+    if missing:
+        fail(
+            "refusing to publish: remote release has an incomplete mutable "
+            f"catalog trio: missing {missing}"
+        )
+    digests: dict[str, str] = {}
+    for name in PUBLISH_MUTABLE_METADATA:
+        asset = existing[name]
+        digests[name] = _remote_asset_sha256(
+            asset,
+            release_repo=release_repo,
+            tag=tag,
+            expected_size=asset["size"],
+        )
+    trio = sha256_bytes(
+        canonical_json(
+            {
+                INDEX_FILENAME: digests[INDEX_FILENAME],
+                INDEX_SIG_FILENAME: digests[INDEX_SIG_FILENAME],
+                SHA256SUMS_FILENAME: digests[SHA256SUMS_FILENAME],
+            }
+        )
+    )
+    return digests[INDEX_FILENAME], trio
+
+
+def _verify_expected_remote_base(
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+    expected_index_sha256: str,
+    expected_trio_sha256: str,
+) -> tuple[str, str] | None:
+    state = _remote_trio_state(
+        existing, release_repo=release_repo, tag=tag
+    )
+    if expected_index_sha256 or expected_trio_sha256:
+        if state is None:
+            fail(
+                "refusing to publish: expected verified base trio is missing "
+                "from the remote release"
+            )
+        index_sha, trio_sha = state
+        if expected_index_sha256 and index_sha != expected_index_sha256:
+            fail(
+                "refusing to publish: published base index digest changed since "
+                f"planning: remote {index_sha} != expected {expected_index_sha256}"
+            )
+        if expected_trio_sha256 and trio_sha != expected_trio_sha256:
+            fail(
+                "refusing to publish: published base catalog trio digest changed "
+                f"since planning: remote {trio_sha} != expected {expected_trio_sha256}"
+            )
+    return state
+
+
+def _verify_race_barrier(
+    *,
+    initial_state: tuple[str, str] | None,
+    current: dict[str, dict[str, Any]],
+    initial_names: set[str],
+    uploaded_names: set[str],
+    release_repo: str,
+    tag: str,
+    expected_index_sha256: str,
+    expected_trio_sha256: str,
+) -> None:
+    """Fail closed if another publish landed during immutable uploads.
+
+    GitHub release asset uploads have no compare-and-swap primitive, so the
+    publish helper re-reads release metadata and compares the remote mutable
+    trio immediately before clobbering any pointer file.  A concurrent publish
+    that changed the trio (or added assets outside this transaction) aborts
+    without overwriting it; the operator re-plans/re-dispatches.
+    """
+    current_state = _verify_expected_remote_base(
+        current,
+        release_repo=release_repo,
+        tag=tag,
+        expected_index_sha256=expected_index_sha256,
+        expected_trio_sha256=expected_trio_sha256,
+    )
+    if current_state != initial_state:
+        fail(
+            "refusing to publish: mutable catalog trio changed during publish "
+            "(concurrent publish barrier); re-plan and re-dispatch"
+        )
+    unexpected = sorted(
+        set(current) - initial_names - uploaded_names
+    )
+    if unexpected:
+        fail(
+            "refusing to publish: release gained unexpected asset(s) during "
+            f"publish: {unexpected[:6]}"
+        )
+
+
 def publish_catalog(
     *,
     release_repo: str,
     tag: str,
     assets: list[Path],
     public_key_b64: Optional[str] = None,
+    reused_checksums: Optional[dict[str, str]] = None,
+    expected_base_index_sha256: str = "",
+    expected_base_trio_sha256: str = "",
 ) -> None:
     """Publish immutable versioned assets and verified mutable catalog metadata.
 
@@ -2362,7 +2840,7 @@ def publish_catalog(
         digest, size = sha256_file(path, f"publish asset {name}")
         local[name] = {"path": path, "sha256": digest, "size": size}
 
-    _verify_publish_metadata(local, public_key_b64)
+    _verify_publish_metadata(local, public_key_b64, reused_checksums)
 
     existing = _release_assets_from_api(release_repo, tag)
     if existing is None:
@@ -2390,25 +2868,38 @@ def publish_catalog(
     _verify_remote_publish_metadata(
         local, existing, release_repo=release_repo, tag=tag
     )
+    initial_state = _verify_expected_remote_base(
+        existing,
+        release_repo=release_repo,
+        tag=tag,
+        expected_index_sha256=expected_base_index_sha256,
+        expected_trio_sha256=expected_base_trio_sha256,
+    )
+    initial_names = set(existing)
 
-    # Preflight every immutable asset before uploading anything.  A mismatch
-    # must fail closed rather than rely on gh --clobber.
+    # Preflight every asset before uploading anything.  A mismatch must fail
+    # closed rather than rely on gh --clobber.
     upload_new: list[Path] = []
     replace_mutable: list[Path] = []
+    for name in PUBLISH_MUTABLE_METADATA:
+        info = local.get(name)
+        if info is None:
+            continue
+        path = info["path"]
+        if name in existing:
+            remote = existing[name]
+            remote_digest = remote["digest"]
+            if remote_digest == info["sha256"] and remote["size"] == info["size"]:
+                print(f"unchanged: {name} (mutable metadata already matches)")
+                continue
+            replace_mutable.append(path)
+        else:
+            upload_new.append(path)
     for name in sorted(local):
+        if name in PUBLISH_MUTABLE_METADATA:
+            continue
         info = local[name]
         path = info["path"]
-        if name in PUBLISH_MUTABLE_METADATA:
-            if name in existing:
-                remote = existing[name]
-                remote_digest = remote["digest"]
-                if remote_digest == info["sha256"] and remote["size"] == info["size"]:
-                    print(f"unchanged: {name} (mutable metadata already matches)")
-                    continue
-                replace_mutable.append(path)
-            else:
-                upload_new.append(path)
-            continue
         if name in existing:
             remote_sha = _remote_asset_sha256(
                 existing[name],
@@ -2427,6 +2918,7 @@ def publish_catalog(
 
     # Immutable and new assets are uploaded WITHOUT --clobber: a concurrent
     # change makes gh fail instead of overwriting versioned bytes.
+    uploaded_names: set[str] = set()
     if upload_new:
         proc = _run_gh(
             [
@@ -2440,11 +2932,29 @@ def publish_catalog(
         )
         if proc.returncode != 0:
             fail(f"gh release upload {tag} failed: {_gh_error(proc)}")
+        uploaded_names.update(path.name for path in upload_new)
 
     if replace_mutable:
         names = [path.name for path in replace_mutable]
         if any(name not in PUBLISH_MUTABLE_METADATA for name in names):
             fail("internal error: refusing to clobber a non-metadata release asset")
+        # Re-read the release immediately before the pointer update.  Any
+        # concurrent publish that changed the trio or added assets aborts here
+        # with zero mutable writes.
+        current = _release_assets_from_api(release_repo, tag)
+        if current is None:
+            fail("refusing to publish: release disappeared before pointer update")
+        _verify_race_barrier(
+            initial_state=initial_state,
+            current=current,
+            initial_names=initial_names,
+            uploaded_names=uploaded_names,
+            release_repo=release_repo,
+            tag=tag,
+            expected_index_sha256=expected_base_index_sha256,
+            expected_trio_sha256=expected_base_trio_sha256,
+        )
+        # Upload the mutable trio in deterministic order with SHA256SUMS last.
         proc = _run_gh(
             [
                 "release",
@@ -2537,6 +3047,37 @@ def main(argv: Optional[list[str]] = None) -> int:
         return fallback_revision
 
     selected_engines = parse_engines(args)
+    data_only_engines = list(dict.fromkeys(args.data_only_engine or []))
+    base_catalog: Optional[dict[str, Any]] = None
+    base_plugins: dict[str, Any] = {}
+    base_refs: dict[str, str] = {}
+    if args.base_sums is not None and args.base_index is None:
+        usage_error("--base-sums requires --base-index")
+    if args.base_index is not None:
+        if args.base_sums is None:
+            usage_error("--base-index requires --base-sums with the verified published SHA256SUMS")
+        base_catalog, _base_raw = load_base_catalog(args.base_index)
+        base_plugins = base_catalog.get("plugins") or {}
+        base_refs = _base_asset_references(base_catalog)
+        try:
+            base_sums_text = read_regular(args.base_sums, "base SHA256SUMS").decode("ascii")
+        except UnicodeDecodeError as exc:
+            fail(f"base SHA256SUMS is not ASCII: {exc}")
+        base_sums = _parse_sha256sums(base_sums_text, context="base SHA256SUMS")
+        for name, digest in base_refs.items():
+            if base_sums.get(name) != digest:
+                fail(f"base SHA256SUMS is missing or mismatched for referenced asset {name!r}")
+            sidecar = name + ".sha256"
+            expected_sidecar = sha256_bytes(f"{digest}  {name}\n".encode("ascii"))
+            if base_sums.get(sidecar) != expected_sidecar:
+                fail(f"base SHA256SUMS sidecar mismatch for {name!r}")
+    for engine in data_only_engines:
+        if engine not in selected_engines:
+            usage_error(f"--data-only-engine {engine} must also be listed in --engines")
+        if base_catalog is None:
+            usage_error("--data-only-engine requires --base-index")
+        if not isinstance(base_plugins.get(engine), dict):
+            fail(f"data-only engine {engine} is not present in the base catalog")
     overrides = parse_bundle_overrides(args.bundle)
     for key in overrides:
         engine = _key_engine(key)
@@ -2583,6 +3124,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         arches = sorted(scoped_arches, key=lambda value: (_ARCH_ORDER.index(value), value))
         for engine in selected_engines:
+            if engine in data_only_engines:
+                continue
             for arch in arches:
                 if engine == "espeak":
                     if f"espeak:{arch}" not in espeak_bundles:
@@ -2609,6 +3152,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             usage_error(f"--data-manifest {engine}= given but engine {engine} is not selected")
     for engine in selected_engines:
         if engine in DATA_MANIFEST_RECIPES and engine not in data_manifests:
+            if base_catalog is not None and isinstance(base_plugins.get(engine), dict):
+                # Merge mode can keep verified base data descriptors for a
+                # native-only rebuild or metadata refresh.
+                continue
             usage_error(
                 f"engine {engine} requires --data-manifest {engine}=PATH pointing at "
                 "the pinned data build manifest (see script docstring)"
@@ -2638,11 +3185,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"(got {signer.public_key_b64})"
         )
 
+    data_only_specs: dict[str, Optional[dict[str, Any]]] = {}
+    extra_data_specs: list[dict[str, Any]] = []
+    for engine in data_only_engines:
+        specs = loaded_data.get(engine)
+        if engine == "piper":
+            specs = None
+        data_only_specs[engine] = specs
+        if specs:
+            for asset_id in sorted(specs):
+                extra_data_specs.append(specs[asset_id])
+
     with tempfile.TemporaryDirectory(prefix=".catalog-stage-", dir=str(work_dir)) as scratch_raw:
         scratch = Path(scratch_raw)
         data_attached: set[str] = set()
         for arch in arches:
             for engine in selected_engines:
+                if engine in data_only_engines:
+                    continue
                 if engine == "espeak":
                     espeak_key = f"espeak:{arch}" if scoped_input else "espeak"
                     host_key = f"espeak:{arch}" if scoped_input else "espeak"
@@ -2698,8 +3258,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             url_base=args.url_base,
             signer=signer,
             generated_at=args.generated_at,
+            base_plugins=base_plugins if base_catalog is not None else None,
+            data_only_engines=data_only_specs if base_catalog is not None else None,
         )
         validate_catalog(catalog)
+        if base_catalog is not None:
+            merged_refs = _base_asset_references(catalog)
+            for name, digest in base_refs.items():
+                if name in merged_refs and merged_refs[name] != digest:
+                    fail(
+                        f"merged catalog changes digest of published immutable asset "
+                        f"{name!r}: {merged_refs[name]} != {digest}"
+                    )
+            merged_checksums = _checksums_with_sidecars(merged_refs)
+            required_checksum_names = set(merged_checksums) | {
+                INDEX_FILENAME,
+                INDEX_SIG_FILENAME,
+            }
+            reused_checksums: Optional[dict[str, str]] = merged_checksums
+        else:
+            reused_checksums = None
+            required_checksum_names = None
         index_bytes = canonical_json(catalog)
         index_sig = signer.sign(INDEX_SIG_DOMAIN, index_bytes) if signer is not None else None
         if index_sig is not None:
@@ -2715,7 +3294,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             index_bytes=index_bytes,
             index_sig=index_sig,
             force=args.force,
-            generate_checksums=args.publish,
+            generate_checksums=args.publish or args.write_checksums,
+            extra_data_specs=extra_data_specs,
+            reused_checksums=reused_checksums,
+            required_checksum_names=required_checksum_names,
         )
         for result in results:
             print(
@@ -2740,6 +3322,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 tag=CATALOG_TAG,
                 assets=produced_assets + index_paths,
                 public_key_b64=signer.public_key_b64 if signer is not None else None,
+                reused_checksums=reused_checksums,
+                expected_base_index_sha256=args.expected_base_index_sha256,
+                expected_base_trio_sha256=args.expected_base_trio_sha256,
             )
     return 0
 

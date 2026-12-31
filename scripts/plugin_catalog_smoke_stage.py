@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Prepare the slim, targeted smoke staging tree from a merged smoke catalog.
+
+The tree contains only the ephemeral signed smoke catalog, the data archives
+referenced by that catalog (and their sidecars), and the one piper model when
+the classic piper flow is selected.  CLI binaries and smoke tools are shipped
+in a separate catalog-tools artifact.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import plugin_catalog_common as common  # noqa: E402
+
+ENGINE_ASSET_RE = re.compile(
+    r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo|tremola)"
+    r"-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+)
+
+
+class StageError(Exception):
+    pass
+
+
+def _check_regular(path: Path, what: str) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except OSError as exc:
+        raise StageError(f"cannot stat {what} {path}: {exc}") from exc
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        raise StageError(f"{what} must be a regular non-symlink file: {path}")
+
+
+def _link_or_copy(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() or dest.is_symlink():
+        if dest.is_symlink() or not dest.is_file():
+            raise StageError(f"refusing non-regular staging target: {dest}")
+        dest.unlink()
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+    os.chmod(dest, 0o644)
+
+
+def _catalog_urls(index: dict) -> list[str]:
+    urls: set[str] = set()
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        raise StageError("smoke catalog has no plugins mapping")
+    for plugin in plugins.values():
+        if not isinstance(plugin, dict):
+            continue
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
+                continue
+            for art in desc.get("artifacts") or []:
+                if isinstance(art, dict) and isinstance(art.get("url"), str):
+                    urls.add(art["url"])
+        for vdoc in (plugin.get("versions") or {}).values():
+            if not isinstance(vdoc, dict):
+                continue
+            for art in vdoc.get("assets") or []:
+                if isinstance(art, dict) and isinstance(art.get("url"), str):
+                    urls.add(art["url"])
+    return sorted(urls)
+
+
+def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, int]:
+    if not smoke_catalog.is_dir() or smoke_catalog.is_symlink():
+        raise StageError(f"missing smoke catalog directory: {smoke_catalog}")
+    out_index = smoke_catalog / "plugin-index-v2.json"
+    out_sig = smoke_catalog / "plugin-index-v2.json.sig"
+    trust = smoke_catalog / "trust-key.json"
+    for path, what in (
+        (out_index, "smoke index"),
+        (out_sig, "smoke index signature"),
+        (trust, "smoke trust key"),
+    ):
+        _check_regular(path, what)
+    try:
+        index = json.loads(out_index.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise StageError(f"invalid smoke catalog index: {exc}") from exc
+    if not isinstance(index, dict):
+        raise StageError("smoke catalog index is not an object")
+    try:
+        common.validate_catalog(index)
+    except common.CatalogError as exc:
+        raise StageError(f"smoke catalog index invalid: {exc}") from exc
+
+    if out.exists() or out.is_symlink():
+        if out.is_symlink() or not out.is_dir():
+            raise StageError(f"stale non-directory staging output: {out}")
+        shutil.rmtree(out)
+    (out / "catalog").mkdir(parents=True, exist_ok=True)
+    (out / "smoke-assets" / "piper").mkdir(parents=True, exist_ok=True)
+
+    # Copy the signed smoke catalog (small index + selected engine archives).
+    dest_catalog = out / "smoke-catalog"
+    shutil.copytree(smoke_catalog, dest_catalog)
+    for child in sorted(dest_catalog.iterdir()):
+        _check_regular(child, "smoke catalog entry")
+        child.chmod(0o644)
+
+    copied_data = 0
+    copied_models = 0
+    for url in _catalog_urls(index):
+        name = url.rsplit("/", 1)[-1]
+        if not name or "/" in name:
+            raise StageError(f"invalid smoke catalog URL: {url}")
+        if name.startswith("vits-piper-"):
+            source = None
+            for candidate in (
+                stage / "smoke-assets" / "piper" / name,
+                stage / "catalog" / name,
+                smoke_catalog / name,
+            ):
+                if candidate.is_file():
+                    source = candidate
+                    break
+            if source is None:
+                raise StageError(f"missing piper model archive for smoke: {name}")
+            _check_regular(source, f"piper model {name}")
+            _link_or_copy(source, out / "smoke-assets" / "piper" / name)
+            copied_models += 1
+            continue
+        if ENGINE_ASSET_RE.fullmatch(name):
+            # Engine archives are copied inside smoke-catalog by the rewriter.
+            if not (out / "smoke-catalog" / name).is_file():
+                raise StageError(f"engine archive missing from smoke catalog: {name}")
+            continue
+        source = None
+        for candidate in (
+            stage / "catalog" / name,
+            smoke_catalog / name,
+        ):
+            if candidate.is_file():
+                source = candidate
+                break
+        if source is None:
+            raise StageError(f"missing smoke data archive: {name}")
+        _check_regular(source, f"smoke data archive {name}")
+        _link_or_copy(source, out / "catalog" / name)
+        copied_data += 1
+        for sidecar_source in (
+            stage / "catalog" / (name + ".sha256"),
+            smoke_catalog / (name + ".sha256"),
+        ):
+            if sidecar_source.is_file():
+                _check_regular(sidecar_source, f"sidecar {name}.sha256")
+                _link_or_copy(sidecar_source, out / "catalog" / (name + ".sha256"))
+                break
+
+    return {
+        "data_archives": copied_data,
+        "piper_models": copied_models,
+        "catalog_entries": len(list(dest_catalog.iterdir())),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    prep = sub.add_parser("prepare", help="build the slim smoke stage directory")
+    prep.add_argument("--smoke-catalog", type=Path, required=True)
+    prep.add_argument("--stage", type=Path, required=True)
+    prep.add_argument("--out", type=Path, required=True)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        if args.command == "prepare":
+            info = prepare_stage(
+                smoke_catalog=args.smoke_catalog,
+                stage=args.stage,
+                out=args.out,
+            )
+            print(json.dumps(info, sort_keys=True))
+            return 0
+    except (OSError, StageError, common.CatalogError) as exc:
+        print(f"smoke stage error: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
