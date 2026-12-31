@@ -105,7 +105,7 @@ versions). Native engine bundles ship their private TTS libraries under
 | `zarya` | 1.0.0 | external `Ravino/voicego-engine-zarya` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`zarya-voice-sonya`, meta.tsv/unitdb.dat/samples.pcm, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/zarya/data` with a `data_path` seed |
 | `kadet` | 1.0.0 | external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`kadet-voice-egor`, meta.tsv/pack.json/units.pcm, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/kadet/data` with a `data_path` seed |
 | `largo` | 1.0.0 | external `Ravino/voicego-engine-largo` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`largo-voice-lina`, `largo-voice-dan`, LGP1 .lgp, 44000 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/largo/data` with a `data_path` seed |
-| `tremola` | 1.0.0 | external `Ravino/voicego-engine-tremola` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries/configs; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`tremola-voice-full`, 14-file full ten-voice pack, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/tremola/data/full` with a `data_path` seed |
+| `tremola` | 1.0.1 | external `Ravino/voicego-engine-tremola` v0.1.1 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries/configs; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`tremola-voice-full`, 14-file full ten-voice pack, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/tremola/data/full` with a `data_path` seed |
 
 The table lists the 2.8 catalog including the external engine entries
 (`granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo` and `tremola`, plus the
@@ -386,7 +386,7 @@ manages the pack.
 
 ### Tremola (external engine release, catalog full voice-pack asset)
 
-`tremola` 1.0.0 (`Ravino/voicego-engine-tremola` v0.1.0, `libtremola_tts.a`, C
+`tremola` 1.0.1 (`Ravino/voicego-engine-tremola` v0.1.1, `libtremola_tts.a`, C
 ABI major 1) is a clean-room Russian character-voice engine with ten voices
 (`diktor` default, `petrovich`, `faraon`, `gremlin`, `kingkong`, `mysh`,
 `elfy`, `titan`, `pyero`, `kapitan`) and early streaming enabled by default
@@ -396,7 +396,7 @@ linked statically; configs and docs from the release are staged in the bundle.
 The full 14-file pack (`meta.tsv`, `pack.json`, `manifest.json`, `engine.json`,
 `frontend_tables.json`, `voice.pcm`, `builtin_banks.bin`, seven
 `dicts/*.tsv`) is delivered only as the recommended catalog **data asset**
-`tremola-voice-full` (asset version 1.0.0, kind `voice`) pinned in the
+`tremola-voice-full` (asset version 1.0.1, kind `voice`) pinned in the
 `tremola-voice-packs` lock entry from the public `voicepacks-v1` release
 (recipe `tremola-voice-pack-release-v1`) and installed under
 `$XDG_DATA_HOME/voicego/engines/tremola/data/full/`, seeding `data_path`.

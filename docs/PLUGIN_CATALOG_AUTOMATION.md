@@ -207,7 +207,7 @@ checkout in the main repository:
   (`Ravino/voicego-engine-zarya` `v0.2.0`), `largo-engine`
   (`Ravino/voicego-engine-largo` `v0.2.0`), `kadet-engine`
   (`Ravino/voicego-engine-kadet` `v0.1.0`), `tremola-engine`
-  (`Ravino/voicego-engine-tremola` `v0.1.0`) and `newfon-engine`
+  (`Ravino/voicego-engine-tremola` `v0.1.1`) and `newfon-engine`
   (`Ravino/voicego-engine-newfon` `v0.1.0`) use the same contract. Their data
   lock entries `lumen-voice-packs`, `vesper-voice-packs`,
   `zarya-voice-packs`, `largo-voice-packs`, `kadet-voice-packs` and
@@ -256,7 +256,12 @@ checkout in the main repository:
   `asset_watch: "pinned-only"`) pins each archive URL, SHA-256 and size;
   recipe `granit-voice-pack-release-v1`. `granit-engine` uses
   `release_tag_pattern: "^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$"`
-  so voice-pack releases never register as a new engine version.
+  so voice-pack releases never register as a new engine version. Shared
+  release index assets (`voicepacks-manifest.json`, `SHA256SUMS`) are
+  immutable; when a new asset version is added alongside older archives,
+  `pin_voicepack_release.py` reads a versioned
+  `voicepacks-manifest-<version>.json` or the per-asset
+  `<asset_id>-<version>.manifest.json` sidecars instead of rewriting them.
 - **Metadata.** `plugin_catalog_metadata.py` registers `granit` as schema-2
   with `min_voicego: 2.8.1`, protocol minor 0, clean-room provenance
   (`AGPL-3.0-or-later AND (MIT OR Apache-2.0)`, engine release tag/commit,
@@ -508,7 +513,7 @@ The legacy full-run description below remains the reference checklist for
    workdir mount). It builds the native libraries and cgo engine plugins,
    emits schema-2 bundles (classic espeak 1.0.2, RHVoice 1.0.2, piper 1.1.0,
    espeak-ng 1.0.0, newfon 0.6.0 external staticlib, kadet 1.0.0 external
-   staticlib, tremola 1.0.0 external staticlib) and the schema-2 `granit`
+   staticlib, tremola 1.0.1 external staticlib) and the schema-2 `granit`
    1.0.0 pilot bundle (pinned
    `libgranit_tts.a`, static `-static-libgcc`),
    runs `scripts/elf_audit.py` to produce

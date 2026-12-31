@@ -712,7 +712,7 @@ for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv;
   [ -f "$tremola_data/full/$file" ] || fail "tremola asset full $file missing at $tremola_data/full"
 done
 [ -f "$e/config/voicego/engines.d/tremola.toml" ] || fail "tremola drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/tremola/1.0.0" --engine tremola --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/tremola/1.0.1" --engine tremola --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 start_daemon "$e"
 wait_runtime "$e" tremola 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine tremola -language ru \

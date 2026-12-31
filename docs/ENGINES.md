@@ -670,8 +670,8 @@ without it.
 
 - **Binary:** installed per user from the signed plugin catalog
   (`voicego plugin install tremola`; Linux `amd64` and `arm64` artifacts)
-  under `$XDG_DATA_HOME/voicego/plugins/tremola/<version>/`. The 1.0.0
-  bundle links the pinned external `Ravino/voicego-engine-tremola` v0.1.0
+  under `$XDG_DATA_HOME/voicego/plugins/tremola/<version>/`. The 1.0.1
+  bundle links the pinned external `Ravino/voicego-engine-tremola` v0.1.1
   staticlib `libtremola_tts.a` (C ABI v1) and no host TTS library; early
   streaming is enabled by default (`early_stream = true`, `chunk_samples =
   1024`, 22050 Hz mono S16LE).

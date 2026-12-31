@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Tremola engine v0.1.1 and voice pack 1.0.1.** Bumped the `tremola`
+  engine plugin to 1.0.1 linking `Ravino/voicego-engine-tremola` v0.1.1
+  (commit `614dc8c`, C ABI v1 unchanged), refreshed the pinned engine lock
+  and build revision, and updated the recommended `tremola-voice-full`
+  catalog data asset to 1.0.1 (same 14-file layout, 22050 Hz PCM; updated
+  dictionaries and `frontend_tables.upper_alphabet`). `voicegod` still
+  links no TTS library.
 - **Tremola external engine plugin.** Added the `tremola` 1.0.0 engine plugin
   (`Ravino/voicego-engine-tremola` v0.1.0 staticlib, C ABI v1, ten Russian
   character voices with default `diktor`, early streaming defaults, full
