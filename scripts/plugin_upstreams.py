@@ -42,6 +42,11 @@ Lock semantics:
   large shared release used as a superset).  When the entry has ``commit``,
   the locked release tag ref is also resolved and compared with the pinned
   commit.
+* Source watchers pinned directly to a commit (``kind: "source"`` with a
+  40-hex ``ref`` for a repository without a release tag, such as the main-repo
+  ``piper-streaming-source`` entry) resolve ``ref`` through the GitHub commits
+  API and compare the observed commit with the locked ``commit`` instead of
+  requesting a release/tag endpoint.
 * Entries with ``watched: "debian"`` use ``repo: "debian/<source-package>"``
   and watch the Debian Sources API for the newest upstream release prefix
   (for example ``1.48.15+dfsg-4`` -> ``1.48.15``).
@@ -1048,6 +1053,43 @@ def _get_tag_commit(
     )
 
 
+def _is_commit_pinned_source(entry: dict[str, Any]) -> bool:
+    """Return true for source entries pinned directly to a commit SHA."""
+    if entry.get("kind") != "source":
+        return False
+    ref = entry.get("ref")
+    return isinstance(ref, str) and COMMIT_RE.fullmatch(ref) is not None
+
+
+def _get_commit(
+    fetcher: FetchFn,
+    base: str,
+    headers: dict[str, str],
+    repo: str,
+    ref: str,
+) -> str:
+    """Resolve a commit-pinned source ref and return its commit SHA."""
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    encoded_ref = urllib.parse.quote(ref, safe="")
+    url = f"{base}/repos/{encoded_repo}/commits/{encoded_ref}"
+    try:
+        payload = _request_json(fetcher, url, headers)
+    except UpstreamNotFoundError:
+        raise UpstreamNotFoundError(
+            f"commit {ref!r} not found in {repo}"
+        ) from None
+    if not isinstance(payload, dict):
+        raise UpstreamError(f"GitHub API response for {url}: expected an object")
+    sha = payload.get("sha")
+    if not isinstance(sha, str) or not COMMIT_RE.match(sha):
+        raise UpstreamError(f"GitHub API response for {url}: sha is missing")
+    if sha != ref:
+        raise UpstreamError(
+            f"GitHub API response for {url}: sha {sha!r} does not match requested commit"
+        )
+    return sha
+
+
 def _expected_name(artifact: dict[str, Any]) -> str:
     name = _artifact_name(artifact)
     if not name:
@@ -1253,6 +1295,13 @@ def _watch_entry(
             # The tag list and the tag ref disagree; fail closed.
             commit_changed = True
         changed = ref_changed or commit_changed
+    elif _is_commit_pinned_source(entry):
+        observed_ref = locked_ref
+        observed_commit = _get_commit(
+            fetcher, base, headers, entry["repo"], str(locked_ref)
+        )
+        expected_commit = str(locked_commit) if locked_commit else str(locked_ref)
+        changed = observed_commit != expected_commit
     else:
         track_latest = entry.get("track_latest", True)
         release_ref = None if track_latest else str(locked_ref)

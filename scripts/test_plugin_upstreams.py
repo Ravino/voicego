@@ -1774,6 +1774,155 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(report["changed"])
         self.assertTrue(result["locked_tag_missing"])
 
+    def test_commit_pinned_source_watch_uses_commit_api(self) -> None:
+        commit = COMMIT_A
+        entry = make_entry(
+            id="piper-streaming-source",
+            kind="source",
+            repo="Ravino/voicego",
+            ref=commit,
+            commit=commit,
+            source_url=f"https://github.com/Ravino/voicego/commit/{commit}",
+            watched="releases",
+            track_latest=False,
+            expected_artifacts=[],
+        )
+        url = f"https://api.github.com/repos/Ravino/voicego/commits/{commit}"
+        fetcher = FakeFetcher({url: {"sha": commit, "commit": {"message": "source"}}})
+        report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+        self.assertEqual(report["errors"], 0)
+        self.assertFalse(report["changed"])
+        result = report["entries"][0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["locked_ref"], commit)
+        self.assertEqual(result["observed_ref"], commit)
+        self.assertEqual(result["observed_commit"], commit)
+        self.assertEqual([call[0] for call in fetcher.calls], [url])
+
+        # A lock commit that no longer matches the pinned ref is reported.
+        mismatch_entry = dict(entry, commit=COMMIT_B)
+        report = pu.watch_lock(
+            make_lock(mismatch_entry),
+            fetcher=FakeFetcher({url: {"sha": commit}}),
+        )
+        self.assertEqual(report["errors"], 0)
+        self.assertTrue(report["changed"])
+        self.assertEqual(report["entries"][0]["observed_commit"], commit)
+
+        # Missing or malformed commit responses fail closed as per-entry errors.
+        for payload in (
+            pu.UpstreamNotFoundError("commit not found"),
+            {"commit": {}},
+            {"sha": COMMIT_B},
+        ):
+            with self.subTest(payload=payload):
+                report = pu.watch_lock(
+                    make_lock(entry), fetcher=FakeFetcher({url: payload})
+                )
+                self.assertEqual(report["errors"], 1)
+                self.assertEqual(report["error_entries"], ["piper-streaming-source"])
+                self.assertEqual(report["entries"][0]["status"], "error")
+
+    def test_repo_lock_watch_is_clean_with_mocked_upstreams(self) -> None:
+        lock = pu.load_lock(REPO_ROOT / "plugins" / "upstreams.lock.json")
+        routes: dict[str, object] = {}
+        api = "https://api.github.com"
+        for entry in lock["entries"]:
+            repo = entry["repo"]
+            watched = entry["watched"]
+            ref = str(entry["ref"])
+            if watched == "debian":
+                package = repo.split("/", 1)[1]
+                routes[f"https://sources.debian.org/api/src/{package}/"] = {
+                    "package": package,
+                    "versions": [{"version": f"{ref}+dfsg-4"}],
+                }
+                continue
+            if watched == "tags":
+                commit = entry.get("commit") or COMMIT_A
+                pattern = pu._compile_tag_pattern(entry)
+                self.assertIsNotNone(pattern.fullmatch(ref))
+                routes[f"{api}/repos/{repo}/tags?per_page=100&page=1"] = [
+                    {"name": ref, "commit": {"sha": commit}}
+                ]
+                if entry.get("commit"):
+                    routes[f"{api}/repos/{repo}/git/ref/tags/{ref}"] = (
+                        tag_ref_payload(commit)
+                    )
+                continue
+            if pu._is_commit_pinned_source(entry):
+                routes[f"{api}/repos/{repo}/commits/{ref}"] = {"sha": ref}
+                continue
+            assets: list[dict] = []
+            if entry.get("artifact_source", "upstream") == "upstream":
+                for art in entry.get("expected_artifacts", []):
+                    url = art.get("url", "")
+                    name = art.get("archive") or url.rsplit("/", 1)[-1]
+                    assets.append(
+                        {
+                            "name": name,
+                            "browser_download_url": url,
+                            "size": art.get("size"),
+                            "digest": (
+                                f"sha256:{art['sha256']}"
+                                if art.get("sha256")
+                                else None
+                            ),
+                        }
+                    )
+            payload = {
+                "tag_name": ref,
+                "assets": assets,
+                "draft": False,
+                "prerelease": False,
+            }
+            track_latest = entry.get("track_latest", True)
+            if track_latest and entry.get("release_tag_pattern") is not None:
+                url = f"{api}/repos/{repo}/releases?per_page=100&page=1"
+                existing = routes.get(url)
+                if not isinstance(existing, list):
+                    existing = []
+                    routes[url] = existing
+                existing[:] = [
+                    item for item in existing if item.get("tag_name") != ref
+                ]
+                existing.append(payload)
+            else:
+                if track_latest:
+                    url = f"{api}/repos/{repo}/releases/latest"
+                else:
+                    url = f"{api}/repos/{repo}/releases/tags/{ref}"
+                existing = routes.get(url)
+                if isinstance(existing, dict):
+                    merged = {
+                        asset["name"]: asset
+                        for asset in existing.get("assets", [])
+                    }
+                    for asset in assets:
+                        merged.setdefault(asset["name"], asset)
+                    payload = dict(payload, assets=list(merged.values()))
+                routes[url] = payload
+            if entry.get("commit"):
+                routes[f"{api}/repos/{repo}/git/ref/tags/{ref}"] = (
+                    tag_ref_payload(entry["commit"])
+                )
+        report = pu.watch_lock(lock, fetcher=FakeFetcher(routes))
+        self.assertEqual(
+            report["errors"],
+            0,
+            {
+                entry["id"]: entry.get("error")
+                for entry in report["entries"]
+                if entry.get("status") == "error"
+            },
+        )
+        self.assertEqual(
+            [entry["id"] for entry in report["entries"] if entry.get("changed")],
+            [],
+        )
+        self.assertFalse(report["changed"])
+        self.assertEqual(report["pending_pin"]["total"], 0)
+
     def test_tags_watch_and_commit_comparison(self) -> None:
         entry = make_entry(
             id="espeak-ng-data",

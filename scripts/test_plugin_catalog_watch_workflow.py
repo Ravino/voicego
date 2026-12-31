@@ -990,6 +990,32 @@ def test_clean_run_skips_report_and_closes_stale_issue(tmp_root: Path) -> None:
     print("clean: unchanged run skips create/update, closes stale issue once, and stays idempotent")
 
 
+def test_current_lock_source_commit_entry_is_clean() -> None:
+    lock = json.loads(
+        (REPO_ROOT / "plugins" / "upstreams.lock.json").read_text(encoding="utf-8")
+    )
+    entry = next(
+        item for item in lock["entries"] if item["id"] == "piper-streaming-source"
+    )
+    if entry.get("kind") != "source" or entry.get("repo") != "Ravino/voicego":
+        raise AssertionError(f"unexpected source lock entry: {entry!r}")
+    commit = entry["commit"]
+    url = f"https://api.github.com/repos/{entry['repo']}/commits/{entry['ref']}"
+    fetcher = FakeFetcher({url: {"sha": commit}})
+    report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
+    if report["changed"] or report["errors"] or report["pending_pin"]["total"]:
+        raise AssertionError(f"source commit watch not clean: {report!r}")
+    result = report["entries"][0]
+    if (
+        result["status"] != "ok"
+        or result["observed_ref"] != entry["ref"]
+        or result["observed_commit"] != commit
+        or fetcher.calls != [url]
+    ):
+        raise AssertionError(f"unexpected source commit result: {result!r}")
+    print("source commit entry: current lock resolves by commit without release tag")
+
+
 def test_pending_pin_fails_closed(tmp_root: Path) -> None:
     fixture = make_fixture(tmp_root, "pending-pin")
     workflow = load_workflow()
@@ -1115,6 +1141,7 @@ def main() -> int:
         test_partial_report_other_entries_and_error_issue(tmp_root)
         test_engine_watch_issue_checklist(tmp_root)
         test_clean_run_skips_report_and_closes_stale_issue(tmp_root)
+        test_current_lock_source_commit_entry_is_clean()
         test_pending_pin_fails_closed(tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

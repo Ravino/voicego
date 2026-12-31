@@ -431,6 +431,10 @@ commits, builds, signs or publishes catalog assets.
   unrelated extra assets. `piper-models` uses `pinned-only` because its
   `tts-models` release is a large superset used by several products. When the
   entry has `commit`, the locked release tag ref commit is also verified.
+- Commit-pinned source entries (`kind: "source"` whose `ref` is a 40-hex
+  commit, such as main-repo `piper-streaming-source`) resolve `ref` through
+  the GitHub commits API and compare it with the locked `commit`; they do not
+  request a release/tag endpoint.
 
 ### Triage procedure
 
