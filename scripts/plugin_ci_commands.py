@@ -33,6 +33,7 @@ CACHE_DIR = "build/pins/cache"
 # are left untouched.
 CI_TEST_TMP_ROOT = "/tmp/vg-ci"
 MAX_TEST_TMP_ROOT_LEN = 28
+CI_SIGNING_KEY_ID = "voicego-local-2026"
 
 # engine -> {resolver, packages, commands, smoke}
 ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
@@ -251,12 +252,16 @@ def prepare_engine(engine: str, *, arch: str, repo: Path, cache_dir: Path) -> di
     return {"engine": engine, "resolver": resolver, "out": str(out)}
 
 
+def _is_ci(env: dict[str, str]) -> bool:
+    return (
+        env.get("GITHUB_ACTIONS", "").lower() == "true"
+        or env.get("CI", "").lower() == "true"
+    )
+
+
 def _apply_ci_test_tmp_root(env: dict[str, str]) -> None:
     """Ensure CI runs use a short ephemeral TEST_TMP_ROOT for make/test wrappers."""
-    if (
-        env.get("GITHUB_ACTIONS", "").lower() != "true"
-        and env.get("CI", "").lower() != "true"
-    ):
+    if not _is_ci(env):
         return
     root = ""
     for key in ("VOICEGO_TEST_TMP_ROOT", "TEST_TMP_ROOT"):
@@ -274,11 +279,63 @@ def _apply_ci_test_tmp_root(env: dict[str, str]) -> None:
     env["VOICEGO_TEST_TMP_ROOT"] = root
 
 
+def _prepare_ci_smoke_signing(
+    env: dict[str, str], repo: Path, engine: str
+) -> Path | None:
+    """Generate a throwaway signing key for CI smoke phases.
+
+    The native engine smoke scripts build local signed bundles via
+    build_native.sh, which otherwise looks for the developer key
+    ``~/.config/voicego/trust/local-signing.key``.  On ephemeral CI runners
+    create a fresh key under the CI scratch root and point both the generic and
+    per-engine signing env vars at it; never use a real local key.
+    """
+    if not _is_ci(env):
+        return None
+    root = Path(env.get("TEST_TMP_ROOT") or CI_TEST_TMP_ROOT)
+    trust_dir = root / "trust"
+    key_path = trust_dir / "local-signing.key"
+    pub_path = trust_dir / "local-trust.pub"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    trust_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    signer = repo / "scripts" / "plugin_bundle_sign.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(signer),
+            "keygen",
+            "--key",
+            str(key_path),
+            "--pub",
+            str(pub_path),
+            "--key-id",
+            CI_SIGNING_KEY_ID,
+            "--force",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise CommandError(f"ephemeral CI smoke signing keygen failed: {detail}")
+    prefix = engine.upper().replace("-", "_")
+    env["VOICEGO_PLUGIN_SIGNING_KEY"] = str(key_path)
+    env["VOICEGO_PLUGIN_SIGNING_KEY_ID"] = CI_SIGNING_KEY_ID
+    env[f"{prefix}_SIGNING_KEY"] = str(key_path)
+    env[f"{prefix}_SIGNING_KEY_ID"] = CI_SIGNING_KEY_ID
+    return trust_dir
+
+
 def run_phase(engine: str, phase: str, *, repo: Path) -> int:
     spec = engine_spec(engine)
     commands = list(spec["commands"] if phase == "test" else spec["smoke"])
     env = dict(os.environ)
     _apply_ci_test_tmp_root(env)
+    if phase == "smoke" and commands:
+        _prepare_ci_smoke_signing(env, repo, engine)
     if phase == "test":
         # Native Make targets expect the resolved input directory and build
         # output under build/, matching Makefile defaults.

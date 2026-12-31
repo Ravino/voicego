@@ -346,6 +346,38 @@ class CiWorkflowTest(unittest.TestCase):
             self.assertEqual(root, commands.CI_TEST_TMP_ROOT, cmd)
             self.assertEqual(env.get("VOICEGO_TEST_TMP_ROOT"), root, cmd)
             self.assertLessEqual(len(root) + 3, 31, cmd)
+        smoke_engines = [
+            engine for engine in planner.ENGINES
+            if commands.engine_spec(engine)["smoke"]
+        ]
+        self.assertIn("newfon", smoke_engines)
+        for engine in smoke_engines:
+            build_script = (
+                REPO_ROOT / "cmd" / f"voicego-engine-{engine}" / "build_native.sh"
+            )
+            self.assertTrue(build_script.is_file(), engine)
+            build_text = build_script.read_text(encoding="utf-8")
+            self.assertIn("VOICEGO_PLUGIN_SIGNING_KEY", build_text, engine)
+            prefix = engine.upper().replace("-", "_")
+            self.assertIn(f"{prefix}_SIGNING_KEY", build_text, engine)
+        keygen_calls = [
+            cmd for cmd, _ in captured
+            if any("plugin_bundle_sign.py" in part for part in cmd) and "keygen" in cmd
+        ]
+        self.assertEqual(len(keygen_calls), len(smoke_engines))
+        for engine in smoke_engines:
+            smoke_cmd = commands.engine_spec(engine)["smoke"][0]
+            matches = [env for cmd, env in captured if cmd == smoke_cmd]
+            self.assertEqual(len(matches), 1, engine)
+            env = matches[0]
+            key = env.get("VOICEGO_PLUGIN_SIGNING_KEY", "")
+            self.assertTrue(key.startswith("/tmp/vg-ci/trust/"), (engine, key))
+            self.assertEqual(env.get("VOICEGO_PLUGIN_SIGNING_KEY_ID"), "voicego-local-2026")
+            prefix = engine.upper().replace("-", "_")
+            self.assertEqual(env.get(f"{prefix}_SIGNING_KEY"), key, engine)
+            self.assertEqual(
+                env.get(f"{prefix}_SIGNING_KEY_ID"), "voicego-local-2026", engine
+            )
         # The long inherited root is replaced; a local invocation is untouched.
         with mock.patch.dict(
             os.environ,
@@ -356,10 +388,40 @@ class CiWorkflowTest(unittest.TestCase):
             with mock.patch.object(commands.subprocess, "run", side_effect=fake_run), \
                  contextlib.redirect_stdout(io.StringIO()):
                 commands.run_phase("espeak-ng", "test", repo=REPO_ROOT)
+                commands.run_phase("newfon", "smoke", repo=REPO_ROOT)
         self.assertTrue(captured)
-        for _, env in captured:
+        for cmd, env in captured:
             self.assertEqual(env.get("TEST_TMP_ROOT"), "/www/voicego/tmp/cg")
             self.assertNotIn("VOICEGO_TEST_TMP_ROOT", env)
+            self.assertNotIn("VOICEGO_PLUGIN_SIGNING_KEY", env, cmd)
+            self.assertNotIn("NEWFON_SIGNING_KEY", env, cmd)
+
+    def test_ci_smoke_generates_ephemeral_signing_key(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="voicego-ci-signing-", dir=str(vg_tmp.tmp_root())
+        ) as raw:
+            root = Path(raw)
+            env = {
+                "GITHUB_ACTIONS": "true",
+                "TEST_TMP_ROOT": str(root),
+                "HOME": str(root / "home"),
+            }
+            result = commands._prepare_ci_smoke_signing(env, REPO_ROOT, "newfon")
+            key = Path(env["VOICEGO_PLUGIN_SIGNING_KEY"])
+            self.assertTrue(key.is_file())
+            self.assertTrue(key.is_relative_to(root))
+            self.assertNotIn("home", key.relative_to(root).parts)
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertTrue((root / "trust" / "local-trust.pub").is_file())
+            self.assertEqual(result, root / "trust")
+            self.assertEqual(env["VOICEGO_PLUGIN_SIGNING_KEY_ID"], "voicego-local-2026")
+            self.assertEqual(env["NEWFON_SIGNING_KEY"], str(key))
+            local_env = {"TEST_TMP_ROOT": str(root), "HOME": str(root / "home")}
+            self.assertIsNone(
+                commands._prepare_ci_smoke_signing(local_env, REPO_ROOT, "newfon")
+            )
+            self.assertNotIn("VOICEGO_PLUGIN_SIGNING_KEY", local_env)
+            self.assertNotIn("NEWFON_SIGNING_KEY", local_env)
 
     def test_yaml_and_shell_syntax(self) -> None:
         import yaml
