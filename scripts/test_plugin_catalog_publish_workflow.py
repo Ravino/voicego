@@ -2186,6 +2186,63 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     )
 
 
+def test_fix_first_workflow_wiring(workflow: dict) -> None:
+    import plugin_catalog_base_release as base_release
+
+    outputs = workflow["jobs"]["plan"].get("outputs", {})
+    for key in ("base_index_sha256", "base_trio_sha256"):
+        if key not in outputs:
+            raise AssertionError(f"plan output {key} missing")
+    smoke_step = find_step(workflow, "smoke", "Run isolated smoke container")
+    smoke_run = smoke_step.get("run", "")
+    for needle in (
+        "smoke_select.sh:/smoke/scripts/smoke_select.sh:ro",
+        "smoke_install_2_8.sh",
+    ):
+        if needle not in smoke_run:
+            raise AssertionError(f"smoke container wiring missing {needle!r}")
+    piper_ids = base_release.SMOKE_DATA_ASSETS["piper"]
+    if piper_ids != ("ru_RU-irina-medium",):
+        raise AssertionError(f"unexpected piper smoke asset ids: {piper_ids!r}")
+    fetch_run = find_step(
+        workflow, "assemble-catalog", "Fetch selected piper model for smoke"
+    )["run"]
+    if "fetch_piper_models.py" not in fetch_run:
+        raise AssertionError("piper smoke fetch step missing fetch_piper_models.py")
+    for model_id in piper_ids:
+        needle = f"--only vits-piper-{model_id}.tar.bz2"
+        if needle not in fetch_run:
+            raise AssertionError(f"piper smoke fetch missing {needle!r}")
+    smoke_build_run = find_step(
+        workflow, "assemble-catalog", "Build ephemeral signed smoke catalog"
+    )["run"]
+    for needle in (
+        "plugin_catalog_base_release",
+        "SMOKE_DATA_ASSETS",
+        "--limit-assets",
+    ):
+        if needle not in smoke_build_run:
+            raise AssertionError(f"smoke catalog limit wiring missing {needle!r}")
+    publish_step = find_step(
+        workflow, "sign-publish", "Sign and publish verified catalog with builder --publish"
+    )
+    publish_run = publish_step["run"]
+    publish_env = publish_step.get("env", {})
+    for key in ("BASE_INDEX_SHA256", "BASE_TRIO_SHA256"):
+        if publish_env.get(key) != f"${{{{ needs.plan.outputs.{key.lower()} }}}}":
+            raise AssertionError(f"publish step missing {key} env wiring")
+    for needle in (
+        "--expected-base-index-sha256",
+        "--expected-base-trio-sha256",
+    ):
+        if needle not in publish_run:
+            raise AssertionError(f"publish step missing {needle!r}")
+    print(
+        "fix-first workflow wiring: smoke selector mounted, piper model limit/fetch "
+        "consistent, base digest expectation passed to builder publish"
+    )
+
+
 def main() -> int:
     tmp_root = Path(
         tempfile.mkdtemp(
@@ -2200,6 +2257,7 @@ def main() -> int:
         test_pinned_build_revisions(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
         test_smoke_arch_forwarding(workflow)
+        test_fix_first_workflow_wiring(workflow)
         test_piper_streaming_asset_build_steps(workflow)
         test_piper_streaming_ci_tests(workflow)
         test_slim_smoke_stage_real_assets(workflow, tmp_root)

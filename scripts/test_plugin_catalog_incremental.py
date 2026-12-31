@@ -31,6 +31,7 @@ import build_plugin_catalog as builder  # noqa: E402
 import plugin_catalog_assemble as assemble  # noqa: E402
 import plugin_catalog_base_release as base_release  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
+import plugin_catalog_metadata as metadata  # noqa: E402
 import plugin_catalog_smoke_stage as smoke_stage  # noqa: E402
 import plugin_catalog_verify as verify  # noqa: E402
 import rewrite_smoke_catalog as rewrite  # noqa: E402
@@ -440,6 +441,161 @@ class IncrementalHelpersTest(unittest.TestCase):
         self.assertTrue((staged / "catalog" / data_name).is_file())
         self.assertFalse((staged / "cli").exists())
 
+    def test_smoke_piper_limit_matches_stage(self) -> None:
+        ephemeral = make_key(self.root / "piper-smoke-key.pem", "piper-smoke-key")
+        base_signer = make_key(self.root / "piper-base-key.pem", "base-key")
+        catalog = json.loads(json.dumps(self.base["catalog"]))
+        piper_plugin = catalog["plugins"]["piper"]
+        self.assertGreater(len(piper_plugin["assets"]), 1)
+        piper_plugin["publisher_key"] = ephemeral.public_key_b64
+        index_bytes = common.canonical_json(catalog)
+        signed_dir = self.root / "piper-signed"
+        signed_dir.mkdir()
+        (signed_dir / rewrite.INDEX_FILENAME).write_bytes(index_bytes)
+        (signed_dir / rewrite.INDEX_SIG_FILENAME).write_bytes(
+            ephemeral.sign(common.INDEX_SIG_DOMAIN, index_bytes)
+        )
+        signed_engine_archive(
+            signed_dir / "piper-1.1.1-linux-amd64.tar.gz", "piper", ephemeral
+        )
+        base_dir = self.root / "piper-base"
+        base_dir.mkdir()
+        stage = self.root / "piper-stage"
+        (stage / "catalog").mkdir(parents=True)
+        model_dir = stage / "smoke-assets" / "piper"
+        model_dir.mkdir(parents=True)
+        model_name = "vits-piper-ru_RU-irina-medium.tar.bz2"
+        model_dir.joinpath(model_name).write_bytes(b"piper-model-bytes\n")
+        out = self.root / "piper-smoke-catalog"
+        proc = subprocess.run(
+            [
+                sys.executable, "-B",
+                str(SMOKE_DIR / "rewrite_smoke_catalog.py"),
+                "--signed-dir", str(signed_dir),
+                "--stage", str(stage),
+                "--out", str(out),
+                "--key", str(self.root / "piper-smoke-key.pem"),
+                "--key-id", "piper-smoke-key",
+                "--url-base", "http://127.0.0.1:8765",
+                "--arches", "amd64",
+                "--engines", "piper",
+                "--base-dir", str(base_dir),
+                "--base-key-id", "base-key",
+                "--base-public-key", base_signer.public_key_b64,
+                "--catalog-url-base", common.DEFAULT_URL_BASE,
+                "--limit-assets", "piper=ru_RU-irina-medium",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        smoke_index = json.loads((out / rewrite.INDEX_FILENAME).read_text(encoding="utf-8"))
+        piper_assets = smoke_index["plugins"]["piper"]["assets"]
+        self.assertEqual([asset["id"] for asset in piper_assets], ["ru_RU-irina-medium"])
+        for artifact in piper_assets[0]["artifacts"]:
+            self.assertEqual(artifact["url"], f"http://127.0.0.1:8765/{model_name}")
+        staged = self.root / "piper-smoke-stage"
+        info = smoke_stage.prepare_stage(
+            smoke_catalog=out, stage=stage, out=staged
+        )
+        self.assertEqual(info["piper_models"], 1)
+        self.assertEqual(info["data_archives"], 0)
+        self.assertTrue((staged / "smoke-assets" / "piper" / model_name).is_file())
+
+    def test_base_release_changed_engines_include_all_data_archives(self) -> None:
+        base_index = self.base["catalog"]
+        base_plan = {
+            "smoke_catalog_engines": "rhvoice,lumen",
+            "smoke_engines": "",
+            "native_engines": [],
+            "data_manifest_engines": [],
+            "build_matrix": [],
+            "arches": ["amd64"],
+        }
+        static_names = base_release.smoke_download_names(base_index, base_plan)
+        self.assertIn("rhvoice-voice-irina-1.0.0.tar.gz", static_names)
+        self.assertIn("lumen-voice-yar-1.0.0.tar.gz", static_names)
+        self.assertNotIn("rhvoice-voice-anna-1.0.0.tar.gz", static_names)
+        self.assertNotIn("lumen-voice-kira-1.0.0.tar.gz", static_names)
+        changed_plan = dict(base_plan, smoke_engines="rhvoice,lumen")
+        changed_names = base_release.smoke_download_names(base_index, changed_plan)
+        for engine in ("rhvoice", "lumen"):
+            for archive in base_release._all_data_archive_names(base_index, engine):
+                self.assertIn(archive, changed_names, archive)
+                self.assertIn(archive + ".sha256", changed_names, archive)
+        self.assertIn("rhvoice-voice-anna-1.0.0.tar.gz", changed_names)
+        self.assertIn("lumen-voice-kira-1.0.0.tar.gz", changed_names)
+
+    def test_piper_native_rebuild_preserves_model_descriptors(self) -> None:
+        versions = dict(plan_test.VERSIONS)
+        versions["piper"] = "1.1.2"
+        name = "piper-native-rebuild"
+        repo2, _ = plan_test.make_temp_repo(self.root / name, versions)
+        bundle, _ = write_bundle(self.root / name / "bundles", "piper", "1.1.2")
+        host_amd = write_host(self.root / name / "hosts" / "amd", "piper", "amd64")
+        out = self.root / name / "out"
+        proc = run_builder(
+            [
+                "--repo", str(repo2),
+                "--engines", "piper",
+                "--arch", "amd64",
+                "--bundle", f"piper:amd64={bundle}",
+                "--host-requirements", f"piper:amd64={host_amd}",
+                "--base-index", str(self.base["dir"] / builder.INDEX_FILENAME),
+                "--base-sums", str(self.base["dir"] / builder.SHA256SUMS_FILENAME),
+                "--out-dir", str(out),
+                "--work-dir", str(self.root / name / "work"),
+                "--force",
+                "--allow-unsigned",
+            ],
+            self.root / name,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        merged = json.loads((out / builder.INDEX_FILENAME).read_text(encoding="utf-8"))
+        plugin = merged["plugins"]["piper"]
+        self.assertIn("1.1.2", plugin["versions"])
+        self.assertEqual(
+            plugin["assets"], self.base["catalog"]["plugins"]["piper"]["assets"]
+        )
+
+    def test_piper_native_rebuild_applies_metadata_refresh(self) -> None:
+        template = metadata.PLUGIN_ASSETS["piper"][0]
+        old_display = template["display_name"]
+        host = plan_test.host_requirements("amd64")
+        manifest = metadata.manifest_metadata(
+            "piper",
+            "1.1.2",
+            "a" * 40,
+            plan_test.manifest_files("piper"),
+            host_requirements=host,
+        )
+        payload = b"piper-refresh-bytes\n"
+        result = {
+            "engine": "piper",
+            "version": "1.1.2",
+            "arch": "amd64",
+            "manifest": manifest,
+            "archive_name": "piper-1.1.2-linux-amd64.tar.gz",
+            "sha256": common.sha256_bytes(payload),
+            "size": len(payload),
+            "host_requirements": host,
+        }
+        try:
+            template["display_name"] = "Refreshed piper model"
+            merged = builder.build_catalog_doc(
+                [result],
+                arch=None,
+                url_base=common.DEFAULT_URL_BASE,
+                signer=None,
+                generated_at=None,
+                base_plugins=json.loads(json.dumps(self.base["catalog"]["plugins"])),
+            )
+        finally:
+            template["display_name"] = old_display
+        assets = merged["plugins"]["piper"]["assets"]
+        self.assertEqual(assets[0]["id"], "ru_RU-irina-medium")
+        self.assertEqual(assets[0]["display_name"], "Refreshed piper model")
+
     def test_catalog_arguments_modes_and_dry_run(self) -> None:
         repo = self.root / "assemble-repo"
         native = repo / "release"
@@ -530,6 +686,8 @@ class IncrementalHelpersTest(unittest.TestCase):
             write_checksums=True,
             publish=True,
             release_repo="Ravino/voicego",
+            expected_base_index_sha256="a" * 64,
+            expected_base_trio_sha256="b" * 64,
             repo_root=REPO_ROOT,
         )
         joined = " ".join(signed_argv)
@@ -537,11 +695,14 @@ class IncrementalHelpersTest(unittest.TestCase):
         self.assertIn("--write-checksums", joined)
         self.assertIn("--publish", joined)
         self.assertIn("--release-repo Ravino/voicego", joined)
+        self.assertIn(f"--expected-base-index-sha256 {'a' * 64}", joined)
+        self.assertIn(f"--expected-base-trio-sha256 {'b' * 64}", joined)
         self.assertNotIn("--allow-unsigned", joined)
-        # Full all-target mode omits base merge flags.
+        # Full all-target mode omits base merge flags and requires both arches.
         full_plan = dict(plan)
         full_plan["targets_requested"] = "all"
         full_plan["assemble_data_only_engines"] = []
+        full_plan["arches"] = ["amd64", "arm64"]
         full_argv, _ = assemble.catalog_arguments(
             plan=full_plan,
             stage=stage,
@@ -557,6 +718,22 @@ class IncrementalHelpersTest(unittest.TestCase):
         joined_full = " ".join(full_argv)
         self.assertNotIn("--base-index", joined_full)
         self.assertNotIn("--data-only-engine", joined_full)
+        # Full mode with a partial arch request must fail closed instead of
+        # silently dropping the unselected architecture.
+        partial_full = dict(full_plan, arches=["amd64"])
+        with self.assertRaises(assemble.AssembleError):
+            assemble.catalog_arguments(
+                plan=partial_full,
+                stage=stage,
+                native_root=native,
+                base_index=base_index,
+                base_sums=base_sums,
+                out_dir=repo / "out",
+                work_dir=repo / "work",
+                url_base="https://example.invalid/plugin-catalog",
+                mode="assemble",
+                repo_root=REPO_ROOT,
+            )
         # Missing data manifest fails closed.
         manifest_path.unlink()
         with self.assertRaises(assemble.AssembleError):

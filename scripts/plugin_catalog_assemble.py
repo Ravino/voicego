@@ -82,12 +82,23 @@ def catalog_arguments(
     write_checksums: bool = False,
     publish: bool = False,
     release_repo: str = "",
+    expected_base_index_sha256: str = "",
+    expected_base_trio_sha256: str = "",
     repo_root: Path = REPO_ROOT,
 ) -> tuple[list[str], list[Path]]:
     """Return builder argv and staged input paths (does not run the builder)."""
     if mode not in {"assemble", "smoke", "signed"}:
         raise AssembleError(f"unsupported mode {mode!r}")
     full_mode = plan.get("targets_requested") == "all"
+    if full_mode:
+        plan_arches = [
+            str(item) for item in (plan.get("arches") or []) if isinstance(item, str)
+        ]
+        if set(plan_arches) != {"amd64", "arm64"}:
+            raise AssembleError(
+                "targets=all requires both amd64 and arm64 so no published "
+                f"architecture is dropped (plan arches={plan_arches})"
+            )
     if mode == "assemble":
         selected = [str(e) for e in plan.get("assemble_engines") or []]
         data_only = set() if full_mode else {
@@ -158,6 +169,14 @@ def catalog_arguments(
             argv.append("--publish")
             if release_repo:
                 argv.extend(["--release-repo", release_repo])
+            if expected_base_index_sha256:
+                argv.extend(
+                    ["--expected-base-index-sha256", expected_base_index_sha256]
+                )
+            if expected_base_trio_sha256:
+                argv.extend(
+                    ["--expected-base-trio-sha256", expected_base_trio_sha256]
+                )
 
     prepared: list[Path] = []
     for arch in sorted(native_by_arch):
@@ -261,6 +280,8 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--write-checksums", action="store_true")
     build.add_argument("--publish", action="store_true")
     build.add_argument("--release-repo", default="")
+    build.add_argument("--expected-base-index-sha256", default="")
+    build.add_argument("--expected-base-trio-sha256", default="")
     build.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     build.add_argument("--dry-run", action="store_true")
     return parser
@@ -292,6 +313,8 @@ def main() -> int:
             write_checksums=args.write_checksums,
             publish=args.publish,
             release_repo=args.release_repo,
+            expected_base_index_sha256=args.expected_base_index_sha256,
+            expected_base_trio_sha256=args.expected_base_trio_sha256,
             repo_root=args.repo_root,
         )
         if args.dry_run:

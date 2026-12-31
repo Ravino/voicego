@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,96 @@ def make_report(lock: dict) -> dict:
     }
 
 
+def report_for_lock(lock: dict, new_ref: str, commit: str) -> dict:
+    entry = zarya_entry(lock)
+    old_ref = entry["ref"]
+    old_version = old_ref.lstrip("v")
+    new_version = new_ref.lstrip("v")
+    old_names = [item["archive"] for item in entry["expected_artifacts"]]
+    added = [
+        name.replace(f"-{old_version}-", f"-{new_version}-")
+        for name in old_names
+    ]
+    return {
+        "schema_version": 1,
+        "changed": True,
+        "errors": 0,
+        "error_entries": [],
+        "pending_pin": {"total": 0, "entries": []},
+        "entries": [
+            {
+                "id": "zarya-engine",
+                "kind": "engine",
+                "status": "ok",
+                "locked_ref": old_ref,
+                "observed_ref": new_ref,
+                "observed_commit": commit,
+                "changed": True,
+                "assets_added": added,
+                "assets_removed": old_names,
+                "assets_changed": [],
+                "needs_pin_artifacts": [],
+                "needs_pin_inputs": [],
+            }
+        ],
+    }
+
+
+FAKE_PIN_SCRIPT = """#!/usr/bin/env python3
+import argparse
+import json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--ref", required=True)
+parser.add_argument("--lock", required=True)
+parser.add_argument("--revisions", required=True)
+parser.add_argument("--work-dir", required=True)
+parser.add_argument("--commit", default="")
+parser.add_argument("--write-lock", action="store_true")
+parser.add_argument("--write-revisions", action="store_true")
+args = parser.parse_args()
+path = Path(args.lock)
+lock = json.loads(path.read_text(encoding="utf-8"))
+entry_id = f"{args.engine}-engine"
+for entry in lock["entries"]:
+    if entry.get("id") != entry_id:
+        continue
+    old_ref = entry["ref"]
+    old_version = old_ref.lstrip("v")
+    new_version = args.ref.lstrip("v")
+    entry["ref"] = args.ref
+    entry["commit"] = args.commit
+    entry["engine"]["version"] = new_version
+    entry["source_url"] = (
+        f"https://github.com/{entry['repo']}/releases/tag/{args.ref}"
+    )
+    for artifact in entry["expected_artifacts"]:
+        name = artifact["archive"].replace(
+            f"-{old_version}-", f"-{new_version}-"
+        )
+        artifact["archive"] = name
+        artifact["url"] = (
+            f"https://github.com/{entry['repo']}/releases/download/"
+            f"{args.ref}/{name}"
+        )
+    if args.ref == "v0.4.0":
+        entry["engine"]["header_sha256"] = "0" * 64
+    path.write_text(
+        json.dumps(lock, indent=2, sort_keys=True) + "\\n", encoding="utf-8"
+    )
+    break
+else:
+    raise SystemExit(f"lock entry not found: {entry_id}")
+if args.write_revisions:
+    Path(args.revisions).write_text(
+        json.dumps({"schema_version": 1, "revisions": {}}) + "\\n",
+        encoding="utf-8",
+    )
+"""
+
+
 class BumpPlanTest(unittest.TestCase):
     def test_eligible_engine_plan_and_dry_run(self) -> None:
         lock = load_lock()
@@ -114,6 +206,92 @@ class BumpPlanTest(unittest.TestCase):
             self.assertIn("--write-revisions", summary["pin_command"])
             self.assertIn("--ref", summary["pin_command"])
             self.assertIn("v0.3.0", summary["pin_command"])
+
+    def _prepare_bump_repo(self, root: Path) -> tuple[Path, Path]:
+        repo = root / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "plugins").mkdir()
+        (repo / "cmd" / "voicego-engine-zarya").mkdir(parents=True)
+        metadata_path = repo / "scripts" / "plugin_catalog_metadata.py"
+        shutil.copy2(
+            REPO_ROOT / "scripts" / "plugin_catalog_metadata.py", metadata_path
+        )
+        shutil.copy2(
+            REPO_ROOT / "plugins" / "upstreams.lock.json",
+            repo / "plugins" / "upstreams.lock.json",
+        )
+        (repo / "cmd" / "voicego-engine-zarya" / "engine.go").write_text(
+            'package main\n\nconst pluginVersion = "1.0.0"\n',
+            encoding="utf-8",
+        )
+        (repo / "scripts" / "pin_engine_release.py").write_text(
+            FAKE_PIN_SCRIPT, encoding="utf-8"
+        )
+        return repo, metadata_path
+
+    def _provenance(self, metadata_path: Path, module_name: str) -> dict:
+        spec = importlib.util.spec_from_file_location(module_name, metadata_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module.ENGINE_VERSION_PROVENANCE["zarya"]
+
+    def test_two_consecutive_bumps_update_provenance_and_contract_guard(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="voicego-bump-apply-", dir=str(vg_tmp.tmp_root())
+        ) as tmp:
+            root = Path(tmp)
+            repo, metadata_path = self._prepare_bump_repo(root)
+            lock_path = repo / "plugins" / "upstreams.lock.json"
+            expected = [
+                ("v0.3.0", "a" * 40, "1.0.1"),
+                ("v0.3.1", "b" * 40, "1.0.2"),
+            ]
+            for index, (new_ref, commit, new_version) in enumerate(expected):
+                lock = json.loads(lock_path.read_text(encoding="utf-8"))
+                report = report_for_lock(lock, new_ref, commit)
+                plan = bump.analyze(report=report, lock=lock, repo=repo)
+                self.assertTrue(plan["eligible"], plan["reasons"])
+                item = plan["bumps"][0]
+                self.assertEqual(item["old_plugin_version"], f"1.0.{index}")
+                self.assertEqual(item["new_plugin_version"], new_version)
+                summary = bump.apply_bump(
+                    bump=item, repo=repo, dry_run=False
+                )
+                updated_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+                updated_entry = zarya_entry(updated_lock)
+                self.assertEqual(updated_entry["ref"], new_ref)
+                self.assertEqual(updated_entry["commit"], commit)
+                self.assertEqual(
+                    summary["metadata_source_revision"], commit
+                )
+                provenance = self._provenance(
+                    metadata_path, f"metadata_copy_{index}"
+                )
+                self.assertEqual(provenance["source_revision"], commit)
+                self.assertEqual(
+                    provenance["source_url"],
+                    "https://github.com/Ravino/voicego-engine-zarya/"
+                    f"releases/tag/{new_ref}",
+                )
+                self.assertEqual(provenance["license"], "MIT OR Apache-2.0")
+                engine_text = (
+                    repo / "cmd" / "voicego-engine-zarya" / "engine.go"
+                ).read_text(encoding="utf-8")
+                self.assertIn(f'pluginVersion = "{new_version}"', engine_text)
+
+            # A release whose header/ABI/arches/license metadata changed must
+            # be rejected by the post-pin contract comparison instead of
+            # silently bypassing the old dead report flags.
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            report = report_for_lock(lock, "v0.4.0", "c" * 40)
+            plan = bump.analyze(report=report, lock=lock, repo=repo)
+            self.assertTrue(plan["eligible"], plan["reasons"])
+            with self.assertRaises(bump.BumpError) as ctx:
+                bump.apply_bump(bump=plan["bumps"][0], repo=repo, dry_run=False)
+            self.assertIn("header/ABI/supported arches/license", str(ctx.exception))
+            provenance = self._provenance(metadata_path, "metadata_copy_guard")
+            self.assertEqual(provenance["source_revision"], "b" * 40)
 
     def test_ineligible_cases_fail_closed(self) -> None:
         lock = load_lock()

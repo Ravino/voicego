@@ -2,13 +2,15 @@
 """Engine-agnostic CI command registry for the reusable engine workflow.
 
 The monorepo CI planner selects one or more engines; this registry maps each
-allowlisted engine to its pinned input resolver, native test target and optional
-isolated smoke target.  Keeping the mapping in one Python module means new
-engines add one registry row instead of being hardcoded across workflow YAML.
+allowlisted engine to its pinned input resolver, native test commands (including
+the engine's Python suites) and optional isolated smoke target.  Keeping the
+mapping in one Python module means new engines add one registry row instead of
+being hardcoded across workflow YAML.
 
 Subcommands are deliberately small wrappers used by ``engine-build.yml``:
-``prepare`` resolves pinned inputs, ``test`` runs the engine tests and ``smoke``
-runs the isolated smoke (or exits 0 when the engine has no smoke target).
+``prepare`` resolves pinned inputs, ``packages`` lists apt prerequisites,
+``test`` runs commands and engine-specific Python tests, and ``smoke`` runs the
+isolated smoke (or exits 0 when the engine has no smoke target).
 """
 from __future__ import annotations
 
@@ -25,72 +27,99 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = "plugins/upstreams.lock.json"
 CACHE_DIR = "build/pins/cache"
 
-# engine -> {resolver, test, smoke}
+# engine -> {resolver, packages, commands, smoke}
 ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "resolver": ("native", "rhvoice"),
-        "test": ["make", "rhvoice-install-test"],
+        "packages": [],
+        "commands": [
+            ["make", "rhvoice-install-test"],
+            ["go", "test", "-count=1", "./cmd/voicego-engine-rhvoice"],
+        ],
         "smoke": [],
     },
     "espeak": {
         "resolver": ("native", "espeak"),
-        "test": ["make", "espeak-install-test"],
+        "packages": [],
+        "commands": [
+            ["make", "espeak-install-test"],
+            ["go", "test", "-count=1", "./cmd/voicego-engine-espeak"],
+        ],
         "smoke": [],
     },
     "espeak-ng": {
         "resolver": ("native", "espeak-ng"),
-        "test": ["go", "test", "-count=1", "./cmd/voicego-engine-espeak-ng"],
+        "packages": ["pkg-config", "libespeak-ng-dev"],
+        "commands": [
+            ["make", "engine-espeak-ng-real"],
+            ["go", "test", "-count=1", "./cmd/voicego-engine-espeak-ng"],
+        ],
         "smoke": [],
     },
     "piper": {
         "resolver": ("piper", "piper"),
-        "test": ["make", "piper-install-test"],
+        "packages": [],
+        "commands": [
+            ["make", "piper-install-test"],
+            ["go", "test", "-count=1", "./cmd/voicego-engine-piper"],
+        ],
         "smoke": [],
     },
     "piper-streaming": {
         "resolver": ("native", "piper-streaming"),
-        "test": ["make", "piper-streaming-contract-test"],
+        "packages": [],
+        "commands": [
+            ["go", "test", "-count=1", "./cmd/voicego-engine-piper-streaming"],
+        ],
         "smoke": [],
     },
     "newfon": {
         "resolver": ("engine", "newfon"),
-        "test": ["make", "newfon-test"],
-        "smoke": ["make", "newfon-smoke"],
+        "packages": [],
+        "commands": [["make", "newfon-test"]],
+        "smoke": [["make", "newfon-smoke"]],
     },
     "granit": {
         "resolver": ("engine", "granit"),
-        "test": ["make", "granit-test"],
-        "smoke": ["make", "granit-smoke"],
+        "packages": [],
+        "commands": [["make", "granit-test"]],
+        "smoke": [["make", "granit-smoke"]],
     },
     "lumen": {
         "resolver": ("engine", "lumen"),
-        "test": ["make", "lumen-test"],
-        "smoke": ["make", "lumen-smoke"],
+        "packages": [],
+        "commands": [["make", "lumen-test"]],
+        "smoke": [["make", "lumen-smoke"]],
     },
     "vesper": {
         "resolver": ("engine", "vesper"),
-        "test": ["make", "vesper-test"],
-        "smoke": ["make", "vesper-smoke"],
+        "packages": [],
+        "commands": [["make", "vesper-test"]],
+        "smoke": [["make", "vesper-smoke"]],
     },
     "zarya": {
         "resolver": ("engine", "zarya"),
-        "test": ["make", "zarya-test"],
-        "smoke": ["make", "zarya-smoke"],
+        "packages": [],
+        "commands": [["make", "zarya-test"]],
+        "smoke": [["make", "zarya-smoke"]],
     },
     "kadet": {
         "resolver": ("engine", "kadet"),
-        "test": ["make", "kadet-test"],
-        "smoke": ["make", "kadet-smoke"],
+        "packages": [],
+        "commands": [["make", "kadet-test"]],
+        "smoke": [["make", "kadet-smoke"]],
     },
     "largo": {
         "resolver": ("engine", "largo"),
-        "test": ["make", "largo-test"],
-        "smoke": ["make", "largo-smoke"],
+        "packages": [],
+        "commands": [["make", "largo-test"]],
+        "smoke": [["make", "largo-smoke"]],
     },
     "tremola": {
         "resolver": ("engine", "tremola"),
-        "test": ["make", "tremola-test"],
-        "smoke": ["make", "tremola-smoke"],
+        "packages": [],
+        "commands": [["make", "tremola-test"]],
+        "smoke": [["make", "tremola-smoke"]],
     },
 }
 
@@ -107,6 +136,35 @@ def engine_spec(engine: str) -> dict[str, Any]:
             f"{', '.join(sorted(ENGINE_COMMANDS))}"
         )
     return spec
+
+
+def engine_test_scripts(repo: Path, engine: str) -> list[Path]:
+    """Return scripts/test_*.py suites owned by engine (longest token wins)."""
+    variants: list[tuple[str, str]] = []
+    for name in ENGINE_COMMANDS:
+        for variant in {name, name.replace("-", "_")}:
+            variants.append((variant, name))
+    variants.sort(key=lambda item: len(item[0]), reverse=True)
+    matched: list[Path] = []
+    scripts_dir = repo / "scripts"
+    if not scripts_dir.is_dir():
+        return matched
+    for path in sorted(scripts_dir.glob("test_*.py")):
+        body = path.name[len("test_") :]
+        if body.startswith("build_"):
+            body = body[len("build_") :]
+        owner = None
+        for variant, name in variants:
+            if (
+                body == variant
+                or body.startswith(variant + "_")
+                or body.startswith(variant + ".")
+            ):
+                owner = name
+                break
+        if owner == engine:
+            matched.append(path)
+    return matched
 
 
 def _go_modcache(repo: Path) -> Path:
@@ -188,17 +246,33 @@ def prepare_engine(engine: str, *, arch: str, repo: Path, cache_dir: Path) -> di
 
 def run_phase(engine: str, phase: str, *, repo: Path) -> int:
     spec = engine_spec(engine)
-    cmd = list(spec[phase])
-    if not cmd:
-        print(f"{engine}: no {phase} target configured; skipping")
-        return 0
+    commands = list(spec["commands"] if phase == "test" else spec["smoke"])
     env = dict(os.environ)
     if phase == "test":
         # Native Make targets expect the resolved input directory and build
         # output under build/, matching Makefile defaults.
-        env.setdefault(f"{engine.upper().replace('-', '_')}_ENGINE_DIR", str(repo / "build" / "native-inputs" / f"{engine}-amd64"))
-    print(f"+ {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, cwd=repo, env=env).returncode
+        env.setdefault(
+            f"{engine.upper().replace('-', '_')}_ENGINE_DIR",
+            str(repo / "build" / "native-inputs" / f"{engine}-amd64"),
+        )
+    ran = 0
+    for cmd in commands:
+        print(f"+ {' '.join(cmd)}", flush=True)
+        rc = subprocess.run(cmd, cwd=repo, env=env).returncode
+        if rc != 0:
+            return rc
+        ran += 1
+    if phase == "test":
+        for script in engine_test_scripts(repo, engine):
+            cmd = [sys.executable, "-B", str(script)]
+            print(f"+ {' '.join(cmd)}", flush=True)
+            rc = subprocess.run(cmd, cwd=repo, env=env).returncode
+            if rc != 0:
+                return rc
+            ran += 1
+    if ran == 0:
+        print(f"{engine}: no {phase} target configured; skipping")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -206,6 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     info = sub.add_parser("info", help="show the registry entry for an engine")
     info.add_argument("--engine", required=True)
+    info.add_argument("--repo", type=Path, default=REPO_ROOT)
+    packages = sub.add_parser("packages", help="print apt packages for an engine")
+    packages.add_argument("--engine", required=True)
     for name in ("prepare", "test", "smoke"):
         cmd = sub.add_parser(name, help=f"run the {name} phase for an engine")
         cmd.add_argument("--engine", required=True)
@@ -220,17 +297,27 @@ def main() -> int:
     try:
         if args.command == "info":
             spec = engine_spec(args.engine)
+            repo = args.repo.resolve()
             print(
                 json.dumps(
                     {
                         "engine": args.engine,
                         "resolver": spec["resolver"][0],
-                        "test": spec["test"],
+                        "packages": spec["packages"],
+                        "commands": spec["commands"],
+                        "python_tests": [
+                            path.name
+                            for path in engine_test_scripts(repo, args.engine)
+                        ],
                         "smoke": spec["smoke"],
                     },
                     sort_keys=True,
                 )
             )
+            return 0
+        if args.command == "packages":
+            spec = engine_spec(args.engine)
+            print(" ".join(spec["packages"]))
             return 0
         repo = args.repo.resolve()
         if args.command == "prepare":

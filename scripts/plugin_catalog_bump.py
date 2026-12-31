@@ -152,9 +152,6 @@ def analyze(
         if entry.get("assets_changed"):
             reasons.append(f"assets-changed:{entry_id}")
             continue
-        if entry.get("header_changed") or entry.get("abi_changed") or entry.get("license_changed"):
-            reasons.append(f"contract-changed:{entry_id}")
-            continue
         lock_entry = engine_entries[entry_id]
         old_ref = entry.get("locked_ref")
         new_ref = entry.get("observed_ref")
@@ -217,6 +214,8 @@ def analyze(
             "version_file": str(version_path.relative_to(repo)),
             "branch": branch,
             "title": f"Auto-bump {engine} to {new_ref}",
+            "metadata_file": "scripts/plugin_catalog_metadata.py",
+            "metadata_provenance_key": engine,
             "body": _body(
                 engine,
                 entry_id,
@@ -224,7 +223,7 @@ def analyze(
                 new_ref,
                 old_plugin,
                 new_plugin,
-                entry,
+                {**entry, "repo": lock_entry.get("repo", "")},
             ),
         }
         bumps.append(bump)
@@ -252,6 +251,80 @@ def _patch_version(path: Path, old: str, new: str) -> None:
             f"expected exactly one pluginVersion={old!r} in {path}, found {count}"
         )
     path.write_text(updated, encoding="utf-8")
+
+
+def _lock_engine_entry(lock: dict[str, Any], entry_id: str) -> dict[str, Any]:
+    for entry in lock.get("entries") or []:
+        if isinstance(entry, dict) and entry.get("id") == entry_id:
+            if entry.get("kind") != "engine" or not isinstance(entry.get("engine"), dict):
+                break
+            return entry
+    raise BumpError(f"lock entry {entry_id!r} is not an engine entry")
+
+
+def _engine_contract(entry: dict[str, Any]) -> dict[str, Any]:
+    engine = entry.get("engine") or {}
+    return {
+        "header_sha256": engine.get("header_sha256"),
+        "c_abi": engine.get("c_abi"),
+        "supported_arches": sorted(engine.get("supported_arches") or []),
+        "license": entry.get("license"),
+    }
+
+
+def _update_provenance(
+    repo: Path,
+    engine: str,
+    *,
+    source_revision: str,
+    source_url: str,
+) -> Path:
+    """Update ENGINE_VERSION_PROVENANCE[engine] after a verified pin bump."""
+    if not ENTRY_RE.fullmatch(engine):
+        raise BumpError(f"invalid engine name {engine!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_revision):
+        raise BumpError(f"invalid source revision for provenance: {source_revision!r}")
+    if not isinstance(source_url, str) or not source_url.startswith("https://"):
+        raise BumpError(f"invalid source url for provenance: {source_url!r}")
+    path = repo / "scripts" / "plugin_catalog_metadata.py"
+    text = path.read_text(encoding="utf-8")
+    marker = "ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {"
+    start = text.find(marker)
+    if start == -1:
+        raise BumpError("ENGINE_VERSION_PROVENANCE table not found in metadata")
+    pattern = re.compile(
+        r'(?ms)^(    )"' + re.escape(engine) + r'": \{\n(.*?)^\1\},'
+    )
+    match = pattern.search(text, start)
+    if match is None:
+        raise BumpError(f"ENGINE_VERSION_PROVENANCE has no entry for {engine}")
+    block = match.group(2)
+    block, rev_count = re.subn(
+        r'(?m)^(\s*"source_revision":\s*")[^"]*(",)',
+        lambda m: m.group(1) + source_revision + m.group(2),
+        block,
+    )
+    block, url_count = re.subn(
+        r'(?m)^(\s*"source_url":\s*")[^"]*(",)',
+        lambda m: m.group(1) + source_url + m.group(2),
+        block,
+    )
+    if rev_count != 1 or url_count != 1:
+        raise BumpError(
+            f"ENGINE_VERSION_PROVENANCE[{engine}] has {rev_count} source_revision "
+            f"and {url_count} source_url fields (expected one each)"
+        )
+    updated = (
+        text[: match.start()]
+        + match.group(1)
+        + f'"{engine}": {{\n'
+        + block
+        + match.group(1)
+        + "},"
+        + text[match.end() :]
+    )
+    path.write_text(updated, encoding="utf-8")
+    return path
 
 
 def apply_bump(
@@ -289,14 +362,23 @@ def apply_bump(
     observed_commit = bump.get("observed_commit")
     if isinstance(observed_commit, str) and re.fullmatch(r"[0-9a-f]{40}", observed_commit):
         pin_cmd.extend(["--commit", observed_commit])
+    lock_path = repo / "plugins" / "upstreams.lock.json"
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    entry_id = bump.get("entry_id")
+    if not isinstance(entry_id, str):
+        raise BumpError("bump plan has no entry_id")
+    old_contract = _engine_contract(_lock_engine_entry(lock, entry_id))
     summary = {
         "engine": engine,
         "branch": bump["branch"],
         "title": bump["title"],
         "body": bump["body"],
         "version_file": str(version_file.relative_to(repo)),
+        "metadata_file": bump.get("metadata_file", "scripts/plugin_catalog_metadata.py"),
         "old_plugin_version": old,
         "new_plugin_version": new,
+        "metadata_source_revision": bump.get("observed_commit"),
+        "metadata_source_url": "",
         "pin_command": pin_cmd,
         "dry_run": dry_run,
     }
@@ -308,6 +390,33 @@ def apply_bump(
         raise BumpError(
             f"pin_engine_release failed for {engine} {bump['new_ref']} (exit {proc.returncode})"
         )
+    new_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    new_entry = _lock_engine_entry(new_lock, entry_id)
+    if _engine_contract(new_entry) != old_contract:
+        raise BumpError(
+            f"{engine} release changed header/ABI/supported arches/license "
+            "metadata; manual review is required instead of auto-bump"
+        )
+    source_revision = new_entry.get("commit")
+    if not isinstance(source_revision, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", source_revision
+    ):
+        source_revision = bump.get("observed_commit")
+    if not isinstance(source_revision, str):
+        raise BumpError(f"{engine} pin has no 40-hex source revision")
+    source_url = new_entry.get("source_url")
+    if not isinstance(source_url, str) or not source_url.startswith("https://"):
+        source_url = (
+            f"https://github.com/{new_entry.get('repo', '')}/releases/tag/{bump['new_ref']}"
+        )
+    _update_provenance(
+        repo,
+        engine,
+        source_revision=source_revision,
+        source_url=source_url,
+    )
+    summary["metadata_source_revision"] = source_revision
+    summary["metadata_source_url"] = source_url
     return summary
 
 

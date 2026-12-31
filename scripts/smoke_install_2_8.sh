@@ -103,6 +103,9 @@ fi
 [ -x "$bin/smoke-elfcheck" ] || fail "missing smoke-elfcheck"
 [ -x "$bin/smoke-runtime-check" ] || fail "missing smoke-runtime-check"
 [ -x "$scripts/smoke_plugin_bundle.sh" ] || fail "missing smoke_plugin_bundle.sh"
+[ -f "$scripts/smoke_select.sh" ] || fail "missing smoke_select.sh"
+# shellcheck source=smoke_select.sh
+. "$scripts/smoke_select.sh"
 
 # Verify the container matches the expected glibc baseline.
 actual_glibc="$(ldd --version 2>&1 | sed -n '1s/.* //p')"
@@ -187,7 +190,10 @@ TRUST_KEY="$smoke_catalog/trust-key.json"
 start_asset_server
 
 if [ "$role" = negative ]; then
-  log "negative host compatibility: $image_id glibc=$actual_glibc"
+  if ! neg_engine="$(smoke_choose_negative_engine "$arch" "$smoke_catalog" "${selected_engines[@]}")"; then
+    fail "negative smoke found no selected engine with exactly one $arch archive in smoke catalog"
+  fi
+  log "negative host compatibility: engine=$neg_engine image=$image_id glibc=$actual_glibc"
   e="$W/neg"
   mkdir -p "$e"/{home,config/voicego/engines.d,config/voicego/engines,data,state,cache,runtime,tmp}
   chmod 755 "$e" "$e"/{home,config,config/voicego,config/voicego/engines.d,config/voicego/engines,data,state,cache,runtime,tmp}
@@ -199,7 +205,7 @@ if [ "$role" = negative ]; then
       TMPDIR="$e/tmp" PATH="$PATH" LC_ALL=C "$cli_dir/voicego" "$@"
   }
   set +e
-  info_out="$(run_cli plugin info rhvoice --index "$INDEX" --trust-key "$TRUST_KEY" --json 2>"$e/info.err")"
+  info_out="$(run_cli plugin info "$neg_engine" --index "$INDEX" --trust-key "$TRUST_KEY" --json 2>"$e/info.err")"
   info_rc=$?
   set -e
   combined="$info_out
@@ -213,22 +219,22 @@ $(cat "$e/info.err")"
       fail "negative info failed without compatibility reason: $combined"
   fi
   set +e
-  install_out="$(run_cli plugin install rhvoice --index "$INDEX" --trust-key "$TRUST_KEY" --yes --json 2>"$e/install.err")"
+  install_out="$(run_cli plugin install "$neg_engine" --index "$INDEX" --trust-key "$TRUST_KEY" --yes --json 2>"$e/install.err")"
   install_rc=$?
   set -e
   install_combined="$install_out
 $(cat "$e/install.err")"
   printf '%s\n' "$install_combined" > "$e/install.combined"
-  [ "$install_rc" -ne 0 ] || fail "rhvoice install succeeded on glibc 2.28 host"
+  [ "$install_rc" -ne 0 ] || fail "$neg_engine install succeeded on glibc 2.28 host"
   printf '%s\n' "$install_combined" | grep -Eqi 'unmet|incompatible|glibc|host libc|host requirement' || \
-    fail "rhvoice refusal lacked unmet compatibility reason: $install_combined"
-  [ ! -e "$e/config/voicego/engines/rhvoice.toml" ] || fail "rhvoice engine config was written on refusal"
-  [ ! -e "$e/config/voicego/engines.d/rhvoice.toml" ] || fail "rhvoice drop-in was written on refusal"
+    fail "$neg_engine refusal lacked unmet compatibility reason: $install_combined"
+  [ ! -e "$e/config/voicego/engines/${neg_engine}.toml" ] || fail "$neg_engine engine config was written on refusal"
+  [ ! -e "$e/config/voicego/engines.d/${neg_engine}.toml" ] || fail "$neg_engine drop-in was written on refusal"
   sleep 0.2
-  if grep -Eq 'GET /[^ ]*rhvoice-[^ ]*\.tar\.gz' "$W/asset-server.log" 2>/dev/null; then
-    fail "rhvoice archive was downloaded before compatibility refusal"
+  if grep -Eq "GET /[^ ]*${neg_engine}-[^ ]*\.tar\.gz" "$W/asset-server.log" 2>/dev/null; then
+    fail "$neg_engine archive was downloaded before compatibility refusal"
   fi
-  echo "NEGATIVE_OK image=$image_id glibc=$actual_glibc rc=$install_rc"
+  echo "NEGATIVE_OK engine=$neg_engine image=$image_id glibc=$actual_glibc rc=$install_rc"
   exit 0
 fi
 

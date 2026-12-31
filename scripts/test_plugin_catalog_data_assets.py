@@ -255,6 +255,24 @@ class _FakeGH:
         raise AssertionError(f"unexpected gh call: {args}")
 
 
+class _RacingGH(_FakeGH):
+    """Fake gh that injects a concurrent publish before the barrier re-check."""
+
+    def __init__(self, repo, tag, existing, race_update) -> None:
+        super().__init__(repo, tag, existing)
+        self.race_update = race_update
+        self.asset_list_calls = 0
+
+    def __call__(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[0] == "api" and args[1].startswith(
+            f"repos/{self.repo}/releases/42/assets"
+        ):
+            self.asset_list_calls += 1
+            if self.asset_list_calls == 2:
+                self.race_update(self.existing)
+        return super().__call__(args)
+
+
 def _completed_process(args: list[str], code: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["gh", *args], code, out, err)
 
@@ -1984,8 +2002,165 @@ class AtomicWriteAndPublishTest(unittest.TestCase):
                 Path(value).name
                 for value in uploads[0][uploads[0].index("--clobber") + 1 :]
             ]
-            self.assertEqual(clobber_files, sorted(builder.PUBLISH_MUTABLE_METADATA))
+            self.assertEqual(clobber_files, list(builder.PUBLISH_MUTABLE_METADATA))
             self.assertNotIn(archive.name, clobber_files)
+
+    def _previous_trio_existing(self, root: Path, paths: list[Path]):
+        archive = next(
+            path for path in paths if path.name == "espeak-1.0.1-linux-amd64.tar.gz"
+        )
+        sidecar = archive.with_name(archive.name + ".sha256")
+        old_index = b"old index bytes"
+        old_sig = b"old signature bytes"
+        old_lines = [
+            f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}",
+            f"{hashlib.sha256(sidecar.read_bytes()).hexdigest()}  {sidecar.name}",
+            f"{hashlib.sha256(old_index).hexdigest()}  {builder.INDEX_FILENAME}",
+            f"{hashlib.sha256(old_sig).hexdigest()}  {builder.INDEX_SIG_FILENAME}",
+        ]
+        old_sums = ("\n".join(sorted(old_lines)) + "\n").encode("ascii")
+        existing = _existing_from_paths([archive, sidecar])
+        for name, data in (
+            (builder.INDEX_FILENAME, old_index),
+            (builder.INDEX_SIG_FILENAME, old_sig),
+            ("SHA256SUMS", old_sums),
+        ):
+            existing[name] = {
+                "name": name,
+                "size": len(data),
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "id": 90 + len(name),
+            }
+        return existing, old_sums
+
+    def _assert_race_aborts(self, label: str, race_update, needle: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-publish-race-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            existing, old_sums = self._previous_trio_existing(root, paths)
+            fake = _RacingGH(
+                builder.DEFAULT_RELEASE_REPO,
+                builder.CATALOG_TAG,
+                existing,
+                race_update,
+            )
+            fake.downloads = {"SHA256SUMS": old_sums}
+            with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(builder, "_run_gh", side_effect=fake), \
+                 mock.patch.object(builder, "verify_ed25519", return_value=True):
+                with self.assertRaises(common.CatalogError) as ctx:
+                    builder.publish_catalog(
+                        release_repo=builder.DEFAULT_RELEASE_REPO,
+                        tag=builder.CATALOG_TAG,
+                        assets=paths,
+                        public_key_b64=public_key,
+                        reused_checksums={
+                            "espeak-1.0.1-linux-amd64.tar.gz": hashlib.sha256(
+                                next(
+                                    path
+                                    for path in paths
+                                    if path.name == "espeak-1.0.1-linux-amd64.tar.gz"
+                                ).read_bytes()
+                            ).hexdigest()
+                        },
+                    )
+            self.assertIn(needle, str(ctx.exception), label)
+            uploads = [
+                call for call in fake.calls
+                if call[:2] == ["release", "upload"] and "--clobber" in call
+            ]
+            self.assertEqual(uploads, [], label)
+            self.assertGreaterEqual(fake.asset_list_calls, 2, label)
+
+    def test_publish_race_barrier_aborts_before_clobber(self) -> None:
+        def mutate_mutable(existing):
+            existing[builder.INDEX_FILENAME]["digest"] = "sha256:" + "e" * 64
+
+        def mutate_unexpected(existing):
+            existing["concurrent-1.0.0-linux-amd64.tar.gz"] = {
+                "name": "concurrent-1.0.0-linux-amd64.tar.gz",
+                "size": 7,
+                "digest": "sha256:" + "c" * 64,
+                "id": 777,
+            }
+
+        self._assert_race_aborts(
+            "mutable-trio",
+            mutate_mutable,
+            "mutable catalog trio changed during publish",
+        )
+        self._assert_race_aborts(
+            "unexpected-asset",
+            mutate_unexpected,
+            "unexpected asset",
+        )
+
+    def test_publish_expected_base_digest_barrier_and_trio_order(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="voicego-publish-barrier-") as raw:
+            root = Path(raw)
+            paths, public_key = _publish_fixture(root)
+            existing, old_sums = self._previous_trio_existing(root, paths)
+            fake = _FakeGH(
+                builder.DEFAULT_RELEASE_REPO,
+                builder.CATALOG_TAG,
+                copy.deepcopy(existing),
+                downloads={"SHA256SUMS": old_sums},
+            )
+            with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(builder, "_run_gh", side_effect=fake), \
+                 mock.patch.object(builder, "verify_ed25519", return_value=True):
+                with self.assertRaises(common.CatalogError) as ctx:
+                    builder.publish_catalog(
+                        release_repo=builder.DEFAULT_RELEASE_REPO,
+                        tag=builder.CATALOG_TAG,
+                        assets=paths,
+                        public_key_b64=public_key,
+                        expected_base_index_sha256="f" * 64,
+                        expected_base_trio_sha256="e" * 64,
+                    )
+            self.assertIn("published base index digest changed since planning", str(ctx.exception))
+            uploads = [call for call in fake.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(uploads, [])
+
+            expected_index = existing[builder.INDEX_FILENAME]["digest"].split(":", 1)[1]
+            expected_trio = common.sha256_bytes(
+                common.canonical_json(
+                    {
+                        builder.INDEX_FILENAME: expected_index,
+                        builder.INDEX_SIG_FILENAME: existing[
+                            builder.INDEX_SIG_FILENAME
+                        ]["digest"].split(":", 1)[1],
+                        builder.SHA256SUMS_FILENAME: existing[
+                            builder.SHA256SUMS_FILENAME
+                        ]["digest"].split(":", 1)[1],
+                    }
+                )
+            )
+            fake2 = _FakeGH(
+                builder.DEFAULT_RELEASE_REPO,
+                builder.CATALOG_TAG,
+                copy.deepcopy(existing),
+                downloads={"SHA256SUMS": old_sums},
+            )
+            with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(builder, "_run_gh", side_effect=fake2), \
+                 mock.patch.object(builder, "verify_ed25519", return_value=True):
+                builder.publish_catalog(
+                    release_repo=builder.DEFAULT_RELEASE_REPO,
+                    tag=builder.CATALOG_TAG,
+                    assets=paths,
+                    public_key_b64=public_key,
+                    expected_base_index_sha256=expected_index,
+                    expected_base_trio_sha256=expected_trio,
+                )
+            uploads = [call for call in fake2.calls if call[:2] == ["release", "upload"]]
+            self.assertEqual(len(uploads), 1)
+            self.assertIn("--clobber", uploads[0])
+            clobber_files = [
+                Path(value).name
+                for value in uploads[0][uploads[0].index("--clobber") + 1 :]
+            ]
+            self.assertEqual(clobber_files, list(builder.PUBLISH_MUTABLE_METADATA))
 
     def test_publish_rejects_unverified_or_frozen_metadata(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-publish-test-") as raw:
@@ -2319,7 +2494,7 @@ class ChecksumGenerationAndVerificationTest(unittest.TestCase):
                 Path(value).name
                 for value in uploads[1][uploads[1].index("--clobber") + 1 :]
             ]
-            self.assertEqual(clobber_names, sorted(builder.PUBLISH_MUTABLE_METADATA))
+            self.assertEqual(clobber_names, list(builder.PUBLISH_MUTABLE_METADATA))
 
 
 class LegacySchema1ReleaseMigrationTest(unittest.TestCase):
@@ -2687,7 +2862,7 @@ class MainPublishTest(unittest.TestCase):
                 Path(value).name
                 for value in uploads[1][uploads[1].index("--clobber") + 1 :]
             ]
-            self.assertEqual(clobber_names, sorted(builder.PUBLISH_MUTABLE_METADATA))
+            self.assertEqual(clobber_names, list(builder.PUBLISH_MUTABLE_METADATA))
 
 
 

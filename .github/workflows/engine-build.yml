@@ -87,6 +87,17 @@ jobs:
                   go mod download
                   go mod verify
 
+            - name: Install engine CI prerequisites
+              env:
+                  ENGINE: ${{ inputs.engine }}
+              run: |
+                  set -euo pipefail
+                  packages="$(python3 -B scripts/plugin_ci_commands.py packages --engine "${ENGINE}")"
+                  if [ -n "${packages// /}" ]; then
+                    sudo apt-get update
+                    sudo apt-get install -y --no-install-recommends ${packages}
+                  fi
+
             - name: Resolve engine CI inputs
               env:
                   ENGINE: ${{ inputs.engine }}

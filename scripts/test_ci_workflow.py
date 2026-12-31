@@ -277,6 +277,7 @@ class CiWorkflowTest(unittest.TestCase):
         )
         for needle in (
             "scripts/plugin_ci_commands.py info",
+            "scripts/plugin_ci_commands.py packages",
             "scripts/plugin_ci_commands.py prepare",
             "scripts/plugin_ci_commands.py test",
             "scripts/plugin_ci_commands.py smoke",
@@ -315,11 +316,36 @@ class CiWorkflowTest(unittest.TestCase):
         for engine in planner.ENGINES:
             info = commands.engine_spec(engine)
             self.assertIn(info["resolver"][0], ("native", "engine", "piper"), engine)
-            self.assertTrue(info["test"], engine)
+            self.assertTrue(info["commands"], engine)
             if engine in ("rhvoice", "espeak", "espeak-ng", "piper", "piper-streaming"):
                 self.assertEqual(info["smoke"], [], engine)
             else:
                 self.assertTrue(info["smoke"], engine)
+        espeak_ng = commands.engine_spec("espeak-ng")
+        self.assertIn(["make", "engine-espeak-ng-real"], espeak_ng["commands"])
+        self.assertEqual(espeak_ng["packages"], ["pkg-config", "libespeak-ng-dev"])
+        piper_streaming = commands.engine_spec("piper-streaming")
+        self.assertIn(
+            ["go", "test", "-count=1", "./cmd/voicego-engine-piper-streaming"],
+            piper_streaming["commands"],
+        )
+        self.assertFalse(
+            any("contract-test" in " ".join(cmd) for cmd in piper_streaming["commands"])
+        )
+        for engine, script in (
+            ("zarya", "test_zarya_voice_assets.py"),
+            ("espeak-ng", "test_build_espeak_ng_data_asset.py"),
+            ("piper-streaming", "test_piper_streaming_models.py"),
+        ):
+            names = [
+                item.name
+                for item in commands.engine_test_scripts(REPO_ROOT, engine)
+            ]
+            self.assertIn(script, names, engine)
+        espeak_names = [
+            item.name for item in commands.engine_test_scripts(REPO_ROOT, "espeak")
+        ]
+        self.assertNotIn("test_build_espeak_ng_data_asset.py", espeak_names)
         proc = subprocess.run(
             [
                 sys.executable,
@@ -334,8 +360,24 @@ class CiWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         doc = json.loads(proc.stdout)
-        self.assertEqual(doc["test"], ["make", "zarya-test"])
-        self.assertEqual(doc["smoke"], ["make", "zarya-smoke"])
+        self.assertEqual(doc["commands"], [["make", "zarya-test"]])
+        self.assertEqual(doc["smoke"], [["make", "zarya-smoke"]])
+        self.assertEqual(doc["packages"], [])
+        self.assertIn("test_zarya_voice_assets.py", doc["python_tests"])
+        packages = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "plugin_ci_commands.py"),
+                "packages",
+                "--engine",
+                "espeak-ng",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(packages.returncode, 0, packages.stderr)
+        self.assertEqual(packages.stdout.strip(), "pkg-config libespeak-ng-dev")
         bad = subprocess.run(
             [
                 sys.executable,

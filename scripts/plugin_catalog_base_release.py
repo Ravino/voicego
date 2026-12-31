@@ -34,6 +34,10 @@ SMOKE_DATA_ASSETS: dict[str, tuple[str, ...]] = {
     "largo": ("largo-voice-lina", "largo-voice-dan"),
     "tremola": ("tremola-voice-full",),
     "piper-streaming": ("piper-streaming-ru_RU-irina-medium",),
+    # Classic piper models are fetched from the upstream tts-models release by
+    # fetch_piper_models.py; this row also drives the rewrite --limit-assets
+    # filter so only the fetched descriptor stays in the smoke catalog.
+    "piper": ("ru_RU-irina-medium",),
 }
 
 
@@ -154,12 +158,37 @@ def _data_archive_name(
     raise ReleaseError(f"base catalog {engine} is missing data asset {asset_id!r}")
 
 
+def _all_data_archive_names(
+    base_index: dict[str, Any], engine: str
+) -> list[str]:
+    plugin = (base_index.get("plugins") or {}).get(engine)
+    if not isinstance(plugin, dict):
+        raise ReleaseError(f"base catalog has no plugin {engine}")
+    names: set[str] = set()
+    for desc in plugin.get("assets") or []:
+        if not isinstance(desc, dict):
+            continue
+        for artifact in desc.get("artifacts") or []:
+            if (
+                isinstance(artifact, dict)
+                and artifact.get("variant") == "data"
+                and isinstance(artifact.get("url"), str)
+            ):
+                names.add(artifact["url"].rsplit("/", 1)[-1])
+    return sorted(names)
+
+
 def smoke_download_names(base_index: dict[str, Any], plan: dict[str, Any]) -> list[str]:
     engines = [
         item.strip()
         for item in str(plan.get("smoke_catalog_engines", "")).split(",")
         if item.strip()
     ]
+    changed_engines = {
+        item.strip()
+        for item in str(plan.get("smoke_engines", "")).split(",")
+        if item.strip()
+    }
     native_built = set(plan.get("native_engines") or [])
     data_built = set(plan.get("data_manifest_engines") or [])
     build_rows = plan.get("build_matrix") or []
@@ -181,9 +210,20 @@ def smoke_download_names(base_index: dict[str, Any], plan: dict[str, Any]) -> li
             archive = _bundled_archive_name(base_index, engine, arch)
             names.add(archive)
             names.add(archive + ".sha256")
+        if engine == "piper":
+            # Classic piper models are upstream assets fetched separately.
+            continue
+        if engine in data_built:
+            continue
+        if engine in changed_engines:
+            # Changed engines keep every published data asset in the smoke
+            # catalog so changed voice packs (for example rhvoice-voice-anna or
+            # lumen-voice-kira) are exercised instead of being pruned away.
+            for archive in _all_data_archive_names(base_index, engine):
+                names.add(archive)
+                names.add(archive + ".sha256")
+            continue
         for asset_id in SMOKE_DATA_ASSETS.get(engine, ()):
-            if engine in data_built:
-                continue
             archive = _data_archive_name(base_index, engine, asset_id)
             names.add(archive)
             names.add(archive + ".sha256")

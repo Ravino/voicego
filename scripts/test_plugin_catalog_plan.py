@@ -451,32 +451,95 @@ class PlannerTest(unittest.TestCase):
         repo2, expected2 = make_temp_repo(self.root / "bump", versions)
         # Existing base remains at 1.0.0; only newfon version changes.
         plan = self.plan(repo=repo2, lock_path=repo2 / "plugins" / "upstreams.lock.json",
-                         revisions_path=repo2 / "plugins" / "build-revisions.json",
-                         arches_requested=["amd64"])
+                         revisions_path=repo2 / "plugins" / "build-revisions.json")
         self.assertTrue(plan["has_changes"])
         self.assertTrue(plan["has_native"])
         self.assertFalse(plan["has_data"])
         self.assertEqual(
             plan["build_matrix"],
-            [{"engine": "newfon", "arch": "amd64", "runner": "ubuntu-24.04"}],
+            [
+                {"engine": "newfon", "arch": "amd64", "runner": "ubuntu-24.04"},
+                {"engine": "newfon", "arch": "arm64", "runner": "ubuntu-24.04-arm"},
+            ],
         )
         self.assertEqual(plan["data_matrix"], [])
         self.assertTrue(plan["negative_smoke"])
         self.assertEqual(plan["smoke_engines"], "newfon")
-        # Single-arch dispatch runs only amd64 smoke rows (10 images, including
-        # the amd64 negative glibc row); a full all-arch dispatch keeps all 17.
-        self.assertEqual(len(plan["smoke_matrix"]), 10)
-        self.assertTrue(all(row["arch"] == "amd64" for row in plan["smoke_matrix"]))
+        self.assertEqual(len(plan["smoke_matrix"]), 17)
         for row in plan["smoke_matrix"]:
             self.assertEqual(row["engines"], "newfon")
         self.assertEqual(
             sum(1 for row in plan["smoke_matrix"] if row["canonical"]),
-            1,
+            2,
         )
         self.assertEqual(plan["canonical_engine"], "espeak")
         self.assertEqual(plan["smoke_catalog_engines"], "espeak,newfon")
         self.assertIn("engine:zarya", plan["reuse_targets"])
         self.assertNotIn("engine:newfon", plan["reuse_targets"])
+
+    def test_partial_arch_native_rebuild_rejected(self):
+        versions = dict(VERSIONS)
+        versions["rhvoice"] = "1.0.5"
+        repo2, _ = make_temp_repo(self.root / "partial", versions)
+        with self.assertRaises(planner.PlanError) as ctx:
+            self.plan(
+                repo=repo2,
+                lock_path=repo2 / "plugins" / "upstreams.lock.json",
+                revisions_path=repo2 / "plugins" / "build-revisions.json",
+                arches_requested=["amd64"],
+            )
+        self.assertIn("dropping unselected arches is not allowed", str(ctx.exception))
+        # targets=all with a single arch would also drop every arm64 entry.
+        with self.assertRaises(planner.PlanError) as ctx:
+            self.plan(
+                requests=["all"],
+                targets_raw="all",
+                arches_requested=["amd64"],
+            )
+        self.assertIn("dropping unselected arches is not allowed", str(ctx.exception))
+        # Data-only publishes may still restrict arches and keep base entries.
+        lock_path = self.repo / "plugins" / "upstreams.lock.json"
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        for entry in lock["entries"]:
+            if entry["id"] == "granit-voice-packs":
+                entry["expected_artifacts"][0]["sha256"] = "f" * 64
+        lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+        plan = self.plan(arches_requested=["amd64"])
+        self.assertTrue(plan["has_data"])
+        self.assertFalse(plan["has_native"])
+        self.assertEqual({row["arch"] for row in plan["smoke_matrix"]}, {"amd64"})
+
+    def test_models_piper_refresh_is_live(self):
+        self.assertEqual(
+            planner.parse_requested_targets("models:piper"), ["models:piper"]
+        )
+        import copy
+
+        catalog = copy.deepcopy(self.base["catalog"])
+        catalog["plugins"]["piper"]["assets"][0]["description"] = "stale metadata description"
+        plan = self.plan(
+            requests=["models:piper"],
+            targets_raw="models:piper",
+            base={
+                "catalog": catalog,
+                "index_sha256": self.base["index_sha256"],
+                "trio_sha256": self.base["trio_sha256"],
+                "frozen_legacy_count": 10,
+                "by_name": {},
+            },
+        )
+        self.assertTrue(plan["has_changes"])
+        self.assertIn("piper", plan["assemble_data_only_engines"])
+        self.assertIn("piper", plan["refresh_engines"])
+        self.assertEqual(plan["data_matrix"], [])
+
+    def test_push_without_before_sha_runs_core_gate(self):
+        plan = self.plan(
+            event_name="push",
+            changed_paths=None,
+            explicit_core_gate=None,
+        )
+        self.assertTrue(plan["core_gate"])
 
     def test_data_rebuild_plan_and_filtered_smoke(self):
         lock_path = self.repo / "plugins" / "upstreams.lock.json"

@@ -730,12 +730,24 @@ def compute_plan(
             lock=lock,
             url_base=url_base,
         )
-        group_engines = DATA_ENTRY_BY_ENGINE
-        if engine not in group_engines:
-            continue
         status = state["status"]
         if status in {"rebuild", "refresh"}:
             reasons.extend(f"{engine}: {reason}" for reason in state["reasons"])
+        if engine == "piper":
+            # Classic piper model descriptors are upstream metadata templates;
+            # no catalog-hosted data target exists.  A descriptor drift is a
+            # metadata-only refresh applied by the builder's data-only path.
+            if status in {"rebuild", "refresh"}:
+                if (
+                    auto_mode
+                    or all_mode
+                    or piper_models_explicit
+                    or engine in explicit_engines
+                ):
+                    data_refresh_engines.add("piper")
+            elif piper_models_explicit:
+                reasons.append("models:piper verified against metadata templates")
+            continue
         group = ALIAS_DATA_GROUP[engine]
         if status == "rebuild" or (all_mode and status != "none"):
             if auto_mode or all_mode or group in explicit_data_groups or engine in explicit_data_groups:
@@ -743,11 +755,6 @@ def compute_plan(
         elif status == "refresh":
             if auto_mode or all_mode or group in explicit_data_groups or engine in explicit_data_groups:
                 data_refresh_engines.add(engine)
-        if engine == "piper" and piper_models_explicit and status == "refresh":
-            # Piper model descriptors are upstream URLs in metadata; refresh only.
-            data_refresh_engines.add("piper")
-    if piper_models_explicit:
-        reasons.append("models:piper verified against metadata templates")
 
     # Explicit engine requests for engines that only need metadata/data refresh
     # still allow a native rebuild? No: explicit unchanged targets reuse bytes.
@@ -756,6 +763,33 @@ def compute_plan(
         if engine not in native_rebuild and engine not in native_reuse:
             if not auto_mode and not all_mode:
                 reasons.append(f"{engine} already published; reusing immutable assets")
+
+    # A partial-architecture native rebuild would publish a version without
+    # the other published architecture and silently drop it from the catalog.
+    # Require an explicit full arch set for native rebuilds (data/metadata-only
+    # publishes may still target a subset and keep base entries verbatim).
+    for engine in sorted(native_rebuild):
+        plugin = (base_catalog.get("plugins") or {}).get(engine)
+        published_arches: set[str] = set()
+        if isinstance(plugin, dict):
+            for vdoc in (plugin.get("versions") or {}).values():
+                if not isinstance(vdoc, dict):
+                    continue
+                for asset in vdoc.get("assets") or []:
+                    if (
+                        isinstance(asset, dict)
+                        and asset.get("variant") == "bundled"
+                        and asset.get("arch") in ARCHES
+                    ):
+                        published_arches.add(str(asset["arch"]))
+        missing_arches = sorted(published_arches - set(arches_requested))
+        if missing_arches:
+            raise PlanError(
+                f"native rebuild of {engine} requested for arches "
+                f"{arches_requested}, but the published catalog has assets for "
+                f"{sorted(published_arches)}; dropping unselected arches is not "
+                "allowed (rebuild all published arches or use a data/metadata target)"
+            )
 
     # Build matrices.
     build_rows: list[dict[str, str]] = []
@@ -897,8 +931,12 @@ def compute_plan(
             "plugins/build-revisions.json",
             "scripts/plugin_catalog_metadata.py",
         )
-        core_paths_changed = False
+        # Unknown/zero before SHA (for example a new ref or forced push) must
+        # run the core gate rather than assume only pin paths changed.
+        core_paths_changed = not changed_paths
         for path in changed_paths or []:
+            if core_paths_changed:
+                break
             if path.startswith("cmd/voicego-engine-") and path.endswith("/engine.go"):
                 continue
             if path.startswith("scripts/build_") and path.endswith("_voice_assets.py"):

@@ -1517,6 +1517,7 @@ jobs:
             -v "${PWD}/build/plugin-catalog-build:/smoke/stage:ro" \
             -v "${PWD}/build/smoke-tools/${SMOKE_ARCH}/bin:/smoke/bin:ro" \
             -v "${PWD}/scripts/smoke_plugin_bundle.sh:/smoke/scripts/smoke_plugin_bundle.sh:ro" \
+            -v "${PWD}/scripts/smoke_select.sh:/smoke/scripts/smoke_select.sh:ro" \
             -v "${PWD}/scripts/smoke_install_2_8.sh:/smoke/scripts/smoke_install_2_8.sh:ro" \
             "voicego-smoke-${SMOKE_ID}:ci" \
             bash /smoke/scripts/smoke_install_2_8.sh \
@@ -2340,6 +2341,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VOICEGO_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}
+          BASE_INDEX_SHA256: ${{ needs.plan.outputs.base_index_sha256 }}
+          BASE_TRIO_SHA256: ${{ needs.plan.outputs.base_trio_sha256 }}
         run: |
           set -euo pipefail
           test -s build/publish-state.json
@@ -2387,7 +2390,9 @@ jobs:
             --signing-key "${key_path}" \
             --key-id "${CATALOG_KEY_ID}" \
             --publish \
-            --release-repo "${CATALOG_RELEASE_REPO}"
+            --release-repo "${CATALOG_RELEASE_REPO}" \
+            --expected-base-index-sha256 "${BASE_INDEX_SHA256}" \
+            --expected-base-trio-sha256 "${BASE_TRIO_SHA256}"
           cleanup
           trap - EXIT INT TERM HUP
           python3 -B - <<'PY'

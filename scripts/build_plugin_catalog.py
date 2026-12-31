@@ -438,6 +438,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--expected-base-index-sha256",
+        default="",
+        help=(
+            "expected published base plugin-index-v2.json sha256; --publish "
+            "fails before any mutable pointer update if the release differs"
+        ),
+    )
+    parser.add_argument(
+        "--expected-base-trio-sha256",
+        default="",
+        help=(
+            "expected published base mutable trio digest; --publish re-checks "
+            "it immediately before clobbering the pointer files"
+        ),
+    )
+    parser.add_argument(
         "--data-only-engine",
         action="append",
         default=[],
@@ -1509,8 +1525,15 @@ def build_catalog_doc(
         preserve_base_assets = False
         if not merged_data and isinstance(base_plugin, dict):
             # Native-only rebuild: keep the verified data descriptors verbatim.
-            merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
-            preserve_base_assets = True
+            # Classic piper model descriptors are upstream metadata templates
+            # (variant linux-amd64/arm64, archive tar.bz2), not catalog-hosted
+            # data archives, so they must not go through data-spec
+            # reconstruction.  The freshly generated metadata templates stay
+            # authoritative so a metadata refresh is not lost when a piper
+            # native bundle is rebuilt in the same transaction.
+            if engine != "piper":
+                merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
+                preserve_base_assets = True
         plugin = catalog_plugin(
             engine,
             signer.public_key_b64 if signer is not None else "",
@@ -2662,6 +2685,114 @@ def _verify_remote_publish_metadata(
             )
 
 
+def _remote_trio_state(
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+) -> tuple[str, str] | None:
+    """Return (index_sha256, trio_digest) for the remote mutable trio."""
+    if not any(name in existing for name in PUBLISH_MUTABLE_METADATA):
+        return None
+    missing = [name for name in PUBLISH_MUTABLE_METADATA if name not in existing]
+    if missing:
+        fail(
+            "refusing to publish: remote release has an incomplete mutable "
+            f"catalog trio: missing {missing}"
+        )
+    digests: dict[str, str] = {}
+    for name in PUBLISH_MUTABLE_METADATA:
+        asset = existing[name]
+        digests[name] = _remote_asset_sha256(
+            asset,
+            release_repo=release_repo,
+            tag=tag,
+            expected_size=asset["size"],
+        )
+    trio = sha256_bytes(
+        canonical_json(
+            {
+                INDEX_FILENAME: digests[INDEX_FILENAME],
+                INDEX_SIG_FILENAME: digests[INDEX_SIG_FILENAME],
+                SHA256SUMS_FILENAME: digests[SHA256SUMS_FILENAME],
+            }
+        )
+    )
+    return digests[INDEX_FILENAME], trio
+
+
+def _verify_expected_remote_base(
+    existing: dict[str, dict[str, Any]],
+    *,
+    release_repo: str,
+    tag: str,
+    expected_index_sha256: str,
+    expected_trio_sha256: str,
+) -> tuple[str, str] | None:
+    state = _remote_trio_state(
+        existing, release_repo=release_repo, tag=tag
+    )
+    if expected_index_sha256 or expected_trio_sha256:
+        if state is None:
+            fail(
+                "refusing to publish: expected verified base trio is missing "
+                "from the remote release"
+            )
+        index_sha, trio_sha = state
+        if expected_index_sha256 and index_sha != expected_index_sha256:
+            fail(
+                "refusing to publish: published base index digest changed since "
+                f"planning: remote {index_sha} != expected {expected_index_sha256}"
+            )
+        if expected_trio_sha256 and trio_sha != expected_trio_sha256:
+            fail(
+                "refusing to publish: published base catalog trio digest changed "
+                f"since planning: remote {trio_sha} != expected {expected_trio_sha256}"
+            )
+    return state
+
+
+def _verify_race_barrier(
+    *,
+    initial_state: tuple[str, str] | None,
+    current: dict[str, dict[str, Any]],
+    initial_names: set[str],
+    uploaded_names: set[str],
+    release_repo: str,
+    tag: str,
+    expected_index_sha256: str,
+    expected_trio_sha256: str,
+) -> None:
+    """Fail closed if another publish landed during immutable uploads.
+
+    GitHub release asset uploads have no compare-and-swap primitive, so the
+    publish helper re-reads release metadata and compares the remote mutable
+    trio immediately before clobbering any pointer file.  A concurrent publish
+    that changed the trio (or added assets outside this transaction) aborts
+    without overwriting it; the operator re-plans/re-dispatches.
+    """
+    current_state = _verify_expected_remote_base(
+        current,
+        release_repo=release_repo,
+        tag=tag,
+        expected_index_sha256=expected_index_sha256,
+        expected_trio_sha256=expected_trio_sha256,
+    )
+    if current_state != initial_state:
+        fail(
+            "refusing to publish: mutable catalog trio changed during publish "
+            "(concurrent publish barrier); re-plan and re-dispatch"
+        )
+    unexpected = sorted(
+        set(current) - initial_names - uploaded_names
+    )
+    if unexpected:
+        fail(
+            "refusing to publish: release gained unexpected asset(s) during "
+            f"publish: {unexpected[:6]}"
+        )
+
+
 def publish_catalog(
     *,
     release_repo: str,
@@ -2669,6 +2800,8 @@ def publish_catalog(
     assets: list[Path],
     public_key_b64: Optional[str] = None,
     reused_checksums: Optional[dict[str, str]] = None,
+    expected_base_index_sha256: str = "",
+    expected_base_trio_sha256: str = "",
 ) -> None:
     """Publish immutable versioned assets and verified mutable catalog metadata.
 
@@ -2735,25 +2868,38 @@ def publish_catalog(
     _verify_remote_publish_metadata(
         local, existing, release_repo=release_repo, tag=tag
     )
+    initial_state = _verify_expected_remote_base(
+        existing,
+        release_repo=release_repo,
+        tag=tag,
+        expected_index_sha256=expected_base_index_sha256,
+        expected_trio_sha256=expected_base_trio_sha256,
+    )
+    initial_names = set(existing)
 
-    # Preflight every immutable asset before uploading anything.  A mismatch
-    # must fail closed rather than rely on gh --clobber.
+    # Preflight every asset before uploading anything.  A mismatch must fail
+    # closed rather than rely on gh --clobber.
     upload_new: list[Path] = []
     replace_mutable: list[Path] = []
+    for name in PUBLISH_MUTABLE_METADATA:
+        info = local.get(name)
+        if info is None:
+            continue
+        path = info["path"]
+        if name in existing:
+            remote = existing[name]
+            remote_digest = remote["digest"]
+            if remote_digest == info["sha256"] and remote["size"] == info["size"]:
+                print(f"unchanged: {name} (mutable metadata already matches)")
+                continue
+            replace_mutable.append(path)
+        else:
+            upload_new.append(path)
     for name in sorted(local):
+        if name in PUBLISH_MUTABLE_METADATA:
+            continue
         info = local[name]
         path = info["path"]
-        if name in PUBLISH_MUTABLE_METADATA:
-            if name in existing:
-                remote = existing[name]
-                remote_digest = remote["digest"]
-                if remote_digest == info["sha256"] and remote["size"] == info["size"]:
-                    print(f"unchanged: {name} (mutable metadata already matches)")
-                    continue
-                replace_mutable.append(path)
-            else:
-                upload_new.append(path)
-            continue
         if name in existing:
             remote_sha = _remote_asset_sha256(
                 existing[name],
@@ -2772,6 +2918,7 @@ def publish_catalog(
 
     # Immutable and new assets are uploaded WITHOUT --clobber: a concurrent
     # change makes gh fail instead of overwriting versioned bytes.
+    uploaded_names: set[str] = set()
     if upload_new:
         proc = _run_gh(
             [
@@ -2785,11 +2932,29 @@ def publish_catalog(
         )
         if proc.returncode != 0:
             fail(f"gh release upload {tag} failed: {_gh_error(proc)}")
+        uploaded_names.update(path.name for path in upload_new)
 
     if replace_mutable:
         names = [path.name for path in replace_mutable]
         if any(name not in PUBLISH_MUTABLE_METADATA for name in names):
             fail("internal error: refusing to clobber a non-metadata release asset")
+        # Re-read the release immediately before the pointer update.  Any
+        # concurrent publish that changed the trio or added assets aborts here
+        # with zero mutable writes.
+        current = _release_assets_from_api(release_repo, tag)
+        if current is None:
+            fail("refusing to publish: release disappeared before pointer update")
+        _verify_race_barrier(
+            initial_state=initial_state,
+            current=current,
+            initial_names=initial_names,
+            uploaded_names=uploaded_names,
+            release_repo=release_repo,
+            tag=tag,
+            expected_index_sha256=expected_base_index_sha256,
+            expected_trio_sha256=expected_base_trio_sha256,
+        )
+        # Upload the mutable trio in deterministic order with SHA256SUMS last.
         proc = _run_gh(
             [
                 "release",
@@ -3158,6 +3323,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 assets=produced_assets + index_paths,
                 public_key_b64=signer.public_key_b64 if signer is not None else None,
                 reused_checksums=reused_checksums,
+                expected_base_index_sha256=args.expected_base_index_sha256,
+                expected_base_trio_sha256=args.expected_base_trio_sha256,
             )
     return 0
 

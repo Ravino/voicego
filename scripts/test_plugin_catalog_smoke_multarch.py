@@ -587,5 +587,82 @@ def command_name(tag: str) -> str:
     return tag.split("/", 1)[-1]
 
 
+def _check_smoke_negative_engine_selector() -> None:
+    selector = REPO_ROOT / "scripts" / "smoke_select.sh"
+    if not selector.is_file():
+        raise AssertionError("scripts/smoke_select.sh is missing")
+    install_text = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text(
+        encoding="utf-8"
+    )
+    if "smoke_choose_negative_engine" not in install_text:
+        raise AssertionError("smoke install does not use the shared negative selector")
+    workflow_text = (
+        REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml"
+    ).read_text(encoding="utf-8")
+    if "smoke_select.sh:/smoke/scripts/smoke_select.sh:ro" not in workflow_text:
+        raise AssertionError("smoke container does not mount smoke_select.sh")
+    with test_tmp_dir() as tmp:
+        root = Path(tmp)
+
+        def touch(catalog: Path, name: str) -> None:
+            write_file(catalog / name, b"archive\n")
+
+        cat1 = root / "cat1"
+        for name in (
+            "rhvoice-1.0.4-linux-amd64.tar.gz",
+            "espeak-1.0.4-linux-amd64.tar.gz",
+            "espeak-ng-1.0.2-linux-amd64.tar.gz",
+            "piper-1.1.1-linux-amd64.tar.gz",
+            "piper-streaming-1.0.2-linux-amd64.tar.gz",
+        ):
+            touch(cat1, name)
+        cat2 = root / "cat2"
+        touch(cat2, "rhvoice-1.0.4-linux-amd64.tar.gz")
+        touch(cat2, "rhvoice-1.0.3-linux-amd64.tar.gz")
+        touch(cat2, "espeak-1.0.4-linux-amd64.tar.gz")
+        cat3 = root / "cat3"
+        touch(cat3, "espeak-ng-1.0.2-linux-amd64.tar.gz")
+        cat4 = root / "cat4"
+        touch(cat4, "piper-streaming-1.0.2-linux-amd64.tar.gz")
+
+        def run(catalog: Path, *engines: str):
+            script = (
+                'set -euo pipefail; . "$1"; arch="$2"; catalog="$3"; '
+                'shift 3; smoke_choose_negative_engine "$arch" "$catalog" "$@"'
+            )
+            return subprocess.run(
+                ["bash", "-c", script, "_", str(selector), "amd64", str(catalog), *engines],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        cases = [
+            (cat1, ("rhvoice", "espeak-ng"), "rhvoice"),
+            (cat1, ("espeak", "espeak-ng"), "espeak"),
+            (cat1, ("piper", "piper-streaming"), "piper"),
+            (cat1, (), "rhvoice"),
+            (cat2, ("rhvoice", "espeak"), "espeak"),
+            (cat3, ("espeak", "espeak-ng"), "espeak-ng"),
+            (cat4, ("piper", "piper-streaming"), "piper-streaming"),
+        ]
+        for catalog, engines, expected in cases:
+            proc = run(catalog, *engines)
+            if proc.returncode != 0 or proc.stdout.strip() != expected:
+                raise AssertionError(
+                    f"selector {engines} in {catalog.name}: rc={proc.returncode} "
+                    f"out={proc.stdout!r} err={proc.stderr!r}, expected {expected}"
+                )
+        missing = run(cat1, "vesper")
+        if missing.returncode == 0:
+            raise AssertionError("selector accepted an engine with no staged archive")
+    print("smoke selector: negative engine follows the selected staged catalog")
+
+
+class SmokeSelectorTest(unittest.TestCase):
+    def test_smoke_negative_engine_selector(self) -> None:
+        _check_smoke_negative_engine_selector()
+
+
 if __name__ == "__main__":
     unittest.main()
