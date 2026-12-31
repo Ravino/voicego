@@ -493,8 +493,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.build_matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.build_matrix) }}
     uses: ./.github/workflows/engine-build.yml
     with:
       engine: ${{ matrix.engine }}
@@ -517,8 +516,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
     uses: ./.github/workflows/data-assets.yml
     with:
       target: ${{ matrix.target }}
@@ -1228,8 +1226,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.reproduce_native_json) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.reproduce_native_json) }}
     uses: ./.github/workflows/engine-build.yml
     with:
       engine: ${{ matrix.engine }}
@@ -1252,8 +1249,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
     uses: ./.github/workflows/data-assets.yml
     with:
       target: ${{ matrix.target }}

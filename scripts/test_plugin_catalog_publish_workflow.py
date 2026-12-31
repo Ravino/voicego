@@ -874,9 +874,22 @@ def test_pinned_build_revisions(workflow: dict) -> None:
         for run in verify_lock_runs
     ):
         raise AssertionError("verify-lock does not cross-check the external engine pins")
-    matrix_expr = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
-    if matrix_expr.strip() != "${{ fromJSON(needs.plan.outputs.build_matrix) }}":
-        raise AssertionError(f"build-native matrix is not plan-driven: {matrix_expr!r}")
+    dynamic_matrices = {
+        "build-native": ("${{ fromJSON(needs.plan.outputs.build_matrix) }}",),
+        "data-assets": ("${{ fromJSON(needs.plan.outputs.data_matrix) }}",),
+        "reproduce-native": ("${{ fromJSON(needs.plan.outputs.reproduce_native_json) }}",),
+        "reproduce-data": ("${{ fromJSON(needs.plan.outputs.data_matrix) }}",),
+        "smoke": (
+            "${{ fromJson(needs.plan.outputs.smoke_matrix) }}",
+            "${{ fromJSON(needs.plan.outputs.smoke_matrix) }}",
+        ),
+    }
+    for job_name, expected in dynamic_matrices.items():
+        matrix = workflow["jobs"][job_name]["strategy"]["matrix"]
+        if not isinstance(matrix, str) or matrix.strip() not in expected:
+            raise AssertionError(
+                f"{job_name} matrix must be the plan output object (include list inside JSON), got {matrix!r}"
+            )
     prepare_run = find_step(engine_workflow, "build", "Prepare pinned native inputs")["run"]
     if (
         "resolve_plugin_inputs.py engine" not in prepare_run
