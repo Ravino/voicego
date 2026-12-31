@@ -134,6 +134,11 @@ KADET_OUT              ?= $(CURDIR)/build/kadet-plugin
 KADET_TEST_VOICES_DIR  ?=
 KADET_TEST_DICT_DIR    ?=
 KADET_STATICLIB         = $(if $(wildcard $(KADET_ENGINE_DIR)/libkadet_tts.a),$(KADET_ENGINE_DIR)/libkadet_tts.a,$(KADET_ENGINE_DIR)/lib/libkadet_tts.a)
+TREMOLA_ENGINE_DIR     ?= $(CURDIR)/build/native-inputs/tremola-amd64
+TREMOLA_OUT            ?= $(CURDIR)/build/tremola-plugin
+TREMOLA_TEST_VOICES_DIR ?=
+TREMOLA_TEST_DICT_DIR  ?=
+TREMOLA_STATICLIB       = $(if $(wildcard $(TREMOLA_ENGINE_DIR)/libtremola_tts.a),$(TREMOLA_ENGINE_DIR)/libtremola_tts.a,$(TREMOLA_ENGINE_DIR)/lib/libtremola_tts.a)
 
 # Optional out-of-core classic espeak, RHVoice and piper per-user plugin
 # bundles (NOT part of `make build`, `make test` or `make gate`; require their
@@ -305,6 +310,7 @@ endif
         zarya-engine-input zarya-bundle zarya-bundle-arm64 zarya-test zarya-smoke \
         kadet-engine-input kadet-bundle kadet-bundle-arm64 kadet-test kadet-smoke \
         largo-engine-input largo-bundle largo-bundle-arm64 largo-test largo-smoke \
+        tremola-engine-input tremola-bundle tremola-bundle-arm64 tremola-test tremola-smoke \
         espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
@@ -817,6 +823,34 @@ largo-smoke:
 		LARGO_TEST_VOICES_DIR="$(LARGO_TEST_VOICES_DIR)" \
 		bash "$(CURDIR)/scripts/largo_smoke.sh"
 
+## tremola-engine-input / tremola-bundle / tremola-bundle-arm64 / tremola-test /
+## tremola-smoke: optional native Tremola plugin targets (NOT in gate). The
+## full ten-voice pack is a catalog data asset and is never bundled.
+tremola-engine-input:
+	python3 "$(CURDIR)/scripts/resolve_plugin_inputs.py" engine \
+		--engine tremola --arch "$(GRANIT_INPUT_ARCH)" \
+		--out "$(CURDIR)/build/native-inputs/tremola-$(GRANIT_INPUT_ARCH)"
+
+tremola-bundle:
+	@TREMOLA_ENGINE_DIR="$(TREMOLA_ENGINE_DIR)" TREMOLA_OUT="$(TREMOLA_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-tremola/build_native.sh"
+
+tremola-bundle-arm64:
+	@TREMOLA_ENGINE_DIR="$(TREMOLA_ENGINE_DIR)" TREMOLA_OUT="$(TREMOLA_OUT)" \
+		bash "$(CURDIR)/cmd/voicego-engine-tremola/build_native.sh" --arch arm64
+
+tremola-test:
+	@CGO_CFLAGS="-I$(TREMOLA_ENGINE_DIR)/include" \
+		CGO_LDFLAGS="$(TREMOLA_STATICLIB) -lpthread -ldl -lm -static-libgcc" \
+		TREMOLA_TEST_VOICES_DIR="$(TREMOLA_TEST_VOICES_DIR)" \
+		TREMOLA_TEST_DICT_DIR="$(TREMOLA_TEST_DICT_DIR)" \
+		$(HERMETIC_RUN) $(GO) test -count=1 -tags tremola_real -v ./cmd/voicego-engine-tremola
+
+tremola-smoke:
+	@TREMOLA_ENGINE_DIR="$(TREMOLA_ENGINE_DIR)" TREMOLA_OUT="$(TREMOLA_OUT)" \
+		TREMOLA_TEST_VOICES_DIR="$(TREMOLA_TEST_VOICES_DIR)" \
+		bash "$(CURDIR)/scripts/tremola_smoke.sh"
+
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned
 ## Debian 11 image (ESPEAK_INPUTS = staged classic espeak source) and emits
@@ -1219,7 +1253,7 @@ install-core-metadata:
 ## stub backends — the stub-bug that produced 220 Hz sine instead of speech
 ## (v2.0.4 RC build mistake, 2026-06-03) cannot happen via this target because
 ## install-engine-espeak-ng depends on its -real sub-target. Optional
-## out-of-core plugins (classic espeak, RHVoice, piper, Newfon, Kadet) are
+## out-of-core plugins (classic espeak, RHVoice, piper, Newfon, Kadet, Tremola) are
 ## installed per-user from their own bundle (classic espeak:
 ## espeak-plugin-bundle then `voicego plugin install --file`; legacy
 ## espeak-bundle + install-linux.sh still works; rhvoice-bundle +

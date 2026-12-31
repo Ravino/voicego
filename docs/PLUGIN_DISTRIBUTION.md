@@ -38,8 +38,9 @@ with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.2,
 `rhvoice` 1.0.4, `piper` 1.1.1, `piper-streaming` 1.0.2 with five pre-split
 streaming model assets, external `newfon` 0.6.0 with the optional
 `newfon-rulex-data` 0.5.0 data asset, external `kadet` 1.0.0 with
-`kadet-voice-egor` 1.0.0, and the existing Granit, Lumen, Vesper, Zarya and
-Largo releases; it gates `newfon` 0.6.0, `kadet` 1.0.0, `espeak-ng` 1.0.2 and
+`kadet-voice-egor` 1.0.0, external `tremola` 1.0.0 with `tremola-voice-full`
+1.0.0, and the existing Granit, Lumen, Vesper, Zarya and Largo releases; it
+gates `newfon` 0.6.0, `kadet` 1.0.0, `tremola` 1.0.0, `espeak-ng` 1.0.2 and
 `lumen` 1.0.1 on `min_voicego: 2.8.1` — upgrade the core to 2.8.1 before
 installing or updating them. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
@@ -86,7 +87,7 @@ installs as `installed <version> (unmanaged)` and reports broken, pending,
 root-config and available states consistently, so unmanaged installs are no
 longer shown as not installed.
 
-The 2.8 catalog lists twelve engines (run `voicego plugin search` for current
+The 2.8 catalog lists thirteen engines (run `voicego plugin search` for current
 versions). Native engine bundles ship their private TTS libraries under
 `lib/` inside the bundle and need only glibc (and the kernel) from the host:
 
@@ -104,10 +105,11 @@ versions). Native engine bundles ship their private TTS libraries under
 | `zarya` | 1.0.0 | external `Ravino/voicego-engine-zarya` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`zarya-voice-sonya`, meta.tsv/unitdb.dat/samples.pcm, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/zarya/data` with a `data_path` seed |
 | `kadet` | 1.0.0 | external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`kadet-voice-egor`, meta.tsv/pack.json/units.pcm, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/kadet/data` with a `data_path` seed |
 | `largo` | 1.0.0 | external `Ravino/voicego-engine-largo` v0.2.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); two recommended voice data assets (`largo-voice-lina`, `largo-voice-dan`, LGP1 .lgp, 44000 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/largo/data` with a `data_path` seed |
+| `tremola` | 1.0.0 | external `Ravino/voicego-engine-tremola` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); bundled dictionaries/configs; schema-2 bundle (`min_voicego: 2.8.1`); one recommended voice data asset (`tremola-voice-full`, 14-file full ten-voice pack, 22050 Hz, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/tremola/data/full` with a `data_path` seed |
 
 The table lists the 2.8 catalog including the external engine entries
-(`granit`, `lumen`, `vesper`, `zarya`, `kadet` and `largo`, plus the rewritten
-external `newfon`, published from their pinned upstream releases).
+(`granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo` and `tremola`, plus the
+rewritten external `newfon`, published from their pinned upstream releases).
 The in-tree plugins are
 now `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice` 1.0.4 and `piper-streaming`
 1.0.2 (`piper-streaming`: hybrid whole-decode threshold default 1.0 s, clamped
@@ -127,7 +129,7 @@ bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (22 entries, 33 inputs, 62 expected outputs,
+in `plugins/upstreams.lock.json` (24 entries, 33 inputs, 65 expected outputs,
 `0 needs_pin`; `validate --require-pinned` passes; `piper-streaming-source` is
 pinned to source commit `d79a511d0639f14db1be335f91120f1d7111b5df`, and its
 `ref`/`source_url` point to that commit, not a separate plugin release tag).
@@ -149,7 +151,7 @@ After the engine, schema-2 plugins install **recommended compatible** assets by
 default (piper `ru_RU-irina-medium`; `piper-streaming` `piper-streaming-ru_RU-irina-medium`;
 RHVoice Russian language + `irina`; classic
 eSpeak `espeak-data`; `espeak-ng-data` for `espeak-ng`; `kadet-voice-egor` for
-`kadet`), so a normal
+`kadet`; `tremola-voice-full` for `tremola`), so a normal
 `voicego plugin install rhvoice` yields a ready Russian voice on a supported
 host. `newfon-rulex-data` is optional (`recommended: false`), so a plain
 `voicego plugin install newfon` installs the binary-only bundle, leaves
@@ -234,7 +236,7 @@ conformance or reload failure, and `5` conflict.
 ### Granit (external engine release, catalog voice-pack assets)
 
 `granit` 1.0.0 is the pilot for the external engine repository protocol
-(extended to `lumen`, `vesper`, `zarya` and `largo` below):
+(extended to `lumen`, `vesper`, `zarya`, `largo`, `kadet`, `tremola` and `newfon` below):
 the engine release (`Ravino/voicego-engine-granit` `v0.1.0`, C ABI major 1) is
 pinned in `plugins/upstreams.lock.json` (`kind: "engine"`), audited and linked
 as `libgranit_tts.a` into the schema-2 plugin bundle. No TTS library links
@@ -382,6 +384,25 @@ under `$XDG_DATA_HOME/voicego/engines/kadet/data/egor/`, seeding `data_path`.
 Install with `voicego plugin install kadet --yes`; `voicego plugin asset`
 manages the pack.
 
+### Tremola (external engine release, catalog full voice-pack asset)
+
+`tremola` 1.0.0 (`Ravino/voicego-engine-tremola` v0.1.0, `libtremola_tts.a`, C
+ABI major 1) is a clean-room Russian character-voice engine with ten voices
+(`diktor` default, `petrovich`, `faraon`, `gremlin`, `kingkong`, `mysh`,
+`elfy`, `titan`, `pyero`, `kapitan`) and early streaming enabled by default
+(`early_stream = true`, `chunk_samples = 1024`, 22050 Hz mono S16LE). The
+engine release is pinned in the `tremola-engine` lock entry, audited and
+linked statically; configs and docs from the release are staged in the bundle.
+The full 14-file pack (`meta.tsv`, `pack.json`, `manifest.json`, `engine.json`,
+`frontend_tables.json`, `voice.pcm`, `builtin_banks.bin`, seven
+`dicts/*.tsv`) is delivered only as the recommended catalog **data asset**
+`tremola-voice-full` (asset version 1.0.0, kind `voice`) pinned in the
+`tremola-voice-packs` lock entry from the public `voicepacks-v1` release
+(recipe `tremola-voice-pack-release-v1`) and installed under
+`$XDG_DATA_HOME/voicego/engines/tremola/data/full/`, seeding `data_path`.
+Install with `voicego plugin install tremola --yes`; `voicego plugin asset`
+manages the pack.
+
 ### 0.2 Catalog data assets (piper and piper-streaming models, RHVoice, eSpeak, eSpeak NG, Newfon)
 
 `voicego plugin install <engine>[@V]` and `voicego plugin asset` manage
@@ -395,8 +416,9 @@ schema-2 external-engine bundle) and `granit` (three recommended Miron VGV1
 voice packs `granit-voice-miron16ct`, `granit-voice-miron16` and
 `granit-voice-miron11`), `lumen` (six recommended VGTTSIX1 packs), `vesper`
 (two recommended VSPK1 banks), `zarya` (one recommended Sonya pack), `kadet`
-(one recommended Egor pack) and `largo` (two recommended LGP1 packs, `lina`
-and `dan`, 44000 Hz). Asset
+(one recommended Egor pack), `largo` (two recommended LGP1 packs, `lina`
+and `dan`, 44000 Hz) and `tremola` (one recommended full ten-voice pack,
+`tremola-voice-full`, 22050 Hz). Asset
 selections are install-time only; runtime parameters (voice, language,
 `models_path`, `data_path`, `voice_data_path`, threads) stay in the engine
 config and are changed with `voicego ctl` or SSIP.
@@ -626,7 +648,7 @@ with `onnx`, `onnxruntime` and `numpy`, while `verify`/`package` are stdlib-only
 on Python 3.10+. It is catalog-build tooling and is never invoked by the engine
 at runtime.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 22 entries, 33 inputs, 62 expected
+upstream inputs and expected outputs: 24 entries, 33 inputs, 65 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`); `scripts/plugin_upstreams.py
 validate --require-pinned`
@@ -1378,7 +1400,7 @@ eSpeak NG, Newfon, Granit, Lumen, Vesper, Zarya, Kadet and Largo. Maintainer wor
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
-`plugins/upstreams.lock.json` are pinned (22 entries, 33 inputs, 62 expected
+`plugins/upstreams.lock.json` are pinned (24 entries, 33 inputs, 65 expected
 outputs, 0 `needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
@@ -1733,7 +1755,7 @@ qualification and refresh the evidence directory before changing an upstream
 pin or split recipe.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (22 entries, 33 inputs, 62 expected outputs,
+`plugins/upstreams.lock.json` (24 entries, 33 inputs, 65 expected outputs,
 `0 needs_pin`; `piper-streaming-source` is pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`). Validate or watch it, refresh
 real pins, and resolve verified
@@ -1996,7 +2018,7 @@ transition lets clients verify both catalog generations.
   `granit-voice-pack-release-v1`, the Lumen/Vesper/Zarya/Kadet/Largo
   voice-pack recipes),
   schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (22 entries, 33 inputs, 62 expected
+  espeak wrapper. Upstream pins are real (24 entries, 33 inputs, 65 expected
   outputs in the current tree, 0 `needs_pin`, validation green;
   `piper-streaming-source` is pinned to source commit
   `d79a511d0639f14db1be335f91120f1d7111b5df`); license

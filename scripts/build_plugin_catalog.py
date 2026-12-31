@@ -12,7 +12,7 @@ eSpeak-ng); Newfon and eSpeak-ng require voicego 2.8.1.
 Catalog-hosted data archives (RHVoice language/voice packs, classic
 ``espeak-data``, ``espeak-ng-data``, ``newfon-rulex-data``, the three Granit
 Miron voice packs, the five pre-split ``piper-streaming`` voice bundles and
-the external-engine voice packs including ``kadet-voice-egor``)
+the external-engine voice packs including ``kadet-voice-egor`` and ``tremola-voice-full``)
 are supplied by a pinned data build manifest passed with ``--data-manifest
 ENGINE=PATH``.  The manifest JSON contract is::
 
@@ -20,13 +20,13 @@ ENGINE=PATH``.  The manifest JSON contract is::
       "schema_version": 1,
       "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon" | "granit" |
                 "lumen" | "vesper" | "zarya" | "kadet" | "largo" |
-                "piper-streaming",
+                "tremola" | "piper-streaming",
       "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1" |
                 "espeak-ng-data-build-v1" | "newfon-rulex-data-build-v1" |
                 "granit-voice-pack-release-v1" | "lumen-voice-pack-release-v1" |
                 "vesper-voice-pack-release-v1" | "zarya-voice-pack-release-v1" |
                 "kadet-voice-pack-release-v1" | "largo-voice-pack-release-v1" |
-                "split-streaming-bundle-v1",
+                "tremola-voice-pack-release-v1" | "split-streaming-bundle-v1",
       "assets": [
         {
           "id": "rhvoice-lang-ru",
@@ -152,6 +152,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     NEWFON_DATA_BUILD_RECIPE,
     PIPER_STREAMING_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
+    TREMOLA_VOICE_DATA_BUILD_RECIPE,
     VESPER_VOICE_DATA_BUILD_RECIPE,
     ZARYA_VOICE_DATA_BUILD_RECIPE,
     asset_template_ids,
@@ -462,6 +463,7 @@ DATA_MANIFEST_RECIPES = {
     "zarya": ZARYA_VOICE_DATA_BUILD_RECIPE,
     "kadet": KADET_VOICE_DATA_BUILD_RECIPE,
     "largo": LARGO_VOICE_DATA_BUILD_RECIPE,
+    "tremola": TREMOLA_VOICE_DATA_BUILD_RECIPE,
     "piper-streaming": PIPER_STREAMING_BUILD_RECIPE,
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (

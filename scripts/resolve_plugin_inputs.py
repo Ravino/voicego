@@ -137,6 +137,18 @@ ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
         "licenses_prefix": "licenses/",
         "licenses_suffix": (".txt",),
     },
+    "tremola": {
+        "header": "include/tremola_tts.h",
+        "staticlib_candidates": ("libtremola_tts.a", "lib/libtremola_tts.a"),
+        "staticlib_out": "libtremola_tts.a",
+        "dicts_prefix": "",
+        "dicts_suffix": (),
+        "licenses": ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"),
+        "extra_prefixes": (
+            ("configs/", (".json",)),
+            ("docs/", (".md",)),
+        ),
+    },
 }
 ENGINE_MAX_FILES = 64
 ENGINE_MAX_MEMBER_BYTES = 256 * 1024 * 1024
@@ -1037,12 +1049,13 @@ def _extract_engine_artifact(
     header_rel = contract["header"]
     staticlib_candidates = tuple(contract["staticlib_candidates"])
     staticlib_out = contract["staticlib_out"]
-    dicts_prefix = contract["dicts_prefix"]
-    dicts_suffixes = tuple(contract["dicts_suffix"])
+    dicts_prefix = contract.get("dicts_prefix", "")
+    dicts_suffixes = tuple(contract.get("dicts_suffix", ()))
     dict_suffix = None
     licenses = set(contract["licenses"])
     licenses_prefix = contract.get("licenses_prefix", "")
     licenses_suffixes = tuple(contract.get("licenses_suffix", ()))
+    extra_prefixes = tuple(contract.get("extra_prefixes", ()))
     wanted: dict[str, str] = {}
     dicts: dict[str, str] = {}
     extra_licenses: dict[str, str] = {}
@@ -1105,6 +1118,16 @@ def _extract_engine_artifact(
                     )
                 ):
                     extra_licenses[name] = name
+                else:
+                    for prefix, suffixes in extra_prefixes:
+                        rest = name[len(prefix) :] if name.startswith(prefix) else None
+                        if (
+                            rest
+                            and "/" not in rest
+                            and any(rest.endswith(sfx) and len(rest) > len(sfx) for sfx in suffixes)
+                        ):
+                            extra_licenses[name] = name
+                            break
             extracted = 0
             total_bytes = 0
             staged: set[str] = set()

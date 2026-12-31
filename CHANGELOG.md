@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Tremola external engine plugin.** Added the `tremola` 1.0.0 engine plugin
+  (`Ravino/voicego-engine-tremola` v0.1.0 staticlib, C ABI v1, ten Russian
+  character voices with default `diktor`, early streaming defaults, full
+  rate/pitch/volume/timbre/tuning/dictionary controls) with pinned
+  `tremola-engine`/`tremola-voice-packs` lock entries, resolver/audit support,
+  catalog metadata, the recommended `tremola-voice-full` 1.0.0 data asset
+  (`tremola-voice-pack-release-v1` builder), contract/real/race tests, a
+  Tremola SSIP smoke script and catalog workflow/smoke wiring. `voicegod`
+  still links no TTS library.
 - **Kadet external engine plugin and Newfon 0.6.0 migration.** Added the
   `kadet` 1.0.0 engine plugin (`Ravino/voicego-engine-kadet` v0.1.0 staticlib,
   C ABI v1, voice `egor`, early streaming defaults, full rate/pitch/volume,

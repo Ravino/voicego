@@ -324,6 +324,8 @@ class ValidateTests(unittest.TestCase):
                 "piper-streaming-source",
                 "rhvoice-data",
                 "rhvoice-source",
+                "tremola-engine",
+                "tremola-voice-packs",
                 "vesper-engine",
                 "vesper-voice-packs",
                 "zarya-engine",
@@ -479,6 +481,57 @@ class ValidateTests(unittest.TestCase):
                 "0aeb03dfa2dfd0ab643bd460e278cf310b4f663b6ee0051c8b35e59c9cd9825f",
             ],
         )
+        tremola_engine = by_id["tremola-engine"]
+        self.assertEqual(tremola_engine["kind"], "engine")
+        self.assertEqual(tremola_engine["repo"], "Ravino/voicego-engine-tremola")
+        self.assertEqual(tremola_engine["ref"], "v0.1.0")
+        self.assertEqual(
+            tremola_engine["commit"], "5bceb30539044cf7b5bfee21b4b1c622ce6e141e"
+        )
+        self.assertEqual(tremola_engine["engine"]["name"], "tremola")
+        self.assertEqual(tremola_engine["engine"]["version"], "0.1.0")
+        self.assertEqual(tremola_engine["engine"]["c_abi"], {"major": 1, "minor": 0})
+        self.assertEqual(
+            tremola_engine["engine"]["header_sha256"],
+            "8496e3930d8e82bc868e8bb9e61030d503710f319a69485d333f4c943e35811b",
+        )
+        self.assertEqual(tremola_engine["engine"]["supported_arches"], ["amd64", "arm64"])
+        self.assertEqual(
+            [
+                (art["arch"], art["sha256"], art["size"])
+                for art in tremola_engine["expected_artifacts"]
+            ],
+            [
+                (
+                    "amd64",
+                    "717a64188fd598cc6eaee35b94254bd0697f0f69024578f4e37623a7436600c1",
+                    9752124,
+                ),
+                (
+                    "arm64",
+                    "fb719c8a64cb81b80182c7947cc50fd0d2ad02acbc6db8bd9a61dfc8f1076ef7",
+                    9756585,
+                ),
+            ],
+        )
+        tremola_voicepacks = by_id["tremola-voice-packs"]
+        self.assertEqual(tremola_voicepacks["kind"], "data")
+        self.assertEqual(tremola_voicepacks["repo"], "Ravino/voicego-engine-tremola")
+        self.assertEqual(tremola_voicepacks["ref"], "voicepacks-v1")
+        self.assertEqual(tremola_voicepacks["track_latest"], True)
+        self.assertEqual(tremola_voicepacks["asset_watch"], "pinned-only")
+        self.assertEqual(
+            tremola_voicepacks["release_tag_pattern"], r"^voicepacks-v[0-9]+$"
+        )
+        self.assertEqual(
+            [art["id"] for art in tremola_voicepacks["expected_artifacts"]],
+            ["tremola-voice-full"],
+        )
+        self.assertEqual(
+            tremola_voicepacks["expected_artifacts"][0]["sha256"],
+            "97be1e67e2a041d62d79b229a04eccadf2b7c46938857cca8a23de696dbc151b",
+        )
+        self.assertEqual(tremola_voicepacks["expected_artifacts"][0]["size"], 1328866)
         self.assertEqual(
             by_id["newfon-rulex-data"]["tag_pattern"],
             r"^V[0-9]{4}\.[0-9]{2}\.[0-9]{2}$",

@@ -19,8 +19,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
-ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo")
-NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo")
+ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -326,6 +326,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "zarya": ("zarya-voice-pack-release-v1", "zarya-voice-data-manifest.json"),
         "kadet": ("kadet-voice-pack-release-v1", "kadet-voice-data-manifest.json"),
         "largo": ("largo-voice-pack-release-v1", "largo-voice-data-manifest.json"),
+        "tremola": ("tremola-voice-pack-release-v1", "tremola-voice-data-manifest.json"),
         "piper-streaming": (
             "split-streaming-bundle-v1",
             "piper-streaming-models-manifest.json",
@@ -383,7 +384,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
-            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo"):
+            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola"):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar
                 check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
@@ -422,6 +423,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             fail("kadet data manifest must contain exactly the Egor voice pack")
         if engine == "largo" and seen_ids != {"largo-voice-lina", "largo-voice-dan"}:
             fail("largo data manifest must contain exactly the Lina and Dan voice packs")
+        if engine == "tremola" and seen_ids != {"tremola-voice-full"}:
+            fail("tremola data manifest must contain exactly the full voice pack")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -659,6 +662,13 @@ def verify_catalog(
                 fail("catalog largo must expose the Lina and Dan voice-pack assets")
             if not isinstance(version_doc.get("config_schema"), dict):
                 fail("catalog largo version must carry config_schema")
+        if engine == "tremola":
+            if version_doc.get("min_voicego") != "2.8.1":
+                fail("catalog tremola min_voicego must be 2.8.1")
+            if not isinstance(plugin.get("assets"), list) or len(plugin["assets"]) != 1:
+                fail("catalog tremola must expose the full voice-pack asset")
+            if not isinstance(version_doc.get("config_schema"), dict):
+                fail("catalog tremola version must carry config_schema")
         assets = version_doc.get("assets")
         if not isinstance(assets, list) or len(assets) != len(arches):
             fail(
@@ -779,6 +789,7 @@ def verify_catalog(
                 "kadet-voice-egor",
                 "largo-voice-lina",
                 "largo-voice-dan",
+                "tremola-voice-full",
             }
             if item.get("recommended") is not expected_recommended:
                 fail(
@@ -787,7 +798,7 @@ def verify_catalog(
                 )
             expected_min_voicego = (
                 "2.8.1"
-                if engine in ("newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo")
+                if engine in ("newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
                 else "2.8.0"
             )
             if item.get("min_voicego") != expected_min_voicego:

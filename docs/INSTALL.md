@@ -419,8 +419,8 @@ speech-dispatcher on the same socket path. Prevent that (see §7):
 Release packages ship and enable only the core engine `espeak-ng` in
 `configs/release/voicego.toml` (`/etc/voicego/voicego.toml`, or
 `~/.config/voicego/voicego.toml` for a per-user install). Classic espeak,
-RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet
-and largo are **optional out-of-core plugins**: their binaries, configs and
+RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet,
+largo and tremola are **optional out-of-core plugins**: their binaries, configs and
 libraries are not in release artifacts. The catalog also offers an
 `espeak-ng` plugin bundle with the recommended `espeak-ng-data` asset for
 hosts that prefer a self-contained per-user engine over the system
@@ -429,8 +429,9 @@ Install them for the current
 user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; the published
 catalog includes Linux `amd64`/`arm64` artifacts for `espeak-ng`,
-`piper-streaming`, Newfon 0.6.0 (external staticlib), Kadet 1.0.0 (external
-staticlib) and the other external engines with `min_voicego: 2.8.1` gating;
+`piper-streaming`, Newfon 0.6.0 (external staticlib), Kadet 1.0.0 and Tremola
+1.0.0 (external staticlib) and the other external engines with `min_voicego:
+2.8.1` gating;
 the schema-2 catalog needs voicego 2.8+; see
 [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md)) or from a local signed bundle. Catalog installs bundle
 the engine's private libraries under `$ORIGIN/lib` and offer recommended data
@@ -468,6 +469,7 @@ required):
 | `piper` | eager (managed drop-in; plugin config supports lazy) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (seeded or generated) | plugin-bundled sherpa-onnx/ONNX Runtime libs; VITS models from catalog assets or user-supplied | Models are not shipped; recommended asset install adds `ru_RU-irina-medium`, or supply your own under `models_path`; see [Piper (optional)](#piper-optional) |
 | `newfon` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` (seeded) | Pinned external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked into the plugin (no host TTS library); speech works without Rulex; optional `newfon-rulex-data` catalog asset or user `data_path` enables Rulex (`use_rulex = true`) | Catalog `newfon` 0.6.0 is a schema-2 bundle (`min_voicego: 2.8.1`); see [Newfon (optional)](#newfon-optional) |
 | `kadet` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/kadet.toml` (seeded) | Pinned external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (no host TTS library); recommended `kadet-voice-egor` catalog voice pack under `data_path` | Early streaming enabled by default (22050 Hz, Russian/Ukrainian); see [`cmd/voicego-engine-kadet/README.md`](../cmd/voicego-engine-kadet/README.md) |
+| `tremola` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/tremola.toml` (seeded) | Pinned external `Ravino/voicego-engine-tremola` v0.1.0 staticlib linked into the plugin (no host TTS library); recommended `tremola-voice-full` catalog voice pack under `data_path/full/` | Ten Russian character voices (`diktor` default); early streaming enabled by default (22050 Hz); see [`cmd/voicego-engine-tremola/README.md`](../cmd/voicego-engine-tremola/README.md) |
 
 Install the core engine dependency explicitly if you skipped Recommends:
 
@@ -636,7 +638,8 @@ publish run 52832296402; `plugin-index-v2.json` SHA-256
 `amd64`/`arm64` artifacts; the frozen schema-1 catalog on the same release
 serves shipped 2.7.x clients and is not read by this CLI. The published
 catalog includes external `newfon` 0.6.0, external `kadet` 1.0.0 with
-`kadet-voice-egor` 1.0.0, and `min_voicego: 2.8.1` gating on `newfon`, `kadet`,
+`kadet-voice-egor` 1.0.0, external `tremola` 1.0.0 with `tremola-voice-full`
+1.0.0, and `min_voicego: 2.8.1` gating on `newfon`, `kadet`, `tremola`,
 `espeak-ng` 1.0.2 and `lumen` 1.0.1 (upgrade core to 2.8.1 before installing
 or updating them). A
 release build of `voicego` embeds the project

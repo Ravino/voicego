@@ -135,6 +135,9 @@ Notable differences from the hand-copied source layout:
 - Kadet's `kadet.example.toml` uses `data_path` for voice packs; installing
   the recommended `kadet-voice-egor` asset seeds
   `$XDG_DATA_HOME/voicego/engines/kadet/data` with `egor/{meta.tsv,pack.json,units.pcm}`.
+- Tremola uses `data_path` for its full voice pack; installing the recommended
+  `tremola-voice-full` asset seeds `$XDG_DATA_HOME/voicego/engines/tremola/data`
+  with `full/{meta.tsv,pack.json,manifest.json,voice.pcm,dicts/*.tsv,...}`.
 - An unavailable enabled engine (missing plugin binary, `libespeak*` or, for
   optional RHVoice, `librhvoice*`, voice data, or piper model/libs) is
   excluded with a WARN and the daemon serves the remaining engines; boot is

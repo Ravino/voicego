@@ -207,7 +207,7 @@ $(cat "$e/install.err")"
 fi
 
 # Check every catalog engine archive on this distro before install flows.
-for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo; do
+for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo tremola; do
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -642,6 +642,35 @@ for voice in lina dan; do
   wait_pcm "$e/daemon.log" 0
   stop_daemon
 done
+set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
+
+# --- Tremola: schema-2 bundle + recommended catalog full voice pack ---
+log "tremola flow"
+e="$W/tremola"
+write_env_config "$e" tremola ru diktor
+set_env_vars "$e"
+run_cli plugin info tremola --index "$INDEX" --trust-key "$TRUST_KEY" --json >"$e/info.json"
+grep -qF '"engine": "tremola"' "$e/info.json" || grep -qF '"name": "tremola"' "$e/info.json" || fail "tremola info output unexpected"
+install_from_catalog "$e" tremola --yes --no-reload
+[ -f "$e/config/voicego/engines/tremola.toml" ] || fail "tremola engine config missing"
+check_config "$e/config/voicego/engines/tremola.toml" \
+  '^[[:space:]]*default_voice[[:space:]]*=[[:space:]]*"diktor"' \
+  '^[[:space:]]*data_path[[:space:]]*=[[:space:]]*"[^"]+"'
+tremola_data="$e/data/voicego/engines/tremola/data"
+grep -qF "data_path = \"$tremola_data\"" "$e/config/voicego/engines/tremola.toml" || \
+  fail "tremola data_path was not seeded to $tremola_data"
+check_asset_installed tremola tremola-voice-full "$e"
+for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv; do
+  [ -f "$tremola_data/full/$file" ] || fail "tremola asset full $file missing at $tremola_data/full"
+done
+[ -f "$e/config/voicego/engines.d/tremola.toml" ] || fail "tremola drop-in missing"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/tremola/1.0.0" --engine tremola --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+start_daemon "$e"
+wait_runtime "$e" tremola 0 0
+"$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine tremola -language ru \
+  -voice diktor -text "привет" -timeout 120s | tee "$e/ssip-diktor.txt"
+wait_pcm "$e/daemon.log" 0
+stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---

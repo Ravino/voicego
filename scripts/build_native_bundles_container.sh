@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/build_native_bundles_container.sh \
-#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo --arch amd64|arm64 \
+#     --engine rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo|tremola --arch amd64|arm64 \
 #     --distro debian11 \
 #     --inputs DIR --out DIR --go-version VER [--smoke-data DIR] \
 #     [--revision REV] [--version VER] [--source-date-epoch SEC] \
@@ -62,7 +62,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ENGINE" ] || die "--engine is required"
-case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo) ;; *) die "unsupported --engine: $ENGINE" ;; esac
+case "$ENGINE" in rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo|tremola) ;; *) die "unsupported --engine: $ENGINE" ;; esac
 [ -n "$ARCH" ] || die "--arch is required"
 case "$ARCH" in amd64|arm64) ;; *) die "unsupported --arch: $ARCH (supported: amd64, arm64)" ;; esac
 [ -n "$DISTRO" ] || die "--distro is required"
@@ -547,6 +547,21 @@ elif engine == "largo":
     found = True
     cfg_text = ""
     note = "largo initialized with empty config (LGP1 .lgp voice packs are catalog data assets)"
+elif engine == "tremola":
+    voices_dir = None
+    if provided:
+        for d in bounded_dirs(root, 5):
+            if (d / "pack.json").is_file() and (d / "meta.tsv").is_file() and (d / "voice.pcm").is_file():
+                voices_dir = d.parent if d.name == "full" else d
+                break
+    if voices_dir is not None:
+        cfg_text = f"voices_dir = {json.dumps(str(voices_dir))}\n"
+        found = True
+        note = f"tremola voices_dir={voices_dir}"
+    else:
+        found = True
+        cfg_text = ""
+        note = "tremola initialized with empty config (the full Tremola voice pack is a catalog data asset)"
 else:
     raise SystemExit(f"unknown engine: {engine}")
 
@@ -684,7 +699,7 @@ PY_GRANIT_LOCK
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/cmd/voicego-engine-granit/build_bundle.py "${build_args[@]}"
         ;;
-    lumen|vesper|zarya|kadet|newfon|largo)
+    lumen|vesper|zarya|kadet|newfon|largo|tremola)
         ENGINE_INPUT_DIR="$(find_external_engine_dir "$ENGINE")" || FAIL "normalized ${ENGINE} engine input (include/${ENGINE}_tts.h + lib${ENGINE}_tts.a) not found under /work/inputs"
         LOG "${ENGINE} engine input: $ENGINE_INPUT_DIR"
         mapfile -t engine_meta < <(python3 - /work/repo/plugins/upstreams.lock.json "$ENGINE" <<'PY_ENGINE_LOCK'

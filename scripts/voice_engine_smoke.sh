@@ -1,18 +1,18 @@
 #!/bin/bash
 # voice_engine_smoke.sh — isolated test-daemon SSIP smoke for a native Russian
-# engine plugin (lumen, vesper, zarya, kadet, newfon or largo). Null sink, own socket/pid/runtime
+# engine plugin (lumen, vesper, zarya, kadet, newfon, largo or tremola). Null sink, own socket/pid/runtime
 # under the project tmp root; never touches production voicegod, ~/.local or
 # any audio device.
 #
-# Usage: voice_engine_smoke.sh <lumen|vesper|zarya|kadet|newfon|largo>
+# Usage: voice_engine_smoke.sh <lumen|vesper|zarya|kadet|newfon|largo|tremola>
 # Env overrides:
 #   LUMEN_ENGINE_DIR / VESPER_ENGINE_DIR / ZARYA_ENGINE_DIR / KADET_ENGINE_DIR /
-#   NEWFON_ENGINE_DIR / LARGO_ENGINE_DIR
+#   NEWFON_ENGINE_DIR / LARGO_ENGINE_DIR / TREMOLA_ENGINE_DIR
 #       (normalized release input directory)
-#   LUMEN_OUT / VESPER_OUT / ZARYA_OUT / KADET_OUT / NEWFON_OUT / LARGO_OUT
+#   LUMEN_OUT / VESPER_OUT / ZARYA_OUT / KADET_OUT / NEWFON_OUT / LARGO_OUT / TREMOLA_OUT
 #       (plugin bundle output directory)
-#   LUMEN_TEST_VOICES_DIR / ... / KADET_TEST_VOICES_DIR / LARGO_TEST_VOICES_DIR
-#       (clean test voice packs)
+#   LUMEN_TEST_VOICES_DIR / ... / KADET_TEST_VOICES_DIR / LARGO_TEST_VOICES_DIR /
+#   TREMOLA_TEST_VOICES_DIR (clean test voice packs)
 #   <ENGINE>_SMOKE_KEEP=1 keeps the scratch directory and prints its path.
 #
 # Steps:
@@ -124,8 +124,23 @@ default_preset = "warm"'
         CANCEL_REPEATS=1000
         ALLOW_ZERO_CANCEL_BYTES=0
         ;;
+    tremola)
+        ENV_PREFIX=TREMOLA
+        ENGINE_DIR="${TREMOLA_ENGINE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/native-inputs/tremola-amd64}"
+        OUT="${TREMOLA_OUT:-}"
+        VOICES_DIR="${TREMOLA_TEST_VOICES_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build/tremola-voice-src}"
+        DEFAULT_VOICE="diktor"
+        EXPECTED_VOICES="diktor,elfy,faraon,gremlin,kapitan,kingkong,mysh,petrovich,pyero,titan"
+        EXPECTED_RATE="22050"
+        CONFIG_EXTRA='default_voice = "diktor"'
+        ROOT_PREFIX="tm"
+        # Tremola renders many times faster than realtime; use a long slower
+        # utterance so the mid-stream STOP path is reliably exercised.
+        CANCEL_REPEATS=1000
+        ALLOW_ZERO_CANCEL_BYTES=0
+        ;;
     *)
-        echo "usage: $0 <lumen|vesper|zarya|kadet|newfon|largo>" >&2
+        echo "usage: $0 <lumen|vesper|zarya|kadet|newfon|largo|tremola>" >&2
         exit 2
         ;;
 esac
@@ -188,6 +203,14 @@ case "${ENGINE}" in
         if ! { [ -f "${VOICES_DIR}/lina.lgp" ] || [ -f "${VOICES_DIR}/lina/lina.lgp" ]; } ||
            ! { [ -f "${VOICES_DIR}/dan.lgp" ] || [ -f "${VOICES_DIR}/dan/dan.lgp" ]; }; then
             echo "SKIP: largo voice packs not found under ${VOICES_DIR} (set LARGO_TEST_VOICES_DIR)" >&2
+            exit 0
+        fi
+        ;;
+    tremola)
+        if [ ! -f "${VOICES_DIR}/pack.json" ] &&
+           [ ! -f "${VOICES_DIR}/full/pack.json" ] &&
+           [ ! -f "${VOICES_DIR}/tremola/pack.json" ]; then
+            echo "SKIP: tremola voice pack not found under ${VOICES_DIR} (set TREMOLA_TEST_VOICES_DIR)" >&2
             exit 0
         fi
         ;;

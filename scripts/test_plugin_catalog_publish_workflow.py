@@ -269,6 +269,7 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "zarya").mkdir(parents=True, exist_ok=True)
     (data_stage / "kadet").mkdir(parents=True, exist_ok=True)
     (data_stage / "largo").mkdir(parents=True, exist_ok=True)
+    (data_stage / "tremola").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
@@ -290,6 +291,7 @@ def build_fixture(workspace: Path) -> dict:
             ("zarya", "1.0.0"),
             ("kadet", "1.0.0"),
             ("largo", "1.0.0"),
+            ("tremola", "1.0.0"),
         )
     )
     for name in engine_bundles:
@@ -463,6 +465,7 @@ def build_fixture(workspace: Path) -> dict:
         ("zarya", "zarya-voice-pack-release-v1", ("sonya",)),
         ("kadet", "kadet-voice-pack-release-v1", ("egor",)),
         ("largo", "largo-voice-pack-release-v1", ("lina", "dan")),
+        ("tremola", "tremola-voice-pack-release-v1", ("full",)),
     )
     for engine, recipe, packs in voice_engine_fixtures:
         entries = []
@@ -749,22 +752,22 @@ def test_pinned_build_revisions(workflow: dict) -> None:
     ]
     if not any(
         "plugin_build_revisions.py check-lock" in run
-        and "for engine in granit lumen vesper zarya kadet largo newfon" in run
+        and "for engine in granit lumen vesper zarya kadet largo tremola newfon" in run
         and '--engine "${engine}"' in run
         for run in verify_lock_runs
     ):
         raise AssertionError("verify-lock does not cross-check the external engine pins")
     rows = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
-    if len(rows) != 24:
-        raise AssertionError(f"expected 24 native matrix rows, found {len(rows)}")
-    for engine in ("granit", "lumen", "vesper", "zarya", "kadet", "largo"):
+    if len(rows) != 26:
+        raise AssertionError(f"expected 26 native matrix rows, found {len(rows)}")
+    for engine in ("granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola"):
         engine_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == engine}
         if engine_rows != {(engine, "amd64"), (engine, "arm64")}:
             raise AssertionError(f"{engine} matrix rows mismatch: {engine_rows!r}")
     prepare_run = find_step(workflow, "build-native", "Prepare pinned native inputs")["run"]
     if (
         "resolve_plugin_inputs.py engine" not in prepare_run
-        or "granit|lumen|vesper|zarya|kadet|newfon|largo)" not in prepare_run
+        or "granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)" not in prepare_run
         or '--engine "${ENGINE}"' not in prepare_run
     ):
         raise AssertionError("build-native does not resolve the external engine inputs")
@@ -1287,6 +1290,7 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
         "zarya",
         "kadet",
         "largo",
+        "tremola",
     )
     arches = ("amd64", "arm64")
     native_names = [
@@ -1821,6 +1825,13 @@ DATA_ASSET_MANIFEST_FIXTURES = (
         True,
     ),
     (
+        "tremola",
+        "tremola-voice-data-manifest.json",
+        "tremola-voice-pack-release-v1",
+        (("tremola-voice-full", "1.0.0"),),
+        True,
+    ),
+    (
         "piper-streaming",
         "piper-streaming-models-manifest.json",
         "split-streaming-bundle-v1",
@@ -1960,6 +1971,12 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
             (
                 ("largo-voice-lina", "1.0.0", True),
                 ("largo-voice-dan", "1.0.0", True),
+            ),
+        ),
+        "tremola": (
+            "tremola-voice-data-manifest.json",
+            (
+                ("tremola-voice-full", "1.0.0", True),
             ),
         ),
         "piper-streaming": (

@@ -1247,7 +1247,7 @@ supplied.
   `voicego-plugin check` when qemu-user is available.
 
 
-## External engine releases (granit, lumen, vesper, zarya, kadet, largo, newfon)
+## External engine releases (granit, lumen, vesper, zarya, kadet, largo, tremola, newfon)
 
 - **`pin_engine_release.py`** — maintainer-only pinning tool for a
   `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
@@ -1265,34 +1265,35 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|kadet|largo|newfon --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, dictionaries,
   top-level licenses and (for Newfon) `licenses/*.txt` (ignoring upstream CLI
   and shared libraries), audits the result
   with `engine_staticlib_audit.py` and writes the normalized input directory
   plus optional metadata JSON.
-- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py pack-release|build-catalog`** —
+- **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py` / `build_tremola_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
-  VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`)
-  and Largo LGP1 voice packs, builds deterministic release assets
+  VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`),
+  Largo LGP1 and Tremola full (`meta.tsv`/`pack.json`/`manifest.json`/`voice.pcm`)
+  voice packs, builds deterministic release assets
   (`pack-release`) or catalog data assets plus `<engine>-voice-data-manifest.json`
   (`build-catalog`) from lock-pinned upstream archives (or `--release-dir`),
   and refuses forbidden vendor terms, redistribution restrictions, tampered
   checksums and mismatched pack ids. Used by the catalog publish `data-assets`
   and `verify-reproduce` stages.
-- **`pin_voicepack_release.py --engine lumen|vesper|zarya|kadet|largo --release-dir DIR --write-lock`** —
+- **`pin_voicepack_release.py --engine lumen|vesper|zarya|kadet|largo|tremola --release-dir DIR --write-lock`** —
   verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`,
-  `vesper-voice-packs`, `zarya-voice-packs`, `kadet-voice-packs` or
-  `largo-voice-packs` lock entry
+  `vesper-voice-packs`, `zarya-voice-packs`, `kadet-voice-packs`,
+  `largo-voice-packs` or `tremola-voice-packs` lock entry
   with every archive URL, SHA-256 and size.
-- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|kadet|largo|newfon`** — links the
+- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|kadet|largo|tremola|newfon`** — links the
   normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
-  Debian 11 builder container, stages the bundled dictionaries and licenses,
+  Debian 11 builder container, stages the bundled dictionaries/configs/docs and licenses,
   emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke
   log and deterministic archive. Local equivalents:
   `cmd/voicego-engine-<engine>/build_native.sh` and `make <engine>-*`.
-- **`scripts/voice_engine_smoke.sh`, `scripts/kadet_smoke.sh`, `scripts/newfon_smoke.sh`** —
+- **`scripts/voice_engine_smoke.sh`, `scripts/kadet_smoke.sh`, `scripts/tremola_smoke.sh`, `scripts/newfon_smoke.sh`** —
   isolated extracted-bundle smoke checks (null sink) for the external engines
   including real voice/data pack validation.
 - **`contrib/build/smoke/granit-synthetic-pack/`** — tiny synthetic VGV1 test

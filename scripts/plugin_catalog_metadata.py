@@ -23,7 +23,7 @@ from plugin_catalog_common import (
     validate_host_requirements,
 )
 
-ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo")
+ENGINE_ORDER = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
 ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
@@ -177,6 +177,20 @@ ENGINE_META: dict[str, dict[str, Any]] = {
         "group": "main",
         "source_repo": "https://github.com/Ravino/voicego-engine-largo",
     },
+    "tremola": {
+        "display_name": "Tremola",
+        "description": (
+            "Clean-room Russian character-voice speech engine from the external "
+            "Ravino/voicego-engine-tremola repository, linked as a pinned "
+            "staticlib; the full ten-voice Tremola Russian Character Voices pack "
+            "is delivered as a recommended catalog data asset pinned from the "
+            "voicepacks-v1 release."
+        ),
+        "tags": ["tremola", "ru"],
+        "catalog_tags": ["tremola", "ru"],
+        "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-tremola",
+    },
 }
 
 # The 2.8.1 catalog refresh introduces the data asset kind and the
@@ -195,6 +209,7 @@ ENGINE_MIN_VOICEGO = {
     "zarya": CATALOG_REFRESH_MIN_VOICEGO,
     "kadet": CATALOG_REFRESH_MIN_VOICEGO,
     "largo": CATALOG_REFRESH_MIN_VOICEGO,
+    "tremola": CATALOG_REFRESH_MIN_VOICEGO,
 }
 ENGINE_PROTOCOL_MIN_MINOR = {
     "piper-streaming": 3,
@@ -205,6 +220,7 @@ ENGINE_PROTOCOL_MIN_MINOR = {
     "zarya": 0,
     "kadet": 0,
     "largo": 0,
+    "tremola": 0,
 }
 ENGINE_DEFAULT_LOAD = {"piper-streaming": "eager"}
 
@@ -683,6 +699,14 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "source_revision": "285745170c286ed3b9139e0d6b5a76e2552a0161",
         "build_recipe": "largo-engine-release-v1",
     },
+    "tremola": {
+        "license": "MIT OR Apache-2.0",
+        "license_url": "https://github.com/Ravino/voicego-engine-tremola/blob/v0.1.0/LICENSE",
+        "license_class": "free",
+        "source_url": "https://github.com/Ravino/voicego-engine-tremola/releases/tag/v0.1.0",
+        "source_revision": "5bceb30539044cf7b5bfee21b4b1c622ce6e141e",
+        "build_recipe": "tremola-engine-release-v1",
+    },
 }
 GRANIT_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-granit/releases/tag/voicepacks-v1"
@@ -795,6 +819,23 @@ KADET_VOICE_LICENSE: dict[str, str] = {
     "license_url": KADET_VOICE_SOURCE_URL,
 }
 KADET_VOICE_REQUIREMENT_ID = "kadet_voices"
+TREMOLA_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-tremola/releases/tag/voicepacks-v1"
+)
+TREMOLA_VOICE_SOURCE_REVISION = "voicepacks-v1"
+TREMOLA_VOICE_DATA_BUILD_RECIPE = "tremola-voice-pack-release-v1"
+TREMOLA_VOICE_ASSET_VERSION = "1.0.0"
+TREMOLA_VOICE_LOCK_ENTRY = "tremola-voice-packs"
+# (pack id, display name, native sample rate) in catalog order.
+TREMOLA_VOICE_PACKS: list[tuple[str, str, int]] = [
+    ("full", "Tremola Russian Character Voices", 22050),
+]
+TREMOLA_VOICE_LICENSE: dict[str, str] = {
+    "license": "Unknown (Tremola voice pack data; see release notes)",
+    "license_class": "unknown",
+    "license_url": TREMOLA_VOICE_SOURCE_URL,
+}
+TREMOLA_VOICE_REQUIREMENT_ID = "tremola_voices"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -2113,6 +2154,150 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
             max=10000,
         ),
     ],
+    "tremola": [
+        _field(
+            "data_path",
+            "path",
+            "Per-user engine data root for the full Tremola voice pack (<data_path>/full/); empty resolves to $XDG_DATA_HOME/voicego/engines/tremola/data.",
+            "data",
+            default="",
+        ),
+        _field(
+            "voices_dir",
+            "path",
+            "Optional voices/pack root override; empty uses TREMOLA_VOICES_DIR, TREMOLA_PACK_DIR, TREMOLA_PACKS_DIR, VOICEGO_VOICES_DIR, then data_path.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_path",
+            "path",
+            "Optional user stress dictionary file or directory passed as params.dict_path; empty uses TREMOLA_DICT_DIR when set.",
+            "data",
+            default="",
+        ),
+        _field(
+            "dict_dir",
+            "path",
+            "Accepted alias for dict_path; set at most one.",
+            "data",
+            default="",
+        ),
+        _field(
+            "default_voice",
+            "string",
+            "Voice preset id used when a request omits the voice; empty selects the pack default (diktor), then the first voice.",
+            "voices",
+            default="diktor",
+        ),
+        _field(
+            "early_stream",
+            "boolean",
+            "The engine streams PCM clause-incrementally as soon as each clause is rendered (always on); keep true for out-of-box low latency.",
+            "latency",
+            default=True,
+        ),
+        _field(
+            "chunk_samples",
+            "integer",
+            "PCM callback chunk size in samples requested from the engine (256 is the C ABI low-latency setting).",
+            "latency",
+            default=1024,
+            min=64,
+            max=65536,
+        ),
+        _field(
+            "speed",
+            "integer",
+            "Native speed grid value (0..100, default 50); continuous rate is max(0.3, speed/50).",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "pitch",
+            "integer",
+            "Native pitch grid value (0..100, default 50); 50 maps to tuning 1000 and the pitch factor is 1 + (pitch-50)/250.",
+            "prosody",
+            default=50,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "volume",
+            "integer",
+            "Native volume grid value (0..100, default 100); 0 mutes and the linear factor is volume/100.",
+            "audio",
+            default=100,
+            min=0,
+            max=100,
+        ),
+        _field(
+            "rate",
+            "number",
+            "Optional multiplicative rate factor override mapped to speed as round(rate*50).",
+            "prosody",
+            min=0.2,
+            max=4.0,
+        ),
+        _field(
+            "pitch_scale",
+            "number",
+            "Optional multiplicative pitch factor override mapped to pitch as round(50+(pitch_scale-1)*250).",
+            "prosody",
+            min=0.5,
+            max=2.0,
+        ),
+        _field(
+            "volume_scale",
+            "number",
+            "Optional multiplicative volume factor override mapped to volume as round(volume_scale*100).",
+            "audio",
+            min=0.0,
+            max=2.0,
+        ),
+        _field(
+            "engine",
+            "string",
+            "Engine path override passed as params.engine.",
+            "prosody",
+            default="auto",
+            enum=["auto", "allophon", "builtin"],
+        ),
+        _field(
+            "dict_on",
+            "boolean",
+            "Apply the configured user dictionary; false clears dict_path.",
+            "text",
+            default=True,
+        ),
+        _field(
+            "lang",
+            "string",
+            "Pack language (Russian only).",
+            "text",
+            default="ru",
+            enum=["ru"],
+        ),
+        _field(
+            "timbre",
+            "integer",
+            "Optional timbre preset override 0..9; unset keeps the voice preset default.",
+            "prosody",
+            min=0,
+            max=9,
+        ),
+        _field(
+            "tuning",
+            "integer",
+            "Optional tuning 0..2000 (default 1000); tuning/20 maps to the C ABI pitch grid (50 = tuning 1000).",
+            "prosody",
+            default=1000,
+            min=0,
+            max=2000,
+        ),
+    ],
 }
 
 VOICES_META: dict[str, dict[str, Any]] = {
@@ -2130,6 +2315,7 @@ VOICES_META["vesper"] = {"mode": "dynamic"}
 VOICES_META["zarya"] = {"mode": "dynamic"}
 VOICES_META["kadet"] = {"mode": "dynamic"}
 VOICES_META["largo"] = {"mode": "dynamic"}
+VOICES_META["tremola"] = {"mode": "dynamic"}
 MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "rhvoice": 2,
     "piper": 2,
@@ -2145,6 +2331,7 @@ MANIFEST_SCHEMA_VERSIONS: dict[str, int] = {
     "zarya": 2,
     "kadet": 2,
     "largo": 2,
+    "tremola": 2,
 }
 
 
@@ -2326,6 +2513,16 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "largo": [
         {"entry": {
             "id": LARGO_VOICE_REQUIREMENT_ID,
+            "kind": "voice_data",
+            "config_key": "data_path",
+            "default": "",
+            "provided_by": ["catalog", "user"],
+            "optional": False,
+        }},
+    ],
+    "tremola": [
+        {"entry": {
+            "id": TREMOLA_VOICE_REQUIREMENT_ID,
             "kind": "voice_data",
             "config_key": "data_path",
             "default": "",
@@ -2720,6 +2917,41 @@ def _largo_voice_asset_templates() -> list[dict[str, Any]]:
 
 LARGO_ASSET_TEMPLATES = _largo_voice_asset_templates()
 
+
+def _tremola_voice_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for pack, display, sample_rate in TREMOLA_VOICE_PACKS:
+        templates.append(
+            _data_asset_common(
+                asset_id=f"tremola-voice-{pack}",
+                kind="voice",
+                asset_version=TREMOLA_VOICE_ASSET_VERSION,
+                requires_plugin=">=1.0.0 <2.0.0",
+                display_name=f"Tremola Russian voices: {display}",
+                description=(
+                    f"Tremola voice pack {pack} ({display}, {sample_rate} Hz) "
+                    "with ten Russian character voices (diktor, petrovich, "
+                    "faraon, gremlin, kingkong, mysh, elfy, titan, pyero, "
+                    "kapitan) installed under the engine data directory as "
+                    "the full Tremola voice pack."
+                ),
+                license_info=TREMOLA_VOICE_LICENSE,
+                tags=["data", "voice", "tremola", "ru", pack],
+                install_path=pack,
+                source_url=TREMOLA_VOICE_SOURCE_URL,
+                source_revision=TREMOLA_VOICE_SOURCE_REVISION,
+                build_recipe=TREMOLA_VOICE_DATA_BUILD_RECIPE,
+                recommended=True,
+                min_voicego=ENGINE_MIN_VOICEGO["tremola"],
+                language="ru",
+                voice=pack,
+            )
+        )
+    return templates
+
+
+TREMOLA_ASSET_TEMPLATES = _tremola_voice_asset_templates()
+
 ASSET_KINDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "contract_version": 1,
@@ -3064,7 +3296,35 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
             }
         },
     },
-
+    "tremola": {
+        "contract_version": 1,
+        "kinds": {
+            "voice": {
+                "class": "data",
+                "display": {"singular": "voice pack", "plural": "voice packs"},
+                "binding": {
+                    "requirement": TREMOLA_VOICE_REQUIREMENT_ID,
+                    "runtime_key": "data_path",
+                    "root": "engine_data",
+                    "path_policy": "component",
+                },
+                "layout": {
+                    "validator": "generic_tree",
+                    "required": [
+                        "meta.tsv",
+                        "pack.json",
+                        "manifest.json",
+                        "engine.json",
+                        "frontend_tables.json",
+                        "voice.pcm",
+                        "builtin_banks.bin",
+                        "dicts/*.tsv",
+                    ],
+                    "forbidden": ["*.tar*", "*.so*", "lib/"],
+                },
+            }
+        },
+    },
 }
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
@@ -3080,6 +3340,7 @@ PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
     "zarya": ZARYA_ASSET_TEMPLATES,
     "kadet": KADET_ASSET_TEMPLATES,
     "largo": LARGO_ASSET_TEMPLATES,
+    "tremola": TREMOLA_ASSET_TEMPLATES,
 }
 
 def _copy_json(value: Any) -> Any:

@@ -343,7 +343,7 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
    (libespeak-ng)                        (libespeak)
 
   optional per-user plugins: rhvoice, piper, piper-streaming, newfon, granit,
-  lumen, vesper, zarya, kadet, largo (separate subprocesses)
+  lumen, vesper, zarya, kadet, largo, tremola (separate subprocesses)
 ```
 
 - **`voicegod`** is the daemon. It terminates SSIP, routes requests, supervises
@@ -457,8 +457,8 @@ For the tarball, extract it and run `./install.sh` as your user (then enable
 
 **Engines.** Core release artifacts ship and enable only `espeak-ng` in
 `configs/release/voicego.toml`; classic espeak, espeak-ng (catalog plugin),
-RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet
-and largo are **optional out-of-core plugins** installed per user (no root)
+RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya, kadet,
+largo and tremola are **optional out-of-core plugins** installed per user (no root)
 from native plugin bundles, and their binaries, configs and libraries are not
 in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
@@ -474,12 +474,12 @@ available enabled engine). See [`docs/INSTALL.md`](docs/INSTALL.md) §5 for
 prerequisites and voice/model setup, and
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md#0-using-the-published-plugin-catalog)
 for installing classic espeak, espeak-ng, RHVoice, piper, piper-streaming,
-Newfon, Granit, Lumen, Vesper, Zarya, Kadet and Largo from the
+Newfon, Granit, Lumen, Vesper, Zarya, Kadet, Largo and Tremola from the
 default signed plugin catalog (`voicego plugin search`/`info`/`install`; the
 schema-2 catalog requires voicego 2.8+; the published catalog includes Linux
-`amd64` and `arm64` artifacts, external `newfon` 0.6.0 and `kadet` 1.0.0
-(with `kadet-voice-egor` 1.0.0), and `espeak-ng` 1.0.2 gated on
-`min_voicego: 2.8.1`) or
+`amd64` and `arm64` artifacts, external `newfon` 0.6.0, `kadet` 1.0.0
+(with `kadet-voice-egor` 1.0.0) and `tremola` 1.0.0 (with `tremola-voice-full`
+1.0.0), and `espeak-ng` 1.0.2 gated on `min_voicego: 2.8.1`) or
 from local bundles; the
 catalog and bundle build/sign/publish runbook is in
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8.
@@ -499,7 +499,13 @@ production speech"). Kadet (`voicego-engine-kadet`, plugin version 1.0.0) is
 an external engine linking `Ravino/voicego-engine-kadet` v0.1.0
 `libkadet_tts.a`, exposes Russian/Ukrainian with `egor`, enables early
 streaming by default, and installs the recommended `kadet-voice-egor` catalog
-asset under `data_path`.
+asset under `data_path`. Tremola (`voicego-engine-tremola`, plugin version
+1.0.0) links `Ravino/voicego-engine-tremola` v0.1.0 `libtremola_tts.a` (C ABI
+v1, no host TTS library), exposes ten Russian character voices (`diktor`
+default plus `petrovich`, `faraon`, `gremlin`, `kingkong`, `mysh`, `elfy`,
+`titan`, `pyero`, `kapitan`) with full rate/pitch/volume/timbre/rate-factor
+controls, enables early streaming by default, and installs the recommended
+`tremola-voice-full` catalog asset under `data_path/full/`.
 `voicego plugin install piper` provisions curated VITS models as schema-2
 assets from the signed catalog
 (`ru_RU-irina-medium` recommended; `en_US-amy-low`, plus the 2.8-line additions
@@ -526,7 +532,7 @@ Bundled libraries replace the system runtime dependencies (`libespeak1`,
 source installer: it is built via `build_native.sh`/`build_bundle.py` like the
 other external engines. The catalog assembles schema-2 bundles for piper,
 RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
-`vesper`, `zarya`, `kadet` 1.0.0 and `largo`. `make
+`vesper`, `zarya`, `kadet` 1.0.0, `largo` and `tremola` 1.0.0. `make
 plugin-coexistence-test` checks side-by-side installation of the schema-2
 legacy bundles, and `make espeak-install-test`, `rhvoice-install-test` and
 `piper-install-test` run each installer contract test in scratch trees. The distributed piper template leaves `default_voice`
@@ -587,6 +593,10 @@ variant, or unpack a packed binary with `upx -d`.
   - kadet: external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into
     the plugin (C ABI v1); the recommended `kadet-voice-egor` voice pack is a
     catalog asset; built with `make kadet-bundle` (or `make kadet-bundle-arm64`)
+  - tremola: external `Ravino/voicego-engine-tremola` v0.1.0 staticlib linked
+    into the plugin (C ABI v1); the recommended `tremola-voice-full` ten-voice
+    pack is a catalog asset; built with `make tremola-bundle` (or
+    `make tremola-bundle-arm64`)
 
 ### One-shot real build + install (recommended)
 
@@ -607,15 +617,17 @@ This installs:
 - core engine metadata → `$PREFIX/share/voicego/engines/espeak-ng/plugin.json`
 - example engine configs alongside the plugins
 
-Optional classic espeak, espeak-ng, RHVoice, piper, newfon and kadet plugins
-are not installed by `make install`. Install them per user from the default
+Optional classic espeak, espeak-ng, RHVoice, piper, newfon, granit, lumen,
+vesper, zarya, kadet, largo and tremola plugins are not installed by `make
+install`. Install them per user from the default
 catalog with `voicego plugin install <name>` (for example `espeak`,
-`espeak-ng`, `rhvoice`, `piper`, `newfon`, `kadet`; recommended compatible
+`espeak-ng`, `rhvoice`, `piper`, `newfon`, `kadet`, `tremola`; recommended compatible
 assets are installed by default; see the install flow above), or from local
 bundles with `voicego plugin install --file ... --trust-key ...`. Classic
 espeak can also be built into a signed bundle with `make espeak-plugin-bundle`;
-RHVoice, piper, newfon and kadet have `make rhvoice-bundle`,
-`make piper-bundle`, `make newfon-bundle` and `make kadet-bundle` (external
+RHVoice, piper, newfon, kadet and tremola have `make rhvoice-bundle`,
+`make piper-bundle`, `make newfon-bundle`, `make kadet-bundle` and
+`make tremola-bundle` (external
 engines use `make <name>-engine-input` plus `make <name>-bundle` or
 `<name>-bundle-arm64`; `NATIVE_BUNDLE_ARCH` selects `amd64` or `arm64`;
 `NATIVE_BUNDLE_MODE=local` keeps host builds for development). The catalog
@@ -642,6 +654,8 @@ make newfon-engine-input      # pin/resolve external Newfon release input
 make newfon-bundle            # optional out-of-core Newfon bundle
 make kadet-engine-input       # pin/resolve external Kadet release input
 make kadet-bundle             # optional out-of-core Kadet bundle
+make tremola-engine-input     # pin/resolve external Tremola release input
+make tremola-bundle           # optional out-of-core Tremola bundle
 ```
 
 Optional bundle targets are outside `make gate`; they build in the
@@ -788,11 +802,12 @@ asset/update/rollback/remove, and notifies a matching running daemon unless
 transaction with a single deferred reload; seeds skipped because the key
 already holds a genuine value are reported. The schema-2 `plugin-index-v2.json`
 (voicego 2.8+) lists `espeak` (classic), `espeak-ng`, `rhvoice`, `piper`,
-`piper-streaming`, `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet` and
-`largo`; the published catalog includes Linux `amd64`/`arm64` artifacts,
+`piper-streaming`, `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`,
+`largo` and `tremola`; the published catalog includes Linux `amd64`/`arm64` artifacts,
 external `newfon` 0.6.0, external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0,
-and `min_voicego: 2.8.1` gating on `espeak-ng` 1.0.2, `newfon` 0.6.0 and
-`kadet` 1.0.0 (2.8.0 hosts must upgrade core before installing or updating
+external `tremola` 1.0.0 with `tremola-voice-full` 1.0.0, and `min_voicego:
+2.8.1` gating on `espeak-ng` 1.0.2, `newfon` 0.6.0, `kadet` 1.0.0 and
+`tremola` 1.0.0 (2.8.0 hosts must upgrade core before installing or updating
 them). The signed catalog is published on the `plugin-catalog` release
 (2026-12-30, publish run 52832296402; `plugin-index-v2.json` SHA-256
 `363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`)
@@ -811,9 +826,9 @@ bundles can be signed with `scripts/plugin_bundle_sign.py` (Ed25519 private key
 <bundle.tar.gz> --trust-key ~/.config/voicego/trust/local-trust.pub`. The
 conformance probe selects a Cyrillic phrase automatically for `ru*` catalogs,
 so Russian-only native plugins need neither `--no-check` nor `--allow-unsigned`
-when signed. The Granit, Lumen, Vesper, Zarya, Kadet and Largo external-engine bundles
+when signed. The Granit, Lumen, Vesper, Zarya, Kadet, Largo and Tremola external-engine bundles
 (`make granit-bundle`, `make lumen-bundle`, `make vesper-bundle`,
-`make zarya-bundle`, `make kadet-bundle`, `make largo-bundle`) and the
+`make zarya-bundle`, `make kadet-bundle`, `make largo-bundle`, `make tremola-bundle`) and the
 rewritten external Newfon bundle (`make newfon-bundle`) build for `amd64` and
 `arm64` (`*-bundle-arm64`) and sign every bundle with the local key flow.
 
@@ -876,9 +891,11 @@ recommended VSPK1 banks (`mark`, `taya`) into
 recommended Sonya voice pack (`zarya-voice-sonya`) into
 `$XDG_DATA_HOME/voicego/engines/zarya/data`, Kadet 1.0.0 installs the
 recommended `kadet-voice-egor` pack into
-`$XDG_DATA_HOME/voicego/engines/kadet/data`, and Largo 1.0.0 installs two
+`$XDG_DATA_HOME/voicego/engines/kadet/data`, Largo 1.0.0 installs two
 recommended LGP1 voice packs (`lina`, `dan`, 44000 Hz) into
-`$XDG_DATA_HOME/voicego/engines/largo/data`, all via the `data_path` seed.
+`$XDG_DATA_HOME/voicego/engines/largo/data`, and Tremola 1.0.0 installs the
+recommended `tremola-voice-full` ten-voice pack into
+`$XDG_DATA_HOME/voicego/engines/tremola/data/full`, all via the `data_path` seed.
 `plugin search`/`list`/`info` share
 one installed state and report discovered but unmanaged binaries distinctly.
 
@@ -1039,7 +1056,7 @@ supervise it. `config` is optional; `validate = "strict"` makes eager boot
 failures fatal. Unconfigured binaries are never executed. The in-tree
 engine plugins under `cmd/` (core espeak-ng and optional
 espeak/rhvoice/piper/piper-streaming/newfon/kadet plus the external-engine
-plugins granit/lumen/vesper/zarya/largo, and a stub) are working references;
+plugins granit/lumen/vesper/zarya/largo/tremola, and a stub) are working references;
 `cmd/voicego-engine-espeak-ng/main.go` is the canonical shape.
 
 Full docs: [`docs/PLUGIN_CONTRACT.md`](docs/PLUGIN_CONTRACT.md) (normative),

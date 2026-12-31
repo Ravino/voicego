@@ -3,8 +3,8 @@
 The engines available to voicego v2 from the operator + Orca-user
 perspective: the core release engine (`espeak-ng`) and the optional
 out-of-core plugins (classic `espeak`, `rhvoice`, `piper`, `piper-streaming`,
-and external-engine `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`
-and `largo`). Each section names the install path, the build tag,
+and external-engine `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`,
+`largo` and `tremola`). Each section names the install path, the build tag,
 the C/C++ lib
 it links, the measured first-chunk distribution, the tier positioning, the
 voice catalog with known surprises, and the named limitations.
@@ -23,7 +23,7 @@ per-user tarball puts them under `~/.local/libexec/voicego` and
 ship the `voicego` control/plugin CLI and the `examples/engines.d/` config
 examples. Optional out-of-core plugins (classic espeak, espeak-ng catalog
 plugin, RHVoice, piper, piper-streaming, newfon, granit, lumen, vesper, zarya,
-kadet, largo) are installed per user from the signed schema-2 plugin catalog
+kadet, largo, tremola) are installed per user from the signed schema-2 plugin catalog
 (`voicego plugin install <engine>`), which verifies the manifest and Ed25519
 signature, runs the runtime preflight, places the binary in
 `$XDG_DATA_HOME/voicego/plugins/<engine>/<version>/` with a flat activation
@@ -664,6 +664,32 @@ without it.
   dictionaries, pause/punctuation/number options and cancellation; SSML is
   stripped, not interpreted.
 
+---
+
+## 6b. `tremola` — optional out-of-tree Russian character-voice engine
+
+- **Binary:** installed per user from the signed plugin catalog
+  (`voicego plugin install tremola`; Linux `amd64` and `arm64` artifacts)
+  under `$XDG_DATA_HOME/voicego/plugins/tremola/<version>/`. The 1.0.0
+  bundle links the pinned external `Ravino/voicego-engine-tremola` v0.1.0
+  staticlib `libtremola_tts.a` (C ABI v1) and no host TTS library; early
+  streaming is enabled by default (`early_stream = true`, `chunk_samples =
+  1024`, 22050 Hz mono S16LE).
+- **Data:** the recommended `tremola-voice-full` catalog data asset
+  (14-file full pack: `meta.tsv`, `pack.json`, `manifest.json`, `engine.json`,
+  `frontend_tables.json`, `voice.pcm`, `builtin_banks.bin`, seven `dicts/*.tsv`)
+  installs under `$XDG_DATA_HOME/voicego/engines/tremola/data/full/` and seeds
+  `data_path`.
+- **Voices:** ten Russian character voices (`diktor` default, `petrovich`,
+  `faraon`, `gremlin`, `kingkong`, `mysh`, `elfy`, `titan`, `pyero`, `kapitan`)
+  with aliases; full rate/speed, pitch/tuning, volume, timbre and dictionary
+  controls plus engine backend selection.
+- **Build tags:** default build is a synthetic stub
+  (`!linux || !tremola_real || !cgo`); native backend is
+  `linux && tremola_real && cgo`.
+- **Source:** `cmd/voicego-engine-tremola/` (`README.md`, plugin code,
+  `build_native.sh`, `build_bundle.py`, `tremola.example.toml`).
+
 ## 7. Tier comparison (at a glance)
 
 | Engine | Tier | Steady-state first-chunk | Cold-load on 1st SPEAK | Native rate | INDEX MARK | Pitch/Vol |
@@ -675,6 +701,7 @@ without it.
 | `espeak` (classic, optional out-of-core) | Legacy compat | ~30–34 ms | none | 22050 Hz | yes | yes |
 | `newfon` (optional out-of-core) | Opt-in Russian; stub by default | not measured (native) | not measured | 10 kHz core; configurable 8–96 kHz | NO | yes |
 | `kadet` (optional out-of-core) | Opt-in Russian/Ukrainian, early streaming | not measured (native) | not measured | 22050 Hz | NO | yes |
+| `tremola` (optional out-of-core) | Opt-in Russian, clean-room character voices, early streaming | not measured (native) | not measured | 22050 Hz | NO | yes |
 
 (All `espeak-ng`/`rhvoice`/`piper`/`espeak` numbers from per-run
 `TestReal_FirstChunkTiming_PerRun` logs on the owner's Debian 13 / i7-1355U,
@@ -728,10 +755,11 @@ Consequences:
 | SDK view | `docs/PLUGIN_SDK.md` |
 | Deployment (install, systemd, paths) | `docs/DEPLOYMENT.md` |
 | Migration from Phase-1/2/3 | `docs/MIGRATION.md` |
-| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,granit,lumen,vesper,zarya,largo}/doc.go` |
-| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,lumen,vesper,zarya,largo}/*.example.toml` |
+| Per-plugin doc-comments (source of truth) | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,granit,lumen,vesper,zarya,largo,tremola}/doc.go` |
+| Per-plugin example configs | `cmd/voicego-engine-{espeak-ng,rhvoice,piper,piper-streaming,espeak,newfon,kadet,lumen,vesper,zarya,largo,tremola}/*.example.toml` |
 | Newfon plugin guide | [`cmd/voicego-engine-newfon/README.md`](../cmd/voicego-engine-newfon/README.md) |
 | Kadet plugin guide | [`cmd/voicego-engine-kadet/README.md`](../cmd/voicego-engine-kadet/README.md) |
+| Tremola plugin guide | [`cmd/voicego-engine-tremola/README.md`](../cmd/voicego-engine-tremola/README.md) |
 | Newfon example config | [`cmd/voicego-engine-newfon/newfon.example.toml`](../cmd/voicego-engine-newfon/newfon.example.toml) |
 | Newfon decision record | [`docs/adr/0015-newfon-optional-engine.md`](adr/0015-newfon-optional-engine.md) |
 | Piper-streaming plugin decision record | [`docs/adr/0020-piper-streaming-plugin.md`](adr/0020-piper-streaming-plugin.md) |

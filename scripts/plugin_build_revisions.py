@@ -84,6 +84,10 @@ ENGINE_VERSION_SOURCES: dict[str, tuple[str, re.Pattern[str]]] = {
         "cmd/voicego-engine-largo/engine.go",
         re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
     ),
+    "tremola": (
+        "cmd/voicego-engine-tremola/engine.go",
+        re.compile(r'^\s*pluginVersion\s*=\s*"([^"]+)"', re.MULTILINE),
+    ),
 }
 REVISION_PIN_ENGINES = tuple(ENGINE_VERSION_SOURCES)
 
@@ -301,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         "resolve",
         help="print the pinned revision for an engine's current plugin version",
     )
-    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng, granit, lumen, vesper, zarya, kadet, largo)")
+    resolve.add_argument("--engine", required=True, help="engine name (espeak, piper, piper-streaming, rhvoice, newfon, espeak-ng, granit, lumen, vesper, zarya, kadet, largo, tremola)")
     resolve.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     resolve.add_argument(
         "--file",
@@ -314,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         "check-lock",
         help="verify an engine's build revision matches the upstreams lock commit",
     )
-    check.add_argument("--engine", required=True, help="engine name (granit, lumen, vesper, zarya, kadet, largo, newfon)")
+    check.add_argument("--engine", required=True, help="engine name (granit, lumen, vesper, zarya, kadet, largo, tremola, newfon)")
     check.add_argument("--repo", type=Path, required=True, help="voicego repository root")
     check.add_argument(
         "--file",

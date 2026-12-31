@@ -1,0 +1,83 @@
+# voicego-engine-tremola — plugin configuration (VOICEGO_PLUGIN_CONFIG).
+#
+# voicegod passes this file path through VOICEGO_PLUGIN_CONFIG and never parses
+# it. Every key is optional; an absent file yields the built-in defaults below.
+# Unknown keys are rejected at spawn so typos fail loudly.
+#
+# Voice packs are never bundled in the plugin binary; the public catalog installs
+# the full ten-voice pack as a recommended data asset under this root. The
+# expected layout under the data root is:
+#
+#   <data_path>/full/pack.json + meta.tsv + manifest.json + engine.json
+#                 + frontend_tables.json + voice.pcm + builtin_banks.bin
+#                 + dicts/*.tsv
+#
+# The default data root resolves to $XDG_DATA_HOME/voicego/engines/tremola/data
+# (or ~/.local/share/voicego/engines/tremola/data). An explicit voices_dir wins
+# over TREMOLA_VOICES_DIR / TREMOLA_PACK_DIR / TREMOLA_PACKS_DIR /
+# VOICEGO_VOICES_DIR and data_path.
+
+# Per-user engine data root holding <data_path>/full/. Leave empty for the XDG
+# default.
+# data_path = "/home/you/.local/share/voicego/engines/tremola/data"
+
+# Optional voices/pack root override; empty uses TREMOLA_VOICES_DIR,
+# TREMOLA_PACK_DIR, TREMOLA_PACKS_DIR, VOICEGO_VOICES_DIR, then data_path.
+# voices_dir = "/home/you/.local/share/voicego/engines/tremola/data"
+
+# Optional user stress dictionary file or directory passed as params.dict_path.
+# Empty uses TREMOLA_DICT_DIR when set. dict_dir is an accepted alias (set at
+# most one). An explicit path must exist and be a regular file or directory.
+# dict_path = "/home/you/.local/share/voicego/dicts"
+# dict_dir = "/home/you/.local/share/voicego/dicts"
+
+# Voice preset used when a SPEAK request carries no voice. Empty selects the
+# pack default (diktor), then the first voice. Available ids: diktor, petrovich,
+# faraon, gremlin, kingkong, mysh, elfy, titan, pyero, kapitan. Pack aliases
+# (including Cyrillic display names) select the same preset per request; text
+# command blocks such as { Петрович } select voices natively. A configured value
+# that is not installed fails plugin initialisation with the available ids.
+default_voice = "diktor"
+
+# The engine streams PCM clause-incrementally as soon as each clause is
+# rendered. This flag documents the default and must remain true for out-of-box
+# low latency.
+early_stream = true
+
+# PCM callback chunk size requested from the engine (default 1024 samples =
+# 46 ms at 22,050 Hz; the C ABI low-latency preset uses 256). Valid [64, 65536].
+chunk_samples = 1024
+
+# Grid defaults (0..100): speed 50 (1.0x), pitch 50 (tuning 1000), volume 100
+# (1.0x). SSIP rate/pitch/volume request offsets modulate these.
+speed = 50
+pitch = 50
+volume = 100
+
+# Optional multiplicative factor overrides mapped to the 0..100 grid:
+#   speed  = clamp(round(rate * 50), 0, 100)
+#   pitch  = clamp(round(50 + (pitch_scale - 1) * 250), 0, 100)
+#   volume = clamp(round(volume_scale * 100), 0, 100)
+# rate is in [0.2, 4.0], pitch_scale in [0.5, 2.0], volume_scale in [0, 2].
+# rate = 1.0
+# pitch_scale = 1.0
+# volume_scale = 1.0
+
+# Engine path override passed as params.engine: auto (voice preset path,
+# default), allophon (force the ALLOPHON PSOLA path), or builtin (force the
+# waveform-bank path when the pack provides it).
+engine = "auto"
+
+# Apply the configured user dictionary; false clears dict_path.
+dict_on = true
+
+# Pack language (Russian only).
+lang = "ru"
+
+# Optional timbre preset 0..9; empty keeps the voice preset default. The text
+# command { Тембр N } overrides this per utterance.
+# timbre = 1
+
+# Optional tuning 0..2000 (default 1000); tuning/20 maps to the C ABI pitch grid
+# (50 = tuning 1000). The text command { Настройка N } overrides per utterance.
+# tuning = 1000

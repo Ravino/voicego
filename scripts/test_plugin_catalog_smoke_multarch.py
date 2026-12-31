@@ -188,7 +188,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
         self.assertIn("granit", rewrite.ENGINES)
         self.assertIn("granit", verify_stage.ENGINES)
         self.assertIn("granit", verify_stage.NATIVE_ENGINES)
-        for engine in ("lumen", "vesper", "zarya", "kadet", "largo"):
+        for engine in ("lumen", "vesper", "zarya", "kadet", "largo", "tremola"):
             self.assertIsNotNone(
                 rewrite.ENGINE_ASSET_RE.fullmatch(f"{engine}-1.0.0-linux-amd64.tar.gz")
             )
@@ -417,7 +417,7 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertNotIn("miron16", pack_ini.replace("miron16ct", ""))
         script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text(encoding="utf-8")
         self.assertNotIn("--granit-pack-dir", script)
-        self.assertIn("for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo", script)
+        self.assertIn("for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo tremola", script)
         self.assertIn('log "granit flow (three catalog voice packs)"', script)
         self.assertIn('check_asset_installed granit "granit-voice-$pack"', script)
         self.assertIn("for voice in miron16ct miron16 miron11", script)
@@ -437,6 +437,10 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('largo_data="$e/data/voicego/engines/largo/data"', script)
         self.assertIn('for pack in lina dan; do', script)
         self.assertIn('for voice in lina dan; do', script)
+        self.assertIn('log "tremola flow"', script)
+        self.assertIn('check_asset_installed tremola tremola-voice-full "$e"', script)
+        self.assertIn('tremola_data="$e/data/voicego/engines/tremola/data"', script)
+        self.assertIn('for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv; do', script)
         self.assertIn("for file in meta.tsv unitdb.dat samples.pcm; do", script)
         workflow = (REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml").read_text(encoding="utf-8")
         self.assertNotIn("granit-synthetic-pack:/smoke/granit-pack:ro", workflow)
@@ -448,6 +452,8 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('--data-manifest "kadet=${kadet_manifest}"', workflow)
         self.assertIn("build_largo_voice_assets.py build-catalog", workflow)
         self.assertIn('--data-manifest "largo=${largo_manifest}"', workflow)
+        self.assertIn("build_tremola_voice_assets.py build-catalog", workflow)
+        self.assertIn('--data-manifest "tremola=${tremola_manifest}"', workflow)
 
 
 class SmokeScriptEagerEngineTest(unittest.TestCase):
