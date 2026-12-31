@@ -218,6 +218,10 @@ def test_workflow_structure(workflow: dict) -> None:
         raise AssertionError("workflow has no triggers mapping")
     if "schedule" not in triggers or "workflow_dispatch" not in triggers:
         raise AssertionError("watch workflow must support schedule and workflow_dispatch")
+    if "repository_dispatch" not in triggers:
+        raise AssertionError("watch workflow must accept optional repository_dispatch")
+    if triggers["schedule"][0].get("cron") != "17 */6 * * *":
+        raise AssertionError("watch schedule must poll every 6 hours at :17")
     if any(key in triggers for key in ("pull_request", "pull_request_target", "push")):
         raise AssertionError("watch workflow must not run on pull_request/push")
     dispatch = triggers["workflow_dispatch"] or {}
@@ -313,6 +317,8 @@ def test_workflow_structure(workflow: dict) -> None:
         "make build",
     )
     for job_name, job in workflow["jobs"].items():
+        if job_name == "auto-bump":
+            continue
         for step in job.get("steps", []):
             text = str(step.get("run", ""))
             for needle in forbidden:
@@ -320,6 +326,41 @@ def test_workflow_structure(workflow: dict) -> None:
                     raise AssertionError(
                         f"watch workflow step {job_name}/{step.get('name')} contains forbidden {needle!r}"
                     )
+    auto = workflow["jobs"]["auto-bump"]
+    if auto.get("needs") != "watch":
+        raise AssertionError("auto-bump job must need watch")
+    if auto.get("environment") != "catalog-automation":
+        raise AssertionError("auto-bump job must use catalog-automation environment")
+    if auto.get("permissions") != {"contents": "read"}:
+        raise AssertionError("auto-bump default GITHUB_TOKEN must stay contents: read")
+    if "needs.watch.outputs.errors != 'true'" not in str(auto.get("if", "")):
+        raise AssertionError("auto-bump must not run on watch errors")
+    auto_text = "\n".join(
+        str(step.get("run", "")) + str(step.get("uses", ""))
+        for step in auto.get("steps", [])
+    )
+    for needle in (
+        "CATALOG_AUTOMATION_APP_ID",
+        "CATALOG_AUTOMATION_PRIVATE_KEY",
+        "actions/create-github-app-token@v1",
+        "gh pr create",
+        "plugin_catalog_bump.py plan",
+        "plugin_catalog_bump.py apply",
+    ):
+        if needle not in auto_text:
+            raise AssertionError(f"auto-bump job missing {needle!r}")
+    if "gh pr merge" in auto_text:
+        raise AssertionError("auto-bump must never merge pull requests")
+    for step in auto.get("steps", []):
+        text = str(step.get("run", "")) + str(step.get("with", ""))
+        for needle in ("PLUGIN_CATALOG_SIGNING_KEY", "SIGNING_KEY", "plugin_catalog_sign"):
+            if needle in text:
+                raise AssertionError(f"auto-bump must never receive signing material: {needle!r}")
+    if auto.get("env", {}).get("GH_TOKEN") != "${{ github.token }}":
+        raise AssertionError("auto-bump checkout env must not inline the App token")
+    dispatch_step = find_step(workflow, "watch", "Validate repository_dispatch payload")
+    if "allowlist" not in dispatch_step.get("run", ""):
+        raise AssertionError("repository_dispatch payload must be validated against allowlist")
     print("structure: triggers, permissions, guards, artifact and read-only assertions passed")
 
 
