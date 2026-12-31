@@ -2218,7 +2218,8 @@ def test_fix_first_workflow_wiring(workflow: dict) -> None:
     )["run"]
     for needle in (
         "plugin_catalog_base_release",
-        "SMOKE_DATA_ASSETS",
+        "smoke_asset_limits",
+        "build/publish-plan/plan.json",
         "--limit-assets",
     ):
         if needle not in smoke_build_run:

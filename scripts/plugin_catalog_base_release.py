@@ -41,6 +41,27 @@ SMOKE_DATA_ASSETS: dict[str, tuple[str, ...]] = {
 }
 
 
+def smoke_asset_limits(plan: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Return rewrite --limit-assets selections for unchanged smoke engines.
+
+    Changed engines (plan.smoke_engines) keep every published data asset so
+    changed voice packs are exercised; classic piper is always limited to the
+    single upstream model fetched for smoke because its descriptors are not
+    catalog-hosted data archives.
+    """
+    changed = {
+        item.strip()
+        for item in str(plan.get("smoke_engines", "")).split(",")
+        if item.strip()
+    }
+    limits: dict[str, tuple[str, ...]] = {}
+    for engine, ids in sorted(SMOKE_DATA_ASSETS.items()):
+        if engine in changed and engine != "piper":
+            continue
+        limits[engine] = tuple(ids)
+    return limits
+
+
 class ReleaseError(Exception):
     pass
 

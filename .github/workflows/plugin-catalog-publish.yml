@@ -1065,10 +1065,13 @@ jobs:
             --signing-key "${key}" \
             --key-id smoke-ephemeral
           python3 -B - <<'PY' > build/smoke-limit-args
+          import json
           import sys
+          from pathlib import Path
           sys.path.insert(0, "scripts")
           import plugin_catalog_base_release as br
-          for engine, ids in sorted(br.SMOKE_DATA_ASSETS.items()):
+          plan = json.loads(Path("build/publish-plan/plan.json").read_text(encoding="utf-8"))
+          for engine, ids in sorted(br.smoke_asset_limits(plan).items()):
               print("--limit-assets")
               print(f"{engine}={','.join(ids)}")
           PY

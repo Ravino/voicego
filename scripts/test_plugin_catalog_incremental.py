@@ -596,6 +596,75 @@ class IncrementalHelpersTest(unittest.TestCase):
         self.assertEqual(assets[0]["id"], "ru_RU-irina-medium")
         self.assertEqual(assets[0]["display_name"], "Refreshed piper model")
 
+    def test_smoke_download_and_limit_keep_changed_voice_asset(self) -> None:
+        plan = {
+            "smoke_catalog_engines": "lumen,espeak",
+            "smoke_engines": "lumen",
+            "native_engines": [],
+            "data_manifest_engines": [],
+            "build_matrix": [],
+            "arches": ["amd64"],
+        }
+        names = base_release.smoke_download_names(self.base["catalog"], plan)
+        self.assertIn("lumen-voice-kira-1.0.0.tar.gz", names)
+        limits = base_release.smoke_asset_limits(plan)
+        self.assertNotIn("lumen", limits)
+        self.assertEqual(limits.get("espeak"), ("espeak-data",))
+        self.assertEqual(limits.get("piper"), ("ru_RU-irina-medium",))
+        ephemeral = make_key(self.root / "limit-key.pem", "limit-key")
+        catalog = json.loads(json.dumps(self.base["catalog"]))
+        for engine in ("lumen", "espeak"):
+            catalog["plugins"][engine]["publisher_key"] = ephemeral.public_key_b64
+        index_bytes = common.canonical_json(catalog)
+        signed_dir = self.root / "limit-signed"
+        signed_dir.mkdir()
+        (signed_dir / rewrite.INDEX_FILENAME).write_bytes(index_bytes)
+        (signed_dir / rewrite.INDEX_SIG_FILENAME).write_bytes(
+            ephemeral.sign(common.INDEX_SIG_DOMAIN, index_bytes)
+        )
+        for engine, version in (("lumen", "1.0.1"), ("espeak", "1.0.4")):
+            signed_engine_archive(
+                signed_dir / f"{engine}-{version}-linux-amd64.tar.gz",
+                engine,
+                ephemeral,
+            )
+        stage = self.root / "limit-stage"
+        (stage / "catalog").mkdir(parents=True)
+        for name in names:
+            if "-linux-amd64.tar.gz" in name or "-linux-arm64.tar.gz" in name:
+                continue
+            (stage / "catalog" / name).write_bytes(f"staged:{name}\n".encode("ascii"))
+        out = self.root / "limit-smoke-catalog"
+        argv = [
+            sys.executable, "-B",
+            str(SMOKE_DIR / "rewrite_smoke_catalog.py"),
+            "--signed-dir", str(signed_dir),
+            "--stage", str(stage),
+            "--out", str(out),
+            "--key", str(self.root / "limit-key.pem"),
+            "--key-id", "limit-key",
+            "--url-base", "http://127.0.0.1:8765",
+            "--arches", "amd64",
+            "--engines", "lumen,espeak",
+            "--catalog-url-base", common.DEFAULT_URL_BASE,
+        ]
+        for engine, ids in sorted(limits.items()):
+            argv.extend(["--limit-assets", f"{engine}={','.join(ids)}"])
+        proc = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        smoke_index = json.loads((out / rewrite.INDEX_FILENAME).read_text(encoding="utf-8"))
+        lumen_ids = {item["id"] for item in smoke_index["plugins"]["lumen"]["assets"]}
+        self.assertIn("lumen-voice-kira", lumen_ids)
+        self.assertEqual(len(lumen_ids), len(self.base["catalog"]["plugins"]["lumen"]["assets"]))
+        espeak_ids = [item["id"] for item in smoke_index["plugins"]["espeak"]["assets"]]
+        self.assertEqual(espeak_ids, ["espeak-data"])
+        staged = self.root / "limit-smoke-stage"
+        info = smoke_stage.prepare_stage(smoke_catalog=out, stage=stage, out=staged)
+        self.assertTrue(
+            (staged / "catalog" / "lumen-voice-kira-1.0.0.tar.gz").is_file()
+        )
+        self.assertGreaterEqual(info["data_archives"], 1)
+
     def test_catalog_arguments_modes_and_dry_run(self) -> None:
         repo = self.root / "assemble-repo"
         native = repo / "release"
