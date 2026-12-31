@@ -2053,6 +2053,14 @@ transition lets clients verify both catalog generations.
   docs.
 - **Phase 5 (pending):** network voices, catalog `library` assets and extension
   (`voicego plugin ext`) commands are not implemented.
+- **ADR-0023 targeted CI/catalog automation (implemented locally in the
+  worktree; owner settings/pilot pending):** plan-driven incremental catalog
+  publish with verified base-index merge, reusable per-engine/data build
+  workflows, slim smoke/contract handoff, protected signing base-digest barrier
+  and rollback artifact; monorepo `ci.yml` always-run planner, targeted
+  engine-ci matrix and stable `ci-summary` check; 6-hour watch with validated
+  `repository_dispatch` and scoped App-token auto-bump PRs. The signed schema-2
+  catalog contract and client behavior are unchanged.
 - **2.8.1 addendum (implemented; catalog published 2026-12-24, run
   51640619043):** additive core contract (`data` requirement kind,
   `espeak_ng_data` validator, binding seeds replacing blank/placeholder values

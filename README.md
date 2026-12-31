@@ -720,10 +720,13 @@ SBOM to `build/sbom/voicego.cdx.json`; `make vuln` runs pinned govulncheck
 Profile-Guided Optimization workflow (no `default.pgo` is committed). GitHub
 Actions CI in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (pinned to
 Go 1.26.12; authored and validated as YAML locally, not yet executed on hosted
-runners) runs build/vet/fmt-check, tests + race, native `ctest` +
-`make verify-ldd`, real-headless sink tests, and a security job that uploads
-the SBOM artifact and runs `make vuln` (blocking; `make vuln` reports no
-vulnerabilities with govulncheck v1.11.0).
+runners) starts with an always-run change planner that gates the core suite
+(build/vet/fmt-check, tests + race, native `ctest` + `make verify-ldd`,
+real-headless sink tests, security SBOM + `make vuln`) and emits a targeted
+per-engine CI matrix through the reusable `engine-build.yml`; a stable
+`ci-summary` job is the required check. The plan-driven plugin catalog publish
+and watch/auto-bump automation are described in
+[`docs/PLUGIN_CATALOG_AUTOMATION.md`](docs/PLUGIN_CATALOG_AUTOMATION.md).
 
 ---
 
